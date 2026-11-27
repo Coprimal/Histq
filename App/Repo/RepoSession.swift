@@ -922,7 +922,12 @@ final class RepoSession: Identifiable {
     private(set) var statusHeld = false
     private(set) var refs: Loadable<Refs> = .idle
     private(set) var log: Loadable<LogSnapshot> = .idle {
-        didSet { graphSearch.logDidChange() }
+        didSet {
+            graphSearch.logDidChange()
+            #if DEBUG || HISTQ_PERF
+            if let snapshot = log.value { Self.checkIndex(snapshot, refs: refs.value) }
+            #endif
+        }
     }
     /// The graph's ⌘F search (`GraphSearch`): searched again with every new log snapshot.
     let graphSearch = GraphSearch()
@@ -1438,6 +1443,19 @@ final class RepoSession: Identifiable {
         // `-HistqHistoryWalk <n>[,<ms>]` (with `-HistqSelect history:<path>`): times switches between history rows.
         if let spec = AppState.launchFlag("-HistqHistoryWalk") {
             Task { [weak self] in await self?.runHistoryWalk(spec) }
+        }
+        // `-HistqToolWalk <history|history-follow|blame|reflog>[:<path>],<n>[,<close-ms>]`: times panel 2's tools
+        // (`runToolWalk`).
+        if let spec = AppState.launchFlag("-HistqToolWalk") {
+            Task { [weak self] in await self?.runToolWalk(spec) }
+        }
+        // `-HistqHideWalk <ref>,<n>`: times the graph's reload after hiding and showing a ref (`runHideWalk`).
+        if let spec = AppState.launchFlag("-HistqHideWalk") {
+            Task { [weak self] in await self?.runHideWalk(spec) }
+        }
+        // `-HistqFindWalk <n>`: times opening the find bar (`runFindWalk`).
+        if let spec = AppState.launchFlag("-HistqFindWalk") {
+            Task { [weak self] in await self?.runFindWalk(spec) }
         }
         // `-HistqOperation`: the operation banner's buttons on a fixture copy, once the state is read.
         if let step = AppState.launchFlag("-HistqOperation") {
@@ -3330,6 +3348,7 @@ final class RepoSession: Identifiable {
         // A pending Suggest All belongs to the conflict Resolve with AI opened, never to another file.
         if !(target.isConflict && target.path == pendingAIBatchPath) { pendingAIBatchPath = nil }
         UITiming.select(fileDetail(target))
+        if target.isConflict { UITiming.conflictSelected() }
         if openHosted != nil {
             openHosted = nil
             pullDetail.close()
@@ -3701,6 +3720,9 @@ final class RepoSession: Identifiable {
 
     /// Reads `tool` off the main actor into `toolState`; a newer tool select cancels it.
     private func loadTool(_ tool: RepoTool) {
+        #if DEBUG || HISTQ_PERF
+        let start = DispatchTime.now().uptimeNanoseconds
+        #endif
         toolTask?.cancel()
         toolToken &+= 1
         let token = toolToken
@@ -3714,6 +3736,9 @@ final class RepoSession: Identifiable {
                 try Task.checkCancellation()
                 guard token == toolToken else { return }
                 toolState = .loaded(content)
+                #if DEBUG || HISTQ_PERF
+                UITiming.toolLoad(Self.timingKind(of: tool), since: start, count: Self.timingCount(of: content))
+                #endif
                 // A file history opens its newest commit, unless a diff already shows (a file of panel 3).
                 if case .history(let entries) = content, openTool == tool, openFile == nil, let newest = entries.first {
                     openHistoryEntry(newest, of: tool)
@@ -3724,6 +3749,50 @@ final class RepoSession: Identifiable {
             }
         }
     }
+
+    #if DEBUG || HISTQ_PERF
+    /// The `tool-load` line's kind: `history` (with or without Follow), `blame` or `reflog`.
+    private static func timingKind(of tool: RepoTool) -> String {
+        switch tool {
+        case .fileHistory: "history"
+        case .blame: "blame"
+        case .reflog: "reflog"
+        }
+    }
+
+    /// The `tool-load` line's count: the history's or the reflog's entries, the blame's lines; 0 for a refused file.
+    private static func timingCount(of content: ToolContent) -> Int {
+        switch content {
+        case .history(let entries): entries.count
+        case .blame(let groups): groups.reduce(0) { $0 + $1.lines.count }
+        case .reflog(let entries): entries.count
+        case .binary, .tooLarge: 0
+        }
+    }
+
+    /// Checks that `snapshot.commitIndex` points back at each commit, off the main actor, on up to 2,000 commits spread
+    /// evenly over the log and on every ref tip it holds: `index-desync <hash>` per mismatch, nothing when consistent.
+    /// A tip the log does not hold (its first page, a hidden ref) is no mismatch. Not an `assert`: the PERF build is
+    /// a Release build.
+    private nonisolated static func checkIndex(_ snapshot: LogSnapshot, refs: Refs?) {
+        let tips = refs.map { refs in
+            [refs.head.commit].compactMap { $0 } + refs.localBranches.map(\.commit)
+                + refs.remoteBranches.map(\.commit) + refs.tags.compactMap(\.commit)
+        } ?? []
+        Task.detached(priority: .utility) {
+            let commits = snapshot.commits
+            let step = max((commits.count + 1999) / 2000, 1)
+            for index in stride(from: 0, to: commits.count, by: step)
+            where snapshot.commitIndex[commits[index].hash] != index {
+                UITiming.indexDesync(commits[index].hash)
+            }
+            for tip in Set(tips) {
+                guard let index = snapshot.commitIndex[tip] else { continue }
+                if !commits.indices.contains(index) || commits[index].hash != tip { UITiming.indexDesync(tip) }
+            }
+        }
+    }
+    #endif
 
     /// A file's history or blame, or the reflog, with the read environment (no textconv, no external diff, the repo's
     /// filters blanked: a working tree blame of a filtered file fails instead of running the filter), off the main actor.
@@ -4318,11 +4387,13 @@ final class RepoSession: Identifiable {
 
     /// A line checkbox of pane A or B: ticks or unticks those lines (indices in that pane).
     func setConflictTicked(_ ticked: Bool, side: ThreeWayMerge.Side, lines: [Int]) {
+        UITiming.conflictTicked()
         updateConflict { $0.merge?.setTicked(ticked, side: side, lines: lines) }
     }
 
     /// A hunk checkbox: every line of one side of conflict `k` (0-based); "conflict k of N" follows it.
     func setConflictTicked(_ ticked: Bool, side: ThreeWayMerge.Side, conflict k: Int) {
+        UITiming.conflictTicked()
         updateConflict { document in
             guard let merge = document.merge, merge.conflictRegions.indices.contains(k) else { return }
             document.merge?.setTicked(ticked, side: side, conflict: k)
@@ -4332,6 +4403,7 @@ final class RepoSession: Identifiable {
 
     /// A pane header's checkbox: every conflict line of one side.
     func setConflictTickedAll(_ ticked: Bool, side: ThreeWayMerge.Side) {
+        UITiming.conflictTicked()
         updateConflict { $0.merge?.setTickedAll(ticked, side: side) }
     }
 
@@ -4751,7 +4823,9 @@ final class RepoSession: Identifiable {
     /// listed (with conflicts left, the save prompt stays open). `save-output` / `save-chunks` press Save, then the
     /// prompt's Save Output / Create Conflict Chunks (a plain save when every conflict is resolved); `reset` presses
     /// Output's Reset. `keep` or `delete` presses the modify/delete chooser's Keep File or Delete File instead. A short
-    /// wait lets the editor show first. The outcome goes to `operations.txt` (`resolve <step>: …`).
+    /// wait lets the editor show first. The outcome goes to `operations.txt` (`resolve <step>: …`). Each tick waits for
+    /// Output to show it (`conflict-tick`, up to 2 s), so every tick gets its own line. `repeat=<n>` (timing of a tick)
+    /// ticks then unticks side A of conflict 1 n times, each waited for in the same way: 2n `conflict-tick` lines.
     /// DEBUG `-HistqSelectAfter <path>` (with or without `-HistqResolve`): then selects that WIP file as its row's click
     /// does, to drive the leave prompt; `leave-save`, `dontsave` or `cancel` in `-HistqResolve` press that prompt's
     /// Save, Don't Save or Cancel after it (`leave-save-output`: Save, then the save prompt's Save Output). The open file and the prompt go to `operations.txt` (`select after …`).
@@ -4778,6 +4852,19 @@ final class RepoSession: Identifiable {
                     resetConflict()
                     continue
                 }
+                if item.hasPrefix("repeat=") {
+                    guard let count = Int(item.dropFirst("repeat=".count)), count > 0 else {
+                        Self.logger.error("-HistqResolve: bad item \(item, privacy: .public)")
+                        return
+                    }
+                    for _ in 0..<count {
+                        for ticked in [true, false] {
+                            setConflictTicked(ticked, side: .a, conflict: 0)
+                            await waitForConflictTick()
+                        }
+                    }
+                    continue
+                }
                 if item == "keep" || item == "delete" {
                     guard case .modifyDelete(_, let a, let b)? = conflict.value?.source.content else {
                         Self.logger.error("-HistqResolve: \(item, privacy: .public) needs a modify/delete conflict")
@@ -4792,8 +4879,14 @@ final class RepoSession: Identifiable {
                     Self.logger.error("-HistqResolve: bad item \(item, privacy: .public)")
                     return
                 }
-                if sides.contains("A") { setConflictTicked(true, side: .a, conflict: k - 1) }
-                if sides.contains("B") { setConflictTicked(true, side: .b, conflict: k - 1) }
+                if sides.contains("A") {
+                    setConflictTicked(true, side: .a, conflict: k - 1)
+                    await waitForConflictTick()
+                }
+                if sides.contains("B") {
+                    setConflictTicked(true, side: .b, conflict: k - 1)
+                    await waitForConflictTick()
+                }
             }
             if let save { await runLaunchSave(String(save)) }
             if let merge = conflict.value?.merge {
@@ -4813,6 +4906,15 @@ final class RepoSession: Identifiable {
             default: return
             }
             logLaunchLeave("\(leave ?? "")")
+        }
+    }
+
+    /// `-HistqResolve`: waits (up to 2 s) until Output showed the last tick (`conflict-tick`).
+    private func waitForConflictTick() async {
+        var waited = 0
+        while UITiming.conflictTickStart != nil, waited < 100 {
+            try? await Task.sleep(for: .milliseconds(20))
+            waited += 1
         }
     }
 
@@ -5366,6 +5468,108 @@ final class RepoSession: Identifiable {
         for entry in rows.dropFirst() + rows.dropLast().reversed() {
             openHistoryEntry(entry, of: tool)
             try? await Task.sleep(for: .milliseconds(interval))
+        }
+        UITiming.walk("done")
+    }
+
+    /// DEBUG `-HistqToolWalk <history|history-follow|blame|reflog>[:<path>],<n>[,<close-ms>]` (timing of panel 2's
+    /// tools): once the whole log is laid out and the launch's detail is loaded, opens the tool on `path`
+    /// (root-relative, as in `-HistqSelect history:<path>`; none for the reflog; `history-follow` is the history with
+    /// Follow on) through `selectTool`, the menu items' path, waits for its read (`tool-load`), or only `close-ms`
+    /// after the open when given, then shows the graph again (`closePanel2`, the tool's close) and waits for a read the
+    /// close left running (the next open would cancel it), n times 300 ms apart, and logs `walk done`.
+    private func runToolWalk(_ spec: String) async {
+        let parts = spec.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        let target = parts.first?.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false) ?? []
+        let path = target.count > 1 && !target[1].isEmpty ? String(target[1]) : nil
+        let tool: RepoTool? = switch (target.first.map(String.init), path) {
+        case ("history"?, let path?): .fileHistory(path: path, rev: nil, follow: false)
+        case ("history-follow"?, let path?): .fileHistory(path: path, rev: nil, follow: true)
+        case ("blame"?, let path?): .blame(path: path, rev: nil)
+        case ("reflog"?, _): .reflog
+        default: nil
+        }
+        guard let tool, parts.count > 1, let count = Int(parts[1]), count > 0 else {
+            return Self.logger.error(
+                "-HistqToolWalk: expected <tool>[:<path>],<n>[,<close-ms>], got \(spec, privacy: .public)")
+        }
+        let closeAfter = parts.count > 2 ? Int(parts[2]) : nil
+        for _ in 0..<1200 {
+            if log.value?.isComplete == true, detail.value != nil { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        try? await Task.sleep(for: .milliseconds(500))
+        UITiming.walk("start tool \(tool.timingDetail) \(count)" + (closeAfter.map { " close \($0) ms" } ?? ""))
+        for _ in 0..<count {
+            selectTool(tool)
+            let opened = ContinuousClock.now
+            while case .loading = toolState {
+                if let closeAfter, opened.duration(to: .now) >= .milliseconds(closeAfter) { break }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            closePanel2()
+            await toolTask?.value
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+        UITiming.walk("done")
+    }
+
+    /// DEBUG `-HistqHideWalk <ref>,<n>` (timing of the graph's reload after a hide): once the whole log is laid out,
+    /// hides `ref` (a branch or tag name, or a full ref name) as its Hide menu item does, waits for the log read
+    /// without it, shows it again and waits for that read, n times; each reload that keeps the graph's scroll logs
+    /// `restore-scroll`. Then `walk done`.
+    private func runHideWalk(_ spec: String) async {
+        let parts = spec.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard parts.count == 2, !parts[0].isEmpty, let count = Int(parts[1]), count > 0 else {
+            return Self.logger.error("-HistqHideWalk: expected <ref>,<n>, got \(spec, privacy: .public)")
+        }
+        for _ in 0..<1200 {
+            if log.value?.isComplete == true, refs.value != nil, detail.value != nil { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        let name = parts[0]
+        let ref = name.hasPrefix("refs/") ? name : refs.value.flatMap { refs in
+            refs.localBranches.first { $0.name == name }?.refName
+                ?? refs.remoteBranches.first { $0.name == name }?.refName
+                ?? refs.tags.first { $0.name == name }?.refName
+        }
+        guard let ref else { return Self.logger.error("-HistqHideWalk: no ref \(name, privacy: .public)") }
+        try? await Task.sleep(for: .milliseconds(500))
+        UITiming.walk("start hide \(ref) \(count)")
+        for _ in 0..<count {
+            for hides in [true, false] {
+                if hides { hide(ref) } else { show(ref) }
+                // The log read with the new filter, then the graph's reload of it.
+                for _ in 0..<1200 {
+                    if logTask == nil, let log = log.value, log.isComplete, log.filter.hidden.contains(ref) == hides {
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
+        UITiming.walk("done")
+    }
+
+    /// DEBUG `-HistqFindWalk <n>` (timing of the find bar's index): once the whole log is laid out, opens the find bar
+    /// as ⌘F does (`find-index`), waits for its index, closes it as Esc does, n times 300 ms apart, and logs
+    /// `walk done`.
+    private func runFindWalk(_ spec: String) async {
+        guard let count = Int(spec.trimmingCharacters(in: .whitespaces)), count > 0 else {
+            return Self.logger.error("-HistqFindWalk: expected <n>, got \(spec, privacy: .public)")
+        }
+        for _ in 0..<1200 {
+            if log.value?.isComplete == true, detail.value != nil { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        try? await Task.sleep(for: .milliseconds(500))
+        UITiming.walk("start find \(count)")
+        for _ in 0..<count {
+            graphSearch.open()
+            await graphSearch.waitForIndex()
+            graphSearch.close()
+            try? await Task.sleep(for: .milliseconds(300))
         }
         UITiming.walk("done")
     }

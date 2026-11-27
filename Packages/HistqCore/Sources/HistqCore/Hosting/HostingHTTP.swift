@@ -13,6 +13,13 @@ public enum HostingHTTP {
         return URLSession(configuration: configuration)
     }()
 
+    /// Timing hook (the app's DEBUG and `HISTQ_PERF` builds set it once at launch, before any request): called once per
+    /// `load`, as it ends, with the request's method, its URL (the app keeps only its path's API words), its start and
+    /// end in uptime nanoseconds and the answer's HTTP status (0 when none came: a transport error or a cancel). Nil in
+    /// shipped builds.
+    nonisolated(unsafe) public static var requestObserver: (@Sendable (
+        _ method: String, _ url: URL, _ start: UInt64, _ end: UInt64, _ status: Int) -> Void)?
+
     /// `allowedPathPrefix` (a percent-encoded path such as `/gitlab/api/v4`) also refuses a same-origin redirect
     /// whose path is not under it, so a host under a relative root never sends the token elsewhere on its origin.
     /// Without it, a followed same-origin redirect gets the request's `Authorization` back on any path: pass one for
@@ -23,6 +30,21 @@ public enum HostingHTTP {
         // Also for an injected session: every read is fresh.
         var request = request
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let observer = requestObserver, let url = request.url else {
+            return try await send(request, session: session, allowedPathPrefix: allowedPathPrefix)
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        var status = 0
+        defer { observer(request.httpMethod ?? "GET", url, start, DispatchTime.now().uptimeNanoseconds, status) }
+        let answer = try await send(request, session: session, allowedPathPrefix: allowedPathPrefix)
+        status = answer.1.statusCode
+        return answer
+    }
+
+    /// `load`'s request, without the timing hook.
+    private static func send(_ request: URLRequest, session: URLSession, allowedPathPrefix: String?) async throws
+        -> (Data, HTTPURLResponse)
+    {
         let data: Data
         let response: URLResponse
         do {

@@ -705,6 +705,9 @@ private final class BlameLineCellView: NSView {
                        width: layout.numberWidth - 8, height: lineHeight),
             withAttributes: style.number)
 
+        #if DEBUG || HISTQ_PERF
+        let drawStart = DispatchTime.now().uptimeNanoseconds
+        #endif
         let text = NSMutableAttributedString(string: row.text, attributes: wrapLines ? style.wrappedText : style.text)
         let length = text.length
         for token in row.tokens where NSMaxRange(token.range) <= length {
@@ -717,5 +720,8 @@ private final class BlameLineCellView: NSView {
             let textY = (lineHeight - (DiffLayout.font.ascender - DiffLayout.font.descender)) / 2
             text.draw(at: NSPoint(x: layout.textX, y: textY))
         }
+        #if DEBUG || HISTQ_PERF
+        UITiming.rowDraw("blame", since: drawStart, length: length)
+        #endif
     }
 }

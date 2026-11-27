@@ -648,6 +648,20 @@ final class PullRequestDetailModel {
     /// The ids of optimistic replies and new inline threads (`PRPlaceholderID`: no menu, reactions or reply row on
     /// them until the reload brings the host's).
     @ObservationIgnored private var optimisticID = PRPlaceholderID.base
+    #if DEBUG || HISTQ_PERF
+    /// The pull request whose Conversation has not shown since a load (not a quiet one) started.
+    @ObservationIgnored private var firstShowPending: Int?
+    #endif
+
+    /// The Conversation tab shows pull request `number`'s page: `content pr <n> first` the first time since a load
+    /// that was not quiet (an action's reload keeps the page).
+    func conversationShown(_ number: Int) {
+        #if DEBUG || HISTQ_PERF
+        guard firstShowPending == number else { return }
+        firstShowPending = nil
+        UITiming.content("pr \(number) first")
+        #endif
+    }
 
     /// DEBUG `-HistqPRTab commits|files|checks`: the tab a pull request opens on (QA shots of each tab).
     private static let launchTab = AppState.launchFlag("-HistqPRTab").flatMap(PRTab.init(rawValue:))
@@ -838,11 +852,15 @@ final class PullRequestDetailModel {
     }
 
     /// Loads pull request `number`; `quiet` keeps the shown detail until the new one is in (after an action).
-    /// Azure's files (`localFiles`) are diffed again only for another head or base, or with `rediffs`.
-    func load(_ number: Int, github: HostingStore, quiet: Bool = false, rediffs: Bool = false) {
+    /// Azure's files (`localFiles`) are diffed again only for another head or base, or with `rediffs`. `settles`: the
+    /// action (`timingName`) whose re-fetch this is, for its `content pr <n> action <kind> settled` line.
+    func load(_ number: Int, github: HostingStore, quiet: Bool = false, rediffs: Bool = false, settles: String? = nil) {
         task?.cancel()
         generation &+= 1
         reloading = false
+        #if DEBUG || HISTQ_PERF
+        if !quiet { firstShowPending = number }
+        #endif
         if number != self.number {
             // Another pull request: its own tab, file and box. The same one opened again keeps them (and the draft).
             tab = Self.launchTab ?? .conversation
@@ -960,6 +978,7 @@ final class PullRequestDetailModel {
                         UITiming.content("pr \(number) pending \(pending.comments.count)")
                     }
                     if quiet { UITiming.content("pr \(number) reloaded") }
+                    if let settles { UITiming.content("pr \(number) action \(settles) settled") }
                     #if DEBUG
                     if let action = Self.launchAction {
                         Self.launchAction = nil
@@ -1038,6 +1057,7 @@ final class PullRequestDetailModel {
                     } else {
                         state = .failed(Self.message(for: error, kind: kind))
                     }
+                    if let settles { UITiming.content("pr \(number) action \(settles) settled") }
                 }
             }
         }
@@ -1477,11 +1497,13 @@ final class PullRequestDetailModel {
                 // The head moved since the user reviewed it: show the new one, so they review it before merging.
                 if case HostingError.headChanged = error {
                     github.refreshNow()
-                    if showing { load(number, github: github, quiet: true) }
+                    if showing { load(number, github: github, quiet: true, settles: action.timingName) }
                 }
                 // A submit may fail after its comments were published (GitLab's approve or summary after
                 // `bulk_publish`): the host's state shows, not the rolled-back Pending.
-                if case .submitPending = action, showing { load(number, github: github, quiet: true) }
+                if case .submitPending = action, showing {
+                    load(number, github: github, quiet: true, settles: action.timingName)
+                }
                 return
             }
             switch action {
@@ -1528,7 +1550,7 @@ final class PullRequestDetailModel {
             afterSuccess?()
             github.refreshNow()
             if showing {
-                load(number, github: github, quiet: true)
+                load(number, github: github, quiet: true, settles: action.timingName)
             } else {
                 // Its kept detail is from before the action.
                 cache.removeAll { $0.detail.pull.number == number }
@@ -2937,7 +2959,10 @@ private struct PRContent: View {
         switch session.pullDetail.tab {
         case .conversation:
             PRConversationTab(session: session, detail: detail)
-                .onAppear { UITiming.content("pr \(number) conversation \(detail.timelineCount)") }
+                .onAppear {
+                    UITiming.content("pr \(number) conversation \(detail.timelineCount)")
+                    session.pullDetail.conversationShown(number)
+                }
         case .commits:
             PRCommitsTab(commits: detail.commits, now: detail.now, github: session.github,
                          byDay: detail.layout.commitsByDay, verb: detail.layout.commitVerb)

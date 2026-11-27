@@ -2555,9 +2555,15 @@ enum DiffLineDrawing {
             break
         }
 
+        #if DEBUG || HISTQ_PERF
+        let drawStart = DispatchTime.now().uptimeNanoseconds
+        #endif
         let wraps = spots.wrapWidth != nil
         let text = NSMutableAttributedString(string: row.text, attributes: wraps ? style.wrappedText : style.text)
         let length = text.length
+        #if DEBUG || HISTQ_PERF
+        defer { UITiming.rowDraw("diff", since: drawStart, length: length) }
+        #endif
         for token in row.tokens where NSMaxRange(token.range) <= length {
             text.addAttribute(.foregroundColor, value: SyntaxColors.color(token.kind), range: token.range)
         }

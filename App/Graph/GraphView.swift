@@ -583,6 +583,14 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     private var pressRow: (row: Int, stack: Int, selection: IndexSet, modifiers: NSEvent.ModifierFlags)?
     /// While a Shift press (without Command) is tracked: the row under it and the table's selection when it began.
     private var shiftPress: (row: Int, selection: IndexSet)?
+    #if DEBUG || HISTQ_PERF
+    /// The `row(of:)` calls that missed the log's index and searched the commits (`restore-scroll … misses=<n>`).
+    private var rowMisses = 0
+    #endif
+    #if DEBUG
+    /// DEBUG `-HistqScrollWalk`: while one scroll step runs, the time `viewFor` took and the rows it made cells for.
+    private var scrollStep: (nanos: UInt64, rows: Set<Int>)?
+    #endif
 
     func attach(_ table: NSTableView) {
         self.table = table
@@ -611,6 +619,9 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         if let request = AppState.launchFlag("-HistqGraphWidth") { debugGraphWidth(request) }
         if let request = AppState.launchFlag("-HistqDensityAfter") { debugDensityAfter(request) }
         if let request = AppState.launchFlag("-HistqHoverRefs") { debugHoverRefs(request) }
+        if let request = AppState.launchFlag("-HistqMenuWalk") { debugMenuWalk(request) }
+        if let request = AppState.launchFlag("-HistqShiftWalk") { debugShiftWalk(request) }
+        if let request = AppState.launchFlag("-HistqScrollWalk") { debugScrollWalk(request) }
         #endif
     }
 
@@ -729,6 +740,115 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         let columns = GraphColumn.allCases.map { "\($0.rawValue)=\(Int((widths[$0] ?? 0).rounded()))" }
         let clip = table.enclosingScrollView?.contentView.bounds.width ?? 0
         UITiming.probe("columns", columns.joined(separator: " ") + " clip=\(Int(clip.rounded()))")
+    }
+
+    /// The walks below: waits (up to 2 minutes) until the table shows the whole log laid out and placed, then 500 ms
+    /// for the last frames. False when it never did.
+    private func debugWaitForLog() async -> Bool {
+        for _ in 0..<1200 {
+            guard let table else { return false }
+            if table.window != nil, rowCount > 0, log.isComplete, isPlaced {
+                try? await Task.sleep(for: .milliseconds(500))
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return false
+    }
+
+    private static var didMenuWalk = false
+
+    /// DEBUG `-HistqMenuWalk <row|badge>,<n>,<stride>` (timing of the context menus): once the whole log is laid out,
+    /// builds (does not show) the menu of n rows `stride` apart from the top, as a right-click on the row does (`row`),
+    /// or on the first branch or tag badge at or after that row (`badge`), 50 ms apart; each logs `menu-built`. Then
+    /// `walk done`. Once per launch.
+    private func debugMenuWalk(_ request: String) {
+        let parts = request.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard !Self.didMenuWalk, parts.count == 3, parts[0] == "row" || parts[0] == "badge",
+              let count = Int(parts[1]), count > 0, let step = Int(parts[2]), step > 0
+        else { return }
+        Self.didMenuWalk = true
+        let onBadge = parts[0] == "badge"
+        Task { @MainActor [weak self] in
+            guard await self?.debugWaitForLog() == true, let self else { return }
+            UITiming.walk("start menu \(parts[0]) \(count) stride \(step)")
+            for start in stride(from: 0, to: rowCount, by: step).prefix(count) {
+                var row = start
+                var badge: RefBadge?
+                if onBadge {
+                    // The first row at or after `start` with a badge that has a ref menu.
+                    while row < rowCount, badge == nil {
+                        if case .commit(let index) = log.entry(at: row) {
+                            badge = badges[log.commits[index].hash]?.first { $0.sidebarItem != nil }
+                        }
+                        if badge == nil { row += 1 }
+                    }
+                    guard badge != nil else { break }
+                }
+                guard let item = item(at: row) else { continue }
+                _ = menu(for: item, badge: badge)
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            UITiming.walk("done")
+        }
+    }
+
+    private static var didShiftWalk = false
+
+    /// DEBUG `-HistqShiftWalk <n>,<row>` (timing of a Shift click's range): once the whole log is laid out, proposes
+    /// the range from the selected row to `row` n times, 100 ms apart, through the table's own delegate call
+    /// (`selectionIndexesForProposedSelection`, which logs `shift-range`), as a Shift press on `row` would, without
+    /// selecting it. Then `walk done`. Once per launch.
+    private func debugShiftWalk(_ request: String) {
+        let parts = request.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+        guard !Self.didShiftWalk, parts.count == 2, parts[0] > 0 else { return }
+        Self.didShiftWalk = true
+        Task { @MainActor [weak self] in
+            guard await self?.debugWaitForLog() == true, let self, let table = self.table,
+                  let selected = table.selectedRowIndexes.first
+            else { return }
+            let target = min(max(parts[1], 0), rowCount - 1)
+            let proposed = IndexSet(integersIn: min(selected, target)...max(selected, target))
+            UITiming.walk("start shift \(parts[0]) from \(selected) to \(target)")
+            for _ in 0..<parts[0] {
+                shiftPress = (row: target, selection: table.selectedRowIndexes)
+                _ = tableView(table, selectionIndexesForProposedSelection: proposed)
+                endPress()
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            UITiming.walk("done")
+        }
+    }
+
+    private static var didScrollWalk = false
+
+    /// DEBUG `-HistqScrollWalk <pages>` (timing of the cells a scroll brings in): once the whole log is laid out,
+    /// scrolls the graph down by its visible height, `pages` times, 100 ms apart, drawing each step at once; each logs
+    /// `scroll-page <ms> rows=<n>`, the time `viewFor` took for the rows the step brought in. Then `walk done`. Once
+    /// per launch.
+    private func debugScrollWalk(_ request: String) {
+        guard !Self.didScrollWalk, let pages = Int(request), pages > 0 else { return }
+        Self.didScrollWalk = true
+        Task { @MainActor [weak self] in
+            guard await self?.debugWaitForLog() == true, let self, let table = self.table,
+                  let scroll = table.enclosingScrollView
+            else { return }
+            let clip = scroll.contentView
+            UITiming.walk("start scroll \(pages)")
+            for _ in 0..<pages {
+                scrollStep = (nanos: 0, rows: [])
+                var bounds = clip.bounds
+                bounds.origin.y += bounds.height
+                clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+                scroll.reflectScrolledClipView(clip)
+                table.window?.displayIfNeeded()
+                let step = scrollStep
+                scrollStep = nil
+                UITiming.scrollPage(ms: Double(step?.nanos ?? 0) / 1_000_000, rows: step?.rows.count ?? 0)
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            UITiming.walk("done")
+        }
     }
     #endif
 
@@ -867,7 +987,14 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             hideStack()
             table.reloadData()
             if let anchor {
+                #if DEBUG || HISTQ_PERF
+                let restoreStart = DispatchTime.now().uptimeNanoseconds
+                rowMisses = 0
+                #endif
                 restoreScroll(anchor, in: table)
+                #if DEBUG || HISTQ_PERF
+                UITiming.restoreScroll(since: restoreStart, misses: rowMisses)
+                #endif
                 needsScroll = false
             }
             UITiming.graphReload(generation: new.generation, since: start)
@@ -1171,6 +1298,15 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        #if DEBUG
+        let cellStart = DispatchTime.now().uptimeNanoseconds
+        defer {
+            if scrollStep != nil {
+                scrollStep?.nanos += DispatchTime.now().uptimeNanoseconds - cellStart
+                scrollStep?.rows.insert(row)
+            }
+        }
+        #endif
         guard let tableColumn, let column = GraphColumn(rawValue: tableColumn.identifier.rawValue),
               let entry = log.entry(at: row)
         else { return nil }
@@ -1633,11 +1769,15 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             return log.row { $0.kind == .stash && $0.id == hash }
         case .commit(let hash):
             // The log's index first: a search move to a commit far down a 50,000-commit log stays instant.
-            let index = log.commitIndex[hash].flatMap {
+            if let index = log.commitIndex[hash].flatMap({
                 log.commits.indices.contains($0) && log.commits[$0].hash == hash ? $0 : nil
+            }) {
+                return log.row(ofCommit: index)
             }
-                ?? log.commits.firstIndex { $0.hash == hash }
-            return index.map { log.row(ofCommit: $0) }
+            #if DEBUG || HISTQ_PERF
+            rowMisses += 1
+            #endif
+            return log.commits.firstIndex { $0.hash == hash }.map { log.row(ofCommit: $0) }
         case .worktree(let path):
             return log.row { $0.kind == .worktreeWIP && $0.id == path }
         }
@@ -1665,9 +1805,18 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
 
     /// The menu of the row at `point` (in the table), with the badge under it; nil outside the rows.
     func menu(at point: NSPoint) -> NSMenu? {
-        guard let view, let item = item(at: routedRow(at: point)) else { return nil }
-        let entries = view.menuEntries(item, badge(at: point))
-        return entries.isEmpty ? nil : MenuBuilder.menu(entries)
+        guard let item = item(at: routedRow(at: point)) else { return nil }
+        return menu(for: item, badge: badge(at: point))
+    }
+
+    /// The menu of `item`'s row, or of `badge` on it; nil when it has no entries. Logs `menu-built <row|badge> <ms>`.
+    private func menu(for item: GraphItem, badge: RefBadge?) -> NSMenu? {
+        guard let view else { return nil }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let entries = view.menuEntries(item, badge)
+        let menu = entries.isEmpty ? nil : MenuBuilder.menu(entries)
+        UITiming.menuBuilt(badge == nil ? "row" : "badge", since: start)
+        return menu
     }
 
     /// Opens the pull request whose chip is at `point` (in the table); false when there is none.
@@ -1888,6 +2037,8 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     /// with the keys, the table's range stays.
     private func headRange(_ proposed: IndexSet) -> IndexSet {
         guard let shiftPress, let head = refs?.head.commit, let headIndex = log.commitIndex[head] else { return proposed }
+        let start = DispatchTime.now().uptimeNanoseconds
+        defer { UITiming.shiftRange(since: start) }
         // The lowest commit of the range bounds the walk: commits are in log order, children first.
         var lowest = headIndex
         for row in proposed.union(shiftPress.selection).reversed() {

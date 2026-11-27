@@ -152,6 +152,7 @@ final class ConflictOutputController: NSObject, NSTextViewDelegate {
         DiffLayout.use(view.fontSize)
         if resized { resize() }
         show(view.merge)
+        UITiming.conflictTickShown()
     }
 
     /// Makes the text equal to `merge`'s Output, replacing only the characters between the common start and end (the

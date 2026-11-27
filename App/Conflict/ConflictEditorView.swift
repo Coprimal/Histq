@@ -88,7 +88,10 @@ struct ConflictEditorView: View {
                     }
                 case .loaded(let document):
                     ConflictContent(session: session, document: document, sync: sync)
-                        .onAppear { UITiming.content(session.fileDetail) }
+                        .onAppear {
+                            UITiming.content(session.fileDetail)
+                            UITiming.conflictLoaded()
+                        }
                 case .failed(let message):
                     SectionCard("Conflict", systemImage: "exclamationmark.triangle") {
                         Text(message)

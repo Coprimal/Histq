@@ -34,6 +34,18 @@
 // its `merge_error` (`GitLabStub.isRebase`).
 //
 // DEBUG `-HistqPRDraft YES`: every stub kind serves its pull request #1 (GitLab's !1) as a draft.
+//
+// DEBUG `-HistqGitHubStubPageSize <n>`: GitHub's and GitLab's stubs answer each REST list (a JSON array, or GitHub's
+// `items` and `check_runs` lists) n items a page, the page its `page` query asks (1 without), with GitHub's `Link`
+// (`rel="next"` while one follows, and `rel="last"`) or GitLab's `X-Next-Page` (empty on the last page) and
+// `X-Total-Pages`, so a launch reads every list in pages; with `-HistqPRStubComments 30`, #1's comments (GitLab's
+// discussions) take 6 pages at n = 5. The clients read at most 10 pages (`maxPages`). Bitbucket's, Data Center's and
+// Azure's stubs answer in one page.
+//
+// DEBUG `-HistqGitHubStubFiles <n>`: every stub kind's #1 changes n files: its own (`feature.txt`; Azure's three), then
+// `generated-<i>.txt` files, each added with one line, up to n (GitHub's `changed_files` and GitLab's `changes_count`
+// say n too); fewer than its own or none: its own only. Azure's files come from the local diff once its merge is known
+// (`PullRequestDetailModel`), so there the stub's list shows only while it is not.
 import Foundation
 import HistqCore
 import os
@@ -190,7 +202,7 @@ enum GitHubStub {
         case "\(repo)/pulls/1/reviews": return (200, "[\(review), \(replyReview)]")
         case "\(repo)/pulls/1/comments": return (200, reviewComments)
         case "\(repo)/pulls/1/commits": return (200, commits)
-        case "\(repo)/pulls/1/files": return (200, files)
+        case "\(repo)/pulls/1/files": return (200, appending(generatedFiles(after: 1).map(generatedFile), to: files))
         case "\(repo)/pulls/3": return (200, pull(3, full: true))
         case "\(repo)/pulls/3/reviews", "\(repo)/pulls/3/comments", "\(repo)/pulls/3/files",
              "\(repo)/issues/3/comments":
@@ -579,9 +591,9 @@ enum GitHubStub {
         let created = number == 3
         let detail = !full ? ""
             : created ? #", "merged": false, "mergeable": true, "commits": 1, "additions": 1, "deletions": 0, "changed_files": 0"#
-            : isMerged ? #", "merged": true, "merged_at": "2026-11-12T17:00:00Z", \#(mergeable), "commits": 2, "additions": 12, "deletions": 3, "changed_files": 1"#
+            : isMerged ? #", "merged": true, "merged_at": "2026-11-12T17:00:00Z", \#(mergeable), "commits": 2, "additions": 12, "deletions": 3, "changed_files": \#(changedFiles)"#
                 + #", "merged_by": \#(user), "merge_commit_sha": "6666666666666666666666666666666666666666""#
-            : #", "merged": false, \#(mergeable), "commits": 2, "additions": 12, "deletions": 3, "changed_files": 1"#
+            : #", "merged": false, \#(mergeable), "commits": 2, "additions": 12, "deletions": 3, "changed_files": \#(changedFiles)"#
         let title = created ? "Polish feature (pushed)" : "Add feature"
         let body = created ? "Polishes the feature." : "Adds the feature branch's work."
         let edited = created ? nil : editedDescription("pr1")
@@ -805,6 +817,34 @@ enum GitHubStub {
     /// The generated comment `index`'s time on 2026-11-12 ("HH:mm"): a minute apart from 12:00.
     static func generatedTime(_ index: Int) -> String {
         String(format: "%02d:%02d", 12 + index / 60, index % 60)
+    }
+
+    /// DEBUG `-HistqGitHubStubFiles <n>`: how many files every stub kind's #1 changes; nil without the flag.
+    private static let fileCount: Int? = AppState.launchFlag("-HistqGitHubStubFiles").flatMap(Int.init)
+
+    /// The paths of the files `-HistqGitHubStubFiles` adds after a stub's `own` files of #1 (`generated-0002.txt`
+    /// after one), each added with `generatedHunk`: none without the flag, or when n is not over `own`.
+    static func generatedFiles(after own: Int) -> [String] {
+        guard let count = fileCount, count > own else { return [] }
+        return (own + 1...count).map { String(format: "generated-%04d.txt", $0) }
+    }
+
+    /// A generated file's patch: its one added line.
+    static let generatedHunk = "@@ -0,0 +1 @@\n+A generated line."
+
+    /// The generated files as a git diff's text (Bitbucket's), `old` and `new` its path prefixes.
+    static func generatedGitDiff(after own: Int, old: String = "a/", new: String = "b/") -> String {
+        generatedFiles(after: own).map { path in
+            "diff --git \(old)\(path) \(new)\(path)\nnew file mode 100644\nindex 0000000..5555555\n--- /dev/null\n"
+                + "+++ \(new)\(path)\n\(generatedHunk)\n"
+        }.joined()
+    }
+
+    /// `array` (a JSON array's text) with `items` (JSON values' texts) after its own.
+    static func appending(_ items: [String], to array: String) -> String {
+        guard !items.isEmpty, let end = array.lastIndex(of: "]") else { return array }
+        let own = array[..<end].trimmingCharacters(in: .whitespacesAndNewlines)
+        return own + (own.hasSuffix("[") ? "" : ", ") + items.joined(separator: ", ") + array[end...]
     }
 
     /// DEBUG `-HistqStubPageSeed YES`: the stubs serve the extra data of the host-like pages (Phases 15-17); without
@@ -1101,6 +1141,15 @@ enum GitHubStub {
           "patch": "@@ -1,5 +1,14 @@\\n # Feature\\n-TODO: write the feature\\n-old line\\n-another old line\\n+The feature does three things:\\n+\\n+1. reads the input\\n+2. checks it\\n+3. writes the output\\n+\\n+Usage:\\n+\\n+    feature --input file\\n+\\n+See the docs for details.\\n+Done.\\n End."}]
         """
 
+    /// A `-HistqGitHubStubFiles` file of #1, added with one line.
+    private static func generatedFile(_ path: String) -> String {
+        #"{"sha": "\#(createdSHA)", "filename": "\#(path)", "status": "added", "additions": 1, "deletions": 0, "#
+            + #""changes": 1, "patch": "\#(jsonText(generatedHunk))"}"#
+    }
+
+    /// #1's `changed_files`: `feature.txt` and the generated files.
+    private static var changedFiles: Int { 1 + generatedFiles(after: 1).count }
+
     private static func search(_ items: [String]) -> String {
         #"{"total_count": \#(items.count), "incomplete_results": false, "items": [\#(items.joined(separator: ", "))]}"#
     }
@@ -1254,7 +1303,8 @@ enum GitLabStub {
         case "\(mr1)/commits":
             return (200, "[\(commit(GitHubStub.headSHA, "Finish the feature", "2026-11-12T16:20:00Z")), "
                 + "\(commit("3333333333333333333333333333333333333333", "Start the feature", "2026-11-10T08:50:00Z"))]")
-        case "\(mr1)/diffs": return (200, diffs)
+        case "\(mr1)/diffs":
+            return (200, GitHubStub.appending(GitHubStub.generatedFiles(after: 1).map(generatedDiff), to: diffs))
         case "\(mr1)/resource_state_events", "\(mr1)/resource_label_events", "\(mr1)/resource_milestone_events":
             return (200, GitHubStub.seedsPage ? resourceEvents(path) : "[]")
         case "\(project)/issues/2/resource_label_events" where GitHubStub.seedsPage:
@@ -1375,7 +1425,8 @@ enum GitLabStub {
              "diff_refs": {"base_sha": "\(GitHubStub.baseSHA)", "head_sha": "\(head)",
                            "start_sha": "\(GitHubStub.baseSHA)"},
              "created_at": "2026-11-10T09:00:00Z", "updated_at": "2026-11-12T16:30:00Z",
-             "detailed_merge_status": "\(created ? "mergeable" : mergeStatus)", "changes_count": "1",
+             "detailed_merge_status": "\(created ? "mergeable" : mergeStatus)",
+             "changes_count": "\(created ? 1 : 1 + GitHubStub.generatedFiles(after: 1).count)",
              "user_notes_count": \(created ? 0 : 6)\(pipeline)\(created || !full ? "" : mergeBoxFields())\(
                 created || !full ? "" : mergeRequestSidebar)}
             """
@@ -2041,6 +2092,13 @@ enum GitLabStub {
           "collapsed": false, "too_large": false,
           "diff": "@@ -1,5 +1,14 @@\\n # Feature\\n-TODO: write the feature\\n-old line\\n-another old line\\n+The feature does three things:\\n+\\n+1. reads the input\\n+2. checks it\\n+3. writes the output\\n+\\n+Usage:\\n+\\n+    feature --input file\\n+\\n+See the docs for details.\\n+Done.\\n End."}]
         """
+
+    /// A `-HistqGitHubStubFiles` file's diff, added with one line.
+    private static func generatedDiff(_ path: String) -> String {
+        #"{"old_path": "\#(path)", "new_path": "\#(path)", "a_mode": "0", "b_mode": "100644", "new_file": true, "#
+            + #""renamed_file": false, "deleted_file": false, "generated_file": false, "collapsed": false, "#
+            + #""too_large": false, "diff": "\#(GitHubStub.jsonText(GitHubStub.generatedHunk))"}"#
+    }
 }
 
 /// `GitHubStub`'s data in Bitbucket Cloud's 2.0 shapes, for `BitbucketCloudClient` (`-HistqHostingStubKind bitbucket`):
@@ -2087,7 +2145,7 @@ enum BitbucketStub {
         case "\(pr1)/commits":
             return page(commit(GitHubStub.headSHA, "Finish the feature", "2026-11-12T16:20:00", parent: startSHA),
                         commit(startSHA, "Start the feature", "2026-11-10T08:50:00", parent: GitHubStub.baseSHA))
-        case "\(pr1)/diff": return (200, diff)
+        case "\(pr1)/diff": return (200, diff + GitHubStub.generatedGitDiff(after: 1))
         // #1's history: opened at the first commit, updated with the second, approved by `reviewer`.
         case "\(pr1)/activity":
             return page(activityUpdate("2026-11-10T09:00:00", head: startSHA, reviewers: false),
@@ -2502,7 +2560,8 @@ enum BitbucketDCStub {
         case "\(pr1)/commits":
             return page(commit(GitHubStub.headSHA, "Finish the feature", at: minutes(16 * 60 + 20)),
                         commit(startSHA, "Start the feature", at: minutes(-2 * 24 * 60 + 8 * 60 + 50)))
-        case "\(repo)/pull-requests/1.diff": return (200, diff)
+        case "\(repo)/pull-requests/1.diff":
+            return (200, diff + GitHubStub.generatedGitDiff(after: 1, old: "src://", new: "dst://"))
         case "\(pr1)/merge" where GitHubStub.seedsPage:
             return (200, #"{"canMerge": false, "conflicted": false, "outcome": "CLEAN", "vetoes": [{"#
                 + #""summaryMessage": "Resolve all tasks", "#
@@ -2925,7 +2984,12 @@ enum AzureDevOpsStub {
         case "\(pr2)/commits": return list(commit(typoSHA, "Fix a typo", at: "2026-11-21T10:05:00Z"))
         case "\(pr1)/iterations": return list(#"{"id": 1}"#, #"{"id": 2}"#)
         case "\(pr2)/iterations": return list(#"{"id": 1}"#)
-        case "\(pr1)/iterations/2/changes": return (200, changes)
+        case "\(pr1)/iterations/2/changes":
+            let added = GitHubStub.generatedFiles(after: 3).enumerated().map { index, path in
+                #"{"changeTrackingId": \#(index + 4), "changeId": \#(index + 4), "item": {"path": "/\#(path)"}, "#
+                    + #""changeType": "add"}"#
+            }
+            return (200, GitHubStub.appending(added, to: changes))
         case "\(pr2)/iterations/1/changes": return (200, #"{"changeEntries": []}"#)
         case "\(pr1)/threads": return list(store.withLock { $0.threads.map(thread) })
         case "\(pr2)/threads", "\(pr1)/statuses", "\(pr2)/statuses", "/histq-demo/demo/_apis/policy/configurations":
@@ -3375,7 +3439,7 @@ final class GitHubStubProtocol: URLProtocol, @unchecked Sendable {
     }()
 
     override func startLoading() {
-        let reply = request.url.map { url -> (status: Int, body: String) in
+        var reply = request.url.map { url -> (status: Int, body: String) in
             let method = request.httpMethod ?? "GET"
             let body = request.httpBody ?? request.httpBodyStream.map(Self.read)
             if GitHubStub.failsWrites, GitHubStub.isWrite(method: method, url: url, body: body),
@@ -3396,6 +3460,11 @@ final class GitHubStubProtocol: URLProtocol, @unchecked Sendable {
         var headers = ["Content-Type": "application/json"]
         // Data Center names the token's user on every answer (`currentUser()` reads it).
         if request.url?.host() == BitbucketDCStub.repository.host { headers["X-AUSERNAME"] = BitbucketDCStub.username }
+        if let url = request.url, let whole = reply,
+           let page = Self.page(of: whole, url: url, method: request.httpMethod ?? "GET") {
+            reply = (whole.status, page.body)
+            headers.merge(page.headers) { _, new in new }
+        }
         guard let url = request.url, let reply,
               let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: "HTTP/1.1",
                                              headerFields: headers)
@@ -3414,6 +3483,47 @@ final class GitHubStubProtocol: URLProtocol, @unchecked Sendable {
         let timer = Timer(timeInterval: Double(delay) / 1000, repeats: false) { _ in answer() }
         delayTimer = timer
         RunLoop.current.add(timer, forMode: .common)
+    }
+
+    /// DEBUG `-HistqGitHubStubPageSize <n>`: the items of a list page; nil without the flag.
+    private static let pageSize: Int? = AppState.launchFlag("-HistqGitHubStubPageSize").flatMap(Int.init)
+        .flatMap { $0 > 0 ? $0 : nil }
+
+    /// With `-HistqGitHubStubPageSize`, the page `url`'s `page` query asks (1 without) of a GitHub or GitLab GET's
+    /// list `reply` (a JSON array, or GitHub's `items` or `check_runs` list in its object), and the headers that link
+    /// the next and last pages; nil for any other answer.
+    private static func page(of reply: (status: Int, body: String), url: URL, method: String)
+        -> (body: String, headers: [String: String])?
+    {
+        let gitLab = url.host() == GitLabStub.repository.host
+        guard let size = pageSize, method == "GET", reply.status == 200, gitLab || url.host() == "api.github.com",
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let json = try? JSONSerialization.jsonObject(with: Data(reply.body.utf8))
+        else { return nil }
+        let object = json as? [String: Any]
+        let key = gitLab ? nil : ["items", "check_runs"].first { object?[$0] is [Any] }
+        guard let items = key.map({ object?[$0] as? [Any] }) ?? json as? [Any] else { return nil }
+        let number = components.queryItems?.first { $0.name == "page" }?.value.flatMap(Int.init).map { max($0, 1) } ?? 1
+        let last = max((items.count + size - 1) / size, 1)
+        let slice = Array(items.dropFirst((number - 1) * size).prefix(size))
+        var paged: Any = slice
+        if let key, var object {
+            object[key] = slice
+            paged = object
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: paged),
+              let body = String(data: data, encoding: .utf8) else { return nil }
+        if gitLab {
+            return (body, ["X-Next-Page": number < last ? "\(number + 1)" : "", "X-Total-Pages": "\(last)"])
+        }
+        // The request's URL with only `page` changed: the client checks the link's origin.
+        func link(_ page: Int, _ rel: String) -> String {
+            components.queryItems = (components.queryItems ?? []).filter { $0.name != "page" }
+                + [URLQueryItem(name: "page", value: "\(page)")]
+            return "<\(components.url?.absoluteString ?? "")>; rel=\"\(rel)\""
+        }
+        let next = number < last ? [link(number + 1, "next")] : []
+        return (body, ["Link": (next + [link(last, "last")]).joined(separator: ", ")])
     }
 
     /// A request's body: URLSession hands it to the protocol as a stream.

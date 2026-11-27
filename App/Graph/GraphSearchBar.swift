@@ -106,6 +106,13 @@ final class GraphSearch {
         if let log = session?.log.value { _ = index(for: log) }
     }
 
+    #if DEBUG
+    /// DEBUG `-HistqFindWalk`: waits for the open bar's index build, so the next open does not run beside it.
+    func waitForIndex() async {
+        _ = await indexTask?.value
+    }
+    #endif
+
     /// Esc: closes the bar, clears the query and the dimming, keeps the selection; the graph gets the focus back.
     func close() {
         guard isOpen else { return }
@@ -156,6 +163,7 @@ final class GraphSearch {
     private func index(for log: LogSnapshot) -> Task<CommitSearch.Index, Never> {
         let key = LogKey(log)
         if key == indexKey, let indexTask { return indexTask }
+        let mainStart = DispatchTime.now().uptimeNanoseconds
         let commits = log.commits + log.stashes.map {
             Commit(hash: $0.hash, parents: [], authorName: "", authorEmail: "", authorDate: $0.date,
                    committerDate: $0.date, subject: $0.message, body: "")
@@ -164,11 +172,12 @@ final class GraphSearch {
             let start = DispatchTime.now().uptimeNanoseconds
             let index = CommitSearch.Index(commits)
             let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-            UITiming.probe("find-index", "\(commits.count) " + String(format: "%.1f", ms))
+            UITiming.probe("find-index-build", "\(commits.count) " + String(format: "%.1f", ms))
             return index
         }
         indexKey = key
         indexTask = task
+        UITiming.findIndex(since: mainStart)
         return task
     }
 
