@@ -198,6 +198,8 @@ struct FileListView<Trailing: View>: View {
     var folderTrailing: ((String, [FileChange]) -> AnyView)?
     /// The card's mode (`FileListModeToggle`).
     @AppStorage private var mode: String
+    /// The tree's rows, folder file sets and sizes, built once per list instead of in each body pass.
+    @State private var tree = FileTree.Cache()
 
     init(files: [FileChange], repoURL: URL, card: FileListCard,
          @ViewBuilder trailing: @escaping (FileChange) -> Trailing)
@@ -257,11 +259,11 @@ struct FileListView<Trailing: View>: View {
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 0) {
             if mode == FileListMode.tree.rawValue {
-                ForEach(FileTree.rows(for: files)) { row in
+                ForEach(tree.rows(for: files, sizes: sizes)) { row in
                     switch row.content {
                     case .folder(let name, let path):
-                        let under = files.filter { $0.path.hasPrefix(path + "/") }
-                        FolderRow(name: name, path: path, repoURL: repoURL, depth: row.depth, size: folderSize(path),
+                        let under = tree.files(under: path)
+                        FolderRow(name: name, path: path, repoURL: repoURL, depth: row.depth, size: tree.size(of: path),
                                   trailing: folderTrailing.map { $0(path, under) }) {
                             folderMenuEntries(path, under)
                         }
@@ -278,14 +280,6 @@ struct FileListView<Trailing: View>: View {
                 }
             }
         }
-    }
-
-    /// The total size of the files under `folder`; nil when none has a size (all deleted) or sizes are off.
-    private func folderSize(_ folder: String) -> Int64? {
-        guard let sizes else { return nil }
-        let prefix = folder + "/"
-        let matching = sizes.filter { $0.key.hasPrefix(prefix) }
-        return matching.isEmpty ? nil : matching.values.reduce(0, +)
     }
 }
 
@@ -486,6 +480,50 @@ enum FileTree {
         let id: String
         let depth: Int
         let content: Content
+    }
+
+    /// A list's rows, and each folder's files and total size on first use, kept until the list or its sizes change
+    /// (an unchanged list compares by its buffer, at once). Not observed: reading it in a body never redraws.
+    final class Cache {
+        private var files: [FileChange] = []
+        private var sizes: [String: Int64]?
+        private var rows: [Row] = []
+        private var under: [String: [FileChange]] = [:]
+        private var folderSizes: [String: Int64?] = [:]
+
+        func rows(for files: [FileChange], sizes: [String: Int64]?) -> [Row] {
+            if files != self.files {
+                self.files = files
+                rows = FileTree.rows(for: files)
+                under = [:]
+            }
+            if sizes != self.sizes {
+                self.sizes = sizes
+                folderSizes = [:]
+            }
+            return rows
+        }
+
+        /// The files under `folder`, in the list's order.
+        func files(under folder: String) -> [FileChange] {
+            if let files = under[folder] { return files }
+            let files = self.files.filter { $0.path.hasPrefix(folder + "/") }
+            under[folder] = files
+            return files
+        }
+
+        /// The total size of the files under `folder`; nil when none has a size (all deleted) or sizes are off.
+        func size(of folder: String) -> Int64? {
+            if let size = folderSizes[folder] { return size }
+            var size: Int64?
+            if let sizes {
+                let prefix = folder + "/"
+                let matching = sizes.filter { $0.key.hasPrefix(prefix) }
+                size = matching.isEmpty ? nil : matching.values.reduce(0, +)
+            }
+            folderSizes[folder] = size
+            return size
+        }
     }
 
     private final class Node {

@@ -124,6 +124,74 @@ struct FileHistoryBlameTests {
         #expect(plain.first?.status == "A" && plain.first?.path == "new-name.txt")
     }
 
+    @Test("the streamed pages, one entry each, add up to the whole read: across a rename and a many-file path (task 3.3)")
+    func pagesMatchRead() async throws {
+        let graph = try await Graph()
+        defer { graph.copy.remove() }
+        try await graph.copy.git(["commit", "-q", "-m", "Rename old-name"], in: graph.repo)
+
+        for (path, follow) in [("new-name.txt", true), (".", false)] {
+            let whole = try await FileHistoryReader.read(
+                path, follow: follow, runner: graph.runner, cwd: graph.repo, env: graph.env)
+            var pages: [[FileHistoryEntry]] = []
+            for try await page in FileHistoryReader.pages(
+                path, follow: follow, runner: graph.runner, cwd: graph.repo, env: graph.env, firstPage: 1,
+                interval: .zero)
+            {
+                pages.append(page)
+            }
+            #expect(whole.count > 1)
+            #expect(pages.count == whole.count)
+            #expect(pages.flatMap { $0 } == whole)
+        }
+    }
+
+    @Test("incremental groups on the file's own lines give the porcelain blame: a commit's metadata reused in a later group, a multi-line group, an uncommitted line (task 3.4)")
+    func incrementalMatchesPorcelain() async throws {
+        let graph = try await Graph()
+        defer { graph.copy.remove() }
+        let file = graph.repo.appending(path: "blamed.txt")
+        try "a1\na2\na3\na4\na5\na6\n".write(to: file, atomically: true, encoding: .utf8)
+        try await graph.copy.git(["add", "blamed.txt"], in: graph.repo)
+        try await graph.copy.git(["commit", "-q", "-m", "Write A", "--", "blamed.txt"], in: graph.repo)
+        // Lines 3-4 from a second commit: the first commit's lines 1-2 and 5-6 come as two groups.
+        try "a1\na2\nb3\nb4\na5\na6\n".write(to: file, atomically: true, encoding: .utf8)
+        try await graph.copy.git(["commit", "-q", "-m", "Change B", "--", "blamed.txt"], in: graph.repo)
+        try "a1\na2\nb3\nb4\na5\na6\nlocal\n".write(to: file, atomically: true, encoding: .utf8)
+
+        let porcelain = try await BlameReader.read(
+            "blamed.txt", runner: graph.runner, cwd: graph.repo, env: graph.env)
+        var map = BlameMap(text: BlameReader.lines(of: try Data(contentsOf: file)))
+        var batches = 0
+        for try await batch in BlameReader.batches(
+            "blamed.txt", runner: graph.runner, cwd: graph.repo, env: graph.env, interval: .zero)
+        {
+            map.apply(batch)
+            batches += 1
+        }
+
+        #expect(porcelain.map(\.summary).prefix(3) == ["Write A", "Change B", "Write A"])
+        #expect(porcelain.map { $0.lines.count } == [2, 2, 2, 1])
+        #expect(batches >= 4)
+        #expect(map.blamed == 7 && map.commits.count == 3)
+        #expect(map.groups == porcelain)
+    }
+
+    @Test("with log.follow=true in the repo config, Follow off still stops the history at the rename (task 3.2)")
+    func followConfigIgnoredWhenOff() async throws {
+        let graph = try await Graph()
+        defer { graph.copy.remove() }
+        try await graph.copy.git(["commit", "-q", "-m", "Rename old-name"], in: graph.repo)
+        try await graph.copy.git(["config", "log.follow", "true"], in: graph.repo)
+
+        let plain = try await FileHistoryReader.read(
+            "new-name.txt", runner: graph.runner, cwd: graph.repo, env: graph.env)
+        #expect(plain.map(\.commit.subject) == ["Rename old-name"])
+        let followed = try await FileHistoryReader.read(
+            "new-name.txt", follow: true, runner: graph.runner, cwd: graph.repo, env: graph.env)
+        #expect(followed.map(\.commit.subject) == ["Rename old-name", "Initial commit"])
+    }
+
     @Test("a history path holding a star is literal, so it matches no file")
     func historyStarIsLiteral() async throws {
         let graph = try await Graph()

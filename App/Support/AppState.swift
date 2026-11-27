@@ -541,12 +541,14 @@ enum UITiming {
         record("file-load", detail())
         #endif
     }
-    /// A panel 2 tool's read was published, timed from its open request: `tool-load <history|blame|reflog>
-    /// first=<ms> done=<ms> n=<entries>` (`first` the first content shown; today the whole read, so `first` = `done`).
-    static func toolLoad(_ kind: String, since start: UInt64, count: Int) {
+    /// A panel 2 tool's read ended, timed from its open request: `tool-load <history|blame|reflog> first=<ms> done=<ms>
+    /// n=<entries>` (`first` the first content shown: a history's first page or a blame's lines, at `firstAt`; the whole
+    /// read otherwise, so `first` = `done`).
+    static func toolLoad(_ kind: String, since start: UInt64, firstAt: UInt64? = nil, count: Int) {
         #if DEBUG || HISTQ_PERF
         let done = ms(since: start)
-        record("tool-load", "\(kind) first=\(done) done=\(done) n=\(count)")
+        let first = firstAt.map { String(format: "%.1f", Double($0 &- start) / 1_000_000) } ?? done
+        record("tool-load", "\(kind) first=\(first) done=\(done) n=\(count)")
         #endif
     }
     /// A graph row's or badge's context menu was built (its entries, then the `NSMenu`): `menu-built <row|badge> <ms>`.

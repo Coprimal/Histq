@@ -558,11 +558,12 @@ enum RepoTool: Equatable, Sendable {
     }
 }
 
-/// What a tool read: the file's commits, newest first, its blame or the reflog; a blame refuses a binary file and one
-/// over `RepoSession.fileSizeLimit` (its size in bytes), as the diff does.
+/// What a tool read: the file's commits, newest first, its blame (the file's lines, each line's commit as git finds it)
+/// or the reflog; a blame refuses a binary file and one over `RepoSession.fileSizeLimit` (its size in bytes), as the diff
+/// does.
 enum ToolContent: Sendable {
     case history([FileHistoryEntry])
-    case blame([BlameGroup])
+    case blame(BlameMap)
     case reflog([ReflogEntry])
     case binary
     case tooLarge(Int)
@@ -1206,13 +1207,20 @@ final class RepoSession: Identifiable {
         return false
     }
     /// The last selected tool's read: `.loading` in the same call as the click, then its content. Kept while the tool
-    /// is closed, so a diff opened from it returns to it as it was; the next `selectTool` replaces it.
+    /// is closed, so a diff opened from it returns to it as it was; the next `selectTool` replaces it. A read still
+    /// running when the tool closes is cancelled and dropped (`closeFile`).
     private(set) var toolState: Loadable<ToolContent> = .idle
+    /// A file history's first pages show in `toolState` and more are coming (its skeleton row at the end), or a blame's
+    /// lines show and its groups are coming (gutters still empty).
+    private(set) var toolStreaming = false
     /// Changes with every tool select: its placeholder logs a line per select.
     private(set) var toolToken = 0
     /// The tool `toolState` was read for.
     @ObservationIgnored private var loadedTool: RepoTool?
     @ObservationIgnored private var toolTask: Task<Void, Never>?
+    /// `openHistoryEntry` is selecting the row's commit: the graph select's close of panel 2 keeps the history's read
+    /// running, since the history shows again with the row's diff.
+    @ObservationIgnored private var opensHistoryEntry = false
     /// The tab's terminal (task 13.1): made on the first open the user asks for (`openTerminal`; a drawer shown with a
     /// new tab has none until clicked), kept while the drawer is closed or another tab shows, ended with the tab
     /// (`close()`) or its window. Nil until then, and again after its shell exited on its own.
@@ -3376,8 +3384,12 @@ final class RepoSession: Identifiable {
 
     /// A file history's row (or its newest, when the history loads): selects the commit as a graph click does (panel 3
     /// switches at once) and opens the file's diff at that commit in panel 2; panel 1 keeps the history.
+    /// A history still streaming keeps streaming: Classic's graph select closes panel 2 first, with no tool to show again
+    /// until `selectFile` makes the history `returnTool`.
     func openHistoryEntry(_ entry: FileHistoryEntry, of tool: RepoTool) {
+        opensHistoryEntry = true
         selectGraph([.commit(entry.commit.hash)])
+        opensHistoryEntry = false
         selectFile(Self.historyTarget(entry), returnTool: tool)
     }
 
@@ -3457,7 +3469,8 @@ final class RepoSession: Identifiable {
     /// Save or Don't Save; a user's close asks first through `closeFileAsking`). An open pull request, issue or tool
     /// closes too. A diff opened from a blame or the reflog (`returnTool`) shows that tool again instead, with its read
     /// (read again only if replaced); one opened from a file history closes it, except in Columns (the history stays in
-    /// panel 1, its diff column empty).
+    /// panel 1, its diff column empty). A tool read still running (a history still streaming too) when no tool shows
+    /// again is cancelled, except under `openHistoryEntry`, whose history shows again.
     func closeFile() {
         if openHosted != nil {
             openHosted = nil
@@ -3470,6 +3483,15 @@ final class RepoSession: Identifiable {
         // (Columns keeps it: its diff has a column of its own, beside the graph).
         if case .fileHistory? = back, LayoutPreset.current != .columns { back = nil }
         returnTool = nil
+        // No tool shows again: a read still running stops (its git process with it) and is forgotten, so the next
+        // open reads again. A finished read stays.
+        if back == nil, !opensHistoryEntry, toolReadRunning {
+            toolTask?.cancel()
+            toolTask = nil
+            loadedTool = nil
+            toolState = .idle
+            toolStreaming = false
+        }
         pendingAIBatchPath = nil
         if editor != nil { dropEditor() }
         guard openFile != nil else { return }
@@ -3718,7 +3740,17 @@ final class RepoSession: Identifiable {
         loadTool(tool)
     }
 
-    /// Reads `tool` off the main actor into `toolState`; a newer tool select cancels it.
+    /// The tool's read has not ended: nothing shows yet, or a history's first pages or a blame's lines show and more is
+    /// coming.
+    private var toolReadRunning: Bool {
+        if case .loading = toolState { return true }
+        return toolStreaming
+    }
+
+    /// Reads `tool` off the main actor into `toolState`; a newer tool select or the tool's close cancels it. A file
+    /// history streams: its first page shows (and opens its newest commit's diff), later pages append as git writes them
+    /// (`toolStreaming` until the end). So does a blame: the file's lines show with empty gutters, then git's groups fill
+    /// them in batches.
     private func loadTool(_ tool: RepoTool) {
         #if DEBUG || HISTQ_PERF
         let start = DispatchTime.now().uptimeNanoseconds
@@ -3728,10 +3760,86 @@ final class RepoSession: Identifiable {
         let token = toolToken
         loadedTool = tool
         toolState = .loading
+        toolStreaming = false
         toolTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let backend = try await backend()
+                if case .fileHistory(let path, let rev, let follow) = tool {
+                    var entries: [FileHistoryEntry] = []
+                    #if DEBUG || HISTQ_PERF
+                    var first: UInt64?
+                    #endif
+                    let pages = try await Self.historyPages(backend, cwd: url, path: path, rev: rev, follow: follow)
+                    for try await page in pages {
+                        try Task.checkCancellation()
+                        guard token == toolToken else { return }
+                        entries += page
+                        toolState = .loaded(.history(entries))
+                        if toolStreaming { continue }
+                        toolStreaming = true
+                        #if DEBUG || HISTQ_PERF
+                        first = DispatchTime.now().uptimeNanoseconds
+                        #endif
+                        // The first page opens its newest commit, unless a diff already shows (a file of panel 3).
+                        if openTool == tool, openFile == nil, let newest = entries.first {
+                            openHistoryEntry(newest, of: tool)
+                        }
+                    }
+                    try Task.checkCancellation()
+                    guard token == toolToken else { return }
+                    toolStreaming = false
+                    // An empty history shows its notice only now (a page is never empty).
+                    if entries.isEmpty { toolState = .loaded(.history([])) }
+                    #if DEBUG || HISTQ_PERF
+                    UITiming.toolLoad(Self.timingKind(of: tool), since: start, firstAt: first, count: entries.count)
+                    #endif
+                    return
+                }
+                if case .blame(let path, let rev) = tool {
+                    #if DEBUG || HISTQ_PERF
+                    var first: UInt64?
+                    #endif
+                    // A refused file, or the lines (nil when they can't be read: the blame's error shows instead).
+                    let text = try await Self.blameText(backend, cwd: url, path: path, rev: rev)
+                    try Task.checkCancellation()
+                    guard token == toolToken else { return }
+                    var map = BlameMap(text: [])
+                    var shown = false
+                    switch text {
+                    case .refused(let content):
+                        toolState = .loaded(content)
+                        #if DEBUG || HISTQ_PERF
+                        UITiming.toolLoad(Self.timingKind(of: tool), since: start, count: 0)
+                        #endif
+                        return
+                    case .lines(let lines?):
+                        map = BlameMap(text: lines)
+                        toolState = .loaded(.blame(map))
+                        shown = true
+                        #if DEBUG || HISTQ_PERF
+                        first = DispatchTime.now().uptimeNanoseconds
+                        #endif
+                    case .lines(nil):
+                        break
+                    }
+                    toolStreaming = true
+                    let batches = try await Self.blameBatches(backend, cwd: url, path: path, rev: rev)
+                    for try await batch in batches {
+                        try Task.checkCancellation()
+                        guard token == toolToken else { return }
+                        map.apply(batch)
+                        if shown { toolState = .loaded(.blame(map)) }
+                    }
+                    try Task.checkCancellation()
+                    guard token == toolToken else { return }
+                    toolStreaming = false
+                    toolState = .loaded(.blame(map))
+                    #if DEBUG || HISTQ_PERF
+                    UITiming.toolLoad(Self.timingKind(of: tool), since: start, firstAt: first, count: map.text.count)
+                    #endif
+                    return
+                }
                 let content = try await Self.readTool(backend, cwd: url, tool: tool)
                 try Task.checkCancellation()
                 guard token == toolToken else { return }
@@ -3739,12 +3847,9 @@ final class RepoSession: Identifiable {
                 #if DEBUG || HISTQ_PERF
                 UITiming.toolLoad(Self.timingKind(of: tool), since: start, count: Self.timingCount(of: content))
                 #endif
-                // A file history opens its newest commit, unless a diff already shows (a file of panel 3).
-                if case .history(let entries) = content, openTool == tool, openFile == nil, let newest = entries.first {
-                    openHistoryEntry(newest, of: tool)
-                }
             } catch {
                 guard token == toolToken, !Self.isCancellation(error) else { return }
+                toolStreaming = false
                 toolState = .failed(Self.message(for: error))
             }
         }
@@ -3764,7 +3869,7 @@ final class RepoSession: Identifiable {
     private static func timingCount(of content: ToolContent) -> Int {
         switch content {
         case .history(let entries): entries.count
-        case .blame(let groups): groups.reduce(0) { $0 + $1.lines.count }
+        case .blame(let map): map.text.count
         case .reflog(let entries): entries.count
         case .binary, .tooLarge: 0
         }
@@ -3794,8 +3899,57 @@ final class RepoSession: Identifiable {
     }
     #endif
 
-    /// A file's history or blame, or the reflog, with the read environment (no textconv, no external diff, the repo's
-    /// filters blanked: a working tree blame of a filtered file fails instead of running the filter), off the main actor.
+    /// A file's history as `FileHistoryReader.pages` streams it, with the read environment (as `readTool`), off the main
+    /// actor.
+    @concurrent
+    private nonisolated static func historyPages(
+        _ backend: Backend, cwd: URL, path: String, rev: String?, follow: Bool
+    ) async throws -> AsyncThrowingStream<[FileHistoryEntry], Error> {
+        let env = try await backend.readEnvironment(cwd: cwd)
+        return FileHistoryReader.pages(path, revision: rev, follow: follow, runner: backend.runner, cwd: cwd, env: env)
+    }
+
+    /// What a blame shows before git's groups: a refused file, or the file's lines (nil when they can't be read, which
+    /// leaves the error to blame).
+    private enum BlameText: Sendable {
+        case refused(ToolContent)
+        case lines([String]?)
+    }
+
+    /// A blame's text, off the main actor, with the diff's gates: the size first (so a huge blob is never read), then
+    /// git's NUL test on the text's first 8000 bytes. The text is read whole, at most `fileSizeLimit` bytes, since the
+    /// blame shows it (`--incremental` gives no text): no read of its own for the test.
+    @concurrent
+    private nonisolated static func blameText(_ backend: Backend, cwd: URL, path: String, rev: String?) async throws
+        -> BlameText
+    {
+        let env = try await backend.readEnvironment(cwd: cwd)
+        let target = FileTarget(source: rev.map { .commit($0) } ?? .wip, file: FileChange(kind: .unchanged, path: path))
+        let size = await largestSize(of: target, runner: backend.runner, cwd: cwd, env: env)
+        if size > fileSizeLimit { return .refused(.tooLarge(size)) }
+        let data = if let rev {
+            try? await DiffReader.file(at: rev, path: path, runner: backend.runner, cwd: cwd, env: env)
+        } else {
+            (try? worktreeData(path, cwd: cwd)) ?? nil
+        }
+        guard let data else { return .lines(nil) }
+        if data.prefix(8000).contains(0) { return .refused(.binary) }
+        return .lines(BlameReader.lines(of: data))
+    }
+
+    /// A blame as `BlameReader.batches` streams it, with the read environment (as `readTool`: a working tree blame of a
+    /// filtered file fails instead of running the filter), off the main actor.
+    @concurrent
+    private nonisolated static func blameBatches(
+        _ backend: Backend, cwd: URL, path: String, rev: String?
+    ) async throws -> AsyncThrowingStream<[BlameChunk], Error> {
+        let env = try await backend.readEnvironment(cwd: cwd)
+        return BlameReader.batches(path, revision: rev, runner: backend.runner, cwd: cwd, env: env)
+    }
+
+    /// A file's history (whole: `loadTool` streams it through `historyPages` instead) or the reflog, with the read
+    /// environment (no textconv, no external diff, the repo's filters blanked), off the main actor. A blame streams
+    /// (`blameText`, `blameBatches`).
     @concurrent
     private nonisolated static func readTool(_ backend: Backend, cwd: URL, tool: RepoTool) async throws -> ToolContent {
         let env = try await backend.readEnvironment(cwd: cwd)
@@ -3803,20 +3957,8 @@ final class RepoSession: Identifiable {
         case .fileHistory(let path, let rev, let follow):
             return .history(try await FileHistoryReader.read(
                 path, revision: rev, follow: follow, runner: backend.runner, cwd: cwd, env: env))
-        case .blame(let path, let rev):
-            // The diff's gates: the size first (so a huge blob is never read), then git's NUL test. A read that
-            // fails leaves the error to blame.
-            let target = FileTarget(source: rev.map { .commit($0) } ?? .wip,
-                                    file: FileChange(kind: .unchanged, path: path))
-            let size = await largestSize(of: target, runner: backend.runner, cwd: cwd, env: env)
-            if size > fileSizeLimit { return .tooLarge(size) }
-            let data = if let rev {
-                try? await DiffReader.file(at: rev, path: path, runner: backend.runner, cwd: cwd, env: env)
-            } else {
-                (try? worktreeData(path, cwd: cwd)) ?? nil
-            }
-            if data?.prefix(8000).contains(0) == true { return .binary }
-            return .blame(try await BlameReader.read(path, revision: rev, runner: backend.runner, cwd: cwd, env: env))
+        case .blame:
+            preconditionFailure("loadTool streams a blame (blameText, blameBatches)")
         case .reflog:
             return .reflog(try await ReflogReader.read(runner: backend.runner, cwd: cwd, env: env))
         }
@@ -5476,8 +5618,9 @@ final class RepoSession: Identifiable {
     /// tools): once the whole log is laid out and the launch's detail is loaded, opens the tool on `path`
     /// (root-relative, as in `-HistqSelect history:<path>`; none for the reflog; `history-follow` is the history with
     /// Follow on) through `selectTool`, the menu items' path, waits for its read (`tool-load`), or only `close-ms`
-    /// after the open when given, then shows the graph again (`closePanel2`, the tool's close) and waits for a read the
-    /// close left running (the next open would cancel it), n times 300 ms apart, and logs `walk done`.
+    /// after the open when given, then shows the graph again (`closePanel2`, the tool's close, which cancels a read
+    /// still running) and waits for that read to end, n times 300 ms apart, and logs `walk done`. A history's read runs
+    /// until its stream ends, not only until its first page shows.
     private func runToolWalk(_ spec: String) async {
         let parts = spec.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
         let target = parts.first?.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false) ?? []
@@ -5503,12 +5646,13 @@ final class RepoSession: Identifiable {
         for _ in 0..<count {
             selectTool(tool)
             let opened = ContinuousClock.now
-            while case .loading = toolState {
+            while toolReadRunning {
                 if let closeAfter, opened.duration(to: .now) >= .milliseconds(closeAfter) { break }
                 try? await Task.sleep(for: .milliseconds(10))
             }
+            let read = toolTask
             closePanel2()
-            await toolTask?.value
+            await read?.value
             try? await Task.sleep(for: .milliseconds(300))
         }
         UITiming.walk("done")

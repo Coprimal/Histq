@@ -4,8 +4,10 @@
 // lines from that commit), its number and its text in syntax colors. A click on a gutter selects that commit in
 // panel3 and keeps the blame open.
 //
-// The blame loads off the main actor (`RepoSession.selectTool`); its rows (with their tokens) are built off the main
-// actor too, then the table only draws the rows on screen. Until both are done the card holds skeleton rows.
+// The blame streams off the main actor (`RepoSession.selectTool`): the file's lines first, then git's groups in batches.
+// The rows (with their tokens) are built off the main actor once from the lines, then the table only draws the rows on
+// screen; until then the card holds skeleton rows. The gutters fill as the groups arrive (only rows whose gutter
+// changed are made again).
 import AppKit
 import HistqCore
 import SwiftUI
@@ -25,9 +27,10 @@ struct BlameView: View {
     @State private var built: BlameRows?
 
     var body: some View {
-        let groups: [BlameGroup]? = if case .loaded(.blame(let groups)) = session.toolState { groups } else { nil }
-        // Set once the blame is in: its rows are built then, off the main actor.
-        let readyToken = groups == nil ? nil : session.toolToken
+        let map: BlameMap? = if case .loaded(.blame(let map)) = session.toolState { map } else { nil }
+        // Set once the lines are in: their rows are built then, off the main actor, once (later batches only fill the
+        // gutters).
+        let readyToken = map == nil ? nil : session.toolToken
         SectionCard(nil, contentPadding: 0) {
             BlameHeader(session: session, path: path, rev: rev, wrapLines: $wrapLines)
             Group {
@@ -46,8 +49,8 @@ struct BlameView: View {
                             + "Histq blames."
                     ))
                     .onAppear { UITiming.content(session.toolDetail) }
-                } else if let built, readyToken == built.token {
-                    BlameLines(session: session, blame: built, dateFormat: dateFormat, wrapLines: wrapLines)
+                } else if let built, let map, readyToken == built.token {
+                    BlameLines(session: session, blame: built, map: map, dateFormat: dateFormat, wrapLines: wrapLines)
                         .onAppear { UITiming.content(session.toolDetail) }
                 } else {
                     PlaceholderCard(
@@ -63,8 +66,8 @@ struct BlameView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .task(id: readyToken) {
-            guard let readyToken, let groups else { return }
-            let rows = await BlameRowBuilder.build(groups, path: path, token: readyToken)
+            guard let readyToken, let map else { return }
+            let rows = await BlameRowBuilder.build(map.text, path: path, token: readyToken)
             guard !Task.isCancelled else { return }
             built = rows
         }
@@ -166,6 +169,8 @@ private struct BlameHeader: View {
 private struct BlameLines: View {
     let session: RepoSession
     let blame: BlameRows
+    /// Each line's commit so far.
+    let map: BlameMap
     let dateFormat: String
     let wrapLines: Bool
 
@@ -178,7 +183,7 @@ private struct BlameLines: View {
                 .padding(.bottom, 10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else {
-            BlameTable(blame: blame, selectedHash: selectedHash, dateFormat: dateFormat, wrapLines: wrapLines,
+            BlameTable(blame: blame, map: map, selectedHash: selectedHash, dateFormat: dateFormat, wrapLines: wrapLines,
                        repo: session.url.lastPathComponent,
                        onSelect: { [session] hash in session.selectKeepingTool(hash) },
                        onClose: { [session] in session.closeFile() },
@@ -216,12 +221,8 @@ private struct BlamePlaceholder: View {
 
 // MARK: - Rows
 
-/// One line of the blame, ready to draw.
+/// One line of the blame, ready to draw (its commit comes from the `BlameMap`, at the same index).
 struct BlameRow: Sendable {
-    /// Its run of lines (`BlameRows.groups`).
-    let group: Int
-    /// The first line of its run: the gutter shows the commit here.
-    let isFirst: Bool
     /// Its number in the blamed file.
     let line: Int
     let text: String
@@ -230,10 +231,9 @@ struct BlameRow: Sendable {
     let columns: Int
 }
 
-/// A loaded blame's rows, for the tool select `token` they were built for.
+/// A blame's rows, for the tool select `token` they were built for.
 struct BlameRows: Sendable {
     let token: Int
-    let groups: [BlameGroup]
     let rows: [BlameRow]
     /// The longest line in characters (a tab counts as `DiffLayout.tabWidth`), and the largest line number.
     let longest: Int
@@ -245,36 +245,33 @@ enum BlameRowBuilder {
     /// The lines in file order, scanned with one state from the first, so a line inside a block comment is colored
     /// right.
     @concurrent
-    static func build(_ groups: [BlameGroup], path: String, token: Int) async -> BlameRows {
+    static func build(_ lines: [String], path: String, token: Int) async -> BlameRows {
         let language = LanguageTable.language(forPath: path)
         var state = ScanState()
         var rows: [BlameRow] = []
-        rows.reserveCapacity(groups.reduce(0) { $0 + $1.lines.count })
+        rows.reserveCapacity(lines.count)
         var longest = 0
-        var largest = 0
-        for (index, group) in groups.enumerated() {
-            for (offset, line) in group.lines.enumerated() {
-                let text = DiffRowBuilder.display(line.text)
-                let tokens = SyntaxScanner.scan(line: text, state: &state, language: language)
-                let tabs = text.utf16.count { $0 == 0x09 }
-                let columns = text.utf16.count + tabs * (DiffLayout.tabWidth - 1)
-                rows.append(BlameRow(group: index, isFirst: offset == 0, line: line.finalLine, text: text,
-                                     tokens: tokens, columns: columns))
-                longest = max(longest, columns)
-                largest = max(largest, line.finalLine)
-            }
+        for (index, line) in lines.enumerated() {
+            let text = DiffRowBuilder.display(line)
+            let tokens = SyntaxScanner.scan(line: text, state: &state, language: language)
+            let tabs = text.utf16.count { $0 == 0x09 }
+            let columns = text.utf16.count + tabs * (DiffLayout.tabWidth - 1)
+            rows.append(BlameRow(line: index + 1, text: text, tokens: tokens, columns: columns))
+            longest = max(longest, columns)
         }
-        return BlameRows(token: token, groups: groups, rows: rows, longest: longest, largestLine: largest)
+        return BlameRows(token: token, rows: rows, longest: longest, largestLine: lines.count)
     }
 }
 
 // MARK: - Table
 
-/// The blame's table. `blame.token` and `dateFormat` say which rows it shows; `selectedHash` marks the gutter of that
-/// commit's lines; `wrapLines` wraps long lines at the card's width instead of scrolling sideways. A click on a
-/// committed line's gutter calls `onSelect` with its commit; Esc calls `onClose`.
+/// The blame's table. `blame.token` and `dateFormat` say which rows it shows, `map` their commits so far (a line not
+/// blamed yet has an empty gutter); `selectedHash` marks the gutter of that commit's lines; `wrapLines` wraps long lines
+/// at the card's width instead of scrolling sideways. A click on a committed line's gutter calls `onSelect` with its
+/// commit; Esc calls `onClose`.
 private struct BlameTable: NSViewRepresentable {
     let blame: BlameRows
+    let map: BlameMap
     let selectedHash: String?
     let dateFormat: String
     let wrapLines: Bool
@@ -459,17 +456,20 @@ private final class BlameTableView: NSTableView {
 }
 
 /// The table's data source and delegate: it keeps the rows it shows and reloads only when they or the marked commit
-/// change.
+/// change; more lines blamed make again only the rows with a view whose gutter changed.
 @MainActor
 private final class BlameTableController: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     private weak var table: BlameTableView?
     private var view: BlameTable?
     private var blame: BlameRows?
+    private var map: BlameMap?
     private var layout = BlameLayout()
     private let formatter = DateFormatter()
 
     private struct Shown: Equatable {
         let token: Int
+        /// The lines blamed so far (`BlameMap.blamed`).
+        let blamed: Int
         let dateFormat: String
         let selectedHash: String?
         let wrapLines: Bool
@@ -495,10 +495,31 @@ private final class BlameTableController: NSObject, NSTableViewDataSource, NSTab
     func update(_ view: BlameTable) {
         self.view = view
         guard let table else { return }
-        let key = Shown(token: view.blame.token, dateFormat: view.dateFormat, selectedHash: view.selectedHash,
-                        wrapLines: view.wrapLines, fontSize: view.fontSize)
+        let key = Shown(token: view.blame.token, blamed: view.map.blamed, dateFormat: view.dateFormat,
+                        selectedHash: view.selectedHash, wrapLines: view.wrapLines, fontSize: view.fontSize)
         DiffLayout.use(view.fontSize)
         guard key != shown else { return }
+        let before = map
+        map = view.map
+        // Only more lines blamed (a batch of the stream): the rows with a view (on screen or kept for scrolling) whose
+        // gutter changed are made again (their commit, or the one above, which decides the run's first line); heights
+        // stay.
+        if let shown, let before,
+           Shown(token: shown.token, blamed: key.blamed, dateFormat: shown.dateFormat, selectedHash: shown.selectedHash,
+                 wrapLines: shown.wrapLines, fontSize: shown.fontSize) == key
+        {
+            self.shown = key
+            let owners = view.map.owners
+            var changed = IndexSet()
+            table.enumerateAvailableRowViews { _, row in
+                guard owners.indices.contains(row), before.owners.indices.contains(row) else { return }
+                if owners[row] != before.owners[row] || (row > 0 && owners[row - 1] != before.owners[row - 1]) {
+                    changed.insert(row)
+                }
+            }
+            if !changed.isEmpty { table.reloadData(forRowIndexes: changed, columnIndexes: [0]) }
+            return
+        }
         if shown?.token != key.token || shown?.dateFormat != key.dateFormat || shown?.fontSize != key.fontSize {
             table.rowHeight = DiffLayout.lineHeight
             blame = view.blame
@@ -517,11 +538,16 @@ private final class BlameTableController: NSObject, NSTableViewDataSource, NSTab
         view?.onClose()
     }
 
-    /// A committed line's gutter selects its commit; a "Not Committed Yet" line's does nothing.
+    /// A committed line's gutter selects its commit; a "Not Committed Yet" line's, or one not blamed yet, does nothing.
     func clickGutter(row: Int) {
-        guard let blame, blame.rows.indices.contains(row) else { return }
-        let group = blame.groups[blame.rows[row].group]
-        if group.isCommitted { view?.onSelect(group.hash) }
+        guard let commit = commit(at: row) else { return }
+        if commit.isCommitted { view?.onSelect(commit.hash) }
+    }
+
+    /// Row `row`'s commit; nil until blamed.
+    private func commit(at row: Int) -> BlameMap.Commit? {
+        guard let map, map.owners.indices.contains(row) else { return nil }
+        return map.commit(at: row)
     }
 
     // MARK: Data
@@ -531,22 +557,27 @@ private final class BlameTableController: NSObject, NSTableViewDataSource, NSTab
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard let blame, blame.rows.indices.contains(row) else { return nil }
         let data = blame.rows[row]
-        let group = blame.groups[data.group]
+        let commit = commit(at: row)
+        // The first line of a run from one commit (as `BlameReader.read` groups them): the gutter shows it there.
+        let isFirst = commit != nil && (row == 0 || map?.owners[row - 1] != map?.owners[row])
         let cell = tableView.makeView(withIdentifier: Self.lineID, owner: nil) as? BlameLineCellView ?? {
             let cell = BlameLineCellView()
             cell.identifier = Self.lineID
             return cell
         }()
         cell.row = data
-        cell.group = group
-        cell.date = data.isFirst && group.isCommitted ? formatter.string(from: group.authorDate) : ""
-        cell.isSeparated = data.isFirst && row > 0
-        cell.isMarked = group.isCommitted && group.hash == shown?.selectedHash
+        cell.commit = commit
+        cell.isFirst = isFirst
+        cell.date = if isFirst, let commit, commit.isCommitted { formatter.string(from: commit.authorDate) } else { "" }
+        cell.isSeparated = isFirst && row > 0
+        cell.isMarked = commit?.isCommitted == true && commit?.hash == shown?.selectedHash
         cell.layout = layout
         cell.wrapLines = shown?.wrapLines ?? false
-        cell.toolTip = group.isCommitted
-            ? "\(group.hash.prefix(7)) \(group.summary)\n\(group.authorName), \(formatter.string(from: group.authorDate))"
-            : "Not Committed Yet"
+        cell.toolTip = commit.map { commit in
+            commit.isCommitted
+                ? "\(commit.hash.prefix(7)) \(commit.summary)\n\(commit.authorName), \(formatter.string(from: commit.authorDate))"
+                : "Not Committed Yet"
+        }
         cell.needsDisplay = true
         return cell
     }
@@ -572,12 +603,15 @@ private final class BlameTableController: NSObject, NSTableViewDataSource, NSTab
 }
 
 /// A line: its gutter (the commit on the first line of its run, a tinted band for lines not committed yet, a mark for
-/// the selected commit's lines), its number, then its text in syntax colors.
+/// the selected commit's lines; empty until blamed), its number, then its text in syntax colors.
 private final class BlameLineCellView: NSView {
     var row: BlameRow? {
         didSet { setAccessibilityLabel(row?.text) }
     }
-    var group: BlameGroup?
+    /// Nil until the line is blamed.
+    var commit: BlameMap.Commit?
+    /// The first line of its commit's run: the gutter shows the commit here.
+    var isFirst = false
     /// The commit's date, on the first line of a committed run; empty otherwise.
     var date = ""
     /// The first line of a run after another: a hairline above it.
@@ -662,12 +696,12 @@ private final class BlameLineCellView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let row, let group else { return }
+        guard let row else { return }
         let height = bounds.height
         // The gutter and the number sit on the first line of a wrapped row.
         let lineHeight = DiffLayout.lineHeight
         let gutter = NSRect(x: 0, y: 0, width: layout.gutterWidth, height: height)
-        if !group.isCommitted {
+        if commit?.isCommitted == false {
             Palette.conflictAFill.setFill()
             gutter.fill(using: .sourceOver)
         } else if isMarked {
@@ -681,15 +715,15 @@ private final class BlameLineCellView: NSView {
         let style = Style.current
         // The gutter's text and the number, each centered on the first line.
         let smallY = (lineHeight - BlameLayout.dateFont.boundingRectForFont.height) / 2
-        if row.isFirst {
-            if group.isCommitted {
-                NSString(string: String(group.hash.prefix(7)))
+        if isFirst, let commit {
+            if commit.isCommitted {
+                NSString(string: String(commit.hash.prefix(7)))
                     .draw(at: NSPoint(x: BlameLayout.padding, y: smallY), withAttributes: Style.sha)
                 // Truncated with "…": the row's tooltip has the whole message.
-                NSString(string: group.summary).draw(
+                NSString(string: commit.summary).draw(
                     in: NSRect(x: layout.messageX, y: smallY, width: BlameLayout.messageWidth, height: lineHeight),
                     withAttributes: Style.message)
-                NSString(string: group.authorName).draw(
+                NSString(string: commit.authorName).draw(
                     in: NSRect(x: layout.authorX, y: smallY, width: BlameLayout.authorWidth, height: lineHeight),
                     withAttributes: Style.author)
                 NSString(string: date).draw(

@@ -3,7 +3,8 @@
 // history loads); a file clicked in panel 3 shows that file's history. Panel 2's controls card has "Follow renames" and
 // close: close or Esc shows the graph and the sidebar again (RepoLayoutView). Columns shows the diff in column 4,
 // beside the graph: its close empties the column and keeps the history, a second close ends it.
-// The history loads off the main actor (`RepoSession.selectTool`); until then the card holds skeleton rows.
+// The history loads off the main actor (`RepoSession.selectTool`); until then the card holds skeleton rows. It streams:
+// its first page shows at once, later commits append as they are read, a skeleton row (and count) until the end.
 import HistqCore
 import SwiftUI
 
@@ -22,7 +23,8 @@ struct FileHistoryView: View {
         Group {
             switch session.toolState {
             case .loaded(.history(let entries)):
-                HistoryCard(session: session, tool: tool, path: path, entries: entries)
+                HistoryCard(session: session, tool: tool, path: path, entries: entries,
+                            streaming: session.toolStreaming)
                     .onAppear { UITiming.content(session.toolDetail) }
             case .failed(let message):
                 DiffNoticeCard(title: "File History", systemImage: "exclamationmark.triangle", message: message)
@@ -42,12 +44,14 @@ struct FileHistoryView: View {
     }
 }
 
-/// The commits of the history, one row each, in a card that fills panel 1 and scrolls.
+/// The commits of the history, one row each, in a card that fills panel 1 and scrolls; while more are coming, a skeleton
+/// row ends the list and the count is a skeleton bar.
 private struct HistoryCard: View {
     let session: RepoSession
     let tool: RepoTool
     let path: String
     let entries: [FileHistoryEntry]
+    let streaming: Bool
     @AppStorage(PrefKey.dateFormat.rawValue, store: Preferences.defaults) private var dateFormat = "MM/dd/yy @ HH:mm"
 
     var body: some View {
@@ -55,7 +59,7 @@ private struct HistoryCard: View {
         formatter.locale = Locale(identifier: Locale.current.identifier)
         formatter.dateFormat = dateFormat
         return SectionCard("Commits", systemImage: "smallcircle.filled.circle", count: entries.count,
-                           contentPadding: SidebarMetrics.cardPadding) {
+                           countIsLoading: streaming, contentPadding: SidebarMetrics.cardPadding) {
             if entries.isEmpty {
                 Text("No commit changed this file.")
                     .foregroundStyle(.secondary)
@@ -70,6 +74,11 @@ private struct HistoryCard: View {
                                        selected: session.selection == .commit(entry.commit.hash)) {
                                 session.openHistoryEntry(entry, of: tool)
                             }
+                        }
+                        if streaming {
+                            HistorySkeletonRow(fraction: 0.55)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel("Loading")
                         }
                     }
                 }
@@ -178,24 +187,33 @@ private struct HistoryPlaceholder: View {
                     contentPadding: SidebarMetrics.cardPadding) {
             VStack(spacing: SidebarMetrics.rowSpacing) {
                 ForEach(Self.widths.indices, id: \.self) { index in
-                    HStack(spacing: 10) {
-                        SkeletonLine(width: HistoryRow.avatarSize, height: HistoryRow.avatarSize)
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                SkeletonLine(fraction: Self.widths[index], height: 10)
-                                Spacer(minLength: 8)
-                                SkeletonLine(width: 52, height: 10)
-                            }
-                            SkeletonLine(width: 150, height: 8)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
+                    HistorySkeletonRow(fraction: Self.widths[index])
                 }
             }
             // The loaded card fills panel 1: so does its skeleton.
             .frame(maxHeight: .infinity, alignment: .top)
         }
+    }
+}
+
+/// A commit row's skeleton: an avatar circle, a summary bar of `fraction` of the width and the sha, then the meta bar.
+private struct HistorySkeletonRow: View {
+    let fraction: CGFloat
+
+    var body: some View {
+        HStack(spacing: 10) {
+            SkeletonLine(width: HistoryRow.avatarSize, height: HistoryRow.avatarSize)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    SkeletonLine(fraction: fraction, height: 10)
+                    Spacer(minLength: 8)
+                    SkeletonLine(width: 52, height: 10)
+                }
+                SkeletonLine(width: 150, height: 8)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
     }
 }
 

@@ -244,7 +244,7 @@ The seams (DEBUG launch arguments; each `*Walk` logs `walk start …` and `walk 
 
 | Argument | What it does |
 | --- | --- |
-| `-HistqToolWalk <history\|history-follow\|blame\|reflog>[:<path>],<n>[,<close-ms>]` | Once the log is laid out, opens panel 2's tool on `path` (root-relative; `history-follow` with Follow on) as its menu item does, waits for its read (`tool-load`) or only `close-ms`, closes it (and waits for a read the close left running), n times 300 ms apart. |
+| `-HistqToolWalk <history\|history-follow\|blame\|reflog>[:<path>],<n>[,<close-ms>]` | Once the log is laid out, opens panel 2's tool on `path` (root-relative; `history-follow` with Follow on) as its menu item does, waits for its read to end (`tool-load`; a history's stream, not only its first page) or only `close-ms`, closes it (the close cancels a read still running; the walk awaits that read's end), n times 300 ms apart. |
 | `-HistqMenuWalk <row\|badge>,<n>,<stride>` | Builds (does not show) the context menu of n graph rows `stride` apart from the top, or of the first badge at or after each, 50 ms apart (`menu-built`). |
 | `-HistqShiftWalk <n>,<row>` | Proposes the Shift-click range from the selected row to `row` n times, 100 ms apart, without selecting it (`shift-range`). |
 | `-HistqHideWalk <ref>,<n>` | Hides and shows `ref` n times as its Hide item does, each waited for until the log is read again (`restore-scroll` per graph reload). |
@@ -256,8 +256,9 @@ The seams (DEBUG launch arguments; each `*Walk` logs `walk start …` and `walk 
 
 The lines they read (`timing.log`, ms):
 
-- `tool-load <history|blame|reflog> first=<ms> done=<ms> n=<entries>`: a panel 2 tool's read, from its open (today
-  `first` = `done`).
+- `tool-load <history|blame|reflog> first=<ms> done=<ms> n=<entries>`: a panel 2 tool's read, from its open (a file
+  history and a blame stream: `first` is the history's first page or the blame's lines with empty gutters, `done` the
+  stream's end; a refused blame and the reflog: `first` = `done`).
 - `menu-built <row|badge> <ms>`, `shift-range <ms>` (later words are `key=value` extras), `restore-scroll <ms>
   misses=<n>` (the anchor lookups that missed the log's index), `find-index <ms>` (the find bar's main-actor part) and
   `find-index-build <commits> <ms>` (its build off the main actor), `scroll-page <ms> rows=<n>` (the cells one scroll
