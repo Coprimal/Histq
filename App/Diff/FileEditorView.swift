@@ -832,6 +832,24 @@ extension EditorTextController {
         textView.insertText(text, replacementRange: NSRange(location: end, length: 0))
         return true
     }
+
+    /// DEBUG `-HistqEditorRun`'s `insert:<line>:<text>`: inserts `text` at the start of 1-based line `line` (clamped to
+    /// the file: past its last line is its end) through the text view's `insertText`, as `debugAppend` does. The line
+    /// it landed on; nil before the view holds the current load's text.
+    func debugInsert(_ text: String, line: Int) -> Int? {
+        guard debugShowsCurrentLoad, let textView else { return nil }
+        let string = textView.string as NSString
+        var location = 0, landed = 1
+        while landed < line, location < string.length {
+            location = NSMaxRange(string.lineRange(for: NSRange(location: location, length: 0)))
+            // The last line without a line break: its end, still on it.
+            if location == string.length, !string.substring(from: location - 1).contains(where: \.isNewline) { break }
+            landed += 1
+        }
+        textView.setSelectedRange(NSRange(location: location, length: 0))
+        textView.insertText(text, replacementRange: NSRange(location: location, length: 0))
+        return landed
+    }
 }
 #endif
 

@@ -429,8 +429,10 @@ extension RepoSession {
 
     /// DEBUG `-HistqEditorRun "<step>[;;<step>…]"` (with `-HistqSelect edit:<path>`): once per launch, once the editor
     /// shows its text, runs the steps in order through the editor's own paths; each outcome goes to `operations.txt`.
-    /// `append:<text>` (typed at the end through the text view's `insertText`; `\n` is a newline), `save`
-    /// (`saved` / `blocked` / `failed`), `leave:<path>` (selects that WIP file: `prompt` / `no-prompt`),
+    /// `append:<text>` (typed at the end through the text view's `insertText`; `\n` is a newline),
+    /// `insert:<line>:<text>` (typed the same way at the start of 1-based line `<line>`, clamped to the file: `insert
+    /// <line>:<text> at line <landed>`), `save` (`saved` / `blocked` / `failed`), `leave:<path>` (selects that WIP
+    /// file: `prompt` / `no-prompt`),
     /// `answer:save|discard|cancel` (the leave prompt's button; then the open file), `wait-file:<name>` (`waiting
     /// <name>`, then `go <name>` once that file is in the state folder, or `timeout` after 10 s), `reload` (the
     /// notice's Reload: `reloaded`), `keepmine` (`saved` / `failed`, `skipped` without a change on disk),
@@ -471,6 +473,16 @@ extension RepoSession {
             let text = value.replacingOccurrences(of: "\\n", with: "\n")
             let typed = await debugWait(until: { self.debugEditorController?.debugAppend(text) == true })
             RepoMenus.debugLog(typed ? "append \(value)" : "append timeout")
+        case "insert":
+            let fields = value.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            guard fields.count == 2, let line = Int(fields[0]) else { return RepoMenus.debugLog("unknown \(step)") }
+            let text = fields[1].replacingOccurrences(of: "\\n", with: "\n")
+            var landed: Int?
+            _ = await debugWait(until: {
+                landed = self.debugEditorController?.debugInsert(text, line: line)
+                return landed != nil
+            })
+            RepoMenus.debugLog(landed.map { "insert \(value) at line \($0)" } ?? "insert timeout")
         case "save":
             guard let task = saveEditor() else { return RepoMenus.debugLog("blocked") }
             await RepoMenus.debugLog(Self.debugName(task.value))

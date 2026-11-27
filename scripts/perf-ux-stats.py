@@ -21,6 +21,14 @@ op-end - op-click, settled = op-settled - op-click, O1 = end - the main git comm
 main verb inside op-start..op-end), O2 = op-settled - op-end, O3 = first graph-reload after op-end - op-end,
 unaccounted = op-end - op-start - the serial git ms inside it.
 Serial ms is the union of the processes' intervals (what a strictly one-after-the-other run would add up to).
+
+The extra scenarios (perf-ux.sh's EXTRA_SCENARIOS) add the line their later gate reads (`gates`): `tool-load`
+first / done / n, `menu-built`, `shift-range` (its first number), `restore-scroll` + `misses`, `find-index`,
+`scroll-page`, `editor-colour` / `editor-key`, `conflict-load` / `conflict-tick`, `row-draw`. Pull request opens
+(`pr-open*`) add, per open, `content pr <n> first` from the click, the `http` lines and their count per route, and the
+serial depth: the longest chain of `http` intervals one after the other (each starting at or after the previous one's
+end) among those that started after the click and ended before `first`. The thread actions (`pr-reply`, `pr-resolve`,
+`pr-react`) add the `http` lines that started at or after the action's answer, up to its `settled` line.
 """
 import os
 import re
@@ -41,8 +49,11 @@ MAIN_VERBS = {
     "push": [{"push"}],
 }
 
-READS = {"sel-adjacent", "sel-repeat", "sel-far", "sel-wip", "file-commit", "file-wip", "tabs"}
-PRS = {"pr-open", "pr-open-slow", "pr-action", "pr-mergeable"}
+READS = {"sel-adjacent", "sel-repeat", "sel-far", "sel-wip", "file-commit", "file-wip", "tabs", "files-50k", "diff-2mb",
+         "diff-2mb-full", "long-line"}
+PR_ACTIONS = {"pr-reply", "pr-resolve", "pr-react"}
+PRS = {"pr-open", "pr-open-slow", "pr-action", "pr-mergeable", "pr-open-pages", "pr-open-pages-gitlab",
+       "pr-open-gitlab", "pr-open-bitbucket", "pr-open-bbdc", "pr-open-azure"} | PR_ACTIONS
 CLICK_KINDS = ("commit ", "wip", "file ", "tab ", "pr ")
 FEEDBACK = ("placeholder", "content-info", "content", "tab-shown", "op-feedback")
 REREAD_VERBS = {"status", "for-each-ref", "log", "rev-list"}
@@ -467,6 +478,178 @@ def pr_extras(run):
     return out
 
 
+# ---- Extra scenarios: gate lines ----
+
+# Gate labels that are counts per run, printed as one number.
+COUNTS = {"tool-load lines", "log signal", "index-desync"}
+
+
+def lines_of(run, event, kind=None):
+    """The detail words of each `event` line, without its first word, which must be `kind` when given."""
+    out = []
+    for _, e, d in run.events:
+        words = d.split(" ")
+        if e == event and (kind is None or words[0] == kind):
+            out.append(words if kind is None else words[1:])
+    return out
+
+
+def number(words, index=0):
+    try:
+        return float(words[index])
+    except (IndexError, ValueError):
+        return None
+
+
+def field(words, key):
+    """The number of a `key=<n>` word."""
+    for word in words:
+        if word.startswith(key + "="):
+            try:
+                return float(word[len(key) + 1 :])
+            except ValueError:
+                return None
+    return None
+
+
+def gates(run, scenario):
+    """(label, values) of the line a later phase gates on, for the extra scenarios; `index-desync` when any."""
+    out = []
+
+    def add(label, values):
+        out.append((label, [v for v in values if v is not None]))
+
+    if scenario.startswith("history-") or scenario == "blame-deep":
+        loads = lines_of(run, "tool-load", "blame" if scenario == "blame-deep" else "history")
+        add("first", [field(w, "first") for w in loads])
+        add("done", [field(w, "done") for w in loads])
+        add("n", [field(w, "n") for w in loads])
+        if scenario == "history-close":
+            add("tool-load lines", [len(loads)])
+            add("log signal", [sum(1 for g in run.gits if g.verb == "log" and g.signal)])
+    elif scenario.startswith("menu-"):
+        add("menu-built", [number(w) for w in lines_of(run, "menu-built", scenario[5:])])
+    elif scenario == "shift-click":
+        add("shift-range", [number(w) for w in lines_of(run, "shift-range")])
+    elif scenario == "hide-ref":
+        lines = lines_of(run, "restore-scroll")
+        add("restore-scroll", [number(w) for w in lines])
+        add("misses", [field(w, "misses") for w in lines])
+    elif scenario == "find-open":
+        add("find-index", [number(w) for w in lines_of(run, "find-index")])
+        add("find-index-build", [number(w, 1) for w in lines_of(run, "find-index-build")])
+    elif scenario == "scroll-big":
+        lines = lines_of(run, "scroll-page")
+        add("scroll-page", [number(w) for w in lines])
+        add("rows", [field(w, "rows") for w in lines])
+    elif scenario == "editor-2mb":
+        keys = [number(w) for w in lines_of(run, "editor-colour", "key")]
+        add("colour-load", [number(w) for w in lines_of(run, "editor-colour", "load")])
+        add("colour-key", keys)
+        add("colour-last-key", keys[-1:])
+        add("editor-key", [number(w) for w in lines_of(run, "editor-key")])
+    elif scenario == "conflict-big":
+        add("conflict-load", [number(w) for w in lines_of(run, "conflict-load")])
+        add("conflict-tick", [number(w) for w in lines_of(run, "conflict-tick")])
+    elif scenario.startswith("long-line"):
+        kind = "blame" if scenario == "long-line-blame" else "diff"
+        add("row-draw " + kind, [number(w) for w in lines_of(run, "row-draw", kind)])
+    desync = len(lines_of(run, "index-desync"))
+    if desync:
+        add("index-desync", [desync])
+    return out
+
+
+def gate_text(label, values):
+    if label in COUNTS:
+        return f"{label}={int(values[0]) if values else '-'}"
+    return f"{label}={short(values)}" + (f"(n={len(values)})" if len(values) > 1 else "")
+
+
+# ---- Pull requests: http lines ----
+
+
+def http_lines(run):
+    """`http <METHOD> <route> <start-ms> <end-ms> <status>` lines as dicts."""
+    out = []
+    for _, event, detail in run.events:
+        words = detail.split(" ")
+        if event != "http" or len(words) < 5:
+            continue
+        start, end = number(words, -3), number(words, -2)
+        if start is None or end is None:
+            continue
+        out.append({"key": words[0] + " " + " ".join(words[1:-3]), "start": start, "end": end, "status": words[-1]})
+    return out
+
+
+def serial_depth(requests):
+    """The longest chain of requests one after the other (each starting at or after the previous one's end)."""
+    ordered = sorted(requests, key=lambda r: r["end"])
+    depth = []
+    for i, r in enumerate(ordered):
+        depth.append(1 + max((depth[j] for j in range(i) if ordered[j]["end"] <= r["start"]), default=0))
+    return max(depth, default=0)
+
+
+def routes(requests):
+    counts = Counter(r["key"] for r in requests)
+    return ",".join(f"{key}*{n}" for key, n in sorted(counts.items()))
+
+
+FILE_WORDS = {"files", "diffs", "changes", "diff", "diffstat"}
+FILE_SUFFIXES = (":x.diff", ":x.patch")  # Bitbucket Data Center's `pull-requests/<n>.diff`
+
+
+def is_files(key):
+    segments = key.split(" ", 1)[1].split("/")
+    return bool(FILE_WORDS & set(segments)) or segments[-1] in FILE_SUFFIXES
+
+
+def pr_opens(run):
+    """Per `select pr <n>` click: `first` (ms from the click), the http lines from the click to the next select, the
+    ones that ended before `first`, their serial depth and their routes, and `files-gap` (`content pr <n> files loaded`
+    minus the end of the last files request before it)."""
+    out = []
+    selects = [(t, d) for t, e, d in run.events if e == "select"]
+    for i, (t, detail) in enumerate(selects):
+        m = re.match(r"^pr (\d+)$", detail)
+        if not m:
+            continue
+        stop = selects[i + 1][0] if i + 1 < len(selects) else run.end + 1
+        pr_number = m.group(1)
+        first = run.first(t, stop, lambda e, d: e == "content" and d == f"pr {pr_number} first")
+        window = [r for r in http_lines(run) if t <= r["start"] < stop]
+        before = [r for r in window if first is not None and r["end"] <= first]
+        loaded = run.first(t, stop, lambda e, d: e == "content" and d == f"pr {pr_number} files loaded")
+        files = [r["end"] for r in window if loaded is not None and r["end"] <= loaded and is_files(r["key"])]
+        out.append({
+            "first": first - t if first is not None else None,
+            "depth": serial_depth(before),
+            "before": len(before),
+            "http": len(window),
+            "routes": routes(window),
+            "files-gap": loaded - max(files) if files else None,
+        })
+    return out
+
+
+def pr_action_http(run, scenario):
+    """The thread action's answer (`content pr <n> action <kind> ok|failed`), its `settled` line (ms after the
+    answer) and the http lines that started at or after the answer, up to `settled` (the run's end without one)."""
+    kind = scenario[3:]
+    for t, event, detail in run.events:
+        m = event == "content" and re.match(rf"^pr (\d+) action {kind} (ok|failed)", detail)
+        if not m:
+            continue
+        done = f"pr {m.group(1)} action {kind} settled"
+        settled = run.first(t, float("inf"), lambda e, d: e == "content" and d == done)
+        stop = settled if settled is not None else run.end
+        after = [r for r in http_lines(run) if t <= r["start"] <= stop]
+        return {"settled": settled - t if settled is not None else None, "http": len(after), "routes": routes(after)}
+    return None
+
+
 def walk_wall(run):
     start = run.first(0, float("inf"), lambda e, d: e == "walk" and d.startswith("start"))
     done = run.first(0, float("inf"), lambda e, d: e == "walk" and d == "done")
@@ -541,7 +724,21 @@ def row(scenario, timing):
     f = focus_check(run, scenario)
     if f:
         parts.append(f"focus={f}")
-    if not ws:
+    gated = gates(run, scenario)
+    if gated:
+        parts.append(" ".join(gate_text(label, values) for label, values in gated))
+    if scenario.startswith("pr-open"):
+        for i, o in enumerate(pr_opens(run)):
+            parts.append(
+                f"{'open' if i == 0 else 'revisit'} first={fmt(o['first'])} depth={o['depth']}"
+                f" http={o['before']}/{o['http']} files-gap={fmt(o['files-gap'])}"
+                + (f" routes={o['routes'] or '-'}" if i == 0 else "")
+            )
+    if scenario in PR_ACTIONS:
+        a = pr_action_http(run, scenario)
+        parts.append(f"after-action http={a['http']} settled={fmt(a['settled'])} routes={a['routes'] or '-'}"
+                     if a else "after-action: no answer line")
+    if not ws and not gated:
         parts.append("no click window")
     return " | ".join(parts)
 
@@ -558,6 +755,7 @@ def table(scenario, timings):
     verb_n = defaultdict(Counter)
     repo_verbs = defaultdict(lambda: defaultdict(Counter))
     extras = defaultdict(list)
+    gate_values = defaultdict(list)
     for timing in timings:
         run = Run(timing)
         for w in windows(run, scenario):
@@ -584,6 +782,18 @@ def table(scenario, timings):
             extras["action->reloaded ms"].append(fmt(pe["action->reloaded"]))
         if "mergeable" in pe and scenario == "pr-mergeable":
             extras["mergeable lines"].append(str(pe["mergeable"]))
+        for label, values in gates(run, scenario):
+            gate_values[label].extend(values)
+        if scenario.startswith("pr-open"):
+            opens = pr_opens(run)
+            for key in ("first", "depth", "before", "http", "files-gap"):
+                gate_values[f"open {key}"].append(opens[0][key] if opens else None)
+            extras["open routes"].append(opens[0]["routes"] if opens else "-")
+        if scenario in PR_ACTIONS:
+            a = pr_action_http(run, scenario)
+            gate_values["after-action http"].append(a["http"] if a else None)
+            gate_values["after-action settled"].append(a["settled"] if a else None)
+            extras["after-action routes"].append(a["routes"] if a else "-")
         uptime = read_lines_raw(sibling(timing, "uptime.txt"))
         if uptime:
             m = re.search(r"load averages?: ([\d.]+)", uptime)
@@ -601,6 +811,8 @@ def table(scenario, timings):
         for repo, counts in sorted(repo_verbs[group].items()):
             per = ",".join(f"{v}*{c / n:.1f}" for v, c in counts.most_common())
             print(f"    {'git ' + repo:12s} {per} (<verb>*<count> per window)")
+    for key, values in gate_values.items():
+        print(f"  {key:22s} {stat(values)}")
     for key, values in extras.items():
         print(f"  {key}: {' | '.join(values)}")
 
