@@ -711,7 +711,8 @@ enum UITiming {
     /// after Data Center's `projects/<key>/repos` or `users/<slug>/repos`), the two after `repositories` (one after
     /// Azure's `git/repositories`), and all after `ref`, `refs`, `heads`, `files`, `src` and `raw`. Every segment's
     /// rule applies, a masked one's too (rules only add masks), so an owner, repository, branch, label, user, file
-    /// path or commit id named like an API word never shows.
+    /// path or commit id named like an API word never shows. A segment shown as `:x` keeps a `.diff` or `.patch`
+    /// suffix (Data Center's `pull-requests/7.diff` is `:x.diff`, apart from the pull request read).
     private static func route(of url: URL) -> String {
         let segments = url.path(percentEncoded: true).split(separator: "/").map(String.init)
         var masked = Array(repeating: false, count: segments.count)
@@ -729,7 +730,10 @@ enum UITiming {
             for next in (index + 1)..<min(index + 1 + count, segments.count) { masked[next] = true }
         }
         return "/" + segments.indices
-            .map { !masked[$0] && routeWords.contains(segments[$0]) ? segments[$0] : ":x" }
+            .map { index in
+                if !masked[index] && routeWords.contains(segments[index]) { return segments[index] }
+                return [".diff", ".patch"].first { segments[index].hasSuffix($0) }.map { ":x" + $0 } ?? ":x"
+            }
             .joined(separator: "/")
     }
     #endif

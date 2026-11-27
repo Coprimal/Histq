@@ -13,8 +13,9 @@
 // mergeability known (GitHub's `headBranchExists` is only asked for a merged one, `pollMergeable` only while the host
 // has not computed it). The conversation lists (general comments, the activity or
 // timeline, GitLab's discussions, Bitbucket's comments and activity, Data Center's activities) hold 6 entries at 2 a
-// page, so each read of one takes 3 pages in the host's own paging (GitHub `Link`, GitLab `X-Next-Page`, Bitbucket
-// `next`, Data Center `isLastPage`/`nextPageStart`); Azure reads its threads in one answer (no paging); every other
+// page, so each read of one takes 3 pages in the host's own paging (GitHub `Link` with `rel="last"`, GitLab
+// `X-Next-Page` and `X-Total-Pages`, both as the hosts send them, so pages 2-3 load together; Bitbucket `next`, Data
+// Center `isLastPage`/`nextPageStart`); Azure reads its threads in one answer (no paging); every other
 // list fits one page; GitLab's GraphQL note states answer in one page, as the app's stub does.
 //
 // Depth is logical, never timed: the server answers in waves (it holds each request until none has come for
@@ -28,7 +29,12 @@
 // `pr-open-route <host> <METHOD> <route> count=<n> levels=<l,...>` line per route (sorted). It asserts that every
 // request had a canned answer and every call succeeded, so a gap in the canned data can never hide requests, and
 // (task 4.2) that GitLab, Bitbucket Cloud and Data Center read the diff once per open, for the Files part only (the
-// page cuts the threads' hunks from it), so their `conversation-depth` is below the baseline's (`PROpenDiffRead`).
+// page cuts the threads' hunks from it), so their `conversation-depth` is below the baseline's (`PROpenDiffRead`),
+// and (task 5.1) that Bitbucket Cloud's comments, Data Center's activities and pull request, and Azure's threads and
+// pull request are each read once per open, their reads sharing one in-flight load (`PROpenSharedReads`), as (task
+// 5.2) GitLab's merge request, read by the pull request, its threads' heads and the checks. Every GET's 200 carries a
+// weak `ETag`; with a cache key (task 5.4), a second open in a row reads no repository-wide list
+// (`PROpenCachedLists`), and GitHub's and GitLab's reads are 304s (`not-modified=<n>` on the `pr-open` line).
 import Foundation
 import HistqCore
 import Synchronization
@@ -38,14 +44,57 @@ struct PROpenRequestTests {
     @Test("one pull request open: the requests per host, with their logical depth")
     func requestsPerHost() async throws {
         for host in PROpenHosts.all {
-            let (lines, problems, requests) = try await PROpenRun.run(host)
+            let (lines, problems, requests, _) = try await PROpenRun.run(host)
             print(lines.joined(separator: "\n"))
             #expect(problems.isEmpty, "\(host.name): \(problems)")
+            for route in PROpenSharedReads.all[host.name] ?? [] {
+                let reads = requests.filter { PROpenSharedReads.isFirstRead($0, of: route) }.count
+                #expect(reads == 1, "\(host.name): \(route) read \(reads) times per open")
+            }
             guard let diff = PROpenDiffRead.all[host.name] else { continue }
             #expect(requests.count(where: diff.isRead) == 1, "\(host.name): one diff read per open")
             let depth = lines.first?.firstMatch(of: /conversation-depth=(\d+)/).flatMap { Int($0.output.1) }
             #expect(depth.map { $0 < diff.baselineConversationDepth } == true, "\(host.name): \(lines.first ?? "")")
         }
+    }
+
+    @Test("two opens in a row with the account's cache: the second open's reads are 304s or not made")
+    func twoOpensInARow() async throws {
+        for host in PROpenHosts.all {
+            // A key of its own: the cache is process-wide.
+            let key = HostingCacheKey(
+                profileID: UUID(), account: HostingAccount(kind: .github, host: host.repository.host, login: "octo"))
+            let (lines, problems, _, records) = try await PROpenRun.run(host, cacheKey: key, opens: 2)
+            print(lines.joined(separator: "\n"))
+            #expect(problems.isEmpty, "\(host.name): \(problems)")
+            let (first, second) = (records[0], records[1])
+            let lists = first.count { PROpenCachedLists.isRead($0) }
+            #expect(second.count == first.count - lists, "\(host.name): kept lists not read again")
+            #expect(!second.contains { PROpenCachedLists.isRead($0) }, "\(host.name)")
+            #expect(second.count { $0.method != "GET" } == first.count { $0.method != "GET" }, "\(host.name)")
+            let gets = second.filter { $0.method == "GET" }
+            if PROpenCachedLists.etagHosts.contains(host.name) {
+                #expect(gets.allSatisfy { $0.status == 304 }, "\(host.name): every read asked with its ETag")
+            } else {
+                #expect(!gets.contains { $0.status == 304 }, "\(host.name): sends no If-None-Match")
+            }
+        }
+    }
+}
+
+/// What a second open does not read again: the repository-wide lists a client keeps for 5 minutes per account (task
+/// 5.4) that an open reads (GitLab's project, users and labels), and Bitbucket Cloud's permission on the repository,
+/// which its client remembers anyway (`myPermission(in:)`); and the hosts whose clients ask again with
+/// `If-None-Match` (GitHub, GitLab).
+enum PROpenCachedLists {
+    static let routes: Set<String> = [
+        "/api/v4/projects/:x", "/api/v4/projects/:x/users", "/api/v4/projects/:x/labels",
+        "/2.0/user/workspaces/:x/permissions/repositories",
+    ]
+    static let etagHosts: Set<String> = ["github", "gitlab"]
+
+    static func isRead(_ record: PROpenServer.Record) -> Bool {
+        record.method == "GET" && routes.contains(PROpenRun.route(of: record.url))
     }
 }
 
@@ -67,6 +116,30 @@ struct PROpenDiffRead: Sendable {
         "bbdc": .init(
             route: "/rest/api/latest/projects/:x/repos/:x/pull-requests/:x.diff", baselineConversationDepth: 4),
     ]
+}
+
+/// The lists every caller of one open shares (task 5.1; GitLab's merge request, task 5.2), per host: each is read once per open, a logical read (its
+/// first page: no `page` or `page=1`, no `start` or `start=0`; the later pages follow from it).
+enum PROpenSharedReads {
+    static let all: [String: [String]] = [
+        "gitlab": ["/api/v4/projects/:x/merge_requests/:x"],
+        "bitbucket": ["/2.0/repositories/:x/:x/pullrequests/:x/comments"],
+        "bbdc": [
+            "/rest/api/latest/projects/:x/repos/:x/pull-requests/:x/activities",
+            "/rest/api/latest/projects/:x/repos/:x/pull-requests/:x",
+        ],
+        "azure": [
+            "/:x/:x/_apis/git/repositories/:x/pullrequests/:x/threads",
+            "/:x/:x/_apis/git/repositories/:x/pullrequests/:x",
+        ],
+    ]
+
+    static func isFirstRead(_ request: PROpenServer.Request, of route: String) -> Bool {
+        let page = request.query("page")
+        let start = request.query("start")
+        return request.method == "GET" && PROpenRun.route(of: request.url) == route && (page == nil || page == "1")
+            && (start == nil || start == "0")
+    }
 }
 
 // MARK: - The page's call list
@@ -258,34 +331,45 @@ struct PROpenHost: Sendable {
     /// The list row's head commit, the pull request's head.
     let head: String
     let routes: @Sendable (PROpenServer.Request) -> PROpenServer.Reply?
-    let client: @Sendable (URLSession) throws -> any HostingProvider
+    /// The host's client on `session`, keeping its entries in `HostingCache` under the key when one is given.
+    let client: @Sendable (_ session: URLSession, _ cacheKey: HostingCacheKey?) throws -> any HostingProvider
 }
 
 enum PROpenRun {
-    /// The host's report lines, and what went wrong (a request with no canned answer, a failed call).
-    static func run(_ host: PROpenHost) async throws
-        -> (lines: [String], problems: [String], requests: [PROpenServer.Request])
+    /// The host's report lines, and what went wrong (a request with no canned answer, a failed call), for `opens`
+    /// opens in a row of one client (with `cacheKey`, it keeps the account's entries in `HostingCache`): the first
+    /// open's requests, and each open's records. After the first, each open's lines name the host `<name>/<open>`.
+    static func run(_ host: PROpenHost, cacheKey: HostingCacheKey? = nil, opens: Int = 1) async throws
+        -> (lines: [String], problems: [String], requests: [PROpenServer.Request], records: [[PROpenServer.Record]])
     {
         let server = PROpenServer(routes: host.routes)
-        let client = try host.client(server.session)
+        let client = try host.client(server.session, cacheKey)
         let failures = PROpenFailures()
         // Warm, as after the PR sidebar's lists: the open list and the token's user.
         _ = await failures.part("prime pullRequests") {
             try await client.pullRequests(in: host.repository, state: .open)
         }
         _ = await failures.part("prime currentUser") { try await client.currentUser() }
-        server.reset()
-        await PROpenMirror.open(
-            client, host.repository, number: host.number, rowSHA: host.head, layout: host.layout, failures: failures,
-            server: server)
-        return (server.report(host.name), server.unmatched + failures.list.withLock { $0 }, server.requests)
+        var lines: [String] = []
+        var requests: [PROpenServer.Request] = []
+        var records: [[PROpenServer.Record]] = []
+        for open in 1...opens {
+            server.reset()
+            await PROpenMirror.open(
+                client, host.repository, number: host.number, rowSHA: host.head, layout: host.layout,
+                failures: failures, server: server)
+            lines += server.report(open == 1 ? host.name : "\(host.name)/\(open)")
+            if open == 1 { requests = server.requests }
+            records.append(server.records)
+        }
+        return (lines, server.unmatched + failures.list.withLock { $0 }, requests, records)
     }
 
     /// The API words a route keeps, as the app's `http` timing lines (`AppState.route(of:)`); every other segment,
     /// and every segment before Azure's `_apis`, is `:x`, and a masked segment keeps a `.diff` suffix (Bitbucket
-    /// Data Center's `pull-requests/7.diff` is `:x.diff`, apart from the pull request read), which the app's route
-    /// drops today. The canned names here are never API words, so of the app's positional rules only Data Center's
-    /// build status differs: `commits/stats/:x` here, `commits/:x/:x` in the app.
+    /// Data Center's `pull-requests/7.diff` is `:x.diff`, apart from the pull request read), as the app's route does.
+    /// The canned names here are never API words, so of the app's positional rules only Data Center's build status
+    /// differs: `commits/stats/:x` here, `commits/:x/:x` in the app.
     static let routeWords: Set<String> = [
         "api", "v3", "v4", "rest", "latest", "1.0", "2.0", "graphql", "_apis", "search", "user", "users", "repos",
         "repositories", "repository", "projects", "workspaces", "teams", "orgs", "groups", "members", "accounts",
@@ -329,6 +413,8 @@ final class PROpenServer: Sendable {
         let method: String
         let url: URL
         let body: Data?
+        /// The request's headers (`If-None-Match`, `Authorization`).
+        var headers: [String: String] = [:]
 
         var path: String { url.path(percentEncoded: true) }
 
@@ -359,6 +445,8 @@ final class PROpenServer: Sendable {
         let url: URL
         let start: Int
         var finish: Int?
+        /// The answer's status, once answered.
+        var status: Int?
     }
 
     private struct State {
@@ -395,8 +483,11 @@ final class PROpenServer: Sendable {
     /// The requests since the last `reset`, in arrival order.
     var requests: [Request] { state.withLock { $0.requests } }
 
+    /// The records since the last `reset` (method, URL, answer status), in arrival order.
+    var records: [Record] { state.withLock { $0.records } }
+
     fileprivate func arrive(_ request: Request, from loader: PROpenProtocol) {
-        let reply = routes(request)
+        let reply = Self.withETag(routes(request), for: request)
         let arrival = state.withLock { state -> Int in
             state.records.append(Record(method: request.method, url: request.url, start: state.clock))
             state.requests.append(request)
@@ -409,6 +500,16 @@ final class PROpenServer: Sendable {
         DispatchQueue.global().asyncAfter(deadline: .now() + Self.quiet) { [self] in release(after: arrival) }
     }
 
+    /// A GET's 200 with an `ETag` (weak, as GitHub's and GitLab's, from its body), or a 304 without a body or paging
+    /// headers when the request's `If-None-Match` is that `ETag`. Clients without a cache key never send one.
+    private static func withETag(_ reply: Reply?, for request: Request) -> Reply? {
+        guard var reply, request.method == "GET", reply.status == 200 else { return reply }
+        let etag = "W/\"\(reply.body.hashValue)\""
+        guard request.headers["If-None-Match"] != etag else { return Reply(status: 304, headers: ["ETag": etag], body: "") }
+        reply.headers["ETag"] = etag
+        return reply
+    }
+
     /// Answers the held requests when no request came since arrival number `arrival`.
     private func release(after arrival: Int) {
         let wave = state.withLock { state -> [(PROpenProtocol, Reply)] in
@@ -417,6 +518,7 @@ final class PROpenServer: Sendable {
             state.held = []
             for entry in wave {
                 state.records[entry.record].finish = state.clock
+                state.records[entry.record].status = entry.reply.status
                 state.clock += 1
             }
             return wave.map { ($0.request, $0.reply) }
@@ -438,8 +540,14 @@ final class PROpenServer: Sendable {
         }
     }
 
-    func report(_ host: String) -> [String] {
-        let (records, end) = state.withLock { ($0.records, $0.conversationEnd) }
+    /// Each request's URL and logical level, in arrival order.
+    var levels: [(url: URL, level: Int)] {
+        let records = state.withLock { $0.records }
+        return zip(records, Self.levels(of: records)).map { ($0.url, $1) }
+    }
+
+    /// Each record's level: 1 + the highest level of the records that finished before it started.
+    private static func levels(of records: [Record]) -> [Int] {
         var levels: [Int] = []
         for record in records {
             let before = records.indices.filter { index in
@@ -447,6 +555,12 @@ final class PROpenServer: Sendable {
             }
             levels.append(1 + (before.map { levels[$0] }.max() ?? 0))
         }
+        return levels
+    }
+
+    func report(_ host: String) -> [String] {
+        let (records, end) = state.withLock { ($0.records, $0.conversationEnd) }
+        let levels = Self.levels(of: records)
         let conversation = records.indices
             .filter { index in records[index].finish.map { $0 < (end ?? -1) } == true }
             .map { levels[$0] }.max() ?? 0
@@ -455,7 +569,7 @@ final class PROpenServer: Sendable {
             routes[record.method + " " + PROpenRun.route(of: record.url), default: []].append(levels[index])
         }
         let head = "pr-open \(host) total=\(records.count) distinct=\(routes.count) depth=\(levels.max() ?? 0) "
-            + "conversation-depth=\(conversation)"
+            + "conversation-depth=\(conversation) not-modified=\(records.count { $0.status == 304 })"
         return [head] + routes.keys.sorted().map { route in
             let found = routes[route] ?? []
             let shown = Array(Set(found)).sorted().map(String.init).joined(separator: ",")
@@ -481,7 +595,9 @@ final class PROpenProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         let body = request.httpBody ?? request.httpBodyStream.map(Self.read)
-        server.arrive(.init(method: request.httpMethod ?? "GET", url: url, body: body), from: self)
+        server.arrive(
+            .init(method: request.httpMethod ?? "GET", url: url, body: body, headers: request.allHTTPHeaderFields ?? [:]),
+            from: self)
     }
 
     func answer(_ reply: PROpenServer.Reply) {
@@ -531,6 +647,9 @@ enum PROpenHosts {
 
     static func number(_ text: String?) -> Int { text.flatMap { Int($0) } ?? 1 }
 
+    /// How many pages `items` takes.
+    static func pages(_ items: [String]) -> Int { max((items.count + pageSize - 1) / pageSize, 1) }
+
     // MARK: GitHub
 
     static let github: PROpenHost = {
@@ -568,8 +687,9 @@ enum PROpenHosts {
         @Sendable func paged(_ request: PROpenServer.Request, _ items: [String]) -> PROpenServer.Reply {
             let index = number(request.query("page"))
             let (body, more) = page(items, index)
-            let next = more ? ["Link": "<\(request.link(setting: "page", to: String(index + 1)))>; rel=\"next\""] : [:]
-            return .init(headers: next, body: body)
+            let next = more ? ["<\(request.link(setting: "page", to: String(index + 1)))>; rel=\"next\""] : []
+            let last = "<\(request.link(setting: "page", to: String(pages(items))))>; rel=\"last\""
+            return .init(headers: ["Link": (next + [last]).joined(separator: ", ")], body: body)
         }
         let repo = "/repos/octo/hello"
         return PROpenHost(
@@ -595,7 +715,9 @@ enum PROpenHosts {
                 default: return nil
                 }
             },
-            client: { session in try GitHubClient(token: "histq-fake-github-token-0123456789", session: session) })
+            client: { session, cacheKey in
+                try GitHubClient(token: "histq-fake-github-token-0123456789", session: session, cacheKey: cacheKey)
+            })
     }()
 
     // MARK: GitLab
@@ -641,7 +763,8 @@ enum PROpenHosts {
         @Sendable func paged(_ request: PROpenServer.Request, _ items: [String]) -> PROpenServer.Reply {
             let index = number(request.query("page"))
             let (body, more) = page(items, index)
-            return .init(headers: ["X-Next-Page": more ? String(index + 1) : ""], body: body)
+            return .init(
+                headers: ["X-Next-Page": more ? String(index + 1) : "", "X-Total-Pages": String(pages(items))], body: body)
         }
         let project = "/api/v4/projects/octo%2Fhello"
         let mr = project + "/merge_requests/7"
@@ -675,7 +798,9 @@ enum PROpenHosts {
                 default: return nil
                 }
             },
-            client: { session in try GitLabClient(host: "git.example.com", session: session) { _ in token } })
+            client: { session, cacheKey in
+                try GitLabClient(host: "git.example.com", session: session, cacheKey: cacheKey) { _ in token }
+            })
     }()
 
     // MARK: Bitbucket Cloud
@@ -745,7 +870,7 @@ enum PROpenHosts {
                 default: return nil
                 }
             },
-            client: { session in BitbucketCloudClient(session: session) { _ in token } })
+            client: { session, cacheKey in BitbucketCloudClient(session: session, cacheKey: cacheKey) { _ in token } })
     }()
 
     // MARK: Bitbucket Data Center
@@ -817,7 +942,9 @@ enum PROpenHosts {
                 default: return nil
                 }
             },
-            client: { session in try BitbucketDCClient(host: "bb.example.com", session: session) { _ in token } })
+            client: { session, cacheKey in
+                try BitbucketDCClient(host: "bb.example.com", session: session, cacheKey: cacheKey) { _ in token }
+            })
     }()
 
     // MARK: Azure DevOps
@@ -871,6 +998,6 @@ enum PROpenHosts {
                 default: return nil
                 }
             },
-            client: { session in AzureDevOpsClient(session: session) { _ in token } })
+            client: { session, cacheKey in AzureDevOpsClient(session: session, cacheKey: cacheKey) { _ in token } })
     }()
 }

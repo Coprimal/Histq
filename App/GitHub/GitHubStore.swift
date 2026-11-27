@@ -421,7 +421,8 @@ final class HostingStore {
     /// cached, read again after a 401), so a token saved again in Settings or renewed is used at once. A sign-in that
     /// cannot be renewed reads as a refused token, so every list and the detail offer Reconnect. Throws `HostingError`
     /// for a bad host or token (a Bitbucket or Azure DevOps account on another host than bitbucket.org or
-    /// dev.azure.com, a GitLab or Data Center host or base path that is not plain).
+    /// dev.azure.com, a GitLab or Data Center host or base path that is not plain). Each client keeps the account's
+    /// entries in HistqCore's in-memory host cache under (profile, kind, host, base path, login), never the token.
     nonisolated static func client(
         for account: HostingAccount, profileID: UUID, token: String
     ) throws -> any HostingProvider {
@@ -437,23 +438,26 @@ final class HostingStore {
                 throw error
             }
         }
+        let cacheKey = HostingCacheKey(profileID: profileID, account: account)
         switch account.kind {
         case .github:
-            return try GitHubClient(host: account.host, token: token)
+            return try GitHubClient(host: account.host, token: token, cacheKey: cacheKey)
         case .bitbucketCloud:
             guard account.host.lowercased() == BitbucketCloudClient.host else {
                 throw HostingError.invalidHost(account.host)
             }
-            return BitbucketCloudClient(token: accessToken)
+            return BitbucketCloudClient(cacheKey: cacheKey, token: accessToken)
         case .gitlab:
-            return try GitLabClient(host: account.host, basePath: account.basePath, token: accessToken)
+            return try GitLabClient(
+                host: account.host, basePath: account.basePath, cacheKey: cacheKey, token: accessToken)
         case .bitbucketDataCenter:
-            return try BitbucketDCClient(host: account.host, basePath: account.basePath, token: accessToken)
+            return try BitbucketDCClient(
+                host: account.host, basePath: account.basePath, cacheKey: cacheKey, token: accessToken)
         case .azureDevOps:
             guard account.host.lowercased() == AzureDevOpsClient.host else {
                 throw HostingError.invalidHost(account.host)
             }
-            return AzureDevOpsClient(token: accessToken)
+            return AzureDevOpsClient(cacheKey: cacheKey, token: accessToken)
         }
     }
 

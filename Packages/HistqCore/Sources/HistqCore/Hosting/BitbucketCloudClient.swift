@@ -30,10 +30,15 @@ public struct BitbucketCloudClient: HostingProvider, CustomStringConvertible, Cu
     private let token: TokenProvider
     private let session: URLSession
     private let memo = Memo()
+    /// The account's entries in `HostingCache` (repository-wide lists); nil keeps none.
+    private let cacheKey: HostingCacheKey?
 
-    public init(session: URLSession = HostingHTTP.session, token: @escaping TokenProvider) {
+    public init(
+        session: URLSession = HostingHTTP.session, cacheKey: HostingCacheKey? = nil, token: @escaping TokenProvider
+    ) {
         self.token = token
         self.session = session
+        self.cacheKey = cacheKey
     }
 
     public var description: String { "BitbucketCloudClient(\(Self.host))" }
@@ -42,11 +47,14 @@ public struct BitbucketCloudClient: HostingProvider, CustomStringConvertible, Cu
 
     /// What the client remembers between calls: the token's user's uuid, the pull request of each thread it
     /// mapped (for `setReviewThread(_:resolved:)`, which gets the thread only), and the token's user's permission on
-    /// each repository it asked about (`myPermission(in:)`). Shared by copies of the client.
+    /// each repository it asked about (`myPermission(in:)`). Shared by copies of the client. `commentLoads` holds
+    /// the running comments read of each pull request, so the comments, inline threads and their states of one detail
+    /// load share its pages; a write on the pull request drops it (`perform`).
     private final class Memo: Sendable {
         let userUUID = Mutex<String?>(nil)
         let pullRequestByThread = Mutex<[Int: (path: [String], number: Int)]>([:])
         let permissionByRepo = Mutex<[String: String]>([:])
+        let commentLoads = InFlightLoads<[BitbucketComment]>()
     }
 
     // MARK: - Remote URLs and ids
@@ -354,7 +362,9 @@ public struct BitbucketCloudClient: HostingProvider, CustomStringConvertible, Cu
     }
 
     public func repositoryInfo(_ repo: HostedRepository) async throws -> HostedRepositoryInfo {
-        let repository: BitbucketRepository = try await get(url(try repoPath(repo)))
+        let repository: BitbucketRepository = try await HostingCache.shared.list(cacheKey, "repository", in: repo) {
+            try await get(url(try repoPath(repo)))
+        }
         guard let defaultBranch = repository.mainbranch?.name else {
             throw HostingError.invalidResponse("a repository without a main branch")
         }
@@ -373,7 +383,9 @@ public struct BitbucketCloudClient: HostingProvider, CustomStringConvertible, Cu
 
     /// `GET /workspaces/<ws>/members`: the workspace's members, any of whom can be asked to review.
     public func collaborators(in repo: HostedRepository) async throws -> [HostedUser] {
-        let members: [BitbucketMembership] = try await list(url(["workspaces", try repoPath(repo)[1], "members"]))
+        let members: [BitbucketMembership] = try await HostingCache.shared.list(cacheKey, "collaborators", in: repo) {
+            try await list(url(["workspaces", try repoPath(repo)[1], "members"]))
+        }
         return members.compactMap { $0.user?.hosted }
     }
 
@@ -1007,8 +1019,12 @@ public struct BitbucketCloudClient: HostingProvider, CustomStringConvertible, Cu
         return uuid
     }
 
+    /// Read once for the reads of one detail load (`commentLoads`).
     private func pullRequestComments(_ number: Int, in repo: HostedRepository) async throws -> [BitbucketComment] {
-        try await list(url(try pullRequestPath(number, in: repo) + ["comments"]))
+        let path = try pullRequestPath(number, in: repo)
+        return try await memo.commentLoads.shared(url(path).path(percentEncoded: true)) { [self] in
+            try await list(url(path + ["comments"]))
+        }
     }
 
     private func postComment(_ body: String, parent: Int?, on number: Int, in repo: HostedRepository)
@@ -1255,11 +1271,13 @@ public struct BitbucketCloudClient: HostingProvider, CustomStringConvertible, Cu
     }
 
     /// The one place a request is made and the token attached, only to a URL under `apiBase`. A 401 asks the provider
-    /// for a refreshed token and retries once; a second 401 is `unauthorized`.
+    /// for a refreshed token and retries once; a second 401 is `unauthorized`. A write (any method but `GET`) drops
+    /// the running comments read of the pull request it is under once it returned.
     private func perform(_ method: String, _ url: URL, body: Data? = nil, accept: String = "application/json")
         async throws -> (Data, HTTPURLResponse)
     {
         guard isUnderAPIBase(url) else { throw HostingError.invalidResponse("a URL outside the API") }
+        defer { if method != "GET" { memo.commentLoads.forget(after: url) } }
         let token = try await self.token(nil)
         var (data, response) = try await load(method, url, body: body, accept: accept, token: token)
         if response.statusCode == 401 {

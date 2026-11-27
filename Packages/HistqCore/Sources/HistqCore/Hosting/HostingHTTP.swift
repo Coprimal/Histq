@@ -23,13 +23,26 @@ public enum HostingHTTP {
     /// `allowedPathPrefix` (a percent-encoded path such as `/gitlab/api/v4`) also refuses a same-origin redirect
     /// whose path is not under it, so a host under a relative root never sends the token elsewhere on its origin.
     /// Without it, a followed same-origin redirect gets the request's `Authorization` back on any path: pass one for
-    /// a host whose origin serves more than the API.
-    static func load(_ request: URLRequest, session: URLSession, allowedPathPrefix: String? = nil) async throws
-        -> (Data, HTTPURLResponse)
-    {
+    /// a host whose origin serves more than the API. With `cache` (an account's key), a GET that account read before
+    /// with an `ETag` sends it as `If-None-Match`, and a 304 comes back as a 200 with the body and paging headers read
+    /// then (`HostingCache`); the timing hook still sees the 304.
+    static func load(
+        _ request: URLRequest, session: URLSession, allowedPathPrefix: String? = nil, cache: HostingCacheKey? = nil
+    ) async throws -> (Data, HTTPURLResponse) {
         // Also for an injected session: every read is fresh.
         var request = request
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        let stored = cache.flatMap { HostingCache.shared.stored(for: request, of: $0) }
+        if let stored { request.setValue(stored.etag, forHTTPHeaderField: "If-None-Match") }
+        let answer = try await observed(request, session: session, allowedPathPrefix: allowedPathPrefix)
+        guard let cache else { return answer }
+        return HostingCache.shared.answer(answer, stored: stored, for: request, of: cache)
+    }
+
+    /// `send` through the timing hook, when one is set.
+    private static func observed(_ request: URLRequest, session: URLSession, allowedPathPrefix: String?) async throws
+        -> (Data, HTTPURLResponse)
+    {
         guard let observer = requestObserver, let url = request.url else {
             return try await send(request, session: session, allowedPathPrefix: allowedPathPrefix)
         }
@@ -124,17 +137,73 @@ public enum HostingHTTP {
 
     /// The `rel="next"` URL of a `Link` header (`<url>; rel="next", <url>; rel="last"`).
     static func nextLink(_ header: String?) -> URL? {
+        link(header, rel: "next")
+    }
+
+    /// The page count a `Link` header's `rel="last"` URL tells (its `page` query, a whole number above 0), when that
+    /// URL is on `origin`'s origin, as a followed `next` must be; nil otherwise. The URL itself is never loaded.
+    static func lastPage(_ header: String?, origin: URL) -> Int? {
+        guard let last = link(header, rel: "last"), isSameOrigin(last, origin),
+              let value = URLComponents(url: last, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "page" })?.value,
+              let page = Int(value), page > 0
+        else { return nil }
+        return page
+    }
+
+    /// `url` with its `page` query set to `page`, its other query values kept as encoded.
+    static func url(_ url: URL, page: Int) -> URL? {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        components.percentEncodedQueryItems = (components.percentEncodedQueryItems ?? []).filter { $0.name != "page" }
+            + [URLQueryItem(name: "page", value: String(page))]
+        return components.url
+    }
+
+    /// Requests at a time for the pages after the first of a list whose first page told the page count.
+    static let pagesInFlight = 4
+
+    /// Pages 2…`last` of the page-numbered list whose page 1 `first` asked, in page order: each URL is `first` with
+    /// only `page` changed (never a link the host sent), at most `pagesInFlight` requests at a time. Empty when `last`
+    /// is below 2.
+    static func laterPages(
+        of first: URL, through last: Int,
+        load: @escaping @Sendable (URL) async throws -> (Data, HTTPURLResponse)
+    ) async throws -> [(Data, HTTPURLResponse)] {
+        guard last >= 2 else { return [] }
+        let urls = (2...last).compactMap { url(first, page: $0) }
+        return try await withThrowingTaskGroup(of: (Int, Data, HTTPURLResponse).self) { group in
+            var answers = [(Data, HTTPURLResponse)?](repeating: nil, count: urls.count)
+            var started = 0
+            func start(_ group: inout ThrowingTaskGroup<(Int, Data, HTTPURLResponse), any Error>) {
+                let index = started
+                started += 1
+                group.addTask {
+                    let (data, response) = try await load(urls[index])
+                    return (index, data, response)
+                }
+            }
+            while started < min(pagesInFlight, urls.count) { start(&group) }
+            while let (index, data, response) = try await group.next() {
+                answers[index] = (data, response)
+                if started < urls.count { start(&group) }
+            }
+            return answers.compactMap { $0 }
+        }
+    }
+
+    /// The URL of a `Link` header's link whose `rel` names `rel`.
+    private static func link(_ header: String?, rel: String) -> URL? {
         guard let header else { return nil }
         for part in header.split(separator: ",") {
             let fields = part.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
             guard let target = fields.first, target.hasPrefix("<"), target.hasSuffix(">") else { continue }
-            let isNext = fields.dropFirst().contains { field in
+            let matches = fields.dropFirst().contains { field in
                 let pair = field.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
                 guard pair.count == 2, pair[0].lowercased() == "rel" else { return false }
                 return pair[1].trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-                    .split(separator: " ").contains("next")
+                    .split(separator: " ").contains(Substring(rel))
             }
-            if isNext { return URL(string: String(target.dropFirst().dropLast())) }
+            if matches { return URL(string: String(target.dropFirst().dropLast())) }
         }
         return nil
     }

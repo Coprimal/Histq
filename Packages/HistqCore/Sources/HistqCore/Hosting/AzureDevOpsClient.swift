@@ -43,10 +43,15 @@ public struct AzureDevOpsClient: HostingProvider, CustomStringConvertible, Custo
     private let token: TokenProvider
     private let session: URLSession
     private let memo = Memo()
+    /// The account's entries in `HostingCache` (repository-wide lists); nil keeps none.
+    private let cacheKey: HostingCacheKey?
 
-    public init(session: URLSession = HostingHTTP.session, token: @escaping TokenProvider) {
+    public init(
+        session: URLSession = HostingHTTP.session, cacheKey: HostingCacheKey? = nil, token: @escaping TokenProvider
+    ) {
         self.token = token
         self.session = session
+        self.cacheKey = cacheKey
     }
 
     public var description: String { "AzureDevOpsClient(\(Self.host))" }
@@ -56,10 +61,15 @@ public struct AzureDevOpsClient: HostingProvider, CustomStringConvertible, Custo
     /// What the client remembers between calls: the token's user's profile id (the PR lists, the vote and the
     /// comments' edit rights take it), and for each pull request it read, by repository and head commit, its number
     /// and project id (`checkRuns(for:in:)` gets a commit only, but a pull request's statuses and policies are read by
-    /// number). Shared by copies.
+    /// number). Shared by copies. `threadLoads` and `pullRequestLoads` hold the running threads and pull request
+    /// reads of each pull request, so the reads of one detail load share them (the threads once for its comments,
+    /// inline threads, their states and the history; the pull request once for itself, its reviews, history and merge
+    /// checks); a write on the pull request drops them (`perform`).
     private final class Memo: Sendable {
         let profileID = Mutex<String?>(nil)
         let pullRequestByHead = Mutex<[String: (number: Int, projectID: String?)]>([:])
+        let threadLoads = InFlightLoads<[AzureDevOpsThread]>()
+        let pullRequestLoads = InFlightLoads<AzureDevOpsPullRequest>()
     }
 
     // MARK: - Remote URLs
@@ -299,7 +309,7 @@ public struct AzureDevOpsClient: HostingProvider, CustomStringConvertible, Custo
     /// `GET {R}/pullrequests/<n>`, then the merge strategy policies on its target branch as its
     /// `allowedMergeMethods` (nil when none applies or they cannot be read; Azure has no default strategy).
     public func pullRequest(_ number: Int, in repo: HostedRepository) async throws -> HostedPullRequest {
-        let pr: AzureDevOpsPullRequest = try await get(url(try pullRequestPath(number, in: repo)))
+        let pr = try await sharedPullRequest(number, in: repo)
         var pull = pullRequest(pr, in: repo)
         pull.allowedMergeMethods = Self.mergeMethods(await allowedStrategies(for: pr, in: repo))
         return pull
@@ -344,8 +354,15 @@ public struct AzureDevOpsClient: HostingProvider, CustomStringConvertible, Custo
     /// reviewed: `PENDING` (the pull request also lists them in `requestedReviewers`), a declined one is left out. Each
     /// keeps its raw `vote` and `isRequired`. Ids are synthetic, keyed by the GUID. Azure gives no date.
     public func reviews(of number: Int, in repo: HostedRepository) async throws -> [HostedReview] {
-        let pr: AzureDevOpsPullRequest = try await get(url(try pullRequestPath(number, in: repo)))
-        return Self.reviews(pr)
+        Self.reviews(try await sharedPullRequest(number, in: repo))
+    }
+
+    /// `GET {PR}`, read once for the reads of one detail load (`pullRequestLoads`).
+    private func sharedPullRequest(_ number: Int, in repo: HostedRepository) async throws -> AzureDevOpsPullRequest {
+        let target = url(try pullRequestPath(number, in: repo))
+        return try await memo.pullRequestLoads.shared(target.path(percentEncoded: true)) { [self] in
+            try await get(target)
+        }
     }
 
     /// The comments of every thread on a file (a `threadContext` with a path), roots and replies, each reply pointing
@@ -563,7 +580,9 @@ public struct AzureDevOpsClient: HostingProvider, CustomStringConvertible, Custo
 
     /// `GET {R}`: its `defaultBranch` without `refs/heads/`.
     public func repositoryInfo(_ repo: HostedRepository) async throws -> HostedRepositoryInfo {
-        let repository: AzureDevOpsRepository = try await get(url(try repoPath(repo)))
+        let repository: AzureDevOpsRepository = try await HostingCache.shared.list(cacheKey, "repository", in: repo) {
+            try await get(url(try repoPath(repo)))
+        }
         guard let name = Self.branchName(repository.defaultBranch), !name.isEmpty else {
             throw HostingError.invalidResponse("a repository without a default branch")
         }
@@ -584,22 +603,24 @@ public struct AzureDevOpsClient: HostingProvider, CustomStringConvertible, Custo
     /// The members of the project's default team, any of whom can be asked to review:
     /// `GET /<org>/_apis/projects/<project>` for its id and `defaultTeam`, then
     /// `GET /<org>/_apis/projects/<projectId>/teams/<teamId>/members` (`$top`/`$skip`, at most `maxPages` pages), each
-    /// identity once. Any error is no one.
+    /// identity once. Any error is no one (and not kept in `HostingCache`).
     public func collaborators(in repo: HostedRepository) async throws -> [HostedUser] {
         do {
-            let path = try repoPath(repo)
-            let project: AzureDevOpsTeamProject = try await get(url([path[0], "_apis", "projects", path[1]]))
-            guard let projectID = project.id, let teamID = project.defaultTeam?.id, !projectID.isEmpty,
-                !teamID.isEmpty
-            else { return [] }
-            let members: [AzureDevOpsTeamMember] = try await pagedList(
-                [path[0], "_apis", "projects", projectID, "teams", teamID, "members"], query: [])
-            var seen: Set<String> = []
-            return members.compactMap { member in
-                guard let identity = member.identity, let id = identity.id?.lowercased(), !id.isEmpty,
-                    seen.insert(id).inserted
-                else { return nil }
-                return identity.hosted
+            return try await HostingCache.shared.list(cacheKey, "collaborators", in: repo) {
+                let path = try repoPath(repo)
+                let project: AzureDevOpsTeamProject = try await get(url([path[0], "_apis", "projects", path[1]]))
+                guard let projectID = project.id, let teamID = project.defaultTeam?.id, !projectID.isEmpty,
+                    !teamID.isEmpty
+                else { return [] }
+                let members: [AzureDevOpsTeamMember] = try await pagedList(
+                    [path[0], "_apis", "projects", projectID, "teams", teamID, "members"], query: [])
+                var seen: Set<String> = []
+                return members.compactMap { member in
+                    guard let identity = member.identity, let id = identity.id?.lowercased(), !id.isEmpty,
+                        seen.insert(id).inserted
+                    else { return nil }
+                    return identity.hosted
+                }
             }
         } catch {
             return []
@@ -1064,10 +1085,9 @@ public struct AzureDevOpsClient: HostingProvider, CustomStringConvertible, Custo
     /// `createdBy` at its `creationDate` (`GET {PR}`), mapped by `events(_:pullRequest:)`.
     public func timelineEvents(of item: HostedItem, in repo: HostedRepository) async throws -> [HostedTimelineEvent] {
         guard case .pullRequest(let number) = item else { throw Self.noIssues }
-        let path = try pullRequestPath(number, in: repo)
-        async let pr: AzureDevOpsPullRequest = get(url(path))
-        async let threads: AzureDevOpsList<AzureDevOpsThread> = get(url(path + ["threads"]))
-        return Self.events(try await threads.value ?? [], pullRequest: try await pr)
+        async let pr = sharedPullRequest(number, in: repo)
+        async let threads = rawThreads(of: number, in: repo)
+        return Self.events(try await threads, pullRequest: try await pr)
     }
 
     /// One entry per system thread that is not deleted, from its first system comment (else its first comment), by
@@ -1175,7 +1195,7 @@ public struct AzureDevOpsClient: HostingProvider, CustomStringConvertible, Custo
     /// `PENDING` (blocking), `notApplicable` `SKIPPED`; then "Conflicts" (failed, blocking) when the pull request's
     /// `mergeStatus` is `conflicts`.
     public func mergeChecks(of number: Int, in repo: HostedRepository) async throws -> [HostedMergeCheck] {
-        let pr: AzureDevOpsPullRequest = try await get(url(try pullRequestPath(number, in: repo)))
+        let pr = try await sharedPullRequest(number, in: repo)
         let evaluations = await policyEvaluations(of: number, projectID: pr.repository?.project?.id, in: repo)
         var checks = evaluations.compactMap { evaluation -> HostedMergeCheck? in
             guard let configuration = evaluation.configuration, configuration.isEnabled != false,
@@ -1472,9 +1492,16 @@ public struct AzureDevOpsClient: HostingProvider, CustomStringConvertible, Custo
     }
 
     private func threads(of number: Int, in repo: HostedRepository) async throws -> [CommentThread] {
-        let threads: AzureDevOpsList<AzureDevOpsThread> = try await get(
-            url(try pullRequestPath(number, in: repo) + ["threads"]))
-        return Self.threads(threads.value ?? [])
+        Self.threads(try await rawThreads(of: number, in: repo))
+    }
+
+    /// `GET {PR}/threads`, system threads included, read once for the reads of one detail load (`threadLoads`).
+    private func rawThreads(of number: Int, in repo: HostedRepository) async throws -> [AzureDevOpsThread] {
+        let path = try pullRequestPath(number, in: repo)
+        return try await memo.threadLoads.shared(url(path).path(percentEncoded: true)) { [self] in
+            let threads: AzureDevOpsList<AzureDevOpsThread> = try await get(url(path + ["threads"]))
+            return threads.value ?? []
+        }
     }
 
     /// The comment threads of a pull request, oldest root first. Left out: deleted threads and comments, system threads
@@ -1691,10 +1718,18 @@ public struct AzureDevOpsClient: HostingProvider, CustomStringConvertible, Custo
     }
 
     /// The one place a request is made and the token attached, only to an https URL `allowedPrefix(of:)` accepts. A
-    /// 401 asks the provider for a refreshed token and retries once; a second 401 is `unauthorized`.
+    /// 401 asks the provider for a refreshed token and retries once; a second 401 is `unauthorized`. A write (any
+    /// method but `GET`) drops the running threads and pull request reads of the pull request it is under once it
+    /// returned.
     private func perform(_ method: String, _ url: URL, body: Data? = nil) async throws -> (Data, HTTPURLResponse) {
         guard let prefix = Self.allowedPrefix(of: url) else {
             throw HostingError.invalidResponse("a URL outside the API")
+        }
+        defer {
+            if method != "GET" {
+                memo.threadLoads.forget(after: url)
+                memo.pullRequestLoads.forget(after: url)
+            }
         }
         let token = try await self.token(nil)
         var (data, response) = try await load(method, url, body: body, token: token, prefix: prefix)

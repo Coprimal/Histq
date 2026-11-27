@@ -77,9 +77,14 @@ public struct GitHubClient: HostingProvider, CustomStringConvertible, CustomDebu
     public var maxPages = 10
     private let token: String?
     private let session: URLSession
+    /// The account's entries in `HostingCache` (ETags, repository-wide lists); nil keeps none.
+    private let cacheKey: HostingCacheKey?
 
     /// `token` nil reads public data only. Throws `HostingError.invalidHost` or `.invalidToken`.
-    public init(host: String = "github.com", token: String?, session: URLSession = HostingHTTP.session) throws {
+    public init(
+        host: String = "github.com", token: String?, session: URLSession = HostingHTTP.session,
+        cacheKey: HostingCacheKey? = nil
+    ) throws {
         guard let host = HostingHTTP.validatedHost(host), let apiBase = Self.apiBase(forHost: host) else {
             throw HostingError.invalidHost(host)
         }
@@ -88,6 +93,7 @@ public struct GitHubClient: HostingProvider, CustomStringConvertible, CustomDebu
         self.apiBase = apiBase
         self.token = token
         self.session = session
+        self.cacheKey = cacheKey
     }
 
     public var description: String { "GitHubClient(\(host), token: \(token == nil ? "none" : "set"))" }
@@ -495,19 +501,25 @@ public struct GitHubClient: HostingProvider, CustomStringConvertible, CustomDebu
     }
 
     public func repositoryInfo(_ repo: HostedRepository) async throws -> HostedRepositoryInfo {
-        try await get(url(try repoPath(repo)))
+        try await HostingCache.shared.list(cacheKey, "repository", in: repo) { try await get(url(try repoPath(repo))) }
     }
 
     public func labels(in repo: HostedRepository) async throws -> [HostedLabel] {
-        try await list(url(try repoPath(repo) + ["labels"]))
+        try await HostingCache.shared.list(cacheKey, "labels", in: repo) {
+            try await list(url(try repoPath(repo) + ["labels"]))
+        }
     }
 
     public func assignableUsers(in repo: HostedRepository) async throws -> [HostedUser] {
-        try await list(url(try repoPath(repo) + ["assignees"]))
+        try await HostingCache.shared.list(cacheKey, "assignableUsers", in: repo) {
+            try await list(url(try repoPath(repo) + ["assignees"]))
+        }
     }
 
     public func collaborators(in repo: HostedRepository) async throws -> [HostedUser] {
-        try await list(url(try repoPath(repo) + ["collaborators"]))
+        try await HostingCache.shared.list(cacheKey, "collaborators", in: repo) {
+            try await list(url(try repoPath(repo) + ["collaborators"]))
+        }
     }
 
     public func createPullRequest(_ pullRequest: NewPullRequest, in repo: HostedRepository) async throws
@@ -527,12 +539,15 @@ public struct GitHubClient: HostingProvider, CustomStringConvertible, CustomDebu
             body: ["reviewers": users.map { $0.reviewerID ?? $0.login }])
     }
 
+    /// An unknown name makes a new label: the repository's labels are read again.
     public func addLabels(_ names: [String], to item: HostedItem, in repo: HostedRepository) async throws {
+        defer { HostingCache.shared.forget(["labels"], of: cacheKey, in: repo) }
         let _: [HostedLabel] = try await send(
             "POST", url(try repoPath(repo) + ["issues", String(item.number), "labels"]), body: ["labels": names])
     }
 
     public func addAssignees(_ users: [HostedUser], to item: HostedItem, in repo: HostedRepository) async throws {
+        defer { HostingCache.shared.forget(["assignableUsers", "collaborators"], of: cacheKey, in: repo) }
         struct Result: Decodable { var number: Int }
         let _: Result = try await send(
             "POST", url(try repoPath(repo) + ["issues", String(item.number), "assignees"]),
@@ -1682,21 +1697,33 @@ public struct GitHubClient: HostingProvider, CustomStringConvertible, CustomDebu
     }
 
     /// Follows `Link: rel="next"` from `first` (with `per_page=100`), up to `maxPages` pages. A next URL on
-    /// another origin than `apiBase` throws: following it would send the token there.
+    /// another origin than `apiBase` throws: following it would send the token there. When page 1's `rel="last"`
+    /// tells the page count, pages 2… come at most 4 at a time (`HostingHTTP.laterPages`), then any `next` serially.
     private func paginated<Page: Decodable, Item>(_ first: URL, items: (Page) -> [Item]) async throws -> [Item] {
         var components = URLComponents(url: first, resolvingAgainstBaseURL: false)!
         components.queryItems = (components.queryItems ?? []) + [URLQueryItem(name: "per_page", value: "100")]
         var next: URL? = components.url!
         var result: [Item] = []
         var pages = 0
-        while let url = next, pages < maxPages {
-            let (data, response) = try await perform(request("GET", url))
+        func add(_ data: Data, _ response: HTTPURLResponse) throws {
             let page: Page = try HostingHTTP.decode(data)
             result += items(page)
             pages += 1
             next = HostingHTTP.nextLink(response.value(forHTTPHeaderField: "Link"))
             if let next, !HostingHTTP.isSameOrigin(next, apiBase) {
                 throw HostingError.invalidResponse("a next-page link to another host")
+            }
+        }
+        while let url = next, pages < maxPages {
+            let (data, response) = try await perform(request("GET", url))
+            try add(data, response)
+            guard pages == 1, next != nil,
+                  let last = HostingHTTP.lastPage(response.value(forHTTPHeaderField: "Link"), origin: apiBase)
+            else { continue }
+            for (data, response) in try await HostingHTTP.laterPages(of: url, through: min(last, maxPages), load: {
+                try await perform(request("GET", $0))
+            }) {
+                try add(data, response)
             }
         }
         return result
@@ -1716,7 +1743,8 @@ public struct GitHubClient: HostingProvider, CustomStringConvertible, CustomDebu
     private func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         // Enterprise serves its web pages on the API's origin: a redirect keeps the token only under `/api`.
         let prefix = apiBase.path(percentEncoded: true).hasPrefix("/api/") ? "/api" : nil
-        let (data, response) = try await HostingHTTP.load(request, session: session, allowedPathPrefix: prefix)
+        let (data, response) = try await HostingHTTP.load(
+            request, session: session, allowedPathPrefix: prefix, cache: cacheKey)
         guard (200..<300).contains(response.statusCode) else { throw HostingHTTP.error(for: response, data: data) }
         return (data, response)
     }
