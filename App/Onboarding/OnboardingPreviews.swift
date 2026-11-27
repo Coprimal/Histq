@@ -242,6 +242,8 @@ final class GraphPreviewView: NSView {
     private func makeCells(_ sample: Sample) -> RowCells {
         let row = RowCells()
         for cell in row.all { addSubview(cell) }
+        // The sample has no tooltips, even on a cut text.
+        for text in [row.message, row.author, row.date] { text.showsToolTip = false }
         row.message.text = sample.commit.subject
         row.message.tone = .primary
         row.author.text = sample.commit.authorName
@@ -295,8 +297,6 @@ final class GraphPreviewView: NSView {
                 cell.isHidden = columnWidth == 0
                 x += columnWidth
             }
-            // A cut text sets its tooltip on each resize: the sample has none.
-            for text in [row.message, row.author, row.date] { text.toolTip = nil }
         }
     }
 

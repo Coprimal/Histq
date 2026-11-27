@@ -162,6 +162,8 @@ struct GraphView: NSViewRepresentable {
     /// The worktrees reaching each commit (`RepoSession.worktreeMap`): one worktree is lit at a time (this one, or the
     /// one of the selected rows), every other worktree's commits fade with their lines and WIP rows.
     var worktreeMap = WorktreeMap()
+    /// The commits HEAD reaches (`RepoSession.headReach`): a Shift click on the checked-out branch keeps them.
+    var headReach = HeadReachMap()
     /// The rows the graph search dims (`GraphSearch.dimming`).
     var dimming = GraphDimming()
     /// New with each move to a search match: the selected row is centred when it is off screen.
@@ -520,6 +522,7 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     private var badges: [String: [RefBadge]] = [:]
     private var branchMap = BranchMap()
     private var worktreeMap = WorktreeMap()
+    private var headReach = HeadReachMap()
     /// The other worktree whose rows show unfaded (one `WorktreeMap` bit): the selected rows'; 0 for this one's.
     private var litWorktree: UInt64 = 0
     /// The lit worktree's `WorktreeMap` bit.
@@ -583,6 +586,8 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     private var pressRow: (row: Int, stack: Int, selection: IndexSet, modifiers: NSEvent.ModifierFlags)?
     /// While a Shift press (without Command) is tracked: the row under it and the table's selection when it began.
     private var shiftPress: (row: Int, selection: IndexSet)?
+    /// DEBUG `-HistqShiftNoReach YES`: a Shift click walks the range as before HEAD's reach is ready.
+    private let debugNoReach = AppState.launchFlag("-HistqShiftNoReach") == "YES"
     #if DEBUG || HISTQ_PERF
     /// The `row(of:)` calls that missed the log's index and searched the commits (`restore-scroll … misses=<n>`).
     private var rowMisses = 0
@@ -798,7 +803,8 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     /// DEBUG `-HistqShiftWalk <n>,<row>` (timing of a Shift click's range): once the whole log is laid out, proposes
     /// the range from the selected row to `row` n times, 100 ms apart, through the table's own delegate call
     /// (`selectionIndexesForProposedSelection`, which logs `shift-range`), as a Shift press on `row` would, without
-    /// selecting it. Then `walk done`. Once per launch.
+    /// selecting it. Then `walk done`. Once per launch. With `-HistqShiftNoReach YES` each walks the range as before
+    /// HEAD's reach is ready.
     private func debugShiftWalk(_ request: String) {
         let parts = request.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
         guard !Self.didShiftWalk, parts.count == 2, parts[0] > 0 else { return }
@@ -959,6 +965,7 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             reloadVisible = true
         }
         if view.branchMap.generation != branchMap.generation { branchMap = view.branchMap }
+        if view.headReach.generation != headReach.generation { headReach = view.headReach }
         if view.worktreeMap.generation != worktreeMap.generation {
             // Other worktrees, other bits: `refreshWorktreeFade` lights the selected rows' again.
             if view.worktreeMap.paths != worktreeMap.paths { litWorktree = 0 }
@@ -2034,11 +2041,18 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     /// A Shift click on the checked-out branch (a commit HEAD reaches, or the WIP row) selects only that branch's
     /// commits of the range: the commits of other branches between, by date, and the other synthetic rows are left
     /// out. Only when the rows selected before the click are that branch's too; else, for a Shift click elsewhere, or
-    /// with the keys, the table's range stays.
+    /// with the keys, the table's range stays. The commits come from HEAD's reach in the log (`headReach`); until it is
+    /// ready for this log and HEAD, from a walk down to the lowest commit of the range.
     private func headRange(_ proposed: IndexSet) -> IndexSet {
         guard let shiftPress, let head = refs?.head.commit, let headIndex = log.commitIndex[head] else { return proposed }
         let start = DispatchTime.now().uptimeNanoseconds
-        defer { UITiming.shiftRange(since: start) }
+        let reach = headReach.isFor(log, head: head) && !debugNoReach ? headReach.reach : nil
+        var walked = start
+        var result = proposed
+        defer {
+            UITiming.shiftRange(since: start, bitset: reach != nil, walked: walked,
+                                filtered: DispatchTime.now().uptimeNanoseconds, in: proposed.count, out: result.count)
+        }
         // The lowest commit of the range bounds the walk: commits are in log order, children first.
         var lowest = headIndex
         for row in proposed.union(shiftPress.selection).reversed() {
@@ -2047,22 +2061,69 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
                 break
             }
         }
-        var reached = [Bool](repeating: false, count: lowest - headIndex + 1)
-        reached[0] = true
-        for index in headIndex...lowest where reached[index - headIndex] {
-            for parent in log.commits[index].parents {
-                if let at = log.commitIndex[parent], at > index, at <= lowest { reached[at - headIndex] = true }
+        let reached: (Int) -> Bool
+        if let reach {
+            reached = reach.contains
+        } else {
+            var walk = [Bool](repeating: false, count: lowest - headIndex + 1)
+            walk[0] = true
+            for index in headIndex...lowest where walk[index - headIndex] {
+                for parent in log.commits[index].parents {
+                    if let at = log.commitIndex[parent], at > index, at <= lowest { walk[at - headIndex] = true }
+                }
             }
+            reached = { walk[$0 - headIndex] }
         }
+        walked = DispatchTime.now().uptimeNanoseconds
         func isOnHead(_ row: Int) -> Bool {
             switch log.entry(at: row) {
-            case .commit(let index): index >= headIndex && index <= lowest && reached[index - headIndex]
+            case .commit(let index): index >= headIndex && index <= lowest && reached(index)
             case .synthetic(let synthetic, _): synthetic.kind == .wip
             case nil: false
             }
         }
         guard isOnHead(shiftPress.row), shiftPress.selection.allSatisfy(isOnHead) else { return proposed }
-        return proposed.filteredIndexSet(includeInteger: isOnHead)
+        if let reach {
+            // The rows come from the reached commits of the range's commit span only.
+            var topmost = headIndex
+            for row in proposed {
+                if case .commit(let index) = log.entry(at: row) {
+                    topmost = min(max(index, headIndex), lowest)
+                    break
+                }
+            }
+            result = headRows(reach, from: topmost, to: lowest).intersection(proposed)
+        } else {
+            result = proposed.filteredIndexSet(includeInteger: isOnHead)
+        }
+        return result
+    }
+
+    /// The table rows of the commits `reach` has from `commits[first]` to `commits[last]`, and the WIP row: each run of
+    /// reached commits is one row range, split where a stash or worktree row sits between two of its commits.
+    private func headRows(_ reach: HeadReach, from first: Int, to last: Int) -> IndexSet {
+        var rows = IndexSet()
+        if let wip = log.row(where: { $0.kind == .wip }) { rows.insert(wip) }
+        let top = log.syntheticRows.count
+        // The hung rows above the commits passed so far (`log.hung` is top first).
+        var hung = 0
+        func rowOf(_ index: Int) -> Int {
+            while hung < log.hung.count, log.hung[hung].above <= index { hung += 1 }
+            return top + index + hung
+        }
+        for run in reach.runs(in: first..<last + 1) {
+            var lower = run.lowerBound
+            var lowerRow = rowOf(lower)
+            // A hung row above a commit of the run (not its first) splits it there.
+            while hung < log.hung.count, log.hung[hung].above < run.upperBound {
+                let above = log.hung[hung].above
+                rows.insert(integersIn: lowerRow..<lowerRow + above - lower)
+                lower = above
+                lowerRow = rowOf(lower)
+            }
+            rows.insert(integersIn: lowerRow..<lowerRow + run.upperBound - lower)
+        }
+        return rows
     }
 
     @objc private func scrolled(_ notification: Notification) {

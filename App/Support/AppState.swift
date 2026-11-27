@@ -557,11 +557,20 @@ enum UITiming {
         record("menu-built", "\(kind) " + ms(since: start))
         #endif
     }
-    /// A Shift click's range was filtered to the checked-out branch (`headRange`): `shift-range <ms>`.
-    static func shiftRange(since start: UInt64) {
+    /// A Shift click's range was filtered to the checked-out branch (`headRange`): `shift-range <ms> bitset=<1|0>
+    /// walk=<ms> filter=<ms> in=<rows> out=<rows>`: whether HEAD's reach was ready (else the range's walk ran), the
+    /// time to bound the range and walk it (no walk with the reach), then to check the rows and keep HEAD's, and the
+    /// rows proposed and kept.
+    static func shiftRange(since start: UInt64, bitset: Bool, walked: UInt64, filtered: UInt64, in proposed: Int,
+                           out kept: Int) {
         #if DEBUG || HISTQ_PERF
-        record("shift-range", ms(since: start))
+        record("shift-range", ms(since: start) + " bitset=\(bitset ? 1 : 0) walk=" + span(start, walked)
+            + " filter=" + span(walked, filtered) + " in=\(proposed) out=\(kept)")
         #endif
+    }
+    /// HEAD's reach in a log snapshot was computed off the main actor (`HeadReach`): `head-reach <commits> <ms>`.
+    static func headReach(count: Int, ms: Double) {
+        record("head-reach", "\(count) " + String(format: "%.1f", ms))
     }
     /// The graph kept its scroll anchor across a reload: `restore-scroll <ms> misses=<n>`, `n` the `row(of:)` calls
     /// that missed the log's index and searched the commits.
@@ -570,8 +579,8 @@ enum UITiming {
         record("restore-scroll", ms(since: start) + " misses=\(misses)")
         #endif
     }
-    /// The main actor's part of the find bar's index (the commits' copy): `find-index <ms>`. The build off the main
-    /// actor logs `find-index-build <commits> <ms>`.
+    /// The main actor's part of the find bar's index (the snapshot's key, the build's start): `find-index <ms>`. The
+    /// build off the main actor (the commits' list and the index) logs `find-index-build <commits> <ms>`.
     static func findIndex(since start: UInt64) {
         #if DEBUG || HISTQ_PERF
         record("find-index", ms(since: start))
@@ -765,6 +774,11 @@ enum UITiming {
     /// A `Write`'s case name (`stashPush` of `stashPush(…)`).
     private static func kind(of write: Any) -> String {
         String(String(describing: write).prefix { $0 != "(" })
+    }
+
+    /// The ms from `start` to `end` (uptime nanoseconds), for a timing line.
+    private static func span(_ start: UInt64, _ end: UInt64) -> String {
+        String(format: "%.1f", Double(end &- start) / 1_000_000)
     }
 
     /// The ms since `start` (uptime nanoseconds), for a timing line.

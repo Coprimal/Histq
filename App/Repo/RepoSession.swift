@@ -214,6 +214,21 @@ struct WorktreeMap: Sendable {
     }
 }
 
+/// The commits HEAD reaches in a log snapshot (`HeadReach`): a Shift click on the checked-out branch keeps them.
+/// `logGeneration`, `head` and the reach's count tell the snapshot and HEAD it was computed for; `generation` is new for
+/// each computed map.
+struct HeadReachMap: Sendable {
+    var reach = HeadReach()
+    var head: String?
+    var logGeneration = -1
+    var generation = 0
+
+    /// Whether this map was computed for `log` and `head`.
+    func isFor(_ log: LogSnapshot, head: String?) -> Bool {
+        logGeneration == log.generation && reach.count == log.commits.count && self.head == head
+    }
+}
+
 /// A commit or a stash as the detail panel shows it: its message, people, dates, parents and changed files (against
 /// its first parent; a stash adds the untracked files it saved).
 struct CommitDetail: Sendable {
@@ -925,6 +940,7 @@ final class RepoSession: Identifiable {
     private(set) var log: Loadable<LogSnapshot> = .idle {
         didSet {
             graphSearch.logDidChange()
+            firstParentLineCache = nil
             #if DEBUG || HISTQ_PERF
             if let snapshot = log.value { Self.checkIndex(snapshot, refs: refs.value) }
             #endif
@@ -932,6 +948,9 @@ final class RepoSession: Identifiable {
     }
     /// The graph's ⌘F search (`GraphSearch`): searched again with every new log snapshot.
     let graphSearch = GraphSearch()
+    /// HEAD's first-parent line in `log`, walked as deep as the menus asked so far (`firstParentLine(past:toMerge:)`);
+    /// dropped with each log snapshot.
+    @ObservationIgnored private var firstParentLineCache: FirstParentLine?
     /// The open diff's first table and the open blame's table, set by their views: the keyboard goes to them when the
     /// tab shows (`WindowModel.focusShownTab`).
     @ObservationIgnored weak var diffTable: NSView?
@@ -941,6 +960,8 @@ final class RepoSession: Identifiable {
     /// The commits of `log` on another worktree's branch only, computed off the main actor with `branchMap` and when
     /// the worktrees change.
     private(set) var worktreeMap = WorktreeMap()
+    /// The commits HEAD reaches in `log`, computed off the main actor for each log snapshot and HEAD.
+    private(set) var headReach = HeadReachMap()
     /// The merge, rebase, cherry-pick or revert in progress (the operation banner), read with every status read; nil
     /// until the first one.
     private(set) var repoState: RepoState?
@@ -1151,6 +1172,8 @@ final class RepoSession: Identifiable {
     @ObservationIgnored private var logTask: Task<Void, Never>?
     @ObservationIgnored private var branchMapTask: Task<Void, Never>?
     @ObservationIgnored private var worktreeMapTask: Task<Void, Never>?
+    /// The run of `updateHeadReach` in flight, with the log generation, commit count and HEAD it is for.
+    @ObservationIgnored private var headReachTask: (task: Task<Void, Never>, key: HeadReachKey)?
     /// The refs moved since `branchMap` was last computed: the log reload that follows maps them, or its failure does.
     @ObservationIgnored private var branchMapRefsStale = false
     /// The last load's `LogSnapshot.generation`.
@@ -1489,6 +1512,7 @@ final class RepoSession: Identifiable {
         logTask?.cancel()
         branchMapTask?.cancel()
         worktreeMapTask?.cancel()
+        headReachTask?.task.cancel()
         worktreeTask?.cancel()
         submoduleTask?.cancel()
         setUpTask?.cancel()
@@ -1507,6 +1531,7 @@ final class RepoSession: Identifiable {
         logTask?.cancel()
         branchMapTask?.cancel()
         worktreeMapTask?.cancel()
+        headReachTask?.task.cancel()
         worktreeTask?.cancel()
         submoduleTask?.cancel()
         setUpTask?.cancel()
@@ -2271,9 +2296,14 @@ final class RepoSession: Identifiable {
             pruneView(newRefs)
             let filter = visibility
             updateVisibility()
-            // Moved refs reload the log (every caller), whose completion maps them; else after the filter: the branch
-            // map attributes commits to the shown refs only.
-            if moved { branchMapRefsStale = true } else if changed || filter != visibility { updateBranchMap() }
+            // Moved refs reload the log (every caller), whose completion maps them (HEAD's reach is computed for the
+            // loaded log meanwhile); else after the filter: the branch map attributes commits to the shown refs only.
+            if moved {
+                branchMapRefsStale = true
+                updateHeadReach()
+            } else if changed || filter != visibility {
+                updateBranchMap()
+            }
         }
         dropVanishedSelection()
         return moved || syntheticRowsChanged
@@ -3104,6 +3134,7 @@ final class RepoSession: Identifiable {
     /// both are read.
     private func updateBranchMap() {
         updateWorktreeMap()
+        updateHeadReach()
         guard let log = log.value, let refs = visibleRefs else { return }
         branchMapRefsStale = false
         branchMapTask?.cancel()
@@ -3144,6 +3175,47 @@ final class RepoSession: Identifiable {
                 logGeneration: log.generation, generation: worktreeMap.generation &+ 1)
             worktreeMapTask = nil
         }
+    }
+
+    private struct HeadReachKey: Equatable {
+        let logGeneration: Int
+        let count: Int
+        let head: String?
+    }
+
+    /// Computes `headReach` for the log and HEAD now, off the main actor, unless it (or the run in flight) is for them
+    /// already; a newer run cancels this one.
+    private func updateHeadReach() {
+        guard let log = log.value else { return }
+        let head = refs.value?.head.commit
+        let key = HeadReachKey(logGeneration: log.generation, count: log.commits.count, head: head)
+        if headReach.isFor(log, head: head) {
+            // The map is current: a run for another HEAD would only replace it with a stale one.
+            if headReachTask?.key != key {
+                headReachTask?.task.cancel()
+                headReachTask = nil
+            }
+            return
+        }
+        guard headReachTask?.key != key else { return }
+        headReachTask?.task.cancel()
+        let task = Task { [weak self] in
+            let (reach, ms) = await Self.headReach(log, head: head)
+            guard !Task.isCancelled, let self else { return }
+            headReach = HeadReachMap(
+                reach: reach, head: head, logGeneration: log.generation, generation: headReach.generation &+ 1)
+            headReachTask = nil
+            UITiming.headReach(count: reach.count, ms: ms)
+        }
+        headReachTask = (task, key)
+    }
+
+    /// `HeadReach` of `head` in `log`, with how long it took (ms).
+    @concurrent
+    private nonisolated static func headReach(_ log: LogSnapshot, head: String?) async -> (HeadReach, Double) {
+        let start = DispatchTime.now().uptimeNanoseconds
+        let reach = HeadReach(commits: log.commits, index: log.commitIndex, head: head)
+        return (reach, Double(DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000)
     }
 
     @concurrent
@@ -5250,27 +5322,22 @@ final class RepoSession: Identifiable {
         run(.redo, title: availability.toolTip, key: .redo)
     }
 
-    /// HEAD and its first parents down to the first merge (excluded), newest first, from the loaded log: the commits
-    /// an interactive rebase can start at or squash (`RebaseTodo` refuses merges in the range).
-    private func rebaseLine() -> (line: [String], pastMerge: Set<String>) {
-        guard let head = refs.value?.head.commit, let commits = log.value?.commits else { return ([], []) }
-        let byHash = Dictionary(commits.map { ($0.hash, $0) }, uniquingKeysWith: { first, _ in first })
-        var line: [String] = []
-        var pastMerge = Set<String>()
-        var next: String? = head
-        while let hash = next, let commit = byHash[hash] {
-            if commit.isMerge || !pastMerge.isEmpty { pastMerge.insert(hash) } else { line.append(hash) }
-            next = commit.parents.first
-        }
-        return (line, pastMerge)
+    /// HEAD's first-parent line in the loaded log (`FirstParentLine`), walked on past `commits[index]` (only to the
+    /// first merge with `toMerge`): the commits an interactive rebase can start at or squash (`RebaseTodo` refuses
+    /// merges in the range). Kept per log snapshot and HEAD, so the questions of one menu walk it once.
+    private func firstParentLine(past index: Int, toMerge: Bool = false) -> FirstParentLine? {
+        guard let head = refs.value?.head.commit, let log = log.value else { return nil }
+        if firstParentLineCache?.head != head { firstParentLineCache = FirstParentLine(head: head) }
+        firstParentLineCache?.walk(past: index, toMerge: toMerge, commits: log.commits, commitIndex: log.commitIndex)
+        return firstParentLineCache
     }
 
     /// Why "Interactive Rebase from Here" cannot start at `commit` (its menu item's tooltip); nil when it can.
     func rebaseUnavailableReason(from commit: String) -> String? {
         if repoState?.isOperationInProgress == true { return UndoError.operationInProgress.message }
-        let (line, pastMerge) = rebaseLine()
-        if line.contains(commit) { return nil }
-        if pastMerge.contains(commit) { return "A merge lies between this commit and HEAD; an interactive rebase would flatten it." }
+        let place = log.value?.commitIndex[commit].flatMap { firstParentLine(past: $0)?.place(of: $0) }
+        if case .line? = place { return nil }
+        if place == .pastMerge { return "A merge lies between this commit and HEAD; an interactive rebase would flatten it." }
         return "This commit is not on the current branch."
     }
 
@@ -5282,8 +5349,10 @@ final class RepoSession: Identifiable {
         }
         guard selected.count >= 2 else { return (selected, RebaseTodoError.selectionTooSmall.message) }
         if repoState?.isOperationInProgress == true { return (selected, UndoError.operationInProgress.message) }
-        let line = rebaseLine().line
-        let positions = selected.compactMap { line.firstIndex(of: $0) }
+        let commitIndex = log.value?.commitIndex ?? [:]
+        let indices = selected.compactMap { commitIndex[$0] }
+        let line = indices.max().flatMap { firstParentLine(past: $0, toMerge: true) }
+        let positions = indices.compactMap { line?.linePosition(of: $0) }
         guard positions.count == selected.count, let low = positions.min(), let high = positions.max(),
               high - low + 1 == selected.count
         else { return (selected, RebaseTodoError.nonContiguousSelection.message) }
