@@ -280,28 +280,23 @@ public struct BitbucketDCClient: HostingProvider, CustomStringConvertible, Custo
 
     /// The comments of every inline thread (a root with an anchor path), roots and replies, each reply pointing at
     /// its thread's root. The side comes from the anchor: `fileType` `FROM` or `lineType` `REMOVED` is `LEFT`, else
-    /// `RIGHT`; an orphaned anchor (the line left the diff) has no current `line`. The diff hunk is cut from the file's
-    /// current patch (`GitLabClient.hunk`), nil when the line is not in it.
+    /// `RIGHT`; an orphaned anchor (the line left the diff) has no current `line`. No diff hunk (no diff is read
+    /// here): the caller cuts it from the file's current patch (`GitLabClient.hunk`) once it has the files.
     public func reviewComments(of number: Int, in repo: HostedRepository) async throws -> [HostedReviewComment] {
         let threads = try await threads(of: number, in: repo).filter(\.isInline)
         guard !threads.isEmpty else { return [] }
-        let files = (try? await pullRequestFiles(number, in: repo)) ?? []
-        let patches = Dictionary(
-            files.compactMap { file in file.patch.map { (file.filename, $0) } }, uniquingKeysWith: { a, _ in a })
         return threads.flatMap { thread in
             let anchor = thread.anchor
             let path = anchor?.path ?? ""
             let side = anchor?.fileType == "FROM" || anchor?.lineType == "REMOVED" ? "LEFT" : "RIGHT"
             let line = anchor?.line.flatMap { $0 > 0 ? $0 : nil }
             let current = anchor?.orphaned != true
-            let hunk = current
-                ? line.flatMap { line in patches[path].flatMap { GitLabClient.hunk($0, side: side, line: line) } } : nil
             return thread.comments.map { entry in
                 let comment = entry.comment
                 let isRoot = entry.id == thread.rootID
                 var mapped = HostedReviewComment(
                     id: entry.id, inReplyToID: isRoot ? nil : thread.rootID, path: path, line: current ? line : nil,
-                    originalLine: line, side: side, diffHunk: hunk, body: comment.text,
+                    originalLine: line, side: side, body: comment.text,
                     bodyHTML: comment.text.map(MarkdownHTML.html), user: comment.author?.hosted,
                     createdAt: Self.date(comment.createdDate), hostKey: comment.version.map(String.init))
                 mapped.viewerCanEdit = comment.permittedOperations?.editable ?? false

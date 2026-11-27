@@ -173,6 +173,9 @@ final class HostingStore {
     /// the GitHub remote (`origin/feature`): the graph's PR badges. A fork's pull request is left out: its head is in
     /// another repository, so a branch of the same name here is not its head.
     private(set) var branchPullRequests: [String: RefBadge.PullRequest] = [:]
+    /// The All open list's pull requests by number, as last read: Azure DevOps's detail diffs one's head and base
+    /// before its own read of the pull request answers (`PullRequestDetailModel.load`). Not observed.
+    @ObservationIgnored private(set) var openPulls: [Int: HostedPullRequest] = [:]
     /// A pull request or issue action that failed after its detail gave way to another one (or closed): above the PRs
     /// tab's lists, naming the number, until dismissed or replaced by the next one.
     var actionNotice: String?
@@ -338,6 +341,7 @@ final class HostingStore {
         if !lists.isEmpty { lists = [:] }
         if !checks.isEmpty { checks = [:] }
         if !branchPullRequests.isEmpty { branchPullRequests = [:] }
+        openPulls = [:]
         settledChecks = []
         lastRefresh = nil
         pausedUntil = nil
@@ -465,10 +469,11 @@ final class HostingStore {
         var shown = Set(SidebarSections.current.pullRequestLists)
         // A provider without issues reads no Issues list (the PRs tab leaves its card out too).
         if !client.capabilities.contains(.issues) { shown.remove(.assigned) }
-        let (results, heads) = await Self.fetchLists(client, repository, remote: remote, shown: shown)
+        let (results, heads, open) = await Self.fetchLists(client, repository, remote: remote, shown: shown)
         guard generation == refreshGeneration, !Task.isCancelled else { return }
-        // A failed All open keeps the badges it last gave.
+        // A failed All open keeps the badges and pull requests it last gave.
         if let heads, heads != branchPullRequests { branchPullRequests = heads }
+        if let open { openPulls = open }
         var lists = self.lists
         // A hidden list keeps no rows or error: shown again, it starts on its skeleton and loads.
         for list in List.allCases where list != .allOpen && !shown.contains(list) { lists[list] = nil }
@@ -547,11 +552,15 @@ final class HostingStore {
 
     /// The `shown` lists at once. My PRs and Review requested come from the search API (issue-shaped hits); the hits
     /// that All open has take its head commit (for the checks) and draft flag. All open is read even when hidden: the
-    /// graph's badges by remote branch (`branchPullRequests`, nil when it failed) and the other lists need it.
+    /// graph's badges by remote branch (`branchPullRequests`, nil when it failed), its pull requests by number (`open`)
+    /// and the other lists need it.
     @concurrent
     private nonisolated static func fetchLists(
         _ client: any HostingProvider, _ repository: HostedRepository, remote: String, shown: Set<List>
-    ) async -> (lists: [List: Result<[HostedRow], any Error>], heads: [String: RefBadge.PullRequest]?) {
+    ) async -> (
+        lists: [List: Result<[HostedRow], any Error>], heads: [String: RefBadge.PullRequest]?,
+        open: [Int: HostedPullRequest]?
+    ) {
         async let open = capture { try await client.pullRequests(in: repository, state: .open) }
         async let mine = capture(if: shown.contains(.mine)) { try await client.myOpenPullRequests(in: repository) }
         async let review = capture(if: shown.contains(.reviewRequested)) {
@@ -570,7 +579,7 @@ final class HostingStore {
         }
         return (lists, (try? pulls.get()).map {
             branchPullRequests($0, repository: repository, remote: remote, numberPrefix: client.kind.numberPrefix)
-        })
+        }, (try? pulls.get()).map { _ in byNumber })
     }
 
     /// The badges of `pulls` by remote branch: only heads whose `owner:branch` label names the repository's owner (a

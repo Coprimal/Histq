@@ -630,12 +630,16 @@ struct BitbucketCloudClientTests {
         let byID = Dictionary(uniqueKeysWithValues: reviewComments.map { ($0.id, $0) })
         #expect(Set(byID.keys) == [10, 11, 12, 20, 25])
         #expect(byID[10]?.side == "RIGHT" && byID[10]?.line == 2 && byID[10]?.inReplyToID == nil)
-        #expect(byID[10]?.diffHunk == "@@ -1,3 +1,3 @@\n line one\n-old two\n+new two")
         #expect(byID[11]?.inReplyToID == 10 && byID[12]?.inReplyToID == 10, "a reply's reply joins the root")
         #expect(byID[12]?.path == "src/app.swift" && byID[12]?.line == 2)
         #expect(byID[20]?.side == "LEFT" && byID[20]?.line == 2)
-        #expect(byID[20]?.diffHunk == "@@ -1,3 +1,3 @@\n line one\n-old two")
         #expect(byID[25]?.side == "RIGHT" && byID[25]?.line == 3 && byID[25]?.startLine == 1)
+        #expect(reviewComments.allSatisfy { $0.diffHunk == nil }, "no diff is read: the page cuts the hunks")
+        #expect(!stub.requests.contains { $0.url?.path() == Self.prPath + "/diff" })
+        // The page's cut, from the Files part's patch: each thread's hunk up to its line.
+        let patch = try #require(try await client.pullRequestFiles(5, in: repo).first?.patch)
+        #expect(GitLabClient.hunk(patch, side: "RIGHT", line: 2) == "@@ -1,3 +1,3 @@\n line one\n-old two\n+new two")
+        #expect(GitLabClient.hunk(patch, side: "LEFT", line: 2) == "@@ -1,3 +1,3 @@\n line one\n-old two")
 
         let states = try await client.reviewThreadStates(of: 5, in: repo)
         #expect(states.map(\.rootCommentID) == [10, 20, 25])

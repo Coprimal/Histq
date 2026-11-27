@@ -333,19 +333,15 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
     /// reply pointing at its thread's first note. The side and line come from the root's `position`: an added line
     /// (`new_line` only) is `RIGHT`, a removed one (`old_line` only) `LEFT`, an unchanged one (both) `RIGHT` on the new
     /// line; a multi-line comment starts at `line_range.start` on the same side. A position on another head than the
-    /// merge request's is outdated: only `originalLine` is set then. The diff hunk is cut from the file's current
-    /// patch, from its `@@` header to the commented line, and nil when that line is not in it.
+    /// merge request's is outdated: only `originalLine` is set then. No diff hunk (no diff is read here): the caller
+    /// cuts it from the file's current patch (`hunk(_:side:line:)`) once it has the files.
     /// `hostKey` is the discussion id; rights and reactions come from the load's GraphQL read, as in
-    /// `comments(on:in:)`.
+    /// `comments(on:in:)`. The merge request is read beside the discussions.
     public func reviewComments(of number: Int, in repo: HostedRepository) async throws -> [HostedReviewComment] {
+        async let detail = try? mergeRequest(number, in: repo)
         let (threads, load) = try await diffThreads(of: number, in: repo)
         guard !threads.isEmpty else { return [] }
-        async let detail = try? mergeRequest(number, in: repo)
-        async let files = try? pullRequestFiles(number, in: repo)
         let head = await detail.flatMap { $0.diffRefs?.headSha ?? $0.sha }
-        let patches = Dictionary(
-            (await files ?? []).compactMap { file in file.patch.map { (file.filename, $0) } },
-            uniquingKeysWith: { a, _ in a })
         let page = webURL(.pullRequest(number), in: repo)
         var result: [HostedReviewComment] = []
         for (id, notes) in threads {
@@ -355,16 +351,13 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
                 ? Self.resolution(of: id, notes: resolvable, in: load) : (nil, nil)
             let place = Self.place(position)
             let current = Self.isCurrent(position, head: head)
-            let hunk = current
-                ? place.line.flatMap { line in patches[place.path].flatMap { Self.hunk($0, side: place.side, line: line) } }
-                : nil
             for note in notes {
                 let suggestions = (note.suggestions ?? []).map(\.hosted)
                 var comment = HostedReviewComment(
                     id: note.id, inReplyToID: note.id == root.id ? nil : root.id, path: place.path,
                     line: current ? place.line : nil, originalLine: place.line,
                     startLine: current ? place.startLine : nil, originalStartLine: place.startLine, side: place.side,
-                    diffHunk: hunk, body: note.body,
+                    body: note.body,
                     bodyHTML: note.body.map { markdownHTML($0, suggestionsFrom: suggestions.map(\.fromContent)) },
                     user: note.author?.hosted, createdAt: GitLabDate.parse(note.createdAt),
                     htmlURL: Self.noteURL(page, note.id))
@@ -383,14 +376,15 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
     /// A state for each diff thread with resolvable notes: the discussion id is its key (resolving and replying
     /// take it), resolved when every resolvable note is, outdated as in `reviewComments(of:in:)`. GitLab does not say
     /// whether the token's user may resolve it (Developer and up, and the merge request's author, may): both flags are
-    /// true, and GitLab refuses the others. (The load's GraphQL `resolveNote` is read but not applied yet.)
+    /// true, and GitLab refuses the others. (The load's GraphQL `resolveNote` is read but not applied yet.) The
+    /// merge request is read beside the discussions.
     public func reviewThreadStates(of number: Int, in repo: HostedRepository) async throws
         -> [HostedReviewThreadState]
     {
+        async let detail = try? mergeRequest(number, in: repo)
         let (threads, _) = try await diffThreads(of: number, in: repo)
         guard !threads.isEmpty else { return [] }
-        let detail = try? await mergeRequest(number, in: repo)
-        let head = detail.flatMap { $0.diffRefs?.headSha ?? $0.sha }
+        let head = await detail.flatMap { $0.diffRefs?.headSha ?? $0.sha }
         let projectID = try projectID(repo)
         memo.mergeRequestByDiscussion.withLock { memo in
             for (id, _) in threads { memo[id] = (projectID, number) }
@@ -1789,8 +1783,9 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
     }
 
     /// The lines of `patch` from the `@@` header of the hunk that holds `line` on `side` (`LEFT` old, `RIGHT` new)
-    /// through that line; nil when no hunk holds it.
-    static func hunk(_ patch: String, side: String, line: Int) -> String? {
+    /// through that line; nil when no hunk holds it. The PR page cuts each diff thread's excerpt with it (GitLab,
+    /// Bitbucket Cloud and Data Center), from the Files part's patch.
+    public static func hunk(_ patch: String, side: String, line: Int) -> String? {
         let lines = patch.split(separator: "\n", omittingEmptySubsequences: false)
         var start: Int?
         var old = 0

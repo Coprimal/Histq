@@ -261,9 +261,8 @@ public struct BitbucketCloudClient: HostingProvider, CustomStringConvertible, Cu
     /// The comments of every inline thread (a top-level comment with `inline`), roots and replies, each reply
     /// pointing at its thread's top-level comment; not pending, and deleted only for a root that still has replies.
     /// The side and line come from the root's `inline`: `to` (the new line) is `RIGHT`, else `from` (the old line)
-    /// `LEFT`; a multi-line comment starts at `start_to` or `start_from`. The diff hunk is cut from the file's
-    /// current patch (`GitLabClient.hunk`), from its `@@` header to the commented line, and nil when that line is
-    /// not in it.
+    /// `LEFT`; a multi-line comment starts at `start_to` or `start_from`. No diff hunk (no diff is read here): the
+    /// caller cuts it from the file's current patch (`GitLabClient.hunk`) once it has the files.
     public func reviewComments(of number: Int, in repo: HostedRepository) async throws -> [HostedReviewComment] {
         let comments = try await pullRequestComments(number, in: repo)
         let roots = Self.roots(comments)
@@ -274,19 +273,13 @@ public struct BitbucketCloudClient: HostingProvider, CustomStringConvertible, Cu
         }
         guard !threaded.isEmpty else { return [] }
         let me = try? await myUUID()
-        let files = (try? await pullRequestFiles(number, in: repo)) ?? []
-        let patches = Dictionary(
-            files.compactMap { file in file.patch.map { (file.filename, $0) } }, uniquingKeysWith: { a, _ in a })
         return threaded.compactMap { comment in
             guard let root = roots[comment.id], let inline = root.inline else { return nil }
             let place = Self.place(inline)
-            let hunk = place.line.flatMap { line in
-                patches[place.path].flatMap { GitLabClient.hunk($0, side: place.side, line: line) }
-            }
             var mapped = HostedReviewComment(
                 id: comment.id, inReplyToID: comment.id == root.id ? nil : root.id, path: place.path,
                 line: place.line, originalLine: place.line, startLine: place.startLine,
-                originalStartLine: place.startLine, side: place.side, diffHunk: hunk,
+                originalStartLine: place.startLine, side: place.side,
                 body: comment.deleted == true ? nil : comment.content?.raw,
                 bodyHTML: comment.deleted == true ? nil : Self.html(comment.content), user: comment.user?.hosted,
                 createdAt: GitLabDate.parse(comment.createdOn), htmlURL: comment.links?.html?.href)

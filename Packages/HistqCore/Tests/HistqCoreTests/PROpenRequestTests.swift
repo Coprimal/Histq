@@ -25,9 +25,10 @@
 // the Parts' later waves are not answered yet then).
 //
 // It prints `pr-open <host> total=<n> distinct=<n> depth=<n> conversation-depth=<n>`, then one
-// `pr-open-route <host> <METHOD> <route> count=<n> levels=<l,...>` line per route (sorted). It asserts no count or
-// level yet (later phases do), only that every request had a canned answer and every call succeeded, so a gap in the
-// canned data can never hide requests.
+// `pr-open-route <host> <METHOD> <route> count=<n> levels=<l,...>` line per route (sorted). It asserts that every
+// request had a canned answer and every call succeeded, so a gap in the canned data can never hide requests, and
+// (task 4.2) that GitLab, Bitbucket Cloud and Data Center read the diff once per open, for the Files part only (the
+// page cuts the threads' hunks from it), so their `conversation-depth` is below the baseline's (`PROpenDiffRead`).
 import Foundation
 import HistqCore
 import Synchronization
@@ -37,11 +38,35 @@ struct PROpenRequestTests {
     @Test("one pull request open: the requests per host, with their logical depth")
     func requestsPerHost() async throws {
         for host in PROpenHosts.all {
-            let (lines, problems) = try await PROpenRun.run(host)
+            let (lines, problems, requests) = try await PROpenRun.run(host)
             print(lines.joined(separator: "\n"))
             #expect(problems.isEmpty, "\(host.name): \(problems)")
+            guard let diff = PROpenDiffRead.all[host.name] else { continue }
+            #expect(requests.count(where: diff.isRead) == 1, "\(host.name): one diff read per open")
+            let depth = lines.first?.firstMatch(of: /conversation-depth=(\d+)/).flatMap { Int($0.output.1) }
+            #expect(depth.map { $0 < diff.baselineConversationDepth } == true, "\(host.name): \(lines.first ?? "")")
         }
     }
+}
+
+/// A host whose threads' hunks the page cuts from the Files part's diff (task 4.2): its diff route, read once per
+/// open (a logical read: GitLab's `diffs` pages count once, by their first page, no `page` or `page=1`), and the
+/// Phase 2 baseline's `conversation-depth`, when `reviewComments` also read the diff.
+struct PROpenDiffRead: Sendable {
+    let route: String
+    let baselineConversationDepth: Int
+
+    func isRead(_ request: PROpenServer.Request) -> Bool {
+        let page = request.query("page")
+        return request.method == "GET" && PROpenRun.route(of: request.url) == route && (page == nil || page == "1")
+    }
+
+    static let all: [String: PROpenDiffRead] = [
+        "gitlab": .init(route: "/api/v4/projects/:x/merge_requests/:x/diffs", baselineConversationDepth: 5),
+        "bitbucket": .init(route: "/2.0/repositories/:x/:x/pullrequests/:x/diff", baselineConversationDepth: 4),
+        "bbdc": .init(
+            route: "/rest/api/latest/projects/:x/repos/:x/pull-requests/:x.diff", baselineConversationDepth: 4),
+    ]
 }
 
 // MARK: - The page's call list
@@ -238,7 +263,9 @@ struct PROpenHost: Sendable {
 
 enum PROpenRun {
     /// The host's report lines, and what went wrong (a request with no canned answer, a failed call).
-    static func run(_ host: PROpenHost) async throws -> (lines: [String], problems: [String]) {
+    static func run(_ host: PROpenHost) async throws
+        -> (lines: [String], problems: [String], requests: [PROpenServer.Request])
+    {
         let server = PROpenServer(routes: host.routes)
         let client = try host.client(server.session)
         let failures = PROpenFailures()
@@ -251,7 +278,7 @@ enum PROpenRun {
         await PROpenMirror.open(
             client, host.repository, number: host.number, rowSHA: host.head, layout: host.layout, failures: failures,
             server: server)
-        return (server.report(host.name), server.unmatched + failures.list.withLock { $0 })
+        return (server.report(host.name), server.unmatched + failures.list.withLock { $0 }, server.requests)
     }
 
     /// The API words a route keeps, as the app's `http` timing lines (`AppState.route(of:)`); every other segment,
@@ -337,6 +364,7 @@ final class PROpenServer: Sendable {
     private struct State {
         var clock = 0
         var records: [Record] = []
+        var requests: [Request] = []
         var held: [(record: Int, request: PROpenProtocol, reply: Reply)] = []
         var arrivals = 0
         var unmatched: [String] = []
@@ -364,10 +392,14 @@ final class PROpenServer: Sendable {
 
     var unmatched: [String] { state.withLock { $0.unmatched } }
 
+    /// The requests since the last `reset`, in arrival order.
+    var requests: [Request] { state.withLock { $0.requests } }
+
     fileprivate func arrive(_ request: Request, from loader: PROpenProtocol) {
         let reply = routes(request)
         let arrival = state.withLock { state -> Int in
             state.records.append(Record(method: request.method, url: request.url, start: state.clock))
+            state.requests.append(request)
             state.clock += 1
             if reply == nil { state.unmatched.append("no canned answer: \(request.method) \(request.path)") }
             state.held.append((state.records.count - 1, loader, reply ?? Reply(status: 404, body: "{}")))
@@ -401,6 +433,7 @@ final class PROpenServer: Sendable {
     func reset() {
         state.withLock { state in
             state.records = []
+            state.requests = []
             state.conversationEnd = nil
         }
     }

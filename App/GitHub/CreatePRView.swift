@@ -135,6 +135,7 @@ struct CreatePRView: View {
             debugSubmit()
             #endif
         }
+        .task { await loadTemplate() }
         .task { await loadChoices() }
         .task(id: TitleKey(head: head, base: base)) { await proposeTitle() }
     }
@@ -394,8 +395,21 @@ struct CreatePRView: View {
 
     // MARK: Loading
 
-    /// The default branch, the collaborators (reviewers, without the token's own user), the assignable users and the
-    /// labels, all at once.
+    /// The default branch (the base, while the user has not picked one), then the template read from it, without
+    /// waiting for the pickers' lists (`loadChoices`).
+    private func loadTemplate() async {
+        guard let api = session.github.api else { return }
+        let defaultBranch = await Self.fetchDefaultBranch(api.client, api.repository)
+        guard !Task.isCancelled else { return }
+        choices.defaultBranch = defaultBranch
+        if !baseTouched, let branch = defaultBranch, branches.contains(branch), branch != head {
+            base = branch
+        }
+        await fillTemplate(defaultBranch: defaultBranch, remote: api.remote)
+    }
+
+    /// The collaborators (reviewers, without the token's own user), the assignable users and the labels, all at
+    /// once; each picker shows a skeleton until they are in.
     private func loadChoices() async {
         guard let api = session.github.api else {
             let reason = "No account is connected."
@@ -404,11 +418,12 @@ struct CreatePRView: View {
         }
         let loaded = await Self.fetchChoices(api.client, api.repository)
         guard !Task.isCancelled else { return }
-        choices = loaded
-        if !baseTouched, let branch = loaded.defaultBranch, branches.contains(branch), branch != head {
-            base = branch
-        }
-        await fillTemplate(defaultBranch: loaded.defaultBranch, remote: api.remote)
+        // Field by field: the default branch comes from `loadTemplate`.
+        choices.reviewers = loaded.reviewers
+        choices.assignees = loaded.assignees
+        choices.labels = loaded.labels
+        choices.reviewerUsers = loaded.reviewerUsers
+        choices.assigneeUsers = loaded.assigneeUsers
         UITiming.content("create-pr choices " + [("reviewers", loaded.reviewers), ("assignees", loaded.assignees),
                                                  ("labels", loaded.labels)]
             .map { "\($0.0):" + ($0.1.value.map { "\($0.count)" } ?? "unavailable") }.joined(separator: " "))
@@ -427,22 +442,33 @@ struct CreatePRView: View {
     }
 
     @concurrent
+    private nonisolated static func fetchDefaultBranch(_ client: any HostingProvider, _ repository: HostedRepository)
+        async -> String?
+    {
+        try? await client.repositoryInfo(repository).defaultBranch
+    }
+
+    /// The pickers' lists (`defaultBranch` nil). GitLab's collaborators are its assignable users (the same request):
+    /// read once for both.
+    @concurrent
     private nonisolated static func fetchChoices(_ client: any HostingProvider, _ repository: HostedRepository) async
         -> Choices
     {
-        async let info = try? client.repositoryInfo(repository)
+        let shared = client.kind == .gitlab
         async let me = try? client.currentUser()
-        async let collaborators = choice(client.kind) { try await client.collaborators(in: repository) }
+        async let collaborators: Loadable<[HostedUser]> = shared ? .idle
+            : await choice(client.kind) { try await client.collaborators(in: repository) }
         async let assignable = choice(client.kind) { try await client.assignableUsers(in: repository) }
         async let labels = choice(client.kind) { try await client.labels(in: repository).map(\.name) }
-        let (user, reviewers, assignees) = await (me, collaborators, assignable)
+        let (user, read, assignees) = await (me, collaborators, assignable)
+        let reviewers = shared ? assignees : read
         let others: Loadable<[HostedUser]> = switch reviewers {
         case .loaded(let users): .loaded(users.filter { $0.login != user?.login })
         default: reviewers
         }
         return Choices(
-            defaultBranch: await info?.defaultBranch, reviewers: logins(others), assignees: logins(assignees),
-            labels: await labels, reviewerUsers: others.value ?? [], assigneeUsers: assignees.value ?? [])
+            reviewers: logins(others), assignees: logins(assignees), labels: await labels,
+            reviewerUsers: others.value ?? [], assigneeUsers: assignees.value ?? [])
     }
 
     /// The logins of a list of users, which its picker shows.
