@@ -546,6 +546,11 @@ private struct CommitInfoCard: View {
                         .id(commit.hash)
                     }
                     .modifier(MessageBox())
+                    .contentShape(Rectangle())
+                    // A double click acts as the header's Edit button.
+                    .simultaneousGesture(TapGesture(count: 2).onEnded {
+                        if (isHeadEditable || isRewordCandidate) && !saving { editTapped() }
+                    })
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     PersonRow(session: session, role: "Author", name: commit.authorName, email: commit.authorEmail,
