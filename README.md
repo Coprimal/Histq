@@ -36,7 +36,13 @@ More in the [docs](https://histq.coprimal.dev/docs.html).
 ## Install
 
 Download the `.dmg` from [Releases](https://github.com/Coprimal/Histq/releases/latest) and drag Histq to
-`/Applications`. It updates itself with [Sparkle](https://sparkle-project.org).
+`/Applications`, or install it with [Homebrew](https://brew.sh):
+
+```sh
+brew install --cask coprimal/tap/histq
+```
+
+It updates itself with [Sparkle](https://sparkle-project.org).
 
 Needs macOS 15 or later on Apple silicon, and git 2.36 or later (the Command Line Tools git or Homebrew's).
 

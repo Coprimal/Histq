@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 #
-# ship.sh - End-to-end local release: build -> sign -> notarize -> GitHub Release -> appcast.
+# ship.sh - End-to-end local release: build -> sign -> notarize -> GitHub Release -> appcast
+#           -> Homebrew cask.
 #
 # Run this AFTER the version-bump commit (scripts/bump-version.sh + CHANGELOG.md) is pushed
 # to main. It chains scripts/build-and-notarize.sh, scripts/publish-release.sh and
-# scripts/publish-appcast.sh with no interactive prompts. Before building it requires: branch
+# scripts/publish-appcast.sh and scripts/publish-cask.sh with no interactive prompts. Before building it requires: branch
 # main, HEAD == origin/main (only pushed commits ship), a clean tree of tracked files, gh
 # authenticated, a non-empty `## [X.Y.Z]` CHANGELOG.md section and no existing tag vX.Y.Z (the
 # bump check).
@@ -15,7 +16,8 @@
 #   - notarytool credential profile (default "apple-notary")
 #   - Sparkle EdDSA key (generate_keys --account Histq) + SUPublicEDKey in App/Info.plist
 #   - Xcode 27+ selected and xcodegen installed
-#   - gh CLI authenticated, origin = github.com/<GH_REPO> (default Coprimal/Histq)
+#   - gh CLI authenticated, origin = github.com/<GH_REPO> (default Coprimal/Histq), with push
+#     rights on the tap <GH_REPO owner>/homebrew-tap, default Coprimal/homebrew-tap (TAP_REPO)
 #
 # Usage:
 #   scripts/ship.sh
@@ -43,6 +45,12 @@ if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
 fi
 
 gh auth status >/dev/null 2>&1 || { echo "error: gh is not authenticated - run 'gh auth login'." >&2; exit 1; }
+
+# Step 4 (publish-cask.sh) commits to the tap: check push rights now, not after the release is public.
+TAP_REPO="${TAP_REPO:-${GH_REPO%%/*}/homebrew-tap}"
+export TAP_REPO
+[[ "$(gh api "repos/$TAP_REPO" --jq .permissions.push 2>/dev/null)" == "true" ]] \
+  || { echo "error: gh has no push rights on the Homebrew tap $TAP_REPO (set TAP_REPO, or use an account that can push)." >&2; exit 1; }
 
 # Tracked files only: untracked files are ignored.
 if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
@@ -86,7 +94,7 @@ echo "========================================"
 echo
 
 # Step 1 - Build, sign, notarize, DMG (Keychain prompt -> Always Allow)
-echo "==> Step 1/3: build + notarize"
+echo "==> Step 1/4: build + notarize"
 scripts/build-and-notarize.sh
 
 if [[ "$(git rev-parse HEAD)" != "$release_sha" || -n "$(git status --porcelain --untracked-files=no)" ]]; then
@@ -95,16 +103,23 @@ if [[ "$(git rev-parse HEAD)" != "$release_sha" || -n "$(git status --porcelain 
 fi
 
 # Step 2 - Tag + GitHub Release (zip + DMG uploaded)
-echo "==> Step 2/3: tag + GitHub Release"
+echo "==> Step 2/4: tag + GitHub Release"
 scripts/publish-release.sh --yes "$ZIP"
 
 # Step 3 - Generate + commit + push the appcast
-echo "==> Step 3/3: appcast"
+echo "==> Step 3/4: appcast"
 scripts/publish-appcast.sh "$ZIP"
+
+# Step 4 - Homebrew cask in the tap (re-runnable on its own if it fails)
+echo "==> Step 4/4: Homebrew cask"
+scripts/publish-cask.sh "$VERSION" \
+  || { echo "error: the release and appcast are out, but the cask was not updated." >&2
+       echo "       fix the cause, then run: scripts/publish-cask.sh $VERSION" >&2; exit 1; }
 
 echo
 echo "========================================"
 echo "  Histq v$VERSION shipped!"
 echo "  GitHub : https://github.com/$GH_REPO/releases/tag/v$VERSION"
 echo "  Appcast: https://histq.coprimal.dev/appcast.xml (served by pages.yml)"
+echo "  Brew   : brew install --cask coprimal/tap/histq"
 echo "========================================"

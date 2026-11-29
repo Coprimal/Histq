@@ -7,7 +7,8 @@ user's own messages direct the flow.
 
 This is a **version bump + changelog + ship** workflow for Histq. The release runs
 **entirely on this machine** (`docs/RELEASING.md`): `xcodegen generate` → archive → Developer ID
-sign → Sparkle helper re-sign → notarize + staple → zip + DMG → GitHub Release → Sparkle appcast.
+sign → Sparkle helper re-sign → notarize + staple → zip + DMG → GitHub Release → Sparkle appcast →
+Homebrew cask (`Casks/histq.rb` in the tap `Coprimal/homebrew-tap`, `brew install --cask coprimal/tap/histq`).
 There is no CI. The appcast is `appcast.xml` committed on `main`, deployed by
 `.github/workflows/pages.yml` to GitHub Pages and read by the app from
 `https://histq.coprimal.dev/appcast.xml` (`SUFeedURL`). The app
@@ -60,6 +61,9 @@ gh auth status
 
 # 6. Repo visibility
 gh repo view Coprimal/Histq --json visibility --jq .visibility
+
+# 7. Push rights on the Homebrew tap
+gh api repos/Coprimal/homebrew-tap --jq .permissions.push
 ```
 
 - Check 1, branch: not on `main` → stop ("switch to main: `git switch main`"). Never switch
@@ -108,6 +112,9 @@ gh repo view Coprimal/Histq --json visibility --jq .visibility
 - Check 6: must print `PUBLIC` (the app downloads the release assets from
   GitHub without auth). Anything else → stop: "make the repo public first".
   Never change the repository's visibility yourself.
+- Check 7: must print `true` (`scripts/publish-cask.sh` commits the cask to the tap). Anything
+  else → stop: "gh has no push rights on Coprimal/homebrew-tap — `gh auth login` with an account
+  that can push there". Never change the tap's access yourself.
 
 ### Resume (check right after B0)
 
@@ -160,10 +167,18 @@ gh repo view Coprimal/Histq --json visibility --jq .visibility
     do not run `publish-appcast.sh`: "The vX.Y.Z release asset differs from the local notarized build.
     Check the release by hand, or roll it back (docs/RELEASING.md §3) and run /cf-ship again."
   - Then run `scripts/publish-appcast.sh release/export/Histq-X.Y.Z.zip` on the **local**
-    zip (it commits `chore(release): appcast vX.Y.Z` and pushes to `main`), check the feed and
-    print the summary (Step A2) and stop.
+    zip (it commits `chore(release): appcast vX.Y.Z` and pushes to `main`), then
+    `scripts/publish-cask.sh X.Y.Z`, check the feed and the cask and print the summary (Step A2)
+    and stop.
+- **(c2) Cask behind.** Tag `vX.Y.Z` exists on origin, the appcast on `origin/main` has
+  `/vX.Y.Z/`, but the tap's cask is another version:
+  `gh api repos/Coprimal/homebrew-tap/contents/Casks/histq.rb --jq .content | base64 -D | grep -qF 'version "X.Y.Z"'`
+  fails (also when the file is missing: a 404). If `gh api` itself fails for another reason
+  (network, rate limit, auth), STOP and report it instead. The last step of `scripts/ship.sh` failed. Run
+  `scripts/publish-cask.sh X.Y.Z` (it reads the sha256 from the release asset; no local zip
+  needed), check the cask and print the summary (Step A2) and stop.
 - **(d)** Otherwise (no tag for `X.Y.Z` on origin and `HEAD` is not its release commit, or the
-  tag exists and the appcast already has it) → normal flow from Step B1.
+  tag exists and both the appcast and the cask already have it) → normal flow from Step B1.
 
 ### Step B1: Collect unreleased commits
 
@@ -326,6 +341,9 @@ tag `vX.Y.Z` (use Resume). Then it chains:
 3. `scripts/publish-appcast.sh release/export/Histq-X.Y.Z.zip` — the same
    `check-release-zip.sh` check, then `generate_appcast --account Histq`, writes `appcast.xml` at the repo root, commits it as
    `chore(release): appcast vX.Y.Z` and pushes to `main`.
+4. `scripts/publish-cask.sh X.Y.Z` — reads the zip's sha256 from the release asset's `digest`,
+   renders `Casks/histq.rb` and commits it to `Coprimal/homebrew-tap` (`histq X.Y.Z`) through the
+   GitHub API; does nothing when the tap already has it. Nothing changes in this repo.
 
 If Keychain prompts appear (codesign, notarytool, generate_appcast), the user clicks **Always Allow**.
 
@@ -342,12 +360,16 @@ The appcast commit is already on `main`, so a later `/cf-ship` will not redeploy
 message names the fix, `gh run rerun <run id> -R Coprimal/Histq` (or
 `gh workflow run pages.yml -R Coprimal/Histq` when no run started), then the same curl check.
 
+Then check the cask with the `grep -qF 'version "X.Y.Z"'` command of Resume (c2); if it fails,
+run `scripts/publish-cask.sh X.Y.Z` once and check again, and STOP with its error if it still fails.
+
 ```
 Shipped (local flow):
   Histq vX.Y.Z — notarized + stapled Histq-X.Y.Z.zip (Sparkle update) and
                       Histq-X.Y.Z.dmg (manual download), in release/export/
   GitHub Release: https://github.com/Coprimal/Histq/releases/tag/vX.Y.Z
   Appcast: https://histq.coprimal.dev/appcast.xml (served by pages.yml)
+  Homebrew: brew install --cask coprimal/tap/histq (Coprimal/homebrew-tap, Casks/histq.rb)
 ```
 
 ---
@@ -372,7 +394,8 @@ Shipped (local flow):
 - **Commits are one line**, using only the allowed types; release commits are
   `chore(release): …`, never `release:`. No co-author or AI attribution lines.
 - **Only commit these files per release:** `CHANGELOG.md`, `project.yml` in the release commit
-  (and `appcast.xml`, committed by `publish-appcast.sh`). No other commit is allowed. Never stage
+  (and `appcast.xml`, committed by `publish-appcast.sh`). No other commit is allowed in this
+  repo (`publish-cask.sh` commits only to the tap `Coprimal/homebrew-tap`). Never stage
   `release/`, keys, this SKILL.md, or anything under `docs/`.
 - **Always print the changelog section** in the chat (Step B3) — for the record, not for review.
 - **If a step is unclear, pick the most conservative option and continue** (e.g. PATCH over
