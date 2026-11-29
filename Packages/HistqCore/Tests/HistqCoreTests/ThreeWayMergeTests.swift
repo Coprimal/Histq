@@ -4,7 +4,8 @@
 // conflicts; A for #1, B for #2 and A+B for #3 gives the expected file byte for byte; the line map links
 // conflict starts across panes; a manual edit survives ticks in another region; modify/delete and add/add
 // load as their own cases; a Latin-1 conflict keeps its bytes in Output; a binary conflict is never text; unresolved
-// conflicts are written as git's markers (byte for byte as `git merge` left long.txt) and reset() undoes every choice.
+// conflicts are written as git's markers (byte for byte as `git merge` left long.txt) and reset() undoes every choice; a
+// stage over the size limit loads as too large, with its stages, before any blob is read.
 import Foundation
 import HistqCore
 import Testing
@@ -21,9 +22,10 @@ struct ThreeWayMergeTests {
             readEnv = try await GitInvocation.readEnvironment(profile: nil, base: copy.base, runner: copy.runner, cwd: repo)
         }
 
-        func load(_ path: String) async throws -> ConflictSource {
+        func load(_ path: String, sizeLimit: Int? = nil) async throws -> ConflictSource {
             try await ConflictSource.load(
-                path: path, labels: ConflictLabels(a: "main", b: "feature"), runner: copy.runner, cwd: repo, env: readEnv)
+                path: path, labels: ConflictLabels(a: "main", b: "feature"), runner: copy.runner, cwd: repo, env: readEnv,
+                sizeLimit: sizeLimit)
         }
 
         func longMerge() async throws -> ThreeWayMerge {
@@ -181,6 +183,31 @@ struct ThreeWayMergeTests {
         #expect(base == Data([0x89, 0x50, 0x00, 0x01]))
         #expect(a == Data([0x89, 0x50, 0x00, 0x02]) && b == Data([0x89, 0x50, 0x00, 0x03]))
         #expect(source.merge() == nil)
+    }
+
+    @Test("a stage over the size limit loads as too large with its stages and size, before any blob is read")
+    func overSizeLimitIsTooLarge() async throws {
+        let fx = try await Repo()
+        defer { fx.copy.remove() }
+        // A NUL in A: had the blobs been read, this would load as binary.
+        let a = Data(repeating: 0x61, count: 99) + Data([0x00])
+        try await fx.stageConflict("big.bin", base: Data("base\n".utf8), a: a, b: Data("b\n".utf8))
+        let source = try await fx.load("big.bin", sizeLimit: 50)
+        #expect(source.content == .tooLarge(100, stages: [1, 2, 3]))
+        #expect(source.merge() == nil)
+        // At the limit is not over it: the stages are read.
+        guard case .binary = try await fx.load("big.bin", sizeLimit: 100).content else {
+            Issue.record("big.bin at the limit did not load as binary")
+            return
+        }
+        // Modify/delete over the limit: only the stages that exist (gone.txt has no B).
+        let gone = try await fx.load("gone.txt", sizeLimit: 1)
+        guard case .tooLarge(let size, let stages) = gone.content else {
+            Issue.record("gone.txt: \(gone.content)")
+            return
+        }
+        #expect(size > 1)
+        #expect(stages == [1, 2])
     }
 }
 

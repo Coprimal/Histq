@@ -106,12 +106,19 @@ final class GraphSearch: FindBarModel {
         if let log = session?.log.value { _ = index(for: log) }
     }
 
+    #if DEBUG
+    /// DEBUG `-HistqFindWalk`: waits for the open bar's index build, so the next open does not run beside it.
+    func waitForIndex() async {
+        _ = await indexTask?.value
+    }
+    #endif
+
     /// Esc: closes the bar, clears the query and the dimming, keeps the selection; the graph gets the focus back.
     func close() {
         guard isOpen else { return }
         isOpen = false
         query = ""
-        indexTask = nil
+        Self.release(indexTask.take())
         indexKey = nil
         guard let table, let window = table.window else { return }
         // The field editor resigns on its own turn: after it.
@@ -161,20 +168,31 @@ final class GraphSearch: FindBarModel {
     private func index(for log: LogSnapshot) -> Task<CommitSearch.Index, Never> {
         let key = LogKey(log)
         if key == indexKey, let indexTask { return indexTask }
-        let commits = log.commits + log.stashes.map {
-            Commit(hash: $0.hash, parents: [], authorName: "", authorEmail: "", authorDate: $0.date,
-                   committerDate: $0.date, subject: $0.message, body: "")
-        }
+        let mainStart = DispatchTime.now().uptimeNanoseconds
+        // The commits' list (a retain per commit) is made off the main actor, from the copy-on-write snapshot.
         let task = Task.detached(priority: .userInitiated) {
             let start = DispatchTime.now().uptimeNanoseconds
+            let stashes = log.stashes.map {
+                Commit(hash: $0.hash, parents: [], authorName: "", authorEmail: "", authorDate: $0.date,
+                       committerDate: $0.date, subject: $0.message, body: "")
+            }
+            let commits = stashes.isEmpty ? log.commits : log.commits + stashes
             let index = CommitSearch.Index(commits)
             let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-            UITiming.probe("find-index", "\(commits.count) " + String(format: "%.1f", ms))
+            UITiming.probe("find-index-build", "\(commits.count) " + String(format: "%.1f", ms))
             return index
         }
         indexKey = key
+        Self.release(indexTask.take())
         indexTask = task
+        UITiming.findIndex(since: mainStart)
         return task
+    }
+
+    /// Drops `value`, the last reference to an old index or old matches, off the main actor: freeing a million
+    /// elements' strings is not the main actor's work.
+    private nonisolated static func release<T: Sendable>(_ value: consuming T) {
+        Task.detached(priority: .utility) { [value] in _ = value }
     }
 
     /// Searches the session's log for `query` off the main actor, cancelling the search before it. `jump`: a typed
@@ -242,12 +260,17 @@ final class GraphSearch: FindBarModel {
 
     private func adopt(_ found: Found, key: LogKey, generation: Int, jump: Bool) {
         guard generation == self.generation, let log = session?.log.value, LogKey(log) == key else { return }
-        matches = found.items
-        matchRows = found.rows
+        do {
+            // The old matches' last references go to `release` when this scope ends, before the jump below.
+            let old = (matches, matchRows, dimming)
+            matches = found.items
+            matchRows = found.rows
+            dimming = GraphDimming(token: dimming.token &+ 1, logGeneration: key.generation, matched: found.matched,
+                                   matchedStashes: found.stashes)
+            Self.release(old)
+        }
         searched = key
         isFresh = true
-        dimming = GraphDimming(token: dimming.token &+ 1, logGeneration: key.generation, matched: found.matched,
-                               matchedStashes: found.stashes)
         if jump {
             current = nil
             currentItem = nil

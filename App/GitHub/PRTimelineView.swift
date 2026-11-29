@@ -862,7 +862,7 @@ extension PRTimeline {
         activity: PRActivityPage? = nil, roles pageRoles: [Int: String]? = nil, authorOnly: Bool = false,
         descriptionReactions: Bool = false, events pageEvents: [HostedTimelineEvent]? = nil,
         commentFilter: PRCommentFilter? = nil, viewerID: Int? = nil, pin: HostedIssueExtras.Pin? = nil,
-        splitsDescription: Bool = false, descriptionEditable: Bool = false
+        splitsDescription: Bool = false, descriptionEditable: Bool = false, excerptsPending: Bool = false
     ) -> PRTimelineHTML {
         // GitHub's "Comments" card (`commentFilter`), Bitbucket's Description and Activity cards (`splitsDescription`):
         // the description's own page, then the rest's.
@@ -1111,7 +1111,8 @@ extension PRTimeline {
             let reply = repliable(thread)
                 ? "<div class=\"\(replyClass)\" data-slot=\"reply-\(thread.id)\"></div>" : ""
             return "<div class=\"thread\(collapsed ? " collapsed" : "")\" id=\"thread-\(thread.id)\">"
-                + threadHead(thread, isResolved: thread.state?.isResolved == true) + excerptTable(thread)
+                + threadHead(thread, isResolved: thread.state?.isResolved == true)
+                + excerptTable(thread, waits: excerptsPending)
                 + (comments.first ?? "") + replies(comments.dropFirst().map { (1, $0) }) + reply + "</div>"
         }
 
@@ -1262,7 +1263,8 @@ extension PRTimeline {
                 ? resolvedLine(by: root.resolvedBy, at: root.resolvedAt) : ""
             let body = bodyHTML(root.bodyHTML, root.body).map { "<div class=\"body\">\($0)</div>" } ?? ""
             let snippet = "<div class=\"snippet\"><div class=\"thread\">"
-                + threadHead(thread, isResolved: false, chevron: false) + excerptTable(thread) + "</div></div>"
+                + threadHead(thread, isResolved: false, chevron: false) + excerptTable(thread, waits: excerptsPending)
+                + "</div></div>"
             // `thread.id` is an integer: it goes in unescaped. A thread the host has not answered yet has no reply row
             // (`repliable`).
             let replyRow = repliable(thread)
@@ -1857,8 +1859,12 @@ extension PRTimeline {
     }
 
     /// The commented diff rows as the Files tab shows them: old and new line numbers, the sign, the text on a green or
-    /// red band.
-    private nonisolated static func excerptTable(_ thread: HostedReviewThread) -> String {
+    /// red band. While the hunks wait for the Files part (`waits`: GitLab, Bitbucket Cloud and Data Center send none,
+    /// the page cuts them from the files), a thread that `awaitsHunk` shows four skeleton rows in their place.
+    private nonisolated static func excerptTable(_ thread: HostedReviewThread, waits: Bool) -> String {
+        if waits, thread.awaitsHunk {
+            return "<div class=\"excerpt-wait\">" + String(repeating: "<span></span>", count: 4) + "</div>"
+        }
         let rows = excerpt(thread).map { line in
             let (kind, sign) = switch line.kind {
             case .added: ("add", "+")

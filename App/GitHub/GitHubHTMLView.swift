@@ -473,6 +473,7 @@ enum HostedHTML {
             let mono = "ui-monospace, \"SF Mono\", Menlo, monospace"
             let addedMark = rgba(Palette.diffAddedSign.withAlphaComponent(0.3))
             let removedMark = rgba(Palette.diffRemovedSign.withAlphaComponent(0.3))
+            let skeleton = rgba(NSColor(Palette.skeletonFill))
             css = """
                 html, body { margin: 0; padding: 0; overflow: hidden; background: \(rgba(background)); color: \(text);
                   font: 13px/1.5 -apple-system, system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
@@ -553,7 +554,10 @@ enum HostedHTML {
                 .excerpt .add td { background: \(addedFill); } .excerpt .add .sign { color: \(added); }
                 .excerpt .del td { background: \(removedFill); } .excerpt .del .sign { color: \(removed); }
                 .comment { padding: 8px 10px; border-top: 1px solid \(border); }
-                .excerpt + .comment, .thread-head + .comment { border-top: 0; }
+                .excerpt-wait { padding: 5px 10px 0; } .excerpt-wait span { display: block; height: 8px; width: 60%;
+                  margin-bottom: 10px; border-radius: 4px; background: \(skeleton); }
+                .excerpt-wait span:nth-child(odd) { width: 40%; } .excerpt-wait span:last-child { margin-bottom: 5px; }
+                .excerpt + .comment, .excerpt-wait + .comment, .thread-head + .comment { border-top: 0; }
                 .comment-head { display: flex; gap: 6px; align-items: baseline; color: \(secondary); }
                 .comment-head b { color: \(text); font-weight: 600; } .comment-head .date { margin-left: auto; }
                 .comment > .body { padding: 4px 0 0 26px; }

@@ -470,6 +470,15 @@ final class EditorTextController: NSObject, NSTextViewDelegate {
     /// Bumped by every load and edit: a colour scan of older text is dropped.
     private var colourGeneration = 0
     private var colourTask: Task<Void, Never>?
+    /// The lines of the text the colours were last scanned from (nil: none yet, or the colours were wiped), what the
+    /// edits since changed in it (nil: nothing), whether `shouldChangeTextIn` saw the edit `textDidChange` ends, and
+    /// where the text's colours stop being right, to its end (an apply cut short by a newer edit; nil: all right).
+    private var colourLines: SyntaxLines?
+    private var colourChange: SyntaxChange?
+    private var colourEditSeen = false
+    private var colourStaleFrom: Int?
+    /// Lays the text out after colours changed to its end (`fillLayout`).
+    private var layoutTask: Task<Void, Never>?
 
     private enum PendingEdit {
         /// One edit: its line breaks counted from one character before it (a CR there may pair with an LF typed after
@@ -481,6 +490,8 @@ final class EditorTextController: NSObject, NSTextViewDelegate {
 
     /// How long typing pauses before the text is scanned for colours again.
     private static let colourDelay: Duration = .milliseconds(150)
+    /// The main actor's time per slice of a large colour apply, before the next turn.
+    private static let colourSlice: UInt64 = 8_000_000
 
     private static var styles: [CGFloat: [NSAttributedString.Key: Any]] = [:]
 
@@ -614,6 +625,7 @@ final class EditorTextController: NSObject, NSTextViewDelegate {
         pendingEdit = nil
         keyStart = nil
         lastEdit = nil
+        resetColours()
         shownLoadID = loadID
         ruler?.textChanged(from: 0)
         ruler?.lineCount = Self.lineBreaks(in: storage.mutableString) + 1
@@ -637,6 +649,7 @@ final class EditorTextController: NSObject, NSTextViewDelegate {
             storage.setAttributes(attributes, range: whole)
             storage.endEditing()
             isSyncing = false
+            resetColours()
             scheduleColours(debounced: false)
         }
         ruler?.fitThickness()
@@ -702,6 +715,7 @@ final class EditorTextController: NSObject, NSTextViewDelegate {
         #endif
         // Attributes only: no line break changes.
         guard let replacementString, let storage = textView.textStorage else { return true }
+        noteColourChange(range, replacement: (replacementString as NSString).length, length: storage.length)
         guard pendingEdit == nil else {
             pendingEdit = .many
             return true
@@ -729,6 +743,9 @@ final class EditorTextController: NSObject, NSTextViewDelegate {
             ruler.needsDisplay = true
         }
         pendingEdit = nil
+        // An edit not seen before it was made: its span is unknown.
+        if !colourEditSeen { colourChange = SyntaxChange(prefix: 0, suffix: 0) }
+        colourEditSeen = false
         session?.editorDidChange()
         #if DEBUG || HISTQ_PERF
         let now = DispatchTime.now().uptimeNanoseconds
@@ -743,8 +760,27 @@ final class EditorTextController: NSObject, NSTextViewDelegate {
 
     // MARK: Colours
 
-    /// Scans the whole text for syntax colours off the main actor (after `colourDelay` when typing) and applies them;
-    /// dropped when a newer load or edit came meanwhile. Plain text has none.
+    /// Every text change, before it is made: added to what changed since the last colour scan; where the colours stop
+    /// being right moves with it.
+    private func noteColourChange(_ range: NSRange, replacement: Int, length: Int) {
+        colourEditSeen = true
+        colourChange = SyntaxChange.adding(colourChange, range: range, replacement: replacement, length: length)
+        if let stale = colourStaleFrom {
+            colourStaleFrom = NSMaxRange(range) <= stale
+                ? stale + replacement - range.length : min(stale, range.location)
+        }
+    }
+
+    /// The colours were wiped (a load, a new font size): the next scan is a whole one.
+    private func resetColours() {
+        colourLines = nil
+        colourChange = nil
+        colourStaleFrom = nil
+    }
+
+    /// Rescans the text for syntax colours off the main actor (after `colourDelay` when typing), from the first line
+    /// an edit changed to the first one after it that ends in the state the last scan had there, and applies what
+    /// changed; dropped when a newer load or edit came meanwhile. Plain text has none.
     private func scheduleColours(debounced: Bool) {
         colourTask?.cancel()
         colourGeneration &+= 1
@@ -760,36 +796,132 @@ final class EditorTextController: NSObject, NSTextViewDelegate {
                 guard (try? await Task.sleep(for: Self.colourDelay)) != nil else { return }
             }
             // The text as it is once typing paused: one copy per scan, never per key.
-            guard let text = self?.currentText(generation) else { return }
-            let runs = await EditorColours.runs(of: text, language: language)
-            guard !Task.isCancelled else { return }
-            self?.applyColours(runs, generation: generation, since: since, debounced: debounced)
+            guard let job = self?.colourJob(generation) else { return }
+            let scan = await EditorColours.scan(job, language: language)
+            guard !Task.isCancelled, let scan else { return }
+            await self?.applyColours(scan, generation: generation, since: since, debounced: debounced)
         }
     }
 
-    private func currentText(_ generation: Int) -> String? {
+    private func colourJob(_ generation: Int) -> EditorColours.Job? {
         guard generation == colourGeneration, let textView else { return nil }
-        return textView.string
+        return EditorColours.Job(text: textView.string, lines: colourLines, change: colourChange,
+                                 staleFrom: colourStaleFrom)
     }
 
-    /// Colours the text with `runs` (they cover it whole, so no reset of the whole range is needed: that is slow on a
-    /// text with many runs), as text storage attributes: no undo, no selection change, no edit.
-    private func applyColours(_ runs: [EditorColours.Run], generation: Int, since: UInt64?, debounced: Bool) {
+    /// Colours the rescanned span as text storage attributes (no undo, no selection change, no edit): a short span
+    /// only where its runs differ from the text's; a long one (to the text's end) in slices of `colourSlice` over
+    /// main actor turns. The scan's lines are the text's from here on, even when a newer edit stops the slices.
+    private func applyColours(_ scan: SyntaxRescan, generation: Int, since: UInt64?, debounced: Bool) async {
         guard generation == colourGeneration, let textView, let storage = textView.textStorage,
-              !textView.hasMarkedText(), (runs.last.map { NSMaxRange($0.range) } ?? 0) == storage.length
+              !textView.hasMarkedText(), scan.lines.length == storage.length
         else { return }
-        storage.beginEditing()
-        for run in runs {
-            storage.addAttribute(.foregroundColor, value: SyntaxColors.color(run.kind), range: run.range)
+        colourLines = scan.lines
+        colourChange = nil
+        let sliced = scan.runs.count > EditorColours.spanRuns
+        if sliced {
+            colourStaleFrom = scan.from
+            guard await applyAll(scan, to: storage, generation: generation) else { return }
+            fillLayout()
+        } else {
+            applyChanged(scan.runs, to: storage)
         }
-        storage.endEditing()
+        colourStaleFrom = nil
         #if DEBUG || HISTQ_PERF
         if let since {
             let ms = Double(DispatchTime.now().uptimeNanoseconds &- since) / 1_000_000
             UITiming.probe("editor-colour", (debounced ? "key " : "load ") + String(format: "%.1f", ms)
-                + " runs=\(runs.count)")
+                + " runs=\(scan.runs.count) span=\(scan.from)-\(scan.to)\(sliced ? " sliced" : "")")
         }
         #endif
+    }
+
+    /// Lays the text out from where its layout stops (new colours drop it from their start) to its end, in slices of
+    /// `colourSlice` over main actor turns: the layout is contiguous (a line's place needs every line above it laid
+    /// out), so a key typed or a scroll further down would otherwise lay out all of it at once.
+    private func fillLayout() {
+        layoutTask?.cancel()
+        layoutTask = Task { [weak self] in
+            #if DEBUG || HISTQ_PERF
+            let start = DispatchTime.now().uptimeNanoseconds
+            var slices = 0
+            #endif
+            while let manager = self?.textView?.layoutManager, let length = self?.textView?.textStorage?.length {
+                var next = manager.firstUnlaidCharacterIndex()
+                guard next < length else { break }
+                let deadline = DispatchTime.now().uptimeNanoseconds &+ Self.colourSlice
+                repeat {
+                    let from = next
+                    manager.ensureLayout(forCharacterRange: NSRange(location: from, length: min(16_384, length - from)))
+                    next = manager.firstUnlaidCharacterIndex()
+                    guard next > from else { return }
+                } while next < length && DispatchTime.now().uptimeNanoseconds < deadline
+                #if DEBUG || HISTQ_PERF
+                slices += 1
+                #endif
+                guard (try? await Task.sleep(for: .milliseconds(1))) != nil else { return }
+            }
+            #if DEBUG || HISTQ_PERF
+            UITiming.probe("editor-layout", String(format: "%.1f", Double(DispatchTime.now().uptimeNanoseconds &- start)
+                / 1_000_000) + " slices=\(slices)")
+            #endif
+        }
+    }
+
+    /// A short span's runs, each only where the text's colour differs from it.
+    private func applyChanged(_ runs: [SyntaxRun], to storage: NSTextStorage) {
+        storage.beginEditing()
+        for run in runs {
+            let colour = SyntaxColors.color(run.kind)
+            var current = NSRange()
+            if let shown = storage.attribute(.foregroundColor, at: run.location, effectiveRange: &current) as? NSColor,
+               shown == colour, NSMaxRange(current) >= run.end
+            {
+                continue
+            }
+            storage.addAttribute(.foregroundColor, value: colour, range: NSRange(location: run.location,
+                                                                                 length: run.length))
+        }
+        storage.endEditing()
+    }
+
+    /// A span to the text's end: first made plain from its end backwards (each step merges attribute runs at the end
+    /// of the storage's run list, which moves nothing; one call over the whole span merges them one by one, moving
+    /// the rest each time), then coloured from its start (each run splits the plain one at the list's end). False
+    /// when a newer edit or load stopped it; `colourStaleFrom` then says where the colours stop being right.
+    private func applyAll(_ scan: SyntaxRescan, to storage: NSTextStorage, generation: Int) async -> Bool {
+        let plain = SyntaxColors.color(.plain)
+        var plainFrom = storage.length
+        var index = 0
+        while true {
+            let deadline = DispatchTime.now().uptimeNanoseconds &+ Self.colourSlice
+            storage.beginEditing()
+            repeat {
+                if plainFrom > scan.from {
+                    var start = plainFrom
+                    for _ in 0 ..< 64 where start > scan.from {
+                        var run = NSRange()
+                        _ = storage.attribute(.foregroundColor, at: start - 1, effectiveRange: &run)
+                        start = max(scan.from, run.location)
+                    }
+                    storage.addAttribute(.foregroundColor, value: plain,
+                                         range: NSRange(location: start, length: storage.length - start))
+                    plainFrom = start
+                } else {
+                    for run in scan.runs[index ..< min(index + 256, scan.runs.count)] where run.kind != .plain {
+                        storage.addAttribute(.foregroundColor, value: SyntaxColors.color(run.kind),
+                                             range: NSRange(location: run.location, length: run.length))
+                    }
+                    index = min(index + 256, scan.runs.count)
+                }
+            } while index < scan.runs.count && DispatchTime.now().uptimeNanoseconds < deadline
+            storage.endEditing()
+            guard index < scan.runs.count else { return true }
+            if plainFrom <= scan.from { colourStaleFrom = scan.runs[index].location }
+            // The next slice in a later turn: keys and drawing go first.
+            try? await Task.sleep(for: .milliseconds(1))
+            guard generation == colourGeneration, !Task.isCancelled else { return false }
+        }
     }
 
     // MARK: Line count
@@ -831,6 +963,57 @@ extension EditorTextController {
         textView.setSelectedRange(NSRange(location: end, length: 0))
         textView.insertText(text, replacementRange: NSRange(location: end, length: 0))
         return true
+    }
+
+    /// DEBUG `-HistqEditorRun`'s `insert:<line>:<text>`: inserts `text` at the start of 1-based line `line` (clamped to
+    /// the file: past its last line is its end) through the text view's `insertText`, as `debugAppend` does. The line
+    /// it landed on; nil before the view holds the current load's text.
+    func debugInsert(_ text: String, line: Int) -> Int? {
+        guard debugShowsCurrentLoad, let textView else { return nil }
+        let string = textView.string as NSString
+        var location = 0, landed = 1
+        while landed < line, location < string.length {
+            location = NSMaxRange(string.lineRange(for: NSRange(location: location, length: 0)))
+            // The last line without a line break: its end, still on it.
+            if location == string.length, !string.substring(from: location - 1).contains(where: \.isNewline) { break }
+            landed += 1
+        }
+        textView.setSelectedRange(NSRange(location: location, length: 0))
+        textView.insertText(text, replacementRange: NSRange(location: location, length: 0))
+        return landed
+    }
+
+    /// DEBUG `-HistqEditorRun`'s `undo`: the editor's Undo, as Cmd-Z does; false with nothing to undo.
+    func debugUndo() -> Bool {
+        guard debugShowsCurrentLoad, undoManager.canUndo else { return false }
+        undoManager.undo()
+        return true
+    }
+
+    /// DEBUG `-HistqEditorRun`'s `colours`: once the colour scans in flight ended, the runs of a whole scan of the
+    /// text whose colour the text does not show (all of each run); nil for plain text.
+    func debugColourMismatches() async -> Int? {
+        while let task = colourTask {
+            await task.value
+            if task == colourTask { break }
+        }
+        guard let textView, let language else { return nil }
+        let job = EditorColours.Job(text: textView.string, lines: nil, change: nil, staleFrom: nil)
+        guard let full = await EditorColours.scan(job, language: language), let storage = textView.textStorage,
+              full.lines.length == storage.length
+        else { return nil }
+        var mismatches = 0
+        for run in full.runs {
+            let colour = SyntaxColors.color(run.kind)
+            storage.enumerateAttribute(.foregroundColor, in: NSRange(location: run.location, length: run.length)) {
+                value, _, stop in
+                if value as? NSColor != colour {
+                    mismatches += 1
+                    stop.pointee = true
+                }
+            }
+        }
+        return mismatches
     }
 }
 #endif
@@ -1095,54 +1278,37 @@ final class EditorLineRuler: ConflictLineRuler {
     }
 }
 
-/// The editor's syntax colours: the whole text scanned line by line with `SyntaxScanner`, off the main actor.
+/// The editor's syntax colours: the text scanned line by line with `SyntaxLineScan`, off the main actor; after an edit
+/// from its line on, until a line ends in the state the last scan had there.
 enum EditorColours {
-    /// A colour run: UTF-16 range of the text and its token kind. The runs of a scan cover the whole text in order,
-    /// plain gaps (and the line breaks) included, neighbours of one kind merged.
-    struct Run: Sendable {
-        var range: NSRange
-        let kind: TokenKind
+    /// What a scan reads: the text, the lines of the last scan (nil: scan it whole), what changed since (nil:
+    /// nothing) and where its colours stop being right (nil: nowhere).
+    struct Job: Sendable {
+        let text: String
+        let lines: SyntaxLines?
+        let change: SyntaxChange?
+        let staleFrom: Int?
     }
 
-    /// `text`'s runs. Lines split at LF only (a CRLF's CR is left out of the scan, kept in the runs); a cancelled
-    /// task gets no runs.
+    /// `job`'s scan: the runs of the lines it rescanned (to the text's end when its colours are wrong from
+    /// `staleFrom` on, or when the runs grow past `spanRuns`). Nil when cancelled.
     @concurrent
-    nonisolated static func runs(of text: String, language: Language) async -> [Run] {
-        let units = Array(text.utf16)
-        var runs: [Run] = []
-        func add(_ location: Int, _ length: Int, _ kind: TokenKind) {
-            guard length > 0 else { return }
-            if let last = runs.last, last.kind == kind, NSMaxRange(last.range) == location {
-                runs[runs.count - 1].range.length += length
-            } else {
-                runs.append(Run(range: NSRange(location: location, length: length), kind: kind))
-            }
+    nonisolated static func scan(_ job: Job, language: Language) async -> SyntaxRescan? {
+        let text = job.text as NSString
+        var units = [UInt16](repeating: 0, count: text.length)
+        text.getCharacters(&units, range: NSRange(location: 0, length: text.length))
+        guard let lines = job.lines else {
+            return SyntaxLineScan.scan(units, language: language, isCancelled: { Task.isCancelled })
         }
-        var state = ScanState()
-        var lineStart = 0
-        var lineIndex = 0
-        while lineStart <= units.count {
-            var lineEnd = lineStart
-            while lineEnd < units.count, units[lineEnd] != 0x0A { lineEnd += 1 }
-            var textEnd = lineEnd
-            if textEnd > lineStart, units[textEnd - 1] == 0x0D { textEnd -= 1 }
-            let line = String(decoding: units[lineStart ..< textEnd], as: UTF16.self)
-            var position = lineStart
-            for token in SyntaxScanner.scan(line: line, state: &state, language: language) where token.kind != .plain {
-                let start = lineStart + token.range.location
-                guard start >= position, start + token.range.length <= textEnd else { continue }
-                add(position, start - position, .plain)
-                add(start, token.range.length, token.kind)
-                position = start + token.range.length
-            }
-            // The rest of the line and its line break.
-            let next = min(lineEnd + 1, units.count)
-            add(position, next - position, .plain)
-            if lineEnd >= units.count { break }
-            lineStart = next
-            lineIndex += 1
-            if lineIndex % 4096 == 0, Task.isCancelled { return [] }
+        var change = job.change ?? SyntaxChange(prefix: units.count, suffix: 0)
+        if let stale = job.staleFrom {
+            change = SyntaxChange(prefix: min(change.prefix, stale), suffix: change.suffix)
         }
-        return runs
+        return SyntaxLineScan.rescan(units, language: language, after: change, of: lines,
+                                     maxRuns: job.staleFrom == nil ? spanRuns : -1, isCancelled: { Task.isCancelled })
     }
+
+    /// A rescan with more runs than this goes on to the text's end and is applied in slices: a run changed in the
+    /// middle of the text moves every attribute run after it in the text storage.
+    nonisolated static let spanRuns = 128
 }

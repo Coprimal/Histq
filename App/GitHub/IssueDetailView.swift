@@ -109,13 +109,15 @@ enum IssueAction: Equatable, Sendable {
 }
 
 /// The open issue of a repo tab: its load, the comment box and the running action. `RepoSession.selectHosted` starts a
-/// load in the click's call (`state` is `.loading` when it returns); a newer select or `close` drops an older load's
-/// answer.
+/// load in the click's call (`state` is `.loading` when it returns, or the issue's kept detail on a revisit, `cache`);
+/// a newer select or `close` drops an older load's answer.
 @Observable
 @MainActor
 final class IssueDetailModel {
     private(set) var number: Int?
-    private(set) var state: Loadable<IssueDetail> = .idle
+    private(set) var state: Loadable<IssueDetail> = .idle {
+        didSet { if let detail = state.value, let repository { remember(detail, of: repository) } }
+    }
     var draft = ""
     /// The actions running on GitHub, by issue: one at a time for each. An action belongs to the issue it started on,
     /// not to the detail, which may show another one by the time it returns.
@@ -150,6 +152,11 @@ final class IssueDetailModel {
     @ObservationIgnored var beginOperation: @MainActor (String) -> @MainActor () -> Void = { _ in {} }
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
+    /// The repository of the load that is shown or on its way, for `cache`.
+    @ObservationIgnored private var repository: HostedRepository?
+    /// The last 8 loaded details, newest last, one per issue, so a revisit shows at once while it loads again
+    /// (`PullRequestDetailModel.cache`). Memory only, for this session: third-party content, never written to disk.
+    @ObservationIgnored private var cache: [(repository: HostedRepository, detail: IssueDetail)] = []
     /// The ids of optimistic replies (`PullRequestDetailModel`'s rule).
     @ObservationIgnored private var optimisticID = PRPlaceholderID.base
 
@@ -209,6 +216,8 @@ final class IssueDetailModel {
     /// editors and tab) until the new one is in; a failure shows above the cards.
     func reload(github: HostingStore) {
         guard let number, state.value != nil else { return }
+        // The kept detail is what the user asked to replace: the new one is kept once in.
+        cache.removeAll { $0.detail.issue.number == number }
         load(number, github: github, quiet: true)
         reloading = true
     }
@@ -230,7 +239,13 @@ final class IssueDetailModel {
             actionError = nil
         }
         self.number = number
-        if !quiet || state.value == nil { state = .loading }
+        repository = github.api?.repository
+        if !quiet || state.value == nil {
+            // An issue loaded before in this session shows at once, until this load replaces it.
+            let cached = cache.last { $0.repository == repository && $0.detail.issue.number == number }
+            state = cached.map { .loaded($0.detail) } ?? .loading
+            if cached != nil { UITiming.content("issue \(number) cached") }
+        }
         guard let api = github.api else {
             state = .failed("No account is connected for this tab: connect one in Settings › Integrations.")
             return
@@ -359,6 +374,9 @@ final class IssueDetailModel {
             endOperation()
             guard let self else { return }
             busy[number] = nil
+            // Its kept detail is from before the action (or holds its optimistic change): a put-back below or the
+            // reload keeps the shown one again.
+            cache.removeAll { $0.detail.issue.number == number }
             UITiming.content("issue \(number) action \(action.timingName) \(error == nil ? "ok" : "failed")")
             let showing = isShowing(number)
             if let error {
@@ -397,6 +415,13 @@ final class IssueDetailModel {
             github.refreshNow()
             if showing { load(number, github: github, quiet: true) }
         }
+    }
+
+    /// Keeps `detail` as the newest of `cache`.
+    private func remember(_ detail: IssueDetail, of repository: HostedRepository) {
+        cache.removeAll { $0.repository == repository && $0.detail.issue.number == detail.issue.number }
+        cache.append((repository, detail))
+        if cache.count > 8 { cache.removeFirst() }
     }
 
     /// Whether the detail shows issue `number` (loading or loaded), not another one or nothing (closed).

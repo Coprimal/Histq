@@ -548,6 +548,107 @@ enum UITiming {
         record("palette", detail())
         #endif
     }
+    /// A panel 2 tool's read ended, timed from its open request: `tool-load <history|blame|reflog> first=<ms> done=<ms>
+    /// n=<entries>` (`first` the first content shown: a history's first page or a blame's lines, at `firstAt`; the whole
+    /// read otherwise, so `first` = `done`).
+    static func toolLoad(_ kind: String, since start: UInt64, firstAt: UInt64? = nil, count: Int) {
+        #if DEBUG || HISTQ_PERF
+        let done = ms(since: start)
+        let first = firstAt.map { String(format: "%.1f", Double($0 &- start) / 1_000_000) } ?? done
+        record("tool-load", "\(kind) first=\(first) done=\(done) n=\(count)")
+        #endif
+    }
+    /// A graph row's or badge's context menu was built (its entries, then the `NSMenu`): `menu-built <row|badge> <ms>`.
+    static func menuBuilt(_ kind: String, since start: UInt64) {
+        #if DEBUG || HISTQ_PERF
+        record("menu-built", "\(kind) " + ms(since: start))
+        #endif
+    }
+    /// A Shift click's range was filtered to the checked-out branch (`headRange`): `shift-range <ms> bitset=<1|0>
+    /// walk=<ms> filter=<ms> in=<rows> out=<rows>`: whether HEAD's reach was ready (else the range's walk ran), the
+    /// time to bound the range and walk it (no walk with the reach), then to check the rows and keep HEAD's, and the
+    /// rows proposed and kept.
+    static func shiftRange(since start: UInt64, bitset: Bool, walked: UInt64, filtered: UInt64, in proposed: Int,
+                           out kept: Int) {
+        #if DEBUG || HISTQ_PERF
+        record("shift-range", ms(since: start) + " bitset=\(bitset ? 1 : 0) walk=" + span(start, walked)
+            + " filter=" + span(walked, filtered) + " in=\(proposed) out=\(kept)")
+        #endif
+    }
+    /// HEAD's reach in a log snapshot was computed off the main actor (`HeadReach`): `head-reach <commits> <ms>`.
+    static func headReach(count: Int, ms: Double) {
+        record("head-reach", "\(count) " + String(format: "%.1f", ms))
+    }
+    /// The graph kept its scroll anchor across a reload: `restore-scroll <ms> misses=<n>`, `n` the `row(of:)` calls
+    /// that missed the log's index and searched the commits.
+    static func restoreScroll(since start: UInt64, misses: Int) {
+        #if DEBUG || HISTQ_PERF
+        record("restore-scroll", ms(since: start) + " misses=\(misses)")
+        #endif
+    }
+    /// The main actor's part of the find bar's index (the snapshot's key, the build's start): `find-index <ms>`. The
+    /// build off the main actor (the commits' list and the index) logs `find-index-build <commits> <ms>`.
+    static func findIndex(since start: UInt64) {
+        #if DEBUG || HISTQ_PERF
+        record("find-index", ms(since: start))
+        #endif
+    }
+    /// DEBUG `-HistqScrollWalk`: the graph's cells one scroll step made: `scroll-page <ms> rows=<n>`.
+    static func scrollPage(ms: Double, rows: Int) {
+        #if DEBUG || HISTQ_PERF
+        record("scroll-page", String(format: "%.1f", ms) + " rows=\(rows)")
+        #endif
+    }
+    /// A published log snapshot's `commitIndex` maps `hash` to another commit, or misses it: `index-desync <hash>`.
+    static func indexDesync(_ hash: String) {
+        #if DEBUG || HISTQ_PERF
+        record("index-desync", hash)
+        #endif
+    }
+    /// A diff or blame row's text was built and drawn: `row-draw <diff|blame> <ms> len=<chars>`, only for a row longer
+    /// than 10,000 characters (UTF-16), so normal rows log nothing.
+    static func rowDraw(_ kind: String, since start: UInt64, length: Int) {
+        #if DEBUG || HISTQ_PERF
+        guard length > 10_000 else { return }
+        record("row-draw", "\(kind) " + ms(since: start) + " len=\(length)")
+        #endif
+    }
+    /// A conflict's line or chunk checkbox was ticked or unticked: Output's next update logs `conflict-tick`, timed
+    /// from the first tick it shows.
+    @MainActor static func conflictTicked() {
+        #if DEBUG || HISTQ_PERF
+        conflictTickStart = conflictTickStart ?? DispatchTime.now().uptimeNanoseconds
+        #endif
+    }
+    /// Output's text and tints show the merge after a tick: `conflict-tick <ms>`. Nothing without a tick pending.
+    @MainActor static func conflictTickShown() {
+        #if DEBUG || HISTQ_PERF
+        guard let start = conflictTickStart else { return }
+        conflictTickStart = nil
+        record("conflict-tick", ms(since: start))
+        #endif
+    }
+    /// A conflicted file was selected (`select conflict <path>`): its editor's `conflict-load` times from here.
+    @MainActor static func conflictSelected() {
+        #if DEBUG || HISTQ_PERF
+        conflictSelectStart = DispatchTime.now().uptimeNanoseconds
+        #endif
+    }
+    /// The selected conflict's editor shows (with `content conflict <path>`): `conflict-load <ms>` since its select.
+    /// Nothing for a reload without a select (after a write).
+    @MainActor static func conflictLoaded() {
+        #if DEBUG || HISTQ_PERF
+        guard let start = conflictSelectStart else { return }
+        conflictSelectStart = nil
+        record("conflict-load", ms(since: start))
+        #endif
+    }
+    #if DEBUG || HISTQ_PERF
+    /// The first tick Output has not shown yet (uptime nanoseconds); DEBUG `-HistqResolve` waits for it to clear.
+    @MainActor private(set) static var conflictTickStart: UInt64?
+    /// The last conflict select whose editor has not shown yet (uptime nanoseconds).
+    @MainActor private static var conflictSelectStart: UInt64?
+    #endif
     /// A new id for an operation's `op-*` lines, unique across tabs (the first is 1).
     @MainActor static func nextOpID() -> Int {
         lastOpID &+= 1
@@ -591,6 +692,67 @@ enum UITiming {
         record("git", "\(verb) " + String(format: "%.1f", ms) + " \(repo)" + end)
         #endif
     }
+    /// A code host request ended (`HostingHTTP.requestObserver`): `http <METHOD> <route> <start-ms> <end-ms> <status>`,
+    /// start and end in ms since launch, status 0 when no answer came. `route` is the URL's path with every segment
+    /// outside `routeWords`, and every owner, repository, project, user, branch, label, file path or commit id
+    /// position, as `:x` (`route(of:)`): never a host, query, token or name.
+    static func http(_ method: String, _ url: URL, start: UInt64, end: UInt64, status: Int) {
+        #if DEBUG || HISTQ_PERF
+        let since = { (nanos: UInt64) in String(format: "%.1f", Double(nanos &- launchNanos) / 1_000_000) }
+        record("http", "\(method) \(route(of: url)) \(since(start)) \(since(end)) \(status)")
+        #endif
+    }
+    #if DEBUG || HISTQ_PERF
+    /// The code hosts' API path words an `http` line's route keeps (the five clients' REST and GraphQL paths).
+    private static let routeWords: Set<String> = [
+        "api", "v3", "v4", "rest", "latest", "1.0", "2.0", "graphql", "_apis", "search", "user", "users", "repos",
+        "repositories", "repository", "projects", "workspaces", "teams", "orgs", "groups", "members", "accounts",
+        "profile", "profiles", "pulls", "pullrequests", "pullrequest", "pull-requests", "merge_requests", "issues",
+        "comments", "replies",
+        "reviews", "requested_reviewers", "reviewers", "files", "diff", "diffs", "diffstat", "changes", "iterations",
+        "threads", "commits", "commit", "timeline", "events", "activity", "activities", "discussions", "notes",
+        "draft_notes", "bulk_publish", "suggestions", "apply", "batch_apply", "approvals", "approve", "unapprove",
+        "rebase", "merge", "update-branch", "decline", "reopen", "request-changes", "resolve", "labels", "assignees",
+        "collaborators", "participants", "reactions", "award_emoji", "likes", "statuses", "checks", "check-runs",
+        "check_suites", "reports", "mergeability", "tasks", "task-status", "blocker-comments", "settings",
+        "permission", "permissions", "branches", "default-branch", "dashboard", "application-properties",
+        "build-status", "branch-utils", "stats", "git", "ref", "refs", "heads", "all", "policy", "evaluations",
+        "configurations", "resource_label_events", "resource_milestone_events", "resource_state_events", "src", "raw",
+    ]
+
+    /// `url`'s path (percent-encoded, never decoded: GitLab's `group%2Fproject` stays one segment) with each segment
+    /// outside `routeWords` as `:x`, and by position, whatever they say, every segment before `_apis` (Azure's
+    /// organization and project), the one after `projects`, `users`, `workspaces`, `teams`, `orgs`, `groups`,
+    /// `participants`, `reviewers`, `branches`, `labels`, `commits`, `commit` and `stats`, the two after `repos` (one
+    /// after Data Center's `projects/<key>/repos` or `users/<slug>/repos`), the two after `repositories` (one after
+    /// Azure's `git/repositories`), and all after `ref`, `refs`, `heads`, `files`, `src` and `raw`. Every segment's
+    /// rule applies, a masked one's too (rules only add masks), so an owner, repository, branch, label, user, file
+    /// path or commit id named like an API word never shows. A segment shown as `:x` keeps a `.diff` or `.patch`
+    /// suffix (Data Center's `pull-requests/7.diff` is `:x.diff`, apart from the pull request read).
+    private static func route(of url: URL) -> String {
+        let segments = url.path(percentEncoded: true).split(separator: "/").map(String.init)
+        var masked = Array(repeating: false, count: segments.count)
+        for index in 0..<(segments.lastIndex(of: "_apis") ?? 0) { masked[index] = true }
+        for (index, segment) in segments.enumerated() {
+            let previous = index > 0 ? segments[index - 1] : ""
+            let count = switch segment {
+            case "projects", "users", "workspaces", "teams", "orgs", "groups", "participants", "reviewers", "branches",
+                "labels", "commits", "commit", "stats": 1
+            case "repos": index >= 2 && ["projects", "users"].contains(segments[index - 2]) ? 1 : 2
+            case "repositories": previous == "git" ? 1 : 2
+            case "ref", "refs", "heads", "files", "src", "raw": segments.count
+            default: 0
+            }
+            for next in (index + 1)..<min(index + 1 + count, segments.count) { masked[next] = true }
+        }
+        return "/" + segments.indices
+            .map { index in
+                if !masked[index] && routeWords.contains(segments[index]) { return segments[index] }
+                return [".diff", ".patch"].first { segments[index].hasSuffix($0) }.map { ":x" + $0 } ?? ":x"
+            }
+            .joined(separator: "/")
+    }
+    #endif
     /// DEBUG `-HistqToolbarFrames`: `toolbar repo=<x>,<w> branch=<x>,<w>`, the dropdowns' frames in the window.
     static func toolbar(_ detail: String) { record("toolbar", detail) }
     /// The active spotlight's target got a new frame (`SpotlightRegistry`): `spotlight <target> frame=<x>,<y>,<w>,<h>`
@@ -619,6 +781,11 @@ enum UITiming {
     /// A `Write`'s case name (`stashPush` of `stashPush(…)`).
     private static func kind(of write: Any) -> String {
         String(String(describing: write).prefix { $0 != "(" })
+    }
+
+    /// The ms from `start` to `end` (uptime nanoseconds), for a timing line.
+    private static func span(_ start: UInt64, _ end: UInt64) -> String {
+        String(format: "%.1f", Double(end &- start) / 1_000_000)
     }
 
     /// The ms since `start` (uptime nanoseconds), for a timing line.
@@ -661,6 +828,9 @@ enum UITiming {
         launchNanos = DispatchTime.now().uptimeNanoseconds
         GitRunner.processObserver = { verb, ms, repo, exit, signal in
             git(verb, ms: ms, repo: repo, exit: exit, signal: signal)
+        }
+        HostingHTTP.requestObserver = { method, url, start, end, status in
+            http(method, url, start: start, end: end, status: status)
         }
         #endif
     }

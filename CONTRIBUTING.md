@@ -80,7 +80,8 @@ config: `graph` (branches, merges, tags, stashes, a remote, a worktree, uncommit
 `graph-wt`, `conflict` (a merge stopped on 3 conflicted files), `conflict-rebase`, `conflict-pr` (a clean `main` with
 no local `feature`; `origin/feature` conflicts with `main` in 3 files, the stub's pull request #1),
 `conflict-pr-origin.git` (its bare remote: `main`, `feature` and `refs/pull/1/head` = `feature`) and `expected/`.
-`--big N` adds `big` (N commits); `--portable` skips `graph-wt`, for git older than 2.48. The script refuses `/`, your
+`--big N` adds `big` (N commits); `--perf-extra` adds the UX latency benchmark's large-content fixtures (see there);
+`--portable` skips `graph-wt`, for git older than 2.48. The script refuses `/`, your
 home folder and any non-empty folder it did not create. Everything under `build/` is git-ignored.
 
 Submodule QA uses `build/qa/view/make-submodules.sh <root>`, a maintainer script kept outside git in `build/qa/view/`
@@ -143,11 +144,21 @@ the run), the logs in `results/<label>/`, the measurement app and its stamp in `
 Set up the fixtures once (they are only read; each run works on its own copy):
 
 ```sh
-scripts/make-fixtures.sh build/qa/perf/ux/fx --big 50000
+scripts/make-fixtures.sh build/qa/perf/ux/fx --big 50000 --perf-extra
 mkdir -p build/qa/perf/ux/base && cp -cR build/qa/perf/ux/fx/big build/qa/perf/ux/base/big-cg
 git -C build/qa/perf/ux/base/big-cg -c maintenance.auto=false -c gc.auto=0 commit-graph write --reachable
 git clone -q . build/qa/perf/ux/base/self && git -C build/qa/perf/ux/base/self checkout -q --detach 399b9ee
 ```
+
+`--perf-extra` adds the large-content fixtures of the extra scenarios (below, about 30 s): `deep-file`
+(`src/Engine.swift`, 20,000 lines changed by 5,000 commits, 20 scattered lines each, renamed from `src/OldEngine.swift`
+1,000 commits before HEAD), `big-file` (`Sources/Big.swift`, exactly 2,000,000 bytes of Swift, under the 2 MiB
+`RepoSession.fileSizeLimit`, one line changed in HEAD), `big-conflict` (a merge stopped on `Sources/Conflict.swift`,
+1,847,600 bytes, both modified, 200 conflict regions), `long-line` (`data/long.json`, one line of JSON, 1,000,000 bytes
+with its newline, one value changed in HEAD) and `many-files` (HEAD adds 50,000 small files under
+`pkgNN/modNN/`). The graph and history scenarios also read the 1M-commit fixtures of the reload benchmark, copied per run
+and never written: `build/qa/perf/big-cg` (with a commit-graph) and `build/qa/perf/big` (the same repo without one;
+`cp -cR build/qa/bigfx/big build/qa/perf/big`; the harness refuses it once it has one).
 
 Measure on the measurement build: Release with the DEBUG launch seams on the app target only (`HISTQ_SEAMS`, which no
 package target reads), copied to `app-perf` and stamped with the source state it was built from. Scenario mode refuses
@@ -198,6 +209,70 @@ Scenarios (27 in `all`, plus 2 checks):
   the status, and the tab comes back on the WIP placeholder until the status is read. Their `proof` column fails by
   design (the WIP row was already there, so no graph line follows).
 
+Extra scenarios, not in `all` (name them; each takes from 10 s to 2 min on a Debug build), with the seams and lines
+below:
+
+- Panel 2: `history-big` (`-HistqToolWalk history:src/f1.txt,3` on a copy of the 1M `big-cg`), `history-nocg` (the
+  same on the 1M copy without a commit-graph), `history-follow` (`history-follow:src/f1.txt,3` on `big-cg`),
+  `history-close` (`history:src/f1.txt,3,300` without a commit-graph: closed 300 ms after each open), `blame-deep`
+  (`blame:src/Engine.swift,3` on `deep-file`), `files-50k` (the `many-files` commit, `-HistqFileWalk 5,500`).
+- Graph, on the 1M `big-cg`: `menu-row` (`-HistqMenuWalk row,20,40000`), `menu-badge` (`badge,6,1`: its only badges
+  are `main` on row 0 and `topic` a few rows down, so the walk goes from the top one row apart), `shift-click`
+  (`-HistqShiftWalk 5,900000`), `hide-ref` (`topic` moved 50 commits past `main` in the copy, so hiding it removes
+  the 50 rows above `main`; `-HistqSelect commit:<row 500,000>`, which centres that row, then `-HistqHideWalk topic,3`,
+  so each reload restores an anchor off the top that moves by 50 rows), `find-open` (`-HistqFindWalk 5`),
+  `scroll-big` (`-HistqScrollWalk 40`).
+- Large files: `diff-2mb` and `diff-2mb-full` (the `big-file` commit's file in Diff and in Full file mode,
+  `-HistqDiffMode diff|full`, `-HistqFileWalk 1,5000`), `editor-2mb` (`Sources/Big.swift` in the editor,
+  `-HistqEditorRun`: 2.5 s, then 20 keys, 2.5 s apart, so the load's colouring and each key's recolour end before the
+  next key: 7 near the start (`insert:1:/*`, then 5 letters before it at line 1 while the comment stays open below, then
+  `insert:2:*/` closing it), 7 letters at the middle line (the copy's `wc -l` / 2) and 6 digits appended at the end;
+  ends on `done` and the last key's `editor-colour key`), `conflict-big` (`-HistqSelect conflict:Sources/Conflict.swift -HistqResolve repeat=5`: 10
+  ticks; ends on `resolve state:` in `operations.txt`), `long-line` (`-HistqSelect commitfile:` of the `long-line`
+  commit's `data/long.json`; ends on `row-draw diff`) and `long-line-blame` (its blame through the palette's Blame… and
+  `-HistqFileSearchPick`, which keeps it open: `-HistqToolWalk` closes a blame as soon as it is read, before it draws;
+  ends on `row-draw blame`).
+- Pull requests, on `conflict-pr`, the stub 300 ms late: `pr-open-pages` (`pr-open` with `-HistqGitHubStubPageSize 5
+  -HistqPRStubComments 30 -HistqStubPageSeed YES -HistqGitHubStubFiles 300`, 10 s per walk step),
+  `pr-open-pages-gitlab` (the same with `-HistqHostingStubKind gitlab`), `pr-open-gitlab`, `pr-open-bitbucket`,
+  `pr-open-bbdc`, `pr-open-azure` (`pr-open` with that `-HistqHostingStubKind`; Azure diffs the pull request's files
+  locally, so `-HistqGitHubStubFiles` changes nothing there), `pr-reply`, `pr-resolve`, `pr-react` (`-HistqSelect pr:1
+  -HistqPRAction reply|resolve|react`; end on `content pr 1 action <kind> settled`, or 3 s after `… action <kind>
+  ok|failed` when no re-fetch logs `settled`).
+
+The seams (DEBUG launch arguments; each `*Walk` logs `walk start …` and `walk done`):
+
+| Argument | What it does |
+| --- | --- |
+| `-HistqToolWalk <history\|history-follow\|blame\|reflog>[:<path>],<n>[,<close-ms>]` | Once the log is laid out, opens panel 2's tool on `path` (root-relative; `history-follow` with Follow on) as its menu item does, waits for its read to end (`tool-load`; a history's stream, not only its first page) or only `close-ms`, closes it (the close cancels a read still running; the walk awaits that read's end), n times 300 ms apart. |
+| `-HistqMenuWalk <row\|badge>,<n>,<stride>` | Builds (does not show) the context menu of n graph rows `stride` apart from the top, or of the first badge at or after each, 50 ms apart (`menu-built`). |
+| `-HistqShiftWalk <n>,<row>` | Proposes the Shift-click range from the selected row to `row` n times, 100 ms apart, without selecting it (`shift-range`). |
+| `-HistqHideWalk <ref>,<n>` | Hides and shows `ref` n times as its Hide item does, each waited for until the log is read again (`restore-scroll` per graph reload). |
+| `-HistqFindWalk <n>` | Opens the find bar as ⌘F does, waits for its index, closes it, n times (`find-index`). |
+| `-HistqScrollWalk <pages>` | Scrolls the graph down one visible height at a time, drawing each step (`scroll-page`). |
+| `-HistqResolve repeat=<n>` | Ticks then unticks side A of conflict 1 n times, each waited for until Output shows it (2n `conflict-tick`); then `resolve state: …` in `operations.txt`, no `walk done`. |
+| `-HistqGitHubStubPageSize <n>` | With `-HistqGitHubStub YES`: every GitHub stub list answers n items a page with a `Link` header (`next`, `last`); GitLab's REST lists send `X-Next-Page` / `X-Total-Pages`. |
+| `-HistqGitHubStubFiles <n>` | With `-HistqGitHubStub YES`: the stub's pull request #1 changes n files, for every stub kind except Azure (which diffs the files locally). |
+
+The lines they read (`timing.log`, ms):
+
+- `tool-load <history|blame|reflog> first=<ms> done=<ms> n=<entries>`: a panel 2 tool's read, from its open (a file
+  history and a blame stream: `first` is the history's first page or the blame's lines with empty gutters, `done` the
+  stream's end; a refused blame and the reflog: `first` = `done`).
+- `menu-built <row|badge> <ms>`, `shift-range <ms>` (later words are `key=value` extras), `restore-scroll <ms>
+  misses=<n>` (the anchor lookups that missed the log's index), `find-index <ms>` (the find bar's main-actor part) and
+  `find-index-build <commits> <ms>` (its build off the main actor), `scroll-page <ms> rows=<n>` (the cells one scroll
+  step made).
+- `index-desync <hash>`: a published log's `commitIndex` maps a sampled commit (or a ref tip) to another commit, or
+  misses it; nothing when consistent.
+- `row-draw <diff|blame> <ms> len=<chars>`: a diff or blame row over 10,000 characters built and drawn.
+- `conflict-load <ms>` (from `select conflict <path>` to its editor) and `conflict-tick <ms>` (from a tick to Output
+  showing it); `editor-colour load|key <ms> runs=<n>` and `editor-key <ms>` (the editor's colouring and a key's edit).
+- `http <METHOD> <route> <start-ms> <end-ms> <status>`: a code host request; the route keeps fixed API words and masks
+  every other segment as `:x` (no host, query, token or name); status 0 when no answer came.
+- `content pr <n> first` (the Conversation first shows after a load) and `content pr <n> action <kind> settled` (an
+  action's re-fetch ended; missing when no re-fetch started or a newer load replaced it).
+
 Each run prints one row: `<scenario> <run> | <end> | exercised: … | front app: unchanged (…) | <stats>`. `exercised`
 says the operation really ran (a write's `op-click` and its `op-end`, `fail` for the two failing scenarios). Any other
 front app is a warning: someone switched apps meanwhile, or the launch came to front. The stats, in ms from the click:
@@ -233,6 +308,21 @@ front app is a warning: someone switched apps meanwhile, or the launch came to f
   the last log line before it, up to 1 s early in `outside-edit`); `fail(no …)` names what is missing.
 - Pull requests: `action <name> ok ->reloaded` (from the action's answer to the reloaded page), `mergeable lines` and
   the gaps between the re-asks.
+- Extra scenarios, the line their later gate reads (min/median/max over the run, `(n=…)`): `first`, `done`, `n` of
+  `tool-load` (`history-*`, `blame-deep`; `history-close` adds `tool-load lines` and `log signal`, its `git log`
+  processes ended by a signal), `menu-built`, `shift-range` (its first number), `restore-scroll` and `misses`,
+  `find-index` and `find-index-build`, `scroll-page` and `rows`, `colour-load`, `colour-key`, `colour-last-key` and
+  `editor-key`, `conflict-load` and `conflict-tick`, `row-draw diff` / `row-draw blame`; `index-desync=<n>` when any.
+  `files-50k`, `diff-2mb*` and `long-line` also get the reads' columns (`content` per file click). An extra scenario
+  whose walk ended without its line is NOT EXERCISED.
+- Pull request opens (`pr-open*`), per `select pr` click: `open` (the first) or `revisit`, `first` = `content pr <n>
+  first` from the click, `depth` = the serial depth (the longest chain of `http` intervals one after the other, each
+  starting at or after the previous one's end, among those that started after the click and ended before `first`),
+  `http=<before first>/<until the next click>`, `files-gap` = `content pr <n> files loaded` minus the end of the last
+  files request before it, and (first open) `routes` = count per `<METHOD> <route>`.
+- Thread actions (`pr-reply`, `pr-resolve`, `pr-react`): `after-action http=<n> settled=<ms> routes=…`, the `http`
+  lines that started at or after the action's answer, up to its `settled` line (`settled` in ms after the answer).
+- The `.meta` file records `commit-graph <repo> yes|no` for each repo copy.
 
 `scripts/perf-ux-stats.py build/qa/perf/ux/results/<label>` prints the tables over all runs of a label (min, median,
 p90 and max per metric; reads split into first visits and revisits, files by size, tabs into first visits, revisits
@@ -337,8 +427,8 @@ state. Outcomes go to `timing.log` or `operations.txt` in the state dir. Exact b
 | `-HistqWorktreeFolder "<parent>"` | With `-HistqFormName`, fills and submits the Add Worktree form. |
 | `-HistqCommit "<message>"` | Commits the staged changes through the WIP panel. |
 | `-HistqStageLines <n>,<m>` | Selects those changed lines in the first stageable diff. |
-| `-HistqResolve A1,B2,AB3[,<step>]` | Ticks sides of conflicts 1, 2, 3...; steps: `save`, `save-output`, `save-chunks`, `reset`, `keep`, `delete`, `leave-save`, `leave-save-output`, `dontsave`, `cancel`. |
-| `-HistqEditorRun "<step>[;;<step>...]"` | With `-HistqSelect edit:<path>`: once the editor shows its text, runs each step and logs its outcome to `operations.txt`: `append:<text>` (typed at the end through the text view; `\n` is a newline), `save` (`saved`, `blocked` or `failed`), `leave:<path>` (selects that WIP file: `prompt` or `no-prompt`), `answer:save\|discard\|cancel` (the leave prompt's button; then `answer <x>: open=<path> …`), `wait-file:<name>` (`waiting <name>`, then `go <name>` once `<name>` exists in the state dir, or `timeout` after 10 s: make the outside change, then `touch` it), `reload` / `keepmine` (the disk notice's buttons: `reloaded`; `saved`, `failed` or `skipped` without a change on disk), `wait-refresh` (a status refresh and its disk check, 10 s at most: `reloaded`, `diskChange modified`, `diskChange deleted`, `unchanged` or `timeout`) and `state` (after 500 ms: `editor open <path> shows=<edit\|diff> dirty=<yes\|no>` or `editor closed`); then `done`. Fixture copies only. |
+| `-HistqResolve A1,B2,AB3[,<step>]` | Ticks sides of conflicts 1, 2, 3...; steps: `save`, `save-output`, `save-chunks`, `reset`, `keep`, `delete`, `leave-save`, `leave-save-output`, `dontsave`, `cancel`; `repeat=<n>` ticks then unticks side A of conflict 1 n times (timing, "UX latency benchmark"). |
+| `-HistqEditorRun "<step>[;;<step>...]"` | With `-HistqSelect edit:<path>`: once the editor shows its text, runs each step and logs its outcome to `operations.txt`: `append:<text>` (typed at the end through the text view; `\n` is a newline), `insert:<line>:<text>` (typed the same way at the start of 1-based line `<line>`, clamped to the file: `insert <line>:<text> at line <landed>`), `save` (`saved`, `blocked` or `failed`), `leave:<path>` (selects that WIP file: `prompt` or `no-prompt`), `answer:save\|discard\|cancel` (the leave prompt's button; then `answer <x>: open=<path> …`), `wait-file:<name>` (`waiting <name>`, then `go <name>` once `<name>` exists in the state dir, or `timeout` after 10 s: make the outside change, then `touch` it), `reload` / `keepmine` (the disk notice's buttons: `reloaded`; `saved`, `failed` or `skipped` without a change on disk), `wait-refresh` (a status refresh and its disk check, 10 s at most: `reloaded`, `diskChange modified`, `diskChange deleted`, `unchanged` or `timeout`) and `state` (after 500 ms: `editor open <path> shows=<edit\|diff> dirty=<yes\|no>` or `editor closed`); then `done`. Fixture copies only. |
 | `-HistqOperation continue\|abort\|skip` | Presses the operation banner's button. |
 | `-HistqOpenRebase <rev>` / `-HistqOpenSquash "<rev>,<rev>"` / `-HistqStartRebase` | Opens the interactive rebase or squash sheet; starts it. |
 | `-HistqRewordRow <n>` | With `-HistqOpenRebase`, switches row n (1-based) to Reword once the sheet has loaded. |

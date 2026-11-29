@@ -677,6 +677,7 @@ private struct CommitListPanel: View {
                           branchMap: session.branchMap,
                           // Off: an empty map fades no commit (another worktree's WIP row still fades).
                           worktreeMap: fadesWorktrees ? session.worktreeMap : WorktreeMap(),
+                          headReach: session.headReach,
                           dimming: session.graphSearch.dimming,
                           revealToken: session.graphSearch.revealToken,
                           bottomInset: session.graphSearch.isOpen ? GraphSearchBar.overlayHeight : 0,

@@ -36,17 +36,66 @@ enum PRTab: String, CaseIterable, Hashable, Sendable {
     }
 }
 
-/// A changed file of the pull request, with its rows built off the main actor; no section when GitHub sent no patch
-/// (a binary file, or a diff too large for the API).
+/// A changed file of the pull request; its rows are built when it first shows (`PRFileSections`).
 struct PRFile: Identifiable, Sendable {
     let file: HostedPullRequestFile
     let change: FileChange
-    let section: DiffSection?
     /// The review threads on this file (joined by path, `PullRequestDetailModel.joined`), oldest first; Files
     /// changed draws those with a line in the current diff under it.
     var threads: [HostedReviewThread] = []
 
     var id: String { file.filename }
+}
+
+/// Files changed's diffs, each built off the main actor when its file first shows and kept for the pull request's head
+/// and base, so a file's patch is parsed once (`HostedPullRequestFile.diff`). Another pull request, head or base
+/// starts over. Memory only. No section for a file without a patch (a binary file, or a diff too large for the API).
+@Observable
+@MainActor
+final class PRFileSections {
+    /// The built sections by path, of `pair`'s head and base.
+    private var built: [String: DiffSection?] = [:]
+    @ObservationIgnored private var building: [String: Task<DiffSection?, Never>] = [:]
+    @ObservationIgnored private var pair = ""
+
+    /// `file`'s section when it is built for `pull`'s head and base (`.some(nil)`: it has no patch); nil until then.
+    func built(_ file: PRFile, of pull: HostedPullRequest) -> DiffSection?? {
+        // Read first, so a body that asks before the build of `pull`'s pair starts still redraws once it is in.
+        let section = built[file.id]
+        return Self.pair(pull) == pair ? section : nil
+    }
+
+    /// Builds `file`'s section for `pull`'s head and base, once: a build already running is awaited.
+    @discardableResult
+    func build(_ file: PRFile, of pull: HostedPullRequest) async -> DiffSection? {
+        let pair = Self.pair(pull)
+        if pair != self.pair {
+            self.pair = pair
+            built = [:]
+            building = [:]
+        }
+        if let section = built[file.id] { return section }
+        let task = building[file.id] ?? Task { await Self.section(file.file) }
+        building[file.id] = task
+        let section = await task.value
+        if pair == self.pair, built[file.id] == nil { built[file.id] = section }
+        return section
+    }
+
+    /// With the number too: a host may not say a head or base (an empty SHA).
+    private static func pair(_ pull: HostedPullRequest) -> String { "\(pull.number) \(pull.head.sha) \(pull.base.sha)" }
+
+    @concurrent
+    private nonisolated static func section(_ file: HostedPullRequestFile) async -> DiffSection? {
+        section(of: file)
+    }
+
+    /// `file`'s patch as a diff section (read-only); nil without a patch.
+    nonisolated static func section(of file: HostedPullRequestFile) -> DiffSection? {
+        file.diff.flatMap {
+            DiffSection(side: .commit, diff: $0, full: nil, language: LanguageTable.language(forPath: file.filename))
+        }
+    }
 }
 
 /// A reviewer and where their review stands: requested (no review yet), or their latest review's state.
@@ -118,6 +167,31 @@ struct PRThreads: Sendable {
             unattached: added(unattached), resolveUnavailable: resolveUnavailable, statesFailed: statesFailed)
     }
 
+    /// The same threads, each one that `awaitsHunk` (GitLab, Bitbucket Cloud and Data Center send none) with the
+    /// hunk cut from its file's patch in `files` (`GitLabClient.hunk`, up to its root's line), on every comment as
+    /// those hosts' reads used to set it; a line no longer in the diff keeps none. nil when none was cut.
+    func cuttingHunks(from files: [PRFile]) -> PRThreads? {
+        let patches = Dictionary(
+            files.compactMap { file in file.file.patch.map { (file.id, $0) } }, uniquingKeysWith: { a, _ in a })
+        var cut = false
+        func filled(_ threads: [HostedReviewThread]) -> [HostedReviewThread] {
+            threads.map { thread in
+                guard thread.awaitsHunk, let line = thread.comments.first?.line, let patch = patches[thread.path],
+                      let hunk = GitLabClient.hunk(patch, side: thread.side ?? "RIGHT", line: line)
+                else { return thread }
+                var thread = thread
+                thread.diffHunk = hunk
+                for index in thread.comments.indices { thread.comments[index].diffHunk = hunk }
+                cut = true
+                return thread
+            }
+        }
+        let threads = PRThreads(
+            byReview: byReview.mapValues(filled), replyOnlyReviewIDs: replyOnlyReviewIDs,
+            unattached: filled(unattached), resolveUnavailable: resolveUnavailable, statesFailed: statesFailed)
+        return cut ? threads : nil
+    }
+
     /// The same threads without their pending comments (a thread of only pending ones goes).
     var withoutPending: PRThreads {
         func published(_ threads: [HostedReviewThread]) -> [HostedReviewThread] {
@@ -133,11 +207,20 @@ struct PRThreads: Sendable {
     }
 }
 
+extension HostedReviewThread {
+    /// A published thread on a line of the current diff without its hunk yet: the page cuts it from the Files part
+    /// (`PRThreads.cuttingHunks`). A pending (draft) one never had one on these hosts and gets none.
+    var awaitsHunk: Bool {
+        diffHunk == nil && comments.first.map { $0.line != nil && !$0.isPending } == true
+    }
+}
+
 /// Everything the detail shows, read in one load. Commits, files, checks and threads may fail on their own (a token
 /// without the checks permission still reads the pull request): their tab or part then says why. Commits, files and
 /// checks are `.loading` until they fill in, after the Conversation's parts.
 struct PullRequestDetail: Sendable {
-    let loadID: Int
+    /// The load it came from, or the action's re-read (`PullRequestDetailModel.reread`) that replaced some parts.
+    var loadID: Int
     /// The load's "now" (`PRPageDates.loadNow()`): every date of this load, its rebuilds and patches included, is
     /// relative to it.
     let now: Date
@@ -202,6 +285,9 @@ struct PullRequestDetail: Sendable {
     /// there is none; nil hides Start a review and Finish your review (no such layout or capability, or the read
     /// failed: a GitLab without draft notes). Its comments are in `threads` too.
     var pending: HostedPendingReview? = nil
+    /// The threads' diff hunks wait for the Files part (GitLab, Bitbucket Cloud and Data Center send none: the page
+    /// cuts them from the files, `PRThreads.cuttingHunks`): the Conversation shows skeleton rows in their place.
+    var excerptsPending = false
 
     /// Whether the viewer has a pending review.
     var hasPending: Bool { pending.map { !$0.isEmpty } ?? false }
@@ -417,6 +503,49 @@ enum PullRequestAction: Equatable, Sendable {
         case .applySuggestions: "apply-suggestions"
         }
     }
+
+    /// The parts of the page the action changed, read again alone after it (`PullRequestDetailModel.reread`); nil
+    /// when it may change more (the pull request, its head, reviews, sidebar or pending review; GitHub makes a review
+    /// for a new inline comment): the page loads again.
+    var rereads: PRRereads? {
+        switch self {
+        case .comment, .startThread: .comments
+        case .reply: .threads
+        // Resolving may unblock the merge (the pull request's merge state, Azure's policies).
+        case .resolve: [.threads, .pull]
+        case .general(let action):
+            switch action {
+            case .reply: .comments
+            case .resolve: [.comments, .pull]
+            case .edit(let target, _) where target.isDescription: nil
+            case .edit(let target, _), .delete(let target), .hide(let target, _), .unhide(let target):
+                target.isPending ? nil : target.kind == .general ? .comments : .threads
+            case .react(let target, _, _): target.isPending ? nil : target.kind == .general ? .comments : .threads
+            }
+        case .itemReaction: .reactions
+        case .createTask, .setTask, .deleteTask: [.tasks, .pull]
+        default: nil
+        }
+    }
+
+    /// The action may change what the PRs tab lists (its state, head, review requests): the lists are read again
+    /// after it. Only the scoped re-reads (`rereads`) leave them as they are.
+    var changesList: Bool { rereads == nil }
+}
+
+/// What an action's re-read reads again (`PullRequestAction.rereads`).
+struct PRRereads: OptionSet, Sendable {
+    let rawValue: Int
+    static let comments = PRRereads(rawValue: 1 << 0)
+    /// The review threads (comments and states), with the shown pending review joined in.
+    static let threads = PRRereads(rawValue: 1 << 1)
+    /// The pull request's own reactions (the award bar).
+    static let reactions = PRRereads(rawValue: 1 << 2)
+    /// Bitbucket's Tasks, and the Activity's entries with them where the page has an Activity (Bitbucket Cloud lists
+    /// "created a task" and "resolved a task" there).
+    static let tasks = PRRereads(rawValue: 1 << 3)
+    /// The pull request itself (its merge state), and the merge checks where the page shows them.
+    static let pull = PRRereads(rawValue: 1 << 4)
 }
 
 /// A new inline comment: the file (its `PRFile.id`) and the box it was written in (put back with its text when the
@@ -566,6 +695,8 @@ final class PullRequestDetailModel {
     var tab: PRTab = .conversation
     /// The Files changed tab's file (its `filename`).
     var selectedFile: String?
+    /// Files changed's diffs, built as their files show.
+    @ObservationIgnored let fileSections = PRFileSections()
     var composer: Composer = .comment
     var draft = ""
     /// The Comment box posts a new thread instead of a plain comment (GitLab's "Start thread"), where the layout and
@@ -640,6 +771,9 @@ final class PullRequestDetailModel {
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var loadCount = 0
+    /// The running action re-read (`reread`): the parts it reads and the actions it settles.
+    @ObservationIgnored private var rereadTask: Task<Void, Never>?
+    @ObservationIgnored private var rereading: (parts: PRRereads, settles: [String])?
     /// The repository of the load that is shown or on its way, for `cache`.
     @ObservationIgnored private var repository: HostedRepository?
     /// The last 8 loaded details, newest last, one per pull request, so a revisit shows at once while it loads
@@ -648,6 +782,28 @@ final class PullRequestDetailModel {
     /// The ids of optimistic replies and new inline threads (`PRPlaceholderID`: no menu, reactions or reply row on
     /// them until the reload brings the host's).
     @ObservationIgnored private var optimisticID = PRPlaceholderID.base
+    /// Bumped by each write that changes what the Conversation's page is built from within a load (its comments,
+    /// threads, files, description or Activity view): a hunk cut (`cutHunks`) built before it is cut again from the
+    /// detail as it is now instead of being put in.
+    @ObservationIgnored private var pageWrites = 0
+    /// The load and `pageWrites` the latest hunk cut started from: a cut of the same state is not started twice.
+    @ObservationIgnored private var cutStart: (loadID: Int, writes: Int)?
+    /// A pull request's description as the page shows it (`HostedPullRequest.body` and `bodyHTML`).
+    private typealias PRDescription = (body: String?, html: String?)
+    #if DEBUG || HISTQ_PERF
+    /// The pull request whose Conversation has not shown since a load (not a quiet one) started.
+    @ObservationIgnored private var firstShowPending: Int?
+    #endif
+
+    /// The Conversation tab shows pull request `number`'s page: `content pr <n> first` the first time since a load
+    /// that was not quiet (an action's reload keeps the page).
+    func conversationShown(_ number: Int) {
+        #if DEBUG || HISTQ_PERF
+        guard firstShowPending == number else { return }
+        firstShowPending = nil
+        UITiming.content("pr \(number) first")
+        #endif
+    }
 
     /// DEBUG `-HistqPRTab commits|files|checks`: the tab a pull request opens on (QA shots of each tab).
     private static let launchTab = AppState.launchFlag("-HistqPRTab").flatMap(PRTab.init(rawValue:))
@@ -778,7 +934,8 @@ final class PullRequestDetailModel {
     /// file has none (or the files did not load).
     private static func launchInline(in detail: PullRequestDetail) -> (file: PRFile, composer: DiffInlineComposer)? {
         guard let file = detail.files.value?.first,
-              let line = file.section?.rows(.diff).first(where: { $0.kind == .added }).flatMap(DiffInlineLine.init)
+              let line = PRFileSections.section(of: file.file)?.rows(.diff).first(where: { $0.kind == .added })
+                .flatMap(DiffInlineLine.init)
         else { return nil }
         return (file, DiffInlineComposer(end: line))
     }
@@ -838,11 +995,15 @@ final class PullRequestDetailModel {
     }
 
     /// Loads pull request `number`; `quiet` keeps the shown detail until the new one is in (after an action).
-    /// Azure's files (`localFiles`) are diffed again only for another head or base, or with `rediffs`.
-    func load(_ number: Int, github: HostingStore, quiet: Bool = false, rediffs: Bool = false) {
+    /// Azure's files (`localFiles`) are diffed again only for another head or base, or with `rediffs`. `settles`: the
+    /// action (`timingName`) whose re-fetch this is, for its `content pr <n> action <kind> settled` line.
+    func load(_ number: Int, github: HostingStore, quiet: Bool = false, rediffs: Bool = false, settles: String? = nil) {
         task?.cancel()
         generation &+= 1
         reloading = false
+        #if DEBUG || HISTQ_PERF
+        if !quiet { firstShowPending = number }
+        #endif
         if number != self.number {
             // Another pull request: its own tab, file and box. The same one opened again keeps them (and the draft).
             tab = Self.launchTab ?? .conversation
@@ -895,17 +1056,35 @@ final class PullRequestDetailModel {
         let warmsUp = state.value == nil
         // Azure serves no patch: its files are diffed here once the pull request's commits are known.
         let diffsLocally = api.client.kind == .azureDevOps
+        // The files shown for this pull request (a revisit's, an action's reload): their patches cut the threads'
+        // hunks at once, before this load's files come in.
+        let known = state.value.flatMap { shown in
+            shown.pull.number == number ? shown.files.value.map { (sha: shown.pull.head.sha, files: $0) } : nil
+        }
+        // An action's reload reads commits, files, checks and reports again only once the pull request shows a new
+        // head (or the shown ones never came in), below.
+        let headFirst = settles != nil && state.value?.pull.number == number
+        // Azure: the files are diffed at once from the All open list's head and base (its read of the pull request
+        // answers only after the merge policies), unless the shown ones are of them; checked against the read below.
+        let early = !diffsLocally || headFirst ? nil : github.openPulls[number].flatMap { pull in
+            pull.head.sha.isEmpty || pull.base.sha.isEmpty || !rediffs && showsFiles(of: pull) ? nil : pull
+        }
         task = Task { [weak self] in
             let (client, repository) = (api.client, api.repository)
             await withTaskGroup(of: Part?.self) { [weak self] group in
                 // Commits, files and checks load beside the Conversation's parts and fill in as each arrives; the
                 // checks start with the row's head, asked again below only when the pull request's is another one.
-                group.addTask { await Self.fetchCommits(client, repository, number: number) }
-                if !diffsLocally { group.addTask { await Self.fetchFiles(client, repository, number: number) } }
-                if let rowSHA { group.addTask { await Self.fetchChecks(client, repository, sha: rowSHA) } }
+                if !headFirst {
+                    group.addTask { await Self.fetchCommits(client, repository, number: number) }
+                    if !diffsLocally { group.addTask { await Self.fetchFiles(client, repository, number: number) } }
+                    if let rowSHA { group.addTask { await Self.fetchChecks(client, repository, sha: rowSHA) } }
+                    if let early, let read = self?.localFiles {
+                        group.addTask { await Self.fetchLocalFiles(read, early, remote: api.remote) }
+                    }
+                }
                 async let fetched = Self.fetch(
                     client, repository, number: number, loadID: loadID, expanded: expanded, general: general,
-                    now: now, activityView: activityView)
+                    now: now, activityView: activityView, known: known)
                 // A first visit's page takes a web view started meanwhile: the main actor is free while the host
                 // answers. It starts after the placeholder's frame, never in front of it.
                 if warmsUp {
@@ -921,22 +1100,35 @@ final class PullRequestDetailModel {
                 switch result {
                 case .success(var detail):
                     let sha = detail.pull.head.sha
-                    if sha != rowSHA { group.addTask { await Self.fetchChecks(client, repository, sha: sha) } }
-                    if detail.layout.bitbucketSidebar, client.capabilities.contains(.reports) {
+                    // The shown parts of the same head, which an action's reload keeps.
+                    let sameHead = headFirst
+                        ? state.value.flatMap { $0.pull.number == number && $0.pull.head.sha == sha ? $0 : nil } : nil
+                    if headFirst {
+                        if sameHead?.commits.value == nil {
+                            group.addTask { await Self.fetchCommits(client, repository, number: number) }
+                        }
+                        if !diffsLocally, sameHead?.files.value == nil {
+                            group.addTask { await Self.fetchFiles(client, repository, number: number) }
+                        }
+                        if sameHead?.checks.value == nil {
+                            group.addTask { await Self.fetchChecks(client, repository, sha: sha) }
+                        }
+                    } else if sha != rowSHA {
+                        group.addTask { await Self.fetchChecks(client, repository, sha: sha) }
+                    }
+                    if detail.layout.bitbucketSidebar, client.capabilities.contains(.reports),
+                       sameHead?.reports.value == nil {
                         detail.reports = .loading
                         group.addTask { await Self.fetchReports(client, repository, sha: sha) }
                     }
                     if diffsLocally {
                         let pull = detail.pull
-                        // A revisit or an action's reload keeps the files diffed for the same head and base.
-                        let kept = state.value.map {
-                            $0.pull.number == number && $0.pull.head.sha == sha && $0.pull.base.sha == pull.base.sha
-                                && $0.files.value != nil
-                        } ?? false
                         if pull.head.sha.isEmpty || pull.base.sha.isEmpty {
                             // Azure has not computed the merge yet: its file list, without patches.
                             group.addTask { await Self.fetchFiles(client, repository, number: number) }
-                        } else if rediffs || !kept {
+                        } else if early.map({ $0.head.sha == sha && $0.base.sha == pull.base.sha }) == true {
+                            // Diffed above, from the list's same head and base.
+                        } else if rediffs || !showsFiles(of: pull) {
                             let (read, remote) = (localFiles, api.remote)
                             group.addTask { await Self.fetchLocalFiles(read, pull, remote: remote) }
                         } else if selectedFile == nil {
@@ -948,7 +1140,8 @@ final class PullRequestDetailModel {
                     // action), so their tabs do not go back to loading.
                     if let shown = state.value, shown.pull.number == number, shown.pull.head.sha == sha {
                         detail.commits = shown.commits
-                        detail.files = Self.joined(shown.files, detail.threads)
+                        // Hunks that wait for the files (the shown ones failed): theirs are read again, loading.
+                        if !detail.excerptsPending { detail.files = Self.joined(shown.files, detail.threads) }
                         detail.checks = shown.checks
                         if detail.reports.value == nil, shown.reports.value != nil { detail.reports = shown.reports }
                     }
@@ -960,6 +1153,7 @@ final class PullRequestDetailModel {
                         UITiming.content("pr \(number) pending \(pending.comments.count)")
                     }
                     if quiet { UITiming.content("pr \(number) reloaded") }
+                    if let settles { UITiming.content("pr \(number) action \(settles) settled") }
                     #if DEBUG
                     if let action = Self.launchAction {
                         Self.launchAction = nil
@@ -998,7 +1192,12 @@ final class PullRequestDetailModel {
                             group.cancelAll()
                             return
                         }
-                        guard let part, case .loaded(var shown) = state else { continue }
+                        guard var part, case .loaded(var shown) = state else { continue }
+                        if case .localFiles(let head, let base, let files) = part {
+                            // A diff of a head or base the read did not confirm (an older list's): left out.
+                            guard head == detail.pull.head.sha, base == detail.pull.base.sha else { continue }
+                            part = .files(files)
+                        }
                         switch part {
                         case .commits(let commits):
                             shown.commits = commits
@@ -1006,6 +1205,11 @@ final class PullRequestDetailModel {
                             shown.files = Self.joined(files, shown.threads)
                             let names = files.value?.map(\.id) ?? []
                             if selectedFile.map({ !names.contains($0) }) ?? true { selectedFile = names.first }
+                            // The file Files changed shows first, built before that tab shows.
+                            if let file = files.value?.first(where: { $0.id == selectedFile }) {
+                                let (sections, pull) = (fileSections, shown.pull)
+                                Task { await sections.build(file, of: pull) }
+                            }
                             #if DEBUG || HISTQ_PERF
                             UITiming.content("pr \(number) files loaded")
                             #endif
@@ -1019,8 +1223,12 @@ final class PullRequestDetailModel {
                         case .reports(let sha, let reports):
                             guard sha == shown.pull.head.sha else { continue }
                             shown.reports = reports
+                        case .localFiles:
+                            continue
                         }
+                        if case .files = part { pageWrites &+= 1 }
                         state = .loaded(shown)
+                        if case .files = part { recutIfNeeded(number: number, client: client) }
                         #if DEBUG
                         if case .files = part, shown.files.value != nil, let name = Self.threadLaunchActionName,
                            Self.needsFiles(name) {
@@ -1038,9 +1246,142 @@ final class PullRequestDetailModel {
                     } else {
                         state = .failed(Self.message(for: error, kind: kind))
                     }
+                    if let settles { UITiming.content("pr \(number) action \(settles) settled") }
                 }
             }
         }
+    }
+
+    /// The shown files are of `pull`'s head and base: a revisit or an action's reload keeps them (Azure's local diff).
+    private func showsFiles(of pull: HostedPullRequest) -> Bool {
+        state.value.map {
+            $0.pull.number == pull.number && $0.pull.head.sha == pull.head.sha && $0.pull.base.sha == pull.base.sha
+                && $0.files.value != nil
+        } ?? false
+    }
+
+    /// After an action that changed only `parts` of the shown pull request `number` (`PullRequestAction.rereads`):
+    /// those alone are read again and put in the shown detail under a new load id, nothing else (no commits, files,
+    /// checks or lists). The Conversation's page is rebuilt with the shown detail's `now`, so a page the host's answer
+    /// did not change keeps its HTML and the web view does not load it again. A re-read started meanwhile reads this
+    /// one's parts too; a load started meanwhile wins. A failed read keeps the shown part and says so above the tabs.
+    /// A pull request read with a new head, or with a merge state still computed, loads the page again instead (its
+    /// commits, files and checks are the new head's). Logs `content pr <n> reread <parts>`, the threads as a load
+    /// does, then `… action <kind> settled` for each action it settles.
+    private func reread(_ parts: PRRereads, of number: Int, github: HostingStore, settles: String) {
+        guard let api = github.api else { return UITiming.content("pr \(number) action \(settles) settled") }
+        let parts = parts.union(rereading?.parts ?? [])
+        let settled = (rereading?.settles ?? []) + [settles]
+        rereadTask?.cancel()
+        rereading = (parts, settled)
+        let generation = generation
+        // Only what the shown page has: no award bar, no Tasks card, nothing to read for them.
+        var reads = parts
+        if state.value?.reactionKinds.isEmpty ?? true { reads.remove(.reactions) }
+        if state.value?.tasks == nil { reads.remove(.tasks) }
+        let (mergeChecks, events) = (state.value?.mergeChecks != nil, state.value?.events != nil)
+        rereadTask = Task { [weak self, reads] in
+            let (client, repository) = (api.client, api.repository)
+            let read = await Self.reread(reads, client, repository, number: number, mergeChecks: mergeChecks,
+                                         events: events)
+            guard let self, !Task.isCancelled else { return }
+            let end = { [weak self] in
+                self?.rereading = nil
+                settled.forEach { UITiming.content("pr \(number) action \($0) settled") }
+            }
+            guard generation == self.generation, self.number == number, case .loaded(var detail) = state else {
+                return end()
+            }
+            if let pull = read.pull.value {
+                // A new head (a push meanwhile), or an open pull request's merge state GitHub still computes (its
+                // re-poll is the load's): the page loads again.
+                let computing = client.kind.reportsMergeability && pull.state == "open" && pull.mergeable == nil
+                if pull.head.sha != detail.pull.head.sha || computing {
+                    rereading = nil
+                    settled.dropLast().forEach { UITiming.content("pr \(number) action \($0) settled") }
+                    return load(number, github: github, quiet: true, settles: settled.last)
+                }
+                // The award bar's reactions come from their own read.
+                let reactions = detail.pull.reactions
+                detail.pull = pull
+                detail.pull.reactions = reactions
+            }
+            let noun = client.kind.pullRequestNoun
+            var failure: String?
+            switch read.comments {
+            case .loaded(let comments): detail.comments = comments
+            case .failed(let message): failure = message
+            case .idle, .loading: break
+            }
+            if case .failed(let message) = read.published {
+                failure = message
+            } else if read.published.value != nil {
+                var threads = Self.threads(read.published, read.states, reviews: detail.reviews,
+                                           pending: detail.pending, hostName: client.kind.name)
+                let cutsHunks = Self.hunkCutKinds.contains(client.kind)
+                if cutsHunks, let files = detail.files.value, let cut = threads.value?.cuttingHunks(from: files) {
+                    threads = .loaded(cut)
+                }
+                detail.threads = threads
+                // Only while the files are on their way: failed ones never come to cut the hunks.
+                detail.excerptsPending = if case .loading = detail.files { cutsHunks } else { false }
+            }
+            if let reactions = read.reactions.value { detail.pull.reactions = reactions }
+            if let tasks = read.tasks.value { detail.tasks = tasks }
+            if let entries = read.events.value { detail.events = entries }
+            if let checks = read.mergeChecks.value { detail.mergeChecks = checks }
+            if detail.layout.roleBadges, read.comments.value != nil || read.published.value != nil {
+                // New commenters' relations, as the comments say them (GitHub's `author_association`).
+                let said = detail.comments.map { ($0.user, $0.authorAssociation) }
+                    + (detail.threads.value?.all ?? []).flatMap(\.comments).map { ($0.user, $0.authorAssociation) }
+                detail.memberRoles = PRTimeline.associationRoles(said).merging(detail.memberRoles ?? [:]) { _, shown in
+                    shown
+                }
+            }
+            if read.comments.value != nil || read.published.value != nil || read.events.value != nil {
+                let page = await Self.page(
+                    detail, comments: detail.comments, threads: detail.threads, noun: noun, expanded: threadExpanded,
+                    general: PRGeneralOptions(client, expanded: generalExpanded), activity: activityView)
+                guard !Task.isCancelled else { return }
+                detail.timeline = page
+                detail.timelineCount = page.count
+            }
+            // Put in only over the same detail (the re-poll may have replaced its pull, its files may have come in).
+            guard generation == self.generation, self.number == number, case .loaded(var current) = state,
+                  current.loadID == detail.loadID
+            else { return end() }
+            current.comments = detail.comments
+            current.threads = detail.threads
+            current.files = Self.joined(current.files, detail.threads)
+            current.excerptsPending = detail.excerptsPending
+            current.memberRoles = detail.memberRoles
+            current.timeline = detail.timeline
+            current.timelineCount = detail.timelineCount
+            if read.pull.value != nil { current.pull = detail.pull }
+            current.pull.reactions = detail.pull.reactions
+            current.tasks = detail.tasks
+            current.events = detail.events
+            current.mergeChecks = detail.mergeChecks
+            loadCount &+= 1
+            current.loadID = loadCount
+            pageWrites &+= 1
+            state = .loaded(current)
+            if let failure { actionError = "Could not reload the \(noun.lowercased()): " + failure }
+            UITiming.content("pr \(number) reread \(Self.names(reads))")
+            if read.pull.value != nil { Self.logMergeable(current.pull) }
+            if reads.contains(.threads) { Self.logThreads(current) }
+            // Files that came in (or failed) while the threads were read: their hunks are cut now, or their
+            // skeleton rows taken away.
+            recutIfNeeded(number: number, client: client)
+            end()
+        }
+    }
+
+    /// `parts` as the timing log names them (`comments,threads`).
+    private nonisolated static func names(_ parts: PRRereads) -> String {
+        let names = [(PRRereads.comments, "comments"), (.threads, "threads"), (.reactions, "reactions"),
+                     (.tasks, "tasks"), (.pull, "pull")].filter { parts.contains($0.0) }.map(\.1)
+        return names.isEmpty ? "none" : names.joined(separator: ",")
     }
 
     #if DEBUG
@@ -1091,6 +1432,7 @@ final class PullRequestDetailModel {
             let reactions = detail.pull.reactions
             detail.pull = pull
             detail.pull.reactions = reactions
+            pageWrites &+= 1
             state = .loaded(detail)
             Self.logMergeable(pull)
         }
@@ -1121,9 +1463,11 @@ final class PullRequestDetailModel {
         state = .idle
     }
 
-    /// Runs `action` on pull request `number` (the one whose detail the user acted on), then reloads it and the PRs
-    /// tab's lists. A failure shows above the tabs while that pull request shows; otherwise it names the number in
-    /// the PRs tab (`HostingStore.actionNotice`), since the shown detail is another one's.
+    /// Runs `action` on pull request `number` (the one whose detail the user acted on), then reads again what it changed
+    /// (`PullRequestAction.rereads`, else the whole pull request) and, after an action without a scoped re-read,
+    /// the PRs tab's lists (`PullRequestAction.changesList`). A failure shows above the tabs while that pull request
+    /// shows; otherwise it names the number in the PRs tab (`HostingStore.actionNotice`), since the shown detail is
+    /// another one's.
     func perform(_ action: PullRequestAction, on number: Int, github: HostingStore,
                  then afterSuccess: (@MainActor () -> Void)? = nil)
     {
@@ -1155,6 +1499,9 @@ final class PullRequestDetailModel {
         // put in at once, in the click's update, instead of being rebuilt off the main actor (a first reaction or the
         // last one removed adds or drops the row: rebuilt, as the other actions).
         var ready: PRTimelineHTML?
+        // A saved description as the optimistic page shows it, and as it was (put back on a failure): written into the
+        // detail with the page, so a hunk cut meanwhile builds from it.
+        var described: (saved: PRDescription, shown: PRDescription)?
         if case .general(let general) = action, self.number == number, let shown = state.value {
             // A thread just resolved takes its default (collapsed), on the page and after; one being unresolved
             // stays as the user expanded it.
@@ -1168,6 +1515,7 @@ final class PullRequestDetailModel {
             // detail, and its page on a failure, stay the shown ones.
             var shown = shown
             if case .edit(let target, let body) = general, target.isDescription {
+                described = ((body, nil), (shown.pull.body, shown.pull.bodyHTML))
                 shown.pull.body = body
                 shown.pull.bodyHTML = nil
             }
@@ -1236,7 +1584,8 @@ final class PullRequestDetailModel {
             }
             optimistic = (shown, shown.comments, threads, PRGeneralOptions(api.client, expanded: generalExpanded))
             threadShown = replacePage(of: shown.loadID, number: number, comments: shown.comments, threads: threads,
-                                      timeline: shown.timeline)
+                                      timeline: shown.timeline, excerptsPending: shown.excerptsPending,
+                                      client: api.client)
             if threadShown { UITiming.content("pr \(number) action \(action.timingName) patched") }
         }
         // Finish and Discard take the pending comments and the banner off at once; the reload brings the submitted
@@ -1334,7 +1683,8 @@ final class PullRequestDetailModel {
         }
         if let optimistic, let ready,
            replacePage(of: optimistic.shown.loadID, number: number, comments: optimistic.comments,
-                       threads: optimistic.threads, timeline: ready) {
+                       threads: optimistic.threads, timeline: ready, description: described?.saved,
+                       excerptsPending: optimistic.shown.excerptsPending, client: api.client) {
             UITiming.content("pr \(number) action \(action.timingName) patched")
         }
         // An award bar click changes the bar at once, in the click's update (no HTML changes); a failure puts the
@@ -1389,14 +1739,15 @@ final class PullRequestDetailModel {
         let reference = github.kind.reference(.pullRequest(number))
         let endOperation = beginOperation("\(reference) \(action.progressTitle.dropLast())")
         let activityView = activityView
-        Task { [weak self, ready, threadShown, clearedReply, clearedDraft] in
+        Task { [weak self, ready, described, threadShown, clearedReply, clearedDraft] in
             if let optimistic, ready == nil {
                 let page = await Self.page(
                     optimistic.shown, comments: optimistic.comments, threads: optimistic.threads,
                     noun: api.client.kind.pullRequestNoun, expanded: expanded, general: optimistic.general,
                     activity: activityView)
                 if self?.replacePage(of: optimistic.shown.loadID, number: number, comments: optimistic.comments,
-                                     threads: optimistic.threads, timeline: page) == true {
+                                     threads: optimistic.threads, timeline: page, description: described?.saved,
+                                     excerptsPending: optimistic.shown.excerptsPending, client: api.client) == true {
                     UITiming.content("pr \(number) action \(action.timingName) "
                         + (threadShown ? "page" : "patched"))
                 }
@@ -1411,7 +1762,9 @@ final class PullRequestDetailModel {
             if let error {
                 if let optimistic {
                     replacePage(of: optimistic.shown.loadID, number: number, comments: optimistic.shown.comments,
-                                threads: optimistic.shown.threads, timeline: optimistic.shown.timeline)
+                                threads: optimistic.shown.threads, timeline: optimistic.shown.timeline,
+                                description: described?.shown, excerptsPending: optimistic.shown.excerptsPending,
+                                client: api.client)
                 }
                 if let reactionsShown, self.number == number, case .loaded(var detail) = state,
                    detail.loadID == reactionsShown.loadID {
@@ -1477,11 +1830,13 @@ final class PullRequestDetailModel {
                 // The head moved since the user reviewed it: show the new one, so they review it before merging.
                 if case HostingError.headChanged = error {
                     github.refreshNow()
-                    if showing { load(number, github: github, quiet: true) }
+                    if showing { load(number, github: github, quiet: true, settles: action.timingName) }
                 }
                 // A submit may fail after its comments were published (GitLab's approve or summary after
                 // `bulk_publish`): the host's state shows, not the rolled-back Pending.
-                if case .submitPending = action, showing { load(number, github: github, quiet: true) }
+                if case .submitPending = action, showing {
+                    load(number, github: github, quiet: true, settles: action.timingName)
+                }
                 return
             }
             switch action {
@@ -1526,9 +1881,18 @@ final class PullRequestDetailModel {
                 break
             }
             afterSuccess?()
-            github.refreshNow()
+            if action.changesList { github.refreshNow() }
             if showing {
-                load(number, github: github, quiet: true)
+                // A reply that went into the pending review changed it too: the page loads again.
+                let pends = replyTarget?.pending == true
+                // Only the parts the action changed are read again, unless a load is still on its way (its reads may
+                // predate the write): then the page loads again, as it does after the other actions.
+                if let parts = action.rereads, !pends, case .loaded(let shown) = state, shown.pull.number == number,
+                   shown.loadID == loadCount {
+                    reread(parts, of: number, github: github, settles: action.timingName)
+                } else {
+                    load(number, github: github, quiet: true, settles: action.timingName)
+                }
             } else {
                 // Its kept detail is from before the action.
                 cache.removeAll { $0.detail.pull.number == number }
@@ -1536,12 +1900,94 @@ final class PullRequestDetailModel {
         }
     }
 
+    /// The shown detail's Files part is in while its threads' hunks wait for it (`excerptsPending`): they are cut from
+    /// its patches and the Conversation's page is rebuilt with them off the main actor, from the detail, Activity view
+    /// and expanded threads as they are now. The page goes in only while the detail is still the same load and no
+    /// write changed what it was built from since (`pageWrites`: an action's page or its rollback, the re-poll's pull,
+    /// another Activity view); after one, the hunks are cut again from the detail as it is then (`recutIfNeeded`), so
+    /// the latest write's comments are the ones cut. A cut starts once per load and write (`cutStart`), and again only
+    /// after a write, so this ends with the writes. Files that failed only take the skeleton rows away; with no thread
+    /// waiting, nothing is rebuilt. Logs `content pr <n> excerpts <threads with a hunk>/<threads>`, and (DEBUG or
+    /// HISTQ_PERF) `… cut comments <general> thread-comments <review>` with it, `… cut stale` for a cut done again.
+    private func cutHunks(number: Int, client: any HostingProvider) {
+        guard case .loaded(let shown) = state else { return }
+        let waits = shown.threads.value?.all.contains(where: \.awaitsHunk) ?? false
+        guard waits else {
+            var detail = shown
+            detail.excerptsPending = false
+            state = .loaded(detail)
+            return
+        }
+        let start = (loadID: shown.loadID, writes: pageWrites)
+        if let cutStart, cutStart == start { return }
+        cutStart = start
+        let (noun, general) = (client.kind.pullRequestNoun, PRGeneralOptions(client, expanded: generalExpanded))
+        let (expanded, view) = (threadExpanded, activityView)
+        Task { [weak self] in
+            let (threads, page) = await Self.hunkPage(
+                shown, noun: noun, expanded: expanded, general: general, activity: view)
+            guard let self, self.number == number, case .loaded(var detail) = state, detail.loadID == start.loadID,
+                  detail.excerptsPending
+            else { return }
+            guard pageWrites == start.writes else {
+                #if DEBUG || HISTQ_PERF
+                UITiming.content("pr \(number) cut stale")
+                #endif
+                return recutIfNeeded(number: number, client: client)
+            }
+            detail.excerptsPending = false
+            detail.threads = threads
+            detail.files = Self.joined(detail.files, threads)
+            detail.timeline = page
+            detail.timelineCount = page.count
+            state = .loaded(detail)
+            let all = threads.value?.all ?? []
+            UITiming.content("pr \(number) excerpts \(all.count { $0.diffHunk != nil })/\(all.count)")
+            #if DEBUG || HISTQ_PERF
+            UITiming.content("pr \(number) cut comments \(detail.comments.count) "
+                + "thread-comments \(all.reduce(0) { $0 + $1.comments.count })")
+            #endif
+        }
+    }
+
+    /// The shown detail's threads still wait for their hunks (`excerptsPending`) while its files no longer load: a
+    /// re-read's threads came in after the files did, or a writer put back a page of the same load built before
+    /// `cutHunks` landed (an action's page or its rollback). They are cut now (`cutHunks`), or their skeleton rows
+    /// taken away.
+    private func recutIfNeeded(number: Int, client: any HostingProvider) {
+        guard self.number == number, case .loaded(let current) = state, current.excerptsPending else { return }
+        if case .loading = current.files { return }
+        cutHunks(number: number, client: client)
+    }
+
+    /// `cutHunks`' threads, their hunks cut from `shown`'s files, and the Conversation's page with them.
+    @concurrent
+    private nonisolated static func hunkPage(
+        _ shown: PullRequestDetail, noun: String, expanded: [Int: Bool], general: PRGeneralOptions,
+        activity: PRActivityView
+    ) async -> (Loadable<PRThreads>, PRTimelineHTML) {
+        var next = shown
+        next.excerptsPending = false
+        if let files = shown.files.value, let cut = shown.threads.value?.cuttingHunks(from: files) {
+            next.threads = .loaded(cut)
+        }
+        let page = await page(
+            next, comments: next.comments, threads: next.threads, noun: noun, expanded: expanded, general: general,
+            activity: activity)
+        return (next.threads, page)
+    }
+
     /// Puts `comments`, `threads` and their page in the shown detail (in one change: the page's views read both),
     /// only while it is still load `loadID` of pull request `number` (a reload in between already has the host's
-    /// answer). The rest of the detail stays as it is now (the re-poll may have replaced `pull`).
+    /// answer), with the page's `description` when it has its own (an optimistic description edit, or the one its
+    /// failure puts back). The rest of the detail stays as it is now (the re-poll may have replaced `pull`). A page
+    /// built while the hunks waited (`excerptsPending`, its threads uncut, skeleton rows) waits again, and is cut again
+    /// once the files no longer load (`recutIfNeeded`): `cutHunks` may have landed since, or still be cutting the page
+    /// this one replaces (`pageWrites`).
     @discardableResult
     private func replacePage(
-        of loadID: Int, number: Int, comments: [HostedComment], threads: Loadable<PRThreads>, timeline: PRTimelineHTML
+        of loadID: Int, number: Int, comments: [HostedComment], threads: Loadable<PRThreads>, timeline: PRTimelineHTML,
+        description: PRDescription? = nil, excerptsPending: Bool, client: any HostingProvider
     ) -> Bool {
         guard self.number == number, case .loaded(var detail) = state, detail.loadID == loadID else { return false }
         detail.comments = comments
@@ -1549,7 +1995,14 @@ final class PullRequestDetailModel {
         detail.files = Self.joined(detail.files, threads)
         detail.timeline = timeline
         detail.timelineCount = timeline.count
+        if let description {
+            detail.pull.body = description.body
+            detail.pull.bodyHTML = description.html
+        }
+        if excerptsPending { detail.excerptsPending = true }
+        pageWrites &+= 1
         state = .loaded(detail)
+        recutIfNeeded(number: number, client: client)
         return true
     }
 
@@ -1565,7 +2018,7 @@ final class PullRequestDetailModel {
                  activity: activityPage(detail.layout, events: detail.events, view: activity,
                                         roles: detail.memberRoles, viewerID: detail.viewer?.id),
                  layout: detail.layout, roles: detail.memberRoles, events: detail.events, view: activity,
-                 viewerID: detail.viewer?.id)
+                 viewerID: detail.viewer?.id, excerptsPending: detail.excerptsPending)
     }
 
     /// The Activity of a page with `layout` (nil without one), its `events`, `view` and commenters' `roles`.
@@ -1581,12 +2034,13 @@ final class PullRequestDetailModel {
     }
 
     /// The Conversation's page: the description of `pull` (a `noun`), then `comments`, `reviews` and `threads`, dated
-    /// against `now`, with the layout's Activity (`activity`).
+    /// against `now`, with the layout's Activity (`activity`); skeleton rows for the hunks still to cut
+    /// (`excerptsPending`).
     private nonisolated static func timeline(
         _ pull: HostedPullRequest, noun: String, comments: [HostedComment], reviews: [HostedReview],
         threads: Loadable<PRThreads>, expanded: [Int: Bool], general: PRGeneralOptions, now: Date,
         activity: PRActivityPage?, layout: PRPageLayout, roles: [Int: String]?, events: [HostedTimelineEvent]?,
-        view: PRActivityView, viewerID: Int?
+        view: PRActivityView, viewerID: Int?, excerptsPending: Bool
     ) -> PRTimelineHTML {
         PRTimeline.page(
             author: pull.user, action: layout.descriptionVerb ?? "opened this \(noun.lowercased())",
@@ -1598,30 +2052,45 @@ final class PullRequestDetailModel {
             commentFilter: layout.commentsCard && layout.activity == nil ? PRCommentFilter(filter: view.filter) : nil,
             viewerID: viewerID, splitsDescription: layout.commentsCard && layout.activity != nil,
             descriptionEditable: general.editDescription
-                && PRTimeline.mayEditDescription(pull.viewerCanEditDescription, author: pull.user, viewerID: viewerID))
+                && PRTimeline.mayEditDescription(pull.viewerCanEditDescription, author: pull.user, viewerID: viewerID),
+            excerptsPending: excerptsPending)
     }
 
     /// The Activity's filter or sort changed (`view`): it shows at once in its controls, the page is rebuilt off the
-    /// main actor and put in while the detail is still the same load with the same comments. The sort is kept for the
-    /// app.
+    /// main actor (`rebuildActivity`), and a hunk cut on its way is cut again with it (`pageWrites`). The sort is kept
+    /// for the app.
     func setActivity(_ view: PRActivityView, github: HostingStore) {
         guard view != activityView else { return }
         if view.newestFirst != activityView.newestFirst {
             Preferences.defaults.set(view.newestFirst, forKey: PRActivityView.newestFirstKey)
         }
         activityView = view
-        guard let number, case .loaded(let shown) = state, shown.layout.activity != nil || shown.layout.commentsCard,
-              let api = github.api
+        pageWrites &+= 1
+        guard let number, let api = github.api else { return }
+        rebuildActivity(view, of: number, client: api.client)
+    }
+
+    /// `setActivity`'s page, built from the shown detail off the main actor and put in while it is still the same
+    /// load with no write since (`pageWrites`) and the same threads and waiting hunks (`excerptsPending`). Another
+    /// load, an action's page or rollback, or `cutHunks` (its page with the Activity as it was) landed meanwhile: built
+    /// again from the detail as it is then, so the page brings back neither the replaced comments, the skeleton rows
+    /// nor the old view.
+    private func rebuildActivity(_ view: PRActivityView, of number: Int, client: any HostingProvider) {
+        guard self.number == number, case .loaded(let shown) = state,
+              shown.layout.activity != nil || shown.layout.commentsCard
         else { return }
-        let general = PRGeneralOptions(api.client, expanded: generalExpanded)
-        let expanded = threadExpanded
+        let general = PRGeneralOptions(client, expanded: generalExpanded)
+        let (expanded, writes) = (threadExpanded, pageWrites)
         Task { [weak self] in
             let page = await Self.page(
-                shown, comments: shown.comments, threads: shown.threads, noun: api.client.kind.pullRequestNoun,
+                shown, comments: shown.comments, threads: shown.threads, noun: client.kind.pullRequestNoun,
                 expanded: expanded, general: general, activity: view)
-            guard let self, activityView == view, self.number == number, case .loaded(var detail) = state,
-                  detail.loadID == shown.loadID, detail.comments == shown.comments
+            guard let self, activityView == view, self.number == number, case .loaded(var detail) = state
             else { return }
+            guard detail.loadID == shown.loadID, pageWrites == writes,
+                  detail.threads.value?.all == shown.threads.value?.all,
+                  detail.excerptsPending == shown.excerptsPending
+            else { return rebuildActivity(view, of: number, client: client) }
             detail.timeline = page
             detail.timelineCount = page.count
             state = .loaded(detail)
@@ -1636,10 +2105,16 @@ final class PullRequestDetailModel {
         return true
     }
 
+    /// The hosts whose diff threads come without their hunks: the page cuts them from the Files part's patches
+    /// (`PRThreads.cuttingHunks`), so the Conversation never waits for the diff and the diff is read once per load.
+    private nonisolated static let hunkCutKinds: Set<HostingKind> = [.gitlab, .bitbucketCloud, .bitbucketDataCenter]
+
+    /// `known`: the files the page already shows for this pull request and the head they are of (a revisit, a reload
+    /// after an action), whose patches give the threads their hunks at once when the head is the same.
     @concurrent
     private nonisolated static func fetch(
         _ client: any HostingProvider, _ repository: HostedRepository, number: Int, loadID: Int, expanded: [Int: Bool],
-        general: PRGeneralOptions, now: Date, activityView: PRActivityView
+        general: PRGeneralOptions, now: Date, activityView: PRActivityView, known: (sha: String, files: [PRFile])?
     ) async -> Result<PullRequestDetail, any Error> {
         let layout = PRPageLayout.for(client.kind)
         async let pullRequest = client.pullRequest(number, in: repository)
@@ -1704,15 +2179,12 @@ final class PullRequestDetailModel {
             let pull = try await pullRequest
             let (comments, reviews) = try await (comments, reviews)
             let pendingReview = await pending.value
-            var published = await reviewComments
-            if case .loaded(let list) = published {
-                // A pending review's comments never show as published, even where its read failed or is not made: a
-                // host that lists them with the others (and its PENDING review) has them left out here.
-                let pendingIDs = Set(reviews.filter { $0.state == "PENDING" }.map(\.id))
-                let kept = list.filter { comment in comment.pullRequestReviewID.map { !pendingIDs.contains($0) } ?? true }
-                published = .loaded(pendingReview.map { $0.merged(into: kept) } ?? kept)
-            }
-            let threads = Self.threads(published, await threadStates, hostName: client.kind.name)
+            var threads = Self.threads(await reviewComments, await threadStates, reviews: reviews,
+                                       pending: pendingReview, hostName: client.kind.name)
+            let cutsHunks = Self.hunkCutKinds.contains(client.kind)
+            let knownFiles = cutsHunks && known?.sha == pull.head.sha ? known?.files : nil
+            if let knownFiles, let cut = threads.value?.cuttingHunks(from: knownFiles) { threads = .loaded(cut) }
+            let excerptsPending = cutsHunks && knownFiles == nil
             let viewer = await viewer
             // The badges' roles: read once the commenters are known (the author, the viewer for an optimistic reply,
             // every general and diff comment's author). A failure only leaves the roles out.
@@ -1734,7 +2206,8 @@ final class PullRequestDetailModel {
                 expanded: expanded, general: general, now: now,
                 activity: activityPage(layout, events: events, view: activityView, roles: roles,
                                        viewerID: viewer?.id), layout: layout,
-                roles: roles, events: events, view: activityView, viewerID: viewer?.id)
+                roles: roles, events: events, view: activityView, viewerID: viewer?.id,
+                excerptsPending: excerptsPending)
             let reviewers = reviewers(pull, reviews)
             // The merged box's Delete branch / Restore branch: only a merged pull request's own branch (not a fork's)
             // of a repository the token's user may push to.
@@ -1759,10 +2232,67 @@ final class PullRequestDetailModel {
                 approvals: await approvals.value, repositoryInfo: await repositoryInfo.value,
                 reviewerCandidates: await candidates.value ?? [], labelChoices: await labelChoices.value ?? [],
                 events: events, memberRoles: roles, headBranchExists: headBranchExists, extras: await extras.value,
-                tasks: await tasks.value, mergeChecks: await mergeChecks.value, pending: pendingReview))
+                tasks: await tasks.value, mergeChecks: await mergeChecks.value, pending: pendingReview,
+                excerptsPending: excerptsPending))
         } catch {
             return .failure(error)
         }
+    }
+
+    /// The threads of `published` comments and their `states` (`threads(_:_:hostName:)`), `pending`'s comments joined
+    /// in. A pending review's comments never show as published, even where its read failed or is not made: a host that
+    /// lists them with the others (and its PENDING review in `reviews`) has them left out here.
+    private nonisolated static func threads(
+        _ published: Loadable<[HostedReviewComment]>, _ states: Loadable<[HostedReviewThreadState]>,
+        reviews: [HostedReview], pending: HostedPendingReview?, hostName: String
+    ) -> Loadable<PRThreads> {
+        var published = published
+        if case .loaded(let list) = published {
+            let pendingIDs = Set(reviews.filter { $0.state == "PENDING" }.map(\.id))
+            let kept = list.filter { comment in comment.pullRequestReviewID.map { !pendingIDs.contains($0) } ?? true }
+            published = .loaded(pending.map { $0.merged(into: kept) } ?? kept)
+        }
+        return threads(published, states, hostName: hostName)
+    }
+
+    /// What an action's re-read read (`reread`): `.idle` for each part it did not read.
+    private struct Reread: Sendable {
+        var pull: Loadable<HostedPullRequest>
+        var comments: Loadable<[HostedComment]>
+        var published: Loadable<[HostedReviewComment]>
+        var states: Loadable<[HostedReviewThreadState]>
+        var reactions: Loadable<[HostedReaction]>
+        var tasks: Loadable<[HostedTask]>
+        var events: Loadable<[HostedTimelineEvent]>
+        var mergeChecks: Loadable<[HostedMergeCheck]>
+    }
+
+    /// Reads `parts` of pull request `number` again, together; with the pull request, the merge checks where the page
+    /// shows them (`mergeChecks`); with the tasks, the Activity's entries where it shows them (`events`).
+    @concurrent
+    private nonisolated static func reread(
+        _ parts: PRRereads, _ client: any HostingProvider, _ repository: HostedRepository, number: Int,
+        mergeChecks: Bool, events: Bool
+    ) async -> Reread {
+        let kind = client.kind
+        async let pull: Loadable<HostedPullRequest> = !parts.contains(.pull) ? .idle
+            : await part(kind) { try await client.pullRequest(number, in: repository) }
+        async let comments: Loadable<[HostedComment]> = !parts.contains(.comments) ? .idle
+            : await part(kind) { try await client.comments(on: .pullRequest(number), in: repository) }
+        async let published: Loadable<[HostedReviewComment]> = !parts.contains(.threads) ? .idle
+            : await part(kind) { try await client.reviewComments(of: number, in: repository) }
+        async let states: Loadable<[HostedReviewThreadState]> = !parts.contains(.threads) ? .idle
+            : await part(kind) { try await client.reviewThreadStates(of: number, in: repository) }
+        async let reactions: Loadable<[HostedReaction]> = !parts.contains(.reactions) ? .idle
+            : await part(kind) { try await client.itemReactions(of: .pullRequest(number), in: repository) }
+        async let tasks: Loadable<[HostedTask]> = !parts.contains(.tasks) ? .idle
+            : await part(kind) { try await client.tasks(of: number, in: repository) }
+        async let entries: Loadable<[HostedTimelineEvent]> = !(parts.contains(.tasks) && events) ? .idle
+            : await part(kind) { try await client.timelineEvents(of: .pullRequest(number), in: repository) }
+        async let checks: Loadable<[HostedMergeCheck]> = !(parts.contains(.pull) && mergeChecks) ? .idle
+            : await part(kind) { try await client.mergeChecks(of: number, in: repository) }
+        return await Reread(pull: pull, comments: comments, published: published, states: states, reactions: reactions,
+                            tasks: tasks, events: entries, mergeChecks: checks)
     }
 
     /// A part the Conversation does not need, read beside it (`load`).
@@ -1773,6 +2303,8 @@ final class PullRequestDetailModel {
         case checks(sha: String, Loadable<[HostedCheckRun]>)
         /// The reports on head `sha` (Bitbucket's).
         case reports(sha: String, Loadable<[HostedReport]>)
+        /// Azure's files, diffed here from `head` and `base`: the files only when the pull request has those.
+        case localFiles(head: String, base: String, Loadable<[PRFile]>)
     }
 
     @concurrent
@@ -1798,7 +2330,7 @@ final class PullRequestDetailModel {
     ) async -> Part? {
         let files = prFiles(await read(pull, remote))
         UITiming.content("pr \(pull.number) files local-diff " + (files.value.map { "\($0.count) ok" } ?? "failed"))
-        return .files(files)
+        return .localFiles(head: pull.head.sha, base: pull.base.sha, files)
     }
 
     private nonisolated static func prFiles(_ read: Loadable<[HostedPullRequestFile]>) -> Loadable<[PRFile]> {
@@ -1891,11 +2423,8 @@ final class PullRequestDetailModel {
         case "copied": "C"
         default: "M"
         }
-        let section = file.diff.flatMap {
-            DiffSection(side: .commit, diff: $0, full: nil, language: LanguageTable.language(forPath: file.filename))
-        }
         return PRFile(file: file, change: FileChange(letter: letter, path: file.filename,
-                                                     originalPath: file.previousFilename), section: section)
+                                                     originalPath: file.previousFilename))
     }
 
     /// The requested reviewers, then everyone who reviewed with their latest state (a later comment-only review does
@@ -2937,7 +3466,10 @@ private struct PRContent: View {
         switch session.pullDetail.tab {
         case .conversation:
             PRConversationTab(session: session, detail: detail)
-                .onAppear { UITiming.content("pr \(number) conversation \(detail.timelineCount)") }
+                .onAppear {
+                    UITiming.content("pr \(number) conversation \(detail.timelineCount)")
+                    session.pullDetail.conversationShown(number)
+                }
         case .commits:
             PRCommitsTab(commits: detail.commits, now: detail.now, github: session.github,
                          byDay: detail.layout.commitsByDay, verb: detail.layout.commitVerb)
@@ -5829,6 +6361,8 @@ private struct PRFilesTab: View {
     private static let listWidth: CGFloat = 240
     /// The tree's column (`PRPageLayout.filesTree`): its rows indent, so it takes more room.
     private static let treeWidth: CGFloat = 300
+    /// The tree's rows, built once per file list (`FileTree.Cache`).
+    @State private var tree = FileTree.Cache()
 
     var body: some View {
         switch detail.files {
@@ -5874,7 +6408,7 @@ private struct PRFilesTab: View {
     /// commit detail's tree.
     @ViewBuilder private func tree(_ files: [PRFile]) -> some View {
         let byPath = Dictionary(files.map { ($0.change.path, $0) }, uniquingKeysWith: { first, _ in first })
-        ForEach(FileTree.rows(for: files.map(\.change))) { row in
+        ForEach(tree.rows(for: files.map(\.change), sizes: nil)) { row in
             switch row.content {
             case .folder(let name, _):
                 PRFolderRow(name: name, depth: row.depth)
@@ -5888,11 +6422,24 @@ private struct PRFilesTab: View {
         }
     }
 
+    /// The file's diff once built (`PRFileSections`, a file without a patch needs none); its card with a spinner after
+    /// a while until then.
     @ViewBuilder private func diffCard(_ file: PRFile) -> some View {
-        if let section = file.section, !section.rows(.diff).isEmpty {
+        let sections = session.pullDetail.fileSections
+        let built: DiffSection?? = file.file.patch == nil ? .some(nil) : sections.built(file, of: detail.pull)
+        if built == nil {
+            SectionCard(file.change.name, systemImage: file.change.systemImage, contentPadding: 0) {
+                DelayedSpinner(detail: "pr file").frame(maxWidth: .infinity, maxHeight: .infinity)
+            } accessory: {
+                counts(file.file)
+            }
+            .task(id: "\(file.id) \(detail.pull.number) \(detail.pull.head.sha) \(detail.pull.base.sha)") {
+                [pull = detail.pull] in await sections.build(file, of: pull)
+            }
+        } else if let section = built ?? nil, !section.rows(.diff).isEmpty {
             SectionCard(file.change.name, systemImage: file.change.systemImage, contentPadding: 0) {
                 DiffLineTable(section: section, mode: .diff, loadID: detail.loadID,
-                              repo: session.url.lastPathComponent, inlineThreads: inlineThreads(file),
+                              repo: session.url.lastPathComponent, inlineThreads: inlineThreads(file, section),
                               onApply: { _, _, _ in }, onClose: { [session] in session.closeFile() })
                     .frame(maxHeight: .infinity)
             } accessory: {
@@ -5917,7 +6464,7 @@ private struct PRFilesTab: View {
     /// The file's threads with a line in the current diff, for its table: under the line of their side (an outdated
     /// thread, whose line is gone, stays in the Conversation only), collapsed as on the Conversation page (resolved,
     /// unless the user chose otherwise there or here: `threadExpanded` is shared).
-    private func inlineThreads(_ file: PRFile) -> DiffInlineThreads {
+    private func inlineThreads(_ file: PRFile, _ section: DiffSection) -> DiffInlineThreads {
         let expanded = session.pullDetail.threadExpanded
         let dates = PRPageDates(now: detail.now)
         // A comment hidden on the host shows its text behind a Show toggle where the page hides it too.
@@ -5938,7 +6485,7 @@ private struct PRFilesTab: View {
                 title: start.map { $0 != line ? "Lines \($0)–\(line)" : "Line \(line)" } ?? "Line \(line)",
                 isResolved: thread.state?.isResolved == true,
                 comments: thread.comments.enumerated().map { index, comment in
-                    let suggestions = Self.suggestions(of: comment, in: file)
+                    let suggestions = Self.suggestions(of: comment, in: section)
                     let body = suggestions.isEmpty ? comment.body ?? "" : MarkdownHTML.removingSuggestions(comment.body ?? "")
                     var item = DiffInlineThread.Comment(
                         author: comment.user?.login ?? "ghost", date: comment.createdAt.map(dates.relative) ?? "",
@@ -6199,13 +6746,15 @@ private struct PRFilesTab: View {
 
     /// The suggested changes in `comment`'s raw body as native −/+ lines: the new lines from the block, the replaced
     /// ones from the host (GitLab's `from_content`, in the body's order), else the file's new-side lines the block
-    /// covers (GitHub's `startLine...line`, GitLab's `line − N ... line + M`) when the loaded diff has every one of
-    /// them; none for a comment on the old side.
-    private static func suggestions(of comment: HostedReviewComment, in file: PRFile) -> [DiffInlineThread.Suggestion] {
+    /// covers (GitHub's `startLine...line`, GitLab's `line − N ... line + M`) when the file's diff (`section`) has
+    /// every one of them; none for a comment on the old side.
+    private static func suggestions(of comment: HostedReviewComment, in section: DiffSection)
+        -> [DiffInlineThread.Suggestion]
+    {
         guard let body = comment.body else { return [] }
         let blocks = MarkdownHTML.suggestions(in: body)
         guard !blocks.isEmpty else { return [] }
-        let rows = file.section?.rows(.diff).filter { $0.kind == .added || $0.kind == .context } ?? []
+        let rows = section.rows(.diff).filter { $0.kind == .added || $0.kind == .context }
         return blocks.enumerated().map { index, block in
             // The first replaced line's number, for a host-like box's line numbers (`.default` draws none).
             if index < comment.suggestions.count, let from = comment.suggestions[index].fromContent {

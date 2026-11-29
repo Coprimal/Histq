@@ -323,7 +323,12 @@ enum RepoMenus {
 
     /// `onBadge` (a graph badge's commit part): no author emoji items, Copy / Save as Patch in one Patch submenu.
     static func commit(_ hash: String, _ session: RepoSession, onBadge: Bool = false) -> [MenuEntry] {
-        let commit = session.log.value?.commits.first { $0.hash == hash }
+        let commit = session.log.value.flatMap { log -> Commit? in
+            guard let index = log.commitIndex[hash], log.commits.indices.contains(index),
+                  log.commits[index].hash == hash
+            else { return nil }
+            return log.commits[index]
+        }
         let short = String(hash.prefix(7))
         let refs = session.refs.value
         let current = session.currentBranch

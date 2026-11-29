@@ -34,12 +34,14 @@ public struct BitbucketDCClient: HostingProvider, CustomStringConvertible, Custo
     private let token: TokenProvider
     private let session: URLSession
     private let memo = Memo()
+    /// The account's entries in `HostingCache` (repository-wide lists); nil keeps none.
+    private let cacheKey: HostingCacheKey?
 
     /// `basePath` is the context path (`bitbucket` for `https://example.com/bitbucket`), nil or empty at the root.
     /// Throws `HostingError.invalidHost` for a host or base path that is not plain.
     public init(
         host: String, basePath: String? = nil, session: URLSession = HostingHTTP.session,
-        token: @escaping TokenProvider
+        cacheKey: HostingCacheKey? = nil, token: @escaping TokenProvider
     ) throws {
         guard let validHost = HostingHTTP.validatedHost(host), let segments = GitLabClient.basePathSegments(basePath),
             let apiBase = URL(
@@ -60,6 +62,7 @@ public struct BitbucketDCClient: HostingProvider, CustomStringConvertible, Custo
         self.branchUtilsBase = branchUtilsBase
         self.token = token
         self.session = session
+        self.cacheKey = cacheKey
     }
 
     public var description: String { "BitbucketDCClient(\(([host] + basePath).joined(separator: "/")))" }
@@ -68,11 +71,16 @@ public struct BitbucketDCClient: HostingProvider, CustomStringConvertible, Custo
 
     /// What the client remembers between calls: the instance's version (read by `currentUser()`, it gates `draft`),
     /// the token's user's slug (participant writes take it), and the pull request of each thread it mapped (for
-    /// `setReviewThread(_:resolved:)`, which gets the thread only). Shared by copies of the client.
+    /// `setReviewThread(_:resolved:)`, which gets the thread only). Shared by copies of the client. `activityLoads` and
+    /// `pullRequestLoads` hold the running activities and pull request reads of each pull request, so the reads of one
+    /// detail load share them (the activities' pages once for its comments, threads and history; the pull request
+    /// once for itself and its reviews); a write on the pull request drops them (`perform`).
     private final class Memo: Sendable {
         let version = Mutex<String?>(nil)
         let userSlug = Mutex<String?>(nil)
         let pullRequestByThread = Mutex<[Int: (path: [String], number: Int)]>([:])
+        let activityLoads = InFlightLoads<[BitbucketDCActivity]>()
+        let pullRequestLoads = InFlightLoads<BitbucketDCPullRequest>()
     }
 
     // MARK: - Remote URLs and ids
@@ -231,7 +239,7 @@ public struct BitbucketDCClient: HostingProvider, CustomStringConvertible, Custo
     /// `GET {PR}`, then the repository's strategies (`GET {R}/settings/pull-requests`) as its `allowedMergeMethods`
     /// and `defaultMergeMethod`, both nil when they cannot be read.
     public func pullRequest(_ number: Int, in repo: HostedRepository) async throws -> HostedPullRequest {
-        let pr: BitbucketDCPullRequest = try await get(url(try pullRequestPath(number, in: repo)))
+        let pr = try await sharedPullRequest(number, in: repo)
         var pull = pullRequest(pr, in: repo)
         (pull.allowedMergeMethods, pull.defaultMergeMethod) = Self.mergeMethods(await strategies(in: repo))
         return pull
@@ -274,34 +282,36 @@ public struct BitbucketDCClient: HostingProvider, CustomStringConvertible, Custo
     /// by slug; the others have not reviewed (the pull request lists them in `requestedReviewers`). Ids are
     /// synthetic, keyed by the slug. Data Center gives no date.
     public func reviews(of number: Int, in repo: HostedRepository) async throws -> [HostedReview] {
-        let pr: BitbucketDCPullRequest = try await get(url(try pullRequestPath(number, in: repo)))
-        return Self.reviews(pr)
+        Self.reviews(try await sharedPullRequest(number, in: repo))
+    }
+
+    /// `GET {PR}`, read once for the reads of one detail load (`pullRequestLoads`).
+    private func sharedPullRequest(_ number: Int, in repo: HostedRepository) async throws -> BitbucketDCPullRequest {
+        let target = url(try pullRequestPath(number, in: repo))
+        return try await memo.pullRequestLoads.shared(target.path(percentEncoded: true)) { [self] in
+            try await get(target)
+        }
     }
 
     /// The comments of every inline thread (a root with an anchor path), roots and replies, each reply pointing at
     /// its thread's root. The side comes from the anchor: `fileType` `FROM` or `lineType` `REMOVED` is `LEFT`, else
-    /// `RIGHT`; an orphaned anchor (the line left the diff) has no current `line`. The diff hunk is cut from the file's
-    /// current patch (`GitLabClient.hunk`), nil when the line is not in it.
+    /// `RIGHT`; an orphaned anchor (the line left the diff) has no current `line`. No diff hunk (no diff is read
+    /// here): the caller cuts it from the file's current patch (`GitLabClient.hunk`) once it has the files.
     public func reviewComments(of number: Int, in repo: HostedRepository) async throws -> [HostedReviewComment] {
         let threads = try await threads(of: number, in: repo).filter(\.isInline)
         guard !threads.isEmpty else { return [] }
-        let files = (try? await pullRequestFiles(number, in: repo)) ?? []
-        let patches = Dictionary(
-            files.compactMap { file in file.patch.map { (file.filename, $0) } }, uniquingKeysWith: { a, _ in a })
         return threads.flatMap { thread in
             let anchor = thread.anchor
             let path = anchor?.path ?? ""
             let side = anchor?.fileType == "FROM" || anchor?.lineType == "REMOVED" ? "LEFT" : "RIGHT"
             let line = anchor?.line.flatMap { $0 > 0 ? $0 : nil }
             let current = anchor?.orphaned != true
-            let hunk = current
-                ? line.flatMap { line in patches[path].flatMap { GitLabClient.hunk($0, side: side, line: line) } } : nil
             return thread.comments.map { entry in
                 let comment = entry.comment
                 let isRoot = entry.id == thread.rootID
                 var mapped = HostedReviewComment(
                     id: entry.id, inReplyToID: isRoot ? nil : thread.rootID, path: path, line: current ? line : nil,
-                    originalLine: line, side: side, diffHunk: hunk, body: comment.text,
+                    originalLine: line, side: side, body: comment.text,
                     bodyHTML: comment.text.map(MarkdownHTML.html), user: comment.author?.hosted,
                     createdAt: Self.date(comment.createdDate), hostKey: comment.version.map(String.init))
                 mapped.viewerCanEdit = comment.permittedOperations?.editable ?? false
@@ -389,7 +399,9 @@ public struct BitbucketDCClient: HostingProvider, CustomStringConvertible, Custo
 
     /// `GET {R}/default-branch`.
     public func repositoryInfo(_ repo: HostedRepository) async throws -> HostedRepositoryInfo {
-        let branch: BitbucketDCBranch = try await get(url(try repoPath(repo) + ["default-branch"]))
+        let branch: BitbucketDCBranch = try await HostingCache.shared.list(cacheKey, "repository", in: repo) {
+            try await get(url(try repoPath(repo) + ["default-branch"]))
+        }
         guard let name = Self.branchName(branch.id, display: branch.displayId), !name.isEmpty else {
             throw HostingError.invalidResponse("a repository without a default branch")
         }
@@ -410,11 +422,13 @@ public struct BitbucketDCClient: HostingProvider, CustomStringConvertible, Custo
     /// can read the repository, any of whom can be asked to review.
     public func collaborators(in repo: HostedRepository) async throws -> [HostedUser] {
         let path = try repoPath(repo)
-        let users: [BitbucketDCUser] = try await list(
-            url(["users"], query: [
-                ("permission.1", "REPO_READ"), ("permission.1.projectKey", path[1]),
-                ("permission.1.repositorySlug", path[3]),
-            ]))
+        let users: [BitbucketDCUser] = try await HostingCache.shared.list(cacheKey, "collaborators", in: repo) {
+            try await list(
+                url(["users"], query: [
+                    ("permission.1", "REPO_READ"), ("permission.1.projectKey", path[1]),
+                    ("permission.1.repositorySlug", path[3]),
+                ]))
+        }
         return users.map(\.hosted)
     }
 
@@ -884,9 +898,8 @@ public struct BitbucketDCClient: HostingProvider, CustomStringConvertible, Custo
     /// and `detailHTML`.
     public func timelineEvents(of item: HostedItem, in repo: HostedRepository) async throws -> [HostedTimelineEvent] {
         guard case .pullRequest(let number) = item else { throw Self.noIssues }
-        let activities: [BitbucketDCActivity] = try await list(
-            url(try pullRequestPath(number, in: repo) + ["activities"]))
-        return Self.events(activities) { [self] sha in webURL(.commit(sha), in: repo)?.absoluteString }
+        let entries = try await activities(of: number, in: repo)
+        return Self.events(entries) { [self] sha in webURL(.commit(sha), in: repo)?.absoluteString }
     }
 
     /// `timelineEvents`' entries from `activities`, each id from the entry's own (its index when it has none).
@@ -1142,9 +1155,15 @@ public struct BitbucketDCClient: HostingProvider, CustomStringConvertible, Custo
     }
 
     private func threads(of number: Int, in repo: HostedRepository) async throws -> [CommentThread] {
-        let activities: [BitbucketDCActivity] = try await list(
-            url(try pullRequestPath(number, in: repo) + ["activities"]))
-        return Self.threads(activities)
+        Self.threads(try await activities(of: number, in: repo))
+    }
+
+    /// `GET {PR}/activities`, its pages read once for the reads of one detail load (`activityLoads`).
+    private func activities(of number: Int, in repo: HostedRepository) async throws -> [BitbucketDCActivity] {
+        let path = try pullRequestPath(number, in: repo)
+        return try await memo.activityLoads.shared(url(path).path(percentEncoded: true)) { [self] in
+            try await list(url(path + ["activities"]))
+        }
     }
 
     /// The comment threads of a pull request's activities, oldest root first. Only `COMMENTED` entries count; several
@@ -1341,11 +1360,19 @@ public struct BitbucketDCClient: HostingProvider, CustomStringConvertible, Custo
     }
 
     /// The one place a request is made and the token attached, only to a URL under one of the three bases. A
-    /// 401 asks the provider for the token again and retries once; a second 401 is `unauthorized`.
+    /// 401 asks the provider for the token again and retries once; a second 401 is `unauthorized`. A write (any
+    /// method but `GET`) drops the running activities and pull request reads of the pull request it is under once it
+    /// returned.
     private func perform(_ method: String, _ url: URL, body: Data? = nil, accept: String = "application/json")
         async throws -> (Data, HTTPURLResponse)
     {
         guard let prefix = basePrefix(of: url) else { throw HostingError.invalidResponse("a URL outside the API") }
+        defer {
+            if method != "GET" {
+                memo.activityLoads.forget(after: url)
+                memo.pullRequestLoads.forget(after: url)
+            }
+        }
         let token = try await self.token(nil)
         var (data, response) = try await load(method, url, body: body, accept: accept, token: token, prefix: prefix)
         if response.statusCode == 401 {

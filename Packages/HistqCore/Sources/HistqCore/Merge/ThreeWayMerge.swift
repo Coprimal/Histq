@@ -48,6 +48,8 @@ public struct ThreeWayMerge: Sendable, Hashable {
     /// Indices into `regions` of the conflicts, in file order ("conflict k of N" uses k = 0..<N here).
     public let conflictRegions: [Int]
     public private(set) var outputLines: [String] = []
+    /// Changes with every render of a region, so Output's view can patch only what changed (`changedRegions(since:)`).
+    private var stamps = RenderStamps()
 
     private let baseBytes: [[UInt8]]
     private let aBytes: [[UInt8]]
@@ -120,8 +122,9 @@ public struct ThreeWayMerge: Sendable, Hashable {
 
     /// Ticks or unticks lines of one side (line indices in that pane). Lines outside a conflict are
     /// ignored. A tick change in a region drops that region's manual edit (the user chose again); other
-    /// regions keep theirs.
+    /// regions keep theirs. A change in one region re-renders only that region when it can (`renderRegion`).
     public mutating func setTicked(_ ticked: Bool, side: Side, lines: some Sequence<Int>) {
+        var touched = Set<Int>()
         for line in lines {
             guard let region = conflictRegion(containing: line, side: side) else { continue }
             if ticked {
@@ -130,8 +133,36 @@ public struct ThreeWayMerge: Sendable, Hashable {
                 if side == .a { tickedA.remove(line) } else { tickedB.remove(line) }
             }
             manual[region] = nil
+            touched.insert(region)
         }
+        guard !touched.isEmpty else { return }
+        if touched.count == 1, let index = touched.first, renderRegion(index) { return }
         render()
+    }
+
+    /// The number of conflict lines of one side (the pane header's checkbox has nothing to take when 0).
+    public func conflictLineCount(_ side: Side) -> Int {
+        conflictRegions.reduce(0) { $0 + (side == .a ? regions[$1].a.count : regions[$1].b.count) }
+    }
+
+    /// Whether every conflict line of one side is ticked (false when it has none): the pane header's checkbox.
+    public func allConflictLinesTicked(_ side: Side) -> Bool {
+        // Only conflict lines are ever ticked (`setTicked`), so equal counts mean all of them.
+        let total = conflictLineCount(side)
+        return total > 0 && (side == .a ? tickedA.count : tickedB.count) == total
+    }
+
+    /// The regions whose Output may differ from `shown`'s, when this merge was made from `shown` (same load) by ticks
+    /// or edits: one range from the first to the last re-rendered region, empty when none was. nil when the two
+    /// can't be compared that way (another load).
+    public func changedRegions(since shown: ThreeWayMerge) -> Range<Int>? {
+        guard stamps.regions.count == regions.count, shown.stamps.regions.count == regions.count,
+              shown.regions.count == regions.count
+        else { return nil }
+        guard let first = regions.indices.first(where: { stamps.regions[$0] != shown.stamps.regions[$0] }),
+              let last = regions.indices.last(where: { stamps.regions[$0] != shown.stamps.regions[$0] })
+        else { return 0..<0 }
+        return first..<(last + 1)
     }
 
     /// Ticks or unticks every line of one side of conflict `k` (the per-hunk checkbox).
@@ -211,29 +242,26 @@ public struct ThreeWayMerge: Sendable, Hashable {
 
     // MARK: Output
 
+    /// Region `index`'s Output lines before the line-break fix-ups, and whether it is an unresolved conflict.
+    private func lines(of index: Int) -> (lines: [[UInt8]], unresolved: Bool) {
+        let region = regions[index]
+        if let edit = manual[index] { return (edit, false) }
+        switch region.kind {
+        case .unchanged: return (Array(baseBytes[region.base]), false)
+        case .changedInA, .changedInBoth: return (Array(aBytes[region.a]), false)
+        case .changedInB: return (Array(bBytes[region.b]), false)
+        case .conflict:
+            let a = region.a.filter { tickedA.contains($0) }.map { aBytes[$0] }
+            let b = region.b.filter { tickedB.contains($0) }.map { bBytes[$0] }
+            let lines = a + b
+            return lines.isEmpty ? (Array(baseBytes[region.base]), true) : (lines, false)
+        }
+    }
+
     private mutating func render() {
         var output: [[UInt8]] = []
         for index in regions.indices {
-            let region = regions[index]
-            var lines: [[UInt8]]
-            var unresolved = false
-            if let edit = manual[index] {
-                lines = edit
-            } else {
-                switch region.kind {
-                case .unchanged: lines = Array(baseBytes[region.base])
-                case .changedInA, .changedInBoth: lines = Array(aBytes[region.a])
-                case .changedInB: lines = Array(bBytes[region.b])
-                case .conflict:
-                    let a = region.a.filter { tickedA.contains($0) }.map { aBytes[$0] }
-                    let b = region.b.filter { tickedB.contains($0) }.map { bBytes[$0] }
-                    lines = a + b
-                    if lines.isEmpty {
-                        lines = Array(baseBytes[region.base])
-                        unresolved = true
-                    }
-                }
-            }
+            var (lines, unresolved) = lines(of: index)
             // A line without "\n" (a file's last line) gets one when more lines follow it.
             if let last = output.indices.last, !lines.isEmpty, output[last].last != 0x0A { output[last].append(0x0A) }
             for i in lines.indices.dropLast() where lines[i].last != 0x0A { lines[i].append(0x0A) }
@@ -245,6 +273,31 @@ public struct ThreeWayMerge: Sendable, Hashable {
         }
         outputBytes = output
         outputLines = output.map(Self.display)
+        stamps.regions = Array(repeating: RenderStamps.next(), count: regions.count)
+    }
+
+    /// Re-renders region `index` alone, as `render` would, and moves the later regions' Output ranges. Only when its old
+    /// and new lines are both non-empty and every new line ends with "\n": then no line-break fix-up of `render` (a
+    /// break added to the line before a region, or inside it) changes, and the rest of Output stays as it is. Returns
+    /// false (nothing changed) otherwise: the caller renders everything.
+    private mutating func renderRegion(_ index: Int) -> Bool {
+        let old = regions[index].output
+        let (lines, unresolved) = lines(of: index)
+        guard !old.isEmpty, !lines.isEmpty, lines.allSatisfy({ $0.last == 0x0A }) else { return false }
+        outputBytes.replaceSubrange(old, with: lines)
+        outputLines.replaceSubrange(old, with: lines.map(Self.display))
+        regions[index].output = old.lowerBound..<(old.lowerBound + lines.count)
+        regions[index].isUnresolved = unresolved
+        regions[index].isManual = manual[index] != nil
+        let delta = lines.count - old.count
+        if delta != 0 {
+            for later in (index + 1)..<regions.count {
+                let range = regions[later].output
+                regions[later].output = (range.lowerBound + delta)..<(range.upperBound + delta)
+            }
+        }
+        stamps.regions[index] = RenderStamps.next()
+        return true
     }
 
     /// Output's bytes with every unresolved conflict written as git's conflict markers instead of its base lines:
@@ -356,4 +409,15 @@ public struct ThreeWayMerge: Sendable, Hashable {
         }
         return regions
     }
+}
+
+/// The render stamp of each region (`ThreeWayMerge.changedRegions(since:)`): a random value per render, so merges of
+/// the same load that went separate ways never share a stamp for different Output. Bookkeeping only: two merges with
+/// the same Output and choices are equal whatever their stamps.
+struct RenderStamps: Sendable, Hashable {
+    var regions: [UInt64] = []
+
+    static func next() -> UInt64 { UInt64.random(in: 1...UInt64.max) }
+    static func == (_: Self, _: Self) -> Bool { true }
+    func hash(into _: inout Hasher) {}
 }

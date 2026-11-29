@@ -19,11 +19,18 @@
 # Scenarios (CONTRIBUTING.md, "UX latency benchmark"): reads sel-adjacent sel-repeat sel-far sel-wip file-commit
 # file-wip tabs; writes checkout-clean checkout-dirty checkout-big checkout-fail commit commit-fail outside-edit stash
 # stash-many stash-pop rebase rebase-interactive rebase-abort fetch pull push; pull requests pr-open pr-open-slow
-# pr-action pr-mergeable; checks (not in all) tabs-ignored tabs-tracked. Fixtures: build/qa/perf/ux/fx
-# (make-fixtures.sh) and build/qa/perf/ux/base (big-cg, self).
+# pr-action pr-mergeable; checks (not in all) tabs-ignored tabs-tracked. Not in all either (name them; long on a Debug
+# build): panel 2 history-big history-nocg history-follow history-close blame-deep files-50k; graph (1M commits)
+# menu-row menu-badge shift-click hide-ref find-open scroll-big; large files diff-2mb diff-2mb-full editor-2mb
+# conflict-big long-line long-line-blame; pull requests on other hosts pr-open-pages pr-open-pages-gitlab pr-open-gitlab
+# pr-open-bitbucket pr-open-bbdc pr-open-azure pr-reply pr-resolve pr-react. Fixtures: build/qa/perf/ux/fx
+# (make-fixtures.sh, --perf-extra for the large ones), build/qa/perf/ux/base (big-cg, self) and, read only, the 1M
+# fixtures build/qa/perf/big-cg (with a commit-graph) and build/qa/perf/big (without).
 #
-# The source state is HEAD's trees of App, Packages and project.yml, the uncommitted diff of those paths and the
-# untracked files under App and Packages (scripts and docs do not count: editing the harness never forces a rebuild).
+# The source state is HEAD's trees of App, Packages and project.yml, the uncommitted diff of those paths (without
+# Packages/HistqCore/Package.resolved, which builds and tests rewrite, and the package's tests) and the untracked
+# files under App and Packages but not their tests. Scripts and docs do not count (editing the harness never forces a
+# rebuild). HEAD's trees include the tests, so a commit always changes the stamp: re-stamp after each phase commit.
 #
 # Launches are background only: open -g -n with -HistqBackground YES and a state dir, the front app is checked
 # before and after. Use the perf build (Release with HISTQ_SEAMS='HISTQ_PERF DEBUG') or a Debug build; a plain
@@ -50,8 +57,11 @@ stamp_now() {
   (
     cd "$ROOT"
     git rev-parse HEAD:App HEAD:Packages HEAD:project.yml
-    git diff --no-ext-diff --no-textconv --no-color HEAD -- App Packages project.yml
-    git ls-files -z --others --exclude-standard -- App Packages | while IFS= read -r -d '' f; do
+    # Package.resolved is left out (Xcode builds and `swift test` each rewrite it to their own version), and so are
+    # the package's tests (never part of the app).
+    git diff --no-ext-diff --no-textconv --no-color HEAD -- App Packages project.yml \
+      ':(exclude)Packages/HistqCore/Package.resolved' ':(exclude,glob)Packages/*/Tests/**'
+    git ls-files -z --others --exclude-standard -- App Packages ':(exclude,glob)Packages/*/Tests/**' | while IFS= read -r -d '' f; do
       printf 'untracked %s\n' "$f"
       cat -- "$f"
     done
@@ -244,16 +254,32 @@ SCENARIOS="$(echo $READ_SCENARIOS $WRITE_SCENARIOS $PR_SCENARIOS)"
 # Checks, not in `all`: `tabs` with tab 2 (big-cg) on its WIP, where an ignored file (tabs-ignored) or a tracked file
 # (tabs-tracked) changes while it is hidden.
 CHECK_SCENARIOS="tabs-ignored tabs-tracked"
+# The large-content, 1M-commit and other-host scenarios, not in `all` (each runs long on a Debug build): panel 2, graph,
+# large files, pull requests.
+EXTRA_SCENARIOS="history-big history-nocg history-follow history-close blame-deep files-50k"
+EXTRA_SCENARIOS+=" menu-row menu-badge shift-click hide-ref find-open scroll-big"
+EXTRA_SCENARIOS+=" diff-2mb diff-2mb-full editor-2mb conflict-big long-line long-line-blame"
+EXTRA_SCENARIOS+=" pr-open-pages pr-open-pages-gitlab pr-open-gitlab pr-open-bitbucket pr-open-bbdc pr-open-azure"
+EXTRA_SCENARIOS+=" pr-reply pr-resolve pr-react"
+# The 1M-commit fixtures (src/f1.txt, ref topic merged into main), copied, never written.
+BIG1M="$ROOT/build/qa/perf/big-cg"
+BIG1M_NOCG="$ROOT/build/qa/perf/big"
 # The stub's answer delay of the pull request scenarios (pr-open-slow sets its own per part).
 PR_DELAY=300
 
 # One run's scenario, set by prepare_scenario: the run copy, the repos to open (in tab order), the scenario's app args,
-# its end line (walk | run | rebase | settled | edited | pr-action | mergeable), when the harness edits a tracked file
-# from outside (tail: on `walk tail`; settled: 1 s after `op-settled`) and which file of which repo, the run's state dir.
+# its end line (walk | run | rebase | settled | edited | pr-action | mergeable | resolve | pr-settled | editor | line),
+# the pull request action it waits for (pr-settled), the timing.log line it waits for (line: an extended regex), the
+# launch's time limit in seconds, when the harness edits a tracked file from outside (tail: on `walk tail`; settled:
+# 1 s after `op-settled`) and which file of which repo, the run's state dir.
 S_DIR=""
 S_REPOS=()
 S_ARGS=()
 S_END=""
+S_ACTION=""
+S_LINE=""
+S_SEEN=""
+S_WAIT=150
 S_EDIT=""
 S_EDIT_REPO=""
 S_EDIT_FILE=""
@@ -279,18 +305,45 @@ copy_graph() { cp -cR "$FX/graph" "$FX/graph-origin.git" "$FX/graph-wt" "$S_DIR/
 copy_self() { cp -cR "$BASE/self" "$S_DIR/"; cgit "$S_DIR/self" remote remove origin; }
 copy_big() { cp -cR "$BASE/big-cg" "$S_DIR/"; }
 copy_pr() { cp -cR "$FX/conflict-pr" "$FX/conflict-pr-origin.git" "$S_DIR/"; }
+# copy_from <fixture> <name>: a copy of a fixture folder as $S_DIR/<name>, or the setup hint when it is missing.
+copy_from() {
+  [ -d "$1/.git" ] || die "missing fixture $1 (see CONTRIBUTING.md, \"UX latency benchmark\")"
+  cp -cR "$1" "$S_DIR/$2"
+}
+# The 1M-commit copies: big1m (with its commit-graph), big1m-nocg (without one: refused when the source has one).
+copy_big1m() { copy_from "$BIG1M" big1m; }
+copy_big1m_nocg() {
+  if [ -n "$(commit_graphs "$BIG1M_NOCG")" ]; then die "$BIG1M_NOCG has a commit-graph: rebuild it without one"; fi
+  copy_from "$BIG1M_NOCG" big1m-nocg
+}
+# `yes` when a repo has a commit-graph (objects/info/commit-graph or commit-graphs/), else nothing.
+commit_graphs() {
+  if ls "$1/.git/objects/info" 2>/dev/null | grep -q '^commit-graph'; then echo yes; fi
+}
 
 # prepare_scenario <scenario>: makes the run copy in $S_DIR and sets the S_ variables.
 prepare_scenario() {
-  local s="$1" g="$S_DIR/graph" i tree commit
+  local s="$1" g="$S_DIR/graph" i tree commit t mid
   S_REPOS=("$g")
   S_ARGS=()
   S_END=run
+  S_ACTION=""
+  S_LINE=""
+  S_SEEN=""
+  S_WAIT=150
   S_EDIT=""
   S_EDIT_REPO=""
   S_EDIT_FILE=""
   S_EDITED=0
   case "$s" in
+    history-big|history-follow|menu-*|shift-click|hide-ref|find-open|scroll-big)
+      copy_big1m; S_REPOS=("$S_DIR/big1m"); S_WAIT=300 ;;
+    history-nocg|history-close) copy_big1m_nocg; S_REPOS=("$S_DIR/big1m-nocg"); S_WAIT=300 ;;
+    blame-deep) copy_from "$FX/deep-file" deep-file; S_REPOS=("$S_DIR/deep-file") ;;
+    files-50k) copy_from "$FX/many-files" many-files; S_REPOS=("$S_DIR/many-files") ;;
+    diff-2mb*|editor-2mb) copy_from "$FX/big-file" big-file; S_REPOS=("$S_DIR/big-file") ;;
+    conflict-big) copy_from "$FX/big-conflict" big-conflict; S_REPOS=("$S_DIR/big-conflict") ;;
+    long-line*) copy_from "$FX/long-line" long-line; S_REPOS=("$S_DIR/long-line") ;;
     sel-*|checkout-big) copy_big; S_REPOS=("$S_DIR/big-cg") ;;
     file-*) copy_self; S_REPOS=("$S_DIR/self") ;;
     # Tab 1 (graph, WIP selected) is the revisit without a change, tab 2 (big-cg, clean) gets the outside edit.
@@ -368,6 +421,76 @@ prepare_scenario() {
     pr-mergeable)
       S_END=mergeable
       S_ARGS=(-HistqGitHubStub YES -HistqGitHubStubDelay "$PR_DELAY" -HistqSelect pr:1 -HistqPRMergeable null) ;;
+    # Panel 2's tools on the 1M copies (src/f1.txt changes in every 97th commit), the deep file's blame, a commit of
+    # 50,000 files.
+    history-big|history-nocg) S_END=walk; S_ARGS=(-HistqToolWalk "history:src/f1.txt,3") ;;
+    history-follow) S_END=walk; S_ARGS=(-HistqToolWalk "history-follow:src/f1.txt,3") ;;
+    history-close) S_END=walk; S_ARGS=(-HistqToolWalk "history:src/f1.txt,3,300") ;;
+    blame-deep) S_END=walk; S_ARGS=(-HistqToolWalk "blame:src/Engine.swift,3") ;;
+    files-50k)
+      S_END=walk; S_ARGS=(-HistqSelect "commit:$(cgit "$S_DIR/many-files" rev-parse HEAD)" -HistqFileWalk 5,500) ;;
+    # The graph on 1M commits. menu-badge: the only badges are main (row 0) and topic (a few rows down), so it walks
+    # stride 1 from the top. hide-ref: topic is moved 50 commits past main (dated after its tip), so hiding it removes
+    # the 50 rows above main, and a commit half way down is selected first (full sha: the graph centres it), so each
+    # reload restores an anchor off the top that moves by 50 rows.
+    menu-row) S_END=walk; S_ARGS=(-HistqMenuWalk row,20,40000) ;;
+    menu-badge) S_END=walk; S_ARGS=(-HistqMenuWalk badge,6,1) ;;
+    shift-click) S_END=walk; S_ARGS=(-HistqShiftWalk 5,900000) ;;
+    hide-ref)
+      commit="$(cgit "$S_DIR/big1m" rev-parse main)"
+      tree="$(cgit "$S_DIR/big1m" rev-parse 'main^{tree}')"
+      t="$(cgit "$S_DIR/big1m" log -1 --format=%ct main)"
+      for i in $(seq 50); do
+        commit="$(GIT_AUTHOR_DATE="$((t + i * 60)) +0000" GIT_COMMITTER_DATE="$((t + i * 60)) +0000" \
+          cgit "$S_DIR/big1m" -c user.name=perf -c user.email=perf@histq.invalid commit-tree "$tree" -p "$commit" \
+          -m "Topic $i")"
+      done
+      cgit "$S_DIR/big1m" update-ref refs/heads/topic "$commit"
+      S_END=walk
+      S_ARGS=(-HistqSelect "commit:$(cgit "$S_DIR/big1m" rev-list -1 --skip=500000 main)" -HistqHideWalk topic,3) ;;
+    find-open) S_END=walk; S_ARGS=(-HistqFindWalk 5) ;;
+    scroll-big) S_END=walk; S_ARGS=(-HistqScrollWalk 40) ;;
+    # Large files: the 2,000,000-byte file's commit in Diff and Full file mode, then typed into (20 keys: 7 near the
+    # start, `/*` at line 1 then 5 letters before it, so the comment stays open below, then `*/` at line 2 closing it;
+    # 7 letters at the middle line; 6 digits appended at the end; 5 `state` steps of 500 ms before the first and after
+    # each, so the load's colouring and each key's recolour, past its 150 ms debounce, end before the next key cancels
+    # them);
+    # 200 conflict regions ticked and unticked 5 times; the 1 MB JSON line's diff, and its blame in a launch of its own
+    # (-HistqToolWalk closes the blame as soon as it is read, before it draws, and its open would replace the diff
+    # still being built): the blame through the palette's Blame… and the file search's pick, which keeps it open.
+    diff-2mb|diff-2mb-full)
+      S_END=walk
+      S_ARGS=(-HistqDiffMode "$([ "$s" = diff-2mb ] && echo diff || echo full)"
+        -HistqSelect "commit:$(cgit "$S_DIR/big-file" rev-parse HEAD)" -HistqFileWalk 1,5000) ;;
+    editor-2mb)
+      S_END=editor
+      mid=$(($(wc -l < "$S_DIR/big-file/Sources/Big.swift") / 2))
+      S_ARGS=(-HistqSelect edit:Sources/Big.swift -HistqEditorRun "$(printf 'state;;%.0s' 1 2 3 4 5
+        for key in 'insert:1:/*' insert:1:{a,b,c,d,e} 'insert:2:*/' "insert:$mid:"{m,i,d,l,i,n,e} append:{1..6}; do
+          printf '%s;;state;;state;;state;;state;;state;;' "$key"
+        done)") ;;
+    conflict-big) S_END=resolve; S_ARGS=(-HistqSelect conflict:Sources/Conflict.swift -HistqResolve repeat=5) ;;
+    long-line)
+      S_END=line; S_LINE=" row-draw diff "
+      S_ARGS=(-HistqSelect "commitfile:$(cgit "$S_DIR/long-line" rev-parse HEAD):data/long.json") ;;
+    long-line-blame)
+      S_END=line; S_LINE=" row-draw blame "
+      S_ARGS=(-HistqOpenPalette Blame -HistqPaletteRun -HistqFileSearch data/long.json -HistqFileSearchPick YES) ;;
+    # Pull requests: paged lists (5 items a page, 30 comments, the seeded page data, 300 files; 10 s per walk step, as
+    # their serial pages outlast pr-open's 2.5 s), the other hosts' stubs (Azure diffs the files locally:
+    # -HistqGitHubStubFiles changes nothing there), the thread actions' re-fetch.
+    pr-open-pages|pr-open-pages-gitlab)
+      S_END=walk
+      S_ARGS=(-HistqGitHubStub YES -HistqGitHubStubDelay "$PR_DELAY" -HistqGitHubStubPageSize 5
+        -HistqPRStubComments 30 -HistqStubPageSeed YES -HistqGitHubStubFiles 300 -HistqPRWalk 1,2,10000)
+      if [ "$s" = pr-open-pages-gitlab ]; then S_ARGS+=(-HistqHostingStubKind gitlab); fi ;;
+    pr-open-gitlab|pr-open-bitbucket|pr-open-bbdc|pr-open-azure)
+      S_END=walk
+      S_ARGS=(-HistqGitHubStub YES -HistqHostingStubKind "${s#pr-open-}" -HistqGitHubStubDelay "$PR_DELAY"
+        -HistqPRWalk 1,2,2500) ;;
+    pr-reply|pr-resolve|pr-react)
+      S_END=pr-settled; S_ACTION="${s#pr-}"
+      S_ARGS=(-HistqGitHubStub YES -HistqGitHubStubDelay "$PR_DELAY" -HistqSelect pr:1 -HistqPRAction "$S_ACTION") ;;
     *) die "unknown scenario $s" ;;
   esac
 }
@@ -418,6 +541,23 @@ end_reached() {
     settled) grep -q " op-settled " "$tl" ;;
     edited) [ "$S_EDITED" = 1 ] ;;
     pr-action) grep -qE " content pr [0-9]+ action [^ ]+ (ok|failed)$" "$tl" ;;
+    # `-HistqResolve repeat=` logs no `walk done`: its `resolve state:` line ends it.
+    resolve) grep -q "^resolve state:" "$ops" 2>/dev/null ;;
+    # The action's re-fetch (`settled`), or 3 s after its answer when no re-fetch logs one.
+    pr-settled)
+      grep -qE " content pr [0-9]+ action $S_ACTION settled$" "$tl" && return 0
+      grep -qE " content pr [0-9]+ action $S_ACTION (ok|failed)" "$tl" || return 1
+      S_SEEN="${S_SEEN:-$SECONDS}"
+      [ $((SECONDS - S_SEEN)) -ge 3 ] ;;
+    # The editor run's `done`, then the recolour of its last key (an `editor-colour key` line after the last
+    # `editor-key`), or 15 s after `done` without one.
+    editor)
+      grep -qx "done" "$ops" 2>/dev/null || return 1
+      awk '$2 == "editor-key" { k = 1 } $2 == "editor-colour" && $3 == "key" { k = 0; c = 1 } END { exit !(c && !k) }' \
+        "$tl" && return 0
+      S_SEEN="${S_SEEN:-$SECONDS}"
+      [ $((SECONDS - S_SEEN)) -ge 15 ] ;;
+    line) grep -qE -- "$S_LINE" "$tl" ;;
     *) return 1 ;;
   esac
 }
@@ -471,13 +611,44 @@ exercised() {
       else echo "NOT EXERCISED ($kind op-end ${result:-missing}, expected $want)"; fi ;;
     *)
       case "$S_RESULT" in ok*) ;; *) echo "NOT EXERCISED (no end line)"; return ;; esac
-      if [ "$s" = pr-action ]; then
-        if grep -qE " content pr [0-9]+ action [^ ]+ ok$" "$tl"; then echo "exercised: $(grep -m1 -oE 'action [^ ]+ ok$' "$tl")"
+      if [ "$s" = pr-action ] || [ -n "$S_ACTION" ]; then
+        if grep -qE " content pr [0-9]+ action ${S_ACTION:-[^ ]+} ok$" "$tl"; then
+          echo "exercised: $(grep -m1 -oE 'action [^ ]+ ok$' "$tl")"
         else echo "NOT EXERCISED (the action failed)"; fi
+      elif ! metric_seen "$s" "$tl"; then
+        echo "NOT EXERCISED (no $METRIC line)"
       else
         echo "exercised: end line"
       fi ;;
   esac
+}
+
+# metric_seen <scenario> <timing.log>: the extra scenarios logged their metric (a walk can end without it); sets
+# METRIC to what was missing. True for the other scenarios.
+METRIC=""
+metric_seen() {
+  local s="$1" tl="$2" pattern min=1
+  case "$s" in
+    history-close) return 0 ;;
+    history-*|blame-deep) pattern=" tool-load " ;;
+    files-50k|diff-2mb*) pattern=" content file " ;;
+    menu-row) pattern=" menu-built row " ;;
+    menu-badge) pattern=" menu-built badge "; min=5 ;;
+    shift-click) pattern=" shift-range " ;;
+    hide-ref) pattern=" restore-scroll " ;;
+    find-open) pattern=" find-index " ;;
+    scroll-big) pattern=" scroll-page " ;;
+    editor-2mb) pattern=" editor-colour key " ;;
+    conflict-big) pattern=" conflict-tick " ;;
+    pr-open-pages*|pr-open-gitlab|pr-open-bitbucket|pr-open-bbdc|pr-open-azure) pattern=" content pr [0-9]+ first$" ;;
+    long-line) pattern=" row-draw diff " ;;
+    long-line-blame) pattern=" row-draw blame " ;;
+    *) return 0 ;;
+  esac
+  METRIC="${pattern# }"
+  METRIC="${METRIC% }"
+  [ "$min" -gt 1 ] && METRIC="$min $METRIC"
+  [ "$(grep -cE -- "$pattern" "$tl" || true)" -ge "$min" ]
 }
 
 # Waits while any xcodebuild runs: no measurement during a build (other projects build on this Mac too).
@@ -499,7 +670,7 @@ remove_run() {
 # launch, wait, logs to results/<label>/<scenario>-<run>.*, copy removed, stats row printed. Exits 3 when the row
 # says NOT EXERCISED.
 run_one() {
-  local s="$1" k="$2" label="$3" out f check front stats
+  local s="$1" k="$2" label="$3" out f check front stats cg
   SCENARIO="$s"
   S_DIR="$RUN/$label-$s-$k"
   S_STATE="$UX/state/$label-$s-$k"
@@ -512,9 +683,10 @@ run_one() {
   prepare_scenario "$s"
   wait_for_builds
   UX_WAIT=wait_scenario
-  launch_app "$S_STATE" 150 "${S_REPOS[@]}" -- "${S_ARGS[@]}" ${EXTRA[@]+"${EXTRA[@]}"} >/dev/null
+  launch_app "$S_STATE" "$S_WAIT" "${S_REPOS[@]}" -- "${S_ARGS[@]}" ${EXTRA[@]+"${EXTRA[@]}"} >/dev/null
   {
     echo "scenario $s"
+    for f in "${S_REPOS[@]}"; do cg="$(commit_graphs "$f")"; echo "commit-graph $(basename "$f") ${cg:-no}"; done
     echo "args ${S_ARGS[*]} ${EXTRA[*]:-}"
     echo "end $S_END $S_RESULT"
     echo "qa autoStash=$(qa_key autoStash) pullMode=$(qa_key pullMode) pruneOnFetch=$(qa_key pruneOnFetch)"
@@ -545,19 +717,24 @@ scenarios() {
   [[ "$label" =~ ^[A-Za-z0-9._-]+$ ]] || die "label must be letters, digits, '.', '_' or '-', got '$label'"
   if [ "$which" = all ]; then list="$SCENARIOS"
   else
-    case " $SCENARIOS $CHECK_SCENARIOS " in
+    case " $SCENARIOS $CHECK_SCENARIOS $EXTRA_SCENARIOS " in
       *" $which "*) list="$which" ;;
-      *) die "unknown scenario '$which' (one of: $SCENARIOS $CHECK_SCENARIOS)" ;;
+      *) die "unknown scenario '$which' (one of: $SCENARIOS $CHECK_SCENARIOS $EXTRA_SCENARIOS)" ;;
     esac
   fi
   case "$APP/" in
     "$UX"/app-perf/*) stamp_matches || die "refusing $APP: its STAMP does not match the source tree (run the PERF chain)" ;;
     *) note "$APP is not under build/qa/perf/ux/app-perf/: not stamp-checked" ;;
   esac
-  for f in "$FX/graph" "$FX/graph-origin.git" "$FX/graph-wt" "$FX/conflict-pr" "$FX/conflict-pr-origin.git" \
-    "$FX/conflict-rebase" "$BASE/big-cg" "$BASE/self"; do
-    [ -d "$f" ] || die "missing fixture $f (see CONTRIBUTING.md, "UX latency benchmark")"
-  done
+  # The extra scenarios check their own fixture when they copy it (copy_from).
+  case " $EXTRA_SCENARIOS " in
+    *" $which "*) ;;
+    *)
+      for f in "$FX/graph" "$FX/graph-origin.git" "$FX/graph-wt" "$FX/conflict-pr" "$FX/conflict-pr-origin.git" \
+        "$FX/conflict-rebase" "$BASE/big-cg" "$BASE/self"; do
+        [ -d "$f" ] || die "missing fixture $f (see CONTRIBUTING.md, "UX latency benchmark")"
+      done ;;
+  esac
   mkdir -p "$RESULTS/$label"
   printf '%s HEAD=%s stamp=%s app=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$(git -C "$ROOT" rev-parse HEAD)" \
     "$(stamp_now)" "$APP" >> "$RESULTS/$label/HEAD"

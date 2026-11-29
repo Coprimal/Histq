@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds Histq's git fixture repos, deterministic and isolated from the user's git config.
 #
-# Usage: scripts/make-fixtures.sh <dir> [--big N] [--portable]
+# Usage: scripts/make-fixtures.sh <dir> [--big N] [--perf-extra] [--portable]
 #
 #   <dir>/graph            branches, merges, tags, stashes, remote, worktree, WIP (HEAD = main)
 #   <dir>/graph-origin.git bare remote of graph (graph's origin = ../graph-origin.git)
@@ -12,6 +12,15 @@
 #   <dir>/conflict-pr-origin.git bare remote of conflict-pr: main, feature, refs/pull/1/head = feature
 #   <dir>/expected/        expected results (long-A1-B2-AB3.txt)
 #   <dir>/big              --big N: N commits (linear plus merges) via git fast-import
+#   --perf-extra (the UX latency benchmark's large-content fixtures, CONTRIBUTING.md):
+#   <dir>/deep-file        src/Engine.swift, 20,000 lines changed by 5,000 commits (20 scattered lines each), renamed
+#                          from src/OldEngine.swift 1,000 commits before HEAD (git fast-import)
+#   <dir>/big-file         Sources/Big.swift, exactly 2,000,000 bytes of Swift, one line changed in HEAD
+#   <dir>/big-conflict     main merging feature, stopped on Sources/Conflict.swift (under 2,000,000 bytes, UU) with
+#                          200 conflict regions
+#   <dir>/long-line        data/long.json, one line of JSON (1,000,000 bytes with its newline), one value changed
+#                          in HEAD
+#   <dir>/many-files       HEAD adds 50,000 small files under pkgNN/modNN/ (git fast-import)
 #
 # --portable skips graph-wt so extensions.relativeWorktrees is never set (git < 2.48 refuses it).
 #
@@ -20,12 +29,13 @@
 set -euo pipefail
 
 die() { echo "make-fixtures: $*" >&2; exit 1; }
-usage() { echo "usage: make-fixtures.sh <dir> [--big N] [--portable]" >&2; exit 2; }
+usage() { echo "usage: make-fixtures.sh <dir> [--big N] [--perf-extra] [--portable]" >&2; exit 2; }
 
-dir="" npos=0 big="" portable=0
+dir="" npos=0 big="" portable=0 perf_extra=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --big) [ $# -ge 2 ] || usage; big="$2"; shift 2 ;;
+    --perf-extra) perf_extra=1; shift ;;
     --portable) portable=1; shift ;;
     -h|--help) usage ;;
     -?*) usage ;;
@@ -64,6 +74,10 @@ rm -rf "${root:?}/graph" "${root:?}/graph-origin.git" "${root:?}/graph-wt" \
   "${root:?}/conflict" "${root:?}/conflict-rebase" "${root:?}/conflict-pr" "${root:?}/conflict-pr-origin.git" \
   "${root:?}/expected" "${root:?}/.home"
 if [ -n "$big" ]; then rm -rf "${root:?}/big"; fi
+if [ "$perf_extra" -eq 1 ]; then
+  rm -rf "${root:?}/deep-file" "${root:?}/big-file" "${root:?}/big-conflict" "${root:?}/long-line" \
+    "${root:?}/many-files"
+fi
 
 # ---- Isolation ----
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
@@ -386,10 +400,219 @@ make_big() (
   git reset -q --hard
 )
 
+# ---- --perf-extra ----
+# The generators are python3 (as scripts/perf-ux-stats.py): ASCII only, index arithmetic, no randomness, so every run
+# writes the same bytes and the same commits.
+
+# 5,000 commits on main: commit 1 adds src/OldEngine.swift (20,000 lines), each later one changes 20 lines spread
+# over the file; commit 4,000 also renames it to src/Engine.swift (1,000 commits before HEAD).
+make_deep_file() (
+  git init -q "$root/deep-file"
+  cd "$root/deep-file"
+  local_config
+  T0="$T0" python3 - <<'PY' | git fast-import --quiet
+import os, sys
+out = sys.stdout.buffer
+t0, total, size, rename_at = int(os.environ["T0"]), 5000, 20000, 4000
+lines = [b"struct Engine {\n"] + [b"    let v%05d = 0 // initial\n" % i for i in range(1, size - 1)] + [b"}\n"]
+path = b"src/OldEngine.swift"
+for k in range(1, total + 1):
+    if k > 1:
+        for j in range(20):
+            i = 1 + (k * 7919 + j * 1009) % (size - 2)
+            lines[i] = b"    let v%05d = %d // commit %d\n" % (i, k * 31 % 1000, k)
+    ts = t0 + k * 60
+    msg = b"Engine step %d" % k if k != rename_at else b"Rename OldEngine.swift to Engine.swift"
+    out.write(b"commit refs/heads/main\nmark :%d\n" % k)
+    out.write(b"author Deep File <deep@histq.invalid> %d +0000\n" % ts)
+    out.write(b"committer Deep File <deep@histq.invalid> %d +0000\n" % ts)
+    out.write(b"data %d\n%s\n" % (len(msg), msg))
+    if k > 1:
+        out.write(b"from :%d\n" % (k - 1))
+    if k == rename_at:
+        out.write(b"R %s src/Engine.swift\n" % path)
+        path = b"src/Engine.swift"
+    data = b"".join(lines)
+    out.write(b"M 644 inline %s\ndata %d\n%s\n" % (path, len(data), data))
+PY
+  git symbolic-ref HEAD refs/heads/main
+  git reset -q --hard
+)
+
+# Two commits: Sources/Big.swift (exactly 2,000,000 bytes of Swift, under RepoSession.fileSizeLimit), then one line in
+# its middle changed at the same length.
+big_swift() { # $1 = 0 | 1 (with the changed line)
+  CHANGED="$1" python3 - <<'PY'
+import os, sys
+size, changed = 2_000_000, os.environ["CHANGED"] == "1"
+block = (
+    "/// Item %(i)d of the generated catalog.\n"
+    "struct Item%(i)d: Hashable, Sendable {\n"
+    "    let id: Int = %(i)d\n"
+    "    var name: String = \"item-%(i)05d\" // the display name\n"
+    "    var price: Double = %(p)d.%(c)02d\n"
+    "    /* a block comment\n"
+    "       over two lines */\n"
+    "    func total(_ count: Int) -> Double {\n"
+    "        if count > 0x%(h)X { return price * Double(count) * 0.9 }\n"
+    "        return price * Double(count)\n"
+    "    }\n"
+    "}\n\n"
+)
+parts, length, i = [], 0, 0
+while True:
+    text = block % {"i": i, "p": i * 7 % 1000, "c": i % 100, "h": i % 4096}
+    if length + len(text) > size - 64:
+        break
+    parts.append(text)
+    length += len(text)
+    i += 1
+tail = "// end of the generated catalog: %d items\n" % i
+parts.append("//" + "-" * (size - length - len(tail) - 3) + "\n" + tail)
+text = "".join(parts)
+if changed:
+    # The middle item's name: "item-<5 digits>" becomes "ITEM-<5 digits>".
+    old = '    var name: String = "item-%05d"' % (i // 2)
+    assert text.count(old) == 1
+    text = text.replace(old, old.replace("item-", "ITEM-"), 1)
+data = text.encode("ascii")
+assert len(data) == size, len(data)
+sys.stdout.buffer.write(data)
+PY
+}
+
+make_big_file() (
+  n=200
+  git init -q "$root/big-file"
+  cd "$root/big-file"
+  local_config
+  mkdir -p Sources
+  big_swift 0 > Sources/Big.swift
+  git add -A
+  commit "Add the generated catalog"
+  big_swift 1 > Sources/Big.swift
+  git add -A
+  commit "Rename one item"
+)
+
+# main merging feature, stopped with one both-modified file: Sources/Conflict.swift, 25,000 lines (about 1.75 MB),
+# each side changing the same 200 lines 125 lines apart (one conflict region each).
+conflict_swift() { # $1 = base | main | feature
+  SIDE="$1" python3 - <<'PY'
+import os, sys
+side, lines = os.environ["SIDE"], []
+for i in range(25000):
+    value = side if side != "base" and i % 125 == 60 else "base"
+    lines.append('    static let value%05d = "%s" // line %05d of the conflict fixture\n' % (i, value, i))
+sys.stdout.write("".join(lines))
+PY
+}
+
+make_big_conflict() (
+  n=300
+  git init -q "$root/big-conflict"
+  cd "$root/big-conflict"
+  local_config
+  mkdir -p Sources
+  conflict_swift base > Sources/Conflict.swift
+  git add -A
+  commit "Base"
+  git switch -q -c feature
+  conflict_swift feature > Sources/Conflict.swift
+  git add -A
+  commit "Feature changes"
+  git switch -q main
+  conflict_swift main > Sources/Conflict.swift
+  git add -A
+  commit "Main changes"
+  tick
+  git merge --no-edit feature > /dev/null 2>&1 || true
+  [ -f .git/MERGE_HEAD ] || die "big-conflict: merge did not stop"
+  [ "$(unmerged_count .)" = 1 ] || die "big-conflict: expected 1 unmerged path"
+  [ "$(grep -c '^<<<<<<<' Sources/Conflict.swift)" = 200 ] || die "big-conflict: expected 200 conflict regions"
+  [ "$(wc -c < Sources/Conflict.swift)" -lt 2000000 ] || die "big-conflict: file over 2,000,000 bytes"
+)
+
+# Two commits: data/long.json, one line of JSON (999,999 bytes and its newline), then one value in its middle changed at
+# the same length.
+long_json() { # $1 = 0 | 1 (with the changed value)
+  CHANGED="$1" python3 - <<'PY'
+import json, os, sys
+size, changed = 1_000_000, os.environ["CHANGED"] == "1"
+item = '{"id":%d,"name":"item-%05d","price":%d.%02d,"tags":["alpha","beta"],"active":%s,"note":null}'
+items, length, i = [], len('{"items":[],"pad":""}\n'), 0
+while True:
+    text = item % (i, i, i * 7 % 1000, i % 100, "true" if i % 2 else "false")
+    if length + len(text) + 1 > size - 16:
+        break
+    items.append(text)
+    length += len(text) + 1
+    i += 1
+if changed:
+    middle = len(items) // 2
+    items[middle] = items[middle].replace('["alpha"', '["gamma"', 1)
+line = '{"items":[' + ",".join(items) + '],"pad":"'
+line += "x" * (size - 1 - len(line) - 2) + '"}'
+json.loads(line)
+data = (line + "\n").encode("ascii")
+assert len(data) == size, len(data)
+sys.stdout.buffer.write(data)
+PY
+}
+
+make_long_line() (
+  n=400
+  git init -q "$root/long-line"
+  cd "$root/long-line"
+  local_config
+  mkdir -p data
+  long_json 0 > data/long.json
+  git add -A
+  commit "Add the long JSON"
+  long_json 1 > data/long.json
+  git add -A
+  commit "Change one tag"
+)
+
+# Two commits: a README, then 50,000 small files under pkg00..pkg49/mod00..mod49/file00..file19.txt.
+make_many_files() (
+  git init -q "$root/many-files"
+  cd "$root/many-files"
+  local_config
+  T0="$T0" python3 - <<'PY' | git fast-import --quiet
+import os, sys
+out, t0 = sys.stdout.buffer, int(os.environ["T0"])
+def head(mark, ts, msg):
+    out.write(b"commit refs/heads/main\nmark :%d\n" % mark)
+    out.write(b"author Many Files <many@histq.invalid> %d +0000\n" % ts)
+    out.write(b"committer Many Files <many@histq.invalid> %d +0000\n" % ts)
+    out.write(b"data %d\n%s\n" % (len(msg), msg))
+def inline(path, data):
+    out.write(b"M 644 inline %s\ndata %d\n%s\n" % (path, len(data), data))
+head(1, t0 + 60, b"Add README")
+inline(b"README.md", b"# Many files\n")
+head(2, t0 + 120, b"Add 50,000 files")
+out.write(b"from :1\n")
+for a in range(50):
+    for b in range(50):
+        for c in range(20):
+            inline(b"pkg%02d/mod%02d/file%02d.txt" % (a, b, c), b"pkg %02d mod %02d file %02d\n" % (a, b, c))
+PY
+  git symbolic-ref HEAD refs/heads/main
+  git reset -q --hard
+)
+
 make_graph
 make_conflict
 make_conflict_rebase
 make_conflict_pr
 make_expected
 if [ -n "$big" ]; then make_big "$big"; fi
+if [ "$perf_extra" -eq 1 ]; then
+  make_deep_file
+  make_big_file
+  make_big_conflict
+  make_long_line
+  make_many_files
+fi
 echo "fixtures ready in $root"

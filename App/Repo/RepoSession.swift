@@ -214,6 +214,21 @@ struct WorktreeMap: Sendable {
     }
 }
 
+/// The commits HEAD reaches in a log snapshot (`HeadReach`): a Shift click on the checked-out branch keeps them.
+/// `logGeneration`, `head` and the reach's count tell the snapshot and HEAD it was computed for; `generation` is new for
+/// each computed map.
+struct HeadReachMap: Sendable {
+    var reach = HeadReach()
+    var head: String?
+    var logGeneration = -1
+    var generation = 0
+
+    /// Whether this map was computed for `log` and `head`.
+    func isFor(_ log: LogSnapshot, head: String?) -> Bool {
+        logGeneration == log.generation && reach.count == log.commits.count && self.head == head
+    }
+}
+
 /// A commit or a stash as the detail panel shows it: its message, people, dates, parents and changed files (against
 /// its first parent; a stash adds the untracked files it saved).
 struct CommitDetail: Sendable {
@@ -558,11 +573,12 @@ enum RepoTool: Equatable, Sendable {
     }
 }
 
-/// What a tool read: the file's commits, newest first, its blame or the reflog; a blame refuses a binary file and one
-/// over `RepoSession.fileSizeLimit` (its size in bytes), as the diff does.
+/// What a tool read: the file's commits, newest first, its blame (the file's lines, each line's commit as git finds it)
+/// or the reflog; a blame refuses a binary file and one over `RepoSession.fileSizeLimit` (its size in bytes), as the diff
+/// does.
 enum ToolContent: Sendable {
     case history([FileHistoryEntry])
-    case blame([BlameGroup])
+    case blame(BlameMap)
     case reflog([ReflogEntry])
     case binary
     case tooLarge(Int)
@@ -922,12 +938,21 @@ final class RepoSession: Identifiable {
     private(set) var statusHeld = false
     private(set) var refs: Loadable<Refs> = .idle
     private(set) var log: Loadable<LogSnapshot> = .idle {
-        didSet { graphSearch.logDidChange() }
+        didSet {
+            graphSearch.logDidChange()
+            firstParentLineCache = nil
+            #if DEBUG || HISTQ_PERF
+            if let snapshot = log.value { Self.checkIndex(snapshot, refs: refs.value) }
+            #endif
+        }
     }
     /// The graph's ⌘F search (`GraphSearch`): searched again with every new log snapshot.
     let graphSearch = GraphSearch()
     /// The open file's ⌘F search (`DiffSearch`): closed with the file.
     let diffSearch = DiffSearch()
+    /// HEAD's first-parent line in `log`, walked as deep as the menus asked so far (`firstParentLine(past:toMerge:)`);
+    /// dropped with each log snapshot.
+    @ObservationIgnored private var firstParentLineCache: FirstParentLine?
     /// The open diff's first table and the open blame's table, set by their views: the keyboard goes to them when the
     /// tab shows (`WindowModel.focusShownTab`).
     @ObservationIgnored weak var diffTable: NSView?
@@ -937,6 +962,8 @@ final class RepoSession: Identifiable {
     /// The commits of `log` on another worktree's branch only, computed off the main actor with `branchMap` and when
     /// the worktrees change.
     private(set) var worktreeMap = WorktreeMap()
+    /// The commits HEAD reaches in `log`, computed off the main actor for each log snapshot and HEAD.
+    private(set) var headReach = HeadReachMap()
     /// The merge, rebase, cherry-pick or revert in progress (the operation banner), read with every status read; nil
     /// until the first one.
     private(set) var repoState: RepoState?
@@ -1147,6 +1174,8 @@ final class RepoSession: Identifiable {
     @ObservationIgnored private var logTask: Task<Void, Never>?
     @ObservationIgnored private var branchMapTask: Task<Void, Never>?
     @ObservationIgnored private var worktreeMapTask: Task<Void, Never>?
+    /// The run of `updateHeadReach` in flight, with the log generation, commit count and HEAD it is for.
+    @ObservationIgnored private var headReachTask: (task: Task<Void, Never>, key: HeadReachKey)?
     /// The refs moved since `branchMap` was last computed: the log reload that follows maps them, or its failure does.
     @ObservationIgnored private var branchMapRefsStale = false
     /// The last load's `LogSnapshot.generation`.
@@ -1203,13 +1232,20 @@ final class RepoSession: Identifiable {
         return false
     }
     /// The last selected tool's read: `.loading` in the same call as the click, then its content. Kept while the tool
-    /// is closed, so a diff opened from it returns to it as it was; the next `selectTool` replaces it.
+    /// is closed, so a diff opened from it returns to it as it was; the next `selectTool` replaces it. A read still
+    /// running when the tool closes is cancelled and dropped (`closeFile`).
     private(set) var toolState: Loadable<ToolContent> = .idle
+    /// A file history's first pages show in `toolState` and more are coming (its skeleton row at the end), or a blame's
+    /// lines show and its groups are coming (gutters still empty).
+    private(set) var toolStreaming = false
     /// Changes with every tool select: its placeholder logs a line per select.
     private(set) var toolToken = 0
     /// The tool `toolState` was read for.
     @ObservationIgnored private var loadedTool: RepoTool?
     @ObservationIgnored private var toolTask: Task<Void, Never>?
+    /// `openHistoryEntry` is selecting the row's commit: the graph select's close of panel 2 keeps the history's read
+    /// running, since the history shows again with the row's diff.
+    @ObservationIgnored private var opensHistoryEntry = false
     /// The tab's terminal (task 13.1): made on the first open the user asks for (`openTerminal`; a drawer shown with a
     /// new tab has none until clicked), kept while the drawer is closed or another tab shows, ended with the tab
     /// (`close()`) or its window. Nil until then, and again after its shell exited on its own.
@@ -1442,6 +1478,19 @@ final class RepoSession: Identifiable {
         if let spec = AppState.launchFlag("-HistqHistoryWalk") {
             Task { [weak self] in await self?.runHistoryWalk(spec) }
         }
+        // `-HistqToolWalk <history|history-follow|blame|reflog>[:<path>],<n>[,<close-ms>]`: times panel 2's tools
+        // (`runToolWalk`).
+        if let spec = AppState.launchFlag("-HistqToolWalk") {
+            Task { [weak self] in await self?.runToolWalk(spec) }
+        }
+        // `-HistqHideWalk <ref>,<n>`: times the graph's reload after hiding and showing a ref (`runHideWalk`).
+        if let spec = AppState.launchFlag("-HistqHideWalk") {
+            Task { [weak self] in await self?.runHideWalk(spec) }
+        }
+        // `-HistqFindWalk <n>`: times opening the find bar (`runFindWalk`).
+        if let spec = AppState.launchFlag("-HistqFindWalk") {
+            Task { [weak self] in await self?.runFindWalk(spec) }
+        }
         // `-HistqOperation`: the operation banner's buttons on a fixture copy, once the state is read.
         if let step = AppState.launchFlag("-HistqOperation") {
             Task { [weak self] in
@@ -1466,6 +1515,7 @@ final class RepoSession: Identifiable {
         logTask?.cancel()
         branchMapTask?.cancel()
         worktreeMapTask?.cancel()
+        headReachTask?.task.cancel()
         worktreeTask?.cancel()
         submoduleTask?.cancel()
         setUpTask?.cancel()
@@ -1484,6 +1534,7 @@ final class RepoSession: Identifiable {
         logTask?.cancel()
         branchMapTask?.cancel()
         worktreeMapTask?.cancel()
+        headReachTask?.task.cancel()
         worktreeTask?.cancel()
         submoduleTask?.cancel()
         setUpTask?.cancel()
@@ -2248,9 +2299,14 @@ final class RepoSession: Identifiable {
             pruneView(newRefs)
             let filter = visibility
             updateVisibility()
-            // Moved refs reload the log (every caller), whose completion maps them; else after the filter: the branch
-            // map attributes commits to the shown refs only.
-            if moved { branchMapRefsStale = true } else if changed || filter != visibility { updateBranchMap() }
+            // Moved refs reload the log (every caller), whose completion maps them (HEAD's reach is computed for the
+            // loaded log meanwhile); else after the filter: the branch map attributes commits to the shown refs only.
+            if moved {
+                branchMapRefsStale = true
+                updateHeadReach()
+            } else if changed || filter != visibility {
+                updateBranchMap()
+            }
         }
         dropVanishedSelection()
         return moved || syntheticRowsChanged
@@ -3081,6 +3137,7 @@ final class RepoSession: Identifiable {
     /// both are read.
     private func updateBranchMap() {
         updateWorktreeMap()
+        updateHeadReach()
         guard let log = log.value, let refs = visibleRefs else { return }
         branchMapRefsStale = false
         branchMapTask?.cancel()
@@ -3121,6 +3178,47 @@ final class RepoSession: Identifiable {
                 logGeneration: log.generation, generation: worktreeMap.generation &+ 1)
             worktreeMapTask = nil
         }
+    }
+
+    private struct HeadReachKey: Equatable {
+        let logGeneration: Int
+        let count: Int
+        let head: String?
+    }
+
+    /// Computes `headReach` for the log and HEAD now, off the main actor, unless it (or the run in flight) is for them
+    /// already; a newer run cancels this one.
+    private func updateHeadReach() {
+        guard let log = log.value else { return }
+        let head = refs.value?.head.commit
+        let key = HeadReachKey(logGeneration: log.generation, count: log.commits.count, head: head)
+        if headReach.isFor(log, head: head) {
+            // The map is current: a run for another HEAD would only replace it with a stale one.
+            if headReachTask?.key != key {
+                headReachTask?.task.cancel()
+                headReachTask = nil
+            }
+            return
+        }
+        guard headReachTask?.key != key else { return }
+        headReachTask?.task.cancel()
+        let task = Task { [weak self] in
+            let (reach, ms) = await Self.headReach(log, head: head)
+            guard !Task.isCancelled, let self else { return }
+            headReach = HeadReachMap(
+                reach: reach, head: head, logGeneration: log.generation, generation: headReach.generation &+ 1)
+            headReachTask = nil
+            UITiming.headReach(count: reach.count, ms: ms)
+        }
+        headReachTask = (task, key)
+    }
+
+    /// `HeadReach` of `head` in `log`, with how long it took (ms).
+    @concurrent
+    private nonisolated static func headReach(_ log: LogSnapshot, head: String?) async -> (HeadReach, Double) {
+        let start = DispatchTime.now().uptimeNanoseconds
+        let reach = HeadReach(commits: log.commits, index: log.commitIndex, head: head)
+        return (reach, Double(DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000)
     }
 
     @concurrent
@@ -3333,6 +3431,7 @@ final class RepoSession: Identifiable {
         // A pending Suggest All belongs to the conflict Resolve with AI opened, never to another file.
         if !(target.isConflict && target.path == pendingAIBatchPath) { pendingAIBatchPath = nil }
         UITiming.select(fileDetail(target))
+        if target.isConflict { UITiming.conflictSelected() }
         if openHosted != nil {
             openHosted = nil
             pullDetail.close()
@@ -3360,8 +3459,12 @@ final class RepoSession: Identifiable {
 
     /// A file history's row (or its newest, when the history loads): selects the commit as a graph click does (panel 3
     /// switches at once) and opens the file's diff at that commit in panel 2; panel 1 keeps the history.
+    /// A history still streaming keeps streaming: Classic's graph select closes panel 2 first, with no tool to show again
+    /// until `selectFile` makes the history `returnTool`.
     func openHistoryEntry(_ entry: FileHistoryEntry, of tool: RepoTool) {
+        opensHistoryEntry = true
         selectGraph([.commit(entry.commit.hash)])
+        opensHistoryEntry = false
         selectFile(Self.historyTarget(entry), returnTool: tool)
     }
 
@@ -3441,7 +3544,8 @@ final class RepoSession: Identifiable {
     /// Save or Don't Save; a user's close asks first through `closeFileAsking`). An open pull request, issue or tool
     /// closes too. A diff opened from a blame or the reflog (`returnTool`) shows that tool again instead, with its read
     /// (read again only if replaced); one opened from a file history closes it, except in Columns (the history stays in
-    /// panel 1, its diff column empty).
+    /// panel 1, its diff column empty). A tool read still running (a history still streaming too) when no tool shows
+    /// again is cancelled, except under `openHistoryEntry`, whose history shows again.
     func closeFile() {
         if openHosted != nil {
             openHosted = nil
@@ -3454,6 +3558,15 @@ final class RepoSession: Identifiable {
         // (Columns keeps it: its diff has a column of its own, beside the graph).
         if case .fileHistory? = back, LayoutPreset.current != .columns { back = nil }
         returnTool = nil
+        // No tool shows again: a read still running stops (its git process with it) and is forgotten, so the next
+        // open reads again. A finished read stays.
+        if back == nil, !opensHistoryEntry, toolReadRunning {
+            toolTask?.cancel()
+            toolTask = nil
+            loadedTool = nil
+            toolState = .idle
+            toolStreaming = false
+        }
         pendingAIBatchPath = nil
         if editor != nil { dropEditor() }
         guard openFile != nil else { return }
@@ -3703,34 +3816,216 @@ final class RepoSession: Identifiable {
         loadTool(tool)
     }
 
-    /// Reads `tool` off the main actor into `toolState`; a newer tool select cancels it.
+    /// The tool's read has not ended: nothing shows yet, or a history's first pages or a blame's lines show and more is
+    /// coming.
+    private var toolReadRunning: Bool {
+        if case .loading = toolState { return true }
+        return toolStreaming
+    }
+
+    /// Reads `tool` off the main actor into `toolState`; a newer tool select or the tool's close cancels it. A file
+    /// history streams: its first page shows (and opens its newest commit's diff), later pages append as git writes them
+    /// (`toolStreaming` until the end). So does a blame: the file's lines show with empty gutters, then git's groups fill
+    /// them in batches.
     private func loadTool(_ tool: RepoTool) {
+        #if DEBUG || HISTQ_PERF
+        let start = DispatchTime.now().uptimeNanoseconds
+        #endif
         toolTask?.cancel()
         toolToken &+= 1
         let token = toolToken
         loadedTool = tool
         toolState = .loading
+        toolStreaming = false
         toolTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let backend = try await backend()
+                if case .fileHistory(let path, let rev, let follow) = tool {
+                    var entries: [FileHistoryEntry] = []
+                    #if DEBUG || HISTQ_PERF
+                    var first: UInt64?
+                    #endif
+                    let pages = try await Self.historyPages(backend, cwd: url, path: path, rev: rev, follow: follow)
+                    for try await page in pages {
+                        try Task.checkCancellation()
+                        guard token == toolToken else { return }
+                        entries += page
+                        toolState = .loaded(.history(entries))
+                        if toolStreaming { continue }
+                        toolStreaming = true
+                        #if DEBUG || HISTQ_PERF
+                        first = DispatchTime.now().uptimeNanoseconds
+                        #endif
+                        // The first page opens its newest commit, unless a diff already shows (a file of panel 3).
+                        if openTool == tool, openFile == nil, let newest = entries.first {
+                            openHistoryEntry(newest, of: tool)
+                        }
+                    }
+                    try Task.checkCancellation()
+                    guard token == toolToken else { return }
+                    toolStreaming = false
+                    // An empty history shows its notice only now (a page is never empty).
+                    if entries.isEmpty { toolState = .loaded(.history([])) }
+                    #if DEBUG || HISTQ_PERF
+                    UITiming.toolLoad(Self.timingKind(of: tool), since: start, firstAt: first, count: entries.count)
+                    #endif
+                    return
+                }
+                if case .blame(let path, let rev) = tool {
+                    #if DEBUG || HISTQ_PERF
+                    var first: UInt64?
+                    #endif
+                    // A refused file, or the lines (nil when they can't be read: the blame's error shows instead).
+                    let text = try await Self.blameText(backend, cwd: url, path: path, rev: rev)
+                    try Task.checkCancellation()
+                    guard token == toolToken else { return }
+                    var map = BlameMap(text: [])
+                    var shown = false
+                    switch text {
+                    case .refused(let content):
+                        toolState = .loaded(content)
+                        #if DEBUG || HISTQ_PERF
+                        UITiming.toolLoad(Self.timingKind(of: tool), since: start, count: 0)
+                        #endif
+                        return
+                    case .lines(let lines?):
+                        map = BlameMap(text: lines)
+                        toolState = .loaded(.blame(map))
+                        shown = true
+                        #if DEBUG || HISTQ_PERF
+                        first = DispatchTime.now().uptimeNanoseconds
+                        #endif
+                    case .lines(nil):
+                        break
+                    }
+                    toolStreaming = true
+                    let batches = try await Self.blameBatches(backend, cwd: url, path: path, rev: rev)
+                    for try await batch in batches {
+                        try Task.checkCancellation()
+                        guard token == toolToken else { return }
+                        map.apply(batch)
+                        if shown { toolState = .loaded(.blame(map)) }
+                    }
+                    try Task.checkCancellation()
+                    guard token == toolToken else { return }
+                    toolStreaming = false
+                    toolState = .loaded(.blame(map))
+                    #if DEBUG || HISTQ_PERF
+                    UITiming.toolLoad(Self.timingKind(of: tool), since: start, firstAt: first, count: map.text.count)
+                    #endif
+                    return
+                }
                 let content = try await Self.readTool(backend, cwd: url, tool: tool)
                 try Task.checkCancellation()
                 guard token == toolToken else { return }
                 toolState = .loaded(content)
-                // A file history opens its newest commit, unless a diff already shows (a file of panel 3).
-                if case .history(let entries) = content, openTool == tool, openFile == nil, let newest = entries.first {
-                    openHistoryEntry(newest, of: tool)
-                }
+                #if DEBUG || HISTQ_PERF
+                UITiming.toolLoad(Self.timingKind(of: tool), since: start, count: Self.timingCount(of: content))
+                #endif
             } catch {
                 guard token == toolToken, !Self.isCancellation(error) else { return }
+                toolStreaming = false
                 toolState = .failed(Self.message(for: error))
             }
         }
     }
 
-    /// A file's history or blame, or the reflog, with the read environment (no textconv, no external diff, the repo's
-    /// filters blanked: a working tree blame of a filtered file fails instead of running the filter), off the main actor.
+    #if DEBUG || HISTQ_PERF
+    /// The `tool-load` line's kind: `history` (with or without Follow), `blame` or `reflog`.
+    private static func timingKind(of tool: RepoTool) -> String {
+        switch tool {
+        case .fileHistory: "history"
+        case .blame: "blame"
+        case .reflog: "reflog"
+        }
+    }
+
+    /// The `tool-load` line's count: the history's or the reflog's entries, the blame's lines; 0 for a refused file.
+    private static func timingCount(of content: ToolContent) -> Int {
+        switch content {
+        case .history(let entries): entries.count
+        case .blame(let map): map.text.count
+        case .reflog(let entries): entries.count
+        case .binary, .tooLarge: 0
+        }
+    }
+
+    /// Checks that `snapshot.commitIndex` points back at each commit, off the main actor, on up to 2,000 commits spread
+    /// evenly over the log and on every ref tip it holds: `index-desync <hash>` per mismatch, nothing when consistent.
+    /// A tip the log does not hold (its first page, a hidden ref) is no mismatch. Not an `assert`: the PERF build is
+    /// a Release build.
+    private nonisolated static func checkIndex(_ snapshot: LogSnapshot, refs: Refs?) {
+        let tips = refs.map { refs in
+            [refs.head.commit].compactMap { $0 } + refs.localBranches.map(\.commit)
+                + refs.remoteBranches.map(\.commit) + refs.tags.compactMap(\.commit)
+        } ?? []
+        Task.detached(priority: .utility) {
+            let commits = snapshot.commits
+            let step = max((commits.count + 1999) / 2000, 1)
+            for index in stride(from: 0, to: commits.count, by: step)
+            where snapshot.commitIndex[commits[index].hash] != index {
+                UITiming.indexDesync(commits[index].hash)
+            }
+            for tip in Set(tips) {
+                guard let index = snapshot.commitIndex[tip] else { continue }
+                if !commits.indices.contains(index) || commits[index].hash != tip { UITiming.indexDesync(tip) }
+            }
+        }
+    }
+    #endif
+
+    /// A file's history as `FileHistoryReader.pages` streams it, with the read environment (as `readTool`), off the main
+    /// actor.
+    @concurrent
+    private nonisolated static func historyPages(
+        _ backend: Backend, cwd: URL, path: String, rev: String?, follow: Bool
+    ) async throws -> AsyncThrowingStream<[FileHistoryEntry], Error> {
+        let env = try await backend.readEnvironment(cwd: cwd)
+        return FileHistoryReader.pages(path, revision: rev, follow: follow, runner: backend.runner, cwd: cwd, env: env)
+    }
+
+    /// What a blame shows before git's groups: a refused file, or the file's lines (nil when they can't be read, which
+    /// leaves the error to blame).
+    private enum BlameText: Sendable {
+        case refused(ToolContent)
+        case lines([String]?)
+    }
+
+    /// A blame's text, off the main actor, with the diff's gates: the size first (so a huge blob is never read), then
+    /// git's NUL test on the text's first 8000 bytes. The text is read whole, at most `fileSizeLimit` bytes, since the
+    /// blame shows it (`--incremental` gives no text): no read of its own for the test.
+    @concurrent
+    private nonisolated static func blameText(_ backend: Backend, cwd: URL, path: String, rev: String?) async throws
+        -> BlameText
+    {
+        let env = try await backend.readEnvironment(cwd: cwd)
+        let target = FileTarget(source: rev.map { .commit($0) } ?? .wip, file: FileChange(kind: .unchanged, path: path))
+        let size = await largestSize(of: target, runner: backend.runner, cwd: cwd, env: env)
+        if size > fileSizeLimit { return .refused(.tooLarge(size)) }
+        let data = if let rev {
+            try? await DiffReader.file(at: rev, path: path, runner: backend.runner, cwd: cwd, env: env)
+        } else {
+            (try? worktreeData(path, cwd: cwd)) ?? nil
+        }
+        guard let data else { return .lines(nil) }
+        if data.prefix(8000).contains(0) { return .refused(.binary) }
+        return .lines(BlameReader.lines(of: data))
+    }
+
+    /// A blame as `BlameReader.batches` streams it, with the read environment (as `readTool`: a working tree blame of a
+    /// filtered file fails instead of running the filter), off the main actor.
+    @concurrent
+    private nonisolated static func blameBatches(
+        _ backend: Backend, cwd: URL, path: String, rev: String?
+    ) async throws -> AsyncThrowingStream<[BlameChunk], Error> {
+        let env = try await backend.readEnvironment(cwd: cwd)
+        return BlameReader.batches(path, revision: rev, runner: backend.runner, cwd: cwd, env: env)
+    }
+
+    /// A file's history (whole: `loadTool` streams it through `historyPages` instead) or the reflog, with the read
+    /// environment (no textconv, no external diff, the repo's filters blanked), off the main actor. A blame streams
+    /// (`blameText`, `blameBatches`).
     @concurrent
     private nonisolated static func readTool(_ backend: Backend, cwd: URL, tool: RepoTool) async throws -> ToolContent {
         let env = try await backend.readEnvironment(cwd: cwd)
@@ -3738,20 +4033,8 @@ final class RepoSession: Identifiable {
         case .fileHistory(let path, let rev, let follow):
             return .history(try await FileHistoryReader.read(
                 path, revision: rev, follow: follow, runner: backend.runner, cwd: cwd, env: env))
-        case .blame(let path, let rev):
-            // The diff's gates: the size first (so a huge blob is never read), then git's NUL test. A read that
-            // fails leaves the error to blame.
-            let target = FileTarget(source: rev.map { .commit($0) } ?? .wip,
-                                    file: FileChange(kind: .unchanged, path: path))
-            let size = await largestSize(of: target, runner: backend.runner, cwd: cwd, env: env)
-            if size > fileSizeLimit { return .tooLarge(size) }
-            let data = if let rev {
-                try? await DiffReader.file(at: rev, path: path, runner: backend.runner, cwd: cwd, env: env)
-            } else {
-                (try? worktreeData(path, cwd: cwd)) ?? nil
-            }
-            if data?.prefix(8000).contains(0) == true { return .binary }
-            return .blame(try await BlameReader.read(path, revision: rev, runner: backend.runner, cwd: cwd, env: env))
+        case .blame:
+            preconditionFailure("loadTool streams a blame (blameText, blameBatches)")
         case .reflog:
             return .reflog(try await ReflogReader.read(runner: backend.runner, cwd: cwd, env: env))
         }
@@ -4270,7 +4553,8 @@ final class RepoSession: Identifiable {
 
     /// The stages of `path` (`ConflictSource.load`), the pane labels of the operation in progress and the short hashes
     /// of the commits A and B come from: HEAD, and the merged, replayed, picked or reverted commit. The merge itself
-    /// is built here too, off the main actor.
+    /// is built here too, off the main actor, unless the load was cancelled. A stage over `fileSizeLimit` is not read
+    /// (`.tooLarge`: the chooser reads the side it keeps).
     @concurrent
     private nonisolated static func readConflict(_ backend: Backend, cwd: URL, path: String, loadID: Int) async throws
         -> ConflictDocument
@@ -4285,11 +4569,13 @@ final class RepoSession: Identifiable {
         case .revert: "REVERT_HEAD"
         case .am, .none: nil
         }
-        async let source = ConflictSource.load(path: path, labels: state.labels, runner: runner, cwd: cwd, env: env)
+        async let source = ConflictSource.load(
+            path: path, labels: state.labels, runner: runner, cwd: cwd, env: env, sizeLimit: fileSizeLimit)
         async let aCommit = shortHash("HEAD", runner: runner, cwd: cwd, env: env)
         async let bCommit = incoming == nil ? nil : shortHash(incoming ?? "", runner: runner, cwd: cwd, env: env)
-        var document = ConflictDocument(loadID: loadID, source: try await source, aCommit: try await aCommit,
-                                        bCommit: try await bCommit)
+        let (loaded, a, b) = try await (source, aCommit, bCommit)
+        try Task.checkCancellation()
+        var document = ConflictDocument(loadID: loadID, source: loaded, aCommit: a, bCommit: b)
         // Suggest Resolution's `.aiignore` check; one that can't be read counts as excluding the file (fail closed).
         do {
             document.isAIIgnored = try AIIgnore.load(worktree: backend.directories.worktree)?.matches(path) == true
@@ -4322,11 +4608,13 @@ final class RepoSession: Identifiable {
 
     /// A line checkbox of pane A or B: ticks or unticks those lines (indices in that pane).
     func setConflictTicked(_ ticked: Bool, side: ThreeWayMerge.Side, lines: [Int]) {
+        UITiming.conflictTicked()
         updateConflict { $0.merge?.setTicked(ticked, side: side, lines: lines) }
     }
 
     /// A hunk checkbox: every line of one side of conflict `k` (0-based); "conflict k of N" follows it.
     func setConflictTicked(_ ticked: Bool, side: ThreeWayMerge.Side, conflict k: Int) {
+        UITiming.conflictTicked()
         updateConflict { document in
             guard let merge = document.merge, merge.conflictRegions.indices.contains(k) else { return }
             document.merge?.setTicked(ticked, side: side, conflict: k)
@@ -4336,6 +4624,7 @@ final class RepoSession: Identifiable {
 
     /// A pane header's checkbox: every conflict line of one side.
     func setConflictTickedAll(_ ticked: Bool, side: ThreeWayMerge.Side) {
+        UITiming.conflictTicked()
         updateConflict { $0.merge?.setTickedAll(ticked, side: side) }
     }
 
@@ -4411,6 +4700,44 @@ final class RepoSession: Identifiable {
     @discardableResult
     func resolveConflict(keeping content: Data?, title: String) -> Task<Bool, Never>? {
         writeConflict(title: title) { .resolveConflict(path: $0, content: content) }
+    }
+
+    /// A too-large conflict's chooser (Take A / Take B, Keep File): reads stage `stage` (2 A, 3 B) of the open file off
+    /// the main actor, then resolves the file with those bytes. A read that fails shows its error in the header card and
+    /// resolves nothing (never a delete: only Delete File passes nil). The task's value says whether the file was
+    /// resolved; nil when nothing started.
+    @discardableResult
+    func resolveConflict(keepingStage stage: Int, title: String) -> Task<Bool, Never>? {
+        guard let target = openFile, target.isConflict, conflictBusy == nil else { return nil }
+        conflictBusy = title
+        conflictError = nil
+        let token = fileToken
+        return Task { [weak self] in
+            guard let self else { return false }
+            let content: Data
+            do {
+                content = try await Self.readStage(backend(), cwd: url, path: target.path, stage: stage)
+            } catch {
+                guard token == fileToken else { return false }
+                conflictBusy = nil
+                conflictError = Self.isCancellation(error) ? nil : Self.message(for: error)
+                return false
+            }
+            // Another file opened meanwhile: these bytes are not its.
+            guard token == fileToken else { return false }
+            conflictBusy = nil
+            guard openFile == target, let write = resolveConflict(keeping: content, title: title) else { return false }
+            return await write.value
+        }
+    }
+
+    /// Stage `stage` of `path` (`ConflictSource.stage`), read off the main actor.
+    @concurrent
+    private nonisolated static func readStage(_ backend: Backend, cwd: URL, path: String, stage: Int) async throws
+        -> Data
+    {
+        let env = try await backend.readEnvironment(cwd: cwd)
+        return try await ConflictSource.stage(stage, path: path, runner: backend.runner, cwd: cwd, env: env)
     }
 
     /// Runs a conflict editor write (`write` of the open path) with `title` as its busy label; a failure shows in the
@@ -4754,8 +5081,13 @@ final class RepoSession: Identifiable {
     /// the named sides of conflict k (1-based) through the hunk checkboxes' path, then presses Save when `save` is
     /// listed (with conflicts left, the save prompt stays open). `save-output` / `save-chunks` press Save, then the
     /// prompt's Save Output / Create Conflict Chunks (a plain save when every conflict is resolved); `reset` presses
-    /// Output's Reset. `keep` or `delete` presses the modify/delete chooser's Keep File or Delete File instead. A short
-    /// wait lets the editor show first. The outcome goes to `operations.txt` (`resolve <step>: …`).
+    /// Output's Reset. `keep` or `delete` presses the modify/delete chooser's Keep File or Delete File instead (also on a
+    /// too-large one); `keep-a` / `keep-b` press a too-large conflict's Take A / Take B, `keep-stage=<n>` reads stage n
+    /// as they do (a missing stage: a failed read); these log `ok resolve <item>` or `fail resolve <item>: <error>`. A
+    /// too-large conflict logs `resolve state: too-large size=<n> stages=<list>`. A short
+    /// wait lets the editor show first. The outcome goes to `operations.txt` (`resolve <step>: …`). Each tick waits for
+    /// Output to show it (`conflict-tick`, up to 2 s), so every tick gets its own line. `repeat=<n>` (timing of a tick)
+    /// ticks then unticks side A of conflict 1 n times, each waited for in the same way: 2n `conflict-tick` lines.
     /// DEBUG `-HistqSelectAfter <path>` (with or without `-HistqResolve`): then selects that WIP file as its row's click
     /// does, to drive the leave prompt; `leave-save`, `dontsave` or `cancel` in `-HistqResolve` press that prompt's
     /// Save, Don't Save or Cancel after it (`leave-save-output`: Save, then the save prompt's Save Output). The open file and the prompt go to `operations.txt` (`select after …`).
@@ -4782,6 +5114,35 @@ final class RepoSession: Identifiable {
                     resetConflict()
                     continue
                 }
+                if item.hasPrefix("repeat=") {
+                    guard let count = Int(item.dropFirst("repeat=".count)), count > 0 else {
+                        Self.logger.error("-HistqResolve: bad item \(item, privacy: .public)")
+                        return
+                    }
+                    for _ in 0..<count {
+                        for ticked in [true, false] {
+                            setConflictTicked(ticked, side: .a, conflict: 0)
+                            await waitForConflictTick()
+                        }
+                    }
+                    continue
+                }
+                if case .tooLarge(let size, let stages)? = conflict.value?.source.content {
+                    RepoMenus.debugLog("resolve state: too-large size=\(size) stages="
+                        + stages.sorted().map(String.init).joined(separator: ","))
+                    let stage: Int? = switch item {
+                    case "keep-a": 2
+                    case "keep-b": 3
+                    case "keep": stages.contains(2) ? 2 : 3
+                    default: item.hasPrefix("keep-stage=") ? Int(item.dropFirst("keep-stage=".count)) : nil
+                    }
+                    let task: Task<Bool, Never>? = if let stage { resolveConflict(keepingStage: stage, title: "Keeping…") }
+                        else if item == "delete" { resolveConflict(keeping: nil, title: "Deleting…") } else { nil }
+                    guard let task else { return RepoMenus.debugLog("fail resolve \(item): nothing started") }
+                    let ok = await task.value
+                    return RepoMenus.debugLog(
+                        ok ? "ok resolve \(item)" : "fail resolve \(item): \(conflictError ?? "not resolved")")
+                }
                 if item == "keep" || item == "delete" {
                     guard case .modifyDelete(_, let a, let b)? = conflict.value?.source.content else {
                         Self.logger.error("-HistqResolve: \(item, privacy: .public) needs a modify/delete conflict")
@@ -4796,8 +5157,14 @@ final class RepoSession: Identifiable {
                     Self.logger.error("-HistqResolve: bad item \(item, privacy: .public)")
                     return
                 }
-                if sides.contains("A") { setConflictTicked(true, side: .a, conflict: k - 1) }
-                if sides.contains("B") { setConflictTicked(true, side: .b, conflict: k - 1) }
+                if sides.contains("A") {
+                    setConflictTicked(true, side: .a, conflict: k - 1)
+                    await waitForConflictTick()
+                }
+                if sides.contains("B") {
+                    setConflictTicked(true, side: .b, conflict: k - 1)
+                    await waitForConflictTick()
+                }
             }
             if let save { await runLaunchSave(String(save)) }
             if let merge = conflict.value?.merge {
@@ -4817,6 +5184,15 @@ final class RepoSession: Identifiable {
             default: return
             }
             logLaunchLeave("\(leave ?? "")")
+        }
+    }
+
+    /// `-HistqResolve`: waits (up to 2 s) until Output showed the last tick (`conflict-tick`).
+    private func waitForConflictTick() async {
+        var waited = 0
+        while UITiming.conflictTickStart != nil, waited < 100 {
+            try? await Task.sleep(for: .milliseconds(20))
+            waited += 1
         }
     }
 
@@ -5010,27 +5386,22 @@ final class RepoSession: Identifiable {
         run(.redo, title: availability.toolTip, key: .redo)
     }
 
-    /// HEAD and its first parents down to the first merge (excluded), newest first, from the loaded log: the commits
-    /// an interactive rebase can start at or squash (`RebaseTodo` refuses merges in the range).
-    private func rebaseLine() -> (line: [String], pastMerge: Set<String>) {
-        guard let head = refs.value?.head.commit, let commits = log.value?.commits else { return ([], []) }
-        let byHash = Dictionary(commits.map { ($0.hash, $0) }, uniquingKeysWith: { first, _ in first })
-        var line: [String] = []
-        var pastMerge = Set<String>()
-        var next: String? = head
-        while let hash = next, let commit = byHash[hash] {
-            if commit.isMerge || !pastMerge.isEmpty { pastMerge.insert(hash) } else { line.append(hash) }
-            next = commit.parents.first
-        }
-        return (line, pastMerge)
+    /// HEAD's first-parent line in the loaded log (`FirstParentLine`), walked on past `commits[index]` (only to the
+    /// first merge with `toMerge`): the commits an interactive rebase can start at or squash (`RebaseTodo` refuses
+    /// merges in the range). Kept per log snapshot and HEAD, so the questions of one menu walk it once.
+    private func firstParentLine(past index: Int, toMerge: Bool = false) -> FirstParentLine? {
+        guard let head = refs.value?.head.commit, let log = log.value else { return nil }
+        if firstParentLineCache?.head != head { firstParentLineCache = FirstParentLine(head: head) }
+        firstParentLineCache?.walk(past: index, toMerge: toMerge, commits: log.commits, commitIndex: log.commitIndex)
+        return firstParentLineCache
     }
 
     /// Why "Interactive Rebase from Here" cannot start at `commit` (its menu item's tooltip); nil when it can.
     func rebaseUnavailableReason(from commit: String) -> String? {
         if repoState?.isOperationInProgress == true { return UndoError.operationInProgress.message }
-        let (line, pastMerge) = rebaseLine()
-        if line.contains(commit) { return nil }
-        if pastMerge.contains(commit) { return "A merge lies between this commit and HEAD; an interactive rebase would flatten it." }
+        let place = log.value?.commitIndex[commit].flatMap { firstParentLine(past: $0)?.place(of: $0) }
+        if case .line? = place { return nil }
+        if place == .pastMerge { return "A merge lies between this commit and HEAD; an interactive rebase would flatten it." }
         return "This commit is not on the current branch."
     }
 
@@ -5042,8 +5413,10 @@ final class RepoSession: Identifiable {
         }
         guard selected.count >= 2 else { return (selected, RebaseTodoError.selectionTooSmall.message) }
         if repoState?.isOperationInProgress == true { return (selected, UndoError.operationInProgress.message) }
-        let line = rebaseLine().line
-        let positions = selected.compactMap { line.firstIndex(of: $0) }
+        let commitIndex = log.value?.commitIndex ?? [:]
+        let indices = selected.compactMap { commitIndex[$0] }
+        let line = indices.max().flatMap { firstParentLine(past: $0, toMerge: true) }
+        let positions = indices.compactMap { line?.linePosition(of: $0) }
         guard positions.count == selected.count, let low = positions.min(), let high = positions.max(),
               high - low + 1 == selected.count
         else { return (selected, RebaseTodoError.nonContiguousSelection.message) }
@@ -5370,6 +5743,110 @@ final class RepoSession: Identifiable {
         for entry in rows.dropFirst() + rows.dropLast().reversed() {
             openHistoryEntry(entry, of: tool)
             try? await Task.sleep(for: .milliseconds(interval))
+        }
+        UITiming.walk("done")
+    }
+
+    /// DEBUG `-HistqToolWalk <history|history-follow|blame|reflog>[:<path>],<n>[,<close-ms>]` (timing of panel 2's
+    /// tools): once the whole log is laid out and the launch's detail is loaded, opens the tool on `path`
+    /// (root-relative, as in `-HistqSelect history:<path>`; none for the reflog; `history-follow` is the history with
+    /// Follow on) through `selectTool`, the menu items' path, waits for its read (`tool-load`), or only `close-ms`
+    /// after the open when given, then shows the graph again (`closePanel2`, the tool's close, which cancels a read
+    /// still running) and waits for that read to end, n times 300 ms apart, and logs `walk done`. A history's read runs
+    /// until its stream ends, not only until its first page shows.
+    private func runToolWalk(_ spec: String) async {
+        let parts = spec.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        let target = parts.first?.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false) ?? []
+        let path = target.count > 1 && !target[1].isEmpty ? String(target[1]) : nil
+        let tool: RepoTool? = switch (target.first.map(String.init), path) {
+        case ("history"?, let path?): .fileHistory(path: path, rev: nil, follow: false)
+        case ("history-follow"?, let path?): .fileHistory(path: path, rev: nil, follow: true)
+        case ("blame"?, let path?): .blame(path: path, rev: nil)
+        case ("reflog"?, _): .reflog
+        default: nil
+        }
+        guard let tool, parts.count > 1, let count = Int(parts[1]), count > 0 else {
+            return Self.logger.error(
+                "-HistqToolWalk: expected <tool>[:<path>],<n>[,<close-ms>], got \(spec, privacy: .public)")
+        }
+        let closeAfter = parts.count > 2 ? Int(parts[2]) : nil
+        for _ in 0..<1200 {
+            if log.value?.isComplete == true, detail.value != nil { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        try? await Task.sleep(for: .milliseconds(500))
+        UITiming.walk("start tool \(tool.timingDetail) \(count)" + (closeAfter.map { " close \($0) ms" } ?? ""))
+        for _ in 0..<count {
+            selectTool(tool)
+            let opened = ContinuousClock.now
+            while toolReadRunning {
+                if let closeAfter, opened.duration(to: .now) >= .milliseconds(closeAfter) { break }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            let read = toolTask
+            closePanel2()
+            await read?.value
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+        UITiming.walk("done")
+    }
+
+    /// DEBUG `-HistqHideWalk <ref>,<n>` (timing of the graph's reload after a hide): once the whole log is laid out,
+    /// hides `ref` (a branch or tag name, or a full ref name) as its Hide menu item does, waits for the log read
+    /// without it, shows it again and waits for that read, n times; each reload that keeps the graph's scroll logs
+    /// `restore-scroll`. Then `walk done`.
+    private func runHideWalk(_ spec: String) async {
+        let parts = spec.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard parts.count == 2, !parts[0].isEmpty, let count = Int(parts[1]), count > 0 else {
+            return Self.logger.error("-HistqHideWalk: expected <ref>,<n>, got \(spec, privacy: .public)")
+        }
+        for _ in 0..<1200 {
+            if log.value?.isComplete == true, refs.value != nil, detail.value != nil { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        let name = parts[0]
+        let ref = name.hasPrefix("refs/") ? name : refs.value.flatMap { refs in
+            refs.localBranches.first { $0.name == name }?.refName
+                ?? refs.remoteBranches.first { $0.name == name }?.refName
+                ?? refs.tags.first { $0.name == name }?.refName
+        }
+        guard let ref else { return Self.logger.error("-HistqHideWalk: no ref \(name, privacy: .public)") }
+        try? await Task.sleep(for: .milliseconds(500))
+        UITiming.walk("start hide \(ref) \(count)")
+        for _ in 0..<count {
+            for hides in [true, false] {
+                if hides { hide(ref) } else { show(ref) }
+                // The log read with the new filter, then the graph's reload of it.
+                for _ in 0..<1200 {
+                    if logTask == nil, let log = log.value, log.isComplete, log.filter.hidden.contains(ref) == hides {
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
+        UITiming.walk("done")
+    }
+
+    /// DEBUG `-HistqFindWalk <n>` (timing of the find bar's index): once the whole log is laid out, opens the find bar
+    /// as ⌘F does (`find-index`), waits for its index, closes it as Esc does, n times 300 ms apart, and logs
+    /// `walk done`.
+    private func runFindWalk(_ spec: String) async {
+        guard let count = Int(spec.trimmingCharacters(in: .whitespaces)), count > 0 else {
+            return Self.logger.error("-HistqFindWalk: expected <n>, got \(spec, privacy: .public)")
+        }
+        for _ in 0..<1200 {
+            if log.value?.isComplete == true, detail.value != nil { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        try? await Task.sleep(for: .milliseconds(500))
+        UITiming.walk("start find \(count)")
+        for _ in 0..<count {
+            graphSearch.open()
+            await graphSearch.waitForIndex()
+            graphSearch.close()
+            try? await Task.sleep(for: .milliseconds(300))
         }
         UITiming.walk("done")
     }
@@ -6418,6 +6895,8 @@ final class RepoSession: Identifiable {
             "This file's contents are not downloaded yet (a partial clone): fetch to see them."
         case ConflictSourceError.notConflicted:
             "This file has no conflict left."
+        case ConflictSourceError.unreadableSize:
+            "git did not tell the size of this file's versions."
         case let error as UndoError:
             error.message
         case let error as RebaseTodoError:

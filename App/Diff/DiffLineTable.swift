@@ -734,8 +734,10 @@ struct DiffLayout {
         var longest = 0
         for row in rows where row.isLine {
             largest = max(largest, row.oldLine ?? 0, row.newLine ?? 0)
-            let tabs = row.text.utf16.count { $0 == 0x09 }
-            longest = max(longest, row.text.utf16.count + tabs * (Self.tabWidth - 1))
+            // As wide as it draws: a long line's visible part and its mark (`LongLine`).
+            let text = LongLine.measured(row.text)
+            let tabs = text.utf16.count { $0 == 0x09 }
+            longest = max(longest, text.utf16.count + tabs * (Self.tabWidth - 1))
         }
         let digits = max(3, String(largest).count)
         numberWidth = CGFloat(digits) * Self.charWidth + 14
@@ -1919,9 +1921,11 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         heights = rows.map { row in
             switch row {
             case .single(let line):
-                line.isLine ? DiffLayout.wrappedHeight([line.text], width: wrapWidth) : DiffLayout.hunkHeight
+                line.isLine ? DiffLayout.wrappedHeight([LongLine.measured(line.text)], width: wrapWidth)
+                    : DiffLayout.hunkHeight
             case .pair(let old, let new):
-                DiffLayout.wrappedHeight([old?.text, new?.text].compactMap { $0 }, width: wrapWidth)
+                DiffLayout.wrappedHeight([old?.text, new?.text].compactMap { $0 }.map(LongLine.measured),
+                                         width: wrapWidth)
             // Measured on its own (`threadHeight`): it does not wrap with the lines.
             case .thread, .composer:
                 0
@@ -2499,6 +2503,53 @@ enum SyntaxColors {
     }
 }
 
+/// A line longer than `cap` characters (UTF-16) draws only its first `cap`, then a dim "line truncated" mark: laying
+/// out a 1 MB line took over half a second per draw. The row keeps the whole line, so copy and the editor get it all.
+enum LongLine {
+    static let cap = 10_000
+    static let mark = " … line truncated"
+
+    /// The part of `text` that draws (cut before `cap`, never inside a composed character); nil when it all does.
+    static func visible(_ text: String) -> String? {
+        // UTF-16 is never longer than UTF-8, which a native string knows without counting.
+        guard text.utf8.count > cap else { return nil }
+        let string = text as NSString
+        guard string.length > cap else { return nil }
+        return string.substring(to: string.rangeOfComposedCharacterSequence(at: cap).location)
+    }
+
+    /// `text` as wide as it draws, for measuring a wrapped row: its visible part, then one column per mark character
+    /// (ASCII, so `DiffLayout.wrappedLines` counts them by columns, as the monospaced font draws them).
+    static func measured(_ text: String) -> String {
+        guard let visible = visible(text) else { return text }
+        return visible + String(repeating: "x", count: mark.count)
+    }
+
+    /// `text` as it draws in `attributes`: its visible part with `tokens` colored, then the mark in the line numbers'
+    /// color when it was cut. `length` is the visible part's (UTF-16): ranges in the line stop there.
+    @MainActor static func attributed(_ text: String, tokens: [SyntaxToken],
+                                      attributes: [NSAttributedString.Key: Any])
+        -> (text: NSMutableAttributedString, shown: String, length: Int) {
+        let cut = visible(text)
+        let shown = cut ?? text
+        let string = NSMutableAttributedString(string: shown, attributes: attributes)
+        let length = string.length
+        for token in tokens {
+            // In line order (the scanner's): none after the cut draws.
+            guard token.range.location < length else { break }
+            let range = NSIntersectionRange(token.range, NSRange(location: 0, length: length))
+            guard range.length > 0 else { continue }
+            string.addAttribute(.foregroundColor, value: SyntaxColors.color(token.kind), range: range)
+        }
+        if cut != nil {
+            var dim = attributes
+            dim[.foregroundColor] = Palette.diffLineNumber
+            string.append(NSAttributedString(string: mark, attributes: dim))
+        }
+        return (string, shown, length)
+    }
+}
+
 /// How a line draws, shared by the unified and the split cells: its band, its numbers, the sign, the changed part's
 /// mark, then the text in syntax colors, on one line (clipped by the cell) or wrapped.
 @MainActor
@@ -2586,23 +2637,31 @@ enum DiffLineDrawing {
         return (storage, manager, container)
     }
 
-    /// The offset in `text` (UTF-16, between two characters) nearest `point`, from the text's top left corner.
+    /// The offset in `text` (UTF-16, between two characters) nearest `point`, from the text's top left corner. On a
+    /// long line (`LongLine`), the end of its visible part or its mark is the line's end, so a selection to there
+    /// copies the whole line.
     static func offset(at point: NSPoint, in text: String, wrapWidth: CGFloat?) -> Int {
         guard !text.isEmpty else { return 0 }
-        let (storage, manager, container) = textLayout(text, wrapWidth: wrapWidth)
+        let cut = LongLine.visible(text)
+        let (storage, manager, container) = textLayout(cut ?? text, wrapWidth: wrapWidth)
         var fraction: CGFloat = 0
         let index = manager.characterIndex(for: NSPoint(x: point.x, y: wrapWidth == nil ? 1 : point.y), in: container,
                                            fractionOfDistanceBetweenInsertionPoints: &fraction)
-        guard index < storage.length else { return storage.length }
-        let character = (storage.string as NSString).rangeOfComposedCharacterSequence(at: index)
-        return fraction > 0.5 ? NSMaxRange(character) : character.location
+        var offset = storage.length
+        if index < storage.length {
+            let character = (storage.string as NSString).rangeOfComposedCharacterSequence(at: index)
+            offset = fraction > 0.5 ? NSMaxRange(character) : character.location
+        }
+        return cut != nil && offset == storage.length ? text.utf16.count : offset
     }
 
-    /// The word around `offset` (a double click), or the whole line (`wholeLine`, a triple click).
+    /// The word around `offset` (a double click), or the whole line (`wholeLine`, a triple click). A long line's word
+    /// is looked for in its visible part.
     static func word(at offset: Int, in text: String, wholeLine: Bool) -> NSRange {
         let length = text.utf16.count
         guard !wholeLine, length > 0 else { return NSRange(location: 0, length: length) }
-        return NSAttributedString(string: text).doubleClick(at: min(offset, length - 1))
+        let shown = LongLine.visible(text) ?? text
+        return NSAttributedString(string: shown).doubleClick(at: min(offset, shown.utf16.count - 1))
     }
 
     /// The rects of `ranges` of `text` as it draws, from the text's top left corner: a rect per wrapped line each covers.
@@ -2760,16 +2819,27 @@ enum DiffLineDrawing {
             break
         }
 
+        #if DEBUG || HISTQ_PERF
+        let drawStart = DispatchTime.now().uptimeNanoseconds
+        #endif
         let wraps = spots.wrapWidth != nil
-        let text = NSMutableAttributedString(string: row.text, attributes: wraps ? style.wrappedText : style.text)
-        let length = text.length
-        for token in row.tokens where NSMaxRange(token.range) <= length {
-            text.addAttribute(.foregroundColor, value: SyntaxColors.color(token.kind), range: token.range)
-        }
+        // A long line: its visible part, then the "line truncated" mark; ranges stop at `length`.
+        let drawn = LongLine.attributed(row.text, tokens: row.tokens, attributes: wraps ? style.wrappedText : style.text)
+        let text = drawn.text
+        let length = drawn.length
+        #if DEBUG || HISTQ_PERF
+        defer { UITiming.rowDraw("diff", since: drawStart, length: row.text.utf16.count) }
+        #endif
         let emphasisFill = row.kind == .added ? Palette.diffAddedEmphasis : Palette.diffRemovedEmphasis
+        // Clipped to the visible part: a change past a long line's cut shows no mark.
+        let emphasis = row.emphasis.flatMap { emphasis -> NSRange? in
+            guard NSMaxRange(emphasis) <= row.text.utf16.count else { return nil }
+            let range = NSIntersectionRange(emphasis, NSRange(location: 0, length: length))
+            return range.length > 0 ? range : nil
+        }
         if let wrapWidth = spots.wrapWidth {
             // The mark may span lines: a background on the text itself.
-            if let emphasis = row.emphasis, NSMaxRange(emphasis) <= length {
+            if let emphasis {
                 text.addAttribute(.backgroundColor, value: emphasisFill, range: emphasis)
             }
             // The matches show over the mark, not under it.
@@ -2786,7 +2856,7 @@ enum DiffLineDrawing {
                 text.removeAttribute(.backgroundColor, range: NSIntersectionRange(selection.range,
                                                                                  NSRange(location: 0, length: length)))
                 Palette.diffTextSelection.setFill()
-                for part in selectionRects(selection, in: row.text, wrapWidth: wrapWidth) {
+                for part in selectionRects(selection, in: drawn.shown, wrapWidth: wrapWidth) {
                     part.offsetBy(dx: rect.minX + spots.textX, dy: rect.minY + DiffLayout.wrapPadding / 2).fill()
                 }
             }
@@ -2795,7 +2865,7 @@ enum DiffLineDrawing {
                       options: [.usesLineFragmentOrigin])
             return
         }
-        if let emphasis = row.emphasis, NSMaxRange(emphasis) <= length {
+        if let emphasis {
             // Measured on the text itself, so tabs before the mark are counted as drawn.
             let start = text.attributedSubstring(from: NSRange(location: 0, length: emphasis.location)).size().width
             let width = text.attributedSubstring(from: emphasis).size().width
@@ -2809,7 +2879,7 @@ enum DiffLineDrawing {
         if let selection {
             // The row's whole height, as the mark.
             Palette.diffTextSelection.setFill()
-            for part in selectionRects(selection, in: row.text, wrapWidth: nil) {
+            for part in selectionRects(selection, in: drawn.shown, wrapWidth: nil) {
                 NSRect(x: rect.minX + spots.textX + part.minX, y: rect.minY, width: part.width, height: rect.height).fill()
             }
         }

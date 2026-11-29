@@ -774,19 +774,21 @@ private struct PullRequestChip {
 
 /// A text column's cell: one line, vertically centered, truncated with "…". `detail` follows the text in the
 /// secondary color (the WIP row's change counts).
-final class GraphTextCellView: NSView {
+/// Its tooltip and accessibility label are worked out when asked (`view(_:stringForToolTip:point:userData:)`,
+/// `accessibilityLabel()`), not on every set: a row scrolled in only stores its values.
+final class GraphTextCellView: NSView, NSViewToolTipOwner {
     enum Tone { case primary, secondary }
 
-    var text = "" { didSet { refreshAccessibilityLabel(); refreshToolTip() } }
+    var text = ""
     /// A WIP row's files after the text: each kind's glyph in its file-list color, then its count.
-    var changes: WorktreeChanges? { didSet { refreshAccessibilityLabel(); refreshToolTip() } }
+    var changes: WorktreeChanges?
     var tone = Tone.primary
-    var isItalic = false { didSet { refreshToolTip() } }
-    /// The fonts' size (`GraphMetrics.textSize`): set before `text`, whose tooltip measures it.
-    var textSize = TextSize.regular { didSet { if textSize != oldValue { refreshToolTip() } } }
+    var isItalic = false
+    /// The fonts' size (`GraphMetrics.textSize`).
+    var textSize = TextSize.regular
     /// The author column's avatar: drawn instead of the text while the column is too narrow for `compactTitle` (its
     /// header's title, which shows an icon then).
-    var avatar: NSImage? { didSet { refreshToolTip() } }
+    var avatar: NSImage?
     var avatarDiameter: CGFloat = 16
     var compactTitle: String?
     /// A row the graph search does not match while it has matches: the text draws at `Style.dimmedAlpha`.
@@ -795,12 +797,15 @@ final class GraphTextCellView: NSView {
     /// cell's right end (a click opens its tab, `GraphTableController.openWorktree(at:)`); the text gives way to it,
     /// cut with "…".
     var openableWorktree: String? {
-        didSet { if openableWorktree != oldValue { refreshToolTip(); needsDisplay = true } }
+        didSet { if openableWorktree != oldValue { needsDisplay = true } }
     }
     /// The pointer is on the pill: lighter, as `RowTextButtonStyle` on hover.
     var isOpenButtonHovered = false {
         didSet { if isOpenButtonHovered != oldValue { needsDisplay = true } }
     }
+
+    /// Whether a cut text shows the whole text on hover and as VoiceOver's help (`tip`); off for the onboarding sample.
+    var showsToolTip = true
 
     static let openButtonTitle = "Open Worktree"
 
@@ -887,9 +892,14 @@ final class GraphTextCellView: NSView {
         }
     }
 
+    /// The tooltip's area follows the cell's size (none while `showsToolTip` is off); its text comes from `tip` on
+    /// hover.
     override func setFrameSize(_ newSize: NSSize) {
+        let resized = newSize != frame.size
         super.setFrameSize(newSize)
-        refreshToolTip()
+        guard resized else { return }
+        removeAllToolTips()
+        if showsToolTip { addToolTip(bounds, owner: self, userData: nil) }
     }
 
     private var showsAvatar: Bool {
@@ -956,21 +966,21 @@ final class GraphTextCellView: NSView {
         return text + "  " + summary
     }
 
-    private func refreshAccessibilityLabel() {
-        setAccessibilityLabel(plainText)
+    override func accessibilityLabel() -> String? { plainText }
+
+    /// VoiceOver's help: the tooltip, as AppKit gives a view whose `toolTip` is set.
+    override func accessibilityHelp() -> String? { showsToolTip ? tip : nil }
+
+    func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
+              userData data: UnsafeMutableRawPointer?) -> String {
+        tip ?? ""
     }
 
     /// The whole text on hover when it is cut (or shown as the avatar); none when it shows whole.
-    private func refreshToolTip() {
-        let tip: String?
-        if text.isEmpty {
-            tip = nil
-        } else if showsAvatar {
-            tip = text
-        } else {
-            tip = ceil(attributedText.size().width) > textWidth ? plainText : nil
-        }
-        if tip != toolTip { toolTip = tip }
+    private var tip: String? {
+        if text.isEmpty { return nil }
+        if showsAvatar { return text }
+        return ceil(attributedText.size().width) > textWidth ? plainText : nil
     }
 
     override func draw(_ dirtyRect: NSRect) {

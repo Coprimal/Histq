@@ -41,12 +41,14 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
     private let token: TokenProvider
     private let session: URLSession
     private let memo = Memo()
+    /// The account's entries in `HostingCache` (ETags, repository-wide lists); nil keeps none.
+    private let cacheKey: HostingCacheKey?
 
     /// `basePath` is the relative URL root (`gitlab` for `https://example.com/gitlab`), nil or empty at the root.
     /// Throws `HostingError.invalidHost` for a host or base path that is not plain.
     public init(
         host: String = "gitlab.com", basePath: String? = nil, session: URLSession = HostingHTTP.session,
-        token: @escaping TokenProvider
+        cacheKey: HostingCacheKey? = nil, token: @escaping TokenProvider
     ) throws {
         guard let validHost = HostingHTTP.validatedHost(host), let segments = Self.basePathSegments(basePath),
             let apiBase = URL(string: "https://\(validHost)" + (segments + ["api", "v4"]).map { "/" + $0 }.joined()),
@@ -61,6 +63,7 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
         self.graphQLURL = graphQLURL
         self.token = token
         self.session = session
+        self.cacheKey = cacheKey
     }
 
     public var description: String { "GitLabClient(\(([host] + basePath).joined(separator: "/")))" }
@@ -77,7 +80,9 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
     /// each note and discussion a load read (`itemKey` + `note`/`discussion` + REST id), which the award and issue
     /// resolve mutations take, and `resolvableDiscussions` the general threads a load found resolvable.
     /// `approvalLoads` holds the running approvals read of each merge request (`itemKey`), as `threadLoads`, so the
-    /// reviews and the approval box of one detail load share one `GET .../approvals`.
+    /// reviews and the approval box of one detail load share one `GET .../approvals`. `mergeRequestLoads` holds the
+    /// running read of each merge request (its path), so the pull request, its threads' heads and the checks of one
+    /// detail load share one `GET .../merge_requests/:iid`: dropped when it finishes and by a write under its path.
     private final class Memo: Sendable {
         let userID = Mutex<Int?>(nil)
         let mergeRequestByHead = Mutex<[String: Int]>([:])
@@ -88,6 +93,7 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
         let globalIDs = Mutex<[String: String]>([:])
         let resolvableDiscussions = Mutex<Set<String>>([])
         let approvalLoads = Mutex<[String: (token: UUID, task: Task<GitLabApprovals, any Error>)]>([:])
+        let mergeRequestLoads = InFlightLoads<GitLabMergeRequest>()
     }
 
     // MARK: - Hosts and remote URLs
@@ -333,19 +339,16 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
     /// reply pointing at its thread's first note. The side and line come from the root's `position`: an added line
     /// (`new_line` only) is `RIGHT`, a removed one (`old_line` only) `LEFT`, an unchanged one (both) `RIGHT` on the new
     /// line; a multi-line comment starts at `line_range.start` on the same side. A position on another head than the
-    /// merge request's is outdated: only `originalLine` is set then. The diff hunk is cut from the file's current
-    /// patch, from its `@@` header to the commented line, and nil when that line is not in it.
+    /// merge request's is outdated: only `originalLine` is set then. No diff hunk (no diff is read here): the caller
+    /// cuts it from the file's current patch (`hunk(_:side:line:)`) once it has the files.
     /// `hostKey` is the discussion id; rights and reactions come from the load's GraphQL read, as in
-    /// `comments(on:in:)`.
+    /// `comments(on:in:)`. The merge request is read beside the discussions (one read shared with the detail load's
+    /// other reads, `mergeRequest(_:in:)`).
     public func reviewComments(of number: Int, in repo: HostedRepository) async throws -> [HostedReviewComment] {
+        async let detail = try? mergeRequest(number, in: repo)
         let (threads, load) = try await diffThreads(of: number, in: repo)
         guard !threads.isEmpty else { return [] }
-        async let detail = try? mergeRequest(number, in: repo)
-        async let files = try? pullRequestFiles(number, in: repo)
         let head = await detail.flatMap { $0.diffRefs?.headSha ?? $0.sha }
-        let patches = Dictionary(
-            (await files ?? []).compactMap { file in file.patch.map { (file.filename, $0) } },
-            uniquingKeysWith: { a, _ in a })
         let page = webURL(.pullRequest(number), in: repo)
         var result: [HostedReviewComment] = []
         for (id, notes) in threads {
@@ -355,16 +358,13 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
                 ? Self.resolution(of: id, notes: resolvable, in: load) : (nil, nil)
             let place = Self.place(position)
             let current = Self.isCurrent(position, head: head)
-            let hunk = current
-                ? place.line.flatMap { line in patches[place.path].flatMap { Self.hunk($0, side: place.side, line: line) } }
-                : nil
             for note in notes {
                 let suggestions = (note.suggestions ?? []).map(\.hosted)
                 var comment = HostedReviewComment(
                     id: note.id, inReplyToID: note.id == root.id ? nil : root.id, path: place.path,
                     line: current ? place.line : nil, originalLine: place.line,
                     startLine: current ? place.startLine : nil, originalStartLine: place.startLine, side: place.side,
-                    diffHunk: hunk, body: note.body,
+                    body: note.body,
                     bodyHTML: note.body.map { markdownHTML($0, suggestionsFrom: suggestions.map(\.fromContent)) },
                     user: note.author?.hosted, createdAt: GitLabDate.parse(note.createdAt),
                     htmlURL: Self.noteURL(page, note.id))
@@ -383,14 +383,15 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
     /// A state for each diff thread with resolvable notes: the discussion id is its key (resolving and replying
     /// take it), resolved when every resolvable note is, outdated as in `reviewComments(of:in:)`. GitLab does not say
     /// whether the token's user may resolve it (Developer and up, and the merge request's author, may): both flags are
-    /// true, and GitLab refuses the others. (The load's GraphQL `resolveNote` is read but not applied yet.)
+    /// true, and GitLab refuses the others. (The load's GraphQL `resolveNote` is read but not applied yet.) The
+    /// merge request is read beside the discussions (shared, as in `reviewComments(of:in:)`).
     public func reviewThreadStates(of number: Int, in repo: HostedRepository) async throws
         -> [HostedReviewThreadState]
     {
+        async let detail = try? mergeRequest(number, in: repo)
         let (threads, _) = try await diffThreads(of: number, in: repo)
         guard !threads.isEmpty else { return [] }
-        let detail = try? await mergeRequest(number, in: repo)
-        let head = detail.flatMap { $0.diffRefs?.headSha ?? $0.sha }
+        let head = await detail.flatMap { $0.diffRefs?.headSha ?? $0.sha }
         let projectID = try projectID(repo)
         memo.mergeRequestByDiscussion.withLock { memo in
             for (id, _) in threads { memo[id] = (projectID, number) }
@@ -484,7 +485,9 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
     /// With the project's merge rules: `merge_method` `merge` and `rebase_merge` add a merge commit, `ff` does not;
     /// `squash_option` as sent (an unknown value is nil).
     public func repositoryInfo(_ repo: HostedRepository) async throws -> HostedRepositoryInfo {
-        let project: GitLabProject = try await get(url(try projectPath(repo)))
+        let project: GitLabProject = try await HostingCache.shared.list(cacheKey, "repository", in: repo) {
+            try await get(url(try projectPath(repo)))
+        }
         guard let defaultBranch = project.defaultBranch else {
             throw HostingError.invalidResponse("a project without a default branch")
         }
@@ -499,13 +502,17 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
     }
 
     public func labels(in repo: HostedRepository) async throws -> [HostedLabel] {
-        let labels: [GitLabLabel] = try await list(url(try projectPath(repo) + ["labels"]))
+        let labels: [GitLabLabel] = try await HostingCache.shared.list(cacheKey, "labels", in: repo) {
+            try await list(url(try projectPath(repo) + ["labels"]))
+        }
         return labels.map(\.hosted)
     }
 
     /// `GET /projects/:id/users`: the users of the project, its groups' included.
     public func assignableUsers(in repo: HostedRepository) async throws -> [HostedUser] {
-        let users: [GitLabUser] = try await list(url(try projectPath(repo) + ["users"]))
+        let users: [GitLabUser] = try await HostingCache.shared.list(cacheKey, "assignableUsers", in: repo) {
+            try await list(url(try projectPath(repo) + ["users"]))
+        }
         return users.map(\.hosted)
     }
 
@@ -582,6 +589,7 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
     /// `add_labels`, which keeps the item's other labels (an unknown label is created).
     public func addLabels(_ names: [String], to item: HostedItem, in repo: HostedRepository) async throws {
         guard !names.isEmpty else { return }
+        defer { HostingCache.shared.forget(["labels"], of: cacheKey, in: repo) }
         let _: Updated = try await send(
             "PUT", url(try itemPath(item, in: repo)), body: ["add_labels": names.joined(separator: ",")])
     }
@@ -589,6 +597,7 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
     /// Adds `users` to the assignees, as GitHub does: the item's current assignees are read first and kept.
     public func addAssignees(_ users: [HostedUser], to item: HostedItem, in repo: HostedRepository) async throws {
         guard !users.isEmpty else { return }
+        defer { HostingCache.shared.forget(["assignableUsers"], of: cacheKey, in: repo) }
         struct Assigned: Decodable { var assignees: [GitLabUser]? }
         let path = try itemPath(item, in: repo)
         let current: Assigned = try await get(url(path))
@@ -704,6 +713,8 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
         struct Variables: Encodable { var projectPath, iid: String }
         struct Payload: Decodable { var errors: [String]? }
         struct Answer: Decodable { var mergeRequestRequestChanges: Payload? }
+        let mergeRequestURL = url(try itemPath(.pullRequest(number), in: repo))
+        defer { memo.mergeRequestLoads.forget(after: mergeRequestURL) }
         let answer: Answer = try await graphQL(
             "mutation($projectPath: ID!, $iid: String!) { mergeRequestRequestChanges(input: "
                 + "{projectPath: $projectPath, iid: $iid}) { errors mergeRequest { iid } } }",
@@ -822,6 +833,7 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
     /// appliable (403, 400). A project on another host is refused unsent, as every other call.
     public func applySuggestion(_ id: Int, in repo: HostedRepository) async throws {
         _ = try projectID(repo)
+        defer { memo.mergeRequestLoads.forgetAll() }
         _ = try await perform("PUT", url(["suggestions", String(id), "apply"]))
     }
 
@@ -832,6 +844,7 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
         _ = try projectID(repo)
         guard !ids.isEmpty else { throw HostingError.validationFailed(message: "no suggestion to apply") }
         struct Body: Encodable { var ids: [Int] }
+        defer { memo.mergeRequestLoads.forgetAll() }
         let _: [Suggestion] = try await send("PUT", url(["suggestions", "batch_apply"]), body: Body(ids: ids))
     }
 
@@ -1359,14 +1372,18 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
 
     // MARK: - Mapping
 
-    /// With the merge box's extras: how far the source branch is behind, and whether a rebase runs.
+    /// With the merge box's extras: how far the source branch is behind, and whether a rebase runs. Read once for the
+    /// reads of one detail load (`mergeRequestLoads`): a read still running for the merge request is joined.
     private func mergeRequest(_ number: Int, in repo: HostedRepository) async throws -> GitLabMergeRequest {
-        try await get(url(
+        let target = url(
             try projectPath(repo) + ["merge_requests", String(number)],
             query: [
                 "render_html": "true", "include_diverged_commits_count": "true",
                 "include_rebase_in_progress": "true",
-            ]))
+            ])
+        return try await memo.mergeRequestLoads.shared(target.path(percentEncoded: true)) { [self] in
+            try await get(target)
+        }
     }
 
     /// The merge request's approvals, read once for the reads of one detail load (`approvalLoads`, as `threads`).
@@ -1789,8 +1806,9 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
     }
 
     /// The lines of `patch` from the `@@` header of the hunk that holds `line` on `side` (`LEFT` old, `RIGHT` new)
-    /// through that line; nil when no hunk holds it.
-    static func hunk(_ patch: String, side: String, line: Int) -> String? {
+    /// through that line; nil when no hunk holds it. The PR page cuts each diff thread's excerpt with it (GitLab,
+    /// Bitbucket Cloud and Data Center), from the Files part's patch.
+    public static func hunk(_ patch: String, side: String, line: Int) -> String? {
         let lines = patch.split(separator: "\n", omittingEmptySubsequences: false)
         var start: Int?
         var old = 0
@@ -2052,7 +2070,9 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
     }
 
     /// Follows `Link: rel="next"` from `first` (with `per_page=100`), else `X-Next-Page`, up to `maxPages` pages. A
-    /// next URL outside `apiBase` throws: following it would send the token there.
+    /// next URL outside `apiBase` throws: following it would send the token there. When page 1's `X-Total-Pages`
+    /// tells the page count (GitLab leaves it out above 10,000 items), pages 2… come at most 4 at a time
+    /// (`HostingHTTP.laterPages`), then any next page serially.
     private func paginated<Page: Decodable, Item>(_ first: URL, items: (Page) -> [Item]) async throws -> [Item] {
         var components = URLComponents(url: first, resolvingAgainstBaseURL: false)!
         components.percentEncodedQueryItems = (components.percentEncodedQueryItems ?? [])
@@ -2060,8 +2080,8 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
         var next: URL? = components.url!
         var result: [Item] = []
         var pages = 0
-        while let url = next, pages < maxPages {
-            let (data, response) = try await perform("GET", url)
+        // `url` is any page of the list: they differ only in `page`, which `X-Next-Page` sets.
+        func add(_ data: Data, _ response: HTTPURLResponse, of url: URL) throws {
             let page: Page = try Self.decode(data)
             result += items(page)
             pages += 1
@@ -2071,25 +2091,36 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
                 throw HostingError.invalidResponse("a next-page link to another host")
             }
         }
+        while let url = next, pages < maxPages {
+            let (data, response) = try await perform("GET", url)
+            try add(data, response, of: url)
+            guard pages == 1, next != nil,
+                  let last = response.value(forHTTPHeaderField: "X-Total-Pages").flatMap({ Int($0) })
+            else { continue }
+            for (data, response) in try await HostingHTTP.laterPages(of: url, through: min(last, maxPages), load: {
+                try await perform("GET", $0)
+            }) {
+                try add(data, response, of: url)
+            }
+        }
         return result
     }
 
     /// `url` with `page` set to `header` when it is a page number, its other query values kept as encoded.
     private static func nextPage(_ header: String?, of url: URL) -> URL? {
-        guard let header, let page = Int(header), page > 0,
-            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        else { return nil }
-        components.percentEncodedQueryItems = (components.percentEncodedQueryItems ?? []).filter { $0.name != "page" }
-            + [URLQueryItem(name: "page", value: String(page))]
-        return components.url
+        guard let header, let page = Int(header), page > 0 else { return nil }
+        return HostingHTTP.url(url, page: page)
     }
 
     /// The one place a request is made and the token attached, only to a URL under `apiBase` or to `graphQLURL`. A
-    /// 401 asks the provider for a refreshed token and retries once; a second 401 is `unauthorized`.
+    /// 401 asks the provider for a refreshed token and retries once; a second 401 is `unauthorized`. A write (any
+    /// method but `GET`) under a merge request's path drops its running read once it returned (a GraphQL mutation,
+    /// or a suggestion applied, drops it where it is made).
     private func perform(_ method: String, _ url: URL, body: Data? = nil) async throws -> (Data, HTTPURLResponse) {
         guard isUnderAPIBase(url) || isGraphQLURL(url) else {
             throw HostingError.invalidResponse("a URL outside the API")
         }
+        defer { if method != "GET" { memo.mergeRequestLoads.forget(after: url) } }
         let token = try await self.token(nil)
         var (data, response) = try await load(method, url, body: body, token: token)
         if response.statusCode == 401 {
@@ -2113,6 +2144,6 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
             request.httpBody = body
         }
         return try await HostingHTTP.load(
-            request, session: session, allowedPathPrefix: apiBase.path(percentEncoded: true))
+            request, session: session, allowedPathPrefix: apiBase.path(percentEncoded: true), cache: cacheKey)
     }
 }
