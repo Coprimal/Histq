@@ -4,7 +4,15 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-29
+
+### Added
+- Find in file across the Diff, Split and Full file views.
+- Double-click the commit message to edit it.
+- Copy a file's name from its row's context menu in the file list.
+
 ### Changed
+- The selected tab has a soft outer shadow, the AI chat bubble is a black and white sparkles orb, the running status spinner in the footer is tinted and its text pulses, and the graph's checked-out branch badge has a text shadow and the badge of the selected commit's branch lights up.
 - Faster on big repositories, pull requests and large files (measured on test repositories): file history shows its first rows in 77 ms instead of 1.4 s on a 1M-commit repository (124 ms instead of 6.8 s without a commit-graph, 128 ms instead of 4.6 s when following renames), blame of a file changed by 5,000 commits shows its first rows in 42 ms instead of 4.5 s, and a file of a 50,000-file commit opens in 35 ms instead of 170 ms; the pull request page opens in 0.69 s instead of 1.0 s on GitLab and in 1.3 s instead of 5.6 s (GitLab) or 2.3 s (GitHub) when comments and files span many pages, GitLab, Bitbucket and Azure DevOps read 10-17 requests per open instead of 15-21, and a reply, resolve or reaction re-reads 2-4 requests instead of 21; on a 1M-commit graph, right-click menus open in under 1 ms instead of 0.9 s, shift-click selects a range in under 1 ms instead of 225 ms, opening Find no longer blocks for 31 ms, and a page scrolls in 0.6 ms instead of 7.4 ms; the editor recolours a 2 MB file in 162 ms instead of 296 ms after a key, and opening a block comment near its top no longer freezes it for 30 s (about 0.4 s now); a conflict tick takes 3 ms instead of 18 ms, and a 1 MB line draws in 6 ms instead of 625 ms (shown up to 10,000 characters with a "line truncated" mark).
 
 ## [0.6.0] - 2026-11-26
