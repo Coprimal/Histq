@@ -20,7 +20,7 @@ This **Before** section handles prep (commits → version → changelog → file
 
 **Fully autonomous — never ask the user anything.** Running `/cf-ship` is the approval for
 the whole flow: version bump, changelog, commit, push to `main`, and `scripts/ship.sh`
-(public GitHub Release + appcast). Do not ask to confirm the version, do not ask to review
+(public GitHub Release + appcast + Homebrew cask). Do not ask to confirm the version, do not ask to review
 the changelog, do not ask before pushing or before `ship.sh`. Decide with the rules below and
 keep going. These overrides beat the generic cf-ship rules:
 
@@ -75,7 +75,7 @@ gh api repos/Coprimal/homebrew-tap --jq .permissions.push
   diverged — rebase or merge by hand, then run /cf-ship again." Never `pull --rebase` or force-push.
 - Check 1, dirty tree: if the only tracked changes (staged or not) are in `CHANGELOG.md`,
   `project.yml` and/or `appcast.xml`, they may be leftovers of an earlier `/cf-ship` that stopped
-  before its commit, or the user's own edits. Do this only **after checks 2–6 pass**. Never discard
+  before its commit, or the user's own edits. Do this only **after checks 2–7 pass**. Never discard
   them: set them aside recoverably with `git stash push -m "cf-ship leftover $(date +%F)" -- <only
   the listed files that have tracked changes>` (covers staged and unstaged changes). Immediately
   print the stash name and "restore with `git stash pop`", and repeat that line in every later stop
@@ -176,7 +176,8 @@ gh api repos/Coprimal/homebrew-tap --jq .permissions.push
   fails (also when the file is missing: a 404). If `gh api` itself fails for another reason
   (network, rate limit, auth), STOP and report it instead. The last step of `scripts/ship.sh` failed. Run
   `scripts/publish-cask.sh X.Y.Z` (it reads the sha256 from the release asset; no local zip
-  needed), check the cask and print the summary (Step A2) and stop.
+  needed), check the cask, then print the summary block of Step A2 and stop (skip A2's
+  pages.yml wait and feed check: (c2) pushes no appcast commit).
 - **(d)** Otherwise (no tag for `X.Y.Z` on origin and `HEAD` is not its release commit, or the
   tag exists and both the appcast and the cask already have it) → normal flow from Step B1.
 
@@ -324,8 +325,8 @@ report its error (the next `/cf-ship` resumes from the remote state, see Resume)
 With a notary profile override (only a profile the user named), put it on the same command line:
 `NOTARY_PROFILE=<name> scripts/ship.sh`.
 
-Before building it requires branch `main`, `HEAD` equal to `origin/main`, `gh` authenticated, a
-clean tree of tracked files, a non-empty `## [X.Y.Z]` section in `CHANGELOG.md`, and no existing
+Before building it requires branch `main`, `HEAD` equal to `origin/main`, `gh` authenticated,
+push rights on `Coprimal/homebrew-tap`, a clean tree of tracked files, a non-empty `## [X.Y.Z]` section in `CHANGELOG.md`, and no existing
 tag `vX.Y.Z` (use Resume). Then it chains:
 
 1. `scripts/build-and-notarize.sh` — guards (Xcode 27+, one Developer ID identity, a valid

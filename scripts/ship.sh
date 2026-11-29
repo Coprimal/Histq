@@ -4,7 +4,7 @@
 #           -> Homebrew cask.
 #
 # Run this AFTER the version-bump commit (scripts/bump-version.sh + CHANGELOG.md) is pushed
-# to main. It chains scripts/build-and-notarize.sh, scripts/publish-release.sh and
+# to main. It chains scripts/build-and-notarize.sh, scripts/publish-release.sh,
 # scripts/publish-appcast.sh and scripts/publish-cask.sh with no interactive prompts. Before building it requires: branch
 # main, HEAD == origin/main (only pushed commits ship), a clean tree of tracked files, gh
 # authenticated, a non-empty `## [X.Y.Z]` CHANGELOG.md section and no existing tag vX.Y.Z (the
