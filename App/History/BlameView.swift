@@ -227,7 +227,8 @@ struct BlameRow: Sendable {
     let line: Int
     let text: String
     let tokens: [SyntaxToken]
-    /// Its width in characters (a tab counts as `DiffLayout.tabWidth`): a line that fits needs no measuring to wrap.
+    /// Its width in characters as it draws (a tab counts as `DiffLayout.tabWidth`; a long line's visible part and its
+    /// mark, `LongLine`): a line that fits needs no measuring to wrap.
     let columns: Int
 }
 
@@ -254,8 +255,9 @@ enum BlameRowBuilder {
         for (index, line) in lines.enumerated() {
             let text = DiffRowBuilder.display(line)
             let tokens = SyntaxScanner.scan(line: text, state: &state, language: language)
-            let tabs = text.utf16.count { $0 == 0x09 }
-            let columns = text.utf16.count + tabs * (DiffLayout.tabWidth - 1)
+            let drawn = LongLine.measured(text)
+            let tabs = drawn.utf16.count { $0 == 0x09 }
+            let columns = drawn.utf16.count + tabs * (DiffLayout.tabWidth - 1)
             rows.append(BlameRow(line: index + 1, text: text, tokens: tokens, columns: columns))
             longest = max(longest, columns)
         }
@@ -590,8 +592,9 @@ private final class BlameTableController: NSObject, NSTableViewDataSource, NSTab
         let data = blame.rows[row]
         let textWidth = layout.wrapWidth(column: width)
         if CGFloat(data.columns) * DiffLayout.charWidth <= textWidth { return DiffLayout.lineHeight }
-        let size = NSAttributedString(string: data.text, attributes: BlameLineCellView.Style.current.wrappedText)
-            .boundingRect(with: NSSize(width: textWidth, height: .greatestFiniteMagnitude),
+        // The text as it draws: a long line's visible part and its mark.
+        let size = LongLine.attributed(data.text, tokens: [], attributes: BlameLineCellView.Style.current.wrappedText)
+            .text.boundingRect(with: NSSize(width: textWidth, height: .greatestFiniteMagnitude),
                           options: [.usesLineFragmentOrigin])
         return max(DiffLayout.lineHeight, size.height.rounded(.up))
     }
@@ -742,11 +745,9 @@ private final class BlameLineCellView: NSView {
         #if DEBUG || HISTQ_PERF
         let drawStart = DispatchTime.now().uptimeNanoseconds
         #endif
-        let text = NSMutableAttributedString(string: row.text, attributes: wrapLines ? style.wrappedText : style.text)
-        let length = text.length
-        for token in row.tokens where NSMaxRange(token.range) <= length {
-            text.addAttribute(.foregroundColor, value: SyntaxColors.color(token.kind), range: token.range)
-        }
+        // A long line: its visible part, then the "line truncated" mark.
+        let text = LongLine.attributed(row.text, tokens: row.tokens,
+                                       attributes: wrapLines ? style.wrappedText : style.text).text
         if wrapLines {
             text.draw(with: NSRect(x: layout.textX, y: 0, width: layout.wrapWidth(column: bounds.width), height: height),
                       options: [.usesLineFragmentOrigin])
@@ -755,7 +756,7 @@ private final class BlameLineCellView: NSView {
             text.draw(at: NSPoint(x: layout.textX, y: textY))
         }
         #if DEBUG || HISTQ_PERF
-        UITiming.rowDraw("blame", since: drawStart, length: length)
+        UITiming.rowDraw("blame", since: drawStart, length: row.text.utf16.count)
         #endif
     }
 }

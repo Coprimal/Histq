@@ -221,16 +221,27 @@ extension RepoSession {
         editorDirtyCheck = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }
-            self?.recheckEditorDirty()
+            await self?.recheckEditorDirty()
         }
     }
 
-    /// Clears `isDirty` when the buffer, as it is now, encodes to the saved bytes. Runs on the main actor when the
-    /// debounce fires and reads the text view then, so a key typed after it was scheduled is never cleared.
-    private func recheckEditorDirty() {
+    /// Clears `isDirty` when the buffer, as it is when the debounce fires, encodes to the saved bytes. The text is
+    /// read on the main actor then; its encoding and the comparison (length first, then the bytes) run off it, and
+    /// count only if no edit, load or save came meanwhile, so a key typed after it was read is never cleared.
+    private func recheckEditorDirty() async {
         guard let editor, editor.isDirty, !editor.saving, let textView = editorTextView, let codec = editorCodec
         else { return }
-        if codec.encode(textView.string) == editorBase { self.editor?.isDirty = false }
+        let generation = editorDiskGeneration
+        let saved = await Self.encodes(textView.string, with: codec, to: editorBase)
+        guard saved, !Task.isCancelled, generation == editorDiskGeneration, self.editor?.saving == false else { return }
+        self.editor?.isDirty = false
+    }
+
+    /// Whether `text` encodes to `bytes`.
+    @concurrent
+    private nonisolated static func encodes(_ text: String, with codec: EditableText, to bytes: Data) async -> Bool {
+        let data = codec.encode(text)
+        return data.count == bytes.count && data == bytes
     }
 
     /// The notice's Copy Text (a file deleted on disk): the buffer to the clipboard.
@@ -437,7 +448,10 @@ extension RepoSession {
     /// <name>`, then `go <name>` once that file is in the state folder, or `timeout` after 10 s), `reload` (the
     /// notice's Reload: `reloaded`), `keepmine` (`saved` / `failed`, `skipped` without a change on disk),
     /// `wait-refresh` (a status refresh and its disk check: `reloaded`, `diskChange modified|deleted`, `unchanged` or
-    /// `timeout`) and `state` (after 500 ms: `editor open <path> shows=<edit|diff> dirty=<yes|no>` or `editor closed`).
+    /// `timeout`), `undo` (the editor's Undo: `undo` / `undo none`), `sleep:<ms>` (a pause, no line), `state` (after
+    /// 500 ms: `editor open <path> shows=<edit|diff> dirty=<yes|no>` or `editor closed`) and `colours` (once the colour
+    /// scans ended: `editor-colour mismatch <n>`, the runs of a whole scan the text does not show in their colour;
+    /// `none` for plain text).
     /// For QA on fixture copies only.
     func runLaunchEditor(_ spec: String) {
         guard !Self.launchEditorRunDone else { return }
@@ -522,6 +536,13 @@ extension RepoSession {
         case "state":
             try? await Task.sleep(for: .milliseconds(500))
             RepoMenus.debugLog(debugEditorState)
+        case "undo":
+            RepoMenus.debugLog(debugEditorController?.debugUndo() == true ? "undo" : "undo none")
+        case "sleep":
+            try? await Task.sleep(for: .milliseconds(Int(value) ?? 0))
+        case "colours":
+            let mismatches = await debugEditorController?.debugColourMismatches()
+            RepoMenus.debugLog("editor-colour mismatch " + (mismatches.map(String.init) ?? "none"))
         default:
             RepoMenus.debugLog("unknown \(step)")
         }

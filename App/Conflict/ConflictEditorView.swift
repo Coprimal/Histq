@@ -2,8 +2,8 @@
 // file, its conflict count, the encoding, "Open in external merge tool", Save, close), then panes A and B side by
 // side in one card (the two sides' whole files, conflict lines tinted with checkboxes) above Output (the merge,
 // editable, with "conflict k of N", the AI buttons Explain Conflict, Suggest Resolution and Suggest All, and Undo
-// AI). A binary file or a file deleted on one side gets a chooser card instead. The stages load off the main actor;
-// until then the cards are skeletons.
+// AI). A binary file, a file over the size limit or a file deleted on one side gets a chooser card instead. The stages
+// load off the main actor; until then the cards are skeletons.
 import HistqCore
 import SwiftUI
 
@@ -25,7 +25,7 @@ struct ConflictDocument: Sendable {
     let aCommit: String?
     let bCommit: String?
     /// "UTF-8", or "Not UTF-8" when a side has bytes that are not: they show as U+FFFD, ticks save their bytes, and
-    /// Output is read-only (a typed edit is saved as UTF-8).
+    /// Output is read-only (a typed edit is saved as UTF-8). A file over the size limit was not read: its size instead.
     let encoding: String
 
     var isUTF8: Bool { encoding == "UTF-8" }
@@ -50,8 +50,14 @@ struct ConflictDocument: Sendable {
         let sides: [Data?] = switch source.content {
         case .text(let base, let a, let b), .binary(let base, let a, let b): [base, a, b]
         case .modifyDelete(let base, let a, let b): [base, a, b]
+        case .tooLarge: []
         }
-        encoding = sides.allSatisfy { $0.map { String(data: $0, encoding: .utf8) != nil } ?? true } ? "UTF-8" : "Not UTF-8"
+        if case .tooLarge(let size, _) = source.content {
+            encoding = ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
+        } else {
+            encoding = sides.allSatisfy { $0.map { String(data: $0, encoding: .utf8) != nil } ?? true }
+                ? "UTF-8" : "Not UTF-8"
+        }
     }
 
     /// A line without its `\n` (and the `\r` of a CRLF line).
@@ -230,9 +236,8 @@ private struct ConflictContent: View {
     /// One side's header (its tick-all checkbox, badge and title) over its lines.
     private func pane(_ side: ThreeWayMerge.Side, merge: ThreeWayMerge) -> some View {
         let isA = side == .a
-        let lines = isA ? merge.conflictRegions.flatMap { Array(merge.regions[$0].a) }
-            : merge.conflictRegions.flatMap { Array(merge.regions[$0].b) }
-        let allTicked = !lines.isEmpty && lines.allSatisfy { merge.isTicked(side, line: $0) }
+        let hasLines = merge.conflictLineCount(side) > 0
+        let allTicked = merge.allConflictLinesTicked(side)
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Toggle(isOn: Binding(
@@ -241,7 +246,7 @@ private struct ConflictContent: View {
                 ) { EmptyView() }
                     .toggleStyle(.checkbox)
                     .labelsHidden()
-                    .disabled(lines.isEmpty || session.conflictBusy != nil)
+                    .disabled(!hasLines || session.conflictBusy != nil)
                     .help(isA ? "Take every conflict line of A" : "Take every conflict line of B")
                 SideBadge(side: side)
                 PaneTitle(commit: isA ? document.aCommit : document.bCommit,
@@ -502,7 +507,8 @@ struct ConflictLeaveModal: View {
     }
 }
 
-/// A conflict without a line merge: a file deleted on one side (keep it or delete it) or a binary file (take A or B).
+/// A conflict without a line merge: a file deleted on one side (keep it or delete it) or a binary file (take A or B). A
+/// file over the size limit gets the same choice; its side is read when clicked.
 private struct ConflictChooserCard: View {
     let session: RepoSession
     let document: ConflictDocument
@@ -514,7 +520,7 @@ private struct ConflictChooserCard: View {
         case .modifyDelete(_, let a, let b):
             SectionCard("Deleted on one side", systemImage: "trash.slash") {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(Self.modifyDeleteText(a: a, b: b, labels: labels))
+                    Text(Self.modifyDeleteText(hasA: a != nil, hasB: b != nil, labels: labels))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 8) {
@@ -552,14 +558,81 @@ private struct ConflictChooserCard: View {
                 }
                 .frame(maxHeight: .infinity, alignment: .topLeading)
             }
+        case .tooLarge(let size, let stages) where !stages.contains(2) || !stages.contains(3):
+            // Deleted on one side: Keep File reads the side that has it.
+            let hasA = stages.contains(2)
+            let hasB = stages.contains(3)
+            SectionCard("Deleted on one side", systemImage: "trash.slash") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(Self.tooLargeText(size) + " " + Self.modifyDeleteText(hasA: hasA, hasB: hasB, labels: labels))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Button("Keep File") {
+                            session.resolveConflict(keepingStage: hasA ? 2 : 3, title: "Keeping…")
+                        }
+                        .buttonStyle(RowTextButtonStyle(formRow: true, prominent: true))
+                        .disabled(isBusy || (!hasA && !hasB))
+                        Button("Delete File") {
+                            session.resolveConflict(keeping: nil, title: "Deleting…")
+                        }
+                        .buttonStyle(RowTextButtonStyle(formRow: true))
+                        .disabled(isBusy)
+                        mergeToolButton(isBusy: isBusy)
+                        if let busy = session.conflictBusy {
+                            Text(busy).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .frame(maxHeight: .infinity, alignment: .topLeading)
+            }
+        case .tooLarge(let size, _):
+            SectionCard("Large file", systemImage: "doc.badge.ellipsis") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(Self.tooLargeText(size) + " Keep one side's version, or merge it in the external merge tool.")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Button("Take A (\(labels.a))") {
+                            session.resolveConflict(keepingStage: 2, title: "Saving…")
+                        }
+                        .buttonStyle(RowTextButtonStyle(formRow: true))
+                        Button("Take B (\(labels.b))") {
+                            session.resolveConflict(keepingStage: 3, title: "Saving…")
+                        }
+                        .buttonStyle(RowTextButtonStyle(formRow: true))
+                        mergeToolButton(isBusy: isBusy)
+                        if let busy = session.conflictBusy {
+                            Text(busy).foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(isBusy)
+                }
+                .frame(maxHeight: .infinity, alignment: .topLeading)
+            }
         case .text:
             EmptyView()
         }
     }
 
+    /// "Open in external merge tool", as in the header card.
+    private func mergeToolButton(isBusy: Bool) -> some View {
+        Button("Open in external merge tool") { session.openMergeTool() }
+            .buttonStyle(RowTextButtonStyle(formRow: true))
+            .disabled(isBusy)
+            .help("Runs git mergetool on this file (the tool set in Settings, else git's merge.tool)")
+    }
+
+    /// Why a file over the size limit has no line merge.
+    private static func tooLargeText(_ size: Int) -> String {
+        let limit = ByteCountFormatter.string(fromByteCount: Int64(RepoSession.fileSizeLimit), countStyle: .file)
+        return "This file is too large to merge here (\(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)), "
+            + "over the \(limit) limit)."
+    }
+
     /// Which side changed the file and which deleted it ("main modified it; feature deleted it").
-    private static func modifyDeleteText(a: Data?, b: Data?, labels: ConflictLabels) -> String {
-        switch (a != nil, b != nil) {
+    private static func modifyDeleteText(hasA: Bool, hasB: Bool, labels: ConflictLabels) -> String {
+        switch (hasA, hasB) {
         case (true, false): "\(labels.a) changed this file; \(labels.b) deleted it. Keep it with \(labels.a)'s changes, or delete it."
         case (false, true): "\(labels.a) deleted this file; \(labels.b) changed it. Keep it with \(labels.b)'s changes, or delete it."
         default: "Both sides deleted or renamed this file."

@@ -1,7 +1,8 @@
 // The conflict editor's Output: the merged file in an editable NSTextView (plain text, fixed lines that never wrap, 18 pt
 // at the default code font size) with a line-number ruler. Unresolved conflicts are tinted magenta, lines taken from A blue and from B gold,
-// typed lines grey. A tick changes only the characters that differ; a typed edit becomes a manual override of the
-// regions it touched in `ThreeWayMerge`, and the text then matches the merge again, so what is saved is what shows.
+// typed lines grey. A tick replaces only the lines of the regions it re-rendered (else only the characters that differ);
+// a typed edit becomes a manual override of the regions it touched in `ThreeWayMerge`, and the text then matches the
+// merge again, so what is saved is what shows.
 import AppKit
 import HistqCore
 import SwiftUI
@@ -95,6 +96,12 @@ final class ConflictOutputController: NSObject, NSTextViewDelegate {
     /// A user edit between `shouldChangeTextIn` and `textDidChange`: the regions it touches and their characters
     /// before it.
     private var pending: (regions: ClosedRange<Int>, span: NSRange, delta: Int)?
+    /// The UTF-16 offset where each line of `merge`'s Output starts, and its end: where a re-rendered region sits in
+    /// the text.
+    private var lineStarts: [Int] = []
+    /// The text is exactly `merge`'s Output (false from a typed edit until the merge is shown again): only then can a
+    /// tick patch the regions it changed.
+    private var textMatchesMerge = false
 
     private static var styles: [CGFloat: [NSAttributedString.Key: Any]] = [:]
 
@@ -153,48 +160,101 @@ final class ConflictOutputController: NSObject, NSTextViewDelegate {
         if resized { resize() }
         show(view.merge)
         UITiming.conflictTickShown()
+        #if DEBUG
+        // DEBUG `-HistqConflictCheck YES`: `conflict-text mismatch <0|1>`, whether the text differs from the merge's Output.
+        if AppState.launchFlag("-HistqConflictCheck") != nil, let storage = textView?.textStorage {
+            RepoMenus.debugLog("conflict-text mismatch \(storage.string == view.merge.outputText ? 0 : 1)")
+        }
+        #endif
     }
 
-    /// Makes the text equal to `merge`'s Output, replacing only the characters between the common start and end (the
-    /// scroll offset and the caret stay where they were), then redraws the tints and the numbers.
+    /// Makes the text equal to `merge`'s Output, replacing only the lines of the regions re-rendered since the merge it
+    /// shows (`patch`), else only the characters between the common start and end (the scroll offset and the caret stay
+    /// where they were), then redraws the tints and the numbers.
     private func show(_ merge: ThreeWayMerge) {
-        self.merge = merge
+        defer { self.merge = merge }
         guard let textView, let storage = textView.textStorage else { return }
-        let new = merge.outputText as NSString
-        let old = storage.string as NSString
-        if !new.isEqual(to: old as String) {
-            let oldLength = old.length
-            let newLength = new.length
-            let shorter = min(oldLength, newLength)
-            var prefix = 0
-            while prefix < shorter, old.character(at: prefix) == new.character(at: prefix) { prefix += 1 }
-            var suffix = 0
-            while suffix < shorter - prefix,
-                  old.character(at: oldLength - 1 - suffix) == new.character(at: newLength - 1 - suffix)
-            {
-                suffix += 1
+        if !patch(to: merge, storage: storage) {
+            let new = merge.outputText as NSString
+            let old = storage.string as NSString
+            if !new.isEqual(to: old as String) {
+                let oldLength = old.length
+                let newLength = new.length
+                let shorter = min(oldLength, newLength)
+                var prefix = 0
+                while prefix < shorter, old.character(at: prefix) == new.character(at: prefix) { prefix += 1 }
+                var suffix = 0
+                while suffix < shorter - prefix,
+                      old.character(at: oldLength - 1 - suffix) == new.character(at: newLength - 1 - suffix)
+                {
+                    suffix += 1
+                }
+                replace(NSRange(location: prefix, length: oldLength - prefix - suffix),
+                        with: new.substring(with: NSRange(location: prefix, length: newLength - prefix - suffix)))
             }
-            let replaced = NSRange(location: prefix, length: oldLength - prefix - suffix)
-            let text = new.substring(with: NSRange(location: prefix, length: newLength - prefix - suffix))
-            let selection = textView.selectedRange()
-            isSyncing = true
-            storage.beginEditing()
-            storage.replaceCharacters(in: replaced, with: NSAttributedString(string: text, attributes: Self.attributes))
-            storage.endEditing()
-            isSyncing = false
-            if selection.location >= NSMaxRange(replaced) {
-                let moved = selection.location + (newLength - oldLength)
-                textView.setSelectedRange(NSRange(location: min(moved, newLength), length: 0))
-            } else if selection.location > replaced.location {
-                textView.setSelectedRange(NSRange(location: min(replaced.location + (text as NSString).length, newLength),
-                                                  length: 0))
-            }
+            var starts = [0]
+            starts.reserveCapacity(merge.outputLines.count + 1)
+            for line in merge.outputLines { starts.append(starts[starts.count - 1] + line.utf16.count) }
+            lineStarts = starts
         }
+        textMatchesMerge = true
         textView.tints = Self.tints(merge)
         textView.needsDisplay = true
         ruler?.tints = textView.tints
         ruler?.lineCount = merge.outputLines.count
         ruler?.needsDisplay = true
+    }
+
+    /// A tick's change: replaces the text of the regions `merge` re-rendered since the shown merge (one range, from the
+    /// first to the last) with their new lines. False (nothing changed) when the text is not the shown merge's Output,
+    /// the merges are not of the same load, or every region changed (`show` then compares the whole text).
+    private func patch(to merge: ThreeWayMerge, storage: NSTextStorage) -> Bool {
+        guard textMatchesMerge, let shown = self.merge, let changed = merge.changedRegions(since: shown),
+              changed.count < merge.regions.count, lineStarts.count == shown.outputLines.count + 1,
+              lineStarts.last == storage.length
+        else { return false }
+        guard !changed.isEmpty else { return true }
+        let first = changed.lowerBound
+        let last = changed.upperBound - 1
+        // The regions before `first` did not change: its Output starts on the same line in both.
+        let oldLines = shown.regions[first].output.lowerBound..<shown.regions[last].output.upperBound
+        let newLines = merge.regions[first].output.lowerBound..<merge.regions[last].output.upperBound
+        let start = lineStarts[oldLines.lowerBound]
+        let end = lineStarts[oldLines.upperBound]
+        var starts: [Int] = []
+        starts.reserveCapacity(newLines.count)
+        var offset = start
+        for line in merge.outputLines[newLines] {
+            starts.append(offset)
+            offset += line.utf16.count
+        }
+        replace(NSRange(location: start, length: end - start), with: merge.outputLines[newLines].joined())
+        let delta = offset - end
+        lineStarts.replaceSubrange(oldLines, with: starts)
+        if delta != 0 {
+            for index in (oldLines.lowerBound + starts.count)..<lineStarts.count { lineStarts[index] += delta }
+        }
+        return true
+    }
+
+    /// Replaces `replaced` with `text` as the controller (not a user edit); a caret after it moves with the text after
+    /// it, a caret inside it goes to its new end.
+    private func replace(_ replaced: NSRange, with text: String) {
+        guard let textView, let storage = textView.textStorage else { return }
+        let length = (text as NSString).length
+        let selection = textView.selectedRange()
+        isSyncing = true
+        storage.beginEditing()
+        storage.replaceCharacters(in: replaced, with: NSAttributedString(string: text, attributes: Self.attributes))
+        storage.endEditing()
+        isSyncing = false
+        let newLength = storage.length
+        if selection.location >= NSMaxRange(replaced) {
+            let moved = selection.location + (length - replaced.length)
+            textView.setSelectedRange(NSRange(location: min(moved, newLength), length: 0))
+        } else if selection.location > replaced.location {
+            textView.setSelectedRange(NSRange(location: min(replaced.location + length, newLength), length: 0))
+        }
     }
 
     /// A new code font size: the whole text, the typing and the ruler's width take it.
@@ -267,7 +327,10 @@ final class ConflictOutputController: NSObject, NSTextViewDelegate {
     }
 
     func textDidChange(_ notification: Notification) {
-        guard !isSyncing, let pending, let textView, let view else { return }
+        guard !isSyncing else { return }
+        // The text now holds the typing: no patch until the merge is shown again.
+        textMatchesMerge = false
+        guard let pending, let textView, let view else { return }
         self.pending = nil
         let text = textView.string as NSString
         let span = NSRange(location: pending.span.location, length: max(0, pending.span.length + pending.delta))

@@ -4549,7 +4549,8 @@ final class RepoSession: Identifiable {
 
     /// The stages of `path` (`ConflictSource.load`), the pane labels of the operation in progress and the short hashes
     /// of the commits A and B come from: HEAD, and the merged, replayed, picked or reverted commit. The merge itself
-    /// is built here too, off the main actor.
+    /// is built here too, off the main actor, unless the load was cancelled. A stage over `fileSizeLimit` is not read
+    /// (`.tooLarge`: the chooser reads the side it keeps).
     @concurrent
     private nonisolated static func readConflict(_ backend: Backend, cwd: URL, path: String, loadID: Int) async throws
         -> ConflictDocument
@@ -4564,11 +4565,13 @@ final class RepoSession: Identifiable {
         case .revert: "REVERT_HEAD"
         case .am, .none: nil
         }
-        async let source = ConflictSource.load(path: path, labels: state.labels, runner: runner, cwd: cwd, env: env)
+        async let source = ConflictSource.load(
+            path: path, labels: state.labels, runner: runner, cwd: cwd, env: env, sizeLimit: fileSizeLimit)
         async let aCommit = shortHash("HEAD", runner: runner, cwd: cwd, env: env)
         async let bCommit = incoming == nil ? nil : shortHash(incoming ?? "", runner: runner, cwd: cwd, env: env)
-        var document = ConflictDocument(loadID: loadID, source: try await source, aCommit: try await aCommit,
-                                        bCommit: try await bCommit)
+        let (loaded, a, b) = try await (source, aCommit, bCommit)
+        try Task.checkCancellation()
+        var document = ConflictDocument(loadID: loadID, source: loaded, aCommit: a, bCommit: b)
         // Suggest Resolution's `.aiignore` check; one that can't be read counts as excluding the file (fail closed).
         do {
             document.isAIIgnored = try AIIgnore.load(worktree: backend.directories.worktree)?.matches(path) == true
@@ -4693,6 +4696,44 @@ final class RepoSession: Identifiable {
     @discardableResult
     func resolveConflict(keeping content: Data?, title: String) -> Task<Bool, Never>? {
         writeConflict(title: title) { .resolveConflict(path: $0, content: content) }
+    }
+
+    /// A too-large conflict's chooser (Take A / Take B, Keep File): reads stage `stage` (2 A, 3 B) of the open file off
+    /// the main actor, then resolves the file with those bytes. A read that fails shows its error in the header card and
+    /// resolves nothing (never a delete: only Delete File passes nil). The task's value says whether the file was
+    /// resolved; nil when nothing started.
+    @discardableResult
+    func resolveConflict(keepingStage stage: Int, title: String) -> Task<Bool, Never>? {
+        guard let target = openFile, target.isConflict, conflictBusy == nil else { return nil }
+        conflictBusy = title
+        conflictError = nil
+        let token = fileToken
+        return Task { [weak self] in
+            guard let self else { return false }
+            let content: Data
+            do {
+                content = try await Self.readStage(backend(), cwd: url, path: target.path, stage: stage)
+            } catch {
+                guard token == fileToken else { return false }
+                conflictBusy = nil
+                conflictError = Self.isCancellation(error) ? nil : Self.message(for: error)
+                return false
+            }
+            // Another file opened meanwhile: these bytes are not its.
+            guard token == fileToken else { return false }
+            conflictBusy = nil
+            guard openFile == target, let write = resolveConflict(keeping: content, title: title) else { return false }
+            return await write.value
+        }
+    }
+
+    /// Stage `stage` of `path` (`ConflictSource.stage`), read off the main actor.
+    @concurrent
+    private nonisolated static func readStage(_ backend: Backend, cwd: URL, path: String, stage: Int) async throws
+        -> Data
+    {
+        let env = try await backend.readEnvironment(cwd: cwd)
+        return try await ConflictSource.stage(stage, path: path, runner: backend.runner, cwd: cwd, env: env)
     }
 
     /// Runs a conflict editor write (`write` of the open path) with `title` as its busy label; a failure shows in the
@@ -5036,7 +5077,10 @@ final class RepoSession: Identifiable {
     /// the named sides of conflict k (1-based) through the hunk checkboxes' path, then presses Save when `save` is
     /// listed (with conflicts left, the save prompt stays open). `save-output` / `save-chunks` press Save, then the
     /// prompt's Save Output / Create Conflict Chunks (a plain save when every conflict is resolved); `reset` presses
-    /// Output's Reset. `keep` or `delete` presses the modify/delete chooser's Keep File or Delete File instead. A short
+    /// Output's Reset. `keep` or `delete` presses the modify/delete chooser's Keep File or Delete File instead (also on a
+    /// too-large one); `keep-a` / `keep-b` press a too-large conflict's Take A / Take B, `keep-stage=<n>` reads stage n
+    /// as they do (a missing stage: a failed read); these log `ok resolve <item>` or `fail resolve <item>: <error>`. A
+    /// too-large conflict logs `resolve state: too-large size=<n> stages=<list>`. A short
     /// wait lets the editor show first. The outcome goes to `operations.txt` (`resolve <step>: …`). Each tick waits for
     /// Output to show it (`conflict-tick`, up to 2 s), so every tick gets its own line. `repeat=<n>` (timing of a tick)
     /// ticks then unticks side A of conflict 1 n times, each waited for in the same way: 2n `conflict-tick` lines.
@@ -5078,6 +5122,22 @@ final class RepoSession: Identifiable {
                         }
                     }
                     continue
+                }
+                if case .tooLarge(let size, let stages)? = conflict.value?.source.content {
+                    RepoMenus.debugLog("resolve state: too-large size=\(size) stages="
+                        + stages.sorted().map(String.init).joined(separator: ","))
+                    let stage: Int? = switch item {
+                    case "keep-a": 2
+                    case "keep-b": 3
+                    case "keep": stages.contains(2) ? 2 : 3
+                    default: item.hasPrefix("keep-stage=") ? Int(item.dropFirst("keep-stage=".count)) : nil
+                    }
+                    let task: Task<Bool, Never>? = if let stage { resolveConflict(keepingStage: stage, title: "Keeping…") }
+                        else if item == "delete" { resolveConflict(keeping: nil, title: "Deleting…") } else { nil }
+                    guard let task else { return RepoMenus.debugLog("fail resolve \(item): nothing started") }
+                    let ok = await task.value
+                    return RepoMenus.debugLog(
+                        ok ? "ok resolve \(item)" : "fail resolve \(item): \(conflictError ?? "not resolved")")
                 }
                 if item == "keep" || item == "delete" {
                     guard case .modifyDelete(_, let a, let b)? = conflict.value?.source.content else {
@@ -6831,6 +6891,8 @@ final class RepoSession: Identifiable {
             "This file's contents are not downloaded yet (a partial clone): fetch to see them."
         case ConflictSourceError.notConflicted:
             "This file has no conflict left."
+        case ConflictSourceError.unreadableSize:
+            "git did not tell the size of this file's versions."
         case let error as UndoError:
             error.message
         case let error as RebaseTodoError:
