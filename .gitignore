@@ -38,3 +38,7 @@ Config/Secrets.xcconfig
 
 # Rewritten by xcodebuild with the app's pins; Package.swift already pins every dependency by revision.
 Packages/HistqCore/Package.resolved
+
+windows/**/bin/
+windows/**/obj/
+/docs
