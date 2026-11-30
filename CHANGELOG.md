@@ -4,9 +4,17 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-11-30
+
 ### Added
 - A footer under the graph holds the hidden-branches chip and an author filter: pick an author (or right-click a commit › Filter by This Author, or the command palette's Filter by Author…) to dim every other author's commits and fade the branches without theirs; the picker searches names and emails.
 - Rest the pointer on a line in the graph and it thickens: click it to show only that branch's line, with its commits and badges, and fade the rest; click it again (or press Esc) to bring the rest back.
+- The AI chat can change Histq's settings: it proposes the change as an Apply card in the chat, and a setting it cannot change for you shows an Open in Settings button that jumps to its row and flashes it.
+- Install and update with Homebrew: `brew install --cask coprimal/tap/histq`.
+
+### Changed
+- The reword row's Improve button floats in the editor's top-right corner of the interactive rebase.
+- The AI chat's settings list opens faster: its rows are kept until a preference changes.
 
 ## [0.7.0] - 2026-11-29
 
