@@ -4,6 +4,11 @@ The native Windows port of Histq: C# on .NET 10 with WinUI 3 (Windows App SDK), 
 
 Histq drives the user's installed Git for Windows (no bundled git).
 
+## Status
+
+- M0 (foundation and spike), M1 (window shell, tabs, sessions, workspaces) and M2 (commit graph, sidebar, search) are done.
+- M3 (diff and staging, port baseline `fa39b0c`): the commit detail panel and file list, compare and multiple selection, the diff view on a Win2D table with find in file, image diffs and notices, the write path (stage, unstage, discard, ignore, commit, amend), hunk and line actions (stage, unstage, discard, revert into the working tree) and editing HEAD's message in place are in. Its exit run in the VM: one line staged on an LF file and on a CRLF file (`-HistqStageLineProbe` plus a real click on fx-wip), HEAD's subject edited with the body kept byte for byte, the image diffs and the binary notice, and the 5k-line diff scroll (`-HistqDiffScrollProbe` on fx-diff).
+
 ## Layout
 
 | Path | What |
@@ -72,15 +77,19 @@ The QA flags exist only in QA builds (`HISTQ_QA`: Debug, or `-p:HistqQa=true`); 
 | `-HistqOpen <dir>` | Opens the folder in a tab of the front window. |
 | `-HistqOpenWorkspace <file>`, `-HistqSaveWorkspace <file>` | Opens a workspace; saves one and exits (`workspace.json`). |
 | `-HistqTabPosition left\|top`, `-HistqMoveTab`, `-HistqSelect`, `-HistqTabWalk`, `-HistqTabClickProbe` | Tab position and the tab probes. |
-| `-HistqRowClickProbe auto\|<rows>\|sidebar\|sidebar:<refs>` | Graph or sidebar row clicks, frames to highlight (`rowclick.json`). |
-| `-HistqFind "<query>[;next\|prev…]"` | Opens the graph search with the query once the log is complete. |
+| `-HistqRowClickProbe auto\|<rows>\|sidebar\|sidebar:<refs>\|files` | Graph or sidebar row clicks, frames to highlight; `files`: the selected commit's file clicks, to the diff shown (`rowclick.json`). |
+| `-HistqFind "<query>[;next\|prev…]"` | Opens the graph search with the query once the log is complete; with `-HistqOpenFile`, the open file's find in file. |
 | `-HistqShowHidden YES` | The Local, Remote and Tags cards list their hidden rows. |
 | `-HistqLoadProbe YES` | Launch to first rows and to the complete log drawn, in ms (`load.json`). |
 | `-HistqRowsProbe <n>\|auto` | The first n (50) commits: hash, parents, full ref names (`rows.json`). |
 | `-HistqScrollProbe <seconds>` | On a repo tab: the spike's scroll probe on its graph (`scroll.json`); with `-HistqSpikeLog <dump>`: the phase 5 spike (`spike.json`). |
 | `-HistqWatchProbe YES` | The app makes an empty commit in the repo; ms until its row is drawn (`watch.json`). |
+| `-HistqOpenFile <rev>:<path>` | Selects the commit (`HEAD`, a branch, a tag, a hash prefix) and opens the file's diff, as clicks do. Alone, the app stays up. |
+| `-HistqDiffScrollProbe <seconds>` | With `-HistqOpenFile`: the scroll probe on the open file's lines (`diffscroll.json`). |
+| `-HistqStageFileProbe <path>` | A write: stages the WIP file through its Stage File button; frames until the row moved, ms to the write's end and to the refreshed status (`stagefile.json`). |
+| `-HistqStageLineProbe <path>:<line>` | A write: opens the WIP file's unstaged diff, selects the added line with that new-file number and presses its hunk's Stage button; ms to the write's end and to the diff read again, and what `git diff --cached` holds (`stageline.json`). |
 
-`scripts/qa-data.sh` (on the Mac): `fixtures [out]` zips the graph and 200k-commit fixtures (`fx-graph.zip`, `fx-big-200k.zip`, to unzip into `C:\HistqQA\fx`); `check-rows <fixture> <rows.json>` compares `rows.json` with `git log` of the same fixture; `check-scroll <scroll.json>` checks the frame-time thresholds (median 17.5, p95 33.4, max 100 ms); `dump` and `check` are the phase 5 spike's.
+`scripts/qa-data.sh` (on the Mac): `fixtures [out]` zips the graph and 200k-commit fixtures (`fx-graph.zip`, `fx-big-200k.zip`), the 5k-line diff (`fx-diff.zip`), the image diffs (`fx-images.zip`) and the write checks' repo (`fx-wip.zip`: core.autocrlf=true and an identity in its own config, HEAD with a multi-line body holding U+202E, an LF and a CRLF file with two unstaged changed lines each, staged and untracked files), all to unzip into `C:\HistqQA\fx`; run write checks only in a fresh copy. `check-rows <fixture> <rows.json>` compares `rows.json` with `git log` of the same fixture; `check-scroll <scroll.json|diffscroll.json>` checks the frame-time thresholds (median 17.5, p95 33.4, max 100 ms); `dump` and `check` are the phase 5 spike's.
 
 The VM (Windows VM 2) runs only CI artifacts: `gh run download <run> -n Histq-win-arm64`, add `scripts/vm-install.ps1`, zip the folder, copy it into the VM's `Downloads` (`VMPalMachine --cli cp`), then `Expand-Archive` and `vm-install.ps1 -Folder <folder> -AppArgs '-HistqStateDir','C:\HistqQA\state\<check>',… -Wait` (`-Launch` alone starts it without arguments). Never build, clone or install toolchains in the VM. Keep fixtures and states in `C:\HistqQA`, unzip a fresh fixture before each check, and look for `<stateDir>\Logs\crash.log` after each run (a recovered or fatal exception is written there in every build).
 

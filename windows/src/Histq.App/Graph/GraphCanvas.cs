@@ -1,10 +1,12 @@
 using System.Diagnostics;
 using System.Numerics;
+using Histq.App.Support;
 using Histq.Core;
 using Microsoft.Graphics.Canvas;
 using Microsoft.Graphics.Canvas.UI;
 using Microsoft.Graphics.Canvas.UI.Xaml;
 using Microsoft.UI;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
@@ -44,14 +46,15 @@ internal abstract class GraphRowSource
     /// <summary>The row's commit (its node's avatar); null for a synthetic row, or a source without commits.</summary>
     public virtual Commit? CommitOf(long row) => null;
 
-    /// <summary>Another worktree's row: its band, node and text are faded.</summary>
+    /// <summary>Another worktree's row, or a row of a branch the graph search did not match: its band, node, badges
+    /// and text are faded.</summary>
     public virtual bool IsFaded(long row) => false;
 
     /// <summary>A row the graph search does not match while it has matches: its text is dimmed.</summary>
     public virtual bool IsDimmed(long row) => false;
 
     /// <summary>The lines leaving the commit of index <paramref name="owner"/> (<see cref="GraphSegment.Owner"/>) are
-    /// another worktree's: drawn faded.</summary>
+    /// another worktree's, or of a branch the graph search did not match: drawn faded.</summary>
     public virtual bool IsSegmentFaded(int owner) => false;
 }
 
@@ -77,7 +80,7 @@ internal sealed class GraphListSource(IReadOnlyList<GraphRow> rows, IReadOnlyLis
 
 /// <summary>
 /// The commit graph, virtualized: a viewport-sized Win2D canvas (never one as tall as the data) that draws only the
-/// visible rows, and its own vertical scroll bar over their right edge (<see cref="GraphScrollBar"/>). The scroll
+/// visible rows, and its own vertical scroll bar over their right edge (<see cref="OverlayScrollBar"/>). The scroll
 /// offset is a row index and a pixel offset inside that row, so a million rows times the row height never goes through
 /// a float; every drawing coordinate is relative to the viewport.
 /// <para>
@@ -91,10 +94,24 @@ internal sealed class GraphListSource(IReadOnlyList<GraphRow> rows, IReadOnlyLis
 /// drawn with shared text formats, so no per-row text object is made while scrolling.
 /// </para>
 /// <para>
+/// Several rows can be selected (GraphView.swift's table allows a multiple selection): a Ctrl press toggles a row, a
+/// Shift press (or Shift+Up/Down) selects the rows from the anchor (the last row pressed without Shift) to it, Ctrl+Shift
+/// adds them; at most <see cref="MaxSelectedRows"/>, from the anchor on. A right press on a selected row keeps the
+/// selection (its menu is for them); a touch or pen long-press opens the menu of the row under it. The draw loop paints
+/// every selected row (a set lookup per row, nothing allocated).
+/// </para>
+/// <para>
 /// The scroll bar is drawn in the same Draw pass, so a scroll step changes no XAML element (updating a XAML ScrollBar
 /// on every step made the framework induce blocking gen-2 GCs). Its thumb shows while scrolling and while the pointer
-/// is over the right <see cref="GraphScrollBar.ZoneWidth"/> epx, and fades out about a second after the last scroll; a
-/// press on the thumb drags it, a press above or below it pages by one viewport, and no press there selects a row.
+/// is over the right <see cref="OverlayScrollBar.ZoneWidth"/> epx, and fades out about a second after the last scroll;
+/// a press on the thumb drags it, a press above or below it pages by one viewport, and no press there selects a row
+/// (unless every row fits: then the strip is the rows'). The canvas maps the bar's fraction to and from its (row,
+/// pixel) offset.
+/// </para>
+/// <para>
+/// Unloaded, it drops its Win2D resources (the renderers' formats and geometries, the avatars' drawings), stops the
+/// thumb's timer, ends a thumb drag and detaches from its CanvasControl; loaded again, it takes them back and redraws.
+/// <see cref="Release"/> does the same for good.
 /// </para>
 /// </summary>
 public sealed partial class GraphCanvas : UserControl
@@ -105,24 +122,30 @@ public sealed partial class GraphCanvas : UserControl
     /// <summary>Between the graph column and the subject, and after the subject.</summary>
     private const float TextGap = 8;
 
-    /// <summary>The scroll bar's thumb stays fully shown this long after the last scroll, then fades out.</summary>
-    private static readonly TimeSpan ThumbHold = TimeSpan.FromSeconds(1);
-
-    private static readonly TimeSpan ThumbFade = TimeSpan.FromMilliseconds(250);
-
-    /// <summary>The fade's redraw interval (only while it fades).</summary>
-    private static readonly TimeSpan ThumbFadeFrame = TimeSpan.FromMilliseconds(16);
-
-    private readonly GraphRowRenderer _renderer = new(GraphMetrics.Regular);
-    private readonly RefBadgeRenderer _badges = new();
+    /// <summary>The most rows a Shift press selects (the rest of the range from the anchor is left out): the selection
+    /// is mapped to rows again on every reload, on the UI thread.</summary>
+    internal const int MaxSelectedRows = 10_000;
 
     private static readonly GraphListSource Empty = new([], []);
     private readonly CanvasControl _canvas;
+    private readonly OverlayScrollBar _scrollBar;
 
-    /// <summary>Redraws the thumb's fade; one-shot, armed again from its own tick, never per scroll step.</summary>
-    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _fadeTimer;
+    /// <summary>The row height, band and lane sizes and lane colors; the renderer draws with them.</summary>
+    private GraphMetrics _metrics = GraphMetrics.Regular;
+
+    // Made again after an unload disposed them (_disposedRenderers), before the next draw.
+    private GraphRowRenderer _renderer = new(GraphMetrics.Regular);
+    private RefBadgeRenderer _badges = new();
+    private bool _disposedRenderers;
+
+    /// <summary>The CanvasControl's Draw and CreateResources are handled (not while unloaded).</summary>
+    private bool _attached;
+
+    /// <summary><see cref="Release"/> was called: nothing is taken back.</summary>
+    private bool _released;
 
     private GraphRowSource _source = Empty;
+    private IReadOnlySet<string> _litBranches = System.Collections.Frozen.FrozenSet<string>.Empty;
     private long _count;
     private GraphColumnLayout? _columns;
     private int _logLanes;
@@ -134,47 +157,32 @@ public sealed partial class GraphCanvas : UserControl
     /// <summary>The most lanes a drawn row has used since the rows were set: the column only widens while scrolling.</summary>
     private int _columnLanes = 1;
 
-    /// <summary>The last scroll, or the end of the last hover or drag (a Stopwatch timestamp); 0 = never.</summary>
-    private long _thumbActivity;
+    /// <summary>Every selected row while more than one is (<see cref="SelectedRow"/> among them); empty for one or none.</summary>
+    private readonly HashSet<long> _selectedRows = [];
 
-    /// <summary>The fade timer is armed (kept here so a scroll step reads no WinRT property).</summary>
-    private bool _fadeTimerArmed;
-
-    /// <summary>The pointer is over the scroll bar's zone.</summary>
-    private bool _thumbHover;
-
-    /// <summary>The thumb is dragged: the pointer is captured.</summary>
-    private bool _thumbDrag;
-
-    /// <summary>While dragging: the pointer's Y less the thumb's top at the press.</summary>
-    private double _thumbGrab;
+    /// <summary>Where a Shift press or Shift+Up/Down selects from: the last row pressed without Shift; -1 for none.</summary>
+    private long _anchor = -1;
 
     public GraphCanvas()
     {
         IsTabStop = true;
 
         _canvas = new CanvasControl();
-        _canvas.Draw += OnDraw;
-        _canvas.CreateResources += OnCreateResources;
         _canvas.SizeChanged += (_, _) => OnViewportChanged();
-
-        _fadeTimer = DispatcherQueue.CreateTimer();
-        _fadeTimer.IsRepeating = false;
-        _fadeTimer.Tick += OnFadeTick;
+        _scrollBar = new OverlayScrollBar(DispatcherQueue, _canvas.Invalidate);
+        Attach();
 
         // A background, even transparent, makes the whole area hit-testable.
         var root = new Grid { Background = new SolidColorBrush(Colors.Transparent) };
         root.Children.Add(_canvas);
         Content = root;
 
+        Loaded += (_, _) => Attach();
         Unloaded += (_, _) =>
         {
-            // Hidden until the next scroll or hover: no timer runs while unloaded.
-            _fadeTimer.Stop();
-            _fadeTimerArmed = false;
-            _thumbActivity = 0;
-            _thumbHover = false;
-            ReleaseDeviceResources();
+            // A quick remove and add can deliver this Unloaded after the new Loaded: the canvas stays as it is.
+            if (!IsLoaded)
+                Detach();
         };
     }
 
@@ -184,26 +192,33 @@ public sealed partial class GraphCanvas : UserControl
     /// <summary>The user selected a row (a press, Up or Down, UI Automation), already drawn selected; -1 for none.</summary>
     internal event Action<long>? RowSelected;
 
-    /// <summary>A right-button release over a row (its press selected it): the row and where, in the canvas, its menu
-    /// opens.</summary>
+    /// <summary>The user changed a selection of several rows (a Ctrl or Shift press, Shift+Up/Down), already drawn:
+    /// <see cref="SelectedRows"/> holds them, <see cref="SelectedRow"/> the last one pressed.</summary>
+    internal event Action? RowsSelected;
+
+    /// <summary>A right-button release over a row (its press selected it, or kept the selection it is in) or a touch or
+    /// pen long-press on one: the row and where, in the canvas, its menu opens.</summary>
     internal event Action<long, Windows.Foundation.Point>? RowContextRequested;
 
     /// <summary>The row a right press in the rows selected; -1 when the last press was another (its release opens no
     /// menu unless it is on that row).</summary>
     private long _rightPressRow = -1;
 
-    public double RowHeight => _renderer.Metrics.RowHeight;
+    public double RowHeight => _metrics.RowHeight;
 
     /// <summary>The row height, band and lane sizes and lane colors; a change keeps the top row and redraws.</summary>
     internal GraphMetrics Metrics
     {
-        get => _renderer.Metrics;
+        get => _metrics;
         set
         {
-            if (value == _renderer.Metrics)
+            if (value == _metrics)
                 return;
             double fraction = _pixelInRow / RowHeight;
-            _renderer.SetMetrics(value);
+            _metrics = value;
+            // A disposed renderer is made again with the new metrics before the next draw.
+            if (!_disposedRenderers)
+                _renderer.SetMetrics(value);
             _pixelInRow = 0;
             SetOffset(_firstRow, fraction * RowHeight);
             _canvas.Invalidate();
@@ -219,6 +234,20 @@ public sealed partial class GraphCanvas : UserControl
             if (Equals(value, _columns))
                 return;
             _columns = value;
+            _canvas.Invalidate();
+        }
+    }
+
+    /// <summary>The branches (<see cref="RefBadge.Name"/>) that hold the selected commit (<see cref="GraphView"/>):
+    /// their badges are drawn as bright as the checked-out branch's. A new set redraws.</summary>
+    internal IReadOnlySet<string> LitBranches
+    {
+        get => _litBranches;
+        set
+        {
+            if (ReferenceEquals(value, _litBranches))
+                return;
+            _litBranches = value;
             _canvas.Invalidate();
         }
     }
@@ -258,8 +287,14 @@ public sealed partial class GraphCanvas : UserControl
     internal int QaAutomationRowPeersCreated { get; set; }
 #endif
 
-    /// <summary>The selected row, -1 for none.</summary>
+    /// <summary>The selected row (of several, the last one pressed), -1 for none.</summary>
     public long SelectedRow { get; private set; } = -1;
+
+    /// <summary>Every selected row while more than one is, in no order; empty for one or none.</summary>
+    internal IReadOnlyCollection<long> SelectedRows => _selectedRows;
+
+    /// <summary><paramref name="row"/> is selected (alone or among several). Allocates nothing (the draw loop asks).</summary>
+    internal bool IsRowSelected(long row) => row == SelectedRow || (_selectedRows.Count > 0 && _selectedRows.Contains(row));
 
     /// <summary>The top row of the viewport (maybe partly scrolled off).</summary>
     public long FirstRow => _firstRow;
@@ -337,6 +372,16 @@ public sealed partial class GraphCanvas : UserControl
         _count = source.Count;
         if (SelectedRow >= _count)
             SelectedRow = -1;
+        if (_selectedRows.Count > 0)
+        {
+            long count = _count;
+            _selectedRows.RemoveWhere(row => row >= count);
+            if (_selectedRows.Count < 2 || SelectedRow < 0)
+                _selectedRows.Clear();
+        }
+
+        if (_anchor >= _count)
+            _anchor = -1;
         SetOffset(_firstRow, _pixelInRow);
         _canvas.Invalidate();
     }
@@ -348,13 +393,62 @@ public sealed partial class GraphCanvas : UserControl
     /// </summary>
     internal void Release()
     {
-        _fadeTimer.Stop();
-        _fadeTimerArmed = false;
+        _released = true;
+        Detach();
         _source = Empty;
         _count = 0;
-        _badges.Dispose();
         SelectedRow = -1;
+        _selectedRows.Clear();
+        _anchor = -1;
         _canvas.RemoveFromVisualTree();
+    }
+
+    /// <summary>Loaded (and at construction): handles the CanvasControl's events again, runs the thumb's timer and
+    /// redraws; the renderers come back on the next draw. Not after <see cref="Release"/>. Idempotent.</summary>
+    private void Attach()
+    {
+        if (_released || _attached)
+            return;
+        _attached = true;
+        _canvas.Draw += OnDraw;
+        _canvas.CreateResources += OnCreateResources;
+        _scrollBar.Attach();
+        _canvas.Invalidate();
+    }
+
+    /// <summary>
+    /// Unloaded or released: stops the thumb's timer and ends a drag or hover (the thumb is hidden until the next scroll
+    /// or hover), forgets a right press, detaches from the CanvasControl (whose device would otherwise keep this control
+    /// alive) and disposes the renderers and the avatars' drawings. Idempotent.
+    /// </summary>
+    private void Detach()
+    {
+        _scrollBar.Detach();
+        _rightPressRow = -1;
+        if (_attached)
+        {
+            _attached = false;
+            _canvas.Draw -= OnDraw;
+            _canvas.CreateResources -= OnCreateResources;
+        }
+
+        Avatars?.Reset();
+        if (!_disposedRenderers)
+        {
+            _disposedRenderers = true;
+            _renderer.Dispose();
+            _badges.Dispose();
+        }
+    }
+
+    /// <summary>The renderers an unload disposed, made again (before a draw).</summary>
+    private void EnsureRenderers()
+    {
+        if (!_disposedRenderers)
+            return;
+        _disposedRenderers = false;
+        _renderer = new GraphRowRenderer(_metrics);
+        _badges = new RefBadgeRenderer();
     }
 
     /// <summary>Scrolls <paramref name="row"/> to the top of the viewport, or as near as the end allows.</summary>
@@ -435,24 +529,152 @@ public sealed partial class GraphCanvas : UserControl
     /// </summary>
     public double TopOfRow(long row) => (row - _firstRow) * RowHeight - _pixelInRow;
 
-    /// <summary>Selects <paramref name="row"/> (-1 for none) and redraws in the same frame.</summary>
+    /// <summary>Selects <paramref name="row"/> alone (-1 for none) and redraws in the same frame.</summary>
     public void Select(long row)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(row, -1);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(row, Math.Max(_count, 0));
-        if (row == SelectedRow)
+        _anchor = row;
+        if (row == SelectedRow && _selectedRows.Count == 0)
             return;
+        _selectedRows.Clear();
         SelectedRow = row;
         _canvas.Invalidate();
     }
 
+    /// <summary>Where a Shift press selects from (the last row pressed without Shift); -1 for none.</summary>
+    internal long AnchorRow => _anchor;
+
+    /// <summary>Moves the anchor to <paramref name="row"/> (-1, or a row outside the log: none), as the graph maps it
+    /// to the rows of new data. Raises nothing. UI thread.</summary>
+    internal void SetAnchor(long row) => _anchor = row >= 0 && row < _count ? row : -1;
+
+    /// <summary>
+    /// Selects <paramref name="rows"/> (the rows outside the log left out), <paramref name="primary"/> the last one
+    /// pressed; one row or none is a plain <see cref="Select"/>. The anchor stays (<see cref="SetAnchor"/> moves it).
+    /// Raises nothing (the graph keeps its selection across a reload). UI thread.
+    /// </summary>
+    internal void SelectRows(long primary, IEnumerable<long> rows)
+    {
+        _selectedRows.Clear();
+        foreach (long row in rows)
+        {
+            if (row >= 0 && row < _count)
+                _selectedRows.Add(row);
+        }
+
+        if (_selectedRows.Count < 2 || !_selectedRows.Contains(primary))
+        {
+            long single = _selectedRows.Contains(primary) ? primary : _selectedRows.Count > 0 ? _selectedRows.Min() : -1;
+            long anchor = _anchor;
+            _selectedRows.Clear();
+            Select(single);
+            _anchor = anchor;
+            _canvas.Invalidate();
+            return;
+        }
+
+        SelectedRow = primary;
+        _canvas.Invalidate();
+    }
+
     /// <summary>A left press on the rows (not the scroll bar) at <paramref name="row"/> (-1: none under the pointer):
-    /// the graph takes the focus and the row is selected, drawn in the same frame.</summary>
-    internal void PressRow(long row)
+    /// the graph takes the focus and the row is selected, drawn in the same frame; with Ctrl it is toggled in the
+    /// selection, with Shift the rows from the anchor to it are selected (Ctrl+Shift: added).</summary>
+    internal void PressRow(long row, VirtualKeyModifiers modifiers = VirtualKeyModifiers.None)
     {
         Focus(FocusState.Pointer);
-        if (row >= 0)
+        if (row < 0)
+            return;
+        bool control = modifiers.HasFlag(VirtualKeyModifiers.Control);
+        if (modifiers.HasFlag(VirtualKeyModifiers.Shift) && _anchor >= 0 && _anchor < _count)
+            SelectRange(row, add: control);
+        else if (control)
+            ToggleRow(row);
+        else
             SelectByUser(row);
+    }
+
+    /// <summary>A Ctrl press: <paramref name="row"/> joins the selection (the last one pressed), or leaves it; the only
+    /// selected row stays selected. The anchor moves to it.</summary>
+    private void ToggleRow(long row)
+    {
+        if (SelectedRow < 0)
+        {
+            SelectByUser(row);
+            return;
+        }
+
+        _anchor = row;
+        if (_selectedRows.Count == 0)
+        {
+            if (row == SelectedRow)
+                return;
+            _selectedRows.Add(SelectedRow);
+            _selectedRows.Add(row);
+            SelectedRow = row;
+        }
+        else if (_selectedRows.Remove(row))
+        {
+            if (row == SelectedRow)
+                SelectedRow = _selectedRows.Min();
+            if (_selectedRows.Count == 1)
+            {
+                // One row left: a plain selection of it.
+                _selectedRows.Clear();
+                _canvas.Invalidate();
+                RowSelected?.Invoke(SelectedRow);
+                return;
+            }
+        }
+        else if (_selectedRows.Count < MaxSelectedRows)
+        {
+            _selectedRows.Add(row);
+            SelectedRow = row;
+        }
+
+        _canvas.Invalidate();
+        RowsSelected?.Invoke();
+    }
+
+    /// <summary>A Shift press or Shift+Up/Down: the rows from the anchor to <paramref name="row"/> (at most
+    /// <see cref="MaxSelectedRows"/> from the anchor on), added to the selection with <paramref name="add"/> (Ctrl);
+    /// <paramref name="row"/> becomes the last one pressed, the anchor stays.</summary>
+    private void SelectRange(long row, bool add)
+    {
+        long step = row >= _anchor ? 1 : -1;
+        long end = Math.Abs(row - _anchor) >= MaxSelectedRows ? _anchor + step * (MaxSelectedRows - 1) : row;
+        bool hadSeveral = _selectedRows.Count > 0;
+        if (!add)
+            _selectedRows.Clear();
+        else if (_selectedRows.Count == 0 && SelectedRow >= 0)
+            _selectedRows.Add(SelectedRow);
+        long last = _anchor;
+        for (long r = _anchor; ; r += step)
+        {
+            if (_selectedRows.Count >= MaxSelectedRows && !_selectedRows.Contains(r))
+                break;
+            _selectedRows.Add(r);
+            last = r;
+            if (r == end)
+                break;
+        }
+
+        if (_selectedRows.Count < 2)
+        {
+            // One row: a plain selection of it (also when it was the selected one among several).
+            _selectedRows.Clear();
+            bool changed = hadSeveral || last != SelectedRow;
+            SelectedRow = last;
+            _canvas.Invalidate();
+            if (changed)
+                RowSelected?.Invoke(last);
+            return;
+        }
+
+        SelectedRow = last;
+        _canvas.Invalidate();
+        RowsSelected?.Invoke();
     }
 
     /// <summary>Draws again (what the source tells changed, e.g. the search's dimming).</summary>
@@ -473,12 +695,18 @@ public sealed partial class GraphCanvas : UserControl
         ScrollByPixels(top + RowHeight / 2 - visible / 2);
     }
 
-    /// <summary>Selects <paramref name="row"/> as the user did (<see cref="RowSelected"/>).</summary>
+    /// <summary>Selects <paramref name="row"/> alone as the user did (<see cref="RowSelected"/>).</summary>
     internal void SelectByUser(long row)
     {
-        // The selected row again (a click on it): nothing changes, as on the Mac.
-        if (row < -1 || row >= _count || row == SelectedRow)
+        // The selected row again (a click on it): nothing changes, as on the Mac; one of several selects it alone.
+        if (row < -1 || row >= _count)
             return;
+        if (row == SelectedRow && _selectedRows.Count == 0)
+        {
+            _anchor = row;
+            return;
+        }
+
         Select(row);
         RowSelected?.Invoke(row);
     }
@@ -502,40 +730,85 @@ public sealed partial class GraphCanvas : UserControl
             return;
         }
 
-        if (InScrollBarZone(position.X, position.Y))
+        OverlayScrollState bar = ScrollState();
+        if (OverlayScrollBar.Contains(bar, position.X, position.Y))
         {
             if (point.Properties.IsLeftButtonPressed)
-                PressScrollBar(position.Y, e.Pointer);
+                PressScrollBar(bar, position.Y, e.Pointer);
             e.Handled = true;
             return;
         }
 
         long row = HitTest(position.Y);
         if (point.Properties.IsRightButtonPressed)
+        {
             _rightPressRow = row;
-        PressRow(row);
+            // A right press on a selected row keeps the selection: its menu is for the selected rows (Compare).
+            if (row >= 0 && IsRowSelected(row))
+            {
+                Focus(FocusState.Pointer);
+                e.Handled = true;
+                return;
+            }
+
+            PressRow(row);
+        }
+        else
+        {
+            PressRow(row, e.KeyModifiers);
+        }
+
+        e.Handled = true;
+    }
+
+    /// <summary>
+    /// A touch or pen long-press on a row (follow-up #27): the row under it is hit-tested (selected when it is not
+    /// already) and its menu opens there, as a right click's does. A mouse never raises it; the long-press's
+    /// ContextRequested (which carries a position) is left to this, so one menu opens.
+    /// </summary>
+    protected override void OnHolding(HoldingRoutedEventArgs e)
+    {
+        if (e.HoldingState != HoldingState.Started || e.PointerDeviceType == PointerDeviceType.Mouse)
+        {
+            base.OnHolding(e);
+            return;
+        }
+
+        var position = e.GetPosition(_canvas);
+        long row = position.X >= 0 && position.X < _canvas.ActualWidth && !InScrollBarZone(position.X, position.Y)
+            ? HitTest(position.Y)
+            : -1;
+        if (row < 0)
+        {
+            base.OnHolding(e);
+            return;
+        }
+
+        if (!IsRowSelected(row))
+            SelectByUser(row);
+        RowContextRequested?.Invoke(row, position);
         e.Handled = true;
     }
 
     protected override void OnPointerMoved(PointerRoutedEventArgs e)
     {
         var position = e.GetCurrentPoint(_canvas).Position;
-        if (_thumbDrag)
+        if (_scrollBar.IsDragging)
         {
-            (_, double length, double track) = Thumb();
-            ScrollToFraction(GraphScrollBar.FractionAt(position.Y - _thumbGrab, track, length));
+            // NaN (the thumb cannot travel, e.g. the viewport shrank) scrolls nowhere.
+            ScrollToFraction(_scrollBar.DragFraction(ScrollState(), position.Y));
             e.Handled = true;
             return;
         }
 
-        SetThumbHover(InScrollBarZone(position.X, position.Y));
+        _scrollBar.SetHover(InScrollBarZone(position.X, position.Y));
         base.OnPointerMoved(e);
     }
 
     protected override void OnPointerReleased(PointerRoutedEventArgs e)
     {
         var released = e.GetCurrentPoint(_canvas);
-        if (!_thumbDrag && released.Properties.PointerUpdateKind == Microsoft.UI.Input.PointerUpdateKind.RightButtonReleased)
+        if (!_scrollBar.IsDragging && released.Properties.PointerUpdateKind == Microsoft.UI.Input.PointerUpdateKind.RightButtonReleased)
         {
             // Only on the row the right press selected: never another row the pointer moved to, nor after a press
             // outside the rows.
@@ -551,30 +824,34 @@ public sealed partial class GraphCanvas : UserControl
             }
         }
 
-        if (!_thumbDrag)
+        if (!_scrollBar.IsDragging)
         {
             base.OnPointerReleased(e);
             return;
         }
 
-        EndThumbDrag();
+        _scrollBar.EndDrag();
         ReleasePointerCapture(e.Pointer);
         var position = e.GetCurrentPoint(_canvas).Position;
-        SetThumbHover(InScrollBarZone(position.X, position.Y));
+        _scrollBar.SetHover(InScrollBarZone(position.X, position.Y));
         e.Handled = true;
     }
 
     protected override void OnPointerCaptureLost(PointerRoutedEventArgs e)
     {
-        if (_thumbDrag)
-            EndThumbDrag();
+        // A right press released elsewhere opens no menu later.
+        _rightPressRow = -1;
+        if (_scrollBar.IsDragging)
+            _scrollBar.EndDrag();
         base.OnPointerCaptureLost(e);
     }
 
     protected override void OnPointerExited(PointerRoutedEventArgs e)
     {
-        if (!_thumbDrag)
-            SetThumbHover(false);
+        // A right press released outside the canvas opens no menu on a later right click.
+        _rightPressRow = -1;
+        if (!_scrollBar.IsDragging)
+            _scrollBar.SetHover(false);
         base.OnPointerExited(e);
     }
 
@@ -594,13 +871,15 @@ public sealed partial class GraphCanvas : UserControl
     protected override void OnKeyDown(KeyRoutedEventArgs e)
     {
         double page = Math.Max(RowHeight, ViewportHeight - RowHeight);
+        bool shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift)
+            .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         switch (e.Key)
         {
             case VirtualKey.Up:
-                MoveSelection(-1);
+                MoveSelection(-1, shift);
                 break;
             case VirtualKey.Down:
-                MoveSelection(1);
+                MoveSelection(1, shift);
                 break;
             case VirtualKey.PageUp:
                 ScrollByPixels(-page);
@@ -624,18 +903,26 @@ public sealed partial class GraphCanvas : UserControl
 
     /// <summary>
     /// Up or Down: selects the row above or below the selected one (with none, the top row on screen) and scrolls it
-    /// into view.
+    /// into view; with <paramref name="extend"/> (Shift) the rows from the anchor to it.
     /// </summary>
-    private void MoveSelection(int direction)
+    private void MoveSelection(int direction, bool extend = false)
     {
         if (_count == 0)
             return;
         long row = SelectedRow < 0
             ? Math.Max(0, TopOfRow(_firstRow) < 0 && _firstRow + 1 < _count ? _firstRow + 1 : _firstRow)
             : Math.Clamp(SelectedRow + direction, 0, _count - 1);
-        if (row != SelectedRow)
+        if (extend && SelectedRow >= 0 && _anchor >= 0 && _anchor < _count)
+        {
+            if (row != SelectedRow)
+                SelectRange(row, add: false);
+        }
+        else if (row != SelectedRow || _selectedRows.Count > 0)
+        {
             SelectByUser(row);
-        ScrollIntoView(row);
+        }
+
+        ScrollIntoView(SelectedRow);
     }
 
     /// <summary>The bottom row on screen in a viewport <paramref name="height"/> tall, -1 when there is none.</summary>
@@ -696,126 +983,42 @@ public sealed partial class GraphCanvas : UserControl
             return;
         _firstRow = first;
         _pixelInRow = pixel;
-        ShowThumb();
+        _scrollBar.Show();
         _canvas.Invalidate();
     }
 
     private void OnViewportChanged() => SetOffset(_firstRow, _pixelInRow);
 
-    /// <summary>The point (canvas epx) is over the scroll bar's zone, the canvas's right strip.</summary>
-    private bool InScrollBarZone(double x, double y) =>
-        y >= 0 && y < ViewportHeight && x < ViewportWidth && x >= ViewportWidth - GraphScrollBar.ZoneWidth;
+    /// <summary>The scroll bar's view of the offset and viewport (the automation peer's fractions).</summary>
+    private OverlayScrollState ScrollState() =>
+        new(ViewportWidth, ViewportHeight, ScrollFraction, ViewFraction, CanScroll);
 
-    /// <summary>The thumb's top and length, and the track's length, for the current offset and viewport.</summary>
-    private (double Top, double Length, double Track) Thumb()
-    {
-        double track = GraphScrollBar.TrackLength(ViewportHeight);
-        double length = GraphScrollBar.ThumbLength(track, ViewFraction);
-        return (GraphScrollBar.ThumbTop(track, length, ScrollFraction), length, track);
-    }
+    /// <summary>The point (canvas epx) is over the scroll bar's zone, the canvas's right strip, while the rows scroll.</summary>
+    private bool InScrollBarZone(double x, double y) => OverlayScrollBar.Contains(ScrollState(), x, y);
 
-    /// <summary>A press at <paramref name="y"/> in the scroll bar's zone: drags the thumb, or pages above or below it.</summary>
-    private void PressScrollBar(double y, Pointer pointer)
+    /// <summary>A left press at <paramref name="y"/> in the scroll bar's zone: drags the thumb, or pages above or below it.</summary>
+    private void PressScrollBar(in OverlayScrollState bar, double y, Pointer pointer)
     {
-        if (!CanScroll)
-            return;
-        (double top, double length, double track) = Thumb();
-        if (track <= 0)
-            return;
-        if (y < top)
+        switch (OverlayScrollBar.Press(bar, y))
         {
-            ScrollByPage(-1);
-        }
-        else if (y >= top + length)
-        {
-            ScrollByPage(1);
-        }
-        else if (CapturePointer(pointer))
-        {
-            _thumbDrag = true;
-            _thumbGrab = y - top;
-            _canvas.Invalidate();
+            case OverlayScrollPress.PageUp:
+                ScrollByPage(-1);
+                break;
+            case OverlayScrollPress.PageDown:
+                ScrollByPage(1);
+                break;
+            case OverlayScrollPress.Thumb when CapturePointer(pointer):
+                _scrollBar.BeginDrag(bar, y);
+                break;
         }
     }
 
-    private void EndThumbDrag()
+    private void DrawScrollBar(CanvasDrawingSession ds)
     {
-        _thumbDrag = false;
-        _thumbHover = false;
-        ShowThumb();
-        _canvas.Invalidate();
-    }
-
-    /// <summary>Records the hover over the zone; its end starts the fade. Redraws only when it changes.</summary>
-    private void SetThumbHover(bool hover)
-    {
-        if (hover == _thumbHover)
-            return;
-        _thumbHover = hover;
-        if (!hover)
-            ShowThumb();
-        _canvas.Invalidate();
-    }
-
-    /// <summary>
-    /// Shows the thumb fully for <see cref="ThumbHold"/> from now, then lets it fade. Called on every scroll step, so it
-    /// only stamps the time and arms the timer when it is not armed already (one Start per burst of scrolling).
-    /// </summary>
-    private void ShowThumb()
-    {
-        _thumbActivity = Stopwatch.GetTimestamp();
-        if (!_fadeTimerArmed)
-            ArmFadeTimer(ThumbHold);
-    }
-
-    private void ArmFadeTimer(TimeSpan interval)
-    {
-        _fadeTimerArmed = true;
-        _fadeTimer.Interval = interval;
-        _fadeTimer.Start();
-    }
-
-    /// <summary>Waits out the hold, then redraws every <see cref="ThumbFadeFrame"/> until the thumb is gone.</summary>
-    private void OnFadeTick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
-    {
-        _fadeTimerArmed = false;
-        if (_thumbHover || _thumbDrag)
-            return;
-
-        TimeSpan since = Stopwatch.GetElapsedTime(_thumbActivity);
-        if (since < ThumbHold)
-        {
-            ArmFadeTimer(ThumbHold - since);
-            return;
-        }
-
-        _canvas.Invalidate();
-        if (since < ThumbHold + ThumbFade)
-            ArmFadeTimer(ThumbFadeFrame);
-    }
-
-    /// <summary>The thumb's opacity now, 0 to 1: full while hovered, dragged or held, then fading out.</summary>
-    private double ThumbOpacity()
-    {
-        if (_thumbHover || _thumbDrag)
-            return 1;
-        if (_thumbActivity == 0)
-            return 0;
-        TimeSpan since = Stopwatch.GetElapsedTime(_thumbActivity);
-        if (since < ThumbHold)
-            return 1;
-        return Math.Max(0, 1 - (since - ThumbHold) / ThumbFade);
-    }
-
-    private void DrawScrollBar(CanvasDrawingSession ds, double width)
-    {
-        double opacity = ThumbOpacity();
-        if (opacity <= 0 || !CanScroll)
-            return;
-        (double top, double length, double track) = Thumb();
-        if (track <= 0)
-            return;
-        GraphScrollBar.Draw(ds, width, top, length, _thumbHover || _thumbDrag, opacity);
+        // The opacity first: a hidden thumb (most frames) costs no geometry.
+        double opacity = _scrollBar.Opacity();
+        if (opacity > 0)
+            _scrollBar.Draw(ds, ScrollState(), opacity);
     }
 
     private void OnCreateResources(CanvasControl sender, CanvasCreateResourcesEventArgs args) =>
@@ -830,6 +1033,7 @@ public sealed partial class GraphCanvas : UserControl
     private void OnDraw(CanvasControl sender, CanvasDrawEventArgs args)
     {
         long started = Stopwatch.GetTimestamp();
+        EnsureRenderers();
         CanvasDrawingSession ds = args.DrawingSession;
         double rh = RowHeight;
         double height = sender.ActualHeight;
@@ -847,7 +1051,7 @@ public sealed partial class GraphCanvas : UserControl
             lastFull = (last - first + 1) * rh - _pixelInRow <= height + 0.001;
         }
 
-        DrawScrollBar(ds, width);
+        DrawScrollBar(ds);
 
         DrawCompleted?.Invoke(
             this,
@@ -871,7 +1075,7 @@ public sealed partial class GraphCanvas : UserControl
         {
             // Viewport coordinates: the integer row difference first, so the float stays small.
             float top = (float)((r - first) * rh - _pixelInRow);
-            bool selected = r == SelectedRow;
+            bool selected = IsRowSelected(r);
             GraphRow row = _source.RowAt(r);
             _renderer.DrawRow(ds, row, top, column, selected, _columnLanes);
             if (drawText && _source.NameOf(r) is { Length: > 0 } subject)
@@ -881,8 +1085,9 @@ public sealed partial class GraphCanvas : UserControl
 
     /// <summary>
     /// With columns: each row's selection fill (from its node to the right edge), its graph part in the graph column,
-    /// then its message, author and date in theirs. A faded row (another worktree's) draws its node, band and texts
-    /// faded. The badges go in the refs column, their line on to the node; a commit's node shows its author's avatar.
+    /// then its message, author and date in theirs. A faded row (another worktree's, or a branch's the search did not
+    /// match) draws its node, band, badges and texts faded. The badges go in the refs column, their line on to the node;
+    /// a commit's node shows its author's avatar.
     /// </summary>
     private void DrawColumns(CanvasDrawingSession ds, GraphColumnLayout columns, long first, long last, float width)
     {
@@ -897,7 +1102,7 @@ public sealed partial class GraphCanvas : UserControl
         for (long r = first; r <= last; r++)
         {
             float top = (float)((r - first) * rh - _pixelInRow);
-            bool selected = r == SelectedRow;
+            bool selected = IsRowSelected(r);
             GraphRow row = _source.RowAt(r);
             bool faded = _source.IsFaded(r);
             GraphRowText text = _source.TextOf(r);
@@ -914,7 +1119,7 @@ public sealed partial class GraphCanvas : UserControl
             float nodeAlpha = faded ? GraphPalette.OtherWorktreeAlpha : 1;
             bool hasRefs = badges.Count > 0 && refs.IsShown;
             if (hasRefs)
-                _badges.Draw(ds, badges, (float)refs.X, top, (float)refs.Width, row.Color, m, nodeAlpha);
+                _badges.Draw(ds, badges, (float)refs.X, top, (float)refs.Width, row.Color, m, nodeAlpha, _litBranches);
 
             if (graph.IsShown)
             {

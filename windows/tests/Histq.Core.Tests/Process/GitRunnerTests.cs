@@ -1,8 +1,9 @@
 // Key feature tests for the process layer: a failing git command surfaces its exit code and stderr tail, allowed exit
-// codes and stdin reach the caller, cancelling a stream really stops the child process and its children, a stream cuts
-// an over-long line (yielded before EOF) and resumes at the next one, NUL-split output keeps non-ASCII text, a timeout
-// kills git, writes run one at a time in call order, and GitExecutable rejects a git older than 2.36 while accepting
-// 2.36 itself. Fake gits are bash scripts (`bash -c`), so the same tests run on the Mac and on Windows.
+// codes and stdin reach the caller, a capped run fails once git writes more stdout than its cap, cancelling a stream
+// really stops the child process and its children, a stream cuts an over-long line (yielded before EOF) and resumes at
+// the next one, NUL-split output keeps non-ASCII text, a timeout kills git, writes run one at a time in call order,
+// and GitExecutable rejects a git older than 2.36 while accepting 2.36 itself. Fake gits are bash scripts (`bash -c`),
+// so the same tests run on the Mac and on Windows.
 using System.Collections.Concurrent;
 using System.Diagnostics;
 
@@ -55,6 +56,30 @@ public sealed class GitRunnerTests
 
             var error = await Assert.ThrowsAsync<GitError>(() => runner.RunAsync(args, folder, env, ct: Token));
             Assert.Equal(1, error.ExitCode);
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(folder);
+        }
+    }
+
+    // A capped run keeps at most that many stdout bytes: git writing more is killed and fails the run.
+    [Fact]
+    public async Task StdoutOverItsCapFailsTheRun()
+    {
+        var folder = Fixtures.MakeTempDirectory();
+        try
+        {
+            var env = Fixtures.HermeticEnvironment(folder);
+            var runner = new GitRunner(await Fixtures.GitAsync());
+
+            var error = await Assert.ThrowsAsync<GitError>(() =>
+                runner.RunAsync(["--version"], folder, env, maxStdoutBytes: 4, ct: Token));
+            Assert.Equal(GitErrorKind.Other, error.Kind);
+            Assert.Contains("more than 4 bytes", error.StderrTail, StringComparison.Ordinal);
+
+            var result = await runner.RunAsync(["--version"], folder, env, maxStdoutBytes: 4096, ct: Token);
+            Assert.StartsWith("git version", result.Text, StringComparison.Ordinal);
         }
         finally
         {

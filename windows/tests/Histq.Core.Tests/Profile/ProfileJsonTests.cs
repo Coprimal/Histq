@@ -99,5 +99,14 @@ public sealed class ProfileJsonTests
     public void NullProfileInListIsAnError() =>
         Assert.Throws<JsonException>(() => SwiftJson.Deserialize<List<Profile>>("[null]"u8));
 
+    // A null profile or Swift enum value in a list throws JsonException on write instead of a NullReferenceException
+    // (regression #19: both converters get nulls, HandleNull is true).
+    [Fact]
+    public void NullValueOnWriteIsAnError()
+    {
+        Assert.Throws<JsonException>(() => SwiftJson.Serialize(new List<Profile?> { null }, SwiftJsonFormatting.None));
+        Assert.Throws<JsonException>(() => SwiftJson.Serialize(new List<ProfileSigning?> { null }, SwiftJsonFormatting.None));
+    }
+
     private static string Compact(JsonElement element) => Encoding.UTF8.GetString(SwiftJson.Write(element, SwiftJsonFormatting.SortedKeys));
 }

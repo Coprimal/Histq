@@ -20,6 +20,13 @@ internal sealed record AuthorEmojiChoice(string? Emoji);
 /// </summary>
 internal sealed partial class AuthorEmojiDialog : ContentDialog
 {
+    /// <summary>The most author emojis kept (the authorEmojis preference): far more authors than anyone sets one for.</summary>
+    internal const int MaxAuthorEmojis = 1000;
+
+    /// <summary>The longest author identity kept as a key (<see cref="AvatarRenderer.Identity"/>: an email has at most
+    /// 254 characters).</summary>
+    internal const int MaxIdentityLength = 320;
+
     private readonly TextBox _field;
     private AuthorEmojiChoice? _choice;
 
@@ -81,7 +88,7 @@ internal sealed partial class AuthorEmojiDialog : ContentDialog
     /// dialog is up.</summary>
     public static async Task<AuthorEmojiChoice?> AskAsync(XamlRoot root, string email, string name, string? current)
     {
-        if (!DialogGate.TryEnter())
+        if (!DialogGate.TryEnter(root))
             return null;
         try
         {
@@ -91,9 +98,33 @@ internal sealed partial class AuthorEmojiDialog : ContentDialog
         }
         finally
         {
-            DialogGate.Exit();
+            DialogGate.Exit(root);
         }
     }
+
+    /// <summary>
+    /// <paramref name="emojis"/> as read from preferences.json (hand-edited or from another build): only entries with a
+    /// key of at most <see cref="MaxIdentityLength"/> characters and an emoji of at most one text element's length,
+    /// the first <see cref="MaxAuthorEmojis"/> of them. The same dictionary when nothing is dropped.
+    /// </summary>
+    internal static IReadOnlyDictionary<string, string> Capped(IReadOnlyDictionary<string, string> emojis)
+    {
+        bool Kept(KeyValuePair<string, string> entry) =>
+            entry.Key.Length <= MaxIdentityLength && entry.Value is { Length: <= DisplayText.MaxElementLength };
+
+        if (emojis.Count <= MaxAuthorEmojis && emojis.All(Kept))
+            return emojis;
+        var capped = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (KeyValuePair<string, string> entry in emojis.Where(Kept).Take(MaxAuthorEmojis))
+            capped[entry.Key] = entry.Value;
+        return capped;
+    }
+
+    /// <summary>Whether an emoji may be saved for <paramref name="identity"/> in <paramref name="emojis"/>: its key is
+    /// not too long, and a new one finds room under <see cref="MaxAuthorEmojis"/> (changing one already set always
+    /// does).</summary>
+    internal static bool CanSave(IReadOnlyDictionary<string, string> emojis, string identity) =>
+        identity.Length <= MaxIdentityLength && (emojis.ContainsKey(identity) || emojis.Count < MaxAuthorEmojis);
 
     /// <summary>The field's emoji as shown: its last emoji, else nothing.</summary>
     private static string Shown(string emoji) =>

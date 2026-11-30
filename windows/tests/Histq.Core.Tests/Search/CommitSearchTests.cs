@@ -41,6 +41,29 @@ public sealed class CommitSearchTests
         Assert.Equal([1], Find(commits, "fix-for the cafe"));
     }
 
+    // Bug regression: letters fold as on the Mac (Foundation's case- and diacritic-insensitive folding): sharp s and
+    // "ss" find each other, ø and ł match their capitals but are not plain o and l (Foundation keeps them), and a
+    // ligature finds its letters.
+    [Fact]
+    public void LettersFoldAsOnTheMac()
+    {
+        Commit[] commits =
+        [
+            Make("1111111111111111111111111111111111111111", "Fix Straße parsing"),
+            Make("2222222222222222222222222222222222222222", "Credit Søren and Łukasz"),
+            Make("3333333333333333333333333333333333333333", "Rename strasse helper"),
+            Make("4444444444444444444444444444444444444444", "Add the \uFB01le picker"),
+        ];
+        Assert.Equal([0, 2], Find(commits, "strasse"));
+        Assert.Equal([0, 2], Find(commits, "STRASSE"));
+        Assert.Equal([0, 2], Find(commits, "straße"));
+        Assert.Equal([0, 2], Find(commits, "STRA\u1E9EE"));
+        Assert.Equal([1], Find(commits, "SØREN łukasz"));
+        Assert.Empty(Find(commits, "soren"));
+        Assert.Empty(Find(commits, "lukasz"));
+        Assert.Equal([3], Find(commits, "file"));
+    }
+
     // Every word of the query must be in the subject, in any order, also inside a longer word.
     [Fact]
     public void EveryWordInAnyOrder()

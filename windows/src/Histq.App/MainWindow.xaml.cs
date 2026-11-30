@@ -274,6 +274,8 @@ public sealed partial class MainWindow : Window
     /// <summary>
     /// Takes the saved frame (physical screen pixels, as <see cref="Saved"/> writes it) when it is big enough and its
     /// top edge lies on a display's work area, so the title bar can always be reached; else the system places the window.
+    /// A frame wider or taller than that work area (a corrupt or hand-edited session) is cut to it, moved to its edge
+    /// on that axis.
     /// </summary>
     private void RestoreFrame(SavedWindow saved)
     {
@@ -287,6 +289,10 @@ public sealed partial class MainWindow : Window
         if (DisplayArea.GetFromRect(frame, DisplayAreaFallback.None) is not { } display)
             return;
         RectInt32 work = display.WorkArea;
+        if (frame.Width > work.Width)
+            frame = new RectInt32(work.X, frame.Y, work.Width, frame.Height);
+        if (frame.Height > work.Height)
+            frame = new RectInt32(frame.X, work.Y, frame.Width, work.Height);
         bool topOnScreen = frame.Y >= work.Y && frame.Y < work.Y + work.Height
             && frame.X < work.X + work.Width && frame.X + frame.Width > work.X;
         if (topOnScreen)

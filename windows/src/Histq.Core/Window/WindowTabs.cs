@@ -17,6 +17,7 @@ public sealed class WindowTabs
 
     private readonly PathFlavor flavor;
     private readonly Func<string, bool> folderExists;
+    private readonly bool received;
     private readonly List<Tab> tabs = [new Tab()];
     private readonly List<SavedTab> archivedTabs = [];
     private readonly List<SavedClosedTabGroup> closedGroups = [];
@@ -26,9 +27,11 @@ public sealed class WindowTabs
     private List<Guid> recentlyShown;
     private Guid? selectedTabId;
 
-    /// <summary>One Welcome tab, selected; folders are checked on this OS, never under a UNC or device path.</summary>
+    /// <summary>One Welcome tab, selected, for a window holding tabs read from a received <c>.histqws</c>: folders are
+    /// checked on this OS, never under a UNC or device path, and a tab whose check is deferred is not shown as a repo
+    /// until it returns (<see cref="Tab.IsChecking"/>).</summary>
     public WindowTabs()
-        : this(PathFlavor.Host, null)
+        : this(PathFlavor.Host, null, received: true)
     {
     }
 
@@ -41,9 +44,11 @@ public sealed class WindowTabs
     public static WindowTabs ForUserTabs() => new(PathFlavor.Host, SavedSession.IsUserRepository);
 
     /// <param name="folderExists">Whether a repo folder is there (else its tab shows "Repo not found").</param>
-    internal WindowTabs(PathFlavor flavor, Func<string, bool>? folderExists)
+    /// <param name="received">The window's tabs come from a received <c>.histqws</c> (<see cref="WindowTabs()"/>).</param>
+    internal WindowTabs(PathFlavor flavor, Func<string, bool>? folderExists, bool received = false)
     {
         this.flavor = flavor;
+        this.received = received;
         this.folderExists = folderExists ?? (path => !flavor.IsUncOrDevice(path) && Directory.Exists(path));
         selectedTabId = tabs[0].Id;
         recentlyShown = [tabs[0].Id];
@@ -62,10 +67,13 @@ public sealed class WindowTabs
     /// <param name="GroupId">The manual group it is in; null for none.</param>
     /// <param name="Profile">Its profile as last known (restored, or set by the app from its session); null when not
     /// known yet.</param>
+    /// <param name="IsChecking">A received window's tab back (reopened, popped out of the archive, its closed group
+    /// opened) before its deferred folder check returned: not shown as a repo, so no git runs in it, and not moved,
+    /// until <see cref="ApplyFolderChecks"/> finds it.</param>
     public sealed record Tab(
         string? Path = null, bool IsMissing = false, string? RepoKey = null, string? Alias = null, string? Emoji = null,
         bool Pinned = false, int? IconColor = null, bool Archived = false, Guid? GroupId = null,
-        SavedProfile? Profile = null)
+        SavedProfile? Profile = null, bool IsChecking = false)
     {
         public Guid Id { get; init; } = Guid.NewGuid();
 
@@ -75,9 +83,11 @@ public sealed class WindowTabs
 
     /// <summary>A group to open in a new window (<see cref="MoveGroupToNewWindow"/>,
     /// <see cref="OpenClosedGroupInNewWindow"/>): its tabs in its group, the group table, the folders known to be gone,
-    /// and the tab to select (its index in <paramref name="Tabs"/>).</summary>
+    /// the tab to select (its index in <paramref name="Tabs"/>), and the folders whose check the caller still has to
+    /// make before they show as repos (<see cref="Tab.IsChecking"/>; null for none).</summary>
     public sealed record GroupWindow(
-        IReadOnlyList<SavedTab> Tabs, SavedTabGroup Group, IReadOnlySet<string> Missing, int Selected = 0);
+        IReadOnlyList<SavedTab> Tabs, SavedTabGroup Group, IReadOnlySet<string> Missing, int Selected = 0,
+        IReadOnlySet<string>? Checking = null);
 
     /// <summary>A tab on its way to another window (<see cref="DetachTab"/>, <see cref="Adopt"/>): the tab, in no manual
     /// group.</summary>
@@ -117,9 +127,10 @@ public sealed class WindowTabs
     public Action<IReadOnlyList<(Guid Id, string Path)>>? RepoKeysNeeded { get; set; }
 
     /// <summary>
-    /// When set, a tab that Ctrl+Shift+T reopens or that pops out of the archive comes back as found, and this is called
-    /// with its folder (last in the call that needs it): the app checks the folders off the UI thread and hands the
-    /// result to <see cref="ApplyFolderChecks"/>. Unset, the folder is checked in the call.
+    /// When set, a tab that Ctrl+Shift+T reopens or that pops out of the archive comes back as found (in a received
+    /// window, as checking: <see cref="Tab.IsChecking"/>), and this is called with its folder (last in the call that
+    /// needs it): the app checks the folders off the UI thread and hands the result to <see cref="ApplyFolderChecks"/>.
+    /// Unset, the folder is checked in the call.
     /// </summary>
     public Action<IReadOnlyList<(Guid Id, string Path)>>? FolderChecksNeeded { get; set; }
 
@@ -334,15 +345,16 @@ public sealed class WindowTabs
     }
 
     /// <summary>The folder checks asked for by <see cref="FolderChecksNeeded"/>: a tab still there with the same folder
-    /// shows "Repo not found" when its folder is not (or no longer) a repo, and its repo again when it is.</summary>
+    /// shows "Repo not found" when its folder is not (or no longer) a repo, and its repo again when it is; a checking
+    /// tab is checked from then on.</summary>
     public void ApplyFolderChecks(IEnumerable<(Guid Id, string Path, bool Exists)> checks)
     {
         foreach (var (id, path, exists) in checks)
         {
             if (IndexOf(id) is { } index && string.Equals(tabs[index].Path, path, StringComparison.Ordinal)
-                && tabs[index].IsMissing == exists)
+                && (tabs[index].IsMissing == exists || tabs[index].IsChecking))
             {
-                tabs[index] = tabs[index] with { IsMissing = !exists };
+                tabs[index] = tabs[index] with { IsMissing = !exists, IsChecking = false };
             }
         }
     }
@@ -377,7 +389,7 @@ public sealed class WindowTabs
         }
 
         var tab = new Tab(path, IsMissingNow(path), Alias: entry.Alias, Emoji: entry.Mark,
-            IconColor: entry.IconColor, Archived: true, Profile: entry.Profile);
+            IconColor: entry.IconColor, Archived: true, Profile: entry.Profile, IsChecking: ChecksPending);
         tabs.Add(tab);
         Select(tab.Id);
         RequestFolderChecks([tab.Id]);
@@ -452,7 +464,7 @@ public sealed class WindowTabs
             return false;
         }
 
-        tabs[index] = tabs[index] with { Path = path, IsMissing = false, RepoKey = null };
+        tabs[index] = tabs[index] with { Path = path, IsMissing = false, RepoKey = null, IsChecking = false };
         RequestRepoKeys([id]);
         return true;
     }
@@ -817,6 +829,9 @@ public sealed class WindowTabs
         var entries = members.Select(Saved).ToList();
         var missing = members.Where(tab => tab.IsMissing).Select(tab => tab.Path).OfType<string>()
             .ToHashSet(flavor.KeyComparer);
+        // A member whose folder check has not returned stays checking in the new window, which checks it again.
+        var checking = members.Where(tab => tab.IsChecking).Select(tab => tab.Path).OfType<string>()
+            .ToHashSet(flavor.KeyComparer);
         var selected = Math.Max(0, members.FindIndex(tab => tab.Id == selectedTabId));
         var leaving = members.Select(tab => tab.Id).ToHashSet();
         if (selectedTabId is { } current && leaving.Contains(current))
@@ -840,7 +855,9 @@ public sealed class WindowTabs
 
         Normalize();
         ClearSelection();
-        return new GroupWindow(entries, new SavedTabGroup(id, group.ColorIndex, group.Name), missing, selected);
+        return new GroupWindow(
+            entries, new SavedTabGroup(id, group.ColorIndex, group.Name), missing, selected,
+            checking.Count > 0 ? checking : null);
     }
 
     // Closed groups.
@@ -937,7 +954,8 @@ public sealed class WindowTabs
             }
 
             var tab = new Tab(member.Path, member.Path is { } folder && IsMissingNow(folder), Alias: member.Alias,
-                Emoji: member.Mark, IconColor: member.IconColor, GroupId: id, Profile: member.Profile);
+                Emoji: member.Mark, IconColor: member.IconColor, GroupId: id, Profile: member.Profile,
+                IsChecking: member.Path is not null && ChecksPending);
             tabs.Insert(NormalEnd, tab);
             opened[offset] = tab.Id;
         }
@@ -961,7 +979,8 @@ public sealed class WindowTabs
 
     /// <summary>Open Group in New Window: the group leaves the closed groups; the caller opens a new window with what it
     /// returns. Null when there is no such group. Its folders are checked in the call only when
-    /// <see cref="FolderChecksNeeded"/> is unset; else none is listed as gone and the caller checks the new window's.</summary>
+    /// <see cref="FolderChecksNeeded"/> is unset; else none is listed as gone and the caller checks the new window's (in
+    /// a received window, listed as checking until then).</summary>
     public GroupWindow? OpenClosedGroupInNewWindow(Guid id)
     {
         var at = closedGroups.FindIndex(group => group.Id == id);
@@ -975,7 +994,10 @@ public sealed class WindowTabs
         var entries = entry.Tabs.Select(member => member with { TabGroup = id }).ToList();
         var missing = entries.Select(member => member.Path).OfType<string>().Where(IsMissingNow)
             .ToHashSet(flavor.KeyComparer);
-        return new GroupWindow(entries, new SavedTabGroup(id, entry.Color, entry.Name), missing);
+        var checking = ChecksPending
+            ? entries.Select(member => member.Path).OfType<string>().ToHashSet(flavor.KeyComparer)
+            : null;
+        return new GroupWindow(entries, new SavedTabGroup(id, entry.Color, entry.Name), missing, Checking: checking);
     }
 
     /// <summary>A closed group's Delete Group: it leaves the closed groups and its repo tabs go on the reopen stack as one
@@ -1007,8 +1029,10 @@ public sealed class WindowTabs
     /// <paramref name="fromWindows"/> is how many windows <paramref name="from"/> has open. A move never empties a
     /// workspace, never takes a tab out of or into a workspace file that is not being written, and never moves a
     /// missing or archived tab, or one whose repo the destination has open. A UNC or device folder never leaves a
-    /// workspace window: it may come from a received <c>.histqws</c> (a tab just reopened there shows as found until
-    /// its folder check returns), and another window would probe it.
+    /// workspace window: it may come from a received <c>.histqws</c>, and another window would probe it. A tab whose
+    /// folder check has not returned
+    /// (<see cref="Tab.IsChecking"/>) never moves either; a folder whose links or <c>.git</c> lead to a share fails that
+    /// check (<see cref="SavedSession.IsRepository(string)"/>) and stays missing, which never moves.
     /// </summary>
     public static string? MoveRefusal(
         Guid id, WindowTabs source, WorkspaceDocument? from, int fromWindows, WindowTabs destination, WorkspaceDocument? to)
@@ -1045,6 +1069,11 @@ public sealed class WindowTabs
         if (tab.Archived)
         {
             return "Unarchive the tab to move it.";
+        }
+
+        if (tab.IsChecking)
+        {
+            return "The folder is still being checked";
         }
 
         if (from is not null && tab.Path is { } network && source.flavor.IsUncOrDevice(network))
@@ -1200,12 +1229,13 @@ public sealed class WindowTabs
     /// Restores the tabs saved by the session. The archived entries go back to the archive, but the selected one: it is
     /// popped out again, last and selected. A tab's group not in <paramref name="groups"/> is dropped, as is a table entry
     /// no tab is in; a closed group with no repo tab is dropped. <paramref name="repoKeys"/> (by repo path) are set
-    /// before the tabs are put in order.
+    /// before the tabs are put in order. A tab in <paramref name="checking"/> and not in <paramref name="missing"/> comes
+    /// back checking (<see cref="Tab.IsChecking"/>) until the caller's folder check returns.
     /// </summary>
     public void Restore(
         IReadOnlyList<SavedTab> saved, int? selected, IReadOnlySet<string> missing,
         IReadOnlyList<SavedTabGroup>? groups = null, IReadOnlyList<SavedClosedTabGroup>? closedGroups = null,
-        IReadOnlyDictionary<string, string>? repoKeys = null)
+        IReadOnlyDictionary<string, string>? repoKeys = null, IReadOnlySet<string>? checking = null)
     {
         if (saved.Count == 0)
         {
@@ -1259,7 +1289,8 @@ public sealed class WindowTabs
             }
 
             return new Tab(entry.Path, isMissing, key, entry.Alias, entry.Mark, !archived && entry.Pinned == true,
-                entry.IconColor, archived, archived ? null : entry.TabGroup, entry.Profile);
+                entry.IconColor, archived, archived ? null : entry.TabGroup, entry.Profile,
+                !isMissing && entry.Path is { } pending && checking is not null && checking.Contains(pending));
         }).ToList());
         if (tabs.Count == 0)
         {
@@ -1324,7 +1355,8 @@ public sealed class WindowTabs
     }
 
     /// <summary>The tab has a layout to keep: it is still here with a repo that is not missing.</summary>
-    private bool HasLayout(Guid id) => tabs.Exists(tab => tab.Id == id && tab.Path is not null && !tab.IsMissing);
+    private bool HasLayout(Guid id) =>
+        tabs.Exists(tab => tab.Id == id && tab.Path is not null && !tab.IsMissing && !tab.IsChecking);
 
     private bool CloseTab(Guid id, bool archiving)
     {
@@ -1523,7 +1555,7 @@ public sealed class WindowTabs
     {
         var saved = closed.Saved;
         var tab = new Tab(path, IsMissingNow(path), closed.RepoKey, saved.Alias, saved.Mark, saved.Pinned ?? false,
-            saved.IconColor, GroupId: closed.Group?.Id, Profile: saved.Profile);
+            saved.IconColor, GroupId: closed.Group?.Id, Profile: saved.Profile, IsChecking: ChecksPending);
         if (closed.Group is { } group && !groups.Exists(entry => entry.Id == group.Id))
         {
             groups.Add(group with { Collapsed = false });
@@ -1627,6 +1659,10 @@ public sealed class WindowTabs
     /// <summary>A reopened or popped-out tab's folder checked in the call; false (found) when the app checks it later
     /// (<see cref="FolderChecksNeeded"/>).</summary>
     private bool IsMissingNow(string path) => FolderChecksNeeded is null && !folderExists(path);
+
+    /// <summary>A tab back in this window now waits for its deferred folder check before it shows as a repo: a received
+    /// window whose checks the app makes later (<see cref="Tab.IsChecking"/>).</summary>
+    private bool ChecksPending => received && FolderChecksNeeded is not null;
 
     /// <summary>Asks the app to check the folders of <paramref name="ids"/> (<see cref="FolderChecksNeeded"/>).</summary>
     private void RequestFolderChecks(IEnumerable<Guid> ids)

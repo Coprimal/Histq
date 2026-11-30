@@ -19,6 +19,9 @@ public sealed class SessionStore
 {
     public const string FileName = "session.json";
 
+    /// <summary>The message <see cref="SessionWriteFailed"/> carries.</summary>
+    public const string SessionWriteFailedMessage = "Session write (session.json not saved; the last saved one stays)";
+
     /// <summary>How long after the last change a save runs.</summary>
     public static readonly TimeSpan Debounce = TimeSpan.FromSeconds(1);
 
@@ -57,12 +60,23 @@ public sealed class SessionStore
     public sealed record Loaded(SavedSession Session, IReadOnlySet<string> Missing);
 
     /// <summary>What capture returns: the session, and each open workspace's file by its identity key
-    /// (<see cref="WorkspaceFile.IdentityKey"/>) with whether it is read-only (never written).</summary>
+    /// (<see cref="WorkspaceFile.IdentityKey"/>) with whether it is read-only (never written). A file is built when its
+    /// pass is written, on the writer chain, not where capture runs (building may read the disk): the build must work on
+    /// data taken at capture time, never on the live windows. A build that throws counts as that file's failed write.</summary>
     public sealed record Snapshot(
-        SavedSession Session, IReadOnlyDictionary<string, (WorkspaceFile File, bool IsReadOnly)> Workspaces);
+        SavedSession Session, IReadOnlyDictionary<string, (Func<WorkspaceFile> Build, bool IsReadOnly)> Workspaces)
+    {
+        /// <summary>A snapshot whose workspace files are already built.</summary>
+        public Snapshot(SavedSession session, IReadOnlyDictionary<string, (WorkspaceFile File, bool IsReadOnly)> workspaces)
+            : this(session, workspaces.ToDictionary(
+                entry => entry.Key,
+                entry => ((Func<WorkspaceFile>)(() => entry.Value.File), entry.Value.IsReadOnly)))
+        {
+        }
+    }
 
-    /// <summary>One write pass: the writable workspace files by identity key, then the session.</summary>
-    private sealed record Pass(IReadOnlyList<(string Key, WorkspaceFile File)> Workspaces, SavedSession Session);
+    /// <summary>One write pass: the writable workspace files' builds by identity key, then the session.</summary>
+    private sealed record Pass(IReadOnlyList<(string Key, Func<WorkspaceFile> Build)> Workspaces, SavedSession Session);
 
     public string SessionFile { get; }
 
@@ -71,9 +85,11 @@ public sealed class SessionStore
     /// the file holds that content.</summary>
     public Action<string, Exception?>? WriteResult { get; set; }
 
-    /// <summary>A failed write of <c>session.json</c>. Called on the writer thread, not the store's context, so a failure
-    /// during <see cref="Flush"/> (quit) is reported before Flush returns; the handler must be thread-safe.</summary>
-    public Action<Exception>? SessionWriteFailed { get; set; }
+    /// <summary>A failed write of <c>session.json</c>: a short message that names no path (what was not saved, for a
+    /// log entry or a toast), and the error, whose own text can name the state folder and so the user. Called on the
+    /// writer thread, not the store's context, so a failure during <see cref="Flush"/> (quit) is reported before Flush
+    /// returns; the handler must be thread-safe.</summary>
+    public Action<string, Exception>? SessionWriteFailed { get; set; }
 
     /// <summary>The writes queued so far; tests wait on it.</summary>
     internal Task Writes => writer;
@@ -84,13 +100,17 @@ public sealed class SessionStore
     /// <summary>
     /// The session saved in <paramref name="file"/>; null when there is none, it cannot be decoded, it has another
     /// version, or it has neither a window nor a workspace. Reads the disk: call it off the UI thread. The tabs' folders
-    /// are the user's own, so a UNC one is checked too (<see cref="SavedSession.IsUserRepository"/>).
+    /// are the user's own (<see cref="SavedSession.IsUserRepository"/>), but a UNC or device one is never checked here,
+    /// so a share that does not answer cannot hold up the launch: it comes back missing ("Repo not found"), and the
+    /// user opens it again from there.
     /// </summary>
     public static Loaded? Load(string file) => Load(file, SavedSession.IsUserRepository);
 
-    /// <summary><see cref="Load(string)"/> with the given repository check.</summary>
-    internal static Loaded? Load(string file, Func<string, bool> isRepository)
+    /// <summary><see cref="Load(string)"/> with the given repository check, and the path rules of
+    /// <paramref name="flavor"/> (default the host's) for the UNC and device refusal.</summary>
+    internal static Loaded? Load(string file, Func<string, bool> isRepository, PathFlavor? flavor = null)
     {
+        var rules = flavor ?? PathFlavor.Host;
         byte[] data;
         try
         {
@@ -126,8 +146,8 @@ public sealed class SessionStore
         }
 
         var paths = session.Windows.SelectMany(window => window.Tabs).Select(tab => tab.Path).OfType<string>()
-            .ToHashSet(PathFlavor.Host.KeyComparer);
-        paths.RemoveWhere(path => isRepository(path));
+            .ToHashSet(rules.KeyComparer);
+        paths.RemoveWhere(path => !rules.IsUncOrDevice(path) && isRepository(path));
         return new Loaded(session, paths);
     }
 
@@ -246,7 +266,7 @@ public sealed class SessionStore
         new(snapshot.Workspaces
                 .Where(entry => !entry.Value.IsReadOnly && !finished.Contains(entry.Key))
                 .OrderBy(entry => entry.Key, StringComparer.Ordinal)
-                .Select(entry => (entry.Key, entry.Value.File))
+                .Select(entry => (entry.Key, entry.Value.Build))
                 .ToList(),
             snapshot.Session);
 
@@ -256,15 +276,28 @@ public sealed class SessionStore
         writer = writer.ContinueWith(_ => work(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
 
     /// <summary>
-    /// Writes every workspace file of <paramref name="pass"/> whose model changed since its last write, each failure
-    /// reported without stopping the others, then the session: a crash between the two never leaves windows that left
-    /// <c>session.json</c> without their workspace file.
+    /// Builds and writes every workspace file of <paramref name="pass"/> whose model changed since its last write, each
+    /// failure (a build's too) reported without stopping the others, then the session: a crash between the two never
+    /// leaves windows that left <c>session.json</c> without their workspace file.
     /// </summary>
     private void Write(Pass pass)
     {
-        foreach (var (key, file) in pass.Workspaces)
+        foreach (var (key, build) in pass.Workspaces)
         {
             Exception? result = null;
+            WorkspaceFile file;
+            try
+            {
+                file = build();
+            }
+            catch (Exception error)
+            {
+                Debug.WriteLine($"workspace file not built: {error.Message}");
+                failed.Add(key);
+                Report(key, error);
+                continue;
+            }
+
             if (written.TryGetValue(key, out var last) && last.Equals(file))
             {
                 if (!failed.Remove(key))
@@ -303,7 +336,7 @@ public sealed class SessionStore
         catch (Exception error)
         {
             Debug.WriteLine($"session.json not saved: {error.Message}");
-            SessionWriteFailed?.Invoke(error);
+            SessionWriteFailed?.Invoke(SessionWriteFailedMessage, error);
         }
     }
 

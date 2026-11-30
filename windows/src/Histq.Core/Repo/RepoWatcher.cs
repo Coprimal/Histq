@@ -1,7 +1,10 @@
 // Watches a repo's worktree and git dirs and asks for a refresh of what changed: `Status` for the worktree and the
 // index, `Refs` for HEAD, refs and packed-refs. Objects and lock files are ignored, and a burst of changes becomes one
-// refresh 250 ms after the last one. Ported from RepoWatcher.swift at 6fa6d40, with FileSystemWatcher in place of
-// FSEvents (a watcher error, such as its buffer overflowing, stands for FSEvents' "must scan subdirs").
+// refresh 250 ms after the last one. Histq's own writes are bracketed (BeginOwnChange/EndOwnChange): the caller
+// refreshes once after its write, so the changes the write made never trigger a second refresh, those delivered late
+// included (told apart by their change time, as the Mac's pendingChange/changeTime/exactTimes do). Ported from
+// RepoWatcher.swift at 6fa6d40 (change times at fa39b0c), with FileSystemWatcher in place of FSEvents (a watcher error,
+// such as its buffer overflowing, stands for FSEvents' "must scan subdirs").
 namespace Histq.Core;
 
 /// <summary>What a refresh reloads. <see cref="Refs"/> also reloads the log when a ref moved.</summary>
@@ -14,14 +17,27 @@ public enum RefreshScope
     Log = 1 << 2,
 }
 
-/// <summary>The folders a repo's watcher covers, from <c>git rev-parse</c> run with the read environment.</summary>
-/// <param name="Worktree">The worktree's top folder.</param>
-/// <param name="GitDir">The worktree's git dir (<c>.git</c>, or <c>&lt;common&gt;/worktrees/&lt;name&gt;</c> for a
-/// linked worktree): HEAD and the index.</param>
-/// <param name="CommonDir">The repo's shared git dir: refs and packed-refs (the same as <paramref name="GitDir"/>
-/// outside a linked worktree).</param>
-public sealed record RepoDirectories(string Worktree, string GitDir, string CommonDir)
+/// <summary>
+/// The folders a repo's watcher covers, from <c>git rev-parse</c> run with the read environment: the worktree's top
+/// folder; its git dir (<c>.git</c>, or <c>&lt;common&gt;/worktrees/&lt;name&gt;</c> for a linked worktree: HEAD and
+/// the index); the repo's shared git dir (refs and packed-refs; the same as the git dir outside a linked worktree).
+/// </summary>
+public sealed record RepoDirectories
 {
+    /// <summary>Internal: every instance comes from <see cref="Parse"/> (or a test), so none skips its UNC guard.</summary>
+    internal RepoDirectories(string worktree, string gitDir, string commonDir)
+    {
+        Worktree = worktree;
+        GitDir = gitDir;
+        CommonDir = commonDir;
+    }
+
+    public string Worktree { get; }
+
+    public string GitDir { get; }
+
+    public string CommonDir { get; }
+
     /// <summary>
     /// Resolves the folders of the repo at <paramref name="cwd"/>, each as its real path (every link resolved, as the
     /// file system reports changes). <paramref name="env"/> is the read environment for <paramref name="cwd"/>. Throws
@@ -97,6 +113,10 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
     /// <summary>Each watcher's buffer: the largest the OS allows, so a burst (a checkout) overflows it rarely.</summary>
     public const int BufferSize = 64 * 1024;
 
+    /// <summary>How long after an own change its late events are told apart by their change time. Later events always
+    /// count: a file copied or moved in keeps an older write time, which must not read as covered for good.</summary>
+    public static readonly TimeSpan OwnChangeGrace = TimeSpan.FromSeconds(1);
+
     private readonly string? _ownFiles = ownStateDir is null ? null : WorkspaceDisk.Host.RealPath(ownStateDir) ?? ownStateDir;
 
     // Every field below is guarded by `_lock`.
@@ -118,6 +138,25 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
     private long _lastChange;
 
     private bool _stopped;
+
+    /// <summary>How many own changes are running (<see cref="BeginOwnChange"/>).</summary>
+    private int _ownChanges;
+
+    /// <summary>When the last own change ended, in UTC ticks (0: none yet).</summary>
+    private long _ownChangeEnd;
+
+    /// <summary>When the last own change ended (<see cref="Environment.TickCount64"/>): change times are compared only
+    /// within <see cref="OwnChangeGrace"/> of it.</summary>
+    private long _ownChangeEndTick;
+
+    /// <summary>One coarse clock tick (20 ms, in ticks): a write time may be stamped up to this much early, so a change
+    /// counts as covered only when it is older than the end of the own change by more than that (an outside write
+    /// right after the end still refreshes; an own write in its last tick at worst refreshes once more).</summary>
+    private static readonly long CoarseClockTicks = TimeSpan.FromMilliseconds(20).Ticks;
+
+    /// <summary>Whether every watched root keeps exact change times from this machine's clock (NTFS, ReFS, APFS): else
+    /// a change's time is unknown and never counts as covered.</summary>
+    private bool _exactTimes;
 
     /// <summary>
     /// Starts watching <paramref name="directories"/> (once; later calls are ignored): one watcher, with its
@@ -149,6 +188,7 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
 
             _directories = directories;
             _onChange = onChange;
+            _exactTimes = roots.All(HasExactTimes);
             _debounce = new Timer(_ => Fire());
             try
             {
@@ -212,6 +252,40 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
             watcher.Error += (_, _) => Received(null);
             _watchers.Add(watcher);
             watcher.EnableRaisingEvents = true;
+        }
+    }
+
+    /// <summary>
+    /// Marks the start of a write by Histq in the repo (a stage, a commit, a discard). Until the matching
+    /// <see cref="EndOwnChange"/> no change counts; at the end the pending refresh is dropped, and a change delivered
+    /// within <see cref="OwnChangeGrace"/> after it counts only when it was made after the end. The caller refreshes
+    /// once right after <see cref="EndOwnChange"/>, with both <see cref="RefreshScope.Status"/> and
+    /// <see cref="RefreshScope.Refs"/> (the scopes dropped here): that refresh reads every change made before it. Calls
+    /// nest.
+    /// </summary>
+    public void BeginOwnChange()
+    {
+        lock (_lock)
+        {
+            _ownChanges++;
+        }
+    }
+
+    /// <summary>Marks the end of the write <see cref="BeginOwnChange"/> started (call it in a <c>finally</c>), right
+    /// before the caller's own refresh.</summary>
+    public void EndOwnChange()
+    {
+        lock (_lock)
+        {
+            if (_ownChanges == 0 || --_ownChanges > 0)
+            {
+                return;
+            }
+
+            _ownChangeEnd = DateTime.UtcNow.Ticks;
+            _ownChangeEndTick = Environment.TickCount64;
+            _pending = RefreshScope.None;
+            _pendingPaths = new HashSet<string>(StringComparer.Ordinal);
         }
     }
 
@@ -291,12 +365,26 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
         return IsInside(path, directories.Worktree) ? RefreshScope.Status : RefreshScope.None;
     }
 
-    /// <summary>Adds the scope of <paramref name="path"/> (null: everything) and restarts the debounce.</summary>
+    /// <summary>
+    /// Adds the scope of <paramref name="path"/> (null: everything) and restarts the debounce. A change during an own
+    /// change, or delivered just after one and made before it ended, is covered by the refresh that follows it and does
+    /// not count.
+    /// </summary>
     private void Received(string? path)
     {
+        // Read outside the lock (a file system call); only needed just after an own change.
+        var changed = path is not null && Volatile.Read(ref _exactTimes) && Volatile.Read(ref _ownChangeEnd) != 0
+            && Environment.TickCount64 - Volatile.Read(ref _ownChangeEndTick) <= (long)OwnChangeGrace.TotalMilliseconds
+            ? ChangeTime(path)
+            : long.MaxValue;
         lock (_lock)
         {
             if (_stopped || _directories is not { } directories || _debounce is null)
+            {
+                return;
+            }
+
+            if (_ownChanges > 0 || changed <= _ownChangeEnd - CoarseClockTicks)
             {
                 return;
             }
@@ -407,6 +495,47 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
 
         var relative = path[prefix.Length..];
         return separator == '/' ? relative : relative.Replace(separator, '/');
+    }
+
+    /// <summary>
+    /// When <paramref name="path"/> last changed, in UTC ticks: its last write time, which every write sets from the
+    /// clock (a rename, move or copy keeps the file's older one, so within <see cref="OwnChangeGrace"/> such a change
+    /// can read as covered; after it, every change counts); its folder's when it is gone, which the removal set.
+    /// <see cref="long.MaxValue"/> when neither can be read.
+    /// </summary>
+    private static long ChangeTime(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (info.Exists || Directory.Exists(path))
+            {
+                return File.GetLastWriteTimeUtc(path).Ticks;
+            }
+
+            var folder = Path.GetDirectoryName(path);
+            return folder is not null && Directory.Exists(folder) ? Directory.GetLastWriteTimeUtc(folder).Ticks : long.MaxValue;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return long.MaxValue;
+        }
+    }
+
+    /// <summary>Whether the volume of <paramref name="root"/> keeps exact change times from this clock.</summary>
+    private static bool HasExactTimes(string root)
+    {
+        try
+        {
+            return new DriveInfo(root).DriveFormat is var format
+                && (format.Equals("NTFS", StringComparison.OrdinalIgnoreCase)
+                    || format.Equals("ReFS", StringComparison.OrdinalIgnoreCase)
+                    || format.Equals("apfs", StringComparison.OrdinalIgnoreCase));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return false;
+        }
     }
 
     /// <summary>Whether <paramref name="path"/> is <paramref name="root"/> or inside it.</summary>

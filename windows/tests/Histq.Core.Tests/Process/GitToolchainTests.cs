@@ -129,6 +129,57 @@ public sealed class GitToolchainTests
         }
     }
 
+    // Regression: an unusable git early in the search (too old, no version, does not start) moves on to the next folder;
+    // with none usable the first problem is thrown, and an unusable override never falls back. Off Windows the fakes are
+    // scripts; on Windows the unusable one is a git.exe that is no program, before the real git's folder.
+    [Fact]
+    public async Task UnusableCandidateMovesOnToTheNext()
+    {
+        var root = Fixtures.MakeTempDirectory();
+        try
+        {
+            string[] unusable;
+            string good;
+            GitExecutableError firstError;
+            if (OperatingSystem.IsWindows())
+            {
+                var broken = Path.Combine(root, "broken", "git.exe");
+                Directory.CreateDirectory(Path.GetDirectoryName(broken)!);
+                await File.WriteAllTextAsync(broken, "not a program\r\n", Token);
+                unusable = [Path.GetDirectoryName(broken)!];
+                good = await Fixtures.GitAsync();
+                firstError = GitExecutableError.NotExecutable(broken);
+            }
+            else
+            {
+                var old = Path.Combine(root, "old", "git");
+                var silent = Path.Combine(root, "silent", "git");
+                good = Path.Combine(root, "good", "git");
+                Fixtures.WriteScript("echo 'git version 2.20.0'", old);
+                Fixtures.WriteScript("echo 'no version here'", silent);
+                Fixtures.WriteScript("echo 'git version 2.40.1'", good);
+                unusable = [Path.GetDirectoryName(old)!, Path.GetDirectoryName(silent)!];
+                firstError = GitExecutableError.TooOld(new GitVersion(2, 20, 0));
+            }
+
+            var found = await GitExecutable.ResolveAsync(
+                directories: [.. unusable, Path.GetDirectoryName(good)!], ct: Token);
+            Assert.Equal(good, found.ExecutablePath, ignoreCase: OperatingSystem.IsWindows());
+
+            var error = await Assert.ThrowsAsync<GitExecutableError>(() =>
+                GitExecutable.ResolveAsync(directories: unusable, ct: Token));
+            Assert.Equal(firstError, error);
+
+            var unusableOverride = Path.Combine(unusable[0], GitExecutable.FileName);
+            await Assert.ThrowsAsync<GitExecutableError>(() => GitExecutable.ResolveAsync(
+                overridePath: unusableOverride, directories: [Path.GetDirectoryName(good)!], ct: Token));
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(root);
+        }
+    }
+
     // No git in any folder (relative ones ignored) is NotFound.
     [Fact]
     public async Task ResolveWithoutGitIsNotFound()

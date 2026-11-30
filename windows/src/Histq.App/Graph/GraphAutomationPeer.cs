@@ -1,4 +1,5 @@
 using System.Globalization;
+using Histq.Core;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Automation.Provider;
@@ -9,7 +10,8 @@ namespace Histq.App.Graph;
 /// <summary>
 /// <see cref="GraphCanvas"/> in UI Automation: a List whose items are the rows on screen (name = the row's message,
 /// item status = "lane n" for its node's lane, position in set = the row index + 1), so vmpal_tree can read the graph.
-/// Rows off screen have no peer.
+/// Rows off screen have no peer. Every name goes through <see cref="DisplayText.ForAutomation"/> (no control or bidi
+/// character, capped on a text-element boundary).
 /// <para>
 /// The list has the Scroll pattern (vertical only), mapped to the canvas's drawn scroll bar, so assistive tech and
 /// vmpal can read and set the position. It is read on request only: no property change event is raised per scroll step.
@@ -33,6 +35,8 @@ public sealed partial class GraphAutomationPeer : FrameworkElementAutomationPeer
 
     protected override bool IsControlElementCore() => true;
 
+    protected override string GetNameCore() => DisplayText.ForAutomation(base.GetNameCore());
+
     public bool HorizontallyScrollable => false;
 
     public double HorizontalScrollPercent => ScrollPatternIdentifiers.NoScroll;
@@ -45,8 +49,13 @@ public sealed partial class GraphAutomationPeer : FrameworkElementAutomationPeer
 
     public double VerticalViewSize => _canvas.CanScroll ? _canvas.ViewFraction * 100 : 100;
 
+    /// <summary>Scrolls by a row or a page; an undefined amount throws <see cref="ArgumentException"/>.</summary>
     public void Scroll(ScrollAmount horizontalAmount, ScrollAmount verticalAmount)
     {
+        if (!Enum.IsDefined(horizontalAmount))
+            throw new ArgumentException("Undefined scroll amount.", nameof(horizontalAmount));
+        if (!Enum.IsDefined(verticalAmount))
+            throw new ArgumentException("Undefined scroll amount.", nameof(verticalAmount));
         if (horizontalAmount != ScrollAmount.NoAmount)
             throw new InvalidOperationException("The graph does not scroll horizontally.");
 
@@ -145,7 +154,7 @@ internal sealed partial class GraphRowAutomationPeer : AutomationPeer, ISelectio
     /// <summary>The row index in the log, 0 = the top row.</summary>
     public long Row { get; }
 
-    public bool IsSelected => _canvas.SelectedRow == Row;
+    public bool IsSelected => _canvas.IsRowSelected(Row);
 
     public IRawElementProviderSimple SelectionContainer => ProviderFromPeer(_list);
 
@@ -166,7 +175,7 @@ internal sealed partial class GraphRowAutomationPeer : AutomationPeer, ISelectio
     protected override object GetPatternCore(PatternInterface patternInterface) =>
         patternInterface == PatternInterface.SelectionItem ? this : base.GetPatternCore(patternInterface);
 
-    protected override string GetNameCore() => _canvas.SubjectOf(Row);
+    protected override string GetNameCore() => DisplayText.ForAutomation(_canvas.SubjectOf(Row));
 
     protected override string GetItemStatusCore() =>
         _canvas.LaneOf(Row) is >= 0 and var lane ? "lane " + lane.ToString(CultureInfo.InvariantCulture) : "";

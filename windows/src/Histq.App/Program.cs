@@ -30,6 +30,9 @@ public static class Program
 #endif
         StatePaths paths = StatePaths.Resolve(stateArguments, Environment.GetEnvironmentVariable);
         CrashLog.Install(paths);
+        // Links are read from their reparse data (a link to a share is refused before anything follows it), before the
+        // first path check below.
+        WorkspaceDisk.WindowsReparseReader = Histq.Platform.IO.ReparsePoint.Read;
 
         AppInstance instance = AppInstance.FindOrRegisterForKey(InstanceKey(paths));
         if (!instance.IsCurrent)

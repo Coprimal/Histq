@@ -1,25 +1,42 @@
 using Histq.App.Graph;
+using Histq.App.Repo;
+using Histq.App.Shell;
 using Histq.App.Theme;
 using Histq.Core;
+using Microsoft.UI;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
+using CoreVirtualKeyStates = Windows.UI.Core.CoreVirtualKeyStates;
+using VirtualKey = Windows.System.VirtualKey;
 
 namespace Histq.App.Detail;
 
 /// <summary>
-/// What the detail panel's summary shows of a graph row (the header part of CommitDetailPanel.swift at 6fa6d40), every
-/// text made safe to show and to read through UI Automation (a commit's texts are the repo's, untrusted).
+/// What the detail panel's info card shows of a graph row (the header part of CommitDetailPanel.swift at fa39b0c), every
+/// shown text made safe to show and to read through UI Automation here, as it is drawn (a commit's texts are the repo's,
+/// untrusted; the snapshot keeps them raw). <see cref="RawMessage"/> and <see cref="RawHash"/> are what the copy buttons
+/// copy: the message and the SHA as git wrote them; <see cref="RawSubject"/> and <see cref="RawBody"/> what the message
+/// editor is filled with (a commit's only).
 /// </summary>
 /// <param name="Kind">"COMMIT", "STASH", "CHANGES" or "WORKTREE".</param>
 /// <param name="Hash">The commit's or stash's full SHA; null for a WIP row.</param>
 /// <param name="ParentsLabel">"Parent", "Parents" or, for a stash, "Base".</param>
 /// <param name="Parents">The parents' full SHAs (a stash: only the commit it was made on).</param>
+/// <param name="RawMessage">The subject, a blank line and the body (a stash: its message), raw; null for a WIP row.</param>
+/// <param name="RawHash">The full SHA, raw; null for a WIP row.</param>
+/// <param name="RawSubject">A commit's subject as the log read it (<c>%s</c>), raw; null for other rows.</param>
+/// <param name="RawBody">A commit's body as the log read it (<c>%b</c>, its final line breaks dropped), raw; null for
+/// other rows.</param>
 internal sealed record CommitSummary(
     string Kind, string Subject, string Body, string Author, string AuthorDetail, string Committer,
-    string CommitterDetail, string? Hash, string ParentsLabel, IReadOnlyList<string> Parents)
+    string CommitterDetail, string? Hash, string ParentsLabel, IReadOnlyList<string> Parents,
+    string? RawMessage = null, string? RawHash = null, string? RawSubject = null, string? RawBody = null)
 {
     /// <summary>The most body lines shown: a hostile repository's huge message stays cheap.</summary>
     private const int MaxBodyLines = 200;
@@ -46,7 +63,9 @@ internal sealed record CommitSummary(
                     hasCommitter ? DisplayText.Sanitize(commit.CommitterName) + " · committer" : "",
                     hasCommitter ? Detail(commit.CommitterEmail, dates.Format(commit.CommitterDate)) : "",
                     DisplayText.Sanitize(commit.Hash), commit.Parents.Count == 1 ? "Parent" : "Parents",
-                    [.. commit.Parents.Select(parent => DisplayText.Sanitize(parent))]);
+                    [.. commit.Parents.Select(parent => DisplayText.Sanitize(parent))],
+                    commit.Body.Length == 0 ? commit.Subject : commit.Subject + "\n\n" + commit.Body, commit.Hash,
+                    commit.Subject, commit.Body);
             case GraphItemKind.Stash:
                 if (snapshot.Stashes.FirstOrDefault(s => string.Equals(s.Hash, item.Id, StringComparison.Ordinal))
                     is not { } stash)
@@ -56,7 +75,7 @@ internal sealed record CommitSummary(
 
                 return new CommitSummary(
                     "STASH", DisplayText.Sanitize(stash.Message), "", "", dates.Format(stash.Date), "", "",
-                    DisplayText.Sanitize(stash.Hash), "Base", [DisplayText.Sanitize(stash.Base)]);
+                    DisplayText.Sanitize(stash.Hash), "Base", [DisplayText.Sanitize(stash.Base)], stash.Message, stash.Hash);
             case GraphItemKind.Worktree:
                 WorktreeInfo? info = data.Worktrees.FirstOrDefault(
                     w => string.Equals(w.Path, item.Id, StringComparison.Ordinal));
@@ -92,19 +111,62 @@ internal sealed record CommitSummary(
 }
 
 /// <summary>
-/// The detail panel's summary of the selected graph row. <see cref="Show"/> switches to the placeholder in the same
+/// The detail panel's info card of the selected graph row. <see cref="Show"/> switches to the placeholder in the same
 /// frame (the click's), starts the spinner's delay (SpinnerDelay; a summary in by then never shows it) and makes the
 /// summary off the UI thread; it shows once made, unless another row was selected meanwhile. A parent's link selects
-/// its row (<see cref="ParentClicked"/>).
+/// its row (<see cref="ParentClicked"/>). Copy Message (beside the kind) and Copy SHA (after the SHA) hand the raw text
+/// to <see cref="CopyRequested"/> and show a check for 1.5 s, as on the Mac.
+/// <para>
+/// Edit Message (beside Copy Message; CommitInfoCard's HEAD path in CommitDetailPanel.swift at fa39b0c) shows only on the
+/// commit <see cref="SetHeadEditable"/> names (HEAD of the checked-out branch, no operation in progress: the detail panel
+/// decides). It, or a double click on the message, opens the inline editor in the message's place in the same call,
+/// filled from the raw subject and body (never the sanitized text shown); a second press closes it. Both fields go through
+/// <see cref="RepoTabSession.NormalizeMessage"/> (a multi-line box stores <c>\r</c>) before the message is built and
+/// before it is compared: Update Message (or Ctrl+Enter) is enabled only with a summary and a message that differs from
+/// the commit's. It hands the message to <see cref="SaveMessage"/> (the session's write, off the UI thread); a success
+/// closes the editor, a failure keeps its text (the session's toast says why). Cancel or Esc closes it; another commit
+/// shown closes it too.
+/// </para>
 /// </summary>
 public sealed partial class CommitSummaryView : UserControl
 {
+    private const string CopyGlyph = "\uE8C8";
+    private const string CopiedGlyph = "\uE73E";
+    private const string EditGlyph = "\uE70F";
+
     private readonly DispatcherQueueTimer _spinnerTimer;
+    private readonly DispatcherQueueTimer _copiedTimer;
+    private readonly Button _copyMessage;
+    private readonly Button _copyHash;
+    private readonly Button _edit;
+    private readonly Brush _editBrush;
+    private readonly Brush _editingBrush;
+
+    /// <summary>The summary shown (its raw message and SHA are what the buttons copy); null before the first.</summary>
+    private CommitSummary? _shown;
 
     /// <summary>New for each <see cref="Show"/>: an older summary is dropped.</summary>
     private int _token;
 
     private bool _released;
+
+    /// <summary>The commit whose message can be edited now (HEAD on a branch, no operation in progress); null for none.</summary>
+    private string? _editableHash;
+
+    /// <summary>The editor is open, on <see cref="_editingHash"/>; <see cref="_saving"/> while its write runs.</summary>
+    private bool _editing;
+    private string? _editingHash;
+    private bool _saving;
+
+    /// <summary>New for each opened or closed editor: a save's answer for an older one is dropped.</summary>
+    private int _editToken;
+
+    /// <summary>The commit's message as the editor builds one (normalised and trimmed): unchanged text is not saved.</summary>
+    private string _baseline = "";
+
+    /// <summary>The raw subject and body the editor was filled with: a field left as it was saves them as they are.</summary>
+    private string _rawSubject = "";
+    private string _rawBody = "";
 
     /// <summary>What shows when a summary cannot be made.</summary>
     private static readonly CommitSummary Unavailable = new("", "Not available", "", "", "", "", "", null, "", []);
@@ -117,10 +179,45 @@ public sealed partial class CommitSummaryView : UserControl
         _spinnerTimer.Interval = PaletteResources.TimeSpan("SpinnerDelay");
         _spinnerTimer.IsRepeating = false;
         _spinnerTimer.Tick += (_, _) => ShowSpinner();
+        _copiedTimer = DispatcherQueue.GetForCurrentThread().CreateTimer();
+        _copiedTimer.Interval = TimeSpan.FromSeconds(1.5);
+        _copiedTimer.IsRepeating = false;
+        _copiedTimer.Tick += (_, _) => ShowCopied(null);
+        _copyMessage = CopyButton("Copy message", () => _shown?.RawMessage, "Message");
+        Grid.SetColumn(_copyMessage, 1);
+        KindRow.Children.Add(_copyMessage);
+        _copyHash = CopyButton("Copy SHA", () => _shown?.RawHash, "SHA");
+        HashRow.Children.Add(_copyHash);
+        _editBrush = PaletteResources.Brush("GraphSecondaryTextBrush");
+        _editingBrush = PaletteResources.Brush("BrandAccentBrush");
+        _edit = IconButton("Edit message", EditGlyph);
+        _edit.Click += (_, _) => EditTapped();
+        Grid.SetColumn(_edit, 2);
+        KindRow.Children.Add(_edit);
+        // A selectable text block may take the double tap for itself: the handler hears handled ones too.
+        MessagePanel.AddHandler(DoubleTappedEvent, new DoubleTappedEventHandler((_, _) =>
+        {
+            if (!_editing && !_saving && CanEdit)
+                EditTapped();
+        }), handledEventsToo: true);
+        EditSummaryBox.TextChanged += (_, _) => ShowEditorState();
+        EditDescriptionBox.TextChanged += (_, _) => ShowEditorState();
+        EditCancelButton.Click += (_, _) => CloseEditor();
+        EditSaveButton.Click += (_, _) => _ = SaveAsync();
+        // Esc closes and Ctrl+Enter saves from either field (before the description takes Enter as a line break, and
+        // before the layout's Esc closes a diff or the search).
+        MessageEditor.PreviewKeyDown += OnEditorKeyDown;
     }
+
+    /// <summary>The message write: the commit edited and the new message (normalised, trimmed); true when it was
+    /// written. Set by the detail panel; none: Update Message does nothing.</summary>
+    internal Func<string, string, Task<bool>>? SaveMessage { get; set; }
 
     /// <summary>A parent's link was clicked: its full SHA.</summary>
     internal event Action<string>? ParentClicked;
+
+    /// <summary>A copy button was clicked: the raw text, and what it is ("Message", "SHA").</summary>
+    internal event Action<string, string>? CopyRequested;
 
     /// <summary>
     /// Shows <paramref name="item"/> of <paramref name="data"/>: the placeholder now, the summary once made off the UI
@@ -165,6 +262,7 @@ public sealed partial class CommitSummaryView : UserControl
     {
         _released = true;
         _spinnerTimer.Stop();
+        _copiedTimer.Stop();
     }
 
 #if HISTQ_QA
@@ -194,9 +292,33 @@ public sealed partial class CommitSummaryView : UserControl
         Spinner.Opacity = 1;
     }
 
+    /// <summary>
+    /// The commit whose message can be edited (HEAD of the checked-out branch, no merge, rebase, cherry-pick, revert or
+    /// patch apply in progress; null for none), and whether its branch is in sync with its upstream (the editor's note
+    /// that a force push will be needed): Edit Message shows only while that commit is shown. An open editor stays open.
+    /// UI thread.
+    /// </summary>
+    internal void SetHeadEditable(string? hash, bool pushed)
+    {
+        _editableHash = hash;
+        PushedNote.Visibility = Shown(pushed);
+        ShowEditButton();
+    }
+
+    /// <summary>The commit whose message <see cref="SetHeadEditable"/> last allowed editing; null for none.</summary>
+    internal string? EditableHash => _editableHash;
+
     private void Fill(CommitSummary summary)
     {
         _spinnerTimer.Stop();
+        // Another commit (or row) shown: its editor closes, as on the Mac.
+        if (_editing && !string.Equals(summary.RawHash, _editingHash, StringComparison.Ordinal))
+            CloseEditor();
+        _shown = summary;
+        ShowCopied(null);
+        ShowEditButton();
+        _copyMessage.Visibility = Shown(summary.RawMessage is not null);
+        _copyHash.Visibility = Shown(summary.RawHash is not null);
         KindText.Text = summary.Kind;
         SubjectText.Text = summary.Subject;
         SetText(BodyText, summary.Body);
@@ -230,6 +352,217 @@ public sealed partial class CommitSummaryView : UserControl
         Placeholder.Visibility = Visibility.Collapsed;
         SummaryContent.Visibility = Visibility.Visible;
         SummaryContent.ChangeView(null, 0, null, disableAnimation: true);
+    }
+
+    // Message editor
+
+    /// <summary>The shown row is the commit whose message can be edited, with its raw message.</summary>
+    private bool CanEdit =>
+        _shown is { Kind: "COMMIT", RawHash: { } hash, RawSubject: not null, RawBody: not null }
+        && string.Equals(hash, _editableHash, StringComparison.Ordinal);
+
+    private void ShowEditButton()
+    {
+        _edit.Visibility = Shown(CanEdit);
+        if (_edit.Content is FontIcon icon)
+            icon.Foreground = _editing ? _editingBrush : _editBrush;
+    }
+
+    /// <summary>Edit Message, or a double click on the message: an open editor closes; else the editor opens in this
+    /// call, filled from the shown commit's raw subject and body (no read).</summary>
+    private void EditTapped()
+    {
+        if (_saving)
+            return;
+        if (_editing)
+        {
+            CloseEditor();
+            return;
+        }
+
+        if (!CanEdit || _shown is not { RawHash: { } hash, RawSubject: { } subject, RawBody: { } body })
+            return;
+        _editToken++;
+        _editing = true;
+        _editingHash = hash;
+        _baseline = Draft(subject, body);
+        (_rawSubject, _rawBody) = (subject, body);
+        EditSummaryBox.Text = subject;
+        EditDescriptionBox.Text = body;
+        MessagePanel.Visibility = Visibility.Collapsed;
+        MessageEditor.Visibility = Visibility.Visible;
+        ShowEditorState();
+        ShowEditButton();
+        // Once the field is laid out (it was collapsed in this call).
+        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        {
+            if (_editing && !_released)
+                EditSummaryBox.Focus(FocusState.Programmatic);
+        });
+    }
+
+    /// <summary>The editor closes; the message shows again. A save still running is left to end (its answer is
+    /// dropped).</summary>
+    private void CloseEditor()
+    {
+        _editToken++;
+        bool focused = _editing && XamlRoot is { } root && FocusManager.GetFocusedElement(root) is DependencyObject focus
+            && (ReferenceEquals(focus, EditSummaryBox) || ReferenceEquals(focus, EditDescriptionBox)
+                || ReferenceEquals(focus, EditCancelButton) || ReferenceEquals(focus, EditSaveButton));
+        _editing = false;
+        _saving = false;
+        _editingHash = null;
+        MessageEditor.Visibility = Visibility.Collapsed;
+        MessagePanel.Visibility = Visibility.Visible;
+        ShowEditorState();
+        ShowEditButton();
+        // The focus does not fall to the window when the field holding it goes.
+        if (focused && _edit.Visibility == Visibility.Visible)
+            _edit.Focus(FocusState.Programmatic);
+    }
+
+    /// <summary>The fields' message: the summary, a blank line and the description (when there is one), each
+    /// normalised and trimmed (the description keeps its first line's indent).</summary>
+    private string EditorDraft() => Draft(EditSummaryBox.Text, EditDescriptionBox.Text);
+
+    private static string Draft(string summary, string description)
+    {
+        string subject = RepoTabSession.NormalizeMessage(summary).Trim();
+        string body = RepoTabSession.NormalizeMessage(description).TrimEnd();
+        int first = 0;
+        while (first < body.Length && char.IsWhiteSpace(body[first]))
+            first++;
+        // Blank lines before the text go, the first line's own indent stays.
+        body = body[(first == 0 ? 0 : body.LastIndexOf('\n', first - 1) + 1)..];
+        return body.Length == 0 ? subject : subject + "\n\n" + body;
+    }
+
+    /// <summary>The message Update Message writes: <see cref="EditorDraft"/>, except that a field whose text still reads
+    /// as the commit's (line breaks aside) keeps the commit's raw text, byte for byte.</summary>
+    private string SaveDraft()
+    {
+        string summary = Unchanged(EditSummaryBox.Text, _rawSubject) ? _rawSubject : Draft(EditSummaryBox.Text, "");
+        string description = EditDescriptionBox.Text;
+        if (Unchanged(description, _rawBody))
+            return _rawBody.Length == 0 ? summary : summary + "\n\n" + _rawBody;
+        string body = Draft("", description);
+        // Draft("", body) is "\n\n" + body, or "" for no body.
+        return body.Length == 0 ? summary : summary + body;
+    }
+
+    private static bool Unchanged(string field, string raw) => string.Equals(
+        RepoTabSession.NormalizeMessage(field), RepoTabSession.NormalizeMessage(raw), StringComparison.Ordinal);
+
+    private bool CanSave =>
+        _editing && !_saving && RepoTabSession.NormalizeMessage(EditSummaryBox.Text).Trim().Length > 0
+        && !string.Equals(EditorDraft(), _baseline, StringComparison.Ordinal);
+
+    /// <summary>The fields, Cancel and Update Message follow the editor's state.</summary>
+    private void ShowEditorState()
+    {
+        EditSummaryBox.IsEnabled = !_saving;
+        EditDescriptionBox.IsEnabled = !_saving;
+        EditCancelButton.IsEnabled = !_saving;
+        EditSaveButton.IsEnabled = CanSave;
+        EditSaveRing.IsActive = _saving;
+        EditSaveRing.Visibility = Shown(_saving);
+    }
+
+    private void OnEditorKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Escape)
+        {
+            e.Handled = true;
+            if (!_saving)
+                CloseEditor();
+        }
+        else if (e.Key == VirtualKey.Enter
+            && InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down))
+        {
+            e.Handled = true;
+            _ = SaveAsync();
+        }
+    }
+
+    /// <summary>Update Message: the write runs with the editor disabled; a success closes the editor, a failure keeps
+    /// its text.</summary>
+    private async Task SaveAsync()
+    {
+        try
+        {
+            if (!CanSave || _editingHash is not { } hash || SaveMessage is not { } save)
+                return;
+            int token = _editToken;
+            string message = SaveDraft();
+            _saving = true;
+            ShowEditorState();
+            bool written = await save(hash, message);
+            if (token != _editToken || _released)
+                return;
+            _saving = false;
+            if (written)
+                CloseEditor();
+            else
+                ShowEditorState();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Edit message (not saved)", error);
+            // The editor stays usable: its text kept, Cancel and Esc work again.
+            if (_editing && !_released)
+            {
+                _saving = false;
+                ShowEditorState();
+            }
+        }
+    }
+
+    /// <summary>A small round icon button (the sidebar cards' look), collapsed until shown.</summary>
+    private static Button IconButton(string name, string glyph)
+    {
+        var button = new Button
+        {
+            Content = new FontIcon { Glyph = glyph, FontSize = 12 },
+            Width = 24,
+            Height = 24,
+            Padding = new Thickness(0),
+            VerticalAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(12),
+            Visibility = Visibility.Collapsed,
+        };
+        Shell.Tabs.TabStrip.StyleButton(button, new SolidColorBrush(Colors.Transparent),
+            PaletteResources.Brush("HoverFillBrush"), PaletteResources.Brush("PressedFillBrush"));
+        AutomationProperties.SetName(button, name);
+        ToolTipService.SetToolTip(button, name);
+        return button;
+    }
+
+    /// <summary>A small round icon button that copies <paramref name="text"/>'s value.</summary>
+    private Button CopyButton(string name, Func<string?> text, string what)
+    {
+        Button button = IconButton(name, CopyGlyph);
+        button.Click += (_, _) =>
+        {
+            if (text() is not { } value)
+                return;
+            CopyRequested?.Invoke(value, what);
+            ShowCopied(button);
+        };
+        return button;
+    }
+
+    /// <summary>The check on <paramref name="copied"/> for a moment; every other copy button back to its icon.</summary>
+    private void ShowCopied(Button? copied)
+    {
+        _copiedTimer.Stop();
+        foreach (Button button in new[] { _copyMessage, _copyHash })
+        {
+            if (button.Content is FontIcon icon)
+                icon.Glyph = ReferenceEquals(button, copied) ? CopiedGlyph : CopyGlyph;
+        }
+
+        if (copied is not null)
+            _copiedTimer.Start();
     }
 
     private static void SetText(TextBlock block, string text)

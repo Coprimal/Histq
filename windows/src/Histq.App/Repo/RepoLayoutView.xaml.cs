@@ -1,7 +1,10 @@
 using Histq.App.Detail;
+using Histq.App.Diff;
 using Histq.App.Graph;
 using Histq.App.Shell;
+using Histq.App.Shell.Dialogs;
 using Histq.App.Sidebar;
+using Histq.App.Support;
 using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.UI;
@@ -36,7 +39,27 @@ namespace Histq.App.Repo;
 /// the graph's placeholder show in that frame; its <see cref="RepoTabSession"/> reads the log off the UI thread and the
 /// graph (<see cref="GraphView"/>, which takes the XAML's plain canvas's place in code) shows the rows as they come. It
 /// stays mounted while another tab shows, among the last tabs shown; shown again, it has its session read the worktrees
-/// (and the status) again. When it is unmounted (the tab closed or no longer kept, its window closed)
+/// (and the status) again.
+/// <para>
+/// The detail column shows what the graph's selection is (RepoLayoutView.swift's loaded / placeholder switch at
+/// fa39b0c): one commit or stash row is <see cref="CommitDetailPanel"/>; the WIP row is <see cref="WipPanel"/> (its
+/// cards, writes and commit box; a write's failure is the session's toast, a status change after it reopens or closes
+/// an open WIP file's diff); another worktree's row is
+/// <see cref="WorktreeChangesPanel"/> (its read-only changes); several rows are <see cref="MultipleSelectionPanel"/>; a
+/// Compare (a menu item, the multiple selection's Compare button, the compare's swap) is
+/// <see cref="CompareDetailPanel"/> until the next selection. Each is swapped in in the click's frame with its
+/// placeholder; the other panels' reads are cancelled. The panels other than the commit detail are made the first time
+/// they are needed.
+/// </para>
+/// <para>
+/// A files card's click opens the file's diff (<see cref="DiffView"/>, made the first time it is needed) in the graph's
+/// place, as on the Mac (RepoLayoutView.swift's panel2 overlays): its header and skeleton in the click's frame, its
+/// lines once read. The graph stays alive behind it: its card is collapsed (as a kept tab's layout is), never released,
+/// so it keeps its rows, selection and scroll, and the session goes on feeding it. Back, Esc, another graph selection,
+/// a sidebar ref or a compare close the diff and show the graph again. The search bar is shared (FindBar at 368befe):
+/// Ctrl+F opens the graph's bar over the graph, or the open diff's find in file bar above its card while a diff shows;
+/// Esc closes the diff's bar before the diff.
+/// </para> When it is unmounted (the tab closed or no longer kept, its window closed)
 /// <see cref="Close"/> stops the load.
 /// <para>
 /// The side panels' widths are the app's (<see cref="WindowManager.PanelWidths"/>, the panelWidths preference), fitted in
@@ -59,14 +82,38 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     private readonly RepoTabSession _session;
     private readonly GraphView _graph;
     private readonly GraphSearchBar _search;
-    private readonly CommitSummaryView _summary = new();
+    private readonly CommitDetailPanel _detail;
+    private CompareDetailPanel? _compareDetail;
+    private MultipleSelectionPanel? _multipleDetail;
+    private WorktreeChangesPanel? _worktreeDetail;
+    private WipPanel? _wipDetail;
+
+    /// <summary>The graph's card (the graph and its search bar), collapsed while a diff shows in its place.</summary>
+    private readonly Border _graphCard;
+
+    /// <summary>The open file's diff; null until the first file is opened.</summary>
+    private DiffView? _diff;
+
+    /// <summary>The diff is being closed by Back or Esc: the graph takes the focus back (a sidebar ref or a parent link
+    /// keeps it where it went).</summary>
+    private bool _focusGraphOnClose;
+
+    /// <summary>The open WIP file is being reopened on its other side after a status change: the focus stays where it is
+    /// (the commit box, a file row).</summary>
+    private bool _keepFocusOnOpen;
+
+    /// <summary>The files cards show trees (fileListMode), else paths: every detail panel of this layout follows it.</summary>
+    private bool _tree;
     private readonly SidebarView _sidebar;
     private readonly GraphDateFormatter _dates;
 
-    /// <summary>The detail card, and the skeleton it shows while no row is selected.</summary>
+    /// <summary>The detail's skeleton card, shown while no row is selected (the detail panel's cards otherwise).</summary>
     private readonly Border _detailCard;
-    private readonly UIElement _detailSkeleton;
     private readonly DispatcherQueueTimer _spinnerTimer;
+
+    /// <summary>The first data's default selection (the WIP row when the worktree has changes, else HEAD) was made, or
+    /// is no longer wanted (a row was selected first).</summary>
+    private bool _defaultSelected;
 
     /// <summary>The widths the columns have now (fitted); the start of a drag.</summary>
     private PanelWidths _shown;
@@ -79,6 +126,9 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     private bool _closed;
 
+    /// <summary>The search bar's last laid-out height: a reopened bar may not report its size again.</summary>
+    private double _searchHeight;
+
     /// <summary>Whether the layout was shown when its visibility last changed.</summary>
     private bool _isShown = true;
 
@@ -86,20 +136,32 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// come, until the log is complete or another row is selected.</summary>
     private IReadOnlyList<GraphItem>? _pendingReveal;
 
+    /// <summary>The commit whose message was just edited: the next data with another HEAD selects the new HEAD (when
+    /// that commit, or nothing, is still selected), as on the Mac.</summary>
+    private string? _editedHead;
+
     internal RepoLayoutView(MainWindow window, string path)
     {
         _window = window;
         _path = path;
         InitializeComponent();
         Grid graphHost;
-        (_graph, graphHost) = SwapInGraphView();
+        (_graph, graphHost, _graphCard) = SwapInGraphView();
         _search = new GraphSearchBar(_graph);
         graphHost.Children.Add(_search);
+        // The hidden-branches chip sits above the open search bar, at the graph's bottom-right corner.
+        _search.SizeChanged += (_, e) =>
+        {
+            if (e.NewSize.Height == e.PreviousSize.Height)
+                return;
+            if (e.NewSize.Height > 0)
+                _searchHeight = e.NewSize.Height;
+            PlaceVisibilityChip();
+        };
+        _search.RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => PlaceVisibilityChip());
         _dates = new GraphDateFormatter(_window.Manager.GraphLook.DateFormat);
         _detailCard = DetailPanel.Children.OfType<Border>().First();
-        _detailSkeleton = _detailCard.Child;
         _graph.SelectionChanged += OnSelectionChanged;
-        _summary.ParentClicked += OnParentClicked;
         _sidebar = new SidebarView(_window.Manager.SidebarSections);
         SidebarPanel.Children.Add(_sidebar);
         _sidebar.RowInvoked += OnSidebarRowInvoked;
@@ -144,9 +206,20 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             ?? new RepoTabSession(
                 path, _window.Manager.Preferences, _window.Manager.GraphLook.FadeOtherWorktrees,
                 ((App)Application.Current).StatePaths.Root, DispatcherQueue.GetForCurrentThread(), stored);
+        _tree = !string.Equals(
+            _window.Manager.Preferences.Get<string>(PrefKey.FileListMode), "path", StringComparison.Ordinal);
+        _detail = new CommitDetailPanel(_session, _tree) { Visibility = Visibility.Collapsed };
+        DetailPanel.Children.Add(_detail);
+        _detail.ParentClicked += OnParentClicked;
+        _detail.CopyRequested += (text, what) => ((IRepoMenuHost)this).Copy(text, what);
+        _detail.RevealRequested += relative => ExplorerReveal.ShowInRepo(_window, _session.WorktreeRoot, relative);
+        _detail.TreeModeChanged += OnTreeModeChanged;
+        _detail.HeadMessageEdited += hash => _editedHead = hash;
         _session.ViewLoaded += OnViewLoaded;
+        _session.FileSelected += OnFileSelected;
         _session.Loaded += OnLoaded;
         _session.Failed += OnFailed;
+        _session.WriteFailed += OnWriteFailed;
         _session.Attach(DispatcherQueue.GetForCurrentThread());
         _session.Start();
         RegisterPropertyChangedCallback(VisibilityProperty, OnVisibilityChanged);
@@ -163,7 +236,12 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _spinnerTimer.Stop();
         _window.Manager.PanelWidthsChanged -= OnPanelWidthsChanged;
         _search.Release();
-        _summary.Release();
+        _detail.Release();
+        _compareDetail?.Release();
+        _multipleDetail?.Release();
+        _worktreeDetail?.Release();
+        _wipDetail?.Release();
+        _diff?.Release();
         _graph.Release();
     }
 
@@ -174,56 +252,426 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// canvas was in UI Automation, and releases that canvas. The graph card's grid is found from <c>PanelsGrid</c> down
     /// (its child in the third column, the graph's card), never through a Parent. Constructor only.
     /// </summary>
-    private (GraphView Graph, Grid Host) SwapInGraphView()
+    private (GraphView Graph, Grid Host, Border Card) SwapInGraphView()
     {
         var graph = new GraphView(_window.Manager, AutomationProperties.GetName(CommitGraph));
         var card = PanelsGrid.Children.OfType<Border>().First(border => Grid.GetColumn(border) == 2);
         var host = (Grid)card.Child;
         host.Children[host.Children.IndexOf(CommitGraph)] = graph;
         CommitGraph.Release();
-        return (graph, host);
+        return (graph, host, card);
     }
 
     // Search and detail
 
+    /// <summary>Raises the graph's hidden-branches chip over the open search bar (its height), down to the corner when
+    /// it is closed. From the bar's size and visibility changes, never a layout pass.</summary>
+    private void PlaceVisibilityChip()
+    {
+        if (!_closed)
+            _graph.SetBottomInset(_search.IsOpen ? Math.Max(_search.ActualHeight, _searchHeight) : 0);
+    }
+
+    /// <summary>Ctrl+F: the open diff's find in file while a diff shows (the graph's search stays closed behind it),
+    /// else the graph's search.</summary>
     private void OnFindInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
-        if (_closed || !_isShown || GraphFailure.Visibility == Visibility.Visible)
+        if (_closed || !_isShown)
+            return;
+        if (IsDiffOpen)
+        {
+            _diff!.OpenFind();
+            args.Handled = true;
+            return;
+        }
+
+        if (GraphFailure.Visibility == Visibility.Visible)
             return;
         _search.Open();
         args.Handled = true;
     }
 
-    /// <summary>Esc in the layout (the graph has the focus): closes the open search bar.</summary>
+    /// <summary>Esc in the layout: closes the open diff's find bar, else the open diff (the graph shows again), else
+    /// the graph's open search bar.</summary>
     private void OnLayoutKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key == VirtualKey.Escape && _search.IsOpen)
+        if (e.Key != VirtualKey.Escape)
+            return;
+        if (IsDiffOpen)
+        {
+            if (_diff!.IsFindOpen)
+                _diff.CloseFind();
+            else
+                CloseDiff(focusGraph: true);
+            e.Handled = true;
+        }
+        else if (_search.IsOpen)
         {
             _search.Close();
             e.Handled = true;
         }
     }
 
+    // Diff
+
+    /// <summary>A file's diff shows in the graph's place.</summary>
+    private bool IsDiffOpen => _diff is { Visibility: Visibility.Visible };
+
     /// <summary>
-    /// A row was selected (a click, the arrow keys, a search match, a parent link) or the selected one went away: the
-    /// detail shows its summary's placeholder in this frame, the summary once made; nothing selected shows the skeleton.
+    /// A files card's click opened <paramref name="target"/> (null: the file was closed): in this frame the graph's card
+    /// collapses (never released: it keeps its rows, selection and scroll) and the diff shows the file's header and its
+    /// lines' skeleton, the lines once read off the UI thread; the lines take the focus. Closed, the graph shows again
+    /// and the diff's read is cancelled; the graph takes the focus when the focus was inside the diff or Back or Esc
+    /// closed it. Either
+    /// way the detail panels' files cards draw the open file's row selected, or none (the Mac binds the row to the
+    /// session's open file).
+    /// </summary>
+    private void OnFileSelected(FileTarget? target)
+    {
+        if (_closed)
+            return;
+        _detail.ShowOpenFile();
+        _compareDetail?.ShowOpenFile();
+        _multipleDetail?.ShowOpenFile();
+        _wipDetail?.ShowOpenFile();
+        if (target is null)
+        {
+            bool focusGraph = _focusGraphOnClose;
+            _focusGraphOnClose = false;
+            if (_diff is not { } open)
+                return;
+            focusGraph |= HasFocusInside(open);
+            if (SetShown(open, false) is not false)
+                return;
+            open.Cancel();
+            SetShown(_graphCard, true);
+            if (focusGraph)
+                _graph.Canvas.Focus(FocusState.Programmatic);
+            return;
+        }
+
+        DiffView diff = DiffPanel();
+        diff.Open(target);
+        SetShown(_graphCard, false);
+        SetShown(diff, true);
+        if (_keepFocusOnOpen)
+            return;
+        // The lines are the keyboard's target (DiffLineTable's onTable); laid out on this turn, focused on the next.
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_closed && IsDiffOpen)
+                diff.Lines.Focus(FocusState.Programmatic);
+        });
+    }
+
+    /// <summary>The keyboard focus is on <paramref name="element"/> or inside it (walked up the visual tree, never
+    /// through FrameworkElement.Parent).</summary>
+    private bool HasFocusInside(UIElement element)
+    {
+        if (XamlRoot is null)
+            return false;
+        for (var node = FocusManager.GetFocusedElement(XamlRoot) as DependencyObject; node is not null;
+             node = VisualTreeHelper.GetParent(node))
+        {
+            if (ReferenceEquals(node, element))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Back, Esc (<paramref name="focusGraph"/>: the graph takes the focus back), another selection: the
+    /// session's open file is cleared, which closes the diff.</summary>
+    private void CloseDiff(bool focusGraph = false)
+    {
+        if (!IsDiffOpen)
+            return;
+        _focusGraphOnClose = focusGraph;
+        _session.SelectFile(null);
+        _focusGraphOnClose = false;
+    }
+
+    private DiffView DiffPanel()
+    {
+        if (_diff is { } made)
+            return made;
+        var diff = new DiffView(_session, _window.Manager)
+        {
+            Visibility = Visibility.Collapsed,
+            // A commit picked in the graph (not a stash, a compare or a worktree): its lines can be reverted
+            // (RepoSession.revertsCommitHunks at fa39b0c).
+            RevertsCommit = target => _graph.SelectedItem is { Kind: GraphItemKind.Commit } selected
+                && _graph.SelectedItems.Count <= 1
+                && string.Equals(selected.Id, target.Commit, StringComparison.Ordinal),
+        };
+        Grid.SetColumn(diff, 2);
+        diff.CloseRequested += () => CloseDiff(focusGraph: true);
+        PanelsGrid.Children.Add(diff);
+        return _diff = diff;
+    }
+
+    /// <summary>
+    /// A row was selected (a click, a Ctrl or Shift click, the arrow keys, a search match, a parent link) or the selected
+    /// one went away: the detail panel for it (one row, another worktree's row, several rows) shows its cards'
+    /// placeholders in this frame, its texts and files once made and read; nothing selected shows the skeleton card. A
+    /// compare on screen gives way.
     /// </summary>
     private void OnSelectionChanged(GraphItem? item)
     {
         if (_closed)
             return;
+        CloseDiff();
         _pendingReveal = null;
+        _defaultSelected = true;
         _sidebar.ShowGraphSelection(item);
         if (item is not { } selected || _graph.Data is not { } data)
         {
-            if (!ReferenceEquals(_detailCard.Child, _detailSkeleton))
-                _detailCard.Child = _detailSkeleton;
+            ShowDetail(null);
             return;
         }
 
-        if (!ReferenceEquals(_detailCard.Child, _summary))
-            _detailCard.Child = _summary;
-        _summary.Show(selected, data, _dates);
+        IReadOnlyList<GraphItem> items = _graph.SelectedItems;
+        if (items.Count > 1)
+        {
+            MultipleSelectionPanel multiple = MultipleDetail();
+            multiple.Show(items, data, _dates);
+            ShowDetail(multiple);
+        }
+        else if (selected.Kind == GraphItemKind.Worktree)
+        {
+            WorktreeChangesPanel worktree = WorktreeDetail();
+            worktree.Show(selected.Id, data);
+            ShowDetail(worktree);
+        }
+        else if (selected.Kind == GraphItemKind.Wip)
+        {
+            WipPanel wip = WipDetail();
+            wip.Show(data);
+            ShowDetail(wip);
+        }
+        else
+        {
+            _detail.Show(selected, data, _dates);
+            ShowDetail(_detail);
+        }
+    }
+
+    /// <summary>A compare (a menu item, the multiple selection's Compare button, the swap): the compare card in this
+    /// frame, its files once read; the graph keeps its selected rows (RepoSession.selectCompare).</summary>
+    private void SelectCompare(CompareTarget compare)
+    {
+        if (_closed || _graph.Data is null)
+            return;
+        CloseDiff();
+        CompareDetailPanel panel = CompareDetail();
+        panel.Show(compare);
+        ShowDetail(panel);
+    }
+
+    /// <summary>
+    /// Shows <paramref name="shown"/> in the detail column (null: the skeleton card) and hides the others, a hidden
+    /// panel's read cancelled. Only real visibility changes.
+    /// </summary>
+    private void ShowDetail(FrameworkElement? shown)
+    {
+        SetShown(_detailCard, shown is null);
+        if (SetShown(_detail, ReferenceEquals(shown, _detail)) is false)
+            _detail.Cancel();
+        if (_compareDetail is { } compare && SetShown(compare, ReferenceEquals(shown, compare)) is false)
+            compare.Cancel();
+        if (_multipleDetail is { } multiple && SetShown(multiple, ReferenceEquals(shown, multiple)) is false)
+            multiple.Cancel();
+        if (_worktreeDetail is { } worktree && SetShown(worktree, ReferenceEquals(shown, worktree)) is false)
+            worktree.Cancel();
+        if (_wipDetail is { } wip && SetShown(wip, ReferenceEquals(shown, wip)) is false)
+            wip.Cancel();
+    }
+
+    /// <summary>Shows or hides <paramref name="element"/> on a real change; true when it was just shown, false when just
+    /// hidden, null when nothing changed.</summary>
+    private static bool? SetShown(FrameworkElement element, bool shown)
+    {
+        Visibility visibility = shown ? Visibility.Visible : Visibility.Collapsed;
+        if (element.Visibility == visibility)
+            return null;
+        element.Visibility = visibility;
+        return shown;
+    }
+
+    private CompareDetailPanel CompareDetail()
+    {
+        if (_compareDetail is { } made)
+            return made;
+        var panel = new CompareDetailPanel(_session, _tree) { Visibility = Visibility.Collapsed };
+        panel.CopyRequested += (text, what) => ((IRepoMenuHost)this).Copy(text, what);
+        panel.RevealRequested += relative => ExplorerReveal.ShowInRepo(_window, _session.WorktreeRoot, relative);
+        panel.TreeModeChanged += OnTreeModeChanged;
+        panel.SwapRequested += SelectCompare;
+        DetailPanel.Children.Add(panel);
+        return _compareDetail = panel;
+    }
+
+    private MultipleSelectionPanel MultipleDetail()
+    {
+        if (_multipleDetail is { } made)
+            return made;
+        var panel = new MultipleSelectionPanel(_session, _tree) { Visibility = Visibility.Collapsed };
+        panel.CopyRequested += (text, what) => ((IRepoMenuHost)this).Copy(text, what);
+        panel.RevealRequested += relative => ExplorerReveal.ShowInRepo(_window, _session.WorktreeRoot, relative);
+        panel.TreeModeChanged += OnTreeModeChanged;
+        panel.CompareRequested += SelectCompare;
+        DetailPanel.Children.Add(panel);
+        return _multipleDetail = panel;
+    }
+
+    private WorktreeChangesPanel WorktreeDetail()
+    {
+        if (_worktreeDetail is { } made)
+            return made;
+        var panel = new WorktreeChangesPanel(_session, _tree) { Visibility = Visibility.Collapsed };
+        panel.CopyRequested += (text, what) => ((IRepoMenuHost)this).Copy(text, what);
+        panel.RevealRequested += (root, relative) => ExplorerReveal.ShowInRepo(_window, root, relative);
+        panel.TreeModeChanged += OnTreeModeChanged;
+        panel.OpenRequested += root => _window.Manager.OpenRepo(_window, root);
+        DetailPanel.Children.Add(panel);
+        return _worktreeDetail = panel;
+    }
+
+    private WipPanel WipDetail()
+    {
+        if (_wipDetail is { } made)
+            return made;
+        var panel = new WipPanel(_session, _tree) { Visibility = Visibility.Collapsed };
+        panel.CopyRequested += (text, what) => ((IRepoMenuHost)this).Copy(text, what);
+        panel.RevealRequested += relative => ExplorerReveal.ShowInRepo(_window, _session.WorktreeRoot, relative);
+        panel.TreeModeChanged += OnTreeModeChanged;
+        panel.ToastRequested += (title, detail) => _window.ShowToast(title, detail);
+        DetailPanel.Children.Add(panel);
+        return _wipDetail = panel;
+    }
+
+    /// <summary>A write failed (the session's message, capped and sanitized): one toast in this window.</summary>
+    private void OnWriteFailed(string title, string detail)
+    {
+        if (!_closed)
+            _window.ShowToast(title, detail);
+    }
+
+    /// <summary>
+    /// The WIP row's status changed (<paramref name="before"/> to <paramref name="after"/>) while its panel shows: an
+    /// open WIP file's diff follows only when that file's own status entry changed (its kind, its staged and unstaged
+    /// sides, its original path): read again on the side whose card lists the file now (a file just staged opens its
+    /// staged diff), or closed when its changes are gone. Another file's stage, unstage or discard leaves the diff and
+    /// its scroll as they are. The focus never moves (the user may be typing in the commit box).
+    /// </summary>
+    private void FollowOpenWipFile(WipPanel wip, WorkingStatus? before, WorkingStatus? after)
+    {
+        if (_session.OpenFile is not { Wip: not null } open || !IsDiffOpen
+            || SameEntry(EntryOf(before, open.File), EntryOf(after, open.File)))
+        {
+            return;
+        }
+
+        if (wip.Retarget(open) is not { } next)
+        {
+            CloseDiff();
+            return;
+        }
+
+        if (next == open)
+        {
+            // The same side, its entry changed (a file with both staged and unstaged changes, a line just staged): read
+            // again quietly, at the same scroll.
+            _diff!.Reload();
+            return;
+        }
+
+        _keepFocusOnOpen = true;
+        try
+        {
+            _session.SelectFile(next);
+        }
+        finally
+        {
+            _keepFocusOnOpen = false;
+        }
+    }
+
+    /// <summary>The status entry of <paramref name="file"/> (by its path, or a rename's old path); null for none.</summary>
+    private static StatusEntry? EntryOf(WorkingStatus? status, FileChange file) =>
+        status?.Entries.FirstOrDefault(entry => string.Equals(entry.Path, file.Path, StringComparison.Ordinal))
+        ?? (file.OriginalPath is { } original
+            ? status?.Entries.FirstOrDefault(entry => string.Equals(entry.Path, original, StringComparison.Ordinal))
+            : null);
+
+    /// <summary>Two status entries tell the same change: kind, staged and unstaged sides, original path, submodule.</summary>
+    private static bool SameEntry(StatusEntry? a, StatusEntry? b) =>
+        a is null || b is null
+            ? a is null && b is null
+            : a.Kind == b.Kind && a.Index == b.Index && a.Worktree == b.Worktree && a.IsSubmodule == b.IsSubmodule
+              && string.Equals(a.OriginalPath, b.OriginalPath, StringComparison.Ordinal);
+
+    /// <summary>The WIP row's Discard All Changes… (RepoMenus.wip at fa39b0c): asks, then discards every staged and
+    /// unstaged change and deletes the untracked files, through the session.</summary>
+    private async Task ConfirmDiscardAllChangesAsync()
+    {
+        try
+        {
+            string name = DisplayText.Sanitize(PathFlavor.Host.LastComponent(_path));
+            if (_closed || XamlRoot is not { } root
+                || !await ConfirmDialog.AskAsync(root, $"Discard all changes in {name}?",
+                    "Every staged and unstaged change is lost, and untracked files are deleted. This cannot be undone.",
+                    "Discard All"))
+            {
+                return;
+            }
+
+            await _session.DiscardAllAsync();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Discard All Changes (not run)", error);
+        }
+    }
+
+    /// <summary>A files card's paths / tree switch: every detail panel of this layout follows, and the preference is
+    /// saved.</summary>
+    private void OnTreeModeChanged(bool tree)
+    {
+        _tree = tree;
+        _detail.SetTree(tree);
+        _compareDetail?.SetTree(tree);
+        _multipleDetail?.SetTree(tree);
+        _worktreeDetail?.SetTree(tree);
+        _wipDetail?.SetTree(tree);
+        _ = _window.Manager.SetPreference(PrefKey.FileListMode, tree ? "tree" : "path");
+    }
+
+    /// <summary>
+    /// The first data's selection, as on the Mac (RepoSession.loadDetail): the WIP row when the worktree has changes,
+    /// else HEAD's commit; once, and only while no row was selected and no sidebar row waits for its row. Waits for
+    /// data with the status, and for HEAD's row while the log is not complete. The row is not scrolled into view.
+    /// </summary>
+    private void SelectDefault(GraphData data)
+    {
+        if (_defaultSelected || _pendingReveal is not null || _graph.SelectedItem is not null)
+        {
+            _defaultSelected = true;
+            return;
+        }
+
+        if (data.Snapshot.Status is not { } status)
+            return;
+        GraphItem? target = status.Entries.Count > 0
+            ? new GraphItem(GraphItemKind.Wip, "wip")
+            : status.Branch.Commit is { } head ? new GraphItem(GraphItemKind.Commit, head) : null;
+        // Selected as a click does, but never scrolled to: the first data can come before the canvas has a height, and
+        // the graph opens at its top (the WIP row and HEAD are near it).
+        if (target is { } item && _graph.RowOf(item) is >= 0 and var row)
+            _graph.Canvas.SelectByUser(row);
+        else if (target is not null && !data.Snapshot.IsComplete)
+            return;
+        _defaultSelected = true;
     }
 
     /// <summary>A parent's link: its commit's row is selected and revealed, as a click on it does.</summary>
@@ -238,6 +686,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     {
         if (_closed)
             return;
+        CloseDiff();
         _pendingReveal = null;
         if (!Reveal(row.Targets) && _graph.Data?.Snapshot.IsComplete != true)
             _pendingReveal = row.Targets;
@@ -270,11 +719,29 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _sidebar.Show(data);
         if (_pendingReveal is { } pending && (Reveal(pending) || data.Snapshot.IsComplete))
             _pendingReveal = null;
-        // A WIP or worktree row's summary holds its counts: it follows the new data (other rows' do not change).
+        SelectDefault(data);
+        // A WIP row's summary holds its counts: it follows the new data (other rows' do not change); another worktree's
+        // changes are read again when its entry changed.
         if (_graph.SelectedItem is { Kind: GraphItemKind.Wip or GraphItemKind.Worktree } selected
-            && ReferenceEquals(_detailCard.Child, _summary))
+            && _detail.Visibility == Visibility.Visible)
         {
-            _summary.Refresh(selected, data, _dates);
+            _detail.Refresh(selected, data, _dates);
+        }
+
+        // HEAD's message edited: the new HEAD selected; else the shown commit's Edit Message follows the new refs.
+        if (!FollowEditedHead(data) && _graph.SelectedItem is { Kind: GraphItemKind.Commit } commit
+            && _graph.SelectedItems.Count <= 1 && _detail.Visibility == Visibility.Visible)
+        {
+            _detail.UpdateEditable(commit, data);
+        }
+
+        if (_worktreeDetail is { Visibility: Visibility.Visible } worktree)
+            worktree.Refresh(data);
+        if (_wipDetail is { Visibility: Visibility.Visible } wip)
+        {
+            WorkingStatus? before = wip.Status;
+            if (wip.Refresh(data))
+                FollowOpenWipFile(wip, before, data.Snapshot.Status);
         }
         if (GraphPlaceholder.Visibility == Visibility.Visible)
             HidePlaceholder();
@@ -283,6 +750,31 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             GraphFailure.Visibility = Visibility.Collapsed;
             _graph.Visibility = Visibility.Visible;
         }
+    }
+
+    /// <summary>Once the data's HEAD is no longer the commit whose message was edited: its row selected as a click
+    /// selects it when the edited commit, or nothing (its row gone), is still selected (CommitInfoCard.save at
+    /// fa39b0c); while only a first page without that row is in, once the rows come. True when it was selected.</summary>
+    private bool FollowEditedHead(GraphData data)
+    {
+        if (_editedHead is not { } old || data.Refs?.Head.Commit is not { } head
+            || string.Equals(head, old, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (_graph.SelectedItem is { } selected
+            && !(selected.Kind == GraphItemKind.Commit && string.Equals(selected.Id, old, StringComparison.Ordinal)))
+        {
+            // Another row was picked meanwhile: the selection stays.
+            _editedHead = null;
+            return false;
+        }
+
+        bool shown = _graph.Select(new GraphItem(GraphItemKind.Commit, head), _search.IsOpen ? _search.ActualHeight : 0);
+        if (shown || data.Snapshot.IsComplete)
+            _editedHead = null;
+        return shown;
     }
 
     // The graph's view
@@ -449,8 +941,13 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// <summary>A graph row's menu (a right click, the menu key): at the pointer, else at the row.</summary>
     private void OnGraphRowMenuRequested(GraphItem item, Windows.Foundation.Point? position)
     {
-        if (_closed || _graph.Data is not { } data || GraphMenus.For(item, data, this) is not { } menu)
+        if (_closed || _graph.Data is not { } data
+            || GraphMenus.For(item, data, this, _graph.SelectedItems, SelectCompare,
+                () => _ = ConfirmDiscardAllChangesAsync()) is not { } menu)
+        {
             return;
+        }
+
         GraphCanvas canvas = _graph.Canvas;
         long row = _graph.RowOf(item);
         var at = position ?? new Windows.Foundation.Point(24, Math.Max(0, canvas.TopOfRow(row) + canvas.RowHeight));

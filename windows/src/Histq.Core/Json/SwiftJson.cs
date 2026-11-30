@@ -177,7 +177,8 @@ public sealed class SwiftEnumConverter<T> : JsonConverter<T>
             ?? throw new InvalidOperationException($"{type.Name} has no SwiftEnumCase attribute."), type))
         .ToArray();
 
-    /// <summary>Null reaches <see cref="Read"/>, which rejects it: a null element of <c>[T]</c> is an error, as in Swift.</summary>
+    /// <summary>Null reaches <see cref="Read"/> and <see cref="Write"/>, which reject it: a null element of <c>[T]</c>
+    /// is an error, as in Swift.</summary>
     public override bool HandleNull => true;
 
     public override T Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
@@ -203,6 +204,11 @@ public sealed class SwiftEnumConverter<T> : JsonConverter<T>
 
     public override void Write(Utf8JsonWriter writer, T value, JsonSerializerOptions options)
     {
+        if (value is null)
+        {
+            throw new JsonException($"A {typeof(T).Name} cannot be null.");
+        }
+
         var type = value.GetType();
         var name = Cases.FirstOrDefault(entry => entry.Type == type).Name
             ?? throw new JsonException($"{type.Name} is not a case of {typeof(T).Name}.");

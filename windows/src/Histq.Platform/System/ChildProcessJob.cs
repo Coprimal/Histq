@@ -13,8 +13,11 @@ namespace Histq.Platform.SystemServices;
 /// A Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE for the git processes Histq starts: when Histq exits or
 /// crashes, its handle closes and Windows kills every process in the job.
 /// <para>
-/// No breakaway limit is set, so every process a member starts joins the job too (git's own children). A descendant
-/// that asks to break away from the job fails to start (ERROR_ACCESS_DENIED) instead of escaping.
+/// JOB_OBJECT_LIMIT_BREAKAWAY_OK is set as well (not SILENT_BREAKAWAY_OK, which would let every child leave): a child
+/// created without CREATE_BREAKAWAY_FROM_JOB (git's own children, as git starts them) still joins the job and dies with
+/// Histq, while a process created with that flag (a daemon meant to outlive the command) leaves the job instead of
+/// failing to start with ERROR_ACCESS_DENIED. A helper that does not ask (a credential helper, gpg-agent or the
+/// fsmonitor daemon started without the flag) stays in the job.
 /// </para>
 /// <para>
 /// Residual gap: a process is assigned after <see cref="Process.Start()"/> returns, so a child it starts before
@@ -28,7 +31,10 @@ namespace Histq.Platform.SystemServices;
 /// </remarks>
 public sealed class ChildProcessJob : IDisposable
 {
-    private static readonly Lazy<ChildProcessJob> s_shared = new(() => new ChildProcessJob());
+    /// <summary>PublicationOnly: a failed CreateJobObject is not cached, so the next git start tries again. A job that
+    /// loses a first-use race is never handed out, so it holds no process when it is finalized.</summary>
+    private static readonly Lazy<ChildProcessJob> s_shared =
+        new(() => new ChildProcessJob(), LazyThreadSafetyMode.PublicationOnly);
 
     private readonly SafeFileHandle _job;
 
@@ -42,7 +48,8 @@ public sealed class ChildProcessJob : IDisposable
         if (_job.IsInvalid)
             throw new Win32Exception(Marshal.GetLastPInvokeError());
         var limits = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT.JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         if (!PInvoke.SetInformationJobObject(
                 (HANDLE)_job.DangerousGetHandle(), JOBOBJECTINFOCLASS.JobObjectExtendedLimitInformation, &limits,
                 (uint)sizeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)))

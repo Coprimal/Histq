@@ -59,8 +59,8 @@ internal sealed partial class TabAliasDialog : ContentDialog
     /// <paramref name="alias"/> filled in): the text to set when saved, null when cancelled or while one is up.</summary>
     public static async Task<string?> AskAsync(XamlRoot root, string folder, string? alias)
     {
-        // A window shows one ContentDialog at a time.
-        if (!DialogGate.TryEnter())
+        // A window shows one ContentDialog at a time (DialogGate, per window).
+        if (!DialogGate.TryEnter(root))
             return null;
         try
         {
@@ -70,7 +70,7 @@ internal sealed partial class TabAliasDialog : ContentDialog
         }
         finally
         {
-            DialogGate.Exit();
+            DialogGate.Exit(root);
         }
     }
 

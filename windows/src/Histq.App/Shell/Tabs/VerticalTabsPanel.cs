@@ -870,6 +870,20 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
     }
 
     /// <summary>
+    /// A tooltip a row, header or cell view shows, sanitized again inside the view (defence in depth: every caller
+    /// sanitizes already; their single-line texts go through <see cref="DisplayText.Sanitize"/> itself):
+    /// <see cref="DisplayText.Sanitize"/> line by line, so the tooltip's own lines stay; the same string when nothing
+    /// changes.
+    /// </summary>
+    internal static string ShownToolTip(string text)
+    {
+        if (!text.Contains('\n', StringComparison.Ordinal))
+            return DisplayText.Sanitize(text);
+        string shown = string.Join('\n', text.Split('\n').Select(line => DisplayText.Sanitize(line)));
+        return string.Equals(shown, text, StringComparison.Ordinal) ? text : shown;
+    }
+
+    /// <summary>
     /// Tells UI Automation clients that the panel's items changed (an item came, went, showed or hid): the panel lists
     /// its own children (<see cref="AutomationOrder"/>), so the framework does not see them change.
     /// </summary>
@@ -1191,6 +1205,11 @@ internal sealed partial class VerticalTabRow : Grid
 
     public void Update(TabItemState state)
     {
+        string title = DisplayText.Sanitize(state.Title);
+        string name = DisplayText.Sanitize(state.Name);
+        string toolTip = VerticalTabsPanel.ShownToolTip(state.ToolTip);
+        if (!ReferenceEquals(title, state.Title) || !ReferenceEquals(name, state.Name) || !ReferenceEquals(toolTip, state.ToolTip))
+            state = state with { Title = title, Name = name, ToolTip = toolTip };
         if (_state == state)
             return;
         bool wasSelected = IsSelected;
@@ -1277,6 +1296,9 @@ internal sealed partial class VerticalGroupHeader : Grid
     /// <param name="name">Its UI Automation name ("Group Docs, 3 tabs").</param>
     public void Update(string text, bool named, Windows.UI.Color color, string name, string toolTip, bool collapsed)
     {
+        text = DisplayText.Sanitize(text);
+        name = DisplayText.Sanitize(name);
+        toolTip = VerticalTabsPanel.ShownToolTip(toolTip);
         bool wasCollapsed = IsCollapsed;
         string oldName = AutomationProperties.GetName(this);
         IsCollapsed = collapsed;
@@ -1387,6 +1409,8 @@ internal sealed partial class VerticalWorktreeHead : Grid
 
     public void Update(Guid firstTab, string boxKey, string repo, string name)
     {
+        repo = DisplayText.Sanitize(repo);
+        name = DisplayText.Sanitize(name);
         FirstTab = firstTab;
         BoxKey = boxKey;
         _name.Text = repo;

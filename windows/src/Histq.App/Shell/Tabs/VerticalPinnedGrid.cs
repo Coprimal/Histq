@@ -1,4 +1,5 @@
 using Histq.App.Theme;
+using Histq.Core;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -69,6 +70,7 @@ internal sealed partial class VerticalPinnedGrid : Canvas
     public double Sync(IReadOnlyList<PinnedCellState> cells, double width)
     {
         var live = new HashSet<Guid>();
+        List<VerticalPinnedCell> shown = [.. _order];
         _order.Clear();
         foreach (PinnedCellState state in cells)
         {
@@ -93,6 +95,9 @@ internal sealed partial class VerticalPinnedGrid : Canvas
                 _items.Children.RemoveAt(at);
             _cells.Remove(id);
         }
+
+        if (!shown.SequenceEqual(_order))
+            NotifyAutomationChildren();
 
         if (cells.Count == 0)
         {
@@ -125,6 +130,25 @@ internal sealed partial class VerticalPinnedGrid : Canvas
         Width = size.Width;
         Height = size.Height;
         return size.Height;
+    }
+
+    /// <summary>
+    /// Tells UI Automation clients that the cells changed (one came, went or moved: a pinned tab closed while others
+    /// stay): the grid lists its cells itself (<see cref="Cells"/>), and the panel sees it as one unchanged item.
+    /// </summary>
+    private void NotifyAutomationChildren()
+    {
+        if (!AutomationPeer.ListenerExists(AutomationEvents.StructureChanged)
+            || FrameworkElementAutomationPeer.FromElement(this) is not { } peer)
+            return;
+        try
+        {
+            peer.RaiseStructureChangedEvent(AutomationStructureChangeType.ChildrenInvalidated, null);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("UI Automation structure event (pinned tabs, not raised)", error);
+        }
     }
 
     /// <summary>The icon images changed: each cell's icon is drawn again if it shows an image.</summary>
@@ -222,6 +246,10 @@ internal sealed partial class VerticalPinnedCell : Grid
 
     public void Update(PinnedCellState state)
     {
+        string name = DisplayText.Sanitize(state.Name);
+        string toolTip = VerticalTabsPanel.ShownToolTip(state.ToolTip);
+        if (!ReferenceEquals(name, state.Name) || !ReferenceEquals(toolTip, state.ToolTip))
+            state = state with { Name = name, ToolTip = toolTip };
         if (_state == state)
             return;
         bool wasSelected = IsSelected;

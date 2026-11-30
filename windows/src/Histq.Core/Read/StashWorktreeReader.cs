@@ -70,12 +70,14 @@ public static class StashWorktreeReader
         ParseStashes((await runner.RunAsync(StashArguments, cwd, env, ct: ct).ConfigureAwait(false)).Text);
 
     /// <summary>
-    /// The worktrees, the main one first. <paramref name="env"/> must be the read environment built by
+    /// The worktrees, the main one first; those whose path is a network, device or relative one are left out and
+    /// counted (<see cref="WorktreeList.Refused"/>). <paramref name="env"/> must be the read environment built by
     /// <see cref="GitInvocation.ReadEnvironmentAsync"/> for this <paramref name="cwd"/>. Throws <see cref="GitError"/>.
     /// </summary>
-    public static async Task<IReadOnlyList<Worktree>> WorktreesAsync(
+    public static async Task<WorktreeList> WorktreesAsync(
         GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct = default) =>
-        ParseWorktrees((await runner.RunAsync(WorktreeArguments, cwd, env, ct: ct).ConfigureAwait(false)).Stdout);
+        ParseWorktrees(
+            (await runner.RunAsync(WorktreeArguments, cwd, env, ct: ct).ConfigureAwait(false)).Stdout, PathFlavor.Host);
 
     internal static IReadOnlyList<Stash> ParseStashes(string output)
     {
@@ -101,22 +103,43 @@ public static class StashWorktreeReader
         return stashes;
     }
 
-    /// <summary>Each attribute ends with NUL and an empty attribute ends a worktree.</summary>
-    internal static IReadOnlyList<Worktree> ParseWorktrees(ReadOnlySpan<byte> output)
+    /// <summary>Each attribute ends with NUL and an empty attribute ends a worktree. git lists the main worktree first:
+    /// only the first entry is the main one, also when it is refused. <paramref name="flavor"/>'s path rules decide
+    /// which paths are refused (<see cref="IsRefusedPath"/>).</summary>
+    internal static WorktreeList ParseWorktrees(ReadOnlySpan<byte> output, PathFlavor flavor)
     {
         var worktrees = new List<Worktree>();
         var attributes = new List<byte[]>();
+        var entries = 0;
+        var refused = 0;
+
+        void Make()
+        {
+            var worktree = MakeWorktree(attributes, isMain: entries == 0, flavor, out var isRefused);
+            if (worktree is not null)
+            {
+                worktrees.Add(worktree);
+            }
+
+            if (worktree is not null || isRefused)
+            {
+                entries++;
+            }
+
+            if (isRefused)
+            {
+                refused++;
+            }
+
+            attributes.Clear();
+        }
+
         foreach (var range in ReadParsing.Split(output, (byte)0, omitEmpty: false))
         {
             var field = output[range];
             if (field.IsEmpty)
             {
-                if (MakeWorktree(attributes, isMain: worktrees.Count == 0) is { } worktree)
-                {
-                    worktrees.Add(worktree);
-                }
-
-                attributes.Clear();
+                Make();
             }
             else
             {
@@ -124,12 +147,24 @@ public static class StashWorktreeReader
             }
         }
 
-        if (MakeWorktree(attributes, isMain: worktrees.Count == 0) is { } last)
+        Make();
+        return new WorktreeList(worktrees, refused);
+    }
+
+    /// <summary>
+    /// A worktree path git printed (<paramref name="path"/>, raw) that Histq never opens: a UNC or device path, or a
+    /// relative one (checked on the raw path, before <see cref="NativePath"/> would make it absolute against the
+    /// process's folder), and again on the native path. Only strings: nothing is probed on disk.
+    /// </summary>
+    public static bool IsRefusedPath(string path, PathFlavor flavor)
+    {
+        if (path.Length == 0 || flavor.IsUncOrDevice(path) || !flavor.IsAbsolute(path))
         {
-            worktrees.Add(last);
+            return true;
         }
 
-        return worktrees;
+        var native = NativePath(path);
+        return flavor.IsUncOrDevice(native) || !flavor.IsAbsolute(native);
     }
 
     /// <summary>
@@ -156,8 +191,9 @@ public static class StashWorktreeReader
     }
 
     /// <summary>An attribute is <c>&lt;key&gt;</c> or <c>&lt;key&gt; &lt;value&gt;</c>, split as bytes so a value keeps
-    /// every character.</summary>
-    private static Worktree? MakeWorktree(List<byte[]> attributes, bool isMain)
+    /// every character. A worktree whose path <see cref="IsRefusedPath"/> refuses is not made (null, with
+    /// <paramref name="refused"/> set).</summary>
+    private static Worktree? MakeWorktree(List<byte[]> attributes, bool isMain, PathFlavor flavor, out bool refused)
     {
         string? path = null;
         string? head = null;
@@ -198,8 +234,25 @@ public static class StashWorktreeReader
             }
         }
 
-        return path is null
+        refused = path is not null && IsRefusedPath(path, flavor);
+        return path is null || refused
             ? null
             : new Worktree(NativePath(path), head, branch, detached, bare, lockReason, prunableReason, isMain);
     }
+}
+
+/// <summary>The worktrees git lists that Histq may open, the main one first, and how many it left out
+/// (<see cref="StashWorktreeReader.IsRefusedPath"/>: a network, device or relative path).</summary>
+public sealed class WorktreeList(IReadOnlyList<Worktree> worktrees, int refused) : IReadOnlyList<Worktree>
+{
+    /// <summary>The worktrees git listed with a path Histq refuses (left out of the list).</summary>
+    public int Refused => refused;
+
+    public int Count => worktrees.Count;
+
+    public Worktree this[int index] => worktrees[index];
+
+    public IEnumerator<Worktree> GetEnumerator() => worktrees.GetEnumerator();
+
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
 }

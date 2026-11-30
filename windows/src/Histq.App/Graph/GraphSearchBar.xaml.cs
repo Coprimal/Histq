@@ -1,38 +1,88 @@
 using System.Globalization;
+using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using VirtualKey = Windows.System.VirtualKey;
 
 namespace Histq.App.Graph;
 
+/// <summary>What a search bar searches (FindBarModel in App/Graph/GraphSearchBar.swift at 368befe): the graph's commits
+/// (<see cref="GraphSearch"/>) or the open file's lines (find in file, <c>DiffFind</c>). UI thread.</summary>
+internal interface IFindModel
+{
+    /// <summary>The matches, the current one or the summary changed.</summary>
+    event Action? Changed;
+
+    /// <summary>"3 of 12", "No results", or nothing without a query.</summary>
+    string Summary { get; }
+
+    bool HasMatches { get; }
+
+    /// <summary>The field's UI Automation name and its placeholder.</summary>
+    string FieldName { get; }
+
+    string Placeholder { get; }
+
+    /// <summary>The bar opened (or, while open, was asked to again).</summary>
+    void Open();
+
+    /// <summary>The bar closed (its query was cleared first).</summary>
+    void Close();
+
+    void SetQuery(string query);
+
+    void Next();
+
+    void Previous();
+}
+
 /// <summary>
-/// The graph's search bar (GraphSearchBar in App/Graph/GraphSearchBar.swift at 6fa6d40), over the bottom of the graph
-/// card, hidden until <see cref="Open"/> (Ctrl+F). Typing searches (<see cref="GraphSearch"/>); Enter and the down
-/// button go to the next match, Shift+Enter and the up button to the previous one, Esc and the close button close the
-/// bar, clear the query and the dimming, keep the selection and give the graph the focus back.
+/// A search bar (GraphSearchBar in App/Graph/GraphSearchBar.swift at 6fa6d40; FindBar at 368befe), hidden until
+/// <see cref="Open"/> (Ctrl+F). The graph's floats over the bottom of the graph card and searches its commits
+/// (<see cref="GraphSearch"/>); the open file's is a card of its own above the diff's card and searches its lines (find
+/// in file). Typing searches; Enter and the down button go to the next match, Shift+Enter and the up button to the
+/// previous one, Esc and the close button close the bar, clear the query (and the graph's dimming, or the lines'
+/// marks), keep the selection and give the keyboard back to the graph or the lines.
 /// </summary>
 public sealed partial class GraphSearchBar : UserControl
 {
-    private readonly GraphView _graph;
-    private readonly GraphSearch _search;
+    private readonly Control _focusTarget;
+    private readonly IFindModel _search;
 
+    /// <summary>The graph's bar, floating over the bottom of its card.</summary>
     internal GraphSearchBar(GraphView graph)
     {
-        _graph = graph;
+        _focusTarget = graph.Canvas;
         InitializeComponent();
         Visibility = Visibility.Collapsed;
         _search = new GraphSearch(graph, DispatcherQueue.GetForCurrentThread(), () => IsOpen ? ActualHeight : 0);
-        _search.Changed += ShowState;
+        Setup();
+    }
+
+    /// <summary>A bar of its own in a column of cards (find in file: the diff's), searching <paramref name="search"/>;
+    /// closed, it gives the keyboard to <paramref name="focusTarget"/>.</summary>
+    internal GraphSearchBar(IFindModel search, Control focusTarget)
+    {
+        _focusTarget = focusTarget;
+        InitializeComponent();
+        Visibility = Visibility.Collapsed;
+        _search = search;
+        // A card among the diff's cards: no floating margin, the cards' own surface, the cards' gap under it.
+        BarCard.Margin = new Thickness(0, 0, 0, 8);
+        BarCard.Background = PaletteResources.Brush("SheetCardBrush");
+        BarCard.BorderBrush = PaletteResources.Brush("SheetCardBorderBrush");
+        Setup();
     }
 
     /// <summary>The bar shows.</summary>
     internal bool IsOpen => Visibility == Visibility.Visible;
 
-    /// <summary>Ctrl+F: shows the bar (or, while open, focuses it again), its query selected, and starts indexing the
-    /// log so the first keystroke only searches.</summary>
+    /// <summary>Ctrl+F: shows the bar (or, while open, focuses it again), its query selected; the graph's search starts
+    /// indexing the log so the first keystroke only searches.</summary>
     internal void Open()
     {
         Visibility = Visibility.Visible;
@@ -47,19 +97,29 @@ public sealed partial class GraphSearchBar : UserControl
         });
     }
 
-    /// <summary>Esc: hides the bar, clears the query and the dimming, keeps the selection; the graph gets the focus.</summary>
-    internal void Close()
+    /// <summary>Esc: hides the bar, clears the query and the dimming (or the marks), keeps the selection; the graph (or
+    /// the lines) gets the focus unless <paramref name="focusBack"/> is false (the file closes with it).</summary>
+    internal void Close(bool focusBack = true)
     {
         if (!IsOpen)
             return;
         Visibility = Visibility.Collapsed;
         QueryBox.Text = string.Empty;
         _search.Close();
-        _graph.Canvas.Focus(FocusState.Programmatic);
+        if (focusBack)
+            _focusTarget.Focus(FocusState.Programmatic);
     }
 
-    /// <summary>The graph is gone: no search result is applied any more.</summary>
+    /// <summary>The graph (or the diff) is gone: no search result is applied any more.</summary>
     internal void Release() => _search.Close();
+
+    /// <summary>Follows the model and names the field for it.</summary>
+    private void Setup()
+    {
+        _search.Changed += ShowState;
+        AutomationProperties.SetName(QueryBox, _search.FieldName);
+        QueryBox.PlaceholderText = _search.Placeholder;
+    }
 
     private void OnQueryChanged(object sender, TextChangedEventArgs e) => _search.SetQuery(QueryBox.Text);
 
@@ -94,7 +154,7 @@ public sealed partial class GraphSearchBar : UserControl
     private void ShowState()
     {
         SummaryText.Text = _search.Summary;
-        bool any = _search.Matches.Count > 0;
+        bool any = _search.HasMatches;
         PreviousButton.IsEnabled = any;
         NextButton.IsEnabled = any;
     }
@@ -108,7 +168,7 @@ public sealed partial class GraphSearchBar : UserControl
 /// there. Going to a match selects its row as a click does and centres it when it is off screen; while a query has
 /// matches the other rows' text dims. UI thread, but the searching.
 /// </summary>
-internal sealed class GraphSearch
+internal sealed class GraphSearch : IFindModel
 {
     private readonly GraphView _graph;
     private readonly DispatcherQueue _dispatcher;
@@ -156,6 +216,12 @@ internal sealed class GraphSearch
 
     /// <summary><see cref="Matches"/> belong to the current query.</summary>
     public bool IsFresh { get; private set; } = true;
+
+    public bool HasMatches => Matches.Count > 0;
+
+    public string FieldName => "Find commits";
+
+    public string Placeholder => "Find commit or stash message, or hash";
 
     /// <summary>"3 of 12", "No results", or nothing without a query; with " · loading" while the log is still read.</summary>
     public string Summary

@@ -64,10 +64,13 @@ internal sealed record GraphData(
 /// A new snapshot keeps the selected item (wip, stash, commit, worktree) selected wherever its row moved, and the top
 /// rows on screen where they were (a new WIP row shows when the list was at its top). A right click on a row (or the
 /// menu key on the selected one) asks for its menu (<see cref="RowMenuRequested"/>, <see cref="GraphMenus"/>); while
-/// branches are left out a chip over the header's end says how many and shows them all (<see cref="ShowVisibility"/>).
-/// The row density and the authors' emojis follow <see cref="WindowManager.GraphLookChanged"/> live; a row's UI
-/// Automation name ends with its author's emoji when its avatar shows one. Not ported yet: several selected
-/// rows, the lit worktree following the selection (this worktree's always is), the Open Worktree pill, the text size,
+/// branches are left out a chip at the bottom-right corner says how many and shows them all
+/// (<see cref="ShowVisibility"/>). The selected commit's branches have their badges lit. The row density and the
+/// authors' emojis follow <see cref="WindowManager.GraphLookChanged"/> live; a row's UI Automation name ends with its
+/// author's emoji when its avatar shows one. Several rows can be selected (Ctrl and Shift presses on the canvas):
+/// <see cref="SelectedItems"/> holds them in graph order, another worktree's row left out among several (it is a
+/// selection alone, as on the Mac), and they stay selected across loads. Not ported yet: the Shift press that keeps to
+/// the checked-out branch's commits (headRange), the lit worktree following the selection (this worktree's always is), the Open Worktree pill, the text size,
 /// and the scroll position of a tab whose layout was unmounted (a kept layout keeps its own).
 /// </para>
 /// </summary>
@@ -83,9 +86,19 @@ public sealed partial class GraphView : UserControl
     private double _layoutWidth = -1;
     private int _logLanes;
 
+    private static readonly IReadOnlySet<string> NoBranches = System.Collections.Frozen.FrozenSet<string>.Empty;
+
     private SnapshotSource? _source;
     private GraphItem? _selected;
+
+    /// <summary>The selected rows' items in graph order while several are (another worktree's row left out); empty for
+    /// one or none (<see cref="_selected"/>).</summary>
+    private List<GraphItem> _items = [];
     private GraphDimming? _dimming;
+
+    /// <summary>The commits and refs whose branch claims are being computed, and that run's cancellation.</summary>
+    private (IReadOnlyList<Commit> Commits, Refs Refs)? _claimsKey;
+    private CancellationTokenSource? _claimsCancel;
 
     /// <summary>The dragged title's column, where the drag began (view X), the widths and layout then.</summary>
     private (GraphColumn Column, GraphColumnGrip Grip, double StartX, Dictionary<GraphColumn, double> Widths,
@@ -120,6 +133,7 @@ public sealed partial class GraphView : UserControl
         }
 
         Rows.RowSelected += OnRowSelected;
+        Rows.RowsSelected += OnRowsSelected;
         Rows.RowContextRequested += OnRowContextRequested;
         Rows.ContextRequested += OnRowsContextRequested;
         SizeChanged += (_, e) =>
@@ -138,11 +152,18 @@ public sealed partial class GraphView : UserControl
     /// <summary>The visibility chip's Show All was clicked. UI thread.</summary>
     internal event Action? ShowAllRequested;
 
-    /// <summary>The user selected a row: its item, null for none. UI thread.</summary>
+    /// <summary>The user selected a row or changed a selection of several (<see cref="SelectedItems"/>), or the
+    /// selected rows changed in new data: the selected item (of several, the last one pressed), null for none. UI
+    /// thread.</summary>
     internal event Action<GraphItem?>? SelectionChanged;
 
-    /// <summary>The selected row's item; null for none.</summary>
+    /// <summary>The selected row's item (of several, the last one pressed); null for none.</summary>
     internal GraphItem? SelectedItem => _selected;
+
+    /// <summary>The selected rows' items in graph order (another worktree's row left out among several): one or none
+    /// for a plain selection.</summary>
+    internal IReadOnlyList<GraphItem> SelectedItems =>
+        _items.Count > 0 ? _items : _selected is { } item ? [item] : [];
 
     /// <summary>A new snapshot (or other data) is shown. UI thread.</summary>
     internal event Action<GraphData>? DataChanged;
@@ -175,7 +196,7 @@ public sealed partial class GraphView : UserControl
     }
 
     /// <summary>
-    /// The chip over the header's end while branches are left out (GraphVisibilityChip): "2 hidden · Show All",
+    /// The chip at the bottom-right corner while branches are left out (GraphVisibilityChip): "2 hidden · Show All",
     /// "Solo · Show All" or both; hidden for none. Its UI Automation name is its text.
     /// </summary>
     internal void ShowVisibility(int hidden, bool solo)
@@ -196,6 +217,15 @@ public sealed partial class GraphView : UserControl
             VisibilityChip.Visibility = shown;
     }
 
+    /// <summary>What covers the graph's bottom (the open search bar, its margin included; 0 for none): the chip sits 8
+    /// epx above it. Outside a layout pass; only a real change moves the chip.</summary>
+    internal void SetBottomInset(double inset)
+    {
+        var margin = new Thickness(0, 0, 16, 8 + Math.Max(0, inset));
+        if (VisibilityChip.Margin != margin)
+            VisibilityChip.Margin = margin;
+    }
+
     private void OnVisibilityChipClick(object sender, RoutedEventArgs e) => ShowAllRequested?.Invoke();
 
     private void OnRowContextRequested(long row, Windows.Foundation.Point position)
@@ -204,15 +234,18 @@ public sealed partial class GraphView : UserControl
             RowMenuRequested?.Invoke(item, position);
     }
 
-    /// <summary>The menu key or Shift+F10 (no pointer position): the selected row's menu. A pointer's right click is
+    /// <summary>The menu key or Shift+F10 (no pointer position): the selected row's menu (of several, the last one
+    /// pressed), its row scrolled into view first. A pointer's right click and a touch long-press are
     /// <see cref="GraphCanvas.RowContextRequested"/>.</summary>
     private void OnRowsContextRequested(UIElement sender, ContextRequestedEventArgs e)
     {
         if (e.TryGetPosition(Rows, out _))
             return;
         e.Handled = true;
-        if (_selected is { } item)
-            RowMenuRequested?.Invoke(item, null);
+        if (_selected is not { } item)
+            return;
+        Rows.ScrollIntoView(RowOf(item));
+        RowMenuRequested?.Invoke(item, null);
     }
 
     /// <summary>The row density or an author's emoji changed (<see cref="WindowManager.GraphLook"/>): the rows take the
@@ -231,15 +264,134 @@ public sealed partial class GraphView : UserControl
         Rows.Redraw();
     }
 
-    /// <summary>The search's dimming (null: none), kept for the snapshot it was made for.</summary>
+    /// <summary>The search's dimming (null: none), kept for the snapshot it was made for. While it has matches, the
+    /// lines, nodes and badges of the branches without a match fade too, once the branch claims are in.</summary>
     internal void SetDimming(GraphDimming? dimming)
     {
         _dimming = dimming;
         if (_source is not null)
         {
             _source.Dimming = dimming;
+            if (dimming is not null)
+                EnsureClaims();
             Rows.Redraw();
         }
+    }
+
+    /// <summary>
+    /// Computes which branch each commit of the shown snapshot is on (<see cref="BranchAttribution.Claims"/>, from the
+    /// refs less the hidden ones) off the UI thread, unless the shown source has them or they are on their way; a newer
+    /// run cancels this one. Nothing while the refs are not read. UI thread.
+    /// </summary>
+    private void EnsureClaims()
+    {
+        if (_released || _source is not { Claims: null } source || source.Data.Refs is not { } refs)
+            return;
+        RepoSnapshot snapshot = source.Data.Snapshot;
+        if (_claimsKey is { } key && ReferenceEquals(key.Commits, snapshot.Commits) && ReferenceEquals(key.Refs, refs))
+            return;
+        StopClaims();
+        var cancel = new CancellationTokenSource();
+        CancellationToken ct = cancel.Token;
+        _claimsCancel = cancel;
+        _claimsKey = (snapshot.Commits, refs);
+        Microsoft.UI.Dispatching.DispatcherQueue dispatcher = DispatcherQueue;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                IReadOnlySet<string> hidden = snapshot.Filter.Hidden;
+                Refs shown = hidden.Count == 0
+                    ? refs
+                    : refs with
+                    {
+                        LocalBranches = [.. refs.LocalBranches.Where(branch => !hidden.Contains(branch.RefName))],
+                        RemoteBranches = [.. refs.RemoteBranches.Where(branch => !hidden.Contains(branch.RefName))],
+                    };
+                (IReadOnlyList<string> names, int[] claims) =
+                    BranchAttribution.Claims(snapshot.Commits, shown, snapshot.CommitIndex, ct);
+                // A cancelled run's claims are partial.
+                var found = new BranchClaims(claims, names);
+                if (!ct.IsCancellationRequested)
+                    dispatcher.TryEnqueue(() => AdoptClaims(snapshot.Commits, refs, found));
+            }
+            catch (Exception error)
+            {
+                System.Diagnostics.Debug.WriteLine($"GraphView: branch claims failed: {error.Message}");
+            }
+        }, CancellationToken.None);
+    }
+
+    /// <summary>The claims of <paramref name="commits"/> and <paramref name="refs"/> are in: the shown source takes
+    /// them when it still shows the same commits and refs, and the rows are drawn again.</summary>
+    private void AdoptClaims(IReadOnlyList<Commit> commits, Refs refs, BranchClaims claims)
+    {
+        if (_claimsKey is not { } key || !ReferenceEquals(key.Commits, commits) || !ReferenceEquals(key.Refs, refs))
+            return;
+        StopClaims();
+        if (_released || _source is not { } source || !ReferenceEquals(source.Data.Snapshot.Commits, commits)
+            || !ReferenceEquals(source.Data.Refs, refs))
+        {
+            return;
+        }
+
+        source.Claims = claims;
+        UpdateLitBranches();
+        Rows.Redraw();
+    }
+
+    /// <summary>
+    /// Lights the badges of the branches that hold the one selected commit (refreshLitBranches in
+    /// App/Graph/GraphView.swift at fa39b0c): its own branch badges, else the branch it is on (the claims, computed on
+    /// first need). Only on a selection, data or claims change; the canvas redraws, no row text is made again.
+    /// </summary>
+    private void UpdateLitBranches()
+    {
+        IReadOnlySet<string> lit = WantedLitBranches();
+        if (!lit.SetEquals(Rows.LitBranches))
+            Rows.LitBranches = lit;
+    }
+
+    private IReadOnlySet<string> WantedLitBranches()
+    {
+        // Only for one selected commit, as on the Mac.
+        if (_items.Count > 0 || _source is not { } source || _selected is not { Kind: GraphItemKind.Commit } item
+            || !source.Data.Snapshot.CommitIndex.TryGetValue(item.Id, out int index))
+        {
+            return NoBranches;
+        }
+
+        if (source.Data.Badges?.GetValueOrDefault(item.Id) is { } badges)
+        {
+            HashSet<string>? own = null;
+            foreach (RefBadge badge in badges)
+            {
+                if (badge.Kind == RefBadgeKind.Branch)
+                    (own ??= new HashSet<string>(StringComparer.Ordinal)).Add(badge.Name);
+            }
+
+            if (own is not null)
+                return own;
+        }
+
+        if (source.Claims is not { } claims)
+        {
+            EnsureClaims();
+            return NoBranches;
+        }
+
+        return index < claims.Claims.Length && claims.Claims[index] is >= 0 and var claim
+            ? new HashSet<string>(StringComparer.Ordinal) { claims.Names[claim] }
+            : NoBranches;
+    }
+
+    /// <summary>Cancels the claims run in flight, if any.</summary>
+    private void StopClaims()
+    {
+        _claimsCancel?.Cancel();
+        _claimsCancel?.Dispose();
+        _claimsCancel = null;
+        _claimsKey = null;
     }
 
     /// <summary>
@@ -269,13 +421,24 @@ public sealed partial class GraphView : UserControl
         {
             Dimming = _dimming,
         };
+        // Data with the same commits and refs (a new status or new worktrees, say) keeps their claims.
+        if (old?.Claims is { } claims && ReferenceEquals(old.Data.Snapshot.Commits, data.Snapshot.Commits)
+            && ReferenceEquals(old.Data.Refs, data.Refs))
+        {
+            source.Claims = claims;
+        }
+
         _source = source;
+        if (_dimming is not null)
+            EnsureClaims();
         RepoSnapshot snapshot = data.Snapshot;
         // A load's first pages may need fewer lanes than the whole log: the column keeps the last log's until the load
         // completes, so it does not narrow and widen again on every refresh.
         _logLanes = snapshot.IsComplete ? snapshot.Lanes : Math.Max(snapshot.Lanes, _logLanes);
         double pixel = Rows.PixelInRow;
         long top = Rows.FirstRow;
+        // The Shift anchor follows its item to its new row, as the selection does.
+        GraphItem? anchorItem = old?.ItemAt(Rows.AnchorRow);
         Rows.SetSource(source);
         foreach ((long row, GraphItem item) in anchor)
         {
@@ -286,15 +449,57 @@ public sealed partial class GraphView : UserControl
             }
         }
 
+        bool changed = _items.Count > 0 ? KeepItems(source) : KeepSelected(source);
+        Rows.SetAnchor(anchorItem is { } anchored ? source.RowOf(anchored) : -1);
+        UpdateLitBranches();
+        ApplyLayout();
+        DataChanged?.Invoke(data);
+        if (changed)
+            SelectionChanged?.Invoke(_selected);
+    }
+
+    /// <summary>The selected item where its row is now in <paramref name="source"/>; none when it is gone (true).</summary>
+    private bool KeepSelected(SnapshotSource source)
+    {
         long selected = _selected is { } wanted ? source.RowOf(wanted) : -1;
         bool lost = selected < 0 && _selected is not null;
         if (selected < 0)
             _selected = null;
         Rows.Select(selected);
-        ApplyLayout();
-        DataChanged?.Invoke(data);
-        if (lost)
-            SelectionChanged?.Invoke(null);
+        return lost;
+    }
+
+    /// <summary>The selected items where their rows are now in <paramref name="source"/>, those gone left out (one left
+    /// is a plain selection of it); true when any is gone.</summary>
+    private bool KeepItems(SnapshotSource source)
+    {
+        var kept = new List<GraphItem>(_items.Count);
+        var rows = new List<long>(_items.Count);
+        foreach (GraphItem item in _items)
+        {
+            if (source.RowOf(item) is >= 0 and var row)
+            {
+                kept.Add(item);
+                rows.Add(row);
+            }
+        }
+
+        bool changed = kept.Count != _items.Count;
+        if (kept.Count < 2)
+        {
+            _items = [];
+            _selected = kept.Count == 1 ? kept[0] : null;
+            Rows.Select(kept.Count == 1 ? rows[0] : -1);
+            return changed;
+        }
+
+        // Graph order may change (a reload re-sorts by date): the items follow their rows.
+        int[] order = [.. Enumerable.Range(0, kept.Count).OrderBy(i => rows[i])];
+        _items = [.. order.Select(i => kept[i])];
+        GraphItem primary = _selected is { } wanted && kept.Contains(wanted) ? wanted : _items[0];
+        _selected = primary;
+        Rows.SelectRows(source.RowOf(primary), rows);
+        return changed;
     }
 
     /// <summary>The graph is gone for good (its repo layout was unmounted): stops following the settings and releases
@@ -306,6 +511,7 @@ public sealed partial class GraphView : UserControl
         _released = true;
         _manager.GraphColumnsChanged -= OnGraphColumnsChanged;
         _manager.GraphLookChanged -= OnGraphLookChanged;
+        StopClaims();
         _source = null;
         Rows.Release();
         Rows.Avatars?.Dispose();
@@ -314,7 +520,49 @@ public sealed partial class GraphView : UserControl
 
     private void OnRowSelected(long row)
     {
+        _items = [];
         _selected = row >= 0 ? _source?.ItemAt(row) : null;
+        UpdateLitBranches();
+        SelectionChanged?.Invoke(_selected);
+    }
+
+    /// <summary>A Ctrl or Shift press changed a selection of several rows: their items in graph order, another
+    /// worktree's row left out (it is a selection alone); one item left is a plain selection of it.</summary>
+    private void OnRowsSelected()
+    {
+        if (_source is not { } source)
+            return;
+        long[] rows = [.. Rows.SelectedRows];
+        Array.Sort(rows);
+        var items = new List<GraphItem>(rows.Length);
+        foreach (long row in rows)
+        {
+            if (source.ItemAt(row) is { Kind: not GraphItemKind.Worktree } item)
+                items.Add(item);
+        }
+
+        GraphItem? primary = source.ItemAt(Rows.SelectedRow);
+        if (items.Count < 2)
+        {
+            _items = [];
+            _selected = items.Count == 1 ? items[0] : primary;
+        }
+        else
+        {
+            _items = items;
+            _selected = primary is { Kind: not GraphItemKind.Worktree } ? primary : items[^1];
+        }
+
+        // Another worktree's row among several is left out of the selection, on the canvas too (the Mac's table follows
+        // the session's selection, which leaves it out); the anchor stays where it was.
+        if (items.Count > 0 && items.Count != rows.Length && _selected is { } kept)
+        {
+            long anchor = Rows.AnchorRow;
+            Rows.SelectRows(source.RowOf(kept), items.Select(source.RowOf));
+            Rows.SetAnchor(anchor);
+        }
+
+        UpdateLitBranches();
         SelectionChanged?.Invoke(_selected);
     }
 
@@ -473,10 +721,15 @@ public sealed partial class GraphView : UserControl
         return widths;
     }
 
+    /// <summary>Which branch each commit of a snapshot is on: <c>Claims[i]</c> is <c>Commits[i]</c>'s, an index into
+    /// <paramref name="Names"/> (-1 for none) (<see cref="BranchAttribution.Claims"/>; BranchMap in
+    /// App/Repo/RepoSession.swift at fa39b0c).</summary>
+    private sealed record BranchClaims(int[] Claims, IReadOnlyList<string> Names);
+
     /// <summary>
     /// The rows of one <see cref="GraphData"/> as the canvas reads them: each row's graph part, its texts (made safe to
-    /// show: author names, stash messages and worktree names are sanitized here, the subjects already are; formatted
-    /// only for the rows drawn, kept for a few hundred rows), its fading, and the item it stands for.
+    /// show: subjects, author names, stash messages and worktree names are sanitized here, the snapshot keeps them raw;
+    /// formatted only for the rows drawn, kept for a few hundred rows), its fading, and the item it stands for.
     /// </summary>
     private sealed class SnapshotSource : GraphRowSource
     {
@@ -489,6 +742,12 @@ public sealed partial class GraphView : UserControl
         private readonly Dictionary<long, GraphRowText> _texts = [];
         private readonly Func<Commit, string?> _emojiOf;
         private Dictionary<string, Stash>? _stashes;
+        private GraphDimming? _dimming;
+        private BranchClaims? _claims;
+
+        /// <summary>The branches (<see cref="BranchClaims"/>) with a commit the search matches; null while nothing fades
+        /// with its branch (no dimming of this snapshot, or no claims of its commits).</summary>
+        private bool[]? _lit;
 
         /// <param name="emojiOf">The emoji a commit's avatar shows now; null for none.</param>
         public SnapshotSource(GraphData data, GraphDateFormatter dates, Func<Commit, string?> emojiOf)
@@ -504,17 +763,40 @@ public sealed partial class GraphView : UserControl
         public GraphData Data { get; }
 
         /// <summary>The search's dimming; applies only to the snapshot it was made for.</summary>
-        public GraphDimming? Dimming { get; set; }
+        public GraphDimming? Dimming
+        {
+            get => _dimming;
+            set
+            {
+                _dimming = value;
+                Light();
+            }
+        }
+
+        /// <summary>The branch of each commit of the snapshot; null while not computed.</summary>
+        public BranchClaims? Claims
+        {
+            get => _claims;
+            set
+            {
+                _claims = value;
+                Light();
+            }
+        }
 
         public override long Count => _snapshot.RowCount;
 
+        /// <summary>The dimming when it was made for this snapshot; null otherwise.</summary>
+        private GraphDimming? ShownDimming =>
+            _dimming is { } dimming && dimming.Generation == _snapshot.Generation
+            && dimming.RowCount == _snapshot.RowCount
+                ? dimming
+                : null;
+
         public override bool IsDimmed(long row)
         {
-            if (Dimming is not { } dimming || dimming.Generation != _snapshot.Generation
-                || dimming.RowCount != _snapshot.RowCount)
-            {
+            if (ShownDimming is not { } dimming)
                 return false;
-            }
 
             return _snapshot.EntryAt(row) switch
             {
@@ -557,20 +839,65 @@ public sealed partial class GraphView : UserControl
             return text;
         }
 
-        /// <summary>Another worktree's WIP row always; a commit only another worktree reaches, with the fading on.</summary>
+        /// <summary>Another worktree's WIP row always; a commit only another worktree reaches, with the fading on; a
+        /// commit the search fades with its branch (<see cref="IsSearchFaded"/>), and a WIP or stash row it dims while
+        /// branches fade.</summary>
         public override bool IsFaded(long row) => _snapshot.EntryAt(row) switch
         {
             { Synthetic.Kind: GraphSyntheticRowKind.WorktreeWip } => true,
+            { Synthetic: not null } => _lit is not null && IsDimmed(row),
             { Synthetic: null, CommitIndex: var index } => IsSegmentFaded(index),
             _ => false,
         };
 
-        public override bool IsSegmentFaded(int owner)
+        /// <summary>The lines of a commit only another worktree reaches (with the fading on), or of one the search fades
+        /// with its branch.</summary>
+        public override bool IsSegmentFaded(int owner) => IsWorktreeFaded(owner) || IsSearchFaded(owner);
+
+        private bool IsWorktreeFaded(int owner)
         {
             if (_data.Fade is not { } fade || owner < 0 || owner >= fade.Masks.Length)
                 return false;
             ulong mask = fade.Masks[owner];
             return mask != 0 && (mask & fade.Head) == 0;
+        }
+
+        /// <summary><c>Commits[index]</c> does not match the search and its branch has no commit that does, or it is on
+        /// no branch (isSearchFaded(commit:) in App/Graph/GraphView.swift at fa39b0c). Nothing fades before the claims
+        /// are in.</summary>
+        private bool IsSearchFaded(int index)
+        {
+            if (_lit is not { } lit || _dimming is not { } dimming || _claims is not { } claims || index < 0
+                || index >= dimming.Matched.Length || index >= claims.Claims.Length)
+            {
+                return false;
+            }
+
+            int claim = claims.Claims[index];
+            return !dimming.Matched[index] && (claim < 0 || !lit[claim]);
+        }
+
+        /// <summary>Marks the branches with a matched commit (litBranches in App/Graph/GraphView.swift at fa39b0c), for
+        /// a dimming of this snapshot and the claims of its commits; else nothing fades with its branch.</summary>
+        private void Light()
+        {
+            _lit = null;
+            if (ShownDimming is not { } dimming || _claims is not { } claims
+                || claims.Claims.Length != _snapshot.Commits.Count)
+            {
+                return;
+            }
+
+            var lit = new bool[claims.Names.Count];
+            int count = Math.Min(dimming.Matched.Length, claims.Claims.Length);
+            for (int i = 0; i < count; i++)
+            {
+                int claim = claims.Claims[i];
+                if (dimming.Matched[i] && claim >= 0 && claim < lit.Length)
+                    lit[claim] = true;
+            }
+
+            _lit = lit;
         }
 
         public GraphItem? ItemAt(long row) => _snapshot.EntryAt(row) switch
@@ -602,8 +929,10 @@ public sealed partial class GraphView : UserControl
             {
                 case { Synthetic: null, CommitIndex: var index }:
                     Commit commit = _snapshot.Commits[index];
+                    // The snapshot's subject is raw (the search and Copy Message read it): made safe to draw and to
+                    // read through UI Automation here, once per row (TextOf caches it).
                     return new GraphRowText(
-                        commit.Subject, Author: DisplayText.Sanitize(commit.AuthorName),
+                        DisplayText.Sanitize(commit.Subject), Author: DisplayText.Sanitize(commit.AuthorName),
                         Date: _dates.Format(commit.AuthorDate), Badges: _data.Badges?.GetValueOrDefault(commit.Hash));
                 case { Synthetic: { Kind: GraphSyntheticRowKind.Stash } stash }:
                     Stash? found = Stash(stash.Id);

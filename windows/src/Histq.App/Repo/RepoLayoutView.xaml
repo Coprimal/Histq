@@ -4,7 +4,8 @@
     graph and the detail, cards on the page sheet with an 8 epx gap. The two gaps are draggable dividers; the side
     panels' widths (sidebar 200-420, detail 320-640, the graph at least 360) are set in RepoLayoutView.xaml.cs from the
     panelWidths preference. TabContentHost's margin is the Mac's inset around the panels. The sidebar (SidebarView) is
-    made in code, with its section cards. The detail shows its placeholder until a row is selected. The graph shows its
+    made in code, with its section cards. The detail shows its placeholder until a row is selected (the first data selects
+    the WIP row when the worktree has changes, else HEAD), then the row's CommitDetailPanel. The graph shows its
     placeholder (skeleton rows, a spinner fading in after SpinnerDelay) until its first rows are in, or the load's error.
 -->
 <UserControl
@@ -97,7 +98,8 @@
 
         <repo:PanelDivider x:Name="DetailDivider" Grid.Column="3" />
 
-        <!-- Panel 3: the detail (M2: the selected commit). -->
+        <!-- Panel 3: the detail. This skeleton card shows while no row is selected; RepoLayoutView.xaml.cs adds the
+             selected row's detail panel (CommitDetailPanel: the info card and the Files card) beside it. -->
         <repo:RepoPanel
             x:Name="DetailPanel"
             Grid.Column="4"

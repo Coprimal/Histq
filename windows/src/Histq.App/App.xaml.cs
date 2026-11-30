@@ -37,28 +37,32 @@ public partial class App : Application
     /// <summary>The session read at launch, or null when there is none.</summary>
     internal SessionStore.Loaded? LoadedSession { get; private set; }
 
-    protected override void OnLaunched(Microsoft.UI.Xaml.LaunchActivatedEventArgs args)
+    protected override async void OnLaunched(Microsoft.UI.Xaml.LaunchActivatedEventArgs args)
     {
 #if HISTQ_QA
         QaTimeline.Mark("onLaunched");
         QaTimeline.WatchFirstFrame();
 #endif
         // Program started the reads before XAML; by now they have (nearly always) finished, and no window exists yet.
-        LoadedSession = SessionLoad.GetAwaiter().GetResult();
+        // Awaited, never waited on: a slow disk holds back the first window, not the UI thread. The awaits resume on the
+        // UI thread (its SynchronizationContext, set by Program).
+        LoadedSession = await SessionLoad;
 
         // Made here, on the UI thread, so its debounce runs on this thread's context.
-        // A failed write is reported on the writer thread (during quit's Flush too): logged there in full, shown as a
-        // generic toast on the UI thread without waiting for it (the error names the state path and so the user).
+        // A failed write is reported on the writer thread (during quit's Flush too): logged there in full, one Recovered
+        // entry in crash.log (once per kind of error), and shown as a generic toast on the UI thread without waiting for
+        // it (the error names the state path and so the user).
         var sessionStore = new SessionStore(SessionStore.In(StatePaths))
         {
-            SessionWriteFailed = error =>
+            SessionWriteFailed = (message, error) =>
             {
-                Trace.WriteLine($"Histq: session.json not saved: {error}");
+                Trace.WriteLine($"Histq: {message}: {error}");
+                CrashLog.Recovered(message, error);
                 _dispatcher.TryEnqueue(() => _windows?.ShowSessionWriteFailed());
             },
         };
 
-        Preferences preferences = PreferencesLoad.GetAwaiter().GetResult();
+        Preferences preferences = await PreferencesLoad;
         var recentRepos = new RecentRepos(preferences, PrefKey.RecentRepos);
         _windows = new WindowManager(sessionStore, LoadedSession?.Session.Workspaces, preferences, recentRepos);
         Task restored = _windows.Restore(LoadedSession);

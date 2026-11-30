@@ -21,6 +21,14 @@ public static class CommitSearch
     private const int InitialCapacityLimit = 1 << 28;
 
     /// <summary>
+    /// The most bytes a folded buffer holds (at most 256 MB; the room each text reserves is its worst-case UTF-8 size,
+    /// so a log of plain ASCII is truncated somewhat earlier): a log whose folded messages would pass it is indexed up
+    /// to the last commit that fits (<see cref="Index.IsTruncated"/>), so a hostile history cannot make the index take
+    /// gigabytes plus a doubling copy.
+    /// </summary>
+    private const int FoldedLimit = 1 << 28;
+
+    /// <summary>
     /// A log's messages (subject and body) folded (lowercase, no diacritics, each run of separators one space) and
     /// joined by newlines, with where each starts; and the hashes, fixed width. Build it once per log snapshot, off the
     /// UI thread.
@@ -44,8 +52,9 @@ public static class CommitSearch
         public int Count => Starts.Length;
 
         /// <summary>
-        /// The log was too big to index whole (its messages or hashes past what one array holds): only the first
-        /// <see cref="Count"/> commits are searched, by message and by hash.
+        /// The log was too big to index whole (its folded messages past <see cref="FoldedLimit"/>, its hashes past
+        /// what one array holds, or no memory left to fold them): only the first <see cref="Count"/> commits are
+        /// searched, by message and by hash.
         /// </summary>
         public bool IsTruncated { get; }
 
@@ -72,11 +81,30 @@ public static class CommitSearch
 
                 var commit = commits[position];
                 starts[position] = length;
-                if (!AppendMessage(commit, ref messages, ref length))
+                bool appended;
+                try
                 {
-                    // Too big for one array: keep the commits before it, with no part of its message.
+                    appended = AppendMessage(commit, ref messages, ref length);
+                }
+                catch (OutOfMemoryException)
+                {
+                    appended = false;
+                }
+
+                if (!appended)
+                {
+                    // Past the limit, or no memory to fold it: keep the commits before it, with no part of its message
+                    // (none when even that copy cannot be had, so building never throws for size).
                     length = starts[position];
-                    Array.Resize(ref starts, position);
+                    try
+                    {
+                        Array.Resize(ref starts, position);
+                    }
+                    catch (OutOfMemoryException)
+                    {
+                        (length, starts) = (0, []);
+                    }
+
                     truncated = true;
                     break;
                 }
@@ -329,14 +357,16 @@ public static class CommitSearch
         return true;
     }
 
-    /// <summary>Grows <paramref name="buffer"/> to hold <paramref name="needed"/> bytes; false when no array can.</summary>
+    /// <summary>Grows <paramref name="buffer"/> to hold <paramref name="needed"/> bytes, never past
+    /// <see cref="FoldedLimit"/>; false when <paramref name="needed"/> is past it.</summary>
     private static bool EnsureCapacity(ref byte[] buffer, long needed)
     {
-        var capacity = GrownCapacity(buffer.Length, needed);
-        if (capacity < 0)
+        if (needed > FoldedLimit)
         {
             return false;
         }
+
+        var capacity = Math.Min(GrownCapacity(buffer.Length, needed), FoldedLimit);
 
         if (capacity > buffer.Length)
         {
@@ -373,6 +403,12 @@ public static class CommitSearch
     /// </summary>
     private static bool AppendFolded(string text, ref byte[] buffer, ref int length)
     {
+        // A text that cannot fit is refused before it is folded (a fold makes several copies of it).
+        if (length + (long)text.Length > FoldedLimit)
+        {
+            return false;
+        }
+
         var source = Ascii.IsValid(text) ? text : Fold(text);
         // Encoding.GetMaxByteCount's bound, in long: it throws for a text past int.MaxValue / 3 characters.
         if (!EnsureCapacity(ref buffer, length + ((long)source.Length + 1) * 3))
@@ -387,10 +423,11 @@ public static class CommitSearch
 
     /// <summary>
     /// <paramref name="text"/> lowercased (invariant) and without diacritics: decomposed (FormD), its non-spacing marks
-    /// dropped, then recomposed (FormC), so "Café" folds to "cafe" and "Ångström" to "angstrom". A text holding a lone
-    /// surrogate (half an emoji typed in the search box) cannot be normalized and is only lowercased.
+    /// dropped, the letters of <see cref="Expansion"/> replaced, then recomposed (FormC), so "Café" folds to "cafe",
+    /// "Ångström" to "angstrom" and "Straße" to "strasse". A text holding a lone surrogate (half an emoji typed in the
+    /// search box) cannot be normalized and is only lowercased.
     /// </summary>
-    private static string Fold(string text)
+    internal static string Fold(string text)
     {
         var lower = text.ToLowerInvariant();
         string decomposed;
@@ -406,7 +443,16 @@ public static class CommitSearch
         var builder = new StringBuilder(decomposed.Length);
         foreach (var character in decomposed)
         {
-            if (CharUnicodeInfo.GetUnicodeCategory(character) != UnicodeCategory.NonSpacingMark)
+            if (CharUnicodeInfo.GetUnicodeCategory(character) == UnicodeCategory.NonSpacingMark)
+            {
+                continue;
+            }
+
+            if (Expansion(character) is { } expansion)
+            {
+                builder.Append(expansion);
+            }
+            else
             {
                 builder.Append(character);
             }
@@ -414,6 +460,46 @@ public static class CommitSearch
 
         return builder.ToString().Normalize(NormalizationForm.FormC);
     }
+
+    /// <summary>
+    /// The fold table: the letters (lowercased, marks dropped) that the Mac's
+    /// <c>folding(options: [.caseInsensitive, .diacriticInsensitive])</c> folds further than lowercasing and dropping
+    /// marks does, from Unicode's full case folding: sharp s to "ss", long s to "s", the Greek symbol forms to their
+    /// letters, final sigma to sigma, the micro sign to mu, and the Latin and Armenian ligatures to their letters; null
+    /// for any other character. Compared with Foundation on macOS over every BMP letter: ø, ł, đ, ħ, ŧ and the like
+    /// have no decomposition and Foundation keeps them as they are (an "o" does not find "ø" on the Mac either), so they
+    /// are not in the table.
+    /// </summary>
+    private static string? Expansion(char character) => character switch
+    {
+        '\u00B5' => "\u03BC", // micro sign -> mu
+        '\u00DF' => "ss", // sharp s (capital sharp s lowercases to it)
+        '\u0149' => "\u02BCn", // n preceded by apostrophe
+        '\u017F' => "s", // long s (and long s with dot above, once its mark is dropped)
+        '\u03C2' => "\u03C3", // final sigma -> sigma
+        '\u03D0' => "\u03B2", // beta symbol
+        '\u03D1' => "\u03B8", // theta symbol
+        '\u03D5' => "\u03C6", // phi symbol
+        '\u03D6' => "\u03C0", // pi symbol
+        '\u03F0' => "\u03BA", // kappa symbol
+        '\u03F1' => "\u03C1", // rho symbol
+        '\u03F5' => "\u03B5", // lunate epsilon symbol
+        '\u0587' => "\u0565\u0582", // Armenian ech yiwn ligature
+        '\u1E9A' => "a\u02BE", // a with right half ring
+        '\uFB00' => "ff",
+        '\uFB01' => "fi",
+        '\uFB02' => "fl",
+        '\uFB03' => "ffi",
+        '\uFB04' => "ffl",
+        '\uFB05' => "st",
+        '\uFB06' => "st",
+        '\uFB13' => "\u0574\u0576", // Armenian men now
+        '\uFB14' => "\u0574\u0565", // Armenian men ech
+        '\uFB15' => "\u0574\u056B", // Armenian men ini
+        '\uFB16' => "\u057E\u0576", // Armenian vew now
+        '\uFB17' => "\u0574\u056D", // Armenian men xeh
+        _ => null,
+    };
 
     /// <summary>
     /// Lowercases the ASCII letters of <paramref name="bytes"/> and turns each run of separators into one space, in

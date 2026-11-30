@@ -43,14 +43,20 @@ namespace Histq.App.Repo;
 /// (<see cref="ViewLoaded"/>); <see cref="SetView"/> hands a changed one over and reloads. Each load reads the log
 /// through <see cref="LogFilter.For"/> of the view against the refs (read first when the view is not empty, so a hidden
 /// branch never shows); when the refs read with it give another filter, the log is read once more. The badges leave the
-/// hidden refs out; <see cref="GraphData.Refs"/> keeps them all (the sidebar lists them). The subjects are sanitized for display here, off the UI thread
-/// (<see cref="DisplayText.Sanitize"/>), only for commits a previous snapshot did not have (an incremental reload reuses
-/// its Commit objects); the badges' names when they are made; author names, stash messages and worktree names stay raw
-/// in the data and are sanitized where the graph shows them.
+/// hidden refs out; <see cref="GraphData.Refs"/> keeps them all (the sidebar lists them). The snapshot keeps every
+/// commit's text raw (subject, body, author, email, committer: <see cref="DisplayText.Sanitize"/> is lossy), so the
+/// search, Copy Message, Amend and Edit message read it as git wrote it; the graph rows, their UI Automation names, the
+/// detail panel and the toasts sanitize it where they draw it. The badges' names are sanitized when they are made.
 /// </para>
 /// </summary>
 internal sealed partial class RepoTabSession : IDisposable
 {
+    /// <summary>The most lines of git's stderr a message shows (#1).</summary>
+    private const int MaxMessageLines = 20;
+
+    /// <summary>The most text elements of one of those lines (#1: a hostile hook can print one huge line).</summary>
+    private const int MaxMessageLineLength = 500;
+
     /// <summary>The driver listings of every tab's read environment (it is keyed by folder, git and environment).</summary>
     private static readonly ReadEnvironmentCache ReadCache = new();
 
@@ -94,10 +100,21 @@ internal sealed partial class RepoTabSession : IDisposable
     private bool _checkWanted;
     private bool _statusWanted;
 
-    // While the tab is hidden (under _gate): it is, and the watcher's refreshes held until it shows.
+    // While the tab is hidden (under _gate): it is, and the watcher's and the writes' refreshes held until it shows.
     private bool _hidden;
     private bool _heldLoad;
     private bool _heldStatus;
+
+    // The status reads' serials (under _gate): the last request that reads the status (a load, a status read or a
+    // check) and the last ended pass's (the serial when it took its requests). A write's optimistic moves end once a
+    // pass that took its refresh ended; a request that does not read the status (the worktrees alone) takes no serial,
+    // so it never releases them.
+    private int _statusRequests;
+    private int _doneSerial;
+
+    /// <summary>A write's moves wait for <see cref="_doneSerial"/> to reach their refresh (under _gate): a pass that
+    /// ends then queues a drain, which releases them on the UI thread.</summary>
+    private bool _releaseWanted;
 
     /// <summary>The repo's watcher (under _gate): set once it watches; null before, or when it could not.</summary>
     private RepoWatcher? _watcher;
@@ -252,23 +269,41 @@ internal sealed partial class RepoTabSession : IDisposable
         watcher?.Dispose();
     }
 
-    private void Request(bool load = false, bool worktrees = false, bool check = false, bool status = false)
+    /// <summary>
+    /// Queues a pass with these reads; returns the status serial a pass must have taken to have read the status after
+    /// this call (a request without a status read leaves the serial as it is). With
+    /// <paramref name="holdWhileHidden"/> (a write's own refresh, #25; the watcher's callback holds its own the same
+    /// way) a hidden tab holds the load and the status read until <see cref="RefreshOnShow"/>, whose request then has
+    /// that serial or a later one.
+    /// </summary>
+    private int Request(
+        bool load = false, bool worktrees = false, bool check = false, bool status = false, bool holdWhileHidden = false)
     {
+        int serial;
         lock (_gate)
         {
             if (!_started || _cancel.IsCancellationRequested)
-                return;
+                return _statusRequests + 1;
+            if (holdWhileHidden && _hidden)
+            {
+                _heldLoad |= load;
+                _heldStatus |= status;
+                return _statusRequests + 1;
+            }
+
+            serial = load || status || check ? ++_statusRequests : _statusRequests;
             _loadWanted |= load;
             _worktreesWanted |= worktrees;
             _checkWanted |= check;
             _statusWanted |= status;
             if (_pumping)
-                return;
+                return serial;
             _pumping = true;
         }
 
         CancellationToken ct = _cancel.Token;
         _ = Task.Run(() => PumpAsync(ct), CancellationToken.None);
+        return serial;
     }
 
     /// <summary>Runs the requests one pass at a time until none is left. Never throws.</summary>
@@ -277,6 +312,7 @@ internal sealed partial class RepoTabSession : IDisposable
         while (true)
         {
             bool load, worktrees, check, status;
+            int serial;
             lock (_gate)
             {
                 (load, worktrees, check, status) = (_loadWanted, _worktreesWanted, _checkWanted, _statusWanted);
@@ -286,6 +322,8 @@ internal sealed partial class RepoTabSession : IDisposable
                     _pumping = false;
                     return;
                 }
+
+                serial = _statusRequests;
             }
 
             try
@@ -304,7 +342,25 @@ internal sealed partial class RepoTabSession : IDisposable
                 else
                     Debug.WriteLine($"RepoTabSession: refresh failed: {error.Message}");
             }
+            finally
+            {
+                PassEnded(serial);
+            }
         }
+    }
+
+    /// <summary>A pass ended (read or failed): a write's moves waiting for it are released on the UI thread.</summary>
+    private void PassEnded(int serial)
+    {
+        lock (_gate)
+        {
+            _doneSerial = serial;
+            if (!_releaseWanted || _drainQueued)
+                return;
+            _drainQueued = true;
+        }
+
+        Enqueue();
     }
 
     /// <summary>One pass: the log (first load or reload; the watcher starts beside the first one), the status check,
@@ -339,7 +395,7 @@ internal sealed partial class RepoTabSession : IDisposable
         bool rowsChanged = !Dirty(list).SequenceEqual(_complete.Worktrees);
         // The first list read is handed out even when it is empty: the sidebar's Worktrees card waits for it.
         bool listChanged = !list.SequenceEqual(_worktrees) || !_worktreesRead;
-        _worktrees = list;
+        Volatile.Write(ref _worktrees, list);
         _worktreesRead = true;
         if (rowsChanged)
         {
@@ -456,7 +512,7 @@ internal sealed partial class RepoTabSession : IDisposable
                     }
 
                     _shownAny = true;
-                    Post(Data(Sanitized(page, null), null));
+                    Post(Data(page, null));
                     return Task.CompletedTask;
                 },
                 ct).ConfigureAwait(false);
@@ -470,7 +526,7 @@ internal sealed partial class RepoTabSession : IDisposable
         ct.ThrowIfCancellationRequested();
         _refs = await refs.ConfigureAwait(false) ?? _refs;
         _badges = Badges();
-        _complete = Sanitized(snapshot, previous);
+        _complete = snapshot;
         _shownAny = true;
         _fade = Fade(_complete, ct);
         Post(Data(_complete, _fade));
@@ -636,8 +692,9 @@ internal sealed partial class RepoTabSession : IDisposable
         if (directories is null && !_noDirectories)
             return null;
         string? current = directories?.Worktree;
-        IReadOnlyList<Worktree> list = await StashWorktreeReader.WorktreesAsync(_runner!, _path, env, ct)
-            .ConfigureAwait(false);
+        WorktreeList list = await StashWorktreeReader.WorktreesAsync(_runner!, _path, env, ct).ConfigureAwait(false);
+        if (list.Refused > 0)
+            Debug.WriteLine($"RepoTabSession: {list.Refused} worktree(s) with a network, device or relative path left out");
         WorktreeInfo[] infos = await Task.WhenAll(list.Select(worktree => InfoAsync(worktree, current, ct)))
             .ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
@@ -647,11 +704,7 @@ internal sealed partial class RepoTabSession : IDisposable
     private async Task<WorktreeInfo> InfoAsync(Worktree worktree, string? current, CancellationToken ct)
     {
         PathFlavor flavor = PathFlavor.Host;
-        // The list is the repo's own: a worktree on a share or a device is never probed (its folder would be opened).
-        string? real = worktree.IsBare || worktree.IsPrunable || flavor.IsUncOrDevice(worktree.Path)
-            ? null
-            : WorkspaceDisk.Host.RealPath(worktree.Path);
-        if (real is null || flavor.IsUncOrDevice(real))
+        if (LocalWorktreeFolder(worktree) is not { } real)
             return new WorktreeInfo(worktree, false, null);
         if (current is not null && flavor.KeysEqual(real, current))
             return new WorktreeInfo(worktree, true, null);
@@ -667,6 +720,46 @@ internal sealed partial class RepoTabSession : IDisposable
         {
             return new WorktreeInfo(worktree, false, null);
         }
+    }
+
+    /// <summary>
+    /// <paramref name="worktree"/>'s folder as a local real path, as RepoLoader.LocalFolder makes the repo's own: null
+    /// for a bare or missing (prunable) worktree, a network, device or relative path (checked as strings first, the
+    /// native path absolute: <see cref="StashWorktreeReader.IsRefusedPath"/>), or a real path that is one or cannot be
+    /// had (a link can lead to a share). The list is the repo's own (untrusted): such a folder is never probed or
+    /// opened. Off the UI thread (it resolves links on disk).
+    /// </summary>
+    private static string? LocalWorktreeFolder(Worktree worktree)
+    {
+        PathFlavor flavor = PathFlavor.Host;
+        if (worktree.IsBare || worktree.IsPrunable || StashWorktreeReader.IsRefusedPath(worktree.Path, flavor))
+            return null;
+        string? real = WorkspaceDisk.Host.RealPath(worktree.Path);
+        return real is null || flavor.IsUncOrDevice(real) || !flavor.IsAbsolute(real) ? null : real;
+    }
+
+    /// <summary>
+    /// Another worktree's status (readWorktreeStatus in App/Repo/RepoSession.swift at fa39b0c), read in its own folder
+    /// with the read environment built for it, for its read-only changes panel: only a worktree of the list this
+    /// session read last at <paramref name="path"/> that is not this tab's own, and only when its folder is a local one (<see cref="LocalWorktreeFolder"/>) that exists. Returns its real
+    /// folder (the root its files' paths are relative to) with the status. Throws <see cref="ArgumentException"/> for a
+    /// refused worktree, <see cref="GitError"/> when git fails, and <see cref="OperationCanceledException"/> when
+    /// <paramref name="ct"/> is cancelled or the session is disposed. Any thread; only after the first rows.
+    /// </summary>
+    internal async Task<(string Root, WorkingStatus Status)> ReadWorktreeStatusAsync(string path, CancellationToken ct)
+    {
+        // The pump replaces the list as a whole (never changes one in place): its last one, from any thread.
+        IReadOnlyList<WorktreeInfo> worktrees = Volatile.Read(ref _worktrees);
+        WorktreeInfo? info = worktrees.FirstOrDefault(w => string.Equals(w.Path, path, StringComparison.Ordinal));
+        if (info is null || info.IsCurrent || LocalWorktreeFolder(info.Worktree) is not { } real || !Directory.Exists(real))
+            throw new ArgumentException("Histq doesn't read this worktree's folder.", nameof(path));
+
+        GitRunner runner = _runner ?? throw new InvalidOperationException("git is not resolved yet");
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _cancel.Token);
+        CancellationToken token = linked.Token;
+        Dictionary<string, string> env = await ReadEnvironmentAsync(real, token).ConfigureAwait(false);
+        WorkingStatus status = await StatusReader.ReadAsync(runner, real, env, token).ConfigureAwait(false);
+        return (real, status);
     }
 
     /// <summary>
@@ -719,32 +812,6 @@ internal sealed partial class RepoTabSession : IDisposable
         tips.Add(head);
         ulong[] masks = WorktreeReach.Masks(snapshot.Commits, snapshot.CommitIndex, tips, ct);
         return new WorktreeFade(masks, 1UL << headBit);
-    }
-
-    /// <summary><paramref name="snapshot"/> with each subject made safe to draw and to read through UI Automation; a
-    /// commit <paramref name="previous"/> already holds (an incremental reload reuses it) or whose subject needs no
-    /// change is kept as is.</summary>
-    private static RepoSnapshot Sanitized(RepoSnapshot snapshot, RepoSnapshot? previous)
-    {
-        IReadOnlyList<Commit> commits = snapshot.Commits;
-        Commit[]? sanitized = null;
-        for (int i = 0; i < commits.Count; i++)
-        {
-            Commit commit = commits[i];
-            if (previous is not null && previous.CommitIndex.TryGetValue(commit.Hash, out int at)
-                && at < previous.Commits.Count && ReferenceEquals(previous.Commits[at], commit))
-            {
-                continue;
-            }
-
-            string subject = DisplayText.Sanitize(commit.Subject);
-            if (ReferenceEquals(subject, commit.Subject))
-                continue;
-            sanitized ??= [.. commits];
-            sanitized[i] = commit with { Subject = subject };
-        }
-
-        return sanitized is null ? snapshot : snapshot with { Commits = sanitized };
     }
 
     /// <summary>The graph's and the sidebar's data for <paramref name="snapshot"/>: the worktrees, badges and refs as
@@ -801,15 +868,17 @@ internal sealed partial class RepoTabSession : IDisposable
         }
     }
 
-    /// <summary>UI thread: raises the waiting data or failure, unless disposed.</summary>
+    /// <summary>UI thread: raises the waiting data or failure, then releases a write's moves whose refresh a pass that
+    /// ended took, unless disposed.</summary>
     private void Drain()
     {
         GraphData? data;
         string? failure;
         RepoViewState? view;
+        int done;
         lock (_gate)
         {
-            (data, failure, view) = (_pending, _failure, _pendingView);
+            (data, failure, view, done) = (_pending, _failure, _pendingView, _doneSerial);
             _pending = null;
             _failure = null;
             _pendingView = null;
@@ -826,6 +895,7 @@ internal sealed partial class RepoTabSession : IDisposable
                 Loaded?.Invoke(data);
             else if (failure is not null)
                 Failed?.Invoke(failure);
+            ReleaseMoves(done);
         }
         catch (Exception error)
         {
@@ -846,8 +916,16 @@ internal sealed partial class RepoTabSession : IDisposable
             GitExecutableError or GitInvocation.ReadSafetyError or GraphTooWideException => error.Message,
             _ => Unexpected(error),
         };
-        IEnumerable<string> lines = message.Trim().Split('\n').Select(line => DisplayText.Sanitize(line.TrimEnd('\r')));
-        return string.Join("\n", lines.Take(20));
+        return CappedLines(message);
+    }
+
+    /// <summary><paramref name="message"/> (git's stderr, or Histq's own words) trimmed, sanitized line by line, at most
+    /// <see cref="MaxMessageLines"/> lines of at most <see cref="MaxMessageLineLength"/> characters each (#1).</summary>
+    internal static string CappedLines(string message)
+    {
+        IEnumerable<string> lines = message.Trim().Split('\n')
+            .Select(line => DisplayText.Sanitize(line.TrimEnd('\r'), MaxMessageLineLength));
+        return string.Join("\n", lines.Take(MaxMessageLines));
     }
 
     private static string Unexpected(Exception error)

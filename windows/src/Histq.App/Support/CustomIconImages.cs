@@ -21,13 +21,16 @@ namespace Histq.App.Support;
 /// <see cref="Changed"/> on the UI thread once the image (or its absence) is known. A reference that does not parse or
 /// names a missing or undecodable file is recorded as missing once and never retried per draw, until an upload of the
 /// same image clears it. Raster images go through BitmapDecoder only when <see cref="CustomIcon.IsStoredRaster"/> holds
-/// for the stored bytes (a PNG, JPEG or WebP whose type matches the file's extension and whose header size is in range,
-/// so no other codec ever reads them), refused past <see cref="CustomIcon.MaxSide"/>²
+/// for the stored bytes (a PNG, JPEG or WebP whose type matches the file's extension and whose header size is in range),
+/// with that type's own decoder pinned (<see cref="ImageDecode.DecoderId"/>, so no other codec ever reads them; #56),
+/// refused past <see cref="CustomIcon.MaxSide"/>²
 /// pixels as the decoder reads them (headers can lie), and are scaled down to <see cref="DecodePixels"/> on their longer
 /// side; an SVG is drawn with Win2D's CanvasSvgDocument only when <see cref="CustomIcon.IsSelfContainedSvg"/> holds for
 /// the stored bytes (no script, image, style sheet or outside reference, so nothing is fetched). An upload that does
-/// not decode is deleted again and refused (the Mac checks SVGs only). Every file read is bounded (<see cref="CustomIcon.ReadFile"/>). Call
-/// on the UI thread; the bitmaps are made there.
+/// not decode is deleted again and refused (the Mac checks SVGs only). Every file read is bounded (<see cref="CustomIcon.ReadFile"/>).
+/// The folder is listed once and the list kept until an upload or a removal (<see cref="RefsAsync"/>), so a loaded
+/// thumbnail, which raises <see cref="Changed"/>, never lists it again (#60). Call on the UI thread; the bitmaps are made
+/// there.
 /// </summary>
 internal sealed class CustomIconImages
 {
@@ -53,6 +56,9 @@ internal sealed class CustomIconImages
     private readonly HashSet<string> _removing = new(StringComparer.Ordinal);
 
     private int _nextToken;
+
+    /// <summary>The folder's listing, kept until an upload or a removal; null until listed (or after a failed one).</summary>
+    private Task<IReadOnlyList<string>>? _refs;
 
     private CustomIconImages(string directory) => _library = new CustomIcon.Library(directory);
 
@@ -120,6 +126,7 @@ internal sealed class CustomIconImages
             return added;
         });
         Forget(reference);
+        _refs = null;
         RaiseChanged();
         return reference;
     }
@@ -132,6 +139,7 @@ internal sealed class CustomIconImages
         Forget(reference);
         _missing.Add(reference);
         _removing.Add(reference);
+        _refs = null;
         RaiseChanged();
         try
         {
@@ -143,14 +151,28 @@ internal sealed class CustomIconImages
         }
 
         _removing.Remove(reference);
+        _refs = null;
         RaiseChanged();
     }
 
-    /// <summary>The references of the stored images, newest first, listed on a worker; one being removed is left
-    /// out.</summary>
+    /// <summary>The references of the stored images, newest first, listed on a worker the first time and after each
+    /// upload or removal (callers asking meanwhile share that listing); one being removed is left out.</summary>
     public async Task<IReadOnlyList<string>> RefsAsync()
     {
-        IReadOnlyList<string> refs = await Task.Run(_library.Refs);
+        Task<IReadOnlyList<string>> listing = _refs ??= Task.Run(_library.Refs);
+        IReadOnlyList<string> refs;
+        try
+        {
+            refs = await listing;
+        }
+        catch
+        {
+            // A failed listing is not kept: the next call lists again.
+            if (ReferenceEquals(_refs, listing))
+                _refs = null;
+            throw;
+        }
+
         return _removing.Count == 0 ? refs : refs.Where(reference => !_removing.Contains(reference)).ToList();
     }
 
@@ -200,7 +222,9 @@ internal sealed class CustomIconImages
             stream.Seek(0);
             return svg
                 ? await DrawSvgAsync(data, stream)
-                : await DecodeRasterAsync(stream);
+                : ImageDecode.DecoderId(ImageSniff.Kind(data)) is { } decoderId
+                    ? await DecodeRasterAsync(decoderId, stream)
+                    : null;
         }
         catch (Exception error)
         {
@@ -210,11 +234,12 @@ internal sealed class CustomIconImages
         }
     }
 
-    /// <summary>The first frame, refused when the decoder's own size is past <see cref="CustomIcon.MaxSide"/>² pixels
-    /// (or either side past <see cref="CustomIcon.MaxSide"/>), scaled down to <see cref="DecodePixels"/>.</summary>
-    private static async Task<Decoded?> DecodeRasterAsync(IRandomAccessStream stream)
+    /// <summary>The first frame, decoded by the pinned decoder <paramref name="decoderId"/> (the sniffed type's), refused
+    /// when the decoder's own size is past <see cref="CustomIcon.MaxSide"/>² pixels (or either side past
+    /// <see cref="CustomIcon.MaxSide"/>), scaled down to <see cref="DecodePixels"/>.</summary>
+    private static async Task<Decoded?> DecodeRasterAsync(Guid decoderId, IRandomAccessStream stream)
     {
-        BitmapDecoder decoder = await BitmapDecoder.CreateAsync(stream);
+        BitmapDecoder decoder = await BitmapDecoder.CreateAsync(decoderId, stream);
         uint width = decoder.PixelWidth;
         uint height = decoder.PixelHeight;
         if (width == 0 || height == 0 || width > CustomIcon.MaxSide || height > CustomIcon.MaxSide

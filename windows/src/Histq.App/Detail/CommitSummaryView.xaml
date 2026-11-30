@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    The detail panel's summary of the selected row (ported from the commit info card of CommitDetailPanel.swift at
-    6fa6d40, its header part): the kind (Commit, Stash, Changes, Worktree), the subject and body, the author with the
-    email and date, the committer when another person, the SHA, and the parents, each a link to its row. Its placeholder
+    The detail panel's info card (ported from the commit info card of CommitDetailPanel.swift at fa39b0c, its header
+    part): the kind (Commit, Stash, Changes, Worktree) with the Copy Message and Edit Message buttons, the subject and
+    body (HEAD's message edited in place by the inline editor in their place), the author with the email and date, the
+    committer when another person, the SHA with its Copy SHA button, and the parents, each a link to its row. The copy
+    and edit buttons are made in code (CommitSummaryView.xaml.cs). Its placeholder
     (skeleton lines in the same card, a spinner fading in after SpinnerDelay) shows in the click's frame until the
     summary is made off the UI thread.
 -->
@@ -48,23 +50,96 @@
 
         <ScrollViewer x:Name="SummaryContent" Visibility="Collapsed">
             <StackPanel Padding="12,14,12,12" Spacing="10">
-                <TextBlock
-                    x:Name="KindText"
-                    CharacterSpacing="57"
-                    FontSize="10.5"
-                    FontWeight="SemiBold"
-                    Foreground="{StaticResource GraphSecondaryTextBrush}" />
-                <TextBlock
-                    x:Name="SubjectText"
-                    FontSize="14"
-                    IsTextSelectionEnabled="True"
-                    TextWrapping="Wrap" />
-                <TextBlock
-                    x:Name="BodyText"
-                    FontSize="13"
-                    Foreground="{StaticResource GraphSecondaryTextBrush}"
-                    IsTextSelectionEnabled="True"
-                    TextWrapping="Wrap" />
+                <!-- The kind, then the Copy Message and Edit Message buttons (made in code). -->
+                <Grid x:Name="KindRow" ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock
+                        x:Name="KindText"
+                        VerticalAlignment="Center"
+                        CharacterSpacing="57"
+                        FontSize="10.5"
+                        FontWeight="SemiBold"
+                        Foreground="{StaticResource GraphSecondaryTextBrush}" />
+                </Grid>
+                <!-- The message; a double click on it acts as the Edit Message button (the transparent background takes
+                     the gesture between the lines too). -->
+                <StackPanel
+                    x:Name="MessagePanel"
+                    Background="Transparent"
+                    Spacing="10">
+                    <TextBlock
+                        x:Name="SubjectText"
+                        FontSize="14"
+                        IsTextSelectionEnabled="True"
+                        TextWrapping="Wrap" />
+                    <TextBlock
+                        x:Name="BodyText"
+                        FontSize="13"
+                        Foreground="{StaticResource GraphSecondaryTextBrush}"
+                        IsTextSelectionEnabled="True"
+                        TextWrapping="Wrap" />
+                </StackPanel>
+                <!-- The inline editor in the message's place (HEAD only): summary, description, the pushed note, Cancel
+                     and Update Message. -->
+                <StackPanel
+                    x:Name="MessageEditor"
+                    Spacing="8"
+                    Visibility="Collapsed">
+                    <TextBox
+                        x:Name="EditSummaryBox"
+                        AcceptsReturn="False"
+                        AutomationProperties.Name="Summary"
+                        PlaceholderText="Summary" />
+                    <TextBox
+                        x:Name="EditDescriptionBox"
+                        Height="72"
+                        AcceptsReturn="True"
+                        AutomationProperties.Name="Description"
+                        PlaceholderText="Description"
+                        ScrollViewer.VerticalScrollBarVisibility="Auto"
+                        TextWrapping="Wrap" />
+                    <TextBlock
+                        x:Name="PushedNote"
+                        FontSize="12"
+                        Foreground="{StaticResource GraphSecondaryTextBrush}"
+                        Text="Already pushed: a force push will be needed."
+                        TextWrapping="Wrap"
+                        Visibility="Collapsed" />
+                    <StackPanel
+                        HorizontalAlignment="Right"
+                        Orientation="Horizontal"
+                        Spacing="8">
+                        <Button
+                            x:Name="EditCancelButton"
+                            Padding="12,4,12,4"
+                            Content="Cancel"
+                            CornerRadius="12" />
+                        <Button
+                            x:Name="EditSaveButton"
+                            Padding="12,4,12,4"
+                            AutomationProperties.Name="Update Message"
+                            Background="{StaticResource BrandAccentBrush}"
+                            CornerRadius="12"
+                            ToolTipService.ToolTip="Update Message (Ctrl+Enter)">
+                            <Button.Foreground>
+                                <SolidColorBrush Color="{StaticResource OnAccentColor}" />
+                            </Button.Foreground>
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <ProgressRing
+                                    x:Name="EditSaveRing"
+                                    Width="14"
+                                    Height="14"
+                                    IsActive="False"
+                                    Visibility="Collapsed" />
+                                <TextBlock Text="Update Message" />
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                </StackPanel>
                 <StackPanel x:Name="AuthorRow" Spacing="2">
                     <TextBlock
                         x:Name="AuthorText"

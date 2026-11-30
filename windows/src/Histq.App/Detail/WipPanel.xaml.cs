@@ -1,0 +1,691 @@
+using System.Globalization;
+using Histq.App.Graph;
+using Histq.App.Repo;
+using Histq.App.Shell.Dialogs;
+using Histq.App.Shell.Tabs;
+using Histq.App.Theme;
+using Histq.Core;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Windows.UI;
+
+namespace Histq.App.Detail;
+
+/// <summary>
+/// The WIP row's detail (ported from WIPPanel in App/Detail/WIPPanel.swift at fa39b0c): the conflicted files (Mark as
+/// Resolved stages one), the unstaged files (stage, discard or delete, Stage All, Discard All) and the staged files
+/// (unstage, Unstage All), each a card of <see cref="FileListView"/> rows with their action buttons and menus, and the
+/// <see cref="CommitBox"/> below them. Every action calls the session's entry points (<see cref="RepoTabSession"/>'s
+/// writes: the write lane, the watcher's own-change marks, the refresh and the error toast always apply), never
+/// <see cref="GitOperations"/> itself.
+/// <para>
+/// The lists come from the snapshot's status, so <see cref="Show"/> fills them in the click's frame (no read); a click on
+/// a row's button moves its files to their new card at once (the session's moves, drawn over the status) and shows the
+/// button busy until the write ends; the refresh that read its result then lists them. Discarding and deleting ask
+/// first, with the Mac's texts ("This cannot be undone."). An untracked file's menu has Ignore entries (its name, all
+/// <c>*.&lt;ext&gt;</c>, its folder) for <c>.gitignore</c> and the same in an "Exclude Locally" submenu for
+/// <c>info/exclude</c>. A row's click opens its diff on its card's side (<see cref="FileTarget.Wip"/>). Stash, patches,
+/// Edit File, file history and blame come with later milestones; the conflicted card's conflict editor too (a click
+/// shows the combined diff).
+/// </para>
+/// </summary>
+public sealed partial class WipPanel : UserControl
+{
+    private const string ConflictedGlyph = "";
+    private const string UnstagedGlyph = "";
+    private const string StagedGlyph = "";
+    private const string StageGlyph = "";
+    private const string UnstageGlyph = "";
+    private const string DiscardGlyph = "";
+    private const string ResolveGlyph = "";
+    private const string TreeGlyph = "";
+    private const string PathsGlyph = "";
+
+    /// <summary>The conflicted card fits its rows up to this many, then they scroll (FitFilesScroll.maxRows).</summary>
+    private const double ConflictedMaxRows = 6.5;
+
+    private readonly RepoTabSession _session;
+    private readonly WipCard _conflicted;
+    private readonly WipCard _unstaged;
+    private readonly WipCard _staged;
+    private readonly CommitBox _commitBox;
+    private readonly HeaderAction _discardAll;
+    private readonly HeaderAction _stageAll;
+    private readonly HeaderAction _unstageAll;
+
+    /// <summary>Controls held busy across a sequence of writes (a discard of tracked, then untracked files).</summary>
+    private readonly HashSet<WriteKey> _held = [];
+
+    /// <summary>The status the cards list (the last data's); null before the first.</summary>
+    private WorkingStatus? _status;
+
+    // The lists as drawn last (the status with the session's moves).
+    private List<FileChange> _conflictedFiles = [];
+    private List<FileChange> _unstagedFiles = [];
+    private List<FileChange> _stagedFiles = [];
+    private bool _released;
+
+    /// <param name="session">The tab's session: its status, writes, draft and open file.</param>
+    /// <param name="tree">The rows show as a tree (fileListMode), else as paths.</param>
+    internal WipPanel(RepoTabSession session, bool tree)
+    {
+        _session = session;
+        InitializeComponent();
+        Func<string> root = () => session.WorktreeRoot;
+        _conflicted = new WipCard("Conflicted", ConflictedGlyph, "No conflicts left", tree, root);
+        _unstaged = new WipCard("Unstaged", UnstagedGlyph, "No unstaged changes", tree, root);
+        _staged = new WipCard("Staged", StagedGlyph, "No staged changes", tree, root);
+        ConflictedCard.Child = _conflicted;
+        UnstagedCard.Child = _unstaged;
+        StagedCard.Child = _staged;
+        ConflictedCard.MaxHeight = PaletteResources.Double("CardHeaderHeight") + (FileListView.RowHeight * ConflictedMaxRows) + 8;
+        _commitBox = new CommitBox(session);
+        CommitCard.Child = _commitBox;
+
+        _discardAll = new HeaderAction("Discard All", DiscardGlyph, PaletteResources.Color("DestructiveFillColor"));
+        _stageAll = new HeaderAction("Stage All", null, PaletteResources.Color("StageAllFillColor"));
+        _unstageAll = new HeaderAction("Unstage All", null, PaletteResources.Color("DestructiveFillColor"));
+        _unstaged.Buttons.Children.Add(_discardAll.Button);
+        _unstaged.Buttons.Children.Add(_stageAll.Button);
+        _staged.Buttons.Children.Add(_unstageAll.Button);
+        _discardAll.Button.Click += (_, _) => _ = ConfirmDiscardAllAsync();
+        _stageAll.Button.Click += (_, _) => _ = _session.StageAllAsync(_unstagedFiles);
+        _unstageAll.Button.Click += (_, _) => _ = ConfirmUnstageAllAsync();
+
+        _conflicted.List.RowActions = ConflictedActions;
+        _conflicted.List.RowMenu = ConflictedMenu;
+        _unstaged.List.RowActions = UnstagedActions;
+        _unstaged.List.RowMenu = UnstagedMenu;
+        _staged.List.RowActions = StagedActions;
+        _staged.List.RowMenu = StagedMenu;
+        foreach ((WipCard card, bool staged) in new[] { (_conflicted, false), (_unstaged, false), (_staged, true) })
+        {
+            card.List.CopyRequested += (text, what) => CopyRequested?.Invoke(text, what);
+            card.List.RevealRequested += relative => RevealRequested?.Invoke(relative);
+            card.List.FileClicked += file => _session.SelectFile(Target(file, staged));
+            card.TreeModeChanged += mode => TreeModeChanged?.Invoke(mode);
+        }
+
+        _commitBox.ToastRequested += (title, detail) => ToastRequested?.Invoke(title, detail);
+        _session.WritesChanged += OnWritesChanged;
+    }
+
+    /// <summary>A file's Copy item: the raw text, and what it is.</summary>
+    internal event Action<string, string>? CopyRequested;
+
+    /// <summary>A file's or a folder's Reveal in Explorer: its root-relative path (raw).</summary>
+    internal event Action<string>? RevealRequested;
+
+    /// <summary>A card's paths / tree switch was clicked: the new mode (true for the tree), for the preference.</summary>
+    internal event Action<bool>? TreeModeChanged;
+
+    /// <summary>A toast to show: its title and text (the commit box's).</summary>
+    internal event Action<string, string>? ToastRequested;
+
+    /// <summary>
+    /// Shows the WIP row of <paramref name="data"/>: its cards filled from the snapshot's status and the commit box
+    /// from the session's draft, in this call. UI thread.
+    /// </summary>
+    internal void Show(GraphData data)
+    {
+        _status = data.Snapshot.Status;
+        (_, _, List<FileChange> staged) = Lists(_status, _session.Moves);
+        _commitBox.Show(staged.Count);
+        Draw();
+    }
+
+    /// <summary>The status the cards list now (the last data's); null before the first.</summary>
+    internal WorkingStatus? Status => _status;
+
+    /// <summary>New data: the cards list its status when it changed (by value); true then. UI thread.</summary>
+    internal bool Refresh(GraphData data)
+    {
+        if (Equals(data.Snapshot.Status, _status))
+            return false;
+        _status = data.Snapshot.Status;
+        Draw();
+        return true;
+    }
+
+    /// <summary>Shows the rows as a tree or as paths (another card's switch). UI thread.</summary>
+    internal void SetTree(bool tree)
+    {
+        _conflicted.SetTree(tree);
+        _unstaged.SetTree(tree);
+        _staged.SetTree(tree);
+    }
+
+    /// <summary>Draws the session's open file selected in its card (none otherwise). UI thread.</summary>
+    internal void ShowOpenFile()
+    {
+        _conflicted.List.Select(OpenPath(staged: false));
+        _unstaged.List.Select(OpenPath(staged: false));
+        _staged.List.Select(OpenPath(staged: true));
+    }
+
+    /// <summary>
+    /// The open WIP file <paramref name="open"/> after the status changed: the same side when its card still lists the
+    /// file, else the other card's side that does (a staged file opens its staged diff), else null (its changes are
+    /// gone: the diff closes). UI thread.
+    /// </summary>
+    internal FileTarget? Retarget(FileTarget open)
+    {
+        string path = open.File.Path;
+        FileChange? Find(List<FileChange> files) =>
+            files.FirstOrDefault(file => string.Equals(file.Path, path, StringComparison.Ordinal));
+        FileChange? unstaged = Find(_unstagedFiles) ?? Find(_conflictedFiles);
+        FileChange? staged = Find(_stagedFiles);
+        if (open.Wip == DiffSide.Staged)
+            return staged is not null ? Target(staged, true) : unstaged is not null ? Target(unstaged, false) : null;
+        return unstaged is not null ? Target(unstaged, false) : staged is not null ? Target(staged, true) : null;
+    }
+
+    /// <summary>Nothing is shown any more (another detail shows): nothing reads, so nothing is cancelled. UI thread.</summary>
+    internal void Cancel()
+    {
+    }
+
+    /// <summary>The view is gone: the session's write events are no longer followed.</summary>
+    internal void Release()
+    {
+        _released = true;
+        _session.WritesChanged -= OnWritesChanged;
+    }
+
+    /// <summary>
+    /// The conflicted, unstaged and staged files of <paramref name="status"/> with <paramref name="moves"/> drawn
+    /// (WIPPanel.lists at fa39b0c): a staged file leaves the other cards and shows staged (an untracked one as added, a
+    /// conflicted one as modified); an unstaged one leaves Staged and shows unstaged (an added or copied one as
+    /// untracked, a rename as its path untracked and its old path deleted).
+    /// </summary>
+    internal static (List<FileChange> Conflicted, List<FileChange> Unstaged, List<FileChange> Staged) Lists(
+        WorkingStatus? status, IReadOnlyDictionary<string, WipMove> moves)
+    {
+        (List<FileChange> conflicted, List<FileChange> unstaged, List<FileChange> staged) =
+            status is null ? ([], [], []) : WorktreeChangesPanel.Lists(status);
+        if (moves.Count == 0)
+            return (conflicted, unstaged, staged);
+        var toStaged = new List<FileChange>();
+        var toUnstaged = new List<FileChange>();
+        foreach (WipMove move in moves.Values)
+        {
+            FileChange file = move.File;
+            if (move.ToStaged)
+            {
+                FileChangeKind kind = file.Kind switch
+                {
+                    FileChangeKind.Untracked => FileChangeKind.Added,
+                    FileChangeKind.Conflicted => FileChangeKind.Modified,
+                    _ => file.Kind,
+                };
+                toStaged.Add(new FileChange(kind, file.Path, IsSubmodule: file.IsSubmodule));
+                continue;
+            }
+
+            switch (file.Kind)
+            {
+                case FileChangeKind.Added or FileChangeKind.Copied:
+                    toUnstaged.Add(new FileChange(FileChangeKind.Untracked, file.Path));
+                    break;
+                case FileChangeKind.Renamed:
+                    toUnstaged.Add(new FileChange(FileChangeKind.Untracked, file.Path));
+                    if (file.OriginalPath is { } original)
+                        toUnstaged.Add(new FileChange(FileChangeKind.Deleted, original));
+                    break;
+                default:
+                    toUnstaged.Add(new FileChange(file.Kind, file.Path, IsSubmodule: file.IsSubmodule));
+                    break;
+            }
+        }
+
+        var leaving = new HashSet<string>(toStaged.Select(file => file.Path), StringComparer.Ordinal);
+        conflicted.RemoveAll(file => leaving.Contains(file.Path));
+        unstaged.RemoveAll(file => leaving.Contains(file.Path));
+        var unstaging = new HashSet<string>(
+            moves.Values.Where(move => !move.ToStaged).Select(move => move.File.Path), StringComparer.Ordinal);
+        staged.RemoveAll(file => unstaging.Contains(file.Path));
+        return (conflicted, Merge(toUnstaged, unstaged), Merge(toStaged, staged));
+    }
+
+    /// <summary><paramref name="files"/> with <paramref name="added"/> (those whose path it does not list) at their place
+    /// in status order: tracked files, then untracked ones, each by path. One pass, so a Stage All of thousands of files
+    /// stays cheap in the click's frame.</summary>
+    private static List<FileChange> Merge(List<FileChange> added, List<FileChange> files)
+    {
+        var listed = new HashSet<string>(files.Select(file => file.Path), StringComparer.Ordinal);
+        static (int, string) Key(FileChange file) => (file.Kind == FileChangeKind.Untracked ? 1 : 0, file.Path);
+        static int Compare((int Group, string Path) a, (int Group, string Path) b) =>
+            a.Group != b.Group ? a.Group.CompareTo(b.Group) : string.CompareOrdinal(a.Path, b.Path);
+        List<FileChange> fresh = [.. added.Where(file => listed.Add(file.Path))];
+        if (fresh.Count == 0)
+            return files;
+        fresh.Sort((a, b) => Compare(Key(a), Key(b)));
+        var result = new List<FileChange>(files.Count + fresh.Count);
+        int next = 0;
+        foreach (FileChange file in files)
+        {
+            while (next < fresh.Count && Compare(Key(fresh[next]), Key(file)) < 0)
+                result.Add(fresh[next++]);
+            result.Add(file);
+        }
+
+        result.AddRange(fresh.Skip(next));
+        return result;
+    }
+
+    // Drawing
+
+    private void OnWritesChanged()
+    {
+        if (!_released && _status is not null)
+            Draw();
+    }
+
+    /// <summary>The cards from the status and the session's moves, the busy buttons, which cards show and the commit
+    /// box's count. In place: a list that did not change keeps its rows and scroll.</summary>
+    private void Draw()
+    {
+        (_conflictedFiles, _unstagedFiles, _stagedFiles) = Lists(_status, _session.Moves);
+        _conflicted.Show(_conflictedFiles, OpenPath(staged: false));
+        _unstaged.Show(_unstagedFiles, OpenPath(staged: false));
+        _staged.Show(_stagedFiles, OpenPath(staged: true));
+
+        bool conflicts = _conflictedFiles.Count > 0;
+        bool hasUnstaged = _unstagedFiles.Count > 0;
+        bool hasStaged = _stagedFiles.Count > 0;
+        bool commit = hasStaged || _commitBox.IsAmending;
+        var gap = new GridLength(RepoLayoutMetrics.Gap);
+        var none = new GridLength(0);
+        var star = new GridLength(1, GridUnitType.Star);
+        SetRow(ConflictedRow, conflicts ? GridLength.Auto : none);
+        SetRow(ConflictedGap, conflicts ? gap : none);
+        SetRow(UnstagedRow, hasUnstaged || !hasStaged ? star : GridLength.Auto);
+        SetRow(StagedGap, hasStaged ? gap : none);
+        SetRow(StagedRow, hasStaged ? star : none);
+        SetRow(CommitGap, commit ? gap : none);
+        SetRow(CommitRow, commit ? GridLength.Auto : none);
+        SetShown(ConflictedCard, conflicts);
+        SetShown(StagedCard, hasStaged);
+        SetShown(CommitCard, commit);
+
+        bool discarding = Busy(new WriteKey(WriteAction.DiscardAll));
+        _discardAll.Show(discarding, hasUnstaged && !discarding);
+        bool staging = Busy(new WriteKey(WriteAction.StageAll));
+        _stageAll.Show(staging, hasUnstaged && !staging);
+        bool unstaging = Busy(new WriteKey(WriteAction.UnstageAll));
+        _unstageAll.Show(unstaging, hasStaged && !unstaging);
+        _commitBox.SetStaged(_stagedFiles.Count);
+    }
+
+    private static void SetRow(RowDefinition row, GridLength height)
+    {
+        if (row.Height != height)
+            row.Height = height;
+    }
+
+    private static void SetShown(UIElement element, bool shown)
+    {
+        Visibility visibility = shown ? Visibility.Visible : Visibility.Collapsed;
+        if (element.Visibility != visibility)
+            element.Visibility = visibility;
+    }
+
+    /// <summary>The open WIP file's path when its side is a staged card's (<paramref name="staged"/>) or another's.</summary>
+    private string? OpenPath(bool staged) =>
+        _session.OpenFile is { Wip: { } side } open && (side == DiffSide.Staged) == staged ? open.File.Path : null;
+
+    /// <summary>A row's diff target: its card's side (an untracked file's lines from disk).</summary>
+    private static FileTarget Target(FileChange file, bool staged) => new(
+        "", file, null,
+        staged ? DiffSide.Staged : file.Kind == FileChangeKind.Untracked ? DiffSide.Untracked : DiffSide.Unstaged);
+
+    private bool Busy(WriteKey key) => _session.IsBusy(key) || _held.Contains(key);
+
+    private bool AnyBusy(WriteAction action, IEnumerable<FileChange> files) =>
+        files.Any(file => Busy(new WriteKey(action, file.Path)));
+
+    /// <summary>The files of <paramref name="files"/> under the folder <paramref name="folder"/>.</summary>
+    private static List<FileChange> Under(List<FileChange> files, string folder)
+    {
+        string prefix = folder + "/";
+        return [.. files.Where(file => file.Path.StartsWith(prefix, StringComparison.Ordinal))];
+    }
+
+    // Row buttons and menus
+
+    private IReadOnlyList<FileRowAction> ConflictedActions(FileListRow row)
+    {
+        List<FileChange> files = row.File is { } file ? [file] : Under(_conflictedFiles, row.Path);
+        string name = row.File is null ? "Mark Folder as Resolved (Stage Files)" : "Mark as Resolved (Stage File)";
+        return [new FileRowAction(ResolveGlyph, name, AnyBusy(WriteAction.Stage, files), () => Stage(files))];
+    }
+
+    private IEnumerable<MenuFlyoutItemBase> ConflictedMenu(FileListRow row, TabContextMenu.MenuActions actions)
+    {
+        List<FileChange> files = row.File is { } file ? [file] : Under(_conflictedFiles, row.Path);
+        string name = row.File is null ? "Mark Folder as Resolved (Stage Files)" : "Mark as Resolved (Stage File)";
+        return [actions.Item(name, () => Stage(files), enabled: !AnyBusy(WriteAction.Stage, files))];
+    }
+
+    private IReadOnlyList<FileRowAction> UnstagedActions(FileListRow row)
+    {
+        if (row.File is { } file)
+        {
+            return
+            [
+                new FileRowAction(DiscardGlyph, file.Kind == FileChangeKind.Untracked ? "Delete File…" : "Discard Changes…",
+                    Busy(new WriteKey(WriteAction.Discard, file.Path)), () => _ = ConfirmDiscardAsync(file)),
+                new FileRowAction(StageGlyph, "Stage File", Busy(new WriteKey(WriteAction.Stage, file.Path)),
+                    () => Stage([file])),
+            ];
+        }
+
+        List<FileChange> files = Under(_unstagedFiles, row.Path);
+        return
+        [
+            new FileRowAction(DiscardGlyph, "Discard Changes in Folder…", AnyBusy(WriteAction.Discard, files),
+                () => _ = ConfirmDiscardFolderAsync(row.Path, files)),
+            new FileRowAction(StageGlyph, "Stage Folder", AnyBusy(WriteAction.Stage, files), () => Stage(files)),
+        ];
+    }
+
+    private IEnumerable<MenuFlyoutItemBase> UnstagedMenu(FileListRow row, TabContextMenu.MenuActions actions)
+    {
+        if (row.File is { } file)
+        {
+            bool untracked = file.Kind == FileChangeKind.Untracked;
+            var items = new List<MenuFlyoutItemBase>
+            {
+                actions.Item("Stage File", () => Stage([file]), enabled: !Busy(new WriteKey(WriteAction.Stage, file.Path))),
+                actions.Item(untracked ? "Delete File…" : "Discard Changes…", () => _ = ConfirmDiscardAsync(file),
+                    enabled: !Busy(new WriteKey(WriteAction.Discard, file.Path))),
+            };
+            if (untracked)
+                items.AddRange(IgnoreEntries(file.Path, isFolder: file.Path.EndsWith('/'), actions));
+            return items;
+        }
+
+        List<FileChange> files = Under(_unstagedFiles, row.Path);
+        var folderItems = new List<MenuFlyoutItemBase>
+        {
+            actions.Item("Stage Folder", () => Stage(files), enabled: !AnyBusy(WriteAction.Stage, files)),
+            actions.Item("Discard Changes in Folder…", () => _ = ConfirmDiscardFolderAsync(row.Path, files),
+                enabled: !AnyBusy(WriteAction.Discard, files)),
+        };
+        if (files.Count > 0 && files.All(change => change.Kind == FileChangeKind.Untracked))
+            folderItems.AddRange(IgnoreEntries(row.Path, isFolder: true, actions));
+        return folderItems;
+    }
+
+    private IReadOnlyList<FileRowAction> StagedActions(FileListRow row)
+    {
+        List<FileChange> files = row.File is { } file ? [file] : Under(_stagedFiles, row.Path);
+        return
+        [
+            new FileRowAction(UnstageGlyph, row.File is null ? "Unstage Folder" : "Unstage File",
+                AnyBusy(WriteAction.Unstage, files), () => Unstage(files)),
+        ];
+    }
+
+    private IEnumerable<MenuFlyoutItemBase> StagedMenu(FileListRow row, TabContextMenu.MenuActions actions)
+    {
+        List<FileChange> files = row.File is { } file ? [file] : Under(_stagedFiles, row.Path);
+        return
+        [
+            actions.Item(row.File is null ? "Unstage Folder" : "Unstage File", () => Unstage(files),
+                enabled: !AnyBusy(WriteAction.Unstage, files)),
+        ];
+    }
+
+    /// <summary>
+    /// An untracked file's "Ignore &lt;name&gt;", "Ignore All *.&lt;ext&gt;" (when it has one) and "Ignore Folder
+    /// &lt;dir&gt;" (its folder, when not at the top level), a folder's "Ignore Folder &lt;dir&gt;", each adding a line
+    /// to <c>.gitignore</c>; then the same in an "Exclude Locally" submenu, for <c>info/exclude</c> (this clone only)
+    /// (RepoMenus.ignore at fa39b0c). Names are sanitized for the menu; the patterns are escaped by GitOperations.
+    /// </summary>
+    private List<MenuFlyoutItemBase> IgnoreEntries(string path, bool isFolder, TabContextMenu.MenuActions actions)
+    {
+        string trimmed = path.TrimEnd('/');
+        int slash = trimmed.LastIndexOf('/');
+        string name = trimmed[(slash + 1)..];
+        string folder = isFolder ? trimmed : slash > 0 ? trimmed[..slash] : "";
+        int dot = name.LastIndexOf('.');
+        string extension = isFolder || dot <= 0 || dot == name.Length - 1 ? "" : name[(dot + 1)..];
+        var lines = new List<(string Name, string Pattern)>();
+        if (!isFolder)
+            lines.Add((name, GitOperations.IgnorePatternForFile(trimmed)));
+        if (extension.Length > 0)
+            lines.Add(("All *." + extension, GitOperations.IgnorePatternForExtension(extension)));
+        if (folder.Length > 0)
+            lines.Add(("Folder " + folder, GitOperations.IgnorePatternForFolder(folder)));
+
+        IEnumerable<MenuFlyoutItemBase> Entries(bool exclude, string verb) => lines.Select(line =>
+            (MenuFlyoutItemBase)actions.Item("Ignore " + DisplayText.Sanitize(line.Name),
+                () => _ = _session.IgnoreAsync(line.Pattern, exclude, verb + " " + line.Name)));
+
+        var items = new List<MenuFlyoutItemBase> { new MenuFlyoutSeparator() };
+        items.AddRange(Entries(exclude: false, "Ignore"));
+        var local = new MenuFlyoutSubItem { Text = "Exclude Locally" };
+        foreach (MenuFlyoutItemBase item in Entries(exclude: true, "Exclude"))
+            local.Items.Add(item);
+        items.Add(local);
+        return items;
+    }
+
+    // Writes (each through the session's entry points)
+
+    /// <summary>Stages <paramref name="files"/> (a file, or a folder's), moving them to Staged at once; whether it
+    /// succeeded.</summary>
+    private Task<bool> Stage(List<FileChange> files) =>
+        files.Count > 0 ? _session.StageAsync([.. files.Select(file => file.Path)], files) : Task.FromResult(false);
+
+    /// <summary>Unstages <paramref name="files"/> (a rename's old path too, or its deletion stays staged), moving them to
+    /// Unstaged at once.</summary>
+    private void Unstage(List<FileChange> files)
+    {
+        if (files.Count == 0)
+            return;
+        List<string> paths = [.. files.SelectMany(file => file.OriginalPath is { } original ? new[] { original, file.Path } : [file.Path])
+            .Distinct(StringComparer.Ordinal)];
+        _ = _session.UnstageAsync(paths, files, [.. files.Select(file => new WriteKey(WriteAction.Unstage, file.Path))]);
+    }
+
+    /// <summary>Discards the tracked files of <paramref name="files"/>, then deletes the untracked ones (stopping at the
+    /// first failure), with <paramref name="busy"/> busy throughout.</summary>
+    private async Task DiscardFilesAsync(List<FileChange> files, List<WriteKey> busy)
+    {
+        List<string> tracked = [.. files.Where(file => file.Kind != FileChangeKind.Untracked).Select(file => file.Path)];
+        List<string> untracked = [.. files.Where(file => file.Kind == FileChangeKind.Untracked).Select(file => file.Path)];
+        _held.UnionWith(busy);
+        try
+        {
+            if (tracked.Count > 0 && !await _session.DiscardAsync(tracked, busy))
+                return;
+            if (untracked.Count > 0)
+                await _session.RemoveUntrackedAsync(untracked, busy);
+        }
+        finally
+        {
+            _held.ExceptWith(busy);
+            OnWritesChanged();
+        }
+    }
+
+    private async Task<bool> ConfirmAsync(string title, string message, string button) =>
+        !_released && XamlRoot is { } root && await ConfirmDialog.AskAsync(root, title, message, button);
+
+    private async Task ConfirmDiscardAsync(FileChange file)
+    {
+        bool untracked = file.Kind == FileChangeKind.Untracked;
+        string name = DisplayText.Sanitize(file.Name);
+        if (!await ConfirmAsync(untracked ? $"Delete {name}?" : $"Discard the changes to {name}?", "This cannot be undone.",
+                untracked ? "Delete" : "Discard"))
+        {
+            return;
+        }
+
+        await DiscardFilesAsync([file], [new WriteKey(WriteAction.Discard, file.Path)]);
+    }
+
+    private async Task ConfirmDiscardFolderAsync(string folder, List<FileChange> files)
+    {
+        if (files.Count == 0)
+            return;
+        bool hasUntracked = files.Any(file => file.Kind == FileChangeKind.Untracked);
+        string name = DisplayText.Sanitize(folder[(folder.LastIndexOf('/') + 1)..]);
+        if (!await ConfirmAsync($"Discard the changes to {FileCount(files)} in {name}?",
+                (hasUntracked ? "Its untracked files are deleted. " : "") + "This cannot be undone.", "Discard"))
+        {
+            return;
+        }
+
+        await DiscardFilesAsync(files, [.. files.Select(file => new WriteKey(WriteAction.Discard, file.Path))]);
+    }
+
+    /// <summary>Asks, then discards every file of the Unstaged card as listed now: the tracked ones take their index
+    /// version, the untracked ones are deleted. Staged changes stay.</summary>
+    private async Task ConfirmDiscardAllAsync()
+    {
+        List<FileChange> files = _unstagedFiles;
+        if (files.Count == 0)
+            return;
+        bool hasUntracked = files.Any(file => file.Kind == FileChangeKind.Untracked);
+        if (!await ConfirmAsync($"Discard the unstaged changes to {FileCount(files)}?",
+                "Staged changes stay. " + (hasUntracked ? "Untracked files are deleted. " : "") + "This cannot be undone.",
+                "Discard All"))
+        {
+            return;
+        }
+
+        await DiscardFilesAsync(files, [new WriteKey(WriteAction.DiscardAll)]);
+    }
+
+    /// <summary>Asks, then unstages every file of the Staged card, moving them to Unstaged at once.</summary>
+    private async Task ConfirmUnstageAllAsync()
+    {
+        List<FileChange> files = _stagedFiles;
+        if (files.Count == 0
+            || !await ConfirmAsync($"Unstage {FileCount(files)}?", "Their changes stay in the working tree, in Unstaged.",
+                "Unstage All"))
+        {
+            return;
+        }
+
+        await _session.UnstageAllAsync(files);
+    }
+
+    /// <summary>"1 file" or "&lt;n&gt; files".</summary>
+    private static string FileCount(List<FileChange> files) =>
+        files.Count == 1 ? "1 file" : files.Count.ToString(CultureInfo.CurrentCulture) + " files";
+
+    // Parts
+
+    /// <summary>A WIP card's content: its header (glyph, title, count, its buttons, the paths / tree switch) over its
+    /// <see cref="FileListView"/> rows (FilesCard's parts; no search, as on the Mac).</summary>
+    private sealed partial class WipCard : Grid
+    {
+        private readonly TextBlock _count;
+        private readonly Button _mode;
+
+        public WipCard(string title, string glyph, string empty, bool tree, Func<string> root)
+        {
+            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            Grid header = FilesCard.Header(glyph, title, 5);
+            _count = new TextBlock { FontSize = 12, Opacity = 0.6, VerticalAlignment = VerticalAlignment.Center };
+            Grid.SetColumn(_count, 2);
+            Buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+            Grid.SetColumn(Buttons, 3);
+            _mode = FilesCard.HeaderButton(tree ? TreeGlyph : PathsGlyph, ModeName(tree), 4);
+            header.Children.Add(_count);
+            header.Children.Add(Buttons);
+            header.Children.Add(_mode);
+            Children.Add(header);
+            List = new FileListView { Root = root, NoFilesText = empty };
+            List.SetTree(tree);
+            var body = new Grid { Padding = new Thickness(6, 0, 6, 6) };
+            Grid.SetRow(body, 1);
+            body.Children.Add(List);
+            Children.Add(body);
+            _mode.Click += (_, _) =>
+            {
+                bool next = !List.IsTree;
+                SetTree(next);
+                TreeModeChanged?.Invoke(next);
+            };
+        }
+
+        internal event Action<bool>? TreeModeChanged;
+
+        internal FileListView List { get; }
+
+        /// <summary>The header's buttons (Stage All, Discard All, Unstage All).</summary>
+        internal StackPanel Buttons { get; }
+
+        /// <summary>Lists <paramref name="files"/> in place with the count, the file at <paramref name="open"/>
+        /// selected.</summary>
+        internal void Show(List<FileChange> files, string? open)
+        {
+            string count = files.Count.ToString(CultureInfo.CurrentCulture);
+            if (!string.Equals(_count.Text, count, StringComparison.Ordinal))
+                _count.Text = count;
+            List.Update(files, open);
+        }
+
+        internal void SetTree(bool tree)
+        {
+            List.SetTree(tree);
+            if (_mode.Content is FontIcon icon)
+                icon.Glyph = tree ? TreeGlyph : PathsGlyph;
+            AutomationProperties.SetName(_mode, ModeName(tree));
+            ToolTipService.SetToolTip(_mode, ModeName(tree));
+        }
+
+        private static string ModeName(bool tree) => tree ? "Show as Paths" : "Show as Tree";
+    }
+
+    /// <summary>A card header's coloured button (the Mac's RowTextButtonStyle with a fill): its title, or only its glyph
+    /// (the title as its tooltip) where the header has no room; a small ring while its write runs.</summary>
+    private sealed class HeaderAction
+    {
+        private readonly ProgressRing _ring;
+        private readonly FrameworkElement _label;
+
+        public HeaderAction(string title, string? glyph, Color fill)
+        {
+            _ring = new ProgressRing { Width = 12, Height = 12, IsActive = false, Visibility = Visibility.Collapsed };
+            _label = glyph is null
+                ? new TextBlock { Text = title, FontSize = 12 }
+                : new FontIcon { Glyph = glyph, FontSize = 12 };
+            var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+            content.Children.Add(_ring);
+            content.Children.Add(_label);
+            Button = new Button
+            {
+                Content = content,
+                Padding = new Thickness(8, 2, 8, 2),
+                MinWidth = 0,
+                MinHeight = 0,
+                CornerRadius = new CornerRadius(11),
+                VerticalAlignment = VerticalAlignment.Center,
+                Background = new SolidColorBrush(fill),
+                Foreground = new SolidColorBrush(PaletteResources.Color("OnAccentColor")),
+            };
+            AutomationProperties.SetName(Button, title);
+            if (glyph is not null)
+                ToolTipService.SetToolTip(Button, title);
+        }
+
+        public Button Button { get; }
+
+        public void Show(bool busy, bool enabled)
+        {
+            _ring.IsActive = busy;
+            _ring.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+            _label.Visibility = busy && _label is FontIcon ? Visibility.Collapsed : Visibility.Visible;
+            Button.IsEnabled = enabled;
+        }
+    }
+}

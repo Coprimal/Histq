@@ -94,8 +94,8 @@ internal sealed partial class TabEmojiDialog : ContentDialog
     /// is up. <paramref name="window"/> owns the file picker and shows the refused-image toasts.</summary>
     public static async Task<TabIconChoice?> AskAsync(XamlRoot root, MainWindow window, string folder, string? mark)
     {
-        // A window shows one ContentDialog at a time.
-        if (!DialogGate.TryEnter())
+        // A window shows one ContentDialog at a time (DialogGate, per window).
+        if (!DialogGate.TryEnter(root))
             return null;
         try
         {
@@ -112,7 +112,7 @@ internal sealed partial class TabEmojiDialog : ContentDialog
         }
         finally
         {
-            DialogGate.Exit();
+            DialogGate.Exit(root);
         }
     }
 

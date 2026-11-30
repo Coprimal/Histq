@@ -1,0 +1,323 @@
+using System.Globalization;
+using Histq.App.Repo;
+using Histq.App.Theme;
+using Histq.Core;
+using Microsoft.UI.Input;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using CoreVirtualKeyStates = Windows.UI.Core.CoreVirtualKeyStates;
+using VirtualKey = Windows.System.VirtualKey;
+
+namespace Histq.App.Detail;
+
+/// <summary>
+/// The WIP panel's commit box (ported from CommitBox in App/Detail/WIPPanel.swift at fa39b0c; the AI buttons come with
+/// M9): "Commit", the summary with its 72-character counter (in the conflict colour past it), the description, the
+/// Amend switch and the Commit button ("Commit N Files", "Amend Commit"; Ctrl+Enter anywhere in the box). The text is the
+/// session's draft (<see cref="RepoTabSession.Draft"/>), kept while another row is selected; both fields go through
+/// <see cref="RepoTabSession.NormalizeMessage"/> (a multi-line box stores <c>\r</c>) before the message is built and
+/// before it is compared.
+/// <para>
+/// Amend on keeps what was typed and loads HEAD's message raw (<see cref="RepoTabSession.LastMessageAsync"/>, off the UI
+/// thread: <c>git log -1 --format=%B</c>, never the sanitized display text) into the fields: its first line, then the
+/// rest; a commit whose fields still read so amends with the message as it is (<c>--no-edit</c>, byte for byte). Amend
+/// off puts the typed text back. Commit clears the box at once (text typed meanwhile is kept); a failure puts the draft
+/// back only into an empty box, else names the lost message in a toast (<see cref="ToastRequested"/>). Code only.
+/// </para>
+/// </summary>
+internal sealed partial class CommitBox : Grid
+{
+    /// <summary>The summary's length a commit message keeps to (CommitBox.summaryLimit).</summary>
+    internal const int SummaryLimit = 72;
+
+    private const string CommitGlyph = "";
+
+    private readonly RepoTabSession _session;
+    private readonly TextBox _summary;
+    private readonly TextBlock _counter;
+    private readonly TextBox _description;
+    private readonly ToggleSwitch _amend;
+    private readonly ProgressRing _loading;
+    private readonly Button _commit;
+    private readonly TextBlock _commitText;
+    private readonly ProgressRing _commitRing;
+    private readonly Brush _counterBrush;
+    private readonly Brush _overBrush;
+
+    /// <summary>The staged files the box commits (the Commit button's count).</summary>
+    private int _staged;
+
+    /// <summary>HEAD's message is loading for Amend; its number drops an older load's answer.</summary>
+    private bool _loadingMessage;
+    private int _load;
+
+    public CommitBox(RepoTabSession session)
+    {
+        _session = session;
+        RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Children.Add(FilesCard.Header(CommitGlyph, "Commit", 3));
+
+        var body = new StackPanel { Spacing = 8, Padding = new Thickness(12, 0, 12, 12) };
+        Grid.SetRow(body, 1);
+        Children.Add(body);
+
+        var summaryLine = new Grid { ColumnSpacing = 8 };
+        summaryLine.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        summaryLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        _summary = new TextBox { PlaceholderText = "Summary", AcceptsReturn = false };
+        AutomationProperties.SetName(_summary, "Summary");
+        _counterBrush = PaletteResources.Brush("GraphSecondaryTextBrush");
+        _overBrush = new SolidColorBrush(PaletteResources.Color("Lane6Color"));
+        _counter = new TextBlock
+        {
+            FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = _counterBrush,
+        };
+        ToolTipService.SetToolTip(_counter, $"Keep the summary within {SummaryLimit} characters");
+        Grid.SetColumn(_counter, 1);
+        summaryLine.Children.Add(_summary);
+        summaryLine.Children.Add(_counter);
+        body.Children.Add(summaryLine);
+
+        _description = new TextBox
+        {
+            PlaceholderText = "Description",
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            Height = 72,
+        };
+        ScrollViewer.SetVerticalScrollBarVisibility(_description, ScrollBarVisibility.Auto);
+        AutomationProperties.SetName(_description, "Description");
+        body.Children.Add(_description);
+
+        var actions = new Grid { ColumnSpacing = 8 };
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        _amend = new ToggleSwitch { OnContent = "Amend", OffContent = "Amend", MinWidth = 0, VerticalAlignment = VerticalAlignment.Center };
+        AutomationProperties.SetName(_amend, "Amend");
+        _loading = new ProgressRing { Width = 14, Height = 14, IsActive = false, Visibility = Visibility.Collapsed };
+        Grid.SetColumn(_loading, 1);
+        _commitText = new TextBlock { Text = "Commit" };
+        _commitRing = new ProgressRing { Width = 14, Height = 14, IsActive = false, Visibility = Visibility.Collapsed };
+        var commitContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        commitContent.Children.Add(_commitRing);
+        commitContent.Children.Add(_commitText);
+        _commit = new Button
+        {
+            Content = commitContent,
+            Padding = new Thickness(12, 4, 12, 4),
+            CornerRadius = new CornerRadius(12),
+            Background = PaletteResources.Brush("BrandAccentBrush"),
+            Foreground = new SolidColorBrush(PaletteResources.Color("OnAccentColor")),
+        };
+        ToolTipService.SetToolTip(_commit, "Commit (Ctrl+Enter)");
+        Grid.SetColumn(_commit, 3);
+        actions.Children.Add(_amend);
+        actions.Children.Add(_loading);
+        actions.Children.Add(_commit);
+        body.Children.Add(actions);
+
+        // TextChanged comes after the text is set (asynchronously): the draft takes the field's text only when it differs,
+        // so a field set from the draft never writes it back, whichever draft is current by then.
+        _summary.TextChanged += (_, _) =>
+        {
+            if (!string.Equals(_session.Draft.Summary, _summary.Text, StringComparison.Ordinal))
+                _session.Draft.Summary = _summary.Text;
+            ShowState();
+        };
+        _description.TextChanged += (_, _) =>
+        {
+            if (!string.Equals(_session.Draft.Description, _description.Text, StringComparison.Ordinal))
+                _session.Draft.Description = _description.Text;
+        };
+        // Set from the draft, the switch already reads as the draft: SetAmend does nothing then.
+        _amend.Toggled += (_, _) => SetAmend(_amend.IsOn);
+        _commit.Click += (_, _) => _ = CommitAsync();
+        // Ctrl+Enter commits from either field (before the description takes Enter as a line break).
+        PreviewKeyDown += OnPreviewKeyDown;
+    }
+
+    /// <summary>A toast to show (the commit's lost message): its title and text.</summary>
+    internal event Action<string, string>? ToastRequested;
+
+    /// <summary>Amend is on (the box stays shown with nothing staged, so an edited message is not lost).</summary>
+    internal bool IsAmending => _session.Draft.Amend;
+
+    /// <summary>The draft into the fields and <paramref name="staged"/> files to commit. UI thread.</summary>
+    internal void Show(int staged)
+    {
+        _staged = staged;
+        ShowDraft();
+    }
+
+    /// <summary>The staged count changed (a write, a refresh): only the button follows. UI thread.</summary>
+    internal void SetStaged(int staged)
+    {
+        _staged = staged;
+        ShowState();
+    }
+
+    /// <summary>A write started or ended: the Commit button's ring and state follow. UI thread.</summary>
+    internal void ShowState()
+    {
+        bool busy = CommitBusy;
+        CommitDraft draft = _session.Draft;
+        int count = new StringInfo(RepoTabSession.NormalizeMessage(_summary.Text)).LengthInTextElements;
+        _counter.Text = count.ToString(CultureInfo.CurrentCulture) + "/" + SummaryLimit.ToString(CultureInfo.CurrentCulture);
+        _counter.Foreground = count > SummaryLimit ? _overBrush : _counterBrush;
+        _commitText.Text = draft.Amend ? "Amend Commit" : _staged == 1 ? "Commit 1 File" : $"Commit {_staged} Files";
+        _commitRing.IsActive = busy;
+        _commitRing.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        _commit.IsEnabled = CanCommit;
+        _amend.IsEnabled = !busy;
+        _loading.IsActive = _loadingMessage;
+        _loading.Visibility = _loadingMessage ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private bool CommitBusy => _session.IsBusy(new WriteKey(WriteAction.Commit));
+
+    private bool CanCommit =>
+        RepoTabSession.NormalizeMessage(_summary.Text).Trim().Length > 0 && (_session.Draft.Amend || _staged > 0)
+        && !CommitBusy && !_loadingMessage;
+
+    /// <summary>The summary, a blank line and the description (when there is one), each normalised and trimmed.</summary>
+    private string Message()
+    {
+        string summary = RepoTabSession.NormalizeMessage(_summary.Text).Trim();
+        string description = RepoTabSession.NormalizeMessage(_description.Text).Trim();
+        return description.Length == 0 ? summary : summary + "\n\n" + description;
+    }
+
+    private void ShowDraft()
+    {
+        CommitDraft draft = _session.Draft;
+        if (!string.Equals(_summary.Text, draft.Summary, StringComparison.Ordinal))
+            _summary.Text = draft.Summary;
+        if (!string.Equals(_description.Text, draft.Description, StringComparison.Ordinal))
+            _description.Text = draft.Description;
+        if (_amend.IsOn != draft.Amend)
+            _amend.IsOn = draft.Amend;
+        ShowState();
+    }
+
+    /// <summary>On: keeps what was typed and loads HEAD's message into the fields. Off: puts the typed text back.</summary>
+    private void SetAmend(bool on)
+    {
+        CommitDraft draft = _session.Draft;
+        if (on == draft.Amend)
+            return;
+        draft.Amend = on;
+        if (on)
+        {
+            draft.SavedSummary = draft.Summary;
+            draft.SavedDescription = draft.Description;
+            _ = LoadLastMessageAsync();
+        }
+        else
+        {
+            _load++;
+            _loadingMessage = false;
+            draft.Summary = draft.SavedSummary;
+            draft.Description = draft.SavedDescription;
+            draft.LoadedSummary = draft.LoadedDescription = null;
+            ShowDraft();
+        }
+
+        ShowState();
+    }
+
+    /// <summary>HEAD's raw message off the UI thread, into the fields while Amend is still on: its first line, then
+    /// the rest (the blank line after the first line left out), normalised.</summary>
+    private async Task LoadLastMessageAsync()
+    {
+        int load = ++_load;
+        _loadingMessage = true;
+        ShowState();
+        RepoTabSession session = _session;
+        string? message = null;
+        string? failure = null;
+        try
+        {
+            message = await Task.Run(() => session.LastMessageAsync());
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception error)
+        {
+            failure = RepoTabSession.WriteMessage(error);
+        }
+
+        if (load != _load)
+            return;
+        _loadingMessage = false;
+        CommitDraft draft = _session.Draft;
+        if (message is not null && draft.Amend)
+        {
+            string text = RepoTabSession.NormalizeMessage(message).TrimEnd('\n');
+            int newline = text.IndexOf('\n', StringComparison.Ordinal);
+            draft.Summary = newline < 0 ? text : text[..newline];
+            draft.Description = newline < 0 ? "" : text[(newline + 1)..].TrimStart('\n');
+            draft.LoadedSummary = draft.Summary;
+            draft.LoadedDescription = draft.Description;
+            ShowDraft();
+        }
+        else if (failure is not null)
+        {
+            ToastRequested?.Invoke("Amend", failure);
+        }
+
+        ShowState();
+    }
+
+    private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != VirtualKey.Enter
+            || !InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down))
+        {
+            return;
+        }
+
+        e.Handled = true;
+        _ = CommitAsync();
+    }
+
+    /// <summary>Commit or Amend: the box cleared at once, then the write; on failure the draft comes back into an
+    /// empty box, else the lost message goes into a toast.</summary>
+    private async Task CommitAsync()
+    {
+        if (!CanCommit)
+            return;
+        CommitDraft draft = _session.Draft.Copy();
+        string message = Message();
+        bool amend = draft.Amend;
+        // Unedited since Amend loaded HEAD's message: amend keeps it byte for byte (--no-edit).
+        bool unchanged = amend && draft.LoadedSummary is { } loadedSummary && draft.LoadedDescription is { } loadedDescription
+            && string.Equals(RepoTabSession.NormalizeMessage(_summary.Text), loadedSummary, StringComparison.Ordinal)
+            && string.Equals(RepoTabSession.NormalizeMessage(_description.Text), loadedDescription, StringComparison.Ordinal);
+        _load++;
+        _session.Draft = new CommitDraft();
+        ShowDraft();
+        Task<bool> write = amend ? _session.AmendAsync(unchanged ? null : message) : _session.CommitAsync(message);
+        ShowState();
+        if (await write)
+            return;
+        if (_session.Draft.IsEmpty)
+        {
+            _session.Draft = draft;
+            ShowDraft();
+        }
+        else
+        {
+            ToastRequested?.Invoke(amend ? "Amend" : "Commit", "The box has new text, so the message was not put back: " + message);
+        }
+    }
+}

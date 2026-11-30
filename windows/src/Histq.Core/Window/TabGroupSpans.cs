@@ -17,9 +17,20 @@ public static class RepoGroupKey
     /// <summary>The most bytes read from a <c>.git</c> or <c>commondir</c> file; a longer file is not git's.</summary>
     public const int MaxFileBytes = 4096;
 
-    /// <summary>The folder's common dir as a standardized path; null when the folder has no <c>.git</c> that can be read.</summary>
+    /// <summary>
+    /// The folder's common dir as a standardized path; null when the folder has no <c>.git</c> that can be read. For a
+    /// path read from a received <c>.histqws</c>: on Windows every path it reads (the folder's <c>.git</c>, the
+    /// <c>commondir</c> file, the common dir) is walked first without following a link
+    /// (<see cref="WorkspaceDisk.ResolveLinks"/>), a link to a UNC or device path gives no key before anything follows
+    /// it, and the key is the walked real path with each name in its case on disk (<see cref="WorkspaceDisk.OnDiskCase"/>,
+    /// which lists only that local path), so two spellings of one repository share a key and the app need not resolve
+    /// it again.
+    /// </summary>
     public static string? Of(string folder) =>
-        Of(folder, PathFlavor.Host, Directory.Exists, ReadSmallFile);
+        Of(folder, PathFlavor.Host, Directory.Exists, ReadSmallFile, linkTarget: WorkspaceDisk.Host.LinkTarget,
+            isLocalRoot: WorkspaceDisk.HostIsLocalRoot) is { } key
+            ? WorkspaceDisk.OnDiskCase(key)
+            : null;
 
     /// <summary>
     /// <see cref="Of(string)"/> for a folder the user gave this machine (a tab of their own <c>session.json</c>, a folder
@@ -32,24 +43,44 @@ public static class RepoGroupKey
     /// <summary><see cref="Of(string)"/> with the path rules of <paramref name="flavor"/> and the given probes, so tests
     /// check the UNC guard on any host. <paramref name="readFile"/> gives a file's text, or null when it cannot be read.
     /// <paramref name="allowUncOrDeviceFolder"/> lifts the refusal of a UNC or device <paramref name="folder"/> only
-    /// (<see cref="OfUserFolder"/>).</summary>
+    /// (<see cref="OfUserFolder"/>). <paramref name="linkTarget"/> reads a link's target without following it: on
+    /// Windows each path is resolved with it before it is read, and the key is the resolved path (null: no walk, the
+    /// key as written); a drive root <paramref name="isLocalRoot"/> refuses (a mapped network drive) gives no key.</summary>
     internal static string? Of(
         string folder, PathFlavor flavor, Func<string, bool> directoryExists, Func<string, string?> readFile,
-        bool allowUncOrDeviceFolder = false)
+        bool allowUncOrDeviceFolder = false, Func<string, string?>? linkTarget = null, Func<string, bool>? isLocalRoot = null)
     {
         if (!allowUncOrDeviceFolder && flavor.IsUncOrDevice(folder))
         {
             return null;
         }
 
+        // A read follows links, so it runs only on a path whose links stay local; null for one that leads away.
+        var walks = linkTarget is not null && flavor == PathFlavor.Windows;
+        string? Local(string path) => walks ? WorkspaceDisk.ResolveLinks(path, flavor, linkTarget!, isLocalRoot) : path;
+
         var dotGit = flavor.Resolve(folder, ".git");
-        if (directoryExists(dotGit))
+        if (Local(dotGit) is not { } localGit)
         {
-            return dotGit;
+            return null;
         }
 
+        return directoryExists(dotGit) ? localGit : FollowGitFile(folder, flavor, readFile, Local);
+    }
+
+    /// <summary>
+    /// The common dir a <c>.git</c> file in <paramref name="folder"/> leads to (a linked worktree's or a submodule's):
+    /// its <c>gitdir:</c> line, taken from the folder, then that dir's <c>commondir</c> when it has one; the git dir
+    /// itself without one. Each path is passed through <paramref name="local"/> before it is read, and what it gives is
+    /// the key; null when the file is not a <c>gitdir:</c> file, a path in it is a UNC or device path, or
+    /// <paramref name="local"/> refuses a path (null). Shared by <see cref="Of(string)"/> and
+    /// <see cref="SavedSession.IsRepository(string)"/>.
+    /// </summary>
+    internal static string? FollowGitFile(
+        string folder, PathFlavor flavor, Func<string, string?> readFile, Func<string, string?> local)
+    {
         const string prefix = "gitdir:";
-        var line = readFile(dotGit)?.Split('\n', '\r').FirstOrDefault(part => part.Length > 0);
+        var line = readFile(flavor.Resolve(folder, ".git"))?.Split('\n', '\r').FirstOrDefault(part => part.Length > 0);
         if (line is null || !line.StartsWith(prefix, StringComparison.Ordinal))
         {
             return null;
@@ -62,18 +93,24 @@ public static class RepoGroupKey
         }
 
         var gitDir = flavor.Resolve(folder, gitDirPath);
-        if (readFile(flavor.Resolve(gitDir, "commondir")) is not { } common)
+        var commonFile = flavor.Resolve(gitDir, "commondir");
+        if (local(commonFile) is null)
         {
-            return gitDir;
+            return null;
+        }
+
+        if (readFile(commonFile) is not { } common)
+        {
+            return local(gitDir);
         }
 
         var commonPath = common.Trim();
-        return flavor.IsUncOrDevice(commonPath) ? null : flavor.Resolve(gitDir, commonPath);
+        return flavor.IsUncOrDevice(commonPath) ? null : local(flavor.Resolve(gitDir, commonPath));
     }
 
     /// <summary>The file's text when it holds at most <see cref="MaxFileBytes"/> bytes and no NUL; null when it is
     /// longer, holds a NUL (never a path), or cannot be read (a path that is not one included).</summary>
-    private static string? ReadSmallFile(string path)
+    internal static string? ReadSmallFile(string path)
     {
         try
         {

@@ -4,7 +4,8 @@
 // a symlink, Save As to another folder and the file's identity key. Ported from WorkspaceFileTests.swift at 6fa6d40;
 // the symlink tests run off Windows only (creating a symlink there needs a privilege). Added for Windows: a UNC or
 // device `path` / `home` counts as missing without any file-system call, keys compare case-insensitively and fresh
-// strings are written with '/', and ids are written upper case.
+// strings are written with '/', ids are written upper case, a link to a share is refused before any probe, and a file
+// key has the case on disk.
 using System.Text;
 using System.Text.Json;
 
@@ -605,6 +606,7 @@ public sealed class WorkspaceFileTests
     [InlineData("//server/share/repo")]
     [InlineData(@"\\?\C:\repo")]
     [InlineData(@"\\.\C:\repo")]
+    [InlineData(@"\??\C:\repo")]
     public void IsRepositoryRefusesUncOrDevicePath(string path)
     {
         var probed = new List<string>();
@@ -634,6 +636,128 @@ public sealed class WorkspaceFileTests
         Assert.False(SavedSession.IsRepository(path, PathFlavor.Windows, _ => true, PathExists));
         Assert.NotEmpty(probed);
         Assert.DoesNotContain(probed, probe => PathFlavor.Windows.IsUncOrDevice(probe));
+    }
+
+    // Security (Windows): a folder symlink in a local path (a cloned repo's `evil` -> \\server\share) is refused before
+    // any existence check follows it, and the real path never reaches the share either.
+    [Fact]
+    public void SymlinkToShareIsRefusedBeforeAnyProbe()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "UNC paths and their links exist on Windows only.");
+        using var sandbox = new Sandbox();
+        var link = sandbox.Url(@"clone\evil");
+        Directory.CreateDirectory(sandbox.Url("clone"));
+        try
+        {
+            Directory.CreateSymbolicLink(link, @"\\server\share");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Assert.Skip($"Windows refused a folder symlink (no Developer Mode or admin): {error.Message}");
+        }
+
+        try
+        {
+            var probed = new List<string>();
+            bool Probe(string probe)
+            {
+                probed.Add(probe);
+                return true;
+            }
+
+            foreach (var path in new[] { link, Path.Join(link, "repo") })
+            {
+                Assert.False(SavedSession.IsRepository(
+                    path, PathFlavor.Windows, Probe, Probe, linkTarget: WorkspaceDisk.Host.LinkTarget));
+                Assert.Null(WorkspaceDisk.Host.RealPath(path));
+            }
+
+            Assert.Empty(probed);
+        }
+        finally
+        {
+            // The link alone, so the sandbox's recursive delete never walks into the share.
+            Directory.Delete(link);
+        }
+    }
+
+    // Security (any host, Windows rules): a link to a share or a device anywhere in a received path, its `.git` or its
+    // `HEAD` included, is refused before the probe that would follow it; local links are followed.
+    [Fact]
+    public void LinkToShareIsNeverProbedOnAnyHost()
+    {
+        var links = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [@"C:\clone\evil"] = @"\\server\share",
+            [@"C:\clone\nt"] = @"\??\UNC\server\share",
+            [@"C:\clone\unc"] = @"UNC\server\share",
+            [@"C:\clone\root"] = "globalroot/Device/Mup/server/share",
+            [@"C:\clone\hop"] = @"..\local",
+            [@"C:\local"] = "//server/share/x",
+            [@"C:\repo\.git"] = @"\\server\share\x.git",
+            [@"C:\bare\HEAD"] = @"\\.\pipe\x",
+            [@"C:\clone\sub\.git"] = @"\\server\share",
+            [@"C:\clone\mapped"] = @"Z:\repo",
+        };
+        var probed = new List<string>();
+        bool DirectoryExists(string probe)
+        {
+            probed.Add(probe);
+            return true;
+        }
+
+        bool PathExists(string probe)
+        {
+            probed.Add(probe);
+            return PathFlavor.Windows.KeysEqual(probe, @"C:\clone\evil\repo\.git")
+                || PathFlavor.Windows.KeysEqual(probe, @"C:\clone\.git");
+        }
+
+        // Z: is a mapped network drive.
+        bool IsRepository(string path, bool own = false) =>
+            SavedSession.IsRepository(
+                path, PathFlavor.Windows, DirectoryExists, PathExists, own, linkTarget: links.GetValueOrDefault,
+                isLocalRoot: root => !PathFlavor.Windows.KeysEqual(root, @"Z:\"));
+
+        Assert.False(IsRepository(@"C:\clone\evil\repo"));
+        Assert.False(IsRepository(@"C:\clone\nt"));
+        Assert.False(IsRepository(@"C:\clone\unc\repo"));
+        Assert.False(IsRepository(@"C:\clone\root"));
+        Assert.False(IsRepository(@"Z:\repo"));
+        Assert.False(IsRepository(@"C:\clone\mapped"));
+        Assert.False(IsRepository(@"C:\clone\hop\repo"));
+        Assert.Empty(probed);
+
+        // The folder is local, so it is probed; its `.git` and `HEAD` links to a share or device are not, and refuse it
+        // even when a parent holds a real `.git` (git would follow the folder's own `.git` first).
+        Assert.False(IsRepository(@"C:\repo"));
+        Assert.False(IsRepository(@"C:\bare"));
+        Assert.False(IsRepository(@"C:\clone\sub"));
+        Assert.DoesNotContain(@"C:\clone\.git", probed);
+        Assert.Contains(@"C:\repo", probed);
+        Assert.Contains(@"C:\bare", probed);
+        Assert.DoesNotContain(probed, probe => links.ContainsKey(probe) || PathFlavor.Windows.IsUncOrDevice(probe));
+
+        // The user's own folders keep following their links, as before.
+        probed.Clear();
+        Assert.True(IsRepository(@"C:\clone\evil\repo", own: true));
+        Assert.Contains(@"C:\clone\evil\repo", probed);
+    }
+
+    // Bug regression (Windows): one file reached through another case of its folder has one key, the folder's case on
+    // disk, before and after the file exists.
+    [Fact]
+    public void IdentityKeyUsesTheCaseOnDisk()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Windows folds the case of names on disk here.");
+        using var sandbox = new Sandbox();
+        Directory.CreateDirectory(sandbox.Url("Repo"));
+        var key = WorkspaceFile.IdentityKey(sandbox.Url(@"Repo\team.histqws"));
+
+        Assert.Equal(key, WorkspaceFile.IdentityKey(sandbox.Url(@"repo\team.histqws")));
+        Assert.EndsWith(@"\Repo\team.histqws", key, StringComparison.Ordinal);
+        File.WriteAllText(sandbox.Url(@"Repo\team.histqws"), "{}");
+        Assert.Equal(key, WorkspaceFile.IdentityKey(sandbox.Url(@"REPO\TEAM.histqws")));
     }
 
     /// <summary>The file at <paramref name="fileURL"/> built from <paramref name="windows"/> with nothing stored before.</summary>

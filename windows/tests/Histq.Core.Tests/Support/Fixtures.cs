@@ -102,6 +102,27 @@ internal static class Fixtures
         return environment;
     }
 
+    /// <summary>A link to the folder <paramref name="target"/>: a junction on Windows (no privilege needed), a symlink
+    /// elsewhere.</summary>
+    public static void MakeFolderLink(string link, string target)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateSymbolicLink(link, target);
+            return;
+        }
+
+        using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe")
+        {
+            ArgumentList = { "/c", "mklink", "/J", link, target },
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        })!;
+        process.WaitForExit();
+        Assert.Equal(0, process.ExitCode);
+    }
+
     /// <summary>Writes a <c>#!/bin/sh</c> script, executable off Windows.</summary>
     public static void WriteScript(string body, string path)
     {

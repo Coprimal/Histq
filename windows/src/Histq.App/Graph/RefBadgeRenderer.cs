@@ -1,4 +1,5 @@
 using System.Globalization;
+using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.Graphics.Canvas;
 using Microsoft.Graphics.Canvas.Text;
@@ -151,7 +152,9 @@ internal sealed record RefBadge(
 /// check alone. A badge's fill is its row's lane color (brighter for the checked-out branch), a tag's a neutral white;
 /// its icons are Segoe Fluent glyphs (HEAD's check, the laptop, the cloud, the tag, the worktree folder), then ↑↓
 /// counts. A line in the lane color runs from the last badge to the column's right edge, where the graph column
-/// continues it to the node.
+/// continues it to the node. Every badge but the checked-out branch's (or a detached HEAD's) and those of the branches
+/// that hold the selected commit is a little fainter (GraphNotHeadBadgeOpacity), as is "+N", so those stand out; the
+/// checked-out branch's name has a faint dark shadow (OnPrimaryShadowColor).
 /// <para>
 /// Text widths are measured once per text (a text layout on a miss, then the cache), so scrolling makes no text object
 /// per row. Not ported yet: the hover stack of every badge, pull request chips, ghost badges, remote owner logos.
@@ -189,6 +192,11 @@ internal sealed class RefBadgeRenderer : IDisposable
 
     private readonly Dictionary<(string Text, CanvasTextFormat Format), float> _widths = [];
 
+    /// <summary>The not-head badges' opacity and the head name's shadow, read from the palette on the first draw (the
+    /// UI thread); NaN until then.</summary>
+    private float _notHeadAlpha = float.NaN;
+    private Color _headShadow;
+
     /// <summary>Each badge's icons, counts and widths, by badge (a load makes new badges, so the cache starts again).</summary>
     private readonly Dictionary<RefBadge, Sized> _sized = new(ReferenceEqualityComparer.Instance);
 
@@ -217,12 +225,20 @@ internal sealed class RefBadgeRenderer : IDisposable
     /// <summary>
     /// Draws <paramref name="badges"/> (at least one) in the column from <paramref name="x"/>, <paramref name="width"/>
     /// wide, in the row whose top is <paramref name="top"/> and whose lane color is <paramref name="color"/>, at
-    /// <paramref name="alpha"/> (another worktree's faded row), with the line to the column's right edge.
+    /// <paramref name="alpha"/> (a faded row), with the line to the column's right edge. The badges named in
+    /// <paramref name="lit"/> (<see cref="RefBadge.Name"/>: the branches of the selected commit) are drawn as bright as
+    /// the checked-out branch's.
     /// </summary>
     public void Draw(
         CanvasDrawingSession ds, IReadOnlyList<RefBadge> badges, float x, float top, float width, int color,
-        GraphMetrics metrics, float alpha)
+        GraphMetrics metrics, float alpha, IReadOnlySet<string> lit)
     {
+        if (float.IsNaN(_notHeadAlpha))
+        {
+            _notHeadAlpha = (float)PaletteResources.Double("GraphNotHeadBadgeOpacity");
+            _headShadow = PaletteResources.Color("OnPrimaryShadowColor");
+        }
+
         float height = (float)Math.Min(MaxHeight, metrics.BandHeight);
         float y = top + (float)(metrics.RowHeight - height) / 2;
         float available = width - Leading - Trailing;
@@ -252,7 +268,9 @@ internal sealed class RefBadgeRenderer : IDisposable
             for (int i = 0; i < shown; i++)
             {
                 float full = Size(ds, badges[i]).Full;
-                DrawBadge(ds, badges[i], Level.Full, left, y, full, height, color, metrics.Gradient, alpha);
+                DrawBadge(
+                    ds, badges[i], Level.Full, left, y, full, height, color, metrics.Gradient,
+                    BadgeAlpha(badges[i], alpha, lit));
                 left += full + Gap;
             }
         }
@@ -263,7 +281,9 @@ internal sealed class RefBadgeRenderer : IDisposable
             float chip = showsChip ? Chip(ds, badges.Count - 1).Width + Gap : 0;
             if (Fit(ds, badges[0], available - chip, height) is { } fit)
             {
-                DrawBadge(ds, badges[0], fit.Level, left, y, fit.Width, height, color, metrics.Gradient, alpha);
+                DrawBadge(
+                    ds, badges[0], fit.Level, left, y, fit.Width, height, color, metrics.Gradient,
+                    BadgeAlpha(badges[0], alpha, lit));
                 left += fit.Width + Gap;
                 shown = 1;
             }
@@ -280,10 +300,13 @@ internal sealed class RefBadgeRenderer : IDisposable
             (string text, float chipWidth) = Chip(ds, badges.Count - shown);
             if (left + chipWidth <= x + width)
             {
-                ds.FillRoundedRectangle(left, y, chipWidth, height, Radius, Radius, GraphPalette.Faded(GraphPalette.TagFill, alpha));
+                // "+N" stands for badges that are not the checked-out branch's: as faint as they are.
+                float chipAlpha = alpha * _notHeadAlpha;
+                ds.FillRoundedRectangle(
+                    left, y, chipWidth, height, Radius, Radius, GraphPalette.Faded(GraphPalette.TagFill, chipAlpha));
                 ds.DrawText(
                     text, new Windows.Foundation.Rect(left, y, chipWidth, height),
-                    GraphPalette.Faded(GraphPalette.BadgeText, alpha), _chip);
+                    GraphPalette.Faded(GraphPalette.BadgeText, chipAlpha), _chip);
                 left += chipWidth + Gap;
             }
         }
@@ -299,6 +322,11 @@ internal sealed class RefBadgeRenderer : IDisposable
             GraphPalette.Faded(GraphPalette.Lane(color, metrics.Gradient), alpha * RefsLineAlpha(head)),
             RefsLineWidth(head));
     }
+
+    /// <summary>A badge's opacity in a row drawn at <paramref name="alpha"/>: whole for the checked-out branch, a
+    /// detached HEAD and the lit branches, a little fainter for the others.</summary>
+    private float BadgeAlpha(RefBadge badge, float alpha, IReadOnlySet<string> lit) =>
+        badge.IsHead || lit.Contains(badge.Name) ? alpha : alpha * _notHeadAlpha;
 
     /// <summary>One of <paramref name="badges"/> is the checked-out branch or a detached HEAD.</summary>
     public static bool HasHead(IReadOnlyList<RefBadge> badges)
@@ -461,8 +489,18 @@ internal sealed class RefBadgeRenderer : IDisposable
             end -= IconGap;
         }
 
-        if (end - start >= 1)
-            ds.DrawText(badge.Label, new Windows.Foundation.Rect(start, y, end - start, height), text, NameFormat(badge));
+        if (end - start < 1)
+            return;
+        var nameRect = new Windows.Foundation.Rect(start, y, end - start, height);
+        if (badge.IsHead)
+        {
+            // The checked-out branch's name: a faint dark shadow 0.75 epx below it (the Mac's 1 pt blur left out).
+            ds.DrawText(
+                badge.Label, new Windows.Foundation.Rect(start, y + 0.75, end - start, height),
+                GraphPalette.Faded(_headShadow, alpha), _headName);
+        }
+
+        ds.DrawText(badge.Label, nameRect, text, NameFormat(badge));
     }
 
     private void DrawIcon(CanvasDrawingSession ds, string glyph, float x, float y, float height, Color color) =>

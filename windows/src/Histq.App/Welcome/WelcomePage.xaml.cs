@@ -53,6 +53,18 @@ public sealed partial class WelcomePage : UserControl
         CheckGit(Task.CompletedTask);
     }
 
+    /// <summary>
+    /// The page left the window (<see cref="Shell.TabContentHost"/> unmounted it, or the window closed): its spinner
+    /// stops and the git check running now shows nothing when it ends. A page taken out before it ever loaded gets no
+    /// Unloaded, so the host calls this itself.
+    /// </summary>
+    internal void Close()
+    {
+        _check++;
+        _isChecking = false;
+        _spinnerTimer.Stop();
+    }
+
     // Git check
 
     /// <summary>
@@ -67,32 +79,38 @@ public sealed partial class WelcomePage : UserControl
         ShowChecking();
 
         Preferences preferences = _window.Manager.Preferences;
-        (GitExecutableError? problem, bool hasOverride) = await Task.Run(async () =>
+        (GitExecutableError? problem, bool hasOverride, string? refused) = await Task.Run(async () =>
         {
             await after.ConfigureAwait(false);
             // Read here, never on the UI thread: a write holds the preferences' lock while it saves the file.
             string overridePath = preferences.Get<string>(PrefKey.GitPath);
             bool hasOverride = !string.IsNullOrWhiteSpace(overridePath);
+            // A git.exe on a share (a hand-edited preferences.json) is never run nor checked on disk.
+            if (GitWarmup.IsRefusedOverride(overridePath))
+                return ((GitExecutableError?)null, hasOverride, overridePath.Trim());
             try
             {
                 await GitWarmup.GitAsync(overridePath).ConfigureAwait(false);
-                return ((GitExecutableError?)null, hasOverride);
+                return ((GitExecutableError?)null, hasOverride, (string?)null);
             }
             catch (GitExecutableError error)
             {
-                return (error, hasOverride);
+                return (error, hasOverride, null);
             }
             catch (Exception error)
             {
                 Trace.WriteLine($"Histq: git check failed: {error.Message}");
-                return (GitExecutableError.NotFound(), hasOverride);
+                return (GitExecutableError.NotFound(), hasOverride, null);
             }
         });
 
         // The await resumes on the UI thread; a later check (Check again) wins.
         if (check != _check)
             return;
-        ShowGitResult(problem, hasOverride);
+        if (refused is not null)
+            ShowGitRefused(refused, hasOverride);
+        else
+            ShowGitResult(problem, hasOverride);
     }
 
     /// <summary>"Checking git…" at once, its spinner after SpinnerDelay; a problem shown before hides until the result,
@@ -117,34 +135,61 @@ public sealed partial class WelcomePage : UserControl
 
     private void ShowGitResult(GitExecutableError? problem, bool hasOverride)
     {
-        _isChecking = false;
-        _spinnerTimer.Stop();
-        GitCheckingRing.IsActive = false;
-        GitCheckingRing.Opacity = 0;
-        GitCheckingRow.Visibility = Visibility.Collapsed;
-
         if (problem is null)
         {
+            HideChecking();
             GitProblemCard.Visibility = Visibility.Collapsed;
             return;
         }
 
-        GitProblemTitle.Text = ProblemTitle(problem);
-        GitProblemText.Text = ProblemExplanation(problem);
+        ShowProblem(ProblemTitle(problem), ProblemExplanation(problem), hasOverride);
+    }
+
+    /// <summary>The gitPath override <paramref name="path"/> is on a share or a device path: refused, never run.</summary>
+    private void ShowGitRefused(string path, bool hasOverride) => ShowProblem(
+        RefusedTitle,
+        $"{DisplayText.Sanitize(path)} is on a network share or a device path. Histq only runs a git.exe on this "
+            + "computer: choose another one, or let Histq detect git automatically.",
+        hasOverride);
+
+    private void ShowProblem(string title, string explanation, bool hasOverride)
+    {
+        HideChecking();
+        GitProblemTitle.Text = title;
+        GitProblemText.Text = explanation;
         AutomationProperties.SetName(GitProblemCard, GitProblemTitle.Text);
         AutomaticGitButton.Visibility = hasOverride ? Visibility.Visible : Visibility.Collapsed;
         GitProblemCard.Visibility = Visibility.Visible;
     }
 
+    private void HideChecking()
+    {
+        _isChecking = false;
+        _spinnerTimer.Stop();
+        GitCheckingRing.IsActive = false;
+        GitCheckingRing.Opacity = 0;
+        GitCheckingRow.Visibility = Visibility.Collapsed;
+    }
+
     /// <summary>Choose git…: a git.exe picked (owned by this window) becomes the gitPath preference, then git is checked
-    /// again.</summary>
+    /// again. One on a share or a device path is refused at once: not saved, not run.</summary>
     private async Task ChooseGitAsync()
     {
         string? path = await _window.Manager.PickGitAsync(_window);
         if (path is null)
             return;
+        if (GitWarmup.IsRefusedOverride(path))
+        {
+            // A check still running shows nothing; the saved preference stays as it was.
+            _check++;
+            ShowGitRefused(path, AutomaticGitButton.Visibility == Visibility.Visible);
+            return;
+        }
+
         CheckGit(_window.Manager.SetPreference(PrefKey.GitPath, path));
     }
+
+    private const string RefusedTitle = "Git on a network share is not used";
 
     private static string ProblemTitle(GitExecutableError error) => error.Kind switch
     {

@@ -53,7 +53,7 @@
     <Color x:Key="ConflictToneColor">#FFF2B630</Color>
     <!-- A success status in text: the diff's added green. -->
     <Color x:Key="SuccessColor">#FF5CC98A</Color>
-    <!-- A primary button's label shadow. -->
+    <!-- A primary button's label shadow, and the checked-out branch badge's name in the graph. -->
     <Color x:Key="OnPrimaryShadowColor">#66000000</Color>
     <Color x:Key="SwitchOffFillColor">#38FFFFFF</Color>
     <!-- The shadow of the switch's white knob. -->
@@ -152,6 +152,9 @@
     <x:Double x:Key="BadgeFillOpacity">0.38</x:Double>
     <!-- The checked-out branch's badge: brighter, its lane color at 0.6. -->
     <x:Double x:Key="HeadBadgeFillOpacity">0.6</x:Double>
+    <!-- Every graph badge but the checked-out branch's and the selected commit's branch's, and the "+N" chip: a little
+         fainter (far less than a faded row), so those stand out. -->
+    <x:Double x:Key="GraphNotHeadBadgeOpacity">0.75</x:Double>
     <!-- A stash row's node, band and line, outside the lane colors: a neutral grey. -->
     <Color x:Key="GraphStashColor">#FF8E8E93</Color>
     <!-- A manual tab group's grey (colorIndex 0); its chip is this at BadgeFillOpacity. -->
@@ -175,6 +178,37 @@
     <!-- The graph's scroll thumb: white 0.35 at rest, 0.55 hovered or dragged. -->
     <Color x:Key="ScrollThumbRestColor">#59FFFFFF</Color>
     <Color x:Key="ScrollThumbActiveColor">#8CFFFFFF</Color>
+
+    <!-- The diff table (GlassStyle.swift Palette.diff*): an added line's band green 0.14 and its changed part 0.36, a
+         removed line's red 0.15 and 0.38, the + and − signs and the header's counts in full green and red, a hunk
+         header's band blue 0.14 with white 0.08 edges, line numbers white 0.45, text white 0.97, Split's middle line
+         white 0.1. -->
+    <Color x:Key="DiffAddedFillColor">#245CC98A</Color>
+    <Color x:Key="DiffAddedEmphasisColor">#5C5CC98A</Color>
+    <Color x:Key="DiffRemovedFillColor">#26F0605C</Color>
+    <Color x:Key="DiffRemovedEmphasisColor">#61F0605C</Color>
+    <Color x:Key="DiffAddedSignColor">#FF5CC98A</Color>
+    <SolidColorBrush x:Key="DiffAddedSignBrush" Color="{StaticResource DiffAddedSignColor}" />
+    <Color x:Key="DiffRemovedSignColor">#FFF0605C</Color>
+    <SolidColorBrush x:Key="DiffRemovedSignBrush" Color="{StaticResource DiffRemovedSignColor}" />
+    <Color x:Key="DiffHunkFillColor">#246E9BF5</Color>
+    <Color x:Key="DiffHunkEdgeColor">#14FFFFFF</Color>
+    <Color x:Key="DiffHunkTextColor">#8CFFFFFF</Color>
+    <Color x:Key="DiffLineNumberColor">#73FFFFFF</Color>
+    <Color x:Key="DiffTextColor">#F7FFFFFF</Color>
+    <Color x:Key="DiffSplitSeparatorColor">#1AFFFFFF</Color>
+    <!-- Find in file's matches under the glyphs (Palette.diffFindMatch / diffFindCurrent at 368befe): amber #F2B035 at
+         0.30, the current match at 0.70. -->
+    <Color x:Key="DiffFindMatchColor">#4DF2B035</Color>
+    <Color x:Key="DiffFindCurrentColor">#B3F2B035</Color>
+    <!-- Syntax colors (GlassStyle.swift Palette.syntax*): keywords pink, strings red, numbers yellow, comments grey, types
+         cyan, punctuation white 0.8. -->
+    <Color x:Key="SyntaxKeywordColor">#FFFC5FA3</Color>
+    <Color x:Key="SyntaxStringColor">#FFFC6A5D</Color>
+    <Color x:Key="SyntaxNumberColor">#FFD0BF69</Color>
+    <Color x:Key="SyntaxCommentColor">#FF98A5B2</Color>
+    <Color x:Key="SyntaxTypeColor">#FF5DD8FF</Color>
+    <Color x:Key="SyntaxPunctuationColor">#CCFFFFFF</Color>
 
     <!-- Metrics (epx; macOS pt map 1:1). Window rows: title bar (tab row) 48, command bar 44, footer 30. -->
     <x:Double x:Key="TitleBarHeight">48</x:Double>

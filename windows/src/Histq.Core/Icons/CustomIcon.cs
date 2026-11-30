@@ -46,10 +46,6 @@ public static class CustomIcon
         "set", "animate", "animateMotion", "animateTransform",
     ];
 
-    /// <summary>SVG attributes whose values are CSS or animation values, where a backslash escape or a <c>/*</c>
-    /// comment could hide a <c>url(</c> from the check.</summary>
-    private static readonly string[] SvgEscapableAttributes = ["style", "to", "from", "values", "by"];
-
     /// <summary>The reference for a stored file name.</summary>
     public static string Ref(string fileName) => Prefix + fileName;
 
@@ -116,9 +112,10 @@ public static class CustomIcon
     /// Whether the SVG <paramref name="data"/> draws from itself alone: read whole with DTDs prohibited and no resolver,
     /// it has no processing instruction (an <c>xml-stylesheet</c>), no element of <see cref="SvgRefusedElements"/>, no
     /// event handler attribute (<c>on…</c>), no <c>href</c> that is not a fragment (<c>#id</c>), no <c>url(…)</c> that
-    /// is not a fragment, no <c>@import</c>, no backslash or <c>/*</c> in an attribute of
-    /// <see cref="SvgEscapableAttributes"/>, and no nesting deeper than <see cref="MaxSvgDepth"/>. False for anything
-    /// that does not read as XML.
+    /// is not a fragment, no <c>@import</c>, no backslash or <c>/*</c> in any attribute (a CSS escape or comment in a
+    /// <c>style</c>, a presentation attribute such as <c>fill</c> or <c>clip-path</c>, or an animation value could hide
+    /// a <c>url(</c> from the check), and no nesting deeper than <see cref="MaxSvgDepth"/>. False for anything that
+    /// does not read as XML.
     /// </summary>
     public static bool IsSelfContainedSvg(byte[] data)
     {
@@ -167,8 +164,8 @@ public static class CustomIcon
     }
 
     /// <summary>The current element's attributes: no event handler, every <c>href</c> a fragment, no backslash or
-    /// <c>/*</c> in an attribute of <see cref="SvgEscapableAttributes"/>, every value self-contained
-    /// (<see cref="SvgValueSelfContained"/>). Leaves the reader on the element.</summary>
+    /// <c>/*</c> in any of them, every value self-contained (<see cref="SvgValueSelfContained"/>). Leaves the reader on
+    /// the element.</summary>
     private static bool SvgAttributesSelfContained(XmlReader reader)
     {
         if (!reader.MoveToFirstAttribute())
@@ -185,8 +182,7 @@ public static class CustomIcon
                 if (name.StartsWith("on", StringComparison.OrdinalIgnoreCase)
                     || (string.Equals(name, "href", StringComparison.OrdinalIgnoreCase)
                         && !value.TrimStart().StartsWith('#'))
-                    || (SvgEscapableAttributes.Contains(name, StringComparer.OrdinalIgnoreCase)
-                        && (value.Contains('\\', StringComparison.Ordinal) || value.Contains("/*", StringComparison.Ordinal)))
+                    || value.Contains('\\', StringComparison.Ordinal) || value.Contains("/*", StringComparison.Ordinal)
                     || !SvgValueSelfContained(value))
                 {
                     return false;

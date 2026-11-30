@@ -1,6 +1,6 @@
-using System.Diagnostics;
 using System.Globalization;
 using Histq.App.Shell.Dialogs;
+using Histq.App.Support;
 using Histq.Core;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -10,7 +10,6 @@ using Microsoft.UI.Xaml.Media;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Foundation;
 using Windows.UI;
-using IOPath = System.IO.Path;
 
 namespace Histq.App.Shell.Tabs;
 
@@ -63,6 +62,8 @@ internal static class TabContextMenu
         {
             if (ReferenceEquals(_open, menu))
                 _open = null;
+            // The title bar's Passthrough rects are set again, as after the row's other flyouts.
+            shown.View.OnFlyoutClosed();
         };
         menu.ShowAt(item, at is { } point
             ? new FlyoutShowOptions { Position = point }
@@ -94,7 +95,8 @@ internal static class TabContextMenu
 
         WindowTabs.Tab tab = tabs[index];
         bool isRepo = tab.Path is not null;
-        bool revealable = isRepo && !tab.IsMissing;
+        // Not while a received tab's folder check is pending (Explorer would follow a link the check may refuse).
+        bool revealable = isRepo && !tab.IsMissing && !tab.IsChecking;
         bool boxed = model.WorktreeBoxes.Any(box => box.Contains(index));
         string pinTitle = (tab.Pinned ? "Unpin " : "Pin ") + (boxed ? "Worktree Tabs" : "Tab");
         // The normal tabs: the popped-out archived tab, last, is never closed with others.
@@ -123,7 +125,9 @@ internal static class TabContextMenu
         const string NoRepo = "A new tab has no repository.";
         menu.Items.Add(actions.Item("Copy Path", () => CopyPath(window, tab.Path!), enabled: isRepo,
             toolTip: isRepo ? null : NoRepo));
-        menu.Items.Add(actions.Item("Show in Explorer", () => ShowInExplorer(window, tab.Path!), enabled: revealable,
+        menu.Items.Add(actions.Item("Show in Explorer",
+            () => ExplorerReveal.Show(window, "Show in Explorer", tab.Path!, "The repository's folder is gone."),
+            enabled: revealable,
             toolTip: revealable ? null : isRepo ? "The repository's folder is gone." : NoRepo));
         menu.Items.Add(actions.Item("Set Alias…", () => SetAlias(window, id), enabled: isRepo,
             toolTip: isRepo ? null : "A new tab has no repository to name."));
@@ -323,52 +327,6 @@ internal static class TabContextMenu
             // Expected (another app holds the clipboard): a toast, not a crash.log entry.
             window.ShowToast("Copy Path", "The clipboard is in use by another app. Try again.");
         }
-    }
-
-    /// <summary>Show in Explorer (the Mac's Reveal in Finder): Explorer opens the folder's parent with the folder
-    /// selected (a drive root opens itself). The folder check and the launch run off the UI thread; the path is passed
-    /// as an argument, never through a shell. A folder that is gone, or an Explorer that does not start, shows a
-    /// toast.</summary>
-    private static async void ShowInExplorer(MainWindow window, string path)
-    {
-        string? problem;
-        try
-        {
-            problem = await Task.Run(() => Reveal(path));
-        }
-        catch (Exception)
-        {
-            // Expected (a path Windows refuses, Explorer not starting): a toast, not a crash.log entry.
-            problem = "Explorer could not be opened.";
-        }
-
-        if (problem is not null)
-            window.ShowToast("Show in Explorer", problem);
-    }
-
-    /// <summary>Starts Explorer on <paramref name="path"/>; the reason it did not, or null.</summary>
-    private static string? Reveal(string path)
-    {
-        // Explorer does not take the forward slashes git-style paths use: the full path has the host's separators.
-        string full = IOPath.TrimEndingDirectorySeparator(IOPath.GetFullPath(path));
-        if (!Directory.Exists(full))
-            return "The repository's folder is gone.";
-
-        string explorer = IOPath.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
-        var start = new ProcessStartInfo(explorer) { UseShellExecute = false };
-        if (IOPath.GetDirectoryName(full) is null)
-        {
-            start.ArgumentList.Add(full);
-        }
-        else
-        {
-            start.ArgumentList.Add("/select,");
-            start.ArgumentList.Add(full);
-        }
-
-        // Explorer hands the window to its running instance and exits with 1: its exit code means nothing.
-        using Process? process = Process.Start(start);
-        return process is null ? "Explorer could not be opened." : null;
     }
 
     /// <summary>Set Alias…: <see cref="TabAliasDialog"/>; Save names the tab (an empty field gives back the folder's

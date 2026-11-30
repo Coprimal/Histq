@@ -95,7 +95,8 @@ internal sealed partial class WindowManager
         // Read here, before any preference write is queued, so it never waits on one.
         _panelWidths = PanelWidths.Decode(preferences.Get<string>(PrefKey.PanelWidths));
         _graphColumns = GraphColumnSettings.Read(preferences);
-        GraphLook = GraphLook.Read(preferences);
+        GraphLook look = GraphLook.Read(preferences);
+        GraphLook = look with { AuthorEmojis = AuthorEmojiDialog.Capped(look.AuthorEmojis) };
         SidebarSections = SidebarSections.Read(preferences);
         _store.WriteResult = OnWorkspaceWritten;
     }
@@ -161,10 +162,10 @@ internal sealed partial class WindowManager
     }
 
     /// <summary>New Window: one Welcome tab, in front, in <paramref name="from"/>'s workspace (the Mac's New Window),
-    /// else Untitled.</summary>
+    /// else Untitled. None from a workspace window whose workspace is closing (<see cref="LeavesItsWorkspace"/>).</summary>
     public void NewWindow(MainWindow? from = null)
     {
-        if (_quitting)
+        if (_quitting || LeavesItsWorkspace(from))
             return;
         Open(null, null, OpenWorkspaceOf(from));
         _store.Schedule();
@@ -179,11 +180,15 @@ internal sealed partial class WindowManager
     /// </summary>
     public void OpenGroupWindow(MainWindow source, WindowTabs.GroupWindow group)
     {
-        if (_quitting || group.Tabs.Count == 0)
+        // Refused from a workspace window whose workspace is closing: its tabs may be received ones, which must never
+        // reach an Untitled window (the user's own, unguarded probes). The group is dropped with the closing window;
+        // the workspace file already has it (Close Workspace wrote it for the last time before closing its windows).
+        if (_quitting || group.Tabs.Count == 0 || LeavesItsWorkspace(source))
             return;
         int selected = Math.Clamp(group.Selected, 0, group.Tabs.Count - 1);
         MainWindow window = Open(
-            null, model => model.Restore(group.Tabs, selected, group.Missing, [group.Group]), OpenWorkspaceOf(source));
+            null, model => model.Restore(group.Tabs, selected, group.Missing, [group.Group], checking: group.Checking),
+            OpenWorkspaceOf(source));
         List<(Guid Id, string Path)> folders = [.. window.Tabs.Tabs
             .Where(tab => tab.Path is not null).Select(tab => (tab.Id, tab.Path!))];
         if (folders.Count > 0)
@@ -264,9 +269,16 @@ internal sealed partial class WindowManager
 
     /// <summary>Set Author Emoji… / Remove Author Emoji: <paramref name="emoji"/> (null removes it) as the avatar of the
     /// author <paramref name="identity"/> (<see cref="AvatarRenderer.Identity"/>) in every graph, saved app-wide
-    /// (authorEmojis).</summary>
+    /// (authorEmojis). Removing one always works; setting one is refused past the caps
+    /// (<see cref="AuthorEmojiDialog.CanSave"/>).</summary>
     internal void SetAuthorEmoji(string identity, string? emoji)
     {
+        if (emoji is not null && !AuthorEmojiDialog.CanSave(GraphLook.AuthorEmojis, identity))
+        {
+            Trace.WriteLine("Histq: author emoji not saved (too many, or the author's identity is too long)");
+            return;
+        }
+
         var emojis = new Dictionary<string, string>(GraphLook.AuthorEmojis, StringComparer.Ordinal);
         bool changed = emoji is null ? emojis.Remove(identity)
             : !(emojis.TryGetValue(identity, out string? old) && string.Equals(old, emoji, StringComparison.Ordinal));
@@ -529,6 +541,10 @@ internal sealed partial class WindowManager
     private WorkspaceDocument? OpenWorkspaceOf(MainWindow? window) =>
         window?.Workspace is { IsClosing: false } workspace && _workspaces.Contains(workspace) ? workspace : null;
 
+    /// <summary>A workspace window whose workspace is closing or gone: a window opened from it would be Untitled (no
+    /// fallback to an unguarded window), so none is.</summary>
+    private bool LeavesItsWorkspace(MainWindow? window) => window?.Workspace is not null && OpenWorkspaceOf(window) is null;
+
     /// <summary>
     /// The session as it is now: the Untitled windows, front first, then one layout per open workspace (its windows
     /// numbered with the same order), then the kept layouts of the workspaces not open now; and every open workspace's
@@ -548,7 +564,7 @@ internal sealed partial class WindowManager
         }
 
         var layouts = new List<WorkspaceLayout>();
-        var files = new Dictionary<string, (WorkspaceFile File, bool IsReadOnly)>(PathFlavor.Host.KeyComparer);
+        var files = new Dictionary<string, (Func<WorkspaceFile> Build, bool IsReadOnly)>(PathFlavor.Host.KeyComparer);
         foreach (WorkspaceDocument workspace in _workspaces)
         {
             List<MainWindow> members = WindowsOf(workspace);
@@ -560,7 +576,7 @@ internal sealed partial class WindowManager
                 continue;
             try
             {
-                files[workspace.Key] = (Build(workspace, members), workspace.IsReadOnly);
+                files[workspace.Key] = (Builder(workspace, members), workspace.IsReadOnly);
             }
             catch (Exception error)
             {
@@ -587,6 +603,30 @@ internal sealed partial class WindowManager
     /// <summary><paramref name="workspace"/>'s file as <paramref name="members"/> have it now.</summary>
     private static WorkspaceFile Build(WorkspaceDocument workspace, List<MainWindow> members) =>
         workspace.Build([.. members.Select(window => window.Tabs.LiveWindow(window.WindowId))]);
+
+    /// <summary>
+    /// <paramref name="workspace"/>'s file as <paramref name="members"/> have it now, built later on the session writer's
+    /// chain (building may read the disk, so never on the UI thread): the windows' tabs and a copy of the document are
+    /// taken here, so the build never reads what the UI thread changes meanwhile.
+    /// </summary>
+    private static Func<WorkspaceFile> Builder(WorkspaceDocument workspace, List<MainWindow> members)
+    {
+        List<WorkspaceFile.LiveWindow> windows = [.. members.Select(window => window.Tabs.LiveWindow(window.WindowId))];
+        WorkspaceDocument copy = workspace.Copy();
+        return () =>
+        {
+            try
+            {
+                return copy.Build(windows);
+            }
+            catch (Exception error)
+            {
+                // The store reports it as the file's failed write (its label says so).
+                CrashLog.Recovered("Workspace capture (file not written this pass)", error);
+                throw;
+            }
+        };
+    }
 
     /// <summary>A workspace write finished (<see cref="SessionStore.WriteResult"/>, on the UI thread): its outcome is
     /// kept and its windows' labels show it.</summary>
@@ -752,6 +792,10 @@ internal sealed partial class WindowManager
     /// in <paramref name="workspace"/> (null: Untitled) with <paramref name="windowId"/> as its id there, its tabs
     /// restored by <paramref name="restore"/> (null: one Welcome tab). A workspace window's tabs are guarded
     /// (<see cref="WindowTabs()"/>), an Untitled one's are the user's own (<see cref="WindowTabs.ForUserTabs"/>).
+    /// Untitled windows that join a workspace by Save As keep their model, so the probes (folder checks, repo keys, the
+    /// content's "received" check, tab moves) pick guarded or own by <see cref="MainWindow.Workspace"/> when they run,
+    /// not by the model's kind. (The model's own deferred-check state, <see cref="WindowTabs.Tab.IsChecking"/>, still
+    /// follows its kind: such a window's reopened tabs are not held back until their check returns.)
     /// </summary>
     private MainWindow Open(
         SavedWindow? frame, Action<WindowTabs>? restore, WorkspaceDocument? workspace, Guid? windowId = null)
@@ -983,16 +1027,31 @@ internal sealed partial class WindowManager
     private async Task CheckFoldersAsync(MainWindow window, IReadOnlyList<(Guid Id, string Path)> requests)
     {
         Func<string, bool> isRepository = window.Workspace is null ? SavedSession.IsUserRepository : SavedSession.IsRepository;
+        // One folder whose check throws counts as not found, without stopping the others.
+        bool Exists(string path)
+        {
+            try
+            {
+                return isRepository(path);
+            }
+            catch (Exception error)
+            {
+                Trace.WriteLine($"Histq: folder not checked: {error.Message}");
+                return false;
+            }
+        }
+
         List<(Guid Id, string Path, bool Exists)> checks;
         try
         {
             checks = await Task.Run(() => requests
-                .Select(request => (request.Id, request.Path, isRepository(request.Path))).ToList());
+                .Select(request => (request.Id, request.Path, Exists(request.Path))).ToList());
         }
         catch (Exception error)
         {
+            // Never left checking (blank): every folder asked for shows "Repo not found".
             Trace.WriteLine($"Histq: folders not checked: {error.Message}");
-            return;
+            checks = [.. requests.Select(request => (request.Id, request.Path, false))];
         }
 
         // The await resumes on the UI thread (its SynchronizationContext). Nothing awaits this task, so a failure here
@@ -1020,8 +1079,10 @@ internal sealed partial class WindowManager
     /// <summary>
     /// The repository key of a tab: its git common dir as Windows resolves it (links followed, the on-disk case), so two
     /// spellings of one repository share a key; the standardized path when that cannot be read (a volume mounted only
-    /// as a folder). <paramref name="own"/>: one of the user's own folders, read under a UNC path too.
+    /// as a folder). <paramref name="own"/>: one of the user's own folders, read under a UNC path too. A received folder's
+    /// key is the real path <see cref="RepoGroupKey.Of(string)"/> walked without following a link, never opened here
+    /// (opening follows links, which could reach a share).
     /// </summary>
     private static string? RepoKey(string folder, bool own) =>
-        (own ? RepoGroupKey.OfUserFolder(folder) : RepoGroupKey.Of(folder)) is { } key ? FinalPath.Of(key) ?? key : null;
+        own ? RepoGroupKey.OfUserFolder(folder) is { } key ? FinalPath.Of(key) ?? key : null : RepoGroupKey.Of(folder);
 }

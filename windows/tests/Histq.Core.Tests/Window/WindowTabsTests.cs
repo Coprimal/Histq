@@ -2,8 +2,9 @@
 // tab's group selects the next shown tab, else the one before, else the popped-out archived tab, else a new Welcome
 // tab; only one archived tab is ever popped out; reopening a closed group keeps its id, name and color and selects its
 // first tab. RepoGroupKey puts a repo's main checkout and its worktrees under one key from small files (no git), and
-// reads nothing under a UNC or device path. The tab mark setters and TabEmoji's last-emoji rule as on the Mac. The Mac
-// has no tests of WindowModel at 6fa6d40; these follow its documented behaviour.
+// reads nothing under a UNC or device path. A missing tab, or a received one whose folder check has not returned, never
+// leaves its window. The tab mark setters and TabEmoji's last-emoji rule as on the Mac. The Mac has no tests of
+// WindowModel at 6fa6d40; these follow its documented behaviour.
 namespace Histq.Core.Tests;
 
 public sealed class WindowTabsTests
@@ -244,6 +245,142 @@ public sealed class WindowTabsTests
         Assert.Equal(["/r/a", "/r/b"], model.Tabs.Select(tab => tab.Path));
     }
 
+    // Security (Windows rules): a workspace window's tab reopened over a `.git` file whose gitdir goes through a link to
+    // a share never leaves the window: it cannot move while its folder check is pending, the real check refuses it (the
+    // link is never followed), and as missing it never moves.
+    [Fact]
+    public void LinkToShareNeverLeavesAWorkspaceWindow()
+    {
+        var folder = Fixtures.MakeTempDirectory("HistqMove");
+        try
+        {
+            var team = new WorkspaceDocument(Path.Join(folder, "team.histqws"));
+            var source = new WindowTabs(PathFlavor.Windows, _ => true, received: true);
+            source.OpenTab("C:/clone/app");
+            source.OpenTab("C:/r/b");
+            source.CloseTab(source.Tabs[0].Id);
+            IReadOnlyList<(Guid Id, string Path)>? asked = null;
+            source.FolderChecksNeeded = requests => asked = requests;
+            source.ReopenClosedTab();
+            var destination = new WindowTabs(PathFlavor.Windows, _ => true);
+            var (id, path) = Assert.Single(asked!);
+
+            Assert.Equal("The folder is still being checked", WindowTabs.MoveRefusal(id, source, team, 2, destination, null));
+
+            var links = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                [@"C:\clone\evil"] = @"\\server\share",
+            };
+            var read = new List<string>();
+            var exists = SavedSession.IsRepository(
+                path, PathFlavor.Windows,
+                probe => PathFlavor.Windows.KeysEqual(probe, @"C:\clone\app"),
+                probe => PathFlavor.Windows.KeysEqual(probe, @"C:\clone\app\.git"),
+                linkTarget: links.GetValueOrDefault,
+                readFile: file =>
+                {
+                    read.Add(file);
+                    return PathFlavor.Windows.KeysEqual(file, @"C:\clone\app\.git") ? "gitdir: C:/clone/evil/wt\n" : null;
+                });
+            source.ApplyFolderChecks([(id, path, exists)]);
+
+            Assert.False(exists);
+            Assert.Equal([@"C:\clone\app\.git"], read);
+            Assert.True(source.Tabs.Single(tab => tab.Id == id).IsMissing);
+            Assert.Equal("Locate the repo first", WindowTabs.MoveRefusal(id, source, team, 2, destination, null));
+            Assert.Equal("Locate the repo first", WindowTabs.MoveRefusal(id, source, null, 0, destination, null));
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(folder);
+        }
+    }
+
+    // Security: in a received (workspace) window a reopened, popped-out or closed-group tab is not shown as a repo until
+    // its folder check returns found, and stays missing when it says missing; an Untitled window's comes back found.
+    [Fact]
+    public void ReceivedTabWaitsForItsFolderCheck()
+    {
+        static bool Mountable(WindowTabs.Tab tab) => !tab.IsMissing && !tab.IsChecking;
+
+        var model = new WindowTabs(PathFlavor.Posix, _ => true, received: true);
+        model.OpenTab("/r/a");
+        model.OpenTab("/r/b");
+        model.OpenTab("/r/c");
+        model.CloseTab(Id(model, "/r/b"));
+        model.ArchiveTab(Id(model, "/r/c"));
+        var asked = new List<(Guid Id, string Path)>();
+        model.FolderChecksNeeded = asked.AddRange;
+
+        model.ReopenClosedTab();
+        model.OpenArchived(0);
+        var reopened = model.Tabs.Single(tab => tab.Path == "/r/b");
+        var popped = model.Tabs.Single(tab => tab.Path == "/r/c");
+
+        Assert.False(Mountable(reopened));
+        Assert.False(Mountable(popped));
+        Assert.True(reopened.IsChecking);
+        Assert.DoesNotContain(reopened.Id, model.RecentlyShown);
+
+        model.ApplyFolderChecks([(reopened.Id, "/r/b", true), (popped.Id, "/r/c", false)]);
+
+        Assert.True(Mountable(model.Tabs.Single(tab => tab.Path == "/r/b")));
+        var missing = model.Tabs.Single(tab => tab.Path == "/r/c");
+        Assert.True(missing.IsMissing);
+        Assert.False(missing.IsChecking);
+
+        // The same steps in an Untitled window: back at once as found, checked later as before.
+        var own = new WindowTabs(PathFlavor.Posix, _ => true);
+        own.OpenTab("/r/a");
+        own.OpenTab("/r/b");
+        own.CloseTab(Id(own, "/r/b"));
+        own.FolderChecksNeeded = _ => { };
+        own.ReopenClosedTab();
+        Assert.True(Mountable(own.Tabs.Single(tab => tab.Path == "/r/b")));
+    }
+
+    // Security: a received window's group tabs wait for their folder check too: a closed group opened in place comes back
+    // checking, Move Group to New Window and Open Group in New Window hand their checking members over as checking, and
+    // the new window restores them so until its own check returns.
+    [Fact]
+    public void ReceivedGroupTabsWaitForTheirFolderCheck()
+    {
+        var model = new WindowTabs(PathFlavor.Posix, _ => true, received: true);
+        model.OpenTab("/r/a");
+        model.OpenTab("/r/b");
+        model.OpenTab("/r/c");
+        model.OpenTab("/r/d");
+        var work = model.CreateGroup([Id(model, "/r/b"), Id(model, "/r/c")])!.Value;
+        model.CloseGroup(work);
+        var asked = new List<(Guid Id, string Path)>();
+        model.FolderChecksNeeded = asked.AddRange;
+
+        model.OpenClosedGroup(work);
+
+        Assert.All(model.Tabs.Where(tab => tab.GroupId == work), tab => Assert.True(tab.IsChecking));
+        Assert.Equal(["/r/b", "/r/c"], asked.Select(request => request.Path));
+
+        // /r/b's check returns found; /r/c is still checking when the group moves.
+        model.ApplyFolderChecks([(Id(model, "/r/b"), "/r/b", true)]);
+        var moved = model.MoveGroupToNewWindow(work)!;
+
+        Assert.Equal(["/r/c"], moved.Checking!);
+        var window = new WindowTabs(PathFlavor.Posix, _ => true, received: true);
+        window.Restore(moved.Tabs, moved.Selected, moved.Missing, [moved.Group], checking: moved.Checking);
+        Assert.False(window.Tabs.Single(tab => tab.Path == "/r/b").IsChecking);
+        var pending = window.Tabs.Single(tab => tab.Path == "/r/c");
+        Assert.True(pending.IsChecking);
+        window.ApplyFolderChecks([(pending.Id, "/r/c", true)]);
+        Assert.False(window.Tabs.Single(tab => tab.Path == "/r/c").IsChecking);
+
+        // Open Group in New Window from a received window: every member is checking until the new window's check.
+        var other = model.CreateGroup([Id(model, "/r/d")])!.Value;
+        model.CloseGroup(other);
+        var opened = model.OpenClosedGroupInNewWindow(other)!;
+        Assert.Equal(["/r/d"], opened.Checking!);
+        Assert.Empty(opened.Missing);
+    }
+
     [Fact]
     public void AliasEmojiAndIconColorSetters()
     {
@@ -378,6 +515,80 @@ public sealed class WindowTabsTests
 
         Assert.Null(key);
         Assert.DoesNotContain(probed, path => PathFlavor.Windows.IsUncOrDevice(path));
+    }
+
+    // Security (any host, Windows rules): a received folder's key is read only through paths whose links stay local; a
+    // link to a share in the folder, its `.git`, its `commondir` file or its common dir gives no key and is never read,
+    // and a local link resolves into the key.
+    [Fact]
+    public void RepoGroupKeyNeverFollowsALinkToAShare()
+    {
+        var links = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [@"C:\clone\evil"] = @"\\server\share",
+            [@"C:\dot\.git"] = "UNC/server/share/x.git",
+            [@"C:\main\.git\worktrees\w"] = @"GLOBALROOT\Device\Mup\server\share",
+            [@"C:\other\.git"] = @"\\server\share\common",
+            [@"C:\hop"] = @"C:\real",
+            [@"C:\mapped"] = @"Z:\repo",
+        };
+        var probed = new List<string>();
+        string? ReadFile(string path)
+        {
+            probed.Add(path);
+            return path switch
+            {
+                @"C:\wt\.git" => "gitdir: C:/main/.git/worktrees/w\n",
+                @"C:\wt2\.git" => "gitdir: C:/other/.git/worktrees/w\n",
+                @"C:\other\.git\worktrees\w\commondir" => "../..\n",
+                _ => null,
+            };
+        }
+
+        // Z: is a mapped network drive.
+        string? Key(string folder) => RepoGroupKey.Of(
+            folder, PathFlavor.Windows, Record(probed, false), ReadFile, linkTarget: links.GetValueOrDefault,
+            isLocalRoot: root => !PathFlavor.Windows.KeysEqual(root, @"Z:\"));
+
+        Assert.Null(Key(@"C:\clone\evil\repo"));
+        Assert.Null(Key(@"C:\dot"));
+        Assert.Null(Key(@"C:\wt"));
+        Assert.Equal([@"C:\wt\.git", @"C:\wt\.git"], probed);
+        Assert.Null(Key(@"C:\wt2"));
+        Assert.Null(Key(@"Z:\repo"));
+        Assert.Null(Key(@"C:\mapped"));
+        Assert.DoesNotContain(probed, path => path.StartsWith(@"C:\clone\evil", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(@"C:\dot\.git", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(@"C:\main\.git\worktrees\w", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(@"Z:\", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(@"C:\mapped", StringComparison.OrdinalIgnoreCase)
+            || PathFlavor.Windows.IsUncOrDevice(path));
+
+        Assert.Equal(@"C:\real\repo\.git", RepoGroupKey.Of(
+            @"C:\hop\repo", PathFlavor.Windows, _ => true, _ => null, linkTarget: links.GetValueOrDefault));
+    }
+
+    // Regression (Windows): a received folder reached through another case of its name has one key, in the case on
+    // disk, so both tabs share a worktree box.
+    [Fact]
+    public void RepoGroupKeyUsesTheCaseOnDisk()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Windows folds the case of names on disk here.");
+        var root = Fixtures.MakeTempDirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(root, "Repo", ".git"));
+            var key = RepoGroupKey.Of(Path.Combine(root, "Repo"));
+
+            Assert.NotNull(key);
+            Assert.EndsWith(@"\Repo\.git", key, StringComparison.Ordinal);
+            Assert.Equal(key, RepoGroupKey.Of(Path.Combine(root, "repo")));
+            Assert.Equal(key, RepoGroupKey.Of(Path.Combine(root, "REPO")));
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(root);
+        }
     }
 
     [Fact]

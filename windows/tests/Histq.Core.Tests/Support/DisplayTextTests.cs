@@ -1,5 +1,7 @@
 // DisplayText: untrusted names made safe to show and to read through UI Automation (no bidi reordering, no line
 // breaks or control characters, a cap by text element that never splits a surrogate pair, a flag or a ZWJ sequence).
+using System.Globalization;
+
 namespace Histq.Core.Tests;
 
 public sealed class DisplayTextTests
@@ -79,6 +81,48 @@ public sealed class DisplayTextTests
     {
         Assert.Equal(string.Empty, DisplayText.Sanitize(null));
         Assert.Equal(string.Empty, DisplayText.Sanitize(string.Empty));
+    }
+
+    private const string Family = "\U0001F468\u200D\U0001F469\u200D\U0001F467";
+
+    public static TheoryData<string?, string> AutomationCases => new()
+    {
+        { null, "" },
+        { "a\u0000b\tc\u001Fd\u007Fe\u0085f", "a b c d e f" },
+        { "subject\r\n\r\nbody", "subject body" },
+        { "\u202Eevil\u202C\u202Ax\u202By\u202Dz", "evilxyz" },
+        { "\u2066a\u2069\u2067b\u2068c\u200Ed\u200Fe\u061C", "abcde" },
+        { "\u202E" + Family + "\u2069", Family },
+    };
+
+    [Theory]
+    [MemberData(nameof(AutomationCases))]
+    public void ForAutomationStripsControlAndBidiCharacters(string? text, string expected) =>
+        Assert.Equal(expected, DisplayText.ForAutomation(text));
+
+    public static TheoryData<string, string> LongAutomationCases => new()
+    {
+        { new string('x', 100_000), "x" },
+        { "\u202E" + string.Concat(Enumerable.Repeat(Family, 2_000)), Family },
+        { string.Concat(Enumerable.Repeat("\U0001F525\u0007", 2_000)), "\U0001F525" },
+    };
+
+    [Theory]
+    [MemberData(nameof(LongAutomationCases))]
+    public void ForAutomationCapsOnATextElementBoundary(string text, string element)
+    {
+        string name = DisplayText.ForAutomation(text);
+        var elements = new List<string>();
+        TextElementEnumerator enumerator = StringInfo.GetTextElementEnumerator(name);
+        while (enumerator.MoveNext())
+            elements.Add(enumerator.GetTextElement());
+
+        // At most the cap, the ellipsis last; every element before it is whole (a cut never splits a pair or a ZWJ
+        // sequence), and no control or bidi character is left.
+        Assert.Equal(DisplayText.MaxLength, elements.Count);
+        Assert.Equal("…", elements[^1]);
+        Assert.All(elements[..^1], shown => Assert.True(shown == element || shown == " ", shown));
+        Assert.DoesNotContain(name, character => char.IsControl(character) || character is '\u202E');
     }
 
     [Fact]

@@ -1,6 +1,6 @@
 // Runs git as a child process: an argument list (never a shell), stdout and stderr drained concurrently as raw bytes,
 // a bounded stderr tail, cancellation that kills the whole process tree (Windows has no SIGINT for a child), optional
-// timeouts and a serialized lane for writes.
+// timeouts for reads and a serialized lane for writes (no timeout, never killed: see MutateAsync).
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
@@ -205,15 +205,18 @@ public sealed class GitRunner
     /// Runs <c>git &lt;args&gt;</c> in <paramref name="cwd"/> to completion. Throws <see cref="GitError"/> unless it
     /// exits with one of <paramref name="allowedExitCodes"/> (<c>[0]</c> by default), <see cref="GitErrorKind.Timeout"/>
     /// once <paramref name="timeout"/> passes (git is then killed), and <see cref="OperationCanceledException"/> when
-    /// <paramref name="ct"/> is cancelled (git's process tree is killed first).
+    /// <paramref name="ct"/> is cancelled (git's process tree is killed first). With <paramref name="maxStdoutBytes"/>,
+    /// stdout is collected only up to that many bytes: git is killed as soon as it writes more, and a
+    /// <see cref="GitErrorKind.Other"/> error is thrown (memory stays bounded whatever git writes).
     /// </summary>
     public async Task<GitResult> RunAsync(
         IReadOnlyList<string> args, string cwd, IReadOnlyDictionary<string, string> env, byte[]? stdin = null,
-        TimeSpan? timeout = null, IReadOnlyCollection<int>? allowedExitCodes = null, CancellationToken ct = default)
+        TimeSpan? timeout = null, IReadOnlyCollection<int>? allowedExitCodes = null, int? maxStdoutBytes = null,
+        CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
         var child = new ChildProcess(Executable, args, cwd, env, stdin, timeout, delimiter: null, onLine: null,
-            maxLineBytes: null, _onStarted);
+            maxLineBytes: null, _onStarted, maxStdoutBytes);
         Launch(child);
         ChildProcess.Outcome outcome;
         using (ct.Register(child.Stop))
@@ -222,6 +225,11 @@ public sealed class GitRunner
         }
 
         ct.ThrowIfCancellationRequested();
+        if (outcome.StdoutOverCap)
+        {
+            throw GitError.Other(outcome.ExitCode, $"git wrote more than {maxStdoutBytes} bytes.");
+        }
+
         if (outcome.Error(allowedExitCodes ?? [0]) is GitError error)
         {
             throw error;
@@ -274,6 +282,13 @@ public sealed class GitRunner
     /// one at a time, in call order. A failing or cancelled body does not block the lane. Never call it from inside a
     /// body of the same runner: the inner call waits for the outer one (deadlock).
     /// </summary>
+    /// <remarks>
+    /// The write policy (every write runs here): a write never gets a timeout and is never killed, since a git stopped
+    /// halfway can leave the index or a ref half written; so a body runs its commands without a timeout and without
+    /// <paramref name="ct"/>, which cancels only a write still waiting in the lane. A write that finds another git's
+    /// <c>index.lock</c> fails with <see cref="GitErrorKind.IndexLock"/>, which is reported to the user; Histq never
+    /// deletes <c>index.lock</c> (its owner may still be writing).
+    /// </remarks>
     public async Task<T> MutateAsync<T>(Func<CancellationToken, Task<T>> body, CancellationToken ct = default)
     {
         await _lane.WaitAsync(ct).ConfigureAwait(false);
@@ -335,6 +350,9 @@ internal sealed class ChildProcess
     {
         public string StderrText => Encoding.UTF8.GetString(StderrTail);
 
+        /// <summary>Collected stdout went over its byte cap: the process was killed and <see cref="Stdout"/> is cut.</summary>
+        public bool StdoutOverCap { get; init; }
+
         /// <summary>The error for this outcome, null when the process exited with an allowed code.</summary>
         public GitError? Error(IReadOnlyCollection<int> allowed)
         {
@@ -369,6 +387,9 @@ internal sealed class ChildProcess
     private readonly int? _maxLineBytes;
     private readonly Action<Process>? _onStarted;
 
+    /// <summary>The most stdout bytes collected (no delimiter only); null for no cap.</summary>
+    private readonly int? _maxStdoutBytes;
+
     private readonly Lock _lock = new();
     private readonly MemoryStream _collected = new();
     private readonly MemoryStream _pendingStdout = new();
@@ -378,6 +399,9 @@ internal sealed class ChildProcess
 
     /// <summary>A stdout line went over <c>maxLineBytes</c>: its start was emitted, the rest is dropped up to its delimiter.</summary>
     private bool _droppingStdoutLine;
+
+    /// <summary>Collected stdout went over <see cref="_maxStdoutBytes"/>: nothing more is kept and the process is killed.</summary>
+    private bool _stdoutOverCap;
 
     private Process? _process;
     private bool _stopRequested;
@@ -391,7 +415,7 @@ internal sealed class ChildProcess
     internal ChildProcess(
         string executable, IReadOnlyList<string> arguments, string? cwd, IReadOnlyDictionary<string, string> environment,
         byte[]? stdin, TimeSpan? timeout, byte? delimiter, Action<GitRunner.Line>? onLine, int? maxLineBytes,
-        Action<Process>? onStarted)
+        Action<Process>? onStarted, int? maxStdoutBytes = null)
     {
         _executable = executable;
         _arguments = arguments;
@@ -403,6 +427,7 @@ internal sealed class ChildProcess
         _onLine = onLine;
         _maxLineBytes = maxLineBytes;
         _onStarted = onStarted;
+        _maxStdoutBytes = maxStdoutBytes;
     }
 
     /// <summary>The exceptions <see cref="Start"/> throws when the process cannot be started.</summary>
@@ -568,7 +593,10 @@ internal sealed class ChildProcess
         {
             _finished = true;
             _process = null;
-            outcome = new Outcome(exitCode, _collected.ToArray(), Tail(_stdoutTail), Tail(_stderrTail), _timedOut);
+            outcome = new Outcome(exitCode, _collected.ToArray(), Tail(_stdoutTail), Tail(_stderrTail), _timedOut)
+            {
+                StdoutOverCap = _stdoutOverCap,
+            };
         }
 
         process.Dispose();
@@ -657,9 +685,17 @@ internal sealed class ChildProcess
                     break;
                 }
 
+                bool overCap;
                 lock (_lock)
                 {
                     Read(buffer.AsSpan(0, count), source);
+                    overCap = _stdoutOverCap;
+                }
+
+                if (overCap)
+                {
+                    Stop();
+                    break;
                 }
             }
         }
@@ -702,7 +738,15 @@ internal sealed class ChildProcess
         AppendTail(data, _stdoutTail);
         if (_delimiter is not byte delimiter)
         {
-            _collected.Write(data);
+            if (_maxStdoutBytes is int cap && _collected.Length + data.Length > cap)
+            {
+                _stdoutOverCap = true;
+            }
+            else if (!_stdoutOverCap)
+            {
+                _collected.Write(data);
+            }
+
             return;
         }
 

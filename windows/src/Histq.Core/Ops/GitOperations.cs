@@ -1,0 +1,787 @@
+// The user-initiated writes of a worktree that M3 needs: commit, amend, edit HEAD's message, stage, unstage, discard,
+// remove untracked files, ignore, and undo and redo. Each public operation takes the runner's write lane
+// (GitRunner.MutateAsync) exactly once; a lane body only calls ExecAsync, never another public operation or
+// PatchBuilder.ApplyAsync (a nested MutateAsync deadlocks), so hunk and line apply are called by the session directly.
+// As every write, a lane command has no timeout and is never killed: the token only cancels a write still waiting in
+// the lane, and a write that meets another git's index.lock fails with GitErrorKind.IndexLock (never deleted here).
+//
+// Safety: a user string never becomes an option. Paths go after `--` with `--literal-pathspecs` (no pathspec magic),
+// revisions after `--end-of-options` or as checked object ids, messages through stdin; a new branch or tag name is
+// checked (no leading `-`, `git check-ref-format`); a path below a folder link (a junction, which Git for Windows takes
+// for a plain folder) is refused, so git never deletes or overwrites a file outside the worktree. Messages, titles
+// and reflog subjects stay raw here: only the UI sanitizes them for display.
+//
+// Undo: with a journal, every operation here but ignore is snapshotted before and after inside its own lane, so no
+// other write can slip in between; UndoAsync and RedoAsync move between those snapshots.
+//
+// Ported from GitOperations.swift at fa39b0c (commit 244-250, amend 251-265, editHeadMessage 266-291, stage and
+// unstage 292-318, discard 324-385, ignore 1052-1131, stashTop/autostashPending 1489-1554, undo and redo 1623-1637,
+// validation 1639-1690, signing 1718-1734, journaled 1760-1802, subject 1814, lane/exec 1831-1852). Not here yet:
+// network operations, branches, tags, remotes, worktrees, merge and rebase, stashes (M4-M6).
+using System.Globalization;
+using System.Text;
+
+namespace Histq.Core;
+
+/// <summary>The cases of <see cref="GitOperationError"/>.</summary>
+public enum GitOperationErrorKind
+{
+    InvalidBranchName,
+    InvalidTagName,
+
+    /// <summary>An object id that is not 4 to 64 hex digits.</summary>
+    InvalidObjectID,
+
+    /// <summary>A path operation got no paths (<c>reset --</c> or <c>clean --</c> without paths would touch everything).</summary>
+    NoPaths,
+
+    /// <summary>A path git could read or write outside the worktree through (<see cref="RepoPath.IsBelowLink"/>): below
+    /// a folder that is a link (a symlink, a junction, a mount point), or not a plain path (<c>..</c>, an empty
+    /// component, a drive). <see cref="GitOperationError.Value"/> is the path.</summary>
+    PathInsideLink,
+
+    /// <summary>Something the operation does not take (<see cref="GitOperationError.Value"/> names it).</summary>
+    Unsupported,
+}
+
+/// <summary>A write refused before git ran. Equal when the kind and value are equal.</summary>
+public sealed class GitOperationError : Exception, IEquatable<GitOperationError>
+{
+    public GitOperationError(GitOperationErrorKind kind, string value = "")
+        : base(MessageFor(kind, value))
+    {
+        Kind = kind;
+        Value = value;
+    }
+
+    public GitOperationErrorKind Kind { get; }
+
+    /// <summary>The refused name, id or thing, raw (sanitize it for display).</summary>
+    public string Value { get; }
+
+    public bool Equals(GitOperationError? other) =>
+        other is not null && Kind == other.Kind && string.Equals(Value, other.Value, StringComparison.Ordinal);
+
+    public override bool Equals(object? obj) => Equals(obj as GitOperationError);
+
+    public override int GetHashCode() => HashCode.Combine(Kind, StringComparer.Ordinal.GetHashCode(Value));
+
+    private static string MessageFor(GitOperationErrorKind kind, string value) => kind switch
+    {
+        GitOperationErrorKind.InvalidBranchName => $"\"{value}\" is not a valid branch name.",
+        GitOperationErrorKind.InvalidTagName => $"\"{value}\" is not a valid tag name.",
+        GitOperationErrorKind.InvalidObjectID => $"\"{value}\" is not a commit id.",
+        GitOperationErrorKind.NoPaths => "No files were given.",
+        GitOperationErrorKind.PathInsideLink =>
+            $"\"{value}\" could lead outside the repository (through a link to another folder, such as a symbolic link or junction, or through \"..\"), so Histq does not change it.",
+        _ => $"Histq does not support {value}.",
+    };
+}
+
+public sealed class GitOperations
+{
+    /// <summary>Per-commit signing on top of the <c>commit.gpgSign</c> default.</summary>
+    public enum CommitSigning
+    {
+        ProfileDefault,
+        Sign,
+        NoSign,
+    }
+
+    /// <summary>Where <see cref="IgnoreAsync"/> adds its line.</summary>
+    public enum IgnoreFile
+    {
+        /// <summary>The <c>.gitignore</c> at the worktree's top level (committed, shared).</summary>
+        Gitignore,
+
+        /// <summary><c>info/exclude</c> in the git dir (<c>rev-parse --git-path</c>; a linked worktree uses the main
+        /// repo's): this clone only.</summary>
+        InfoExclude,
+    }
+
+    /// <summary>The marker files of an auto-stash a stopped merge or rebase holds, which git puts back on continue or
+    /// abort.</summary>
+    private static readonly string[] AutostashFiles = ["MERGE_AUTOSTASH", "rebase-merge/autostash", "rebase-apply/autostash"];
+
+    /// <param name="env">The write environment (<c>GitInvocation.Environment(profile, base, Access.Write)</c>):
+    /// identity, signing, ssh.</param>
+    /// <param name="journal">Records the undoable operations of this worktree; null = no undo.</param>
+    public GitOperations(GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, UndoJournal? journal = null)
+    {
+        Runner = runner;
+        Cwd = cwd;
+        Env = env;
+        Journal = journal;
+    }
+
+    /// <summary>The usual setup: <c>env</c> is <paramref name="profile"/>'s write environment over
+    /// <paramref name="base"/>.</summary>
+    public GitOperations(
+        GitRunner runner, string cwd, Profile? profile, IReadOnlyDictionary<string, string> @base,
+        UndoJournal? journal = null)
+        : this(runner, cwd, GitInvocation.Environment(profile, @base, GitInvocation.Access.Write), journal)
+    {
+    }
+
+    public GitRunner Runner { get; }
+
+    /// <summary>The worktree folder the operations run in.</summary>
+    public string Cwd { get; }
+
+    public IReadOnlyDictionary<string, string> Env { get; }
+
+    public UndoJournal? Journal { get; }
+
+    // Commit.
+
+    /// <summary>Commits the index with <paramref name="message"/> (passed on stdin, kept as written).</summary>
+    public Task CommitAsync(string message, CommitSigning signing = CommitSigning.ProfileDefault, CancellationToken ct = default) =>
+        JournaledAsync(UndoJournal.Kind.Commit, $"Commit \"{Subject(message)}\"", UndoJournal.Mode.Index,
+            ops => ops.ExecAsync(["commit", "--file=-", .. SigningFlags(signing)], Encoding.UTF8.GetBytes(message)),
+            completesOperation: true, ct: ct);
+
+    /// <summary>Amends HEAD with the index; a null <paramref name="message"/> keeps the current message.</summary>
+    public Task AmendAsync(string? message, CommitSigning signing = CommitSigning.ProfileDefault, CancellationToken ct = default)
+    {
+        string[] flags = ["commit", "--amend", .. SigningFlags(signing)];
+        return JournaledAsync(UndoJournal.Kind.Amend, "Amend last commit", UndoJournal.Mode.Index,
+            ops => message is null
+                ? ops.ExecAsync([.. flags, "--no-edit"])
+                : ops.ExecAsync([.. flags, "--file=-"], Encoding.UTF8.GetBytes(message)),
+            ct: ct);
+    }
+
+    /// <summary>
+    /// Replaces the message of <paramref name="commit"/>, which must still be HEAD (else <c>update-ref</c> refuses),
+    /// keeping its tree, parents and author. Only the message changes: the index and working tree stay as they are, and
+    /// git hooks do not run (<c>commit-tree</c> + <c>update-ref</c>). <c>commit-tree</c> ignores
+    /// <c>commit.gpgSign</c>, so with <see cref="CommitSigning.ProfileDefault"/> it is read here and the new commit is
+    /// signed when it is true. The message is written byte for byte (a final newline added when missing).
+    /// </summary>
+    public Task EditHeadMessageAsync(
+        string commit, string message, CommitSigning signing = CommitSigning.ProfileDefault, CancellationToken ct = default)
+    {
+        if (!IsObjectID(commit))
+        {
+            throw new GitOperationError(GitOperationErrorKind.InvalidObjectID, commit);
+        }
+
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            throw new GitOperationError(GitOperationErrorKind.Unsupported, "an empty commit message");
+        }
+
+        var text = message.EndsWith('\n') ? message : message + "\n";
+        return JournaledAsync(UndoJournal.Kind.Amend, $"Edit message of \"{Subject(message)}\"", UndoJournal.Mode.Index,
+            async ops =>
+            {
+                var info = (await ops.ExecAsync(
+                    ["log", "-1", "--no-show-signature", "--format=%P%x00%an%x00%ae%x00%ad", "--date=raw",
+                     "--end-of-options", commit, "--"]).ConfigureAwait(false)).Text.Trim('\n', '\r');
+                var fields = info.Split('\0');
+                if (fields.Length != 4)
+                {
+                    throw new GitOperationError(GitOperationErrorKind.InvalidObjectID, commit);
+                }
+
+                var parents = fields[0].Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                    .SelectMany(parent => new[] { "-p", parent });
+                var author = new Dictionary<string, string>
+                {
+                    ["GIT_AUTHOR_NAME"] = fields[1],
+                    ["GIT_AUTHOR_EMAIL"] = fields[2],
+                    ["GIT_AUTHOR_DATE"] = "@" + fields[3],
+                };
+                var signingFlags = await ops.ProfileSigningFlagsAsync(signing).ConfigureAwait(false);
+                var created = (await ops.ExecAsync(
+                    ["commit-tree", .. signingFlags, .. parents, "-F", "-", commit + "^{tree}"],
+                    Encoding.UTF8.GetBytes(text), extraEnv: author).ConfigureAwait(false)).Text.Trim();
+                await ops.ExecAsync(["update-ref", "-m", $"commit (amend): {Subject(message)}", "HEAD", created, commit])
+                    .ConfigureAwait(false);
+            },
+            ct: ct);
+    }
+
+    // Stage, unstage, discard.
+
+    /// <summary>Stages <paramref name="paths"/> (new, modified and deleted files). Undo puts the index back as it
+    /// was.</summary>
+    public Task StageAsync(IReadOnlyList<string> paths, CancellationToken ct = default)
+    {
+        RequirePaths(paths, Cwd);
+        return JournaledAsync(UndoJournal.Kind.Stage, "Stage changes", UndoJournal.Mode.Index,
+            ops => ops.ExecAsync(["--literal-pathspecs", "add", "-A", "--", .. paths]), ct: ct);
+    }
+
+    public Task StageAllAsync(CancellationToken ct = default) =>
+        JournaledAsync(UndoJournal.Kind.Stage, "Stage all changes", UndoJournal.Mode.Index,
+            ops => ops.ExecAsync(["add", "-A"]), ct: ct);
+
+    /// <summary>Resets the index entries of <paramref name="paths"/> to HEAD (works on an unborn branch too).</summary>
+    public Task UnstageAsync(IReadOnlyList<string> paths, CancellationToken ct = default)
+    {
+        RequirePaths(paths, Cwd);
+        return JournaledAsync(UndoJournal.Kind.Unstage, "Unstage changes", UndoJournal.Mode.Index,
+            ops => ops.ExecAsync(["--literal-pathspecs", "reset", "-q", "--", .. paths]), ct: ct);
+    }
+
+    public Task UnstageAllAsync(CancellationToken ct = default) =>
+        JournaledAsync(UndoJournal.Kind.Unstage, "Unstage all changes", UndoJournal.Mode.Index,
+            ops => ops.ExecAsync(["reset", "-q"]), ct: ct);
+
+    /// <summary>
+    /// Discards the unstaged changes of tracked <paramref name="paths"/> (the working tree takes the index version). A
+    /// gitlink (a moved submodule) is left out of the journaled restore; one that is checked out goes back to its
+    /// recorded commit in the same lane, after the files, with a local <c>submodule update --checkout --no-fetch</c>
+    /// (not journaled); one that is not checked out is left alone.
+    /// </summary>
+    public async Task DiscardAsync(IReadOnlyList<string> paths, CancellationToken ct = default)
+    {
+        RequirePaths(paths, Cwd);
+        var links = await GitlinksAsync(paths, ct).ConfigureAwait(false);
+        var files = paths.Where(path => !links.All.Contains(path)).ToList();
+        if (files.Count == 0)
+        {
+            if (links.CheckedOut.Count > 0)
+            {
+                await LaneAsync(ops => ops.UpdateGitlinksAsync(links.CheckedOut), ct).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        var content = new UndoJournal.ContentScope(files, null);
+        // In `after`: it runs once the files' entry is recorded, so a failed submodule update keeps that entry.
+        await JournaledAsync(UndoJournal.Kind.Discard, "Discard changes", UndoJournal.Mode.Discard,
+            ops => ops.ExecAsync(["--literal-pathspecs", "restore", "--worktree", "--", .. files]),
+            content: content,
+            guard: ops => ops.RequireWritesInsideAsync(
+                ["--literal-pathspecs", "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-relative",
+                 "--", .. files]),
+            after: (ops, error) => error is null && links.CheckedOut.Count > 0
+                ? ops.UpdateGitlinksAsync(links.CheckedOut)
+                : Task.CompletedTask,
+            ct: ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Deletes the untracked files or folders <paramref name="paths"/>.</summary>
+    public Task RemoveUntrackedAsync(IReadOnlyList<string> paths, CancellationToken ct = default)
+    {
+        RequirePaths(paths, Cwd);
+        return JournaledAsync(UndoJournal.Kind.Discard, "Delete untracked files", UndoJournal.Mode.Discard,
+            ops => ops.ExecAsync(["--literal-pathspecs", "clean", "-f", "-d", "-q", "--", .. paths]),
+            content: new UndoJournal.ContentScope([], paths), ct: ct);
+    }
+
+    /// <summary>"Discard all unstaged": <c>restore .</c> (staged changes and untracked files stay). Refused with
+    /// <see cref="GitOperationErrorKind.PathInsideLink"/> when a changed file lies below a link (a tracked folder
+    /// replaced by a junction: git would overwrite the file it points at).</summary>
+    public Task DiscardAllUnstagedAsync(CancellationToken ct = default) =>
+        JournaledAsync(UndoJournal.Kind.Discard, "Discard all unstaged changes", UndoJournal.Mode.Discard,
+            ops => ops.ExecAsync(["restore", "--worktree", "--", "."]),
+            content: new UndoJournal.ContentScope(["."], null), guard: ops => ops.RequireChangesInsideAsync(), ct: ct);
+
+    /// <summary>"Discard all": <c>reset --hard</c> (index and tracked files back to HEAD), plus <c>clean -fd</c> when
+    /// <paramref name="includingUntracked"/>. The caller confirms first. Refused like <see cref="DiscardAllUnstagedAsync"/>
+    /// when a changed file lies below a link (<c>clean</c> with no path removes a link itself, never what it points
+    /// at).</summary>
+    public Task DiscardAllAsync(bool includingUntracked, CancellationToken ct = default)
+    {
+        // `reset --hard` covers the whole worktree, `clean` (no pathspec) only the folder of `Cwd`.
+        var content = new UndoJournal.ContentScope(["."], includingUntracked ? ["."] : null, WholeWorktree: true);
+        return JournaledAsync(UndoJournal.Kind.Discard, "Discard all changes", UndoJournal.Mode.Discard,
+            async ops =>
+            {
+                await ops.ExecAsync(["reset", "-q", "--hard"]).ConfigureAwait(false);
+                if (includingUntracked)
+                {
+                    await ops.ExecAsync(["clean", "-f", "-d", "-q"]).ConfigureAwait(false);
+                }
+            },
+            content: content, guard: ops => ops.RequireChangesInsideAsync(), ct: ct);
+    }
+
+    // Ignore.
+
+    /// <summary>
+    /// Appends <paramref name="pattern"/> as one line to <paramref name="file"/>, in one lane. The existing bytes stay as
+    /// they are (a missing final newline is added first; CRLF lines are kept); the result is written to a temp file and
+    /// moved over, keeping the file's mode. A symlinked file or parent folder (a junction too), or one on a share the
+    /// worktree is not on, throws <see cref="UndoError"/> (<see cref="UndoErrorKind.UnsafePath"/>; a missing
+    /// <c>info</c> folder is made); an empty pattern or one with a line break throws <see cref="GitOperationError"/>.
+    /// Not journaled: undo covers refs, the index and HEAD, not this file.
+    /// </summary>
+    public Task IgnoreAsync(string pattern, IgnoreFile file, CancellationToken ct = default)
+    {
+        if (pattern.Length == 0 || pattern.Any(c => c is '\n' or '\r' or '\v' or '\f' or '\u0085' or '\u2028' or '\u2029'))
+        {
+            throw new GitOperationError(GitOperationErrorKind.Unsupported, "an ignore pattern that is empty or has a line break");
+        }
+
+        return LaneAsync(async ops =>
+        {
+            // Not `--path-format=absolute` for the exclude file: it resolves a symlinked `info` folder, which must be
+            // refused instead.
+            string[] args = file == IgnoreFile.Gitignore
+                ? ["rev-parse", "--show-toplevel"]
+                : ["rev-parse", "--git-path", "info/exclude"];
+            var text = (await ops.ExecAsync(args).ConfigureAwait(false)).Text;
+            var printed = text.EndsWith('\n') ? text[..^1] : text;
+            var path = file == IgnoreFile.Gitignore || PathFlavor.Host.IsAbsolute(printed) || PathFlavor.Host.IsUncOrDevice(printed)
+                ? printed
+                : Path.Combine(ops.Cwd, printed);
+            var local = LocalPath(path, ops.Cwd) ?? throw UndoError.UnsafePath(path);
+            var target = file == IgnoreFile.Gitignore ? Path.Combine(local, ".gitignore") : Path.GetFullPath(local);
+            AppendLine(Encoding.UTF8.GetBytes(pattern + "\n"), target);
+            return true;
+        }, ct);
+    }
+
+    /// <summary>The ignore line for one file, anchored at the top level: <c>/&lt;path&gt;</c> (<paramref name="path"/>
+    /// relative to the worktree's top level, as <c>git status</c> gives it).</summary>
+    public static string IgnorePatternForFile(string path) => "/" + IgnoreEscaped(path);
+
+    /// <summary>The ignore line for every file ending in <c>.&lt;ext&gt;</c>, in any folder.</summary>
+    public static string IgnorePatternForExtension(string extension) => "*." + IgnoreEscaped(extension);
+
+    /// <summary>The ignore line for one folder (relative to the top level, no trailing slash), anchored:
+    /// <c>/&lt;dir&gt;/</c>.</summary>
+    public static string IgnorePatternForFolder(string path) => "/" + IgnoreEscaped(path) + "/";
+
+    /// <summary>Appends <paramref name="line"/> to <paramref name="file"/> (atomic write, mode kept off Windows): refuses
+    /// a linked file or parent folder, makes a missing parent folder, adds a final newline to content that lacks
+    /// one.</summary>
+    private static void AppendLine(byte[] line, string file)
+    {
+        var folder = Path.GetDirectoryName(file) ?? throw UndoError.UnsafePath(file);
+        switch (RepoPath.Lstat(folder))
+        {
+            case RepoPath.EntryKind.Directory:
+                break;
+            case RepoPath.EntryKind.Missing when Path.GetDirectoryName(folder) is { } parent
+                                                 && RepoPath.Lstat(parent) == RepoPath.EntryKind.Directory:
+                Directory.CreateDirectory(folder);
+                break;
+            default:
+                throw UndoError.UnsafePath(file);
+        }
+
+        var content = new List<byte>();
+        UnixFileMode? mode = null;
+        switch (RepoPath.Lstat(file))
+        {
+            case RepoPath.EntryKind.File:
+                content.AddRange(File.ReadAllBytes(file));
+                mode = OperatingSystem.IsWindows() ? null : File.GetUnixFileMode(file);
+                break;
+            case RepoPath.EntryKind.Missing:
+                break;
+            default:
+                throw UndoError.UnsafePath(file);
+        }
+
+        if (content.Count > 0 && content[^1] != (byte)'\n')
+        {
+            content.Add((byte)'\n');
+        }
+
+        content.AddRange(line);
+        AtomicFile.Write(file, [.. content]);
+        if (!OperatingSystem.IsWindows())
+        {
+            // A new file gets 644, as git writes it (AtomicFile makes it 600).
+            File.SetUnixFileMode(file, mode ?? (UnixFileMode)0b110_100_100);
+        }
+    }
+
+    /// <summary><paramref name="text"/> with gitignore's special characters backslash-escaped so it matches only
+    /// itself: <c>\ * ? [</c> anywhere, a leading <c>#</c> or <c>!</c>, and each trailing space.</summary>
+    private static string IgnoreEscaped(string text)
+    {
+        var kept = text.TrimEnd(' ').Length;
+        var escaped = new StringBuilder();
+        for (var offset = 0; offset < text.Length; offset++)
+        {
+            var c = text[offset];
+            if (c is '\\' or '*' or '?' or '[' || (offset == 0 && c is '#' or '!') || offset >= kept)
+            {
+                escaped.Append('\\');
+            }
+
+            escaped.Append(c);
+        }
+
+        return escaped.ToString();
+    }
+
+    // Undo and redo.
+
+    /// <summary>
+    /// Puts the repository back in the state before the last journaled operation and returns that operation. Throws
+    /// <see cref="UndoError"/> (<see cref="UndoErrorKind.RepositoryChanged"/> when something else changed HEAD, a
+    /// touched branch, the index or the discarded files since; <see cref="UndoErrorKind.ObjectsMissing"/> after
+    /// <c>git gc</c> pruned what it needs).
+    /// </summary>
+    public Task<UndoJournal.Entry> UndoAsync(CancellationToken ct = default) => StepAsync(UndoJournal.Direction.Undo, ct);
+
+    /// <summary>Replays the last undone operation's after-state and returns that operation. Throws like
+    /// <see cref="UndoAsync"/>.</summary>
+    public Task<UndoJournal.Entry> RedoAsync(CancellationToken ct = default) => StepAsync(UndoJournal.Direction.Redo, ct);
+
+    private Task<UndoJournal.Entry> StepAsync(UndoJournal.Direction direction, CancellationToken ct)
+    {
+        var journal = Journal ?? throw new UndoError(UndoErrorKind.NoJournal);
+        return LaneAsync(ops => journal.StepAsync(direction, ops), ct);
+    }
+
+    // Validation.
+
+    /// <summary>A new local branch name: not empty, no leading <c>-</c>, not <c>HEAD</c>, and
+    /// <c>refs/heads/&lt;name&gt;</c> passes <c>git check-ref-format</c>.</summary>
+    public async Task ValidateBranchNameAsync(string name)
+    {
+        if (!IsSafeName(name) || name == "HEAD" || !await CheckRefFormatAsync("refs/heads/" + name).ConfigureAwait(false))
+        {
+            throw new GitOperationError(GitOperationErrorKind.InvalidBranchName, name);
+        }
+    }
+
+    /// <summary>A new tag name: not empty, no leading <c>-</c>, and <c>refs/tags/&lt;name&gt;</c> passes
+    /// <c>git check-ref-format</c>.</summary>
+    public async Task ValidateTagNameAsync(string name)
+    {
+        if (!IsSafeName(name) || !await CheckRefFormatAsync("refs/tags/" + name).ConfigureAwait(false))
+        {
+            throw new GitOperationError(GitOperationErrorKind.InvalidTagName, name);
+        }
+    }
+
+    /// <summary>4 to 64 ASCII hex digits.</summary>
+    public static bool IsObjectID(string text) => text.Length is >= 4 and <= 64 && text.All(char.IsAsciiHexDigit);
+
+    // Helpers.
+
+    internal async Task<bool> CheckRefFormatAsync(string reference)
+    {
+        try
+        {
+            return (await Runner.RunAsync(["check-ref-format", reference], Cwd, Env, allowedExitCodes: [0, 1])
+                .ConfigureAwait(false)).ExitCode == 0;
+        }
+        catch (GitError)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="printed"/>, an absolute path git printed for the worktree at <paramref name="cwd"/>, made native;
+    /// null when it is not absolute, or is a UNC or device path while <paramref name="cwd"/> is not (a repo's
+    /// <c>.git</c> file or <c>core.worktree</c> that names a share: no file call goes there).
+    /// </summary>
+    internal static string? LocalPath(string printed, string cwd)
+    {
+        var flavor = PathFlavor.Host;
+        if (printed.Length == 0)
+        {
+            return null;
+        }
+
+        var native = StashWorktreeReader.NativePath(printed);
+        if (!flavor.IsAbsolute(native))
+        {
+            return null;
+        }
+
+        var remote = flavor.IsUncOrDevice(printed) || flavor.IsUncOrDevice(native);
+        return remote && !flavor.IsUncOrDevice(cwd) ? null : native;
+    }
+
+    /// <summary>The same operations in <paramref name="folder"/> (the worktree's top level).</summary>
+    internal GitOperations InFolder(string folder) => new(Runner, folder, Env, Journal);
+
+    /// <summary>The commit <c>refs/stash</c> points to; null without stashes. Inside the lane.</summary>
+    internal async Task<string?> StashTopAsync()
+    {
+        var result = await ExecAsync(["rev-parse", "-q", "--verify", "refs/stash"], allowedExitCodes: [0, 1])
+            .ConfigureAwait(false);
+        return result.ExitCode == 0 ? result.Text.Trim('\n', '\r') : null;
+    }
+
+    /// <summary>Whether a stopped merge or rebase holds an auto-stash (<c>MERGE_AUTOSTASH</c>,
+    /// <c>rebase-merge/autostash</c>, <c>rebase-apply/autostash</c>). Inside the lane.</summary>
+    internal async Task<bool> AutostashPendingAsync() =>
+        await MarkersAsync(AutostashFiles).ConfigureAwait(false) is { } found && found.Any(present => present);
+
+    /// <summary>Whether each of the git-dir files <paramref name="names"/> exists (one <c>rev-parse</c>); null when git
+    /// fails or prints something else (a path on a share among them).</summary>
+    private async Task<bool[]?> MarkersAsync(IReadOnlyList<string> names)
+    {
+        try
+        {
+            var text = (await ExecAsync(
+                ["rev-parse", "--path-format=absolute", .. names.SelectMany(name => new[] { "--git-path", name })])
+                .ConfigureAwait(false)).Text;
+            var paths = text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(path => LocalPath(path, Cwd)).ToList();
+            return paths.Count == names.Count && paths.All(path => path is not null)
+                ? paths.Select(path => Path.Exists(path)).ToArray()
+                : null;
+        }
+        catch (GitError)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsSafeName(string name) => name.Length > 0 && !name.StartsWith('-');
+
+    /// <summary>
+    /// Inside the lane, before a pathless discard: refuses with <see cref="GitOperationErrorKind.PathInsideLink"/> when a
+    /// path with a staged or unstaged change (every path <c>restore .</c> or <c>reset --hard</c> could write, renames as
+    /// both paths) lies below a link. Git for Windows takes a junction for a plain folder, so a tracked folder replaced
+    /// by one shows its files as modified and both commands overwrite the files it points at.
+    /// </summary>
+    private async Task RequireChangesInsideAsync()
+    {
+        var top = (await UndoJournal.TopLevelAsync(this).ConfigureAwait(false)).Ops.Cwd;
+        var output = (await ExecAsync(["status", "--porcelain=v1", "-z", "--untracked-files=no", "--no-renames"])
+            .ConfigureAwait(false)).Text;
+        // `XY <path>` records, top-level relative.
+        var paths = output.Split('\0', StringSplitOptions.RemoveEmptyEntries).Where(record => record.Length > 3)
+            .Select(record => record[3..]);
+        RequireInside(top, paths);
+    }
+
+    /// <summary>Inside the lane: refuses with <see cref="GitOperationErrorKind.PathInsideLink"/> when a path that
+    /// <paramref name="listing"/> (a <c>git diff --name-only -z --no-relative</c>, so top-level relative whatever
+    /// <c>diff.relative</c> says) prints lies below a link: a folder pathspec may hold a junction the explicit paths do
+    /// not show.</summary>
+    internal async Task RequireWritesInsideAsync(IReadOnlyList<string> listing)
+    {
+        var top = (await UndoJournal.TopLevelAsync(this).ConfigureAwait(false)).Ops.Cwd;
+        var output = (await ExecAsync(listing).ConfigureAwait(false)).Text;
+        RequireInside(top, output.Split('\0', StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    /// <summary>The first of <paramref name="paths"/> (relative to <paramref name="top"/>) below a link throws; each
+    /// folder is read once.</summary>
+    private static void RequireInside(string top, IEnumerable<string> paths)
+    {
+        var folders = new Dictionary<string, RepoPath.EntryKind>(PathFlavor.Host.KeyComparer);
+        if (paths.FirstOrDefault(path => RepoPath.IsBelowLink(top, path, folders)) is { } linked)
+        {
+            throw new GitOperationError(GitOperationErrorKind.PathInsideLink, linked);
+        }
+    }
+
+    /// <summary>
+    /// At least one path, and none git could reach outside the worktree through (<see cref="RepoPath.IsBelowLink"/>):
+    /// Git for Windows takes a junction for a plain folder (status lists its files as untracked), so <c>clean</c>,
+    /// <c>restore</c> or <c>add</c> of <c>junc/x</c> would delete, overwrite or read the file outside the worktree, and
+    /// git folds <c>x/../junc/y</c> to <c>junc/y</c>; so <c>..</c>, empty components and rooted paths are refused too
+    /// (git status never prints them). Checked before git runs; a leaf that is a link itself is fine.
+    /// </summary>
+    private static void RequirePaths(IReadOnlyList<string> paths, string cwd)
+    {
+        if (paths.Count == 0)
+        {
+            throw new GitOperationError(GitOperationErrorKind.NoPaths);
+        }
+
+        var folders = new Dictionary<string, RepoPath.EntryKind>(PathFlavor.Host.KeyComparer);
+        if (paths.FirstOrDefault(path => RepoPath.IsBelowLink(cwd, path, folders)) is { } linked)
+        {
+            throw new GitOperationError(GitOperationErrorKind.PathInsideLink, linked);
+        }
+    }
+
+    /// <summary>
+    /// The gitlinks (mode 160000, stage 0 in the index) among <paramref name="paths"/>, by exact path, and those of them
+    /// whose submodule is checked out (has its own <c>.git</c>, its folders not links). A read: runs before the lane.
+    /// </summary>
+    private async Task<(HashSet<string> All, List<string> CheckedOut)> GitlinksAsync(
+        IReadOnlyList<string> paths, CancellationToken ct)
+    {
+        var output = await Runner.RunAsync(["--literal-pathspecs", "ls-files", "-s", "-z", "--", .. paths], Cwd, Env, ct: ct)
+            .ConfigureAwait(false);
+        var all = new HashSet<string>(StringComparer.Ordinal);
+        var asked = new HashSet<string>(paths, StringComparer.Ordinal);
+        // `<mode> <sha> <stage>\t<path>` per entry.
+        foreach (var record in output.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var tab = record.IndexOf('\t', StringComparison.Ordinal);
+            if (tab < 0)
+            {
+                continue;
+            }
+
+            var fields = record[..tab].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            var path = record[(tab + 1)..];
+            if (fields.Length == 3 && fields[0] == "160000" && fields[2] == "0" && asked.Contains(path))
+            {
+                all.Add(path);
+            }
+        }
+
+        var checkedOut = all.Order(StringComparer.Ordinal).Where(IsCheckedOut).ToList();
+        return (all, checkedOut);
+    }
+
+    /// <summary>Whether the submodule at <paramref name="path"/> has its own <c>.git</c> (file or folder), found without
+    /// following a link.</summary>
+    private bool IsCheckedOut(string path)
+    {
+        try
+        {
+            var folder = RepoPath.CheckedFolders(Cwd, path, create: false);
+            return RepoPath.Lstat(folder) == RepoPath.EntryKind.Directory
+                && RepoPath.Lstat(Path.Combine(folder, ".git")) is RepoPath.EntryKind.File or RepoPath.EntryKind.Directory;
+        }
+        catch (UndoError)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Puts the checked-out submodules at <paramref name="gitlinks"/> back on their recorded commits (this
+    /// level only, never initialized or fetched here). Only calls ExecAsync: it runs inside the caller's lane.</summary>
+    private Task UpdateGitlinksAsync(IReadOnlyList<string> gitlinks) =>
+        ExecAsync(["--literal-pathspecs", "submodule", "update", "--checkout", "--no-fetch", "--", .. gitlinks]);
+
+    private static string[] SigningFlags(CommitSigning signing) => signing switch
+    {
+        CommitSigning.Sign => ["--gpg-sign"],
+        CommitSigning.NoSign => ["--no-gpg-sign"],
+        _ => [],
+    };
+
+    /// <summary>SigningFlags for <c>commit-tree</c>, which ignores <c>commit.gpgSign</c>: with
+    /// <see cref="CommitSigning.ProfileDefault"/> it is read here (the profile's config included), <c>--gpg-sign</c> when
+    /// it is true. Inside the lane.</summary>
+    private async Task<string[]> ProfileSigningFlagsAsync(CommitSigning signing)
+    {
+        if (signing != CommitSigning.ProfileDefault)
+        {
+            return SigningFlags(signing);
+        }
+
+        var gpgSign = (await ExecAsync(["config", "--type=bool", "--get", "commit.gpgSign"], allowedExitCodes: [0, 1])
+            .ConfigureAwait(false)).Text.Trim();
+        return gpgSign == "true" ? ["--gpg-sign"] : [];
+    }
+
+    /// <summary>
+    /// Runs an undoable operation in the lane between the journal's before- and after-snapshots (when there is a
+    /// journal). <paramref name="refs"/>: the branches it creates, deletes or renames (the journal adds HEAD's branch
+    /// itself). <paramref name="completesOperation"/>: a commit, which may complete a merge, rebase, cherry-pick or
+    /// revert that stopped earlier. A stopped pull's auto-stash that git puts in <c>refs/stash</c> meanwhile throws
+    /// <see cref="GitErrorKind.AutostashKept"/>. <paramref name="after"/> runs once the entry is recorded (with the
+    /// body's error when it threw, which is then rethrown), also without a journal. <paramref name="guard"/> runs first
+    /// in the lane and may refuse the operation before anything happens.
+    /// </summary>
+    internal Task JournaledAsync(
+        UndoJournal.Kind kind, string title, UndoJournal.Mode mode, Func<GitOperations, Task> body,
+        IReadOnlyList<string>? refs = null, UndoJournal.ContentScope? content = null, bool completesOperation = false,
+        Func<GitOperations, Exception?, Task>? after = null, Func<GitOperations, Task>? guard = null,
+        CancellationToken ct = default)
+    {
+        var touched = refs ?? [];
+        return LaneAsync(async ops =>
+        {
+            // Before anything is read or recorded: a refusal leaves the repo and the journal as they were.
+            if (guard is not null)
+            {
+                await guard(ops).ConfigureAwait(false);
+            }
+
+            // A stopped pull's auto-stash comes back on a commit, and a reset or checkout that drops a merge's state
+            // saves it: git keeps it in `refs/stash` and exits 0. The same `rev-parse` looks for RepoState's marker
+            // files: when none exists no operation is in progress, and `begin` need not read it.
+            string[] files = [.. AutostashFiles, .. RepoState.OperationMarkers];
+            var found = await ops.MarkersAsync(files).ConfigureAwait(false);
+            var held = found is null
+                ? await ops.AutostashPendingAsync().ConfigureAwait(false)
+                : found.Take(AutostashFiles.Length).Any(present => present);
+            var noOperation = found is not null && !found.Skip(AutostashFiles.Length).Any(present => present);
+            var top = held ? await ops.StashTopAsync().ConfigureAwait(false) : null;
+            var start = ops.Journal is { } journal
+                ? await journal.BeginAsync(ops, touched, content, completesOperation, noOperation).ConfigureAwait(false)
+                : null;
+            try
+            {
+                await body(ops).ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                if (start is not null)
+                {
+                    await ops.Journal!.FinishAsync(start, kind, title, mode, touched, succeeded: false, ops)
+                        .ConfigureAwait(false);
+                }
+
+                if (after is not null)
+                {
+                    await after(ops, error).ConfigureAwait(false);
+                }
+
+                throw;
+            }
+
+            if (start is not null)
+            {
+                await ops.Journal!.FinishAsync(start, kind, title, mode, touched, succeeded: true, ops).ConfigureAwait(false);
+            }
+
+            if (after is not null)
+            {
+                await after(ops, null).ConfigureAwait(false);
+            }
+
+            if (held && await ops.StashTopAsync().ConfigureAwait(false) is { } now && now != top)
+            {
+                throw GitError.AutostashKept(now);
+            }
+
+            return true;
+        }, ct);
+    }
+
+    /// <summary>The first line of a commit message, cut to 50 characters for a menu title (raw).</summary>
+    internal static string Subject(string message)
+    {
+        var line = message.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.TrimEnd('\r') ?? "";
+        var info = new StringInfo(line);
+        return info.LengthInTextElements > 50 ? info.SubstringByTextElements(0, 49) + "\u2026" : line;
+    }
+
+    /// <summary>Runs <paramref name="body"/> in the runner's write lane; <paramref name="ct"/> cancels only while it
+    /// waits there. The body must only call <see cref="ExecAsync"/>, never another public operation.</summary>
+    internal Task<T> LaneAsync<T>(Func<GitOperations, Task<T>> body, CancellationToken ct = default) =>
+        Runner.MutateAsync(_ => body(this), ct);
+
+    internal Task LaneAsync(Func<GitOperations, Task> body, CancellationToken ct = default) =>
+        Runner.MutateAsync(_ => body(this), ct);
+
+    /// <summary>
+    /// Runs one command without taking the lane (only from inside it), with no timeout and no cancellation (the write
+    /// policy). <paramref name="extraEnv"/> adds to the environment of this one command.
+    /// </summary>
+    internal Task<GitResult> ExecAsync(
+        IReadOnlyList<string> args, byte[]? stdin = null, IReadOnlyCollection<int>? allowedExitCodes = null,
+        IReadOnlyDictionary<string, string>? extraEnv = null)
+    {
+        IReadOnlyDictionary<string, string> env = Env;
+        if (extraEnv is not null)
+        {
+            var merged = new Dictionary<string, string>(Env, GitRunner.EnvironmentKeyComparer);
+            foreach (var (key, value) in extraEnv)
+            {
+                merged[key] = value;
+            }
+
+            env = merged;
+        }
+
+        return Runner.RunAsync(args, Cwd, env, stdin, timeout: null, allowedExitCodes);
+    }
+}

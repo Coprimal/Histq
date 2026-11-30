@@ -227,7 +227,8 @@ public sealed record Profile
     /// </summary>
     private sealed class ProfileJsonConverter : JsonConverter<Profile>
     {
-        /// <summary>Null reaches <see cref="Read"/>, which rejects it: a null element of <c>[Profile]</c> is an error, as in Swift.</summary>
+        /// <summary>Null reaches <see cref="Read"/> and <see cref="Write"/>, which reject it: a null element of
+        /// <c>[Profile]</c> is an error, as in Swift.</summary>
         public override bool HandleNull => true;
 
         public override Profile Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
@@ -281,6 +282,11 @@ public sealed record Profile
 
         public override void Write(Utf8JsonWriter writer, Profile value, JsonSerializerOptions options)
         {
+            if (value is null)
+            {
+                throw new JsonException("A profile cannot be null.");
+            }
+
             writer.WriteStartObject();
             Write(writer, "id", value.Id, options);
             Write(writer, "name", value.Name, options);

@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Histq.App.Detail;
+using Histq.App.Diff;
 using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Shell;
@@ -36,11 +37,13 @@ namespace Histq.App
     /// at 6fa6d40). Read once, when the first window asks (<see cref="TabPositionFlag"/>).</item>
     /// <item>The tab flags <c>-HistqMoveTab</c>, <c>-HistqSelect</c>, <c>-HistqTabWalk</c> and
     /// <c>-HistqTabClickProbe</c>: see <see cref="QaTabProbes"/>.</item>
-    /// <item><c>-HistqRowClickProbe auto|row,row,...|sidebar|sidebar:ref,ref,...</c>: graph row clicks, or sidebar ref
-    /// clicks, in the front window's selected repo tab, see <see cref="QaRowClickProbe"/>.</item>
+    /// <item><c>-HistqRowClickProbe auto|row,row,...|sidebar|sidebar:ref,ref,...|files</c>: graph row clicks, sidebar
+    /// ref clicks or the selected commit's file clicks, in the front window's selected repo tab, see
+    /// <see cref="QaRowClickProbe"/>.</item>
     /// <item>The repo tab flags <c>-HistqFind</c>, <c>-HistqShowHidden</c>, <c>-HistqScrollProbe</c> (without
-    /// <c>-HistqSpikeLog</c>), <c>-HistqRowsProbe</c>, <c>-HistqLoadProbe</c> and <c>-HistqWatchProbe</c>: see
-    /// <see cref="QaRepoProbes"/>.</item>
+    /// <c>-HistqSpikeLog</c>), <c>-HistqRowsProbe</c>, <c>-HistqLoadProbe</c>, <c>-HistqOpenFile</c>,
+    /// <c>-HistqDiffScrollProbe</c>, <c>-HistqWatchProbe</c>, <c>-HistqStageFileProbe</c> and
+    /// <c>-HistqStageLineProbe</c>: see <see cref="QaRepoProbes"/>.</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -1165,8 +1168,10 @@ namespace Histq.App
     /// value) the first 8 commit rows wholly on screen. Each click is measured in CompositionTarget.Rendering frames (the first after the click is
     /// frame 1): <c>clickToHighlightFrames</c> (the frame whose graph draw shows the row selected),
     /// <c>placeholderFrames</c> (frames the detail's placeholder was up), <c>summaryFrames</c> and <c>summaryMs</c> (until
-    /// the summary shows), with <c>meetsCriteria</c> (highlight &lt;= 1 frame, placeholder &lt;= 1 frame, summary &lt;=
-    /// 300 ms). Written to <c>&lt;stateDir&gt;\Probes\rowclick.json</c> (<c>ok</c>, <c>error</c>, <c>clicks</c>,
+    /// the info card shows the summary), <c>filesMs</c> (until the Files card shows the files, that there are none, or
+    /// why they could not be read; null for a row with no Files card, a WIP or worktree row, or when not filled in the
+    /// click's time limit; recorded, not part of the criteria), with <c>meetsCriteria</c> (highlight &lt;= 1 frame,
+    /// placeholder &lt;= 1 frame, summary &lt;= 300 ms). Written to <c>&lt;stateDir&gt;\Probes\rowclick.json</c> (<c>ok</c>, <c>error</c>, <c>clicks</c>,
     /// <c>allMeetCriteria</c>); then the process quits as File › Exit saves (<see cref="WindowManager.QaQuit"/>) and exits
     /// 0, or 1 when the run failed, or 3 when it is not done in 3 minutes. Use it alone (not with the tab probes, which
     /// exit on their own).
@@ -1176,12 +1181,25 @@ namespace Histq.App
     /// keyboard's ItemClick calls: the row selected, then the layout's reveal), after showing the row's tab and opening
     /// its card when needed (not measured). The refs are short names (<c>main</c>, <c>origin/main</c>, <c>v1.0</c>; a
     /// local branch first, then a remote branch, then a tag of that name) or full ref names (<c>refs/tags/v1.0</c>);
-    /// without a list, the Local, Remote and Tags cards' rows in that order, one per graph row, at most 8. Each click is
+    /// without a list, the Local, Remote and Tags cards' ref rows in that order (never a folder row of their folder tree),
+    /// one per graph row, at most 8; a row inside a collapsed folder is clicked after that folder is opened. Each click is
     /// measured as above against the graph row the click reveals (the same resolution as the layout's: the checked-out
     /// branch's WIP row when it has changes, another worktree's row, else the commit), and each click also records
     /// <c>ref</c> (the full ref name). Here <c>meetsCriteria</c> is <c>clickToHighlightFrames</c> &lt;= 1 only (the graph
     /// draws the ref's row selected in the first frame); the placeholder and summary fields are recorded as well.
     /// rowclick.json then also has <c>mode</c> ("sidebar"; "graph" otherwise) and <c>refs</c> (the refs clicked).
+    /// </para>
+    /// <para>
+    /// Files mode, <c>files</c>: once the selected row's Files card shows its files (a commit or a stash; the first data
+    /// selects HEAD in a clean worktree), clicks its file rows one after another (at most 8, never a folder row) through
+    /// the row's own click path (<see cref="FileListView"/>'s ItemClick: the row selected, then the session's open file,
+    /// whose handler shows the diff in the graph's place). Each click records <c>item</c> ("File:&lt;path&gt;"),
+    /// <c>clickToHighlightFrames</c> (the frame the file list shows the row selected), <c>placeholderFrames</c> (here: the
+    /// frame the diff first shows this file's placeholder, or already its lines or notice: 1 = the first frame after the
+    /// click, the UI rule's "placeholder in the same frame"; a git read can never end within a frame, so the frames the
+    /// placeholder stays up are <c>placeholderShownFrames</c>, recorded only), <c>contentFrames</c> and <c>contentMs</c>
+    /// (until the diff shows the file's lines or its notice), with <c>meetsCriteria</c> (highlight &lt;= 1 frame,
+    /// placeholderFrames &lt;= 1). rowclick.json then has <c>mode</c> "files".
     /// </para>
     /// </summary>
     internal sealed class QaRowClickProbe
@@ -1200,21 +1218,26 @@ namespace Histq.App
         private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(3);
 
         private const string SidebarMode = "sidebar";
+        private const string FilesMode = "files";
 
         private readonly Lock _gate = new();
         private readonly string _rows;
 
         /// <summary>Sidebar mode: <see cref="_rows"/> then lists refs.</summary>
         private readonly bool _sidebar;
+
+        /// <summary>Files mode: the selected commit's file rows are clicked.</summary>
+        private readonly bool _files;
         private readonly RowClickResult _result = new();
         private string _path = string.Empty;
         private int _finished;
 
-        private QaRowClickProbe(string rows, bool sidebar)
+        private QaRowClickProbe(string rows, bool sidebar, bool files = false)
         {
             _rows = rows;
             _sidebar = sidebar;
-            _result.Mode = sidebar ? SidebarMode : "graph";
+            _files = files;
+            _result.Mode = sidebar ? SidebarMode : files ? FilesMode : "graph";
         }
 
         /// <summary>The probe when <paramref name="arguments"/> hold the flag (its value optional); else null.</summary>
@@ -1229,6 +1252,9 @@ namespace Histq.App
             {
                 return new QaRowClickProbe(value.Length > SidebarMode.Length ? value[(SidebarMode.Length + 1)..] : "", true);
             }
+
+            if (string.Equals(value, FilesMode, StringComparison.OrdinalIgnoreCase))
+                return new QaRowClickProbe("", false, files: true);
 
             return new QaRowClickProbe(string.Equals(value, "auto", StringComparison.OrdinalIgnoreCase) ? "" : value, false);
         }
@@ -1293,6 +1319,8 @@ namespace Histq.App
             GraphCanvas canvas = graph.Canvas;
             if (_sidebar)
                 return await SidebarClickAsync(layout, graph);
+            if (_files)
+                return await FilesClickAsync(layout);
             await QaTabProbes.FramesAsync(QuietFrames);
             List<long> rows;
             if (_rows.Length > 0)
@@ -1426,6 +1454,125 @@ namespace Histq.App
             return null;
         }
 
+        /// <summary>Clicks the selected row's file rows (files mode) and measures each click against the diff it opens;
+        /// the error, else null.</summary>
+        private async Task<string?> FilesClickAsync(RepoLayoutView layout)
+        {
+            CommitDetailPanel detail = layout.QaDetail;
+            var clock = Stopwatch.StartNew();
+            while (!(detail.QaFilesExpected && detail.QaShowsFiles) && clock.Elapsed < LoadLimit)
+                await Task.Delay(100);
+            if (!(detail.QaFilesExpected && detail.QaShowsFiles))
+                return $"the selected row showed no files within {LoadLimit.TotalSeconds} s (select a commit with files)";
+            await QaTabProbes.FramesAsync(QuietFrames);
+
+            FileListView list = detail.QaFilesCard.QaList;
+            List<FileListRow> rows = [.. list.QaFileRows().Take(DefaultClicks)];
+            if (rows.Count == 0)
+                return "the selected row's Files card has no file row to click";
+            lock (_gate)
+                _result.Files = [.. rows.Select(row => row.Path)];
+
+            for (int step = 0; step < rows.Count; step++)
+            {
+                RowClick click = await MeasureFileAsync(layout, list, rows[step], step + 1);
+                lock (_gate)
+                    _result.Clicks.Add(click);
+                if (click.TimedOut)
+                    return $"{rows[step].Path} (step {step + 1}): the row's selection or the diff did not show within {ClickLimit.TotalSeconds} s";
+                await QaTabProbes.FramesAsync(QuietFrames);
+            }
+
+            lock (_gate)
+            {
+                _result.AllMeetCriteria = _result.Clicks.All(click => click.MeetsCriteria);
+                _result.Ok = true;
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Clicks <paramref name="row"/> through its click path and counts the frames until the file list shows it
+        /// selected, until the diff shows the file's placeholder (or already its content) and until it shows the file's
+        /// lines or notice. The handler only reads.
+        /// </summary>
+        private static async Task<RowClick> MeasureFileAsync(
+            RepoLayoutView layout, FileListView list, FileListRow row, int step)
+        {
+            FileChange file = row.File!;
+            var result = new RowClick { Step = step, Row = step - 1, Item = "File:" + row.Path };
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            TimeSpan? previous = null;
+            int frames = 0;
+            int shownFrames = 0;
+            int? highlight = null;
+            int? placeholder = null;
+            int? content = null;
+            var clock = new Stopwatch();
+
+            bool ForThisFile(DiffView diff) => diff.Target is { } target && target.File == file;
+
+            void OnRendering(object? sender, object e)
+            {
+                try
+                {
+                    if (e is not RenderingEventArgs args || args.RenderingTime == previous)
+                        return;
+                    previous = args.RenderingTime;
+                    frames++;
+                    if (highlight is null && list.QaShowsSelected(row))
+                        highlight = frames;
+                    if (layout.QaDiff is { } diff && layout.QaDiffOpen && ForThisFile(diff))
+                    {
+                        bool showsContent = diff.QaShowsContent;
+                        if (placeholder is null && (diff.QaShowsPlaceholder || showsContent))
+                            placeholder = frames;
+                        if (diff.QaShowsPlaceholder)
+                            shownFrames++;
+                        if (content is null && showsContent)
+                        {
+                            content = frames;
+                            result.ContentMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                        }
+                    }
+
+                    if (highlight is not null && content is not null)
+                        done.TrySetResult();
+                }
+                catch (Exception error)
+                {
+                    done.TrySetException(error);
+                }
+            }
+
+            CompositionTarget.Rendering += OnRendering;
+            try
+            {
+                clock.Start();
+                list.QaClick(row);
+                result.PlaceholderAtClick = layout.QaDiff?.QaShowsPlaceholder == true;
+                await Task.WhenAny(done.Task, Task.Delay(ClickLimit));
+            }
+            finally
+            {
+                CompositionTarget.Rendering -= OnRendering;
+            }
+
+            if (done.Task.IsFaulted)
+                throw done.Task.Exception!.InnerException ?? done.Task.Exception;
+
+            result.ClickToHighlightFrames = highlight;
+            result.PlaceholderFrames = placeholder ?? 0;
+            result.PlaceholderShownFrames = shownFrames;
+            result.ContentFrames = content;
+            result.Frames = frames;
+            result.Selected = list.QaShowsSelected(row);
+            result.TimedOut = highlight is null || content is null;
+            result.MeetsCriteria = !result.TimedOut && highlight <= 1 && placeholder is <= 1;
+            return result;
+        }
+
         /// <summary>
         /// Clicks (<paramref name="press"/>: a graph row's pointer press, a sidebar row's click) and counts the frames
         /// until the graph has drawn <paramref name="row"/> selected and until the detail shows its summary, and the
@@ -1437,6 +1584,7 @@ namespace Histq.App
         {
             GraphCanvas canvas = graph.Canvas;
             CommitSummaryView summary = layout.QaSummary;
+            CommitDetailPanel detail = layout.QaDetail;
             var result = new RowClick
             {
                 Step = step,
@@ -1450,13 +1598,18 @@ namespace Histq.App
             int placeholder = 0;
             int? highlight = null;
             int? shown = null;
+            bool filesDone = false;
             var clock = new Stopwatch();
+
+            // The click's row has a Files card (a commit or a stash) and it is not filled yet: the click waits for it
+            // too (still within ClickLimit), but its time is not part of the criteria.
+            bool Done() => highlight is not null && shown is not null && (filesDone || !detail.QaFilesExpected);
 
             void OnDrawn(object? sender, GraphDrawInfo info)
             {
                 if (highlight is null && info.SelectedRow == row)
                     highlight = Math.Max(1, frames);
-                if (highlight is not null && shown is not null)
+                if (Done())
                     done.TrySetResult();
             }
 
@@ -1486,7 +1639,13 @@ namespace Histq.App
                         }
                     }
 
-                    if (highlight is not null && shown is not null)
+                    if (!filesDone && detail.QaFilesExpected && detail.QaShowsFiles)
+                    {
+                        filesDone = true;
+                        result.FilesMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                    }
+
+                    if (Done())
                         done.TrySetResult();
                 }
                 catch (Exception error)
@@ -1575,6 +1734,9 @@ namespace Histq.App
             /// <summary>Sidebar mode: the refs clicked, in order (full ref names).</summary>
             public List<string>? Refs { get; set; }
 
+            /// <summary>Files mode: the files clicked, in order (root-relative paths).</summary>
+            public List<string>? Files { get; set; }
+
             public List<RowClick> Clicks { get; set; } = [];
 
             /// <summary>Every click met the plan's criteria; null when the run did not end.</summary>
@@ -1612,12 +1774,26 @@ namespace Histq.App
             /// <summary>From the click to the frame the summary showed in.</summary>
             public double? SummaryMs { get; set; }
 
+            /// <summary>From the click to the frame the Files card showed the files in; null for a row with no Files
+            /// card, or not filled within the click's limit.</summary>
+            public double? FilesMs { get; set; }
+
+            /// <summary>Files mode: frames drawn with the diff's placeholder up (recorded, not a criterion).</summary>
+            public int? PlaceholderShownFrames { get; set; }
+
+            /// <summary>Files mode: the frame, and the time from the click, the diff first showed the file's lines or
+            /// its notice in.</summary>
+            public int? ContentFrames { get; set; }
+
+            public double? ContentMs { get; set; }
+
             public int Frames { get; set; }
             public bool Selected { get; set; }
             public bool TimedOut { get; set; }
 
             /// <summary>clickToHighlightFrames &lt;= 1, placeholderFrames &lt;= 1, summaryMs &lt;= 300; sidebar mode:
-            /// clickToHighlightFrames &lt;= 1 only.</summary>
+            /// clickToHighlightFrames &lt;= 1 only; files mode: clickToHighlightFrames &lt;= 1 and placeholderFrames &lt;= 1
+            /// (the frame the diff's placeholder first showed in).</summary>
             public bool MeetsCriteria { get; set; }
         }
     }
@@ -1629,7 +1805,8 @@ namespace Histq.App
     /// <list type="bullet">
     /// <item><c>-HistqFind "&lt;query&gt;[;next|prev…]"</c>: once the log is complete, the graph search opens as Ctrl+F
     /// does with that query, then each step runs 300 ms apart (for screenshots; the app stays up unless a probe below
-    /// runs).</item>
+    /// runs). With <c>-HistqOpenFile</c> it runs once the file's diff shows, and Ctrl+F's bar there is the file's find
+    /// in file.</item>
     /// <item><c>-HistqShowHidden YES</c>: the Local, Remote and Tags cards list their hidden rows, as their eye buttons
     /// do (as the Mac's flag; the graph's view is unchanged).</item>
     /// <item><c>-HistqLoadProbe YES</c>: <c>Probes\load.json</c>: <c>firstRowsMs</c> (process start to the first draw
@@ -1647,13 +1824,44 @@ namespace Histq.App
     /// draw|rendering</c>, default draw): the spike's scroll probe on the repo graph (<see
     /// cref="SpikeHarness.RepoScrollProbeAsync"/>), from its top: <c>Probes\scroll.json</c> in spike.json's fields,
     /// checked by <c>qa-data.sh check-scroll</c> (median 17.5, p95 33.4, max 100, draw p95 8 ms).</item>
+    /// <item><c>-HistqOpenFile &lt;rev&gt;:&lt;path&gt;</c>: once the log is complete, selects the commit
+    /// <c>&lt;rev&gt;</c> names (<c>HEAD</c>, a local branch, a tag, or a commit's hash or its unique prefix of at least 4
+    /// characters, among the loaded commits) as a click selects its row, reads its files and opens
+    /// <c>&lt;path&gt;</c> (root-relative, as the Files card lists it) as a click on its file row does, then waits (at most
+    /// 5 minutes) until the diff shows its lines, its image's versions or its notice. Alone (without a probe below), the
+    /// file opens all the same and the app then stays up (interactive Split, Full file, wrap, image and find checks).</item>
+    /// <item><c>-HistqDiffScrollProbe &lt;seconds&gt;</c> (with <c>-HistqOpenFile</c>; <c>-HistqScrollPacing</c> as
+    /// above): the same scroll probe on the open file's lines (<see cref="SpikeHarness.DiffScrollProbeAsync"/>), from
+    /// their top: <c>Probes\diffscroll.json</c> in scroll.json's fields (<c>parsedCommits</c> the diff's rows,
+    /// <c>rowHeight</c> its line height), checked by <c>qa-data.sh check-scroll</c>.</item>
     /// <item><c>-HistqWatchProbe YES</c>: once the repo is watched, the app runs <c>git commit --allow-empty
     /// --no-verify -m &lt;marker&gt;</c> in it (GitRunner, the process job, the base environment with a QA identity:
     /// a write, QA only), with the graph at its top: <c>Probes\watch.json</c>: <c>commitMs</c> (the git run),
     /// <c>appearMs</c> (from git's exit to the first draw showing the new commit's row; 0 when drawn first),
     /// <c>meetsCriteria</c> (appearMs &lt;= 1000).</item>
+    /// <item><c>-HistqStageFileProbe &lt;path&gt;</c> (a write, QA only: run it in a fresh copy of a write fixture such
+    /// as fx-wip): once the log is complete, selects the WIP row as a click does, then stages the Unstaged card's
+    /// <c>&lt;path&gt;</c> (root-relative) through its Stage File button's own call: <c>Probes\stagefile.json</c>:
+    /// <c>movedAtClick</c> (the panel drew the file in Staged in the click's call), <c>rowMovedFrames</c>
+    /// (CompositionTarget.Rendering frames from the click until the drawn Staged card lists it and Unstaged no longer
+    /// does; the first frame is 1), <c>writeDoneMs</c> (the click to the write's end), <c>writeSucceeded</c>,
+    /// <c>statusMs</c> (the click to the refreshed status listing the file staged), <c>meetsCriteria</c>
+    /// (rowMovedFrames &lt;= 1 and the status lists it staged).</item>
+    /// <item><c>-HistqStageLineProbe &lt;path&gt;:&lt;line&gt;</c> (a write, QA only: run it alone in a fresh copy of a
+    /// write fixture such as fx-wip): once the log is complete, selects the WIP row as a click does, opens the Unstaged
+    /// card's <c>&lt;path&gt;</c> (root-relative; split at the last colon) as a click on its row does, waits for its
+    /// unstaged diff, selects the added line whose new-file number is <c>&lt;line&gt;</c> as a click on it does, then
+    /// presses its hunk's "Stage 1 Line" button through the button's own call (the diff view's apply, the session's
+    /// line write): <c>Probes\stageline.json</c>: <c>text</c> (the line, raw), <c>applyingAtClick</c> (the buttons
+    /// went busy in the click's call), <c>writeDoneMs</c> (the click to the write's end), <c>writeError</c> (the
+    /// session's failure toast, null when the write succeeded), <c>diffReloaded</c> and
+    /// <c>reloadMs</c> (the click to the diff read again after the write being shown, its buttons back),
+    /// <c>lineLeftUnstaged</c> (the reloaded diff no longer has that line as an added line), <c>cachedChanges</c> (the
+    /// added and removed lines of <c>git diff --cached -- &lt;path&gt;</c> afterwards), <c>ok</c> (the write ended
+    /// without a failure and the diff reloaded without the line), <c>meetsCriteria</c> (ok and <c>cachedChanges</c> is
+    /// exactly <c>+&lt;text&gt;</c>). The probe works in the diff mode shown (Diff, Split or Full file, as last picked).</item>
     /// </list>
-    /// The probes run in that order (load, rows, scroll, watch) once the log is complete; each writes its file (with
+    /// The probes run in that order (load, rows, scroll, open file, diff scroll, watch, stage file, stage line) once the log is complete; each writes its file (with
     /// <c>ok</c> and <c>error</c>; scroll.json only <c>error</c> on failure). With any probe the process then quits as
     /// File › Exit saves (<see cref="WindowManager.QaQuit"/>) and exits 0, 1 when one failed, 3 when not done in 15
     /// minutes.
@@ -1668,6 +1876,10 @@ namespace Histq.App
         private const string RowsFlag = "-HistqRowsProbe";
         private const string LoadFlag = "-HistqLoadProbe";
         private const string WatchFlag = "-HistqWatchProbe";
+        private const string OpenFileFlag = "-HistqOpenFile";
+        private const string DiffScrollFlag = "-HistqDiffScrollProbe";
+        private const string StageFileFlag = "-HistqStageFileProbe";
+        private const string StageLineFlag = "-HistqStageLineProbe";
         private const int DefaultRows = 50;
         private const int QuietFrames = 10;
 
@@ -1683,6 +1895,18 @@ namespace Histq.App
         private readonly int? _rows;
         private readonly bool _load;
         private readonly bool _watch;
+
+        /// <summary><c>-HistqOpenFile</c>'s <c>&lt;rev&gt;:&lt;path&gt;</c>; null without it.</summary>
+        private string? _openFile;
+
+        /// <summary><c>-HistqDiffScrollProbe</c>'s seconds; null without it.</summary>
+        private double? _diffScrollSeconds;
+
+        /// <summary><c>-HistqStageFileProbe</c>'s root-relative path; null without it.</summary>
+        private string? _stageFile;
+
+        /// <summary><c>-HistqStageLineProbe</c>'s <c>&lt;path&gt;:&lt;line&gt;</c>; null without it.</summary>
+        private string? _stageLine;
 
         /// <summary>An unknown <c>-HistqScrollPacing</c>: the scroll probe fails with it (exit 1).</summary>
         private string? _pacingError;
@@ -1702,7 +1926,8 @@ namespace Histq.App
                 (find, showHidden, scrollSeconds, drawPacing, rows, load, watch);
         }
 
-        private bool Exits => _load || _rows is not null || _scrollSeconds is not null || _watch;
+        private bool Exits => _load || _rows is not null || _scrollSeconds is not null || _diffScrollSeconds is not null || _watch
+            || _stageFile is not null || _stageLine is not null;
 
         /// <summary>The flags of <paramref name="arguments"/>; null without any. A row count that is not a positive
         /// number reads as 50; a pacing other than draw or rendering fails the scroll probe.</summary>
@@ -1725,8 +1950,12 @@ namespace Histq.App
                 Yes(flags.String(WatchFlag)))
             {
                 _pacingError = pacingError,
+                _openFile = QaFlags.NonEmpty(flags.String(OpenFileFlag)),
+                _diffScrollSeconds = flags.Double(DiffScrollFlag) is > 0 and var diffSeconds ? diffSeconds : null,
+                _stageFile = QaFlags.NonEmpty(flags.String(StageFileFlag)),
+                _stageLine = QaFlags.NonEmpty(flags.String(StageLineFlag)),
             };
-            return find is null && !probes._showHidden && !probes.Exits ? null : probes;
+            return find is null && !probes._showHidden && !probes.Exits && probes._openFile is null ? null : probes;
         }
 
         /// <summary>Runs the flags once <paramref name="ready"/> (never faulting) ends; the load probe watches the graph
@@ -1740,8 +1969,14 @@ namespace Histq.App
                 _pending.Add("rows.json");
             if (_scrollSeconds is not null)
                 _pending.Add("scroll.json");
+            if (_diffScrollSeconds is not null)
+                _pending.Add("diffscroll.json");
             if (_watch)
                 _pending.Add("watch.json");
+            if (_stageFile is not null)
+                _pending.Add("stagefile.json");
+            if (_stageLine is not null)
+                _pending.Add("stageline.json");
             if (Exits)
             {
                 _ = Task.Delay(Watchdog).ContinueWith(
@@ -1815,9 +2050,11 @@ namespace Histq.App
                 RepoLayoutView layout = await CompleteLayoutAsync(windows);
                 if (_showHidden)
                     layout.QaSidebar.QaShowHidden();
-                if (_find is not null)
+                // With an open file the find goes to its diff, once it shows (below).
+                if (_find is not null && _openFile is null)
                     await FindAsync(layout, _find);
-                if (!Exits)
+                // -HistqOpenFile alone (no probe) still opens its file, then the app stays up.
+                if (!Exits && _openFile is null)
                     return;
                 if (_load)
                 {
@@ -1852,8 +2089,30 @@ namespace Histq.App
                     WriteText("scroll.json", json);
                 }
 
+                DiffView? diff = _openFile is { } spec ? await OpenFileAsync(layout, spec) : null;
+                if (_find is not null && diff is not null)
+                    await FindAsync(layout, _find);
+                if (_diffScrollSeconds is { } diffSeconds)
+                {
+                    if (_pacingError is { } pacingError)
+                        throw new ArgumentException(pacingError);
+                    if (diff is null)
+                        throw new ArgumentException($"{DiffScrollFlag} needs {OpenFileFlag} <rev>:<path>");
+                    if (!diff.QaHasLines)
+                        throw new InvalidOperationException($"the open file has no lines to scroll ({diff.QaNotice})");
+                    DiffTableCanvas lines = diff.Lines;
+                    lines.ScrollToFraction(0);
+                    await QaTabProbes.FramesAsync(QuietFrames);
+                    string json = await SpikeHarness.DiffScrollProbeAsync(windows.Windows[0], lines, diffSeconds, _drawPacing);
+                    WriteText("diffscroll.json", json);
+                }
+
                 if (_watch)
                     Write("watch.json", await WatchAsync(layout));
+                if (_stageFile is { } stagePath)
+                    Write("stagefile.json", await StageFileAsync(layout, stagePath));
+                if (_stageLine is { } stageLine)
+                    Write("stageline.json", await StageLineAsync(layout, stageLine));
             }
             catch (Exception error)
             {
@@ -1890,6 +2149,76 @@ namespace Histq.App
             }
 
             throw new TimeoutException($"no repo tab with a complete log was shown within {LoadLimit.TotalMinutes} minutes");
+        }
+
+        /// <summary>
+        /// <c>-HistqOpenFile &lt;rev&gt;:&lt;path&gt;</c>: the commit's row selected as a click selects it, its files read,
+        /// the file opened as a click on its row opens it (the session's open file), then the diff once it shows the
+        /// file's lines (drawn) or its notice. Throws when the commit, the file or the diff does not come.
+        /// </summary>
+        private static async Task<DiffView> OpenFileAsync(RepoLayoutView layout, string spec)
+        {
+            int colon = spec.IndexOf(':', StringComparison.Ordinal);
+            if (colon <= 0 || colon == spec.Length - 1)
+                throw new ArgumentException($"{OpenFileFlag} must be <rev>:<path>, not '{spec}'");
+            string rev = spec[..colon];
+            string path = spec[(colon + 1)..];
+            GraphView graph = layout.QaGraph;
+            GraphData data = graph.Data ?? throw new InvalidOperationException("the graph has no data");
+            string hash = ResolveCommit(data, rev)
+                ?? throw new ArgumentException($"{OpenFileFlag}: '{rev}' is not HEAD, a branch, a tag or a loaded commit");
+            Commit commit = data.Snapshot.Commits[data.Snapshot.CommitIndex[hash]];
+            if (!graph.Select(new GraphItem(GraphItemKind.Commit, hash)))
+                throw new InvalidOperationException($"{OpenFileFlag}: the commit {hash} has no row in the graph");
+            await QaTabProbes.FramesAsync(QuietFrames);
+
+            RepoTabSession session = layout.QaSession;
+            CommitFiles files = await Task.Run(() => session.ReadCommitFilesAsync(
+                hash, commit.Parents.Count > 0 ? commit.Parents[0] : null, null, CancellationToken.None));
+            FileChange file = files.Files.FirstOrDefault(change => string.Equals(change.Path, path, StringComparison.Ordinal))
+                ?? throw new ArgumentException($"{OpenFileFlag}: the commit {hash} did not change '{path}'");
+            session.SelectFile(new FileTarget(hash, file));
+
+            var clock = Stopwatch.StartNew();
+            while (clock.Elapsed < LoadLimit)
+            {
+                if (layout.QaDiff is { } diff && layout.QaDiffOpen && diff.QaShowsContent
+                    && (!diff.QaHasLines || diff.Lines.ViewportHeight > 0))
+                {
+                    return diff;
+                }
+
+                await Task.Delay(50);
+            }
+
+            throw new TimeoutException($"the diff of '{path}' did not show within {LoadLimit.TotalMinutes} minutes");
+        }
+
+        /// <summary>The full hash <paramref name="rev"/> names among the loaded commits: HEAD's, a local branch's, a
+        /// tag's, or the one commit whose hash starts with it (at least 4 characters); null for none.</summary>
+        private static string? ResolveCommit(GraphData data, string rev)
+        {
+            Refs? refs = data.Refs;
+            string? hash;
+            if (rev == "HEAD")
+            {
+                hash = refs?.Head?.Commit ?? data.Snapshot.Status?.Branch.Commit;
+            }
+            else
+            {
+                TagRef? tag = refs?.Tags.FirstOrDefault(t => string.Equals(t.Name, rev, StringComparison.Ordinal));
+                hash = refs?.LocalBranches.FirstOrDefault(b => string.Equals(b.Name, rev, StringComparison.Ordinal))?.Commit
+                    ?? tag?.Commit ?? tag?.Target;
+            }
+
+            if (hash is null && rev.Length >= 4)
+            {
+                List<Commit> matches = [.. data.Snapshot.Commits
+                    .Where(commit => commit.Hash.StartsWith(rev, StringComparison.OrdinalIgnoreCase)).Take(2)];
+                hash = matches.Count == 1 ? matches[0].Hash : null;
+            }
+
+            return hash is not null && data.Snapshot.CommitIndex.ContainsKey(hash) ? hash : null;
         }
 
         /// <summary><c>-HistqFind</c>: the search opens with the query, then its steps run 300 ms apart.</summary>
@@ -2008,6 +2337,175 @@ namespace Histq.App
             return result;
         }
 
+        /// <summary>
+        /// <c>-HistqStageFileProbe &lt;path&gt;</c>: the WIP row selected as a click selects it, then the Unstaged card's
+        /// Stage File on <paramref name="path"/>, timed from the click: the frames until the drawn cards moved the row,
+        /// the write's end, and the refreshed status listing the file staged.
+        /// </summary>
+        private static async Task<StageFileResult> StageFileAsync(RepoLayoutView layout, string path)
+        {
+            GraphView graph = layout.QaGraph;
+            if (!graph.Select(new GraphItem(GraphItemKind.Wip, "wip")))
+                throw new InvalidOperationException($"{StageFileFlag}: the graph has no WIP row (the worktree has no changes)");
+            await QaTabProbes.FramesAsync(QuietFrames);
+            WipPanel wip = layout.QaWip ?? throw new InvalidOperationException($"{StageFileFlag}: the WIP panel did not show");
+            if (!wip.QaUnstagedLists(path))
+                throw new ArgumentException($"{StageFileFlag}: '{path}' is not in the Unstaged card");
+
+            var result = new StageFileResult { Path = path };
+            var moved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            TimeSpan? previous = null;
+            int frames = 0;
+            int? movedFrames = null;
+
+            void OnRendering(object? sender, object e)
+            {
+                if (e is not RenderingEventArgs args || args.RenderingTime == previous)
+                    return;
+                previous = args.RenderingTime;
+                frames++;
+                if (movedFrames is null && wip.QaStagedLists(path) && !wip.QaUnstagedLists(path))
+                {
+                    movedFrames = frames;
+                    moved.TrySetResult();
+                }
+            }
+
+            bool StatusStaged() => graph.Data?.Snapshot.Status?.Entries
+                .Any(entry => string.Equals(entry.Path, path, StringComparison.Ordinal) && entry.IsStaged) == true;
+
+            CompositionTarget.Rendering += OnRendering;
+            var clock = Stopwatch.StartNew();
+            try
+            {
+                Task<bool> write = wip.QaStage(path);
+                result.MovedAtClick = wip.QaStagedLists(path) && !wip.QaUnstagedLists(path);
+                result.WriteSucceeded = await write;
+                result.WriteDoneMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                await Task.WhenAny(moved.Task, Task.Delay(WatchLimit));
+                while (!StatusStaged() && clock.Elapsed < WatchLimit)
+                    await Task.Delay(20);
+                if (StatusStaged())
+                    result.StatusMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            }
+            finally
+            {
+                CompositionTarget.Rendering -= OnRendering;
+            }
+
+            result.RowMovedFrames = movedFrames;
+            result.Ok = result.WriteSucceeded && movedFrames is not null && result.StatusMs is not null;
+            result.MeetsCriteria = result.Ok && movedFrames <= 1;
+            return result;
+        }
+
+        /// <summary>
+        /// <c>-HistqStageLineProbe &lt;path&gt;:&lt;line&gt;</c>: the WIP row selected and the Unstaged card's file opened as
+        /// clicks do, the added line selected as a click selects it, then its hunk's Stage button pressed through the
+        /// button's own call, timed from the press: the write's end, the diff read again after it, and what
+        /// <c>git diff --cached</c> holds for the file afterwards.
+        /// </summary>
+        private static async Task<StageLineResult> StageLineAsync(RepoLayoutView layout, string spec)
+        {
+            int colon = spec.LastIndexOf(':');
+            if (colon <= 0 || !int.TryParse(spec[(colon + 1)..], System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out int line) || line <= 0)
+            {
+                throw new ArgumentException($"{StageLineFlag} must be <path>:<line>, not '{spec}'");
+            }
+
+            string path = spec[..colon];
+            GraphView graph = layout.QaGraph;
+            if (!graph.Select(new GraphItem(GraphItemKind.Wip, "wip")))
+                throw new InvalidOperationException($"{StageLineFlag}: the graph has no WIP row (the worktree has no changes)");
+            await QaTabProbes.FramesAsync(QuietFrames);
+            WipPanel wip = layout.QaWip ?? throw new InvalidOperationException($"{StageLineFlag}: the WIP panel did not show");
+            if (!wip.QaOpenUnstaged(path))
+                throw new ArgumentException($"{StageLineFlag}: '{path}' is not in the Unstaged card");
+
+            DiffView? diff = null;
+            var clock = Stopwatch.StartNew();
+            while (clock.Elapsed < LoadLimit)
+            {
+                if (layout.QaDiff is { } open && layout.QaDiffOpen && open.QaShowsContent
+                    && open.Target is { Wip: DiffSide.Unstaged } target
+                    && string.Equals(target.File.Path, path, StringComparison.Ordinal)
+                    && (!open.QaHasLines || open.Lines.ViewportHeight > 0))
+                {
+                    diff = open;
+                    break;
+                }
+
+                await Task.Delay(50);
+            }
+
+            if (diff is null)
+                throw new TimeoutException($"the unstaged diff of '{path}' did not show within {LoadLimit.TotalMinutes} minutes");
+            if (!diff.QaHasLines)
+                throw new InvalidOperationException($"{StageLineFlag}: the unstaged diff of '{path}' has no lines ({diff.QaNotice})");
+            await QaTabProbes.FramesAsync(QuietFrames);
+            DiffTableCanvas table = diff.Lines;
+            int row = table.QaRowOfAddedLine(line);
+            if (row < 0)
+                throw new ArgumentException($"{StageLineFlag}: new line {line} of '{path}' is not an added line of its unstaged diff");
+            int header = table.QaHunkHeaderOf(row);
+            int index = -1;
+            for (int i = 0; i < table.Actions.Count; i++)
+            {
+                if (table.Actions[i] == PatchBuilder.Action.Stage)
+                    index = i;
+            }
+
+            if (header < 0 || index < 0)
+                throw new InvalidOperationException($"{StageLineFlag}: the diff of '{path}' offers no Stage button");
+
+            var result = new StageLineResult { Path = path, Line = line, Text = table.QaRowText(row) };
+            RepoTabSession session = layout.QaSession;
+            // The diff is read again after a failed write too: the session's failure (its toast) is what says so.
+            void OnWriteFailed(string title, string detail) => result.WriteError ??= title + ": " + detail;
+            session.WriteFailed += OnWriteFailed;
+            try
+            {
+                table.SetRowSelected(row, true, add: false);
+                object? before = diff.QaDetail;
+                clock.Restart();
+                table.InvokeHunkButton(header, index);
+                result.ApplyingAtClick = table.IsApplying;
+                while (diff.QaLineWriteRunning && clock.Elapsed < WatchLimit)
+                    await Task.Delay(5);
+                if (!diff.QaLineWriteRunning)
+                    result.WriteDoneMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                while ((ReferenceEquals(diff.QaDetail, before) || table.IsApplying) && clock.Elapsed < WatchLimit)
+                    await Task.Delay(5);
+                result.DiffReloaded = !ReferenceEquals(diff.QaDetail, before) && !table.IsApplying;
+                if (result.DiffReloaded)
+                {
+                    result.ReloadMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                    result.LineLeftUnstaged = table.QaRowOfAddedLine(line) < 0;
+                }
+            }
+            finally
+            {
+                session.WriteFailed -= OnWriteFailed;
+            }
+
+            if (session.QaGit is not ({ } runner, { } environment))
+                throw new InvalidOperationException("the session has no git runner");
+            string root = session.WorktreeRoot;
+            GitResult cached = await Task.Run(() => runner.RunAsync(
+                ["diff", "--cached", "--no-color", "--no-ext-diff", "-U0", "--", path], root, environment,
+                timeout: WatchLimit));
+            result.CachedChanges = [.. cached.Text.Split('\n')
+                .Where(text => (text.StartsWith('+') && !text.StartsWith("+++", StringComparison.Ordinal))
+                    || (text.StartsWith('-') && !text.StartsWith("---", StringComparison.Ordinal)))
+                .Select(text => text.TrimEnd('\r'))];
+            result.Ok = result.WriteDoneMs is not null && result.WriteError is null && result.DiffReloaded
+                && result.LineLeftUnstaged;
+            result.MeetsCriteria = result.Ok && result.CachedChanges.Count == 1
+                && string.Equals(result.CachedChanges[0], "+" + result.Text, StringComparison.Ordinal);
+            return result;
+        }
+
         private void Write<T>(string name, T result) => WriteText(name, JsonSerializer.Serialize(result, QaFlags.JsonOptions));
 
         private void WriteText(string name, string json)
@@ -2079,6 +2577,34 @@ namespace Histq.App
             public bool Ok { get; set; }
             public int Count { get; set; }
             public List<RowProbe> Rows { get; set; } = [];
+        }
+
+        private sealed class StageFileResult
+        {
+            public bool Ok { get; set; }
+            public string? Path { get; set; }
+            public bool MovedAtClick { get; set; }
+            public int? RowMovedFrames { get; set; }
+            public double? WriteDoneMs { get; set; }
+            public bool WriteSucceeded { get; set; }
+            public double? StatusMs { get; set; }
+            public bool MeetsCriteria { get; set; }
+        }
+
+        private sealed class StageLineResult
+        {
+            public bool Ok { get; set; }
+            public string? Path { get; set; }
+            public int Line { get; set; }
+            public string? Text { get; set; }
+            public bool ApplyingAtClick { get; set; }
+            public double? WriteDoneMs { get; set; }
+            public string? WriteError { get; set; }
+            public bool DiffReloaded { get; set; }
+            public double? ReloadMs { get; set; }
+            public bool LineLeftUnstaged { get; set; }
+            public List<string> CachedChanges { get; set; } = [];
+            public bool MeetsCriteria { get; set; }
         }
 
         private sealed class WatchResult
@@ -2269,7 +2795,13 @@ namespace Histq.App.Shell
             bool visible = mounted.Element.Visibility == Visibility.Visible;
             if (mounted.Element is RepoLayoutView layout)
                 return new QaContentState("repo", visible, layout.QaShowsPlaceholder, layout.QaLoadFailed);
-            return new QaContentState(mounted.Kind == ContentKind.Missing ? "missing" : "welcome", visible, false, false);
+            string kind = mounted.Kind switch
+            {
+                ContentKind.Missing => "missing",
+                ContentKind.Checking => "checking",
+                _ => "welcome",
+            };
+            return new QaContentState(kind, visible, false, false);
         }
     }
 }
@@ -2313,8 +2845,11 @@ namespace Histq.App.Repo
         /// <summary>The graph (<see cref="QaRowClickProbe"/>).</summary>
         internal GraphView QaGraph => _graph;
 
-        /// <summary>The detail's summary (<see cref="QaRowClickProbe"/>).</summary>
-        internal CommitSummaryView QaSummary => _summary;
+        /// <summary>The detail's info card (<see cref="QaRowClickProbe"/>).</summary>
+        internal CommitSummaryView QaSummary => _detail.Summary;
+
+        /// <summary>The detail panel (<see cref="QaRowClickProbe"/>' files card).</summary>
+        internal CommitDetailPanel QaDetail => _detail;
 
         /// <summary>The sidebar (<see cref="QaRowClickProbe"/>).</summary>
         internal SidebarView QaSidebar => _sidebar;
@@ -2323,13 +2858,24 @@ namespace Histq.App.Repo
         /// -1 for none.</summary>
         internal long QaTargetRow(SidebarRow row) => Resolve(row.Targets) is { } item ? _graph.RowOf(item) : -1;
 
-        /// <summary>The graph search (<see cref="QaRepoProbes"/>).</summary>
-        internal GraphSearchBar QaSearch => _search;
+        /// <summary>The search bar Ctrl+F opens now (<see cref="QaRepoProbes"/>): the open diff's find in file, else the
+        /// graph search.</summary>
+        internal GraphSearchBar QaSearch => IsDiffOpen ? _diff!.FindBar : _search;
 
         /// <summary>The tab's session and folder (<see cref="QaRepoProbes"/>' watch probe).</summary>
         internal RepoTabSession QaSession => _session;
 
         internal string QaPath => _path;
+
+        /// <summary>The open file's diff (made at the first open; <see cref="QaRowClickProbe"/>' files mode,
+        /// <see cref="QaRepoProbes"/>' open file).</summary>
+        internal DiffView? QaDiff => _diff;
+
+        /// <summary>A diff shows in the graph's place.</summary>
+        internal bool QaDiffOpen => IsDiffOpen;
+
+        /// <summary>The WIP row's panel (made at the first WIP selection; <see cref="QaRepoProbes"/>' stage file).</summary>
+        internal WipPanel? QaWip => _wipDetail;
     }
 
     /// <summary>What the watch probe reads of a session (<see cref="QaRepoProbes"/>).</summary>
@@ -2351,9 +2897,38 @@ namespace Histq.App.Repo
     }
 }
 
+namespace Histq.App.Detail
+{
+    /// <summary>What the stage file probe reads and drives of the WIP panel (<see cref="QaRepoProbes"/>).</summary>
+    public sealed partial class WipPanel
+    {
+        /// <summary>The Unstaged card as drawn lists <paramref name="path"/>.</summary>
+        internal bool QaUnstagedLists(string path) =>
+            _unstagedFiles.Any(file => string.Equals(file.Path, path, StringComparison.Ordinal));
+
+        /// <summary>The Staged card as drawn lists <paramref name="path"/>.</summary>
+        internal bool QaStagedLists(string path) =>
+            _stagedFiles.Any(file => string.Equals(file.Path, path, StringComparison.Ordinal));
+
+        /// <summary>The Stage File button of the Unstaged card's <paramref name="path"/>: the same call its click makes.</summary>
+        internal Task<bool> QaStage(string path) =>
+            Stage([.. _unstagedFiles.Where(file => string.Equals(file.Path, path, StringComparison.Ordinal))]);
+
+        /// <summary>A click on the Unstaged card's <paramref name="path"/> row: its unstaged diff opens (the same call
+        /// the row's click makes); false when the card does not list it.</summary>
+        internal bool QaOpenUnstaged(string path)
+        {
+            if (_unstagedFiles.FirstOrDefault(file => string.Equals(file.Path, path, StringComparison.Ordinal)) is not { } file)
+                return false;
+            _session.SelectFile(Target(file, staged: false));
+            return true;
+        }
+    }
+}
+
 namespace Histq.App.Graph
 {
-    /// <summary>What the repo probes drive of the graph search (<see cref="QaRepoProbes"/>).</summary>
+    /// <summary>What the repo probes drive of a search bar, the graph's or the open diff's (<see cref="QaRepoProbes"/>).</summary>
     public sealed partial class GraphSearchBar
     {
         /// <summary>Opens the search as Ctrl+F does, with <paramref name="query"/> typed in its field.</summary>
@@ -2393,7 +2968,8 @@ namespace Histq.App.Sidebar
         /// <summary>The refs came (the Local, Remote and Tags cards have rows).</summary>
         internal bool QaHasRefs => _refs is not null;
 
-        /// <summary>The Local, Remote and Tags cards' rows, in that order (all of them, not through a filter).</summary>
+        /// <summary>The Local, Remote and Tags cards' ref rows, in that order (all of them, not through a filter; never a
+        /// folder row, which only the shown lists hold).</summary>
         internal IEnumerable<SidebarRow> QaRefRows() =>
             new[] { _local, _remote, _tags }.SelectMany(card => card.Rows ?? []);
 
@@ -2411,8 +2987,8 @@ namespace Histq.App.Sidebar
             return null;
         }
 
-        /// <summary>Shows <paramref name="row"/>'s tab, opens its card and closes its filter, so the row is listed as a
-        /// pointer would click it; true when anything changed.</summary>
+        /// <summary>Shows <paramref name="row"/>'s tab, opens its card, closes its filter and opens the folders it sits in,
+        /// so the row is listed as a pointer would click it; true when anything changed.</summary>
         internal bool QaPrepare(SidebarRow row)
         {
             Card card = row.Kind switch
@@ -2443,8 +3019,129 @@ namespace Histq.App.Sidebar
                 changed = true;
             }
 
+            if (row.TreeName is { } treeName)
+            {
+                string prefix = row.Kind switch
+                {
+                    SidebarRowKind.Local => "refs/heads/",
+                    SidebarRowKind.Tag => "refs/tags/",
+                    _ => "refs/remotes/" + row.Group + "/",
+                };
+                bool opened = false;
+                foreach (RefTreeRow<string>.Folder folder in RefTree.Rows([treeName], name => name).OfType<RefTreeRow<string>.Folder>())
+                    opened |= _collapsedFolders.Remove(prefix + folder.Id);
+                if (opened)
+                {
+                    ApplyFilter(card);
+                    changed = true;
+                }
+            }
+
             return changed;
         }
+    }
+}
+
+namespace Histq.App.Detail
+{
+    /// <summary>What the row click probe reads of the detail panel (<see cref="QaRowClickProbe"/>' filesMs).</summary>
+    internal sealed partial class CommitDetailPanel
+    {
+        /// <summary>The selected row has a Files card (a commit or a stash).</summary>
+        internal bool QaFilesExpected => _filesCard.Visibility == Visibility.Visible;
+
+        /// <summary>The Files card shows the files, that there are none, or why they could not be read (not its
+        /// placeholder).</summary>
+        internal bool QaShowsFiles => _files.Filled;
+
+        /// <summary>The Files card (<see cref="QaRowClickProbe"/>' files mode).</summary>
+        internal FilesCard QaFilesCard => _files;
+    }
+
+    /// <summary>What the row click probe's files mode reads of a files card.</summary>
+    internal sealed partial class FilesCard
+    {
+        internal FileListView QaList => _list;
+    }
+
+    /// <summary>What the row click probe's files mode reads and drives of a file list.</summary>
+    internal sealed partial class FileListView
+    {
+        /// <summary>The file rows shown (never a folder row), in order.</summary>
+        internal IEnumerable<FileListRow> QaFileRows() => _rows.Where(row => row.File is not null);
+
+        /// <summary>A click on <paramref name="row"/> as the list's ItemClick handles it: the row selected, then
+        /// <see cref="FileClicked"/>.</summary>
+        internal void QaClick(FileListRow row)
+        {
+            _selectedPath = row.Path;
+            SyncSelection();
+            FileClicked?.Invoke(row.File!);
+        }
+
+        /// <summary>The list shows <paramref name="row"/> selected.</summary>
+        internal bool QaShowsSelected(FileListRow row) => ReferenceEquals(_list.SelectedItem, row);
+    }
+}
+
+namespace Histq.App.Diff
+{
+    /// <summary>What the probes read of the open file's diff (<see cref="QaRowClickProbe"/>, <see cref="QaRepoProbes"/>).</summary>
+    public sealed partial class DiffView
+    {
+        /// <summary>The lines' skeleton is up.</summary>
+        internal bool QaShowsPlaceholder => Placeholder.Visibility == Visibility.Visible;
+
+        /// <summary>The file's lines (rows to draw), its image's versions or its notice show, not the skeleton.</summary>
+        internal bool QaShowsContent =>
+            Placeholder.Visibility != Visibility.Visible
+            && (NoticePanel.Visibility == Visibility.Visible || Images.Visibility == Visibility.Visible
+                || Table.RowCount > 0);
+
+        /// <summary>The loaded diff has lines.</summary>
+        internal bool QaHasLines => _detail is { Content: FileDiffContent.Sections };
+
+        /// <summary>The notice shown instead of lines; null for none.</summary>
+        internal string? QaNotice => NoticePanel.Visibility == Visibility.Visible ? NoticeText.Text : null;
+
+        /// <summary>The diff shown (a new one after each read); null for none.</summary>
+        internal object? QaDetail => _detail;
+
+        /// <summary>A hunk or line write runs (from the button's press to the write's end).</summary>
+        internal bool QaLineWriteRunning => _lineWrite;
+    }
+
+    /// <summary>What the stage line probe reads of the open file's lines (<see cref="QaRepoProbes"/>).</summary>
+    public sealed partial class DiffTableCanvas
+    {
+        /// <summary>The row of the added line whose new-file number is <paramref name="newLine"/> (a Split pair's new
+        /// side); -1 for none.</summary>
+        internal int QaRowOfAddedLine(int newLine)
+        {
+            for (int r = 0; r < _rows.Count; r++)
+            {
+                if ((_rows[r].Single ?? _rows[r].New) is { Kind: DiffRowKind.Added } row && row.NewLine == newLine)
+                    return r;
+            }
+
+            return -1;
+        }
+
+        /// <summary>The hunk header row above <paramref name="row"/>; -1 for none.</summary>
+        internal int QaHunkHeaderOf(int row)
+        {
+            for (int r = Math.Min(row, _rows.Count - 1); r >= 0; r--)
+            {
+                if (_rows[r].HunkHeader is not null)
+                    return r;
+            }
+
+            return -1;
+        }
+
+        /// <summary>The text of <paramref name="row"/>'s line (a Split pair's new side), raw; null for none.</summary>
+        internal string? QaRowText(int row) =>
+            row >= 0 && row < _rows.Count ? (_rows[row].Single ?? _rows[row].New)?.Text : null;
     }
 }
 #endif

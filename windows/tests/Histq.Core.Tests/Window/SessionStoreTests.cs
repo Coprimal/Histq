@@ -4,8 +4,8 @@
 // HISTQ_WRITE_FIXTURES=1 the test writes it with the store's writer first; it always reads it back and checks it against
 // the writer, so a stale file fails. Its tab paths are C:/HistqQA/fx/tabs/<name> and every id is fixed (the format has
 // no date). Also: the 1 s debounce on a manual clock, the save on quit, the workspace writes, null elements refused,
-// the repository checks for received and own paths, workspace layout keys, the .histqws size cap, preferences and
-// recent lists.
+// a UNC or device tab never probed at launch, the repository checks for received and own paths, workspace layout keys,
+// the .histqws size cap, preferences and recent lists.
 using System.Text;
 using System.Text.Json;
 
@@ -174,6 +174,44 @@ public sealed class SessionStoreTests
     }
 
     [Fact]
+    public async Task WorkspaceBuildsRunOnTheWriterChainAndAThrowingOneIsReported()
+    {
+        using var folder = new TempFolder();
+        var clock = new ManualClock();
+        var store = new SessionStore(folder.Path("session.json"), clock.Delay);
+        var results = new List<(string Key, Exception? Error)>();
+        store.WriteResult = (key, error) => results.Add((key, error));
+        var team = WorkspaceFile.IdentityKey(folder.Path("team.histqws"));
+        var broken = WorkspaceFile.IdentityKey(folder.Path("broken.histqws"));
+        using var captured = new ManualResetEventSlim();
+        bool builtAfterCapture = false;
+        store.Start(() => new SessionStore.Snapshot(
+            PlainSession("C:/r/a"),
+            new Dictionary<string, (Func<WorkspaceFile>, bool)>
+            {
+                [team] = (() =>
+                {
+                    // Run inside capture, this would wait out the timeout: capture has not returned yet.
+                    builtAfterCapture = captured.Wait(TimeSpan.FromSeconds(5));
+                    return Workspace("a");
+                }, false),
+                [broken] = (() => throw new InvalidOperationException("build failed"), false),
+            }));
+
+        store.Schedule();
+        clock.Advance(SessionStore.Debounce);
+        captured.Set();
+        await store.Writes;
+
+        Assert.True(builtAfterCapture);
+        Assert.Equal(Workspace("a"), WorkspaceFile.Read(team).File);
+        Assert.False(File.Exists(broken));
+        Assert.True(File.Exists(store.SessionFile));
+        Assert.Null(Assert.Single(results, result => result.Key == team).Error);
+        Assert.IsType<InvalidOperationException>(Assert.Single(results, result => result.Key == broken).Error);
+    }
+
+    [Fact]
     public async Task UnchangedWorkspaceAfterFailedWriteReportsSuccess()
     {
         using var folder = new TempFolder();
@@ -301,6 +339,30 @@ public sealed class SessionStoreTests
         Assert.Equal(["C:/r/gone"], loaded?.Missing);
     }
 
+    // Security (Windows rules): a UNC or device tab in session.json is never probed at launch, so a share that does not
+    // answer cannot hold it up; it comes back missing, and the local tabs are checked as before.
+    [Fact]
+    public void LoadNeverProbesUncOrDeviceTabs()
+    {
+        using var folder = new TempFolder();
+        var file = folder.Path("session.json");
+        SessionStore.WriteSession(
+            PlainSession(@"C:\r\here", @"\\server\share\repo", "//server/share/other", @"\\?\C:\r\device"), file);
+        var probed = new List<string>();
+
+        var loaded = SessionStore.Load(
+            file,
+            path =>
+            {
+                probed.Add(path);
+                return true;
+            },
+            PathFlavor.Windows);
+
+        Assert.Equal([@"C:\r\here"], probed);
+        Assert.True(loaded?.Missing.SetEquals([@"\\server\share\repo", "//server/share/other", @"\\?\C:\r\device"]));
+    }
+
     // Repository checks: a received file's paths never reach a share; the user's own paths do.
 
     [Theory]
@@ -327,6 +389,8 @@ public sealed class SessionStoreTests
     [InlineData("/a/b")]
     [InlineData(@"C:a\b")]
     [InlineData("repo")]
+    [InlineData(@"\??\C:\a\b")]
+    [InlineData(@"\??\UNC\server\share\repo")]
     public void RelativePathIsNeverARepositoryAndNeverProbed(string path)
     {
         var probed = new List<string>();

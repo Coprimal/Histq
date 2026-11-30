@@ -5,7 +5,9 @@
 // repository or the current directory is never run. On the Mac /usr/bin/git is only a shim: without the Command Line
 // Tools it pops the installer, so it is never run before `xcode-select -p` succeeds; then the real binary in the
 // developer folder it names runs instead. Git older than 2.36 is rejected: GIT_CONFIG_COUNT needs 2.31,
-// `worktree list --porcelain -z` and a boolean core.fsmonitor need 2.36.
+// `worktree list --porcelain -z` and a boolean core.fsmonitor need 2.36. Unlike the Mac, a searched git that cannot be
+// used (too old, no version, does not start) moves the search on to the next folder, and a UNC or device path is never
+// run (Windows would connect to its server).
 using System.Globalization;
 using System.Text;
 using IOPath = System.IO.Path;
@@ -123,7 +125,10 @@ public sealed class GitExecutableError : Exception, IEquatable<GitExecutableErro
     /// <summary>The version that is too old (<see cref="GitExecutableErrorKind.TooOld"/>).</summary>
     public GitVersion? Version { get; }
 
-    /// <summary>The trimmed <c>git --version</c> output (<see cref="GitExecutableErrorKind.UnrecognizedVersion"/>).</summary>
+    /// <summary>
+    /// The trimmed <c>git --version</c> output, sanitized and cut for display
+    /// (<see cref="GitExecutableErrorKind.UnrecognizedVersion"/>).
+    /// </summary>
     public string? Output { get; }
 
     public static GitExecutableError CommandLineToolsMissing() =>
@@ -138,8 +143,19 @@ public sealed class GitExecutableError : Exception, IEquatable<GitExecutableErro
         new(GitExecutableErrorKind.TooOld,
             $"Git {version} is too old: Histq needs {GitExecutable.MinimumVersion} or later.", version: version);
 
-    public static GitExecutableError UnrecognizedVersion(string output) =>
-        new(GitExecutableErrorKind.UnrecognizedVersion, $"Unrecognized git version: {output}", output: output);
+    /// <summary>
+    /// <paramref name="output"/> comes from whatever binary ran, so it is kept sanitized and cut to
+    /// <see cref="MaxOutputLength"/> text elements (<see cref="DisplayText.Sanitize"/>): the message and
+    /// <see cref="Output"/> reach the UI, logs and prompts as they are.
+    /// </summary>
+    public static GitExecutableError UnrecognizedVersion(string output)
+    {
+        var shown = DisplayText.Sanitize(output.Trim(), MaxOutputLength);
+        return new(GitExecutableErrorKind.UnrecognizedVersion, $"Unrecognized git version: {shown}", output: shown);
+    }
+
+    /// <summary>The most text elements of <c>git --version</c> output an <see cref="GitExecutableErrorKind.UnrecognizedVersion"/> keeps.</summary>
+    public const int MaxOutputLength = 200;
 
     public bool Equals(GitExecutableError? other) =>
         other is not null && Kind == other.Kind && Version == other.Version
@@ -218,13 +234,16 @@ public sealed record GitExecutable(string ExecutablePath, GitVersion Version)
     }
 
     /// <summary>
-    /// <paramref name="overridePath"/> (a path from Settings, <c>~</c> allowed) when set, else the first executable
-    /// git in <paramref name="directories"/> (<see cref="DefaultDirectories"/> by default; folders that are not fully
-    /// qualified are skipped). An override that is not an absolute path to an executable throws instead of falling
-    /// back, so Settings can show the problem. On the Mac a /usr/bin/git found while the Command Line Tools are
-    /// missing is skipped; if nothing else is found the error is
-    /// <see cref="GitExecutableErrorKind.CommandLineToolsMissing"/>. <paramref name="isExecutable"/> replaces the file
-    /// check (tests). It takes one <c>git --version</c> (and <c>xcode-select -p</c> for the Mac's /usr/bin/git).
+    /// <paramref name="overridePath"/> (a path from Settings, <c>~</c> allowed) when set, else the first usable git in
+    /// <paramref name="directories"/> (<see cref="DefaultDirectories"/> by default; folders that are not fully
+    /// qualified are skipped). An override that is not an absolute path to an executable, or is a UNC or device path
+    /// (refused before anything touches it, as the App's gitPath check does), throws instead of falling back, so
+    /// Settings can show the problem. A searched git that cannot be used (it does not start, is too old or prints no
+    /// version) is skipped for the next one; when none is usable the first such error is thrown. On the Mac a
+    /// /usr/bin/git found while the Command Line Tools are missing is skipped too; if nothing else is found the error
+    /// is <see cref="GitExecutableErrorKind.CommandLineToolsMissing"/>. <paramref name="isExecutable"/> replaces the
+    /// file check (tests). It takes one <c>git --version</c> per candidate tried (and <c>xcode-select -p</c> for the
+    /// Mac's /usr/bin/git).
     /// </summary>
     public static async Task<GitExecutable> ResolveAsync(
         string? overridePath = null, IReadOnlyList<string>? directories = null, Func<string, bool>? isExecutable = null,
@@ -234,7 +253,11 @@ public sealed record GitExecutable(string ExecutablePath, GitVersion Version)
         var trimmed = overridePath?.Trim();
         if (!string.IsNullOrEmpty(trimmed))
         {
+            // Before the file check: even that reaches the server a UNC path names.
+            RefuseUncOrDevice(trimmed);
             var path = ExpandTilde(trimmed);
+            // Again after `~`: a home folder can be on a share.
+            RefuseUncOrDevice(path);
             if (!IOPath.IsPathFullyQualified(path) || !isExecutable(path))
             {
                 throw GitExecutableError.NotExecutable(path);
@@ -244,6 +267,7 @@ public sealed record GitExecutable(string ExecutablePath, GitVersion Version)
         }
 
         var toolsMissing = false;
+        GitExecutableError? firstUnusable = null;
         foreach (var candidate in Candidates(directories ?? DefaultDirectories(), isExecutable))
         {
             try
@@ -254,21 +278,29 @@ public sealed record GitExecutable(string ExecutablePath, GitVersion Version)
             {
                 toolsMissing = true;
             }
+            catch (GitExecutableError error)
+            {
+                // An unusable git early in PATH (a stub, an old copy) must not hide a good one after it.
+                firstUnusable ??= error;
+            }
         }
 
-        throw toolsMissing ? GitExecutableError.CommandLineToolsMissing() : GitExecutableError.NotFound();
+        throw firstUnusable
+              ?? (toolsMissing ? GitExecutableError.CommandLineToolsMissing() : GitExecutableError.NotFound());
     }
 
     /// <summary>
     /// The absolute paths <see cref="ResolveAsync"/> tries, in order: <see cref="FileName"/> in each fully qualified
-    /// folder of <paramref name="directories"/> (each folder once) for which <paramref name="isExecutable"/> holds.
+    /// folder of <paramref name="directories"/> (each folder once) for which <paramref name="isExecutable"/> holds. A UNC
+    /// or device folder is skipped unchecked: even the file check would reach its server.
     /// </summary>
     internal static IEnumerable<string> Candidates(IReadOnlyList<string> directories, Func<string, bool> isExecutable)
     {
         var seen = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (var directory in directories)
         {
-            if (!IOPath.IsPathFullyQualified(directory) || !seen.Add(directory))
+            if (!IOPath.IsPathFullyQualified(directory) || PathFlavor.Host.IsUncOrDevice(directory)
+                || !seen.Add(directory))
             {
                 continue;
             }
@@ -282,12 +314,14 @@ public sealed record GitExecutable(string ExecutablePath, GitVersion Version)
     }
 
     /// <summary>
-    /// Checks the git at <paramref name="path"/>: on the Mac the Command Line Tools first when it is /usr/bin/git
-    /// (links resolved), which is then replaced by the git of the developer folder <c>xcode-select -p</c> names when
-    /// there is one; then <c>git --version</c> against <see cref="MinimumVersion"/>.
+    /// Checks the git at <paramref name="path"/>: a UNC or device path is refused first (<see
+    /// cref="GitExecutableErrorKind.NotExecutable"/>, nothing probed or started); on the Mac the Command Line Tools
+    /// when it is /usr/bin/git (links resolved), which is then replaced by the git of the developer folder
+    /// <c>xcode-select -p</c> names when there is one; then <c>git --version</c> against <see cref="MinimumVersion"/>.
     /// </summary>
     public static async Task<GitExecutable> ValidateAsync(string path, CancellationToken ct = default)
     {
+        RefuseUncOrDevice(path.Trim());
         if (OperatingSystem.IsMacOS() && string.Equals(ResolveLinks(path), AppleGitPath, StringComparison.Ordinal))
         {
             var developer = await DeveloperDirectoryAsync(ct).ConfigureAwait(false)
@@ -305,7 +339,7 @@ public sealed record GitExecutable(string ExecutablePath, GitVersion Version)
         var output = Encoding.UTF8.GetString(outcome.Stdout);
         if (outcome.TimedOut || outcome.ExitCode != 0 || GitVersion.Parse(output) is not GitVersion version)
         {
-            throw GitExecutableError.UnrecognizedVersion(output.Trim());
+            throw GitExecutableError.UnrecognizedVersion(output);
         }
 
         if (version < MinimumVersion)
@@ -314,6 +348,19 @@ public sealed record GitExecutable(string ExecutablePath, GitVersion Version)
         }
 
         return new GitExecutable(path, version);
+    }
+
+    /// <summary>
+    /// Throws <see cref="GitExecutableErrorKind.NotExecutable"/> for a UNC or device path
+    /// (<c>\\server\share\git.exe</c>, <c>\\?\...</c>): running it, or even checking it on disk, would reach that
+    /// server. The same rule and error as the App's gitPath check (GitWarmup.IsRefusedOverride).
+    /// </summary>
+    private static void RefuseUncOrDevice(string trimmed)
+    {
+        if (PathFlavor.Host.IsUncOrDevice(trimmed))
+        {
+            throw GitExecutableError.NotExecutable(trimmed);
+        }
     }
 
     /// <summary>

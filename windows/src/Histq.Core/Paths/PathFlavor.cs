@@ -35,10 +35,12 @@ public static class PathFlavorRules
 
         /// <summary>
         /// Whether <paramref name="path"/> is a Windows UNC or device path: it starts with two separators of either kind
-        /// (<c>\\server\share</c>, <c>//server/share</c>, <c>\\?\C:\x</c>, <c>\\.\pipe\x</c>). Never on POSIX.
+        /// (<c>\\server\share</c>, <c>//server/share</c>, <c>\\?\C:\x</c>, <c>\\.\pipe\x</c>), or is an NT path
+        /// (<c>\??\UNC\server\share</c>, <c>\??\C:\x</c>), which Windows also takes as a device path. Never on POSIX.
         /// </summary>
         public bool IsUncOrDevice(string path) =>
-            flavor == PathFlavor.Windows && path.Length >= 2 && IsSeparator(flavor, path[0]) && IsSeparator(flavor, path[1]);
+            flavor == PathFlavor.Windows && path.Length >= 2 && IsSeparator(flavor, path[0])
+            && (IsSeparator(flavor, path[1]) || path.StartsWith(@"\??\", StringComparison.Ordinal));
 
         /// <summary>Whether <paramref name="path"/> is absolute: <c>/x</c> on POSIX; <c>C:\x</c>, <c>C:/x</c>, or a UNC or
         /// device path on Windows.</summary>
@@ -156,7 +158,9 @@ public static class PathFlavorRules
             return (path.StartsWith('/') ? "/" : "", parts);
         }
 
-        if (flavor.IsUncOrDevice(path))
+        // Two leading separators only: an NT path (`\??\C:\x`) counts as UNC or device but has no root, so it stays
+        // relative and is never taken (or rewritten) as an absolute path.
+        if (path.Length >= 2 && IsSeparator(flavor, path[0]) && IsSeparator(flavor, path[1]))
         {
             // `\\server\share\` or `\\?\C:\`: the two components after the leading separators are the root.
             var all = path.Split(separators, StringSplitOptions.RemoveEmptyEntries).ToList();

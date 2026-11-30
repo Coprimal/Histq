@@ -135,7 +135,9 @@ public sealed record WorkspaceFile
 
     /// <summary>
     /// The one key of a workspace file (an absolute path): its real path when it exists, else the real path of its
-    /// folder plus its name, so a symlink and the file before and after it is created share one key.
+    /// folder plus its name, so a symlink and the file before and after it is created share one key. On Windows a real
+    /// path has the case of each name on disk, so <c>C:\Repo\team.histqws</c> and <c>C:\repo\team.histqws</c> share
+    /// one key too (as realpath(3) gives on the Mac).
     /// </summary>
     public static string IdentityKey(string path)
     {
@@ -144,11 +146,12 @@ public sealed record WorkspaceFile
         var standardized = flavor.Standardized(path);
         if (disk.RealPath(standardized) is { } real)
         {
-            return real;
+            return WorkspaceDisk.OnDiskCase(real);
         }
 
         var folder = flavor.Parent(standardized);
-        return flavor.Resolve(disk.RealPath(folder) ?? folder, flavor.LastComponent(standardized));
+        var realFolder = disk.RealPath(folder) is { } existing ? WorkspaceDisk.OnDiskCase(existing) : folder;
+        return flavor.Resolve(realFolder, flavor.LastComponent(standardized));
     }
 
     // Reading.
@@ -158,9 +161,14 @@ public sealed record WorkspaceFile
     /// opens read-only.</param>
     public sealed record ReadResult(WorkspaceFile File, bool IsLossless);
 
-    /// <summary>Reads the file at <paramref name="path"/> (see <see cref="Decode"/>); a read failure throws its IO error.
-    /// Uncapped, so tests only: the app reads through <see cref="WorkspaceDocument.Open"/> (8 MB cap).</summary>
-    internal static ReadResult Read(string path) => Decode(File.ReadAllBytes(path));
+    /// <summary>Reads the file at <paramref name="path"/> (see <see cref="Decode"/>) with the cap of
+    /// <see cref="WorkspaceDocument.Open"/>: throws <see cref="WorkspaceTooLargeException"/> past
+    /// <see cref="WorkspaceDocument.MaxFileSize"/> bytes, and a read failure its IO error.</summary>
+    internal static ReadResult Read(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return Decode(WorkspaceDocument.ReadCapped(stream));
+    }
 
     /// <summary>
     /// Decodes a workspace. Throws <see cref="WorkspaceFileError"/> of kind
@@ -672,8 +680,32 @@ public sealed record WorkspaceDisk(Func<string, string?> RealPath, Func<string, 
 
     public static WorkspaceDisk None { get; } = new(_ => null, _ => null);
 
+    /// <summary>
+    /// The target a <see cref="LinkTarget"/> gives for a link it will not resolve (a Windows link to a share, a device,
+    /// another volume, or one it cannot read): a device path, so every UNC and device check refuses it.
+    /// </summary>
+    public const string RefusedLink = @"\\?\refused-link";
+
+    /// <summary>
+    /// On Windows, reads the raw reparse data of a path that is a reparse point, without following it
+    /// (FSCTL_GET_REPARSE_POINT; Histq.Platform's <c>ReparsePoint.Read</c>, set by the app at launch); null when it
+    /// cannot be read. Unset, every reparse point is refused.
+    /// </summary>
+    public static Func<string, byte[]?>? WindowsReparseReader { get; set; }
+
+    /// <summary>
+    /// The target of the link <paramref name="path"/> as stored (null when it is not a link). On Windows the reparse
+    /// point is read and parsed (<see cref="ReparseData.Target"/>), never <see cref="FileSystemInfo.LinkTarget"/>, whose
+    /// string loses what tells a local link from one to a share; a link it will not resolve gives
+    /// <see cref="RefusedLink"/>.
+    /// </summary>
     private static string? HostLinkTarget(string path)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            return WindowsLinkTarget(path);
+        }
+
         try
         {
             return new FileInfo(path).LinkTarget;
@@ -684,26 +716,87 @@ public sealed record WorkspaceDisk(Func<string, string?> RealPath, Func<string, 
         }
     }
 
-    /// <summary>Resolves the links of <paramref name="path"/> component by component, as realpath(3); at most 40 links.</summary>
-    private static string? HostRealPath(string path)
+    /// <summary>Windows: no link when the entry is not a reparse point (its attributes, read without following it) or
+    /// is not there; else the parsed reparse data, or <see cref="RefusedLink"/> when it cannot be read.</summary>
+    private static string? WindowsLinkTarget(string path)
     {
-        var flavor = PathFlavor.Host;
-        var pending = flavor.Standardized(path);
-        if (!Path.Exists(pending))
+        FileAttributes attributes;
+        try
+        {
+            attributes = File.GetAttributes(path);
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException or ArgumentException)
+        {
+            return null;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return RefusedLink;
+        }
+
+        if (!attributes.HasFlag(FileAttributes.ReparsePoint))
         {
             return null;
         }
 
+        return WindowsReparseReader?.Invoke(path) is { } data ? ReparseData.Target(data) : RefusedLink;
+    }
+
+    /// <summary>
+    /// The real path of <paramref name="path"/> (<see cref="ResolveLinks"/>), null when it does not exist. A UNC or
+    /// device path, and a path whose links lead to one, is null before any call that could reach it: the existence
+    /// check runs last, on the resolved local path.
+    /// </summary>
+    private static string? HostRealPath(string path)
+    {
+        var flavor = PathFlavor.Host;
+        if (flavor.IsUncOrDevice(path))
+        {
+            return null;
+        }
+
+        return ResolveLinks(path, flavor, HostLinkTarget) is { } real && Path.Exists(real) ? real : null;
+    }
+
+    /// <summary>
+    /// Resolves the links of <paramref name="path"/> component by component, as realpath(3), without following any:
+    /// each component's own target is read with <paramref name="linkTarget"/> (no follow; null when it is not a link)
+    /// and put in its place, at most 40 links. Null for a UNC or device path, when a link leads to one (refused before
+    /// anything under it is touched) or there are too many links. Never checks that the result exists. With
+    /// <paramref name="isLocalRoot"/> (received paths on Windows: <see cref="HostIsLocalRoot"/>), a root it refuses (a
+    /// mapped network drive), the path's own or one a link leads to, is refused too.
+    /// </summary>
+    internal static string? ResolveLinks(
+        string path, PathFlavor flavor, Func<string, string?> linkTarget, Func<string, bool>? isLocalRoot = null)
+    {
+        if (flavor.IsUncOrDevice(path))
+        {
+            return null;
+        }
+
+        var pending = flavor.Standardized(path);
         for (var hops = 0; hops <= 40; hops++)
         {
             var (root, parts) = flavor.RootAndParts(pending);
+            if (isLocalRoot is not null && root.Length > 0 && !isLocalRoot(root))
+            {
+                return null;
+            }
+
             var current = root;
             string? relinked = null;
             for (var index = 0; index < parts.Count && relinked is null; index++)
             {
                 current = flavor.Resolve(current, parts[index]);
-                if (HostLinkTarget(current) is { } target)
+                if (linkTarget(current) is { } target)
                 {
+                    // An NT form (\??\UNC\server\share, \??\C:\x) names a device or a share as well, and so does
+                    // one whose \??\ prefix was stripped (UNC\server\share, GLOBALROOT\Device\...): never relative.
+                    if (flavor.IsUncOrDevice(target) || (flavor == PathFlavor.Windows && IsStrippedNtTarget(target)))
+                    {
+                        return null;
+                    }
+
                     var rest = string.Join('/', parts.Skip(index + 1));
                     relinked = flavor.Resolve(flavor.Resolve(flavor.Parent(current), target), rest);
                     if (flavor.IsUncOrDevice(relinked))
@@ -722,6 +815,58 @@ public sealed record WorkspaceDisk(Func<string, string?> RealPath, Func<string, 
         }
 
         return null;
+    }
+
+    /// <summary>Whether the drive <paramref name="root"/> (<c>C:\</c>) is a local volume: fixed, removable, RAM or CD
+    /// (<see cref="ReadEnvironmentCache.IsLocal"/>); a mapped network drive is not. Asks Windows for the drive's type
+    /// only, which never reaches the share.</summary>
+    internal static bool HostIsLocalRoot(string root) => ReadEnvironmentCache.IsLocal(root);
+
+    /// <summary>A link target that is an NT path without its <c>\??\</c> prefix: <c>UNC\...</c> or
+    /// <c>GLOBALROOT\...</c>, any case, either separator.</summary>
+    private static bool IsStrippedNtTarget(string target) =>
+        new[] { "UNC", "GLOBALROOT" }.Any(prefix =>
+            target.Length > prefix.Length && target.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            && target[prefix.Length] is '\\' or '/');
+
+    /// <summary>
+    /// On Windows, <paramref name="real"/> (a real path: no link in it) with each name in its case on disk, read from
+    /// its folder's listing; a name that cannot be read stays as written. Unchanged elsewhere, where names are
+    /// case-sensitive, and for a UNC or device path, which is never listed.
+    /// </summary>
+    internal static string OnDiskCase(string real)
+    {
+        var flavor = PathFlavor.Host;
+        if (flavor != PathFlavor.Windows || flavor.IsUncOrDevice(real))
+        {
+            return real;
+        }
+
+        var options = new EnumerationOptions
+        {
+            MatchCasing = MatchCasing.CaseInsensitive,
+            AttributesToSkip = 0,
+            IgnoreInaccessible = true,
+        };
+        var (root, parts) = flavor.RootAndParts(real);
+        var current = root;
+        foreach (var part in parts)
+        {
+            string name;
+            try
+            {
+                name = new DirectoryInfo(current).EnumerateFileSystemInfos(part, options)
+                    .FirstOrDefault(entry => string.Equals(entry.Name, part, StringComparison.OrdinalIgnoreCase))?.Name ?? part;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                name = part;
+            }
+
+            current = flavor.Resolve(current, name);
+        }
+
+        return flavor.Standardized(current);
     }
 }
 

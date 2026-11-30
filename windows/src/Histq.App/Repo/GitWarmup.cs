@@ -27,13 +27,28 @@ internal static class GitWarmup
     private static (string Override, Task<GitExecutable> Task)? _git;
 
     /// <summary>
+    /// Whether the gitPath preference <paramref name="overridePath"/> is a UNC or device path (<c>\\server\share\git.exe</c>):
+    /// never run, nor checked on disk (the Welcome page says so, and Choose git… does not save one).
+    /// </summary>
+    public static bool IsRefusedOverride(string? overridePath) =>
+        PathFlavor.Host.IsUncOrDevice(overridePath?.Trim() ?? "");
+
+    /// <summary>
     /// The git of the gitPath preference <paramref name="overridePath"/>: the shared resolution while it is for the same
     /// preference and has not failed (its executable still there); else a new one. Throws as
-    /// <see cref="GitExecutable.ResolveAsync"/>.
+    /// <see cref="GitExecutable.ResolveAsync"/>; a refused override (<see cref="IsRefusedOverride"/>) fails at once as
+    /// not executable, with nothing probed.
     /// </summary>
     public static Task<GitExecutable> GitAsync(string? overridePath, CancellationToken ct = default)
     {
         string key = overridePath?.Trim() ?? "";
+        if (IsRefusedOverride(key))
+        {
+            Task<GitExecutable> refused = Task.FromException<GitExecutable>(GitExecutableError.NotExecutable(key));
+            // Marked observed: the launch's warm-up drops it, and an unobserved fault would be logged to crash.log.
+            _ = refused.Exception;
+            return refused;
+        }
         lock (Gate)
         {
             if (_git is not { } known || !string.Equals(known.Override, key, StringComparison.Ordinal)

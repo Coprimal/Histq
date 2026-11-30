@@ -3,21 +3,28 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Histq.App.Shell.Dialogs;
 
-/// <summary>A window shows one ContentDialog at a time: every dialog of the app takes this gate first.</summary>
+/// <summary>
+/// A XamlRoot (a window) shows one ContentDialog at a time: every dialog of the app takes this gate for its root first,
+/// so a dialog up in one window never blocks a dialog in another (#57). UI thread (each window's own; the set is
+/// locked, as the windows may run on their own threads).
+/// </summary>
 internal static class DialogGate
 {
-    private static bool _showing;
+    private static readonly HashSet<XamlRoot> Showing = new(ReferenceEqualityComparer.Instance);
 
-    /// <summary>True, and the gate is held, when no dialog is up; release it with <see cref="Exit"/>.</summary>
-    public static bool TryEnter()
+    /// <summary>True, and the gate of <paramref name="root"/> is held, when no dialog is up in it; release it with
+    /// <see cref="Exit"/> in a <c>finally</c>.</summary>
+    public static bool TryEnter(XamlRoot root)
     {
-        if (_showing)
-            return false;
-        _showing = true;
-        return true;
+        lock (Showing)
+            return Showing.Add(root);
     }
 
-    public static void Exit() => _showing = false;
+    public static void Exit(XamlRoot root)
+    {
+        lock (Showing)
+            Showing.Remove(root);
+    }
 }
 
 /// <summary>
@@ -27,11 +34,11 @@ internal static class DialogGate
 /// </summary>
 internal static class ConfirmDialog
 {
-    /// <summary>True when the user picks <paramref name="button"/>; false when cancelled or while another dialog is up.
-    /// </summary>
+    /// <summary>True when the user picks <paramref name="button"/>; false when cancelled or while another dialog is up in
+    /// <paramref name="root"/>'s window.</summary>
     public static async Task<bool> AskAsync(XamlRoot root, string title, string message, string button)
     {
-        if (!DialogGate.TryEnter())
+        if (!DialogGate.TryEnter(root))
             return false;
         try
         {
@@ -51,7 +58,7 @@ internal static class ConfirmDialog
         }
         finally
         {
-            DialogGate.Exit();
+            DialogGate.Exit(root);
         }
     }
 }

@@ -72,15 +72,24 @@ public sealed record SavedSession
     /// Whether <paramref name="path"/> still opens as a repo: a folder inside a work tree (<c>.git</c> is a folder, or a
     /// file for a linked worktree or a submodule, in it or in a parent), or a bare repository. File checks only, no git;
     /// none on a relative path, or on a UNC or device path, which is never a repository here: the check for paths read
-    /// from a received <c>.histqws</c>. Paths the user gave this machine use <see cref="IsUserRepository"/>.
+    /// from a received <c>.histqws</c>. On Windows each path is walked first without following a link
+    /// (<see cref="WorkspaceDisk.ResolveLinks"/>): one whose link (a symlink or junction in a cloned repo, its
+    /// <c>.git</c> or <c>HEAD</c> too) leads to a UNC or device path is refused before any check that would follow it.
+    /// A <c>.git</c> file is followed the same way, through its <c>gitdir:</c> and that dir's <c>commondir</c>
+    /// (<see cref="RepoGroupKey.FollowGitFile"/>): one that leads away is not a repository, so git never runs there.
+    /// Paths the user gave this machine use <see cref="IsUserRepository"/>.
     /// </summary>
-    public static bool IsRepository(string path) => IsRepository(path, PathFlavor.Host, Directory.Exists, Path.Exists);
+    public static bool IsRepository(string path) =>
+        IsRepository(
+            path, PathFlavor.Host, Directory.Exists, Path.Exists, linkTarget: WorkspaceDisk.Host.LinkTarget,
+            readFile: RepoGroupKey.ReadSmallFile, isLocalRoot: WorkspaceDisk.HostIsLocalRoot);
 
     /// <summary>
     /// <see cref="IsRepository(string)"/> for a path the user gave this machine: a tab of their own
     /// <c>session.json</c>, a folder they picked, dropped or chose from a recent list. A UNC or device path
-    /// (<c>\\wsl.localhost\Ubuntu\home\me\repo</c>, a redirected home share) is probed too. Never for a path read
-    /// from a received <c>.histqws</c>.
+    /// (<c>\\wsl.localhost\Ubuntu\home\me\repo</c>, a redirected home share) is probed too, except at launch:
+    /// <see cref="SessionStore.Load(string)"/> never probes a UNC or device tab (it comes back missing). Never for a
+    /// path read from a received <c>.histqws</c>.
     /// </summary>
     public static bool IsUserRepository(string path) =>
         IsRepository(path, PathFlavor.Host, Directory.Exists, Path.Exists, allowUncOrDevice: true);
@@ -88,27 +97,52 @@ public sealed record SavedSession
     /// <summary><see cref="IsRepository(string)"/> with the path rules of <paramref name="flavor"/> and the given
     /// file-system probes, so tests check the Windows guard on any host. Parents of a path that is not UNC or device
     /// never are, so the walk stays local. <paramref name="allowUncOrDevice"/> lifts the UNC and device refusal
-    /// (<see cref="IsUserRepository"/>).</summary>
+    /// (<see cref="IsUserRepository"/>). <paramref name="linkTarget"/> reads a link's target without following it: on
+    /// Windows, without <paramref name="allowUncOrDevice"/>, every path is resolved with it before it is probed, and one
+    /// whose links lead to a UNC or device path is never probed (null: no walk). With the walk, a <c>.git</c> that is
+    /// not a folder is read with <paramref name="readFile"/> (null: none can be read) and followed, and a drive root
+    /// <paramref name="isLocalRoot"/> refuses (a mapped network drive) is not local (null: every root is).</summary>
     internal static bool IsRepository(
         string path, PathFlavor flavor, Func<string, bool> directoryExists, Func<string, bool> pathExists,
-        bool allowUncOrDevice = false)
+        bool allowUncOrDevice = false, Func<string, string?>? linkTarget = null, Func<string, string?>? readFile = null,
+        Func<string, bool>? isLocalRoot = null)
     {
-        if (!flavor.IsAbsolute(path) || (!allowUncOrDevice && flavor.IsUncOrDevice(path)) || !directoryExists(path))
+        // A probe follows links, so it runs only on a path whose links stay local.
+        var walks = !allowUncOrDevice && flavor == PathFlavor.Windows && linkTarget is not null;
+        string? Walked(string candidate) => WorkspaceDisk.ResolveLinks(candidate, flavor, linkTarget!, isLocalRoot);
+        bool Local(string candidate) => !walks || Walked(candidate) is not null;
+
+        if (!flavor.IsAbsolute(path) || (!allowUncOrDevice && flavor.IsUncOrDevice(path)) || !Local(path)
+            || !directoryExists(path))
         {
             return false;
         }
 
+        // A candidate whose links lead away is refused outright, not skipped: git would follow it first.
         var folder = flavor.Standardized(path);
-        if (new[] { "HEAD", "objects", "refs" }.All(name => pathExists(flavor.Resolve(folder, name))))
+        var entries = new[] { "HEAD", "objects", "refs" }.Select(name => flavor.Resolve(folder, name)).ToList();
+        if (!entries.All(Local))
+        {
+            return false;
+        }
+
+        if (entries.All(pathExists))
         {
             return true;
         }
 
         for (var current = folder; ; current = flavor.Parent(current))
         {
-            if (pathExists(flavor.Resolve(current, ".git")))
+            var git = flavor.Resolve(current, ".git");
+            if (!Local(git))
             {
-                return true;
+                return false;
+            }
+
+            if (pathExists(git))
+            {
+                return !walks || directoryExists(git)
+                    || RepoGroupKey.FollowGitFile(current, flavor, readFile ?? (_ => null), Walked) is not null;
             }
 
             if (string.Equals(flavor.Parent(current), current, StringComparison.Ordinal))

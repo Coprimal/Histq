@@ -57,9 +57,36 @@ internal sealed class ClosedGroupsFlyout : TabFlyout
     {
         if (_rows is null)
             return;
+        // Focus on a row that goes would fall out of the flyout: it moves to the same group's new row, else the first.
+        bool hadFocus = HasFocusIn(_rows);
+        Guid? focused = hadFocus && _rows.Children.OfType<FrameworkElement>().FirstOrDefault(HasFocusIn) is { Tag: Guid id }
+            ? id
+            : null;
         _rows.Children.Clear();
         foreach (SavedClosedTabGroup group in model.ClosedGroups)
             _rows.Children.Add(GroupRow(group));
+
+        if (hadFocus && (_rows.Children.OfType<Button>().FirstOrDefault(row => row.Tag is Guid rowId && rowId == focused)
+                ?? _rows.Children.OfType<Button>().FirstOrDefault()) is { } target)
+            FocusWhenLoaded(target);
+    }
+
+    /// <summary>Focuses a row just added once it has loaded (before that, Focus does nothing).</summary>
+    private static void FocusWhenLoaded(Control row)
+    {
+        if (row.IsLoaded)
+        {
+            row.Focus(FocusState.Programmatic);
+            return;
+        }
+
+        void OnLoaded(object sender, RoutedEventArgs e)
+        {
+            row.Loaded -= OnLoaded;
+            row.Focus(FocusState.Programmatic);
+        }
+
+        row.Loaded += OnLoaded;
     }
 
     /// <summary>One closed group: its color square, its name in that color (when it has one), then its tab count
@@ -82,6 +109,7 @@ internal sealed class ClosedGroupsFlyout : TabFlyout
         string toolTip = string.Join(", ", group.Tabs.Select(tab => DisplayText.Sanitize(tab.Title)));
         Button row = Row(content, name.Length == 0 ? $"Group, {count}" : $"Group {name}, {count}", toolTip);
         Guid id = group.Id;
+        row.Tag = id;
         row.Click += (_, _) => Act(() => OpenGroup(id, null));
         row.ContextFlyout = Menu(group);
         return row;

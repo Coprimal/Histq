@@ -142,6 +142,10 @@ public sealed class CustomIconTests
         """<?xml-stylesheet href="http://example.com/a.css"?><svg xmlns="http://www.w3.org/2000/svg"/>""",
         """<svg xmlns="http://www.w3.org/2000/svg"><use href="#r"><set attributeName="href" to="http://x/"/></use></svg>""",
         """<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:u\72l(http://x)"/></svg>""",
+        """<svg xmlns="http://www.w3.org/2000/svg"><rect fill="u\72l(http://x)"/></svg>""",
+        """<svg xmlns="http://www.w3.org/2000/svg"><rect clip-path="u/**/rl(http://x)"/></svg>""",
+        """<svg xmlns="http://www.w3.org/2000/svg"><rect filter="\75rl(http://x)"/></svg>""",
+        """<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0" marker-end="u/**/rl(http://x)"/></svg>""",
         "<svg xmlns=\"http://www.w3.org/2000/svg\">" + string.Concat(Enumerable.Repeat("<g>", CustomIcon.MaxSvgDepth + 1))
             + string.Concat(Enumerable.Repeat("</g>", CustomIcon.MaxSvgDepth + 1)) + "</svg>");
 

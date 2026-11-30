@@ -31,6 +31,7 @@ public sealed partial class TabContentHost : Grid
         Welcome,
         Repo,
         Missing,
+        Checking,
     }
 
     /// <summary>A tab's mounted content, with what it was made for: a Welcome tab filled in place, or a missing repo
@@ -42,11 +43,11 @@ public sealed partial class TabContentHost : Grid
     internal void Attach(MainWindow window)
     {
         _window = window;
-        // The tree goes with the window: only the loads are stopped.
+        // The tree goes with the window: only the loads (and a Welcome page's git check) are stopped.
         window.Closed += (_, _) =>
         {
             foreach (Mounted mounted in _mounted.Values)
-                (mounted.Element as RepoLayoutView)?.Close();
+                Stop(mounted.Element);
         };
     }
 
@@ -126,13 +127,16 @@ public sealed partial class TabContentHost : Grid
 #endif
 
     /// <summary>A tab's kind of content. A received UNC or device folder (a workspace window's) is never read: it shows
-    /// as missing (a string check, nothing probed).</summary>
+    /// as missing (a string check, nothing probed). A received tab whose folder check has not returned
+    /// (<see cref="WindowTabs.Tab.IsChecking"/>) shows a placeholder, and its repo layout mounts only once it is found.</summary>
     private ContentKind KindOf(WindowTabs.Tab tab)
     {
         if (tab.Path is not { } path)
             return ContentKind.Welcome;
         bool received = _window.Workspace is not null && PathFlavor.Host.IsUncOrDevice(path);
-        return tab.IsMissing || received ? ContentKind.Missing : ContentKind.Repo;
+        if (tab.IsMissing || received)
+            return ContentKind.Missing;
+        return tab.IsChecking ? ContentKind.Checking : ContentKind.Repo;
     }
 
     /// <summary>A tab's content: the Welcome page, the repo layout (its log load starts here, off the UI thread) or
@@ -141,16 +145,27 @@ public sealed partial class TabContentHost : Grid
     {
         ContentKind.Welcome => new WelcomePage(_window),
         ContentKind.Repo => new RepoLayoutView(_window, tab.Path!),
+        // Empty, in the same frame as the selection: the check takes milliseconds, so no spinner.
+        ContentKind.Checking => new Grid(),
         _ => new RepoNotFoundView(_window, tab.Id, tab.Path ?? ""),
     };
 
-    /// <summary>Removes a tab's content; a repo layout stops its load.</summary>
+    /// <summary>Removes a tab's content; a repo layout stops its load, a Welcome page its git check.</summary>
     private void Unmount(Guid id)
     {
         if (!_mounted.Remove(id, out Mounted? mounted))
             return;
         Children.Remove(mounted.Element);
-        if (mounted.Element is RepoLayoutView layout)
+        Stop(mounted.Element);
+    }
+
+    /// <summary>Stops what a content runs: a repo layout's load, a Welcome page's spinner and git check (a page taken
+    /// out before it loaded gets no Unloaded).</summary>
+    private static void Stop(FrameworkElement element)
+    {
+        if (element is RepoLayoutView layout)
             layout.Close();
+        else if (element is WelcomePage page)
+            page.Close();
     }
 }

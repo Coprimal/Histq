@@ -1,5 +1,7 @@
 // The path rules both flavors share, tested on any host: Windows drive letters, UNC and device paths, relative paths
-// written with '/', the '~' home form and case-insensitive keys on Windows; POSIX stays case-sensitive.
+// written with '/', the '~' home form and case-insensitive keys on Windows; POSIX stays case-sensitive. Security: the
+// worktree path guards (RepoPath) refuse every path that could leave the worktree, enter a `.git` or name a Windows
+// device or stream, and a leaf or folder that is a link (a junction on Windows).
 namespace Histq.Core.Tests;
 
 public sealed class PathFlavorTests
@@ -95,5 +97,149 @@ public sealed class PathFlavorTests
         Assert.True(Windows.KeysEqual(@"C:\HistqQA\fx\App", @"c:\histqqa\FX\app"));
         Assert.False(Posix.KeysEqual("/HistqQA/fx/App", "/histqqa/fx/app"));
         Assert.Contains(@"c:\histqqa\fx\app", new HashSet<string>([@"C:\HistqQA\fx\App"], Windows.KeyComparer));
+    }
+
+    // RepoPath refuses what could leave the worktree, enter a .git or name a device or a stream (security). Windows also
+    // splits on '\', so a tampered `a\..\x` cannot pass; on POSIX the same string is one plain name.
+    [Theory]
+    [InlineData(Windows, "")]
+    [InlineData(Windows, "/abs")]
+    [InlineData(Windows, @"\abs")]
+    [InlineData(Windows, @"C:\x")]
+    [InlineData(Windows, "c:/x")]
+    [InlineData(Windows, "C:foo")]
+    [InlineData(Windows, @"\\host\share\x")]
+    [InlineData(Windows, "//host/share/x")]
+    [InlineData(Windows, @"\\?\C:\x")]
+    [InlineData(Windows, @"\??\C:\x")]
+    [InlineData(Windows, @"a\..\x")]
+    [InlineData(Windows, @"a\..\..\x")]
+    [InlineData(Windows, "a/../x")]
+    [InlineData(Windows, "..")]
+    [InlineData(Windows, ".")]
+    [InlineData(Windows, "a//b")]
+    [InlineData(Windows, "a/")]
+    [InlineData(Windows, ".git")]
+    [InlineData(Windows, ".GIT/hooks/x")]
+    [InlineData(Windows, @"sub\.git\hooks\x")]
+    [InlineData(Windows, ".git.")]
+    [InlineData(Windows, ".git ")]
+    [InlineData(Windows, ".g\u200Cit")]
+    [InlineData(Windows, "GIT~1")]
+    [InlineData(Windows, "git~2/hooks")]
+    [InlineData(Windows, "notes.txt:hidden")]
+    [InlineData(Windows, "a.txt::$DATA")]
+    [InlineData(Windows, "CON")]
+    [InlineData(Windows, "con.txt")]
+    [InlineData(Windows, "sub/Aux")]
+    [InlineData(Windows, "NUL.tar.gz")]
+    [InlineData(Windows, "COM1")]
+    [InlineData(Windows, "lpt9.log")]
+    [InlineData(Windows, "CON .txt")]
+    [InlineData(Windows, "x.")]
+    [InlineData(Windows, "x ")]
+    [InlineData(Windows, "a|b")]
+    [InlineData(Windows, "a\0b")]
+    [InlineData(Posix, "")]
+    [InlineData(Posix, "/abs")]
+    [InlineData(Posix, "a/../x")]
+    [InlineData(Posix, "a//b")]
+    [InlineData(Posix, ".Git/config")]
+    [InlineData(Posix, "sub/.git/hooks/x")]
+    public void RepoPathRefusesUnsafePaths(PathFlavor flavor, string path) => Assert.False(RepoPath.IsSafe(path, flavor));
+
+    [Theory]
+    [InlineData(Windows, "README.md")]
+    [InlineData(Windows, "src/app.swift")]
+    [InlineData(Windows, @"src\app.swift")]
+    [InlineData(Windows, "-rf")]
+    [InlineData(Windows, ".gitignore")]
+    [InlineData(Windows, ".github/workflows/x.yml")]
+    [InlineData(Windows, "git~x")]
+    [InlineData(Windows, "CONSOLE")]
+    [InlineData(Windows, "COM10")]
+    [InlineData(Windows, "a..b")]
+    [InlineData(Windows, "..a")]
+    [InlineData(Posix, @"a\..\x")]
+    [InlineData(Posix, "CON")]
+    [InlineData(Posix, "a:b")]
+    public void RepoPathAcceptsWorktreePaths(PathFlavor flavor, string path) => Assert.True(RepoPath.IsSafe(path, flavor));
+
+    // A leaf or a folder that is a link (a symlink; a junction on Windows) is refused for reads and writes, so no link
+    // can point either at another place; a write makes missing folders, a read makes nothing (security).
+    [Fact]
+    public void RepoPathRefusesLinkedLeavesAndFolders()
+    {
+        var root = Fixtures.MakeTempDirectory();
+        try
+        {
+            var cwd = Path.Combine(root, "repo");
+            var outside = Path.Combine(root, "outside");
+            Directory.CreateDirectory(cwd);
+            Directory.CreateDirectory(outside);
+            Fixtures.MakeFolderLink(Path.Combine(cwd, "leaf"), outside);
+            Fixtures.MakeFolderLink(Path.Combine(cwd, "folder"), outside);
+
+            Assert.Equal(UndoError.UnsafePath("leaf"), Assert.Throws<UndoError>(() => RepoPath.SafeFileForWrite(cwd, "leaf")));
+            Assert.Equal(UndoError.UnsafePath("leaf"), Assert.Throws<UndoError>(() => RepoPath.SafeFileForRead(cwd, "leaf")));
+            Assert.Throws<UndoError>(() => RepoPath.SafeFileForWrite(cwd, "folder/x"));
+            Assert.Throws<UndoError>(() => RepoPath.SafeFileForRead(cwd, "folder/x"));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(outside));
+
+            Assert.Equal(Path.Combine(cwd, "new", "x"), RepoPath.SafeFileForRead(cwd, "new/x"));
+            Assert.False(Directory.Exists(Path.Combine(cwd, "new")));
+            Assert.Equal(Path.Combine(cwd, "new", "x"), RepoPath.SafeFileForWrite(cwd, "new/x"));
+            Assert.True(Directory.Exists(Path.Combine(cwd, "new")));
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(root);
+        }
+    }
+
+    // IsBelowLink, on a real link (a junction on Windows, a folder symlink elsewhere): a path below the link, or one git
+    // would fold into it through `..` (from a missing folder or from a file too), or a rooted path counts; a real
+    // folder's file and the link itself as the leaf do not (security, review r4).
+    [Fact]
+    public void IsBelowLinkSeesLinksAndFoldedPaths()
+    {
+        var root = Fixtures.MakeTempDirectory();
+        try
+        {
+            var cwd = Path.Combine(root, "repo");
+            var outside = Path.Combine(root, "outside");
+            Directory.CreateDirectory(Path.Combine(cwd, "real"));
+            Directory.CreateDirectory(outside);
+            File.WriteAllText(Path.Combine(cwd, "README.md"), "x");
+            Fixtures.MakeFolderLink(Path.Combine(cwd, "junc"), outside);
+
+            Assert.True(RepoPath.IsBelowLink(cwd, "junc/x"));
+            Assert.True(RepoPath.IsBelowLink(cwd, "./junc/x"));
+            Assert.True(RepoPath.IsBelowLink(cwd, "sub/../junc/x"));
+            Assert.True(RepoPath.IsBelowLink(cwd, "README.md/../junc/x"));
+            Assert.True(RepoPath.IsBelowLink(cwd, "real//x"));
+            Assert.True(RepoPath.IsBelowLink(cwd, Path.Combine(outside, "x")));
+            Assert.False(RepoPath.IsBelowLink(cwd, "real/x"));
+            Assert.False(RepoPath.IsBelowLink(cwd, "./real/x"));
+            Assert.False(RepoPath.IsBelowLink(cwd, "real/"));
+            Assert.False(RepoPath.IsBelowLink(cwd, "junc"));
+            Assert.False(RepoPath.IsBelowLink(cwd, "missing/x"));
+            Assert.False(RepoPath.IsBelowLink(cwd, "x"));
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.True(RepoPath.IsBelowLink(cwd, @"junc\x"));
+                Assert.True(RepoPath.IsBelowLink(cwd, @"sub\..\junc\x"));
+                Assert.True(RepoPath.IsBelowLink(cwd, "C:x"));
+                Assert.True(RepoPath.IsBelowLink(cwd, "junc:stream/x"));
+            }
+            else
+            {
+                Assert.True(RepoPath.IsBelowLink(cwd, "/x"));
+            }
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(root);
+        }
     }
 }

@@ -2,13 +2,26 @@
 // from rev-parse run with the read environment; a change in the worktree, the git dir or the common dir's refs gives
 // exactly one debounced refresh of the right scope; objects, git's lock files and Histq's own state folder are
 // ignored. Security: a git dir or common dir on a network share or device path (the repo's `.git` or `commondir` file
-// names it) is refused before any file system call. Ported from RepoWatcher.swift at 6fa6d40.
+// names it) is refused before any file system call. Regression: a write Histq brackets as its own change gives no
+// watcher refresh (the caller's own refresh is the only one), while a later outside change still does; a Start that
+// fails on a later root leaves no watcher running. Security and regression for the state keys: a UNC or device path
+// is never probed, and case variants of one folder give one key on Windows. Ported from RepoWatcher.swift at 6fa6d40.
 using System.Collections.Concurrent;
 
 namespace Histq.Core.Tests;
 
+/// <summary>The timing-sensitive file-watching tests run alone, after every parallel test (a heavy parallel load
+/// delays macOS FSEvents enough to fail them, also before phase 6).</summary>
+[CollectionDefinition(RepoWatcherTests.Collection, DisableParallelization = true)]
+public sealed class FileWatchingCollection;
+
+[Collection(Collection)]
 public sealed class RepoWatcherTests
 {
+    /// <summary>The collection of tests that must not run beside these timing-sensitive ones (a heavy load delays the
+    /// watcher's events).</summary>
+    public const string Collection = "File watching";
+
     /// <summary>Long enough for the file system to deliver a change and the 250 ms debounce to pass, with margin.</summary>
     private static readonly TimeSpan Settle = TimeSpan.FromSeconds(2);
 
@@ -94,6 +107,125 @@ public sealed class RepoWatcherTests
                 StashWorktreeReader.NativePath("C:/w"), StashWorktreeReader.NativePath("C:/main/.git/worktrees/w"),
                 StashWorktreeReader.NativePath("C:/main/.git")),
             RepoDirectories.Parse("C:/w\nC:/main/.git/worktrees/w\nC:/main/.git\n", 0, PathFlavor.Windows, path => path));
+    }
+
+    // A write bracketed as Histq's own change (a file and the index, the events delivered after its end included)
+    // gives no watcher refresh, so the caller's own refresh is the only one; a change made afterwards still counts
+    // (regression #22).
+    [Fact]
+    public async Task OwnWriteGivesOneRefresh()
+    {
+        using var sandbox = await Sandbox.CreateAsync();
+        var repo = await sandbox.MakeRepoAsync("repo");
+        var env = await GitInvocation.ReadEnvironmentAsync(null, sandbox.Base, sandbox.Runner, repo, ct: Token);
+        var directories = await RepoDirectories.ResolveAsync(sandbox.Runner, repo, env, Token);
+        var events = new ConcurrentQueue<(RefreshScope Scope, IReadOnlyList<string>? Paths)>();
+        using var watcher = new RepoWatcher();
+        watcher.Start(directories, (scope, paths) => events.Enqueue((scope, paths)));
+        await Task.Delay(Settle, Token);
+        events.Clear();
+
+        var refreshes = 0;
+        watcher.BeginOwnChange();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(repo, "staged.txt"), "staged\n", Token);
+            await sandbox.GitAsync(["add", "--", "staged.txt"], repo);
+            // Past the coarse clock tick a write time may be stamped early by: these writes are clearly older.
+            await Task.Delay(100, Token);
+            // A last write whose events the watcher delivers after the end (it ends right after): told apart by its
+            // write time, well before the end.
+            var last = Path.Combine(repo, "last.txt");
+            await File.WriteAllTextAsync(last, "last\n", Token);
+            File.SetLastWriteTimeUtc(last, DateTime.UtcNow - TimeSpan.FromSeconds(1));
+        }
+        finally
+        {
+            watcher.EndOwnChange();
+        }
+
+        refreshes++; // The caller's own refresh.
+        await Task.Delay(Settle, Token);
+        Assert.Equal(1, refreshes + events.Count);
+
+        // Past the grace time a file moved in counts, though it keeps a write time older than the own change.
+        var outside = Path.Combine(sandbox.Root, "later.txt");
+        await File.WriteAllTextAsync(outside, "later\n", Token);
+        File.SetLastWriteTimeUtc(outside, DateTime.UtcNow - TimeSpan.FromDays(1));
+        File.Move(outside, Path.Combine(repo, "later.txt"));
+        var change = await OneAsync(events);
+        Assert.Equal(RefreshScope.Status, change.Scope);
+        Assert.Equal(["later.txt"], change.Paths);
+    }
+
+    // A Start whose later root cannot be watched throws and leaves no watcher running; a later Start works (regression
+    // #23).
+    [Fact]
+    public async Task FailedStartLeavesNoLiveWatcher()
+    {
+        using var sandbox = await Sandbox.CreateAsync();
+        var repo = await sandbox.MakeRepoAsync("repo");
+        var env = await GitInvocation.ReadEnvironmentAsync(null, sandbox.Base, sandbox.Runner, repo, ct: Token);
+        var directories = await RepoDirectories.ResolveAsync(sandbox.Runner, repo, env, Token);
+        var missing = Path.Combine(sandbox.Root, "missing", "gitdir");
+        var events = new ConcurrentQueue<(RefreshScope Scope, IReadOnlyList<string>? Paths)>();
+        using var watcher = new RepoWatcher();
+
+        Assert.ThrowsAny<Exception>(() => watcher.Start(
+            new RepoDirectories(repo, missing, missing), (scope, paths) => events.Enqueue((scope, paths))));
+        await File.WriteAllTextAsync(Path.Combine(repo, "unwatched.txt"), "x\n", Token);
+        await Task.Delay(Settle, Token);
+        Assert.Empty(events);
+
+        watcher.Start(directories, (scope, paths) => events.Enqueue((scope, paths)));
+        await Task.Delay(Settle, Token);
+        events.Clear();
+        await File.WriteAllTextAsync(Path.Combine(repo, "watched.txt"), "x\n", Token);
+        Assert.Equal(["watched.txt"], (await OneAsync(events)).Paths);
+    }
+
+    // A UNC or device path keys as its standardized form and is never probed (security #5); a local path keys as its
+    // real path in its case on disk.
+    [Theory]
+    [InlineData(@"\\server\share\repo", @"\\server\share\repo")]
+    [InlineData("//server/share/repo", @"\\server\share\repo")]
+    [InlineData(@"\\?\C:\repo", @"\\?\C:\repo")]
+    [InlineData(@"\??\C:\repo", @"\??\C:\repo")]
+    public void UncRepoKeyIsNeverProbed(string path, string expected)
+    {
+        var probed = new List<string>();
+        string? RealPath(string candidate)
+        {
+            probed.Add(candidate);
+            return candidate;
+        }
+
+        Assert.Equal(expected, RepoKeys.RepoKey(path, PathFlavor.Windows, RealPath, real => real.ToUpperInvariant()));
+        Assert.Empty(probed);
+        Assert.Equal(@"C:\REPO", RepoKeys.RepoKey("c:/repo", PathFlavor.Windows, RealPath, real => real.ToUpperInvariant()));
+        Assert.Equal([@"C:\repo"], probed);
+    }
+
+    // Case variants of one folder give one key, in the folder's case on disk (regression #21); Windows only, where names
+    // fold case and the key reads the case on disk.
+    [Fact]
+    public void CaseVariantsGiveOneKey()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Windows folds the case of names on disk here.");
+        var root = Fixtures.MakeTempDirectory();
+        try
+        {
+            var folder = Path.Combine(root, "CaseRepo");
+            Directory.CreateDirectory(folder);
+            var variant = Path.Combine(root, "caserepo");
+            Assert.Equal(RepoKeys.RepoKey(folder), RepoKeys.RepoKey(variant));
+            Assert.EndsWith("CaseRepo", RepoKeys.RepoKey(variant), StringComparison.Ordinal);
+            Assert.Equal(RepoKeys.StateKey(folder), RepoKeys.StateKey(variant.ToUpperInvariant()));
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(root);
+        }
     }
 
     /// <summary>Waits for the next refresh, then checks no second one follows for the same change.</summary>

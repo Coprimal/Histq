@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using Histq.App.Support;
 using Histq.Core;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -179,7 +179,8 @@ public sealed partial class CommandBar : UserControl
         if (_window.Workspace is not { } workspace)
             return;
         WindowManager manager = _window.Manager;
-        WorkspaceMenu.Items.Add(Plain("Show in Explorer", () => ShowInExplorer(_window, workspace.FilePath)));
+        WorkspaceMenu.Items.Add(Plain("Show in Explorer",
+            () => ExplorerReveal.Show(_window, "Show in Explorer", workspace.FilePath, "The workspace file is gone.")));
         WorkspaceMenu.Items.Add(Plain("Save Workspace As…", () => manager.SaveWorkspaceAs(_window)));
         WorkspaceMenu.Items.Add(Plain("Close Workspace", () => manager.CloseWorkspace(_window)));
 
@@ -217,42 +218,6 @@ public sealed partial class CommandBar : UserControl
     {
         if (RepoMenu.Items.Count > 0)
             RepoMenu.Items.Add(new MenuFlyoutSeparator());
-    }
-
-    /// <summary>Show in Explorer (the Mac's Reveal in Finder): Explorer opens the workspace file's folder with the file
-    /// selected. The file check and the launch run off the UI thread; the path is passed as an argument, never through
-    /// a shell. A file that is gone, or an Explorer that does not start, shows a toast.</summary>
-    private static async void ShowInExplorer(MainWindow window, string path)
-    {
-        string? problem;
-        try
-        {
-            problem = await Task.Run(() => Reveal(path));
-        }
-        catch (Exception)
-        {
-            // Expected (a path Windows refuses, Explorer not starting): a toast, not a crash.log entry.
-            problem = "Explorer could not be opened.";
-        }
-
-        if (problem is not null)
-            window.ShowToast("Show in Explorer", problem);
-    }
-
-    /// <summary>Starts Explorer with the file at <paramref name="path"/> selected; the reason it did not, or null.</summary>
-    private static string? Reveal(string path)
-    {
-        string full = Path.GetFullPath(path);
-        if (!File.Exists(full))
-            return "The workspace file is gone.";
-
-        string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
-        var start = new ProcessStartInfo(explorer) { UseShellExecute = false };
-        start.ArgumentList.Add("/select,");
-        start.ArgumentList.Add(full);
-        // Explorer hands the window to its running instance and exits with 1: its exit code means nothing.
-        using Process? process = Process.Start(start);
-        return process is null ? "Explorer could not be opened." : null;
     }
 }
 

@@ -77,6 +77,14 @@ public static class DisplayText
     }
 
     /// <summary>
+    /// A name or value handed to UI Automation (a graph row's, a diff line's): <see cref="Sanitize"/> at
+    /// <see cref="MaxLength"/>, so a hostile subject reaches assistive tech and automation clients with no control or
+    /// bidi formatting character, as at most <see cref="MaxLength"/> text elements cut on a text-element boundary. The
+    /// entry point every automation peer uses, kept apart from the display one so the two caps can differ later.
+    /// </summary>
+    public static string ForAutomation(string? text) => Sanitize(text);
+
+    /// <summary>
     /// <paramref name="text"/> cut to its first <paramref name="maxLength"/> text elements, with no ellipsis and nothing
     /// removed (the cap a rename puts on a stored name); it also stops before a text element longer than
     /// <see cref="MaxElementLength"/>. Only the text up to the cap is read.

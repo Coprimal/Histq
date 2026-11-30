@@ -1,3 +1,5 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Globalization;
 using Histq.App.Graph;
 using Histq.App.Shell.Tabs;
@@ -24,19 +26,24 @@ internal enum SidebarRowKind
     Tag,
     Worktree,
     Stash,
+
+    /// <summary>A folder of slash-named refs in the Local, Remote or Tags card (<c>feature</c> of <c>feature/a</c>).</summary>
+    Folder,
 }
 
 /// <summary>
 /// A sidebar row as its template shows it: every text sanitized (<see cref="DisplayText.Sanitize"/>), and the graph
 /// items a click reveals, the first one the graph has a row for (<see cref="Targets"/>). UI Automation names the row's
-/// list item from <see cref="ToString"/>.
+/// list item from <see cref="ToString"/>. A folder row's collapsed state changes in place (its chevron follows), so a
+/// toggle keeps its list item and the keyboard focus on it.
 /// </summary>
-public sealed partial class SidebarRow
+public sealed partial class SidebarRow : INotifyPropertyChanged
 {
     /// <summary>A row's name and icon, but the checked-out branch's and this tab's own worktree's (bright white).</summary>
     internal const double SecondaryOpacity = 0.72;
 
     private readonly string _spoken;
+    private bool _collapsed;
 
     internal SidebarRow(
         SidebarRowKind kind, string key, string name, string spoken, IReadOnlyList<GraphItem> targets, string search)
@@ -62,8 +69,8 @@ public sealed partial class SidebarRow
     /// <summary>The pencil of a worktree with uncommitted changes.</summary>
     public Visibility ChangesVisibility { get; internal init; } = Visibility.Collapsed;
 
-    /// <summary>A remote's branch sits one step in from its remote's row.</summary>
-    public Thickness Indent { get; internal init; }
+    /// <summary>The content's inset in its capsule: one step further in per remote and per folder it sits in.</summary>
+    public Thickness Indent { get; internal init; } = new(10, 0, 10, 0);
 
     public string Tooltip { get; internal init; }
 
@@ -79,6 +86,40 @@ public sealed partial class SidebarRow
 
     public string ShowAgainTooltip { get; internal init; } = "Show Again";
 
+    /// <summary>A folder row's chevron: down while expanded, right while collapsed.</summary>
+    public string FolderGlyph => _collapsed ? SidebarView.CollapsedGlyph : SidebarView.ExpandedGlyph;
+
+    /// <summary>A folder row's chevron shows, but not while its card searches (every folder is open then).</summary>
+    public Visibility FolderVisibility => Kind == SidebarRowKind.Folder && Expandable ? Visibility.Visible : Visibility.Collapsed;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    /// <summary>A folder row lists none of its rows; a click on it changes that.</summary>
+    internal bool Collapsed
+    {
+        get => _collapsed;
+        set
+        {
+            if (_collapsed == value)
+                return;
+            _collapsed = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(FolderGlyph)));
+        }
+    }
+
+    /// <summary>A folder row can collapse (false while its card searches).</summary>
+    internal bool Expandable { get; init; }
+
+    /// <summary>The refs a folder row holds, in the shown list (its own folders' included).</summary>
+    internal int FolderCount { get; init; }
+
+    /// <summary>The name a ref row's card splits into folders: the short name, a remote's branch without its remote
+    /// (raw); null for a row of no folder tree.</summary>
+    internal string? TreeName { get; init; }
+
+    /// <summary>A shown branch or tag that its row's hover eye can hide (not the checked-out branch).</summary>
+    internal bool CanHide { get; init; }
+
     /// <summary>The graph leaves the ref out (listed only while its card lists the hidden rows, dimmed).</summary>
     internal bool IsHidden { get; init; }
 
@@ -87,7 +128,7 @@ public sealed partial class SidebarRow
     /// <summary>Its identity across reloads: the full ref name, the worktree's path, the stash's hash.</summary>
     internal string Key { get; }
 
-    /// <summary>A remote branch's remote (raw); null otherwise.</summary>
+    /// <summary>A remote branch's or its folder's remote (raw); null otherwise.</summary>
     internal string? Group { get; init; }
 
     /// <summary>The graph rows a click reveals, in order of preference: the changes' row (this worktree's WIP, another
@@ -97,19 +138,26 @@ public sealed partial class SidebarRow
     /// <summary>The text the card's filter searches, folded (<see cref="SidebarFilter.Fold"/>).</summary>
     internal string Folded { get; }
 
-    public override string ToString() => _spoken;
+    public override string ToString() => Kind != SidebarRowKind.Folder ? _spoken
+        : string.Create(CultureInfo.InvariantCulture,
+            $"{Name}, folder, {FolderCount} {(FolderCount == 1 ? "item" : "items")}, {(_collapsed ? "collapsed" : "expanded")}");
 }
 
-/// <summary>A remote's branches in the Remote card, under the remote's row (its sanitized name).</summary>
-public sealed partial class SidebarGroup : List<SidebarRow>
+/// <summary>A remote's branches and their folders in the Remote card, under the remote's row (its sanitized name);
+/// a folder's toggle changes its rows in place.</summary>
+public sealed partial class SidebarGroup : ObservableCollection<SidebarRow>
 {
-    internal SidebarGroup(string name, IEnumerable<SidebarRow> rows)
+    internal SidebarGroup(string remote, IEnumerable<SidebarRow> rows)
         : base(rows)
     {
-        Name = name;
+        Remote = remote;
+        Name = DisplayText.Sanitize(remote);
     }
 
     public string Name { get; }
+
+    /// <summary>The remote's name, raw.</summary>
+    internal string Remote { get; }
 
     public override string ToString() => "Remote " + Name;
 }
@@ -130,7 +178,8 @@ public sealed partial class SidebarCard : Grid
 }
 
 /// <summary>
-/// A repo tab's sidebar (ported from SidebarView, App/Sidebar/SidebarView.swift at 6fa6d40, its Branches and Tags tabs):
+/// A repo tab's sidebar (ported from SidebarView, App/Sidebar/SidebarView.swift at 6fa6d40 and fa39b0c, its Branches and
+/// Tags tabs):
 /// the tab picker, then the shown tab's cards. Branches: Local (the checked-out branch with a check, ahead/behind or
 /// "gone"), Remote (branches under their remote's row), Worktrees (this tab's own with a check; a pencil for uncommitted
 /// changes; the branch, short HEAD or "missing"), in the order and visibility of <see cref="SidebarSections"/>, then
@@ -149,7 +198,14 @@ public sealed partial class SidebarCard : Grid
 /// header then has an eye that lists the hidden rows dimmed (with a Show Again eye each, disabled for a branch hidden as
 /// stale) or leaves them out again; a pinned branch has a pin, a soloed one a filter glyph; the words "hidden", "pinned",
 /// "soloed" end their UI Automation names. A ref row's right click opens its menu (<see cref="RefMenus.Ref"/>), the Local
-/// and Remote headers' "…" Hide Stale Branches and Show All Branches. Not ported yet: double-click checkout or open, the
+/// and Remote headers' "…" Hide Stale Branches and Show All Branches. A shown branch or tag (not the checked-out branch)
+/// has an eye while hovered, which hides it; both eyes sit at the capsule's edge (a4e2f0f).
+/// </para>
+/// <para>
+/// Slash-named refs show as a tree (<see cref="RefTree"/>, 3cfeed3): a <c>feature</c> folder row with <c>feature/a</c>
+/// nested under it as <c>a</c> (the full name in its tooltip and UI Automation name), each level one step in. A click on
+/// a folder collapses or expands it (<see cref="_collapsedFolders"/>), in place. The filter matches full names and keeps
+/// the folders of its matches, all open. Not ported yet: double-click checkout or open, the
 /// operation items of the menus, the Remote and Worktrees cards' other header menus, the Submodules and PRs cards,
 /// remotes with no fetched branch, owner avatars, the "Show Sections" button to Settings.
 /// </para>
@@ -163,8 +219,9 @@ public sealed partial class SidebarView : UserControl
     private const string WorktreeGlyph = "";
     private const string StashGlyph = "";
     private const string SearchGlyph = "";
-    private const string ExpandedGlyph = "";
-    private const string CollapsedGlyph = "";
+    internal const string ExpandedGlyph = "";
+    internal const string CollapsedGlyph = "";
+    private const string RefFolderGlyph = "\uE8B7";
 
     private const string EyeGlyph = "\uE7B3";
     private const string EyeSlashGlyph = "\uED1A";
@@ -172,6 +229,13 @@ public sealed partial class SidebarView : UserControl
 
     /// <summary>A hidden ref's name and icon, listed while its card lists the hidden rows.</summary>
     private const double HiddenOpacity = 0.4;
+
+    /// <summary>One nesting step: a remote's branches under its row, a folder's rows under the folder's.</summary>
+    private const double NestedIndent = 16;
+
+    /// <summary>A folder toggle that adds or removes more rows than this makes the list again (one change per row
+    /// would be slow) and scrolls the folder into view; a smaller one changes the list in place, its scroll kept.</summary>
+    private const int MaxInPlaceChanges = 400;
 
     private readonly SidebarSections _sections;
     private readonly List<Card> _branchCards = [];
@@ -200,6 +264,11 @@ public sealed partial class SidebarView : UserControl
 
     /// <summary>The graph's selected stash, by hash; null when the graph selects another row.</summary>
     private string? _graphStash;
+
+    /// <summary>The Local, Remote and Tags cards' collapsed folders, by their row's key (<c>refs/tags/backup/</c>): as the
+    /// Mac's RepoSession.collapsedRefFolders, kept for the layout's life (up to KeptLayouts recent tabs; the Mac keeps
+    /// them until the tab closes), never saved. Folders start expanded.</summary>
+    private readonly HashSet<string> _collapsedFolders = new(StringComparer.Ordinal);
 
     internal SidebarView(SidebarSections sections)
     {
@@ -395,6 +464,7 @@ public sealed partial class SidebarView : UserControl
         foreach (LocalBranch branch in refs.LocalBranches)
         {
             string name = DisplayText.Sanitize(branch.Name);
+            (string leafName, Thickness inset) = TreePlace(branch.Name, 0);
             GraphItem commit = new(GraphItemKind.Commit, branch.Commit);
             IReadOnlyList<GraphItem> targets = branch.IsHead ? [new GraphItem(GraphItemKind.Wip, "wip"), commit]
                 : dirty.TryGetValue(branch.RefName, out string? path) ? [new GraphItem(GraphItemKind.Worktree, path), commit]
@@ -403,8 +473,12 @@ public sealed partial class SidebarView : UserControl
             RefLook look = LookOf(branch.RefName);
             string description = string.Join(", ", new[] { name, branch.IsHead ? "checked out" : "", spoken }
                 .Where(part => part.Length > 0)) + look.Spoken;
-            rows.Add(new SidebarRow(SidebarRowKind.Local, branch.RefName, name, description, targets, branch.Name)
+            rows.Add(new SidebarRow(SidebarRowKind.Local, branch.RefName, leafName, description, targets, branch.Name)
             {
+                Indent = inset,
+                Tooltip = name,
+                TreeName = branch.Name,
+                CanHide = !look.Hidden && !branch.IsHead,
                 Detail = detail,
                 Glyph = branch.IsHead ? CheckGlyph : "",
                 NameOpacity = look.Hidden ? HiddenOpacity : branch.IsHead ? 1 : SidebarRow.SecondaryOpacity,
@@ -452,10 +526,13 @@ public sealed partial class SidebarView : UserControl
                 ? branch.Name[(branch.Remote.Length + 1)..]
                 : branch.Name;
             RefLook look = LookOf(branch.RefName);
+            (string leafName, Thickness inset) = TreePlace(shortName, NestedIndent);
             rows.Add(new SidebarRow(
-                SidebarRowKind.Remote, branch.RefName, DisplayText.Sanitize(shortName), DisplayText.Sanitize(branch.Name) + look.Spoken,
+                SidebarRowKind.Remote, branch.RefName, leafName, DisplayText.Sanitize(branch.Name) + look.Spoken,
                 [new GraphItem(GraphItemKind.Commit, branch.Commit)], branch.Name)
             {
+                TreeName = shortName,
+                CanHide = !look.Hidden,
                 NameOpacity = look.Hidden ? HiddenOpacity : SidebarRow.SecondaryOpacity,
                 IsHidden = look.Hidden,
                 PinVisibility = Shown(look.Pinned),
@@ -464,7 +541,7 @@ public sealed partial class SidebarView : UserControl
                 CanShowAgain = look.CanShowAgain,
                 ShowAgainTooltip = look.CanShowAgain ? "Show Again" : RefMenus.StaleReason,
                 Group = branch.Remote,
-                Indent = new Thickness(16, 0, 0, 0),
+                Indent = inset,
                 Tooltip = DisplayText.Sanitize(branch.Name),
             });
         }
@@ -473,19 +550,94 @@ public sealed partial class SidebarView : UserControl
     }
 
     private List<SidebarRow> TagRows(Refs refs) =>
-        [.. refs.Tags.Select(tag => (Tag: tag, Look: LookOf(tag.RefName))).Select(pair => new SidebarRow(
-            SidebarRowKind.Tag, pair.Tag.RefName, DisplayText.Sanitize(pair.Tag.Name),
-            DisplayText.Sanitize(pair.Tag.Name) + pair.Look.Spoken,
-            [new GraphItem(GraphItemKind.Commit, pair.Tag.Commit ?? pair.Tag.Target)], pair.Tag.Name)
+        [.. refs.Tags.Select(tag =>
         {
-            Glyph = TagGlyph,
-            NameOpacity = pair.Look.Hidden ? HiddenOpacity : SidebarRow.SecondaryOpacity,
-            IsHidden = pair.Look.Hidden,
-            ShowAgainVisibility = Shown(pair.Look.Hidden),
-            Tooltip = pair.Tag.IsAnnotated
-                ? "Annotated tag: its own object, with a message, author and date"
-                : "Lightweight tag: only a name pointing at a commit, no message",
+            RefLook look = LookOf(tag.RefName);
+            string name = DisplayText.Sanitize(tag.Name);
+            (string leafName, Thickness inset) = TreePlace(tag.Name, 0);
+            return new SidebarRow(
+                SidebarRowKind.Tag, tag.RefName, leafName, name + look.Spoken,
+                [new GraphItem(GraphItemKind.Commit, tag.Commit ?? tag.Target)], tag.Name)
+            {
+                Glyph = TagGlyph,
+                Indent = inset,
+                TreeName = tag.Name,
+                CanHide = !look.Hidden,
+                NameOpacity = look.Hidden ? HiddenOpacity : SidebarRow.SecondaryOpacity,
+                IsHidden = look.Hidden,
+                ShowAgainVisibility = Shown(look.Hidden),
+                // The full name (the row shows its last part), then the tag's kind.
+                Tooltip = name + "\n" + (tag.IsAnnotated
+                    ? "Annotated tag: its own object, with a message, author and date"
+                    : "Lightweight tag: only a name pointing at a commit, no message"),
+            };
         })];
+
+    /// <summary>
+    /// A ref's place in its card's folder tree (<see cref="RefTree"/> of <paramref name="treeName"/>, raw): its row's name,
+    /// the last name component (sanitized), and its content inset, one <see cref="NestedIndent"/> per folder past
+    /// <paramref name="indent"/>. A ref's place depends on its own name only, so its row is made with it once.
+    /// </summary>
+    private static (string Name, Thickness Inset) TreePlace(string treeName, double indent)
+    {
+        IReadOnlyList<RefTreeRow<string>> rows = RefTree.Rows([treeName], name => name);
+        RefTreeRow<string> leaf = rows[rows.Count - 1];
+        return (DisplayText.Sanitize(leaf.Name), Inset(indent + (leaf.Depth * NestedIndent)));
+    }
+
+    /// <summary>The widest indent a row gets (ten nesting steps), however deep a crafted ref name nests.</summary>
+    private const double MaxIndent = 10 * NestedIndent;
+
+    /// <summary>A row's content inset in its capsule, <paramref name="indent"/> (0 to <see cref="MaxIndent"/>) in from
+    /// the capsule's own padding.</summary>
+    private static Thickness Inset(double indent) => new(10 + Math.Clamp(indent, 0, MaxIndent), 0, 10, 0);
+
+    /// <summary>
+    /// <paramref name="leaves"/> (ref rows of one card or remote, in order) as their folder tree: a folder row before its
+    /// rows, the rows of a collapsed folder left out (none while <paramref name="searching"/>, which opens every folder,
+    /// as on the Mac). <paramref name="prefix"/> (<c>refs/heads/</c>, <c>refs/remotes/origin/</c>) makes each folder's
+    /// key; <paramref name="reuse"/> hands back the folder rows a list already holds, so a toggle keeps them.
+    /// </summary>
+    private List<SidebarRow> TreeRows(
+        IReadOnlyList<SidebarRow> leaves, string prefix, double indent, bool searching, string? group,
+        IReadOnlyDictionary<string, SidebarRow>? reuse = null)
+    {
+        IReadOnlyList<RefTreeRow<SidebarRow>> tree = RefTree.Rows(
+            leaves, row => row.TreeName ?? "", path => !searching && _collapsedFolders.Contains(prefix + path + "/"));
+        var rows = new List<SidebarRow>(tree.Count);
+        foreach (RefTreeRow<SidebarRow> node in tree)
+        {
+            if (node is RefTreeRow<SidebarRow>.Leaf leaf)
+            {
+                rows.Add(leaf.Ref);
+                continue;
+            }
+
+            string key = prefix + node.Id;
+            bool collapsed = !searching && _collapsedFolders.Contains(key);
+            if (reuse is not null && reuse.TryGetValue(key, out SidebarRow? kept))
+            {
+                rows.Add(kept);
+            }
+            else
+            {
+                var folder = (RefTreeRow<SidebarRow>.Folder)node;
+                string path = DisplayText.Sanitize(ShortName(prefix + folder.Path));
+                rows.Add(new SidebarRow(SidebarRowKind.Folder, key, DisplayText.Sanitize(node.Name), "", [], "")
+                {
+                    Glyph = RefFolderGlyph,
+                    Indent = Inset(indent + (node.Depth * NestedIndent)),
+                    Tooltip = path,
+                    Group = group,
+                    Expandable = !searching,
+                    Collapsed = collapsed,
+                    FolderCount = folder.Count,
+                });
+            }
+        }
+
+        return rows;
+    }
 
     private List<SidebarRow> WorktreeRows()
     {
@@ -580,6 +732,13 @@ public sealed partial class SidebarView : UserControl
 
         /// <summary>The Remote card's remotes, in order (raw names); null for the other cards.</summary>
         public IReadOnlyList<string>? Groups { get; set; }
+
+        /// <summary>The Remote card's listed remotes, as its list holds them; null for the other cards.</summary>
+        public List<SidebarGroup>? ShownGroups { get; set; }
+
+        /// <summary>The full ref prefix of the Local and Tags cards' folder trees (<c>refs/heads/</c>,
+        /// <c>refs/tags/</c>); null for a card with no tree (the Remote card's comes from each remote).</summary>
+        public string? FolderPrefix { get; init; }
 
         /// <summary>The grid the card is stacked in, and its row there.</summary>
         public Grid? Stack { get; set; }
@@ -761,6 +920,12 @@ public sealed partial class SidebarView : UserControl
             List = list,
             EmptyText = empty,
             Skeleton = bars,
+            FolderPrefix = kind switch
+            {
+                SidebarRowKind.Local => "refs/heads/",
+                SidebarRowKind.Tag => "refs/tags/",
+                _ => null,
+            },
         };
         toggle.Click += (_, _) => ToggleExpanded(card);
         eye.Click += (_, _) => ToggleShowsHidden(card);
@@ -779,8 +944,16 @@ public sealed partial class SidebarView : UserControl
         };
         list.ItemClick += (_, e) =>
         {
-            if (e.ClickedItem is SidebarRow row)
+            if (e.ClickedItem is SidebarRow { Kind: SidebarRowKind.Folder } folder)
+                ToggleFolder(card, folder);
+            else if (e.ClickedItem is SidebarRow row)
                 Click(row);
+        };
+        // A folder row is never selected: a click on it gives the selection back to the selected ref's row.
+        list.SelectionChanged += (_, _) =>
+        {
+            if (list.SelectedItem is SidebarRow { Kind: SidebarRowKind.Folder })
+                RestoreSelection(card);
         };
         return card;
     }
@@ -833,32 +1006,50 @@ public sealed partial class SidebarView : UserControl
         UpdateCard(card);
     }
 
-    /// <summary>Lists the rows that match the card's filter (all while it is closed), grouped by remote in the Remote
-    /// card (a remote whose name matches stays, with its matching branches only); the empty text says why none.</summary>
+    /// <summary>The card's rows its filter lets through (all while it is closed; the hidden ones only while it lists
+    /// them), and the filter's words.</summary>
+    private static (List<SidebarRow> Rows, string[] Words) Matching(Card card, IReadOnlyList<SidebarRow> rows)
+    {
+        string[] words = card.Searching ? SidebarFilter.Words(card.Filter.Text) : [];
+        return ([.. rows.Where(row => (card.ShowsHidden || !row.IsHidden) && (words.Length == 0 || SidebarFilter.Matches(row.Folded, words)))], words);
+    }
+
+    /// <summary>A remote's branches as the Remote card lists them: under its row, as their folder tree.</summary>
+    private List<SidebarRow> RemoteTree(
+        IEnumerable<SidebarRow> matching, string remote, bool searching, IReadOnlyDictionary<string, SidebarRow>? reuse = null) =>
+        TreeRows(
+            [.. matching.Where(row => string.Equals(row.Group, remote, StringComparison.Ordinal))],
+            "refs/remotes/" + remote + "/", NestedIndent, searching, remote, reuse);
+
+    /// <summary>Lists the rows that match the card's filter (all while it is closed), the refs as their folder tree,
+    /// grouped by remote in the Remote card (a remote whose name matches stays, with its matching branches only); the
+    /// empty text says why none.</summary>
     private void ApplyFilter(Card card)
     {
         if (card.Rows is not { } rows)
             return;
-        string[] words = card.Searching ? SidebarFilter.Words(card.Filter.Text) : [];
-        List<SidebarRow> shown =
-            [.. rows.Where(row => (card.ShowsHidden || !row.IsHidden) && (words.Length == 0 || SidebarFilter.Matches(row.Folded, words)))];
-        card.Shown = shown;
+        (List<SidebarRow> matching, string[] words) = Matching(card, rows);
         bool none;
         if (card.Groups is { } groups)
         {
             var listed = new List<SidebarGroup>(groups.Count);
             foreach (string remote in groups)
             {
-                var branches = shown.Where(row => string.Equals(row.Group, remote, StringComparison.Ordinal)).ToList();
+                List<SidebarRow> branches = RemoteTree(matching, remote, words.Length > 0);
                 if (branches.Count > 0 || words.Length == 0 || SidebarFilter.Matches(SidebarFilter.Fold(remote), words))
-                    listed.Add(new SidebarGroup(DisplayText.Sanitize(remote), branches));
+                    listed.Add(new SidebarGroup(remote, branches));
             }
 
+            card.ShownGroups = listed;
+            card.Shown = [.. listed.SelectMany(group => group)];
             card.List.ItemsSource = new CollectionViewSource { IsSourceGrouped = true, Source = listed }.View;
             none = listed.Count == 0;
         }
         else
         {
+            var shown = new ObservableCollection<SidebarRow>(
+                card.FolderPrefix is { } prefix ? TreeRows(matching, prefix, 0, words.Length > 0, null) : matching);
+            card.Shown = shown;
             card.List.ItemsSource = shown;
             none = shown.Count == 0;
         }
@@ -868,6 +1059,78 @@ public sealed partial class SidebarView : UserControl
             : "No matching " + card.Noun;
         card.EmptyText.Visibility = none ? Visibility.Visible : Visibility.Collapsed;
         RestoreSelection(card);
+    }
+
+    /// <summary>
+    /// A folder row's click: collapses or expands it at once (not while its card searches, which opens every folder).
+    /// The list changes in place, its scroll and the folder's item kept; a large change makes it again with the folder
+    /// scrolled into view.
+    /// </summary>
+    private void ToggleFolder(Card card, SidebarRow folder)
+    {
+        if (!folder.Expandable || card.Rows is not { } rows)
+        {
+            RestoreSelection(card);
+            return;
+        }
+
+        folder.Collapsed = !folder.Collapsed;
+        if (folder.Collapsed)
+            _collapsedFolders.Add(folder.Key);
+        else
+            _collapsedFolders.Remove(folder.Key);
+
+        List<SidebarRow> matching = Matching(card, rows).Rows;
+        Dictionary<string, SidebarRow> reuse = card.Shown
+            .Where(row => row.Kind == SidebarRowKind.Folder)
+            .ToDictionary(row => row.Key, StringComparer.Ordinal);
+        bool changed = false;
+        if (card.ShownGroups is { } groups)
+        {
+            if (groups.Find(group => string.Equals(group.Remote, folder.Group, StringComparison.Ordinal)) is { } group
+                && Sync(group, RemoteTree(matching, group.Remote, false, reuse)))
+            {
+                card.Shown = [.. groups.SelectMany(listed => listed)];
+                changed = true;
+            }
+        }
+        else if (card.List.ItemsSource is ObservableCollection<SidebarRow> shown && card.FolderPrefix is { } prefix
+            && Sync(shown, TreeRows(matching, prefix, 0, false, null, reuse)))
+        {
+            changed = true;
+        }
+
+        if (!changed)
+        {
+            ApplyFilter(card);
+            if (card.Shown.FirstOrDefault(row => string.Equals(row.Key, folder.Key, StringComparison.Ordinal)) is { } made)
+                card.List.ScrollIntoView(made);
+        }
+
+        RestoreSelection(card);
+    }
+
+    /// <summary>Makes <paramref name="list"/> hold <paramref name="wanted"/> by replacing the run between their common
+    /// start and end (rows compared by reference); false, with nothing changed, when that run is over
+    /// <see cref="MaxInPlaceChanges"/>.</summary>
+    private static bool Sync(ObservableCollection<SidebarRow> list, IReadOnlyList<SidebarRow> wanted)
+    {
+        int start = 0;
+        while (start < list.Count && start < wanted.Count && ReferenceEquals(list[start], wanted[start]))
+            start++;
+        int end = 0;
+        while (end < list.Count - start && end < wanted.Count - start
+            && ReferenceEquals(list[list.Count - 1 - end], wanted[wanted.Count - 1 - end]))
+            end++;
+        int removed = list.Count - start - end;
+        int added = wanted.Count - start - end;
+        if (removed + added > MaxInPlaceChanges)
+            return false;
+        for (int index = start + removed - 1; index >= start; index--)
+            list.RemoveAt(index);
+        for (int index = 0; index < added; index++)
+            list.Insert(start + index, wanted[start + index]);
+        return true;
     }
 
     /// <summary>Selects the card's row that stands for the selected ref (or the graph's stash); none otherwise.</summary>
@@ -935,6 +1198,34 @@ public sealed partial class SidebarView : UserControl
         }
 
         return refName;
+    }
+
+    /// <summary>A shown ref row's eye, while hovered (a4e2f0f): hides its ref, as the menu's Hide does (only once the
+    /// graph's saved view is known).</summary>
+    private void OnHideClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: SidebarRow { CanHide: true } row } && _host is { ViewKnown: true } host)
+            host.Hide(row.Key);
+    }
+
+    private void OnRowPointerEntered(object sender, PointerRoutedEventArgs e) => SetHoverEye(sender, true);
+
+    private void OnRowPointerExited(object sender, PointerRoutedEventArgs e) => SetHoverEye(sender, false);
+
+    /// <summary>A recycled row's template gets another row: its hover eye goes until the pointer enters again.</summary>
+    private void OnRowDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args) => SetHoverEye(sender, false);
+
+    /// <summary>Shows a row template's hover eye (the button tagged <c>HideEye</c>) while the pointer is over a row whose
+    /// ref it can hide, the graph's saved view known; hides it otherwise.</summary>
+    private void SetHoverEye(object sender, bool hovered)
+    {
+        if (sender is not Panel panel
+            || panel.Children.OfType<Button>().FirstOrDefault(button => button.Tag is "HideEye") is not { } eye)
+            return;
+        bool show = hovered && panel.DataContext is SidebarRow { CanHide: true } && _host is { ViewKnown: true };
+        Visibility visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (eye.Visibility != visibility)
+            eye.Visibility = visibility;
     }
 
     /// <summary>A hidden row's eye: shows its ref again.</summary>

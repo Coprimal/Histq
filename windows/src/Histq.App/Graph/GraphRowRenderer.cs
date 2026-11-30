@@ -100,7 +100,8 @@ internal sealed record GraphMetrics(double RowHeight, bool Gradient = false)
 /// </summary>
 internal static class GraphPalette
 {
-    /// <summary>Another worktree's faded row, node and lines (Palette.graphOtherWorktreeAlpha).</summary>
+    /// <summary>Another worktree's faded row, node and lines, or those of a branch the graph search did not match
+    /// (Palette.graphOtherWorktreeAlpha).</summary>
     public const float OtherWorktreeAlpha = 0.45f;
 
     /// <summary>A faded row's text.</summary>
@@ -123,11 +124,6 @@ internal static class GraphPalette
 
     /// <summary>The selected row's fill, from its node to the right edge.</summary>
     public static Color Selection => Current.Selection;
-
-    /// <summary>The scroll bar's thumb at rest, and hovered or dragged.</summary>
-    public static Color ScrollThumbRest => Current.ScrollThumbRest;
-
-    public static Color ScrollThumbActive => Current.ScrollThumbActive;
 
     /// <summary>A badge's text and icons, and a tag's (and the "+N" chip's) neutral fill.</summary>
     public static Color BadgeText => Current.BadgeText;
@@ -202,8 +198,6 @@ internal static class GraphPalette
         public readonly Color SelectedSubjectText = PaletteResources.Color("GraphSelectedSubjectTextColor");
         public readonly Color SecondaryText = PaletteResources.Color("GraphSecondaryTextColor");
         public readonly Color Selection = PaletteResources.Color("GraphSelectionColor");
-        public readonly Color ScrollThumbRest = PaletteResources.Color("ScrollThumbRestColor");
-        public readonly Color ScrollThumbActive = PaletteResources.Color("ScrollThumbActiveColor");
         public readonly Color BadgeText = PaletteResources.Color("GraphBadgeTextColor");
         public readonly Color TagFill = PaletteResources.Color("GraphTagFillColor");
         public readonly LaneSet Vivid;
@@ -342,8 +336,9 @@ internal sealed class GraphRowRenderer : IDisposable
     /// <summary>
     /// Draws <paramref name="row"/>'s graph part in the column from x 0 to <paramref name="columnWidth"/>, the row's
     /// top at <paramref name="top"/>, for a log of <paramref name="logLanes"/> lanes. <paramref name="selected"/> draws
-    /// the band brighter; <paramref name="nodeAlpha"/> fades the row's own band and node (another worktree's row), and
-    /// <paramref name="fade"/> tells, by <see cref="GraphSegment.Owner"/>, the lines drawn faded.
+    /// the band brighter; <paramref name="nodeAlpha"/> fades the row's own band and node (another worktree's row, or a
+    /// row of a branch the search did not match), and <paramref name="fade"/> tells, by <see cref="GraphSegment.Owner"/>,
+    /// the lines drawn faded.
     /// </summary>
     public void DrawRow(
         CanvasDrawingSession ds, in GraphRow row, float top, float columnWidth, bool selected, int logLanes,
@@ -642,65 +637,5 @@ internal sealed class GraphRowRenderer : IDisposable
         ds.DrawImage(
             avatar, new Windows.Foundation.Rect(center.X - inner / 2, center.Y - inner / 2, inner, inner),
             new Windows.Foundation.Rect(0, 0, inner, inner));
-    }
-}
-
-/// <summary>
-/// The graph's overlay scroll bar, drawn by <see cref="GraphCanvas"/> over the right edge of its rows, so scrolling
-/// changes no XAML element: no track, only a thin rounded white thumb, 4 epx wide at rest and 8 epx while hovered or
-/// dragged. The geometry is plain double math on a fraction of the scroll range (0 = the top, 1 = exactly the end); the
-/// canvas maps that fraction to and from its (row, pixel) offset.
-/// </summary>
-internal static class GraphScrollBar
-{
-    /// <summary>The canvas's right strip that is the scroll bar: hovering shows the thumb, a press never selects.</summary>
-    public const double ZoneWidth = 12;
-
-    public const double RestWidth = 4;
-
-    public const double ActiveWidth = 8;
-
-    /// <summary>Between the thumb and the canvas's right, top and bottom edges.</summary>
-    public const double Inset = 2;
-
-    public const double MinThumbLength = 24;
-
-    /// <summary>The track's length in a canvas <paramref name="height"/> tall: the height less the insets.</summary>
-    public static double TrackLength(double height) => Math.Max(0, height - 2 * Inset);
-
-    /// <summary>
-    /// The thumb's length on a track <paramref name="trackLength"/> long when the viewport shows
-    /// <paramref name="viewFraction"/> of the rows: at least <see cref="MinThumbLength"/>, at most the track.
-    /// </summary>
-    public static double ThumbLength(double trackLength, double viewFraction) =>
-        Math.Min(trackLength, Math.Max(MinThumbLength, trackLength * Math.Clamp(viewFraction, 0, 1)));
-
-    /// <summary>The thumb's top at scroll <paramref name="fraction"/>: the track's start at 0, its end at 1.</summary>
-    public static double ThumbTop(double trackLength, double thumbLength, double fraction) =>
-        Inset + Math.Clamp(fraction, 0, 1) * Math.Max(0, trackLength - thumbLength);
-
-    /// <summary>The scroll fraction of a thumb whose top is at <paramref name="thumbTop"/>, clamped to 0 and 1.</summary>
-    public static double FractionAt(double thumbTop, double trackLength, double thumbLength)
-    {
-        double travel = trackLength - thumbLength;
-        return travel > 0 ? Math.Clamp((thumbTop - Inset) / travel, 0, 1) : 0;
-    }
-
-    /// <summary>
-    /// Draws the thumb at the right edge of a canvas <paramref name="width"/> wide, wider and brighter when
-    /// <paramref name="active"/> (hovered or dragged), at <paramref name="opacity"/> (0 to 1) of its color.
-    /// </summary>
-    public static void Draw(
-        CanvasDrawingSession ds, double width, double thumbTop, double thumbLength, bool active, double opacity)
-    {
-        double thumbWidth = active ? ActiveWidth : RestWidth;
-        Color color = active ? GraphPalette.ScrollThumbActive : GraphPalette.ScrollThumbRest;
-        byte alpha = (byte)Math.Round(color.A * Math.Clamp(opacity, 0, 1));
-        float radius = (float)(thumbWidth / 2);
-        ds.FillRoundedRectangle(
-            new Windows.Foundation.Rect(width - Inset - thumbWidth, thumbTop, thumbWidth, thumbLength),
-            radius,
-            radius,
-            ColorHelper.FromArgb(alpha, color.R, color.G, color.B));
     }
 }

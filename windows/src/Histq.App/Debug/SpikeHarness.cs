@@ -6,6 +6,7 @@ using System.Runtime;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
+using Histq.App.Diff;
 using Histq.App.Graph;
 using Histq.Core;
 using Microsoft.UI.Composition.SystemBackdrops;
@@ -29,7 +30,9 @@ public partial class App
 /// <c>-HistqScrollProbe &lt;seconds&gt;</c> (default 10) and <c>-HistqScrollPacing draw|rendering</c> (default draw,
 /// see <see cref="ScrollProbeAsync"/>), and <c>-HistqSubjectText draw|off</c> (default draw; off leaves the rows'
 /// subjects undrawn, to measure the graph without text). Without <c>-HistqSpikeLog</c>, <c>-HistqScrollProbe</c> is the
-/// repo tab's scroll probe instead (QaFlags' <c>QaRepoProbes</c>, through <see cref="RepoScrollProbeAsync"/>).
+/// repo tab's scroll probe instead (QaFlags' <c>QaRepoProbes</c>, through <see cref="RepoScrollProbeAsync"/>), and
+/// <c>-HistqDiffScrollProbe</c> the same probe on an open file's diff (<see cref="DiffScrollProbeAsync"/>): the probe
+/// scrolls a <see cref="ScrollProbeTarget"/>, the graph's canvas or the diff's.
 /// <para>
 /// GC diagnostics of the scroll probe: <c>-HistqGcLatency Batch|Interactive|LowLatency|SustainedLowLatency</c> (default:
 /// the runtime's mode, untouched) is set right before the probe and restored after it; <c>-HistqProbeDelay
@@ -238,7 +241,7 @@ internal sealed class SpikeHarness
             SetBisect(window, bisect, on: true);
             try
             {
-                await ScrollProbeAsync(window, scrollSeconds, drawPacing);
+                await ScrollProbeAsync(window, new GraphScrollTarget(_canvas), scrollSeconds, drawPacing);
             }
             finally
             {
@@ -323,24 +326,22 @@ internal sealed class SpikeHarness
             canvas.QaNoAutomation = on;
     }
 
-    /// <summary>Zeroes the window's and the graph's QA counters (the scroll probe's start).</summary>
-    private static void ResetCounters(MainWindow window, GraphCanvas canvas)
+    /// <summary>Zeroes the window's and the scrolled canvas's QA counters (the scroll probe's start).</summary>
+    private static void ResetCounters(MainWindow window, ScrollProbeTarget target)
     {
         window.QaLayoutUpdatedCount = 0;
         window.QaSheetUpdateCount = 0;
         window.QaTransformToVisualCount = 0;
-        canvas.QaAutomationEventsCount = 0;
-        canvas.QaAutomationRowPeersCreated = 0;
+        target.ResetCounters();
     }
 
-    /// <summary>Records the window's and the graph's QA counters (the scroll probe's end).</summary>
-    private void ReadCounters(MainWindow window, GraphCanvas canvas)
+    /// <summary>Records the window's and the scrolled canvas's QA counters (the scroll probe's end).</summary>
+    private void ReadCounters(MainWindow window, ScrollProbeTarget target)
     {
         _result.LayoutUpdatedCount = window.QaLayoutUpdatedCount;
         _result.SheetUpdateCount = window.QaSheetUpdateCount;
         _result.TransformToVisualCount = window.QaTransformToVisualCount;
-        _result.AutomationEventsCount = canvas.QaAutomationEventsCount;
-        _result.AutomationRowPeersCreated = canvas.QaAutomationRowPeersCreated;
+        (_result.AutomationEventsCount, _result.AutomationRowPeersCreated) = target.Counters;
     }
 
     /// <summary>
@@ -357,7 +358,25 @@ internal sealed class SpikeHarness
         harness._result.ViewportHeight = canvas.ViewportHeight;
         harness._result.GcLatencyMode = GCSettings.LatencyMode.ToString();
         harness._result.GcServer = GCSettings.IsServerGC;
-        await harness.ScrollProbeAsync(window, seconds, drawPacing);
+        await harness.ScrollProbeAsync(window, new GraphScrollTarget(canvas), seconds, drawPacing);
+        return JsonSerializer.Serialize(harness._result, JsonOptions);
+    }
+
+    /// <summary>
+    /// The same scroll probe on an open file's diff (QaFlags' <c>-HistqDiffScrollProbe</c>): spike.json's fields as
+    /// JSON, for <c>qa-data.sh check-scroll</c>, with <c>parsedCommits</c> the diff's row count and <c>rowHeight</c> its
+    /// line height (2000 lines a second, 200 wheel notches of 3 lines). Throws when the probe times out.
+    /// </summary>
+    internal static async Task<string> DiffScrollProbeAsync(
+        MainWindow window, DiffTableCanvas canvas, double seconds, bool drawPacing)
+    {
+        var harness = new SpikeHarness([]);
+        harness._result.ParsedCommits = canvas.RowCount;
+        harness._result.RowHeight = canvas.LineHeight;
+        harness._result.ViewportHeight = canvas.ViewportHeight;
+        harness._result.GcLatencyMode = GCSettings.LatencyMode.ToString();
+        harness._result.GcServer = GCSettings.IsServerGC;
+        await harness.ScrollProbeAsync(window, new DiffScrollTarget(canvas), seconds, drawPacing);
         return JsonSerializer.Serialize(harness._result, JsonOptions);
     }
 
@@ -504,10 +523,9 @@ internal sealed class SpikeHarness
     /// setup time when it is longer than the wall-clock time from the subscription to the tick that closed it.
     /// </para>
     /// </summary>
-    private async Task ScrollProbeAsync(MainWindow window, double seconds, bool drawPacing)
+    private async Task ScrollProbeAsync(MainWindow window, ScrollProbeTarget canvas, double seconds, bool drawPacing)
     {
-        GraphCanvas canvas = _canvas!;
-        DispatcherQueue dispatcher = canvas.DispatcherQueue;
+        DispatcherQueue dispatcher = canvas.Dispatcher;
         double rh = canvas.RowHeight;
         // Sized up front, so the probe allocates nothing per frame while it measures the GCs.
         int capacity = (int)Math.Ceiling(seconds * 250) + 64;
@@ -532,9 +550,9 @@ internal sealed class SpikeHarness
 
         void Step(double dt, double elapsed)
         {
-            if (canvas.LastVisibleRow >= canvas.RowCount - 1 && direction > 0)
+            if (canvas.AtEnd && direction > 0)
                 direction = -1;
-            else if (canvas.FirstRow == 0 && canvas.PixelInRow == 0 && direction < 0)
+            else if (canvas.AtTop && direction < 0)
                 direction = 1;
 
             canvas.ScrollByPixels(direction * RowsPerSecond * dt * rh);
@@ -571,9 +589,9 @@ internal sealed class SpikeHarness
 
         DispatcherQueueHandler queuedStep = OnQueuedStep;
 
-        void OnDraw(object? sender, GraphDrawInfo info)
+        void OnDraw(double drawMs)
         {
-            draws.Add(info.DrawMs);
+            draws.Add(drawMs);
             drawAt.Add(clock.Elapsed.TotalMilliseconds);
             if (drawPacing && !finished && !stepQueued)
                 stepQueued = dispatcher.TryEnqueue(queuedStep);
@@ -641,7 +659,8 @@ internal sealed class SpikeHarness
         long allocatedBefore = GC.GetTotalAllocatedBytes();
         ResetCounters(window, canvas);
         DispatcherQueueTimer? timer = null;
-        canvas.DrawCompleted += OnDraw;
+        canvas.Drawn += OnDraw;
+        canvas.Attach();
         CompositionTarget.Rendering += OnRendering;
         clock.Start();
         _probeStartUtc = DateTime.UtcNow;
@@ -668,7 +687,8 @@ internal sealed class SpikeHarness
             }
 
             CompositionTarget.Rendering -= OnRendering;
-            canvas.DrawCompleted -= OnDraw;
+            canvas.Detach();
+            canvas.Drawn -= OnDraw;
         }
 
         // Read before the stats below allocate.
@@ -1166,5 +1186,124 @@ internal sealed class SpikeHarness
         public int? AutomationRowPeersCreated { get; set; }
         public string? Error { get; set; }
     }
+}
+
+/// <summary>
+/// What the scroll probe (<see cref="SpikeHarness"/>) scrolls and times: a canvas's row count, the row height a step
+/// scrolls by, its viewport, whether it is at its top or end (the probe turns round there), a pixel scroll, its draw
+/// times (<see cref="Drawn"/>) and its UI Automation counters. The graph's canvas and the diff's share it.
+/// </summary>
+internal abstract class ScrollProbeTarget
+{
+    /// <summary>A draw ended, with its time on the CPU (ms).</summary>
+    public event Action<double>? Drawn;
+
+    public abstract long RowCount { get; }
+
+    public abstract double RowHeight { get; }
+
+    public abstract double ViewportHeight { get; }
+
+    public abstract bool AtTop { get; }
+
+    public abstract bool AtEnd { get; }
+
+    public abstract DispatcherQueue Dispatcher { get; }
+
+    /// <summary>The automation children requests answered and row peers made since <see cref="ResetCounters"/>.</summary>
+    public abstract (int Events, int Peers) Counters { get; }
+
+    public abstract void ScrollByPixels(double dy);
+
+    public abstract void ResetCounters();
+
+    /// <summary>Starts handing the canvas's draws to <see cref="Drawn"/> (the probe's start).</summary>
+    public abstract void Attach();
+
+    /// <summary>Stops it (the probe's end), so the canvas keeps no reference to the target.</summary>
+    public abstract void Detach();
+
+    protected void OnDrawn(double drawMs) => Drawn?.Invoke(drawMs);
+}
+
+/// <summary>The graph's canvas as the scroll probe's target: at the end once the last row shows (the spike's rule).</summary>
+internal sealed class GraphScrollTarget : ScrollProbeTarget
+{
+    private readonly GraphCanvas _canvas;
+    private readonly EventHandler<GraphDrawInfo> _handler;
+
+    public GraphScrollTarget(GraphCanvas canvas)
+    {
+        _canvas = canvas;
+        _handler = (_, info) => OnDrawn(info.DrawMs);
+    }
+
+    public override long RowCount => _canvas.RowCount;
+
+    public override double RowHeight => _canvas.RowHeight;
+
+    public override double ViewportHeight => _canvas.ViewportHeight;
+
+    public override bool AtTop => _canvas.FirstRow == 0 && _canvas.PixelInRow == 0;
+
+    public override bool AtEnd => _canvas.LastVisibleRow >= _canvas.RowCount - 1;
+
+    public override DispatcherQueue Dispatcher => _canvas.DispatcherQueue;
+
+    public override (int Events, int Peers) Counters =>
+        (_canvas.QaAutomationEventsCount, _canvas.QaAutomationRowPeersCreated);
+
+    public override void ScrollByPixels(double dy) => _canvas.ScrollByPixels(dy);
+
+    public override void ResetCounters()
+    {
+        _canvas.QaAutomationEventsCount = 0;
+        _canvas.QaAutomationRowPeersCreated = 0;
+    }
+
+    public override void Attach() => _canvas.DrawCompleted += _handler;
+
+    public override void Detach() => _canvas.DrawCompleted -= _handler;
+}
+
+/// <summary>The diff's canvas as the scroll probe's target: a step is one line's height; at the end once the last
+/// row's bottom edge is on the viewport's.</summary>
+internal sealed class DiffScrollTarget : ScrollProbeTarget
+{
+    private readonly DiffTableCanvas _canvas;
+    private readonly EventHandler<DiffDrawInfo> _handler;
+
+    public DiffScrollTarget(DiffTableCanvas canvas)
+    {
+        _canvas = canvas;
+        _handler = (_, info) => OnDrawn(info.DrawMs);
+    }
+
+    public override long RowCount => _canvas.RowCount;
+
+    public override double RowHeight => _canvas.LineHeight;
+
+    public override double ViewportHeight => _canvas.ViewportHeight;
+
+    public override bool AtTop => _canvas.AtTop;
+
+    public override bool AtEnd => _canvas.AtEnd;
+
+    public override DispatcherQueue Dispatcher => _canvas.DispatcherQueue;
+
+    public override (int Events, int Peers) Counters =>
+        (_canvas.QaAutomationEventsCount, _canvas.QaAutomationRowPeersCreated);
+
+    public override void ScrollByPixels(double dy) => _canvas.ScrollByPixels(dy);
+
+    public override void ResetCounters()
+    {
+        _canvas.QaAutomationEventsCount = 0;
+        _canvas.QaAutomationRowPeersCreated = 0;
+    }
+
+    public override void Attach() => _canvas.DrawCompleted += _handler;
+
+    public override void Detach() => _canvas.DrawCompleted -= _handler;
 }
 #endif

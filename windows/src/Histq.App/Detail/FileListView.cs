@@ -1,0 +1,662 @@
+using Histq.App.Shell.Tabs;
+using Histq.App.Sidebar;
+using Histq.App.Theme;
+using Histq.Core;
+using Microsoft.UI;
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+
+namespace Histq.App.Detail;
+
+/// <summary>
+/// A row of a <see cref="FileListView"/> as it shows it: a folder (the tree) or a file. The texts are made safe to show
+/// and to read through UI Automation when the row is made; <see cref="Path"/> and <see cref="File"/> stay raw (copied
+/// and revealed as git wrote them).
+/// </summary>
+internal sealed partial class FileListRow
+{
+    /// <summary>The file; null for a folder row.</summary>
+    public FileChange? File { get; init; }
+
+    /// <summary>The folder's or the file's root-relative path (raw).</summary>
+    public required string Path { get; init; }
+
+    public required int Depth { get; init; }
+
+    public required string Name { get; init; }
+
+    /// <summary>The file's folder, dimmed after its name (the paths mode); empty otherwise.</summary>
+    public string Folder { get; init; } = "";
+
+    public required string ToolTip { get; init; }
+
+    public required string AutomationName { get; init; }
+
+    /// <summary>The file's size, or a folder's total (sizes shown only when the list was given them).</summary>
+    public long? Size { get; init; }
+}
+
+/// <summary>A row's action button (the WIP cards' stage, unstage, discard): its glyph, its name (its tooltip and UI
+/// Automation name), whether its write runs (a small ring then shows in its place, as on the Mac) and what it does.</summary>
+internal sealed record FileRowAction(string Glyph, string Name, bool Busy, Action Invoke);
+
+/// <summary>
+/// The changed files of a commit or a stash (ported from FileListView in App/Detail/FileListView.swift at fa39b0c), as
+/// one row per path (the name, then its folder dimmed, in git's order) or as a folder tree (<see cref="FileTree"/>):
+/// <see cref="IsTree"/>, the fileListMode preference. Each file row has its kind's glyph in its kind's color (orange
+/// edited, green added, red removed, purple conflicted, cyan renamed), the path's tooltip on its name, and its size when
+/// <see cref="Show"/> is given sizes (a folder its total). <see cref="SetQuery"/> filters the rows (every word of the
+/// query in the path, <see cref="FileSearch"/>). A click on a file row selects it at once and raises
+/// <see cref="FileClicked"/>; a folder row is never selected. A row's menu (a right click, Shift+F10, the menu key):
+/// Copy Relative Path, Copy Full Path (with Windows' separators) and Reveal in Explorer; a folder's: Reveal in Explorer.
+/// A WIP card gives its rows action buttons (<see cref="RowActions"/>, at the row's end) and menu entries before those
+/// (<see cref="RowMenu"/>), and lists new files in place (<see cref="Update"/>: the scroll position kept).
+/// <para>
+/// The rows are a virtualized ListView: only the rows on screen get an element, each made once per container
+/// (<see cref="FileRowView"/>) and given its row as the container is reused, so a commit with thousands of files does
+/// not make thousands of elements.
+/// </para>
+/// </summary>
+internal sealed partial class FileListView : Grid
+{
+    /// <summary>A row's height: the Mac's 26 at the regular text size.</summary>
+    internal const double RowHeight = 26;
+
+    private readonly ListView _list;
+    private readonly TextBlock _empty;
+    private IReadOnlyList<FileChange> _files = [];
+    private IReadOnlyDictionary<string, long>? _sizes;
+    private string _query = "";
+    private string? _selectedPath;
+    private List<FileListRow> _rows = [];
+    private bool _restoring;
+
+    public FileListView()
+    {
+        _list = new ListView
+        {
+            SelectionMode = ListViewSelectionMode.Single,
+            IsItemClickEnabled = true,
+            // Arrow keys move the focus only; Enter or Space clicks (ItemClick), as a pointer does.
+            SingleSelectionFollowsFocus = false,
+        };
+        AutomationProperties.SetName(_list, "Files");
+        _list.ChoosingItemContainer += OnChoosingItemContainer;
+        _list.ContainerContentChanging += OnContainerContentChanging;
+        _list.ItemClick += OnItemClick;
+        _list.SelectionChanged += OnSelectionChanged;
+        _list.ContextRequested += OnContextRequested;
+        _empty = new TextBlock
+        {
+            FontSize = 13,
+            Opacity = 0.6,
+            Margin = new Thickness(6, 4, 6, 4),
+            Visibility = Visibility.Collapsed,
+        };
+        Children.Add(_list);
+        Children.Add(_empty);
+    }
+
+    /// <summary>A file row was clicked (or Enter / Space on it): its file.</summary>
+    internal event Action<FileChange>? FileClicked;
+
+    /// <summary>A menu's Copy item: the text, and what it is ("Relative Path", "Full Path").</summary>
+    internal event Action<string, string>? CopyRequested;
+
+    /// <summary>A menu's Reveal in Explorer: the row's root-relative path (raw).</summary>
+    internal event Action<string>? RevealRequested;
+
+    /// <summary>The worktree's top folder when a menu item runs: Copy Full Path joins a row's path to it.</summary>
+    internal Func<string>? Root { get; set; }
+
+    /// <summary>A row's action buttons (file and folder rows), asked each time the row is shown or
+    /// <see cref="RefreshActions"/> runs; null for none.</summary>
+    internal Func<FileListRow, IReadOnlyList<FileRowAction>>? RowActions { get; set; }
+
+    /// <summary>A row's menu entries before the Copy and Reveal ones (a separator between); null for none.</summary>
+    internal Func<FileListRow, TabContextMenu.MenuActions, IEnumerable<MenuFlyoutItemBase>>? RowMenu { get; set; }
+
+    /// <summary>Folders and their files (the tree), else one row per path.</summary>
+    internal bool IsTree { get; private set; } = true;
+
+    /// <summary>What the list says when it has no file at all (a compare's "No differences").</summary>
+    internal string NoFilesText { get; set; } = "No file changes";
+
+    /// <summary>The rows shown now (through the query).</summary>
+    internal int RowCount => _rows.Count;
+
+    /// <summary>
+    /// Lists <paramref name="files"/> (raw), with the file at <paramref name="selectedPath"/> selected (null for none)
+    /// and <paramref name="sizes"/> by path (null shows no sizes), from the top. UI thread.
+    /// </summary>
+    /// <param name="rows">The rows <see cref="BuildRows"/> made for these files, sizes, <see cref="Query"/> and
+    /// <see cref="IsTree"/> (off the UI thread, for a big list); null to make them here.</param>
+    internal void Show(
+        IReadOnlyList<FileChange> files, string? selectedPath, IReadOnlyDictionary<string, long>? sizes = null,
+        List<FileListRow>? rows = null)
+    {
+        _files = files;
+        _sizes = sizes;
+        _selectedPath = selectedPath;
+        Rebuild(rows);
+        if (_rows.Count > 0)
+            _list.ScrollIntoView(_rows[0]);
+    }
+
+    /// <summary>
+    /// Lists <paramref name="files"/> (raw) in place, with the file at <paramref name="selectedPath"/> selected: the
+    /// same files (by value) only show their action buttons again (<see cref="RefreshActions"/>); other files are
+    /// listed at the scroll position the list had (a stage click in a long list does not jump to its top). UI thread.
+    /// </summary>
+    internal void Update(IReadOnlyList<FileChange> files, string? selectedPath)
+    {
+        if (_list.ItemsSource is not null && files.SequenceEqual(_files))
+        {
+            Select(selectedPath);
+            RefreshActions();
+            return;
+        }
+
+        ScrollViewer? scroll = FindScrollViewer(_list);
+        double offset = scroll?.VerticalOffset ?? 0;
+        _files = files;
+        _sizes = null;
+        _selectedPath = selectedPath;
+        Rebuild();
+        if (scroll is null || offset <= 0)
+            return;
+        _list.UpdateLayout();
+        scroll.ChangeView(null, offset, null, disableAnimation: true);
+    }
+
+    /// <summary>Shows the realized rows' action buttons again (a write started or ended). UI thread.</summary>
+    internal void RefreshActions()
+    {
+        if (RowActions is null)
+            return;
+        for (int index = 0; index < _rows.Count; index++)
+        {
+            if (_list.ContainerFromIndex(index) is ListViewItem { Tag: FileRowView view })
+                view.Show(_rows[index], this);
+        }
+    }
+
+    /// <summary>The list's own scroll viewer (its template's first one).</summary>
+    private static ScrollViewer? FindScrollViewer(DependencyObject element)
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(element); i++)
+        {
+            DependencyObject child = VisualTreeHelper.GetChild(element, i);
+            if ((child as ScrollViewer ?? FindScrollViewer(child)) is { } found)
+                return found;
+        }
+
+        return null;
+    }
+
+    /// <summary>The filter's query.</summary>
+    internal string Query => _query;
+
+    /// <summary>Shows the rows as a tree or as paths. UI thread.</summary>
+    internal void SetTree(bool tree)
+    {
+        if (tree == IsTree)
+            return;
+        IsTree = tree;
+        Rebuild();
+    }
+
+    /// <summary>Filters the rows by <paramref name="query"/> (empty: every file). UI thread.</summary>
+    internal void SetQuery(string query)
+    {
+        if (string.Equals(query, _query, StringComparison.Ordinal))
+            return;
+        _query = query;
+        Rebuild();
+    }
+
+    /// <summary>Draws the file at <paramref name="path"/> as selected (null: none). UI thread.</summary>
+    internal void Select(string? path)
+    {
+        _selectedPath = path;
+        SyncSelection();
+    }
+
+    private void Rebuild(List<FileListRow>? rows = null)
+    {
+        _rows = rows ?? BuildRows(_files, _query, IsTree, _sizes);
+        _list.ItemsSource = _rows;
+        _empty.Text = _files.Count == 0 ? NoFilesText : "No matching files";
+        _empty.Visibility = _rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        SyncSelection();
+    }
+
+    /// <summary>
+    /// The rows of <paramref name="files"/> that <paramref name="query"/> matches, as a tree or as paths, with
+    /// <paramref name="sizes"/>: every shown text made safe to show and to read through UI Automation. Pure, so a big
+    /// list's rows are made off the UI thread.
+    /// </summary>
+    internal static List<FileListRow> BuildRows(
+        IReadOnlyList<FileChange> files, string query, bool tree, IReadOnlyDictionary<string, long>? sizes)
+    {
+        IReadOnlyList<FileChange> shown = FileSearch.Filter(files, query);
+        return tree ? TreeRows(shown, sizes) : [.. shown.Select(file => FileRow(file, 0, file.Name, true, sizes))];
+    }
+
+    private static List<FileListRow> TreeRows(IReadOnlyList<FileChange> files, IReadOnlyDictionary<string, long>? sizes)
+    {
+        var rows = new List<FileListRow>();
+        foreach (FileTree.Row row in FileTree.Rows(files))
+        {
+            if (row.File is { } file)
+            {
+                rows.Add(FileRow(file, row.Depth, row.Name, false, sizes));
+                continue;
+            }
+
+            string name = DisplayText.Sanitize(row.Name);
+            rows.Add(new FileListRow
+            {
+                Path = row.Path,
+                Depth = row.Depth,
+                Name = name,
+                ToolTip = DisplayText.Sanitize(row.Path),
+                AutomationName = DisplayText.ForAutomation("Folder " + row.Path),
+                Size = FolderSize(row.Path, sizes),
+            });
+        }
+
+        return rows;
+    }
+
+    /// <param name="name">The row's name: the file's, or (a tree past its limits) the rest of its path.</param>
+    private static FileListRow FileRow(
+        FileChange file, int depth, string name, bool showsFolder, IReadOnlyDictionary<string, long>? sizes)
+    {
+        string path = file.OriginalPath is { } original ? original + " → " + file.Path : file.Path;
+        return new FileListRow
+        {
+            File = file,
+            Path = file.Path,
+            Depth = depth,
+            Name = DisplayText.Sanitize(name),
+            Folder = showsFolder ? DisplayText.Sanitize(file.Folder) : "",
+            ToolTip = DisplayText.Sanitize(path),
+            AutomationName = DisplayText.ForAutomation(file.KindName + ", " + path),
+            Size = sizes is not null && sizes.TryGetValue(file.Path, out long size) ? size : null,
+        };
+    }
+
+    /// <summary>The total size of the files under <paramref name="folder"/>; null when none has one or sizes are off.</summary>
+    private static long? FolderSize(string folder, IReadOnlyDictionary<string, long>? sizes)
+    {
+        if (sizes is null)
+            return null;
+        string prefix = folder + "/";
+        long total = 0;
+        bool any = false;
+        foreach ((string path, long size) in sizes)
+        {
+            if (!path.StartsWith(prefix, StringComparison.Ordinal))
+                continue;
+            total += size;
+            any = true;
+        }
+
+        return any ? total : null;
+    }
+
+    /// <summary>Selects the open file's row, or none (a folder row never).</summary>
+    private void SyncSelection()
+    {
+        FileListRow? row = _selectedPath is null
+            ? null
+            : _rows.FirstOrDefault(row => row.File is not null && string.Equals(row.Path, _selectedPath, StringComparison.Ordinal));
+        if (ReferenceEquals(_list.SelectedItem, row))
+            return;
+        _restoring = true;
+        try
+        {
+            _list.SelectedItem = row;
+        }
+        finally
+        {
+            _restoring = false;
+        }
+    }
+
+    private void OnItemClick(object sender, ItemClickEventArgs e)
+    {
+        if (e.ClickedItem is not FileListRow { File: { } file } row)
+            return;
+        _selectedPath = row.Path;
+        SyncSelection();
+        FileClicked?.Invoke(file);
+    }
+
+    /// <summary>A folder row is never selected: a click on it gives the selection back to the open file's row.</summary>
+    private void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_restoring && _list.SelectedItem is FileListRow { File: null })
+            SyncSelection();
+    }
+
+    /// <summary>Each container is made here with its own row element (kept in its Tag; no XAML template) and reused
+    /// as it is: the list never prepares it with the row object as its content.</summary>
+    private static void OnChoosingItemContainer(ListViewBase sender, ChoosingItemContainerEventArgs args)
+    {
+        if (args.ItemContainer is not ListViewItem { Tag: FileRowView })
+        {
+            var view = new FileRowView();
+            args.ItemContainer = new ListViewItem
+            {
+                Content = view,
+                Tag = view,
+                MinHeight = RowHeight,
+                Height = RowHeight,
+                Padding = new Thickness(0),
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                VerticalContentAlignment = VerticalAlignment.Stretch,
+            };
+        }
+
+        args.IsContainerPrepared = true;
+    }
+
+    private void OnContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
+    {
+        if (args.InRecycleQueue || args.Item is not FileListRow row || args.ItemContainer is not ListViewItem container)
+            return;
+        // The container's own row element shows the row, never the row object itself.
+        if (container.Tag is not FileRowView view)
+        {
+            view = new FileRowView();
+            container.Tag = view;
+        }
+
+        if (!ReferenceEquals(container.Content, view))
+            container.Content = view;
+        view.Show(row, this);
+        AutomationProperties.SetName(container, row.AutomationName);
+        args.Handled = true;
+    }
+
+    /// <summary>The menu of a row: from its container (the keyboard) or from its element (the pointer).</summary>
+    private void OnContextRequested(UIElement sender, ContextRequestedEventArgs e)
+    {
+        if (e.OriginalSource is ListViewItem container && _list.ItemFromContainer(container) is FileListRow row)
+            ShowMenu(row, container, e);
+    }
+
+    /// <summary>A row element's menu (a right click on it).</summary>
+    internal void ShowMenu(FileListRow row, UIElement target, ContextRequestedEventArgs e)
+    {
+        e.Handled = true;
+        MenuFlyout? menu = RefMenus.Build(actions => Entries(row, actions));
+        if (menu is null)
+            return;
+        if (e.TryGetPosition(target, out Windows.Foundation.Point point))
+            menu.ShowAt(target, new FlyoutShowOptions { Position = point });
+        else
+            menu.ShowAt(target as FrameworkElement ?? _list);
+    }
+
+    private List<MenuFlyoutItemBase> Entries(FileListRow row, TabContextMenu.MenuActions actions)
+    {
+        var items = new List<MenuFlyoutItemBase>();
+        if (RowMenu is { } own)
+        {
+            items.AddRange(own(row, actions));
+            items.Add(new MenuFlyoutSeparator());
+        }
+
+        if (row.File is not null)
+        {
+            // Windows' separators: the path pastes into Explorer, a terminal or an editor as it is.
+            string native = row.Path.Replace('/', System.IO.Path.DirectorySeparatorChar);
+            items.Add(actions.Item("Copy Relative Path", () => CopyRequested?.Invoke(native, "Relative Path")));
+            items.Add(actions.Item("Copy Full Path",
+                () => CopyRequested?.Invoke(System.IO.Path.Join(Root?.Invoke() ?? "", native), "Full Path"),
+                enabled: Root is not null));
+        }
+
+        items.Add(actions.Item("Reveal in Explorer", () => RevealRequested?.Invoke(row.Path)));
+        return items;
+    }
+
+    /// <summary>A size as Finder writes it: "345 bytes", "12 KB", "1.2 MB" (powers of 1000).</summary>
+    internal static string FormatSize(long size)
+    {
+        var culture = System.Globalization.CultureInfo.CurrentCulture;
+        if (size < 1000)
+            return size.ToString(culture) + (size == 1 ? " byte" : " bytes");
+        if (size < 1_000_000)
+            return Math.Round(size / 1000.0).ToString(culture) + " KB";
+        if (size < 1_000_000_000)
+            return (size / 1_000_000.0).ToString("0.#", culture) + " MB";
+        return (size / 1_000_000_000.0).ToString("0.##", culture) + " GB";
+    }
+}
+
+/// <summary>
+/// A file list row's element (FileRow / FolderRow in FileListView.swift): its kind's glyph (a folder's for a folder
+/// row), the name and, in the paths mode, its folder dimmed, then the size. Made once per container and given each row
+/// it shows (<see cref="Show"/>): texts and brushes are set, nothing is added or removed.
+/// </summary>
+internal sealed partial class FileRowView : Grid
+{
+    private const string FolderGlyph = "";
+    private const string SubmoduleGlyph = "";
+
+    private static Brush? s_secondary;
+    private static Dictionary<FileChangeKind, Brush>? s_tints;
+    private static Brush? s_large;
+    private static Brush? s_huge;
+
+    private readonly FontIcon _glyph;
+    private readonly TextBlock _name;
+    private readonly TextBlock _folder;
+    private readonly TextBlock _size;
+    private readonly StackPanel _names;
+
+    /// <summary>The row's action buttons (made as needed, reused as the container shows other rows) and the ring a busy
+    /// action shows in its place.</summary>
+    private readonly StackPanel _actions;
+    private readonly List<Button> _actionButtons = [];
+    private FileListRow? _row;
+    private FileListView? _owner;
+
+    public FileRowView()
+    {
+        ColumnSpacing = 6;
+        Background = new SolidColorBrush(Colors.Transparent);
+        ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(18) });
+        ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        _glyph = new FontIcon { FontSize = 13, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+        _name = new TextBlock
+        {
+            FontSize = 13,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.NoWrap,
+        };
+        _folder = new TextBlock
+        {
+            FontSize = 13,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.NoWrap,
+            Foreground = Secondary,
+        };
+        _names = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+        _names.Children.Add(_name);
+        _names.Children.Add(_folder);
+        Grid.SetColumn(_names, 1);
+        _size = new TextBlock
+        {
+            FontSize = 11,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 4, 0),
+        };
+        Grid.SetColumn(_size, 2);
+        _actions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed,
+        };
+        Grid.SetColumn(_actions, 3);
+        // The row's own name is the container's: its parts are not read again (the action buttons are, by their names).
+        foreach (UIElement part in new UIElement[] { _glyph, _names, _size })
+            AutomationProperties.SetAccessibilityView(part, AccessibilityView.Raw);
+        Children.Add(_glyph);
+        Children.Add(_names);
+        Children.Add(_size);
+        Children.Add(_actions);
+        ContextRequested += (_, e) =>
+        {
+            if (_row is { } row && _owner is { } owner)
+                owner.ShowMenu(row, this, e);
+        };
+    }
+
+    private static Brush Secondary => s_secondary ??= PaletteResources.Brush("GraphSecondaryTextBrush");
+
+    /// <summary>Shows <paramref name="row"/> of <paramref name="owner"/>. UI thread.</summary>
+    internal void Show(FileListRow row, FileListView owner)
+    {
+        _row = row;
+        _owner = owner;
+        Padding = new Thickness(6 + (row.Depth * 14), 0, 6, 0);
+        if (row.File is { } file)
+        {
+            _glyph.Glyph = file.IsSubmodule ? SubmoduleGlyph : Glyph(file.Kind);
+            _glyph.Foreground = Tint(file.Kind);
+            ToolTipService.SetToolTip(_glyph, file.KindName);
+            _name.ClearValue(TextBlock.ForegroundProperty);
+        }
+        else
+        {
+            _glyph.Glyph = FolderGlyph;
+            _glyph.Foreground = Secondary;
+            ToolTipService.SetToolTip(_glyph, null);
+            _name.Foreground = Secondary;
+        }
+
+        _name.Text = row.Name;
+        _folder.Text = row.Folder;
+        _folder.Visibility = row.Folder.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        // The path's tooltip on the name part only: on the whole row it would hide the glyph's.
+        ToolTipService.SetToolTip(_names, row.ToolTip);
+        if (row.Size is { } size)
+        {
+            _size.Text = FileListView.FormatSize(size);
+            _size.Foreground = row.File is null ? Secondary : SizeBrush(size);
+            _size.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _size.Visibility = Visibility.Collapsed;
+        }
+
+        ShowActions(owner.RowActions?.Invoke(row) ?? []);
+    }
+
+    /// <summary>The row's action buttons, in order; a busy one is a small ring. Buttons are reused, never more made
+    /// than the most a row has had.</summary>
+    private void ShowActions(IReadOnlyList<FileRowAction> actions)
+    {
+        _actions.Visibility = actions.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        while (_actionButtons.Count < actions.Count)
+        {
+            var button = new Button
+            {
+                Width = 20,
+                Height = 20,
+                Padding = new Thickness(0),
+                MinWidth = 0,
+                MinHeight = 0,
+                CornerRadius = new CornerRadius(10),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            TabStrip.StyleButton(button, new SolidColorBrush(Colors.Transparent), PaletteResources.Brush("HoverFillBrush"),
+                PaletteResources.Brush("PressedFillBrush"));
+            button.Click += (sender, _) =>
+            {
+                if (sender is Button { Tag: FileRowAction { Busy: false } action })
+                    action.Invoke();
+            };
+            _actionButtons.Add(button);
+            _actions.Children.Add(button);
+        }
+
+        for (int i = 0; i < _actionButtons.Count; i++)
+        {
+            Button button = _actionButtons[i];
+            if (i >= actions.Count)
+            {
+                button.Visibility = Visibility.Collapsed;
+                button.Tag = null;
+                continue;
+            }
+
+            FileRowAction action = actions[i];
+            button.Tag = action;
+            button.Visibility = Visibility.Visible;
+            button.IsEnabled = !action.Busy;
+            button.Content = action.Busy
+                ? new ProgressRing { Width = 12, Height = 12, IsActive = true }
+                : new FontIcon { Glyph = action.Glyph, FontSize = 12, Foreground = Secondary };
+            AutomationProperties.SetName(button, action.Name);
+            ToolTipService.SetToolTip(button, action.Busy ? null : action.Name);
+        }
+    }
+
+    internal static string Glyph(FileChangeKind kind) => kind switch
+    {
+        FileChangeKind.Added or FileChangeKind.Untracked => "",
+        FileChangeKind.Modified or FileChangeKind.TypeChanged => "",
+        FileChangeKind.Deleted => "",
+        FileChangeKind.Renamed or FileChangeKind.Copied => "",
+        FileChangeKind.Conflicted => "",
+        _ => "",
+    };
+
+    /// <summary>The file kind's color (the graph lanes', as on the Mac): orange edited, green added, light red removed,
+    /// purple conflicted, cyan renamed.</summary>
+    internal static Brush Tint(FileChangeKind kind)
+    {
+        s_tints ??= new Dictionary<FileChangeKind, Brush>
+        {
+            [FileChangeKind.Added] = Lane(2),
+            [FileChangeKind.Untracked] = Lane(2),
+            [FileChangeKind.Modified] = Lane(1),
+            [FileChangeKind.TypeChanged] = Lane(1),
+            [FileChangeKind.Deleted] = Lane(7),
+            [FileChangeKind.Conflicted] = Lane(6),
+            [FileChangeKind.Renamed] = Lane(4),
+            [FileChangeKind.Copied] = Lane(4),
+        };
+        return s_tints.TryGetValue(kind, out Brush? brush) ? brush : Secondary;
+    }
+
+    /// <summary>A heavy file's size: yellow from 1 MB, red from 10 MB.</summary>
+    private static Brush SizeBrush(long size) => size switch
+    {
+        >= 10_000_000 => s_huge ??= Lane(7),
+        >= 1_000_000 => s_large ??= Lane(5),
+        _ => Secondary,
+    };
+
+    private static SolidColorBrush Lane(int index) =>
+        new(PaletteResources.Color("Lane" + index.ToString(System.Globalization.CultureInfo.InvariantCulture) + "Color"));
+}

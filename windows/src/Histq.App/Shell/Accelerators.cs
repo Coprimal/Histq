@@ -24,7 +24,9 @@ internal enum AppCommand
 /// Open… Ctrl+O, Close Tab Ctrl+W (the window closes with its last tab), Reopen Closed Tab Ctrl+Shift+T, Close Window
 /// Ctrl+Shift+W, Exit Ctrl+Q; Ctrl+Tab / Ctrl+Shift+Tab cycle the shown tabs, Ctrl+1…8 select the nth shown tab and
 /// Ctrl+9 the last (Windows additions); F10 opens the app menu. Registered once on the window's root, so they work
-/// wherever the focus is and each fires once; the menu items only show their text.
+/// wherever the focus is and each fires once; the menu items only show their text. Ctrl+F is the shown repo tab's own
+/// (RepoLayoutView: the open diff's find in file while a diff shows, else the graph's search), so a kept tab's layout
+/// leaves it to the tab on screen.
 /// </summary>
 internal static class Accelerators
 {

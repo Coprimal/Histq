@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    The graph's search bar (ported from GraphSearchBar.swift at 6fa6d40): a raised card floating over the bottom of the
-    graph card, with the query field, the match count ("3 of 12", "No results"), the previous and next buttons and a
-    close button. Ctrl+F opens it, Enter goes to the next match, Shift+Enter to the previous one, Esc closes it.
+    A search bar (ported from GraphSearchBar.swift at 6fa6d40, FindBar at 368befe): the query field, the match count
+    ("3 of 12", "No results"), the previous and next buttons and a close button. The graph's is a raised card floating
+    over the bottom of the graph card; the open file's (find in file) a card of its own above the diff's card, its look
+    set in GraphSearchBar.xaml.cs. Ctrl+F opens it, Enter goes to the next match, Shift+Enter to the previous one, Esc
+    closes it.
 -->
 <UserControl
     x:Class="Histq.App.Graph.GraphSearchBar"
@@ -10,6 +12,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     VerticalAlignment="Bottom">
     <Border
+        x:Name="BarCard"
         Margin="8"
         Padding="8,6"
         Background="{StaticResource SurfaceBrush}"

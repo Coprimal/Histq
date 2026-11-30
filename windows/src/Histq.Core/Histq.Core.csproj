@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <!-- Portable: no Windows API, so it builds and tests on the Mac. -->
+    <!-- Portable: no Windows-only dependency; Win32 P/Invoke only behind OperatingSystem.IsWindows(), so it builds and tests on the Mac. -->
     <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>Histq.Core</RootNamespace>
     <AssemblyName>Histq.Core</AssemblyName>

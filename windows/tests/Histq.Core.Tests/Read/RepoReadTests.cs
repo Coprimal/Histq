@@ -1,7 +1,10 @@
 // Key feature tests for the readers on a private copy of the `graph` fixture: the history the graph lays out (merges
 // keep both parents, stash internals never become rows), the ref labels with their upstream counts and peeled tags, the
-// working tree status, and the stash and worktree rows. Ported from RepoReadTests.swift at 6fa6d40 (the DiffReader
-// cases come with the diff milestone).
+// working tree status, and the stash and worktree rows. Ported from RepoReadTests.swift at 6fa6d40; the DiffReader
+// cases (a merge's diff is against its first parent, the argument contract, -w, compare, the amend patch) from
+// RepoReadTests.swift 175-311 at fa39b0c.
+using System.Text;
+
 namespace Histq.Core.Tests;
 
 public sealed class RepoReadTests
@@ -215,6 +218,181 @@ public sealed class RepoReadTests
         AssertSamePath(graph.Copy.Repo("graph-wt"), linked.Path);
         Assert.True(linked.Branch == "refs/heads/wt" && linked.Head == wtTip && !linked.IsDetached);
     }
+
+    // Security: a worktree whose path is a share, a device or a relative path (a tampered .git/worktrees entry) is left
+    // out of the list and counted, never made a native path (a relative one would resolve against the process folder);
+    // the main worktree stays the first entry even when it is the one refused.
+    [Fact]
+    public void WorktreeListRefusesNetworkDeviceAndRelativePaths()
+    {
+        static byte[] Output(params string[] paths) => Encoding.UTF8.GetBytes(string.Concat(
+            paths.Select(path => $"worktree {path}\0HEAD {new string('a', 40)}\0branch refs/heads/b\0\0")));
+
+        var windows = StashWorktreeReader.ParseWorktrees(Output(
+            "C:/main", @"\\server\share\wt", "//server/share/wt", @"\\?\C:\wt", @"\\.\pipe\wt", @"\??\C:\wt",
+            "relative/wt", "/rooted/wt", "C:drive-relative", "D:/ok"), PathFlavor.Windows);
+        Assert.Equal(8, windows.Refused);
+        Assert.Equal(
+            [StashWorktreeReader.NativePath("C:/main"), StashWorktreeReader.NativePath("D:/ok")],
+            windows.Select(worktree => worktree.Path));
+        Assert.True(windows[0].IsMain && !windows[1].IsMain);
+
+        var refusedMain = StashWorktreeReader.ParseWorktrees(Output(@"\\server\share\main", "D:/ok"), PathFlavor.Windows);
+        Assert.Equal(1, refusedMain.Refused);
+        Assert.False(Assert.Single(refusedMain).IsMain);
+
+        // POSIX paths only off Windows: there NativePath would give `/repo/main` a drive.
+        if (!OperatingSystem.IsWindows())
+        {
+            var posix = StashWorktreeReader.ParseWorktrees(Output("/repo/main", "relative/wt", "/repo/wt"), PathFlavor.Posix);
+            Assert.Equal(1, posix.Refused);
+            Assert.Equal(["/repo/main", "/repo/wt"], posix.Select(worktree => worktree.Path));
+        }
+    }
+
+    // A merge commit's diff is against its first parent: its files match diff-tree <first parent> <merge>.
+    [Fact]
+    public async Task MergeCommitDiffIsAgainstFirstParent()
+    {
+        using var graph = await Graph.CreateAsync();
+        // v1.0 = "Merge branch 'develop'": a clean merge, so a combined diff (`--cc`) has no file at all.
+        var expected = (await graph.Copy.GitAsync(
+            ["diff-tree", "-r", "--name-only", "--no-commit-id", "v1.0^1", "v1.0"], graph.Repo, ct: Token)).Split('\n');
+        Assert.NotEmpty(expected);
+        var diffs = await DiffReader.CommitAsync("v1.0", graph.Runner, graph.Repo, graph.Env, ct: Token);
+        Assert.Equal(expected, diffs.Select(diff => diff.Path));
+        Assert.All(diffs, diff => Assert.True(!diff.IsCombined && diff.Hunks.Count > 0));
+
+        var config = await DiffReader.CommitAsync(
+            "v1.0", graph.Runner, graph.Repo, graph.Env, ["src/config.swift"], ct: Token);
+        var numstat = await graph.Copy.GitAsync(
+            ["diff", "--numstat", "v1.0^1", "v1.0", "--", "src/config.swift"], graph.Repo, ct: Token);
+        var file = Assert.Single(config);
+        Assert.Equal(numstat, $"{file.Additions}\t{file.Deletions}\tsrc/config.swift");
+    }
+
+    // Compare arguments keep revisions after --end-of-options and paths after --; a null head is one revision.
+    [Fact]
+    public void CompareArguments()
+    {
+        var args = DiffReader.CompareArguments("--output=x", "main", ["-rf"], context: null);
+        Assert.Equal("--literal-pathspecs", args[0]);
+        var end = args.IndexOf("--end-of-options");
+        Assert.True(end >= 0);
+        Assert.Equal(["--output=x", "main", "--", "-rf"], args[(end + 1)..]);
+        var worktree = DiffReader.CompareArguments("HEAD", null, ["docs/*.md"], context: 3);
+        Assert.Equal(["--end-of-options", "HEAD", "--", "docs/*.md"], worktree[^4..]);
+        Assert.True(worktree.Contains("-U3") && worktree.Contains("--no-ext-diff") && worktree.Contains("--no-textconv"));
+
+        var files = DiffReader.CompareFilesArguments("--output=x", "main");
+        Assert.Equal("diff", files[0]);
+        Assert.Equal(["--end-of-options", "--output=x", "main", "--"], files[^4..]);
+        foreach (var flag in new[] { "--no-relative", "--no-color", "-z", "-M", "--name-status", "--no-ext-diff", "--no-textconv" })
+        {
+            var index = files.IndexOf(flag);
+            Assert.True(index >= 0 && index < files.Count - 4, flag);
+        }
+
+        Assert.Equal(["--end-of-options", "HEAD", "--"], DiffReader.CompareFilesArguments("HEAD", null)[^3..]);
+    }
+
+    // -w is passed only when asked, and never to the patch text: a whitespace-only edit still shows there.
+    [Fact]
+    public async Task WhitespaceIgnoredOnlyWhenAsked()
+    {
+        Assert.DoesNotContain("-w", DiffReader.CompareArguments("HEAD", null, [], context: null));
+        var ignoring = DiffReader.CompareArguments("HEAD", null, [], context: null, ignoringWhitespace: true);
+        var end = ignoring.IndexOf("--end-of-options");
+        var flag = ignoring.IndexOf("-w");
+        Assert.True(flag >= 0 && flag < end);
+
+        using var graph = await Graph.CreateAsync();
+        const string path = "src/config.swift";
+        var file = Path.Combine(graph.Repo, "src", "config.swift");
+        var text = await File.ReadAllTextAsync(file, Token);
+        Assert.Contains("    var debug", text, StringComparison.Ordinal);
+        await File.WriteAllBytesAsync(
+            file, Encoding.UTF8.GetBytes(text.Replace("    var debug", "\tvar debug", StringComparison.Ordinal)), Token);
+
+        Task<IReadOnlyList<FileDiff>> Read(bool ignoring) =>
+            DiffReader.UnstagedAsync(graph.Runner, graph.Repo, graph.Env, [path], ignoringWhitespace: ignoring, ct: Token);
+        Assert.Equal([path], (await Read(false)).Select(diff => diff.Path));
+        Assert.Empty(await Read(true)); // -w hides a whitespace-only edit.
+        var patch = await DiffReader.PatchTextAsync(
+            DiffReader.PatchSource.Unstaged, graph.Runner, graph.Repo, graph.Env, Token);
+        Assert.Contains($"+++ b/{path}", patch, StringComparison.Ordinal);
+        Assert.Contains("+\tvar debug", patch, StringComparison.Ordinal);
+    }
+
+    // Compare reads two commits as diff-tree does, and the working tree without untracked files.
+    [Fact]
+    public async Task CompareReadsCommitsAndWorktree()
+    {
+        using var graph = await Graph.CreateAsync();
+        var expected = (await graph.Copy.GitAsync(
+            ["diff-tree", "-r", "--name-only", "--no-commit-id", "v1.0^1", "v1.0"], graph.Repo, ct: Token)).Split('\n');
+        Assert.NotEmpty(expected);
+        var list = await DiffReader.CompareFilesAsync("v1.0^1", "v1.0", graph.Runner, graph.Repo, graph.Env, Token);
+        var fields = Fields(list);
+        Assert.Equal(expected, Enumerable.Range(0, fields.Count).Where(i => i % 2 == 1).Select(i => fields[i]));
+
+        var config = await DiffReader.CompareAsync(
+            "v1.0^1", "v1.0", graph.Runner, graph.Repo, graph.Env, ["src/config.swift"], ct: Token);
+        var numstat = await graph.Copy.GitAsync(
+            ["diff", "--numstat", "v1.0^1", "v1.0", "--", "src/config.swift"], graph.Repo, ct: Token);
+        var file = Assert.Single(config);
+        Assert.Equal(numstat, $"{file.Additions}\t{file.Deletions}\tsrc/config.swift");
+
+        var worktree = await DiffReader.CompareFilesAsync("HEAD", null, graph.Runner, graph.Repo, graph.Env, Token);
+        var paths = Fields(worktree).ToHashSet(StringComparer.Ordinal);
+        Assert.Contains("README.md", paths);
+        Assert.DoesNotContain("untracked.txt", paths);
+    }
+
+    // The amend patch holds the last commit's changes and the staged ones (the root commit's files on a root).
+    [Fact]
+    public async Task StagedAgainstParentCoversLastCommit()
+    {
+        using var graph = await Graph.CreateAsync();
+
+        // A new repo with one commit per file, then `staged.txt` staged.
+        async Task<string> MakeRepo(string name, string[] commits)
+        {
+            var repo = graph.Copy.Repo(name);
+            await graph.Copy.GitAsync(["init", "-q", "-b", "main", repo], graph.Copy.Root, ct: Token);
+            await graph.Copy.GitAsync(["config", "user.name", "Histq Test"], repo, ct: Token);
+            await graph.Copy.GitAsync(["config", "user.email", "test@histq.invalid"], repo, ct: Token);
+            foreach (var file in commits.Append("staged.txt"))
+            {
+                await File.WriteAllBytesAsync(Path.Combine(repo, file), Encoding.UTF8.GetBytes(file + "\n"), Token);
+                await graph.Copy.GitAsync(["add", file], repo, ct: Token);
+                if (file != "staged.txt")
+                {
+                    await graph.Copy.GitAsync(["commit", "-q", "-m", file], repo, ct: Token);
+                }
+            }
+
+            return repo;
+        }
+
+        async Task<string> AmendPatch(string repo) =>
+            await DiffReader.PatchTextAsync(
+                DiffReader.PatchSource.StagedAgainstParent, graph.Runner, repo, await graph.ReadEnvironmentAsync(repo),
+                Token);
+
+        var two = await AmendPatch(await MakeRepo("amend-two", ["first.txt", "second.txt"]));
+        Assert.Contains("+++ b/second.txt", two, StringComparison.Ordinal);
+        Assert.Contains("+++ b/staged.txt", two, StringComparison.Ordinal);
+        Assert.DoesNotContain("first.txt", two, StringComparison.Ordinal); // The parent's own files are no change.
+
+        var root = await AmendPatch(await MakeRepo("amend-root", ["first.txt"]));
+        Assert.Contains("+++ b/first.txt", root, StringComparison.Ordinal);
+        Assert.Contains("+++ b/staged.txt", root, StringComparison.Ordinal);
+    }
+
+    /// <summary>The NUL-separated fields of <paramref name="data"/> as UTF-8 text, empty ones dropped.</summary>
+    private static List<string> Fields(byte[] data) =>
+        [.. Encoding.UTF8.GetString(data).Split('\0', StringSplitOptions.RemoveEmptyEntries)];
 
     private static HashSet<string> Paths(params string[] paths) => paths.ToHashSet(StringComparer.Ordinal);
 
