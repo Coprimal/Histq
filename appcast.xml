@@ -3,6 +3,16 @@
     <channel>
         <title>Histq</title>
         <item>
+            <title>0.8.0</title>
+            <pubDate>Mon, 30 Nov 2026 13:37:42 -0600</pubDate>
+            <sparkle:fullReleaseNotesLink>https://github.com/Coprimal/Histq/releases</sparkle:fullReleaseNotesLink>
+            <sparkle:version>9</sparkle:version>
+            <sparkle:shortVersionString>0.8.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/Coprimal/Histq/releases/download/v0.8.0/Histq-0.8.0.zip" length="10118101" type="application/octet-stream" sparkle:edSignature="pOsYoEM9zte9SnFzJDB1v9oS4qNdvsLXatFiJ9cQVMNI+drAMmVJpxo2AvFZi/cODOM3qWOQtsSn8ehPth4HDw=="/>
+        </item>
+        <item>
             <title>0.7.0</title>
             <pubDate>Sun, 29 Nov 2026 05:20:41 -0600</pubDate>
             <sparkle:fullReleaseNotesLink>https://github.com/Coprimal/Histq/releases</sparkle:fullReleaseNotesLink>
