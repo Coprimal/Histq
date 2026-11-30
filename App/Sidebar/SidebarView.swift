@@ -1303,7 +1303,8 @@ private struct RemoteRow: View {
     }
 }
 
-/// A selectable row: icon, name (truncated in the middle), then `trailing` (the ahead/behind counts). A click selects
+/// A selectable row: icon, name (truncated in the middle), the eye, then `trailing` (the ahead/behind counts, a tag's
+/// remote mark). A click selects
 /// it and jumps the graph to its commit before anything loads; a double-click checks it out, recognized beside the
 /// single click (`simultaneousGesture`), so the single click never waits for it. Its context menu is its badge's.
 private struct BranchRow<Trailing: View>: View {
@@ -1347,8 +1348,9 @@ private struct BranchRow<Trailing: View>: View {
                 Spacer(minLength: 4)
                 if session.isPinned(ref) { Image(systemName: "pin.fill").imageScale(.small) }
                 if session.isSoloed(ref) { Image(systemName: "scope").imageScale(.small) }
-                trailing()
+                // The eye before `trailing`, so the one a hover adds never pushes the counts or the tag's mark aside.
                 if session.isHidden(ref) { showButton(ref) } else if hovered && !checkedOut { hideButton(ref) }
+                trailing()
             }
         }
         // The checked-out branch's check and name in bright white, selected or not (user, 2026-11-19).
@@ -1379,8 +1381,7 @@ private struct BranchRow<Trailing: View>: View {
         let stale = session.view.hideStale && session.isStale(ref) && !session.isPinned(ref)
         return Button { session.show(ref) } label: { Image(systemName: "eye.slash") }
             .buttonStyle(RowIconButtonStyle())
-            // 5 pt into the row's trailing padding: its hover circle (5 pt around the glyph) meets the capsule's edge.
-            .padding(.trailing, -5)
+            .padding(.trailing, eyeTrailing)
             .disabled(stale)
             .help(stale ? "Hidden as a stale branch: turn off Hide Stale Branches" : "Show Again")
             .accessibilityLabel("Show \(name)")
@@ -1390,11 +1391,14 @@ private struct BranchRow<Trailing: View>: View {
     private func hideButton(_ ref: String) -> some View {
         Button { session.hide(ref) } label: { Image(systemName: "eye") }
             .buttonStyle(RowIconButtonStyle())
-            // As the slashed eye's: its hover circle meets the capsule's edge.
-            .padding(.trailing, -5)
+            .padding(.trailing, eyeTrailing)
             .help("Hide")
             .accessibilityLabel("Hide \(name)")
     }
+
+    /// The eye's trailing padding: last in a row without `trailing`, it sits 5 pt into the row's trailing padding so
+    /// its hover circle (5 pt around the glyph) meets the capsule's edge; before a mark it keeps its place.
+    private var eyeTrailing: CGFloat { Trailing.self == EmptyView.self ? -5 : 0 }
 }
 
 /// `↑2 ↓1` against the upstream; "gone" when the upstream was deleted. Nothing when in sync or without upstream.
