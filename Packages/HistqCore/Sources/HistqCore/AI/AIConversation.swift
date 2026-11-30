@@ -7,12 +7,19 @@
 // does not know drops that one item, never the whole file. A file that cannot be read or decoded is never taken
 // as empty: the next save moves it aside first, so saved chats are never silently overwritten. Every read and
 // write goes through one shared actor, so two tabs on one repo never interleave their read-merge-write.
+//
+// A settings tool entry (`AISettingsTools`) keeps its card's state in `settingState`, decoded leniently (an unknown
+// state reads as nil). It replays with a fixed state sentence and its call as a data block, never omitted for the
+// `.aiignore` digest: it holds no repository content. Its saved output is not trusted (a saved or imported entry may
+// carry any text): it replays only when it is one of the tools' fixed results, and a `get_settings` output never.
 import Foundation
 import os
 
 /// One line of a chat as the user sees it, with what the model gets for it.
 public struct AIChatEntry: Codable, Sendable, Equatable, Identifiable {
     public enum Role: String, Codable, Sendable { case user, assistant, tool }
+    /// Where a settings tool entry's card stands: a proposal waiting, applied or cancelled, or a location shown.
+    public enum SettingState: String, Codable, Sendable { case proposed, applied, cancelled, shown }
 
     public var id: UUID
     public var role: Role
@@ -28,10 +35,13 @@ public struct AIChatEntry: Codable, Sendable, Equatable, Identifiable {
     /// What the user attached to this message (chips; the hidden context holds what they resolved to at send).
     public var references: [AIChatReference]?
     /// A tool entry's call (model-chosen name and arguments: untrusted data) and its output as saved (cut to
-    /// `toolOutputLimit`). Replayed as data blocks while `ignoreDigest` matches (`AIChatHistory`), never re-run.
+    /// `toolOutputLimit`). Replayed as data blocks while `ignoreDigest` matches (a settings call always, its output
+    /// only when it is a fixed result), never re-run (`AIChatHistory`).
     public var toolCall: AIToolCall?
     public var toolOutput: String?
     public var isError: Bool
+    /// A settings tool entry's card state (the app updates it on Apply and Cancel); nil on every other entry.
+    public var settingState: SettingState?
 
     /// UTF-8 bytes of tool output a tool entry keeps.
     public static let toolOutputLimit = 4 * 1024
@@ -40,7 +50,7 @@ public struct AIChatEntry: Codable, Sendable, Equatable, Identifiable {
     public init(
         id: UUID = UUID(), role: Role, text: String, modelText: String? = nil, hiddenContext: String? = nil,
         ignoreDigest: String? = nil, references: [AIChatReference]? = nil, toolCall: AIToolCall? = nil,
-        toolOutput: String? = nil, isError: Bool = false
+        toolOutput: String? = nil, isError: Bool = false, settingState: SettingState? = nil
     ) {
         self.id = id
         self.role = role
@@ -52,13 +62,16 @@ public struct AIChatEntry: Codable, Sendable, Equatable, Identifiable {
         self.toolCall = toolCall
         self.toolOutput = toolOutput
         self.isError = isError
+        self.settingState = settingState
     }
 
     /// The entry of one tool call: `text` is the chat's row (UI only), the model gets `AIChatHistory.toolRunSentence`
-    /// and the call and output as data blocks; `output` is cut to `toolOutputLimit` bytes with a note. `ignoreDigest`
-    /// is the digest of the `.aiignore` the call was filtered with. A failed call (`isError`) is shown, never replayed.
+    /// (a settings call: its state sentence, so no `modelText`) and the call and output as data blocks; `output` is
+    /// cut to `toolOutputLimit` bytes with a note. `ignoreDigest` is the digest of the `.aiignore` the call was
+    /// filtered with. A failed call (`isError`) is shown, never replayed.
     public static func tool(
-        _ call: AIToolCall, output: String, text: String, ignoreDigest: String?, isError: Bool
+        _ call: AIToolCall, output: String, text: String, ignoreDigest: String?, isError: Bool,
+        settingState: SettingState? = nil
     ) -> AIChatEntry {
         var saved = output
         if output.utf8.count > toolOutputLimit {
@@ -67,12 +80,15 @@ public struct AIChatEntry: Codable, Sendable, Equatable, Identifiable {
             saved += toolOutputCutNote
         }
         return AIChatEntry(
-            role: .tool, text: text, modelText: AIChatHistory.toolRunSentence, ignoreDigest: ignoreDigest,
-            toolCall: call, toolOutput: saved, isError: isError)
+            role: .tool, text: text,
+            modelText: AISettingsTools.isSettingsTool(call.name) ? nil : AIChatHistory.toolRunSentence,
+            ignoreDigest: ignoreDigest,
+            toolCall: call, toolOutput: saved, isError: isError, settingState: settingState)
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, role, text, modelText, hiddenContext, ignoreDigest, references, toolCall, toolOutput, isError
+        case settingState
     }
 
     public init(from decoder: any Decoder) throws {
@@ -90,6 +106,8 @@ public struct AIChatEntry: Codable, Sendable, Equatable, Identifiable {
         toolCall = try? container.decodeIfPresent(AIToolCall.self, forKey: .toolCall)
         toolOutput = try? container.decodeIfPresent(String.self, forKey: .toolOutput)
         isError = try container.decodeIfPresent(Bool.self, forKey: .isError) ?? false
+        // Lenient: a state this build does not know reads as nil, never drops the entry.
+        settingState = try? container.decodeIfPresent(SettingState.self, forKey: .settingState)
     }
 }
 
@@ -257,21 +275,31 @@ actor AIConversationFiles {
 public enum AIChatHistory {
     public static let entryLimit = 20
     public static let omittedContext = "(earlier context omitted)"
-    /// What the model gets for a saved tool entry, before its call and output in data blocks.
+    /// What the model gets for a saved git tool entry, before its call and output in data blocks.
     public static let toolRunSentence = "Earlier in this chat a read-only git tool was run."
+    /// What the model gets for a saved settings tool entry (by `settingState`), before its call and output.
+    public static let settingProposedSentence =
+        "A settings change was proposed to the user as a card; they have not answered yet."
+    public static let settingAppliedSentence = "A settings change was proposed and the user applied it."
+    public static let settingCancelledSentence = "A settings change was proposed and the user cancelled it."
+    public static let settingShownSentence = "A setting's location was shown to the user."
+    /// A `get_settings` entry's sentence (it lists rows; no card has a state).
+    public static let settingsListedSentence = "Earlier in this chat Histq's settings were listed."
     static let restOmitted = "(rest of the context omitted)"
     static let blockCutNote = "[Histq: the rest of this data was left out to fit the size budget]\n"
 
     /// The model's view of `entries`: the last `entryLimit` that count (errors, empty entries and a leading
     /// assistant message are skipped). A user or tool entry becomes a user message of its hidden context, then
-    /// `modelText ?? text`; a tool entry with a call becomes `toolRunSentence`, then its call (name and arguments)
-    /// and output as data blocks, which count as its hidden context. A hidden context whose `ignoreDigest` is not
-    /// `ignoreDigest` (the worktree's current `.aiignore`, nil when it could not be read) is replaced by
-    /// `omittedContext`, so a context filtered with older rules is never sent again. `budget` is in UTF-8 bytes (as
-    /// `AIPrompts.diffBudget`): past it, the oldest hidden contexts are replaced by `omittedContext`, and when the
-    /// newest message is still over it, its own context is cut (whole data blocks first, then one block's text, the
-    /// block still closed). Adjacent messages with the same role are then merged, so the list alternates and starts
-    /// and ends with a user message.
+    /// `modelText ?? text`; a tool entry with a call becomes `toolRunSentence` (a settings call: its state sentence,
+    /// see `settingSentence`), then its call (name and arguments) and output as data blocks, which count as its
+    /// hidden context. A hidden context whose `ignoreDigest` is not `ignoreDigest` (the worktree's current
+    /// `.aiignore`, nil when it could not be read) is replaced by `omittedContext`, so a context filtered with older
+    /// rules is never sent again; a settings call's blocks hold no repository content and are exempt (its output is
+    /// replayed only when it is one of `AISettingsTools`' fixed results, a `get_settings` output never). `budget` is in
+    /// UTF-8 bytes (as `AIPrompts.diffBudget`): past it, the oldest hidden contexts are replaced by `omittedContext`,
+    /// and when the newest message is still over it, its own context is cut (whole data blocks first, then one
+    /// block's text, the block still closed). Adjacent messages with the same role are then merged, so the list
+    /// alternates and starts and ends with a user message.
     public static func messages(from entries: [AIChatEntry], budget: Int, ignoreDigest: String?) -> [AIChatMessage] {
         var turns = Array(entries.compactMap { turn(for: $0, ignoreDigest: ignoreDigest) }.suffix(entryLimit))
         while turns.first?.role == .assistant { turns.removeFirst() }
@@ -314,6 +342,14 @@ public enum AIChatHistory {
             let call = entry.role == .tool ? entry.toolCall : nil
             var context = call.map { toolContext($0, output: entry.toolOutput ?? "") } ?? entry.hiddenContext
             if call == nil, isBlank(body), isBlank(context ?? "") { return nil }
+            if let call, AISettingsTools.isSettingsTool(call.name) {
+                // No repository content: replayed whatever the digest. The saved output is untrusted, so only a
+                // fixed result replays (never a `get_settings` list, which the sentence stands for).
+                let output = entry.toolOutput.flatMap { settingFixedResults.contains($0) ? $0 : nil }
+                return Turn(
+                    role: .user, context: toolContext(call, output: call.name == "get_settings" ? nil : output),
+                    body: settingSentence(entry.settingState, call: call.name), contextLast: true)
+            }
             // Two nils never match: an unknown digest or an unreadable `.aiignore` omits the context.
             if let hidden = context, !isBlank(hidden), ignoreDigest == nil || entry.ignoreDigest != ignoreDigest {
                 context = omittedContext
@@ -323,14 +359,31 @@ public enum AIChatHistory {
         }
     }
 
+    /// The settings tools' results a saved entry's output may replay as.
+    private static let settingFixedResults: Set<String> = [
+        AISettingsTools.proposed, AISettingsTools.alreadySet, AISettingsTools.locked, AISettingsTools.shown,
+    ]
+
+    /// A settings entry's sentence: `get_settings` is always listed; otherwise its state, and with no state (an
+    /// older or unset entry) a `propose_setting_change` counts as proposed, anything else as shown.
+    private static func settingSentence(_ state: AIChatEntry.SettingState?, call name: String) -> String {
+        if name == "get_settings" { return settingsListedSentence }
+        switch state ?? (name == "propose_setting_change" ? .proposed : .shown) {
+        case .proposed: return settingProposedSentence
+        case .applied: return settingAppliedSentence
+        case .cancelled: return settingCancelledSentence
+        case .shown: return settingShownSentence
+        }
+    }
+
     /// A saved call's name and model-chosen arguments (one JSON object, as the text-tool protocol writes it) and its
-    /// output, as data blocks: nothing the model chose sits outside a block.
-    private static func toolContext(_ call: AIToolCall, output: String) -> String {
+    /// output (none: no output block), as data blocks: nothing the model chose sits outside a block.
+    private static func toolContext(_ call: AIToolCall, output: String?) -> String {
         let arguments = (try? JSONSerialization.jsonObject(with: Data(call.inputJSON.utf8))) as? [String: Any]
         let json = AISSEParser.canonicalJSON(["tool": call.name, "arguments": arguments ?? [:]]) ?? "{}"
-        return AIPrompts.dataBlocks([
-            AIDataBlock(label: .toolArguments, text: json), AIDataBlock(label: .toolOutput, text: output),
-        ])
+        return AIPrompts.dataBlocks(
+            [AIDataBlock(label: .toolArguments, text: json)]
+                + (output.map { [AIDataBlock(label: .toolOutput, text: $0)] } ?? []))
     }
 
     private static func isBlank(_ text: String) -> Bool {

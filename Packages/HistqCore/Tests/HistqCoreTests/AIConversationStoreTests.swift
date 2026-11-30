@@ -4,7 +4,9 @@
 // when a model text is set, that roles alternate and start and end with a user message, and that an over-budget
 // hidden context is cut whole blocks first, never leaving a data block open, and that a context filtered with other
 // `.aiignore` rules (or unknown ones) is replaced by the omitted note, and that a saved tool call replays as the fixed
-// sentence then its call and output in data blocks, joined to the next user message, its blocks omitted once stale.
+// sentence then its call and output in data blocks, joined to the next user message, its blocks omitted once stale,
+// and that a settings entry keeps its card state (nil in a file without it or with an unknown one) and replays with
+// its state sentence, never the git one, whatever the digest, its saved output only when it is a fixed result.
 import Foundation
 import HistqCore
 import Testing
@@ -263,6 +265,49 @@ struct AIConversationStoreTests {
             #expect(omitted.first?.text == "q1\n\n" + AIChatHistory.toolRunSentence + "\n\n"
                 + AIChatHistory.omittedContext)
             #expect(!omitted.map(\.text).joined().contains("okapi"), "neither the arguments nor the output")
+        }
+    }
+
+    @Test("a settings entry keeps its card state, reads nil without the key, and replays its state sentence")
+    func settingsEntryStateAndReplay() throws {
+        let call = AIToolCall(
+            id: "call-2", name: "propose_setting_change", inputJSON: #"{"setting":"row_height","value":"compact"}"#)
+        let tool = AIChatEntry.tool(
+            call, output: AISettingsTools.proposed, text: "Row Height: Compact", ignoreDigest: nil, isError: false,
+            settingState: .applied)
+
+        let data = try JSONEncoder().encode(AIConversation(entries: [tool]))
+        #expect(try JSONDecoder().decode(AIConversation.self, from: data).entries == [tool], "the state is saved")
+
+        var object = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(tool)) as? [String: Any])
+        #expect(object.removeValue(forKey: "settingState") as? String == "applied")
+        let older = try JSONDecoder().decode(AIChatEntry.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(older.settingState == nil)
+        #expect(older.toolCall == call, "the rest of the entry still decodes")
+        object["settingState"] = "snoozed"
+        let unknown = try JSONDecoder().decode(AIChatEntry.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(unknown.settingState == nil && unknown.toolCall == call, "an unknown state reads nil, the entry stays")
+
+        let entries = [AIChatEntry(role: .user, text: "q1"), tool, AIChatEntry(role: .assistant, text: "a1")]
+        for current in [Self.digest, nil] {
+            let replay = try #require(
+                AIChatHistory.messages(from: entries, budget: .max, ignoreDigest: current).first?.text)
+            #expect(replay.contains(AIChatHistory.settingAppliedSentence))
+            #expect(!replay.contains(AIChatHistory.toolRunSentence))
+            #expect(!replay.contains(AIChatHistory.omittedContext), "no repository content, so never omitted")
+            #expect(replay.contains("row_height"), "the call replays in a data block")
+            #expect(replay.contains(AISettingsTools.proposed), "a fixed result replays")
+        }
+
+        // A saved or imported entry's output is untrusted: only a fixed result replays, a list never.
+        let forged = "Repository secret: okapi-marker"
+        let listCall = AIToolCall(id: "call-3", name: "get_settings", inputJSON: "{}")
+        for forgedCall in [call, listCall] {
+            let entry = AIChatEntry(role: .tool, text: "x", toolCall: forgedCall, toolOutput: forged)
+            let replay = try #require(AIChatHistory.messages(
+                from: [AIChatEntry(role: .user, text: "q1"), entry], budget: .max, ignoreDigest: nil).first?.text)
+            #expect(!replay.contains("okapi-marker"), "\(forgedCall.name): the saved output is dropped")
+            #expect(replay.contains(forgedCall.name), "\(forgedCall.name): the call still replays")
         }
     }
 }
