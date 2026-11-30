@@ -204,6 +204,8 @@ private struct AIChatSettingCard: View {
     }
 
     var body: some View {
+        // Observed: a preference change redraws the card with its current value.
+        let _ = AISettingsCatalog.revision.value
         let arguments = Self.arguments(call)
         let row = arguments.setting.flatMap(AISettingsCatalog.row)
         let status = status(row: row, value: arguments.value)

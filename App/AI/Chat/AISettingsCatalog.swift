@@ -8,10 +8,12 @@
 // `SidebarSections.setHidden`).
 // Values are the strings the tools pass: "on"/"off", a choice's stored value, numbers as their digits ("12", "10000").
 //
-// The rows are built on each request, so the AI provider's rows point at the active provider's group and the option
-// lists follow the pages (a value set by hand is listed too). Nothing is written until `apply`, which decodes the call
-// again through `AISettingsTools.decode` against the rows of that moment, and refuses a locked row or a value no longer
-// allowed. The terminal fonts are listed off the main thread (`loadFonts`); Apply checks a font synchronously instead.
+// The rows are built once and kept until a preference changes (any write to `Preferences.defaults`, which the AI
+// provider's choice is too) or the fonts are listed, so a chat card's redraw during a streaming answer only looks a row
+// up; `revision` then bumps, so a card showing a current value redraws with the new one. The AI provider's rows point
+// at the active provider's group and the option lists follow the pages (a value set by hand is listed too).
+// Nothing is written until `apply`, which decodes the call again through `AISettingsTools.decode` against the rows of
+// that moment, and refuses a locked row or a value no longer allowed. The terminal fonts are listed off the main thread (`loadFonts`); Apply checks a font synchronously instead.
 import AppKit
 import HistqCore
 
@@ -49,13 +51,44 @@ enum AISettingsCatalog {
 
     // MARK: - Reading the catalog
 
+    /// Bumped each time the kept rows are dropped; a view that reads `value` redraws after a preference change.
+    @Observable @MainActor
+    final class Revision {
+        fileprivate(set) var value = 0
+    }
+
+    static let revision = Revision()
+    /// The rows of `rows`, until a preference changes or the fonts are listed.
+    private static var keptRows: [Row]?
+    private static var defaultsObserver: NSObjectProtocol?
+
     /// Every row, in the pages' order (General, Appearance, AI, Terminal, then the locked pages).
     static var rows: [Row] {
+        if let keptRows { return keptRows }
+        observeDefaults()
         let rows = build(fontCandidate: nil)
         #if DEBUG
         checkOnce(rows)
         #endif
+        keptRows = rows
         return rows
+    }
+
+    /// Drops the kept rows and bumps `revision`.
+    private static func dropRows() {
+        keptRows = nil
+        revision.value &+= 1
+    }
+
+    /// Once: any write to `Preferences.defaults` (a Settings page, the palette, Apply, the provider picker) drops the
+    /// kept rows, so their options and the provider rows' locations are built again on the next read.
+    private static func observeDefaults() {
+        guard defaultsObserver == nil else { return }
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: Preferences.defaults, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { dropRows() }
+        }
     }
 
     static var descriptors: [AISettingDescriptor] { rows.map(\.descriptor) }
@@ -70,6 +103,7 @@ enum AISettingsCatalog {
     /// Lists the installed monospaced fonts off the main thread, for the terminal font's options in `get_settings`.
     static func loadFonts() async {
         fonts = await TerminalSettings.monospacedFonts()
+        dropRows()
     }
 
     /// The row's current value as Settings shows it; nil for a locked or unknown row.
@@ -105,7 +139,7 @@ enum AISettingsCatalog {
     /// row offers only `value` (when it is an installed fixed-pitch font) and the system font here, so Apply never
     /// waits for the font list.
     private static func validated(id: String, value: String) -> (row: Row, value: String)? {
-        let rows = build(fontCandidate: id == terminalFontID ? value : nil)
+        let rows = id == terminalFontID ? build(fontCandidate: value) : Self.rows
         guard let data = try? JSONEncoder().encode(["setting": id, "value": value]) else { return nil }
         let call = AIToolCall(id: "apply", name: "propose_setting_change",
                               inputJSON: String(decoding: data, as: UTF8.self))
