@@ -180,10 +180,12 @@ final class RefBadgeCellView: NSView {
     private enum Style {
         /// Between two badges of the hover stack.
         static let stackGap: CGFloat = 2
-        /// The stack's badges under the row's own keep this part of their fill's opacity; the hovered one gets this
-        /// much white over its fill.
+        /// The stack's badges under the row's own keep this part of their fill's opacity; the hovered one's fill is
+        /// this much more opaque, up to `litFillMax`: its own color richer, not whitened, so the white name stays sharp
+        /// (user, 2026-11-30).
         static let faintFill: CGFloat = 0.5
-        static let litFill: CGFloat = 0.22
+        static let litFill: CGFloat = 1.6
+        static let litFillMax: CGFloat = 0.85
         static let paragraph: NSParagraphStyle = {
             let style = NSMutableParagraphStyle()
             style.lineBreakMode = .byTruncatingTail
@@ -659,14 +661,14 @@ final class RefBadgeCellView: NSView {
         } else {
             (isHead ? colors.headBadgeFills : colors.badgeFills)[lane]
         }
-        (fill == .faint ? color.withAlphaComponent(color.alphaComponent * Style.faintFill) : color).setFill()
+        let alpha = switch fill {
+        case .normal: color.alphaComponent
+        case .faint: color.alphaComponent * Style.faintFill
+        case .lit: max(color.alphaComponent, min(color.alphaComponent * Style.litFill, Style.litFillMax))
+        }
+        color.withAlphaComponent(alpha).setFill()
         context.addPath(path)
         context.fillPath()
-        if fill == .lit {
-            NSColor.white.withAlphaComponent(Style.litFill).setFill()
-            context.addPath(path)
-            context.fillPath()
-        }
         context.saveGState()
         defer { context.restoreGState() }
         context.clip(to: rect)
