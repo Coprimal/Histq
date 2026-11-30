@@ -58,7 +58,7 @@ struct GeneralSettings: View {
                 .settingsSearchAnchor("Uncommitted changes")
                 SettingsDivider()
                 LabeledContent {
-                    CapsuleTabs(selection: $autoFetchMinutes, tabs: [0, 3, 5, 10, 30],
+                    CapsuleTabs(selection: $autoFetchMinutes, tabs: Self.offeredAutoFetchMinutes,
                                 title: { $0 == 0 ? Text("Off") : Text("\($0) min") }, compact: true)
                         .fixedSize()
                 } label: {
@@ -110,6 +110,11 @@ struct GeneralSettings: View {
         }
         .task(id: gitCheck) { await checkGit() }
     }
+
+    // MARK: Fetch
+
+    /// The auto-fetch intervals offered, in minutes (0 = off); also offered by the AI chat's settings tools.
+    static let offeredAutoFetchMinutes = [0, 3, 5, 10, 30]
 
     // MARK: Pull
 

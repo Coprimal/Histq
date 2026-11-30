@@ -12,6 +12,8 @@ struct AIChatPanel: View {
     @Bindable var model: AIChatModel
     /// Opens Settings › AI (`WindowModel.selectSettings(.ai)`).
     let onOpenSettings: () -> Void
+    /// Shows a setting card's row in Settings (`WindowModel.revealSetting`).
+    let onShowSetting: (SettingsSearchItem) -> Void
     @FocusState private var composerFocused: Bool
 
     private var setup: AISetup { .shared }
@@ -32,6 +34,16 @@ struct AIChatPanel: View {
         .environment(\.cardSurface, Palette.sheetCard)
         .environment(\.cardBorder, Palette.sheetCardBorder)
         .onAppear { setup.loadKeysIfNeeded() }
+        #if DEBUG
+        // `-HistqAIChatAsk <text>`: asked once the AI is ready, once per launch ("" only expanded the card).
+        .task(id: setup.isReady) {
+            guard setup.isReady, let text = AIStub.takeChatAsk() else { return }
+            // `-HistqAIChatCard show` reveals the first setting card's row the way its button does.
+            model.debugShowSetting = onShowSetting
+            AIStub.log("chat-ask \(AIStub.quoted(text))")
+            model.ask(text)
+        }
+        #endif
     }
 
     @ViewBuilder
@@ -40,7 +52,7 @@ struct AIChatPanel: View {
             if model.entries.isEmpty {
                 emptyState
             } else {
-                AIChatMessageList(model: model)
+                AIChatMessageList(model: model, onShowSetting: onShowSetting)
             }
         } else if !setup.keysLoaded {
             // The Keychain read is still running: neither the set-up card nor the chat yet.
@@ -66,10 +78,40 @@ struct AIChatPanel: View {
     }
 
     private var emptyState: some View {
-        Text("Ask about this repository, or use Explain on a commit or on your changes.")
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .padding(20)
+        VStack(spacing: 14) {
+            Text("Ask about this repository, or ask me to change a Histq setting.")
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            AIChatSuggestions(model: model)
+        }
+        .padding(20)
+    }
+}
+
+/// The empty chat's suggestions, one per row (the card is narrow): a click sends one at once (`AIChatModel.ask`).
+/// Hidden once the draft has text; its own view, so a keystroke redraws only it.
+private struct AIChatSuggestions: View {
+    let model: AIChatModel
+    @AppStorage(PrefKey.aiChatReadsRepository.rawValue, store: Preferences.defaults) private var readsRepository = true
+
+    private var titles: [String] {
+        (readsRepository ? ["Summarize the last commits"] : [])
+            + ["Make the commit rows compact", "Turn on Wrap Long Lines", "Where do I set my API key?"]
+    }
+
+    var body: some View {
+        if model.draft.isEmpty {
+            VStack(spacing: 6) {
+                ForEach(titles, id: \.self) { title in
+                    Button(title) { model.ask(title) }
+                        .font(.caption)
+                        .buttonStyle(RaisedButtonStyle(height: 22, horizontalPadding: 10))
+                        .disabled(!AISetup.shared.isReady || model.isGenerating)
+                        .help("Ask this in the chat")
+                        .accessibilityLabel("Ask: \(title)")
+                }
+            }
+        }
     }
 }
 
@@ -250,13 +292,15 @@ private struct AIChatHistoryRow: View {
 /// The conversation, kept scrolled to its end as entries come and as the answer streams.
 private struct AIChatMessageList: View {
     let model: AIChatModel
+    let onShowSetting: (SettingsSearchItem) -> Void
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 10) {
                     ForEach(model.entries) { entry in
-                        AIChatMessageView(entry: entry, onThinking: model.logPlaceholder)
+                        AIChatMessageView(
+                            entry: entry, model: model, onThinking: model.logPlaceholder, onShowSetting: onShowSetting)
                     }
                     Color.clear
                         .frame(height: 1)
@@ -395,7 +439,7 @@ private struct AIChatComposer: View {
     private var field: some View {
         // Unmounted in a kept-alive tab that is not shown, out of the key view loop (`settingsTextEditor`).
         if tabIsShown {
-            TextField("Ask about this repository", text: $model.draft, axis: .vertical)
+            TextField("Ask about this repo or change a setting", text: $model.draft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .lineLimit(1...AIChatPanelMetrics.composerMaxLines)
                 .focused(composerFocused)

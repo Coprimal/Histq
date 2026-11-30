@@ -2,8 +2,8 @@
 // worktree has its own. Explain jobs open in the chat; their context is read off the main actor with the read
 // environment and the worktree's `.aiignore`, and each send reads the `.aiignore` digest that decides which saved
 // contexts may be sent again (one that can't be read fails the turn: nothing is sent). The chat's git tools run with
-// the read environment (no profile) and the `.aiignore` read before each call. Only closing the tab or the window
-// stops a running chat.
+// the read environment (no profile) and the `.aiignore` read before each call; its settings tools run on the main
+// actor against `AISettingsCatalog` and write nothing. Only closing the tab or the window stops a running chat.
 import Foundation
 import HistqCore
 
@@ -30,6 +30,7 @@ extension RepoSession {
                 return try await Self.aiChatContext(references, backend: backend, cwd: url)
             },
             runTool: { [weak self] call in
+                if AISettingsTools.isSettingsTool(call.name) { return await Self.runSettingsTool(call) }
                 guard let backend = try? await self?.backend() else {
                     return (AIToolResult(id: call.id, content: Self.aiToolUnreadable, isError: true), nil, nil)
                 }
@@ -379,6 +380,32 @@ extension RepoSession {
         }
         let output = await AIGitTools.run(call, runner: backend.runner, cwd: cwd, env: env, ignore: ignore)
         return (output.result, output.summary, AIIgnore.digest(ignore))
+    }
+
+    /// One settings tool call of the chat (`AISettingsTools`), on the main actor against `AISettingsCatalog`: lists the
+    /// rows, or answers a proposal or a show with the fixed result its card goes with. Writes nothing (Apply does).
+    /// The terminal fonts are listed first, so a font proposal is checked against the installed ones.
+    static func runSettingsTool(_ call: AIToolCall) async -> AIChatModel.ToolRun {
+        await AISettingsCatalog.loadFonts()
+        let content: String
+        switch AISettingsTools.decode(call, rows: AISettingsCatalog.descriptors) {
+        case .success(.list(let row)):
+            content = AISettingsTools.listOutput(
+                rows: row.map { [$0] } ?? AISettingsCatalog.descriptors, current: AISettingsCatalog.currentValues())
+        case .success(.propose(let row, let value)):
+            guard let canonical = AISettingsCatalog.check(id: row.id, value: value) else {
+                return (AISettingsTools.Refusal.invalidValue.result(for: call), nil, nil)
+            }
+            content = canonical == AISettingsCatalog.currentValues()[row.id]
+                ? AISettingsTools.alreadySet : AISettingsTools.proposed
+        case .success(.locked):
+            content = AISettingsTools.locked
+        case .success(.show):
+            content = AISettingsTools.shown
+        case .failure(let refusal):
+            return (refusal.result(for: call), nil, nil)
+        }
+        return (AIToolResult(id: call.id, content: content, isError: false), nil, nil)
     }
 
     /// The worktree's current `AIIgnore.digest`, read off the main actor; throws `aiIgnoreUnreadable` when

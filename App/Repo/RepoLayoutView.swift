@@ -248,7 +248,9 @@ struct RepoLayoutView: View {
             // Over all the panels, so the logo moves across the whole row and the card is clamped to its width.
             .overlay(alignment: .bottom) {
                 if showAIFeatures {
-                    AIChatBubble(model: session.aiChat) { window.selectSettings(.ai) }
+                    AIChatBubble(model: session.aiChat) {
+                        window.selectSettings(.ai)
+                    } onShowSetting: { window.revealSetting($0) }
                 }
             }
             .padding(RepoLayoutMetrics.inset)

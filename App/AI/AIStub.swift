@@ -7,9 +7,11 @@
 // request, or for a resolution side A's text then side B's with LF line breaks, after a reason block when the
 // prompt asks for one; a chat request (the chat system prompt, no boundary) gets a short Markdown answer without
 // markers (a heading, a list and a fenced code block); any other request without one (Test connection) gets "OK".
-// A chat request that offers tools (a `tools` array, or the text-tool section in its system prompt) and holds no tool
-// result yet gets one `git_log` call (`{"max_count":3}`) instead, on its wire (chat-completions `tool_calls`,
-// Anthropic `tool_use`, or a fenced ```tool block), and logs `stub tool-call git_log`; the next request gets the answer.
+// A chat request that offers `git_log` (in its `tools` array, or in the text-tool section of its system prompt) and
+// holds no tool result yet gets one `git_log` call (`{"max_count":3}`) instead, on its wire (chat-completions
+// `tool_calls`, Anthropic `tool_use`, or a fenced ```tool block), and logs `stub tool-call git_log`; the next request
+// gets the answer. `-HistqAIStubTool '<name> <json>'` makes that call `<name>` with the JSON arguments instead, to any
+// chat request that offers tools (`stub tool-call <name>`).
 // A `GET …/models` (Load models) gets two model ids, `stub-model-a` and `models/stub-model-b`. `error` answers
 // HTTP 401 instead. Each chat request logs its prompt's language rule (`language <name|default>`) and its data blocks'
 // labels (`blocks [<label>, ...]`, never their content).
@@ -38,6 +40,11 @@
 // (`AIChatModel.stop()`), and `close-tab` / `close-window` close the tab or window right after the click, before the
 // context is sent. `-HistqAIChatSend <text>` then sends `text` as a follow-up once the first chat answer finishes
 // (`chat-send` in ai.log, `ai chat-send` in timing.log); each chat turn logs `chat finished` or `chat failed`.
+// `-HistqAIChatAsk <text>` expands the first tab's chat and, once the AI is ready, asks `text` (`chat-ask` in ai.log;
+// empty: only expands), once per launch. `-HistqAIChatCard apply|cancel` applies or cancels the first proposed setting
+// as soon as its entry appears; `show` reveals the first settings entry's row in Settings (`setting reveal <path>`).
+// Settings entries log `setting proposed <id> <value>`, `setting applied <id> <old>-><new>` (raw values), `setting
+// apply refused <id>` and `setting cancelled <id>`.
 // `generate` waits until the refs are read (the branch name). A hook whose button is disabled for a reason of its own
 // (AI set up) logs `unavailable <hook>: <reason>` once per reason. Evidence goes to `<stateDir>/ai.log` (never a key).
 import Foundation
@@ -130,6 +137,39 @@ enum AIStub {
     static func takeChatSend() -> String? {
         defer { chatSendText = nil }
         return chatSendText
+    }
+
+    /// `-HistqAIChatAsk <text>` (stub runs only): the text the first chat asks once the AI is ready ("" only expands).
+    @MainActor private static var chatAskText: String? = isEnabled ? AppState.launchFlag("-HistqAIChatAsk") : nil
+    @MainActor private static var chatAskExpanded = false
+
+    /// A `-HistqAIChatAsk` launch: true once per launch, for the chat that expands.
+    @MainActor
+    static func takeChatAskExpand() -> Bool {
+        guard chatAskText != nil, !chatAskExpanded else { return false }
+        chatAskExpanded = true
+        return true
+    }
+
+    /// The `-HistqAIChatAsk` text, once per launch.
+    @MainActor
+    static func takeChatAsk() -> String? {
+        defer { chatAskText = nil }
+        return chatAskText
+    }
+
+    /// `-HistqAIChatCard apply|cancel|show` (stub runs only): what is done with the first proposed setting (`show`: the
+    /// first settings entry).
+    @MainActor private static var chatCardAction: String? = isEnabled
+        ? AppState.launchFlag("-HistqAIChatCard").flatMap { ["apply", "cancel", "show"].contains($0) ? $0 : nil } : nil
+
+    /// The `-HistqAIChatCard` action, once per launch, for a settings entry: a `proposal` takes any action, another
+    /// entry only `show`.
+    @MainActor
+    static func takeChatCard(proposal: Bool) -> String? {
+        guard let action = chatCardAction, proposal || action == "show" else { return nil }
+        chatCardAction = nil
+        return action
     }
 
     @MainActor private static var regenerateTaken = false
@@ -297,6 +337,35 @@ enum AIStub {
     /// The text-tool section's call rule, present only when the chat offers tools as text.
     private static let textToolMarker = "reply with ONLY one ```\(AITextToolProtocol.fenceLanguage) block"
 
+    /// `-HistqAIStubTool '<name> <json>'`: the call the stub makes instead of `git_log` (arguments `{}` when none).
+    private static let scriptedTool: (name: String, arguments: String)? = {
+        guard isEnabled, let value = AppState.launchFlag("-HistqAIStubTool") else { return nil }
+        let parts = value.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
+        guard let name = parts.first, !name.isEmpty else { return nil }
+        return (String(name), parts.count > 1 ? String(parts[1]) : "{}")
+    }()
+
+    /// The tool call the stub answers a chat request with: the scripted one, else `git_log` when the request offers it;
+    /// nil when it offers no tools, already holds a tool result, or offers neither.
+    static func toolCall(body: Data) -> (name: String, arguments: String, native: Bool)? {
+        guard let native = toolOffer(body: body) else { return nil }
+        if let scriptedTool { return (scriptedTool.name, scriptedTool.arguments, native) }
+        guard offers("git_log", body: body) else { return nil }
+        return ("git_log", #"{"max_count":3}"#, native)
+    }
+
+    /// The request offers the tool `name`: in its `tools` array (Anthropic `name`, chat completions `function.name`),
+    /// or as a line of the text-tool section's list.
+    private static func offers(_ name: String, body: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return false }
+        if let tools = object["tools"] as? [[String: Any]], !tools.isEmpty {
+            return tools.contains { tool in
+                tool["name"] as? String == name || (tool["function"] as? [String: Any])?["name"] as? String == name
+            }
+        }
+        return prompt(body: body)?.system.contains("\n- \(name): ") == true
+    }
+
     /// A chat request that offers tools and holds no tool result yet: true for native tools, false for the text
     /// protocol. Nil for any other request.
     static func toolOffer(body: Data) -> Bool? {
@@ -321,11 +390,11 @@ enum AIStub {
         return answered ? nil : false
     }
 
-    /// One streamed `git_log` call as an SSE body of `wire`: native pieces, or the text protocol's fenced block.
-    static func toolCallSSE(native: Bool, wire: AIWire) -> String {
-        let arguments = #"{"max_count":3}"#
+    /// One streamed call of `name` with `arguments` (JSON) as an SSE body of `wire`: native pieces, or the text
+    /// protocol's fenced block.
+    static func toolCallSSE(name: String, arguments: String, native: Bool, wire: AIWire) -> String {
         guard native else {
-            let call = AIToolCall(id: "stub", name: "git_log", inputJSON: arguments)
+            let call = AIToolCall(id: "stub", name: name, inputJSON: arguments)
             return sse(AITextToolProtocol.callText(call), wire: wire)
         }
         let pieces = [String(arguments.prefix(8)), String(arguments.dropFirst(8))]
@@ -333,7 +402,7 @@ enum AIStub {
         switch wire {
         case .chatCompletions:
             let first: [String: Any] = ["index": 0, "id": "call_stub_1", "type": "function",
-                                        "function": ["name": "git_log", "arguments": ""]]
+                                        "function": ["name": name, "arguments": ""]]
             events.append((nil, json(["choices": [["index": 0, "delta": ["role": "assistant", "tool_calls": [first]]]]])))
             for piece in pieces {
                 let fragment: [String: Any] = ["index": 0, "function": ["arguments": piece]]
@@ -342,7 +411,7 @@ enum AIStub {
             events.append((nil, json(["choices": [["index": 0, "delta": [:], "finish_reason": "tool_calls"]]])))
             events.append((nil, "[DONE]"))
         case .anthropicMessages:
-            let block: [String: Any] = ["type": "tool_use", "id": "toolu_stub_1", "name": "git_log", "input": [:]]
+            let block: [String: Any] = ["type": "tool_use", "id": "toolu_stub_1", "name": name, "input": [:]]
             events.append(("content_block_start",
                            json(["type": "content_block_start", "index": 0, "content_block": block])))
             for piece in pieces {
@@ -409,9 +478,9 @@ final class AIStubProtocol: URLProtocol, @unchecked Sendable {
         }
         let wire: AIWire = url.path().hasSuffix("/messages") ? .anthropicMessages : .chatCompletions
         let sse: String
-        if let native = AIStub.toolOffer(body: body) {
-            AIStub.log("stub tool-call git_log")
-            sse = AIStub.toolCallSSE(native: native, wire: wire)
+        if let call = AIStub.toolCall(body: body) {
+            AIStub.log("stub tool-call \(call.name)")
+            sse = AIStub.toolCallSSE(name: call.name, arguments: call.arguments, native: call.native, wire: wire)
         } else {
             sse = AIStub.sse(AIStub.replyText(body: body), wire: wire)
         }

@@ -2,21 +2,30 @@
 // assistant's on the left, an error in the error tone. The assistant's text is inline Markdown with links stripped
 // (`AIResultSheet.markdown`); fenced code blocks are split out into a monospaced box that scrolls sideways, with a
 // Copy button. The user's, a tool's and an error's text are shown verbatim: they hold repository names and git's
-// messages, which must never turn into Markdown.
+// messages, which must never turn into Markdown. A settings tool call shows as a card (`AIChatSettingCard`) of catalog
+// text only.
 import AppKit
 import HistqCore
 import SwiftUI
 
 struct AIChatMessageView: View {
     let entry: AIChatEntry
+    /// The chat a setting card's Apply / Cancel act on.
+    let model: AIChatModel
     /// Called when the "Thinking…" placeholder appears (the turn's timing log).
     var onThinking: () -> Void = {}
+    /// A setting card's Show / Open in Settings: the row's Settings location.
+    var onShowSetting: (SettingsSearchItem) -> Void = { _ in }
 
     private var isUser: Bool { entry.role == .user }
 
     var body: some View {
         if entry.role == .tool, let call = entry.toolCall {
-            AIChatToolRow(entry: entry, call: call)
+            if AIChatSettingCard.shows(entry, call) {
+                AIChatSettingCard(entry: entry, call: call, model: model, onShowSetting: onShowSetting)
+            } else {
+                AIChatToolRow(entry: entry, call: call)
+            }
         } else if entry.role == .tool {
             Text(verbatim: entry.text)
                 .font(.callout)
@@ -131,6 +140,8 @@ private struct AIChatToolRow: View {
         if entry.isError {
             let reason = (entry.toolOutput ?? "").split(separator: "\n").first.map(String.init) ?? ""
             title = reason.isEmpty ? entry.text : entry.text + ": " + reason
+        } else if call.name == "get_settings" {
+            title = "Read settings"
         } else {
             let summary = entry.text.range(of: " · ").map { String(entry.text[$0.lowerBound...]) } ?? ""
             title = (["Ran", displayName(call.name)] + arguments(call)).joined(separator: " ") + summary
@@ -167,6 +178,156 @@ private struct AIChatToolRow: View {
         default: [value("revision"), value("path")]
         }
         return parts.compactMap { $0 }
+    }
+}
+
+/// A settings tool call that went through (`propose_setting_change`, `show_setting`): the setting's title and Settings
+/// path, and for a proposal waiting for the user the change "Regular → Compact" with Apply / Cancel. Every text comes
+/// from `AISettingsCatalog` (the call's arguments only pick the row; a value the catalog no longer allows makes the
+/// card "Can't be applied any more"), so no model text reaches it. A locked row shows a lock and Open in Settings.
+private struct AIChatSettingCard: View {
+    let entry: AIChatEntry
+    let call: AIToolCall
+    let model: AIChatModel
+    let onShowSetting: (SettingsSearchItem) -> Void
+
+    /// A successful settings call other than `get_settings` (a tool row "Read settings").
+    static func shows(_ entry: AIChatEntry, _ call: AIToolCall) -> Bool {
+        AISettingsTools.isSettingsTool(call.name) && call.name != "get_settings" && !entry.isError
+    }
+
+    private enum Status {
+        case pending(current: String, new: String)
+        case applied, cancelled, alreadySet, unavailable, locked
+        /// `show_setting` on a changeable row, with its current value.
+        case shown(current: String?)
+    }
+
+    var body: some View {
+        let arguments = Self.arguments(call)
+        let row = arguments.setting.flatMap(AISettingsCatalog.row)
+        let status = status(row: row, value: arguments.value)
+        VStack(alignment: .leading, spacing: 8) {
+            header(row: row, status: status)
+            line(status)
+            if let row { buttons(id: row.id, status: status) }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Palette.bgCard))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.surfaceBorder))
+    }
+
+    private func status(row: AISettingsCatalog.Row?, value: String?) -> Status {
+        guard let row else { return .unavailable }
+        if row.descriptor.locked { return .locked }
+        let current = row.read.map { row.label($0()) }
+        switch entry.settingState {
+        case .proposed?:
+            guard !model.failedSettings.contains(entry.id), let current, let value,
+                  let new = AISettingsCatalog.label(row.id, value: value)
+            else { return .unavailable }
+            return .pending(current: current, new: new)
+        case .applied?: return .applied
+        case .cancelled?: return .cancelled
+        case .shown?, nil:
+            if call.name == "propose_setting_change" {
+                return entry.toolOutput == AISettingsTools.alreadySet ? .alreadySet : .unavailable
+            }
+            return .shown(current: current)
+        }
+    }
+
+    private func header(row: AISettingsCatalog.Row?, status: Status) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: { if case .locked = status { "lock.fill" } else { "gearshape" } }())
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: row?.descriptor.title ?? "Setting")
+                    .font(.callout.weight(.semibold))
+                if let row {
+                    Text(verbatim: row.location.path)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private func line(_ status: Status) -> some View {
+        switch status {
+        case .pending(let current, let new):
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(verbatim: current).foregroundStyle(.secondary)
+                Image(systemName: "arrow.right").font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: new).fontWeight(.medium)
+            }
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(current) to \(new)")
+        case .applied: note("Applied", icon: "checkmark.circle.fill", tint: Palette.success)
+        case .cancelled: note("Cancelled", icon: "xmark.circle", tint: nil)
+        case .alreadySet: note("Already set", icon: "checkmark.circle", tint: nil)
+        case .unavailable: note("Can't be applied any more", icon: "exclamationmark.circle", tint: nil)
+        case .locked: note("Only you can change this in Settings", icon: nil, tint: nil)
+        case .shown(let current?): note("Currently \(current)", icon: nil, tint: nil)
+        case .shown(nil): EmptyView()
+        }
+    }
+
+    private func note(_ text: String, icon: String?, tint: Color?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            if let icon { Image(systemName: icon).foregroundStyle(tint.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary)) }
+            Text(verbatim: text).foregroundStyle(.secondary)
+        }
+        .font(.callout)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// Apply / Cancel / Show in Settings in a row, stacked when the card is too narrow for them.
+    @ViewBuilder
+    private func buttons(id: String, status: Status) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) { buttonList(id: id, status: status) }
+            VStack(alignment: .leading, spacing: 6) { buttonList(id: id, status: status) }
+        }
+    }
+
+    @ViewBuilder
+    private func buttonList(id: String, status: Status) -> some View {
+        if case .pending = status {
+            Button("Apply") { model.applySetting(entryID: entry.id) }
+                .buttonStyle(RowTextButtonStyle(prominent: true))
+                .help("Change this setting")
+                .accessibilityLabel("Apply the setting change")
+            Button("Cancel") { model.cancelSetting(entryID: entry.id) }
+                .buttonStyle(RowTextButtonStyle())
+                .help("Keep the setting as it is")
+                .accessibilityLabel("Cancel the setting change")
+        }
+        let open = { if case .locked = status { true } else { false } }()
+        Button(open ? "Open in Settings" : "Show in Settings") {
+            // The location of now: the AI provider's rows follow the active provider.
+            if let location = AISettingsCatalog.row(id)?.location { onShowSetting(location) }
+        }
+        .buttonStyle(RowTextButtonStyle())
+        .help(open ? "Open this setting in Settings" : "Show this setting in Settings")
+        .accessibilityLabel(open ? "Open this setting in Settings" : "Show this setting in Settings")
+    }
+
+    /// The call's `setting` and `value`: only used to look up the catalog row and check the value, never shown.
+    private static func arguments(_ call: AIToolCall) -> (setting: String?, value: String?) {
+        guard let input = try? JSONDecoder().decode([String: JSONValue].self, from: Data(call.inputJSON.utf8)) else {
+            return (nil, nil)
+        }
+        func string(_ key: String) -> String? {
+            if case .string(let text)? = input[key] { text } else { nil }
+        }
+        return (string("setting"), string("value"))
     }
 }
 

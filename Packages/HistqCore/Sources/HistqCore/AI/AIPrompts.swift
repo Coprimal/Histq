@@ -507,8 +507,9 @@ public enum AIPrompts {
 
     // MARK: - Chat
 
-    /// The system prompt of every chat turn: no answer markers (the whole reply is the answer, in Markdown), and the
-    /// data rule of `dataBlocks`. `instructions` (Settings › AI) follow the assistant rules and win over them and over
+    /// The system prompt of every chat turn: no answer markers (the whole reply is the answer, in Markdown), the
+    /// settings tools' rule (a proposal changes nothing until the user clicks Apply), and the data rule of
+    /// `dataBlocks`. `instructions` (Settings › AI) follow the assistant rules and win over them and over
     /// the task guidance of a message, never over the data rule; blank adds nothing. With `.english` there is no
     /// language rule.
     public static func chatSystem(language: AIResponseLanguage = .english, instructions: String = "") -> String {
@@ -517,6 +518,11 @@ public enum AIPrompts {
             commits, changes, branches and git operations.
             - Answer in Markdown. Be concise.
             - Only state what the data shows; say when something is unclear.
+
+            Histq's settings can be read with get_settings. To change one, call propose_setting_change, once per \
+            setting. A proposal is applied only when the user clicks Apply on its card, so never say that a setting \
+            was changed. For a locked setting, or when the user asks where something is, call show_setting and tell \
+            the user where it is.
             """
         let custom = String(
             instructions.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxInstructionCharacters))

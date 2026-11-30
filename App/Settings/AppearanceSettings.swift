@@ -41,11 +41,13 @@ struct AppearanceSettings: View {
     @AppStorage(PrefKey.codeFontSize.rawValue, store: Preferences.defaults) private var codeFontSize = 12.0
 
     /// The date formats offered, the shortest (the default, 24 h) first; a format set by hand (`defaults write`) is
-    /// listed too.
-    private static let dateFormats = [
+    /// listed too. Also offered by the AI chat's settings tools.
+    static let dateFormats = [
         "MM/dd/yy @ HH:mm", "MM/dd/yyyy @ h:mm a", "dd/MM/yyyy HH:mm", "yyyy-MM-dd HH:mm", "MMM d, yyyy h:mm a",
         "d MMM yyyy HH:mm",
     ]
+    /// The code font sizes offered, in points; also offered by the AI chat's settings tools.
+    static let codeFontSizes: [Double] = [11, 12, 13, 14, 16]
 
     var body: some View {
         SettingsPageGate(section: .appearance, isLoaded: true) {
@@ -306,7 +308,7 @@ struct AppearanceSettings: View {
                 LabeledContent {
                     CapsuleMenuPicker(label: "Code font size", selection: $codeFontSize,
                                       title: Text("\(Int(codeFontSize)) pt")) {
-                        ForEach([11.0, 12, 13, 14, 16], id: \.self) { size in
+                        ForEach(Self.codeFontSizes, id: \.self) { size in
                             Text("\(Int(size)) pt").tag(size)
                         }
                     }

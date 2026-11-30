@@ -171,6 +171,9 @@ final class WindowModel {
     private(set) var settingsToken = 0
     /// Changes with each ⌘F while Settings shows (`findInSettings`): its header's search opens and takes the focus.
     private(set) var settingsSearchToken = 0
+    /// The Settings row to scroll to and flash once its page shows it: a search result's, or the AI chat's Show / Open
+    /// in Settings (`revealSetting`).
+    let settingsReveal = SettingsSearchReveal()
     /// The open command palette; nil while closed. Read only by `CommandPaletteOverlay` and `MainView`'s backdrop
     /// modifier, so opening it never re-evaluates `MainView`'s body.
     private(set) var palette: CommandPaletteModel?
@@ -2007,6 +2010,16 @@ final class WindowModel {
         openSettings()
         settingsSection = section
         settingsToken &+= 1
+    }
+
+    /// Shows `item` in Settings: its section opens (as `selectSettings`), then its page scrolls to it and flashes it.
+    /// The AI chat's Show / Open in Settings.
+    func revealSetting(_ item: SettingsSearchItem) {
+        #if DEBUG
+        AIStub.log("setting reveal \(item.path)")
+        #endif
+        selectSettings(item.section)
+        settingsReveal.reveal(item)
     }
 
     /// Settings shows with no modal over it: ⌘F searches its rows.

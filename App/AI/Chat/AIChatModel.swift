@@ -7,10 +7,13 @@
 // runs stops it first and saves its partial answer in its own conversation. The store is only called from tasks,
 // one after another in call order, and its errors are logged, never shown in the chat.
 //
-// A turn runs through `AIToolLoop`: with Settings › AI's "Let the chat read the repository" on, the model may call
+// A turn runs through `AIToolLoop`: the model may always call the settings tools (`AISettingsTools`: list the
+// settings, propose a change, show where one is), and with Settings › AI's "Let the chat read the repository" on also
 // the read-only git tools (`AIGitTools`); each call becomes a tool entry before the answer, saved with its output cut
 // to 4 KB and replayed on later turns as data blocks (`AIChatHistory`), never re-run. Only the last step's text is the
-// answer: a tool call clears what its step wrote (in the text protocol, the ```tool block itself).
+// answer: a tool call clears what its step wrote (in the text protocol, the ```tool block itself). A proposal changes
+// nothing: its entry waits in `settingState` `.proposed` until the user clicks Apply (`applySetting`, which validates
+// it again against the catalog) or Cancel, even while a turn streams.
 import Foundation
 import HistqCore
 import os
@@ -27,8 +30,8 @@ final class AIChatModel {
 
     /// A turn's hidden context and the `AIIgnore.digest` of the `.aiignore` it was filtered with.
     typealias Context = (text: String, ignoreDigest: String)
-    /// A git tool call's answer, its tool row count (`AIGitToolOutput.summary`) and the `AIIgnore.digest` of the
-    /// `.aiignore` it was filtered with (nil when none was read).
+    /// A tool call's answer, its tool row count (`AIGitToolOutput.summary`; nil for a settings tool) and the
+    /// `AIIgnore.digest` of the `.aiignore` it was filtered with (nil when none was read, as for a settings tool).
     typealias ToolRun = (result: AIToolResult, summary: String?, ignoreDigest: String?)
 
     private(set) var entries: [AIChatEntry] = []
@@ -40,6 +43,9 @@ final class AIChatModel {
     var isExpanded = false {
         didSet { if isExpanded { AISetup.shared.setChatBubbleHidden(false) } }
     }
+    /// The proposals whose Apply was refused (the catalog no longer allows them): their cards can't be applied any
+    /// more.
+    private(set) var failedSettings: Set<UUID> = []
     /// The saved chats, newest first (loaded by `loadConversations()`, refreshed by each save or delete).
     private(set) var conversations: [Summary] = []
     /// The first load of `conversations` finished (the history list shows a placeholder until then).
@@ -60,8 +66,8 @@ final class AIChatModel {
     /// The hidden context of `references` (data blocks), with the digest of the `.aiignore` it was filtered with;
     /// throws when nothing may be sent. Called at send, off the main actor.
     private let resolve: @Sendable ([AIChatReference]) async throws -> Context
-    /// Runs one git tool call off the main actor (`AIGitTools.run` with the read environment and the `.aiignore` read
-    /// for that call).
+    /// Runs one tool call: a settings tool on the main actor (the catalog), a git tool off it (`AIGitTools.run` with
+    /// the read environment and the `.aiignore` read for that call).
     private let runTool: @Sendable (AIToolCall) async -> ToolRun
     /// The running turn's tool rows and digests by call id, from `runTool` until the loop reports the result.
     @ObservationIgnored private var toolRuns: [String: ToolRun] = [:]
@@ -71,6 +77,10 @@ final class AIChatModel {
     @ObservationIgnored private var task: Task<Void, Never>?
     /// The last store call: each new one waits for it, so saves and deletes land in call order.
     @ObservationIgnored private var storeTask: Task<Void, Never>?
+    #if DEBUG
+    /// `-HistqAIChatCard show`: the panel's Show in Settings, set before its `-HistqAIChatAsk` question is asked.
+    @ObservationIgnored var debugShowSetting: ((SettingsSearchItem) -> Void)?
+    #endif
     /// The running turn's whole reply and its entry: the throttle may hold back the end, which a stop, an error or
     /// the end of the stream writes into the entry.
     @ObservationIgnored private var reply = ""
@@ -93,6 +103,13 @@ final class AIChatModel {
         self.ignoreDigest = ignoreDigest
         self.resolve = resolve
         self.runTool = runTool
+        #if DEBUG
+        // `-HistqAIChatAsk`: the card expands one hop later (the chat is created during a view update); the panel
+        // asks once the AI is ready.
+        if AIStub.takeChatAskExpand() {
+            Task { @MainActor [weak self] in self?.isExpanded = true }
+        }
+        #endif
     }
 
     deinit {
@@ -112,6 +129,17 @@ final class AIChatModel {
         draft = ""
         let references = attachments
         attachments = []
+        send(text: text, references: references)
+    }
+
+    /// Sends `text` (a suggestion chip) as a follow-up in the current conversation; the draft and the attachments stay.
+    func ask(_ text: String) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isGenerating, !text.isEmpty else { return }
+        send(text: text, references: [])
+    }
+
+    private func send(text: String, references: [AIChatReference]) {
         let user = AIChatEntry(role: .user, text: text, references: references.isEmpty ? nil : references)
         let assistant = AIChatEntry(role: .assistant, text: "")
         entries += [user, assistant]
@@ -121,6 +149,57 @@ final class AIChatModel {
             context = { try await resolve(references) }
         }
         startTurn(userID: user.id, assistantID: assistant.id, logName: "chat-send", context: context)
+    }
+
+    /// Apply on the proposal card `entryID`: its saved call is validated again against the catalog of now and written
+    /// (`AISettingsCatalog.apply`), in this call. A call the catalog no longer allows writes nothing: the entry stays
+    /// proposed and joins `failedSettings`.
+    func applySetting(entryID: UUID) {
+        guard let index = proposalIndex(entryID) else { return }
+        guard let (id, value) = Self.proposal(entries[index].toolCall),
+              let change = AISettingsCatalog.apply(id: id, value: value)
+        else {
+            #if DEBUG
+            AIStub.log("setting apply refused \(Self.proposal(entries[index].toolCall)?.0 ?? "?")")
+            #endif
+            failedSettings.insert(entryID)
+            return
+        }
+        #if DEBUG
+        AIStub.log("setting applied \(id) \(change.old)->\(change.new)")
+        #else
+        _ = change
+        #endif
+        failedSettings.remove(entryID)
+        entries[index].settingState = .applied
+        save()
+    }
+
+    /// Cancel on the proposal card `entryID`: nothing is written.
+    func cancelSetting(entryID: UUID) {
+        guard let index = proposalIndex(entryID) else { return }
+        #if DEBUG
+        AIStub.log("setting cancelled \(Self.proposal(entries[index].toolCall)?.0 ?? "?")")
+        #endif
+        failedSettings.remove(entryID)
+        entries[index].settingState = .cancelled
+        save()
+    }
+
+    /// The index of `entryID` while it is a `propose_setting_change` entry waiting for Apply or Cancel.
+    private func proposalIndex(_ entryID: UUID) -> Int? {
+        entries.firstIndex {
+            $0.id == entryID && $0.settingState == .proposed && $0.toolCall?.name == "propose_setting_change"
+        }
+    }
+
+    /// The setting id and value of a saved proposal's arguments; the catalog validates them.
+    private static func proposal(_ call: AIToolCall?) -> (String, String)? {
+        guard let call,
+              let arguments = try? JSONDecoder().decode([String: String].self, from: Data(call.inputJSON.utf8)),
+              let id = arguments["setting"], let value = arguments["value"]
+        else { return nil }
+        return (id, value)
     }
 
     /// Add to AI Chat: `references` become chips of the next message (each once); nothing is read or sent.
@@ -257,10 +336,10 @@ final class AIChatModel {
         let systemPrompt = system()
         let ignoreDigest = ignoreDigest
         let runTool = runTool
-        // Switch off: no tools offered and one plain step (native, so no tools section is added to the prompt).
-        let loop = Preferences.defaults.bool(forKey: PrefKey.aiChatReadsRepository.rawValue)
-            ? AIToolLoop(tools: AIGitTools.specs, nativeTools: provider.supportsNativeTools)
-            : AIToolLoop(tools: [], nativeTools: true, maxSteps: 1)
+        // The settings tools read no repository: always offered. The git tools only while the switch is on.
+        var tools = AISettingsTools.specs(ids: AISettingsCatalog.descriptors.map(\.id))
+        if Preferences.defaults.bool(forKey: PrefKey.aiChatReadsRepository.rawValue) { tools += AIGitTools.specs }
+        let loop = AIToolLoop(tools: tools, nativeTools: provider.supportsNativeTools)
         generation += 1
         let token = generation
         isGenerating = true
@@ -352,11 +431,45 @@ final class AIChatModel {
             let summary = result.isError ? nil : run?.summary
             let row = result.isError ? "\(call.name) failed" : "Ran \(call.name)" + (summary.map { " · \($0)" } ?? "")
             let entry = AIChatEntry.tool(
-                call, output: result.content, text: row, ignoreDigest: run?.ignoreDigest, isError: result.isError)
+                call, output: result.content, text: row, ignoreDigest: run?.ignoreDigest, isError: result.isError,
+                settingState: Self.settingState(call, result))
             entries.insert(entry, at: entries.firstIndex { $0.id == replyID } ?? entries.endIndex)
+            #if DEBUG
+            if entry.settingState != nil { debugSettingEntry(entry) }
+            #endif
         case .stepLimit, .finished:
             break
         }
+    }
+
+    #if DEBUG
+    /// A settings entry appeared (a proposal is logged): `-HistqAIChatCard apply|cancel` acts on the first proposal and
+    /// `show` reveals the first entry's row, as its card's buttons would.
+    private func debugSettingEntry(_ entry: AIChatEntry) {
+        let isProposal = entry.settingState == .proposed
+        if isProposal, let (id, value) = Self.proposal(entry.toolCall) { AIStub.log("setting proposed \(id) \(value)") }
+        switch AIStub.takeChatCard(proposal: isProposal) {
+        case "apply": applySetting(entryID: entry.id)
+        case "cancel": cancelSetting(entryID: entry.id)
+        case "show":
+            let arguments = entry.toolCall.flatMap {
+                try? JSONDecoder().decode([String: String].self, from: Data($0.inputJSON.utf8))
+            }
+            if let location = arguments?["setting"].flatMap(AISettingsCatalog.row)?.location {
+                debugShowSetting?(location)
+            }
+        default: break
+        }
+    }
+    #endif
+
+    /// A settings tool entry's card: a real proposal waits for Apply; a shown location, a locked row or a value already
+    /// set has no pending card (shown). `get_settings`, git tools and failed calls have none.
+    private static func settingState(_ call: AIToolCall, _ result: AIToolResult) -> AIChatEntry.SettingState? {
+        guard AISettingsTools.isSettingsTool(call.name), call.name != "get_settings", !result.isError else {
+            return nil
+        }
+        return result.content == AISettingsTools.proposed ? .proposed : .shown
     }
 
     /// A new step or a tool call: what the step wrote so far is dropped from the answer. False when the turn ended.

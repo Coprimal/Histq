@@ -100,8 +100,8 @@ struct SettingsSidebarView: View {
     @State private var opened: Set<SettingsSection> = []
     /// The profile the Profiles, SSH and Integrations pages edit, shared so all show the same one.
     @State private var profileID: UUID?
-    /// The search result to scroll to and flash once its page shows it.
-    @State private var reveal = SettingsSearchReveal()
+    /// The search result (or the AI chat's Show in Settings) to scroll to and flash once its page shows it.
+    private var reveal: SettingsSearchReveal { model.settingsReveal }
     @FocusState private var sidebarFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 

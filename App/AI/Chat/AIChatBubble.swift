@@ -11,6 +11,8 @@ struct AIChatBubble: View {
     @Bindable var model: AIChatModel
     /// Opens Settings › AI (`WindowModel.selectSettings(.ai)`).
     let onOpenSettings: () -> Void
+    /// Shows a setting card's row in Settings (`WindowModel.revealSetting`).
+    let onShowSetting: (SettingsSearchItem) -> Void
 
     @AppStorage(PrefKey.aiChatBubblePosition.rawValue, store: Preferences.defaults) private var position = 1.0
     @AppStorage(PrefKey.aiChatCardWidth.rawValue, store: Preferences.defaults) private var savedWidth = 0.0
@@ -111,7 +113,7 @@ struct AIChatBubble: View {
     // MARK: Card
 
     private func card(width: CGFloat, height: CGFloat, containerSize: CGSize) -> some View {
-        AIChatPanel(model: model, onOpenSettings: onOpenSettings)
+        AIChatPanel(model: model, onOpenSettings: onOpenSettings, onShowSetting: onShowSetting)
             .frame(width: width, height: height)
             // One layer, so the shadow never shows through the translucent card.
             .compositingGroup()

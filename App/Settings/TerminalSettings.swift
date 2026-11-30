@@ -21,7 +21,8 @@ struct TerminalSettings: View {
     /// Why the last custom path was refused (not saved).
     @State private var shellError: String?
 
-    private static let offeredSizes = Array(10...20).map(Double.init)
+    /// The font sizes offered; also offered by the AI chat's settings tools.
+    static let offeredSizes = Array(10...20).map(Double.init)
     static let offeredScrollbacks = [1_000, 5_000, 10_000, 50_000]
 
     var body: some View {
@@ -130,9 +131,10 @@ struct TerminalSettings: View {
     private static let systemTitle = "SF Mono (system)"
 
     /// The installed monospaced families, by name, each as its regular face's PostScript name (what `NSFont(name:)`
-    /// takes). CoreText, which is thread-safe, so the list never holds the page's first frame.
+    /// takes). CoreText, which is thread-safe, so the list never holds the page's first frame. Also offered by the AI
+    /// chat's settings tools.
     @concurrent
-    private nonisolated static func monospacedFonts() async -> [MonospacedFont] {
+    nonisolated static func monospacedFonts() async -> [MonospacedFont] {
         let traits = [kCTFontSymbolicTrait: CTFontSymbolicTraits.traitMonoSpace.rawValue] as CFDictionary
         let descriptor = CTFontDescriptorCreateWithAttributes([kCTFontTraitsAttribute: traits] as CFDictionary)
         let collection = CTFontCollectionCreateWithFontDescriptors([descriptor] as CFArray, nil)
