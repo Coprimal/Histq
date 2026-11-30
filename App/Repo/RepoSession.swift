@@ -1779,6 +1779,9 @@ final class RepoSession: Identifiable {
             if generation == remoteTagsGeneration { remoteTags.merge(fetch.tags) { $1 } }
         }
         refresh(scope: [.status, .refs])
+        // A pull request opened meanwhile gets its graph badge; only the shown tab reads the host (a hidden one
+        // reloads its stale lists as it shows again).
+        if isShown { github.refreshNow() }
     }
 
     /// `GitOperations.backgroundFetchAll` with the tab's profile and its account tokens: one `git fetch <remote>` per
@@ -6438,6 +6441,11 @@ final class RepoSession: Identifiable {
             do {
                 let outcome = try await perform(write, timingID: timingID)
                 if outcome == .done { noteRemoteTags(after: write) }
+                // A fetch also reloads the pull requests: the graph badges of ones opened since the last read show.
+                switch write {
+                case .fetchAll, .fetchRemote, .pull: if outcome == .done { github.refreshNow() }
+                default: break
+                }
                 if case .removeWorktree(let path, _) = write { worktreeRemoved(path) }
                 // Started one (a rebase at an `edit` step), or Continue / Skip went on to the next stop.
                 let resumes = switch write { case .continueOperation, .skipOperation: true; default: false }

@@ -8,9 +8,10 @@ import HistqCore
 import SwiftUI
 
 /// Drives the tab's `HostingStore` while the repo tab shows: `watch` resolves the connection, reads the lists once (the
-/// graph's PR badges), and keeps them fresh while the PRs tab shows; it restarts when the profile, the remotes, the
-/// window's visibility, the shown tab (`tabIsShown`) or the sidebar tab change, stops when the repo tab or the window
-/// goes away, and pauses while the window is hidden or covered or a kept-alive tab is not shown. Draws nothing.
+/// graph's PR badges), reads them again when the app becomes active, and keeps them fresh while the PRs tab shows (a
+/// fetch reloads them too, `RepoSession.run`); it restarts when the profile, the remotes, the window's visibility, the
+/// shown tab (`tabIsShown`) or the sidebar tab change, stops when the repo tab or the window goes away, and pauses
+/// while the window is hidden or covered or a kept-alive tab is not shown. Draws nothing.
 struct GitHubDriver: View {
     let session: RepoSession
     @Environment(WindowModel.self) private var model
@@ -26,7 +27,8 @@ struct GitHubDriver: View {
                 await session.github.watch(source, profile: session.profile)
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                if windowState.isVisible, tabIsShown, listsShown { session.github.refreshIfStale() }
+                // Also with the PRs tab hidden: a pull request opened in the browser gets its graph badge.
+                if windowState.isVisible, tabIsShown { session.github.refreshIfStale() }
             }
             // The store reads only the shown lists: a list shown again loads now, not at the next refresh. Only in the
             // shown tab: the setting is app-wide, and the kept-alive tabs must not all read GitHub at once.

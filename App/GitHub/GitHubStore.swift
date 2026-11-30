@@ -2,9 +2,10 @@
 // remotes name, with the tab profile's account and token, and its four lists (My PRs, Review requested, All open,
 // Issues assigned to me), kept between visits of the tab. The repo tab drives it while it shows (`watch`, from
 // `GitHubDriver`): a first load for the badges, a load when the window shows again and the last one is older than
-// `staleAfter`, and one every `refreshInterval` only while the PRs tab shows; none once the repo tab closes or there is
-// no connected account. Every request runs off the main actor; the token is read there too and only lives inside the
-// provider client (`HostingProvider`), never in observable state.
+// `staleAfter`, one after each fetch (the user's, or the shown tab's auto-fetch), and one every `refreshInterval` only
+// while the PRs tab shows; none once the repo tab closes or there is no connected account. Every request runs off the
+// main actor; the token is read there too and only lives inside the provider client (`HostingProvider`), never in
+// observable state.
 import Foundation
 import HistqCore
 import os
@@ -239,7 +240,7 @@ final class HostingStore {
         }
     }
 
-    /// The app became active while the PRs tab shows: reloads stale lists.
+    /// The app became active while the repo tab shows: reloads stale lists (and so the graph's badges).
     func refreshIfStale() {
         guard case .connected = connection, isStale else { return }
         refreshTask?.cancel()
@@ -395,7 +396,7 @@ final class HostingStore {
         return api.client.webURL(target, in: api.repository)
     }
 
-    /// Reloads the lists now (after an action changed a pull request), unless a rate limit holds.
+    /// Reloads the lists now (after an action changed a pull request, or a fetch), unless a rate limit holds.
     func refreshNow() {
         guard case .connected = connection else { return }
         refreshTask?.cancel()
