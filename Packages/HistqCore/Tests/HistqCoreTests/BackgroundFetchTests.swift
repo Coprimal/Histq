@@ -239,7 +239,7 @@ struct BackgroundFetchTests {
                 prune: true, profile: GitInvocationTests.profile, base: base, runner: sandbox.runner, cwd: repo,
                 timeout: .seconds(30))
         }
-        #expect(try await fetchAll() == ["origin": ["v1", "light/x"]])
+        #expect(try await fetchAll().mapValues { Set($0.keys) } == ["origin": ["v1", "light/x"]])
 
         // A local folder: the background fetch's transport list refuses it, so its fetch fails without the network.
         try await sandbox.git(["remote", "add", "other", sandbox.root.appending(path: "nothing").path], in: repo)
@@ -247,7 +247,33 @@ struct BackgroundFetchTests {
             try await fetchAll()
         } throws: { error in
             guard let fetch = error as? RemoteFetchFailure else { return false }
-            return fetch.failures.map(\.remote) == ["other"] && fetch.tags == ["origin": ["v1", "light/x"]]
+            return fetch.failures.map(\.remote) == ["other"] && fetch.tags.mapValues { Set($0.keys) } == ["origin": ["v1", "light/x"]]
+        }
+    }
+
+    @Test("the on-open tag listing returns each remote's tags (an annotated one at its commit); a repo's http config stops it")
+    func backgroundRemoteTags() async throws {
+        let sandbox = try await Sandbox()
+        defer { sandbox.remove() }
+        let fakeBin = sandbox.root.appending(path: "fakebin")
+        try Fixtures.writeScript(
+            #"for last; do :; done; exec /bin/sh -c "/usr/bin/git ${last#git-}""#, to: fakeBin.appending(path: "ssh"))
+        var base = sandbox.base
+        base["PATH"] = fakeBin.path + ":" + (base["PATH"] ?? "")
+        let repo = try await Self.makeRepoWithSSHRemote(sandbox)
+        let source = sandbox.root.appending(path: "source")
+        try await sandbox.git(["tag", "-a", "v1", "-m", "v1"], in: source)
+        try await sandbox.git(["tag", "light/x"], in: source)
+        let head = try await sandbox.git(["rev-parse", "HEAD"], in: source)
+        let listTags = {
+            try await GitOperations.backgroundRemoteTags(
+                profile: GitInvocationTests.profile, base: base, runner: sandbox.runner, cwd: repo)
+        }
+        #expect(try await listTags() == ["origin": ["v1": head, "light/x": head]])
+
+        try await sandbox.git(["config", "http.extraHeader", "X-Test: 1"], in: repo)
+        await #expect(throws: GitInvocation.BackgroundFetchError.repoSetsNetworkConfig(keys: ["http.extraheader"])) {
+            try await listTags()
         }
     }
 

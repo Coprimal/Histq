@@ -472,6 +472,12 @@ struct RemoteInfo: Hashable, Sendable {
     let url: String
 }
 
+/// The Tags card's filter (its "…" menu): every tag, the local tags no remote has, or the tags only a remote has
+/// (`TagRemoteStatus`).
+enum TagsFilter: Sendable {
+    case all, localOnly, remoteOnly
+}
+
 extension Refs {
     /// These refs without the ones `hidden` names (full ref names); the checked-out branch always stays.
     func hiding(_ hidden: Set<String>) -> Refs {
@@ -694,6 +700,8 @@ final class RepoSession: Identifiable {
         case pullBranch(String, remote: String, remoteBranch: String, mode: GitOperations.PullMode)
         case push(branch: String, remote: String, remoteBranch: String?, setUpstream: Bool, forceWithLease: String?)
         case pushTag(String, remote: String)
+        /// One tag a remote has, fetched into `refs/tags/<name>` (never over a local tag that points elsewhere).
+        case fetchTag(String, remote: String)
         case pushMirror(remote: String)
         case deleteRemoteBranch(String, remote: String)
         /// A local branch and its upstream `remoteBranch` on `remote`, both at the same commit: the local one first
@@ -802,8 +810,8 @@ final class RepoSession: Identifiable {
         /// The remote a network write talks to, for the host-key check of its failure.
         var remote: String? {
             switch self {
-            case .push(_, let remote, _, _, _), .pushTag(_, let remote), .pushMirror(let remote),
-                 .deleteRemoteBranch(_, let remote), .deleteBranchAndRemote(_, let remote, _),
+            case .push(_, let remote, _, _, _), .pushTag(_, let remote), .fetchTag(_, let remote),
+                 .pushMirror(let remote), .deleteRemoteBranch(_, let remote), .deleteBranchAndRemote(_, let remote, _),
                  .deleteRemoteTag(_, let remote), .pullBranch(_, let remote, _, _), .fetchRemote(let remote, _),
                  .pruneMergedBranch(_, let remote):
                 remote
@@ -818,7 +826,7 @@ final class RepoSession: Identifiable {
         var notUndoable: UndoJournal.NotUndoable? {
             switch self {
             case .push, .pushMirror: .push
-            case .fetchAll, .fetchRemote, .pruneMergedBranch: .fetch
+            case .fetchAll, .fetchRemote, .fetchTag, .pruneMergedBranch: .fetch
             case .pull, .pullBranch: .pull
             case .deleteRemoteBranch, .deleteBranchAndRemote: .deleteRemoteBranch
             case .deleteRemoteTag: .deleteRemoteTag
@@ -830,9 +838,9 @@ final class RepoSession: Identifiable {
         /// The writes that talk to a remote: the only ones that read the profile's GitHub token.
         var isNetwork: Bool {
             switch self {
-            case .fetchAll, .fetchRemote, .pull, .pullBranch, .push, .pushTag, .pushMirror, .deleteRemoteBranch,
-                 .deleteBranchAndRemote, .deleteRemoteTag, .checkoutPullRequest, .updateSubmodules, .addSubmodule,
-                 .pruneMergedBranch:
+            case .fetchAll, .fetchRemote, .fetchTag, .pull, .pullBranch, .push, .pushTag, .pushMirror,
+                 .deleteRemoteBranch, .deleteBranchAndRemote, .deleteRemoteTag, .checkoutPullRequest, .updateSubmodules,
+                 .addSubmodule, .pruneMergedBranch:
                 true
             default: false
             }
@@ -988,6 +996,8 @@ final class RepoSession: Identifiable {
     var localShowsHidden = false
     var remoteShowsHidden = false
     var tagsShowHidden = false
+    /// The Tags card's filter, in memory as the eye button's state: All lists the remote-only tags too.
+    var tagsFilter: TagsFilter = .all
     /// The Local, Remote and Tags cards' collapsed folders (`backup` of `backup/one`), by their full ref prefix
     /// (`refs/tags/backup`). Folders start expanded.
     var collapsedRefFolders: Set<String> = []
@@ -1023,14 +1033,21 @@ final class RepoSession: Identifiable {
     /// The repo's remotes and their fetch URLs (`git remote -v`), read with the refs: a remote with no fetched branch
     /// shows too.
     private(set) var remotes: [RemoteInfo] = []
-    /// The tag names each remote has, as last listed (`listRemoteTags`, auto-fetch): the tag menu offers Push only
-    /// where a tag is missing and Delete only where it is. A missing key is unknown (never listed, a user-triggered
-    /// listing failed, or the remote pushes elsewhere than it fetches): both show. Auto-fetch keeps a remote's
-    /// previous listing when its fetch or listing failed.
-    private(set) var remoteTags: [String: Set<String>] = [:]
+    /// The tags each remote has, name to peeled object id (the commit an annotated tag points at), as last listed
+    /// (`listRemoteTags`, auto-fetch, `listRemoteTagsOnOpen`): the tag menu offers Push only where a tag is missing
+    /// and Delete only where it is. A missing key is unknown (never listed, a user-triggered listing failed, or the
+    /// remote pushes elsewhere than it fetches): both show. Auto-fetch keeps a remote's previous listing when its fetch or listing failed.
+    private(set) var remoteTags: [String: [String: String]] = [:]
+    /// The remotes whose listing would not say what a push finds (their push URL differs from their fetch URL), as
+    /// `listRemoteTags` last found: the Tags card decides "Local only" over the other remotes. A remote leaves it once
+    /// a listing of it comes back, or once it is removed, renamed or repointed.
+    private(set) var remoteTagsUnlistable: Set<String> = []
     /// Bumped when this tab changed `remoteTags` itself (a tag pushed or deleted, a remote removed or renamed): an
     /// older listing that ends after it is dropped.
     @ObservationIgnored private var remoteTagsGeneration = 0
+    /// Set on the tab's first refs read, which lists the remotes' tags once while auto-fetch is on
+    /// (`listRemoteTagsOnOpen`).
+    @ObservationIgnored private var listedRemoteTagsOnOpen = false
     /// The operations started from the action bar, the menus and the dialogs that are still running, oldest first.
     private(set) var running: [RunningOperation] = []
     /// The last operation that failed (its toast shows it, `report`). A new operation clears it.
@@ -1769,14 +1786,20 @@ final class RepoSession: Identifiable {
             let backend = try await backend()
             let profile = await writeProfile()
             let tags = try await Self.autoFetch(prune: prune, profile: profile, backend: backend, cwd: url)
-            if generation == remoteTagsGeneration { remoteTags.merge(tags) { $1 } }
+            if generation == remoteTagsGeneration {
+                remoteTags.merge(tags) { $1 }
+                remoteTagsUnlistable.subtract(tags.keys)
+            }
         } catch {
             if !Self.isCancellation(error) {
                 Self.logger.notice("auto-fetch failed: \(Self.message(for: error), privacy: .public)")
             }
             // The other remotes were fetched.
             guard let fetch = error as? RemoteFetchFailure else { return }
-            if generation == remoteTagsGeneration { remoteTags.merge(fetch.tags) { $1 } }
+            if generation == remoteTagsGeneration {
+                remoteTags.merge(fetch.tags) { $1 }
+                remoteTagsUnlistable.subtract(fetch.tags.keys)
+            }
         }
         refresh(scope: [.status, .refs])
         // A pull request opened meanwhile gets its graph badge; only the shown tab reads the host (a hidden one
@@ -1793,7 +1816,7 @@ final class RepoSession: Identifiable {
     @concurrent
     private nonisolated static func autoFetch(
         prune: Bool, profile: Profile?, backend: Backend, cwd: URL
-    ) async throws -> [String: Set<String>] {
+    ) async throws -> [String: [String: String]] {
         let base = await GitToolchain.writeBase()
         // Passed to the gate: a remote's fetch gets them only when the remote is https on an account's host.
         let credentials = await HostingTokens.credentials(for: profile)
@@ -1806,29 +1829,100 @@ final class RepoSession: Identifiable {
     /// Lists the tags of each of `names` (nil: the remotes Fetch All goes through, but `skipped`) with
     /// `GitOperations.remoteTags` in the background, one remote after the other, and stores them in `remoteTags`,
     /// unless this tab changed them meanwhile or the remote is gone. A failed listing (logged) or a remote that pushes
-    /// elsewhere than it fetches makes the remote unknown.
-    private func listRemoteTags(_ names: [String]?, skipped: Set<String> = []) {
-        guard names?.isEmpty != true else { return }
+    /// elsewhere than it fetches makes the remote unknown, the latter in `remoteTagsUnlistable` too. The returned task
+    /// ends with the remotes that failed.
+    @discardableResult
+    private func listRemoteTags(
+        _ names: [String]?, skipped: Set<String> = []
+    ) -> Task<[RemoteFetchFailure.Failure], Never>? {
+        guard names?.isEmpty != true else { return nil }
         let generation = remoteTagsGeneration
-        Task { [weak self] in
-            guard let self, let backend = try? await backend() else { return }
+        return Task { [weak self] in
+            guard let self, let backend = try? await backend() else { return [] }
             let listed: [String]? = if let names { names } else {
                 try? await Self.fetchAllRemotes(backend: backend, cwd: url)
             }
-            guard let listed else { return }
+            guard let listed else { return [] }
             let profile = await writeProfile()
+            var failures: [RemoteFetchFailure.Failure] = []
             for name in listed where !skipped.contains(name) {
-                let tags: Set<String>?
+                let tags: [String: String]?
+                var unlistable = false
                 do {
                     tags = try await Self.remoteTags(on: name, profile: profile, backend: backend, cwd: url)
+                    unlistable = tags == nil
                 } catch {
                     Self.logger.notice("remote tags failed: \(Self.message(for: error), privacy: .public)")
+                    failures.append(.init(remote: name, error: error))
                     tags = nil
                 }
+                guard generation == remoteTagsGeneration else { return failures }
+                guard remotes.contains(where: { $0.name == name }) else { continue }
+                remoteTags[name] = tags
+                if unlistable {
+                    remoteTagsUnlistable.insert(name)
+                } else if tags != nil {
+                    remoteTagsUnlistable.remove(name)
+                }
+            }
+            return failures
+        }
+    }
+
+    /// Check Remote Tags (the Tags card's menu): lists the tags of every remote as a click does (those Fetch All
+    /// skips too), so it may prompt like Fetch. It shows as running; the remotes whose listing failed show in a
+    /// failure toast, each with git's words.
+    func checkRemoteTags() {
+        let title = "Check remote tags"
+        let end = beginOperation(title)
+        let listing = listRemoteTags(remotes.map(\.name))
+        Task { [weak self] in
+            let failures = await listing?.value ?? []
+            end()
+            guard let self, !failures.isEmpty else { return }
+            let error = RemoteFetchFailure(failures: failures)
+            postToast(.failure(title, error: error, message: Self.message(for: error)))
+        }
+    }
+
+    /// Lists every remote's tags once, on the tab's first refs read, while auto-fetch is on: in the background, with
+    /// auto-fetch's environment (`GitOperations.backgroundRemoteTags`), so the Tags tab shows where each tag lives
+    /// without a click. A failure is only logged, as auto-fetch's is; a listing that ends after this tab changed
+    /// `remoteTags` is dropped, and a remote removed meanwhile is left out.
+    private func listRemoteTagsOnOpen() {
+        guard !listedRemoteTagsOnOpen else { return }
+        listedRemoteTagsOnOpen = true
+        guard autoFetchMinutes > 0, !remotes.isEmpty else { return }
+        let generation = remoteTagsGeneration
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let backend = try await backend()
+                let profile = await writeProfile()
+                let tags = try await Self.backgroundRemoteTags(profile: profile, backend: backend, cwd: url)
                 guard generation == remoteTagsGeneration else { return }
-                if remotes.contains(where: { $0.name == name }) { remoteTags[name] = tags }
+                let names = Set(remotes.map(\.name))
+                let kept = tags.filter { names.contains($0.key) }
+                remoteTags.merge(kept) { $1 }
+                remoteTagsUnlistable.subtract(kept.keys)
+            } catch {
+                if !Self.isCancellation(error) {
+                    Self.logger.notice("remote tags on open failed: \(Self.message(for: error), privacy: .public)")
+                }
             }
         }
+    }
+
+    /// `GitOperations.backgroundRemoteTags` with the tab's profile and its account tokens: each remote's tags, listed
+    /// with the background fetch environment, each remote gated on its own, 30 seconds at most for all of them.
+    @concurrent
+    private nonisolated static func backgroundRemoteTags(
+        profile: Profile?, backend: Backend, cwd: URL
+    ) async throws -> [String: [String: String]] {
+        let base = await GitToolchain.writeBase()
+        let credentials = await HostingTokens.credentials(for: profile)
+        return try await GitOperations.backgroundRemoteTags(
+            profile: profile, base: base, runner: backend.runner, cwd: cwd, credentials: credentials)
     }
 
     /// The remotes Fetch All goes through (`GitOperations.fetchAllRemotes`), read with the tab's read environment.
@@ -1843,7 +1937,7 @@ final class RepoSession: Identifiable {
     @concurrent
     private nonisolated static func remoteTags(
         on remote: String, profile: Profile?, backend: Backend, cwd: URL
-    ) async throws -> Set<String>? {
+    ) async throws -> [String: String]? {
         let ops = GitOperations(
             runner: backend.runner, cwd: cwd, profile: profile, base: await GitToolchain.writeBase(),
             credentials: await HostingTokens.credentials(for: profile), journal: backend.journal)
@@ -1856,11 +1950,13 @@ final class RepoSession: Identifiable {
     private func noteRemoteTags(after write: Write) {
         switch write {
         case .deleteRemoteTag(let name, let remote):
-            remoteTags[remote]?.remove(name)
+            remoteTags[remote]?.removeValue(forKey: name)
             remoteTagsGeneration += 1
             listRemoteTags([remote])
         case .pushTag(let name, let remote):
-            remoteTags[remote]?.insert(name)
+            if let tag = refs.value?.tags.first(where: { $0.name == name }) {
+                remoteTags[remote]?[name] = tag.commit ?? tag.target
+            }
             remoteTagsGeneration += 1
             listRemoteTags([remote])
         case .fetchRemote(let remote, _), .pushMirror(let remote): listRemoteTags([remote])
@@ -1875,10 +1971,12 @@ final class RepoSession: Identifiable {
             listRemoteTags(upstreamRemote.map { [$0] } ?? [])
         case .removeRemote(let name), .setRemoteURL(let name, _):
             remoteTags[name] = nil
+            remoteTagsUnlistable.remove(name)
             remoteTagsGeneration += 1
         case .renameRemote(let old, let new):
             remoteTags[old] = nil
             remoteTags[new] = nil
+            remoteTagsUnlistable.subtract([old, new])
             remoteTagsGeneration += 1
         default: break
         }
@@ -2400,12 +2498,14 @@ final class RepoSession: Identifiable {
             if remoteTags.keys.contains(where: { !names.contains($0) }) {
                 remoteTags = remoteTags.filter { names.contains($0.key) }
             }
+            if !remoteTagsUnlistable.isSubset(of: names) { remoteTagsUnlistable.formIntersection(names) }
         }
         var moved = false
         if let newRefs {
             moved = refs.value.map { $0 != newRefs } ?? false
             let changed = refs.value != newRefs
             refs = .loaded(newRefs)
+            listRemoteTagsOnOpen()
             pruneView(newRefs)
             let filter = visibility
             updateVisibility()
@@ -6264,6 +6364,7 @@ final class RepoSession: Identifiable {
             try await ops.push(
                 branch: branch, to: remote, as: remoteBranch, setUpstream: setUpstream, forceWithLease: lease)
         case .pushTag(let name, let remote): try await ops.pushTag(name, to: remote)
+        case .fetchTag(let name, let remote): try await ops.fetchTag(name, from: remote)
         case .pushMirror(let remote): try await ops.pushMirror(to: remote)
         case .deleteRemoteBranch(let name, let remote): try await ops.deleteRemoteBranch(name, on: remote)
         case .deleteBranchAndRemote(let name, let remote, let remoteBranch):

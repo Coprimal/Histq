@@ -144,7 +144,7 @@ struct FetchRemotesTests {
 
     /// `GitOperations.backgroundFetchAll` in `repo` with the profile's two accounts.
     @discardableResult
-    static func backgroundFetch(_ box: TokenSandbox, in repo: URL) async throws -> [String: Set<String>] {
+    static func backgroundFetch(_ box: TokenSandbox, in repo: URL) async throws -> [String: [String: String]] {
         try await GitOperations.backgroundFetchAll(
             prune: true, profile: NetworkTokenTests.profile, base: box.base, runner: box.sandbox.runner, cwd: repo,
             credentials: NetworkTokenTests.credentials)
@@ -163,7 +163,7 @@ struct FetchRemotesTests {
                   let gitError = fetch.failures.first?.error as? GitError, case .auth = gitError
             else { return false }
             // The remote that fetched was still listed: its tags come with the failure.
-            return fetch.tags == ["origin": ["v1"]]
+            return fetch.tags.mapValues { Set($0.keys) } == ["origin": ["v1"]]
         }
         #expect(try await box.hasRef("refs/remotes/origin/main", in: repo), "origin was not fetched")
         #expect(!(try await box.hasRef("refs/remotes/broken/main", in: repo)))
@@ -286,25 +286,47 @@ struct FetchRemotesTests {
         }
     }
 
-    @Test("Remote tags: a pushed tag is listed whole (light/x too), with the token; a deleted one is gone")
+    @Test("Remote tags: a pushed tag is listed whole (light/x too) at its commit (an annotated one peeled), with the token; a deleted one is gone")
     func remoteTags() async throws {
         let box = try await TokenSandbox()
         defer { box.remove() }
         let (repo, source) = try await box.makeRepoWithRemote()
-        try await box.sandbox.git(["tag", "v1"], in: repo)
+        try await box.sandbox.git(["tag", "-a", "v1", "-m", "v1"], in: repo)
         try await box.sandbox.git(["tag", "light/x"], in: repo)
+        let head = try await box.sandbox.git(["rev-parse", "HEAD"], in: repo)
         let ops = box.operations(naive: false, in: repo)
-        #expect(try await ops.remoteTags(on: "origin") == [])
+        #expect(try await ops.remoteTags(on: "origin") == [:])
         #expect(box.transportGot(NetworkTokenTests.token, host: NetworkTokenTests.host), "ls-remote got no token")
 
         try await ops.pushTag("v1", to: "origin")
         try await ops.pushTag("light/x", to: "origin")
-        #expect(try await ops.remoteTags(on: "origin") == ["v1", "light/x"])
+        #expect(try await ops.remoteTags(on: "origin") == ["v1": head, "light/x": head])
 
         try await ops.deleteRemoteTag("v1", on: "origin")
-        #expect(try await ops.remoteTags(on: "origin") == ["light/x"])
+        #expect(try await ops.remoteTags(on: "origin") == ["light/x": head])
         #expect(try await box.sandbox.git(["tag", "--list"], in: source) == "light/x")
         await #expect(throws: GitOperationError.invalidRemoteName("-x")) { try await ops.remoteTags(on: "-x") }
+    }
+
+    @Test("Fetch tag: an unsafe name never reaches the remote; a remote-only tag lands at the remote's commit; a local tag elsewhere is kept")
+    func fetchTag() async throws {
+        let box = try await TokenSandbox()
+        defer { box.remove() }
+        let (repo, source) = try await box.makeRepoWithRemote()
+        let ops = box.operations(naive: false, in: repo)
+        await #expect(throws: GitOperationError.invalidTagName("a:b")) { try await ops.fetchTag("a:b", from: "origin") }
+        #expect(!box.transportRan, "an unsafe tag name reached the remote")
+
+        try await box.sandbox.git(["tag", "v1"], in: source)
+        let remoteHead = try await box.sandbox.git(["rev-parse", "HEAD"], in: source)
+        try await ops.fetchTag("v1", from: "origin")
+        #expect(try await box.sandbox.git(["rev-parse", "refs/tags/v1^{commit}"], in: repo) == remoteHead)
+
+        try await box.sandbox.git(["tag", "v2"], in: source)
+        try await box.sandbox.git(["tag", "v2"], in: repo)
+        let localHead = try await box.sandbox.git(["rev-parse", "HEAD"], in: repo)
+        await #expect(throws: (any Error).self) { try await ops.fetchTag("v2", from: "origin") }
+        #expect(try await box.sandbox.git(["rev-parse", "refs/tags/v2"], in: repo) == localHead)
     }
 
     @Test("Remote tags: a remote that pushes elsewhere than it fetches (pushurl) is unknown, auto-fetch lists it not")

@@ -196,12 +196,27 @@ struct SidebarView: View {
                 .onAppear { UITiming.content("sidebar \(session.url.lastPathComponent)") }
         case (.tags, .loaded(let refs)):
             let hidden = refs.tags.count { session.isHidden($0.refName) }
-            SidebarSection(title: "Tags", systemImage: "tag",
-                           count: refs.tags.count - (session.tagsShowHidden ? 0 : hidden),
-                           isExpanded: $session.tagsExpanded) { query in
-                TagRows(session: session, tags: refs.tags, query: query)
+            let list = TagList(session: session, tags: refs.tags)
+            SidebarSection(title: "Tags", systemImage: "tag", count: list.listed.count,
+                           isExpanded: $session.tagsExpanded,
+                           keepsOpenWhenEmpty: session.tagsFilter != .all) { query in
+                TagRows(session: session, list: list, query: query)
             } accessory: {
                 HiddenRowsToggle(title: "Tags", count: hidden, isShowing: $session.tagsShowHidden)
+                Menu {
+                    MenuEntriesView(entries: RepoMenus.tagsView(session))
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .foregroundStyle(.secondary)
+                        // Square, so the hover circle (sized on the label's shorter side) clears the wide glyph.
+                        .frame(width: SidebarMetrics.menuIconSide, height: SidebarMetrics.menuIconSide)
+                }
+                .menuStyle(.button)
+                .buttonStyle(RowIconButtonStyle())
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Tags")
+                .accessibilityLabel("Tag actions")
             }
             .spotlightTarget(.sidebarRefs)
             .onAppear { UITiming.content("sidebar \(session.url.lastPathComponent)") }
@@ -779,29 +794,221 @@ private struct StashRow: View {
     }
 }
 
+/// A row of the Tags card: a local tag with where it lives, or a tag only some remotes have (no local ref).
+private enum TagListItem {
+    case local(TagRef, TagRemoteStatus)
+    case remoteOnly(name: String, remotes: [String])
+
+    /// The tag's short name, which the card's tree splits and its search matches.
+    var name: String {
+        switch self {
+        case .local(let tag, _): tag.name
+        case .remoteOnly(let name, _): name
+        }
+    }
+}
+
+/// The Tags card's rows before its search, from one pass over the local tags and the remotes' listings
+/// (`TagRemoteStatus.classify`, no git): those `RepoSession.tagsFilter` keeps, then without the hidden local tags
+/// unless the card lists them.
+private struct TagList {
+    /// Whether every remote whose listing can tell (`RepoSession.remoteTagsUnlistable` left out) is listed: until
+    /// then Local Only has nothing to go by, and Remote Only may miss some.
+    let isChecked: Bool
+    /// The empty row of Local Only and Remote Only while `isChecked` is false, with its tooltip: Check Remote Tags
+    /// clears it only when some remote can be listed.
+    let uncheckedText: String
+    let uncheckedHelp: String
+    /// The rows the filter keeps, hidden ones included: All is the local tags and the remote-only ones by name.
+    let filtered: [TagListItem]
+    /// `filtered` without the hidden local tags while the card leaves them out: the header's count. A remote-only
+    /// tag has no local ref to hide.
+    let listed: [TagListItem]
+
+    @MainActor init(session: RepoSession, tags: [TagRef]) {
+        let listable = session.remotes.map(\.name).filter { !session.remoteTagsUnlistable.contains($0) }
+        let status = TagRemoteStatus.classify(local: tags, remotes: listable, listed: session.remoteTags)
+        let remoteOnly = status.remoteOnly.map { TagListItem.remoteOnly(name: $0.name, remotes: $0.remotes) }
+        let local = tags.map { TagListItem.local($0, status.local[$0.name] ?? .unknown) }
+        isChecked = !listable.isEmpty && listable.allSatisfy { session.remoteTags[$0] != nil }
+        (uncheckedText, uncheckedHelp) = if !listable.isEmpty {
+            ("Remote tags not checked yet", "Check Remote Tags in the card's menu")
+        } else if session.remotes.isEmpty {
+            ("No remotes", "This repository has no remote")
+        } else {
+            ("No remote can be checked", "Each remote pushes elsewhere than it fetches")
+        }
+        filtered = switch session.tagsFilter {
+        case .all: remoteOnly.isEmpty ? local : (local + remoteOnly).sorted { $0.name < $1.name }
+        case .localOnly: local.filter { if case .local(_, .localOnly) = $0 { true } else { false } }
+        case .remoteOnly: remoteOnly
+        }
+        listed = filtered.filter {
+            guard case .local(let tag, _) = $0 else { return true }
+            return session.tagsShowHidden || !session.isHidden(tag.refName)
+        }
+    }
+}
+
 private struct TagRows: View {
     let session: RepoSession
-    let tags: [TagRef]
+    let list: TagList
     let query: String
 
     var body: some View {
-        let listed = tags.filter { session.tagsShowHidden || !session.isHidden($0.refName) }
-        let shown = listed.filter { FileSearch.matches($0.name, query: query) }
-        if tags.isEmpty {
-            EmptyRow(text: "No tags")
-        } else if listed.isEmpty {
+        let shown = list.listed.filter { FileSearch.matches($0.name, query: query) }
+        if session.tagsFilter != .all && !list.isChecked && list.filtered.isEmpty {
+            EmptyRow(text: list.uncheckedText)
+                .help(list.uncheckedHelp)
+        } else if list.filtered.isEmpty {
+            EmptyRow(text: emptyText)
+        } else if list.listed.isEmpty {
             EmptyRow(text: "All tags are hidden")
         } else if shown.isEmpty {
             EmptyRow(text: "No matching tags")
         }
         RefTreeRows(session: session, refs: shown, name: \.name, folderPrefix: "refs/tags/", query: query) {
-            tag, name, indent in
-            BranchRow(session: session, item: .tag(tag.name), name: name,
-                      systemImage: tag.isAnnotated ? "tag.fill" : "tag", indent: indent, fullName: tag.name,
-                      iconHelp: tag.isAnnotated
-                        ? "Annotated tag: its own object, with a message, author and date"
-                        : "Lightweight tag: only a name pointing at a commit, no message") { EmptyView() }
+            item, name, indent in
+            switch item {
+            case .local(let tag, let status):
+                BranchRow(session: session, item: .tag(tag.name), name: name,
+                          systemImage: tag.isAnnotated ? "tag.fill" : "tag", indent: indent, fullName: tag.name,
+                          iconHelp: tag.isAnnotated
+                            ? "Annotated tag: its own object, with a message, author and date"
+                            : "Lightweight tag: only a name pointing at a commit, no message") {
+                    TagStatusMark(status: status)
+                }
+            case .remoteOnly(let fullName, let remotes):
+                RemoteOnlyTagRow(session: session, name: name, fullName: fullName, remotes: remotes, indent: indent)
+            }
         }
+    }
+
+    /// The filter's own words when it keeps no tag.
+    private var emptyText: String {
+        switch session.tagsFilter {
+        case .all: "No tags"
+        case .localOnly: "No local-only tags"
+        case .remoteOnly: "No remote-only tags"
+        }
+    }
+}
+
+/// A local tag's mark at its row's end (`TagRemoteStatus`): a cloud when the remotes that have it agree, "Local only"
+/// when no remote has it, an orange triangle when one has it at another commit; nothing while unknown.
+private struct TagStatusMark: View {
+    let status: TagRemoteStatus
+    @Environment(\.textSize) private var textSize
+
+    var body: some View {
+        switch status {
+        case .synced(let remotes):
+            let text = "On \(remotes.joined(separator: ", "))"
+            IconImage(SidebarMetrics.remoteImage)
+                .imageScale(.small)
+                .help(text)
+                .accessibilityLabel(text)
+        case .localOnly(let checked):
+            Text("Local only")
+                .font(textSize.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize()
+                .help("Not on \(checked.joined(separator: ", ")) (not pushed, or deleted there)")
+        case .mismatch(let mismatches):
+            let text = mismatches.map {
+                "\($0.remote) has it at \($0.remoteObject.prefix(7)), this repo at \($0.localObject.prefix(7))"
+            }.joined(separator: "\n")
+            Image(systemName: "exclamationmark.triangle")
+                .imageScale(.small)
+                .foregroundStyle(.orange)
+                .help(text)
+                .accessibilityLabel(text)
+        case .unknown, .remoteOnly:
+            EmptyView()
+        }
+    }
+}
+
+/// A tag only `remotes` have: `BranchRow`'s look, dimmed, never selected (no local ref to show), with a cloud and a
+/// Fetch button at its end (a menu of the remotes when several have it). Its context menu fetches, deletes it from a
+/// remote or copies its name.
+private struct RemoteOnlyTagRow: View {
+    let session: RepoSession
+    /// Its last name component (`one` of `backup/one`).
+    let name: String
+    let fullName: String
+    let remotes: [String]
+    var indent: CGFloat = 0
+    @State private var hovered = false
+    @Environment(\.textSize) private var textSize
+
+    var body: some View {
+        let onRemotes = "On \(remotes.joined(separator: ", ")), not in this repo"
+        HStack(spacing: SidebarMetrics.iconGap) {
+            IconImage("tag")
+                .frame(width: SidebarMetrics.iconSlot, alignment: .leading)
+                .opacity(0.5)
+            HStack(spacing: 4) {
+                Text(name)
+                    .font(textSize.body)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .opacity(0.5)
+                Spacer(minLength: 4)
+                IconImage(SidebarMetrics.remoteImage)
+                    .imageScale(.small)
+                    .opacity(0.5)
+                    .help(onRemotes)
+                fetchControl
+            }
+        }
+        .foregroundStyle(Color.secondary)
+        .padding(.leading, SidebarMetrics.capsuleLeading)
+        .padding(.trailing, 10)
+        .frame(minHeight: SidebarMetrics.rowHeight(textSize))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Capsule().fill(hovered ? Palette.hoverFill : .clear))
+        .contentShape(Capsule())
+        .padding(.leading, SidebarMetrics.rowLeading - SidebarMetrics.capsuleLeading + indent)
+        .animation(Motion.hover, value: hovered)
+        .onHover { hovered = $0 }
+        .contextMenu { MenuEntriesView(entries: RepoMenus.remoteOnlyTag(fullName, remotes: remotes, session)) }
+        .help(fullName)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Tag \(fullName), \(onRemotes)")
+        // One action per remote: "Fetch from origin".
+        .accessibilityActions {
+            ForEach(remotes, id: \.self) { remote in
+                Button("Fetch from \(remote)") { fetch(remote) }
+            }
+        }
+    }
+
+    /// Fetch from the one remote, or a menu of the remotes.
+    @ViewBuilder private var fetchControl: some View {
+        if remotes.count == 1 {
+            Button { fetch(remotes[0]) } label: { Text("Fetch").font(textSize.caption) }
+                .buttonStyle(RowIconButtonStyle(capsule: true))
+                .help("Fetch \(fullName) from \(remotes[0])")
+        } else {
+            Menu {
+                ForEach(remotes, id: \.self) { remote in
+                    Button(remote) { fetch(remote) }
+                }
+            } label: {
+                Text("Fetch").font(textSize.caption)
+            }
+            .menuStyle(.button)
+            .buttonStyle(RowIconButtonStyle(capsule: true))
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Fetch \(fullName) from a remote")
+        }
+    }
+
+    private func fetch(_ remote: String) {
+        session.run(.fetchTag(fullName, remote: remote), title: "Fetch \(fullName) from \(remote)")
     }
 }
 
@@ -895,21 +1102,24 @@ private struct RefFolderRow: View {
 }
 
 /// A section of the sidebar in its own collapsible `SectionCard`: its rows, tightly stacked. `count` nil while the
-/// refs load. `accessory` sits at the header's end (the Remote card's menu). Once loaded, the header's search button
+/// refs load. `keepsOpenWhenEmpty` lets a card with no rows open, for an empty row that says why (the Tags card's
+/// filter). `accessory` sits at the header's end (the Remote card's menu). Once loaded, the header's search button
 /// opens a field above the rows, and `content` gets its query (empty while closed) to show the matching rows only.
 private struct SidebarSection<Content: View, Accessory: View>: View {
     let title: String
     let systemImage: String
     let count: Int?
     @Binding var isExpanded: Bool
+    var keepsOpenWhenEmpty = false
     @ViewBuilder let content: (_ query: String) -> Content
     @ViewBuilder let accessory: () -> Accessory
     @State private var isSearching = false
     @State private var query = ""
 
     var body: some View {
-        // A card with no rows stays collapsed (its chevron does nothing) and opens again once it has some.
-        let isEmpty = count == 0
+        // A card with no rows stays collapsed (its chevron does nothing) and opens again once it has some, unless it
+        // keeps open to say why it has none.
+        let isEmpty = count == 0 && !keepsOpenWhenEmpty
         let expanded = Binding(get: { isExpanded && !isEmpty }, set: { if !isEmpty { isExpanded = $0 } })
         SectionCard(title, systemImage: systemImage, count: count, countIsLoading: count == nil,
                     isExpanded: expanded, contentPadding: SidebarMetrics.cardPadding) {

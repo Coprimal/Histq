@@ -891,8 +891,8 @@ enum RepoMenus {
     private static func tag(_ name: String, _ session: RepoSession) -> [MenuEntry] {
         let remotes = session.remotes.map(\.name)
         // Push where the remote is not known to have the tag, Delete where it is not known to lack it.
-        let pushRemotes = remotes.filter { session.remoteTags[$0]?.contains(name) != true }
-        let deleteRemotes = remotes.filter { session.remoteTags[$0]?.contains(name) != false }
+        let pushRemotes = remotes.filter { session.remoteTags[$0].map { $0[name] != nil } != true }
+        let deleteRemotes = remotes.filter { session.remoteTags[$0].map { $0[name] != nil } != false }
         var entries: [MenuEntry] = []
         if pushRemotes.count == 1 {
             entries += [.action("Push \(name) to \(pushRemotes[0])") {
@@ -907,16 +907,45 @@ enum RepoMenus {
             session.confirm("Delete tag \(name)?", message: "The local tag is deleted; remotes keep theirs.",
                             button: "Delete Tag", write: .deleteTag(name), operation: "Delete tag \(name)")
         })
-        entries += deleteRemotes.map { remote in
-            .action("Delete \(name) from \(remote)…", destructive: true) {
-                session.confirm("Delete tag \(name) from the remote \(remote)?",
-                                message: "The tag is deleted on \(remote) for everyone.", button: "Delete Remote Tag",
-                                write: .deleteRemoteTag(name, remote: remote), operation: "Delete \(name) from \(remote)")
-            }
-        }
+        entries += deleteRemotes.map { deleteRemoteTag(name, from: $0, session) }
         entries += visibility("refs/tags/\(name)", canHide: true, soloAndPin: false, session)
         entries += [.separator, .submenu("Copy", [.action("Tag Name") { copy(name) }])]
         return entries
+    }
+
+    /// The menu of a tag only `remotes` have (the Tags card's dimmed row): Fetch from each, Delete from each (the
+    /// local tag menu's confirm), then Copy › Tag Name.
+    static func remoteOnlyTag(_ name: String, remotes: [String], _ session: RepoSession) -> [MenuEntry] {
+        var entries: [MenuEntry] = remotes.map { remote in
+            .action("Fetch from \(remote)") {
+                session.run(.fetchTag(name, remote: remote), title: "Fetch \(name) from \(remote)")
+            }
+        }
+        entries.append(.separator)
+        entries += remotes.map { deleteRemoteTag(name, from: $0, session) }
+        entries += [.separator, .submenu("Copy", [.action("Tag Name") { copy(name) }])]
+        return entries
+    }
+
+    /// "Delete <name> from <remote>…": asks first, the tag is deleted there for everyone.
+    private static func deleteRemoteTag(_ name: String, from remote: String, _ session: RepoSession) -> MenuEntry {
+        .action("Delete \(name) from \(remote)…", destructive: true) {
+            session.confirm("Delete tag \(name) from the remote \(remote)?",
+                            message: "The tag is deleted on \(remote) for everyone.", button: "Delete Remote Tag",
+                            write: .deleteRemoteTag(name, remote: remote), operation: "Delete \(name) from \(remote)")
+        }
+    }
+
+    /// The Tags card's menu: All Tags, Local Only or Remote Only (the checked one lists), then Check Remote Tags.
+    static func tagsView(_ session: RepoSession) -> [MenuEntry] {
+        let filter = session.tagsFilter
+        return [
+            .action("All Tags", checked: filter == .all) { session.tagsFilter = .all },
+            .action("Local Only", checked: filter == .localOnly) { session.tagsFilter = .localOnly },
+            .action("Remote Only", checked: filter == .remoteOnly) { session.tagsFilter = .remoteOnly },
+            .separator,
+            .action("Check Remote Tags") { session.checkRemoteTags() },
+        ]
     }
 
     /// The Local and Remote cards' menus: Hide Stale Branches (checked while on), then Show All Branches.

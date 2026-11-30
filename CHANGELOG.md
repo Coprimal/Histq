@@ -6,6 +6,7 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 
 ### Added
 - A new Commit avatars style, Colored: each author's initials on a soft color of their own (Settings › Appearance › Avatars).
+- The Tags tab shows where each tag lives: a cloud for tags on a remote, Local only for tags not pushed (or deleted there), a warning when a remote has the same tag on another commit, and dimmed rows with a Fetch button for tags only a remote has; filter All / Local only / Remote only, or Check Remote Tags, from the card's menu.
 
 ## [0.8.0] - 2026-11-30
 
