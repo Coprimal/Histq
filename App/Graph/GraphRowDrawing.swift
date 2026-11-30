@@ -89,7 +89,7 @@ struct GraphMetrics: Equatable {
     var mergeDotDiameter: CGFloat { 2 * (nodeDiameter * 0.2).rounded() }
     var lineWidth: CGFloat { laneColors.lineWidth }
     /// A thickened line: the armed or focused line (`GraphRowDrawing.lineOwner`).
-    var boldLineWidth: CGFloat { lineWidth + 1.5 }
+    var boldLineWidth: CGFloat { lineWidth + 1 }
     /// The radius of a line's bend into or out of a node: a third of the node.
     var bendRadius: CGFloat { (nodeDiameter / 3).rounded() }
     /// The band's, the selection's and the badges' inset from the row's top and bottom.
