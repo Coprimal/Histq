@@ -88,6 +88,8 @@ struct GraphMetrics: Equatable {
     /// A merge commit's dot: scales with the node, kept even so it centers on whole pixels.
     var mergeDotDiameter: CGFloat { 2 * (nodeDiameter * 0.2).rounded() }
     var lineWidth: CGFloat { laneColors.lineWidth }
+    /// A thickened line: the armed or focused line (`GraphRowDrawing.lineOwner`).
+    var boldLineWidth: CGFloat { lineWidth + 1.5 }
     /// The radius of a line's bend into or out of a node: a third of the node.
     var bendRadius: CGFloat { (nodeDiameter / 3).rounded() }
     /// The band's, the selection's and the badges' inset from the row's top and bottom.
@@ -148,8 +150,9 @@ enum GraphRowDrawing {
     /// line from the column's left edge (where the ref badges' line ends) to the node, at `refsAlpha` (a ghost badge's
     /// is faded), `refsLineWidth(isHead:)` thick. `avatar`, when given, fills the node. `nodeAlpha` fades the row's own band, refs line and node
     /// (another worktree's row), not the lanes passing by. `isSegmentFaded` tells, by `GraphSegment.owner`, the lines
-    /// drawn at `Palette.graphOtherWorktreeAlpha` (another worktree's branch). `selected` draws the band brighter (the
-    /// selected row).
+    /// drawn at `Palette.graphOtherWorktreeAlpha` (another worktree's branch). `isSegmentBold` tells, by owner, the lines
+    /// drawn `boldLineWidth` thick (the armed or focused line), and `boldsRefsLine` the refs line. `selected` draws the
+    /// band brighter (the selected row).
     ///
     /// When `bounds` is too narrow for the log's `logLanes`, the right-most lanes fold continuously
     /// (`GraphMetrics.drawnX`): their nodes are pushed left, over their neighbours' lines, and the lines of a pinned
@@ -161,7 +164,8 @@ enum GraphRowDrawing {
     static func draw(
         _ row: GraphRow, node: GraphNodeStyle, hasRefs: Bool, hasHeadRef: Bool = false, refsAlpha: CGFloat = 1,
         nodeAlpha: CGFloat = 1,
-        isSegmentFaded: (Int32) -> Bool = { _ in false }, selected: Bool = false, avatar: NSImage?, metrics: GraphMetrics, logLanes: Int, in bounds: CGRect, context: CGContext
+        isSegmentFaded: (Int32) -> Bool = { _ in false }, isSegmentBold: (Int32) -> Bool = { _ in false },
+        boldsRefsLine: Bool = false, selected: Bool = false, avatar: NSImage?, metrics: GraphMetrics, logLanes: Int, in bounds: CGRect, context: CGContext
     ) {
         context.saveGState()
         defer { context.restoreGState() }
@@ -191,7 +195,7 @@ enum GraphRowDrawing {
         if hasRefs {
             let alpha = refsAlpha * nodeAlpha
             (alpha < 1 ? laneColor.withAlphaComponent(alpha) : laneColor).setStroke()
-            context.setLineWidth(refsLineWidth(isHead: hasHeadRef))
+            context.setLineWidth(boldsRefsLine ? metrics.boldLineWidth : refsLineWidth(isHead: hasHeadRef))
             context.move(to: CGPoint(x: bounds.minX, y: midY))
             context.addLine(to: CGPoint(x: nodeX, y: midY))
             context.strokePath()
@@ -207,18 +211,16 @@ enum GraphRowDrawing {
                 context.setAlpha(lineAlpha)
                 context.beginTransparencyLayer(auxiliaryInfo: nil)
             }
-            // A segment's edge end (top or bottom) must be on an unpinned lane; its center end may also be the node.
-            func shows(_ lane: Int, atCenter: Bool) -> Bool {
-                !metrics.isPinned(lane: lane, width: width) || (atCenter && lane == row.lane)
-            }
             func alpha(_ segment: GraphSegment) -> CGFloat {
                 isSegmentFaded(segment.owner) ? Palette.graphOtherWorktreeAlpha : 1
             }
-            for segment in row.top where shows(segment.from, atCenter: false) && shows(segment.to, atCenter: true) {
-                stroke(segment, top: true, alpha: alpha(segment), metrics: metrics, bounds: bounds, context: context)
+            for segment in row.top where shows(segment, top: true, row: row, metrics: metrics, width: width) {
+                stroke(segment, top: true, alpha: alpha(segment), bold: isSegmentBold(segment.owner), metrics: metrics,
+                       bounds: bounds, context: context)
             }
-            for segment in row.bottom where shows(segment.from, atCenter: true) && shows(segment.to, atCenter: false) {
-                stroke(segment, top: false, alpha: alpha(segment), metrics: metrics, bounds: bounds, context: context)
+            for segment in row.bottom where shows(segment, top: false, row: row, metrics: metrics, width: width) {
+                stroke(segment, top: false, alpha: alpha(segment), bold: isSegmentBold(segment.owner), metrics: metrics,
+                       bounds: bounds, context: context)
             }
             if fades {
                 context.endTransparencyLayer()
@@ -245,42 +247,115 @@ enum GraphRowDrawing {
         }
     }
 
-    /// One line piece. Top half: from the row's top edge at lane `from` to the center at lane `to`. Bottom half: from
-    /// the center at `from` to the bottom edge at `to`. Bends turn with `bendRadius` (less when the lanes are closer;
-    /// none when a folded node sits on the other lane: the bend is then a straight line). Lanes are at their drawn x
-    /// (`GraphMetrics.drawnX`).
-    private static func stroke(
-        _ segment: GraphSegment, top: Bool, alpha: CGFloat, metrics: GraphMetrics, bounds: CGRect, context: CGContext
-    ) {
+    /// A segment's edge end (top or bottom) must be on an unpinned lane; its center end may also be `row`'s node.
+    private static func shows(
+        _ segment: GraphSegment, top: Bool, row: GraphRow, metrics: GraphMetrics, width: CGFloat
+    ) -> Bool {
+        func shows(_ lane: Int, atCenter: Bool) -> Bool {
+            !metrics.isPinned(lane: lane, width: width) || (atCenter && lane == row.lane)
+        }
+        return shows(segment.from, atCenter: !top) && shows(segment.to, atCenter: top)
+    }
+
+    /// Where `stroke` draws a line piece: its start, its corner and its end. A bend runs from the start to the corner
+    /// and on to the end, rounded at the corner; a straight piece runs from the start to the end (its corner is its
+    /// end). Lanes are at their drawn x (`GraphMetrics.drawnX`).
+    private static func points(
+        _ segment: GraphSegment, top: Bool, metrics: GraphMetrics, bounds: CGRect
+    ) -> (start: CGPoint, corner: CGPoint, end: CGPoint) {
         let fromX = bounds.minX + metrics.drawnX(lane: segment.from, width: bounds.width)
         let toX = bounds.minX + metrics.drawnX(lane: segment.to, width: bounds.width)
         let midY = bounds.midY
-        let radius = min(metrics.bendRadius, abs(toX - fromX), bounds.height / 2)
-        let color = Palette.graphLane(segment.color, metrics.laneColors)
-        (alpha < 1 ? color.withAlphaComponent(alpha) : color).setStroke()
-        if segment.isDashed { context.setLineDash(phase: 0, lengths: [3, 3]) }
         switch (segment.shape, top) {
         case (.bendIn, _):
             // Down lane `from`, then across to the node.
-            context.move(to: CGPoint(x: fromX, y: bounds.minY))
-            context.addArc(tangent1End: CGPoint(x: fromX, y: midY), tangent2End: CGPoint(x: toX, y: midY),
-                           radius: radius)
-            context.addLine(to: CGPoint(x: toX, y: midY))
+            return (CGPoint(x: fromX, y: bounds.minY), CGPoint(x: fromX, y: midY), CGPoint(x: toX, y: midY))
         case (.bendOut, _):
             // Across from the node, then down lane `to`.
-            context.move(to: CGPoint(x: fromX, y: midY))
-            context.addArc(tangent1End: CGPoint(x: toX, y: midY), tangent2End: CGPoint(x: toX, y: bounds.maxY),
-                           radius: radius)
-            context.addLine(to: CGPoint(x: toX, y: bounds.maxY))
+            return (CGPoint(x: fromX, y: midY), CGPoint(x: toX, y: midY), CGPoint(x: toX, y: bounds.maxY))
         case (.straight, true):
-            context.move(to: CGPoint(x: fromX, y: bounds.minY))
-            context.addLine(to: CGPoint(x: toX, y: midY))
+            let end = CGPoint(x: toX, y: midY)
+            return (CGPoint(x: fromX, y: bounds.minY), end, end)
         case (.straight, false):
-            context.move(to: CGPoint(x: fromX, y: midY))
-            context.addLine(to: CGPoint(x: toX, y: bounds.maxY))
+            let end = CGPoint(x: toX, y: bounds.maxY)
+            return (CGPoint(x: fromX, y: midY), end, end)
         }
+    }
+
+    /// One line piece, `boldLineWidth` thick when `bold`. Top half: from the row's top edge at lane `from` to the center
+    /// at lane `to`. Bottom half: from the center at `from` to the bottom edge at `to` (`points`). Bends turn with
+    /// `bendRadius` (less when the lanes are closer; none when a folded node sits on the other lane: the bend is then a
+    /// straight line).
+    private static func stroke(
+        _ segment: GraphSegment, top: Bool, alpha: CGFloat, bold: Bool, metrics: GraphMetrics, bounds: CGRect,
+        context: CGContext
+    ) {
+        let (start, corner, end) = points(segment, top: top, metrics: metrics, bounds: bounds)
+        let radius = min(metrics.bendRadius, abs(end.x - start.x), bounds.height / 2)
+        let color = Palette.graphLane(segment.color, metrics.laneColors)
+        (alpha < 1 ? color.withAlphaComponent(alpha) : color).setStroke()
+        if segment.isDashed { context.setLineDash(phase: 0, lengths: [3, 3]) }
+        if bold { context.setLineWidth(metrics.boldLineWidth) }
+        context.move(to: start)
+        if segment.shape != .straight {
+            context.addArc(tangent1End: corner, tangent2End: end, radius: radius)
+        }
+        context.addLine(to: end)
         context.strokePath()
+        if bold { context.setLineWidth(metrics.lineWidth) }
         if segment.isDashed { context.setLineDash(phase: 0, lengths: []) }
+    }
+
+    /// `point` is inside `row`'s node circle, in the coordinates `draw` draws `row` in `bounds`.
+    static func isOnNode(at point: CGPoint, row: GraphRow, metrics: GraphMetrics, in bounds: CGRect) -> Bool {
+        let radius = metrics.nodeDiameter / 2
+        let dx = point.x - (bounds.minX + metrics.drawnX(lane: row.lane, width: bounds.width))
+        let dy = point.y - bounds.midY
+        return dx * dx + dy * dy < radius * radius
+    }
+
+    /// The owner (`GraphSegment.owner`) of the line within 8 pt of `point`, in the coordinates `draw` draws `row` in
+    /// `bounds`: a lane line `draw` shows (a bend as its two straight runs), or the refs line when `hasRefs`, which
+    /// stands for the row's own commit `ownIndex`. The nearest wins; on a tie the line drawn last (the one on top).
+    /// Nil on the node (`isOnNode`), where the lines are invisible (`GraphMetrics.lineAlpha`), and for a synthetic
+    /// row's line (owner below 0).
+    static func lineOwner(
+        at point: CGPoint, row: GraphRow, ownIndex: Int32, hasRefs: Bool, metrics: GraphMetrics, logLanes: Int,
+        in bounds: CGRect
+    ) -> Int32? {
+        let width = bounds.width
+        let center = CGPoint(x: bounds.minX + metrics.drawnX(lane: row.lane, width: width), y: bounds.midY)
+        guard !isOnNode(at: point, row: row, metrics: metrics, in: bounds),
+              metrics.lineAlpha(width: width, logLanes: logLanes) > 0.01 else { return nil }
+
+        let tolerance: CGFloat = 8
+        var best: Int32?
+        var bestDistance = tolerance * tolerance
+        func consider(_ owner: Int32, _ distance: CGFloat) {
+            guard owner >= 0, distance <= bestDistance else { return }
+            best = owner
+            bestDistance = distance
+        }
+        if hasRefs {
+            consider(ownIndex, squaredDistance(point, CGPoint(x: bounds.minX, y: center.y), center))
+        }
+        func consider(segment: GraphSegment, top: Bool) {
+            guard segment.owner >= 0, shows(segment, top: top, row: row, metrics: metrics, width: width) else { return }
+            let (start, corner, end) = points(segment, top: top, metrics: metrics, bounds: bounds)
+            consider(segment.owner, min(squaredDistance(point, start, corner), squaredDistance(point, corner, end)))
+        }
+        for segment in row.top { consider(segment: segment, top: true) }
+        for segment in row.bottom { consider(segment: segment, top: false) }
+        return best
+    }
+
+    /// The squared distance from `point` to the line piece from `a` to `b`.
+    private static func squaredDistance(_ point: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+        let abX = b.x - a.x, abY = b.y - a.y
+        let length = abX * abX + abY * abY
+        let t = length > 0 ? min(1, max(0, ((point.x - a.x) * abX + (point.y - a.y) * abY) / length)) : 0
+        let x = a.x + t * abX - point.x, y = a.y + t * abY - point.y
+        return x * x + y * y
     }
 
     private static func drawNode(
@@ -399,6 +474,10 @@ final class GraphCellView: NSView {
     var isFaded = false
     /// The lines of another worktree's faded branch, or of a branch the search did not match, by `GraphSegment.owner`.
     var isSegmentFaded: (Int32) -> Bool = { _ in false }
+    /// The armed or focused line's segments, by `GraphSegment.owner`: drawn `GraphMetrics.boldLineWidth` thick.
+    var isSegmentBold: (Int32) -> Bool = { _ in false }
+    /// The row's commit is on the armed or focused line: its refs line is drawn bold too.
+    var boldsRefsLine = false
     /// 5.2's avatar for the node; initials while nil.
     var avatar: NSImage?
     var metrics = GraphMetrics(density: "regular")
@@ -413,6 +492,7 @@ final class GraphCellView: NSView {
         GraphRowDrawing.draw(row, node: node, hasRefs: hasRefs || hasGhostRef, hasHeadRef: hasHeadRef,
                              refsAlpha: hasRefs ? GraphRowDrawing.refsLineAlpha(isHead: hasHeadRef) : Palette.graphGhostAlpha,
                              nodeAlpha: isFaded ? Palette.graphOtherWorktreeAlpha : 1, isSegmentFaded: isSegmentFaded,
+                             isSegmentBold: isSegmentBold, boldsRefsLine: boldsRefsLine,
                              selected: (superview as? NSTableRowView)?.isSelected ?? false, avatar: avatar, metrics: metrics,
                              logLanes: logLanes, in: bounds, context: context)
     }

@@ -148,6 +148,11 @@ final class RefBadgeCellView: NSView {
     var isCovered = false {
         didSet { if isCovered != oldValue { needsDisplay = true } }
     }
+    /// The row's commit is on the armed or the focused line (`GraphTableController`): its line to the node is drawn
+    /// `GraphMetrics.boldLineWidth` thick, as the graph cell draws the rest of it.
+    var isLineBold = false {
+        didSet { if isLineBold != oldValue { needsDisplay = true } }
+    }
     /// The stack's badge under the pointer (an index in `badges`): drawn lit.
     var hovered: Int? {
         didSet { if hovered != oldValue { needsDisplay = true } }
@@ -537,7 +542,7 @@ final class RefBadgeCellView: NSView {
         let isHead = badges.contains { $0.isHead && !$0.isGhost }
         lane.withAlphaComponent(onlyGhosts ? Palette.graphGhostAlpha : GraphRowDrawing.refsLineAlpha(isHead: isHead))
             .setStroke()
-        context.setLineWidth(GraphRowDrawing.refsLineWidth(isHead: isHead))
+        context.setLineWidth(isLineBold ? metrics.boldLineWidth : GraphRowDrawing.refsLineWidth(isHead: isHead))
         context.move(to: CGPoint(x: layout.lineStart, y: lineY))
         context.addLine(to: CGPoint(x: lineEnd, y: lineY))
         context.strokePath()

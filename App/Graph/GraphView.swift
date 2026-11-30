@@ -264,16 +264,31 @@ struct GraphView: NSViewRepresentable {
 final class GraphTableView: NSTableView {
     /// Where the last mouse down was, in the table: the drag source checks it is on a branch badge.
     private(set) var mouseDownPoint: NSPoint?
+    /// The last press toggled the line focus (`toggleLineFocus`): the rest of its double-click toggles too, or does
+    /// nothing, and never reaches the row's double action (a checkout).
+    private var pressToggledLine = false
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         controller?.beginPress(at: point, modifiers: event.modifierFlags)
         defer { controller?.endPress() }
+        let followsLineToggle = pressToggledLine && event.clickCount >= 2
+        pressToggledLine = false
         // A pull request chip opens its pull request at once; the row's selection, its detail and a badge drag are
         // left alone (a row select would close the pull request again).
         if event.clickCount == 1, controller?.openPullRequest(at: point) == true { return }
         // The Open Worktree pill of a selected worktree row opens its tab.
         if controller?.openWorktree(at: point) == true { return }
+        // A click on the armed line focuses it (or brings the rest back): read before the press disarms it. A line
+        // armed between the two clicks of a row's double-click leaves the double-click to the row.
+        if event.clickCount == 1 || followsLineToggle, controller?.toggleLineFocus(at: point) == true {
+            pressToggledLine = true
+            // As a row click would: Esc then reaches `keyDown` to clear the focus.
+            window?.makeFirstResponder(self)
+            return
+        }
+        if followsLineToggle { return }
+        controller?.hoverLine(at: nil)
         mouseDownPoint = point
         if showsOpenHand { NSCursor.closedHand.set() }
         super.mouseDown(with: event)
@@ -299,6 +314,8 @@ final class GraphTableView: NSTableView {
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
         let point = convert(event.locationInWindow, from: nil)
+        // Before the cursor: it reads whether the pointer is on the armed line.
+        controller?.hoverLine(at: point)
         updateCursor(at: point)
         controller?.hoverRefs(at: point)
         controller?.hoverOpenButton(at: point)
@@ -306,6 +323,7 @@ final class GraphTableView: NSTableView {
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
+        controller?.hoverLine(at: nil)
         updateCursor(at: nil)
         controller?.hoverRefs(at: nil)
         controller?.hoverOpenButton(at: nil)
@@ -313,14 +331,28 @@ final class GraphTableView: NSTableView {
 
     private var controller: GraphTableController? { delegate as? GraphTableController }
 
-    private func updateCursor(at point: NSPoint?) {
+    /// The pointing hand is the cursor this table set (on the armed line).
+    private var showsPointingHand = false
+
+    /// The open hand on a branch badge, else the pointing hand on the armed line (`hoverLine` hit-tested it).
+    fileprivate func updateCursor(at point: NSPoint?) {
         let hand = point.map { (delegate as? GraphTableController)?.canDragBadge(at: $0) == true } ?? false
+        let pointing = !hand && point != nil && controller?.isOnArmedLine == true
         if hand {
             NSCursor.openHand.set()
-        } else if showsOpenHand {
+        } else if pointing {
+            NSCursor.pointingHand.set()
+        } else if showsOpenHand || showsPointingHand {
             NSCursor.arrow.set()
         }
         showsOpenHand = hand
+        showsPointingHand = pointing
+    }
+
+    /// The cursor for where the pointer is now: the armed line changed under a still pointer (`hoverLine`'s dwell).
+    fileprivate func refreshCursor() {
+        guard let window else { return }
+        updateCursor(at: convert(window.mouseLocationOutsideOfEventStream, from: nil))
     }
 
     // No mouse moves during a drag: the row under it shows its badge stack here (on every move: the table validates a
@@ -343,7 +375,8 @@ final class GraphTableView: NSTableView {
     }
 
     override func keyDown(with event: NSEvent) {
-        // Escape: closes the graph search bar when it is open, else the expanded AI chat card.
+        // Escape: closes the graph search bar when it is open, else clears the focused line, else closes the expanded
+        // AI chat card.
         if event.keyCode == 53, event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift]),
            (delegate as? GraphTableController)?.escape() == true
         {
@@ -574,6 +607,21 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     /// the others fade. nil while nothing fades (no match, or no branch map of the dimming's log).
     private var searchLitBranches: [Bool]?
     private var revealToken = 0
+    /// The line under the pointer after the dwell (`hoverLine`): drawn bold, a click focuses it. Its commits' indices
+    /// (`LaneLine`), and the hash of the commit it was armed from.
+    private var armedLine: Set<Int32>?
+    private var armedAnchor: String?
+    /// The line owner under the pointer whose dwell runs (or whose line is armed), and the dwell. Moving along the
+    /// line hands the dwell on to the next owner (`isLineStep`).
+    private var pendingLineOwner: Int32?
+    private var lineDwell: DispatchWorkItem?
+    /// The pointer is on a node of the pending or the armed line (the last `hoverLine`): no pointing hand there.
+    private var isOnLineNode = false
+    /// The pointer is on the armed line (the last `hoverLine`): the table shows the pointing hand.
+    private(set) var isOnArmedLine = false
+    /// The focused line: `anchor` is the hash of the commit it was armed from (it is found again in a new log),
+    /// `commits` its commits' indices. Every other row, line and badge fades.
+    private var focusedLine: (anchor: String, commits: Set<Int32>)?
 
     private static let rowViewID = NSUserInterfaceItemIdentifier("graphRow")
     /// The pasteboard type of a dragged branch badge (its `SidebarItem`, as `local:<name>` / `remote:<name>`).
@@ -995,6 +1043,7 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             let start = DispatchTime.now().uptimeNanoseconds
             let anchor = old.rowCount > 0 && isPlaced ? scrollAnchor(table) : nil
             log = new
+            lineLogChanged(reload: true)
             // A load's first pages may need fewer lanes than the whole log: the column keeps the last log's until the
             // load completes, so it does not narrow and widen again on every refresh.
             logLanes = new.isComplete ? new.lanes : max(new.lanes, logLanes)
@@ -1015,6 +1064,8 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             return
         }
         log = new
+        // Every update comes here: only a new page of the same load (more commits) changes the lines.
+        if new.commits.count != old.commits.count { lineLogChanged(reload: false) }
         if new.isComplete, !old.isComplete {
             logLanes = new.lanes
         } else if new.rows.count > old.rows.count {
@@ -1088,10 +1139,18 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
 
     // MARK: Search
 
-    /// Esc in the table: the view's `onEscape` (closes the open search bar, else the AI chat card). False when it did
-    /// nothing.
+    /// Esc in the table: the view's `onEscape` (closes the open search bar, else the AI chat card), with the focused
+    /// line cleared between the two. False when it did nothing.
     func escape() -> Bool {
-        view?.onEscape() ?? false
+        // The search bar is open exactly while the rows scroll clear of it (`GraphView.bottomInset`).
+        if (view?.bottomInset ?? 0) <= 0, focusedLine != nil {
+            focusedLine = nil
+            redrawFades()
+            refreshDimming()
+            redrawBoldLines()
+            return true
+        }
+        return view?.onEscape() ?? false
     }
 
     /// Redraws the text cells the table has made whose dimming changed (on screen and just around it).
@@ -1345,6 +1404,7 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             if let ghostBadge { cell.badges.append(ghostBadge) }
             cell.color = graphRow.color
             cell.isFaded = isFaded(row: row)
+            cell.isLineBold = boldsRefsLine(row: row, hasRefs: !cell.badges.isEmpty)
             cell.litBranches = litBranches
             cell.remoteAvatars = remoteAvatars
             cell.metrics = metrics
@@ -1369,9 +1429,14 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             cell.hasHeadRef = commit.flatMap { badges[$0.hash] }?.contains { $0.isHead } ?? false
             cell.isFaded = isFaded(row: row)
             cell.isSegmentFaded = { [weak self] owner in
-                guard owner >= 0, let self else { return false }
+                guard let self else { return false }
+                // A synthetic row's line (WIP, stash, other worktree) fades while a line is focused.
+                guard owner >= 0 else { return focusedLine != nil }
                 return isWorktreeFaded(commit: Int(owner)) || isSearchFaded(commit: Int(owner))
+                    || isLineFaded(commit: Int(owner))
             }
+            cell.isSegmentBold = { [weak self] owner in self?.isLineBold(owner) ?? false }
+            cell.boldsRefsLine = boldsRefsLine(row: row, hasRefs: cell.hasRefs || cell.hasGhostRef)
             if let commit {
                 cell.node = commit.isMerge
                     ? .merge : .commit(initials: GraphRowDrawing.initials(of: commit.authorName))
@@ -1510,7 +1575,7 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
 
     /// A text cell's dimming: a row the search or the author filter does not match, or another worktree's faded row.
     private func isDimmed(row: Int) -> Bool {
-        isWorktreeFaded(row: row) || dimming.isDimmed(row: row, in: log)
+        isWorktreeFaded(row: row) || dimming.isDimmed(row: row, in: log) || isLineFaded(row: row)
     }
 
     /// A row of a worktree that is not lit, faded so it does not read as the lit one's: another worktree's WIP row (this
@@ -1577,10 +1642,10 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         }
     }
 
-    /// A row's node, own line and badges fade: another worktree's row, or a row of a branch the search (or the author
-    /// filter) did not match.
+    /// A row's node, own line and badges fade: another worktree's row, a row of a branch the search (or the author
+    /// filter) did not match, or a row off the focused line.
     private func isFaded(row: Int) -> Bool {
-        isWorktreeFaded(row: row) || isSearchFaded(row: row)
+        isWorktreeFaded(row: row) || isSearchFaded(row: row) || isLineFaded(row: row)
     }
 
     /// A row the search or the author filter fades with its branch: a commit (`isSearchFaded(commit:)`), or a WIP or
@@ -1625,6 +1690,210 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     private func openableWorktree(_ synthetic: GraphSyntheticRow?) -> String? {
         guard let info = worktree(synthetic), !info.isCurrent, !info.worktree.isPrunable else { return nil }
         return info.path
+    }
+
+    // MARK: Line focus
+
+    /// Rests the pointer at `point` (in the table; nil: it left, pressed, dragged or scrolled): the line under it arms
+    /// after 150 ms on it (`LaneLine`), bold and clickable. Moving along the same line keeps the dwell running (it
+    /// passes from one commit's segments to the next one's, `isLineStep`), and so does crossing one of the line's own
+    /// nodes, where the armed line stays armed but a click selects the row (no pointing hand). Another line or off the
+    /// lines disarms it and starts over.
+    func hoverLine(at point: NSPoint?) {
+        let hit = point.map { lineHit(at: $0) } ?? .none
+        isOnLineNode = false
+        switch hit {
+        case .line(let owner) where armedLine?.contains(owner) == true:
+            isOnArmedLine = true
+            return
+        case .line(let owner) where owner == pendingLineOwner:
+            isOnArmedLine = false
+            return
+        case .line(let owner) where armedLine == nil && pendingLineOwner.map({ isLineStep($0, owner) }) == true:
+            pendingLineOwner = owner
+            isOnArmedLine = false
+            return
+        case .node(let commit) where armedLine?.contains(commit) == true
+            || pendingLineOwner.map({ $0 == commit || isLineStep($0, commit) }) == true:
+            isOnLineNode = true
+            isOnArmedLine = false
+            return
+        default:
+            break
+        }
+        lineDwell?.cancel()
+        lineDwell = nil
+        pendingLineOwner = if case .line(let owner) = hit { owner } else { nil }
+        isOnArmedLine = false
+        disarmLine()
+        guard pendingLineOwner != nil else { return }
+        let dwell = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.armLine() }
+        }
+        lineDwell = dwell
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150), execute: dwell)
+    }
+
+    /// The dwell on `pendingLineOwner`'s line ended: its line arms, with the pointing hand unless the pointer is on one
+    /// of its nodes.
+    private func armLine() {
+        lineDwell = nil
+        guard let owner = pendingLineOwner else { return }
+        let index = Int(owner)
+        guard log.commits.indices.contains(index) else { return }
+        let line = LaneLine.commits(through: index, commits: log.commits, rows: log.rows, commitIndex: log.commitIndex)
+        guard !line.isEmpty else { return }
+        armedLine = line
+        armedAnchor = log.commits[index].hash
+        isOnArmedLine = !isOnLineNode
+        redrawBoldLines()
+        (table as? GraphTableView)?.refreshCursor()
+    }
+
+    /// `a` and `b` are next to each other on one line: one is the other's first parent, in the same lane. O(1).
+    private func isLineStep(_ a: Int32, _ b: Int32) -> Bool {
+        let i = Int(a), j = Int(b)
+        guard log.rows.count == log.commits.count, log.commits.indices.contains(i), log.commits.indices.contains(j),
+              log.rows[i].lane == log.rows[j].lane
+        else { return false }
+        return log.commits[i].parents.first == log.commits[j].hash
+            || log.commits[j].parents.first == log.commits[i].hash
+    }
+
+    /// Drops the armed line, if any, and its pointing hand.
+    private func disarmLine() {
+        guard armedLine != nil else { return }
+        armedLine = nil
+        armedAnchor = nil
+        isOnArmedLine = false
+        redrawBoldLines()
+        (table as? GraphTableView)?.refreshCursor()
+    }
+
+    /// A click at `point` (in the table) on the armed line: focuses it, or brings the rest back when it is the focused
+    /// line. In the click's frame, without I/O. False when `point` is not on the armed line.
+    func toggleLineFocus(at point: NSPoint) -> Bool {
+        guard let armedLine, let armedAnchor, case .line(let owner) = lineHit(at: point), armedLine.contains(owner)
+        else { return false }
+        focusedLine = focusedLine?.commits.contains(owner) == true ? nil : (armedAnchor, armedLine)
+        redrawFades()
+        refreshDimming()
+        redrawBoldLines()
+        return true
+    }
+
+    /// A new log: the focused line is found again from its anchor commit, or goes when that commit is gone. A `reload`
+    /// (a new load or layout) also drops the armed line and its dwell. A new page of the same load only appends
+    /// commits, so the dwell's owner stays valid and the armed line is found again from its anchor, as the focused one.
+    private func lineLogChanged(reload: Bool) {
+        if reload {
+            lineDwell?.cancel()
+            lineDwell = nil
+            pendingLineOwner = nil
+            disarmLine()
+        } else if let armedAnchor {
+            if let line = line(through: armedAnchor) {
+                armedLine = line
+                redrawBoldLines()
+            } else {
+                disarmLine()
+            }
+        }
+        guard let focused = focusedLine else { return }
+        let anchor = focused.anchor
+        focusedLine = line(through: anchor).map { (anchor, $0) }
+        redrawFades()
+        refreshDimming()
+    }
+
+    /// The line through the commit `anchor` (`LaneLine`): nil when that commit is not in the log.
+    private func line(through anchor: String) -> Set<Int32>? {
+        guard let index = log.commitIndex[anchor], log.commits.indices.contains(index),
+              log.commits[index].hash == anchor
+        else { return nil }
+        let line = LaneLine.commits(through: index, commits: log.commits, rows: log.rows, commitIndex: log.commitIndex)
+        return line.isEmpty ? nil : line
+    }
+
+    /// What `point` (in the table) is on in the graph cell made for its row.
+    private enum LineHit {
+        /// A line, by its owner (`GraphSegment.owner`).
+        case line(Int32)
+        /// A commit row's node, by the commit's index.
+        case node(Int32)
+        case none
+    }
+
+    /// The line at `point` (in the table), or else the commit node it is on (`GraphRowDrawing.isOnNode`). None under a
+    /// badge of the hover stack, which may reach over the graph column.
+    private func lineHit(at point: NSPoint) -> LineHit {
+        guard let table, stackIndex(at: point) == nil else { return .none }
+        let column = table.column(withIdentifier: GraphColumn.graph.identifier)
+        let row = table.row(at: point)
+        guard row >= 0, column >= 0, table.column(at: point) == column,
+              let cell = table.view(atColumn: column, row: row, makeIfNecessary: false) as? GraphCellView,
+              let graphRow = cell.row, let entry = log.entry(at: row)
+        else { return .none }
+        let ownIndex: Int32 = if case .commit(let index) = entry { Int32(index) } else { -1 }
+        let local = cell.convert(point, from: table)
+        if let owner = GraphRowDrawing.lineOwner(
+            at: local, row: graphRow, ownIndex: ownIndex, hasRefs: cell.hasRefs || cell.hasGhostRef,
+            metrics: cell.metrics, logLanes: cell.logLanes, in: cell.bounds)
+        {
+            return .line(owner)
+        }
+        guard ownIndex >= 0, GraphRowDrawing.isOnNode(at: local, row: graphRow, metrics: cell.metrics, in: cell.bounds)
+        else { return .none }
+        return .node(ownIndex)
+    }
+
+    /// `owner`'s segments are on the armed or the focused line: drawn bold.
+    private func isLineBold(_ owner: Int32) -> Bool {
+        owner >= 0 && (armedLine?.contains(owner) == true || focusedLine?.commits.contains(owner) == true)
+    }
+
+    /// `row`'s refs line is drawn bold: its commit is on the armed or the focused line, and it has one (`hasRefs`).
+    private func boldsRefsLine(row: Int, hasRefs: Bool) -> Bool {
+        guard hasRefs, armedLine != nil || focusedLine != nil, case .commit(let index) = log.entry(at: row) else {
+            return false
+        }
+        return isLineBold(Int32(index))
+    }
+
+    /// Redraws the graph cells the table has made (on screen and just around it) for a new armed or focused line, and
+    /// the refs lines (and the hover stack's) that change with it.
+    private func redrawBoldLines() {
+        guard let table else { return }
+        let graph = table.column(withIdentifier: GraphColumn.graph.identifier)
+        let refs = table.column(withIdentifier: GraphColumn.refs.identifier)
+        table.enumerateAvailableRowViews { rowView, row in
+            if graph >= 0, let cell = rowView.view(atColumn: graph) as? GraphCellView {
+                cell.boldsRefsLine = self.boldsRefsLine(row: row, hasRefs: cell.hasRefs || cell.hasGhostRef)
+                cell.needsDisplay = true
+            }
+            if refs >= 0, let cell = rowView.view(atColumn: refs) as? RefBadgeCellView {
+                cell.isLineBold = self.boldsRefsLine(row: row, hasRefs: !cell.badges.isEmpty)
+            }
+        }
+        if let stackOverlay, stackRow >= 0 {
+            stackOverlay.isLineBold = boldsRefsLine(row: stackRow, hasRefs: !stackOverlay.badges.isEmpty)
+        }
+    }
+
+    /// `log.commits[index]` is off the focused line; its lines to its parents fade with it.
+    private func isLineFaded(commit index: Int) -> Bool {
+        guard let focusedLine else { return false }
+        return !focusedLine.commits.contains(Int32(index))
+    }
+
+    /// A row off the focused line: a commit not on it, or any WIP, stash or other worktree's row.
+    private func isLineFaded(row: Int) -> Bool {
+        guard focusedLine != nil else { return false }
+        switch log.entry(at: row) {
+        case .commit(let index): return isLineFaded(commit: index)
+        case .synthetic: return true
+        case nil: return false
+        }
     }
 
     // MARK: Open Worktree pill
@@ -1878,6 +2147,7 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint,
                    forRowIndexes rowIndexes: IndexSet)
     {
+        hoverLine(at: nil)
         guard let badge = dragged, let point = (tableView as? GraphTableView)?.mouseDownPoint,
               let cell = badgeView(at: point)
         else { return }
@@ -1964,6 +2234,7 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         overlay.badges = cell.badges
         overlay.color = cell.color
         overlay.isFaded = cell.isFaded
+        overlay.isLineBold = cell.isLineBold
         overlay.remoteAvatars = cell.remoteAvatars
         overlay.metrics = metrics
         let size = overlay.stackSize(rowHeight: cellRect.height, lineEnd: cellRect.width)
@@ -2139,6 +2410,7 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     @objc private func scrolled(_ notification: Notification) {
         hideStack()
         hoverOpenButton(at: nil)
+        hoverLine(at: nil)
     }
 
     private func cell(at point: NSPoint) -> RefBadgeCellView? {

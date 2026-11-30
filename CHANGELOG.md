@@ -6,6 +6,7 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 
 ### Added
 - A footer under the graph holds the hidden-branches chip and an author filter: pick an author (or right-click a commit › Filter by This Author, or the command palette's Filter by Author…) to dim every other author's commits and fade the branches without theirs; the picker searches names and emails.
+- Rest the pointer on a line in the graph and it thickens: click it to show only that branch's line, with its commits and badges, and fade the rest; click it again (or press Esc) to bring the rest back.
 
 ## [0.7.0] - 2026-11-29
 
