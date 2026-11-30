@@ -1023,6 +1023,14 @@ final class RepoSession: Identifiable {
     /// The repo's remotes and their fetch URLs (`git remote -v`), read with the refs: a remote with no fetched branch
     /// shows too.
     private(set) var remotes: [RemoteInfo] = []
+    /// The tag names each remote has, as last listed (`listRemoteTags`, auto-fetch): the tag menu offers Push only
+    /// where a tag is missing and Delete only where it is. A missing key is unknown (never listed, a user-triggered
+    /// listing failed, or the remote pushes elsewhere than it fetches): both show. Auto-fetch keeps a remote's
+    /// previous listing when its fetch or listing failed.
+    private(set) var remoteTags: [String: Set<String>] = [:]
+    /// Bumped when this tab changed `remoteTags` itself (a tag pushed or deleted, a remote removed or renamed): an
+    /// older listing that ends after it is dropped.
+    @ObservationIgnored private var remoteTagsGeneration = 0
     /// The operations started from the action bar, the menus and the dialogs that are still running, oldest first.
     private(set) var running: [RunningOperation] = []
     /// The last operation that failed (its toast shows it, `report`). A new operation clears it.
@@ -1756,16 +1764,19 @@ final class RepoSession: Identifiable {
         let operation = RunningOperation(id: nextOperationID, title: "Auto-fetch", key: nil)
         running.append(operation)
         defer { running.removeAll { $0.id == operation.id } }
+        let generation = remoteTagsGeneration
         do {
             let backend = try await backend()
             let profile = await writeProfile()
-            try await Self.autoFetch(prune: prune, profile: profile, backend: backend, cwd: url)
+            let tags = try await Self.autoFetch(prune: prune, profile: profile, backend: backend, cwd: url)
+            if generation == remoteTagsGeneration { remoteTags.merge(tags) { $1 } }
         } catch {
             if !Self.isCancellation(error) {
                 Self.logger.notice("auto-fetch failed: \(Self.message(for: error), privacy: .public)")
             }
             // The other remotes were fetched.
-            guard error is RemoteFetchFailure else { return }
+            guard let fetch = error as? RemoteFetchFailure else { return }
+            if generation == remoteTagsGeneration { remoteTags.merge(fetch.tags) { $1 } }
         }
         refresh(scope: [.status, .refs])
     }
@@ -1775,14 +1786,99 @@ final class RepoSession: Identifiable {
     /// fails does not stop the others (`RemoteFetchFailure` after them), and a remote named like a remote group is
     /// left out. A failure to list the user's credential helpers or the remotes, or a repo that sets its own network
     /// config, skips the tick (logged; a click on Fetch still fetches). Two minutes at most for all the remotes, so it
-    /// never holds the write lane long.
+    /// never holds the write lane long. Returns the tags of each remote that fetched and was listed after it.
     @concurrent
-    private nonisolated static func autoFetch(prune: Bool, profile: Profile?, backend: Backend, cwd: URL) async throws {
+    private nonisolated static func autoFetch(
+        prune: Bool, profile: Profile?, backend: Backend, cwd: URL
+    ) async throws -> [String: Set<String>] {
         let base = await GitToolchain.writeBase()
         // Passed to the gate: a remote's fetch gets them only when the remote is https on an account's host.
         let credentials = await HostingTokens.credentials(for: profile)
-        try await GitOperations.backgroundFetchAll(
+        return try await GitOperations.backgroundFetchAll(
             prune: prune, profile: profile, base: base, runner: backend.runner, cwd: cwd, credentials: credentials)
+    }
+
+    // MARK: Remote tags
+
+    /// Lists the tags of each of `names` (nil: the remotes Fetch All goes through, but `skipped`) with
+    /// `GitOperations.remoteTags` in the background, one remote after the other, and stores them in `remoteTags`,
+    /// unless this tab changed them meanwhile or the remote is gone. A failed listing (logged) or a remote that pushes
+    /// elsewhere than it fetches makes the remote unknown.
+    private func listRemoteTags(_ names: [String]?, skipped: Set<String> = []) {
+        guard names?.isEmpty != true else { return }
+        let generation = remoteTagsGeneration
+        Task { [weak self] in
+            guard let self, let backend = try? await backend() else { return }
+            let listed: [String]? = if let names { names } else {
+                try? await Self.fetchAllRemotes(backend: backend, cwd: url)
+            }
+            guard let listed else { return }
+            let profile = await writeProfile()
+            for name in listed where !skipped.contains(name) {
+                let tags: Set<String>?
+                do {
+                    tags = try await Self.remoteTags(on: name, profile: profile, backend: backend, cwd: url)
+                } catch {
+                    Self.logger.notice("remote tags failed: \(Self.message(for: error), privacy: .public)")
+                    tags = nil
+                }
+                guard generation == remoteTagsGeneration else { return }
+                if remotes.contains(where: { $0.name == name }) { remoteTags[name] = tags }
+            }
+        }
+    }
+
+    /// The remotes Fetch All goes through (`GitOperations.fetchAllRemotes`), read with the tab's read environment.
+    @concurrent
+    private nonisolated static func fetchAllRemotes(backend: Backend, cwd: URL) async throws -> [String] {
+        try await GitOperations.fetchAllRemotes(
+            runner: backend.runner, cwd: cwd, env: try await backend.readEnvironment(cwd: cwd))
+    }
+
+    /// `GitOperations.remoteTags` with the tab's profile and its account tokens, as a network write runs (nil: the
+    /// remote pushes elsewhere than it fetches).
+    @concurrent
+    private nonisolated static func remoteTags(
+        on remote: String, profile: Profile?, backend: Backend, cwd: URL
+    ) async throws -> Set<String>? {
+        let ops = GitOperations(
+            runner: backend.runner, cwd: cwd, profile: profile, base: await GitToolchain.writeBase(),
+            credentials: await HostingTokens.credentials(for: profile), journal: backend.journal)
+        return try await ops.remoteTags(on: remote)
+    }
+
+    /// Keeps `remoteTags` in step with a write that went through: a pushed or deleted tag shows at once (then the
+    /// remote is listed again), a fetch, pull or pull request checkout lists the remotes it fetched, a branch push
+    /// lists its remote (`push.followTags` may push tags), and a removed, renamed or repointed remote is unknown.
+    private func noteRemoteTags(after write: Write) {
+        switch write {
+        case .deleteRemoteTag(let name, let remote):
+            remoteTags[remote]?.remove(name)
+            remoteTagsGeneration += 1
+            listRemoteTags([remote])
+        case .pushTag(let name, let remote):
+            remoteTags[remote]?.insert(name)
+            remoteTagsGeneration += 1
+            listRemoteTags([remote])
+        case .fetchRemote(let remote, _), .pushMirror(let remote): listRemoteTags([remote])
+        case .fetchAll: listRemoteTags(nil)
+        case .push, .pullBranch, .checkoutPullRequest: listRemoteTags(write.remote.map { [$0] } ?? [])
+        case .pull:
+            // The current branch's upstream's remote, the one `git pull` fetched.
+            let upstreamRemote = refs.value.flatMap { refs -> String? in
+                guard let upstream = refs.localBranches.first(where: \.isHead)?.upstream else { return nil }
+                return refs.remoteBranches.first { $0.name == upstream }?.remote
+            }
+            listRemoteTags(upstreamRemote.map { [$0] } ?? [])
+        case .removeRemote(let name), .setRemoteURL(let name, _):
+            remoteTags[name] = nil
+            remoteTagsGeneration += 1
+        case .renameRemote(let old, let new):
+            remoteTags[old] = nil
+            remoteTags[new] = nil
+            remoteTagsGeneration += 1
+        default: break
+        }
     }
 
     // MARK: Select
@@ -2295,7 +2391,13 @@ final class RepoSession: Identifiable {
             }
         }
         if let newStashes { stashes = newStashes }
-        if let newRemotes, newRemotes != remotes { remotes = newRemotes }
+        if let newRemotes, newRemotes != remotes {
+            remotes = newRemotes
+            let names = Set(newRemotes.map(\.name))
+            if remoteTags.keys.contains(where: { !names.contains($0) }) {
+                remoteTags = remoteTags.filter { names.contains($0.key) }
+            }
+        }
         var moved = false
         if let newRefs {
             moved = refs.value.map { $0 != newRefs } ?? false
@@ -6335,6 +6437,7 @@ final class RepoSession: Identifiable {
             let submodulesBefore = movesSubmodules(write) ? await recordedSubmodules() : nil
             do {
                 let outcome = try await perform(write, timingID: timingID)
+                if outcome == .done { noteRemoteTags(after: write) }
                 if case .removeWorktree(let path, _) = write { worktreeRemoved(path) }
                 // Started one (a rebase at an `edit` step), or Continue / Skip went on to the next stop.
                 let resumes = switch write { case .continueOperation, .skipOperation: true; default: false }
@@ -6399,6 +6502,10 @@ final class RepoSession: Identifiable {
                 // A warning, not a failure, and before any cancellation check: the changes may be only in that stash.
                 postToast(.warning(title, detail: "Changes kept in stash \(hash.prefix(7))."))
             } catch {
+                // Fetch All failed for some remotes only: the others fetched.
+                if case .fetchAll = write, let fetch = error as? RemoteFetchFailure {
+                    listRemoteTags(nil, skipped: Set(fetch.failures.map(\.remote)))
+                }
                 if case GitError.conflict = error, case .mergeInWorktree(let path, _, _, _) = write {
                     // The conflicts are in the other worktree, not in this tab's WIP panel: its tab opens on them.
                     let name = URL(filePath: path).lastPathComponent

@@ -890,22 +890,24 @@ enum RepoMenus {
 
     private static func tag(_ name: String, _ session: RepoSession) -> [MenuEntry] {
         let remotes = session.remotes.map(\.name)
-        let push: MenuEntry = remotes.count == 1
-            ? .action("Push \(name) to \(remotes[0])") {
-                session.run(.pushTag(name, remote: remotes[0]), title: "Push \(name) to \(remotes[0])")
-            }
-            : .submenu("Push \(name) to", remotes.map { remote in
+        // Push where the remote is not known to have the tag, Delete where it is not known to lack it.
+        let pushRemotes = remotes.filter { session.remoteTags[$0]?.contains(name) != true }
+        let deleteRemotes = remotes.filter { session.remoteTags[$0]?.contains(name) != false }
+        var entries: [MenuEntry] = []
+        if pushRemotes.count == 1 {
+            entries += [.action("Push \(name) to \(pushRemotes[0])") {
+                session.run(.pushTag(name, remote: pushRemotes[0]), title: "Push \(name) to \(pushRemotes[0])")
+            }, .separator]
+        } else if !pushRemotes.isEmpty {
+            entries += [.submenu("Push \(name) to", pushRemotes.map { remote in
                 .action(remote) { session.run(.pushTag(name, remote: remote), title: "Push \(name) to \(remote)") }
-            })
-        var entries: [MenuEntry] = [
-            push,
-            .separator,
-            .action("Delete \(name)…", destructive: true) {
-                session.confirm("Delete tag \(name)?", message: "The local tag is deleted; remotes keep theirs.",
-                                button: "Delete Tag", write: .deleteTag(name), operation: "Delete tag \(name)")
-            },
-        ]
-        entries += remotes.map { remote in
+            }), .separator]
+        }
+        entries.append(.action("Delete \(name)…", destructive: true) {
+            session.confirm("Delete tag \(name)?", message: "The local tag is deleted; remotes keep theirs.",
+                            button: "Delete Tag", write: .deleteTag(name), operation: "Delete tag \(name)")
+        })
+        entries += deleteRemotes.map { remote in
             .action("Delete \(name) from \(remote)…", destructive: true) {
                 session.confirm("Delete tag \(name) from the remote \(remote)?",
                                 message: "The tag is deleted on \(remote) for everyone.", button: "Delete Remote Tag",

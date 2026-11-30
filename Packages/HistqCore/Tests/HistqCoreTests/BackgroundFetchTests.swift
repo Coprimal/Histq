@@ -219,6 +219,38 @@ struct BackgroundFetchTests {
         }
     }
 
+    // MARK: - Remote tags
+
+    @Test("a background fetch returns the tags of each remote that fetched; a partial failure carries them too")
+    func returnsTagsOfFetchedRemotes() async throws {
+        let sandbox = try await Sandbox()
+        defer { sandbox.remove() }
+        let fakeBin = sandbox.root.appending(path: "fakebin")
+        try Fixtures.writeScript(
+            #"for last; do :; done; exec /bin/sh -c "/usr/bin/git ${last#git-}""#, to: fakeBin.appending(path: "ssh"))
+        var base = sandbox.base
+        base["PATH"] = fakeBin.path + ":" + (base["PATH"] ?? "")
+        let repo = try await Self.makeRepoWithSSHRemote(sandbox)
+        let source = sandbox.root.appending(path: "source")
+        try await sandbox.git(["tag", "v1"], in: source)
+        try await sandbox.git(["tag", "light/x"], in: source)
+        let fetchAll = {
+            try await GitOperations.backgroundFetchAll(
+                prune: true, profile: GitInvocationTests.profile, base: base, runner: sandbox.runner, cwd: repo,
+                timeout: .seconds(30))
+        }
+        #expect(try await fetchAll() == ["origin": ["v1", "light/x"]])
+
+        // A local folder: the background fetch's transport list refuses it, so its fetch fails without the network.
+        try await sandbox.git(["remote", "add", "other", sandbox.root.appending(path: "nothing").path], in: repo)
+        await #expect {
+            try await fetchAll()
+        } throws: { error in
+            guard let fetch = error as? RemoteFetchFailure else { return false }
+            return fetch.failures.map(\.remote) == ["other"] && fetch.tags == ["origin": ["v1", "light/x"]]
+        }
+    }
+
     // MARK: - Harness
 
     /// A repo whose `origin` is `ssh://fake.invalid/<source>`, a folder with one commit the repo does not have.

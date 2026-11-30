@@ -143,7 +143,8 @@ struct FetchRemotesTests {
     // MARK: - Auto-fetch
 
     /// `GitOperations.backgroundFetchAll` in `repo` with the profile's two accounts.
-    static func backgroundFetch(_ box: TokenSandbox, in repo: URL) async throws {
+    @discardableResult
+    static func backgroundFetch(_ box: TokenSandbox, in repo: URL) async throws -> [String: Set<String>] {
         try await GitOperations.backgroundFetchAll(
             prune: true, profile: NetworkTokenTests.profile, base: box.base, runner: box.sandbox.runner, cwd: repo,
             credentials: NetworkTokenTests.credentials)
@@ -153,14 +154,16 @@ struct FetchRemotesTests {
     func backgroundFailingRemoteDoesNotStopTheOthers() async throws {
         let box = try await TokenSandbox()
         defer { box.remove() }
-        let (repo, _) = try await Self.makeRepo(box)
+        let (repo, source) = try await Self.makeRepo(box)
+        try await box.sandbox.git(["tag", "v1"], in: source)
         await #expect {
             try await Self.backgroundFetch(box, in: repo)
         } throws: { error in
             guard let fetch = error as? RemoteFetchFailure, fetch.failures.map(\.remote) == ["broken"],
                   let gitError = fetch.failures.first?.error as? GitError, case .auth = gitError
             else { return false }
-            return true
+            // The remote that fetched was still listed: its tags come with the failure.
+            return fetch.tags == ["origin": ["v1"]]
         }
         #expect(try await box.hasRef("refs/remotes/origin/main", in: repo), "origin was not fetched")
         #expect(!(try await box.hasRef("refs/remotes/broken/main", in: repo)))
@@ -281,5 +284,46 @@ struct FetchRemotesTests {
         await #expect(throws: GitOperationError.self) {
             try await ops.pruneRemoteBranchIfDeleted(remote: "-x", branch: "kept")
         }
+    }
+
+    @Test("Remote tags: a pushed tag is listed whole (light/x too), with the token; a deleted one is gone")
+    func remoteTags() async throws {
+        let box = try await TokenSandbox()
+        defer { box.remove() }
+        let (repo, source) = try await box.makeRepoWithRemote()
+        try await box.sandbox.git(["tag", "v1"], in: repo)
+        try await box.sandbox.git(["tag", "light/x"], in: repo)
+        let ops = box.operations(naive: false, in: repo)
+        #expect(try await ops.remoteTags(on: "origin") == [])
+        #expect(box.transportGot(NetworkTokenTests.token, host: NetworkTokenTests.host), "ls-remote got no token")
+
+        try await ops.pushTag("v1", to: "origin")
+        try await ops.pushTag("light/x", to: "origin")
+        #expect(try await ops.remoteTags(on: "origin") == ["v1", "light/x"])
+
+        try await ops.deleteRemoteTag("v1", on: "origin")
+        #expect(try await ops.remoteTags(on: "origin") == ["light/x"])
+        #expect(try await box.sandbox.git(["tag", "--list"], in: source) == "light/x")
+        await #expect(throws: GitOperationError.invalidRemoteName("-x")) { try await ops.remoteTags(on: "-x") }
+    }
+
+    @Test("Remote tags: a remote that pushes elsewhere than it fetches (pushurl) is unknown, auto-fetch lists it not")
+    func remoteTagsOfTriangularRemote() async throws {
+        let box = try await TokenSandbox()
+        defer { box.remove() }
+        let (repo, source) = try await Self.makeRepo(box)
+        try await box.sandbox.git(["tag", "v1"], in: source)
+        let fork = box.sandbox.root.appending(path: "fork.git")
+        try await box.sandbox.git(["init", "-q", "--bare", fork.path], in: box.sandbox.root)
+        try await box.sandbox.git(["config", "remote.origin.pushurl", fork.path], in: repo)
+        #expect(try await box.operations(naive: false, in: repo).remoteTags(on: "origin") == nil)
+        await #expect {
+            try await Self.backgroundFetch(box, in: repo)
+        } throws: { error in
+            // origin fetched, but its listing was skipped.
+            guard let fetch = error as? RemoteFetchFailure else { return false }
+            return fetch.failures.map(\.remote) == ["broken"] && fetch.tags.isEmpty
+        }
+        #expect(try await box.hasRef("refs/remotes/origin/main", in: repo), "origin was not fetched")
     }
 }

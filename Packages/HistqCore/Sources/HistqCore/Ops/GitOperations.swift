@@ -93,9 +93,12 @@ public struct RemoteFetchFailure: Error, Sendable {
     }
 
     public let failures: [Failure]
+    /// The tags of each remote that fetched and was listed after it (`backgroundFetchAll`); empty elsewhere.
+    public let tags: [String: Set<String>]
 
-    public init(failures: [Failure]) {
+    public init(failures: [Failure], tags: [String: Set<String>] = [:]) {
         self.failures = failures
+        self.tags = tags
     }
 }
 
@@ -447,6 +450,43 @@ public struct GitOperations: Sendable {
         }
     }
 
+    /// The tags `remote` has (`ls-remote --tags --refs <remote>`, through the gate like a fetch of that remote), by
+    /// name. Git keeps no local ref for a remote's tags, so this asks the remote itself, within `timeout`. The name is
+    /// checked as Fetch checks it. nil: the remote pushes elsewhere than it fetches, so its listing would not say what
+    /// a push or delete there finds (the network is not asked).
+    public func remoteTags(on remote: String, timeout: Duration = .seconds(20)) async throws -> Set<String>? {
+        let remotes = try await GitInvocation.remoteNames(runner: runner, cwd: cwd, env: env)
+        guard !remote.hasPrefix("-"), remotes.contains(remote) else {
+            throw GitOperationError.invalidRemoteName(remote)
+        }
+        guard try await Self.pushesWhereItFetches(remote, runner: runner, cwd: cwd, env: env) else { return nil }
+        let listed = try await lane { ops in
+            try await ops.withNetworkDeadline(ContinuousClock.now + timeout).networkExec(
+                ["ls-remote", "--tags", "--refs", "--end-of-options", remote], target: .fetch(remotes: [remote]))
+        }
+        return Self.tagNames(fromListing: listed.text)
+    }
+
+    /// Whether `remote`'s push URLs (`remote get-url --push --all`: `pushurl`, `pushInsteadOf`) are its fetch URLs
+    /// (`remote get-url --all`), as git rewrites both.
+    static func pushesWhereItFetches(
+        _ remote: String, runner: GitRunner, cwd: URL, env: [String: String]
+    ) async throws -> Bool {
+        let urls = { (push: Bool) async throws -> Set<Substring> in
+            let args = ["remote", "get-url"] + (push ? ["--push"] : []) + ["--all", "--end-of-options", remote]
+            let listed = try await runner.run(args, cwd: cwd, env: env, timeout: .seconds(10))
+            return Set(listed.text.split(separator: "\n"))
+        }
+        return try await urls(false) == urls(true)
+    }
+
+    /// The tag names of an `ls-remote --tags --refs` listing: `<oid> TAB refs/tags/<name>` per line, others skipped.
+    static func tagNames(fromListing text: String) -> Set<String> {
+        Set(text.split(separator: "\n").compactMap { line in
+            line.range(of: "\trefs/tags/").map { String(line[$0.upperBound...]) }
+        })
+    }
+
     /// A fetch nobody clicked (auto-fetch) of every remote `fetch --all` goes through (`fetchAllRemotes`), one
     /// `fetch [--prune] <remote>` each in the runner's write lane, with the background fetch environment and `profile`
     /// (a fetch is network: its SSH key). The repo may be downloaded, so its config, hooks and credential helpers run
@@ -460,19 +500,24 @@ public struct GitOperations: Sendable {
     /// out without a failure, since `git fetch <name>` would fetch the group's members, URLs nobody checked; a click
     /// on Fetch still fetches it. `timeout` bounds all the remotes together, from the moment the lane is free, so a
     /// fetch never holds the lane long: each git fetch gets the time left once its remote passed the gate, and a
-    /// remote reached after it fails with `GitError.timeout`.
+    /// remote reached after it fails with `GitError.timeout`. Returns the tags of each remote that fetched, listed
+    /// right after its fetch (`ls-remote --tags --refs`) with the same environment, in the time left; a remote whose
+    /// listing failed or got no time, or that pushes elsewhere than it fetches, is missing from it (a
+    /// `RemoteFetchFailure` carries them too).
+    @discardableResult
     public static func backgroundFetchAll(
         prune: Bool, profile: Profile?, base: [String: String], runner: GitRunner, cwd: URL,
         credentials: [GitCredential] = [], timeout: Duration = .seconds(120)
-    ) async throws {
+    ) async throws -> [String: Set<String>] {
         // A read environment, so a token helper is never listed and replayed as one of the user's helpers.
         let listingEnv = GitInvocation.environment(profile: nil, base: base, access: .read(filterDrivers: []))
         let helpers = try await GitInvocation.credentialHelpers(runner: runner, cwd: cwd, env: listingEnv)
         let groups = try await GitInvocation.remoteGroups(runner: runner, cwd: cwd, env: listingEnv)
         let remotes = try await fetchAllRemotes(runner: runner, cwd: cwd, env: listingEnv).filter { !groups.contains($0) }
-        try await runner.mutate {
+        return try await runner.mutate {
             let deadline = ContinuousClock.now + timeout
             var failures: [RemoteFetchFailure.Failure] = []
+            var tags: [String: Set<String>] = [:]
             for remote in remotes {
                 guard deadline - .now > .zero else {
                     failures.append(.init(remote: remote, error: GitError.timeout))
@@ -498,9 +543,23 @@ public struct GitOperations: Sendable {
                     _ = try await runner.run(args, cwd: cwd, env: environment, timeout: remaining)
                 } catch let error as GitError {
                     failures.append(.init(remote: remote, error: error))
+                    continue
                 }
+                // Its tags, for the tag menu; a listing that fails or gets no time only leaves the remote unknown, as
+                // does a remote that pushes elsewhere than it fetches (or whose URLs could not be read).
+                guard (try? await Self.pushesWhereItFetches(remote, runner: runner, cwd: cwd, env: listingEnv)) == true
+                else { continue }
+                let left = deadline - .now
+                guard left > .zero else { continue }
+                do {
+                    let listed = try await runner.run(
+                        ["ls-remote", "--tags", "--refs", "--end-of-options", remote], cwd: cwd, env: environment,
+                        timeout: left)
+                    tags[remote] = Self.tagNames(fromListing: listed.text)
+                } catch is GitError {}
             }
-            if !failures.isEmpty { throw RemoteFetchFailure(failures: failures) }
+            if !failures.isEmpty { throw RemoteFetchFailure(failures: failures, tags: tags) }
+            return tags
         }
     }
 
