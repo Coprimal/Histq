@@ -277,6 +277,8 @@ struct InteractiveRebaseView: View {
 private struct RebaseRow: View {
     @Binding var item: RebaseTodo.Item
     let onImprove: () -> Void
+    /// The floating Improve button's width: the editor's text stops short of it.
+    @State private var improveWidth: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -301,15 +303,19 @@ private struct RebaseRow: View {
                 Spacer(minLength: 0)
             }
             if item.action == .reword {
-                HStack(alignment: .top, spacing: 6) {
-                    TextEditor(text: newMessage)
-                        .font(.body)
-                        .frame(height: 64)
-                        .settingsTextEditor()
-                    AIHookButton(title: "Improve", systemImage: "sparkles",
-                                 help: "Improve this commit message with AI", seam: "improve-message", small: true,
-                                 action: onImprove)
-                }
+                // Improve floats in the editor's top-right corner; the text keeps clear of it.
+                TextEditor(text: newMessage)
+                    .font(.body)
+                    .padding(.trailing, improveWidth)
+                    .frame(height: 64)
+                    .settingsTextEditor()
+                    .overlay(alignment: .topTrailing) {
+                        AIHookButton(title: "Improve", systemImage: "sparkles",
+                                     help: "Improve this commit message with AI", seam: "improve-message", small: true,
+                                     action: onImprove)
+                            .onGeometryChange(for: CGFloat.self, of: \.size.width) { improveWidth = $0 }
+                            .padding(6)
+                    }
             }
         }
         .padding(.vertical, 2)
