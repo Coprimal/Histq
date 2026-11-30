@@ -27,6 +27,28 @@ struct GraphDimming: Sendable {
         case nil: return false
         }
     }
+
+    /// The search's and the author filter's dimming as one, with `token`. A side dims while its `matched` is set; with
+    /// one such side (or the two of different log snapshots: the newer one, the author's on a tie), that side passes
+    /// through. With both, a row is matched by both: `matched` is their AND over the longer one (a side's unseen
+    /// commits count as matched), and `matchedStashes` their intersection.
+    static func merged(_ search: GraphDimming, _ author: GraphDimming, token: Int) -> GraphDimming {
+        guard let searched = search.matched, let authored = author.matched,
+              search.logGeneration == author.logGeneration
+        else {
+            let searchFirst = search.matched != nil
+                && (author.matched == nil || search.logGeneration > author.logGeneration)
+            var side = searchFirst ? search : author.matched != nil ? author : GraphDimming()
+            side.token = token
+            return side
+        }
+        // A commit past one side's bitmap is one that side has not seen yet: it does not dim there.
+        let matched = (0..<max(searched.count, authored.count)).map { index in
+            (index >= searched.count || searched[index]) && (index >= authored.count || authored[index])
+        }
+        return GraphDimming(token: token, logGeneration: search.logGeneration, matched: matched,
+                            matchedStashes: search.matchedStashes.intersection(author.matchedStashes))
+    }
 }
 
 /// A repo tab's graph search. Each query change searches the log's commits and stash messages off the main actor
@@ -71,7 +93,8 @@ final class GraphSearch: FindBarModel {
     /// closed or not in a window yet.
     var field: NSTextField? { isOpen ? fieldAnchor?.textField() : nil }
 
-    private struct LogKey: Equatable {
+    /// A log snapshot as far as a search over it goes (also `GraphAuthorFilter`'s).
+    struct LogKey: Equatable {
         let generation: Int
         let count: Int
         /// The table rows: a stash whose base is not in the log gets its row only once the log is complete.

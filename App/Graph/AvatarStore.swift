@@ -108,7 +108,7 @@ final class AvatarStore {
     }
 
     /// The trimmed, lowercased email (the name when there is none): what the hash, the caches and the files use.
-    private static func identity(email: String, name: String) -> String {
+    nonisolated static func identity(email: String, name: String) -> String {
         let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return trimmed.isEmpty ? "name:" + name : trimmed
     }

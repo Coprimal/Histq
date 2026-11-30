@@ -888,7 +888,7 @@ private struct PersonRow: View {
         HStack(spacing: 8) {
             // On the avatar: the text beside it is selectable and shows the text menu.
             AvatarImage(email: email, name: name, size: InfoMetrics.avatar)
-                .authorEmojiMenu(email: email, name: name, session)
+                .authorEmojiMenu(email: email, name: name, session, includesFilter: role != "Committer")
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(name)
@@ -952,25 +952,31 @@ private struct ShaRow: View {
 }
 
 private extension View {
-    /// Set / Remove Author Emoji on right-click; no menu for an author that cannot have one.
-    func authorEmojiMenu(email: String, name: String, _ session: RepoSession) -> some View {
-        modifier(AuthorEmojiMenu(email: email, name: name, session: session))
+    /// Filter by This Author (unless `includesFilter` is false: a committer's avatar), then Set / Remove Author Emoji
+    /// (for an author who can have one) on right-click; no menu when neither applies.
+    func authorEmojiMenu(
+        email: String, name: String, _ session: RepoSession, includesFilter: Bool = true
+    ) -> some View {
+        modifier(AuthorEmojiMenu(email: email, name: name, session: session, includesFilter: includesFilter))
     }
 }
 
-/// Rebuilds the menu when this author's emoji changes, so Remove Author Emoji shows only while there is one.
+/// Rebuilds the menu when this author's emoji changes, so Remove Author Emoji shows only while there is one, and when
+/// the author filter changes (read in the menu's body), so Filter by This Author's checkmark follows it.
 private struct AuthorEmojiMenu: ViewModifier {
     let email: String
     let name: String
     let session: RepoSession
+    let includesFilter: Bool
     @State private var revision = 0
 
     func body(content: Content) -> some View {
         Group {
-            if AvatarStore.shared.canSetEmoji(email: email, name: name) {
+            if includesFilter || AvatarStore.shared.canSetEmoji(email: email, name: name) {
                 content.contextMenu {
                     let _ = revision
-                    MenuEntriesView(entries: RepoMenus.authorEmoji(email: email, name: name, session))
+                    let filter = includesFilter ? [RepoMenus.authorFilter(email: email, name: name, session)] : []
+                    MenuEntriesView(entries: filter + RepoMenus.authorEmoji(email: email, name: name, session))
                 }
             } else {
                 content

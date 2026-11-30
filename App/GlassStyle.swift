@@ -707,20 +707,36 @@ extension CapsuleMenuPicker where Footer == EmptyView {
     }
 }
 
-/// A `CapsuleMenuPicker` for a long list of names (branches): the same capsule, opening a popover with a filter field
-/// over the list. Typing keeps the entries whose title holds every word typed; Up/Down move the highlight, Return picks
-/// it, Escape closes. The current choice is checked, highlighted and scrolled to on open.
+/// A `CapsuleMenuPicker` for a long list of names (branches, authors): the same capsule, opening a popover with a
+/// filter field over the list. Typing keeps the entries whose row title holds every word typed; Up/Down move the highlight,
+/// Return picks it, Escape closes. The current choice is checked, highlighted and scrolled to on open.
+/// - `isOpen`: drives the popover from outside (the command palette opens it); nil, the picker keeps its own state.
+/// - `rowTitle`: the popover rows' titles, their help and what the filter matches ("Name <email>"); the capsule shows
+///   `title`. Nil, the rows use `title` too.
+/// - `loadingText`: while the items are still being built, a caption under the list ("Loading authors…"), or in
+///   place of "None" / "No match" when nothing matches.
+/// - `systemImage`: an SF Symbol before the capsule's title.
 struct FilterCapsulePicker: View {
     let label: String
     @Binding var selection: String
     let items: [String]
     var title: (String) -> String = { $0 }
-    @State private var isOpen = false
+    var isOpen: Binding<Bool>? = nil
+    var rowTitle: ((String) -> String)? = nil
+    var loadingText: String? = nil
+    var systemImage: String? = nil
+    @State private var ownIsOpen = false
 
     var body: some View {
-        Button { isOpen.toggle() } label: {
+        let open = isOpen ?? $ownIsOpen
+        Button { open.wrappedValue.toggle() } label: {
             HStack(spacing: MenuChevron.gap) {
-                Text(title(selection)).lineLimit(1)
+                HStack(spacing: 4) {
+                    if let systemImage {
+                        Image(systemName: systemImage).accessibilityHidden(true)
+                    }
+                    Text(title(selection)).lineLimit(1)
+                }
                 MenuChevron()
             }
         }
@@ -728,18 +744,20 @@ struct FilterCapsulePicker: View {
         .fixedSize()
         .accessibilityLabel(Text(label))
         .accessibilityValue(Text(title(selection)))
-        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
-            FilterPickerList(label: label, selection: $selection, items: items, title: title, isOpen: $isOpen)
+        .popover(isPresented: open, arrowEdge: .bottom) {
+            FilterPickerList(label: label, selection: $selection, items: items, title: rowTitle ?? title,
+                             loadingText: loadingText, isOpen: open)
         }
     }
 }
 
-/// The popover of a `FilterCapsulePicker`.
+/// The popover of a `FilterCapsulePicker`. `title`: the rows' titles (the picker's `rowTitle`, else its `title`).
 private struct FilterPickerList: View {
     let label: String
     @Binding var selection: String
     let items: [String]
     let title: (String) -> String
+    let loadingText: String?
     @Binding var isOpen: Bool
     @State private var query = ""
     @State private var highlighted: String?
@@ -760,11 +778,7 @@ private struct FilterPickerList: View {
                 .onKeyPress(.upArrow) { move(by: -1, in: matches) }
                 .padding(.horizontal, 10)
             if matches.isEmpty {
-                Text(items.isEmpty ? "None" : "No match for \"\(query)\"")
-                    .font(.settingsCaption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 20)
-                    .frame(minHeight: SidebarItemStyle.height)
+                caption(loadingText ?? (items.isEmpty ? "None" : "No match for \"\(query)\""))
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -796,6 +810,7 @@ private struct FilterPickerList: View {
                         if let highlighted { proxy.scrollTo(highlighted, anchor: .center) }
                     }
                 }
+                if let loadingText { caption(loadingText) }
             }
         }
         // Vertical only: the rows' inset is inside the scroll view, so its scroller runs along the popover's edge.
@@ -810,6 +825,15 @@ private struct FilterPickerList: View {
             let matches = self.matches
             highlighted = matches.contains(selection) && query.isEmpty ? selection : matches.first
         }
+    }
+
+    /// A secondary line in place of rows: "None", "No match", or the loading text.
+    private func caption(_ text: String) -> some View {
+        Text(text)
+            .font(.settingsCaption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 20)
+            .frame(minHeight: SidebarItemStyle.height)
     }
 
     /// The items whose title holds every word of the query (case- and diacritic-insensitive); all for an empty one.

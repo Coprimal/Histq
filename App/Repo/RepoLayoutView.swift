@@ -600,7 +600,8 @@ struct RepoLayoutView: View {
 
 /// The commit graph in one card without a title row: the graph's column titles are its header. Skeleton rows (under a
 /// skeleton header) while the first page loads, then `GraphView` with every row (the WIP and stash rows above the
-/// commits).
+/// commits). Under the graph, `GraphFooter` (the author picker and the hidden-branches chip) while it has something to
+/// show.
 private struct CommitListPanel: View {
     let session: RepoSession
     @AppStorage(PrefKey.dateFormat.rawValue, store: Preferences.defaults) private var dateFormat = "MM/dd/yy @ HH:mm"
@@ -615,22 +616,27 @@ private struct CommitListPanel: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let showsFooter = GraphFooter.isShown(session)
         SectionCard(nil, contentPadding: 0) {
-            // ⌘F (Edit › Find…): the search bar slides up from the card's bottom edge over the graph, which neither
-            // moves nor resizes (it keeps its identity).
-            graph
-                .overlay(alignment: .bottom) {
-                    VStack(alignment: .trailing, spacing: 0) {
-                        GraphVisibilityChip(session: session)
+            VStack(spacing: 0) {
+                // ⌘F (Edit › Find…): the search bar slides up from the graph's bottom edge (above the footer) over the
+                // graph, which neither moves nor resizes. The graph stays the first child, so it keeps its identity.
+                graph
+                    .overlay(alignment: .bottom) {
                         if session.graphSearch.isOpen {
                             GraphSearchBar(search: session.graphSearch)
+                                .frame(maxWidth: .infinity, alignment: .trailing)
                                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+                if showsFooter {
+                    GraphFooter(session: session)
+                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 }
-                .clipShape(RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius, style: .continuous))
-                .animation(reduceMotion ? nil : Motion.sheet, value: session.graphSearch.isOpen)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius, style: .continuous))
+            .animation(reduceMotion ? nil : Motion.sheet, value: session.graphSearch.isOpen)
+            .animation(reduceMotion ? nil : Motion.sheet, value: showsFooter)
         }
         .spotlightTarget(.graph)
     }
@@ -681,6 +687,7 @@ private struct CommitListPanel: View {
                           worktreeMap: fadesWorktrees ? session.worktreeMap : WorktreeMap(),
                           headReach: session.headReach,
                           dimming: session.graphSearch.dimming,
+                          authorDimming: session.authorFilter.dimming,
                           revealToken: session.graphSearch.revealToken,
                           bottomInset: session.graphSearch.isOpen ? GraphSearchBar.overlayHeight : 0,
                           onTable: { [search = session.graphSearch] table in search.table = table },

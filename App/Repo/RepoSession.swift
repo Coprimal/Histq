@@ -940,6 +940,7 @@ final class RepoSession: Identifiable {
     private(set) var log: Loadable<LogSnapshot> = .idle {
         didSet {
             graphSearch.logDidChange()
+            authorFilter.logDidChange()
             firstParentLineCache = nil
             #if DEBUG || HISTQ_PERF
             if let snapshot = log.value { Self.checkIndex(snapshot, refs: refs.value) }
@@ -948,6 +949,9 @@ final class RepoSession: Identifiable {
     }
     /// The graph's ⌘F search (`GraphSearch`): searched again with every new log snapshot.
     let graphSearch = GraphSearch()
+    /// The graph's author filter (`GraphAuthorFilter`): dims the other authors' commits, again with every new log
+    /// snapshot.
+    let authorFilter = GraphAuthorFilter()
     /// The open file's ⌘F search (`DiffSearch`): closed with the file.
     let diffSearch = DiffSearch()
     /// HEAD's first-parent line in `log`, walked as deep as the menus asked so far (`firstParentLine(past:toMerge:)`);
@@ -1346,6 +1350,7 @@ final class RepoSession: Identifiable {
     init(url: URL) {
         self.url = url
         graphSearch.session = self
+        authorFilter.session = self
         diffSearch.session = self
         pullDetail.beginOperation = { [weak self] in self?.beginOperation($0) ?? {} }
         pullDetail.localFiles = { [weak self] in await self?.pullRequestFiles(of: $0, remote: $1) ?? .idle }

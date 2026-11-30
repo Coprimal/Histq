@@ -321,7 +321,8 @@ enum RepoMenus {
         ]
     }
 
-    /// `onBadge` (a graph badge's commit part): no author emoji items, Copy / Save as Patch in one Patch submenu.
+    /// `onBadge` (a graph badge's commit part): no author items (Filter by This Author, the author emoji), Copy / Save
+    /// as Patch in one Patch submenu.
     static func commit(_ hash: String, _ session: RepoSession, onBadge: Bool = false) -> [MenuEntry] {
         let commit = session.log.value.flatMap { log -> Commit? in
             guard let index = log.commitIndex[hash], log.commits.indices.contains(index),
@@ -413,8 +414,20 @@ enum RepoMenus {
         ]
         entries += [.separator] + (onBadge ? [.submenu("Patch", patchEntries)] : patchEntries)
         entries += aiMenu([aiCommit(hash, session)])
-        let emoji = onBadge ? [] : commit.map { authorEmoji(email: $0.authorEmail, name: $0.authorName, session) } ?? []
-        return [.submenu("Copy", copies)] + emoji + [.separator] + entries
+        let author = onBadge ? [] : commit.map {
+            [authorFilter(email: $0.authorEmail, name: $0.authorName, session)]
+                + authorEmoji(email: $0.authorEmail, name: $0.authorName, session)
+        } ?? []
+        return [.submenu("Copy", copies)] + author + [.separator] + entries
+    }
+
+    /// "Filter by This Author" (the commit menu, the detail's author menu): checked while the graph is filtered by this
+    /// author, where choosing it again shows every author (`GraphAuthorFilter.toggle`).
+    static func authorFilter(email: String, name: String, _ session: RepoSession) -> MenuEntry {
+        let isFiltered = session.authorFilter.author?.id == AvatarStore.identity(email: email, name: name)
+        return .action("Filter by This Author", checked: isFiltered) {
+            session.authorFilter.toggle(email: email, name: name)
+        }
     }
 
     /// An author's "Set Author Emoji…" (the emoji sheet) and, once one is set, "Remove Author Emoji" (the commit menu,

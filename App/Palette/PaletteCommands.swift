@@ -1,5 +1,6 @@
 // The command palette's rows for one window, copied when it opens (task 8.5): Undo / Redo, the toolbar's repo actions and their
-// Pull ▾ / Push ▾ menus, the repo menu and each submodule's menu, Show All Branches and Hide / Show Stale Branches,
+// Pull ▾ / Push ▾ menus, the repo menu and each submodule's menu, Show All Branches, Filter by Author… and
+// Hide / Show Stale Branches,
 // "Checkout <branch>" for every local and remote branch, the window's tabs, Open Repository…, the workspace commands
 // and recent workspaces, the Settings pages, the tab position and the layout presets, the Settings switches and short
 // choices (`PaletteSettings`), then
@@ -118,8 +119,8 @@ enum PaletteCommands {
     }
 
     /// Undo and Redo (named and enabled as the toolbar's), the toolbar's buttons (enabled as they are), the Pull ▾
-    /// and Push ▾ menus, the repo menu (with its Submodules submenu), each submodule's menu, then Show All Branches and
-    /// Hide / Show Stale Branches.
+    /// and Push ▾ menus, the repo menu (with its Submodules submenu), each submodule's menu, then Show All Branches,
+    /// Filter by Author… (and Clear Author Filter while one is set) and Hide / Show Stale Branches.
     private static func repository(_ session: RepoSession, into snapshot: inout PaletteSnapshot) {
         for isRedo in [false, true] {
             let availability = session.historyAvailability(redo: isRedo)
@@ -149,6 +150,14 @@ enum PaletteCommands {
         }
         snapshot.add("Show All Branches", detail: "Graph", section: .repository, systemImage: "eye",
                      enabled: session.hiddenCount > 0 || session.isSoloActive) { session.showAll() }
+        snapshot.add("Filter by Author…", detail: "Graph", section: .repository, systemImage: "person") {
+            // On the next run-loop turn, after the palette has closed: the footer shows with the picker open.
+            DispatchQueue.main.async { session.authorFilter.openPicker() }
+        }
+        if let author = session.authorFilter.author {
+            snapshot.add("Clear Author Filter", detail: "Graph › \(author.name)", section: .repository,
+                         systemImage: "person.slash") { session.authorFilter.clear() }
+        }
         let hideStale = session.view.hideStale
         snapshot.add(hideStale ? "Show Stale Branches" : "Hide Stale Branches", detail: "Graph › Older than 90 days",
                      section: .repository, systemImage: hideStale ? "eye" : "eye.slash") {

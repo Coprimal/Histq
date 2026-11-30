@@ -5,8 +5,8 @@
 // The table only asks for the rows on screen, so its cost does not grow with the log: a later page of the same load is
 // inserted as rows, a new load reloads. A click selects at once (`action`); a double-click calls the checkout hook
 // (`doubleAction`) without delaying the single click. A click on a branch badge's pull request chip opens that pull
-// request at mouse down instead of selecting the row. `GraphVisibilityChip` floats at its bottom-trailing corner while
-// branches are hidden or soloed.
+// request at mouse down instead of selecting the row. The "N hidden · Show All" chip (`GraphVisibilityChip`) sits in
+// `GraphFooter`, the row under the graph.
 import AppKit
 import HistqCore
 import SwiftUI
@@ -166,6 +166,8 @@ struct GraphView: NSViewRepresentable {
     var headReach = HeadReachMap()
     /// The rows the graph search dims (`GraphSearch.dimming`).
     var dimming = GraphDimming()
+    /// The rows the author filter dims (`GraphAuthorFilter.dimming`), merged with `dimming`.
+    var authorDimming = GraphDimming()
     /// New with each move to a search match: the selected row is centred when it is off screen.
     var revealToken = 0
     /// The height of what floats over the bottom of the rows (the open search bar): the rows scroll clear of it, and a
@@ -563,10 +565,13 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     private var needsScroll = false
     /// The view's first scroll position is set (`placeInitially`): only once it has rows and its clip has its size.
     private var isPlaced = false
-    /// The search's dimmed rows, and its last reveal request.
+    /// The dimmed rows of the search and the author filter merged (`GraphDimming.merged`), and the search's last reveal
+    /// request.
     private var dimming = GraphDimming()
-    /// The branches (`BranchMap.names`) a commit the search matches is on: the lines and badges of the others fade.
-    /// nil while nothing fades (no match, or no branch map of the search's log).
+    /// The `GraphView.dimming` and `authorDimming` tokens `dimming` was merged from.
+    private var dimmingSources = (search: 0, author: 0)
+    /// The branches (`BranchMap.names`) a commit the search and the author filter match is on: the lines and badges of
+    /// the others fade. nil while nothing fades (no match, or no branch map of the dimming's log).
     private var searchLitBranches: [Bool]?
     private var revealToken = 0
 
@@ -876,12 +881,14 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             hideStack()
             table?.reloadData()
         }
-        let dimmingChanged = view.dimming.token != dimming.token
+        let dimmingChanged = view.dimming.token != dimmingSources.search
+            || view.authorDimming.token != dimmingSources.author
         if dimmingChanged {
-            dimming = view.dimming
+            dimmingSources = (view.dimming.token, view.authorDimming.token)
+            dimming = .merged(view.dimming, view.authorDimming, token: dimming.token &+ 1)
             refreshDimming()
         }
-        // The branches without a match fade: again for a new search result, or a branch map landing after it.
+        // The branches without a match fade: again for a new search or author result, or a branch map landing after it.
         if dimmingChanged || (branchMap.generation != branchMapGeneration && dimming.matched != nil) {
             let wasFading = searchLitBranches != nil
             searchLitBranches = Self.litBranches(dimming, branchMap)
@@ -1501,7 +1508,7 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         log.stashes.first { $0.hash == hash }
     }
 
-    /// A text cell's dimming: a row the search does not match, or another worktree's faded row.
+    /// A text cell's dimming: a row the search or the author filter does not match, or another worktree's faded row.
     private func isDimmed(row: Int) -> Bool {
         isWorktreeFaded(row: row) || dimming.isDimmed(row: row, in: log)
     }
@@ -1570,12 +1577,14 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         }
     }
 
-    /// A row's node, own line and badges fade: another worktree's row, or a row of a branch the search did not match.
+    /// A row's node, own line and badges fade: another worktree's row, or a row of a branch the search (or the author
+    /// filter) did not match.
     private func isFaded(row: Int) -> Bool {
         isWorktreeFaded(row: row) || isSearchFaded(row: row)
     }
 
-    /// A row the search fades with its branch: a commit (`isSearchFaded(commit:)`), or a WIP or stash row it dims.
+    /// A row the search or the author filter fades with its branch: a commit (`isSearchFaded(commit:)`), or a WIP or
+    /// stash row it dims.
     private func isSearchFaded(row: Int) -> Bool {
         switch log.entry(at: row) {
         case .commit(let index): isSearchFaded(commit: index)
@@ -1584,8 +1593,9 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         }
     }
 
-    /// `log.commits[index]` does not match the search and its branch (`BranchMap`) has no commit that does, or it is on
-    /// no branch; its lines to its parents fade with it. Commits the search or the map has not seen yet do not fade.
+    /// `log.commits[index]` does not match the search or the author filter and its branch (`BranchMap`) has no commit
+    /// that does, or it is on no branch; its lines to its parents fade with it. Commits the search or the map has not
+    /// seen yet do not fade.
     private func isSearchFaded(commit index: Int) -> Bool {
         guard let searchLitBranches, let matched = dimming.matched, dimming.logGeneration == log.generation,
               branchMap.logGeneration == log.generation, index < matched.count, index < branchMap.claims.count
@@ -2176,27 +2186,5 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             }
             .joined(separator: ",")
         Preferences.defaults.set(encoded, forKey: PrefKey.graphColumnWidths.rawValue)
-    }
-}
-
-/// At the graph's bottom-trailing corner (above the search bar) while branches are left out: "2 hidden · Show All", "Solo · Show All" or both; a click shows
-/// every branch (`RepoSession.showAll`).
-struct GraphVisibilityChip: View {
-    let session: RepoSession
-
-    var body: some View {
-        let hidden = session.hiddenCount
-        if hidden > 0 || session.isSoloActive {
-            let summary = [hidden > 0 ? "\(hidden) hidden" : nil, session.isSoloActive ? "Solo" : nil]
-                .compactMap(\.self).joined(separator: " · ")
-            Button { session.showAll() } label: {
-                Text("\(summary) · \(Text("Show All").foregroundStyle(Color.accentColor))")
-                    .font(.caption)
-            }
-            .buttonStyle(RaisedButtonStyle(height: 22, horizontalPadding: 10))
-            .help("Show every branch in the graph")
-            .padding(.bottom, 8)
-            .padding(.trailing, 8)
-        }
     }
 }
