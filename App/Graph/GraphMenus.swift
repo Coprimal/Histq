@@ -1390,10 +1390,10 @@ enum RepoMenus {
         }
         let commits = { (count: Int) in "\(count) \(count == 1 ? "commit" : "commits")" }
         session.confirm("\(local.name) and \(remote.name) have diverged",
-                        message: "\(remote.name) has \(commits(local.behind)) that \(local.name) does not have, and "
-                            + "\(local.name) has \(commits(local.ahead)) of its own, so it cannot be fast-forwarded. "
-                            + "Merge brings \(remote.name) into \(local.name) with a merge commit"
-                            + (isCurrent ? "." : "; Checkout Only checks \(local.name) out as it is."),
+                        message: "\(remote.name) (1) has \(commits(local.behind)) that \(local.name) (2) does not have, "
+                            + "and (2) has \(commits(local.ahead)) of its own, so it cannot be fast-forwarded. "
+                            + "Merge brings (1) into (2) with a merge commit"
+                            + (isCurrent ? "." : "; Checkout Only checks (2) out as it is."),
                         button: isCurrent ? "Merge" : "Checkout & Merge",
                         write: .merge(remote.refName, checkoutFirst: isCurrent ? nil : local.name, mode: .fastForward),
                         operation: "Merge \(remote.name) into \(local.name)", key: isCurrent ? nil : .checkout,

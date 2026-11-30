@@ -98,8 +98,9 @@ extension RepoSession {
         let count = "\(local.behind) \(local.behind == 1 ? "commit" : "commits")"
         let canPull = branch == currentBranch
         confirm("Force push `\(branch)` to `\(destination)`?",
-                message: (local.ahead > 0 ? "`\(branch)` and `\(destination)` have diverged. " : "")
-                    + "`\(destination)` has \(count) that `\(branch)` does not have. Force Push removes "
+                message: (local.ahead > 0
+                    ? "`\(branch)` (1) and `\(destination)` (2) have diverged. (2) has \(count) that (1) does not have. "
+                    : "`\(destination)` has \(count) that `\(branch)` does not have. ") + "Force Push removes "
                     + (canPull ? "them from the remote; Pull brings them in first." : "them from the remote."),
                 button: "Force Push",
                 write: .push(branch: branch, remote: remote, remoteBranch: remoteBranch, setUpstream: setUpstream,
