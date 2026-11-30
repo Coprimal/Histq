@@ -12,7 +12,7 @@ struct OnboardingAppearanceStep: View {
     let step: OnboardingModel.Step
 
     private static let densities = ["compact", "regular", "comfortable"]
-    private static let avatarModes: [AvatarStore.Mode] = [.generated, .real, .initials]
+    private static let avatarModes: [AvatarStore.Mode] = [.generated, .real, .initials, .colored]
     /// The large window sketch's height: the only preview, so it takes the room the tiles' sketches had.
     private static let windowHeight: CGFloat = 260
     /// Between the explanation, the large preview, the tiles and the hint.

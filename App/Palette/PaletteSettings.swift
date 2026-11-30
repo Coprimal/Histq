@@ -33,7 +33,7 @@ extension PaletteCommands {
                    ToastLevel.allCases.map { ($0.rawValue, $0.title) }),
             toggle(.cardBorders, "Card Borders", show: true, .appearance, "Panels"),
             choice(.avatarMode, .appearance, "Avatars", "Commit Avatars",
-                   ["generated", "real", "initials"].map { ($0, AppearanceSettings.avatarTitle($0)) }),
+                   ["generated", "real", "initials", "colored"].map { ($0, AppearanceSettings.avatarTitle($0)) }),
             choice(.rowDensity, .appearance, "Commit list", "Row Height",
                    ["compact", "regular", "comfortable"].map { ($0, $0.capitalized) }),
             choice(.textSize, .appearance, "Commit list", "Text Size",

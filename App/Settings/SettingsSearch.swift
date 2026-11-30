@@ -164,7 +164,7 @@ struct SettingsSearchItem: Identifiable {
               keywords: ["classic", "stacked", "columns", "focus", "panels"]),
         .init(section: .appearance, group: "Panels", title: "Card borders", keywords: ["border", "edge", "outline"]),
         .init(section: .appearance, group: "Avatars", title: "Commit avatars",
-              keywords: ["avatar", "picture", "photo", "generated", "real", "initials"]),
+              keywords: ["avatar", "picture", "photo", "generated", "real", "initials", "colored", "color"]),
         .init(section: .appearance, group: "Avatars", title: "Author emojis",
               keywords: ["emoji", "avatar", "author", "email"]),
         .init(section: .appearance, group: "Commit list", title: "Date format", keywords: ["date", "time", "24 h"]),

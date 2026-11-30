@@ -1,6 +1,7 @@
 // Commit avatars for the graph's nodes, in the mode `PrefKey.avatarMode` names (DEBUG `-HistqAvatarMode` overrides it):
 // "real" (Gravatar by the SHA-256 of the email, the GitHub avatar for `@users.noreply.github.com`), "generated" (a
-// deterministic pattern and color from the email's hash) or "initials" (monochrome initials). In every mode, a provider's
+// deterministic pattern and color from the email's hash), "initials" (monochrome initials) or "colored" (the initials on
+// a soft, muted color from the email's hash, one per author). In every mode, a provider's
 // no-reply address (GitHub's web-flow committer, ...) shows the provider's bundled logo and GitHub's bots their real avatar.
 // An author's emoji (`setEmoji`, stored app-wide in `PrefKey.authorEmojis`, so the same in every repository on this Mac)
 // wins over every mode; provider, bot, `owner:` and email-less identities never get one.
@@ -29,7 +30,7 @@ final class AvatarStore {
     static let shared = AvatarStore()
 
     enum Mode: String {
-        case real, generated, initials
+        case real, generated, initials, colored
     }
 
     /// Posted on the main thread when avatars change: `userInfo[emailKey]` is the email whose real avatar arrived or
@@ -95,7 +96,7 @@ final class AvatarStore {
         let identity = Self.identity(email: email, name: name)
         if let provider = Self.provider(of: identity) { return providerAvatar(provider) }
         if Self.allowsEmoji(identity), let emoji = emojis[identity] { return emojiAvatar(emoji) }
-        let fallback = mode == .initials ? initialsAvatar(name: name) : generatedAvatar(identity: identity)
+        let fallback = drawnAvatar(mode: mode, identity: identity, name: name)
         // An author email can spell an owner or avatar URL identity (`owner:<host>/<x>`, `avatar:<url>`): never a
         // remote owner's logo or a load of that URL.
         if identity.hasPrefix("owner:") || identity.hasPrefix("avatar:") { return fallback }
@@ -296,7 +297,7 @@ final class AvatarStore {
     /// Enterprise hosts use `avatar(email: "", name: login, ...)`, which sends nothing.
     func gitHubAvatar(login: String, id: Int?, pixels: Int) -> NSImage? {
         let identity = Self.identity(email: Self.gitHubEmail(login: login, id: id), name: login)
-        let fallback = mode == .initials ? initialsAvatar(name: login) : generatedAvatar(identity: identity)
+        let fallback = drawnAvatar(mode: mode, identity: identity, name: login)
         let key = "\(identity)|\(pixels)"
         if let image = images.object(forKey: key as NSString) { return image }
         if !missing.contains(key) { load(identity: identity, key: key, pixels: pixels) }
@@ -396,12 +397,19 @@ final class AvatarStore {
 
     // MARK: Generated and initials avatars
 
-    /// The local drawing for an author in `mode`, whatever the stored mode: the initials in `.initials`, else the
-    /// generated pattern (in `.real` too, the stand-in while a picture loads). Never loads anything and never shows an
-    /// emoji (the onboarding's preview of each mode).
+    /// The local drawing for an author in `mode`, whatever the stored mode: the initials in `.initials` (on the
+    /// author's color in `.colored`), else the generated pattern (in `.real` too, the stand-in while a picture loads).
+    /// Never loads anything and never shows an emoji (the onboarding's preview of each mode).
     func localAvatar(mode: Mode, email: String, name: String) -> NSImage {
-        mode == .initials
-            ? initialsAvatar(name: name) : generatedAvatar(identity: Self.identity(email: email, name: name))
+        drawnAvatar(mode: mode, identity: Self.identity(email: email, name: name), name: name)
+    }
+
+    private func drawnAvatar(mode: Mode, identity: String, name: String) -> NSImage {
+        switch mode {
+        case .initials: initialsAvatar(name: name, color: nil)
+        case .colored: initialsAvatar(name: name, color: Self.authorColor(identity: identity))
+        case .real, .generated: generatedAvatar(identity: identity)
+        }
     }
 
     /// A 5x5 mirrored pattern in one of the lane colors on a dark disc, from the identity's SHA-256. Opaque, so the
@@ -465,12 +473,13 @@ final class AvatarStore {
         return image
     }
 
-    /// The author's initials, light on a neutral disc: the same for every author and lane (the lane ring stays).
-    private func initialsAvatar(name: String) -> NSImage {
+    /// The author's initials, light on a neutral disc (`color` nil: the same for every author and lane) or on
+    /// `authorFills[color]`. The lane ring stays.
+    private func initialsAvatar(name: String, color: Int?) -> NSImage {
         let initials = GraphRowDrawing.initials(of: name)
-        let cacheKey = "i|\(initials)" as NSString
+        let cacheKey = "i|\(color.map(String.init) ?? "")|\(initials)" as NSString
         if let image = drawn.object(forKey: cacheKey) { return image }
-        let fill = Self.initialsFill
+        let fill = color.map { Self.authorFills[$0] } ?? Self.initialsFill
         let textColor = Self.initialsText
         let image = NSImage(size: NSSize(width: 20, height: 20), flipped: true) { rect in
             fill.setFill()
@@ -496,6 +505,19 @@ final class AvatarStore {
     /// The initials avatar's disc and letters. #48484A, white 0.92
     private static let initialsFill = NSColor(srgbRed: 0x48 / 255, green: 0x48 / 255, blue: 0x4A / 255, alpha: 1)
     private static let initialsText = NSColor.white.withAlphaComponent(0.92)
+    /// The colored mode's fills: 12 muted mid-tones, far apart in hue (an even hue wheel at this saturation makes the
+    /// yellows and greens look alike), soft beside the bright lane rings, the light initials readable on each.
+    /// #5B7DB8 #4E9A97 #5E9A68 #8C8F4E #B08A4A #B9714F #B5616E #A8619A #8467B0 #6670B5 #6E8597 #8F7360
+    private static let authorFills: [NSColor] = [
+        0x5B7DB8, 0x4E9A97, 0x5E9A68, 0x8C8F4E, 0xB08A4A, 0xB9714F,
+        0xB5616E, 0xA8619A, 0x8467B0, 0x6670B5, 0x6E8597, 0x8F7360,
+    ].map { NSColor(srgbRed: CGFloat($0 >> 16) / 255, green: CGFloat($0 >> 8 & 0xFF) / 255,
+                    blue: CGFloat($0 & 0xFF) / 255, alpha: 1) }
+
+    /// The author's index in `authorFills`, from the identity's SHA-256: the same author, the same color.
+    private static func authorColor(identity: String) -> Int {
+        Int(Array(SHA256.hash(data: Data(identity.utf8)))[0]) % authorFills.count
+    }
 }
 
 /// The off-main half of real avatars: disk cache, network, decoding. Holds no state of its own beyond the session.

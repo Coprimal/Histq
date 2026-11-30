@@ -309,7 +309,7 @@ final class GraphPreviewView: NSView {
         }
     }
 
-    /// Generated or initials: the app's own drawings. Real: bundled samples standing in for downloaded pictures (a
+    /// Generated, initials or colored: the app's own drawings. Real: bundled samples standing in for downloaded pictures (a
     /// GitHub avatar, a person), so the preview never sends anything.
     private func avatar(_ commit: Commit, mode: AvatarStore.Mode) -> NSImage? {
         guard mode == .real else {

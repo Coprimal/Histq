@@ -134,12 +134,13 @@ struct AppearanceSettings: View {
             }
             SettingsGroup("Avatars") {
                 LabeledContent {
-                    CapsuleTabs(selection: $avatarMode, tabs: ["generated", "real", "initials"],
+                    CapsuleTabs(selection: $avatarMode, tabs: ["generated", "real", "initials", "colored"],
                                 title: { Text(Self.avatarTitle($0)) }, compact: true)
                         .fixedSize()
                 } label: {
                     Text("Commit avatars")
-                    SettingsHint("Generated: a pattern from each author's email, drawn on this Mac.")
+                    SettingsHint("Generated: a pattern from each author's email, drawn on this Mac. "
+                        + "Colored: the initials on a soft color of each author's own.")
                 }
                 .settingsSearchAnchor("Commit avatars")
                 SettingsDivider()
@@ -421,6 +422,7 @@ struct AppearanceSettings: View {
         switch mode {
         case "real": "Real"
         case "initials": "Initials"
+        case "colored": "Colored"
         default: "Generated"
         }
     }

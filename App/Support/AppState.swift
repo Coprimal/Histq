@@ -133,7 +133,7 @@ enum PrefKey: String, CaseIterable {
     case laneColors
     /// The graph's, sidebar's and file lists' text: a `TextSize` raw value, "small", "regular" or "large".
     case textSize
-    /// Commit avatars: "real" (Gravatar / GitHub), "generated" or "initials".
+    /// Commit avatars: "real" (Gravatar / GitHub), "generated", "initials" or "colored".
     case avatarMode
     /// The emoji shown as an author's avatar, by identity (the trimmed, lowercased email), in every mode and every
     /// repository on this Mac (`AvatarStore.setEmoji`); a missing one = the mode's avatar.

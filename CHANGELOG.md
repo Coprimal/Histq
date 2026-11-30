@@ -4,6 +4,9 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 
 ## [Unreleased]
 
+### Added
+- A new Commit avatars style, Colored: each author's initials on a soft color of their own (Settings › Appearance › Avatars).
+
 ## [0.8.0] - 2026-11-30
 
 ### Added

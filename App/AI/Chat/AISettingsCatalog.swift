@@ -190,7 +190,7 @@ enum AISettingsCatalog {
                    write: { LayoutPreset(rawValue: $0).map(LayoutPreset.choose) }),
             toggle("card_borders", "Card Borders", .appearance, "Panels", "Card borders", key: .cardBorders),
             choice("commit_avatars", "Commit Avatars", .appearance, "Avatars", "Commit avatars", key: .avatarMode,
-                   values: ["generated", "real", "initials"], label: AppearanceSettings.avatarTitle),
+                   values: ["generated", "real", "initials", "colored"], label: AppearanceSettings.avatarTitle),
             locked("author_emojis", "Author Emojis", .appearance, "Avatars", "Author emojis"),
             dateFormat(),
             choice("row_height", "Row Height", .appearance, "Commit list", "Row height", key: .rowDensity,
