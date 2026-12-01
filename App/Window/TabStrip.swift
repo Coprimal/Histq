@@ -201,8 +201,8 @@ struct TabStripButtons: View {
 /// before its first tab, its color as one line under the chip and its tabs (`TabGroupLine`, open where the selected
 /// tab stands, live during a drag), and as the selected tab's outline. A worktree box (`WorktreeBoxShape`) is drawn
 /// behind its tabs, with the selected tab's shape cut out of it. Two arrows at the strip's end (before New Tab)
-/// scroll the row a page each way, disabled while the tabs fit; a cut edge fades out. The popped-out archived tab is not here: it
-/// stands beside the archive button (`ArchiveCluster`); last in `tabs`, it takes no room, so no other tab moves.
+/// scroll the row a page each way, disabled while the tabs fit; a cut edge fades out. The archive's tabs are not here:
+/// they stand beside the archive button (`ArchiveCluster`); last in `tabs`, they take no room, so no other tab moves.
 private struct TabTrack: View {
     let model: WindowModel
     /// The strip's, shared with `ArchiveCluster`.
@@ -239,7 +239,7 @@ private struct TabTrack: View {
             let groups = model.manualGroups
             // A collapsed group's tabs take no room.
             let hidden = Set(groups.filter { model.isCollapsed($0.id) }.flatMap(\.range))
-            let shown = model.tabs.indices.filter { !hidden.contains($0) && !model.tabs[$0].archived }
+            let shown = model.tabs.indices.filter { !hidden.contains($0) && $0 < model.normalEnd }
             let pinned = CGFloat(shown.filter { model.tabs[$0].pinned }.count)
             let count = shown.count
             let unpinned = CGFloat(count) - pinned
@@ -262,7 +262,7 @@ private struct TabTrack: View {
                         row(layout: TabGroupLayout(tabs: model.tabs, groups: groups, boxes: model.worktreeBoxes,
                                                    tabExtent: tabWidth,
                                                    gap: TabStripMetrics.gap,
-                                                   extent: { model.tabs[$0].archived ? 0
+                                                   extent: { $0 >= model.normalEnd ? 0
                                                        : model.tabs[$0].pinned ? TabStripMetrics.pinnedTabWidth
                                                        : tabWidth },
                                                    headerExtent: { TabStripMetrics.groupChipWidth($0.name) }))
@@ -346,9 +346,9 @@ private struct TabTrack: View {
         // The selected tab's start as drawn, so each group's line opens right under it and each box's hole follows it:
         // a tab or box drag holds the selected tab (a drag selects the pressed tab), which follows the pointer; a chip
         // drag selects nothing, so the selected tab follows it when in the dragged group, else stands at its target.
-        // None while the popped-out archived tab is selected: it stands beside the archive button, not at its
+        // None while one of the archive's tabs is selected: it stands beside the archive button, not at its
         // zero-width place here.
-        let selected = model.selectedIndex.flatMap { model.tabs[$0].archived ? nil : $0 }
+        let selected = model.selectedIndex.flatMap { $0 >= model.normalEnd ? nil : $0 }
         let selectedX = selected.map { index in
             active?.range.contains(index) == true ? (current.tabs[index] ?? 0) + dragOffset : target.tabs[index] ?? 0
         }
@@ -396,7 +396,7 @@ private struct TabTrack: View {
 
     /// The worktree boxes behind their tabs, at the tabs' target positions (so they move with a drag; a dragged box,
     /// or one in a dragged group, follows the pointer with its tabs), each with the selected tab's shape cut out where
-    /// it reaches: at `selectedX` (as drawn), or the popped-out archived tab's beside the archive button, whose flare
+    /// it reaches: at `selectedX` (as drawn), or the archive's last tab's beside the archive button, whose flare
     /// reaches a first box. Decorative.
     private func boxes(layout: TabGroupLayout, current: TabGroupLayout.Positions, target: TabGroupLayout.Positions,
                        selectedX: CGFloat?) -> some View {
@@ -405,9 +405,12 @@ private struct TabTrack: View {
         var hole: (start: CGFloat, end: CGFloat) = (0, 0)
         if let selectedX, let index = model.selectedIndex {
             hole = (selectedX, selectedX + layout.extent(of: index) + 2 * flare)
-        } else if model.archivedOut != nil, model.selectedTabID == model.archivedOut?.id {
-            // The popped tab's frame ends `gap` before the track's first item (`TabStrip`).
-            hole = (-TabStripMetrics.gap - TabStripMetrics.archivedTabWidth, 2 * flare - TabStripMetrics.gap)
+        } else if let index = model.selectedIndex, index >= model.normalEnd {
+            // The archive's last tab ends `gap` before the track's first item (`TabStrip`), each before it a tab's
+            // width and a `gap` further.
+            let step = TabStripMetrics.archivedTabWidth + TabStripMetrics.gap
+            let start = -CGFloat(model.tabs.count - index) * step
+            hole = (start, start + TabStripMetrics.archivedTabWidth + 2 * flare)
         }
         return ZStack {
             ForEach(layout.boxes, id: \.key) { box in
@@ -445,9 +448,9 @@ private struct TabTrack: View {
         return drag.range.contains(box.range.lowerBound)
     }
 
-    /// Every item but the popped-out archived tab, which `ArchiveCluster` draws.
+    /// Every item but the archive's tabs, which `ArchiveCluster` draws.
     private func isShown(_ item: TabGroupLayout.Item) -> Bool {
-        if case .tab(_, let tab) = item { return !tab.archived }
+        if case .tab(let index, _) = item { return index < model.normalEnd }
         return true
     }
 
@@ -697,33 +700,46 @@ private final class ScrollGeometryBox {
 }
 
 /// The strip's far left (after the closed groups button, when shown), before the pinned tabs: the archive button and
-/// the archived tab popped out beside it (`WindowModel.archivedOut`), one group marked by the archive's line under both
-/// (`TabGroupLine`), open under the popped tab while it is selected, as a group's line is. With nothing popped out, the
-/// button alone, with no line. A press selects the popped tab at once (on mouse-down); it never reorders.
+/// the archive's tabs beside it (`WindowModel.archiveTabs`: the popped-out archived tab, then the other tabs of its
+/// repo), one group marked by the archive's line under them all (`TabGroupLine`), open under the selected one, as a
+/// group's line is; two or more tabs sit in a worktree box (`WorktreeBoxShape`), as in a group of the track. With
+/// nothing popped out, the button alone, with no line. A press selects a tab at once (on mouse-down); it never
+/// reorders.
 private struct ArchiveCluster: View {
     let model: WindowModel
     /// The strip's, shared with `TabTrack`, so the selected tab's shape slides between them.
     let namespace: Namespace.ID
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// The popped tab under the current mouse press, so a press selects once.
+    /// The tab under the current mouse press, so a press selects once.
     @State private var pressedID: WindowModel.Tab.ID?
 
     var body: some View {
         let buttonWidth = ArchiveButton.width(height: TabStripMetrics.stowButtonSize)
-        // The popped tab carries its flares' room on both sides, the button only on its trailing side (none before it,
-        // at the strip's start); the two sit `gap` apart, plus `archiveShift`: the button moves that much left of the
-        // strip's start and keeps the room after it, so it has as much space on each side.
+        let tabs = Array(model.archiveTabs)
+        // The first tab's start from the button's start. The tabs carry their flares' room on both sides, the button
+        // only on its trailing side (none before it, at the strip's start); they sit `gap` apart, plus
+        // `archiveShift` after the button: it moves that much left of the strip's start and keeps the room after it,
+        // so it has as much space on each side.
+        let tabStart = buttonWidth + TabStripMetrics.gap + TabStripMetrics.archiveShift
+        // The selected tab's start from the button's start; nil when it is not one of these.
+        let selected = tabs.firstIndex { $0.id == model.selectedTabID }.map { tabStart + CGFloat($0) * step }
         HStack(spacing: TabStripMetrics.gap - 2 * TabStripMetrics.flare) {
             ArchiveButton(model: model, popoverEdge: .bottom, height: TabStripMetrics.stowButtonSize)
                 .frame(height: TabStripMetrics.tabHeight)
                 .overlay(alignment: .bottomLeading) {
-                    if let tab = model.archivedOut {
-                        line(tabStart: buttonWidth + TabStripMetrics.gap + TabStripMetrics.archiveShift,
-                             selected: tab.id == model.selectedTabID)
+                    if !tabs.isEmpty {
+                        ZStack(alignment: .leading) {
+                            if tabs.count > 1 { box(tabStart: tabStart, count: tabs.count, selected: selected) }
+                            line(tabStart: tabStart, count: tabs.count, selected: selected)
+                        }
+                        .frame(width: tabStart + CGFloat(tabs.count) * step, height: TabStripMetrics.tabHeight,
+                               alignment: .leading)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                     }
                 }
                 .padding(.trailing, TabStripMetrics.flare + TabStripMetrics.archiveShift)
-            if let tab = model.archivedOut {
+            ForEach(tabs, id: \.id) { tab in
                 tabView(tab)
             }
         }
@@ -734,18 +750,38 @@ private struct ArchiveCluster: View {
         .frame(height: TabStripMetrics.tabHeight + TabStripMetrics.rowInset)
     }
 
-    /// The archive's line from the button's start to the popped tab's end (`tabStart` from the button's start), open
-    /// under the tab, flares included, while it is selected.
-    private func line(tabStart: CGFloat, selected: Bool) -> some View {
-        let opening = selected ? tabStart - TabStripMetrics.flare : -.greatestFiniteMagnitude
+    /// From one tab's start to the next one's.
+    private var step: CGFloat { TabStripMetrics.archivedTabWidth + TabStripMetrics.gap }
+
+    /// The archive's line from the button's start to the last tab's end (`tabStart` from the button's start), open
+    /// under the selected tab (`selected`, its start), flares included.
+    private func line(tabStart: CGFloat, count: Int, selected: CGFloat?) -> some View {
+        let opening = selected.map { $0 - TabStripMetrics.flare } ?? -.greatestFiniteMagnitude
         return TabGroupLine(opening: opening,
                             openingEnd: opening + TabStripMetrics.archivedTabWidth + 2 * TabStripMetrics.flare)
             .fill(TabGroupColors.archiveLine)
-            .frame(width: tabStart + TabStripMetrics.archivedTabWidth)
-            .allowsHitTesting(false)
+            .frame(width: tabStart + CGFloat(count) * step - TabStripMetrics.gap)
     }
 
-    /// The popped-out tab, as the track draws a tab, in the archive's color (its outline meets the archive's line).
+    /// The worktree box behind the tabs, as the track draws one, with the selected tab's shape cut out.
+    private func box(tabStart: CGFloat, count: Int, selected: CGFloat?) -> some View {
+        let flare = TabStripMetrics.flare
+        let hole = selected.map { ($0 - flare, $0 + TabStripMetrics.archivedTabWidth + flare) } ?? (0, 0)
+        let shape = WorktreeBoxShape(axis: .horizontal,
+                                     start: tabStart + TabStripMetrics.boxInset,
+                                     end: tabStart + CGFloat(count) * step - TabStripMetrics.gap
+                                         - TabStripMetrics.boxInset,
+                                     holeStart: hole.0, holeEnd: hole.1,
+                                     crossStart: 0, crossEndInset: TabStripMetrics.boxBottomInset,
+                                     holeCrossStart: 0, radius: TabStripMetrics.boxRadius,
+                                     holeRadius: TabStripMetrics.tabRadius, flare: flare)
+        return ZStack {
+            shape.fill(Palette.worktreeBoxFill)
+            shape.edge.fill(Palette.worktreeBoxBorder)
+        }
+    }
+
+    /// One of the archive's tabs, as the track draws a tab, in the archive's color (its outline meets its line).
     private func tabView(_ tab: WindowModel.Tab) -> some View {
         let selected = tab.id == model.selectedTabID
         let profile = model.profile(of: tab)
@@ -820,14 +856,14 @@ enum TabPress {
 }
 
 /// A tab's right-click menu, in the tab strip and the vertical tabs (as Chrome's): Close Tab, Close Other Tabs, Close
-/// Tabs to the Right (Below), each off when it has no tab to close (they never close the popped-out archived tab), with
+/// Tabs to the Right (Below), each off when it has no tab to close (they never close the archive's tabs), with
 /// Close Tabs on a multi-selection; then the group items (`groupEntries`): Add Tab to New Group, Add Tab to Group ›
 /// and Remove from Group, plural on a multi-selection, which they act on whole when the tab is in it; then
 /// Copy Path (off for a Welcome tab), Reveal in Finder (the tab's repo or worktree folder; off for a Welcome tab or a
 /// missing folder), Set Alias…, Set Icon…, Icon Color (the book's), Pin Tab / Unpin Tab (Pin Worktree Tabs / Unpin
 /// Worktree Tabs for a tab of a worktree box, which pins with it) and Archive This Tab, these five off for a Welcome
-/// tab, then Move Tab to Window › (`moveToWindow`). On the popped-out archived tab, Unarchive Tab replaces Archive This Tab, and Pin Tab and Close Tabs to the
-/// Right (Below) are off. Every item but Close Tabs and the group items acts on the right-clicked tab alone, even in a
+/// tab, then Move Tab to Window › (`moveToWindow`). On the popped-out archived tab, Unarchive Tab replaces Archive This
+/// Tab; on the archive's tabs, Pin Tab and Close Tabs to the Right (Below) are off. Every item but Close Tabs and the group items acts on the right-clicked tab alone, even in a
 /// multi-selection.
 @MainActor
 enum TabMenu {
@@ -838,18 +874,21 @@ enum TabMenu {
         let revealable = isRepo && !tab.isMissing
         let boxed = model.worktreeBoxes.contains { $0.range.contains(index) }
         let pinTitle = (tab.pinned ? "Unpin " : "Pin ") + (boxed ? "Worktree Tabs" : "Tab")
-        // The normal tabs: the popped-out archived tab, last, is never closed with others.
-        let normalCount = model.tabs.count - (model.archivedOut == nil ? 0 : 1)
+        // The normal tabs: the archive's tabs, last, are never closed with others.
+        let normalCount = model.normalEnd
+        let inArchive = index >= normalCount
         // A right-click in a multi-selection acts on all of it; outside it, on this tab alone (the selection stays).
         let targets = model.multiSelection.contains(id) ? model.multiSelection : [id]
         let closeAll: [MenuEntry] = targets.count > 1
             ? [.action("Close Tabs") { if !model.closeTabs(targets) { model.closeWindow() } }] : []
         return [.action("Close Tab") { close(id, model) }] + closeAll + [
-            .action("Close Other Tabs", enabled: normalCount - (tab.archived ? 0 : 1) > 0) {
+            // Every tab but this one and the popped-out archived tab.
+            .action("Close Other Tabs",
+                    enabled: model.tabs.count - 1 - (model.archivedOut != nil && !tab.archived ? 1 : 0) > 0) {
                 model.closeOtherTabs(id)
             },
             .action(vertical ? "Close Tabs Below" : "Close Tabs to the Right",
-                    enabled: !tab.archived && index < normalCount - 1) { model.closeTabs(after: id) },
+                    enabled: index < normalCount - 1) { model.closeTabs(after: id) },
             .separator,
         ] + groupEntries(targets, model) + [
             .separator,
@@ -869,8 +908,9 @@ enum TabMenu {
             },
             isRepo ? .submenu("Icon Color", iconColors(id, tab, model))
                 : .action("Icon Color", enabled: false, toolTip: "A new tab has no repository to mark.") {},
-            .action(pinTitle, enabled: isRepo && !tab.archived,
+            .action(pinTitle, enabled: isRepo && !inArchive,
                     toolTip: tab.archived ? "Unarchive the tab to pin it."
+                        : inArchive ? "Unarchive its worktree's archived tab to pin it."
                         : isRepo ? nil : "A new tab has no repository to pin.") {
                 model.setPinned(!tab.pinned, for: id)
             },
@@ -882,12 +922,14 @@ enum TabMenu {
     /// Add Tab(s) to New Group (its popover opens), Add Tab(s) to Group › (each other group: its color dot and its
     /// name, else its first two tabs' titles and "+N" for more) and Remove from Group (when one of the tabs is
     /// grouped), for the tabs `ids`; the model brings each worktree tab's whole box. All off when a tab is pinned or is
-    /// the popped-out archived tab, which are never grouped.
+    /// one of the archive's tabs, which are never grouped.
     private static func groupEntries(_ ids: Set<WindowModel.Tab.ID>, _ model: WindowModel) -> [MenuEntry] {
         let tabs = model.tabs.filter { ids.contains($0.id) }
         let noun = ids.count > 1 ? "Tabs" : "Tab"
         let blocked = tabs.contains(where: \.pinned) ? "Unpin the tab to group it."
-            : tabs.contains(where: \.archived) ? "Unarchive the tab to group it." : nil
+            : tabs.contains(where: \.archived) ? "Unarchive the tab to group it."
+            : tabs.contains(where: { model.isInArchive($0.id) }) ? "Unarchive its worktree's archived tab to group it."
+            : nil
         let groupIDs = Set(tabs.compactMap(\.groupID))
         // A group every tab is already in is left out: adding to it would do nothing.
         let others = model.manualGroups.filter { group in !tabs.allSatisfy { $0.groupID == group.id } }

@@ -80,8 +80,8 @@ struct VerticalTabsPanel: View {
 /// (`VerticalTabRow`), in a scroll view that takes the panel's free height and shows its scroller: a press selects at
 /// once (on mouse-down), a drag past a few points moves a row, its worktree box or (by its header) its group, as the
 /// tab strip does (pinned tabs are reordered in the top strip only).
-/// The popped-out archived tab is not here: it stands above the footer (`VerticalArchiveFooter`); last in `tabs`, it
-/// takes no room, so no other row moves.
+/// The archive's tabs are not here: they stand above the footer (`VerticalArchiveFooter`); last in `tabs`, they take
+/// no room, so no other row moves.
 private struct VerticalTabList: View {
     let model: WindowModel
     /// The panel's, shared with the popped-out archived row.
@@ -138,8 +138,8 @@ private struct VerticalTabList: View {
         .frame(maxHeight: .infinity, alignment: .top)
     }
 
-    /// The unpinned tabs and their groups' names. The pinned tabs and the popped-out archived tab are not rows: they
-    /// take no height, and their items are skipped. The archived tab is last, so it shifts nothing. The pinned tabs'
+    /// The unpinned tabs and their groups' names. The pinned tabs and the archive's tabs are not rows: they take no
+    /// height, and their items are skipped. The archive's tabs are last, so they shift nothing. The pinned tabs'
     /// gaps still count in `positions`, but only as one shift of every row (`base`), since they stand first in every
     /// order a drag can make (`TabArrangement.destinations`). Indices stay `model.tabs`' own.
     private var rows: some View {
@@ -147,14 +147,14 @@ private struct VerticalTabList: View {
         let listBoxes = model.worktreeBoxes.filter { !model.tabs[$0.range.lowerBound].pinned }
         let layout = TabGroupLayout(tabs: model.tabs, groups: model.manualGroups, boxes: listBoxes,
                                     tabExtent: SidebarItemStyle.height, gap: SidebarItemStyle.spacing,
-                                    extent: { model.tabs[$0].pinned || model.tabs[$0].archived
+                                    extent: { model.tabs[$0].pinned || $0 >= model.normalEnd
                                         ? 0 : SidebarItemStyle.height },
                                     headerExtent: { _ in VerticalTabsMetrics.groupHeaderHeight })
         // A pinned group is pinned whole, so its first tab tells.
         let items = layout.items.filter { item in
             switch item {
             case .header(let group): !model.tabs[group.range.lowerBound].pinned
-            case .tab(_, let tab): !tab.pinned && !tab.archived
+            case .tab(let index, let tab): !tab.pinned && index < model.normalEnd
             }
         }
         let current = layout.positions(order: Array(model.tabs.indices), moving: nil, membership: nil)
@@ -246,7 +246,7 @@ private struct VerticalTabList: View {
         let flare = TabStripMetrics.flare
         var hole: (start: CGFloat, end: CGFloat) = (0, 0)
         var holeLeading: CGFloat = 0
-        if let index = model.selectedIndex, !model.tabs[index].pinned, !model.tabs[index].archived {
+        if let index = model.selectedIndex, !model.tabs[index].pinned, index < model.normalEnd {
             // A tab or box drag holds the selected tab (a drag selects the pressed tab), which follows the pointer; a
             // header drag selects nothing, so the selected row follows it when in the dragged group, else stands at
             // its target.
@@ -467,27 +467,36 @@ private struct OverlayScroller: NSViewRepresentable {
     }
 }
 
-/// The panel's bottom: the archived tab popped out (`WindowModel.archivedOut`) as a row indented as a group's, then the
-/// closed groups button (once the window has closed groups), the archive button (once the window has an archive), New
-/// tab and the tab list in one row. The archive's line runs down the popped row's indent to the archive button, marking
-/// the two as one group, as a group's line does under its name; with the closed groups button before the archive
-/// button, the row and the line move right by that button and its gap (`archiveOffset`).
-/// With nothing popped out, the button row alone, with no line. A press selects the popped row at once (on
-/// mouse-down); it never reorders.
+/// The panel's bottom: the archive's tabs (`WindowModel.archiveTabs`: the archived tab popped out, then the other tabs
+/// of its repo) as rows indented as a group's, two or more in a worktree box (`WorktreeBoxShape`) as in a group of the
+/// list, then the closed groups button (once the window has closed groups), the archive button (once the window has an
+/// archive), New tab and the tab list in one row. The archive's line runs down the rows' indent to the archive button,
+/// marking them as one group, as a group's line does under its name; with the closed groups button before the archive
+/// button, the rows and the line move right by that button and its gap (`archiveOffset`).
+/// With nothing popped out, the button row alone, with no line. A press selects a row at once (on mouse-down); it
+/// never reorders.
 private struct VerticalArchiveFooter: View {
     let model: WindowModel
     /// The panel's, shared with the list, so the selected row's shape slides between them.
     let namespace: Namespace.ID
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// The popped row under the current mouse press, so a press selects once.
+    /// The row under the current mouse press, so a press selects once.
     @State private var pressedID: WindowModel.Tab.ID?
 
     var body: some View {
+        let tabs = Array(model.archiveTabs)
         VStack(alignment: .leading, spacing: 0) {
-            if let tab = model.archivedOut {
-                poppedRow(tab)
-                    // Room for the selected row's flares above and below, as the list has inside its scroll view.
-                    .padding(.vertical, TabStripMetrics.flare)
+            if !tabs.isEmpty {
+                VStack(alignment: .leading, spacing: SidebarItemStyle.spacing) {
+                    ForEach(tabs, id: \.id) { tab in
+                        poppedRow(tab)
+                    }
+                }
+                .background(alignment: .topLeading) {
+                    if tabs.count > 1 { box(tabs) }
+                }
+                // Room for the selected row's flares above and below, as the list has inside its scroll view.
+                .padding(.vertical, TabStripMetrics.flare)
             }
             // `TabStripButtons` pads itself by `rowInset`: the closed groups and archive buttons take the same inset on
             // their leading side, and the spacing gives back the other one, so the buttons stand `gap` apart.
@@ -504,24 +513,59 @@ private struct VerticalArchiveFooter: View {
             }
         }
         .overlay(alignment: .topLeading) {
-            if model.archivedOut != nil {
-                line
+            if !tabs.isEmpty {
+                line(rows: tabs.count)
             }
         }
         // The selected row's shape slides, also for a selection made elsewhere (the archive's list, the tab list).
         .animation(reduceMotion ? nil : Motion.standard, value: model.selectedTabID)
     }
 
+    /// The rows' leading room: lined up with a group's rows in the list (moved by `archiveOffset`), right of the
+    /// archive's line.
+    private var rowLeading: CGFloat {
+        archiveOffset + TabStripMetrics.rowInset + VerticalTabsMetrics.groupIndent
+    }
+
+    /// From the first row's top to the end of `rows` rows.
+    private func rowsHeight(_ rows: Int) -> CGFloat {
+        CGFloat(rows) * SidebarItemStyle.height + CGFloat(max(rows - 1, 0)) * SidebarItemStyle.spacing
+    }
+
+    /// The worktree box behind the rows, as the list draws one, with the selected row's shape cut out. Decorative.
+    private func box(_ tabs: [WindowModel.Tab]) -> some View {
+        let flare = TabStripMetrics.flare
+        var hole: (start: CGFloat, end: CGFloat) = (0, 0)
+        if let index = tabs.firstIndex(where: { $0.id == model.selectedTabID }) {
+            let y = rowsHeight(index) + (index > 0 ? SidebarItemStyle.spacing : 0)
+            hole = (y - flare, y + SidebarItemStyle.height + flare)
+        }
+        let shape = WorktreeBoxShape(axis: .vertical,
+                                     start: -VerticalTabsMetrics.boxOutset,
+                                     end: rowsHeight(tabs.count) + VerticalTabsMetrics.boxOutset,
+                                     holeStart: hole.start, holeEnd: hole.end,
+                                     crossStart: rowLeading - TabStripMetrics.rowInset,
+                                     crossEndInset: VerticalTabsMetrics.boxTrailing,
+                                     holeCrossStart: rowLeading, radius: VerticalTabsMetrics.boxRadius,
+                                     holeRadius: VerticalTabsMetrics.rowRadius, flare: flare)
+        return ZStack {
+            shape.fill(Palette.worktreeBoxFill)
+            shape.edge.fill(Palette.worktreeBoxBorder)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
     /// How far the archive button stands right of the row's start: the closed groups button and its `gap` when shown.
-    /// The popped row and the archive's line move by as much, so the line keeps meeting the archive button.
+    /// The rows and the archive's line move by as much, so the line keeps meeting the archive button.
     private var archiveOffset: CGFloat {
         model.closedGroups.isEmpty ? 0 : ClosedGroupsButton.width(height: SidebarItemStyle.height) + TabStripMetrics.gap
     }
 
-    /// The archive's line, down the middle of the popped row's indent from its top to the archive button's edge (the
-    /// button's center lies right of the indent, so the line keeps to the indent as a group's does). The exact x and
-    /// end are tuned against a QA shot. Decorative.
-    private var line: some View {
+    /// The archive's line, down the middle of the rows' indent from the first one's top to the archive button's edge
+    /// (the button's center lies right of the indent, so the line keeps to the indent as a group's does). The exact x
+    /// and end are tuned against a QA shot. Decorative.
+    private func line(rows: Int) -> some View {
         // The button is a rounded square: at the line's x (half the indent in from its leading edge), inside its
         // corner, its top edge lies lower than its frame's top, by this much, so the line runs on to meet the edge
         // instead of stopping short of it.
@@ -530,9 +574,9 @@ private struct VerticalArchiveFooter: View {
         let dip = radius - (radius * radius - dx * dx).squareRoot()
         return Capsule()
             .fill(TabGroupColors.archiveLine)
-            // The row, its flares' room under it, then the button row's `rowInset` above the archive button.
+            // The rows, their flares' room under them, then the button row's `rowInset` above the archive button.
             .frame(width: TabStripMetrics.groupLine,
-                   height: SidebarItemStyle.height + TabStripMetrics.flare + TabStripMetrics.rowInset + dip)
+                   height: rowsHeight(rows) + TabStripMetrics.flare + TabStripMetrics.rowInset + dip)
             .offset(x: archiveOffset + TabStripMetrics.rowInset
                         + (VerticalTabsMetrics.groupIndent - TabStripMetrics.groupLine) / 2,
                     y: TabStripMetrics.flare)
@@ -540,7 +584,7 @@ private struct VerticalArchiveFooter: View {
             .accessibilityHidden(true)
     }
 
-    /// The popped-out tab, as the list draws a row (no group name), right of the archive's line.
+    /// One of the archive's tabs, as the list draws a row (no group name), right of the archive's line.
     private func poppedRow(_ tab: WindowModel.Tab) -> some View {
         let profile = model.profile(of: tab)
         return VerticalTabRow(title: tab.title, systemImage: TabIcon.symbol(of: tab), emoji: tab.emoji,
@@ -555,9 +599,8 @@ private struct VerticalArchiveFooter: View {
             .background(MiddleClickCatcher { TabMenu.middleClick(tab.id, model) })
             // Outside the list's scroll view, so it needs its own: a press on the row never drags the window.
             .background(WindowDragBlocker())
-            // Lined up with a group's rows in the list (moved by `archiveOffset`), right of the archive's line; none on
-            // the trailing side, where the selected row meets the sheet.
-            .padding(.leading, archiveOffset + TabStripMetrics.rowInset + VerticalTabsMetrics.groupIndent)
+            // None on the trailing side, where the selected row meets the sheet.
+            .padding(.leading, rowLeading)
             .gesture(press(tab.id))
             .contextMenu { MenuEntriesView(entries: TabMenu.entries(for: tab.id, model: model, vertical: true)) }
             .id(tab.id)

@@ -33,8 +33,9 @@ final class WindowModel {
         /// The color of the tab's book icon (its menu's Icon Color), an index into `Palette.graphLanes`; nil draws it in
         /// the text's color. Shown when the tab has no emoji, pinned or not.
         var iconColor: Int?
-        /// The archived tab popped out beside the archive button (`openArchived(at:)`): always the last of `tabs`, at
-        /// most one, never pinned, never in a box (its `repoKey` stays nil) and never in a manual group.
+        /// The archived tab popped out beside the archive button (`openArchived(at:)`): at most one, never pinned and
+        /// never in a manual group. The other tabs of its repo join it there, in its box, after it, ungrouped and
+        /// unpinned (`TabArrangement.normalized`): the archive's tabs, the last of `tabs` (from `normalEnd`).
         var archived = false
         /// The manual group it is in (`groups`); nil for none.
         var groupID: UUID?
@@ -224,11 +225,20 @@ final class WindowModel {
 
     var selectedIndex: Int? { tabs.firstIndex { $0.id == selectedTabID } }
 
-    /// The archived tab popped out beside the archive button, the last of `tabs`; nil when none is out.
-    var archivedOut: Tab? { tabs.last?.archived == true ? tabs.last : nil }
+    /// The archived tab popped out beside the archive button, the first of the archive's tabs; nil when none is out.
+    var archivedOut: Tab? { tabs.first(where: \.archived) }
 
-    /// Where the normal tabs end in `tabs` (the popped-out archived tab comes after them): new tabs go here.
-    private var normalEnd: Int { tabs.count - (archivedOut == nil ? 0 : 1) }
+    /// Where the normal tabs end in `tabs` (the archive's tabs, the popped-out archived tab and the other tabs of its
+    /// repo, come after them): new tabs go here.
+    var normalEnd: Int { tabs.firstIndex(where: \.archived) ?? tabs.count }
+
+    /// The archive's tabs, from `normalEnd` on: the popped-out archived tab, then the other tabs of its repo.
+    var archiveTabs: ArraySlice<Tab> { tabs[normalEnd...] }
+
+    /// The tab `id` is one of the archive's tabs (`archiveTabs`).
+    func isInArchive(_ id: Tab.ID) -> Bool {
+        archiveTabs.contains { $0.id == id }
+    }
 
     // MARK: Toasts
 
@@ -790,8 +800,9 @@ final class WindowModel {
 
     /// Session restore: this new window's tabs become `saved` (`missing` = the folders that are gone) and the saved
     /// selected tab opens, as a click would show it. Not `openTab`: no recent-repos update, and the other tabs get their
-    /// session only when selected. The archived entries go back to the archive, but the selected one: it is popped
-    /// out again, last and selected. `groups` is the window's manual group table; a tab's group not in it is dropped,
+    /// session only when selected. The archived entries go back to the archive, but the one that was out: the selected
+    /// one, else one saved before a normal tab (the archive's other tabs come after it, the stowed entries only after
+    /// every tab). It is popped out again, after the normal tabs, and selected when it was. `groups` is the window's manual group table; a tab's group not in it is dropped,
     /// as is an entry no tab is in. `closedGroups` are the window's closed groups; one with no repo tab is dropped.
     /// `repoKeys` (`RepoGroupKey` by repo path, read with a workspace file) are set before the tabs are put in order,
     /// so the later `applyRepoKeys` finds them equal and changes nothing.
@@ -809,6 +820,9 @@ final class WindowModel {
         var popped: SavedTab?
         var selectedEntry: Int?
         archivedTabs = []
+        let isOut: (Int) -> Bool = { offset in saved[offset].archived == true && saved[offset].path != nil }
+        let out = selected.flatMap { saved.indices.contains($0) && isOut($0) ? $0 : nil }
+            ?? saved.indices.first { isOut($0) && saved[($0 + 1)...].contains { $0.archived != true } }
         for (offset, entry) in saved.enumerated() {
             if entry.archived != true {
                 if offset == selected { selectedEntry = entries.count }
@@ -817,25 +831,25 @@ final class WindowModel {
                 // An archived tab is in no group.
                 var entry = entry
                 entry.tabGroup = nil
-                if offset == selected { popped = entry } else { archivedTabs.append(entry) }
+                if offset == out { popped = entry } else { archivedTabs.append(entry) }
             }
         }
         if let popped {
-            selectedEntry = entries.count
+            if out == selected { selectedEntry = entries.count }
             entries.append(popped)
         }
         tabs = entries.map { tab in
             let archived = tab.archived == true
             let isMissing = tab.path.map(missing.contains) ?? false
             return Tab(repoURL: tab.path.map { URL(fileURLWithPath: $0, isDirectory: true) },
-                       isMissing: isMissing, repoKey: archived || isMissing ? nil : tab.path.flatMap { repoKeys[$0] },
+                       isMissing: isMissing, repoKey: isMissing ? nil : tab.path.flatMap { repoKeys[$0] },
                        alias: tab.alias, emoji: tab.mark,
                        pinned: archived ? false : tab.pinned ?? false, iconColor: tab.iconColor, archived: archived,
                        groupID: archived ? nil : tab.tabGroup)
         }
         restored = Dictionary(uniqueKeysWithValues: zip(tabs.map(\.id), entries))
         if tabs.isEmpty { tabs = [Tab()] }
-        resolveRepoKeys(tabs.filter { !$0.isMissing && !$0.archived }.map(\.id))
+        resolveRepoKeys(tabs.filter { !$0.isMissing }.map(\.id))
         // The table first (`normalize` drops a group it does not hold), then the order: `applyRepoKeys` never runs
         // for a window of Welcome or missing tabs. The selection is kept by id, as normalizing may reorder the tabs,
         // and set last: its `didSet` opens the selected tab's group.
@@ -1026,13 +1040,18 @@ final class WindowModel {
         return !tabs.isEmpty
     }
 
-    /// After the selected tab at `index` left (closed, or moved to another window): selects the next shown normal tab,
-    /// else the one before: a collapsed group stays collapsed unless nothing else is left. The popped-out archived tab
-    /// only when no normal tab is left; nil when no tab is.
+    /// After the selected tab at `index` left (closed, or moved to another window): one of the archive's tabs selects
+    /// the next of them, else the one before. Otherwise selects the next shown normal tab, else the one before: a
+    /// collapsed group stays collapsed unless nothing else is left. The popped-out archived tab only when no normal tab
+    /// is left; nil when no tab is.
     private func selectNeighbor(ofRemoved index: Int) {
+        if index > normalEnd, normalEnd < tabs.count {
+            selectedTabID = tabs[min(index, tabs.count - 1)].id
+            return activateSelectedTab()
+        }
         let next = min(index, normalEnd - 1)
         let shown = (0..<normalEnd).filter { !isHidden($0) }
-        let fallback = normalEnd > 0 ? next : tabs.count - 1
+        let fallback = normalEnd > 0 ? next : normalEnd
         selectedTabID = tabs.isEmpty ? nil : tabs[shown.first { $0 >= next } ?? shown.last ?? fallback].id
         activateSelectedTab()
     }
@@ -1046,10 +1065,10 @@ final class WindowModel {
     }
 
     /// A tab's menu › Close Tabs to the Right (Below, in the vertical tabs): the tabs after `id`; `id` is selected when
-    /// the selected tab was one of them. The popped-out archived tab stays.
+    /// the selected tab was one of them. The archive's tabs stay.
     func closeTabs(after id: Tab.ID) {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
-        let after = Set(tabs[(index + 1)...].filter { !$0.archived }.map(\.id))
+        let after = Set(tabs.indices.filter { $0 > index && $0 < normalEnd }.map { tabs[$0].id })
         if asksBeforeClosing(after, retry: { $0.closeTabs(after: id); return true }) { return }
         closeTabs(keeping: id) { after.contains($0) }
     }
@@ -1083,7 +1102,7 @@ final class WindowModel {
         if archivedTabs.isEmpty, tabs.allSatisfy({ ids.contains($0.id) && !$0.archived }) { willEmpty() }
         if let selectedTabID, ids.contains(selectedTabID) {
             let rest = (0..<normalEnd).filter { !ids.contains(tabs[$0].id) }
-            let popped = archivedOut.flatMap { ids.contains($0.id) ? nil : tabs.count - 1 }
+            let popped = (normalEnd..<tabs.count).first { !ids.contains(tabs[$0].id) }
             if let next = shownNeighbor(outside: ids) ?? rest.first(where: { $0 > last }) ?? rest.last ?? popped {
                 selectTab(at: next)
             }
@@ -1381,9 +1400,9 @@ final class WindowModel {
         _ = closeTab(id: id, archiving: true)
     }
 
-    /// A click on the archive's row `index`: that tab pops out, last in `tabs`, selected and shown as ⇧⌘T shows a
+    /// A click on the archive's row `index`: that tab pops out, after the normal tabs, selected and shown as ⇧⌘T shows a
     /// tab (a new session with its saved profile and commit). The tab popped out before goes back to the archive's
-    /// front. The popped tab never joins a group, so its repo is not read.
+    /// front. Once its repo is read, the other tabs of that repo join it in the archive, in its box.
     func openArchived(at index: Int) {
         guard archivedTabs.indices.contains(index), let path = archivedTabs[index].path else { return }
         if let out = archivedOut, asksBeforeClosing([out.id], retry: { $0.openArchived(path: path) }) { return }
@@ -1391,28 +1410,30 @@ final class WindowModel {
         let entry = archivedTabs.remove(at: index)
         navigation.page = .home
         closeSettings()
-        if archivedOut != nil { remove(at: tabs.count - 1) }
+        if archivedOut != nil { remove(at: normalEnd) }
         let url = URL(fileURLWithPath: path, isDirectory: true)
         var isDirectory: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
         let tab = Tab(repoURL: url, isMissing: !exists, alias: entry.alias, emoji: entry.mark, pinned: false,
                       iconColor: entry.iconColor, archived: true)
-        // The popped-out tab is always the last one.
+        // After the tabs of the one popped out before, normal tabs now.
         tabs.append(tab)
         restored[tab.id] = entry
+        if exists { resolveRepoKeys([tab.id]) }
         UITiming.select("archived tab")
         selectedTabID = tab.id
         activateSelectedTab()
     }
 
     /// The popped-out tab's menu › Unarchive Tab: it becomes a normal tab at the start of the unpinned area, in no
-    /// manual group, then rejoins its worktree box once its repo is read. The selection stays.
+    /// manual group, with the other archive's tabs (its worktree box) right after it. The selection stays.
     func unarchiveTab(_ id: Tab.ID) {
         guard let index = tabs.firstIndex(where: { $0.id == id }), tabs[index].archived else { return }
         var tab = tabs.remove(at: index)
         tab.archived = false
         tabs.insert(tab, at: pinnedCount)
-        if !tab.isMissing { resolveRepoKeys([id]) }
+        normalize()
+        if !tab.isMissing, tab.repoKey == nil { resolveRepoKeys([id]) }
     }
 
     /// The × on the archive's row `index`: the entry leaves the archive, and ⇧⌘T can reopen it as a normal tab.
@@ -1466,8 +1487,8 @@ final class WindowModel {
     /// `repoKey`); they leave their manual group. Pinned tabs go to the end of the pinned area, unpinned ones to the
     /// start of the other tabs. The selection stays.
     func setPinned(_ pinned: Bool, for id: Tab.ID) {
-        // The popped-out archived tab is never pinned.
-        guard let tab = tabs.first(where: { $0.id == id }), !tab.archived else { return }
+        // The archive's tabs are never pinned.
+        guard let tab = tabs.first(where: { $0.id == id }), !isInArchive(id) else { return }
         let isAffected: (Tab) -> Bool = { other in tab.repoKey.map { other.repoKey == $0 } ?? (other.id == id) }
         guard tabs.contains(where: { isAffected($0) && $0.pinned != pinned }) else { return }
         var moved = tabs.filter(isAffected)
@@ -1487,18 +1508,19 @@ final class WindowModel {
 
     // MARK: Tab groups
 
-    /// The runs of two or more neighboring tabs of one repository (worktree boxes), in tab order. The popped-out
-    /// archived tab is in none.
+    /// The runs of two or more neighboring normal tabs of one repository (worktree boxes), in tab order. The archive's
+    /// tabs are in none: the archive draws their box.
     var worktreeBoxes: [WorktreeBox] {
         var boxes: [WorktreeBox] = []
         var start = 0
-        while start < tabs.count {
-            var end = start
-            if let key = tabs[start].repoKey, !tabs[start].archived {
-                while end + 1 < tabs.count, tabs[end + 1].repoKey == key, !tabs[end + 1].archived { end += 1 }
-                if end > start { boxes.append(WorktreeBox(key: key, range: start...end)) }
+        let end = normalEnd
+        while start < end {
+            var last = start
+            if let key = tabs[start].repoKey {
+                while last + 1 < end, tabs[last + 1].repoKey == key { last += 1 }
+                if last > start { boxes.append(WorktreeBox(key: key, range: start...last)) }
             }
-            start = end + 1
+            start = last + 1
         }
         return boxes
     }
@@ -1561,7 +1583,7 @@ final class WindowModel {
         let hidden = tabs[group.range].map(\.id)
         if let selected = selectedIndex, group.range.contains(selected) {
             let shown = (0..<normalEnd).filter { !group.range.contains($0) && !isHidden($0) }
-            let popped = archivedOut == nil ? nil : tabs.count - 1
+            let popped = archivedOut == nil ? nil : normalEnd
             if let next = shown.first(where: { $0 > group.range.upperBound }) ?? shown.last ?? popped {
                 selectTab(at: next)
             } else {
@@ -1622,11 +1644,11 @@ final class WindowModel {
 
     // MARK: Group actions
 
-    /// The tabs `ids` that a manual group can hold, each with its whole worktree box: pinned tabs and the popped-out
-    /// archived tab are skipped.
+    /// The tabs `ids` that a manual group can hold, each with its whole worktree box: pinned tabs and the archive's
+    /// tabs are skipped.
     private func groupable(_ ids: some Sequence<Tab.ID>) -> Set<Tab.ID> {
         let picked = Set(ids)
-        let eligible = tabs.filter { !$0.pinned && !$0.archived && !$0.isDemo }
+        let eligible = tabs[..<normalEnd].filter { !$0.pinned && !$0.isDemo }
         let keys = Set(eligible.filter { picked.contains($0.id) }.compactMap(\.repoKey))
         return Set(eligible.filter { picked.contains($0.id) || $0.repoKey.map(keys.contains) == true }.map(\.id))
     }
@@ -1800,7 +1822,7 @@ final class WindowModel {
         let selected = members.firstIndex { $0.id == selectedTabID } ?? 0
         let leaving = Set(members.map(\.id))
         if let selectedTabID, leaving.contains(selectedTabID) {
-            let popped = archivedOut == nil ? nil : tabs.count - 1
+            let popped = archivedOut == nil ? nil : normalEnd
             if let next = shownNeighbor(outside: leaving) ?? popped { selectTab(at: next) } else { openTab(nil) }
         }
         while let index = tabs.firstIndex(where: { leaving.contains($0.id) }) {
@@ -1832,7 +1854,7 @@ final class WindowModel {
         }
         let leaving = Set(members.map(\.id))
         if let selectedTabID, leaving.contains(selectedTabID) {
-            let popped = archivedOut == nil ? nil : tabs.count - 1
+            let popped = archivedOut == nil ? nil : normalEnd
             if let next = shownNeighbor(outside: leaving) ?? popped { selectTab(at: next) } else { openTab(nil) }
         }
         while let index = tabs.firstIndex(where: { leaving.contains($0.id) }) {
@@ -1943,11 +1965,10 @@ final class WindowModel {
     }
 
     private func applyRepoKeys(_ keys: [(Tab.ID, URL, String?)]) {
-        // A tab closed or pointed elsewhere (Locate) meanwhile keeps what it has. The popped-out archived tab never
-        // joins a box.
+        // A tab closed or pointed elsewhere (Locate) meanwhile keeps what it has.
         for (id, url, key) in keys {
             guard let index = tabs.firstIndex(where: { $0.id == id }), tabs[index].repoURL == url,
-                  !tabs[index].archived, tabs[index].repoKey != key
+                  tabs[index].repoKey != key
             else { continue }
             tabs[index].repoKey = key
         }
@@ -1955,8 +1976,8 @@ final class WindowModel {
     }
 
     /// Puts the tabs in order (`TabArrangement.normalized`): each repo's tabs in a box after its first tab, each
-    /// manual group's boxes and tabs after its first one, pinned tabs first and out of every group, the popped-out
-    /// archived tab last. Drops the groups left with no tab. The selection stays.
+    /// manual group's boxes and tabs after its first one, pinned tabs first and out of every group, the archive's
+    /// tabs (the popped-out archived tab, then the other tabs of its repo) last. Drops the groups left with no tab. The selection stays.
     private func normalize() {
         apply(TabArrangement.normalized(arrangementEntries))
     }

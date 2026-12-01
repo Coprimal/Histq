@@ -4,6 +4,9 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 
 ## [Unreleased]
 
+### Fixed
+- A worktree opened while an archived tab of its repository is popped out joins it beside the archive button, in one worktree box; popping an archived tab out also brings the other open tabs of its repository there (pinned or grouped ones too), and they turn back into normal tabs when it leaves.
+
 ## [0.8.1] - 2026-11-30
 
 ### Added

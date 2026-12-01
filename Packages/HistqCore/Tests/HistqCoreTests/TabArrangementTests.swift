@@ -75,7 +75,7 @@ struct TabArrangementTests {
         let x = Entry(id: UUID(), repo: "s", group: g)
         let y = Entry(id: UUID(), repo: "s", group: g)
         let q = Entry(id: UUID())
-        let z = Entry(id: UUID(), repo: "r", archived: true)
+        let z = Entry(id: UUID(), repo: "t", archived: true)
         let tabs = TabArrangement.normalized([p, w1, w2, a, x, y, q, z]).tabs
         for target in [g, nil] as [UUID?] {
             let places = TabArrangement.destinations(for: .box("r"), targetGroup: target, in: tabs)
@@ -90,5 +90,29 @@ struct TabArrangementTests {
                 #expect(ids.last == z.id)
             }
         }
+    }
+
+    @Test("Every tab of the archived tab's repo joins it in the archive, in one box, ungrouped and unpinned")
+    func archivePullsInItsRepo() {
+        let g = UUID()
+        let p = Entry(id: UUID(), repo: "r", pinned: true)
+        let a = Entry(id: UUID(), group: g)
+        let w = Entry(id: UUID(), repo: "r", group: g)
+        let q = Entry(id: UUID(), repo: "s")
+        let z = Entry(id: UUID(), repo: "r", archived: true)
+        let result = TabArrangement.normalized([p, a, w, q, z])
+        #expect(result.tabs.map(\.id) == [a.id, q.id, z.id, p.id, w.id])
+        #expect(result.tabs.suffix(3).allSatisfy { !$0.pinned && $0.group == nil })
+        #expect(TabArrangement.segments(result.tabs) == [.group(g, [.tab(a.id)]), .tab(q.id),
+                                                         .box("r", [z.id, p.id, w.id])])
+        #expect(TabArrangement.archiveIDs(result.tabs) == [z.id, p.id, w.id])
+        // The archive's tabs never move, and nothing drops among them.
+        #expect(TabArrangement.destinations(for: .tab(w.id), targetGroup: nil, in: result.tabs).isEmpty)
+        #expect(TabArrangement.destinations(for: .box("r"), targetGroup: nil, in: result.tabs).isEmpty)
+        #expect(TabArrangement.destinations(for: .tab(q.id), targetGroup: nil, in: result.tabs).allSatisfy { $0 <= 2 })
+        // A tab of that repo opened later (added before the archive) joins it last.
+        let n = Entry(id: UUID(), repo: "r")
+        let opened = TabArrangement.normalized(Array(result.tabs.prefix(2)) + [n] + result.tabs.suffix(3))
+        #expect(opened.tabs.suffix(4).map(\.id) == [z.id, p.id, w.id, n.id])
     }
 }
