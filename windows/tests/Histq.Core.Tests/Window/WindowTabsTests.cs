@@ -118,6 +118,53 @@ public sealed class WindowTabsTests
         Assert.True(model.ArchivedTabs[0].Archived);
     }
 
+    // Key contract: whether a reopen or an open pops an archive entry out (which stows the popped-out tab, so its unsaved
+    // editor text is asked about first).
+    [Fact]
+    public void ReopensArchivedForALoneClosedTabWhoseRepoIsArchived()
+    {
+        var model = Open("/r/a", "/r/b");
+        model.CloseTab(Id(model, "/r/b"));
+        model.OpenTab("/r/b");
+        model.ArchiveTab(Id(model, "/r/b"));
+
+        Assert.True(model.CanReopenClosedTab);
+        Assert.True(model.ReopensArchived);
+    }
+
+    [Fact]
+    public void ReopensArchivedIsFalseForABatch()
+    {
+        var model = Open("/r/a", "/r/b", "/r/c");
+        var group = model.CreateGroup([Id(model, "/r/b"), Id(model, "/r/c")])!.Value;
+        model.DeleteGroup(group);
+        model.OpenTab("/r/b");
+        model.OpenTab("/r/c");
+        model.ArchiveTab(Id(model, "/r/b"));
+        model.ArchiveTab(Id(model, "/r/c"));
+
+        // Both members are in the archive and not open: only the batch keeps it false.
+        Assert.True(model.CanReopenClosedTab);
+        Assert.True(model.OpensArchived("/r/b"));
+        Assert.True(model.OpensArchived("/r/c"));
+        Assert.False(model.ReopensArchived);
+    }
+
+    [Fact]
+    public void OpensArchivedOnlyWhenNoOpenTabHasThePath()
+    {
+        var model = Open("/r/a", "/r/b");
+        model.ArchiveTab(Id(model, "/r/b"));
+
+        Assert.True(model.OpensArchived("/r/b"));
+        Assert.False(model.OpensArchived("/r/a"));
+        Assert.False(model.OpensArchived(""));
+
+        // Popped out, the tab has the path: opening it again pops nothing out.
+        model.OpenArchived(0);
+        Assert.False(model.OpensArchived("/r/b"));
+    }
+
     [Fact]
     public void ReopenWithDeferredFolderCheckComesBackAtOnceThenTakesTheCheck()
     {

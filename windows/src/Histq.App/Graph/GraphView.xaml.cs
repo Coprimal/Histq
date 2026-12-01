@@ -27,17 +27,54 @@ internal enum GraphItemKind
 internal readonly record struct GraphItem(GraphItemKind Kind, string Id);
 
 /// <summary>
-/// Which rows the graph search dims while its query has matches (GraphDimming in App/Graph/GraphSearchBar.swift at
-/// 6fa6d40): the commits that do not match, the stashes that do not match, and the WIP and worktree rows; only for the
-/// snapshot of <paramref name="Generation"/> and the commits the search saw.
+/// Which rows the graph search (or the author filter) dims while it has matches (GraphDimming in
+/// App/Graph/GraphSearchBar.swift at 6fa6d40): the commits that do not match, the stashes that do not match, and the WIP
+/// and worktree rows; only for the snapshot of <paramref name="Generation"/> and the commits the search saw.
 /// </summary>
 /// <param name="Matched"><c>Matched[i]</c>: <c>Commits[i]</c> matches.</param>
 /// <param name="MatchedStashes">The matching stashes, by hash.</param>
-internal sealed record GraphDimming(int Generation, long RowCount, bool[] Matched, IReadOnlySet<string> MatchedStashes);
+internal sealed record GraphDimming(int Generation, long RowCount, bool[] Matched, IReadOnlySet<string> MatchedStashes)
+{
+    /// <summary>
+    /// The search's and the author filter's dimming as one (GraphDimming.merged at 52c12c9), for
+    /// <paramref name="snapshot"/>: a side counts only when it was made for that snapshot. With one such side, that side;
+    /// with both, a row is matched by both: <c>Matched</c> is their AND (a commit past a side's bitmap is one that side
+    /// has not seen yet, matched there) and <c>MatchedStashes</c> their intersection.
+    /// </summary>
+    public static GraphDimming? Merged(GraphDimming? search, GraphDimming? author, RepoSnapshot? snapshot)
+    {
+        bool searchFits = Fits(search, snapshot);
+        bool authorFits = Fits(author, snapshot);
+        if (!searchFits || !authorFits)
+            return authorFits ? author : search ?? author;
+        bool[] searched = search!.Matched;
+        bool[] authored = author!.Matched;
+        var matched = new bool[Math.Max(searched.Length, authored.Length)];
+        for (int i = 0; i < matched.Length; i++)
+            matched[i] = (i >= searched.Length || searched[i]) && (i >= authored.Length || authored[i]);
+        IReadOnlySet<string> stashes = search.MatchedStashes.Where(author.MatchedStashes.Contains)
+            .ToHashSet(StringComparer.Ordinal);
+        return search with { Matched = matched, MatchedStashes = stashes };
+    }
+
+    private static bool Fits(GraphDimming? dimming, RepoSnapshot? snapshot) =>
+        dimming is not null && snapshot is not null && dimming.Generation == snapshot.Generation
+        && dimming.RowCount == snapshot.RowCount;
+}
 
 /// <summary>Which worktrees reach each commit (<see cref="WorktreeReach.Masks"/>, by commit index) and this worktree's
 /// bit: a commit only other worktrees reach is faded with its lines.</summary>
 internal sealed record WorktreeFade(ulong[] Masks, ulong Head);
+
+/// <summary>The commits HEAD (<paramref name="Head"/>) reaches in the log of load <paramref name="LogGeneration"/>
+/// (HeadReachMap in App/Repo/RepoSession.swift at 52c12c9): a Shift press on the checked-out branch keeps them.</summary>
+internal sealed record HeadReachMap(HeadReach Reach, string? Head, int LogGeneration)
+{
+    /// <summary>It was computed for <paramref name="snapshot"/>'s log and <paramref name="head"/>.</summary>
+    public bool IsFor(RepoSnapshot snapshot, string? head) =>
+        LogGeneration == snapshot.Generation && Reach.Count == snapshot.Commits.Count
+        && string.Equals(Head, head, StringComparison.Ordinal);
+}
 
 /// <summary>What a <see cref="GraphView"/> shows: a log snapshot, the repo's worktrees (another worktree's WIP row
 /// shows its name and change counts), with graphFadeOtherWorktrees on which commits fade, and the commits' badges by
@@ -63,15 +100,22 @@ internal sealed record GraphData(
 /// <para>
 /// A new snapshot keeps the selected item (wip, stash, commit, worktree) selected wherever its row moved, and the top
 /// rows on screen where they were (a new WIP row shows when the list was at its top). A right click on a row (or the
-/// menu key on the selected one) asks for its menu (<see cref="RowMenuRequested"/>, <see cref="GraphMenus"/>); while
-/// branches are left out a chip at the bottom-right corner says how many and shows them all
-/// (<see cref="ShowVisibility"/>). The selected commit's branches have their badges lit. The row density and the
-/// authors' emojis follow <see cref="WindowManager.GraphLookChanged"/> live; a row's UI Automation name ends with its
-/// author's emoji when its avatar shows one. Several rows can be selected (Ctrl and Shift presses on the canvas):
+/// menu key on the selected one) asks for its menu (<see cref="RowMenuRequested"/>, <see cref="GraphMenus"/>; on a
+/// badge, with that badge: its ref's menu), a double-click on a badge asks to activate it
+/// (<see cref="BadgeActivated"/>); under
+/// the rows the footer (<see cref="GraphFooter"/>) holds the author picker (<see cref="Authors"/>: the other authors'
+/// rows dim, the branches without the author's commits fade, merged with the search's dimming) and, while branches are
+/// left out, a chip that says how many and shows them all (<see cref="ShowVisibility"/>). Resting the pointer on a
+/// lane line for 150 ms arms it (drawn bold); a click on it focuses it, fading every row, line and badge off it, and a
+/// second click or Esc brings them back (<see cref="ClearLineFocus"/>). The selected commit's branches have their badges
+/// lit. The row density and the authors' emojis follow
+/// <see cref="WindowManager.GraphLookChanged"/> live; a row's UI Automation name ends with its author's emoji when its
+/// avatar shows one. Several rows can be selected (Ctrl and Shift presses on the canvas):
 /// <see cref="SelectedItems"/> holds them in graph order, another worktree's row left out among several (it is a
-/// selection alone, as on the Mac), and they stay selected across loads. Not ported yet: the Shift press that keeps to
-/// the checked-out branch's commits (headRange), the lit worktree following the selection (this worktree's always is), the Open Worktree pill, the text size,
-/// and the scroll position of a tab whose layout was unmounted (a kept layout keeps its own).
+/// selection alone, as on the Mac), and they stay selected across loads. A Shift press on the checked-out branch keeps
+/// only its rows (<see cref="HeadRange"/>, with the session's <see cref="HeadReach"/>). Not ported yet: the lit
+/// worktree following the selection (this worktree's always is), the Open Worktree pill, the text size, and the scroll
+/// position of a tab whose layout was unmounted (a kept layout keeps its own).
 /// </para>
 /// </summary>
 public sealed partial class GraphView : UserControl
@@ -94,7 +138,13 @@ public sealed partial class GraphView : UserControl
     /// <summary>The selected rows' items in graph order while several are (another worktree's row left out); empty for
     /// one or none (<see cref="_selected"/>).</summary>
     private List<GraphItem> _items = [];
+
+    /// <summary>The search's dimming (<see cref="SetDimming"/>); the shown one is merged with the author filter's.</summary>
     private GraphDimming? _dimming;
+    private readonly GraphAuthorFilter _authors;
+
+    /// <summary>The branches left out (<see cref="ShowVisibility"/>): the footer shows while any is.</summary>
+    private (int Hidden, bool Solo) _leftOut;
 
     /// <summary>The commits and refs whose branch claims are being computed, and that run's cancellation.</summary>
     private (IReadOnlyList<Commit> Commits, Refs Refs)? _claimsKey;
@@ -105,6 +155,25 @@ public sealed partial class GraphView : UserControl
         GraphColumnLayout Layout)? _drag;
 
     private bool _released;
+
+    /// <summary>The armed and the focused line (<see cref="LineFocus"/>), read by every source.</summary>
+    private readonly LineFocus _lines = new();
+
+    /// <summary>The hashes of the commits the armed and the focused line were armed from: a new log finds them
+    /// again.</summary>
+    private string? _armedAnchor;
+    private string? _focusedAnchor;
+
+    /// <summary>The line owner under the pointer whose dwell runs (or whose line is armed), -1 for none; moving along
+    /// the line hands the dwell on (<see cref="IsLineStep"/>).</summary>
+    private int _pendingLineOwner = -1;
+
+    /// <summary>The 150 ms dwell before the pending line arms; made once.</summary>
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _lineDwell;
+
+    /// <summary>The pointer is on a node of the pending or the armed line (the last hover): no pointing hand
+    /// there.</summary>
+    private bool _isOnLineNode;
 
     /// <param name="name">The rows' name in UI Automation (the list of rows).</param>
     internal GraphView(WindowManager manager, string name)
@@ -135,7 +204,15 @@ public sealed partial class GraphView : UserControl
         Rows.RowSelected += OnRowSelected;
         Rows.RowsSelected += OnRowsSelected;
         Rows.RowContextRequested += OnRowContextRequested;
+        Rows.BadgeDoubleTapped += OnBadgeDoubleTapped;
         Rows.ContextRequested += OnRowsContextRequested;
+        Rows.LineHovered += HoverLine;
+        Rows.LinePressed = ToggleLineFocus;
+        Rows.ShiftPressed = HeadRange;
+        _lineDwell = DispatcherQueue.CreateTimer();
+        _lineDwell.Interval = TimeSpan.FromMilliseconds(150);
+        _lineDwell.IsRepeating = false;
+        _lineDwell.Tick += OnLineDwellTick;
         SizeChanged += (_, e) =>
         {
             if (e.NewSize.Width != e.PreviousSize.Width)
@@ -143,14 +220,36 @@ public sealed partial class GraphView : UserControl
         };
         _manager.GraphColumnsChanged += OnGraphColumnsChanged;
         _manager.GraphLookChanged += OnGraphLookChanged;
+        _authors = new GraphAuthorFilter(DispatcherQueue);
+        Footer.Attach(_authors);
+        _authors.Changed += UpdateFooter;
+        _authors.DimmingChanged += ApplyDimming;
     }
 
     /// <summary>A row's menu is asked for (a right click, which selected it; the menu key or Shift+F10 on the selected
-    /// one): its item and where in <see cref="Canvas"/> the menu opens (null: at the row). UI thread.</summary>
-    internal event Action<GraphItem, Windows.Foundation.Point?>? RowMenuRequested;
+    /// one): its item, where in <see cref="Canvas"/> the menu opens (null: at the row) and the badge right-clicked
+    /// (null: the row's own menu). UI thread.</summary>
+    internal event Action<GraphItem, Windows.Foundation.Point?, RefBadge?>? RowMenuRequested;
+
+    /// <summary>A badge was double-clicked: its row's item and the badge (the first click selected the row). UI
+    /// thread.</summary>
+    internal event Action<GraphItem, RefBadge>? BadgeActivated;
 
     /// <summary>The visibility chip's Show All was clicked. UI thread.</summary>
     internal event Action? ShowAllRequested;
+
+    /// <summary>The footer showed or hid (<see cref="FooterHeight"/>). UI thread.</summary>
+    internal event Action? FooterChanged;
+
+    /// <summary>The commits HEAD reaches in the shown log (the tab session's <see cref="HeadReachMap"/>), read at a Shift
+    /// press; null, or a map for another log or HEAD, while it is computed.</summary>
+    internal Func<HeadReachMap?>? HeadReach { get; set; }
+
+    /// <summary>The graph's author filter (Filter by This Author, the footer's picker).</summary>
+    internal GraphAuthorFilter Authors => _authors;
+
+    /// <summary>What the footer takes of the graph's bottom: its fixed height while shown, else 0.</summary>
+    internal double FooterHeight => Footer.Visibility == Visibility.Visible ? GraphFooter.FooterHeight : 0;
 
     /// <summary>The user selected a row or changed a selection of several (<see cref="SelectedItems"/>), or the
     /// selected rows changed in new data: the selected item (of several, the last one pressed), null for none. UI
@@ -196,11 +295,12 @@ public sealed partial class GraphView : UserControl
     }
 
     /// <summary>
-    /// The chip at the bottom-right corner while branches are left out (GraphVisibilityChip): "2 hidden · Show All",
-    /// "Solo · Show All" or both; hidden for none. Its UI Automation name is its text.
+    /// The footer's chip while branches are left out (GraphVisibilityChip): "2 hidden · Show All", "Solo · Show All" or
+    /// both; hidden for none. Its UI Automation name is its text.
     /// </summary>
     internal void ShowVisibility(int hidden, bool solo)
     {
+        _leftOut = (hidden, solo);
         string summary = string.Join(" · ", new[]
         {
             hidden > 0 ? hidden.ToString(System.Globalization.CultureInfo.InvariantCulture) + " hidden" : null,
@@ -215,23 +315,33 @@ public sealed partial class GraphView : UserControl
 
         if (VisibilityChip.Visibility != shown)
             VisibilityChip.Visibility = shown;
+        UpdateFooter();
     }
 
-    /// <summary>What covers the graph's bottom (the open search bar, its margin included; 0 for none): the chip sits 8
-    /// epx above it. Outside a layout pass; only a real change moves the chip.</summary>
-    internal void SetBottomInset(double inset)
+    /// <summary>The footer shows while it has something to show (<see cref="GraphFooter.IsShown"/>).</summary>
+    private void UpdateFooter()
     {
-        var margin = new Thickness(0, 0, 16, 8 + Math.Max(0, inset));
-        if (VisibilityChip.Margin != margin)
-            VisibilityChip.Margin = margin;
+        Visibility shown = GraphFooter.IsShown(_leftOut.Hidden, _leftOut.Solo, _authors)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        if (Footer.Visibility == shown)
+            return;
+        Footer.Visibility = shown;
+        FooterChanged?.Invoke();
     }
 
     private void OnVisibilityChipClick(object sender, RoutedEventArgs e) => ShowAllRequested?.Invoke();
 
-    private void OnRowContextRequested(long row, Windows.Foundation.Point position)
+    private void OnRowContextRequested(long row, Windows.Foundation.Point position, RefBadge? badge)
     {
         if (ItemAt(row) is { } item)
-            RowMenuRequested?.Invoke(item, position);
+            RowMenuRequested?.Invoke(item, position, badge);
+    }
+
+    private void OnBadgeDoubleTapped(long row, RefBadge badge)
+    {
+        if (ItemAt(row) is { } item)
+            BadgeActivated?.Invoke(item, badge);
     }
 
     /// <summary>The menu key or Shift+F10 (no pointer position): the selected row's menu (of several, the last one
@@ -245,7 +355,7 @@ public sealed partial class GraphView : UserControl
         if (_selected is not { } item)
             return;
         Rows.ScrollIntoView(RowOf(item));
-        RowMenuRequested?.Invoke(item, null);
+        RowMenuRequested?.Invoke(item, null, null);
     }
 
     /// <summary>The row density or an author's emoji changed (<see cref="WindowManager.GraphLook"/>): the rows take the
@@ -269,13 +379,19 @@ public sealed partial class GraphView : UserControl
     internal void SetDimming(GraphDimming? dimming)
     {
         _dimming = dimming;
-        if (_source is not null)
-        {
-            _source.Dimming = dimming;
-            if (dimming is not null)
-                EnsureClaims();
-            Rows.Redraw();
-        }
+        ApplyDimming();
+    }
+
+    /// <summary>The shown source takes the search's and the author filter's dimming merged
+    /// (<see cref="GraphDimming.Merged"/>), and the rows are drawn again.</summary>
+    private void ApplyDimming()
+    {
+        if (_released || _source is not { } source)
+            return;
+        source.Dimming = GraphDimming.Merged(_dimming, _authors.Dimming, source.Data.Snapshot);
+        if (source.Dimming is not null)
+            EnsureClaims();
+        Rows.Redraw();
     }
 
     /// <summary>
@@ -417,9 +533,10 @@ public sealed partial class GraphView : UserControl
                 .ToArray();
         }
 
-        var source = new SnapshotSource(data, _dates, commit => Rows.Avatars?.EmojiOf(commit.AuthorEmail, commit.AuthorName))
+        var source = new SnapshotSource(
+            data, _dates, commit => Rows.Avatars?.EmojiOf(commit.AuthorEmail, commit.AuthorName), _lines)
         {
-            Dimming = _dimming,
+            Dimming = GraphDimming.Merged(_dimming, _authors.Dimming, data.Snapshot),
         };
         // Data with the same commits and refs (a new status or new worktrees, say) keeps their claims.
         if (old?.Claims is { } claims && ReferenceEquals(old.Data.Snapshot.Commits, data.Snapshot.Commits)
@@ -429,7 +546,10 @@ public sealed partial class GraphView : UserControl
         }
 
         _source = source;
-        if (_dimming is not null)
+        LineLogChanged(old?.Data.Snapshot, data.Snapshot);
+        // The author filter marks the new snapshot (a later page of the same load keeps its marks meanwhile).
+        _authors.LogDidChange(data.Snapshot);
+        if (source.Dimming is not null)
             EnsureClaims();
         RepoSnapshot snapshot = data.Snapshot;
         // A load's first pages may need fewer lanes than the whole log: the column keeps the last log's until the load
@@ -509,8 +629,11 @@ public sealed partial class GraphView : UserControl
         if (_released)
             return;
         _released = true;
+        _lineDwell.Stop();
+        _lineDwell.Tick -= OnLineDwellTick;
         _manager.GraphColumnsChanged -= OnGraphColumnsChanged;
         _manager.GraphLookChanged -= OnGraphLookChanged;
+        _authors.Release();
         StopClaims();
         _source = null;
         Rows.Release();
@@ -524,6 +647,71 @@ public sealed partial class GraphView : UserControl
         _selected = row >= 0 ? _source?.ItemAt(row) : null;
         UpdateLitBranches();
         SelectionChanged?.Invoke(_selected);
+    }
+
+    /// <summary>
+    /// A Shift press (without Ctrl) on <paramref name="row"/>, before it selects (headRange in App/Graph/GraphView.swift
+    /// at 52c12c9): on the checked-out branch (a commit HEAD reaches, or the WIP row), and when the rows selected before
+    /// it are that branch's too, the range keeps only that branch's rows; the commits of other branches between, by
+    /// date, and the other synthetic rows are left out. Else null: the whole range. The commits come from HEAD's reach
+    /// (<see cref="HeadReach"/>); until it is ready for this log and HEAD, from a walk down to the lowest commit of the
+    /// range.
+    /// </summary>
+    private Predicate<long>? HeadRange(long row)
+    {
+        if (_source is not { } source || source.Data.Refs?.Head.Commit is not { } head)
+            return null;
+        RepoSnapshot snapshot = source.Data.Snapshot;
+        if (!snapshot.CommitIndex.TryGetValue(head, out int headIndex))
+            return null;
+        // The lowest commit of the range and the selection bounds the walk: commits are in log order, children first.
+        long bottom = Math.Max(Math.Max(row, Rows.AnchorRow), Rows.SelectedRow);
+        foreach (long selected in Rows.SelectedRows)
+            bottom = Math.Max(bottom, selected);
+        int lowest = headIndex;
+        for (long r = bottom; r >= 0; r--)
+        {
+            if (snapshot.EntryAt(r) is { CommitIndex: >= 0 } entry)
+            {
+                lowest = Math.Max(entry.CommitIndex, headIndex);
+                break;
+            }
+        }
+
+        Func<int, bool> reached;
+        if (HeadReach?.Invoke() is { } map && map.IsFor(snapshot, head))
+        {
+            reached = map.Reach.Contains;
+        }
+        else
+        {
+            var walk = new bool[lowest - headIndex + 1];
+            walk[0] = true;
+            for (int index = headIndex; index <= lowest; index++)
+            {
+                if (!walk[index - headIndex])
+                    continue;
+                foreach (string parent in snapshot.Commits[index].Parents)
+                {
+                    if (snapshot.CommitIndex.TryGetValue(parent, out int at) && at > index && at <= lowest)
+                        walk[at - headIndex] = true;
+                }
+            }
+
+            reached = index => walk[index - headIndex];
+        }
+
+        bool IsOnHead(long r) => snapshot.EntryAt(r) switch
+        {
+            { CommitIndex: >= 0 and var index } => index >= headIndex && index <= lowest && reached(index),
+            { Synthetic.Kind: GraphSyntheticRowKind.Wip } => true,
+            _ => false,
+        };
+
+        bool before = Rows.SelectedRows.Count > 0
+            ? Rows.SelectedRows.All(IsOnHead)
+            : Rows.SelectedRow < 0 || IsOnHead(Rows.SelectedRow);
+        return IsOnHead(row) && before ? IsOnHead : null;
     }
 
     /// <summary>A Ctrl or Shift press changed a selection of several rows: their items in graph order, another
@@ -564,6 +752,200 @@ public sealed partial class GraphView : UserControl
 
         UpdateLitBranches();
         SelectionChanged?.Invoke(_selected);
+    }
+
+    // Line focus (GraphView.swift at 52c12c9)
+
+    /// <summary>
+    /// The pointer is on <paramref name="hit"/> (<see cref="GraphLineHit.None"/>: it left, pressed, dragged or
+    /// scrolled): the line under it arms after 150 ms on it (<see cref="LaneLine"/>), bold and clickable. Moving along
+    /// the same line keeps the dwell running (it passes from one commit's segments to the next one's,
+    /// <see cref="IsLineStep"/>), and so does crossing one of the line's own nodes, where the armed line stays armed but
+    /// a press selects the row (no pointing hand). Another line or off the lines disarms it and starts over. Allocates
+    /// nothing.
+    /// </summary>
+    private void HoverLine(GraphLineHit hit)
+    {
+        int line = hit.Line, node = hit.Node, pending = _pendingLineOwner;
+        HashSet<int>? armed = _lines.Armed;
+        _isOnLineNode = false;
+        // Off the lines with nothing pending nor armed (most moves and every scroll step): nothing to stop.
+        if (line < 0 && node < 0 && pending < 0 && armed is null)
+        {
+            Rows.ShowsLineHand = false;
+            return;
+        }
+
+        if (line >= 0 && armed?.Contains(line) == true)
+        {
+            Rows.ShowsLineHand = true;
+            return;
+        }
+
+        if (line >= 0 && (line == pending || (armed is null && pending >= 0 && IsLineStep(pending, line))))
+        {
+            _pendingLineOwner = line;
+            Rows.ShowsLineHand = false;
+            return;
+        }
+
+        if (node >= 0 && (armed?.Contains(node) == true
+                          || (pending >= 0 && (pending == node || IsLineStep(pending, node)))))
+        {
+            _isOnLineNode = true;
+            Rows.ShowsLineHand = false;
+            return;
+        }
+
+        _lineDwell.Stop();
+        _pendingLineOwner = line;
+        Rows.ShowsLineHand = false;
+        DisarmLine();
+        if (line >= 0)
+            _lineDwell.Start();
+    }
+
+    private void OnLineDwellTick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args) => ArmLine();
+
+    /// <summary>The dwell on the pending owner's line ended: its line arms (computed here, once), with the pointing hand
+    /// unless the pointer is on one of its nodes.</summary>
+    private void ArmLine()
+    {
+        int owner = _pendingLineOwner;
+        if (_released || owner < 0 || _source is not { } source || owner >= source.Data.Snapshot.Commits.Count)
+            return;
+        RepoSnapshot snapshot = source.Data.Snapshot;
+        HashSet<int> line = LaneLine.Commits(owner, snapshot.Commits, snapshot.Rows, snapshot.CommitIndex);
+        if (line.Count == 0)
+            return;
+        _lines.Armed = line;
+        _armedAnchor = snapshot.Commits[owner].Hash;
+        Rows.ShowsLineHand = !_isOnLineNode;
+        Rows.Redraw();
+    }
+
+    /// <summary><paramref name="a"/> and <paramref name="b"/> are next to each other on one line: one is the other's
+    /// first parent, in the same lane. O(1).</summary>
+    private bool IsLineStep(int a, int b)
+    {
+        if (_source is not { } source)
+            return false;
+        RepoSnapshot snapshot = source.Data.Snapshot;
+        IReadOnlyList<Commit> commits = snapshot.Commits;
+        if (snapshot.Rows.Count != commits.Count || a < 0 || b < 0 || a >= commits.Count || b >= commits.Count
+            || snapshot.Rows[a].Lane != snapshot.Rows[b].Lane)
+        {
+            return false;
+        }
+
+        return (commits[a].Parents is [var first, ..] && first == commits[b].Hash)
+            || (commits[b].Parents is [var other, ..] && other == commits[a].Hash);
+    }
+
+    /// <summary>Drops the armed line, if any, and its pointing hand.</summary>
+    private void DisarmLine()
+    {
+        if (_lines.Armed is null)
+            return;
+        _lines.Armed = null;
+        _armedAnchor = null;
+        Rows.ShowsLineHand = false;
+        Rows.Redraw();
+    }
+
+    /// <summary>A left press on <paramref name="hit"/>: on the armed line it focuses it, or brings the rest back when
+    /// it is the focused line, in the press's frame and without I/O. False when the press is not on the armed
+    /// line.</summary>
+    private bool ToggleLineFocus(GraphLineHit hit)
+    {
+        if (_lines.Armed is not { } armed || _armedAnchor is not { } anchor || hit.Line < 0 || !armed.Contains(hit.Line))
+            return false;
+        if (_lines.Focused?.Contains(hit.Line) == true)
+        {
+            _lines.Focused = null;
+            _focusedAnchor = null;
+        }
+        else
+        {
+            _lines.Focused = armed;
+            _focusedAnchor = anchor;
+        }
+
+        Rows.Redraw();
+        return true;
+    }
+
+    /// <summary>Esc in the graph with no search bar open: the focused line goes and every row shows again. False when
+    /// no line is focused.</summary>
+    internal bool ClearLineFocus()
+    {
+        if (_released || _lines.Focused is null)
+            return false;
+        _lines.Focused = null;
+        _focusedAnchor = null;
+        Rows.Redraw();
+        return true;
+    }
+
+    /// <summary>
+    /// A new log (<paramref name="snapshot"/> after <paramref name="old"/>): the focused line is found again from its
+    /// anchor commit, or goes when that commit is gone. A reload (a new load or layout) also drops the armed line and its
+    /// dwell; a new page of the same load only appends commits, so the dwell's owner stays valid and the armed line is
+    /// found again from its anchor, as the focused one. The same commits and rows keep both.
+    /// </summary>
+    private void LineLogChanged(RepoSnapshot? old, RepoSnapshot snapshot)
+    {
+        bool reload = old is null || snapshot.Generation != old.Generation
+            || snapshot.SyntheticRows.Count != old.SyntheticRows.Count || snapshot.Commits.Count < old.Commits.Count
+            || snapshot.Hung.Count < old.Hung.Count;
+        if (!reload && ReferenceEquals(old!.Commits, snapshot.Commits) && ReferenceEquals(old.Rows, snapshot.Rows))
+            return;
+        if (reload)
+        {
+            _lineDwell.Stop();
+            _pendingLineOwner = -1;
+            DisarmLine();
+        }
+        else if (_armedAnchor is { } armedAnchor)
+        {
+            if (LineThrough(armedAnchor) is { } line)
+                _lines.Armed = line;
+            else
+                DisarmLine();
+        }
+
+        if (_focusedAnchor is { } anchor)
+        {
+            _lines.Focused = LineThrough(anchor);
+            if (_lines.Focused is null)
+                _focusedAnchor = null;
+        }
+    }
+
+    /// <summary>The line through the commit <paramref name="anchor"/> in the shown log (<see cref="LaneLine"/>); null
+    /// when that commit is not in it.</summary>
+    private HashSet<int>? LineThrough(string anchor)
+    {
+        if (_source is not { } source)
+            return null;
+        RepoSnapshot snapshot = source.Data.Snapshot;
+        if (!snapshot.CommitIndex.TryGetValue(anchor, out int index) || index < 0 || index >= snapshot.Commits.Count
+            || snapshot.Commits[index].Hash != anchor)
+        {
+            return null;
+        }
+
+        HashSet<int> line = LaneLine.Commits(index, snapshot.Commits, snapshot.Rows, snapshot.CommitIndex);
+        return line.Count == 0 ? null : line;
+    }
+
+    /// <summary>The armed line (under the pointer after the dwell: drawn bold, a click focuses it) and the focused line
+    /// (every other row, line and badge fades), by their commits' indices (<see cref="LaneLine"/>); null for none.
+    /// Shared by every <see cref="SnapshotSource"/>, which draw them.</summary>
+    private sealed class LineFocus
+    {
+        public HashSet<int>? Armed;
+        public HashSet<int>? Focused;
     }
 
     // Columns
@@ -741,18 +1123,21 @@ public sealed partial class GraphView : UserControl
         private readonly WorktreeChanges? _wipChanges;
         private readonly Dictionary<long, GraphRowText> _texts = [];
         private readonly Func<Commit, string?> _emojiOf;
+        private readonly LineFocus _lines;
         private Dictionary<string, Stash>? _stashes;
         private GraphDimming? _dimming;
         private BranchClaims? _claims;
 
-        /// <summary>The branches (<see cref="BranchClaims"/>) with a commit the search matches; null while nothing fades
+        /// <summary>The branches (<see cref="BranchClaims"/>) with a commit the dimming matches; null while nothing fades
         /// with its branch (no dimming of this snapshot, or no claims of its commits).</summary>
         private bool[]? _lit;
 
         /// <param name="emojiOf">The emoji a commit's avatar shows now; null for none.</param>
-        public SnapshotSource(GraphData data, GraphDateFormatter dates, Func<Commit, string?> emojiOf)
+        /// <param name="lines">The graph's armed and focused line.</param>
+        public SnapshotSource(GraphData data, GraphDateFormatter dates, Func<Commit, string?> emojiOf, LineFocus lines)
         {
             _emojiOf = emojiOf;
+            _lines = lines;
             Data = data;
             _data = data;
             _snapshot = data.Snapshot;
@@ -762,7 +1147,7 @@ public sealed partial class GraphView : UserControl
 
         public GraphData Data { get; }
 
-        /// <summary>The search's dimming; applies only to the snapshot it was made for.</summary>
+        /// <summary>The search's and the author filter's dimming; applies only to the snapshot it was made for.</summary>
         public GraphDimming? Dimming
         {
             get => _dimming;
@@ -841,18 +1226,29 @@ public sealed partial class GraphView : UserControl
 
         /// <summary>Another worktree's WIP row always; a commit only another worktree reaches, with the fading on; a
         /// commit the search fades with its branch (<see cref="IsSearchFaded"/>), and a WIP or stash row it dims while
-        /// branches fade.</summary>
+        /// branches fade; while a line is focused, every row off it (any WIP, stash or other worktree's row).</summary>
         public override bool IsFaded(long row) => _snapshot.EntryAt(row) switch
         {
             { Synthetic.Kind: GraphSyntheticRowKind.WorktreeWip } => true,
-            { Synthetic: not null } => _lit is not null && IsDimmed(row),
+            { Synthetic: not null } => _lines.Focused is not null || (_lit is not null && IsDimmed(row)),
             { Synthetic: null, CommitIndex: var index } => IsSegmentFaded(index),
             _ => false,
         };
 
-        /// <summary>The lines of a commit only another worktree reaches (with the fading on), or of one the search fades
-        /// with its branch.</summary>
-        public override bool IsSegmentFaded(int owner) => IsWorktreeFaded(owner) || IsSearchFaded(owner);
+        /// <summary>The lines of a commit only another worktree reaches (with the fading on), of one the search fades
+        /// with its branch, or of one off the focused line; a synthetic row's line (below 0) while a line is
+        /// focused.</summary>
+        public override bool IsSegmentFaded(int owner) =>
+            owner < 0
+                ? _lines.Focused is not null
+                : IsWorktreeFaded(owner) || IsSearchFaded(owner)
+                  || (_lines.Focused is { } focused && !focused.Contains(owner));
+
+        public override bool IsSegmentBold(int owner) =>
+            owner >= 0 && (_lines.Armed?.Contains(owner) == true || _lines.Focused?.Contains(owner) == true);
+
+        public override int CommitIndexOf(long row) =>
+            _snapshot.EntryAt(row) is { Synthetic: null, CommitIndex: var index } ? index : -1;
 
         private bool IsWorktreeFaded(int owner)
         {

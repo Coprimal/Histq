@@ -49,21 +49,50 @@ internal sealed partial class WindowManager
     /// File › Close Workspace: closes <paramref name="window"/>'s workspace with all its windows. Its file is written
     /// one last time with every window (then never again), its layout is kept with <c>open</c> false (it stays closed at
     /// the next launch), and its windows close without capturing anything. When they are all the app's windows, a
-    /// Welcome window opens first: Close Workspace never quits.
+    /// Welcome window opens first: Close Workspace never quits. Each of its windows with unsaved editor text asks first,
+    /// one by one; a Cancel keeps the workspace open.
     /// </summary>
-    public void CloseWorkspace(MainWindow window)
+    public void CloseWorkspace(MainWindow window) => _ = CloseWorkspaceAsync(window);
+
+    private async Task CloseWorkspaceAsync(MainWindow window)
     {
-        if (_quitting || !_windows.Contains(window) || window.Workspace is not { IsClosing: false } workspace
-            || !_workspaces.Contains(workspace))
-            return;
-        List<MainWindow> members = WindowsOf(workspace);
-        FinishWorkspace(workspace);
-        if (_windows.TrueForAll(members.Contains))
-            Open(null, null, null);
-        foreach (MainWindow member in members)
-            member.Close();
-        _store.Schedule();
+        try
+        {
+            if (ClosableWorkspace(window) is not { } asked
+                || !await AskEveryWindowAsync(() => WindowsOf(asked))
+                || ClosableWorkspace(window) is not { } workspace || workspace != asked)
+                return;
+            List<MainWindow> members = WindowsOf(workspace);
+            // Before the workspace finishes: a throw here leaves it open and still saved.
+            if (_windows.TrueForAll(members.Contains))
+                Open(null, null, null);
+            FinishWorkspace(workspace);
+            // Each window in its own try: one that fails to close never keeps the others open.
+            foreach (MainWindow member in members)
+            {
+                try
+                {
+                    member.CloseConfirmed();
+                }
+                catch (Exception error)
+                {
+                    CrashLog.Recovered("Close Workspace (window kept)", error);
+                }
+            }
+
+            _store.Schedule();
+        }
+        catch (Exception error)
+        {
+            // Not awaited: an exception here would go unobserved.
+            CrashLog.Recovered("Close Workspace", error);
+        }
     }
+
+    /// <summary><paramref name="window"/>'s workspace while Close Workspace may close it; else null.</summary>
+    private WorkspaceDocument? ClosableWorkspace(MainWindow window) =>
+        !_quitting && _windows.Contains(window) && window.Workspace is { IsClosing: false } workspace
+        && _workspaces.Contains(workspace) ? workspace : null;
 
     /// <summary>
     /// The last close of <paramref name="workspace"/> (Close Workspace, its last window closed by hand): its layout is

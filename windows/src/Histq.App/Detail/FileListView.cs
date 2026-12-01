@@ -1,3 +1,4 @@
+using Histq.App.Graph;
 using Histq.App.Shell.Tabs;
 using Histq.App.Sidebar;
 using Histq.App.Theme;
@@ -54,7 +55,9 @@ internal sealed record FileRowAction(string Glyph, string Name, bool Busy, Actio
 /// <see cref="Show"/> is given sizes (a folder its total). <see cref="SetQuery"/> filters the rows (every word of the
 /// query in the path, <see cref="FileSearch"/>). A click on a file row selects it at once and raises
 /// <see cref="FileClicked"/>; a folder row is never selected. A row's menu (a right click, Shift+F10, the menu key):
-/// Copy Relative Path, Copy Full Path (with Windows' separators) and Reveal in Explorer; a folder's: Reveal in Explorer.
+/// Copy Relative Path, Copy Full Path (with Windows' separators) and Reveal in Explorer, after a tracked file's File
+/// History and Blame (none for a deleted file) when the list is given <see cref="HistoryRevision"/> (a stash's file adds
+/// Apply This File first, <see cref="StashHash"/>); a folder's: Reveal in Explorer.
 /// A WIP card gives its rows action buttons (<see cref="RowActions"/>, at the row's end) and menu entries before those
 /// (<see cref="RowMenu"/>), and lists new files in place (<see cref="Update"/>: the scroll position kept).
 /// <para>
@@ -121,6 +124,15 @@ internal sealed partial class FileListView : Grid
 
     /// <summary>A row's menu entries before the Copy and Reveal ones (a separator between); null for none.</summary>
     internal Func<FileListRow, TabContextMenu.MenuActions, IEnumerable<MenuFlyoutItemBase>>? RowMenu { get; set; }
+
+    /// <summary>The revision a file row's File History starts from and its Blame is at, asked when its menu opens (null:
+    /// HEAD's history and the working tree's blame, for a WIP file); unset, the rows have neither item.</summary>
+    internal Func<string?>? HistoryRevision { get; set; }
+
+    /// <summary>The stash whose files the list shows (its commit hash), asked when a menu opens; null (or unset) for any
+    /// other list. A stash's file rows have Apply This File before their File History and Blame
+    /// (<see cref="GraphMenus.StashFile"/>).</summary>
+    internal Func<string?>? StashHash { get; set; }
 
     /// <summary>Folders and their files (the tree), else one row per path.</summary>
     internal bool IsTree { get; private set; } = true;
@@ -416,10 +428,28 @@ internal sealed partial class FileListView : Grid
             items.Add(new MenuFlyoutSeparator());
         }
 
+        // A stash's file: Apply This File, then its history and blame (RepoMenus.stashFile at 52c12c9). Else a tracked
+        // file's history and blame: none for an untracked file or a submodule, no blame for a deleted file
+        // (RepoMenus.fileTools' callers).
+        if (row.File is { } stashed && StashHash?.Invoke() is { } stash && MenuHost() is { } stashHost)
+        {
+            items.AddRange(GraphMenus.StashFile(stashed, stash, stashHost, actions));
+            items.Add(new MenuFlyoutSeparator());
+        }
+        else if (row.File is { Kind: not FileChangeKind.Untracked, IsSubmodule: false } tracked
+            && HistoryRevision is { } revision && MenuHost() is { } host)
+        {
+            items.AddRange(GraphMenus.FileTools(
+                tracked.Path, revision(), blame: tracked.Kind != FileChangeKind.Deleted, host, actions));
+            items.Add(new MenuFlyoutSeparator());
+        }
+
         if (row.File is not null)
         {
             // Windows' separators: the path pastes into Explorer, a terminal or an editor as it is.
             string native = row.Path.Replace('/', System.IO.Path.DirectorySeparatorChar);
+            FileChange file = row.File;
+            items.Add(actions.Item("Copy File Name", () => CopyRequested?.Invoke(file.Name, "File Name")));
             items.Add(actions.Item("Copy Relative Path", () => CopyRequested?.Invoke(native, "Relative Path")));
             items.Add(actions.Item("Copy Full Path",
                 () => CopyRequested?.Invoke(System.IO.Path.Join(Root?.Invoke() ?? "", native), "Full Path"),
@@ -428,6 +458,19 @@ internal sealed partial class FileListView : Grid
 
         items.Add(actions.Item("Reveal in Explorer", () => RevealRequested?.Invoke(row.Path)));
         return items;
+    }
+
+    /// <summary>The repo layout the list is in, whose session its File History and Blame open in; null outside one.</summary>
+    private IRepoMenuHost? MenuHost()
+    {
+        for (DependencyObject? parent = VisualTreeHelper.GetParent(this); parent is not null;
+             parent = VisualTreeHelper.GetParent(parent))
+        {
+            if (parent is IRepoMenuHost host)
+                return host;
+        }
+
+        return null;
     }
 
     /// <summary>A size as Finder writes it: "345 bytes", "12 KB", "1.2 MB" (powers of 1000).</summary>
@@ -442,6 +485,11 @@ internal sealed partial class FileListView : Grid
             return (size / 1_000_000.0).ToString("0.#", culture) + " MB";
         return (size / 1_000_000_000.0).ToString("0.##", culture) + " GB";
     }
+
+    /// <summary>A size limit set in MiB (<see cref="Histq.App.Repo.RepoTabSession.FileSizeLimit"/>): its 2,097,152
+    /// bytes read "2 MB" (<see cref="FormatSize"/> would read "2.1 MB").</summary>
+    internal static string FormatLimit(long bytes) =>
+        (bytes / (1024.0 * 1024.0)).ToString("0.#", System.Globalization.CultureInfo.CurrentCulture) + " MB";
 }
 
 /// <summary>

@@ -1,12 +1,15 @@
+using Histq.App.Editor;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Windows.System;
 using Windows.UI.Core;
 
 namespace Histq.App.Shell;
 
-/// <summary>A command of the app menu's File menu (HistqApp.swift makeMainMenu), with its shortcut.</summary>
+/// <summary>A command of the app menu's File and Edit menus (HistqApp.swift makeMainMenu), with its shortcut.</summary>
 internal enum AppCommand
 {
     NewWindow,
@@ -16,6 +19,11 @@ internal enum AppCommand
     ReopenClosedTab,
     CloseWindow,
     Exit,
+
+    /// <summary>The selected tab's Undo / Redo through its operation journal (Edit menu, Ctrl+Z / Ctrl+Shift+Z and
+    /// Ctrl+Y).</summary>
+    Undo,
+    Redo,
 }
 
 /// <summary>
@@ -23,7 +31,10 @@ internal enum AppCommand
 /// design header-and-tab-row.md §3.12): New Window Ctrl+Shift+N (in the window's workspace), New Tab Ctrl+T (Ctrl+N too, unlisted, as on the Mac),
 /// Open… Ctrl+O, Close Tab Ctrl+W (the window closes with its last tab), Reopen Closed Tab Ctrl+Shift+T, Close Window
 /// Ctrl+Shift+W, Exit Ctrl+Q; Ctrl+Tab / Ctrl+Shift+Tab cycle the shown tabs, Ctrl+1…8 select the nth shown tab and
-/// Ctrl+9 the last (Windows additions); F10 opens the app menu. Registered once on the window's root, so they work
+/// Ctrl+9 the last (Windows additions); F10 opens the app menu; Ctrl+S saves the selected tab's file editor while its
+/// Edit tab shows (Cmd-S at 52c12c9; the editor's text control takes it too); Undo Ctrl+Z and Redo Ctrl+Shift+Z or
+/// Ctrl+Y step the selected tab's operation journal (GraphView.swift 388-400 at 52c12c9), only while the focus is not in
+/// a text field, the editor or a dialog's text field (those keep their own text undo). Registered once on the window's root, so they work
 /// wherever the focus is and each fires once; the menu items only show their text. Ctrl+F is the shown repo tab's own
 /// (RepoLayoutView: the open diff's find in file while a diff shows, else the graph's search), so a kept tab's layout
 /// leaves it to the tab on screen.
@@ -45,9 +56,12 @@ internal static class Accelerators
         (AppCommand.Exit, VirtualKey.Q, Ctrl),
     ];
 
-    /// <summary>The shortcut a menu item shows: the command's first one ("Ctrl+Shift+T").</summary>
+    /// <summary>The shortcut a menu item shows: the command's first one ("Ctrl+Shift+T"); Redo shows Windows' own
+    /// Ctrl+Y (Ctrl+Shift+Z works too).</summary>
     public static string ShortcutText(AppCommand command)
     {
+        if (command is AppCommand.Undo or AppCommand.Redo)
+            return command == AppCommand.Undo ? "Ctrl+Z" : "Ctrl+Y";
         var (_, key, modifiers) = Array.Find(Shortcuts, shortcut => shortcut.Command == command);
         return (modifiers.HasFlag(VirtualKeyModifiers.Control) ? "Ctrl+" : string.Empty)
             + (modifiers.HasFlag(VirtualKeyModifiers.Shift) ? "Shift+" : string.Empty)
@@ -69,20 +83,32 @@ internal static class Accelerators
                 window.Manager.ChooseFolder(window);
                 break;
             case AppCommand.CloseTab:
-                bool keep = true;
-                window.Apply(model => keep = model.CloseSelectedTab());
-                if (!keep)
-                    window.Close();
+                // Asks first about the tab's unsaved editor text; the window closes with its last tab. By id: another tab
+                // may be selected while a Save runs.
+                if (window.Tabs.SelectedTabId is { } selected)
+                    _ = window.Manager.CloseTabsAsync(window, [selected], model => model.CloseTab(selected));
+                else
+                    _ = window.Manager.CloseTabsAsync(window, [], model => model.CloseSelectedTab());
                 break;
             case AppCommand.ReopenClosedTab:
-                // At once: the reopened tab's folder is checked off the UI thread (WindowTabs.FolderChecksNeeded).
-                window.Apply(model => model.ReopenClosedTab());
+                // At once: the reopened tab's folder is checked off the UI thread (WindowTabs.FolderChecksNeeded). An
+                // archive entry popping out asks first about the popped-out tab's unsaved editor text.
+                _ = window.Manager.TryOpenArchivedAsync(window, model => model.ReopensArchived,
+                    model => model.ReopenClosedTab());
                 break;
             case AppCommand.CloseWindow:
-                window.Close();
+                // Asks first about its tabs' unsaved editor text.
+                _ = window.Manager.TryCloseWindowAsync(window);
                 break;
             case AppCommand.Exit:
                 window.Manager.QuitAll();
+                break;
+            case AppCommand.Undo:
+            case AppCommand.Redo:
+                // The session checks again (a write running, a dialog up in this window, nothing to step): a refused
+                // step does nothing. The window's root, never null: Undo stays off while a dialog is up in it.
+                if (window.SelectedSession is { } session && window.Content?.XamlRoot is { } root)
+                    _ = command == AppCommand.Undo ? session.UndoAsync(root) : session.RedoAsync(root);
                 break;
         }
     }
@@ -101,17 +127,71 @@ internal static class Accelerators
         }
 
         Add(scope, VirtualKey.F10, VirtualKeyModifiers.None, openAppMenu);
+        Add(scope, VirtualKey.S, Ctrl, () => window.SelectedSession?.SaveShownEditor());
 
         // Ctrl+Tab on the way down, before the focused control can take Tab for focus moves (an accelerator on Tab is
         // the fallback should this not see it in the VM).
+        // Ctrl+Q and Ctrl+1…9 too: the file editor's text control takes them (format keys of its own: line spacing for
+        // Ctrl+1, 2 and 5), so their accelerators never fire while the editor has the focus (VM-checked).
+        // Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y here as well, and only with the focus outside text: this runs before the
+        // focused control sees the key, so a text field, the editor (its own PreviewKeyDown steps its text undo) and a
+        // dialog's text field get it untouched, and the journal never steps then.
         scope.PreviewKeyDown += (_, e) =>
         {
-            if (e.Key != VirtualKey.Tab || !IsDown(VirtualKey.Control) || IsDown(VirtualKey.Menu)
-                || IsDown(VirtualKey.LeftWindows) || IsDown(VirtualKey.RightWindows))
+            if (!IsDown(VirtualKey.Control) || IsDown(VirtualKey.Menu) || IsDown(VirtualKey.LeftWindows)
+                || IsDown(VirtualKey.RightWindows))
                 return;
-            e.Handled = true;
-            Cycle(window, IsDown(VirtualKey.Shift) ? -1 : 1);
+            bool shift = IsDown(VirtualKey.Shift);
+            bool history = e.Key == VirtualKey.Z || (e.Key == VirtualKey.Y && !shift);
+            if (history && (scope.XamlRoot is not { } focusRoot || HasTextFocus(focusRoot)))
+                return;
+            bool ours = history || e.Key == VirtualKey.Tab
+                || (!shift && (e.Key == VirtualKey.Q || e.Key is >= VirtualKey.Number1 and <= VirtualKey.Number9));
+            // A dialog up in this window (an unsaved-edit prompt) keeps them: the tabs behind it never switch.
+            if (ours && scope.XamlRoot is { } root
+                && VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Any(popup => popup.Child is ContentDialog))
+            {
+                e.Handled = true;
+                return;
+            }
+
+            if (e.Key == VirtualKey.Tab)
+            {
+                e.Handled = true;
+                Cycle(window, shift ? -1 : 1);
+            }
+            else if (e.Key == VirtualKey.Q && !shift)
+            {
+                e.Handled = true;
+                Run(AppCommand.Exit, window);
+            }
+            else if (e.Key is >= VirtualKey.Number1 and <= VirtualKey.Number9 && !shift)
+            {
+                e.Handled = true;
+                SelectNth(window, e.Key - VirtualKey.Number1);
+            }
+            else if (history)
+            {
+                e.Handled = true;
+                // A held key repeats nothing: one press, one step.
+                if (!e.KeyStatus.WasKeyDown)
+                    Run(e.Key == VirtualKey.Z && !shift ? AppCommand.Undo : AppCommand.Redo, window);
+            }
         };
+    }
+
+    /// <summary>The keyboard focus is in a text control that has its own undo (a TextBox, also inside an AutoSuggestBox
+    /// or a NumberBox, a RichEditBox, a PasswordBox) or in the file editor: walked up the visual tree.</summary>
+    private static bool HasTextFocus(XamlRoot root)
+    {
+        for (var node = FocusManager.GetFocusedElement(root) as DependencyObject; node is not null;
+             node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is TextBox or RichEditBox or PasswordBox or FileEditorView)
+                return true;
+        }
+
+        return false;
     }
 
     private static void Add(UIElement scope, VirtualKey key, VirtualKeyModifiers modifiers, Action action)

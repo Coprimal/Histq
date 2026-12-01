@@ -54,8 +54,24 @@ internal abstract class GraphRowSource
     public virtual bool IsDimmed(long row) => false;
 
     /// <summary>The lines leaving the commit of index <paramref name="owner"/> (<see cref="GraphSegment.Owner"/>) are
-    /// another worktree's, or of a branch the graph search did not match: drawn faded.</summary>
+    /// another worktree's, or of a branch the graph search did not match: drawn faded. Below 0 a synthetic row's line
+    /// (WIP, stash, other worktree).</summary>
     public virtual bool IsSegmentFaded(int owner) => false;
+
+    /// <summary>The lines leaving the commit of index <paramref name="owner"/> are on the armed or focused line: drawn
+    /// <see cref="GraphMetrics.BoldLineWidth"/> thick.</summary>
+    public virtual bool IsSegmentBold(int owner) => false;
+
+    /// <summary>The index of <paramref name="row"/>'s commit (<see cref="GraphSegment.Owner"/>'s numbering); -1 for a
+    /// synthetic row, or a source without commits.</summary>
+    public virtual int CommitIndexOf(long row) => -1;
+}
+
+/// <summary>What a point on the rows is on (LineHit in App/Graph/GraphView.swift at 52c12c9): a line by its owner
+/// (<see cref="GraphSegment.Owner"/>), else a commit's node by the commit's index; -1 for neither.</summary>
+internal readonly record struct GraphLineHit(int Line, int Node)
+{
+    public static GraphLineHit None => new(-1, -1);
 }
 
 /// <summary>A row's text columns. <paramref name="Changes"/> follow a WIP row's message as glyphs and counts;
@@ -95,10 +111,11 @@ internal sealed class GraphListSource(IReadOnlyList<GraphRow> rows, IReadOnlyLis
 /// </para>
 /// <para>
 /// Several rows can be selected (GraphView.swift's table allows a multiple selection): a Ctrl press toggles a row, a
-/// Shift press (or Shift+Up/Down) selects the rows from the anchor (the last row pressed without Shift) to it, Ctrl+Shift
-/// adds them; at most <see cref="MaxSelectedRows"/>, from the anchor on. A right press on a selected row keeps the
-/// selection (its menu is for them); a touch or pen long-press opens the menu of the row under it. The draw loop paints
-/// every selected row (a set lookup per row, nothing allocated).
+/// Shift press (or Shift+Up/Down) selects the rows from the anchor (the last row pressed without Shift) to it (a Shift
+/// press only those <see cref="ShiftPressed"/> keeps), Ctrl+Shift adds them; at most <see cref="MaxSelectedRows"/>,
+/// from the anchor on. A right press on a selected row keeps the selection (its menu is for them); a touch or pen
+/// long-press opens the menu of the row under it. The draw loop paints every selected row (a set lookup per row,
+/// nothing allocated).
 /// </para>
 /// <para>
 /// The scroll bar is drawn in the same Draw pass, so a scroll step changes no XAML element (updating a XAML ScrollBar
@@ -197,12 +214,46 @@ public sealed partial class GraphCanvas : UserControl
     internal event Action? RowsSelected;
 
     /// <summary>A right-button release over a row (its press selected it, or kept the selection it is in) or a touch or
-    /// pen long-press on one: the row and where, in the canvas, its menu opens.</summary>
-    internal event Action<long, Windows.Foundation.Point>? RowContextRequested;
+    /// pen long-press on one: the row, where, in the canvas, its menu opens, and the badge drawn under the pointer (null
+    /// for none): its ref's menu opens instead of the row's.</summary>
+    internal event Action<long, Windows.Foundation.Point, RefBadge?>? RowContextRequested;
+
+    /// <summary>A double-click (or double tap) on a badge drawn in a row: the row and the badge. A double-click elsewhere
+    /// on a row raises nothing.</summary>
+    internal event Action<long, RefBadge>? BadgeDoubleTapped;
 
     /// <summary>The row a right press in the rows selected; -1 when the last press was another (its release opens no
     /// menu unless it is on that row).</summary>
     private long _rightPressRow = -1;
+
+    /// <summary>The pointer moved onto (or off) a line or node of the graph column (<see cref="GraphLineHit"/>), or
+    /// left, pressed, dragged or scrolled (<see cref="GraphLineHit.None"/>): the graph arms the line after its dwell.
+    /// Raised on every move; allocates nothing.</summary>
+    internal event Action<GraphLineHit>? LineHovered;
+
+    /// <summary>A left press on the rows, before it selects: true when it toggled the focus of the armed line under it
+    /// (the press then selects nothing).</summary>
+    internal Func<GraphLineHit, bool>? LinePressed { get; set; }
+
+    /// <summary>A Shift press without Ctrl on a row, before it selects: which rows of the range from the anchor it
+    /// keeps (the checked-out branch's, GraphView's headRange); null keeps them all. Shift+Up/Down and Ctrl+Shift keep
+    /// the whole range, as on the Mac.</summary>
+    internal Func<long, Predicate<long>?>? ShiftPressed { get; set; }
+
+    private bool _showsLineHand;
+    private InputCursor? _handCursor;
+
+    /// <summary>The pointer is on the armed line: the pointing hand shows.</summary>
+    internal bool ShowsLineHand
+    {
+        set
+        {
+            if (value == _showsLineHand)
+                return;
+            _showsLineHand = value;
+            ProtectedCursor = value ? _handCursor ??= InputSystemCursor.Create(InputSystemCursorShape.Hand) : null;
+        }
+    }
 
     public double RowHeight => _metrics.RowHeight;
 
@@ -588,7 +639,7 @@ public sealed partial class GraphCanvas : UserControl
             return;
         bool control = modifiers.HasFlag(VirtualKeyModifiers.Control);
         if (modifiers.HasFlag(VirtualKeyModifiers.Shift) && _anchor >= 0 && _anchor < _count)
-            SelectRange(row, add: control);
+            SelectRange(row, add: control, keep: control ? null : ShiftPressed?.Invoke(row));
         else if (control)
             ToggleRow(row);
         else
@@ -639,8 +690,9 @@ public sealed partial class GraphCanvas : UserControl
 
     /// <summary>A Shift press or Shift+Up/Down: the rows from the anchor to <paramref name="row"/> (at most
     /// <see cref="MaxSelectedRows"/> from the anchor on), added to the selection with <paramref name="add"/> (Ctrl);
-    /// <paramref name="row"/> becomes the last one pressed, the anchor stays.</summary>
-    private void SelectRange(long row, bool add)
+    /// <paramref name="row"/> becomes the last one pressed, the anchor stays. With <paramref name="keep"/>, only the
+    /// rows it keeps.</summary>
+    private void SelectRange(long row, bool add, Predicate<long>? keep = null)
     {
         long step = row >= _anchor ? 1 : -1;
         long end = Math.Abs(row - _anchor) >= MaxSelectedRows ? _anchor + step * (MaxSelectedRows - 1) : row;
@@ -654,8 +706,12 @@ public sealed partial class GraphCanvas : UserControl
         {
             if (_selectedRows.Count >= MaxSelectedRows && !_selectedRows.Contains(r))
                 break;
-            _selectedRows.Add(r);
-            last = r;
+            if (keep is null || keep(r))
+            {
+                _selectedRows.Add(r);
+                last = r;
+            }
+
             if (r == end)
                 break;
         }
@@ -739,6 +795,14 @@ public sealed partial class GraphCanvas : UserControl
             return;
         }
 
+        if (point.Properties.IsLeftButtonPressed && LinePressed?.Invoke(LineHitAt(position.X, position.Y)) == true)
+        {
+            // As a row press would: Esc then reaches the graph to clear the focus.
+            Focus(FocusState.Pointer);
+            e.Handled = true;
+            return;
+        }
+
         long row = HitTest(position.Y);
         if (point.Properties.IsRightButtonPressed)
         {
@@ -755,6 +819,7 @@ public sealed partial class GraphCanvas : UserControl
         }
         else
         {
+            LineHovered?.Invoke(GraphLineHit.None);
             PressRow(row, e.KeyModifiers);
         }
 
@@ -786,13 +851,52 @@ public sealed partial class GraphCanvas : UserControl
 
         if (!IsRowSelected(row))
             SelectByUser(row);
-        RowContextRequested?.Invoke(row, position);
+        RowContextRequested?.Invoke(row, position, BadgeAt(row, position));
         e.Handled = true;
+    }
+
+    /// <summary>A double-click or double tap on a badge: <see cref="BadgeDoubleTapped"/> (its first press already
+    /// selected the row). Elsewhere it does nothing.</summary>
+    protected override void OnDoubleTapped(DoubleTappedRoutedEventArgs e)
+    {
+        var position = e.GetPosition(_canvas);
+        long row = position.X >= 0 && position.X < _canvas.ActualWidth && !InScrollBarZone(position.X, position.Y)
+            ? HitTest(position.Y)
+            : -1;
+        if (row < 0 || BadgeAt(row, position) is not { } badge)
+        {
+            base.OnDoubleTapped(e);
+            return;
+        }
+
+        BadgeDoubleTapped?.Invoke(row, badge);
+        e.Handled = true;
+    }
+
+    /// <summary>The badge the last frame drew in <paramref name="row"/> under <paramref name="position"/> (in the
+    /// canvas), when the row still has it (a reload since may have moved the rows); null for none.</summary>
+    private RefBadge? BadgeAt(long row, Windows.Foundation.Point position)
+    {
+        if (row < 0 || row >= _count || _disposedRenderers
+            || _badges.BadgeAt(row, position.X, position.Y - TopOfRow(row)) is not { } badge
+            || _source.TextOf(row).Badges is not { } badges)
+        {
+            return null;
+        }
+
+        for (int i = 0; i < badges.Count; i++)
+        {
+            if (badges[i].Equals(badge))
+                return badges[i];
+        }
+
+        return null;
     }
 
     protected override void OnPointerMoved(PointerRoutedEventArgs e)
     {
-        var position = e.GetCurrentPoint(_canvas).Position;
+        var point = e.GetCurrentPoint(_canvas);
+        var position = point.Position;
         if (_scrollBar.IsDragging)
         {
             // NaN (the thumb cannot travel, e.g. the viewport shrank) scrolls nowhere.
@@ -802,6 +906,8 @@ public sealed partial class GraphCanvas : UserControl
         }
 
         _scrollBar.SetHover(InScrollBarZone(position.X, position.Y));
+        // A drag (a button down) arms no line.
+        LineHovered?.Invoke(point.IsInContact ? GraphLineHit.None : LineHitAt(position.X, position.Y));
         base.OnPointerMoved(e);
     }
 
@@ -818,7 +924,7 @@ public sealed partial class GraphCanvas : UserControl
                 && released.Position.X >= 0 && released.Position.X < _canvas.ActualWidth
                 && HitTest(released.Position.Y) == pressed)
             {
-                RowContextRequested?.Invoke(pressed, released.Position);
+                RowContextRequested?.Invoke(pressed, released.Position, BadgeAt(pressed, released.Position));
                 e.Handled = true;
                 return;
             }
@@ -852,6 +958,7 @@ public sealed partial class GraphCanvas : UserControl
         _rightPressRow = -1;
         if (!_scrollBar.IsDragging)
             _scrollBar.SetHover(false);
+        LineHovered?.Invoke(GraphLineHit.None);
         base.OnPointerExited(e);
     }
 
@@ -984,10 +1091,37 @@ public sealed partial class GraphCanvas : UserControl
         _firstRow = first;
         _pixelInRow = pixel;
         _scrollBar.Show();
+        // Another row is under the pointer now: its line arms only after the next move's dwell.
+        LineHovered?.Invoke(GraphLineHit.None);
         _canvas.Invalidate();
     }
 
     private void OnViewportChanged() => SetOffset(_firstRow, _pixelInRow);
+
+    /// <summary>
+    /// What (<paramref name="x"/>, <paramref name="y"/>) (canvas epx) is on in the graph column (lineHit in
+    /// App/Graph/GraphView.swift at 52c12c9): the line there as <see cref="DrawColumns"/> draws it, else the commit node;
+    /// none outside the graph column, in the scroll bar's zone, and without columns. Allocates nothing.
+    /// </summary>
+    private GraphLineHit LineHitAt(double x, double y)
+    {
+        if (_columns is not { } columns || InScrollBarZone(x, y))
+            return GraphLineHit.None;
+        GraphColumnSpan graph = columns[GraphColumn.Graph];
+        long r = HitTest(y);
+        if (r < 0 || !graph.IsShown || x < graph.X || x >= graph.X + graph.Width)
+            return GraphLineHit.None;
+
+        GraphRow row = _source.RowAt(r);
+        int own = _source.CommitIndexOf(r);
+        float width = (float)graph.Width;
+        var local = new Vector2((float)(x - graph.X), (float)(y - TopOfRow(r)));
+        bool hasRefs = columns[GraphColumn.Refs].IsShown && _source.TextOf(r).Badges is { Count: > 0 };
+        int line = _renderer.LineOwner(local, row, own, hasRefs, width, Math.Max(1, _logLanes));
+        if (line >= 0)
+            return new GraphLineHit(line, -1);
+        return own >= 0 && _renderer.IsOnNode(local, row, width) ? new GraphLineHit(-1, own) : GraphLineHit.None;
+    }
 
     /// <summary>The scroll bar's view of the offset and viewport (the automation peer's fractions).</summary>
     private OverlayScrollState ScrollState() =>
@@ -1034,6 +1168,7 @@ public sealed partial class GraphCanvas : UserControl
     {
         long started = Stopwatch.GetTimestamp();
         EnsureRenderers();
+        _badges.BeginFrame();
         CanvasDrawingSession ds = args.DrawingSession;
         double rh = RowHeight;
         double height = sender.ActualHeight;
@@ -1118,8 +1253,13 @@ public sealed partial class GraphCanvas : UserControl
 
             float nodeAlpha = faded ? GraphPalette.OtherWorktreeAlpha : 1;
             bool hasRefs = badges.Count > 0 && refs.IsShown;
+            // The armed or focused line goes on bold through the row's badges' line.
+            bool boldRefs = hasRefs && _source.IsSegmentBold(_source.CommitIndexOf(r));
             if (hasRefs)
-                _badges.Draw(ds, badges, (float)refs.X, top, (float)refs.Width, row.Color, m, nodeAlpha, _litBranches);
+            {
+                _badges.Draw(
+                    ds, r, badges, (float)refs.X, top, (float)refs.Width, row.Color, m, nodeAlpha, _litBranches, boldRefs);
+            }
 
             if (graph.IsShown)
             {
@@ -1129,7 +1269,7 @@ public sealed partial class GraphCanvas : UserControl
                 ds.Transform = Matrix3x2.CreateTranslation(graphX, 0) * identity;
                 _renderer.DrawRow(
                     ds, row, top, graphWidth, selected, lanes, _source, nodeAlpha,
-                    new GraphNodeDecor(avatar, hasRefs, hasRefs && RefBadgeRenderer.HasHead(badges)));
+                    new GraphNodeDecor(avatar, hasRefs, hasRefs && RefBadgeRenderer.HasHead(badges), boldRefs));
                 ds.Transform = identity;
             }
 

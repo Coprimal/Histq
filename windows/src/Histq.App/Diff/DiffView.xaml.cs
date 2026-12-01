@@ -1,5 +1,6 @@
 using System.Globalization;
 using Histq.App.Detail;
+using Histq.App.Editor;
 using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Shell;
@@ -15,6 +16,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
 
 namespace Histq.App.Diff;
 
@@ -24,6 +26,20 @@ namespace Histq.App.Diff;
 /// the click's call (the spinner fades in after SpinnerDelay) and reads the diff off the UI thread (rows for every mode
 /// are made there too); a newer <see cref="Open"/>, <see cref="Cancel"/> or <see cref="Release"/> cancels the read (its
 /// git is killed) and its diff is never shown.
+/// <para>
+/// Edit (FileModeTabs and FileEditorView in App/Diff/FileEditorView.swift at 52c12c9), after Diff / Split / Full file
+/// for a file the session can edit (<see cref="RepoTabSession.CanEdit"/>, or the edited file's kept text): its click
+/// switches at once, the skeleton in the same frame, the text once the session read it off the UI thread
+/// (<see cref="RepoTabSession.Editor"/>), in a <see cref="FileEditorView"/> kept while a diff tab shows (a diff tab
+/// reads the diff again; Edit shows the same text, never read again). A file that can't be edited shows why, with Back
+/// to Diff. Right after a load the text read back from the control must encode to the loaded bytes, else the file is
+/// refused (mixed line endings). A dot on Edit marks unsaved text (<see cref="FileEditor.Dirty"/>). While Edit shows,
+/// Save (FileEditorControlsCard: greyed while clean, saving or deleted on disk; "Saving…" while it runs; Ctrl+S too)
+/// sits after Wrap Lines, and the disk notice above the card offers Reload / Keep Mine or Copy Text / Close
+/// (EditorDiskNotice). A reload after a change on disk puts the new text in the kept view (caret and scroll kept).
+/// Wrap Lines, Ctrl+F and Esc (find bar first) go to the editor while it shows; the diff's reads that land meanwhile are
+/// dropped.
+/// </para>
 /// <para>
 /// Diff / Split / Full file switch the rows at once (no read); the mode starts as diffDefaultMode and is kept while
 /// other files open. Wrap Lines (diffWrapLines) relays the rows out; Ignore Whitespace (diffIgnoreWhitespace) reads the
@@ -58,6 +74,7 @@ public sealed partial class DiffView : UserControl
     private const string CloseGlyph = "";
     private const string WarningGlyph = "";
     private const string NoticeGlyph = "";
+    private const string DeletedGlyph = "\uE74D";
 
     private readonly RepoTabSession _session;
     private readonly WindowManager _manager;
@@ -67,6 +84,10 @@ public sealed partial class DiffView : UserControl
     private readonly Button _next;
     private readonly Button _whitespace;
     private readonly Button _wrap;
+    private readonly Border _switchGap = new() { Width = 4 };
+    private readonly Button _edit;
+    private readonly Ellipse _editDot;
+    private readonly Button _save;
     private readonly DispatcherQueueTimer _spinnerTimer;
     private readonly Brush _selectedFill;
     private readonly Brush _none = new SolidColorBrush(Colors.Transparent);
@@ -95,6 +116,15 @@ public sealed partial class DiffView : UserControl
     /// <summary>A hunk or line write runs: the lines' buttons stay disabled until it ended and the diff read after it
     /// shows (no load that lands meanwhile enables them).</summary>
     private bool _lineWrite;
+
+    /// <summary>The Edit tab shows (the session's editor of the open file): the diff is not read.</summary>
+    private bool _editing;
+
+    /// <summary>The editor's text, its file and the session's load it holds (<see cref="FileEditor.LoadId"/>); null for
+    /// none.</summary>
+    private FileEditorView? _editor;
+    private string? _editorPath;
+    private int _editorLoadId;
 
     internal DiffView(RepoTabSession session, WindowManager manager)
     {
@@ -127,10 +157,39 @@ public sealed partial class DiffView : UserControl
             TabStrip.StyleButton(button, _none, PaletteResources.Brush("HoverFillBrush"),
                 PaletteResources.Brush("PressedFillBrush"));
             AutomationProperties.SetName(button, title);
-            button.Click += (_, _) => SetMode(mode);
+            button.Click += (_, _) => PickMode(mode);
             _modeButtons[(int)mode] = button;
             ModeButtons.Children.Add(button);
         }
+
+        // Edit is not a DiffMode (that feeds the default view setting): a tab of its own, with a dot while edited.
+        _editDot = new Ellipse
+        {
+            Width = 6,
+            Height = 6,
+            VerticalAlignment = VerticalAlignment.Center,
+            Fill = PaletteResources.Brush("TabTitleBrush"),
+            Visibility = Visibility.Collapsed,
+        };
+        var editTitle = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
+        editTitle.Children.Add(new TextBlock { Text = "Edit", VerticalAlignment = VerticalAlignment.Center });
+        editTitle.Children.Add(_editDot);
+        _edit = new Button
+        {
+            Content = editTitle,
+            Height = 28,
+            MinWidth = 52,
+            Padding = new Thickness(12, 0, 12, 0),
+            FontSize = 13,
+            CornerRadius = new CornerRadius(14),
+            Visibility = Visibility.Collapsed,
+        };
+        TabStrip.StyleButton(_edit, _none, PaletteResources.Brush("HoverFillBrush"),
+            PaletteResources.Brush("PressedFillBrush"));
+        _edit.Click += (_, _) => _session.OpenEditor();
+        ModeButtons.Children.Add(_edit);
+        NoticeBack.Click += (_, _) => _session.ShowDiffUnderEditor();
+        _session.EditorChanged += OnEditorChanged;
 
         _find = FilesCard.HeaderButton(FindGlyph, "Find in File (Ctrl+F)", 0);
         _find.Click += (_, _) =>
@@ -150,13 +209,46 @@ public sealed partial class DiffView : UserControl
         _next.Click += (_, _) => Table.Jump(DiffJumpDirection.Next);
         _whitespace.Click += (_, _) => SetIgnoresWhitespace(!_ignoresWhitespace);
         _wrap.Click += (_, _) => SetWraps(!_wraps);
+        _save = new Button
+        {
+            Content = "Save",
+            Height = 28,
+            Padding = new Thickness(12, 0, 12, 0),
+            FontSize = 13,
+            CornerRadius = new CornerRadius(14),
+            Background = PaletteResources.Brush("BrandAccentBrush"),
+            Foreground = new SolidColorBrush(PaletteResources.Color("OnAccentColor")),
+            Visibility = Visibility.Collapsed,
+        };
+        AutomationProperties.SetName(_save, "Save");
+        _save.Click += (_, _) => _ = _session.SaveEditorAsync();
+        DiskFirstButton.Click += (_, _) =>
+        {
+            if (_session.Editor?.DiskChange == EditorDiskChange.Deleted)
+                _session.CopyEditorText();
+            else
+                _session.ReloadEditor();
+        };
+        DiskSecondButton.Click += (_, _) =>
+        {
+            if (_session.Editor?.DiskChange == EditorDiskChange.Deleted)
+            {
+                // The file is gone, so the leave prompt's Save could not write it: the text is dropped without asking
+                // (Copy Text sits beside Close), then the diff closes. The Mac's Close asks first at 52c12c9.
+                _session.DropEditor();
+                CloseRequested?.Invoke();
+            }
+            else
+                _ = _session.KeepMineAsync();
+        };
         ActionButtons.Children.Add(_find);
         ActionButtons.Children.Add(_previous);
         ActionButtons.Children.Add(_next);
         // The whitespace and wrap switches are a group of their own, a little apart (DiffControlsCard: 16 vs 12).
-        ActionButtons.Children.Add(new Border { Width = 4 });
+        ActionButtons.Children.Add(_switchGap);
         ActionButtons.Children.Add(_whitespace);
         ActionButtons.Children.Add(_wrap);
+        ActionButtons.Children.Add(_save);
 
         Button close = FilesCard.HeaderButton(CloseGlyph, "Back to the graph", 0);
         close.Width = 28;
@@ -191,8 +283,8 @@ public sealed partial class DiffView : UserControl
     /// <summary>The lines' canvas (its focus, the probes).</summary>
     internal DiffTableCanvas Lines => Table;
 
-    /// <summary>The find bar shows.</summary>
-    internal bool IsFindOpen => _findBar.IsOpen;
+    /// <summary>The find bar shows (the editor's while the Edit tab shows).</summary>
+    internal bool IsFindOpen => _editing ? _editor?.IsFindOpen == true : _findBar.IsOpen;
 
     /// <summary>The find bar (Ctrl+F's target while the diff shows; the probes' -HistqFind).</summary>
     internal GraphSearchBar FindBar => _findBar;
@@ -201,11 +293,24 @@ public sealed partial class DiffView : UserControl
     internal (FileDiffDetail Detail, DiffMode Mode)? FindRows =>
         _detail is { Content: FileDiffContent.Sections } detail ? (detail, _mode) : null;
 
-    /// <summary>Ctrl+F, the Find in File button: opens the bar (or, while open, focuses it again).</summary>
-    internal void OpenFind() => _findBar.Open();
+    /// <summary>Ctrl+F, the Find in File button: opens the bar (or, while open, focuses it again); the editor's while
+    /// the Edit tab shows.</summary>
+    internal void OpenFind()
+    {
+        if (_editing)
+            _editor?.OpenFind();
+        else
+            _findBar.Open();
+    }
 
-    /// <summary>Esc: closes the find bar; the lines get the keyboard back.</summary>
-    internal void CloseFind() => _findBar.Close();
+    /// <summary>Esc: closes the find bar; the lines (or the editor's text) get the keyboard back.</summary>
+    internal void CloseFind()
+    {
+        if (_editing)
+            _editor?.CloseFind();
+        else
+            _findBar.Close();
+    }
 
     /// <summary>Find in file's result for the lines (null: none); <paramref name="reveal"/> scrolls its current match
     /// into view.</summary>
@@ -225,6 +330,14 @@ public sealed partial class DiffView : UserControl
         _target = target;
         _reverts = target.Wip is null && target.Compare is null && RevertsCommit?.Invoke(target) == true;
         ShowHeader(target);
+        // The edited file with its Edit tab showing (Edit File, a row of the same file again): its editor, no diff read.
+        if (_session.Editor is { ShowsEditor: true } && _session.IsEditedFile(target))
+        {
+            OnEditorChanged();
+            return;
+        }
+
+        ExitEditor();
         Load(target);
     }
 
@@ -243,6 +356,8 @@ public sealed partial class DiffView : UserControl
         _token++;
         CancelRead();
         StopSpinner();
+        ExitEditor();
+        DropEditorView();
         // The file's search closes with it (the lines go too, so they do not take the keyboard).
         _findBar.Close(focusBack: false);
         _detail = null;
@@ -262,6 +377,7 @@ public sealed partial class DiffView : UserControl
     internal void Release()
     {
         _released = true;
+        _session.EditorChanged -= OnEditorChanged;
         Cancel();
         _findBar.Release();
         Table.Release();
@@ -273,6 +389,9 @@ public sealed partial class DiffView : UserControl
     /// scroll.</summary>
     private void Load(FileTarget target, bool quiet = false)
     {
+        // Under the editor the diff is not read (a diff tab reads it again).
+        if (_editing)
+            return;
         int token = ++_token;
         CancelRead();
         if (!quiet)
@@ -359,14 +478,14 @@ public sealed partial class DiffView : UserControl
                 ShowNotice(NoticeGlyph, "This image has no preview: Histq shows PNG, JPEG, GIF, WebP, BMP, TIFF and ICO "
                     + "images of up to " + ImageDecode.MaxSide.ToString("N0", CultureInfo.CurrentCulture) + " × "
                     + ImageDecode.MaxSide.ToString("N0", CultureInfo.CurrentCulture) + " pixels and "
-                    + FileListView.FormatSize(RepoTabSession.FileSizeLimit) + ".");
+                    + FileListView.FormatLimit(RepoTabSession.FileSizeLimit) + ".");
                 break;
             case FileDiffContent.Binary:
                 ShowNotice(NoticeGlyph, "Histq does not show the contents of binary files.");
                 break;
             case FileDiffContent.TooLarge:
                 ShowNotice(NoticeGlyph, "This file is " + FileListView.FormatSize(detail.Size) + ", over the "
-                    + FileListView.FormatSize(RepoTabSession.FileSizeLimit) + " Histq shows at once.");
+                    + FileListView.FormatLimit(RepoTabSession.FileSizeLimit) + " Histq shows at once.");
                 break;
             case FileDiffContent.SizeUnknown:
                 ShowNotice(NoticeGlyph, "Histq couldn't tell this file's size, so it does not show its diff.");
@@ -396,6 +515,7 @@ public sealed partial class DiffView : UserControl
         CountsPanel.Visibility = Visibility.Collapsed;
         NoticeIcon.Glyph = glyph;
         NoticeText.Text = message;
+        NoticeBack.Visibility = Visibility.Collapsed;
         NoticePanel.Visibility = Visibility.Visible;
         ShowControls();
     }
@@ -423,6 +543,23 @@ public sealed partial class DiffView : UserControl
         AutomationProperties.SetName(PathText, DisplayText.ForAutomation(file.KindName + ": " + full));
     }
 
+    /// <summary>A diff tab: over the editor, the diff of <paramref name="mode"/> is read again (the editor and its text
+    /// stay); else the rows switch at once.</summary>
+    private void PickMode(DiffMode mode)
+    {
+        if (!_editing)
+        {
+            SetMode(mode);
+            return;
+        }
+
+        _mode = mode;
+        _session.ShowDiffUnderEditor();
+        // The session's change left the editor (OnEditorChanged); without one, leave it here.
+        if (_editing)
+            LeaveEditor();
+    }
+
     private void SetMode(DiffMode mode)
     {
         if (mode == _mode)
@@ -440,6 +577,8 @@ public sealed partial class DiffView : UserControl
     {
         _wraps = wraps;
         _ = _manager.SetPreference(PrefKey.DiffWrapLines, wraps);
+        if (_editor is { } editor)
+            editor.Wraps = wraps;
         if (_detail is { Content: FileDiffContent.Sections } detail)
             Table.Show(detail.Sections[0], _mode, wraps, Actions(detail, _mode));
         ShowControls();
@@ -524,7 +663,15 @@ public sealed partial class DiffView : UserControl
     private void ShowControls()
     {
         for (int i = 0; i < _modeButtons.Length; i++)
-            _modeButtons[i].Background = i == (int)_mode ? _selectedFill : _none;
+            _modeButtons[i].Background = !_editing && i == (int)_mode ? _selectedFill : _none;
+        ShowEditTab();
+        // The editor's controls are Wrap Lines and Back (Ctrl+F opens its own find bar).
+        Visibility diffOnly = _editing ? Visibility.Collapsed : Visibility.Visible;
+        _find.Visibility = diffOnly;
+        _previous.Visibility = diffOnly;
+        _next.Visibility = diffOnly;
+        _switchGap.Visibility = diffOnly;
+        _whitespace.Visibility = diffOnly;
         bool lines = _detail is { Content: FileDiffContent.Sections };
         _previous.IsEnabled = lines;
         _next.IsEnabled = lines;
@@ -532,6 +679,46 @@ public sealed partial class DiffView : UserControl
         ShowSwitch(_whitespace, _ignoresWhitespace,
             _ignoresWhitespace ? "Show Whitespace Changes" : "Ignore Whitespace Changes");
         ShowSwitch(_wrap, _wraps, _wraps ? "Don't Wrap Lines" : "Wrap Lines");
+        ShowSaveAndNotice();
+    }
+
+    /// <summary>While the Edit tab shows its text: Save (enabled while unsaved, not saving and not deleted on disk) and
+    /// the disk notice of its change, disabled while a save runs.</summary>
+    private void ShowSaveAndNotice()
+    {
+        FileEditor? editor = _editing ? _session.Editor : null;
+        bool text = editor is { Content: EditorContent.Text };
+        _save.Visibility = text ? Visibility.Visible : Visibility.Collapsed;
+        EditorDiskChange? change = text ? editor!.DiskChange : null;
+        bool saving = editor is { Saving: true };
+        if (text)
+        {
+            _save.Content = saving ? "Saving…" : "Save";
+            _save.IsEnabled = editor!.Dirty && !saving && change != EditorDiskChange.Deleted;
+            ToolTipService.SetToolTip(_save, change == EditorDiskChange.Deleted
+                ? "The file was deleted on disk: copy the text to keep it"
+                : "Save the file (Ctrl+S); it is not staged");
+        }
+
+        DiskNotice.Visibility = change is null ? Visibility.Collapsed : Visibility.Visible;
+        if (change is not { } shown)
+            return;
+        bool deleted = shown == EditorDiskChange.Deleted;
+        DiskNoticeIcon.Glyph = deleted ? DeletedGlyph : WarningGlyph;
+        DiskNoticeIcon.Foreground = PaletteResources.Brush(deleted ? "DiffRemovedSignBrush" : "BrandAccentBrush");
+        DiskNoticeText.Text = deleted
+            ? "This file was deleted on disk. Saving won't create it again."
+            : "This file changed on disk since it was opened or saved.";
+        DiskFirstButton.Content = deleted ? "Copy Text" : "Reload";
+        DiskSecondButton.Content = deleted ? "Close" : "Keep Mine";
+        ToolTipService.SetToolTip(DiskFirstButton, deleted
+            ? "Copy the editor's text to the clipboard"
+            : "Read the file again; your unsaved changes are lost");
+        ToolTipService.SetToolTip(DiskSecondButton, deleted
+            ? "Close the editor"
+            : "Save your text over the change on disk");
+        DiskFirstButton.IsEnabled = !saving;
+        DiskSecondButton.IsEnabled = !saving;
     }
 
     /// <summary>The Find in File switch's state as last shown; null before the first.</summary>
@@ -563,6 +750,209 @@ public sealed partial class DiffView : UserControl
         button.Foreground = on ? PaletteResources.Brush("BrandAccentBrush") : PaletteResources.Brush("TabTitleBrush");
         AutomationProperties.SetName(button, name);
         ToolTipService.SetToolTip(button, name);
+    }
+
+    // Editor
+
+    /// <summary>
+    /// The session's editor changed (opened, loaded, edited, a tab picked, dropped): dropped, its text goes (another
+    /// file or none opens next); the open file's, the Edit tab shows its state, or a diff tab leaves it (the diff read
+    /// again). Another file's editor waits for <see cref="Open"/>. UI thread.
+    /// </summary>
+    private void OnEditorChanged()
+    {
+        if (_released)
+            return;
+        FileEditor? editor = _session.Editor;
+        if (editor is null)
+        {
+            DropEditorView();
+            ExitEditor();
+            ShowControls();
+            return;
+        }
+
+        if (_target is not { } target || !_session.IsEditedFile(target))
+            return;
+        if (editor.Content is not EditorContent.Text)
+            DropEditorView();
+        if (editor.ShowsEditor)
+            EnterEditor(editor);
+        else if (_editing)
+            LeaveEditor();
+        else
+            ShowControls();
+    }
+
+    /// <summary>The Edit tab shows <paramref name="editor"/>: the diff's read stops and its lines, images and search
+    /// hide; then the skeleton (the spinner after SpinnerDelay), the text, or the refusal with Back to Diff.</summary>
+    private void EnterEditor(FileEditor editor)
+    {
+        if (!_editing)
+        {
+            _editing = true;
+            _token++;
+            CancelRead();
+            _findBar.Close(focusBack: false);
+            Table.Visibility = Visibility.Collapsed;
+            HideImages();
+            CountsPanel.Visibility = Visibility.Collapsed;
+            CountsSkeleton.Visibility = Visibility.Collapsed;
+        }
+
+        switch (editor.Content)
+        {
+            case EditorContent.Text text:
+                // Refused right after the load: the session's change showed the notice.
+                if (!ShowEditorText(editor, text))
+                    return;
+                break;
+            case EditorContent.Refused refused:
+                EditorHost.Visibility = Visibility.Collapsed;
+                HidePlaceholder();
+                ShowEditorNotice(refused);
+                break;
+            default:
+                EditorHost.Visibility = Visibility.Collapsed;
+                NoticePanel.Visibility = Visibility.Collapsed;
+                if (Placeholder.Visibility != Visibility.Visible)
+                {
+                    Placeholder.Visibility = Visibility.Visible;
+                    StopSpinner();
+                    _spinnerTimer.Start();
+                }
+
+                break;
+        }
+
+        ShowControls();
+    }
+
+    /// <summary>
+    /// The editor's text: the kept view of this load, the kept view of the same file given a reload's text (after a
+    /// change on disk), or a new one given the loaded text; the text read back from the control must encode (the
+    /// file's BOM and line ending) to the loaded bytes, else the file is refused (mixed line endings) and false is
+    /// returned. A new view takes the keyboard.
+    /// </summary>
+    private bool ShowEditorText(FileEditor editor, EditorContent.Text text)
+    {
+        NoticePanel.Visibility = Visibility.Collapsed;
+        HidePlaceholder();
+        if (_editor is null || _editorLoadId != editor.LoadId)
+        {
+            FileEditorView view;
+            bool reload = _editor is not null && string.Equals(_editorPath, editor.Path, StringComparison.Ordinal);
+            if (reload)
+            {
+                view = _editor!;
+            }
+            else
+            {
+                DropEditorView();
+                view = new FileEditorView(editor.Path, _manager) { Wraps = _wraps };
+                view.TextEdited += _session.MarkEditorEdited;
+                view.SaveRequested += SaveFromEditor;
+                _editor = view;
+                _editorPath = editor.Path;
+                EditorHost.Child = view;
+                EditorHost.Visibility = Visibility.Visible;
+            }
+
+            _editorLoadId = editor.LoadId;
+            _session.AttachEditorView(view, editor.LoadId);
+            view.SetText(text.Codec.Text);
+            if (!text.Codec.Encode(view.GetLfText()).AsSpan().SequenceEqual(text.Data))
+            {
+                _session.RefuseEditor(editor.LoadId, EditorRefusal.MixedEndings);
+                return false;
+            }
+
+            if (!reload)
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (!_released && _editing && ReferenceEquals(_editor, view))
+                        view.Text.Focus(FocusState.Programmatic);
+                });
+            }
+        }
+
+        EditorHost.Visibility = Visibility.Visible;
+        return true;
+    }
+
+    /// <summary>Why the file can't be edited (FileEditorView's notice), with Back to Diff.</summary>
+    private void ShowEditorNotice(EditorContent.Refused refused)
+    {
+        CountsPanel.Visibility = Visibility.Collapsed;
+        NoticeIcon.Glyph = refused.Kind is EditorRefusal.TooLarge or EditorRefusal.Binary or EditorRefusal.Missing
+            or EditorRefusal.Symlink or EditorRefusal.Image
+            ? NoticeGlyph
+            : WarningGlyph;
+        NoticeText.Text = DisplayText.Sanitize(refused.Message);
+        NoticeBack.Visibility = Visibility.Visible;
+        NoticePanel.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>A diff tab over the editor: the editor's content hides (its view kept) and the diff is read again.</summary>
+    private void LeaveEditor()
+    {
+        ExitEditor();
+        if (_target is { } target)
+            Load(target);
+        else
+            ShowControls();
+    }
+
+    /// <summary>The editor's content hides (its view kept) and the lines come back; nothing is read.</summary>
+    private void ExitEditor()
+    {
+        if (!_editing)
+            return;
+        _editing = false;
+        EditorHost.Visibility = Visibility.Collapsed;
+        DiskNotice.Visibility = Visibility.Collapsed;
+        NoticeBack.Visibility = Visibility.Collapsed;
+        NoticePanel.Visibility = Visibility.Collapsed;
+        HidePlaceholder();
+        Table.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>The editor's view is released (the editor was dropped or refused its load, or the diff closed).</summary>
+    private void DropEditorView()
+    {
+        if (_editor is not { } view)
+            return;
+        _editor = null;
+        _editorPath = null;
+        view.TextEdited -= _session.MarkEditorEdited;
+        view.SaveRequested -= SaveFromEditor;
+        _session.DetachEditorView(view);
+        view.Release();
+        EditorHost.Child = null;
+        EditorHost.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>Ctrl+S in the editor's text: saves (the window's Ctrl+S does the same elsewhere).</summary>
+    private void SaveFromEditor() => _ = _session.SaveEditorAsync();
+
+    /// <summary>The Edit tab's state as last shown (unsaved); null before the first.</summary>
+    private bool? _editShownEdited;
+
+    /// <summary>Edit shows for a file the session can edit or the edited file (its kept text), selected while the editor
+    /// shows, with a dot while its text is unsaved.</summary>
+    private void ShowEditTab()
+    {
+        bool editable = _target is { } target && (_session.CanEdit(target) || _session.IsEditedFile(target));
+        _edit.Visibility = editable ? Visibility.Visible : Visibility.Collapsed;
+        _edit.Background = _editing ? _selectedFill : _none;
+        bool edited = editable && _session.Editor is { Dirty: true, Content: EditorContent.Text };
+        if (_editShownEdited == edited)
+            return;
+        _editShownEdited = edited;
+        _editDot.Visibility = edited ? Visibility.Visible : Visibility.Collapsed;
+        ToolTipService.SetToolTip(_edit, edited ? "Edit the file (unsaved changes)" : "Edit the file");
+        AutomationProperties.SetName(_edit, edited ? "Edit, unsaved changes" : "Edit");
     }
 
     private void CancelRead()

@@ -61,8 +61,16 @@ internal sealed partial class WindowManager
     /// change it.</summary>
     private bool _quitting;
 
+    /// <summary>File › Exit is asking about unsaved editor text (<see cref="QuitAllAsync"/>): another Exit is
+    /// dropped. UI thread.</summary>
+    private bool _askingToQuit;
+
     /// <summary>A folder, file or git picker is open (one at a time).</summary>
     private bool _picking;
+
+    /// <summary>The windows whose tab or window close, Exit or Close Workspace is asking about unsaved editor text
+    /// (<see cref="AskThenAsync"/>): another close there that would ask too is dropped. UI thread.</summary>
+    private readonly HashSet<MainWindow> _askingToClose = [];
 
     /// <summary>The last preference write queued (<see cref="Persist"/>); it never faults.</summary>
     private Task _writes = Task.CompletedTask;
@@ -213,18 +221,74 @@ internal sealed partial class WindowManager
 
     /// <summary>
     /// File › Exit: saves the session with every open window (so the next launch brings them all back, each open
-    /// workspace too), then closes them. Closing one window by itself removes it from the session instead
-    /// (<see cref="OnClosed"/>).
+    /// workspace too), then closes them; unsaved editor text asks first (<see cref="QuitAllAsync"/>). Closing one window
+    /// by itself removes it from the session instead (<see cref="OnClosed"/>).
     /// </summary>
-    public void QuitAll()
+    public void QuitAll() => _ = QuitAllAsync();
+
+    /// <summary><see cref="QuitAll"/>: every window with unsaved editor text asks first, one by one (front first); a
+    /// Cancel stops the quit, so a later Exit asks again. A quit asking already, or under way, is not entered again.
+    /// <see cref="_quitting"/> is set only once none is left with unsaved text, so the windows stay usable, and close as
+    /// before, while the prompts are up.</summary>
+    private async Task QuitAllAsync()
     {
-        if (_quitting)
+        if (_quitting || _askingToQuit)
             return;
+        _askingToQuit = true;
+        try
+        {
+            if (!await AskEveryWindowAsync(() => _windows))
+                return;
+        }
+        catch (Exception error)
+        {
+            // Not awaited (QuitAll): the quit stops, as a Cancel does; a later Exit asks again.
+            CrashLog.Recovered("Exit (kept)", error);
+            return;
+        }
+        finally
+        {
+            _askingToQuit = false;
+        }
+
         _quitting = true;
-        _store.Flush();
-        FlushWrites();
+        try
+        {
+            _store.Flush();
+        }
+        catch (Exception error)
+        {
+            // Not awaited: an exception here would go unobserved. The quit goes on.
+            CrashLog.Recovered("Exit (session not saved)", error);
+        }
+
+        try
+        {
+            FlushWrites();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Exit (preferences not saved)", error);
+        }
+
+        // Each window in its own try: one that fails to close never keeps the others open.
+        bool failed = false;
         foreach (MainWindow window in _windows.ToList())
-            window.Close();
+        {
+            try
+            {
+                window.CloseConfirmed();
+            }
+            catch (Exception error)
+            {
+                failed = true;
+                CrashLog.Recovered("Exit (window kept)", error);
+            }
+        }
+
+        // The quit could not complete: the windows left stay usable, and a later Exit tries again.
+        if (failed)
+            _quitting = false;
     }
 
     /// <summary>
@@ -237,12 +301,24 @@ internal sealed partial class WindowManager
     /// <summary>
     /// Opens the repository at <paramref name="path"/> in <paramref name="window"/> at once (its tab when one has it,
     /// the selected Welcome tab filled, else a new tab: <see cref="WindowTabs.OpenTab"/>), then puts it first in the
-    /// recent repos on the write worker, as the Mac's openTab: a pick from a recent list is never probed first.
+    /// recent repos on the write worker, as the Mac's openTab: a pick from a recent list is never probed first. Its
+    /// archive entry popping out asks first about the popped-out tab's unsaved editor text
+    /// (<see cref="TryOpenArchivedAsync(MainWindow, Func{WindowTabs, bool}, Action{WindowTabs})"/>); a Cancel opens
+    /// nothing.
     /// </summary>
     public void OpenRepo(MainWindow window, string path)
     {
-        window.Apply(model => model.OpenTab(path));
-        _ = AddRecentAsync(path);
+        // Not async here: with nothing to ask, a failure is thrown in this call, as before.
+        _ = AddRecentOnceOpenedAsync(
+            TryOpenArchivedAsync(window, model => model.OpensArchived(path), model => model.OpenTab(path)), path);
+    }
+
+    /// <summary>Puts <paramref name="path"/> first in the recent repos once <paramref name="opened"/> says
+    /// <see cref="OpenRepo"/> opened it.</summary>
+    private async Task AddRecentOnceOpenedAsync(Task<bool> opened, string path)
+    {
+        if (await opened)
+            await AddRecentAsync(path);
     }
 
     /// <summary>A divider drag ended on <paramref name="widths"/>: kept for every repo layout at once (they are told
@@ -443,6 +519,187 @@ internal sealed partial class WindowManager
         return string.IsNullOrEmpty(path) || _quitting || !_windows.Contains(window) ? null : path;
     }
 
+    // Closing tabs.
+
+    /// <summary>
+    /// The one way tabs close (the Mac's askBeforeClosing on a tab close): each of <paramref name="ids"/>, in tab order,
+    /// whose mounted repo layout has unsaved editor text (or a save running) is selected and asks through its leave
+    /// guard (<see cref="RepoTabSession.ConfirmLeaveEditorAsync"/>), again when text was typed during its Save; a
+    /// Cancel, a refused or failed save, or a save already running keeps every tab. Then <paramref name="apply"/> runs
+    /// once. With no unsaved text it runs in this call, as before, even while a close of this window is asking. True
+    /// when it ran; false when kept, or dropped while a close of this window is asking. UI thread.
+    /// </summary>
+    internal Task<bool> TryCloseTabsAsync(MainWindow window, IReadOnlyCollection<Guid> ids, Action<WindowTabs> apply)
+    {
+        if (Asking(window, ids).Count == 0)
+        {
+            window.Apply(apply);
+            return Task.FromResult(true);
+        }
+
+        if (_askingToClose.Contains(window))
+            return Task.FromResult(false);
+        return AskThenAsync(window, ids, () => window.Apply(apply));
+    }
+
+    /// <summary>A close that can leave no tab (Close Tab, Ctrl+W, Close Tabs): through <see cref="TryCloseTabsAsync"/>;
+    /// the window closes (<see cref="TryCloseWindowAsync"/>) when <paramref name="close"/> says no tab is left. UI
+    /// thread. With nothing to ask it all runs in this call, so an exception reaches the caller as before; after a
+    /// prompt it is logged (<see cref="CrashLog.Recovered"/>).</summary>
+    internal Task CloseTabsAsync(MainWindow window, IReadOnlyCollection<Guid> ids, Func<WindowTabs, bool> close)
+    {
+        bool keep = true;
+        Task<bool> closed = TryCloseTabsAsync(window, ids, model => keep = close(model));
+        if (!closed.IsCompleted)
+            return ThenCloseWindowAsync(closed);
+        return closed.Result && !keep ? TryCloseWindowAsync(window) : Task.CompletedTask;
+
+        async Task ThenCloseWindowAsync(Task<bool> asked)
+        {
+            try
+            {
+                if (await asked && !keep)
+                    await TryCloseWindowAsync(window);
+            }
+            catch (Exception error)
+            {
+                // Not awaited by its callers: an exception here would go unobserved.
+                CrashLog.Recovered("Close Tab", error);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The one way a window closes from code (Ctrl+Shift+W, Close Window, its last tab closed) or by its title-bar
+    /// close and Alt+F4 (<see cref="MainWindow"/>'s AppWindow.Closing, the Mac's windowShouldClose): the window comes
+    /// forward and each of its tabs with unsaved editor text asks in turn, as <see cref="TryCloseTabsAsync"/> does; a
+    /// Cancel keeps the window. Then it closes (<see cref="MainWindow.CloseConfirmed"/>), and <see cref="OnClosed"/>
+    /// runs as before. With no unsaved text it closes in this call. True when it closed. UI thread.
+    /// </summary>
+    internal Task<bool> TryCloseWindowAsync(MainWindow window)
+    {
+        if (_askingToClose.Contains(window) || !_windows.Contains(window))
+            return Task.FromResult(false);
+        if (Asking(window, null).Count == 0)
+        {
+            window.CloseConfirmed();
+            return Task.FromResult(true);
+        }
+
+        Show(window);
+        return AskThenAsync(window, null, window.CloseConfirmed);
+    }
+
+    /// <summary>A tab of <paramref name="window"/> has unsaved editor text (or a save running): its close asks first
+    /// (<see cref="TryCloseWindowAsync"/>). UI thread.</summary>
+    internal bool AsksBeforeClosing(MainWindow window) => Asking(window, null).Count > 0;
+
+    /// <summary>The tabs of <paramref name="window"/> among <paramref name="ids"/> (null: all), in tab order, whose
+    /// mounted repo layout has unsaved editor text or a save running.</summary>
+    private static List<Guid> Asking(MainWindow window, IReadOnlyCollection<Guid>? ids) =>
+        [.. window.Tabs.Tabs.Select(tab => tab.Id)
+            .Where(id => (ids is null || ids.Contains(id)) && window.SessionOf(id) is { LeaveAsks: true })];
+
+    /// <summary>While a tab of <paramref name="ids"/> (null: the whole window) has unsaved editor text, the first one
+    /// asks (its tab selected, so its prompt names its file); the set is read again after each answer, since the window
+    /// takes input while a Save runs. Then <paramref name="then"/> runs when none cancelled and the window is still
+    /// open. Another close of the window is dropped meanwhile (<see cref="_askingToClose"/>). Never faults. UI
+    /// thread.</summary>
+    private async Task<bool> AskThenAsync(MainWindow window, IReadOnlyCollection<Guid>? ids, Action then)
+    {
+        _askingToClose.Add(window);
+        try
+        {
+            while (_windows.Contains(window) && Asking(window, ids) is [var id, ..])
+            {
+                // The tab shows while its prompt names its file.
+                if (window.Tabs.SelectedTabId != id)
+                    window.Apply(model => model.SelectTab(id));
+                while (window.SessionOf(id) is { LeaveAsks: true } session)
+                {
+                    if (!await session.ConfirmLeaveEditorAsync())
+                        return false;
+                }
+            }
+
+            if (!_windows.Contains(window))
+                return false;
+            then();
+            return true;
+        }
+        catch (Exception error)
+        {
+            // Not awaited by every caller: an exception here would go unobserved.
+            CrashLog.Recovered("Close (kept)", error);
+            return false;
+        }
+        finally
+        {
+            _askingToClose.Remove(window);
+        }
+    }
+
+    /// <summary>
+    /// File › Exit and Close Workspace ask first (the Mac's applicationShouldTerminate): while one of
+    /// <paramref name="windows"/> (re-read after each prompt, so a window opened or text typed meanwhile asks too) has
+    /// unsaved editor text, that window comes forward and asks (<see cref="AskThenAsync"/>); a Cancel, or a close of it
+    /// already asking, stops. True when none is left with unsaved text: the caller goes on with no await in between.
+    /// Never faults. UI thread.
+    /// </summary>
+    private async Task<bool> AskEveryWindowAsync(Func<IEnumerable<MainWindow>> windows)
+    {
+        while (windows().FirstOrDefault(AsksBeforeClosing) is { } window)
+        {
+            if (_askingToClose.Contains(window))
+                return false;
+            Show(window);
+            if (!await AskThenAsync(window, null, () => { }) && _windows.Contains(window))
+                return false;
+        }
+
+        return true;
+    }
+
+    // Popping an archived tab out.
+
+    /// <summary>The archive's row <paramref name="index"/> pops out (<see cref="WindowTabs.OpenArchived"/>: the Archive
+    /// flyout, All Tabs' archived rows), through
+    /// <see cref="TryOpenArchivedAsync(MainWindow, Func{WindowTabs, bool}, Action{WindowTabs})"/>. UI thread.</summary>
+    internal Task<bool> TryOpenArchivedAsync(MainWindow window, int index)
+    {
+        // The row's entry, not its index: an archive change while a prompt is up (a tab archived meanwhile) shifts the
+        // rows, so the entry clicked is looked up again when it pops out; gone by then, nothing pops out.
+        IReadOnlyList<SavedTab> archived = window.Tabs.ArchivedTabs;
+        SavedTab? entry = index >= 0 && index < archived.Count ? archived[index] : null;
+        return TryOpenArchivedAsync(window, _ => true, model =>
+        {
+            for (int at = 0; entry is not null && at < model.ArchivedTabs.Count; at++)
+            {
+                if (ReferenceEquals(model.ArchivedTabs[at], entry))
+                {
+                    model.OpenArchived(at);
+                    return;
+                }
+            }
+        });
+    }
+
+    /// <summary>
+    /// The one way a change that can pop an archived tab out runs (<see cref="WindowTabs.OpenArchived"/> stows the tab
+    /// popped out before, which unmounts its layout): when <paramref name="stows"/> says it pops one out and the
+    /// popped-out tab has unsaved editor text, that tab asks first (<see cref="TryCloseTabsAsync"/>); a Cancel keeps it
+    /// all. Then <paramref name="apply"/> runs; with nothing to ask, in this call, as before. True when it ran. UI
+    /// thread.
+    /// </summary>
+    internal Task<bool> TryOpenArchivedAsync(
+        MainWindow window, Func<WindowTabs, bool> stows, Action<WindowTabs> apply) =>
+        TryCloseTabsAsync(window, window.Tabs.ArchivedOut is { } shown && stows(window.Tabs) ? [shown.Id] : [], apply);
+
+    /// <summary>The popped-out archived tab has unsaved editor text: popping another out asks first (a flyout row then
+    /// acts once it has closed). UI thread.</summary>
+    internal bool ArchivedOutAsks(MainWindow window) =>
+        window.Tabs.ArchivedOut is { } shown && window.SessionOf(shown.Id) is { LeaveAsks: true };
+
     // Moving a tab to another window.
 
     /// <summary>The windows a tab of <paramref name="source"/> can move to: every other open window, in the order they
@@ -468,7 +725,9 @@ internal sealed partial class WindowManager
     /// Window ›, a tab dragged onto another window), refused before anything changes (<see cref="MoveRefusal"/>; the
     /// reason shows as a toast in the source window). The tab goes alone, the source's multi-selection ends, and it is
     /// selected in the destination, which comes forward. A source left with no tab closes on the next turn, after the
-    /// menu or the drag that moved it has finished with it.
+    /// menu or the drag that moved it has finished with it. The menu and the drag go through
+    /// <see cref="TryMoveTabAsync"/>, which asks first about unsaved editor text. Adopt never pops an archived tab out
+    /// of the destination here: <see cref="MoveRefusal"/> refuses a repo the destination has, in the same call.
     /// </summary>
     public bool MoveTab(Guid id, MainWindow source, MainWindow destination)
     {
@@ -496,13 +755,29 @@ internal sealed partial class WindowManager
             source.DispatcherQueue.TryEnqueue(() =>
             {
                 if (_windows.Contains(source) && source.Tabs.Tabs.Count == 0)
-                    source.Close();
+                    _ = TryCloseWindowAsync(source);
             });
         }
 
         Show(destination);
         _store.Schedule();
         return true;
+    }
+
+    /// <summary>Move Tab to Window › and a tab dragged onto another window: a tab with unsaved editor text asks first
+    /// (<see cref="AskThenAsync"/>) and moves only after Save or Don't Save (<see cref="MoveTab"/>, its refusal checked
+    /// again); a Cancel keeps it here. A refused move, or one with nothing to ask, runs <see cref="MoveTab"/> in this
+    /// call, as before. UI thread.</summary>
+    internal Task<bool> TryMoveTabAsync(Guid id, MainWindow source, MainWindow destination)
+    {
+        if (MoveRefusal(id, source, destination) is not null || Asking(source, [id]).Count == 0)
+            return Task.FromResult(MoveTab(id, source, destination));
+        if (_askingToClose.Contains(source))
+            return Task.FromResult(false);
+        bool moved = false;
+        return Moved(AskThenAsync(source, [id], () => moved = MoveTab(id, source, destination)));
+
+        async Task<bool> Moved(Task<bool> asked) => await asked && moved;
     }
 
     /// <summary>
@@ -898,8 +1173,9 @@ internal sealed partial class WindowManager
             return;
 
         bool located = false;
-        window.Apply(model => located = model.Locate(id, path));
-        if (located)
+        // An archive entry for the folder pops out: the popped-out tab's unsaved editor text asks first.
+        if (await TryOpenArchivedAsync(window, model => model.OpensArchived(path),
+                model => located = model.Locate(id, path)) && located)
             _ = AddRecentAsync(path);
     }
 

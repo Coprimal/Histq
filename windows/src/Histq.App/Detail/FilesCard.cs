@@ -188,6 +188,20 @@ internal sealed partial class FilesCard : Grid
         set => _list.NoFilesText = value;
     }
 
+    /// <summary>The revision of a file row's File History (<see cref="FileListView.HistoryRevision"/>).</summary>
+    internal Func<string?>? HistoryRevision
+    {
+        get => _list.HistoryRevision;
+        set => _list.HistoryRevision = value;
+    }
+
+    /// <summary>The stash the rows are of (<see cref="FileListView.StashHash"/>).</summary>
+    internal Func<string?>? StashHash
+    {
+        get => _list.StashHash;
+        set => _list.StashHash = value;
+    }
+
     /// <summary>The filter's query.</summary>
     internal string Query => _list.Query;
 

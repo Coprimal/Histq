@@ -1,4 +1,5 @@
 using Histq.App.Repo;
+using Histq.App.Sidebar;
 using Histq.App.Welcome;
 using Histq.Core;
 using Microsoft.UI.Xaml;
@@ -10,8 +11,9 @@ namespace Histq.App.Shell;
 /// The selected tab's area in the sheet (ported from TabContent, App/MainView.swift at 6fa6d40): the layout of a repo
 /// tab (<see cref="RepoLayoutView"/>), "Repo not found" for a repo that is gone (<see cref="RepoNotFoundView"/>), or the
 /// Welcome page of a new tab. The layouts of the repo tabs shown last (<see cref="WindowTabs.RecentlyShown"/>, at most
-/// <see cref="WindowTabs.KeptLayouts"/>) stay mounted, Collapsed and not hit-testable while another tab shows, so a
-/// switch back shows the tab as it was without building it again (its log is not read again). "Repo not found" and
+/// <see cref="WindowTabs.KeptLayouts"/>), and every one with unsaved editor text, stay mounted, Collapsed and not
+/// hit-testable while another tab shows, so a switch back shows the tab as it was without building it again (its log is
+/// not read again). "Repo not found" and
 /// Welcome (<see cref="WelcomePage"/>) are made per tab and only while selected. A layout unmounted (its tab gone or no
 /// longer kept, the window closed) stops its load. In a workspace window a tab on a UNC or device path shows "Repo not
 /// found" whatever its folder check says, so no git ever runs in a received network folder.
@@ -21,6 +23,8 @@ public sealed partial class TabContentHost : Grid
     private readonly Dictionary<Guid, Mounted> _mounted = [];
 
     private MainWindow _window = null!;
+
+    private RepoTabSession? _selectedSession;
 
 #if HISTQ_QA
     private FrameworkElement? _qaContent;
@@ -51,6 +55,19 @@ public sealed partial class TabContentHost : Grid
         };
     }
 
+    /// <summary>The selected tab's mounted repo session; null for a Welcome, "Repo not found" or not yet checked tab.
+    /// UI thread.</summary>
+    internal RepoTabSession? SelectedSession => _selectedSession;
+
+    /// <summary>Tab <paramref name="id"/>'s mounted repo session; null when its repo layout is not mounted. UI
+    /// thread.</summary>
+    internal RepoTabSession? SessionOf(Guid id) =>
+        _mounted.TryGetValue(id, out Mounted? mounted) && mounted.Element is IRepoMenuHost host ? host.Session : null;
+
+    /// <summary><see cref="SelectedSession"/> changed (another tab selected, its layout mounted or unmounted), raised
+    /// by <see cref="Sync"/>. UI thread.</summary>
+    internal event Action<RepoTabSession?>? SelectedSessionChanged;
+
     /// <summary>The recent repos changed: the mounted Welcome page lists them again.</summary>
     internal void ShowRecentRepos()
     {
@@ -71,9 +88,11 @@ public sealed partial class TabContentHost : Grid
     {
         Guid? selected = tabs.SelectedTabId;
         var recent = new HashSet<Guid>(tabs.RecentlyShown);
-        // In tab order: a switch never moves a kept layout in the stack.
+        // In tab order: a switch never moves a kept layout in the stack. A layout with unsaved editor text stays past
+        // the kept ones, so its text is never lost and the close prompts always see it.
         var wanted = tabs.Tabs
-            .Where(tab => tab.Id == selected || (KindOf(tab) == ContentKind.Repo && recent.Contains(tab.Id)))
+            .Where(tab => tab.Id == selected || (KindOf(tab) == ContentKind.Repo
+                && (recent.Contains(tab.Id) || SessionOf(tab.Id) is { LeaveAsks: true })))
             .ToList();
         var byId = wanted.ToDictionary(tab => tab.Id);
 
@@ -100,6 +119,12 @@ public sealed partial class TabContentHost : Grid
             mounted.Element.Visibility = isShown ? Visibility.Visible : Visibility.Collapsed;
             mounted.Element.IsHitTestVisible = isShown;
         }
+
+        RepoTabSession? session = selected is { } shown ? SessionOf(shown) : null;
+        if (ReferenceEquals(session, _selectedSession))
+            return;
+        _selectedSession = session;
+        SelectedSessionChanged?.Invoke(session);
     }
 
 #if HISTQ_QA

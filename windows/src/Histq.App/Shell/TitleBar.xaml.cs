@@ -1,3 +1,4 @@
+using Histq.App.Repo;
 using Histq.App.Shell.Tabs;
 using Histq.Core;
 using Microsoft.UI.Input;
@@ -29,6 +30,8 @@ public sealed partial class TitleBar : UserControl
     private MenuFlyoutSubItem _recentWorkspacesMenu = null!;
     private MenuFlyoutItem _closeWorkspaceItem = null!;
     private MenuFlyoutItem _tabPositionItem = null!;
+    private MenuFlyoutItem _undoItem = null!;
+    private MenuFlyoutItem _redoItem = null!;
 
     /// <summary>Alt went down with no other key or click since: its release opens the app menu.</summary>
     private bool _altAlone;
@@ -111,8 +114,9 @@ public sealed partial class TitleBar : UserControl
     /// Workspace, Open Workspace…, Recent Workspaces ›, Save Workspace As…, Close Workspace; WorkspaceCommands.cs), Close
     /// Tab, Reopen Closed Tab, Close Window and Exit (the app menu's Quit); View has Move Tabs to the Left (Move Tabs to
     /// the Top while they are there; HistqApp.swift:1674-1700); Window has Maximize / Restore (Zoom) and the open
-    /// windows. Edit and Help keep their place but stay disabled until the phases that bring their items (the undo
-    /// journal and text fields, the onboarding).
+    /// windows. Edit has Undo and Redo (HistqApp.swift 1799-1800 at 52c12c9): the selected tab's operation journal,
+    /// named after its next entry. Help keeps its place but stays disabled until the phase that brings its items (the
+    /// onboarding).
     /// </summary>
     private void BuildAppMenu()
     {
@@ -136,13 +140,19 @@ public sealed partial class TitleBar : UserControl
         file.Items.Add(new MenuFlyoutSeparator());
         file.Items.Add(Item("Exit", AppCommand.Exit));
 
+        var edit = new MenuFlyoutSubItem { Text = "Edit" };
+        _undoItem = Item("Undo", AppCommand.Undo);
+        _redoItem = Item("Redo", AppCommand.Redo);
+        edit.Items.Add(_undoItem);
+        edit.Items.Add(_redoItem);
+
         var view = new MenuFlyoutSubItem { Text = "View" };
         _tabPositionItem = Plain(TabPositionTitle(), ToggleTabPosition);
         view.Items.Add(_tabPositionItem);
 
         _windowMenu = new MenuFlyoutSubItem { Text = "Window" };
         AppMenu.Items.Add(file);
-        AppMenu.Items.Add(new MenuFlyoutSubItem { Text = "Edit", IsEnabled = false });
+        AppMenu.Items.Add(edit);
         AppMenu.Items.Add(view);
         AppMenu.Items.Add(_windowMenu);
         AppMenu.Items.Add(new MenuFlyoutSubItem { Text = "Help", IsEnabled = false });
@@ -151,9 +161,30 @@ public sealed partial class TitleBar : UserControl
             _reopenItem.IsEnabled = _window.Tabs.CanReopenClosedTab;
             _closeWorkspaceItem.IsEnabled = _window.Workspace is { IsClosing: false };
             _tabPositionItem.Text = TabPositionTitle();
+            UpdateHistoryItems();
             FillRecentWorkspaces();
             FillWindowMenu();
         };
+    }
+
+    /// <summary>
+    /// Edit's Undo and Redo as the menu opens: enabled and named after the journal's next entry (<c>Undo Commit "Fix
+    /// login"</c>, cut to 80 characters) when the selected tab can step it now (<see cref="RepoTabSession.Availability"/>),
+    /// else "Undo" / "Redo" greyed (the command bar's History buttons say why). A click checks again.
+    /// </summary>
+    private void UpdateHistoryItems()
+    {
+        RepoTabSession? session = _window.SelectedSession;
+        XamlRoot? root = _window.Content?.XamlRoot;
+        foreach (var (item, redo) in new[] { (_undoItem, false), (_redoItem, true) })
+        {
+            string verb = redo ? "Redo" : "Undo";
+            HistoryAvailability availability = session is not null && root is not null
+                ? session.Availability(redo, root)
+                : new HistoryAvailability(false, verb);
+            item.IsEnabled = availability.IsEnabled;
+            item.Text = availability.IsEnabled ? DisplayText.Sanitize(availability.ToolTip, 80) : verb;
+        }
     }
 
     /// <summary>The View menu's tab position item: where the tabs would go.</summary>

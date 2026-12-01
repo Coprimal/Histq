@@ -472,6 +472,16 @@ public sealed class WindowTabs
     /// <summary>Whether this window has the repo folder <paramref name="path"/> as a tab or in its archive. No I/O.</summary>
     public bool HasRepo(string path) => tabs.Exists(tab => SamePath(tab.Path, path)) || ArchivedIndex(path) is not null;
 
+    /// <summary>Opening <paramref name="path"/> (<see cref="OpenTab"/>, <see cref="Locate"/>) pops its archive entry
+    /// out, which stows the tab popped out before: no tab has it and the archive does. No I/O.</summary>
+    public bool OpensArchived(string path) =>
+        !string.IsNullOrEmpty(path) && !tabs.Exists(tab => SamePath(tab.Path, path)) && ArchivedIndex(path) is not null;
+
+    /// <summary><see cref="ReopenClosedTab"/> pops an archive entry out (<see cref="OpensArchived"/>): the last closed
+    /// tab is no batch's and its repo is in the archive, not open. No I/O.</summary>
+    public bool ReopensArchived =>
+        closedTabs.Count > 0 && closedTabs[^1] is { Batch: null, Saved.Path: { } path } && OpensArchived(path);
+
     // Tab marks and pins.
 
     /// <summary>Set Alias: <paramref name="alias"/> names the tab; empty or only spaces gives back the folder's name. At most

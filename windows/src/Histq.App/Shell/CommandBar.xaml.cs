@@ -1,3 +1,7 @@
+using Histq.App.Graph;
+using Histq.App.Repo;
+using Histq.App.Shell.Dialogs;
+using Histq.App.Sidebar;
 using Histq.App.Support;
 using Histq.Core;
 using Microsoft.UI.Xaml;
@@ -13,8 +17,18 @@ namespace Histq.App.Shell;
 /// at 6fa6d40): the repo dropdown (the selected tab's folder name, "Histq" on a Welcome tab; its menu lists the window's
 /// repo tabs, the recent repos not open here and Open…), the Row Height capsule (the graphs' row density, as on the
 /// Mac) and the workspace dropdown (workspace windows only, with its
-/// read-only or not-saved warning; its menu has the workspace commands and the other recent workspaces). The branch dropdown, the profile chip and the action capsules are absent until the
-/// milestone that implements each action. A ToolBar named "Command bar" in UI Automation.
+/// read-only or not-saved warning; its menu has the workspace commands and the other recent workspaces), the History
+/// capsule (Undo and Redo of the selected tab's journal, HeaderToolbar.swift 538-543 at 52c12c9) and the Stash and Pop
+/// capsule (RepoActionBar.swift 237-245), and the branch dropdown after the repo's (<see cref="BranchPicker"/>: the
+/// current branch, a picker of the local and remote branches whose pick, <see cref="BranchPicker.BranchPicked"/>, is
+/// checked out in the followed tab). The profile chip and the other action capsules are absent until the milestone that
+/// implements each action. A ToolBar named "Command bar" in UI Automation.
+/// <para>
+/// The action buttons follow the selected tab's session (<see cref="MainWindow.SelectedSessionChanged"/>): its writes
+/// starting and ending, its journal's titles, its data (the status and the stashes), and a dialog coming up or leaving
+/// this window (<see cref="DialogGate.Changed"/>: Undo and Redo are off while one is up). A click turns its button off
+/// in the same frame (the session marks the write running before it goes off the UI thread).
+/// </para>
 /// </summary>
 public sealed partial class CommandBar : UserControl
 {
@@ -26,6 +40,15 @@ public sealed partial class CommandBar : UserControl
 
     private MainWindow _window = null!;
 
+    private readonly BranchPicker _branch;
+
+    /// <summary>The selected tab's session the action buttons follow; null for a Welcome or missing repo tab.</summary>
+    private RepoTabSession? _session;
+
+    /// <summary>This bar's window root while loaded: <see cref="DialogGate.Changed"/> may come from another window's
+    /// thread, where reading <see cref="UIElement.XamlRoot"/> would throw, so the field is compared.</summary>
+    private XamlRoot? _root;
+
     /// <summary>The selected tab's folder the repo dropdown shows now, so it is only written when it changes.</summary>
     private string? _repoPath;
     private bool _repoShown;
@@ -36,9 +59,22 @@ public sealed partial class CommandBar : UserControl
     public CommandBar()
     {
         InitializeComponent();
+        _branch = new BranchPicker(BranchButton, BranchTitle, BranchTip, BranchIcon);
         RepoMenu.Opening += (_, _) => FillRepoMenu();
         WorkspaceMenu.Opening += (_, _) => FillWorkspaceMenu();
         RowHeightMenu.Opening += (_, _) => FillRowHeightMenu();
+        UndoButton.Click += (_, _) => Accelerators.Run(AppCommand.Undo, _window);
+        RedoButton.Click += (_, _) => Accelerators.Run(AppCommand.Redo, _window);
+        StashButton.Click += (_, _) => _ = _session?.StashAllAsync();
+        PopButton.Click += (_, _) => _ = _session?.PopNewestStashAsync();
+        Loaded += (_, _) =>
+        {
+            _root = XamlRoot;
+            DialogGate.Changed -= OnDialogChanged;
+            DialogGate.Changed += OnDialogChanged;
+            UpdateActions();
+        };
+        Unloaded += (_, _) => StopDialogs();
     }
 
     /// <summary>Row Height ▾: Compact, Regular, Comfortable, the current one checked; a pick sets rowDensity for every
@@ -59,7 +95,110 @@ public sealed partial class CommandBar : UserControl
         }
     }
 
-    internal void Attach(MainWindow window) => _window = window;
+    internal void Attach(MainWindow window)
+    {
+        _window = window;
+        _branch.BranchPicked += OnBranchPicked;
+        window.SelectedSessionChanged += Follow;
+        // The static gate must not keep a closed window's bar (Unloaded may not come then).
+        window.Closed += (_, _) => StopDialogs();
+        Follow(window.SelectedSession);
+    }
+
+    /// <summary>The action buttons follow <paramref name="session"/> (the selected tab's) from now.</summary>
+    private void Follow(RepoTabSession? session)
+    {
+        if (ReferenceEquals(session, _session))
+            return;
+        if (_session is { } old)
+        {
+            old.HistoryChanged -= UpdateActions;
+            old.WritesChanged -= UpdateActions;
+            old.Loaded -= OnSessionLoaded;
+        }
+
+        _session = session;
+        if (session is not null)
+        {
+            session.HistoryChanged += UpdateActions;
+            session.WritesChanged += UpdateActions;
+            session.Loaded += OnSessionLoaded;
+        }
+
+        UpdateActions();
+    }
+
+    private void OnSessionLoaded(GraphData data) => UpdateActions();
+
+    /// <summary>A branch picked in the branch dropdown: the followed session checks it out through the checkout flow
+    /// (its questions in this window).</summary>
+    private void OnBranchPicked(string refName)
+    {
+        if (_session is { } session)
+            _ = CheckoutFlow.RunAsync(session, XamlRoot, _window.Manager, refName);
+    }
+
+    /// <summary>A dialog came up in or left a window: this bar's buttons, when it is this window. Any thread.</summary>
+    private void OnDialogChanged(XamlRoot root)
+    {
+        if (_root is { } own && ReferenceEquals(root, own))
+            UpdateActions();
+    }
+
+    private void StopDialogs()
+    {
+        DialogGate.Changed -= OnDialogChanged;
+        _root = null;
+    }
+
+    /// <summary>
+    /// The branch dropdown (<see cref="BranchPicker.Update"/>), then Undo, Redo, Stash and Pop from the followed session: History from <see cref="RepoTabSession.Availability"/> (off
+    /// while a write runs or a dialog is up here; the tooltip names the step or says why not); Stash while the status
+    /// has changes, Pop while a stash exists, both off while a stash write's data is not handed out yet
+    /// (<see cref="RepoTabSession.StashesStale"/>) and each while its own write runs (HeaderToolbar.swift ToolbarAction at
+    /// 52c12c9: "Stash every change", "Pop stash@{0}: message", "No stash to pop"). Without a session all are off.
+    /// </summary>
+    private void UpdateActions()
+    {
+        RepoTabSession? session = _session;
+        XamlRoot? root = _root;
+        _branch.Update(session);
+        foreach (var (button, tip, redo) in new[] { (UndoButton, UndoTip, false), (RedoButton, RedoTip, true) })
+        {
+            string verb = redo ? "Redo" : "Undo";
+            HistoryAvailability availability = session is not null && root is not null
+                ? session.Availability(redo, root)
+                : new HistoryAvailability(false, verb);
+            button.IsEnabled = availability.IsEnabled;
+            SetTip(button, tip, availability.ToolTip);
+        }
+
+        // Until a stash write's data is handed out, the status and the newest stash may be older than it.
+        bool stale = session?.StashesStale == true;
+        bool stashing = stale || session?.IsBusy(new WriteKey(WriteAction.Stash)) == true;
+        StashButton.IsEnabled = !stashing && session?.ShownStatus is { Entries.Count: > 0 };
+        SetTip(StashButton, StashTip,
+            session is null ? "Stash" : stashing ? "Stash: running…" : "Stash every change");
+
+        bool popping = stale || session?.IsBusy(new WriteKey(WriteAction.Pop)) == true;
+        Stash? newest = session?.NewestStash;
+        PopButton.IsEnabled = !popping && newest is not null;
+        SetTip(PopButton, PopTip,
+            session is null ? "Pop"
+            : popping ? "Pop: running…"
+            : newest is null ? "No stash to pop"
+            : $"Pop {newest.Selector}: {DisplayText.Sanitize(newest.Message)}");
+    }
+
+    /// <summary>The tooltip on the button's hit-testable wrapper (a greyed button shows none) and the button's help
+    /// text in UI Automation, written only when it changed.</summary>
+    internal static void SetTip(Button button, Border tip, string text)
+    {
+        if (ToolTipService.GetToolTip(tip) is string shown && string.Equals(shown, text, StringComparison.Ordinal))
+            return;
+        ToolTipService.SetToolTip(tip, text);
+        AutomationProperties.SetHelpText(button, text);
+    }
 
     /// <summary>Brings the repo dropdown in line with the selected tab: its folder's name (never the tab's alias, which
     /// only shortens the tab itself) and its path as tooltip.</summary>
@@ -122,8 +261,9 @@ public sealed partial class CommandBar : UserControl
 
     /// <summary>
     /// The repo menu, built as it opens: the window's repo tabs (the selected one checked; a pick selects that tab at
-    /// once, as a click on it does), the recent repos not open here (a pick opens it), then Open…. Listing compares
-    /// paths as strings only, so a UNC entry is never probed until it is picked.
+    /// once, as a click on it does), the recent repos not open here (a pick opens it), then Open… and, on a repo tab,
+    /// Show Reflog (disabled until its first rows). Listing compares paths as strings only, so a UNC entry is never
+    /// probed until it is picked.
     /// </summary>
     private void FillRepoMenu()
     {
@@ -166,6 +306,14 @@ public sealed partial class CommandBar : UserControl
         var openItem = new MenuFlyoutItem { Text = "Open…", KeyboardAcceleratorTextOverride = "Ctrl+O" };
         openItem.Click += (_, _) => _window.Manager.ChooseFolder(_window);
         RepoMenu.Items.Add(openItem);
+
+        // The repository's own actions (RepoMenus.repository at 52c12c9), for a repo tab: disabled until its first rows.
+        if (_window.SelectedSession is not { } session)
+            return;
+        AddSeparator();
+        MenuFlyoutItem reflog = Plain("Show Reflog", () => session.SelectTool(new RepoTool.Reflog()));
+        reflog.IsEnabled = session.HasRows;
+        RepoMenu.Items.Add(reflog);
     }
 
     /// <summary>

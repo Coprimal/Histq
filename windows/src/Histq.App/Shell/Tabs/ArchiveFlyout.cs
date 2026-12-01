@@ -92,7 +92,7 @@ internal sealed class ArchiveFlyout : TabFlyout
         content.Children.Add(text);
         string path = entry.Path is null ? title : DisplayText.Sanitize(entry.Path);
         Button open = Row(content, $"{title}, archived", path);
-        open.Click += (_, _) => Act(() => Strip.Window?.Apply(model => model.OpenArchived(index)));
+        open.Click += (_, _) => OpenArchived(index);
 
         string removeName = $"Remove {title} from Archive";
         var remove = new Button

@@ -99,12 +99,18 @@ internal sealed class AllTabsFlyout : TabFlyout
 
         bool isSelected = row is TabListSearch.Row.Open open && open.Tab.Id == selected;
         Button button = Row(content, Name(title, row), Help(title, row), isSelected);
-        button.Click += (_, _) => Act(() => Pick(row));
+        button.Click += (_, _) =>
+        {
+            if (row is TabListSearch.Row.Archived archived)
+                OpenArchived(archived.Index);
+            else
+                Act(() => Pick(row));
+        };
         return button;
     }
 
-    /// <summary>The click: a tab of the window is selected, an archived one pops out, a closed group's reopens its
-    /// group with it selected.</summary>
+    /// <summary>The click: a tab of the window is selected, a closed group's reopens its group with it selected (an
+    /// archived one pops out through <see cref="TabFlyout.OpenArchived"/>).</summary>
     private void Pick(TabListSearch.Row row)
     {
         if (Strip.Window is not { } window)
@@ -114,10 +120,6 @@ internal sealed class AllTabsFlyout : TabFlyout
             case TabListSearch.Row.Open open:
                 Guid id = open.Tab.Id;
                 window.Apply(model => model.SelectTab(id));
-                break;
-            case TabListSearch.Row.Archived archived:
-                int index = archived.Index;
-                window.Apply(model => model.OpenArchived(index));
                 break;
             case TabListSearch.Row.Closed closed:
                 Guid group = closed.Group.Id;

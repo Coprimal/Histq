@@ -1,13 +1,17 @@
 #if HISTQ_QA
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Histq.App.Detail;
 using Histq.App.Diff;
+using Histq.App.Editor;
 using Histq.App.Graph;
+using Histq.App.History;
 using Histq.App.Repo;
 using Histq.App.Shell;
+using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
 using Histq.App.Sidebar;
 using Histq.Core;
@@ -42,8 +46,9 @@ namespace Histq.App
     /// <see cref="QaRowClickProbe"/>.</item>
     /// <item>The repo tab flags <c>-HistqFind</c>, <c>-HistqShowHidden</c>, <c>-HistqScrollProbe</c> (without
     /// <c>-HistqSpikeLog</c>), <c>-HistqRowsProbe</c>, <c>-HistqLoadProbe</c>, <c>-HistqOpenFile</c>,
-    /// <c>-HistqDiffScrollProbe</c>, <c>-HistqWatchProbe</c>, <c>-HistqStageFileProbe</c> and
-    /// <c>-HistqStageLineProbe</c>: see <see cref="QaRepoProbes"/>.</item>
+    /// <c>-HistqDiffScrollProbe</c>, <c>-HistqWatchProbe</c>, <c>-HistqStageFileProbe</c>,
+    /// <c>-HistqStageLineProbe</c>, <c>-HistqToolWalk</c>, <c>-HistqEditorRun</c> and <c>-HistqOpRun</c>: see
+    /// <see cref="QaRepoProbes"/>.</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -1809,6 +1814,16 @@ namespace Histq.App
     /// in file.</item>
     /// <item><c>-HistqShowHidden YES</c>: the Local, Remote and Tags cards list their hidden rows, as their eye buttons
     /// do (as the Mac's flag; the graph's view is unchanged).</item>
+    /// <item><c>-HistqAuthorFilter &lt;email&gt;</c>: once the log is complete (after <c>-HistqFind</c>), the graph is
+    /// filtered by the author of the first loaded commit with that email (trimmed, any case) as Filter by This Author
+    /// does: <c>Probes\author-filter.json</c>: <c>email</c> and <c>name</c> (that commit's, raw), <c>redrawMs</c> (the
+    /// filter set to the first draw with its rows marked), <c>claims</c> (the branch claims came within 30 s: without
+    /// them no branch fades), then, 10 frames later, <c>rows</c>, <c>dimmed</c> and <c>faded</c> (the shown rows drawn
+    /// so). The app stays up unless a probe below runs.</item>
+    /// <item><c>-HistqFocusLine &lt;hash&gt;</c> (or a rev as <c>-HistqOpenFile</c> takes it): then the branch line
+    /// through that commit is focused as a press on its armed line focuses it: <c>Probes\focus-line.json</c>:
+    /// <c>hash</c>, <c>lineCommits</c>, <c>redrawMs</c> (to the first draw with the line focused), <c>rows</c>,
+    /// <c>dimmed</c> and <c>faded</c> as above. The app stays up unless a probe below runs.</item>
     /// <item><c>-HistqLoadProbe YES</c>: <c>Probes\load.json</c>: <c>firstRowsMs</c> (process start to the first draw
     /// with rows), <c>fullLoadMs</c> (to the first draw of the complete log), <c>commits</c>, <c>rows</c>,
     /// <c>dataBeforeHook</c> (the graph had its rows when the probe hooked it on the first frame its layout existed: a
@@ -1860,8 +1875,122 @@ namespace Histq.App
     /// added and removed lines of <c>git diff --cached -- &lt;path&gt;</c> afterwards), <c>ok</c> (the write ended
     /// without a failure and the diff reloaded without the line), <c>meetsCriteria</c> (ok and <c>cachedChanges</c> is
     /// exactly <c>+&lt;text&gt;</c>). The probe works in the diff mode shown (Diff, Split or Full file, as last picked).</item>
+    /// <item><c>-HistqToolWalk &lt;tool&gt;[,&lt;runs&gt;]</c> (the Mac's flag, RepoSession.runToolWalk at 52c12c9; the
+    /// tool <c>history:&lt;path&gt;</c>, <c>history-follow:&lt;path&gt;</c> (Follow renames on), <c>blame:&lt;path&gt;</c>
+    /// (root-relative, at HEAD for a history, the working tree for a blame) or <c>reflog</c>; runs 3 by default, after
+    /// the last comma): once the log is complete, 500 ms later, the tool opens as its menu item opens it
+    /// (<see cref="RepoTabSession.SelectTool"/>), is timed, closes as its close button closes it, 300 ms apart, each run:
+    /// <c>Probes\tool-walk.json</c>: <c>spec</c>, <c>measure</c> ("view"), <c>runs</c> (<c>firstRowsMs</c>,
+    /// <c>doneMs</c>, a blame's <c>chunksDoneMs</c>, <c>rows</c>) and <c>medianFirstRowsMs</c>, checked by
+    /// <c>qa-data.sh check-tool</c>. <c>firstRowsMs</c> is from the select's call to the first frame
+    /// (CompositionTarget.Rendering) whose tool view has its first row laid out with an entry (a history, the reflog),
+    /// or, for a blame, to the end of its view's first draw with text rows (<see cref="BlameView.FirstRowsDrawn"/>);
+    /// <c>doneMs</c> to the state's end (a history, a blame) or to the reflog's first rows; <c>chunksDoneMs</c> (a blame)
+    /// to its state's end too, every batch applied; <c>rows</c> the entries (a blame's lines). A failed or refused tool,
+    /// or none with entries, fails the run.</item>
+    /// <item><c>-HistqEditorRun &lt;path&gt;:&lt;step&gt;[;&lt;step&gt;…]</c> (the Mac's flag, runLaunchEditor at
+    /// 52c12c9, with the steps this phase supports): once the log is complete, the working tree file
+    /// <c>&lt;path&gt;</c> (root-relative; split at the first colon) opens in the editor as Edit File opens it
+    /// (<see cref="RepoTabSession.OpenEditorFor"/>, a clean or untracked file too); once its text shows and the load's
+    /// colours are applied, the steps run in order (blank ones skipped): <c>insert@&lt;line&gt;:&lt;text&gt;</c> (the
+    /// caret at the start of 1-based line <c>&lt;line&gt;</c>, scrolled into view, then 10 frames later the text typed
+    /// as a key types it), <c>delete@&lt;line&gt;</c> (the same, then the character after the caret deleted as Delete
+    /// does), <c>undo</c> (Ctrl+Z's undo), <c>state</c> (the text read back from the control), <c>colours</c> (waits
+    /// until the last edit's colours are applied; at once when they are), <c>save</c> and <c>keepmine</c> (Save and the
+    /// disk notice's Keep Mine, awaited until the editor saves no more), <c>reload</c> (the notice's Reload, until the
+    /// new load's text shows), <c>diskchange</c>, <c>wait-file &lt;ms&gt;</c> (until the editor has a disk notice or
+    /// a load newer than the last save, keepmine, reload, undo, key or wait-file step left, a reload during a sleep
+    /// too),
+    /// <c>wait-refresh &lt;ms&gt;</c> (a status refresh asked for, until a status read is applied; its disk check reads
+    /// the file on after it, so wait-file follows) and <c>sleep &lt;ms&gt;</c> (the VM changes the file between steps
+    /// meanwhile), <c>answer:&lt;save|dontsave|cancel&gt;</c> (the next leave prompt's answer, given without showing
+    /// it; queued before its leave step) and <c>leave:&lt;target&gt;</c> (a way out of the edited file as a click
+    /// takes it: <c>file:&lt;path&gt;</c> opens the WIP row's file at that path, <c>tool:history</c> the edited file's
+    /// File History, <c>esc</c> closes the diff as Esc does; awaited until its prompt's answer is applied, a save
+    /// included; an answer it did not use is dropped). A key step waits for the colours of the edit before it, then
+    /// for its own. After a leave step only answer and leave steps may follow unless the editor stayed.
+    /// <c>Probes\editor-run.json</c>: <c>path</c>,
+    /// <c>openToTextMs</c> (from the open's call to the first CompositionTarget.Rendering frame with the editor's text
+    /// control holding the loaded text; not its colours), then <c>steps</c>, each with <c>step</c>; a key step with
+    /// <c>keyToPaintMs</c> (the key to the next Rendering frame), <c>keyToColoursMs</c> (the key to the colours of its
+    /// edit applied on the visible lines, after the editor's 150 ms pause), <c>undoDepthAtKey</c> (the undo depth on
+    /// that frame) and <c>undoDepth</c> (once coloured); <c>state</c> with <c>undoDepth</c> and <c>canUndo</c> (read
+    /// after the text), <c>length</c> and <c>sha256</c> of the text encoded by the loaded file's codec (its BOM and line ending)
+    /// and <c>bytesEqualDisk</c> (those bytes equal the file's on disk now; false when it is gone); <c>save</c> and
+    /// <c>keepmine</c> with <c>saved</c> (<c>refused</c> true when not), <c>length</c> and <c>sha256</c> of the file on
+    /// disk (none when it is gone) and <c>bytesEqualDisk</c> (the text encoded equals it); <c>wait-file</c> with
+    /// <c>reloaded</c>; those, <c>reload</c> and <c>diskchange</c> with <c>diskChange</c> (Modified, Deleted; none
+    /// without a notice) and <c>dirty</c>; <c>leave</c> with <c>prompted</c>, <c>answer</c> (the answer given, none
+    /// without a prompt), <c>editorStillOpen</c>, <c>dirty</c> and <c>diskChange</c> (none without an editor),
+    /// <c>shownFile</c> (the open file's path; none for the graph or a tool) and <c>tool</c> (History, Blame, Reflog;
+    /// none). A file the editor refuses (the read's or
+    /// the read-back check's notice) writes <c>refused</c> (its kind) and <c>message</c>, runs no step and is
+    /// <c>ok</c>: a refusal is an outcome the gate reads. Every wait is bounded; a timeout or an unknown step fails the
+    /// run.</item>
+    /// <item><c>-HistqOpRun &lt;step&gt;[;&lt;step&gt;…]</c> (a write, QA only: run it alone in a fresh copy of a write
+    /// fixture such as fx-wip or fx-stash; the Mac's <c>-HistqUndo</c> / <c>-HistqRedo</c>, runLaunchHistory at
+    /// 52c12c9, as steps): once the log is complete and no write runs, the steps run in order on the shown tab (blank
+    /// ones skipped; every step is checked before the first runs, an unknown one fails the run), each through the
+    /// session's own call as its button or menu item makes it: <c>commit</c> (the index committed as "QA commit": the
+    /// fixture has staged changes, or a <c>stage</c> step comes first), <c>amend</c> (HEAD amended with the index as
+    /// "QA amend"), <c>edit-message</c> (HEAD's message made "QA edited message"), <c>stage &lt;path&gt;</c>,
+    /// <c>unstage &lt;path&gt;</c>, <c>discard &lt;path&gt;</c> (a tracked file's unstaged changes, without the
+    /// confirm; each path root-relative, the rest of the step after its first space, never holding <c>;</c>; the
+    /// other steps' arguments are split at spaces, so no name or message word holds a space or <c>;</c>, and a last
+    /// word <c>checkout</c>, <c>force</c>, <c>stash</c> or <c>carry</c> is the flag, never a name; the whole spec is
+    /// one argument, quoted for the shell),
+    /// <c>stash-save</c> (Stash: every change, untracked files too),
+    /// <c>stash-apply</c>, <c>stash-pop</c>, <c>stash-drop</c> (the newest stash as handed out, the command bar's Pop
+    /// one; Drop without its confirm), <c>checkout &lt;ref&gt; [as &lt;local&gt;] [stash|carry]</c> (without the
+    /// checkout flow's questions: a local branch; else a remote branch such as <c>origin/feature</c>, checked out as a
+    /// new branch tracking it, named <c>&lt;local&gt;</c> or its name without the remote; else any revision detached,
+    /// which carries; the changes carried unless <c>stash</c>), <c>branch-create &lt;name&gt; [&lt;from&gt;]
+    /// [checkout]</c> (from HEAD when not given), <c>branch-rename &lt;old&gt; &lt;new&gt;</c>, <c>branch-delete
+    /// &lt;name&gt; [force]</c> (a refused <c>-d</c> is false with <c>message</c> "not merged"), <c>tag-create
+    /// &lt;name&gt; [&lt;at&gt; [message…]]</c> (at HEAD when not given; with words after <c>&lt;at&gt;</c> an annotated
+    /// tag of them, joined by single spaces), <c>tag-delete &lt;name&gt;</c>, <c>reset &lt;soft|mixed|hard&gt;
+    /// &lt;rev&gt;</c> (the checked-out branch, or a detached HEAD), <c>merge &lt;rev&gt; [ff|ff-only|no-ff]</c> (into
+    /// the checked-out branch, "ff", Fast-forward if possible, when not given), <c>ff &lt;branch&gt; &lt;source&gt;</c>
+    /// ("Fast-forward X to Y" without a checkout; not journaled, refused when they diverged), <c>rebase
+    /// &lt;upstream&gt; [stash]</c> (the checked-out branch; <c>stash</c> is the Stash &amp; Rebase answer), <c>pick
+    /// &lt;rev&gt; [&lt;mainline&gt;]</c>, <c>revert &lt;rev&gt; [&lt;mainline&gt;]</c> (a merge's parent, 1-based)
+    /// (a merge's, ff's and rebase's revision passed as the menus do: a local or remote branch's full ref, else the
+    /// commit id; a pick's or revert's the commit id; one that stops on conflicts is false with its toast and leaves
+    /// the operation in progress), <c>continue</c>, <c>abort</c>, <c>skip</c> (the banner's steps without their
+    /// confirms, on the operation in progress once the tab shows git's operation and conflicted paths; false without
+    /// a call when none is in progress, and a continue with conflicted paths left is false with <c>message</c>
+    /// "conflicted: ..." as the banner's Continue is off), <c>resolve &lt;path&gt; &lt;ours|theirs&gt;</c> (QA only,
+    /// no App path: <c>checkout --ours|--theirs</c> and <c>add</c> of the path as plain git calls in the write lane,
+    /// then the tab's state awaited, so a stop can be continued), <c>undo</c>, <c>redo</c> (as the History capsule,
+    /// without a window: no dialog
+    /// check; the tooltip is read first, and one that is off is waited for up to 10 s, then the step is false) and
+    /// <c>state</c> (git read in the write lane: <c>head</c> (<c>rev-parse --verify HEAD</c>, none when unborn),
+    /// <c>headRef</c> (<c>symbolic-ref HEAD</c>, none when detached),
+    /// <c>indexTree</c> (<c>write-tree</c>; none with <c>indexError</c> when it refuses, an index with conflicts),
+    /// <c>worktree</c> (each tracked and untracked-not-ignored file, <c>ls-files --cached --others
+    /// --exclude-standard</c>, sorted, with <c>hash</c> from <c>hash-object --no-filters --stdin-paths</c>, the raw bytes; "missing"
+    /// for a tracked file not on disk, "directory" for a gitlink), <c>refs</c> (<c>ref</c>, <c>object</c> and
+    /// <c>upstream</c>, none without one, of <c>for-each-ref refs/heads refs/tags refs/stash</c>), <c>stashes</c> (<c>stash list --format=%H</c>, newest
+    /// first), <c>operation</c> (Merge, Rebase, Cherry-pick, Revert, Patch Apply; none when none) and
+    /// <c>conflicted</c> (<see cref="RepoState.ReadAsync"/>)). After each write step the run waits until the write and
+    /// its end's journal read are done, no stash write's refresh is pending, no checkout shows as running and no banner
+    /// step runs (<see cref="RepoTabSession.IsWriting"/>, <see cref="RepoTabSession.StashesStale"/>,
+    /// <see cref="RepoTabSession.CheckingOut"/>, <see cref="RepoTabSession.RunningOperationStep"/>, checked again on
+    /// each WritesChanged, HistoryChanged, OperationStateChanged and Loaded); a stash step reads the newest stash only
+    /// then.
+    /// <c>Probes\op-run.json</c>: <c>spec</c>, then <c>steps</c>, each with <c>index</c> (from 0), <c>step</c>,
+    /// <c>result</c> ("ok", "false" when the call returned false, "error" for the step that failed the run),
+    /// <c>ms</c>, <c>message</c> (an undo's or redo's tooltip, "no stash"), <c>stash</c> (the stash a stash-apply,
+    /// -pop or -drop took), <c>toast</c> (the failure or warning toast's title and detail: a conflicting pop's names
+    /// the stash and says it is kept) and <c>success</c> (the success toast's title); a <c>state</c> step with
+    /// <c>after</c> (the last write step before it; none before the first) and <c>state</c>. <c>ok</c> is true when
+    /// every step's result is "ok". <c>qa-data.sh check-oprun</c> checks each op's undo and redo from it. Every write and
+    /// wait is bounded (2 minutes); a timeout fails the run with the steps done so far.</item>
     /// </list>
-    /// The probes run in that order (load, rows, scroll, open file, diff scroll, watch, stage file, stage line) once the log is complete; each writes its file (with
+    /// The probes run in that order (load, rows, scroll, open file, diff scroll, watch, stage file, stage line, tool
+    /// walk, editor run, op run) once the
+    /// log is complete, after the author filter and the line focus (which write their error to their own file and stop
+    /// the run when they fail); each writes its file (with
     /// <c>ok</c> and <c>error</c>; scroll.json only <c>error</c> on failure). With any probe the process then quits as
     /// File › Exit saves (<see cref="WindowManager.QaQuit"/>) and exits 0, 1 when one failed, 3 when not done in 15
     /// minutes.
@@ -1880,12 +2009,22 @@ namespace Histq.App
         private const string DiffScrollFlag = "-HistqDiffScrollProbe";
         private const string StageFileFlag = "-HistqStageFileProbe";
         private const string StageLineFlag = "-HistqStageLineProbe";
+        private const string AuthorFilterFlag = "-HistqAuthorFilter";
+        private const string FocusLineFlag = "-HistqFocusLine";
+        private const string ToolWalkFlag = "-HistqToolWalk";
+        private const string EditorRunFlag = "-HistqEditorRun";
+        private const string OpRunFlag = "-HistqOpRun";
+        private const string OpCommitMessage = "QA commit";
+        private const string OpAmendMessage = "QA amend";
+        private const string OpEditMessage = "QA edited message";
+        private const int DefaultToolRuns = 3;
         private const int DefaultRows = 50;
         private const int QuietFrames = 10;
 
         private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
         private static readonly TimeSpan LoadLimit = TimeSpan.FromMinutes(5);
         private static readonly TimeSpan WatchLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan StepLimit = TimeSpan.FromMinutes(2);
         private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(15);
 
         private readonly string? _find;
@@ -1908,6 +2047,21 @@ namespace Histq.App
         /// <summary><c>-HistqStageLineProbe</c>'s <c>&lt;path&gt;:&lt;line&gt;</c>; null without it.</summary>
         private string? _stageLine;
 
+        /// <summary><c>-HistqAuthorFilter</c>'s email; null without it.</summary>
+        private string? _authorFilter;
+
+        /// <summary><c>-HistqFocusLine</c>'s commit; null without it.</summary>
+        private string? _focusLine;
+
+        /// <summary><c>-HistqToolWalk</c>'s spec; null without it.</summary>
+        private string? _toolWalk;
+
+        /// <summary><c>-HistqEditorRun</c>'s <c>&lt;path&gt;:&lt;steps&gt;</c>; null without it.</summary>
+        private string? _editorRun;
+
+        /// <summary><c>-HistqOpRun</c>'s steps; null without it.</summary>
+        private string? _opRun;
+
         /// <summary>An unknown <c>-HistqScrollPacing</c>: the scroll probe fails with it (exit 1).</summary>
         private string? _pacingError;
 
@@ -1927,7 +2081,8 @@ namespace Histq.App
         }
 
         private bool Exits => _load || _rows is not null || _scrollSeconds is not null || _diffScrollSeconds is not null || _watch
-            || _stageFile is not null || _stageLine is not null;
+            || _stageFile is not null || _stageLine is not null || _toolWalk is not null || _editorRun is not null
+            || _opRun is not null;
 
         /// <summary>The flags of <paramref name="arguments"/>; null without any. A row count that is not a positive
         /// number reads as 50; a pacing other than draw or rendering fails the scroll probe.</summary>
@@ -1954,8 +2109,16 @@ namespace Histq.App
                 _diffScrollSeconds = flags.Double(DiffScrollFlag) is > 0 and var diffSeconds ? diffSeconds : null,
                 _stageFile = QaFlags.NonEmpty(flags.String(StageFileFlag)),
                 _stageLine = QaFlags.NonEmpty(flags.String(StageLineFlag)),
+                _authorFilter = QaFlags.NonEmpty(flags.String(AuthorFilterFlag)),
+                _focusLine = QaFlags.NonEmpty(flags.String(FocusLineFlag)),
+                _toolWalk = QaFlags.NonEmpty(flags.String(ToolWalkFlag)),
+                _editorRun = QaFlags.NonEmpty(flags.String(EditorRunFlag)),
+                _opRun = QaFlags.NonEmpty(flags.String(OpRunFlag)),
             };
-            return find is null && !probes._showHidden && !probes.Exits && probes._openFile is null ? null : probes;
+            return find is null && !probes._showHidden && !probes.Exits && probes._openFile is null
+                && probes._authorFilter is null && probes._focusLine is null
+                ? null
+                : probes;
         }
 
         /// <summary>Runs the flags once <paramref name="ready"/> (never faulting) ends; the load probe watches the graph
@@ -1977,6 +2140,12 @@ namespace Histq.App
                 _pending.Add("stagefile.json");
             if (_stageLine is not null)
                 _pending.Add("stageline.json");
+            if (_toolWalk is not null)
+                _pending.Add("tool-walk.json");
+            if (_editorRun is not null)
+                _pending.Add("editor-run.json");
+            if (_opRun is not null)
+                _pending.Add("op-run.json");
             if (Exits)
             {
                 _ = Task.Delay(Watchdog).ContinueWith(
@@ -2053,6 +2222,10 @@ namespace Histq.App
                 // With an open file the find goes to its diff, once it shows (below).
                 if (_find is not null && _openFile is null)
                     await FindAsync(layout, _find);
+                if (_authorFilter is { } email)
+                    await ShadeProbeAsync("author-filter.json", () => AuthorFilterAsync(layout, email));
+                if (_focusLine is { } line)
+                    await ShadeProbeAsync("focus-line.json", () => FocusLineAsync(layout, line));
                 // -HistqOpenFile alone (no probe) still opens its file, then the app stays up.
                 if (!Exits && _openFile is null)
                     return;
@@ -2113,6 +2286,12 @@ namespace Histq.App
                     Write("stagefile.json", await StageFileAsync(layout, stagePath));
                 if (_stageLine is { } stageLine)
                     Write("stageline.json", await StageLineAsync(layout, stageLine));
+                if (_toolWalk is { } toolWalk)
+                    await ToolWalkAsync(layout, toolWalk);
+                if (_editorRun is { } editorRun)
+                    await EditorRunAsync(layout, editorRun);
+                if (_opRun is { } opRun)
+                    await OpRunAsync(layout, opRun);
             }
             catch (Exception error)
             {
@@ -2237,6 +2416,111 @@ namespace Histq.App
                     default: throw new ArgumentException($"{FindFlag}: unknown step '{step}' (next or prev)");
                 }
             }
+        }
+
+        /// <summary>Writes <paramref name="run"/>'s result to <paramref name="name"/>, or its failure (these flags stay out
+        /// of the exit's error files), then throws the failure on.</summary>
+        private async Task ShadeProbeAsync(string name, Func<Task<ShadeResult>> run)
+        {
+            ShadeResult result;
+            try
+            {
+                result = await run();
+            }
+            catch (Exception error)
+            {
+                Write(name, new ProbeFailure { Error = error.Message });
+                throw;
+            }
+
+            Write(name, result);
+        }
+
+        /// <summary><c>-HistqAuthorFilter</c>: the graph filtered by the author of the first loaded commit with that
+        /// email (trimmed, any case), as Filter by This Author filters it, timed to the first draw with its rows
+        /// marked.</summary>
+        private static async Task<ShadeResult> AuthorFilterAsync(RepoLayoutView layout, string email)
+        {
+            GraphView graph = layout.QaGraph;
+            GraphData data = graph.Data ?? throw new InvalidOperationException("the graph has no data");
+            string wanted = email.Trim();
+            Commit commit = data.Snapshot.Commits.FirstOrDefault(
+                    c => string.Equals(c.AuthorEmail.Trim(), wanted, StringComparison.OrdinalIgnoreCase))
+                ?? throw new ArgumentException($"{AuthorFilterFlag}: no loaded commit has the author email '{email}'");
+            bool marked = false;
+            void OnMarked() => marked = graph.Authors.Dimming is not null;
+            graph.Authors.DimmingChanged += OnMarked;
+            try
+            {
+                ShadeResult result = await MeasureShadeAsync(
+                    graph, () => graph.Authors.Set(commit.AuthorEmail, commit.AuthorName), () => marked,
+                    () => graph.QaHasClaims);
+                result.Claims = graph.QaHasClaims;
+                result.Email = commit.AuthorEmail;
+                result.Name = commit.AuthorName;
+                return result;
+            }
+            finally
+            {
+                graph.Authors.DimmingChanged -= OnMarked;
+            }
+        }
+
+        /// <summary><c>-HistqFocusLine</c>: the line through the commit focused as a press on its armed line focuses it,
+        /// timed to the first draw with it focused.</summary>
+        private static async Task<ShadeResult> FocusLineAsync(RepoLayoutView layout, string rev)
+        {
+            GraphView graph = layout.QaGraph;
+            GraphData data = graph.Data ?? throw new InvalidOperationException("the graph has no data");
+            string hash = ResolveCommit(data, rev)
+                ?? throw new ArgumentException($"{FocusLineFlag}: '{rev}' is not HEAD, a branch, a tag or a loaded commit");
+            ShadeResult result = await MeasureShadeAsync(graph, () =>
+            {
+                if (!graph.QaFocusLine(hash))
+                    throw new InvalidOperationException($"{FocusLineFlag}: the commit {hash} has no line to focus");
+            }, () => graph.QaLineFocused);
+            result.Hash = hash;
+            result.LineCommits = graph.QaFocusedCommits;
+            return result;
+        }
+
+        /// <summary>Runs <paramref name="apply"/> and times it to the first draw once <paramref name="applied"/> holds,
+        /// then counts the dimmed and the faded rows once <paramref name="settled"/> holds (at most 30 s; branch fading
+        /// waits for its claims) and the graph drew again.</summary>
+        private static async Task<ShadeResult> MeasureShadeAsync(
+            GraphView graph, Action apply, Func<bool> applied, Func<bool>? settled = null)
+        {
+            await QaTabProbes.FramesAsync(QuietFrames);
+            var drawn = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var clock = new Stopwatch();
+            void OnDrawn(object? sender, GraphDrawInfo info)
+            {
+                if (applied())
+                    drawn.TrySetResult(clock.Elapsed.TotalMilliseconds);
+            }
+
+            graph.Canvas.DrawCompleted += OnDrawn;
+            try
+            {
+                clock.Start();
+                apply();
+                if (await Task.WhenAny(drawn.Task, Task.Delay(WatchLimit)) != drawn.Task)
+                    throw new TimeoutException($"the graph did not draw it within {WatchLimit.TotalSeconds} s");
+            }
+            finally
+            {
+                graph.Canvas.DrawCompleted -= OnDrawn;
+            }
+
+            double redrawMs = await drawn.Task;
+            while (settled?.Invoke() == false && clock.Elapsed < WatchLimit)
+                await Task.Delay(50);
+            await QaTabProbes.FramesAsync(QuietFrames);
+            (long rows, long dimmed, long faded) = graph.QaShadedRows();
+            return new ShadeResult
+            {
+                Ok = true, RedrawMs = Math.Round(redrawMs, 1), Rows = rows, Dimmed = dimmed, Faded = faded,
+            };
         }
 
         /// <summary>The complete log's first <paramref name="count"/> commits with their parents and the raw refs at
@@ -2506,6 +2790,1352 @@ namespace Histq.App
             return result;
         }
 
+        /// <summary><c>-HistqToolWalk</c>: the tool timed over its runs (<see cref="MeasureToolAsync"/>), written to
+        /// tool-walk.json with the runs done so far and the error when one fails (then thrown on).</summary>
+        private async Task ToolWalkAsync(RepoLayoutView layout, string spec)
+        {
+            var result = new ToolWalkResult { Spec = spec };
+            try
+            {
+                (RepoTool tool, int runs) = ParseToolWalk(spec);
+                result.Measure = "view";
+                if (!layout.QaSession.HasRows)
+                    throw new InvalidOperationException($"{ToolWalkFlag}: the session has no rows");
+                await QaTabProbes.FramesAsync(QuietFrames);
+                await Task.Delay(500);
+                for (int run = 0; run < runs; run++)
+                {
+                    result.Runs.Add(await MeasureToolAsync(layout, tool));
+                    layout.QaSession.CloseTool();
+                    await QaTabProbes.FramesAsync(QuietFrames);
+                    await Task.Delay(300);
+                }
+
+                List<double> first = [.. result.Runs.Select(r => r.FirstRowsMs).Order()];
+                int middle = first.Count / 2;
+                result.MedianFirstRowsMs = first.Count % 2 == 1
+                    ? first[middle]
+                    : Math.Round((first[middle - 1] + first[middle]) / 2, 1);
+                result.Ok = true;
+            }
+            catch (Exception error)
+            {
+                layout.QaSession.CloseTool();
+                result.Error = error.Message;
+                Write("tool-walk.json", result);
+                throw;
+            }
+
+            Write("tool-walk.json", result);
+        }
+
+        /// <summary><c>-HistqToolWalk</c>'s tool and run count: <c>&lt;kind&gt;[:&lt;path&gt;][,&lt;runs&gt;]</c>, the runs
+        /// after the last comma.</summary>
+        private static (RepoTool Tool, int Runs) ParseToolWalk(string spec)
+        {
+            string target = spec;
+            int runs = DefaultToolRuns;
+            int comma = spec.LastIndexOf(',');
+            if (comma >= 0)
+            {
+                if (!int.TryParse(spec[(comma + 1)..], System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out runs) || runs <= 0)
+                {
+                    throw new ArgumentException(
+                        $"{ToolWalkFlag}: the runs after the last comma must be a positive number, in '{spec}'");
+                }
+
+                target = spec[..comma];
+            }
+
+            int colon = target.IndexOf(':', StringComparison.Ordinal);
+            string kind = colon < 0 ? target : target[..colon];
+            string? path = colon < 0 || colon == target.Length - 1 ? null : target[(colon + 1)..];
+            RepoTool? tool = (kind, path) switch
+            {
+                ("history", { } file) => new RepoTool.History(file, null, Follow: false),
+                ("history-follow", { } file) => new RepoTool.History(file, null, Follow: true),
+                ("blame", { } file) => new RepoTool.Blame(file, null),
+                ("reflog", null) when colon < 0 => new RepoTool.Reflog(),
+                _ => null,
+            };
+            return (tool ?? throw new ArgumentException(
+                $"{ToolWalkFlag} must be history:<path>, history-follow:<path>, blame:<path> or reflog, then "
+                + $",<runs>; not '{spec}'"),
+                runs);
+        }
+
+        /// <summary>
+        /// One run of <paramref name="tool"/>: selected as its menu item selects it, timed from that call to the first
+        /// frame (distinct <see cref="RenderingEventArgs.RenderingTime"/>s of CompositionTarget.Rendering, whose handler
+        /// only reads) in which the tool's view has its first row laid out with an entry (a blame: to its view's first
+        /// draw with text rows), and to the state's end (the reflog: its first rows; a blame: also its chunksDoneMs).
+        /// Throws on a failed or refused tool, none with entries, or no end within the load limit.
+        /// </summary>
+        private static async Task<ToolRun> MeasureToolAsync(RepoLayoutView layout, RepoTool tool)
+        {
+            RepoTabSession session = layout.QaSession;
+            var first = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var done = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var clock = new Stopwatch();
+            var run = new ToolRun();
+            UIElement? view = null;
+            TimeSpan? previous = null;
+
+            double Elapsed() => Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+
+            void Fail(string message)
+            {
+                var error = new InvalidOperationException($"{ToolWalkFlag}: {message}");
+                first.TrySetException(error);
+                done.TrySetException(error);
+            }
+
+            void OnChanged(RepoTool? changed)
+            {
+                if (changed is null || !Equals(changed, tool))
+                    return;
+                switch (session.ToolState)
+                {
+                    case ToolContent.History history when history.Done:
+                        run.Rows = history.Entries.Count;
+                        if (run.Rows == 0)
+                            Fail("no commit changed the file");
+                        done.TrySetResult(Elapsed());
+                        break;
+                    case ToolContent.Blame blame:
+                        run.Rows = blame.Map.Text.Count;
+                        if (blame.Done && run.Rows == 0)
+                            Fail("the blame has no lines");
+                        if (blame.Done)
+                        {
+                            run.ChunksDoneMs = Elapsed();
+                            done.TrySetResult(run.ChunksDoneMs.Value);
+                        }
+                        break;
+                    case ToolContent.Reflog reflog:
+                        run.Rows = reflog.Entries.Count;
+                        if (run.Rows == 0)
+                            Fail("HEAD has no reflog");
+                        break;
+                    case ToolContent.Failed failed:
+                        Fail("the tool failed: " + failed.Message);
+                        break;
+                    case ToolContent.Refused refused:
+                        Fail("the tool was refused: " + refused.Kind);
+                        break;
+                }
+            }
+
+            void OnRendering(object? sender, object e)
+            {
+                try
+                {
+                    // Rendering can be raised more than once per frame, with the same time.
+                    if (e is not RenderingEventArgs args || args.RenderingTime == previous)
+                        return;
+                    previous = args.RenderingTime;
+                    if (first.Task.IsCompleted || view is null || !ReferenceEquals(layout.QaToolView, view))
+                        return;
+                    bool drawn = view switch
+                    {
+                        FileHistoryView history => history.QaDrawsRows,
+                        ReflogView reflog => reflog.QaDrawsRows,
+                        _ => false,
+                    };
+                    if (!drawn)
+                        return;
+                    double ms = Elapsed();
+                    first.TrySetResult(ms);
+                    if (tool is RepoTool.Reflog)
+                        done.TrySetResult(ms);
+                }
+                catch (Exception error)
+                {
+                    first.TrySetException(error);
+                    done.TrySetException(error);
+                }
+            }
+
+            void OnFirstRowsDrawn() => first.TrySetResult(Elapsed());
+
+            session.ToolChanged += OnChanged;
+            CompositionTarget.Rendering += OnRendering;
+            try
+            {
+                clock.Start();
+                session.SelectTool(tool);
+                // Made in the select's own call (the layout's ToolChanged handler), drawn in a later frame.
+                view = layout.QaToolView;
+                if (view is BlameView blame)
+                    blame.FirstRowsDrawn += OnFirstRowsDrawn;
+                Task both = Task.WhenAll(first.Task, done.Task);
+                if (await Task.WhenAny(both, Task.Delay(LoadLimit)) != both)
+                    throw new TimeoutException(
+                        $"{ToolWalkFlag}: the tool did not end within {LoadLimit.TotalMinutes} minutes");
+                await both;
+            }
+            finally
+            {
+                if (view is BlameView blame)
+                    blame.FirstRowsDrawn -= OnFirstRowsDrawn;
+                CompositionTarget.Rendering -= OnRendering;
+                session.ToolChanged -= OnChanged;
+            }
+
+            run.FirstRowsMs = await first.Task;
+            run.DoneMs = await done.Task;
+            return run;
+        }
+
+        /// <summary><c>-HistqEditorRun</c>: the file opened in the editor, then its steps, written to editor-run.json with
+        /// the steps done so far and the error when one fails (then thrown on).</summary>
+        private async Task EditorRunAsync(RepoLayoutView layout, string spec)
+        {
+            var result = new EditorRunResult();
+            RepoTabSession session = layout.QaSession;
+            FileEditorView? view = null;
+            // The colour passes that raised ColoursApplied, the count that means the last edit's are in, and when that
+            // count was reached.
+            int applied = 0, wanted = 1;
+            long reachedAt = 0;
+            void OnColours()
+            {
+                if (++applied == wanted)
+                    reachedAt = Stopwatch.GetTimestamp();
+            }
+
+            try
+            {
+                int colon = spec.IndexOf(':', StringComparison.Ordinal);
+                if (colon <= 0)
+                    throw new ArgumentException($"{EditorRunFlag} must be <path>:<steps>, not '{spec}'");
+                string path = spec[..colon];
+                result.Path = path;
+                await QaTabProbes.FramesAsync(QuietFrames);
+
+                // The open: the view is taken in the change that made it (after the diff's own handler), so its load's
+                // colours are not missed; plain text has them at once, in the view's SetText.
+                var clock = new Stopwatch();
+                TimeSpan? previous = null;
+                double? openMs = null;
+                void OnEditorChanged()
+                {
+                    if (view is not null || session.Editor?.Content is not EditorContent.Text
+                        || layout.QaDiff?.QaEditor is not { } shown)
+                    {
+                        return;
+                    }
+
+                    view = shown;
+                    view.ColoursApplied += OnColours;
+                    if (LanguageTable.LanguageForPath(path) is null)
+                        OnColours();
+                }
+
+                void OnRendering(object? sender, object e)
+                {
+                    if (e is not RenderingEventArgs args || args.RenderingTime == previous)
+                        return;
+                    previous = args.RenderingTime;
+                    if (openMs is null && view is not null && ReferenceEquals(layout.QaDiff?.QaEditor, view))
+                        openMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                }
+
+                CompositionTarget.Rendering += OnRendering;
+                try
+                {
+                    clock.Start();
+                    session.OpenEditorFor(path);
+                    session.EditorChanged += OnEditorChanged;
+                    while (true)
+                    {
+                        if (session.Editor is not { } editor)
+                            throw new InvalidOperationException($"{EditorRunFlag}: the editor of '{path}' closed");
+                        if (editor.Content is EditorContent.Refused refused)
+                        {
+                            result.Refused = refused.Kind.ToString();
+                            result.Message = refused.Message;
+                            break;
+                        }
+
+                        if (view is not null && openMs is not null && applied >= wanted)
+                            break;
+                        if (clock.Elapsed > LoadLimit)
+                            throw new TimeoutException(
+                                $"{EditorRunFlag}: the text of '{path}' did not show within {LoadLimit.TotalMinutes} minutes");
+                        await Task.Delay(5);
+                    }
+                }
+                finally
+                {
+                    session.EditorChanged -= OnEditorChanged;
+                    CompositionTarget.Rendering -= OnRendering;
+                }
+
+                result.OpenToTextMs = openMs;
+                if (result.Refused is not null || view is not { } editorView)
+                {
+                    result.Ok = true;
+                    Write("editor-run.json", result);
+                    return;
+                }
+
+                // The load the last acting step left: wait-file reports a reload since then (one during a sleep too).
+                int? sinceLoad = session.Editor?.LoadId;
+                foreach (string part in spec[(colon + 1)..].Split(';'))
+                {
+                    string step = part.Trim();
+                    if (step.Length == 0)
+                        continue;
+                    // A leave may close the editor: only the answer and leave steps run after it.
+                    bool leaveStep = step.StartsWith("answer:", StringComparison.Ordinal)
+                        || step.StartsWith("leave:", StringComparison.Ordinal);
+                    if (!leaveStep && !ReferenceEquals(layout.QaDiff?.QaEditor, editorView))
+                        throw new InvalidOperationException($"{EditorRunFlag}: the editor's text was dropped before '{step}'");
+                    var entry = new EditorStep { Step = step };
+                    result.Steps.Add(entry);
+                    if (step.StartsWith("answer:", StringComparison.Ordinal))
+                    {
+                        LeaveDialog.QaNextAnswer = step["answer:".Length..] switch
+                        {
+                            "save" => LeaveAnswer.Save,
+                            "dontsave" => LeaveAnswer.DontSave,
+                            "cancel" => LeaveAnswer.Cancel,
+                            _ => throw new ArgumentException($"{EditorRunFlag}: '{step}' must be answer:<save|dontsave|cancel>"),
+                        };
+                    }
+                    else if (step.StartsWith("leave:", StringComparison.Ordinal))
+                    {
+                        await LeaveAsync(entry, step["leave:".Length..]);
+                    }
+                    else if (step.StartsWith("insert@", StringComparison.Ordinal))
+                    {
+                        int at = step.IndexOf(':', StringComparison.Ordinal);
+                        if (at < 0 || at == step.Length - 1)
+                            throw new ArgumentException($"{EditorRunFlag}: '{step}' must be insert@<line>:<text>");
+                        string text = step[(at + 1)..];
+                        await KeyAsync(entry, ParseLine(step["insert@".Length..at], step), () => editorView.TypeText(text));
+                    }
+                    else if (step.StartsWith("delete@", StringComparison.Ordinal))
+                    {
+                        await KeyAsync(entry, ParseLine(step["delete@".Length..], step), editorView.QaDeleteForward);
+                    }
+                    else if (step == "undo")
+                    {
+                        if (editorView.CanUndoText)
+                            wanted = applied + 1;
+                        editorView.UndoText();
+                    }
+                    else if (step == "state")
+                    {
+                        await StateAsync(entry);
+                    }
+                    else if (step == "colours")
+                    {
+                        await ColoursAsync();
+                    }
+                    else if (step is "save" or "keepmine")
+                    {
+                        await SaveAsync(entry, step == "save" ? session.SaveEditorAsync() : session.KeepMineAsync());
+                    }
+                    else if (step == "reload")
+                    {
+                        await ReloadAsync(entry);
+                    }
+                    else if (step == "diskchange")
+                    {
+                        NoteEditor(entry);
+                    }
+                    else if (StepMs(step, "wait-file ") is { } fileMs)
+                    {
+                        await WaitFileAsync(entry, fileMs);
+                    }
+                    else if (StepMs(step, "wait-refresh ") is { } refreshMs)
+                    {
+                        await WaitRefreshAsync(refreshMs);
+                    }
+                    else if (StepMs(step, "sleep ") is { } ms)
+                    {
+                        await Task.Delay(ms);
+                    }
+                    else
+                    {
+                        throw new ArgumentException($"{EditorRunFlag}: unknown step '{step}' (insert@<line>:<text>, "
+                            + "delete@<line>, undo, state, colours, save, keepmine, reload, diskchange, wait-file <ms>, "
+                            + "wait-refresh <ms>, sleep <ms>, answer:<save|dontsave|cancel> or "
+                            + "leave:<file:<path>|tool:history|esc>)");
+                    }
+
+                    if (step is "save" or "keepmine" or "reload" or "undo" || step.StartsWith("insert@", StringComparison.Ordinal)
+                        || step.StartsWith("delete@", StringComparison.Ordinal))
+                    {
+                        sinceLoad = session.Editor?.LoadId;
+                    }
+                }
+
+                // Edits not saved by a save or keepmine step stay in the editor; the last one's colours are awaited.
+                await ColoursAsync();
+                result.Ok = true;
+
+                async Task KeyAsync(EditorStep entry, int line, Action key)
+                {
+                    // The edit before is coloured first, so a late pass of it never counts for this key.
+                    await ColoursAsync();
+                    editorView.SelectMatch(LineStart(editorView.CurrentText, line), 0);
+                    await QaTabProbes.FramesAsync(QuietFrames);
+                    long? paintedAt = null;
+                    void OnFrame(object? sender, object e)
+                    {
+                        if (paintedAt is not null)
+                            return;
+                        paintedAt = Stopwatch.GetTimestamp();
+                        entry.UndoDepthAtKey = editorView.UndoDepth;
+                    }
+
+                    wanted = applied + 1;
+                    CompositionTarget.Rendering += OnFrame;
+                    try
+                    {
+                        key();
+                        await ColoursAsync();
+                    }
+                    finally
+                    {
+                        CompositionTarget.Rendering -= OnFrame;
+                    }
+
+                    long keyAt = editorView.LastKeyTimestamp;
+                    if (paintedAt is not { } painted)
+                        throw new InvalidOperationException($"{EditorRunFlag}: no frame was drawn after '{entry.Step}'");
+                    entry.KeyToPaintMs = Ms(painted - keyAt);
+                    entry.KeyToColoursMs = Ms(reachedAt - keyAt);
+                    entry.UndoDepth = editorView.UndoDepth;
+                }
+
+                async Task StateAsync(EditorStep entry)
+                {
+                    if (session.Editor?.Content is not EditorContent.Text loaded)
+                        throw new InvalidOperationException($"{EditorRunFlag}: the editor holds no loaded text");
+                    byte[] bytes = loaded.Codec.Encode(editorView.GetLfText());
+                    // Read after the text: a change event without a change is no undo step once read.
+                    entry.UndoDepth = editorView.UndoDepth;
+                    entry.CanUndo = editorView.CanUndoText;
+                    byte[]? disk = await DiskAsync();
+                    entry.BytesEqualDisk = disk is not null && bytes.AsSpan().SequenceEqual(disk);
+                    entry.Sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
+                    entry.Length = bytes.Length;
+                }
+
+                // save, keepmine: the save's end (bounded), then the editor's state and the file on disk (its SHA-256
+                // and length; none when it is gone) and whether the text encodes to it.
+                async Task SaveAsync(EditorStep entry, Task<bool> save)
+                {
+                    if (await Task.WhenAny(save, Task.Delay(WatchLimit)) != save)
+                        throw new TimeoutException($"{EditorRunFlag}: '{entry.Step}' did not end within {WatchLimit.TotalSeconds} s");
+                    entry.Saved = await save;
+                    if (entry.Saved == false)
+                        entry.Refused = true;
+                    var since = Stopwatch.StartNew();
+                    while (session.Editor is { Saving: true })
+                    {
+                        if (since.Elapsed > WatchLimit)
+                            throw new TimeoutException($"{EditorRunFlag}: the editor still saves after '{entry.Step}'");
+                        await Task.Delay(5);
+                    }
+
+                    NoteEditor(entry);
+                    if (session.Editor?.Content is not EditorContent.Text loaded)
+                        throw new InvalidOperationException($"{EditorRunFlag}: the editor holds no loaded text");
+                    byte[] bytes = loaded.Codec.Encode(editorView.GetLfText());
+                    if (await DiskAsync() is not { } disk)
+                    {
+                        entry.BytesEqualDisk = false;
+                        return;
+                    }
+
+                    entry.BytesEqualDisk = bytes.AsSpan().SequenceEqual(disk);
+                    entry.Sha256 = Convert.ToHexStringLower(SHA256.HashData(disk));
+                    entry.Length = disk.Length;
+                }
+
+                // reload: the notice's Reload drops the view; the new load's view is taken as the open takes it.
+                async Task ReloadAsync(EditorStep entry)
+                {
+                    if (session.Editor is not { Saving: false } before)
+                        throw new InvalidOperationException($"{EditorRunFlag}: '{entry.Step}' needs an editor that is not saving");
+                    editorView.ColoursApplied -= OnColours;
+                    view = null;
+                    wanted = applied + 1;
+                    session.EditorChanged += OnEditorChanged;
+                    try
+                    {
+                        session.ReloadEditor();
+                        var since = Stopwatch.StartNew();
+                        while (view is null || session.Editor is not { Content: EditorContent.Text } now
+                               || now.LoadId == before.LoadId || applied < wanted)
+                        {
+                            if (session.Editor?.Content is EditorContent.Refused refused)
+                                throw new InvalidOperationException($"{EditorRunFlag}: the reload was refused ({refused.Kind})");
+                            if (since.Elapsed > LoadLimit)
+                                throw new TimeoutException(
+                                    $"{EditorRunFlag}: the reload did not show within {LoadLimit.TotalMinutes} minutes");
+                            await Task.Delay(5);
+                        }
+                    }
+                    finally
+                    {
+                        session.EditorChanged -= OnEditorChanged;
+                    }
+
+                    editorView = view;
+                    NoteEditor(entry);
+                }
+
+                // wait-file: a disk check's outcome, a notice or a reload since the last acting step (bounded).
+                async Task WaitFileAsync(EditorStep entry, int ms)
+                {
+                    var since = Stopwatch.StartNew();
+                    while (session.Editor is not { DiskChange: not null } && session.Editor?.LoadId == sinceLoad)
+                    {
+                        if (since.ElapsedMilliseconds > ms)
+                            throw new TimeoutException($"{EditorRunFlag}: '{entry.Step}' saw no change on disk");
+                        await Task.Delay(5);
+                    }
+
+                    entry.Reloaded = session.Editor?.LoadId != sinceLoad;
+                    NoteEditor(entry);
+                    // Reported: a later wait-file waits for a newer change.
+                    sinceLoad = session.Editor?.LoadId;
+                }
+
+                // wait-refresh: a status read asked for now and applied (bounded); its disk check reads on after it.
+                async Task WaitRefreshAsync(int ms)
+                {
+                    int reads = session.StatusReads;
+                    session.RefreshStatus();
+                    var since = Stopwatch.StartNew();
+                    while (session.StatusReads == reads)
+                    {
+                        if (since.ElapsedMilliseconds > ms)
+                            throw new TimeoutException($"{EditorRunFlag}: no status read within {ms} ms");
+                        await Task.Delay(5);
+                    }
+                }
+
+                // leave: the way out as a click takes it (the WIP row's file, File History of the edited file, Esc),
+                // its prompt answered by the queued answer (the real prompt shows without one), awaited to its end
+                // (bounded); then whether it asked, and the editor, the open file and the tool it left.
+                async Task LeaveAsync(EditorStep entry, string target)
+                {
+                    int asked = LeaveDialog.QaAsked;
+                    entry.Answer = LeaveDialog.QaNextAnswer?.ToString();
+                    if (target.StartsWith("file:", StringComparison.Ordinal))
+                        session.SelectFile(session.WipFileTarget(target["file:".Length..]));
+                    else if (target == "tool:history")
+                        session.SelectTool(new RepoTool.History(path, null, Follow: false));
+                    else if (target == "esc")
+                        layout.QaCloseDiff();
+                    else
+                        throw new ArgumentException($"{EditorRunFlag}: 'leave:{target}' must be leave:<file:<path>|tool:history|esc>");
+                    Task leave = session.PendingLeave;
+                    if (await Task.WhenAny(leave, Task.Delay(WatchLimit)) != leave)
+                        throw new TimeoutException($"{EditorRunFlag}: 'leave:{target}' did not end within {WatchLimit.TotalSeconds} s");
+                    entry.Prompted = LeaveDialog.QaAsked != asked;
+                    if (!entry.Prompted.Value)
+                        entry.Answer = null;
+                    // Unused (no prompt): a later leave shows the real one unless answered again.
+                    LeaveDialog.QaNextAnswer = null;
+                    entry.EditorStillOpen = session.Editor is not null;
+                    entry.Dirty = session.Editor?.Dirty;
+                    entry.DiskChange = session.Editor?.DiskChange?.ToString();
+                    entry.ShownFile = session.OpenFile?.File.Path;
+                    entry.Tool = session.OpenTool?.GetType().Name;
+                }
+
+                // diskchange (and after the steps above): the editor's notice and unsaved state.
+                void NoteEditor(EditorStep entry)
+                {
+                    if (session.Editor is not { } editor)
+                        throw new InvalidOperationException($"{EditorRunFlag}: the editor of '{path}' closed");
+                    entry.DiskChange = editor.DiskChange?.ToString();
+                    entry.Dirty = editor.Dirty;
+                }
+
+                async Task<byte[]?> DiskAsync()
+                {
+                    string file = Path.Combine(session.WorktreeRoot, path);
+                    return await Task.Run(() =>
+                    {
+                        try
+                        {
+                            return File.ReadAllBytes(file);
+                        }
+                        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+                        {
+                            return (byte[]?)null;
+                        }
+                    });
+                }
+            }
+            catch (Exception error)
+            {
+                result.Error = error.Message;
+                Write("editor-run.json", result);
+                throw;
+            }
+            finally
+            {
+                if (view is not null)
+                    view.ColoursApplied -= OnColours;
+            }
+
+            Write("editor-run.json", result);
+
+            async Task ColoursAsync()
+            {
+                var since = Stopwatch.StartNew();
+                while (applied < wanted)
+                {
+                    if (since.Elapsed > WatchLimit)
+                        throw new TimeoutException(
+                            $"{EditorRunFlag}: the colours were not applied within {WatchLimit.TotalSeconds} s");
+                    await Task.Delay(5);
+                }
+            }
+
+            static double Ms(long ticks) => Math.Round(ticks * 1000.0 / Stopwatch.Frequency, 1);
+
+            // "<name><ms>": the milliseconds; null for another step.
+            static int? StepMs(string step, string name) =>
+                step.StartsWith(name, StringComparison.Ordinal)
+                && int.TryParse(step[name.Length..].Trim(), System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out int ms)
+                    ? ms
+                    : null;
+
+            static int ParseLine(string value, string step) =>
+                int.TryParse(value, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out int line) && line > 0
+                    ? line
+                    : throw new ArgumentException($"{EditorRunFlag}: '{step}' needs a line number from 1");
+
+            static int LineStart(string text, int line)
+            {
+                int at = 0;
+                for (int n = 1; n < line; n++)
+                {
+                    int next = text.IndexOf('\n', at);
+                    if (next < 0)
+                        throw new ArgumentException($"{EditorRunFlag}: the file has no line {line}");
+                    at = next + 1;
+                }
+
+                return at;
+            }
+        }
+
+        /// <summary>The kinds of <c>-HistqOpRun</c>'s steps.</summary>
+        private static readonly string[] OpKinds =
+        [
+            "commit", "amend", "edit-message", "stage", "unstage", "discard", "stash-save", "stash-apply", "stash-pop",
+            "stash-drop", "checkout", "branch-create", "branch-rename", "branch-delete", "tag-create", "tag-delete",
+            "reset", "merge", "ff", "rebase", "pick", "revert", "continue", "abort", "skip", "resolve", "undo", "redo",
+            "state",
+        ];
+
+        /// <summary>One <c>-HistqOpRun</c> step: its text, its kind, the path of a stage, unstage or discard (the rest of
+        /// the step) and the rest split at spaces (the arguments of a checkout, branch, tag or reset step).</summary>
+        private sealed record OpStepSpec(string Text, string Kind, string? Path, string[] Args);
+
+        /// <summary>A checkout step's <c>&lt;ref&gt; [as &lt;local&gt;] [stash|carry]</c>; null when malformed. The mode
+        /// is null when not given (the step carries, as the App's checkouts that do not stash).</summary>
+        private static (string Ref, string? Local, GitOperations.AutostashMode? Mode)? OpCheckoutArgs(string[] args)
+        {
+            if (args.Length == 0)
+                return null;
+            int i = 1;
+            string? local = null;
+            if (i < args.Length && args[i] == "as")
+            {
+                if (i + 1 >= args.Length)
+                    return null;
+                local = args[i + 1];
+                i += 2;
+            }
+
+            GitOperations.AutostashMode? mode = null;
+            if (i < args.Length)
+            {
+                mode = args[i] switch
+                {
+                    "stash" => GitOperations.AutostashMode.Stash,
+                    "carry" => GitOperations.AutostashMode.Carry,
+                    _ => null,
+                };
+                if (mode is null)
+                    return null;
+                i++;
+            }
+
+            return i == args.Length ? (args[0], local, mode) : null;
+        }
+
+        /// <summary>A branch-create step's <c>&lt;name&gt; [&lt;from&gt;] [checkout]</c> (from HEAD when not given);
+        /// null when malformed.</summary>
+        private static (string Name, string From, bool Checkout)? OpBranchCreateArgs(string[] args)
+        {
+            bool checkout = args.Length > 1 && args[^1] == "checkout";
+            int rest = args.Length - (checkout ? 1 : 0);
+            return rest is 1 or 2 ? (args[0], rest == 2 ? args[1] : "HEAD", checkout) : null;
+        }
+
+        /// <summary>A step's arguments fit its kind (<see cref="ParseOpRun"/>).</summary>
+        private static bool OpArgsFit(string kind, string? path, string[] args) => kind switch
+        {
+            "stage" or "unstage" or "discard" => !string.IsNullOrEmpty(path),
+            "checkout" => OpCheckoutArgs(args) is not null,
+            "branch-create" => OpBranchCreateArgs(args) is not null,
+            "branch-rename" => args.Length == 2,
+            "branch-delete" => args.Length == 1 || (args.Length == 2 && args[1] == "force"),
+            "tag-create" => args.Length >= 1,
+            "tag-delete" => args.Length == 1,
+            "reset" => args.Length == 2 && args[0] is "soft" or "mixed" or "hard",
+            "merge" => args.Length == 1 || (args.Length == 2 && args[1] is "ff" or "ff-only" or "no-ff"),
+            "ff" => args.Length == 2,
+            "rebase" => args.Length == 1 || (args.Length == 2 && args[1] == "stash"),
+            "pick" or "revert" => args.Length == 1 || (args.Length == 2 && OpMainline(args[1]) is not null),
+            "resolve" => args.Length == 2 && args[1] is "ours" or "theirs",
+            _ => args.Length == 0,
+        };
+
+        /// <summary>A pick or revert step's mainline parent (1-based); null when <paramref name="text"/> is not a
+        /// positive number.</summary>
+        private static int? OpMainline(string text) =>
+            int.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture,
+                out int mainline) && mainline >= 1
+                ? mainline
+                : null;
+
+        /// <summary><c>-HistqOpRun</c>: the steps in order (<see cref="RunOpStepAsync"/>, <see cref="ReadOpStateAsync"/>),
+        /// each write awaited until the tab is idle again, written to op-run.json with the steps done so far and the error
+        /// when one fails (then thrown on).</summary>
+        private async Task OpRunAsync(RepoLayoutView layout, string spec)
+        {
+            var result = new OpRunResult { Spec = spec };
+            RepoTabSession session = layout.QaSession;
+            OpStep? current = null;
+            void OnFailed(string title, string detail)
+            {
+                if (current is not null)
+                    current.Toast ??= title + ": " + detail;
+            }
+
+            void OnSucceeded(string title)
+            {
+                if (current is not null)
+                    current.Success ??= title;
+            }
+
+            session.WriteFailed += OnFailed;
+            session.OperationSucceeded += OnSucceeded;
+            try
+            {
+                List<OpStepSpec> steps = ParseOpRun(spec);
+                if (session.QaGit is not ({ } runner, { } environment))
+                    throw new InvalidOperationException("the session has no git runner");
+                string root = session.WorktreeRoot;
+                await QaTabProbes.FramesAsync(QuietFrames);
+                await OpIdleAsync(session, "the start");
+                string? after = null;
+                for (int index = 0; index < steps.Count; index++)
+                {
+                    OpStepSpec step = steps[index];
+                    current = new OpStep { Index = index, Step = step.Text };
+                    result.Steps.Add(current);
+                    var clock = Stopwatch.StartNew();
+                    if (step.Kind == "state")
+                    {
+                        current.After = after;
+                        current.State = await Task.Run(() => ReadOpStateAsync(runner, environment, root));
+                        current.Result = "ok";
+                    }
+                    else
+                    {
+                        bool done = await RunOpStepAsync(session, step, current, (runner, environment, root));
+                        await OpIdleAsync(session, $"'{step.Text}'");
+                        current.Result = done ? "ok" : "false";
+                        after = step.Text;
+                    }
+
+                    current.Ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                }
+
+                current = null;
+                result.Ok = result.Steps.All(entry => entry.Result == "ok");
+            }
+            catch (Exception error)
+            {
+                if (current is not null)
+                    current.Result = "error";
+                result.Error = error.Message;
+                Write("op-run.json", result);
+                throw;
+            }
+            finally
+            {
+                session.WriteFailed -= OnFailed;
+                session.OperationSucceeded -= OnSucceeded;
+            }
+
+            Write("op-run.json", result);
+        }
+
+        /// <summary><c>-HistqOpRun</c>'s steps, blank ones skipped; throws on an unknown one or a missing or extra
+        /// path.</summary>
+        private static List<OpStepSpec> ParseOpRun(string spec)
+        {
+            List<OpStepSpec> steps = [];
+            foreach (string part in spec.Split(';'))
+            {
+                string text = part.Trim();
+                if (text.Length == 0)
+                    continue;
+                int space = text.IndexOf(' ', StringComparison.Ordinal);
+                string kind = space < 0 ? text : text[..space];
+                string? path = space < 0 ? null : text[(space + 1)..].Trim();
+                string[] args = path?.Split(' ', StringSplitOptions.RemoveEmptyEntries) ?? [];
+                if (!OpKinds.Contains(kind, StringComparer.Ordinal) || !OpArgsFit(kind, path, args))
+                {
+                    throw new ArgumentException($"{OpRunFlag}: '{text}' must be commit, amend, edit-message, stage <path>, "
+                        + "unstage <path>, discard <path>, stash-save, stash-apply, stash-pop, stash-drop, "
+                        + "checkout <ref> [as <local>] [stash|carry], branch-create <name> [<from>] [checkout], "
+                        + "branch-rename <old> <new>, branch-delete <name> [force], tag-create <name> [<at> [message…]], "
+                        + "tag-delete <name>, reset <soft|mixed|hard> <rev>, merge <rev> [ff|ff-only|no-ff], "
+                        + "ff <branch> <source>, rebase <upstream> [stash], pick <rev> [<mainline>], "
+                        + "revert <rev> [<mainline>], continue, abort, skip, resolve <path> <ours|theirs>, undo, redo "
+                        + "or state");
+                }
+
+                steps.Add(new OpStepSpec(text, kind, path, args));
+            }
+
+            return steps.Count > 0 ? steps : throw new ArgumentException($"{OpRunFlag} has no steps");
+        }
+
+        /// <summary>A write step through the session's own call, awaited (at most <see cref="StepLimit"/>); true when it
+        /// went through. An undo or redo that stays off, or a stash step without a stash, is false without a call. A
+        /// checkout's ref and a reset's branch are read with <paramref name="git"/> (the refs handed out can lag the
+        /// steps before).</summary>
+        private static async Task<bool> RunOpStepAsync(
+            RepoTabSession session, OpStepSpec step, OpStep record,
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git)
+        {
+            Task<bool> write;
+            if (step.Kind is "undo" or "redo")
+            {
+                bool redo = step.Kind == "redo";
+                HistoryAvailability availability = await OpAvailabilityAsync(session, redo);
+                record.Message = availability.ToolTip;
+                if (!availability.IsEnabled)
+                    return false;
+                write = redo ? session.RedoAsync(null) : session.UndoAsync(null);
+            }
+            else if (step.Kind is "stash-apply" or "stash-pop" or "stash-drop")
+            {
+                if (session.NewestStash is not { } stash)
+                {
+                    record.Message = "no stash";
+                    return false;
+                }
+
+                record.Stash = stash.Hash;
+                write = step.Kind switch
+                {
+                    "stash-apply" => session.ApplyStashAsync(stash.Hash, stash.Selector),
+                    "stash-pop" => session.PopStashAsync(stash.Hash, stash.Selector),
+                    _ => session.DropStashAsync(stash.Hash, stash.Selector),
+                };
+            }
+            else if (step.Kind is "checkout" or "branch-create" or "branch-delete" or "tag-create" or "reset" or "merge"
+                     or "ff" or "rebase" or "pick" or "revert" or "resolve")
+            {
+                write = step.Kind switch
+                {
+                    "checkout" => OpCheckoutAsync(session, step, git),
+                    "branch-create" => OpCreateBranchAsync(session, step, git),
+                    "branch-delete" => OpDeleteBranchAsync(session, step.Args[0], step.Args.Length == 2, record),
+                    "tag-create" => OpCreateTagAsync(session, step, git),
+                    "merge" => OpMergeAsync(session, step, git),
+                    "ff" => OpFastForwardAsync(session, step, git),
+                    "rebase" => OpRebaseAsync(session, step, git),
+                    "pick" or "revert" => OpPickOrRevertAsync(session, step, git),
+                    "resolve" => OpResolveAsync(session, step, git, record),
+                    _ => OpResetAsync(session, step, git),
+                };
+            }
+            else if (step.Kind is "continue" or "abort" or "skip")
+            {
+                // The banner's step on the operation it shows: the session's state must be git's first.
+                RepoState.Snapshot shown = await OpOperationShownAsync(session, git, $"'{step.Text}'");
+                if (!shown.IsOperationInProgress)
+                {
+                    record.Message = "no operation in progress";
+                    return false;
+                }
+
+                if (step.Kind == "continue" && shown.ConflictedPaths.Count > 0)
+                {
+                    // The banner's Continue is off: the step is false without a call.
+                    record.Message = "conflicted: " + string.Join(", ", shown.ConflictedPaths);
+                    return false;
+                }
+
+                write = step.Kind switch
+                {
+                    "continue" => session.ContinueOperationAsync(shown.Operation),
+                    "abort" => session.AbortOperationAsync(shown.Operation),
+                    _ => session.SkipOperationAsync(shown.Operation),
+                };
+            }
+            else
+            {
+                string[] a = step.Args;
+                write = step.Kind switch
+                {
+                    "branch-rename" => session.RenameBranchAsync(a[0], a[1]),
+                    "tag-delete" => session.DeleteTagAsync(a[0]),
+                    "commit" => session.CommitAsync(OpCommitMessage),
+                    "amend" => session.AmendAsync(OpAmendMessage),
+                    "edit-message" => session.EditHeadMessageAsync(OpEditMessage),
+                    "stage" => session.StageAsync([step.Path!]),
+                    "unstage" => session.UnstageAsync([step.Path!]),
+                    "discard" => session.DiscardAsync([step.Path!]),
+                    "stash-save" => session.StashAllAsync(),
+                    _ => throw new ArgumentException($"{OpRunFlag}: unknown step '{step.Text}'"),
+                };
+            }
+
+            if (await Task.WhenAny(write, Task.Delay(StepLimit)) != write)
+                throw new TimeoutException($"{OpRunFlag}: '{step.Text}' did not end within {StepLimit.TotalMinutes} minutes");
+            return await write;
+        }
+
+        /// <summary>
+        /// A checkout step: a local branch (<c>show-ref refs/heads/&lt;ref&gt;</c>) through
+        /// <see cref="RepoTabSession.CheckoutBranchAsync"/>; else a remote branch (<c>refs/remotes/&lt;ref&gt;</c>)
+        /// through <see cref="RepoTabSession.CheckoutTrackingAsync"/>, as <c>as &lt;local&gt;</c> or its name without the
+        /// remote; else any revision (a tag, a hash, <c>HEAD~1</c>) detached through
+        /// <see cref="RepoTabSession.CheckoutCommitAsync"/>, which always carries (a <c>stash</c> there is refused).
+        /// Without a mode the changes are carried.
+        /// </summary>
+        private static async Task<bool> OpCheckoutAsync(
+            RepoTabSession session, OpStepSpec step,
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git)
+        {
+            (string name, string? local, GitOperations.AutostashMode? given) = OpCheckoutArgs(step.Args)!.Value;
+            GitOperations.AutostashMode mode = given ?? GitOperations.AutostashMode.Carry;
+            if (local is null && await OpRefExistsAsync(git, "refs/heads/" + name))
+                return await session.CheckoutBranchAsync(name, mode);
+            if (await OpRefExistsAsync(git, "refs/remotes/" + name))
+            {
+                RemoteBranch? remote = session.ShownRefs?.RemoteBranches.FirstOrDefault(
+                    branch => string.Equals(branch.Name, name, StringComparison.Ordinal));
+                int slash = name.IndexOf('/', StringComparison.Ordinal);
+                local ??= remote is not null ? CheckoutFlow.LocalName(remote) : slash < 0 ? name : name[(slash + 1)..];
+                return await session.CheckoutTrackingAsync(name, local, mode);
+            }
+
+            if (local is not null || given == GitOperations.AutostashMode.Stash)
+            {
+                throw new ArgumentException(
+                    $"{OpRunFlag}: '{step.Text}': 'as' needs a remote branch, and a detached checkout cannot stash");
+            }
+
+            return await session.CheckoutCommitAsync(name, name);
+        }
+
+        /// <summary>A branch-create step, from its revision's commit (as the menu passes it).</summary>
+        private static async Task<bool> OpCreateBranchAsync(
+            RepoTabSession session, OpStepSpec step,
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git)
+        {
+            (string name, string from, bool checkout) = OpBranchCreateArgs(step.Args)!.Value;
+            return await session.CreateBranchAsync(name, await OpCommitOfAsync(git, from, step), checkout);
+        }
+
+        /// <summary>A tag-create step, at its revision's commit (as the menu passes it); annotated with the words after
+        /// it.</summary>
+        private static async Task<bool> OpCreateTagAsync(
+            RepoTabSession session, OpStepSpec step,
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git)
+        {
+            string[] a = step.Args;
+            string at = await OpCommitOfAsync(git, a.Length > 1 ? a[1] : "HEAD", step);
+            return await session.CreateTagAsync(a[0], at, a.Length > 2 ? string.Join(' ', a[2..]) : null);
+        }
+
+        /// <summary><paramref name="revision"/>'s commit id (<c>rev-parse --verify &lt;rev&gt;^{commit}</c>); throws
+        /// when it names none.</summary>
+        private static async Task<string> OpCommitOfAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, string revision, OpStepSpec step)
+        {
+            GitResult result = await git.Runner.RunAsync(
+                ["rev-parse", "-q", "--verify", "--end-of-options", revision + "^{commit}"], git.Root, git.Env, null,
+                timeout: WatchLimit, allowedExitCodes: [0, 1]);
+            return result.ExitCode == 0
+                ? result.Text.Trim()
+                : throw new ArgumentException($"{OpRunFlag}: '{step.Text}': {revision} names no commit");
+        }
+
+        /// <summary>A branch-delete step (<c>-d</c>, or <c>-D</c> with <paramref name="force"/>); a refused <c>-d</c>
+        /// is false with <c>message</c> "not merged".</summary>
+        private static async Task<bool> OpDeleteBranchAsync(RepoTabSession session, string name, bool force, OpStep record)
+        {
+            RepoTabSession.DeleteBranchOutcome outcome = await session.DeleteBranchAsync(name, force);
+            record.Message = outcome switch
+            {
+                RepoTabSession.DeleteBranchOutcome.NotMerged => "not merged",
+                RepoTabSession.DeleteBranchOutcome.Failed => "failed",
+                _ => null,
+            };
+            return outcome == RepoTabSession.DeleteBranchOutcome.Deleted;
+        }
+
+        /// <summary>A reset step: the current branch (<c>symbolic-ref</c>; none when detached) reset to the revision's
+        /// commit (as the menu passes it), the revision as its label.</summary>
+        private static async Task<bool> OpResetAsync(
+            RepoTabSession session, OpStepSpec step,
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git)
+        {
+            GitOperations.ResetMode mode = step.Args[0] switch
+            {
+                "soft" => GitOperations.ResetMode.Soft,
+                "mixed" => GitOperations.ResetMode.Mixed,
+                _ => GitOperations.ResetMode.Hard,
+            };
+            // The full ref name (--short gives heads/x when a tag has the same name): the reset checks HEAD by it.
+            GitResult head = await git.Runner.RunAsync(
+                ["symbolic-ref", "-q", "HEAD"], git.Root, git.Env, null, timeout: WatchLimit,
+                allowedExitCodes: [0, 1]);
+            string? branch = head.ExitCode == 0 ? head.Text.Trim()["refs/heads/".Length..] : null;
+            return await session.ResetAsync(await OpCommitOfAsync(git, step.Args[1], step), mode, step.Args[1], branch);
+        }
+
+        /// <summary>A merge step: the revision (<see cref="OpRevisionAsync"/>, named as given) merged into the checked-out
+        /// branch (<c>symbolic-ref</c>; a detached HEAD fails the run) with the mode given, "Fast-forward if possible"
+        /// (the menu's first) when none, as the "Merge X into Y" submenu calls it.</summary>
+        private static async Task<bool> OpMergeAsync(
+            RepoTabSession session, OpStepSpec step,
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git)
+        {
+            string[] a = step.Args;
+            string into = await OpCurrentBranchAsync(git)
+                ?? throw new ArgumentException($"{OpRunFlag}: '{step.Text}': HEAD is detached, a merge needs a branch");
+            GitOperations.MergeMode mode = a.Length < 2
+                ? GitOperations.MergeMode.FastForward
+                : a[1] switch
+                {
+                    "ff-only" => GitOperations.MergeMode.FastForwardOnly,
+                    "no-ff" => GitOperations.MergeMode.NoFastForward,
+                    _ => GitOperations.MergeMode.FastForward,
+                };
+            return await session.MergeAsync(await OpRevisionAsync(git, a[0], step), a[0], into, mode);
+        }
+
+        /// <summary>An ff step: the local branch fast-forwarded to the source (<see cref="OpRevisionAsync"/>, named as
+        /// given) without a checkout, as "Fast-forward X to Y"; not journaled, refused when they diverged.</summary>
+        private static async Task<bool> OpFastForwardAsync(
+            RepoTabSession session, OpStepSpec step,
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git) =>
+            await session.FastForwardAsync(step.Args[0], await OpRevisionAsync(git, step.Args[1], step), step.Args[1]);
+
+        /// <summary>A rebase step: the checked-out branch rebased onto the upstream (<see cref="OpRevisionAsync"/>),
+        /// titled as the menu's "Rebase X onto Y"; <c>stash</c> is the Stash &amp; Rebase prompt's answer (without it
+        /// git refuses a dirty tree).</summary>
+        private static async Task<bool> OpRebaseAsync(
+            RepoTabSession session, OpStepSpec step,
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git)
+        {
+            string[] a = step.Args;
+            string current = await OpCurrentBranchAsync(git) ?? "HEAD";
+            return await session.RebaseAsync(
+                await OpRevisionAsync(git, a[0], step), $"Rebase {current} onto {a[0]}", autostash: a.Length == 2);
+        }
+
+        /// <summary>A pick or revert step: the revision's commit (as the commit menu passes it), a merge relative to the
+        /// mainline parent given (the menu's question).</summary>
+        private static async Task<bool> OpPickOrRevertAsync(
+            RepoTabSession session, OpStepSpec step,
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git)
+        {
+            string[] a = step.Args;
+            string commit = await OpCommitOfAsync(git, a[0], step);
+            int? mainline = a.Length == 2 ? OpMainline(a[1]) : null;
+            return step.Kind == "pick"
+                ? await session.CherryPickAsync(commit, mainline)
+                : await session.RevertAsync(commit, mainline);
+        }
+
+        /// <summary>
+        /// A resolve step (QA only, no App path: the conflict editor comes in M7): the conflicted file's side as git
+        /// names it (<c>checkout --ours|--theirs</c>; in a rebase "ours" is the branch being rebased onto), then
+        /// <c>add</c>, both in the write lane as plain git calls (no link check: fixtures only), then the status is read
+        /// again and the step waits until the session shows git's operation state. A git refusal is false with
+        /// <c>message</c>.
+        /// </summary>
+        private static async Task<bool> OpResolveAsync(
+            RepoTabSession session, OpStepSpec step,
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, OpStep record)
+        {
+            string path = step.Args[0];
+            string side = "--" + step.Args[1];
+            string? refused = await git.Runner.MutateAsync<string?>(async ct =>
+            {
+                try
+                {
+                    await git.Runner.RunAsync(["--literal-pathspecs", "checkout", side, "--", path], git.Root, git.Env,
+                        null, timeout: WatchLimit, ct: ct).ConfigureAwait(false);
+                    await git.Runner.RunAsync(["--literal-pathspecs", "add", "--", path], git.Root, git.Env, null,
+                        timeout: WatchLimit, ct: ct).ConfigureAwait(false);
+                    return null;
+                }
+                catch (GitError error)
+                {
+                    return error.Message;
+                }
+            });
+            record.Message = refused;
+            session.RefreshStatus();
+            await OpOperationShownAsync(session, git, $"'{step.Text}'");
+            return refused is null;
+        }
+
+        /// <summary>A step's revision as the menus pass it: a local or remote branch's full ref
+        /// (<c>refs/heads/x</c>, <c>refs/remotes/origin/x</c>: git's merge message names it), else the commit id
+        /// (<see cref="OpCommitOfAsync"/>).</summary>
+        private static async Task<string> OpRevisionAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, string revision, OpStepSpec step)
+        {
+            foreach (string prefix in new[] { "refs/heads/", "refs/remotes/" })
+            {
+                if (await OpRefExistsAsync(git, prefix + revision))
+                    return prefix + revision;
+            }
+
+            return await OpCommitOfAsync(git, revision, step);
+        }
+
+        /// <summary>The checked-out branch's name (<c>symbolic-ref</c>); null when HEAD is detached.</summary>
+        private static async Task<string?> OpCurrentBranchAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git)
+        {
+            GitResult head = await git.Runner.RunAsync(
+                ["symbolic-ref", "-q", "HEAD"], git.Root, git.Env, null, timeout: WatchLimit, allowedExitCodes: [0, 1]);
+            string name = head.Text.Trim();
+            return head.ExitCode == 0 && name.StartsWith("refs/heads/", StringComparison.Ordinal)
+                ? name["refs/heads/".Length..]
+                : null;
+        }
+
+        /// <summary>
+        /// Git's operation in progress and conflicted paths now (<see cref="RepoState.ReadAsync"/>), once the session
+        /// shows the same (<see cref="RepoTabSession.OperationState"/>, the banner's state): when it does not yet, the
+        /// status is read again and the step waits (each OperationStateChanged and Loaded) up to
+        /// <see cref="SettleLimit"/>; throws after that.
+        /// </summary>
+        private static async Task<RepoState.Snapshot> OpOperationShownAsync(
+            RepoTabSession session, (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git,
+            string what)
+        {
+            RepoState.Snapshot truth = await RepoState.ReadAsync(git.Runner, git.Root, git.Env);
+            bool Shown() =>
+                session.OperationState is { } shown && shown.Operation == truth.Operation
+                && shown.ConflictedPaths.SequenceEqual(truth.ConflictedPaths, StringComparer.Ordinal);
+            if (Shown())
+                return truth;
+            var matched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Check()
+            {
+                if (Shown())
+                    matched.TrySetResult();
+            }
+
+            void OnLoaded(GraphData _) => Check();
+            session.OperationStateChanged += Check;
+            session.Loaded += OnLoaded;
+            try
+            {
+                session.RefreshStatus();
+                Check();
+                await Task.WhenAny(matched.Task, Task.Delay(SettleLimit));
+            }
+            finally
+            {
+                session.OperationStateChanged -= Check;
+                session.Loaded -= OnLoaded;
+            }
+
+            return Shown()
+                ? truth
+                : throw new TimeoutException($"{OpRunFlag}: the tab did not show git's {truth.Operation} with "
+                    + $"{truth.ConflictedPaths.Count} conflicted paths {SettleLimit.TotalSeconds} s after {what}");
+        }
+
+        /// <summary><paramref name="refName"/> (full) exists (<c>show-ref --verify</c>).</summary>
+        private static async Task<bool> OpRefExistsAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, string refName)
+        {
+            GitResult result = await git.Runner.RunAsync(
+                ["show-ref", "--verify", "--quiet", refName], git.Root, git.Env, null, timeout: WatchLimit,
+                allowedExitCodes: [0, 1]);
+            return result.ExitCode == 0;
+        }
+
+        /// <summary>Undo's (or Redo's) availability without a window; one that is off is waited for (each
+        /// HistoryChanged) up to <see cref="SettleLimit"/>, as the journal's titles may not be read yet.</summary>
+        private static async Task<HistoryAvailability> OpAvailabilityAsync(RepoTabSession session, bool redo)
+        {
+            if (session.Availability(redo, null) is { IsEnabled: true } now)
+                return now;
+            var enabled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnChanged()
+            {
+                if (session.Availability(redo, null).IsEnabled)
+                    enabled.TrySetResult();
+            }
+
+            session.HistoryChanged += OnChanged;
+            try
+            {
+                OnChanged();
+                await Task.WhenAny(enabled.Task, Task.Delay(SettleLimit));
+            }
+            finally
+            {
+                session.HistoryChanged -= OnChanged;
+            }
+
+            return session.Availability(redo, null);
+        }
+
+        /// <summary>Waits until no write of the tab runs (its end's journal read included), no stash write's refresh
+        /// is pending, no checkout shows as running (<see cref="RepoTabSession.CheckingOut"/>: until its refs are
+        /// handed out) and no banner step runs (<see cref="RepoTabSession.RunningOperationStep"/>: until data read after
+        /// it is handed out), checked again on each WritesChanged, HistoryChanged, OperationStateChanged and Loaded;
+        /// throws after <see cref="StepLimit"/>.</summary>
+        private static async Task OpIdleAsync(RepoTabSession session, string what)
+        {
+            bool Idle() =>
+                !session.IsWriting && !session.StashesStale && session.CheckingOut is null
+                && session.RunningOperationStep is null;
+            if (Idle())
+                return;
+            var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Check()
+            {
+                if (Idle())
+                    idle.TrySetResult();
+            }
+
+            void OnLoaded(GraphData _) => Check();
+            session.WritesChanged += Check;
+            session.HistoryChanged += Check;
+            session.OperationStateChanged += Check;
+            session.Loaded += OnLoaded;
+            try
+            {
+                Check();
+                if (await Task.WhenAny(idle.Task, Task.Delay(StepLimit)) != idle.Task)
+                {
+                    throw new TimeoutException($"{OpRunFlag}: the tab still wrote, or its stashes were not read again, "
+                        + $"{StepLimit.TotalMinutes} minutes after {what}");
+                }
+            }
+            finally
+            {
+                session.WritesChanged -= Check;
+                session.HistoryChanged -= Check;
+                session.OperationStateChanged -= Check;
+                session.Loaded -= OnLoaded;
+            }
+        }
+
+        /// <summary><c>-HistqOpRun</c>'s <c>state</c>: HEAD, the index as a tree, the worktree's file hashes, the refs,
+        /// the stash list, the operation in progress and the conflicted paths, read in the write lane (no write of the
+        /// tab between them). Off the UI thread.</summary>
+        private static Task<OpState> ReadOpStateAsync(GitRunner runner, IReadOnlyDictionary<string, string> env, string root) =>
+            runner.MutateAsync(async _ =>
+            {
+                Task<GitResult> Git(IReadOnlyList<string> args, byte[]? stdin = null, int[]? allowed = null) =>
+                    runner.RunAsync(args, root, env, stdin, timeout: WatchLimit, allowedExitCodes: allowed);
+                static string[] Lines(GitResult result) =>
+                    result.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+                var state = new OpState();
+                GitResult head = await Git(["rev-parse", "--verify", "-q", "HEAD"], allowed: [0, 1]).ConfigureAwait(false);
+                state.Head = head.ExitCode == 0 ? head.Text.Trim() : null;
+                GitResult headRef = await Git(["symbolic-ref", "-q", "HEAD"], allowed: [0, 1]).ConfigureAwait(false);
+                state.HeadRef = headRef.ExitCode == 0 ? headRef.Text.Trim() : null;
+                // write-tree refuses an index with conflicts (a pop that stopped on them).
+                GitResult tree = await Git(["write-tree"], allowed: [0, 1, 128]).ConfigureAwait(false);
+                if (tree.ExitCode == 0)
+                    state.IndexTree = tree.Text.Trim();
+                else
+                    state.IndexError = tree.StderrTail.Trim();
+
+                // A path with conflicts is listed once per stage.
+                GitResult listed = await Git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+                    .ConfigureAwait(false);
+                List<OpFile> hashed = [];
+                foreach (string path in listed.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries)
+                    .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))
+                {
+                    string full = Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar));
+                    var file = new OpFile { Path = path };
+                    if (Directory.Exists(full))
+                        file.Hash = "directory";
+                    else if (!File.Exists(full))
+                        file.Hash = "missing";
+                    else
+                        hashed.Add(file);
+                    state.Worktree.Add(file);
+                }
+
+                if (hashed.Count > 0)
+                {
+                    byte[] input = Encoding.UTF8.GetBytes(string.Concat(hashed.Select(file => file.Path + "\n")));
+                    string[] hashes = Lines(await Git(["hash-object", "--no-filters", "--stdin-paths"], input).ConfigureAwait(false));
+                    if (hashes.Length != hashed.Count)
+                        throw new InvalidOperationException($"{OpRunFlag}: hash-object gave {hashes.Length} hashes for {hashed.Count} files");
+                    for (int i = 0; i < hashed.Count; i++)
+                        hashed[i].Hash = hashes[i];
+                }
+
+                // NUL-separated: a branch without an upstream has an empty last field.
+                foreach (string line in Lines(await Git(
+                    ["for-each-ref", "--format=%(refname)%00%(objectname)%00%(upstream)", "refs/heads", "refs/tags",
+                        "refs/stash"])
+                    .ConfigureAwait(false)))
+                {
+                    string[] fields = line.Split('\0');
+                    state.Refs.Add(new OpRef
+                    {
+                        Ref = fields[0],
+                        Object = fields.Length > 1 ? fields[1] : null,
+                        Upstream = fields.Length > 2 && fields[2].Length > 0 ? fields[2] : null,
+                    });
+                }
+
+                state.Stashes = [.. Lines(await Git(["stash", "list", "--format=%H"]).ConfigureAwait(false))];
+                RepoState.Snapshot operation = await RepoState.ReadAsync(runner, root, env).ConfigureAwait(false);
+                state.Operation = operation.IsOperationInProgress
+                    ? RepoTabSession.OperationName(operation.Operation)
+                    : null;
+                state.Conflicted = [.. operation.ConflictedPaths];
+                return state;
+            });
+
         private void Write<T>(string name, T result) => WriteText(name, JsonSerializer.Serialize(result, QaFlags.JsonOptions));
 
         private void WriteText(string name, string json)
@@ -2605,6 +4235,130 @@ namespace Histq.App
             public bool LineLeftUnstaged { get; set; }
             public List<string> CachedChanges { get; set; } = [];
             public bool MeetsCriteria { get; set; }
+        }
+
+        private sealed class ShadeResult
+        {
+            public bool Ok { get; set; }
+            public string? Email { get; set; }
+            public string? Name { get; set; }
+            public string? Hash { get; set; }
+            public int? LineCommits { get; set; }
+            public bool? Claims { get; set; }
+            public double RedrawMs { get; set; }
+            public long Rows { get; set; }
+            public long Dimmed { get; set; }
+            public long Faded { get; set; }
+        }
+
+        private sealed class ToolWalkResult
+        {
+            public bool Ok { get; set; }
+            public string? Spec { get; set; }
+            public string? Measure { get; set; }
+            public List<ToolRun> Runs { get; set; } = [];
+            public double? MedianFirstRowsMs { get; set; }
+            public string? Error { get; set; }
+        }
+
+        private sealed class ToolRun
+        {
+            public double FirstRowsMs { get; set; }
+            public double DoneMs { get; set; }
+            public double? ChunksDoneMs { get; set; }
+            public int Rows { get; set; }
+        }
+
+        private sealed class EditorRunResult
+        {
+            public bool Ok { get; set; }
+            public string? Path { get; set; }
+            public string? Refused { get; set; }
+            public string? Message { get; set; }
+            public double? OpenToTextMs { get; set; }
+            public List<EditorStep> Steps { get; set; } = [];
+            public string? Error { get; set; }
+        }
+
+        private sealed class EditorStep
+        {
+            public string? Step { get; set; }
+            public double? KeyToPaintMs { get; set; }
+            public double? KeyToColoursMs { get; set; }
+            public int? UndoDepthAtKey { get; set; }
+            public bool? BytesEqualDisk { get; set; }
+            public string? Sha256 { get; set; }
+            public int? Length { get; set; }
+            public int? UndoDepth { get; set; }
+            public bool? CanUndo { get; set; }
+            public string? DiskChange { get; set; }
+            public bool? Dirty { get; set; }
+            public bool? Saved { get; set; }
+            public bool? Refused { get; set; }
+            public bool? Reloaded { get; set; }
+            public bool? Prompted { get; set; }
+            public string? Answer { get; set; }
+            public bool? EditorStillOpen { get; set; }
+            public string? ShownFile { get; set; }
+            public string? Tool { get; set; }
+        }
+
+        private sealed class OpRunResult
+        {
+            public bool Ok { get; set; }
+            public string? Spec { get; set; }
+            public List<OpStep> Steps { get; set; } = [];
+            public string? Error { get; set; }
+        }
+
+        private sealed class OpStep
+        {
+            public int Index { get; set; }
+            public string? Step { get; set; }
+            public string? Result { get; set; }
+            public double? Ms { get; set; }
+            public string? Message { get; set; }
+            public string? Stash { get; set; }
+            public string? Toast { get; set; }
+            public string? Success { get; set; }
+            public string? After { get; set; }
+            public OpState? State { get; set; }
+        }
+
+        private sealed class OpState
+        {
+            public string? Head { get; set; }
+
+            /// <summary>The branch HEAD points to (<c>refs/heads/main</c>); null when detached.</summary>
+            public string? HeadRef { get; set; }
+            public string? IndexTree { get; set; }
+            public string? IndexError { get; set; }
+            public List<OpFile> Worktree { get; set; } = [];
+            public List<OpRef> Refs { get; set; } = [];
+            public List<string> Stashes { get; set; } = [];
+
+            /// <summary>The operation in progress (Merge, Rebase, Cherry-pick, Revert, Patch Apply); null when
+            /// none.</summary>
+            public string? Operation { get; set; }
+
+            /// <summary>The conflicted paths, top-level relative, in index order (also after a conflicting stash pop,
+            /// with no operation).</summary>
+            public List<string> Conflicted { get; set; } = [];
+        }
+
+        private sealed class OpFile
+        {
+            public string? Path { get; set; }
+            public string? Hash { get; set; }
+        }
+
+        private sealed class OpRef
+        {
+            public string? Ref { get; set; }
+            public string? Object { get; set; }
+
+            /// <summary>A branch's upstream (<c>refs/remotes/origin/main</c>); null for none.</summary>
+            public string? Upstream { get; set; }
         }
 
         private sealed class WatchResult
@@ -2876,6 +4630,13 @@ namespace Histq.App.Repo
 
         /// <summary>The WIP row's panel (made at the first WIP selection; <see cref="QaRepoProbes"/>' stage file).</summary>
         internal WipPanel? QaWip => _wipDetail;
+
+        /// <summary>The open tool's view while it shows in the graph's place; null otherwise (<see cref="QaRepoProbes"/>'
+        /// tool walk).</summary>
+        internal UIElement? QaToolView => IsToolOpen ? _toolCard!.Child : null;
+
+        /// <summary>Esc's close of the open diff (<see cref="QaRepoProbes"/>' editor run <c>leave:esc</c>).</summary>
+        internal void QaCloseDiff() => CloseDiff(focusGraph: true);
     }
 
     /// <summary>What the watch probe reads of a session (<see cref="QaRepoProbes"/>).</summary>
@@ -2928,6 +4689,55 @@ namespace Histq.App.Detail
 
 namespace Histq.App.Graph
 {
+    /// <summary>What the repo probes drive and read of the graph (<see cref="QaRepoProbes"/>).</summary>
+    public sealed partial class GraphView
+    {
+        /// <summary>The line through the commit <paramref name="hash"/> armed as the pointer's dwell arms it, then
+        /// focused as a press on it focuses it (<see cref="ToggleLineFocus"/>); no pointer rests there, so it is disarmed
+        /// again. False when the commit is not in the shown log, has no line, or its line was focused (the press brought
+        /// the rest back).</summary>
+        internal bool QaFocusLine(string hash)
+        {
+            if (_source is not { } source || !source.Data.Snapshot.CommitIndex.TryGetValue(hash, out int index)
+                || LineThrough(hash) is not { } line)
+            {
+                return false;
+            }
+
+            _lines.Armed = line;
+            _armedAnchor = hash;
+            bool focused = ToggleLineFocus(new GraphLineHit(index, -1)) && _lines.Focused is not null;
+            DisarmLine();
+            return focused;
+        }
+
+        /// <summary>The shown rows' branch claims are in (branches fade under a dimming only then).</summary>
+        internal bool QaHasClaims => _source?.Claims is not null;
+
+        /// <summary>A line is focused.</summary>
+        internal bool QaLineFocused => _lines.Focused is not null;
+
+        /// <summary>The focused line's commits; 0 for none.</summary>
+        internal int QaFocusedCommits => _lines.Focused?.Count ?? 0;
+
+        /// <summary>The shown rows, and how many of them draw dimmed and faded now.</summary>
+        internal (long Rows, long Dimmed, long Faded) QaShadedRows()
+        {
+            if (_source is not { } source)
+                return (0, 0, 0);
+            long dimmed = 0, faded = 0;
+            for (long row = 0; row < source.Count; row++)
+            {
+                if (source.IsDimmed(row))
+                    dimmed++;
+                if (source.IsFaded(row))
+                    faded++;
+            }
+
+            return (source.Count, dimmed, faded);
+        }
+    }
+
     /// <summary>What the repo probes drive of a search bar, the graph's or the open diff's (<see cref="QaRepoProbes"/>).</summary>
     public sealed partial class GraphSearchBar
     {
@@ -3109,6 +4919,10 @@ namespace Histq.App.Diff
 
         /// <summary>A hunk or line write runs (from the button's press to the write's end).</summary>
         internal bool QaLineWriteRunning => _lineWrite;
+
+        /// <summary>The editor's text view holding a loaded text; null for none (<see cref="QaRepoProbes"/>' editor
+        /// run).</summary>
+        internal FileEditorView? QaEditor => _editor;
     }
 
     /// <summary>What the stage line probe reads of the open file's lines (<see cref="QaRepoProbes"/>).</summary>
@@ -3142,6 +4956,44 @@ namespace Histq.App.Diff
         /// <summary>The text of <paramref name="row"/>'s line (a Split pair's new side), raw; null for none.</summary>
         internal string? QaRowText(int row) =>
             row >= 0 && row < _rows.Count ? (_rows[row].Single ?? _rows[row].New)?.Text : null;
+    }
+}
+
+namespace Histq.App.History
+{
+    /// <summary>What the tool walk reads of a file history (<see cref="QaRepoProbes"/>).</summary>
+    internal sealed partial class FileHistoryView
+    {
+        /// <summary>The list shows and its first row is laid out with an entry.</summary>
+        internal bool QaDrawsRows => _list.Visibility == Visibility.Visible && _rows.Count > 0
+            && _list.ContainerFromIndex(0)
+                is Microsoft.UI.Xaml.Controls.ListViewItem { ActualHeight: > 0, Content: HistoryRowView };
+    }
+
+    /// <summary>What the tool walk reads of the reflog (<see cref="QaRepoProbes"/>).</summary>
+    internal sealed partial class ReflogView
+    {
+        /// <summary>The list shows and its first row is laid out with an entry.</summary>
+        internal bool QaDrawsRows => _list.Visibility == Visibility.Visible && _entries is { Count: > 0 }
+            && _list.ContainerFromIndex(0)
+                is Microsoft.UI.Xaml.Controls.ListViewItem { ActualHeight: > 0, Content: ReflogRowView };
+    }
+}
+
+namespace Histq.App.Editor
+{
+    /// <summary>What the editor run drives of the editor's text (<see cref="QaRepoProbes"/>).</summary>
+    internal sealed partial class FileEditorView
+    {
+        /// <summary>The character after the caret deleted as the Delete key deletes it (the editor run's delete): the
+        /// key's time, then the control's own edit, read and coloured as a typed key's.</summary>
+        internal void QaDeleteForward()
+        {
+            LastKeyTimestamp = Stopwatch.GetTimestamp();
+            Microsoft.UI.Text.ITextSelection selection = _box.Document.Selection;
+            selection.SetRange(selection.StartPosition, selection.StartPosition + 1);
+            selection.SetText(Microsoft.UI.Text.TextSetOptions.None, string.Empty);
+        }
     }
 }
 #endif

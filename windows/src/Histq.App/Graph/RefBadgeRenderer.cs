@@ -159,6 +159,12 @@ internal sealed record RefBadge(
 /// Text widths are measured once per text (a text layout on a miss, then the cache), so scrolling makes no text object
 /// per row. Not ported yet: the hover stack of every badge, pull request chips, ghost badges, remote owner logos.
 /// </para>
+/// <para>
+/// Each frame records where it drew each badge (its row, left and right edges and band; not "+N"), in a list cleared
+/// by <see cref="BeginFrame"/> and kept at its size, so a frame allocates nothing once it has grown:
+/// <see cref="BadgeAt"/> hit-tests a right click or a double-click against it (the Mac's badge hit areas, GraphView.swift
+/// badge(at:) at 52c12c9).
+/// </para>
 /// </summary>
 internal sealed class RefBadgeRenderer : IDisposable
 {
@@ -203,6 +209,13 @@ internal sealed class RefBadgeRenderer : IDisposable
     /// <summary>The "+N" chips' texts and widths, by N.</summary>
     private readonly Dictionary<int, (string Text, float Width)> _chips = [];
 
+    /// <summary>The badges drawn in the last frame, where (<see cref="BeginFrame"/>, <see cref="BadgeAt"/>).</summary>
+    private readonly List<BadgeHit> _hits = [];
+
+    /// <summary>A badge drawn in <paramref name="Row"/>, from <paramref name="Left"/> to <paramref name="Right"/> (canvas
+    /// x) and from <paramref name="Top"/> to <paramref name="Bottom"/> below its row's top.</summary>
+    private readonly record struct BadgeHit(long Row, float Left, float Right, float Top, float Bottom, RefBadge Badge);
+
     /// <summary>How much of a badge is drawn.</summary>
     private enum Level
     {
@@ -210,6 +223,22 @@ internal sealed class RefBadgeRenderer : IDisposable
         Name,
         Icon,
         Check,
+    }
+
+    /// <summary>A new frame: the badges drawn before are forgotten (the list keeps its room).</summary>
+    public void BeginFrame() => _hits.Clear();
+
+    /// <summary>The badge drawn last frame in <paramref name="row"/> under (<paramref name="x"/>, <paramref name="y"/>):
+    /// x in the canvas, y below the row's top; null when none (between badges, on "+N", on the line).</summary>
+    public RefBadge? BadgeAt(long row, double x, double y)
+    {
+        foreach (BadgeHit hit in _hits)
+        {
+            if (hit.Row == row && x >= hit.Left && x < hit.Right && y >= hit.Top && y < hit.Bottom)
+                return hit.Badge;
+        }
+
+        return null;
     }
 
     public void Dispose()
@@ -224,14 +253,15 @@ internal sealed class RefBadgeRenderer : IDisposable
 
     /// <summary>
     /// Draws <paramref name="badges"/> (at least one) in the column from <paramref name="x"/>, <paramref name="width"/>
-    /// wide, in the row whose top is <paramref name="top"/> and whose lane color is <paramref name="color"/>, at
+    /// wide, in <paramref name="row"/> whose top is <paramref name="top"/> and whose lane color is <paramref name="color"/>, at
     /// <paramref name="alpha"/> (a faded row), with the line to the column's right edge. The badges named in
     /// <paramref name="lit"/> (<see cref="RefBadge.Name"/>: the branches of the selected commit) are drawn as bright as
-    /// the checked-out branch's.
+    /// the checked-out branch's. <paramref name="boldLine"/> (the row's commit is on the armed or focused line) draws the
+    /// line <see cref="GraphMetrics.BoldLineWidth"/> thick. Each badge drawn is recorded for <see cref="BadgeAt"/>.
     /// </summary>
     public void Draw(
-        CanvasDrawingSession ds, IReadOnlyList<RefBadge> badges, float x, float top, float width, int color,
-        GraphMetrics metrics, float alpha, IReadOnlySet<string> lit)
+        CanvasDrawingSession ds, long row, IReadOnlyList<RefBadge> badges, float x, float top, float width, int color,
+        GraphMetrics metrics, float alpha, IReadOnlySet<string> lit, bool boldLine = false)
     {
         if (float.IsNaN(_notHeadAlpha))
         {
@@ -240,7 +270,8 @@ internal sealed class RefBadgeRenderer : IDisposable
         }
 
         float height = (float)Math.Min(MaxHeight, metrics.BandHeight);
-        float y = top + (float)(metrics.RowHeight - height) / 2;
+        float inset = (float)(metrics.RowHeight - height) / 2;
+        float y = top + inset;
         float available = width - Leading - Trailing;
         bool head = HasHead(badges);
 
@@ -271,6 +302,7 @@ internal sealed class RefBadgeRenderer : IDisposable
                 DrawBadge(
                     ds, badges[i], Level.Full, left, y, full, height, color, metrics.Gradient,
                     BadgeAlpha(badges[i], alpha, lit));
+                _hits.Add(new BadgeHit(row, left, left + full, inset, inset + height, badges[i]));
                 left += full + Gap;
             }
         }
@@ -284,6 +316,7 @@ internal sealed class RefBadgeRenderer : IDisposable
                 DrawBadge(
                     ds, badges[0], fit.Level, left, y, fit.Width, height, color, metrics.Gradient,
                     BadgeAlpha(badges[0], alpha, lit));
+                _hits.Add(new BadgeHit(row, left, left + fit.Width, inset, inset + height, badges[0]));
                 left += fit.Width + Gap;
                 shown = 1;
             }
@@ -320,7 +353,7 @@ internal sealed class RefBadgeRenderer : IDisposable
         ds.DrawLine(
             lineStart, mid, lineEnd, mid,
             GraphPalette.Faded(GraphPalette.Lane(color, metrics.Gradient), alpha * RefsLineAlpha(head)),
-            RefsLineWidth(head));
+            boldLine ? metrics.BoldLineWidth : RefsLineWidth(head));
     }
 
     /// <summary>A badge's opacity in a row drawn at <paramref name="alpha"/>: whole for the checked-out branch, a

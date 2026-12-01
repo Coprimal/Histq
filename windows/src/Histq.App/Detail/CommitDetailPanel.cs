@@ -71,6 +71,9 @@ internal sealed partial class CommitDetailPanel : Grid
     /// <summary>The commit or stash whose files the card shows or reads; null for a WIP row.</summary>
     private string? _hash;
 
+    /// <summary>The selected row is a stash (its files' menus have Apply This File).</summary>
+    private bool _isStash;
+
     /// <summary>New for each editability check: an older check's answer is dropped.</summary>
     private int _editCheck;
 
@@ -101,6 +104,8 @@ internal sealed partial class CommitDetailPanel : Grid
         _files.CopyRequested += (text, what) => CopyRequested?.Invoke(text, what);
         _files.RevealRequested += relative => RevealRequested?.Invoke(relative);
         _files.FileClicked += OnFileClicked;
+        _files.HistoryRevision = () => _hash;
+        _files.StashHash = () => _isStash ? _hash : null;
         _files.TreeModeChanged += tree => TreeModeChanged?.Invoke(tree);
         SizeChanged += (_, e) =>
         {
@@ -222,6 +227,7 @@ internal sealed partial class CommitDetailPanel : Grid
     {
         (string Hash, string? Parent, string? Untracked)? source = Source(item, data.Snapshot);
         _hash = source?.Hash;
+        _isStash = item.Kind == GraphItemKind.Stash;
         SetFilesCardShown(source is not null);
         if (source is not { } read)
         {

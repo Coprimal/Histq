@@ -85,6 +85,8 @@ internal sealed partial class CompareDetailPanel : Grid
         _files.CopyRequested += (text, what) => CopyRequested?.Invoke(text, what);
         _files.RevealRequested += relative => RevealRequested?.Invoke(relative);
         _files.TreeModeChanged += mode => TreeModeChanged?.Invoke(mode);
+        // The head's history (HEAD's for a compare with the working tree), as on the Mac (blameRev).
+        _files.HistoryRevision = () => _compare?.Head;
         _files.FileClicked += file =>
         {
             if (_compare is { } shown)

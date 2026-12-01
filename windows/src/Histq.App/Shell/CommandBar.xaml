@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
     The command bar at the top of the page sheet (design header-and-tab-row.md §1.3), client area: nothing here drags
-    the window. Leading: the repo dropdown, then the workspace dropdown (workspace windows only). The branch dropdown,
-    the profile chip and the other trailing capsules come with the milestone that implements each action (absent until
-    then). Trailing: Row Height (the graphs' row density).
+    the window. Leading: the repo dropdown, the branch dropdown (repo tabs only), then the workspace dropdown (workspace
+    windows only). The profile chip and the other trailing capsules come with the milestone that implements each action
+    (absent until then). Trailing: History (Undo, Redo), Stash and Pop, Row Height (the graphs' row density).
 -->
 <UserControl
     x:Class="Histq.App.Shell.CommandBar"
@@ -18,6 +18,9 @@
         <SolidColorBrush x:Key="ButtonBorderBrush" Color="Transparent" />
         <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="Transparent" />
         <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="Transparent" />
+        <!-- A greyed button keeps its capsule: only its icon dims. -->
+        <StaticResource x:Key="ButtonBackgroundDisabled" ResourceKey="TabFillBrush" />
+        <SolidColorBrush x:Key="ButtonBorderBrushDisabled" Color="Transparent" />
         <!-- A read-only or unsaved workspace's triangle: the orange accent (lane 1), as the Mac's. -->
         <SolidColorBrush x:Key="WorkspaceWarningBrush" Color="{StaticResource Lane1Color}" />
     </UserControl.Resources>
@@ -26,7 +29,10 @@
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
         </Grid.ColumnDefinitions>
 
@@ -60,12 +66,54 @@
             </DropDownButton.Flyout>
         </DropDownButton>
 
+        <!-- Branch dropdown (HeaderToolbar.swift's branchItem): the current branch, or the detached short hash, with a
+             fixed width (10 more than the repo's, as on the Mac) and the title cut with an ellipsis. Collapsed without a
+             repo tab. Its tooltip sits on a hit-testable wrapper, so a greyed capsule still says why; its picker (a
+             filter box over the branches) is BranchPicker's. Title, icon, state and tooltip in code. -->
+        <Border
+            x:Name="BranchTip"
+            Grid.Column="1"
+            VerticalAlignment="Center"
+            Background="Transparent"
+            Visibility="Collapsed">
+            <DropDownButton
+                x:Name="BranchButton"
+                Width="164"
+                Height="{StaticResource CommandButtonHeight}"
+                Padding="10,0,8,0"
+                HorizontalContentAlignment="Stretch"
+                AutomationProperties.Name="Branch"
+                CornerRadius="14"
+                IsEnabled="False">
+                <Grid ColumnSpacing="6">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Path
+                        x:Name="BranchIcon"
+                        Width="{StaticResource CommandIconSize}"
+                        Height="{StaticResource CommandIconSize}"
+                        VerticalAlignment="Center"
+                        Stroke="{ThemeResource ButtonForeground}"
+                        StrokeThickness="1.6" />
+                    <TextBlock
+                        x:Name="BranchTitle"
+                        Grid.Column="1"
+                        VerticalAlignment="Center"
+                        FontSize="13"
+                        Text="…"
+                        TextTrimming="CharacterEllipsis" />
+                </Grid>
+            </DropDownButton>
+        </Border>
+
         <!-- Workspace label: a dropdown with its name, the file's path as tooltip; a warning when the file is read-only
              or its last write failed. Its menu (the workspace commands and the other recent workspaces) is filled when
              it opens. Collapsed in a window that is not a workspace's. -->
         <DropDownButton
             x:Name="WorkspaceLabel"
-            Grid.Column="1"
+            Grid.Column="2"
             Height="{StaticResource CommandButtonHeight}"
             Padding="10,0,8,0"
             VerticalAlignment="Center"
@@ -84,11 +132,76 @@
             </DropDownButton.Flyout>
         </DropDownButton>
 
+        <!-- History: Undo and Redo of the selected tab's operation journal (HeaderToolbar.swift's historyGroup), one
+             capsule of two 32×28 icon buttons. Each tooltip sits on a hit-testable wrapper, so a greyed button still
+             says why. Enabled state and tooltips in code. -->
+        <StackPanel
+            Grid.Column="4"
+            VerticalAlignment="Center"
+            Orientation="Horizontal">
+            <Border x:Name="UndoTip" Background="Transparent">
+                <Button
+                    x:Name="UndoButton"
+                    Width="32"
+                    Height="{StaticResource CommandButtonHeight}"
+                    Padding="0"
+                    AutomationProperties.Name="Undo"
+                    CornerRadius="14,0,0,14"
+                    IsEnabled="False">
+                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE7A7;" />
+                </Button>
+            </Border>
+            <Border x:Name="RedoTip" Background="Transparent">
+                <Button
+                    x:Name="RedoButton"
+                    Width="32"
+                    Height="{StaticResource CommandButtonHeight}"
+                    Padding="0"
+                    AutomationProperties.Name="Redo"
+                    CornerRadius="0,14,14,0"
+                    IsEnabled="False">
+                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE7A6;" />
+                </Button>
+            </Border>
+        </StackPanel>
+
+        <!-- Stash and Pop (HeaderToolbar.swift's branchGroup; its Create Branch button is not ported yet): Stash every
+             change, Pop the newest stash. One capsule, as History. -->
+        <StackPanel
+            Grid.Column="5"
+            VerticalAlignment="Center"
+            Orientation="Horizontal">
+            <Border x:Name="StashTip" Background="Transparent">
+                <Button
+                    x:Name="StashButton"
+                    Width="32"
+                    Height="{StaticResource CommandButtonHeight}"
+                    Padding="0"
+                    AutomationProperties.Name="Stash"
+                    CornerRadius="14,0,0,14"
+                    IsEnabled="False">
+                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE896;" />
+                </Button>
+            </Border>
+            <Border x:Name="PopTip" Background="Transparent">
+                <Button
+                    x:Name="PopButton"
+                    Width="32"
+                    Height="{StaticResource CommandButtonHeight}"
+                    Padding="0"
+                    AutomationProperties.Name="Pop"
+                    CornerRadius="0,14,14,0"
+                    IsEnabled="False">
+                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE898;" />
+                </Button>
+            </Border>
+        </StackPanel>
+
         <!-- Row Height: pulls down the graphs' row heights (rowDensity, HeaderToolbar.swift's rowHeightItem), its own
              capsule at the trailing end. Its menu is filled when it opens. -->
         <DropDownButton
             x:Name="RowHeightButton"
-            Grid.Column="3"
+            Grid.Column="6"
             Height="{StaticResource CommandButtonHeight}"
             Padding="10,0,8,0"
             VerticalAlignment="Center"

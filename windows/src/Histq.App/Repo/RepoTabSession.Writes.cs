@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Runtime.CompilerServices;
 using Histq.App.Diff;
 using Histq.App.Shell;
 using Histq.Core;
@@ -47,8 +46,16 @@ internal enum WriteAction
     Commit,
     EditMessage,
 
+    /// <summary>The command bar's Stash (every change) and Pop (the newest stash).</summary>
+    Stash,
+    Pop,
+
     /// <summary>A hunk or line apply from a diff (the file's path).</summary>
     Lines,
+
+    /// <summary>A checkout of a branch, a remote branch's tracking branch or a commit: the branch capsule shows it
+    /// running (ActionBarAction.checkout at 52c12c9).</summary>
+    Checkout,
 }
 
 /// <summary>A control whose write runs: a row's action (its root-relative path) or a card's (no path).</summary>
@@ -64,11 +71,13 @@ internal sealed record WipMove(FileChange File, bool ToStaged, int Write);
 /// lane), with the write environment (<c>GitInvocation.Environment(null, base, Access.Write)</c>: the user's own
 /// identity and signing until profiles come) and the worktree's undo journal (<c>Root\undo\&lt;stateKey&gt;.json</c>).
 /// <para>
-/// Every write runs off the UI thread between the watcher's own-change marks (so its own file changes never trigger a
+/// Every write runs through the operation runner (<see cref="RunAsync{T}"/>, RepoTabSession.Ops.cs) off the UI thread
+/// between the watcher's own-change marks (so its own file changes never trigger a
 /// second refresh), then asks for the session's refresh of the status and the refs through <see cref="Request"/>,
 /// held while the tab is hidden (#25), also when it failed (it may have done part of its work). A failure shows as one
-/// toast (<see cref="WriteFailed"/>: git's stderr capped at 20 lines of 500 characters, #1; a clear sentence for
-/// another git's index.lock, which Histq never deletes, and for a path below a link). The entry points are called on the
+/// toast (<see cref="WriteFailed"/>: the Mac's hint for the known cases, then git's stderr capped at
+/// <see cref="FailureLines"/> lines of <see cref="FailureLineLength"/> characters, the rest counted, #1; a clear sentence
+/// for another git's index.lock, which Histq never deletes, and for a path below a link). The entry points are called on the
 /// UI thread and return whether the write succeeded; while one runs its controls are busy
 /// (<see cref="IsBusy"/>) and the files it moves are drawn in their new card (<see cref="Moves"/>) from the click's
 /// frame until a refresh that read the result has been handed out. Every message goes through
@@ -88,6 +97,20 @@ internal sealed partial class RepoTabSession
     private readonly Dictionary<int, int> _moveRefresh = [];
     private int _moveWrites;
 
+    /// <summary>The pause before a failed stash write's refresh is asked again.</summary>
+    private static readonly TimeSpan StashRetryDelay = TimeSpan.FromSeconds(1);
+
+    /// <summary>The longest pause between stash refresh retries: the pause doubles from <see cref="StashRetryDelay"/>
+    /// while git keeps failing.</summary>
+    private static readonly TimeSpan StashRetryCap = TimeSpan.FromSeconds(30);
+
+    /// <summary>The pause before the next stash refresh retry; back to <see cref="StashRetryDelay"/> once a stash write
+    /// is released. UI thread.</summary>
+    private TimeSpan _stashRetryPause = StashRetryDelay;
+
+    /// <summary>UI thread: a stash write's refresh is waiting to be asked again (<see cref="RetryStashRefreshAsync"/>).</summary>
+    private bool _stashRetrying;
+
     /// <summary>The commit box's draft for this repo (kept while another row is selected). UI thread.</summary>
     internal CommitDraft Draft { get; set; } = new();
 
@@ -95,7 +118,8 @@ internal sealed partial class RepoTabSession
     /// call. UI thread.</summary>
     internal event Action? WritesChanged;
 
-    /// <summary>A write failed: its title ("Stage", "Commit") and what happened, capped and sanitized. UI thread.</summary>
+    /// <summary>A write failed, or went through with a warning (changes kept in a stash, an apply that cannot be undone):
+    /// its title ("Stage", "Commit") and what happened, capped and sanitized; a warning toast. UI thread.</summary>
     internal event Action<string, string>? WriteFailed;
 
     /// <summary>The files drawn in another card than the status lists them, by path. UI thread.</summary>
@@ -158,8 +182,9 @@ internal sealed partial class RepoTabSession
     internal Task<bool> CommitAsync(string message)
     {
         string text = NormalizeMessage(message);
+        // A success toast, as on the Mac (WIPPanel.swift commit at 52c12c9).
         return WriteAsync("Commit", [new WriteKey(WriteAction.Commit)], ops => ops.CommitAsync(text, ct: _cancel.Token),
-            autostashIsDone: true);
+            autostashIsDone: true, showsSuccess: true);
     }
 
     /// <summary>Amends HEAD with the index and <paramref name="message"/> (normalised); null keeps HEAD's message as it
@@ -167,7 +192,8 @@ internal sealed partial class RepoTabSession
     internal Task<bool> AmendAsync(string? message)
     {
         string? text = message is null ? null : NormalizeMessage(message);
-        return WriteAsync("Amend", [new WriteKey(WriteAction.Commit)], ops => ops.AmendAsync(text, ct: _cancel.Token));
+        return WriteAsync("Amend", [new WriteKey(WriteAction.Commit)], ops => ops.AmendAsync(text, ct: _cancel.Token),
+            showsSuccess: true);
     }
 
     /// <summary>Replaces HEAD's message with <paramref name="message"/> (normalised), keeping its tree, parents,
@@ -177,6 +203,7 @@ internal sealed partial class RepoTabSession
     internal Task<bool> EditHeadMessageAsync(string message, string? commit = null)
     {
         string text = NormalizeMessage(message);
+        // A success toast, as on the Mac (CommitDetailPanel.swift save at 52c12c9).
         return WriteAsync("Edit Message", [new WriteKey(WriteAction.EditMessage)], async ops =>
         {
             if (await RepoState.ReadOperationAsync(ops.Runner, ops.Cwd, ops.Env, _cancel.Token).ConfigureAwait(false)
@@ -190,7 +217,7 @@ internal sealed partial class RepoTabSession
             if (commit is not null && !string.Equals(head, commit, StringComparison.Ordinal))
                 throw new GitOperationError(GitOperationErrorKind.Unsupported, "editing a commit that is no longer HEAD");
             await ops.EditHeadMessageAsync(head, text, ct: _cancel.Token).ConfigureAwait(false);
-        });
+        }, showsSuccess: true);
     }
 
     /// <summary>A merge, rebase, cherry-pick, revert or patch apply is in progress in the worktree (one
@@ -259,9 +286,12 @@ internal sealed partial class RepoTabSession
 
     /// <summary>A failed write's message (RepoSession.writeMessage at fa39b0c, with the Windows cases), capped and
     /// sanitized line by line.</summary>
-    internal static string WriteMessage(Exception error)
-    {
-        string message = error switch
+    internal static string WriteMessage(Exception error) => CappedLines(WriteText(error));
+
+    /// <summary><see cref="WriteMessage"/> raw: the runner's failure toast caps and sanitizes it with its hint
+    /// (<see cref="FailureDetail"/>).</summary>
+    private static string WriteText(Exception error) =>
+        error switch
         {
             GitError { Kind: GitErrorKind.IndexLock } =>
                 "Another git process is using this repository: its index.lock file exists. Wait for it to finish, then "
@@ -271,8 +301,6 @@ internal sealed partial class RepoTabSession
             InvalidOperationException => "Histq is still reading this repository. Try again in a moment.",
             _ => UnexpectedWrite(error),
         };
-        return CappedLines(message);
-    }
 
     private static string UnexpectedWrite(Exception error)
     {
@@ -284,89 +312,25 @@ internal sealed partial class RepoTabSession
         [.. paths.Select(path => new WriteKey(action, path))];
 
     /// <summary>
-    /// Runs <paramref name="write"/> (<see cref="RunWriteAsync"/>) with <paramref name="busy"/> busy and
-    /// <paramref name="moving"/> drawn in Staged (<paramref name="toStaged"/>) or Unstaged from now; a failure raises
-    /// <see cref="WriteFailed"/>. The moves end once a refresh that read the result has been handed out (or failed).
-    /// UI thread; returns there.
+    /// Runs <paramref name="write"/> through the operation runner (<see cref="RunAsync(RepoOperation, Func{GitOperations, Task})"/>)
+    /// with <paramref name="busy"/> busy and <paramref name="moving"/> drawn in Staged (<paramref name="toStaged"/>) or
+    /// Unstaged from now; a failure raises <see cref="WriteFailed"/>, a success with <paramref name="showsSuccess"/> a
+    /// success toast. UI thread; returns there.
     /// </summary>
-    private async Task<bool> WriteAsync(
+    private Task<bool> WriteAsync(
         string title, IReadOnlyList<WriteKey> busy, Func<GitOperations, Task> write,
-        IReadOnlyList<FileChange>? moving = null, bool toStaged = false, bool autostashIsDone = false)
-    {
-        if (_disposed)
-            return false;
-        foreach (WriteKey key in busy)
-            _busy[key] = _busy.GetValueOrDefault(key) + 1;
-        int moveWrite = 0;
-        if (moving is { Count: > 0 })
-        {
-            moveWrite = ++_moveWrites;
-            foreach (FileChange file in moving)
-                _moves[file.Path] = new WipMove(file, toStaged, moveWrite);
-        }
-
-        WritesChanged?.Invoke();
-        var refresh = new StrongBox<int>();
-        bool done = false;
-        try
-        {
-            await RunWriteAsync(write, refresh);
-            done = true;
-        }
-        catch (GitError kept) when (autostashIsDone && kept.Kind == GitErrorKind.AutostashKept)
-        {
-            done = true;
-            if (!_disposed)
-                WriteFailed?.Invoke(title, CappedLines(kept.Message));
-        }
-        catch (Exception error)
-        {
-            if (!_disposed && error is not OperationCanceledException)
-                WriteFailed?.Invoke(title, WriteMessage(error));
-        }
-        finally
-        {
-            // Also when a failure's handler throws: no control stays busy, no move stays drawn.
-            foreach (WriteKey key in busy)
+        IReadOnlyList<FileChange>? moving = null, bool toStaged = false, bool autostashIsDone = false,
+        bool showsSuccess = false) =>
+        RunAsync(
+            new RepoOperation(title)
             {
-                int count = _busy.GetValueOrDefault(key) - 1;
-                if (count > 0)
-                    _busy[key] = count;
-                else
-                    _busy.Remove(key);
-            }
-
-            if (moveWrite != 0)
-                AwaitRelease(moveWrite, refresh.Value);
-        }
-
-        if (!_disposed)
-            WritesChanged?.Invoke();
-        return done;
-    }
-
-    /// <summary>
-    /// Off the UI thread: the write between the watcher's own-change marks, then (also after a failure) the refresh of
-    /// the status and the refs (a load, so a pass always hands out data) through <see cref="Request"/>, held while
-    /// hidden; <paramref name="refresh"/> gets the serial a pass must take. A cancelled session runs nothing.
-    /// </summary>
-    private Task RunWriteAsync(Func<GitOperations, Task> write, StrongBox<int> refresh) => Task.Run(async () =>
-    {
-        _cancel.Token.ThrowIfCancellationRequested();
-        RepoWatcher? watcher;
-        lock (_gate)
-            watcher = _watcher;
-        watcher?.BeginOwnChange();
-        try
-        {
-            await write(Operations()).ConfigureAwait(false);
-        }
-        finally
-        {
-            watcher?.EndOwnChange();
-            refresh.Value = Request(load: true, worktrees: true, status: true, holdWhileHidden: true);
-        }
-    }, CancellationToken.None);
+                Busy = busy,
+                Moving = moving,
+                ToStaged = toStaged,
+                AutostashIsDone = autostashIsDone,
+                ShowsSuccess = showsSuccess,
+            },
+            (ops, _) => write(ops));
 
     /// <summary>
     /// The tab's operations: the runner's lane, the write environment, the worktree's top folder (git's status paths
@@ -425,6 +389,8 @@ internal sealed partial class RepoTabSession
     private void AwaitRelease(int write, int serial)
     {
         _moveRefresh[write] = serial;
+        if (_stashWrites.ContainsKey(write))
+            _stashWrites[write] = serial;
         bool queue;
         lock (_gate)
         {
@@ -438,21 +404,54 @@ internal sealed partial class RepoTabSession
             Enqueue();
     }
 
-    /// <summary>Drops the moves of the ended writes whose refresh a pass up to <paramref name="done"/> took, and tells
+    /// <summary>Drops the moves of the ended writes whose refresh a pass up to <paramref name="done"/> took (read or
+    /// failed), and the stash writes whose refresh read the stashes handed out (<see cref="_shownSerial"/>); a stash
+    /// write whose refresh's pass ended without that (it failed) stays stale and asks for another refresh. Tells
     /// <see cref="WritesChanged"/>. UI thread (the drain, after the data).</summary>
     private void ReleaseMoves(int done)
     {
-        if (_moveRefresh.Count == 0)
+        if (_moveRefresh.Count == 0 && _stashWrites.Count == 0)
             return;
         var ended = new HashSet<int>(_moveRefresh.Where(entry => entry.Value <= done).Select(entry => entry.Key));
-        if (ended.Count == 0)
-            return;
         foreach (int write in ended)
             _moveRefresh.Remove(write);
         foreach (string path in _moves.Where(entry => ended.Contains(entry.Value.Write)).Select(entry => entry.Key).ToList())
             _moves.Remove(path);
+        List<int> fresh = _stashWrites.Where(entry => entry.Value <= _shownSerial).Select(entry => entry.Key).ToList();
+        foreach (int write in fresh)
+            _stashWrites.Remove(write);
+        if (fresh.Count > 0)
+            _stashRetryPause = StashRetryDelay;
+        if (_stashWrites.Values.Any(serial => serial <= done))
+            _ = RetryStashRefreshAsync();
         lock (_gate)
-            _releaseWanted = _moveRefresh.Count > 0;
-        WritesChanged?.Invoke();
+            _releaseWanted = _moveRefresh.Count > 0 || _stashWrites.Count > 0;
+        if (ended.Count > 0 || fresh.Count > 0)
+            WritesChanged?.Invoke();
+    }
+
+    /// <summary>A stash write's refresh failed: after a pause (1 s, doubling up to 30 s while git keeps failing), the
+    /// same refresh again; the stale stash writes then wait for its serial. One at a time. UI thread; returns there.</summary>
+    private async Task RetryStashRefreshAsync()
+    {
+        if (_stashRetrying)
+            return;
+        _stashRetrying = true;
+        try
+        {
+            TimeSpan pause = _stashRetryPause;
+            _stashRetryPause = TimeSpan.FromTicks(Math.Min(pause.Ticks * 2, StashRetryCap.Ticks));
+            await Task.Delay(pause);
+        }
+        finally
+        {
+            _stashRetrying = false;
+        }
+
+        if (_disposed || _stashWrites.Count == 0)
+            return;
+        int serial = Request(load: true, worktrees: true, status: true, holdWhileHidden: true);
+        foreach (int write in _stashWrites.Keys.ToList())
+            _stashWrites[write] = Math.Max(_stashWrites[write], serial);
     }
 }

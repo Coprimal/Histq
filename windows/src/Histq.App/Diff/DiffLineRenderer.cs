@@ -247,9 +247,27 @@ internal sealed class DiffLineRenderer : IDisposable
 
         DiffRowPaint paint = row.Paint;
         if (cell.WrapWidth <= 0 && paint.IsMonospace)
-            DrawPieces(ds, row, paint, cell, top, height, palette, found);
+            DrawPieces(ds, row.Kind, paint, cell, top, height, palette, found);
         else
-            DrawLayout(ds, key, row, cell, top, height, palette, found);
+            DrawLayout(ds, key, row.Kind, paint, row.Tokens, row.Emphasis, cell, top, height, palette, found);
+    }
+
+    /// <summary>
+    /// A line without a band or a sign (the blame's): <paramref name="number"/> right-aligned in the cell's number gutter
+    /// (<see cref="DiffCell.NumberX"/> to <see cref="DiffCell.SignX"/>) and <paramref name="paint"/>'s text in
+    /// <paramref name="tokens"/>' colours at <see cref="DiffCell.TextX"/>, one line high or wrapped in
+    /// <paramref name="height"/> when the cell wraps; <paramref name="key"/> names its layout (<see cref="Key"/>).
+    /// </summary>
+    public void DrawText(
+        CanvasDrawingSession ds, long key, DiffRowPaint paint, IReadOnlyList<SyntaxToken> tokens, string number,
+        in DiffCell cell, float top, float height)
+    {
+        DiffPalette palette = DiffPalette.Current;
+        DrawNumber(ds, number, cell.NumberX, top, cell.SignX - cell.NumberX, (float)Metrics.LineHeight, palette);
+        if (cell.WrapWidth <= 0 && paint.IsMonospace)
+            DrawPieces(ds, DiffRowKind.Context, paint, cell, top, height, palette, default);
+        else
+            DrawLayout(ds, key, DiffRowKind.Context, paint, tokens, null, cell, top, height, palette, default);
     }
 
     /// <summary>Split's line between its halves.</summary>
@@ -309,7 +327,7 @@ internal sealed class DiffLineRenderer : IDisposable
     /// <summary>A monospaced line: the changed part's mark, the matches' marks, then each coloured piece at its column,
     /// those outside the cell skipped (Split cuts the last one at the half's edge).</summary>
     private void DrawPieces(
-        CanvasDrawingSession ds, DiffRow row, DiffRowPaint paint, in DiffCell cell, float top, float height,
+        CanvasDrawingSession ds, DiffRowKind kind, DiffRowPaint paint, in DiffCell cell, float top, float height,
         DiffPalette palette, in DiffFoundSlice found)
     {
         float cw = (float)Metrics.CharWidth;
@@ -323,7 +341,7 @@ internal sealed class DiffLineRenderer : IDisposable
             {
                 ds.FillRoundedRectangle(
                     x, top + 1, end - x, height - 2, 2, 2,
-                    row.Kind == DiffRowKind.Added ? palette.AddedEmphasis : palette.RemovedEmphasis);
+                    kind == DiffRowKind.Added ? palette.AddedEmphasis : palette.RemovedEmphasis);
             }
         }
 
@@ -370,15 +388,15 @@ internal sealed class DiffLineRenderer : IDisposable
     /// layout's regions, the matches' marks from theirs (<see cref="FoundRegions"/>), then the layout with its token
     /// colours.</summary>
     private void DrawLayout(
-        CanvasDrawingSession ds, long key, DiffRow row, in DiffCell cell, float top, float height, DiffPalette palette,
-        in DiffFoundSlice found)
+        CanvasDrawingSession ds, long key, DiffRowKind kind, DiffRowPaint paint, IReadOnlyList<SyntaxToken> tokens,
+        DiffTextRange? emphasis, in DiffCell cell, float top, float height, DiffPalette palette, in DiffFoundSlice found)
     {
-        CachedLayout cached = LayoutFor(ds, key, row, cell, height);
+        CachedLayout cached = LayoutFor(ds, key, paint, tokens, emphasis, cell, height);
         bool wraps = cell.WrapWidth > 0;
         float y = wraps ? top + (float)Metrics.WrapPadding / 2 : top;
         if (cached.Emphasis is { } regions)
         {
-            Color fill = row.Kind == DiffRowKind.Added ? palette.AddedEmphasis : palette.RemovedEmphasis;
+            Color fill = kind == DiffRowKind.Added ? palette.AddedEmphasis : palette.RemovedEmphasis;
             for (int i = 0; i < regions.Length; i++)
             {
                 Rect region = regions[i];
@@ -449,11 +467,12 @@ internal sealed class DiffLineRenderer : IDisposable
 
     /// <summary>The row's layout, made on its first draw: its display text in the cell's format and size (cut at a
     /// Split half's edge), its tokens coloured, and its changed part's regions.</summary>
-    private CachedLayout LayoutFor(CanvasDrawingSession ds, long key, DiffRow row, in DiffCell cell, float height)
+    private CachedLayout LayoutFor(
+        CanvasDrawingSession ds, long key, DiffRowPaint paint, IReadOnlyList<SyntaxToken> tokens, DiffTextRange? changed,
+        in DiffCell cell, float height)
     {
         if (_layouts.TryGetValue(key, out CachedLayout? cached))
             return cached;
-        DiffRowPaint paint = row.Paint;
         string text = paint.DisplayText;
         bool wraps = cell.WrapWidth > 0;
         float width = wraps
@@ -466,7 +485,7 @@ internal sealed class DiffLineRenderer : IDisposable
         if (cell.Clip)
             layout.Options = CanvasDrawTextOptions.Clip;
         Color[] colors = DiffPalette.Current.Tokens;
-        foreach (SyntaxToken token in row.Tokens)
+        foreach (SyntaxToken token in tokens)
         {
             int start = Math.Clamp(token.Start, 0, text.Length);
             int end = Math.Clamp(token.Start + token.Length, start, text.Length);
@@ -475,7 +494,7 @@ internal sealed class DiffLineRenderer : IDisposable
         }
 
         Rect[]? emphasis = null;
-        if (row.Emphasis is { } range && range.Start >= 0 && range.End <= text.Length && range.Length > 0)
+        if (changed is { } range && range.Start >= 0 && range.End <= text.Length && range.Length > 0)
             emphasis = Array.ConvertAll(layout.GetCharacterRegions(range.Start, range.Length), region => region.LayoutBounds);
         cached = new CachedLayout(layout, emphasis, text.Length);
         _layouts[key] = cached;

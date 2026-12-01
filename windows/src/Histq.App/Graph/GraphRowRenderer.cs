@@ -46,6 +46,9 @@ internal sealed record GraphMetrics(double RowHeight, bool Gradient = false)
     /// <summary>Vivid lines 1.5 epx, Gradient 2.</summary>
     public float LineWidth => Gradient ? 2f : 1.5f;
 
+    /// <summary>A thickened line: the armed or focused line (boldLineWidth in GraphRowDrawing.swift at 52c12c9).</summary>
+    public float BoldLineWidth => LineWidth + 1;
+
     public double BandHeight => RowHeight - 6;
 
     /// <summary>The band's and the selection's inset from the row's top and bottom.</summary>
@@ -232,7 +235,10 @@ internal static class GraphPalette
 /// <param name="HasRefs">The row has badges: the line from the column's left edge (where the badges' line ends) runs to
 /// the node.</param>
 /// <param name="HeadRef">One of them is the checked-out branch (or a detached HEAD): that line is full.</param>
-internal readonly record struct GraphNodeDecor(ICanvasImage? Avatar = null, bool HasRefs = false, bool HeadRef = false);
+/// <param name="BoldRefsLine">The row's commit is on the armed or focused line: that line is drawn
+/// <see cref="GraphMetrics.BoldLineWidth"/> thick.</param>
+internal readonly record struct GraphNodeDecor(
+    ICanvasImage? Avatar = null, bool HasRefs = false, bool HeadRef = false, bool BoldRefsLine = false);
 
 /// <summary>
 /// Draws one graph row with Win2D (ported from App/Graph/GraphRowDrawing.swift at 6fa6d40): the faint band from the
@@ -336,9 +342,10 @@ internal sealed class GraphRowRenderer : IDisposable
     /// <summary>
     /// Draws <paramref name="row"/>'s graph part in the column from x 0 to <paramref name="columnWidth"/>, the row's
     /// top at <paramref name="top"/>, for a log of <paramref name="logLanes"/> lanes. <paramref name="selected"/> draws
-    /// the band brighter; <paramref name="nodeAlpha"/> fades the row's own band and node (another worktree's row, or a
-    /// row of a branch the search did not match), and <paramref name="fade"/> tells, by <see cref="GraphSegment.Owner"/>,
-    /// the lines drawn faded.
+    /// the band brighter; <paramref name="nodeAlpha"/> fades the row's own band and node (another worktree's row, a
+    /// row of a branch the search did not match, or a row off the focused line), and <paramref name="fade"/> tells, by
+    /// <see cref="GraphSegment.Owner"/>, the lines drawn faded and those drawn <see cref="GraphMetrics.BoldLineWidth"/>
+    /// thick (the armed or focused line).
     /// </summary>
     public void DrawRow(
         CanvasDrawingSession ds, in GraphRow row, float top, float columnWidth, bool selected, int logLanes,
@@ -366,7 +373,7 @@ internal sealed class GraphRowRenderer : IDisposable
             ds.DrawLine(
                 0, mid, nodeX, mid,
                 GraphPalette.Faded(laneColor, nodeAlpha * RefBadgeRenderer.RefsLineAlpha(decor.HeadRef)),
-                RefBadgeRenderer.RefsLineWidth(decor.HeadRef));
+                decor.BoldRefsLine ? m.BoldLineWidth : RefBadgeRenderer.RefsLineWidth(decor.HeadRef));
         }
 
         // The same for every row of the column, so the lines never break between rows.
@@ -379,7 +386,9 @@ internal sealed class GraphRowRenderer : IDisposable
                 foreach (GraphSegment segment in row.Top)
                 {
                     if (!m.IsPinned(segment.From, columnWidth) && Shows(segment.To, row.Lane, columnWidth))
-                        DrawSegment(ds, segment, topHalf: true, top, mid, columnWidth, lineAlpha * SegmentAlpha(segment, fade));
+                        DrawSegment(
+                            ds, segment, topHalf: true, top, mid, columnWidth, lineAlpha * SegmentAlpha(segment, fade),
+                            IsBold(segment, fade));
                 }
             }
 
@@ -388,7 +397,9 @@ internal sealed class GraphRowRenderer : IDisposable
                 foreach (GraphSegment segment in row.Bottom)
                 {
                     if (Shows(segment.From, row.Lane, columnWidth) && !m.IsPinned(segment.To, columnWidth))
-                        DrawSegment(ds, segment, topHalf: false, top, mid, columnWidth, lineAlpha * SegmentAlpha(segment, fade));
+                        DrawSegment(
+                            ds, segment, topHalf: false, top, mid, columnWidth, lineAlpha * SegmentAlpha(segment, fade),
+                            IsBold(segment, fade));
                 }
             }
         }
@@ -490,23 +501,134 @@ internal sealed class GraphRowRenderer : IDisposable
     private bool Shows(int lane, int nodeLane, float columnWidth) =>
         lane == nodeLane || !Metrics.IsPinned(lane, columnWidth);
 
+    /// <summary>A synthetic row's line (owner below 0) is asked too: it fades while a line is focused.</summary>
     private static float SegmentAlpha(in GraphSegment segment, GraphRowSource? fade) =>
-        fade is not null && segment.Owner >= 0 && fade.IsSegmentFaded(segment.Owner) ? GraphPalette.OtherWorktreeAlpha : 1;
+        fade is not null && fade.IsSegmentFaded(segment.Owner) ? GraphPalette.OtherWorktreeAlpha : 1;
+
+    private static bool IsBold(in GraphSegment segment, GraphRowSource? fade) =>
+        fade is not null && segment.Owner >= 0 && fade.IsSegmentBold(segment.Owner);
 
     /// <summary>
-    /// One line piece. Top half: from the row's top edge at lane <c>From</c> to the center at lane <c>To</c>. Bottom
-    /// half: from the center at <c>From</c> to the bottom edge at <c>To</c>. Lanes are at their drawn x; bends turn with
-    /// <see cref="GraphMetrics.BendRadius"/> (a straight corner when the lanes are closer than that).
+    /// <paramref name="point"/> is inside <paramref name="row"/>'s node circle (isOnNode in GraphRowDrawing.swift at
+    /// 52c12c9), in the coordinates <see cref="DrawRow"/> draws it in with its top at 0.
+    /// </summary>
+    public bool IsOnNode(Vector2 point, in GraphRow row, float columnWidth)
+    {
+        GraphMetrics m = Metrics;
+        float radius = (float)m.NodeDiameter / 2;
+        float dx = point.X - (float)m.DrawnX(row.Lane, columnWidth);
+        float dy = point.Y - (float)(m.RowHeight / 2);
+        return dx * dx + dy * dy < radius * radius;
+    }
+
+    /// <summary>
+    /// The owner (<see cref="GraphSegment.Owner"/>) of the line within 8 epx of <paramref name="point"/>, in the
+    /// coordinates <see cref="DrawRow"/> draws <paramref name="row"/> in with its top at 0 (lineOwner in
+    /// GraphRowDrawing.swift at 52c12c9): a lane line <see cref="DrawRow"/> shows (a bend as its two straight runs), or
+    /// the refs line when <paramref name="hasRefs"/>, which stands for the row's own commit <paramref name="ownIndex"/>.
+    /// The nearest wins; on a tie the line drawn last. -1 on the node (<see cref="IsOnNode"/>), where the lines are not
+    /// drawn (<see cref="GraphMetrics.LineAlpha"/>), and for a synthetic row's line. Allocates nothing.
+    /// </summary>
+    public int LineOwner(
+        Vector2 point, in GraphRow row, int ownIndex, bool hasRefs, float columnWidth, int logLanes)
+    {
+        GraphMetrics m = Metrics;
+        if (IsOnNode(point, row, columnWidth) || m.LineAlpha(columnWidth, logLanes) <= 0.01)
+            return -1;
+
+        const float tolerance = 8;
+        int best = -1;
+        float bestDistance = tolerance * tolerance;
+        float mid = (float)(m.RowHeight / 2);
+        if (hasRefs && ownIndex >= 0)
+        {
+            float distance = SquaredDistance(
+                point, new Vector2(0, mid), new Vector2((float)m.DrawnX(row.Lane, columnWidth), mid));
+            if (distance <= bestDistance)
+                (best, bestDistance) = (ownIndex, distance);
+        }
+
+        if (!row.Top.IsDefault)
+        {
+            foreach (GraphSegment segment in row.Top)
+            {
+                if (segment.Owner >= 0 && !m.IsPinned(segment.From, columnWidth) && Shows(segment.To, row.Lane, columnWidth))
+                    Consider(segment, topHalf: true, point, columnWidth, ref best, ref bestDistance);
+            }
+        }
+
+        if (!row.Bottom.IsDefault)
+        {
+            foreach (GraphSegment segment in row.Bottom)
+            {
+                if (segment.Owner >= 0 && Shows(segment.From, row.Lane, columnWidth) && !m.IsPinned(segment.To, columnWidth))
+                    Consider(segment, topHalf: false, point, columnWidth, ref best, ref bestDistance);
+            }
+        }
+
+        return best;
+    }
+
+    /// <summary><paramref name="segment"/>'s owner becomes the best when it is as near as the best so far.</summary>
+    private void Consider(
+        in GraphSegment segment, bool topHalf, Vector2 point, float columnWidth, ref int best, ref float bestDistance)
+    {
+        (Vector2 start, Vector2 corner, Vector2 end) = Points(segment, topHalf, columnWidth);
+        float distance = Math.Min(SquaredDistance(point, start, corner), SquaredDistance(point, corner, end));
+        if (distance <= bestDistance)
+            (best, bestDistance) = (segment.Owner, distance);
+    }
+
+    /// <summary>
+    /// Where <see cref="DrawSegment"/> draws a line piece, the row's top at 0 (points in GraphRowDrawing.swift at
+    /// 52c12c9): a bend runs from the start to the corner and on to the end; a straight piece from the start to the end
+    /// (its corner is its end).
+    /// </summary>
+    private (Vector2 Start, Vector2 Corner, Vector2 End) Points(in GraphSegment segment, bool topHalf, float columnWidth)
+    {
+        GraphMetrics m = Metrics;
+        float fromX = (float)m.DrawnX(segment.From, columnWidth);
+        float toX = (float)m.DrawnX(segment.To, columnWidth);
+        float mid = (float)(m.RowHeight / 2);
+        float bottom = (float)m.RowHeight;
+        switch (segment.Shape)
+        {
+            case GraphSegmentShape.BendIn:
+                return (new Vector2(fromX, 0), new Vector2(fromX, mid), new Vector2(toX, mid));
+            case GraphSegmentShape.BendOut:
+                return (new Vector2(fromX, mid), new Vector2(toX, mid), new Vector2(toX, bottom));
+            default:
+                var end = new Vector2(toX, topHalf ? mid : bottom);
+                return (new Vector2(fromX, topHalf ? 0 : mid), end, end);
+        }
+    }
+
+    /// <summary>The squared distance from <paramref name="point"/> to the line piece from <paramref name="a"/> to
+    /// <paramref name="b"/>.</summary>
+    private static float SquaredDistance(Vector2 point, Vector2 a, Vector2 b)
+    {
+        Vector2 ab = b - a;
+        float length = ab.LengthSquared();
+        float t = length > 0 ? Math.Clamp(Vector2.Dot(point - a, ab) / length, 0, 1) : 0;
+        return Vector2.DistanceSquared(a + t * ab, point);
+    }
+
+    /// <summary>
+    /// One line piece, <see cref="GraphMetrics.BoldLineWidth"/> thick when <paramref name="bold"/>. Top half: from the
+    /// row's top edge at lane <c>From</c> to the center at lane <c>To</c>. Bottom half: from the center at <c>From</c> to
+    /// the bottom edge at <c>To</c>. Lanes are at their drawn x; bends turn with <see cref="GraphMetrics.BendRadius"/> (a
+    /// straight corner when the lanes are closer than that).
     /// </summary>
     private void DrawSegment(
-        CanvasDrawingSession ds, GraphSegment segment, bool topHalf, float top, float mid, float columnWidth, float alpha)
+        CanvasDrawingSession ds, GraphSegment segment, bool topHalf, float top, float mid, float columnWidth, float alpha,
+        bool bold)
     {
         GraphMetrics m = Metrics;
         float fromX = (float)m.DrawnX(segment.From, columnWidth);
         float toX = (float)m.DrawnX(segment.To, columnWidth);
         float bottom = top + (float)m.RowHeight;
         float radius = (float)m.BendRadius;
-        float width = m.LineWidth;
+        float width = bold ? m.BoldLineWidth : m.LineWidth;
         Color color = GraphPalette.Faded(GraphPalette.Lane(segment.Color, m.Gradient), alpha);
         CanvasStrokeStyle style = segment.IsDashed ? _dashed : _solid;
         bool bends = Math.Abs(toX - fromX) >= radius && radius > 0;

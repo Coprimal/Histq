@@ -1,12 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
     An open file's diff in the graph's place (ported from DiffView.swift at fa39b0c, DiffControlsCard and DiffContent):
-    the controls row (the Diff / Split / Full file tabs in their own track; Find in File, Previous / Next Change, Ignore
-    Whitespace and Wrap Lines in the action capsule; Back in its own round card), the find bar while it is open
-    (FindHost, 368befe), then the file's card: its header (the status glyph, "folder / name", +N −M) and its lines
-    (DiffTableCanvas), an image's versions before and after (ImageDiffView) in their place, a skeleton until they are
-    read (the spinner fading in after SpinnerDelay), or a notice that says why there are none. The buttons and the find
-    bar are made in DiffView.xaml.cs.
+    the controls row (the Diff / Split / Full file tabs, and Edit for a file that can be edited, in their own track;
+    Find in File, Previous / Next Change, Ignore Whitespace and Wrap Lines in the action capsule; Back in its own round
+    card), the find bar while it is open (FindHost, 368befe), then the file's card: its header (the status glyph,
+    "folder / name", +N −M) and its lines (DiffTableCanvas), an image's versions before and after (ImageDiffView) in
+    their place, the editor's text (EditorHost), a skeleton until they are read (the spinner fading in after
+    SpinnerDelay), or a notice that says why there are none. Above the card, while the Edit tab shows, the editor's disk
+    notice (EditorDiskNotice in FileEditorView.swift at 52c12c9): the file changed on disk (Reload / Keep Mine) or was
+    deleted (Copy Text / Close). The buttons and the find bar are made in DiffView.xaml.cs.
 -->
 <UserControl
     x:Class="Histq.App.Diff.DiffView"
@@ -69,16 +71,56 @@
                 Style="{StaticResource ControlsCardStyle}" />
         </Grid>
 
-        <!-- The find bar (a card of its own, with the cards' gap under it while it shows), then the file's card: its
-             header and its lines. -->
+        <!-- The find bar (a card of its own, with the cards' gap under it while it shows), the editor's disk notice, then
+             the file's card: its header and its lines. -->
         <Grid Grid.Row="1">
             <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
             <Border x:Name="FindHost" />
             <Border
+                x:Name="DiskNotice"
                 Grid.Row="1"
+                Margin="0,0,0,8"
+                Padding="12,6"
+                Background="{StaticResource SheetCardBrush}"
+                BorderBrush="{StaticResource SheetCardBorderBrush}"
+                BorderThickness="1"
+                CornerRadius="{StaticResource CardCornerRadius}"
+                Visibility="Collapsed">
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <FontIcon
+                        x:Name="DiskNoticeIcon"
+                        VerticalAlignment="Center"
+                        AutomationProperties.AccessibilityView="Raw"
+                        FontSize="14" />
+                    <TextBlock
+                        x:Name="DiskNoticeText"
+                        Grid.Column="1"
+                        VerticalAlignment="Center"
+                        FontSize="13"
+                        Opacity="0.8"
+                        TextWrapping="Wrap" />
+                    <Button
+                        x:Name="DiskFirstButton"
+                        Grid.Column="2"
+                        FontSize="13" />
+                    <Button
+                        x:Name="DiskSecondButton"
+                        Grid.Column="3"
+                        FontSize="13" />
+                </Grid>
+            </Border>
+            <Border
+                Grid.Row="2"
                 Background="{StaticResource SheetCardBrush}"
                 BorderBrush="{StaticResource SheetCardBorderBrush}"
                 BorderThickness="1"
@@ -139,6 +181,8 @@
                     <Grid Grid.Row="1" Padding="1,0,1,8">
                         <diff:DiffTableCanvas x:Name="Table" AutomationProperties.Name="Diff lines" />
                         <diff:ImageDiffView x:Name="Images" Visibility="Collapsed" />
+                        <!-- The Edit tab's text (FileEditorView, made in DiffView.xaml.cs), kept while a diff tab shows. -->
+                        <Border x:Name="EditorHost" Visibility="Collapsed" />
                         <Grid x:Name="Placeholder" IsHitTestVisible="False">
                             <StackPanel Padding="12,6,12,0" Spacing="12">
                                 <Border Width="280" Style="{StaticResource DiffSkeletonBarStyle}" />
@@ -156,7 +200,8 @@
                                 IsActive="False"
                                 Opacity="0" />
                         </Grid>
-                        <!-- Why there are no lines (FileNotice): binary, too large, no change, or the read's error. -->
+                        <!-- Why there are no lines (FileNotice): binary, too large, no change, or the read's error; or why
+                             the file can't be edited, with Back to Diff. -->
                         <Grid
                             x:Name="NoticePanel"
                             Padding="12"
@@ -173,13 +218,20 @@
                                 AutomationProperties.AccessibilityView="Raw"
                                 FontSize="14"
                                 Opacity="0.6" />
-                            <TextBlock
-                                x:Name="NoticeText"
-                                Grid.Column="1"
-                                FontSize="13"
-                                IsTextSelectionEnabled="True"
-                                Opacity="0.6"
-                                TextWrapping="Wrap" />
+                            <StackPanel Grid.Column="1" Spacing="10">
+                                <TextBlock
+                                    x:Name="NoticeText"
+                                    FontSize="13"
+                                    IsTextSelectionEnabled="True"
+                                    Opacity="0.6"
+                                    TextWrapping="Wrap" />
+                                <!-- An editor's refusal: back to the diff tab. -->
+                                <Button
+                                    x:Name="NoticeBack"
+                                    Content="Back to Diff"
+                                    FontSize="13"
+                                    Visibility="Collapsed" />
+                            </StackPanel>
                         </Grid>
                     </Grid>
                 </Grid>

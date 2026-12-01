@@ -26,9 +26,10 @@ namespace Histq.App.Detail;
 /// button busy until the write ends; the refresh that read its result then lists them. Discarding and deleting ask
 /// first, with the Mac's texts ("This cannot be undone."). An untracked file's menu has Ignore entries (its name, all
 /// <c>*.&lt;ext&gt;</c>, its folder) for <c>.gitignore</c> and the same in an "Exclude Locally" submenu for
-/// <c>info/exclude</c>. A row's click opens its diff on its card's side (<see cref="FileTarget.Wip"/>). Stash, patches,
-/// Edit File, file history and blame come with later milestones; the conflicted card's conflict editor too (a click
-/// shows the combined diff).
+/// <c>info/exclude</c>. An unstaged or staged file's or folder's menu has "Stash Changes in &lt;name&gt;" (a stash of
+/// that path only). A row's click opens its diff on its card's side (<see cref="FileTarget.Wip"/>). Patches, Edit File,
+/// file history and blame come with later milestones; the conflicted card's conflict editor too (a click shows the
+/// combined diff).
 /// </para>
 /// </summary>
 public sealed partial class WipPanel : UserControl
@@ -105,6 +106,7 @@ public sealed partial class WipPanel : UserControl
             card.List.CopyRequested += (text, what) => CopyRequested?.Invoke(text, what);
             card.List.RevealRequested += relative => RevealRequested?.Invoke(relative);
             card.List.FileClicked += file => _session.SelectFile(Target(file, staged));
+            card.List.HistoryRevision = static () => null;
             card.TreeModeChanged += mode => TreeModeChanged?.Invoke(mode);
         }
 
@@ -402,6 +404,8 @@ public sealed partial class WipPanel : UserControl
                 actions.Item(untracked ? "Delete File…" : "Discard Changes…", () => _ = ConfirmDiscardAsync(file),
                     enabled: !Busy(new WriteKey(WriteAction.Discard, file.Path))),
             };
+            items.AddRange(EditFile(file, staged: false, actions));
+            items.AddRange(StashEntry(file.Path, actions));
             if (untracked)
                 items.AddRange(IgnoreEntries(file.Path, isFolder: file.Path.EndsWith('/'), actions));
             return items;
@@ -414,6 +418,7 @@ public sealed partial class WipPanel : UserControl
             actions.Item("Discard Changes in Folder…", () => _ = ConfirmDiscardFolderAsync(row.Path, files),
                 enabled: !AnyBusy(WriteAction.Discard, files)),
         };
+        folderItems.AddRange(StashEntry(row.Path, actions));
         if (files.Count > 0 && files.All(change => change.Kind == FileChangeKind.Untracked))
             folderItems.AddRange(IgnoreEntries(row.Path, isFolder: true, actions));
         return folderItems;
@@ -432,12 +437,46 @@ public sealed partial class WipPanel : UserControl
     private IEnumerable<MenuFlyoutItemBase> StagedMenu(FileListRow row, TabContextMenu.MenuActions actions)
     {
         List<FileChange> files = row.File is { } file ? [file] : Under(_stagedFiles, row.Path);
-        return
+        List<MenuFlyoutItemBase> items =
         [
             actions.Item(row.File is null ? "Unstage Folder" : "Unstage File", () => Unstage(files),
                 enabled: !AnyBusy(WriteAction.Unstage, files)),
         ];
+        if (row.File is { } edited)
+            items.AddRange(EditFile(edited, staged: true, actions));
+        items.AddRange(StashEntry(row.Path, actions));
+        return items;
     }
+
+    /// <summary>
+    /// "Stash Changes in &lt;name&gt;" of an unstaged or staged file or folder row, after a separator (RepoMenus.wipExtras
+    /// at 52c12c9; not the conflicted card's: git cannot stash with unmerged files): only <paramref name="path"/>'s
+    /// changes, untracked files too, go into a new stash, titled "Stash &lt;name&gt;". None for a path whose deletion is
+    /// staged (git saves the stash, then fails: a rename is stashed by its new path, its old path's deletion stays
+    /// staged). Off while a stash runs or its data is not handed out yet (<see cref="RepoTabSession.StashesStale"/>).
+    /// </summary>
+    private List<MenuFlyoutItemBase> StashEntry(string path, TabContextMenu.MenuActions actions)
+    {
+        if (_session.IsDeletedInIndex(path))
+            return [];
+        string trimmed = path.TrimEnd('/');
+        string name = trimmed[(trimmed.LastIndexOf('/') + 1)..];
+        bool stale = _session.StashesStale;
+        return
+        [
+            new MenuFlyoutSeparator(),
+            actions.Item("Stash Changes in " + DisplayText.Sanitize(name), () => _ = _session.StashPathAsync(path, name),
+                enabled: !stale && !Busy(new WriteKey(WriteAction.Stash)), toolTip: stale ? GraphMenus.StashesStaleReason : null),
+        ];
+    }
+
+    /// <summary>"Edit File" of a file row, after a separator (RepoMenus.editFile at 52c12c9): opens it in the editor
+    /// (<see cref="RepoTabSession.OpenEditorFor"/>, the Edit tab selected in the click's call); none when it can't be
+    /// edited (conflicted, deleted, an image, a submodule, an untracked folder).</summary>
+    private List<MenuFlyoutItemBase> EditFile(FileChange file, bool staged, TabContextMenu.MenuActions actions) =>
+        _session.CanEdit(Target(file, staged))
+            ? [new MenuFlyoutSeparator(), actions.Item("Edit File", () => _session.OpenEditorFor(file.Path))]
+            : [];
 
     /// <summary>
     /// An untracked file's "Ignore &lt;name&gt;", "Ignore All *.&lt;ext&gt;" (when it has one) and "Ignore Folder

@@ -111,6 +111,23 @@ internal abstract class TabFlyout
         Hide();
     }
 
+    /// <summary>An archived row's click: the archive's row <paramref name="index"/> pops out
+    /// (<see cref="WindowManager.TryOpenArchivedAsync(MainWindow, int)"/>), at once, or once the flyout has closed when
+    /// the popped-out tab's unsaved editor text asks first.</summary>
+    protected void OpenArchived(int index)
+    {
+        void Open()
+        {
+            if (Strip.Window is { } window)
+                _ = window.Manager.TryOpenArchivedAsync(window, index);
+        }
+
+        if (Strip.Window is { } shown && shown.Manager.ArchivedOutAsks(shown))
+            AfterClose(Open);
+        else
+            Act(Open);
+    }
+
     private void OnClosed()
     {
         _closing = false;

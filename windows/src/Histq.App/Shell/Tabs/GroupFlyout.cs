@@ -244,26 +244,44 @@ internal sealed class GroupFlyout : TabFlyout
     }
 
     /// <summary>Move Group to New Window: the tabs leave this window and a new one opens with them, in the group (same
-    /// id, name and color), through the window manager.</summary>
+    /// id, name and color), through the window manager. Its tabs with unsaved editor text ask first
+    /// (<see cref="WindowManager.TryCloseTabsAsync"/>): they move only after Save or Don't Save.</summary>
     private void MoveToNewWindow()
     {
         Guid id = _groupId;
         // Once closed: the chip, its anchor, goes, and the focus is back on the row before the sync moves it on.
-        AfterClose(() =>
+        AfterClose(() => _ = MoveToNewWindowAsync(Strip.Window, id));
+    }
+
+    private static async Task MoveToNewWindowAsync(MainWindow? window, Guid id)
+    {
+        try
         {
-            if (Strip.Window is not { } window)
+            if (window is null)
                 return;
             WindowTabs.GroupWindow? moved = null;
-            window.Apply(model => moved = model.MoveGroupToNewWindow(id));
-            if (moved is not null)
+            // Nothing moves when the group holds every normal tab (WindowTabs.MoveGroupToNewWindow), so nothing asks.
+            if (await window.Manager.TryCloseTabsAsync(window,
+                    window.Tabs.GroupHoldsAllNormalTabs(id) ? [] : MembersOf(window.Tabs, id),
+                    model => moved = model.MoveGroupToNewWindow(id))
+                && moved is not null)
                 window.Manager.OpenGroupWindow(window, moved);
-        });
+        }
+        catch (Exception error)
+        {
+            // Not awaited: an exception here would go unobserved.
+            CrashLog.Recovered("Move Group to New Window (not moved)", error);
+        }
     }
 
     private void CloseGroup()
     {
         Guid id = _groupId;
-        AfterClose(() => Strip.Window?.Apply(model => model.CloseGroup(id)));
+        AfterClose(() =>
+        {
+            if (Strip.Window is { } window)
+                _ = window.Manager.TryCloseTabsAsync(window, MembersOf(window.Tabs, id), model => model.CloseGroup(id));
+        });
     }
 
     /// <summary>Delete Group: asks first (once the flyout has closed), then closes the group's tabs as one batch.
@@ -287,17 +305,25 @@ internal sealed class GroupFlyout : TabFlyout
             if (window?.Content?.XamlRoot is not { } root
                 || window.Tabs.Groups.FirstOrDefault(group => group.Id == id) is not { } group)
                 return;
-            int count = window.Tabs.Tabs.Count(tab => tab.GroupId == id && !tab.Pinned && !tab.Archived);
+            int count = MembersOf(window.Tabs, id).Count;
             bool confirmed = await ConfirmDialog.AskAsync(root, DeleteGroupTitle(group.Name),
                 $"{ItsTabs(count)} close. Ctrl+Shift+T brings them back.", "Delete Group");
+            // Nothing closes when the group holds every normal tab (WindowTabs.DeleteGroup), so nothing asks.
             if (confirmed)
-                window.Apply(model => model.DeleteGroup(id));
+                await window.Manager.TryCloseTabsAsync(window,
+                    window.Tabs.GroupHoldsAllNormalTabs(id) ? [] : MembersOf(window.Tabs, id),
+                    model => model.DeleteGroup(id));
         }
         catch (Exception error)
         {
             CrashLog.Recovered("Delete Group (dialog not shown)", error);
         }
     }
+
+    /// <summary>The tabs Close Group and Delete Group close, and Move Group to New Window moves: the group's, but pinned
+    /// and archived ones.</summary>
+    private static List<Guid> MembersOf(WindowTabs model, Guid id) =>
+        [.. model.Tabs.Where(tab => tab.GroupId == id && !tab.Pinned && !tab.Archived).Select(tab => tab.Id)];
 
     /// <summary>The Delete Group confirmation's title, naming the group (sanitized) when it has a name.</summary>
     internal static string DeleteGroupTitle(string? name)

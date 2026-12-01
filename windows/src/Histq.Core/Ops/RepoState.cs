@@ -1,7 +1,9 @@
 // What the repository is in the middle of (a stopped merge, rebase, cherry-pick, revert or `git am`), read from the
-// marker files git keeps in the worktree's git dir. Only the part the writes and the undo journal need (M3): the
-// operation alone, in one git process; the conflicted paths and the conflict editor's labels come with the conflict
-// editor. Ported from RepoState.swift (8-84 and operationPaths/rebaseFolder 86-109) at fa39b0c.
+// marker files git keeps in the worktree's git dir, and its conflicted paths: the operation alone, in one git process,
+// for the writes and the undo journal; the operation and the conflicted paths (Snapshot, two processes) for the operation
+// banner. The conflict editor's labels come with the conflict editor (M7). Ported from RepoState.swift at 52c12c9
+// (RepoState 8-29 without labels, readOperation 66-76, operationMarkers/operationPaths/rebaseFolder 78-107,
+// conflictedPaths 120-131).
 namespace Histq.Core;
 
 public static class RepoState
@@ -14,6 +16,48 @@ public static class RepoState
         CherryPick,
         Revert,
         Am,
+    }
+
+    /// <summary>The operation in progress and the conflicted paths.</summary>
+    /// <param name="Operation">What is in progress (<see cref="Operation.None"/>: nothing).</param>
+    /// <param name="ConflictedPaths">Top-level relative paths with unmerged index entries, in index order, raw (sanitize
+    /// them for display); also set after a conflicting <c>stash pop</c>/<c>apply</c>, with no operation.</param>
+    public sealed record Snapshot(Operation Operation, IReadOnlyList<string> ConflictedPaths)
+    {
+        public bool IsOperationInProgress => Operation != Operation.None;
+    }
+
+    /// <summary>The operation in progress and the conflicted paths of the worktree at <paramref name="cwd"/> (two git
+    /// processes). Throws like <see cref="ReadOperationAsync"/>.</summary>
+    public static async Task<Snapshot> ReadAsync(
+        GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct = default)
+    {
+        var operation = await ReadOperationAsync(runner, cwd, env, ct).ConfigureAwait(false);
+        var paths = await ConflictedPathsAsync(runner, cwd, env, ct).ConfigureAwait(false);
+        return new Snapshot(operation, paths);
+    }
+
+    /// <summary>The unique paths of the unmerged index entries of the whole worktree (<c>ls-files -u -z --full-name --
+    /// :/</c>, top-level relative also when <paramref name="cwd"/> is a subfolder), in index order.</summary>
+    public static async Task<IReadOnlyList<string>> ConflictedPathsAsync(
+        GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct = default)
+    {
+        // `:/` is pathspec magic, so no `--literal-pathspecs`.
+        var result = await runner.RunAsync(["ls-files", "-u", "-z", "--full-name", "--", ":/"], cwd, env, ct: ct)
+            .ConfigureAwait(false);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var paths = new List<string>();
+        // `<mode> <object> <stage>\t<path>` records.
+        foreach (var record in result.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var tab = record.IndexOf('\t', StringComparison.Ordinal);
+            if (tab >= 0 && seen.Add(record[(tab + 1)..]))
+            {
+                paths.Add(record[(tab + 1)..]);
+            }
+        }
+
+        return paths;
     }
 
     /// <summary>
@@ -90,7 +134,7 @@ public static class RepoState
     }
 
     /// <summary>The folder of a rebase in progress; null when there is none.</summary>
-    private static string? RebaseFolder(string merge, string apply)
+    internal static string? RebaseFolder(string merge, string apply)
     {
         if (Path.Exists(merge))
         {
@@ -102,7 +146,7 @@ public static class RepoState
 
     /// <summary>The first line of the file at <paramref name="path"/>, trimmed; null when it is missing, a folder or
     /// empty.</summary>
-    private static string? FirstLine(string path)
+    internal static string? FirstLine(string path)
     {
         try
         {

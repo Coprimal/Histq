@@ -373,9 +373,10 @@ internal sealed class TabDragController
         if (outside && _host.Window is { } source && drag.Unit is TabArrangement.Unit.Tab tab
             && source.Manager.DropTarget(source, drag.Unit) is { } destination)
         {
-            // Without animation: the tab leaves this window.
+            // Without animation: the tab leaves this window (it stays when its unsaved editor text's prompt is
+            // cancelled).
             _host.EndDrag();
-            source.Manager.MoveTab(tab.Id, source, destination);
+            _ = source.Manager.TryMoveTabAsync(tab.Id, source, destination);
             return;
         }
 

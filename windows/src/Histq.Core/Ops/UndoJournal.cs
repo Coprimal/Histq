@@ -17,8 +17,8 @@
 // recorded untracked symlink is written only when its target is a plain relative path inside the worktree.
 //
 // Ported from UndoJournal.swift at fa39b0c: the core M3 needs (commit, amend, stage, unstage, discard; index, carry and
-// discard modes; pending operations). The stash and resolve entries (and the per-path states they record) come in M4;
-// a file holding one decodes, and stepping it is refused.
+// discard modes; pending operations). The stash entries and the per-path states they record (M4) live in
+// UndoJournal.Stash.cs; resolve entries decode and validate there, and stepping them waits for the conflict editor (M7).
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -53,6 +53,9 @@ public enum UndoErrorKind
     /// <summary>Windows refused to create the recorded symbolic link <see cref="UndoError.Path"/> (it needs Developer
     /// Mode or administrator rights).</summary>
     SymlinkNotAllowed,
+
+    /// <summary>The next step is a resolved conflict's, which only the conflict editor (M7) undoes and redoes.</summary>
+    ResolveNotSupported,
 }
 
 /// <summary>Why an undo, a redo or a guarded file write was refused. Equal when the kind and path are equal.</summary>
@@ -94,13 +97,14 @@ public sealed class UndoError : Exception, IEquatable<UndoError>
         UndoErrorKind.UnsafePath => $"\"{path}\" would be written outside the repository.",
         UndoErrorKind.SymlinkNotAllowed =>
             $"Windows did not let Histq create the symbolic link \"{path}\" (it needs Developer Mode or administrator rights), so this operation cannot be undone.",
+        UndoErrorKind.ResolveNotSupported => "Undo of a resolved conflict comes with the conflict editor.",
         _ => "The undo history of this repository cannot be read.",
     };
 }
 
-public sealed class UndoJournal
+public sealed partial class UndoJournal
 {
-    /// <summary>The operations the journal records (the stash and resolve kinds are read, never stepped, until M4).</summary>
+    /// <summary>The operations the journal records (resolve entries are read, never stepped, until M7).</summary>
     [JsonConverter(typeof(SwiftRawEnumConverter<Kind>))]
     public enum Kind
     {
@@ -211,13 +215,14 @@ public sealed class UndoJournal
         [property: JsonPropertyName("removesUntracked")] bool RemovesUntracked,
         [property: JsonPropertyName("stash")] string? Stash = null);
 
-    /// <summary>One recorded operation.</summary>
-    public sealed class Entry
+    /// <summary>One recorded operation (its stash fields are in UndoJournal.Stash.cs).</summary>
+    public sealed partial class Entry
     {
         [JsonConstructor]
         internal Entry(
             Guid id, Kind kind, string title, DateTimeOffset date, Mode mode, Snapshot before, Snapshot after,
-            Content? content = null)
+            Content? content = null, StashRef? stash = null, IReadOnlyList<StashedPath>? paths = null,
+            bool? dropped = null)
         {
             Id = id;
             Kind = kind;
@@ -227,6 +232,9 @@ public sealed class UndoJournal
             Before = before;
             After = after;
             Content = content;
+            Stash = stash;
+            Paths = paths;
+            Dropped = dropped;
         }
 
         [JsonPropertyName("id")]
@@ -271,8 +279,8 @@ public sealed class UndoJournal
         [property: JsonPropertyName("before")] Snapshot Before,
         [property: JsonPropertyName("operation")] string Operation);
 
-    /// <summary>The journal file's content.</summary>
-    public sealed class State
+    /// <summary>The journal file's content (its resolve lists are in UndoJournal.Stash.cs).</summary>
+    public sealed partial class State
     {
         [JsonInclude, JsonRequired, JsonPropertyName("version")]
         internal int Version { get; set; } = 1;
@@ -373,7 +381,9 @@ public sealed class UndoJournal
         {
             var state = SwiftJson.Deserialize<State>(data, SwiftJson.Iso8601Options);
             // A null element of a list is an error, as in Swift.
-            if (state.Version == 1 && !state.UndoEntries.Contains(null!) && !state.RedoEntries.Contains(null!))
+            if (state.Version == 1 && !state.UndoEntries.Contains(null!) && !state.RedoEntries.Contains(null!)
+                && (state.Resolves is null
+                    || (!state.Resolves.Undo.Contains(null!) && !state.Resolves.Redo.Contains(null!))))
             {
                 Trim(state.UndoEntries);
                 Trim(state.RedoEntries);
@@ -591,6 +601,27 @@ public sealed class UndoJournal
         Save(state, added);
     }
 
+    /// <summary>Forgets the pending operation and its resolved files (it was aborted). Never throws: an unreadable or
+    /// unwritable file only keeps them, and the next recorded entry or a later step drops them.</summary>
+    internal void ClearPending()
+    {
+        try
+        {
+            var state = Load();
+            if (state.Pending is null && state.Resolves is null)
+            {
+                return;
+            }
+
+            state.Pending = null;
+            state.Resolves = null;
+            Save(state);
+        }
+        catch (Exception error) when (IsExpected(error))
+        {
+        }
+    }
+
     /// <summary>The history, or an empty one when the file is unreadable (recording never fails on it).</summary>
     private State LoadOrEmpty()
     {
@@ -605,9 +636,9 @@ public sealed class UndoJournal
     }
 
     /// <summary>Adds <paramref name="entry"/> on top of the undo list (keeping <see cref="Limit"/> entries) and
-    /// clears the redo list and the pending operation; false, changing nothing, when the entry alone is larger than
-    /// <see cref="MaxEntrySize"/>.</summary>
-    internal bool Append(Entry entry, State state)
+    /// clears the redo list and (unless <paramref name="keepingPending"/>) the pending operation; false, changing
+    /// nothing, when the entry alone is larger than <see cref="MaxEntrySize"/>.</summary>
+    internal bool Append(Entry entry, State state, bool keepingPending = false)
     {
         if (SwiftJson.Serialize(entry, SwiftJsonFormatting.None, SwiftJson.Iso8601Options).Length > MaxEntrySize)
         {
@@ -621,7 +652,11 @@ public sealed class UndoJournal
         }
 
         state.RedoEntries.Clear();
-        state.Pending = null;
+        if (!keepingPending)
+        {
+            state.Pending = null;
+        }
+
         return true;
     }
 
@@ -632,11 +667,14 @@ public sealed class UndoJournal
     internal async Task<Entry> StepAsync(Direction direction, GitOperations ops)
     {
         var state = Load();
-        if (await RepoState.ReadOperationAsync(ops.Runner, ops.Cwd, ops.Env).ConfigureAwait(false)
-            != RepoState.Operation.None)
+        // While an operation is in progress only its resolve entries step (refused until M7); another one's are left.
+        if (await OperationKeyAsync(ops).ConfigureAwait(false) is { } key)
         {
-            throw new UndoError(UndoErrorKind.OperationInProgress);
+            throw ResolveRefusal(direction, state.Resolves?.Operation == key ? state.Resolves : null);
         }
+
+        // The operation they belonged to moved on: forgotten with this step's save.
+        state.Resolves = null;
 
         // Saved only with the step: a refusal leaves the skipped entries in the file.
         await DropStaleAsync(direction, state, ops).ConfigureAwait(false);
@@ -644,10 +682,18 @@ public sealed class UndoJournal
             ?? throw new UndoError(direction == Direction.Undo ? UndoErrorKind.NothingToUndo : UndoErrorKind.NothingToRedo);
         Validate(entry);
         await ValidateNamesAsync(entry, ops).ConfigureAwait(false);
-        if (entry.Kind is Kind.StashSave or Kind.StashDrop or Kind.StashApply or Kind.StashPop or Kind.Resolve)
+        if (entry.Kind == Kind.Resolve)
         {
-            // Recorded by a later build: this one cannot step it.
-            throw new UndoError(UndoErrorKind.UnreadableJournal);
+            // Recorded in their own lists; one found here is not stepped either until the conflict editor (M7).
+            throw new UndoError(UndoErrorKind.ResolveNotSupported);
+        }
+
+        if (IsStashKind(entry.Kind))
+        {
+            // Checks everything first too (no operation is in progress: checked above).
+            await StepStashAsync(direction, entry, (await TopLevelAsync(ops).ConfigureAwait(false)).Ops)
+                .ConfigureAwait(false);
+            return SaveStepped(entry, direction, state);
         }
 
         var (from, to) = direction == Direction.Undo ? (entry.After, entry.Before) : (entry.Before, entry.After);
@@ -686,7 +732,7 @@ public sealed class UndoJournal
 
         if (direction == Direction.Undo && entry.Content is { } restored)
         {
-            await CheckSymlinksAsync(restored, root).ConfigureAwait(false);
+            await CheckSymlinksAsync(restored.Untracked, root).ConfigureAwait(false);
         }
 
         var message = $"Histq: {(direction == Direction.Undo ? "undo" : "redo")} {RawKind(entry.Kind)}";
@@ -711,6 +757,12 @@ public sealed class UndoJournal
             await RestoreAsync(content, root).ConfigureAwait(false);
         }
 
+        return SaveStepped(entry, direction, state);
+    }
+
+    /// <summary>Moves the stepped <paramref name="entry"/> to the other list and saves the history.</summary>
+    private Entry SaveStepped(Entry entry, Direction direction, State state)
+    {
         if (direction == Direction.Undo)
         {
             state.UndoEntries.RemoveAt(state.UndoEntries.Count - 1);
@@ -734,6 +786,12 @@ public sealed class UndoJournal
     public async Task<State> LoadAsync(GitOperations ops)
     {
         var state = Load();
+        // Read only when there are some: the history is read with every status refresh.
+        if (state.Resolves is { } resolves && await OperationKeyOrNullAsync(ops).ConfigureAwait(false) != resolves.Operation)
+        {
+            state.Resolves = null;
+        }
+
         await DropStaleAsync(Direction.Undo, state, ops).ConfigureAwait(false);
         await DropStaleAsync(Direction.Redo, state, ops).ConfigureAwait(false);
         return state;
@@ -1112,7 +1170,8 @@ public sealed class UndoJournal
     /// path such as <c>junc/x</c>), else <see cref="UndoErrorKind.UnsafePath"/> names it. Checked: every recorded tracked
     /// path but <c>.</c>; the files the stash restore (undo) or the discard again (redo) would write, listed by
     /// <c>git diff --name-only</c>, <c>.</c> included; and the files <c>read-tree -u</c> moves between the two index
-    /// trees (carry and discard modes).
+    /// trees (carry and discard modes). A stash entry checks its recorded paths and the stash's listing instead
+    /// (<see cref="CheckStashWritesInsideAsync"/>).
     /// </summary>
     private static async Task CheckWritesInsideAsync(
         Entry entry, Direction direction, Snapshot from, Snapshot to, GitOperations root)
@@ -1121,6 +1180,14 @@ public sealed class UndoJournal
         string[] diff = ["--literal-pathspecs", "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-relative"];
         try
         {
+            // By kind, never by the fields present: a tampered discard with a `stash` field keeps every check below.
+            if (IsStashKind(entry.Kind))
+            {
+                // A stash step writes its recorded paths only: no index trees or discarded content to list.
+                await CheckStashWritesInsideAsync(entry, root).ConfigureAwait(false);
+                return;
+            }
+
             if (entry.Content is { Paths.Count: > 0 } content)
             {
                 if (content.Paths.FirstOrDefault(path => path != "." && RepoPath.IsBelowLink(root.Cwd, path)) is { } linked)
@@ -1156,9 +1223,9 @@ public sealed class UndoJournal
     /// relative path (else <see cref="UndoErrorKind.UnsafePath"/>), and Windows lets this process create symlinks (else
     /// <see cref="UndoErrorKind.SymlinkNotAllowed"/>), so neither refusal leaves a half-done undo.
     /// </summary>
-    private static async Task CheckSymlinksAsync(Content content, GitOperations ops)
+    private static async Task CheckSymlinksAsync(IEnumerable<UntrackedFile> files, GitOperations ops)
     {
-        var links = content.Untracked.Where(file => file.Kind == FileKind.Symlink).ToList();
+        var links = files.Where(file => file.Kind == FileKind.Symlink).ToList();
         foreach (var link in links)
         {
             await LinkTargetAsync(link, ops).ConfigureAwait(false);
@@ -1411,6 +1478,7 @@ public sealed class UndoJournal
             }
         }
 
+        ValidateStash(entry);
         if (entry.Content is not { } content)
         {
             return;

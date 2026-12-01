@@ -197,7 +197,8 @@ public sealed partial class SidebarCard : Grid
 /// The graph's view (<see cref="IRepoMenuHost"/>, the repo layout): a ref the graph leaves out is not listed, its card's
 /// header then has an eye that lists the hidden rows dimmed (with a Show Again eye each, disabled for a branch hidden as
 /// stale) or leaves them out again; a pinned branch has a pin, a soloed one a filter glyph; the words "hidden", "pinned",
-/// "soloed" end their UI Automation names. A ref row's right click opens its menu (<see cref="RefMenus.Ref"/>), the Local
+/// "soloed" end their UI Automation names. A ref row's right click opens its menu (<see cref="RefMenus.Ref"/>), a stash
+/// row's the graph row's (<see cref="GraphMenus.StashRow"/>: Apply, Pop, Drop…, Copy SHA; StashRow at 52c12c9), the Local
 /// and Remote headers' "…" Hide Stale Branches and Show All Branches. A shown branch or tag (not the checked-out branch)
 /// has an eye while hovered, which hides it; both eyes sit at the capsule's edge (a4e2f0f).
 /// </para>
@@ -205,8 +206,10 @@ public sealed partial class SidebarCard : Grid
 /// Slash-named refs show as a tree (<see cref="RefTree"/>, 3cfeed3): a <c>feature</c> folder row with <c>feature/a</c>
 /// nested under it as <c>a</c> (the full name in its tooltip and UI Automation name), each level one step in. A click on
 /// a folder collapses or expands it (<see cref="_collapsedFolders"/>), in place. The filter matches full names and keeps
-/// the folders of its matches, all open. Not ported yet: double-click checkout or open, the
-/// operation items of the menus, the Remote and Worktrees cards' other header menus, the Submodules and PRs cards,
+/// the folders of its matches, all open. A branch or tag row's double-click checks it out (<see cref="CheckoutFlow"/>),
+/// and its menu has the checkout, rename and delete items (<see cref="RefMenus.Ref"/>). Not ported yet: a worktree row's
+/// double-click open, the other operation items of the menus, the Remote and Worktrees cards' other header menus, the
+/// Submodules and PRs cards,
 /// remotes with no fetched branch, owner avatars, the "Show Sections" button to Settings.
 /// </para>
 /// </summary>
@@ -932,6 +935,7 @@ public sealed partial class SidebarView : UserControl
         if (more is not null)
             more.Click += (_, _) => ShowBranchViewMenu(more);
         list.ContextRequested += (_, e) => OnRowContextRequested(card, e);
+        list.DoubleTapped += (_, e) => OnRowDoubleTapped(card, e);
         search.Click += (_, _) => ToggleSearch(card);
         filter.TextChanged += (_, _) => ApplyFilter(card);
         filter.KeyDown += (_, e) =>
@@ -1171,21 +1175,56 @@ public sealed partial class SidebarView : UserControl
             menu.ShowAt(button);
     }
 
-    /// <summary>A ref row's menu (a right click, the menu key): its visibility and Copy.</summary>
+    /// <summary>A ref row's menu (a right click, the menu key): its operations, visibility and Copy; a stash row's: the graph stash
+    /// row's, on that row's stash (its hash).</summary>
     private void OnRowContextRequested(Card card, ContextRequestedEventArgs e)
     {
         SidebarRow? row = e.OriginalSource is ListViewItem container
             ? card.List.ItemFromContainer(container) as SidebarRow
             : (e.OriginalSource as FrameworkElement)?.DataContext as SidebarRow;
-        if (row is null || _host is not { } host || row.Kind is not (SidebarRowKind.Local or SidebarRowKind.Remote or SidebarRowKind.Tag))
+        if (row is null || _host is not { } host
+            || row.Kind is not (SidebarRowKind.Local or SidebarRowKind.Remote or SidebarRowKind.Tag or SidebarRowKind.Stash))
+        {
             return;
+        }
+
         e.Handled = true;
-        if (RefMenus.Build(actions => RefMenus.Ref(row.Kind, ShortName(row.Key), host, actions)) is not { } menu)
+        MenuFlyout? built = row.Kind == SidebarRowKind.Stash
+            ? RefMenus.Build(actions => GraphMenus.StashRow(row.Key, _stashList ?? [], host, actions))
+            : RefMenus.Build(actions => RefMenus.Ref(row.Kind, ShortName(row.Key), host, actions));
+        if (built is not { } menu)
             return;
         if (e.TryGetPosition(card.List, out Windows.Foundation.Point point))
             menu.ShowAt(card.List, new Microsoft.UI.Xaml.Controls.Primitives.FlyoutShowOptions { Position = point });
         else
             menu.ShowAt(e.OriginalSource as FrameworkElement ?? card.List);
+    }
+
+    /// <summary>A branch or tag row's double-click (the sidebar's ref rows at 52c12c9): the click already selected it,
+    /// this checks its ref out (<see cref="CheckoutFlow"/>: a tag as a detached HEAD, confirmed). Not on a row's eye
+    /// button.</summary>
+    private void OnRowDoubleTapped(Card card, DoubleTappedRoutedEventArgs e)
+    {
+        ListViewItem? container = null;
+        for (var node = e.OriginalSource as DependencyObject; node is not null && !ReferenceEquals(node, card.List);
+             node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is Microsoft.UI.Xaml.Controls.Primitives.ButtonBase)
+                return;
+            container ??= node as ListViewItem;
+        }
+
+        object? item = container is not null
+            ? card.List.ItemFromContainer(container)
+            : (e.OriginalSource as FrameworkElement)?.DataContext;
+        if (item is not SidebarRow { Kind: SidebarRowKind.Local or SidebarRowKind.Remote or SidebarRowKind.Tag } row
+            || _host is not { } host)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        CheckoutFlow.Start(host, row.Key);
     }
 
     /// <summary>A ref's short name: <c>main</c>, <c>origin/main</c>, <c>v1.0</c>.</summary>

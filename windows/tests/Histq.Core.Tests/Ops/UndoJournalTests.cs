@@ -6,9 +6,19 @@
 // keeps its tree, parents, author and the uncommitted changes and is undone (the M3 exit criterion); one of a stale
 // hash throws, and one with commit.gpgSign on signs (a signer that cannot run makes it throw). Security: a tampered
 // journal whose untracked file would land in a `.git` folder, on a drive, a share, a device name, an alternate data
-// stream or above the worktree, or whose recorded symlink points outside it, is refused and writes nothing. Ported
-// from UndoJournalTests.swift at fa39b0c (95-235 and 340-424); the branch delete and checkout cases (239, 426) come
-// with those operations in M6.
+// stream or above the worktree, or whose recorded symlink points outside it, is refused and writes nothing. Stashes:
+// undo and redo of a save (from a subfolder too), a partial save, a drop, an apply (keeping a staged hunk; a rename)
+// and a pop each come back to the same HEAD, index and files; a conflicting apply or pop keeps the stash, and an empty
+// push or an apply into a renamed file records nothing; a tampered stash entry (a short hash, `..`, a drive, an
+// alternate data stream, `.git`) or a stashed folder swapped for a link is refused; a resolve entry decodes but refuses
+// to step until the conflict editor (M7). History operations: every journaled checkout (clean, carried, auto-stashed,
+// tracking, detached), branch create/rename/delete, tag create (lightweight, annotated) and delete, merge, rebase,
+// cherry-pick, revert and reset (soft, mixed, hard) undoes and redoes to equal HEAD, refs, index and files; a tampered
+// upstream remote or tag is refused; a commit made outside Histq, or a stale stage over a checkout, makes undo refuse
+// with RepositoryChanged; a stopped merge is pending until its continue records one entry, also across a stash drop,
+// apply or pop, and its abort forgets the pending entry; an auto-stash records no stash entry. Ported from UndoJournalTests.swift at fa39b0c (95-235 and
+// 340-424) and at 52c12c9 (239, 252, 267, 282, 296, 310, 426, 477, 495, 523, 550, 568, 646, 666, 708, 745, 776, 795,
+// 811, 846, 859); the stash case that needs pull (596) comes with it in M6.
 using System.Text;
 using System.Text.Json.Nodes;
 
@@ -22,10 +32,11 @@ public sealed class UndoJournalTests
     /// repo.</summary>
     private sealed class Repo : IDisposable
     {
-        private Repo(FixtureCopy copy, string? folder, IReadOnlyDictionary<string, string>? @base = null)
+        private Repo(
+            FixtureCopy copy, string? folder, string fixture = "graph", IReadOnlyDictionary<string, string>? @base = null)
         {
             Copy = copy;
-            Folder = copy.Repo("graph");
+            Folder = copy.Repo(fixture);
             Journal = new UndoJournal(Path.Combine(copy.Folder, "state", "undo", "graph.json"));
             Ops = new GitOperations(
                 copy.Runner, folder is null ? Folder : Path.Combine(Folder, folder),
@@ -41,7 +52,9 @@ public sealed class UndoJournalTests
         public GitOperations Ops { get; }
 
         /// <param name="folder">The operations run in this subfolder of the repo (as when a subfolder was opened).</param>
-        public static async Task<Repo> CreateAsync(string? folder = null) => new(await Fixtures.CopyAsync(), folder);
+        /// <param name="fixture">The fixture repo (<c>graph</c>, or <c>conflict</c> with its stopped merge).</param>
+        public static async Task<Repo> CreateAsync(string? folder = null, string fixture = "graph") =>
+            new(await Fixtures.CopyAsync(), folder, fixture);
 
         /// <summary>Operations on the same copy and journal with another base environment.</summary>
         public GitOperations WithBase(IReadOnlyDictionary<string, string> @base) =>
@@ -59,6 +72,22 @@ public sealed class UndoJournalTests
             await GitAsync("diff", "--cached", "--no-ext-diff", "--binary"),
             await GitAsync("diff", "--no-ext-diff", "--binary"),
         ];
+
+        /// <summary>Every branch and tag with its value and upstream: with <see cref="StateAsync"/>, a state the
+        /// branch and tag operations change.</summary>
+        public Task<string> RefsAsync() =>
+            GitAsync("for-each-ref", "--format=%(refname) %(objectname) %(upstream)", "refs/heads", "refs/tags");
+
+        /// <summary>Drops the fixture's WIP (the stashes stay).</summary>
+        public async Task CleanAsync()
+        {
+            await GitAsync("reset", "-q", "--hard");
+            await GitAsync("clean", "-fdq");
+        }
+
+        /// <summary>The stash commits, <c>stash@{0}</c> first.</summary>
+        public async Task<string[]> StashesAsync() =>
+            (await GitAsync("stash", "list", "--format=%H")).Split('\n', StringSplitOptions.RemoveEmptyEntries);
 
         public byte[] Bytes(string path) => File.ReadAllBytes(Path.Combine(Folder, path));
 
@@ -573,6 +602,644 @@ public sealed class UndoJournalTests
         Assert.Equal("Commit \"First commit\"", (await fx.Journal.LoadAsync(fx.Ops)).NextUndo?.Title);
         Assert.Equal(UndoJournal.Kind.Stage, fx.Journal.Load().NextUndo?.Kind);
         Assert.Equal(file, File.ReadAllBytes(fx.Journal.File));
+    }
+
+    // Undo of a stash save (from the top or a subfolder) brings back the staged, unstaged, renamed, binary and untracked
+    // changes and drops only that stash; redo saves it again (Swift 495, at 52c12c9).
+    [Theory]
+    [InlineData(null)]
+    [InlineData("src")]
+    public async Task UndoRedoStashSave(string? folder)
+    {
+        using var fx = await Repo.CreateAsync(folder);
+        var before = await fx.StateAsync();
+        string[] paths = ["README.md", "src/app.swift", "image.bin", "staged.txt", "new-name.txt", "untracked.txt", "-rf"];
+        var contents = paths.Select(fx.Bytes).ToList();
+        var older = await fx.StashesAsync();
+
+        await fx.Ops.StashPushAsync("to undo", ct: Token);
+        var saved = await fx.StateAsync();
+        var stashes = await fx.StashesAsync();
+        Assert.Equal(older, stashes.Skip(1));
+        Assert.False(fx.Exists("untracked.txt") || fx.Exists("staged.txt"));
+        Assert.Equal(UndoJournal.Kind.StashSave, fx.Journal.Load().NextUndo?.Kind);
+
+        Assert.Equal(UndoJournal.Kind.StashSave, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal(before, await fx.StateAsync()); // Staged stays staged, unstaged and untracked come back.
+        Assert.Equal(contents, paths.Select(fx.Bytes));
+        Assert.Equal(older, await fx.StashesAsync());
+
+        Assert.Equal(UndoJournal.Kind.StashSave, (await fx.Ops.RedoAsync(Token)).Kind);
+        Assert.Equal(saved, await fx.StateAsync());
+        Assert.Equal(stashes, await fx.StashesAsync());
+    }
+
+    // A partial stash, undone and redone, leaves another file's staged and unstaged content as they were (Swift 523).
+    [Fact]
+    public async Task PartialStashKeepsOtherStagedFile()
+    {
+        using var fx = await Repo.CreateAsync();
+        // src/app.swift is staged and edited after (`MM`).
+        var staged = await fx.GitAsync("show", ":src/app.swift");
+        var app = fx.Bytes("src/app.swift");
+        Assert.Equal("src/app.swift", await fx.GitAsync("diff", "--name-only", "--", "src/app.swift"));
+        var before = await fx.StateAsync();
+        var readme = fx.Bytes("README.md");
+
+        await fx.Ops.StashPushAsync(paths: ["README.md"], ct: Token);
+        var saved = await fx.StateAsync();
+        Assert.Empty(await fx.GitAsync("diff", "--name-only", "--", "README.md"));
+        Assert.Equal(staged, await fx.GitAsync("show", ":src/app.swift"));
+        Assert.Equal(app, fx.Bytes("src/app.swift"));
+
+        await fx.Ops.UndoAsync(Token);
+        Assert.Equal(before, await fx.StateAsync());
+        Assert.Equal(readme, fx.Bytes("README.md"));
+
+        await fx.Ops.RedoAsync(Token);
+        Assert.Equal(saved, await fx.StateAsync());
+        Assert.Equal(staged, await fx.GitAsync("show", ":src/app.swift"));
+        Assert.Equal(app, fx.Bytes("src/app.swift"));
+    }
+
+    // A stash push of a path from a subfolder takes its staged and unstaged changes out of the worktree into the new
+    // top stash (regression: git 2.54 run from the subfolder saved the stash and left the changes); undo and redo
+    // return the same states.
+    [Fact]
+    public async Task PartialStashFromSubfolder()
+    {
+        using var fx = await Repo.CreateAsync("src");
+        var app = await fx.GitAsync("hash-object", "--", "src/app.swift");
+        var before = await fx.StateAsync();
+        var older = await fx.StashesAsync();
+
+        await fx.Ops.StashPushAsync(paths: ["app.swift"], ct: Token);
+        var saved = await fx.StateAsync();
+        Assert.Empty(await fx.GitAsync("status", "--porcelain", "--", "src/app.swift"));
+        Assert.Equal(older, (await fx.StashesAsync()).Skip(1));
+        Assert.Equal(app, await fx.GitAsync("rev-parse", "stash@{0}:src/app.swift"));
+        Assert.Equal(UndoJournal.Kind.StashSave, fx.Journal.Load().NextUndo?.Kind);
+
+        Assert.Equal(UndoJournal.Kind.StashSave, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal(before, await fx.StateAsync());
+        Assert.Equal(older, await fx.StashesAsync());
+
+        Assert.Equal(UndoJournal.Kind.StashSave, (await fx.Ops.RedoAsync(Token)).Kind);
+        Assert.Equal(saved, await fx.StateAsync());
+        Assert.Empty(await fx.GitAsync("status", "--porcelain", "--", "src/app.swift"));
+    }
+
+    // A stash push with nothing to stash records nothing (Swift 550; its auto-stash half is AutostashRecordsNoStashEntry).
+    [Fact]
+    public async Task EmptyStashPushRecordsNothing()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.GitAsync("reset", "-q", "--hard");
+        await fx.GitAsync("clean", "-fdq");
+        var older = await fx.StashesAsync();
+
+        await fx.Ops.StashPushAsync(ct: Token);
+        Assert.Equal(older, await fx.StashesAsync());
+        Assert.Null(fx.Journal.Load().NextUndo);
+    }
+
+    // Undo of a stash drop stores it back at the top with its message; redo drops it again (Swift 477).
+    [Fact]
+    public async Task UndoRedoStashDrop()
+    {
+        using var fx = await Repo.CreateAsync();
+        var older = await fx.StashesAsync();
+        var message = (await fx.GitAsync("log", "-g", "--format=%gs", "refs/stash")).Split('\n')[1];
+
+        await fx.Ops.StashDropAsync(older[1], Token);
+        Assert.Equal([older[0]], await fx.StashesAsync());
+        Assert.Equal(UndoJournal.Kind.StashDrop, fx.Journal.Load().NextUndo?.Kind);
+
+        Assert.Equal(UndoJournal.Kind.StashDrop, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal([older[1], older[0]], await fx.StashesAsync());
+        Assert.Equal(message, await fx.GitAsync("log", "-g", "-1", "--format=%gs", "refs/stash"));
+        Assert.Equal(UndoJournal.Kind.StashDrop, (await fx.Ops.RedoAsync(Token)).Kind);
+        Assert.Equal([older[0]], await fx.StashesAsync());
+    }
+
+    // Undo of a stash apply keeps a staged edit in another hunk of the applied file and an unrelated change, and the
+    // stash list; redo applies again (Swift 666).
+    [Fact]
+    public async Task UndoRedoStashApplyKeepsStagedHunk()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.GitAsync("reset", "-q", "--hard");
+        await fx.GitAsync("clean", "-fdq");
+        var lines = Enumerable.Range(1, 60).Select(i => $"line {i}\n").ToList();
+        var file = Path.Combine(fx.Folder, "long.txt");
+        await File.WriteAllTextAsync(file, string.Concat(lines), Token);
+        await fx.GitAsync("add", "--", "long.txt");
+        await fx.GitAsync("commit", "-q", "-m", "Long file");
+        // The stash edits line 1; then line 50 is staged and README.md edited.
+        await File.WriteAllTextAsync(file, "line one\n" + string.Concat(lines.Skip(1)), Token);
+        await fx.GitAsync("stash", "push", "-q", "-m", "first line");
+        var stashes = await fx.StashesAsync();
+        await File.WriteAllTextAsync(file, string.Concat(lines.Take(49).Append("line fifty\n").Concat(lines.Skip(50))), Token);
+        await fx.GitAsync("add", "--", "long.txt");
+        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "README.md"), "unrelated\n", Token);
+        var before = await fx.StateAsync();
+        var staged = await fx.GitAsync("show", ":long.txt");
+
+        Assert.Equal(new GitOperations.StashApplyOutcome(true, true), await fx.Ops.StashApplyAsync(stashes[0], Token));
+        var applied = await fx.StateAsync();
+        var both = Encoding.UTF8.GetString(fx.Bytes("long.txt"));
+        Assert.StartsWith("line one\n", both, StringComparison.Ordinal);
+        Assert.Contains("line fifty\n", both, StringComparison.Ordinal);
+
+        Assert.Equal(UndoJournal.Kind.StashApply, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal(before, await fx.StateAsync());
+        Assert.Equal(staged, await fx.GitAsync("show", ":long.txt"));
+        Assert.Equal("unrelated\n"u8.ToArray(), fx.Bytes("README.md"));
+        Assert.Equal(stashes, await fx.StashesAsync());
+
+        Assert.Equal(UndoJournal.Kind.StashApply, (await fx.Ops.RedoAsync(Token)).Kind);
+        Assert.Equal(applied, await fx.StateAsync());
+        Assert.Equal(both, Encoding.UTF8.GetString(fx.Bytes("long.txt")));
+        Assert.Equal(stashes, await fx.StashesAsync());
+    }
+
+    // Undo of a stash apply that renames a file brings the old path back and removes the new one (Swift 708).
+    [Fact]
+    public async Task UndoStashApplyRename()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.GitAsync("reset", "-q", "--hard");
+        await fx.GitAsync("clean", "-fdq");
+        var guide = fx.Bytes("docs/guide.md");
+        await fx.GitAsync("mv", "docs/guide.md", "docs/manual.md");
+        await fx.GitAsync("stash", "push", "-q");
+        var before = await fx.StateAsync();
+
+        await fx.Ops.StashApplyAsync((await fx.StashesAsync())[0], Token);
+        Assert.True(fx.Exists("docs/manual.md") && !fx.Exists("docs/guide.md"));
+
+        await fx.Ops.UndoAsync(Token);
+        Assert.Equal(before, await fx.StateAsync());
+        Assert.Equal(guide, fx.Bytes("docs/guide.md"));
+        Assert.False(fx.Exists("docs/manual.md"));
+    }
+
+    // A stash apply whose edit lands in a file renamed since (merge-ort follows the rename, outside the stash's paths)
+    // applies but records nothing (Swift 795).
+    [Fact]
+    public async Task StashApplyIntoRenamedFileRecordsNothing()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.GitAsync("reset", "-q", "--hard");
+        await fx.GitAsync("clean", "-fdq");
+        await fx.GitAsync("mv", "docs/guide.md", "docs/manual.md");
+        await fx.GitAsync("commit", "-q", "-m", "Rename guide");
+
+        // stash@{1} edits docs/guide.md.
+        Assert.Equal(
+            new GitOperations.StashApplyOutcome(true, false),
+            await fx.Ops.StashApplyAsync((await fx.StashesAsync())[1], Token));
+        Assert.Equal(" M docs/manual.md", await fx.GitAsync("status", "--porcelain"));
+        Assert.Null(fx.Journal.Load().NextUndo);
+    }
+
+    // Undo of a stash pop stores the stash back once with its message and removes its untracked file; redo pops it
+    // again (Swift 745).
+    [Fact]
+    public async Task UndoRedoStashPop()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.GitAsync("reset", "-q", "--hard");
+        await fx.GitAsync("clean", "-fdq");
+        var before = await fx.StateAsync();
+        var older = await fx.StashesAsync();
+        var message = await fx.GitAsync("log", "-g", "-1", "--format=%gs", "refs/stash");
+
+        // stash@{0} edits VERSION and holds the untracked scratch.txt.
+        Assert.Equal(new GitOperations.StashApplyOutcome(true, true), await fx.Ops.StashPopAsync(older[0], Token));
+        Assert.Equal([older[1]], await fx.StashesAsync());
+        Assert.True(fx.Exists("scratch.txt"));
+        var popped = await fx.StateAsync();
+
+        Assert.Equal(UndoJournal.Kind.StashPop, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal(older, await fx.StashesAsync());
+        Assert.Equal(message, await fx.GitAsync("log", "-g", "-1", "--format=%gs", "refs/stash"));
+        Assert.Equal(before, await fx.StateAsync());
+        Assert.False(fx.Exists("scratch.txt"));
+        Assert.Null(fx.Journal.Load().NextUndo);
+
+        Assert.Equal(UndoJournal.Kind.StashPop, (await fx.Ops.RedoAsync(Token)).Kind);
+        Assert.Equal([older[1]], await fx.StashesAsync());
+        Assert.Equal(popped, await fx.StateAsync());
+        Assert.Equal(UndoJournal.Kind.StashPop, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal(older, await fx.StashesAsync());
+    }
+
+    // A conflicting stash apply or pop (from the top or a subfolder) leaves the conflict, keeps the stash, records
+    // nothing and is not undoable (Swift 776).
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(false, "src")]
+    [InlineData(true, "src")]
+    public async Task ConflictingStashApplyKeepsTheStash(bool pop, string? folder)
+    {
+        using var fx = await Repo.CreateAsync(folder);
+        await fx.GitAsync("reset", "-q", "--hard");
+        await fx.GitAsync("clean", "-fdq");
+        // stash@{0} changes VERSION from 1.0.1 to 1.0.2.
+        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "VERSION"), "1.0.3\n", Token);
+        await fx.GitAsync("commit", "-q", "-a", "-m", "Competing version");
+        var older = await fx.StashesAsync();
+
+        var outcome = pop ? await fx.Ops.StashPopAsync(older[0], Token) : await fx.Ops.StashApplyAsync(older[0], Token);
+        Assert.Equal(new GitOperations.StashApplyOutcome(false, false), outcome);
+        Assert.NotEmpty(await fx.GitAsync("ls-files", "--unmerged"));
+        Assert.Equal(older, await fx.StashesAsync());
+        Assert.Null(fx.Journal.Load().NextUndo);
+    }
+
+    // Undo refuses a tampered stash entry, a short stash hash or a path that leaves the worktree (`..`, a drive, an
+    // alternate data stream, a .git folder), and changes nothing (Swift 646; the Windows rules on every host).
+    [Theory]
+    [InlineData(null)]
+    [InlineData("../x")]
+    [InlineData(@"a\..\..\x")]
+    [InlineData(@"C:\histq-undo-x")]
+    [InlineData("C:histq-undo-x")]
+    [InlineData("notes.txt:hidden")]
+    [InlineData(".git/hooks/x")]
+    public async Task UndoRefusesTamperedStash(string? path)
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.Ops.StashPushAsync(ct: Token);
+        var stashes = await fx.StashesAsync();
+        fx.Tamper(path is null ? stashes[0] : "README.md", path ?? stashes[0][..12]);
+        var state = await fx.StateAsync();
+        var journal = File.ReadAllBytes(fx.Journal.File);
+
+        Assert.Equal(
+            path is null ? new UndoError(UndoErrorKind.UnreadableJournal) : UndoError.UnsafePath(path),
+            await Assert.ThrowsAsync<UndoError>(() => fx.Ops.UndoAsync(Token)));
+        Assert.Equal(state, await fx.StateAsync());
+        Assert.Equal(stashes, await fx.StashesAsync());
+        Assert.Equal(journal, File.ReadAllBytes(fx.Journal.File));
+        Assert.False(fx.Exists(".git/hooks/x") || fx.Exists("a") || fx.Exists("notes.txt"));
+        Assert.False(File.Exists(Path.Combine(fx.Copy.Root, "x")));
+    }
+
+    // Undo of a stash save refuses once a stashed folder was swapped for a link to an outside folder (a junction on
+    // Windows, a folder symlink elsewhere): putting the file back would write through it (security). Refused before
+    // anything moves; the outside file keeps its content and the stash stays.
+    [Fact]
+    public async Task UndoStashSaveRefusesAFolderSwappedForALink()
+    {
+        using var fx = await Repo.CreateAsync();
+        Directory.CreateDirectory(Path.Combine(fx.Folder, "d"));
+        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "d", "x"), "TRACKED\n", Token);
+        await fx.GitAsync("add", "--", "d/x");
+        await fx.GitAsync("commit", "-q", "-m", "Add d/x", "--", "d/x");
+        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "d", "x"), "EDITED\n", Token);
+        await fx.Ops.StashPushAsync(ct: Token);
+        Assert.Equal(UndoJournal.Kind.StashSave, fx.Journal.Load().NextUndo?.Kind);
+
+        Directory.Delete(Path.Combine(fx.Folder, "d"), recursive: true);
+        var outside = Path.Combine(fx.Copy.Folder, "outside-d");
+        Directory.CreateDirectory(outside);
+        var file = Path.Combine(outside, "x");
+        await File.WriteAllTextAsync(file, "OUTSIDE\n", Token);
+        Fixtures.MakeFolderLink(Path.Combine(fx.Folder, "d"), outside);
+        var stashes = await fx.StashesAsync();
+
+        Assert.Equal(UndoError.UnsafePath("d/x"), await Assert.ThrowsAsync<UndoError>(() => fx.Ops.UndoAsync(Token)));
+        Assert.Equal("OUTSIDE\n", await File.ReadAllTextAsync(file, Token));
+        Assert.Equal(stashes, await fx.StashesAsync());
+        Assert.Equal(RepoPath.EntryKind.Link, RepoPath.Lstat(Path.Combine(fx.Folder, "d")));
+        Assert.NotNull(fx.Journal.Load().NextUndo);
+    }
+
+    // History operations (M4).
+
+    // Each journaled checkout, branch, tag, merge, rebase, cherry-pick, revert and reset is undone back to the same HEAD,
+    // branch, index, files, branches and tags (local changes too: carried, auto-stashed, thrown away by a hard reset),
+    // and redone to the same state it left (Swift 252, 267, 282, 296 and the operations' undo).
+    [Theory]
+    [InlineData("checkout", UndoJournal.Kind.Checkout)]
+    [InlineData("checkout-carry", UndoJournal.Kind.Checkout)]
+    [InlineData("checkout-stash", UndoJournal.Kind.Checkout)]
+    [InlineData("checkout-tracking", UndoJournal.Kind.Checkout)]
+    [InlineData("checkout-commit", UndoJournal.Kind.Checkout)]
+    [InlineData("create-branch", UndoJournal.Kind.CreateBranch)]
+    [InlineData("create-branch-checkout", UndoJournal.Kind.CreateBranch)]
+    [InlineData("rename-branch", UndoJournal.Kind.RenameBranch)]
+    [InlineData("delete-branch", UndoJournal.Kind.DeleteBranch)]
+    [InlineData("create-tag", UndoJournal.Kind.CreateTag)]
+    [InlineData("create-annotated-tag", UndoJournal.Kind.CreateTag)]
+    [InlineData("delete-tag", UndoJournal.Kind.DeleteTag)]
+    [InlineData("merge", UndoJournal.Kind.Merge)]
+    [InlineData("rebase", UndoJournal.Kind.Rebase)]
+    [InlineData("cherry-pick", UndoJournal.Kind.CherryPick)]
+    [InlineData("revert", UndoJournal.Kind.Revert)]
+    [InlineData("reset-soft", UndoJournal.Kind.Reset)]
+    [InlineData("reset-mixed", UndoJournal.Kind.Reset)]
+    [InlineData("reset-hard", UndoJournal.Kind.Reset)]
+    public async Task UndoRedoHistoryOperation(string operation, UndoJournal.Kind kind)
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        // side (from main) adds side.txt; main then adds main.txt.
+        await fx.GitAsync("switch", "-q", "-c", "side");
+        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "side.txt"), "side\n", Token);
+        await fx.GitAsync("add", "--", "side.txt");
+        await fx.GitAsync("commit", "-q", "-m", "Side");
+        var side = await fx.GitAsync("rev-parse", "HEAD");
+        await fx.GitAsync("switch", "-q", "main");
+        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "main.txt"), "main\n", Token);
+        await fx.GitAsync("add", "--", "main.txt");
+        await fx.GitAsync("commit", "-q", "-m", "Main");
+        var main = await fx.GitAsync("rev-parse", "HEAD");
+        if (operation is "checkout-carry" or "checkout-stash" or "reset-hard")
+        {
+            await File.WriteAllTextAsync(Path.Combine(fx.Folder, "README.md"), "local readme\n", Token);
+        }
+
+        // StateAsync's parts, with a detached HEAD too (`--symbolic-full-name` prints HEAD there), and the refs.
+        async Task<string[]> StateAndRefsAsync() =>
+        [
+            await fx.GitAsync("rev-parse", "HEAD", "--symbolic-full-name", "HEAD"),
+            await fx.GitAsync("status", "--porcelain"),
+            await fx.GitAsync("diff", "--cached", "--no-ext-diff", "--binary"),
+            await fx.GitAsync("diff", "--no-ext-diff", "--binary"),
+            await fx.RefsAsync(),
+        ];
+        var before = await StateAndRefsAsync();
+
+        await (operation switch
+        {
+            "checkout" => fx.Ops.CheckoutAsync("develop", ct: Token),
+            "checkout-carry" => fx.Ops.CheckoutAsync("side", GitOperations.AutostashMode.Carry, Token),
+            "checkout-stash" => fx.Ops.CheckoutAsync("side", GitOperations.AutostashMode.Stash, Token),
+            "checkout-tracking" => fx.Ops.CheckoutTrackingAsync("origin/feature", "tracking", ct: Token),
+            "checkout-commit" => fx.Ops.CheckoutCommitAsync(await fx.GitAsync("rev-parse", "v0.1^{commit}"), Token),
+            "create-branch" => fx.Ops.CreateBranchAsync("topic", "side", ct: Token),
+            "create-branch-checkout" => fx.Ops.CreateBranchAsync("topic", "side", checkout: true, Token),
+            "rename-branch" => fx.Ops.RenameBranchAsync("side", "renamed", Token),
+            "delete-branch" => fx.Ops.DeleteBranchAsync("feature", force: true, Token),
+            "create-tag" => fx.Ops.CreateTagAsync("lightweight", "side", ct: Token),
+            "create-annotated-tag" => fx.Ops.CreateTagAsync("annotated", "HEAD", "Release notes\n", Token),
+            "delete-tag" => fx.Ops.DeleteTagAsync("v1.0", Token),
+            "merge" => fx.Ops.MergeAsync("side", ct: Token),
+            "rebase" => fx.Ops.RebaseAsync("side", ct: Token),
+            "cherry-pick" => fx.Ops.CherryPickAsync([side], ct: Token),
+            "revert" => fx.Ops.RevertAsync(main, ct: Token),
+            "reset-soft" => fx.Ops.ResetAsync("HEAD~1", GitOperations.ResetMode.Soft, Token),
+            "reset-mixed" => fx.Ops.ResetAsync("HEAD~1", GitOperations.ResetMode.Mixed, Token),
+            _ => fx.Ops.ResetAsync("HEAD~1", GitOperations.ResetMode.Hard, Token),
+        });
+        var after = await StateAndRefsAsync();
+        Assert.NotEqual(before, after);
+        Assert.Equal(kind, fx.Journal.Load().NextUndo?.Kind);
+
+        Assert.Equal(kind, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal(before, await StateAndRefsAsync());
+        Assert.Equal(kind, (await fx.Ops.RedoAsync(Token)).Kind);
+        Assert.Equal(after, await StateAndRefsAsync());
+    }
+
+    // Undo refuses a tampered journal whose deleted branch's upstream is not a remote name, writing nothing (Swift 239).
+    [Fact]
+    public async Task UndoRefusesBadUpstreamRemote()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.Ops.DeleteBranchAsync("feature", force: true, Token);
+        fx.Tamper("origin", "ext::sh -c touch% pwned");
+
+        Assert.Equal(
+            new UndoError(UndoErrorKind.UnreadableJournal),
+            await Assert.ThrowsAsync<UndoError>(() => fx.Ops.UndoAsync(Token)));
+        Assert.Empty(await fx.GitAsync("branch", "--list", "feature"));
+        // No branch.feature.* config came back (exit 1: no match).
+        var config = await fx.Copy.Runner.RunAsync(
+            ["config", "--get-regexp", "^branch\\.feature\\."], fx.Folder, fx.Copy.Base, allowedExitCodes: [0, 1], ct: Token);
+        Assert.Equal(1, config.ExitCode);
+        Assert.NotNull(fx.Journal.Load().NextUndo);
+    }
+
+    // Undo refuses a tampered journal with a bad tag name or tag hash, writing nothing (Swift 310).
+    [Theory]
+    [InlineData("refs/tags/a..b")]
+    [InlineData("refs/tags/-x")]
+    [InlineData("refs/tags/x\nupdate refs/heads/main HEAD")]
+    [InlineData("not-a-hash")]
+    public async Task UndoRefusesBadTag(string bad)
+    {
+        using var fx = await Repo.CreateAsync();
+        var tag = await fx.GitAsync("rev-parse", "refs/tags/v1.0");
+        await fx.Ops.DeleteTagAsync("v1.0", Token);
+        fx.Tamper(bad.StartsWith("refs/", StringComparison.Ordinal) ? "refs/tags/v1.0" : tag, bad);
+        var refs = await fx.GitAsync("for-each-ref");
+
+        Assert.Equal(
+            new UndoError(UndoErrorKind.UnreadableJournal),
+            await Assert.ThrowsAsync<UndoError>(() => fx.Ops.UndoAsync(Token)));
+        Assert.Equal(refs, await fx.GitAsync("for-each-ref"));
+        Assert.NotNull(fx.Journal.Load().NextUndo);
+    }
+
+    // Undo refuses, and changes nothing, after a commit made outside Histq (Swift 846).
+    [Fact]
+    public async Task UndoRefusesAfterOutsideCommit()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.Ops.CommitAsync("Journaled commit", ct: Token);
+        await fx.GitAsync("commit", "--allow-empty", "-q", "-m", "Terminal commit");
+        var outside = await fx.StateAsync();
+        var journal = File.ReadAllBytes(fx.Journal.File);
+
+        Assert.Equal(
+            new UndoError(UndoErrorKind.RepositoryChanged),
+            await Assert.ThrowsAsync<UndoError>(() => fx.Ops.UndoAsync(Token)));
+        Assert.Equal(outside, await fx.StateAsync());
+        Assert.Equal(journal, File.ReadAllBytes(fx.Journal.File));
+    }
+
+    // A stale stage over a checkout is skipped, but the checkout under it still refuses (the index moved on) and nothing
+    // changes (Swift 426).
+    [Fact]
+    public async Task StaleStageOverCheckoutRefuses()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        await fx.Ops.CheckoutAsync("feature", ct: Token);
+        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "notes.txt"), "notes\n", Token);
+        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "more.txt"), "more\n", Token);
+        await fx.Ops.StageAsync(["notes.txt"], Token);
+        await fx.GitAsync("add", "--", "more.txt");
+        var state = await fx.StateAsync();
+        var journal = File.ReadAllBytes(fx.Journal.File);
+
+        Assert.Equal(
+            new UndoError(UndoErrorKind.RepositoryChanged),
+            await Assert.ThrowsAsync<UndoError>(() => fx.Ops.UndoAsync(Token)));
+        Assert.Equal(state, await fx.StateAsync());
+        Assert.Equal(journal, File.ReadAllBytes(fx.Journal.File));
+    }
+
+    // A merge that stops on a conflict records no entry but a pending one; the continue that completes it records one
+    // merge entry, which undo takes back to before the merge and redo replays.
+    [Fact]
+    public async Task StoppedMergeIsPendingUntilContinue()
+    {
+        using var fx = await Repo.CreateAsync();
+        var main = await ConflictingBranchAsync(fx);
+
+        var error = await Assert.ThrowsAsync<GitError>(() => fx.Ops.MergeAsync("other", ct: Token));
+        Assert.Equal(GitErrorKind.Conflict, error.Kind);
+        var stopped = fx.Journal.Load();
+        Assert.Null(stopped.NextUndo);
+        Assert.Equal(UndoJournal.Kind.Merge, stopped.Pending?.Kind);
+
+        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "README.md"), "resolved\n", Token);
+        await fx.GitAsync("add", "--", "README.md");
+        await fx.Ops.ContinueOperationAsync(RepoState.Operation.Merge, Token);
+        var merged = await fx.StateAsync();
+        Assert.Equal(main, await fx.GitAsync("rev-parse", "HEAD^1"));
+        var done = fx.Journal.Load();
+        Assert.Null(done.Pending);
+        Assert.Equal([UndoJournal.Kind.Merge], done.Undo.Select(entry => entry.Kind));
+
+        Assert.Equal(UndoJournal.Kind.Merge, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal(main, await fx.GitAsync("rev-parse", "HEAD"));
+        Assert.Empty(await fx.GitAsync("status", "--porcelain"));
+        Assert.Equal(UndoJournal.Kind.Merge, (await fx.Ops.RedoAsync(Token)).Kind);
+        Assert.Equal(merged, await fx.StateAsync());
+    }
+
+    // The abort of a stopped merge forgets its pending entry and records none.
+    [Fact]
+    public async Task StoppedMergeAbortForgetsPending()
+    {
+        using var fx = await Repo.CreateAsync();
+        var main = await ConflictingBranchAsync(fx);
+        await Assert.ThrowsAsync<GitError>(() => fx.Ops.MergeAsync("other", ct: Token));
+        Assert.Equal(UndoJournal.Kind.Merge, fx.Journal.Load().Pending?.Kind);
+
+        await fx.Ops.AbortOperationAsync(RepoState.Operation.Merge, Token);
+        var aborted = fx.Journal.Load();
+        Assert.Null(aborted.Pending);
+        Assert.Null(aborted.NextUndo);
+        Assert.Equal(main, await fx.GitAsync("rev-parse", "HEAD"));
+    }
+
+    // A stash drop while a merge is stopped keeps the merge's pending undo: continue, then undo the merge and the drop in
+    // turn (Swift 568).
+    [Fact]
+    public async Task StashDropDuringMergeKeepsPending()
+    {
+        using var fx = await Repo.CreateAsync();
+        var main = await ConflictingBranchAsync(fx);
+        var older = await fx.StashesAsync();
+        await Assert.ThrowsAsync<GitError>(() => fx.Ops.MergeAsync("other", ct: Token));
+
+        await fx.Ops.StashDropAsync(older[0], Token);
+        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "README.md"), "resolved\n", Token);
+        await fx.GitAsync("add", "--", "README.md");
+        await fx.Ops.ContinueOperationAsync(RepoState.Operation.Merge, Token);
+        Assert.Equal(main, await fx.GitAsync("rev-parse", "HEAD^1"));
+
+        Assert.Equal(UndoJournal.Kind.Merge, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal(main, await fx.GitAsync("rev-parse", "HEAD"));
+        Assert.Equal(UndoJournal.Kind.StashDrop, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal(older, await fx.StashesAsync());
+    }
+
+    // A stash apply or pop while a merge is stopped keeps the merge's pending undo: continue, then undo the merge and the
+    // apply or pop in turn (a popped stash comes back at the top) (Swift 811).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StashApplyDuringMergeKeepsPending(bool pop)
+    {
+        using var fx = await Repo.CreateAsync();
+        var main = await ConflictingBranchAsync(fx);
+        var guide = fx.Bytes("docs/guide.md");
+        var older = await fx.StashesAsync();
+        await Assert.ThrowsAsync<GitError>(() => fx.Ops.MergeAsync("other", ct: Token));
+        // A stash applies on an index without conflicts only.
+        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "README.md"), "resolved\n", Token);
+        await fx.GitAsync("add", "--", "README.md");
+
+        // stash@{1} edits docs/guide.md, which the merge leaves alone.
+        var outcome = pop ? await fx.Ops.StashPopAsync(older[1], Token) : await fx.Ops.StashApplyAsync(older[1], Token);
+        Assert.True(outcome.Applied && outcome.Undoable);
+        await fx.Ops.ContinueOperationAsync(RepoState.Operation.Merge, Token);
+        Assert.Equal(main, await fx.GitAsync("rev-parse", "HEAD^1"));
+
+        Assert.Equal(UndoJournal.Kind.Merge, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal(main, await fx.GitAsync("rev-parse", "HEAD"));
+        Assert.Equal(pop ? UndoJournal.Kind.StashPop : UndoJournal.Kind.StashApply, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal(pop ? [older[1], older[0]] : older, await fx.StashesAsync());
+        Assert.Equal(guide, fx.Bytes("docs/guide.md"));
+        Assert.Empty(await fx.GitAsync("status", "--porcelain"));
+    }
+
+    // A Stash & Checkout records the checkout only, no stash entry (Swift 550, its auto-stash half).
+    [Fact]
+    public async Task AutostashRecordsNoStashEntry()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        var older = await fx.StashesAsync();
+        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "notes.txt"), "notes\n", Token);
+
+        await fx.Ops.CheckoutAsync("develop", GitOperations.AutostashMode.Stash, Token);
+        Assert.Equal(older, await fx.StashesAsync());
+        Assert.Equal([UndoJournal.Kind.Checkout], fx.Journal.Load().Undo.Select(entry => entry.Kind));
+        Assert.Equal("notes\n", await File.ReadAllTextAsync(Path.Combine(fx.Folder, "notes.txt"), Token));
+    }
+
+    /// <summary>From a clean tree: <c>other</c> (from main) and main each change README.md differently (a merge of
+    /// other conflicts); ends on main and returns its commit.</summary>
+    private static async Task<string> ConflictingBranchAsync(Repo fx)
+    {
+        await fx.CleanAsync();
+        await fx.GitAsync("switch", "-q", "-c", "other");
+        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "README.md"), "other\n", Token);
+        await fx.GitAsync("commit", "-qam", "Other");
+        await fx.GitAsync("switch", "-q", "main");
+        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "README.md"), "main\n", Token);
+        await fx.GitAsync("commit", "-qam", "Main");
+        return await fx.GitAsync("rev-parse", "HEAD");
+    }
+
+    // A resolved conflict is recorded in its operation's own lists and decodes, but stepping it is refused until the
+    // conflict editor (M7); the history stays (Swift 859 re-scoped: its undo and redo come in M7).
+    [Fact]
+    public async Task ResolveEntryDecodesButRefusesToStep()
+    {
+        using var fx = await Repo.CreateAsync(fixture: "conflict");
+        var start = await fx.Journal.BeginResolveAsync("long.txt", fx.Ops);
+        Assert.NotNull(start);
+        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "long.txt"), "resolved\n", Token);
+        await fx.GitAsync("add", "--", "long.txt");
+        await fx.Journal.FinishResolveAsync(start, "Resolve long.txt", fx.Ops);
+
+        var state = fx.Journal.Load();
+        Assert.Null(state.NextUndo);
+        var entry = state.NextResolveUndo;
+        Assert.Equal(UndoJournal.Kind.Resolve, entry?.Kind);
+        Assert.Equal(entry?.Id, (await fx.Journal.LoadAsync(fx.Ops)).NextResolveUndo?.Id);
+        var journal = File.ReadAllBytes(fx.Journal.File);
+        var before = await fx.StateAsync();
+
+        Assert.Equal(
+            new UndoError(UndoErrorKind.ResolveNotSupported),
+            await Assert.ThrowsAsync<UndoError>(() => fx.Ops.UndoAsync(Token)));
+        Assert.Equal(
+            new UndoError(UndoErrorKind.NothingToRedo),
+            await Assert.ThrowsAsync<UndoError>(() => fx.Ops.RedoAsync(Token)));
+        Assert.Equal(before, await fx.StateAsync());
+        Assert.Equal(journal, File.ReadAllBytes(fx.Journal.File));
     }
 }
 

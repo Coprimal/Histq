@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using Histq.App.Graph;
 using Histq.App.Shell;
 using Histq.Core;
@@ -112,8 +113,8 @@ internal sealed partial class RepoTabSession : IDisposable
     private int _statusRequests;
     private int _doneSerial;
 
-    /// <summary>A write's moves wait for <see cref="_doneSerial"/> to reach their refresh (under _gate): a pass that
-    /// ends then queues a drain, which releases them on the UI thread.</summary>
+    /// <summary>A write's moves wait for <see cref="_doneSerial"/> to reach their refresh, or a stash write for its data
+    /// (under _gate): a pass that ends then queues a drain, which releases them on the UI thread.</summary>
     private bool _releaseWanted;
 
     /// <summary>The repo's watcher (under _gate): set once it watches; null before, or when it could not.</summary>
@@ -125,11 +126,43 @@ internal sealed partial class RepoTabSession : IDisposable
     private string? _failure;
     private bool _drainQueued;
 
+    /// <summary>The operation in progress and the conflicted paths waiting for the UI thread, when they changed (under
+    /// _gate; null: no news).</summary>
+    private RepoState.Snapshot? _pendingOperation;
+
+    /// <summary>The operation in progress and the conflicted paths as last read (the pump's); null before the first
+    /// read.</summary>
+    private RepoState.Snapshot? _operationRead;
+
+    /// <summary>A changed read not handed over yet (the pump's): <see cref="Post"/> moves it to
+    /// <see cref="_pendingOperation"/> under the same lock as the data, so both go out in one drain; a pass that posts
+    /// no data moves it when it ends (<see cref="PassEnded"/>).</summary>
+    private RepoState.Snapshot? _stagedOperation;
+
+    /// <summary>The serial of the pass whose read gave <see cref="_pending"/>'s stashes (under _gate).</summary>
+    private int _pendingSerial;
+
+    /// <summary>The serial of the pass whose read gave the stashes last handed out (UI thread): a stash write's
+    /// <see cref="StashesStale"/> ends only once it reaches the write's refresh.</summary>
+    private int _shownSerial;
+
+    /// <summary>The serial of the last pass that ended (read or failed) as a drain handed it out, with the operation
+    /// state it read (UI thread): <see cref="PassesHandedOut"/> tells when it grows.</summary>
+    private int _drainedDone;
+
+    /// <summary><see cref="_drainedDone"/> grew. UI thread.</summary>
+    private event Action? PassesHandedOut;
+
     // The pump's own (one pass at a time): git, the loader, the folders, the last complete snapshot and worktrees.
     private RepoLoader? _loader;
     private GitRunner? _runner;
     private IReadOnlyDictionary<string, string>? _base;
     private RepoDirectories? _directories;
+
+    // The pump's own: the running pass's serial, and that of the pass whose read gave _complete's stashes (a pass that
+    // only hands out _complete again, or fails, leaves it).
+    private int _passSerial;
+    private int _readSerial;
 
     /// <summary>The repo's folders cannot be resolved (a bare or network repo): not tried again.</summary>
     private bool _noDirectories;
@@ -146,6 +179,10 @@ internal sealed partial class RepoTabSession : IDisposable
     // UI thread only (a launch session's Start runs on a worker before any UI thread sees it).
     private bool _disposed;
     private bool _started;
+
+    // HEAD's reach (UI thread): the last one computed, and the run in flight with the log and HEAD it is for.
+    private HeadReachMap? _reach;
+    private (ReachKey Key, CancellationTokenSource Cancel)? _reachRun;
 
     /// <param name="path">The tab's folder: a repo tab that is not missing (and never a received UNC or device path,
     /// which <see cref="TabContentHost"/> shows as "Repo not found").</param>
@@ -180,7 +217,8 @@ internal sealed partial class RepoTabSession : IDisposable
             if (_dispatcher is not null)
                 return;
             _dispatcher = dispatcher;
-            queue = !_drainQueued && (_pending is not null || _failure is not null || _pendingView is not null);
+            queue = !_drainQueued
+                && (_pending is not null || _failure is not null || _pendingView is not null || _pendingOperation is not null);
             if (queue)
                 _drainQueued = true;
         }
@@ -192,12 +230,24 @@ internal sealed partial class RepoTabSession : IDisposable
     /// <summary>The graph's rows, worktrees and fading: a first page, a complete log or a reload. UI thread.</summary>
     public event Action<GraphData>? Loaded;
 
+    /// <summary>The refs of the last data handed out (<see cref="Loaded"/>) that had them (a first page may not); null
+    /// before. The command bar's branch capsule reads them when its tab is selected again. UI thread.</summary>
+    internal Refs? ShownRefs { get; private set; }
+
+    /// <summary>The first rows were handed out (git is resolved then): the tools may be selected
+    /// (<see cref="SelectTool"/>). UI thread.</summary>
+    internal bool HasRows { get; private set; }
+
     /// <summary>The first load failed: the message to show (sanitized). UI thread.</summary>
     public event Action<string>? Failed;
 
     /// <summary>The folder's own saved view, read before the first load when none was given (raised before the first
     /// <see cref="Loaded"/>); not raised when <see cref="SetView"/> came first. UI thread.</summary>
     public event Action<RepoViewState>? ViewLoaded;
+
+    /// <summary>The commits HEAD reaches in the last log handed out, for the graph's Shift press; null until computed,
+    /// and maybe for an older log or HEAD while a new one is (<see cref="HeadReachMap.IsFor"/>). UI thread.</summary>
+    public HeadReachMap? Reach => _reach;
 
     /// <summary>The graph's view changed (a Hide, Solo, Pin, Show All…): the log is read again through it. UI
     /// thread.</summary>
@@ -257,6 +307,8 @@ internal sealed partial class RepoTabSession : IDisposable
         if (_disposed)
             return;
         _disposed = true;
+        StopReach();
+        StopTool();
         RepoWatcher? watcher;
         lock (_gate)
         {
@@ -326,6 +378,7 @@ internal sealed partial class RepoTabSession : IDisposable
                 serial = _statusRequests;
             }
 
+            _passSerial = serial;
             try
             {
                 await PassAsync(load, worktrees, check, status, ct).ConfigureAwait(false);
@@ -352,10 +405,15 @@ internal sealed partial class RepoTabSession : IDisposable
     /// <summary>A pass ended (read or failed): a write's moves waiting for it are released on the UI thread.</summary>
     private void PassEnded(int serial)
     {
+        RepoState.Snapshot? staged = _stagedOperation;
+        _stagedOperation = null;
         lock (_gate)
         {
             _doneSerial = serial;
-            if (!_releaseWanted || _drainQueued)
+            // A changed operation that went out with no data (a pass that posted none) is handed out now.
+            if (staged is not null)
+                _pendingOperation = staged;
+            if (!(_releaseWanted || _pendingOperation is not null) || _drainQueued)
                 return;
             _drainQueued = true;
         }
@@ -371,8 +429,13 @@ internal sealed partial class RepoTabSession : IDisposable
         ReadView();
         if (_complete is null)
             load = true;
-        if (!load && check && _complete is not null && await ChangedAsync(_complete, ct).ConfigureAwait(false))
+        // The status read next reads the operation beside it: read once per pass.
+        if (!load && check && _complete is not null
+            && await ChangedAsync(_complete, readOperation: !status, ct).ConfigureAwait(false))
+        {
             load = true;
+        }
+
         if (!load && status && _complete is not null && await StatusChangedAsync(_complete, ct).ConfigureAwait(false))
             load = true;
         // The watcher starts beside the first load, so a change made while it reads is queued for the next pass.
@@ -494,6 +557,8 @@ internal sealed partial class RepoTabSession : IDisposable
         // The refs beside the log: the first page has the badges only when they are read by then (it never waits for
         // them), the complete log always.
         Task<Refs?> refs = ReadRefsAsync(ct);
+        // The operation in progress beside them: with the first page when read by then, with the complete log always.
+        Task<RepoState.Snapshot?> operation = ReadOperationStateAsync(ct);
         // A saved view needs the refs before the log: a hidden branch never shows, even on the first page.
         if (!view.Equals(RepoViewState.Empty) && _refs is null)
             _refs = await refs.ConfigureAwait(false);
@@ -511,6 +576,8 @@ internal sealed partial class RepoTabSession : IDisposable
                         _badges = Badges();
                     }
 
+                    if (operation.IsCompletedSuccessfully)
+                        StageOperation(operation.Result);
                     _shownAny = true;
                     Post(Data(page, null));
                     return Task.CompletedTask;
@@ -526,7 +593,9 @@ internal sealed partial class RepoTabSession : IDisposable
         ct.ThrowIfCancellationRequested();
         _refs = await refs.ConfigureAwait(false) ?? _refs;
         _badges = Badges();
+        StageOperation(await operation.ConfigureAwait(false));
         _complete = snapshot;
+        _readSerial = _passSerial;
         _shownAny = true;
         _fade = Fade(_complete, ct);
         Post(Data(_complete, _fade));
@@ -534,8 +603,9 @@ internal sealed partial class RepoTabSession : IDisposable
     }
 
     /// <summary>The status, the stash list or the refs are not those <paramref name="snapshot"/> and its badges were
-    /// made from.</summary>
-    private async Task<bool> ChangedAsync(RepoSnapshot snapshot, CancellationToken ct)
+    /// made from. Unchanged, the operation in progress is read too with <paramref name="readOperation"/> (false: the
+    /// pass's status read reads it next).</summary>
+    private async Task<bool> ChangedAsync(RepoSnapshot snapshot, bool readOperation, CancellationToken ct)
     {
         // As the loader reads them: a bare repo's are an empty status and no stash, the same each time (the status
         // compares by value, entry by entry), so only its refs can tell a change.
@@ -543,9 +613,14 @@ internal sealed partial class RepoTabSession : IDisposable
         Task<Refs?> refs = ReadRefsAsync(ct);
         await Task.WhenAll(read, refs).ConfigureAwait(false);
         (WorkingStatus status, IReadOnlyList<Stash> stashes) = await read.ConfigureAwait(false);
-        return !Equals(status, snapshot.Status)
+        bool changed = !Equals(status, snapshot.Status)
             || !stashes.SequenceEqual(snapshot.Stashes)
             || await refs.ConfigureAwait(false) is { } readRefs && !readRefs.Equals(_refs);
+        // A reload reads the operation beside the log; else it is read here, after the status (it goes out when the
+        // pass ends).
+        if (!changed && readOperation)
+            StageOperation(await ReadOperationStateAsync(ct).ConfigureAwait(false));
+        return changed;
     }
 
     /// <summary>
@@ -554,9 +629,14 @@ internal sealed partial class RepoTabSession : IDisposable
     /// </summary>
     private async Task<bool> StatusChangedAsync(RepoSnapshot snapshot, CancellationToken ct)
     {
-        // As the loader reads them (a bare repo: an empty status, no stash).
-        (WorkingStatus status, IReadOnlyList<Stash> stashes) =
-            await _loader!.StatusAndStashesAsync(ct).ConfigureAwait(false);
+        // As the loader reads them (a bare repo: an empty status, no stash), with the operation in progress beside
+        // them: it is handed out with the status's data, so the banner changes with the WIP's Conflicted card. An
+        // operation can also stop or end with the same status (an empty cherry-pick): then it goes out alone.
+        Task<(WorkingStatus Status, IReadOnlyList<Stash> Stashes)> read = _loader!.StatusAndStashesAsync(ct);
+        Task<RepoState.Snapshot?> operation = ReadOperationStateAsync(ct);
+        await Task.WhenAll(read, operation).ConfigureAwait(false);
+        (WorkingStatus status, IReadOnlyList<Stash> stashes) = await read.ConfigureAwait(false);
+        StageOperation(await operation.ConfigureAwait(false));
         if (!RepoLoader.SyntheticRows(status, stashes, snapshot.Worktrees).SequenceEqual(snapshot.Synthetic)
             || !stashes.SequenceEqual(snapshot.Stashes))
         {
@@ -566,7 +646,13 @@ internal sealed partial class RepoTabSession : IDisposable
         if (!Equals(status, snapshot.Status))
         {
             _complete = snapshot with { Status = status };
+            _readSerial = _passSerial;
             Post(Data(_complete, _fade));
+        }
+        else
+        {
+            // The same entries: a file's content may still have changed (the open editor's disk check).
+            EnqueueStatusRead();
         }
 
         return false;
@@ -630,6 +716,42 @@ internal sealed partial class RepoTabSession : IDisposable
         else if (status)
             RefreshStatus();
     }
+
+    /// <summary>The operation in progress and the conflicted paths (<see cref="RepoState.ReadAsync"/>, two git processes)
+    /// with the read environment; null when they could not be read (the banner keeps the last ones) or the repo has no
+    /// worktree folder to read them in (a bare or network repo). Throws only a cancellation.</summary>
+    private async Task<RepoState.Snapshot?> ReadOperationStateAsync(CancellationToken ct)
+    {
+        if (_noDirectories)
+            return null;
+        try
+        {
+            Dictionary<string, string> env = await ReadEnvironmentAsync(_path, ct).ConfigureAwait(false);
+            return await RepoState.ReadAsync(_runner!, _path, env, ct).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            Debug.WriteLine($"RepoTabSession: the operation in progress not read: {error.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>Keeps <paramref name="read"/> for the UI thread when its operation or its conflicted paths differ from
+    /// the last read (the snapshot's record equality compares the list by reference, so never that): it goes out with
+    /// the next data posted, or when the pass ends. Null (not read) changes nothing. The pump's.</summary>
+    private void StageOperation(RepoState.Snapshot? read)
+    {
+        if (read is null || SameOperation(read, _operationRead))
+            return;
+        _operationRead = read;
+        _stagedOperation = read;
+    }
+
+    /// <summary>The same operation with the same conflicted paths, in the same order.</summary>
+    internal static bool SameOperation(RepoState.Snapshot? a, RepoState.Snapshot? b) =>
+        a is null || b is null
+            ? a is null && b is null
+            : a.Operation == b.Operation && a.ConflictedPaths.SequenceEqual(b.ConflictedPaths, StringComparer.Ordinal);
 
     /// <summary>The refs and HEAD (<see cref="RefReader"/>) with the read environment; null when they could not be
     /// read (the graph keeps the last badges). Throws only a cancellation.</summary>
@@ -819,12 +941,18 @@ internal sealed partial class RepoTabSession : IDisposable
     private GraphData Data(RepoSnapshot snapshot, WorktreeFade? fade) =>
         new(snapshot, _worktrees, fade, _badges, _refs, _worktreesRead);
 
-    /// <summary>Hands <paramref name="data"/> to the UI thread, in place of any data still waiting. Any thread.</summary>
+    /// <summary>Hands <paramref name="data"/> to the UI thread, in place of any data still waiting, with a changed
+    /// operation read before it (<see cref="StageOperation"/>). The pump's.</summary>
     private void Post(GraphData data)
     {
+        RepoState.Snapshot? staged = _stagedOperation;
+        _stagedOperation = null;
         lock (_gate)
         {
+            if (staged is not null)
+                _pendingOperation = staged;
             _pending = data;
+            _pendingSerial = _readSerial;
             if (_drainQueued)
                 return;
             _drainQueued = true;
@@ -868,41 +996,133 @@ internal sealed partial class RepoTabSession : IDisposable
         }
     }
 
-    /// <summary>UI thread: raises the waiting data or failure, then releases a write's moves whose refresh a pass that
-    /// ended took, unless disposed.</summary>
+    /// <summary>UI thread: raises the waiting data or failure (with data, the open editor's file is checked on disk),
+    /// then releases a write's moves whose refresh a pass that ended took and the stash writes whose refresh read the
+    /// stashes handed out, unless disposed.</summary>
     private void Drain()
     {
         GraphData? data;
         string? failure;
         RepoViewState? view;
-        int done;
+        RepoState.Snapshot? operation;
+        int done, dataSerial;
         lock (_gate)
         {
-            (data, failure, view, done) = (_pending, _failure, _pendingView, _doneSerial);
+            (data, failure, view, done, dataSerial) = (_pending, _failure, _pendingView, _doneSerial, _pendingSerial);
+            operation = _pendingOperation;
             _pending = null;
             _failure = null;
             _pendingView = null;
+            _pendingOperation = null;
             _drainQueued = false;
         }
 
         if (_disposed)
             return;
+        bool operationChanged = false;
         try
         {
             if (view is not null)
                 ViewLoaded?.Invoke(view);
+            // Set before the data is raised, told after it: the banner changes in the frame the rows and the WIP do.
+            operationChanged = operation is not null && SetOperationState(operation);
             if (data is not null)
+            {
+                _shownSerial = dataSerial;
+                HasRows = true;
+                ShownStatus = data.Snapshot.Status;
+                NewestStash = data.Snapshot.Stashes.Count > 0 ? data.Snapshot.Stashes[0] : null;
+                ShownRefs = data.Refs ?? ShownRefs;
                 Loaded?.Invoke(data);
+                UpdateReach(data);
+                NoteStatusRead();
+                RequestHistory();
+            }
             else if (failure is not null)
                 Failed?.Invoke(failure);
-            ReleaseMoves(done);
         }
         catch (Exception error)
         {
             // A dispatcher callback that throws ends the app; the graph keeps what it shows.
             CrashLog.Recovered("RepoTabSession.Drain (rows not shown)", error);
         }
+
+        // Apart from the data's handlers: one that throws never leaves the banner, the moves or a step's wait behind.
+        try
+        {
+            if (operationChanged)
+                RaiseOperationStateChanged();
+            ReleaseMoves(done);
+            if (done > _drainedDone)
+            {
+                // The operation state of every pass up to `done` went out in this drain or an earlier one.
+                _drainedDone = done;
+                PassesHandedOut?.Invoke();
+            }
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("RepoTabSession.Drain (operation state)", error);
+        }
     }
+
+    /// <summary>
+    /// Computes <see cref="Reach"/> for <paramref name="data"/>'s log and HEAD off the UI thread, unless it (or the run
+    /// in flight) is for them already; a newer log or HEAD cancels the run before it, whose partial result is dropped
+    /// (updateHeadReach in App/Repo/RepoSession.swift at 52c12c9). UI thread.
+    /// </summary>
+    private void UpdateReach(GraphData data)
+    {
+        RepoSnapshot snapshot = data.Snapshot;
+        string? head = data.Refs?.Head.Commit;
+        var key = new ReachKey(snapshot.Generation, snapshot.Commits.Count, head);
+        if (_reach is { } reach && reach.IsFor(snapshot, head))
+        {
+            // The map is current: a run for another HEAD would only replace it with a stale one.
+            if (_reachRun?.Key != key)
+                StopReach();
+            return;
+        }
+
+        if (_reachRun?.Key == key)
+            return;
+        StopReach();
+        var cancel = new CancellationTokenSource();
+        CancellationToken ct = cancel.Token;
+        _reachRun = (key, cancel);
+        DispatcherQueue? dispatcher;
+        lock (_gate)
+            dispatcher = _dispatcher;
+        _ = Task.Run(() =>
+        {
+            var computed = new HeadReach(snapshot.Commits, snapshot.CommitIndex, head, ct);
+            // Cancelled, it is partial: never used.
+            if (ct.IsCancellationRequested)
+                return;
+            dispatcher?.TryEnqueue(() =>
+            {
+                // A newer log or HEAD came meanwhile (its run cancelled this one), or the tab closed.
+                if (ct.IsCancellationRequested || _disposed)
+                    return;
+                _reach = new HeadReachMap(computed, head, key.Generation);
+                _reachRun = null;
+                cancel.Dispose();
+            });
+        }, CancellationToken.None);
+    }
+
+    /// <summary>Cancels the reach's run in flight, if any. UI thread.</summary>
+    private void StopReach()
+    {
+        if (_reachRun is not { } run)
+            return;
+        run.Cancel.Cancel();
+        run.Cancel.Dispose();
+        _reachRun = null;
+    }
+
+    /// <summary>The log (its load and length) and HEAD a reach is computed for.</summary>
+    private readonly record struct ReachKey(int Generation, int Count, string? Head);
 
     /// <summary>What the graph area says for a failed load (RepoSession.message(for:) at 6fa6d40, the kinds a log read
     /// can meet), sanitized line by line. An unexpected failure is logged to crash.log.</summary>
@@ -921,11 +1141,25 @@ internal sealed partial class RepoTabSession : IDisposable
 
     /// <summary><paramref name="message"/> (git's stderr, or Histq's own words) trimmed, sanitized line by line, at most
     /// <see cref="MaxMessageLines"/> lines of at most <see cref="MaxMessageLineLength"/> characters each (#1).</summary>
-    internal static string CappedLines(string message)
+    internal static string CappedLines(string message) => CappedLines(message, MaxMessageLines, MaxMessageLineLength);
+
+    /// <summary><paramref name="message"/> trimmed, its first <paramref name="maxLines"/> lines each sanitized and cut to
+    /// <paramref name="maxLineLength"/> text elements (an ellipsis ends a cut one); the lines left out are counted on a
+    /// last line, "…and 3 more lines". git's own lines are kept as it wrote them, its "error:" and "hint:" lines too (as
+    /// the Mac's toast shows git's message).</summary>
+    internal static string CappedLines(string message, int maxLines, int maxLineLength)
     {
-        IEnumerable<string> lines = message.Trim().Split('\n')
-            .Select(line => DisplayText.Sanitize(line.TrimEnd('\r'), MaxMessageLineLength));
-        return string.Join("\n", lines.Take(MaxMessageLines));
+        string[] lines = message.Trim().Split('\n');
+        IEnumerable<string> shown = lines.Take(maxLines)
+            .Select(line => DisplayText.Sanitize(line.TrimEnd('\r'), maxLineLength));
+        int more = lines.Length - maxLines;
+        if (more > 0)
+        {
+            shown = shown.Append(
+                more == 1 ? "…and 1 more line" : string.Create(CultureInfo.InvariantCulture, $"…and {more} more lines"));
+        }
+
+        return string.Join("\n", shown);
     }
 
     private static string Unexpected(Exception error)

@@ -1,0 +1,1100 @@
+// Ported from RepoSession.swift at 52c12c9: UndoStatus (490), historyAvailability, undo and redo (5361-5394), the
+// write runner's mapping of a write to its operation (perform and run, 6104 and 6249), lastNotUndoable (1121); the
+// success toast from ToastHost.swift at 52c12c9 (46); the failure hints from FailureHints.hint (RepoActionBar.swift
+// 328-413 at 52c12c9) and the conflict stop's detail (OperationToast.failure, ToastHost.swift 98-105).
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using Histq.App.Shell;
+using Histq.App.Shell.Dialogs;
+using Histq.Core;
+using Microsoft.UI.Xaml;
+
+namespace Histq.App.Repo;
+
+/// <summary>
+/// The undo journal's next entries as Undo and Redo see them (UndoStatus at 52c12c9; <c>UndoJournal.LoadAsync</c>: the
+/// stage and unstage entries the index moved on from left out), read with each status the tab hands out and after each
+/// write. The titles (<c>Commit "Fix login"</c>) are raw: the journal file is untrusted, so they are sanitized where they
+/// are shown (<see cref="HistoryAvailability.ToolTip"/>, the toasts).
+/// </summary>
+internal sealed record UndoStatus
+{
+    /// <summary>Nothing read yet: nothing to undo or redo.</summary>
+    public static readonly UndoStatus Empty = new();
+
+    public string? Undo { get; init; }
+
+    public string? Redo { get; init; }
+
+    /// <summary>What Undo and Redo would step while an operation is stopped: its resolved files (refused until the
+    /// conflict editor, M7).</summary>
+    public string? ResolveUndo { get; init; }
+
+    public string? ResolveRedo { get; init; }
+
+    /// <summary>A merge, rebase, cherry-pick, revert or patch apply is in progress.</summary>
+    public bool OperationInProgress { get; init; }
+
+    /// <summary>Why the journal gives nothing: <see cref="UndoErrorKind.UnreadableJournal"/> (the Mac's
+    /// <c>isUnreadable</c>), or <see cref="UndoErrorKind.NoJournal"/> (no state folder); null when it was read.</summary>
+    public UndoErrorKind? Unavailable { get; init; }
+}
+
+/// <summary>Whether Undo (or Redo) can run now (<paramref name="IsEnabled"/>), and its tooltip: <c>Undo Commit "Fix
+/// login"</c> (sanitized), else why not ("Nothing to undo", "Undo: close the open dialog first"). The command bar, the
+/// Edit menu and the shortcuts show the same.</summary>
+internal readonly record struct HistoryAvailability(bool IsEnabled, string ToolTip);
+
+/// <summary>
+/// One user operation for <see cref="RepoTabSession.RunAsync{T}"/>: its <paramref name="Title"/> (raw: the toasts
+/// sanitize it) names it in a failure's toast and, with <see cref="ShowsSuccess"/>, in the success toast.
+/// </summary>
+internal sealed record RepoOperation(string Title)
+{
+    /// <summary>The WIP controls drawn busy while it runs.</summary>
+    public IReadOnlyList<WriteKey> Busy { get; init; } = [];
+
+    /// <summary>Files drawn in Staged (<see cref="ToStaged"/>) or Unstaged from the click until a refresh that read the
+    /// result has been handed out.</summary>
+    public IReadOnlyList<FileChange>? Moving { get; init; }
+
+    public bool ToStaged { get; init; }
+
+    /// <summary>A stopped pull's changes that git kept in a stash meanwhile are a warning, and the operation counts as
+    /// done (a commit that concluded the pull is made).</summary>
+    public bool AutostashIsDone { get; init; }
+
+    /// <summary>Once it went through, a success toast titled <see cref="RepoOperation.Title"/>, with no detail (the
+    /// Mac's says "Done").</summary>
+    public bool ShowsSuccess { get; init; }
+
+    /// <summary>What the journal cannot take back about it (a push, a fetch: from M5): the greyed Undo's tooltip until a
+    /// later operation goes through. Null for a local write, which clears it.</summary>
+    public string? NotUndoable { get; init; }
+
+    /// <summary>It may change the stashes or the status (a stash push, apply, pop or drop, an undo or a redo):
+    /// <see cref="RepoTabSession.StashesStale"/> from its start until a refresh that read its result was handed
+    /// out.</summary>
+    public bool ChangesStashes { get; init; }
+
+    /// <summary>Its own hint for a failure (raw: the toast sanitizes it), else null: a refused <c>branch -d</c> says the
+    /// branch has commits no other branch has. Asked before the error's own hint.</summary>
+    public Func<Exception, string?>? Hint { get; init; }
+}
+
+/// <summary>What <see cref="RepoTabSession.RunAsync{T}"/> did: whether the operation went through, and its value then
+/// (a stash apply's <c>StashApplyOutcome</c>); default after a failure. <paramref name="Refresh"/> is the serial its
+/// refresh needs: data handed out with that serial or a later one was read after the write (0: none was asked).</summary>
+internal readonly record struct OperationResult<T>(bool Done, T? Value, int Refresh = 0);
+
+/// <summary>
+/// The tab's operation runner and its Undo/Redo.
+/// <para>
+/// <see cref="RunAsync{T}"/> runs every user write (the WIP panel's, Edit Message, Undo and Redo, and each M4 write from
+/// here on) on the session's runner (its write lane), off the UI thread, between the watcher's own-change marks; then
+/// asks for the refresh of the status and the refs (held while the tab is hidden) and reads the journal's next titles
+/// again before Undo turns on: it never names an entry already stepped. A failure is one <see cref="WriteFailed"/>
+/// toast (UndoError's refusals in their own words; <see cref="FailureDetail"/>: the Mac's hint, then the message capped);
+/// a success with <see cref="RepoOperation.ShowsSuccess"/> one <see cref="OperationSucceeded"/>.
+/// </para>
+/// <para>
+/// API for the History controls (the command bar's capsule, the Edit menu, Ctrl+Z / Ctrl+Shift+Z, phase 10.2): on the UI
+/// thread, ask <see cref="Availability"/> for the enabled state and the tooltip; listen to <see cref="HistoryChanged"/>
+/// (a write started or ended, the titles changed) and to <see cref="DialogGate.Changed"/> (a dialog came up or left in
+/// the window), then ask again; run <see cref="UndoAsync"/> / <see cref="RedoAsync"/>, which check the same again. Both
+/// take the window's root: Undo and Redo are off while a dialog is up in it (the Mac's <c>hasModal</c>). No
+/// confirmation: an undo or a redo only moves between recorded states and can itself be taken back.
+/// </para>
+/// </summary>
+internal sealed partial class RepoTabSession
+{
+    // UI thread: the writes running, the journal's last titles, the last operation the journal could not take back.
+    private int _runningWrites;
+    private UndoStatus _undoStatus = UndoStatus.Empty;
+    private string? _lastNotUndoable;
+
+    /// <summary>UI thread: the move-write numbers of the writes with <see cref="RepoOperation.ChangesStashes"/> whose
+    /// refresh's stashes have not been handed out yet (<see cref="StashesStale"/>), each with the serial that refresh
+    /// needs (<see cref="int.MaxValue"/> while the write runs).</summary>
+    private readonly Dictionary<int, int> _stashWrites = [];
+
+    // UI thread: the history reads' numbers (a read started earlier never replaces a later one's titles), and the
+    // reads asked for by status hand-outs (one at a time; one asked meanwhile runs after it).
+    private int _historyReads;
+    private int _historyShown;
+    private bool _historyReading;
+    private bool _historyAgain;
+
+    /// <summary>Undo's and Redo's state changed: a write started or ended, or the journal's titles were read again. Ask
+    /// <see cref="Availability"/>. UI thread.</summary>
+    internal event Action? HistoryChanged;
+
+    /// <summary>An operation with <see cref="RepoOperation.ShowsSuccess"/> went through: its raw title, for a success
+    /// toast in this tab's window. UI thread.</summary>
+    internal event Action<string>? OperationSucceeded;
+
+    /// <summary>The journal's next entries as last read. UI thread.</summary>
+    internal UndoStatus History => _undoStatus;
+
+    /// <summary>A write of this tab runs, or its end's read of the journal's titles (Undo and Redo are off): a probe
+    /// that steps Undo twice waits for it to clear (or for <see cref="HistoryChanged"/>). UI thread.</summary>
+    internal bool IsWriting => _runningWrites > 0;
+
+    /// <summary>
+    /// Whether Undo (<paramref name="redo"/> false) or Redo can run now, and its tooltip (historyAvailability at
+    /// 52c12c9): off while a write of this tab runs, while a dialog is up in <paramref name="root"/>'s window (null: no
+    /// window, a QA probe), while an operation is in progress (its resolved files are stepped only by the conflict
+    /// editor, M7) or when the journal cannot be read. UI thread.
+    /// </summary>
+    internal HistoryAvailability Availability(bool redo, XamlRoot? root)
+    {
+        string verb = redo ? "Redo" : "Undo";
+        if (_runningWrites > 0)
+            return new(false, verb + ": running…");
+        // The toolbar stays live above a dialog: an undo there would change the state a confirmation or form describes.
+        if (root is not null && DialogGate.IsShowing(root))
+            return new(false, verb + ": close the open dialog first");
+        UndoStatus status = _undoStatus;
+        if (status.OperationInProgress)
+        {
+            // The Mac steps a resolved file here; Windows refuses it until the conflict editor (UndoJournal.StepAsync).
+            UndoErrorKind refusal = (redo ? status.ResolveRedo : status.ResolveUndo) is null
+                ? UndoErrorKind.OperationInProgress
+                : UndoErrorKind.ResolveNotSupported;
+            return new(false, new UndoError(refusal).Message);
+        }
+
+        if (status.Unavailable is { } kind)
+            return new(false, new UndoError(kind).Message);
+        if ((redo ? status.Redo : status.Undo) is { } title)
+            return new(true, verb + " " + DisplayText.Sanitize(title));
+        if (!redo && _lastNotUndoable is { } reason)
+            return new(false, reason);
+        return new(false, redo ? "Nothing to redo" : "Nothing to undo");
+    }
+
+    /// <summary>Takes back the journal's next entry when <see cref="Availability"/> allows it now (nothing otherwise).
+    /// Its success toast is titled <c>Undo &lt;title&gt;</c>; a refusal (the repository moved on, objects pruned) is a
+    /// failure toast with UndoError's message, and nothing changed then. True when it went through. UI thread; returns
+    /// there.</summary>
+    internal Task<bool> UndoAsync(XamlRoot? root) => StepAsync(redo: false, root);
+
+    /// <summary>Replays the last undone entry; as <see cref="UndoAsync"/>.</summary>
+    internal Task<bool> RedoAsync(XamlRoot? root) => StepAsync(redo: true, root);
+
+    private async Task<bool> StepAsync(bool redo, XamlRoot? root)
+    {
+        if (_disposed || !Availability(redo, root).IsEnabled || (redo ? _undoStatus.Redo : _undoStatus.Undo) is not { } title)
+            return false;
+        var operation = new RepoOperation((redo ? "Redo " : "Undo ") + title) { ShowsSuccess = true, ChangesStashes = true };
+        OperationResult<UndoJournal.Entry> result = await RunAsync(
+            operation, (ops, ct) => redo ? ops.RedoAsync(ct) : ops.UndoAsync(ct));
+        return result.Done;
+    }
+
+    /// <summary><see cref="RunAsync{T}"/> for an operation without a value: true when it went through.</summary>
+    internal async Task<bool> RunAsync(RepoOperation operation, Func<GitOperations, CancellationToken, Task> write) =>
+        (await RunAsync(operation, async (ops, ct) =>
+        {
+            await write(ops, ct).ConfigureAwait(false);
+            return true;
+        })).Done;
+
+    /// <summary>
+    /// Runs <paramref name="write"/> as <paramref name="operation"/> (it gets the tab's operations and the session's
+    /// token, which it passes to every operation: a write still waiting in the lane when the tab closes is cancelled
+    /// then): its controls busy and its files moved from now,
+    /// <see cref="HistoryChanged"/> at once (Undo and Redo turn off in the click's frame), the write off the UI thread
+    /// in the write lane between the own-change marks, then the refresh (also after a failure: it may have done part of
+    /// its work). A failure raises <see cref="WriteFailed"/> (none for a cancelled session); a success sets the last
+    /// not-undoable reason, then <paramref name="warning"/> may turn its value into a warning toast (a stash apply that
+    /// cannot be undone: <see cref="WriteFailed"/> with that detail), else, with
+    /// <see cref="RepoOperation.ShowsSuccess"/>, it raises <see cref="OperationSucceeded"/>.
+    /// The task ends with the write; <see cref="IsWriting"/> stays true (Undo and Redo off) until the journal's titles
+    /// are read again, then <see cref="HistoryChanged"/>. A write still waiting in the lane when the tab closes is
+    /// cancelled; one that runs is never cancelled or killed. UI thread; returns there.
+    /// </summary>
+    internal async Task<OperationResult<T>> RunAsync<T>(
+        RepoOperation operation, Func<GitOperations, CancellationToken, Task<T>> write, Func<T, string?>? warning = null)
+    {
+        if (_disposed)
+            return default;
+        foreach (WriteKey key in operation.Busy)
+            _busy[key] = _busy.GetValueOrDefault(key) + 1;
+        int moveWrite = 0;
+        if (operation.Moving is { Count: > 0 } || operation.ChangesStashes)
+            moveWrite = ++_moveWrites;
+        if (operation.Moving is { Count: > 0 } moving)
+        {
+            foreach (FileChange file in moving)
+                _moves[file.Path] = new WipMove(file, operation.ToStaged, moveWrite);
+        }
+
+        // Released (ReleaseMoves) once data read by a pass that took this write's refresh was handed out.
+        if (operation.ChangesStashes)
+            _stashWrites[moveWrite] = int.MaxValue;
+
+        _runningWrites++;
+        WritesChanged?.Invoke();
+        RaiseHistoryChanged();
+        var refresh = new StrongBox<int>();
+        bool done = false;
+        bool kept = false;
+        T? value = default;
+        try
+        {
+            try
+            {
+                value = await RunWriteAsync(write, refresh);
+                done = true;
+            }
+            catch (GitError error) when (operation.AutostashIsDone && error.Kind == GitErrorKind.AutostashKept)
+            {
+                done = kept = true;
+                if (!_disposed)
+                    WriteFailed?.Invoke(operation.Title, CappedLines(error.Message, FailureLines, FailureLineLength));
+            }
+            catch (Exception error)
+            {
+                // A stop on conflicts is titled as the Mac's (OperationToast.failure, ToastHost.swift at 52c12c9).
+                if (!_disposed && error is not OperationCanceledException)
+                {
+                    string title = error is GitError { Kind: GitErrorKind.Conflict }
+                        ? operation.Title + " stopped on conflicts"
+                        : operation.Title;
+                    WriteFailed?.Invoke(title, FailureDetail(operation, error));
+                }
+            }
+            finally
+            {
+                // Also when a failure's handler throws: no control stays busy, no move stays drawn.
+                foreach (WriteKey key in operation.Busy)
+                {
+                    int count = _busy.GetValueOrDefault(key) - 1;
+                    if (count > 0)
+                        _busy[key] = count;
+                    else
+                        _busy.Remove(key);
+                }
+
+                if (moveWrite != 0)
+                    AwaitRelease(moveWrite, refresh.Value);
+            }
+
+            if (!_disposed)
+                WritesChanged?.Invoke();
+            if (done && !_disposed)
+            {
+                _lastNotUndoable = operation.NotUndoable;
+                // Kept changes already had their warning, and there is no value to look at.
+                if (!kept && warning is not null && warning(value!) is { } detail)
+                    WriteFailed?.Invoke(operation.Title, CappedLines(detail, FailureLines, FailureLineLength));
+                else if (!kept && operation.ShowsSuccess)
+                    OperationSucceeded?.Invoke(operation.Title);
+            }
+        }
+        finally
+        {
+            // Also when a handler throws: Undo never stays off.
+            _ = EndWriteAsync();
+        }
+
+        return new(done, value, refresh.Value);
+    }
+
+    /// <summary>The most lines of git's message a failure toast shows (the Mac's card shows its first 6, ToastHost.swift
+    /// 227 at 52c12c9); the rest are counted on one more line.</summary>
+    private const int FailureLines = 6;
+
+    /// <summary>The most text elements of one of those lines, and of the hint.</summary>
+    private const int FailureLineLength = 200;
+
+    /// <summary>A failed operation's toast text: its hint, when the failure is a known case
+    /// (<see cref="RepoOperation.Hint"/>, else <see cref="FailureHint"/>), on the first line, then the message
+    /// (git's stderr as it wrote it, or Histq's words) at most <see cref="FailureLines"/> lines of
+    /// <see cref="FailureLineLength"/> text elements, each sanitized.</summary>
+    private static string FailureDetail(RepoOperation operation, Exception error)
+    {
+        string message = CappedLines(WriteText(error), FailureLines, FailureLineLength);
+        return (operation.Hint?.Invoke(error) ?? FailureHint(error)) is { } hint
+            ? DisplayText.Sanitize(hint, FailureLineLength) + "\n" + message
+            : message;
+    }
+
+    /// <summary>
+    /// The Mac's hint for a failure of a known kind (FailureHints.hint, RepoActionBar.swift 382-413 at 52c12c9), the ones
+    /// a local operation can meet: a rolled-back Stash &amp; Rebase (its message names the files), a branch that
+    /// cannot be fast-forwarded (not a push's), a git that took too long; a stop on conflicts gets the detail of the
+    /// Mac's "stopped on conflicts" toast (OperationToast.failure, ToastHost.swift 101-104), as its banner takes over.
+    /// None for another git's index.lock (<see cref="WriteText"/> already says it all) or for changes kept in a stash
+    /// (the Mac's runner shows only "Changes kept in stash abc1234.", RepoSession.swift 6398-6400).
+    /// </summary>
+    private static string? FailureHint(Exception error) => error switch
+    {
+        GitOperationError { Kind: GitOperationErrorKind.RebaseWouldConflict } =>
+            "Commit or stash your changes, then rebase again to resolve the conflicts.",
+        GitError { Kind: GitErrorKind.Conflict } => "Resolve the conflicted files to continue.",
+        GitError { Kind: GitErrorKind.NonFastForward } =>
+            "The branches have diverged: this cannot be done as a fast-forward.",
+        GitError { Kind: GitErrorKind.Timeout } => "Git took too long and was stopped.",
+        _ => null,
+    };
+
+    /// <summary>A write ended: the journal's titles are read again, and only then does it stop counting as running,
+    /// so Undo never names the entry this write stepped or added. The caller already has its result (a line staged from
+    /// a diff reads its diff again at once). Never throws. UI thread.</summary>
+    private async Task EndWriteAsync()
+    {
+        try
+        {
+            await ReadHistoryAsync();
+        }
+        finally
+        {
+            _runningWrites--;
+        }
+
+        if (!_disposed)
+            RaiseHistoryChanged();
+    }
+
+    /// <summary>
+    /// Off the UI thread: <paramref name="write"/> between the watcher's own-change marks, then (also after a failure)
+    /// the refresh of the status and the refs (a load, so a pass always hands out data) through <see cref="Request"/>,
+    /// held while hidden; <paramref name="refresh"/> gets the serial a pass must take. A cancelled session runs nothing.
+    /// </summary>
+    private Task<T> RunWriteAsync<T>(Func<GitOperations, CancellationToken, Task<T>> write, StrongBox<int> refresh) =>
+        Task.Run(async () =>
+    {
+        _cancel.Token.ThrowIfCancellationRequested();
+        RepoWatcher? watcher;
+        lock (_gate)
+            watcher = _watcher;
+        watcher?.BeginOwnChange();
+        try
+        {
+            return await write(Operations(), _cancel.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            watcher?.EndOwnChange();
+            refresh.Value = Request(load: true, worktrees: true, status: true, holdWhileHidden: true);
+        }
+    }, CancellationToken.None);
+
+    /// <summary>A status was handed out: the journal's titles are read again (with each status read, as on the Mac: a
+    /// terminal <c>git add</c> leaves a stage entry stale). Not while a write runs: its end reads them. UI thread.</summary>
+    private void RequestHistory()
+    {
+        if (_disposed || _runningWrites > 0)
+            return;
+        if (_historyReading)
+        {
+            _historyAgain = true;
+            return;
+        }
+
+        _ = HistoryLoopAsync();
+    }
+
+    private async Task HistoryLoopAsync()
+    {
+        _historyReading = true;
+        try
+        {
+            do
+            {
+                _historyAgain = false;
+                if (await ReadHistoryAsync() && !_disposed)
+                    RaiseHistoryChanged();
+            }
+            while (_historyAgain && !_disposed && _runningWrites == 0);
+        }
+        finally
+        {
+            _historyReading = false;
+        }
+    }
+
+    /// <summary>Reads the journal's titles off the UI thread and keeps them unless a read started later already gave
+    /// its own; true when they changed. Never throws. UI thread; returns there.</summary>
+    private async Task<bool> ReadHistoryAsync()
+    {
+        int read = ++_historyReads;
+        CancellationToken ct = _cancel.Token;
+        UndoStatus? status = await Task.Run(() => LoadHistoryAsync(ct), CancellationToken.None);
+        if (_disposed || status is null || read < _historyShown)
+            return false;
+        _historyShown = read;
+        if (status == _undoStatus)
+            return false;
+        _undoStatus = status;
+        return true;
+    }
+
+    /// <summary>
+    /// The journal's next entries and whether an operation is in progress (the read environment), off the UI thread;
+    /// null when they cannot be read now (git not resolved, the worktree's top folder not known yet, git failed, the tab
+    /// closed): the last ones stay. A journal that cannot be read is <see cref="UndoErrorKind.UnreadableJournal"/>, as
+    /// on the Mac.
+    /// </summary>
+    private async Task<UndoStatus?> LoadHistoryAsync(CancellationToken ct)
+    {
+        try
+        {
+            // The journal is keyed by the top folder: before it is known, Operations() would read another file.
+            if (ct.IsCancellationRequested || _runner is null || _directories?.Worktree is null)
+                return null;
+            GitOperations ops = Operations();
+            if (ops.Journal is not { } journal)
+                return new UndoStatus { Unavailable = UndoErrorKind.NoJournal };
+            Dictionary<string, string> env = await ReadEnvironmentAsync(ops.Cwd, ct).ConfigureAwait(false);
+            bool inProgress = await RepoState.ReadOperationAsync(ops.Runner, ops.Cwd, env, ct).ConfigureAwait(false)
+                != RepoState.Operation.None;
+            UndoJournal.State state;
+            try
+            {
+                // In the write lane: Windows cannot replace the journal file (a write's save) while this read holds
+                // it open, and a write's titles are read only once it is done.
+                state = await ops.Runner.MutateAsync(_ => journal.LoadAsync(ops), ct).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                Debug.WriteLine($"RepoTabSession: the undo journal is not read: {error.Message}");
+                return new UndoStatus { OperationInProgress = inProgress, Unavailable = UndoErrorKind.UnreadableJournal };
+            }
+
+            return new UndoStatus
+            {
+                Undo = state.NextUndo?.Title,
+                Redo = state.NextRedo?.Title,
+                ResolveUndo = state.NextResolveUndo?.Title,
+                ResolveRedo = state.NextResolveRedo?.Title,
+                OperationInProgress = inProgress,
+            };
+        }
+        catch (Exception error)
+        {
+            if (error is not OperationCanceledException)
+                Debug.WriteLine($"RepoTabSession: undo history not read: {error.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>The newest stash of the last data handed out (<see cref="Loaded"/>), the one Pop applies (newestStash at
+    /// 52c12c9); null without one or before the first data. UI thread.</summary>
+    internal Stash? NewestStash { get; private set; }
+
+    /// <summary>
+    /// The stashes and the status handed out may be older than a stash write (a push, apply, pop or drop, an undo or a
+    /// redo) that ran or runs: from its start until data read by a pass that took its refresh was handed out (a failed
+    /// refresh is asked again). The stash buttons and every stash action are off meanwhile (a Pop would apply the stash
+    /// before the one just pushed, or retry the one just popped), and the stash methods below do nothing.
+    /// <see cref="WritesChanged"/> tells when it changes. UI thread.
+    /// </summary>
+    internal bool StashesStale => _stashWrites.Count > 0;
+
+    /// <summary>The command bar's Stash and the WIP row's Stash All Changes: every change, untracked files too (stashAll,
+    /// RepoActionBar.swift 237 at 52c12c9; RepoMenus.wip at 52c12c9), with its success toast. False while
+    /// <see cref="StashesStale"/>. UI thread; returns there.</summary>
+    internal Task<bool> StashAllAsync() =>
+        StashesStale
+            ? Task.FromResult(false)
+            : RunAsync(
+                new RepoOperation("Stash") { Busy = [new WriteKey(WriteAction.Stash)], ShowsSuccess = true, ChangesStashes = true },
+                (ops, ct) => ops.StashPushAsync(null, null, ct));
+
+    /// <summary>A WIP file's or folder's "Stash Changes in &lt;name&gt;" (RepoMenus.wipExtras at 52c12c9): only
+    /// <paramref name="path"/>'s changes (untracked files too) leave the working tree; titled "Stash &lt;name&gt;"
+    /// (<paramref name="name"/> raw). False while <see cref="StashesStale"/>. UI thread; returns there.</summary>
+    internal Task<bool> StashPathAsync(string path, string name) =>
+        StashesStale
+            ? Task.FromResult(false)
+            : RunAsync(
+                new RepoOperation("Stash " + name) { Busy = [new WriteKey(WriteAction.Stash)], ShowsSuccess = true, ChangesStashes = true },
+                (ops, ct) => ops.StashPushAsync(null, [path], ct));
+
+    /// <summary>A stash row's Apply Stash (RepoMenus.stash at 52c12c9): the stash of commit <paramref name="hash"/>,
+    /// titled "Apply &lt;selector&gt;" (<paramref name="selector"/> null: "Apply stash"), kept.</summary>
+    internal Task<bool> ApplyStashAsync(string hash, string? selector) => ApplyStashAsync(hash, selector, pop: false, []);
+
+    /// <summary>A stash row's Pop Stash: as <see cref="ApplyStashAsync(string, string?)"/>, then dropped when it applied
+    /// cleanly (a conflicting pop keeps it).</summary>
+    internal Task<bool> PopStashAsync(string hash, string? selector) => ApplyStashAsync(hash, selector, pop: true, []);
+
+    /// <summary>The command bar's Pop: the newest stash as last handed out (popNewestStash, RepoActionBar.swift 242 at
+    /// 52c12c9). False when there is none.</summary>
+    internal Task<bool> PopNewestStashAsync() =>
+        NewestStash is { } stash
+            ? ApplyStashAsync(stash.Hash, stash.Selector, pop: true, [new WriteKey(WriteAction.Pop)])
+            : Task.FromResult(false);
+
+    /// <summary>
+    /// A stash apply or pop of the stash of commit <paramref name="hash"/>, matched by its hash in the lane (gone by
+    /// then: a failure toast), with its success toast. One the journal cannot take back (a conflicting one leaves its
+    /// files in the WIP's Conflicted card after the refresh) is a warning toast titled with the stash's selector, in the
+    /// Mac's words (RepoSession.swift 6346-6350 at 52c12c9): a conflicting pop adds "The stash is kept." False while
+    /// <see cref="StashesStale"/> or when it failed. UI thread; returns there.
+    /// </summary>
+    private async Task<bool> ApplyStashAsync(string hash, string? selector, bool pop, IReadOnlyList<WriteKey> busy)
+    {
+        if (StashesStale)
+            return false;
+        OperationResult<GitOperations.StashApplyOutcome> result = await RunAsync(
+            new RepoOperation((pop ? "Pop " : "Apply ") + (selector ?? "stash"))
+            {
+                Busy = busy,
+                ShowsSuccess = true,
+                ChangesStashes = true,
+            },
+            (ops, ct) => pop ? ops.StashPopAsync(hash, ct) : ops.StashApplyAsync(hash, ct),
+            outcome => outcome.Undoable
+                ? null
+                : outcome.Applied
+                    ? "Applied, but this apply cannot be undone."
+                    : "Applied with conflicts: this apply cannot be undone." + (pop ? " The stash is kept." : ""));
+        return result.Done;
+    }
+
+    /// <summary>A stash row's Drop Stash…, once confirmed: the stash of commit <paramref name="hash"/>, titled "Drop
+    /// &lt;selector&gt;" (null: "Drop stash"). False while <see cref="StashesStale"/> or when it failed. UI thread;
+    /// returns there.</summary>
+    internal Task<bool> DropStashAsync(string hash, string? selector) =>
+        StashesStale
+            ? Task.FromResult(false)
+            : RunAsync(
+                new RepoOperation("Drop " + (selector ?? "stash")) { ShowsSuccess = true, ChangesStashes = true },
+                (ops, ct) => ops.StashDropAsync(hash, ct));
+
+    /// <summary>A stash file's Apply This File (RepoMenus.stashFile at 52c12c9), once confirmed when the file has local
+    /// changes: <paramref name="file"/> as the stash of commit <paramref name="hash"/> has it written to the working tree
+    /// (an untracked one from its untracked-files commit, <c>^3</c>); the index stays. Titled "Apply &lt;name&gt; from
+    /// stash". Not journaled (as on the Mac, nothing to undo). False while <see cref="StashesStale"/> (the status that
+    /// decided the confirmation may be old) or when it failed. UI thread; returns there.</summary>
+    internal Task<bool> ApplyStashFileAsync(string hash, FileChange file) =>
+        StashesStale
+            ? Task.FromResult(false)
+            : RunAsync(
+                new RepoOperation($"Apply {file.Name} from stash") { ShowsSuccess = true },
+                (ops, ct) => ops.StashRestoreFileAsync(hash, file.Path, file.Kind == FileChangeKind.Untracked, ct));
+
+    // Checkout, branches, tags, reset (the writes of RepoMenus and OperationDialogView.finish at 52c12c9, titled as
+    // there). Each takes what to do as it is: the checkout flow (RefMenus.cs: CheckoutFlow) asks first, a QA probe
+    // passes its own answers. Names are raw (the toasts sanitize the titles); the Core checks them.
+
+    /// <summary>UI thread: the checkouts shown in <see cref="CheckingOut"/>, in their start order.</summary>
+    private readonly List<RunningCheckout> _checkouts = [];
+
+    /// <summary>The longest a checkout's target stays shown after its write ended, waiting for its refs.</summary>
+    private static readonly TimeSpan CheckoutHold = TimeSpan.FromSeconds(10);
+
+    /// <summary>What the newest checkout checks out (a branch's name, a short hash, a tag), from its click until the
+    /// refs read after it are handed out (at most <see cref="CheckoutHold"/> after it ended, failed too: the Mac's
+    /// running operation ends after its refresh); null when none. The branch capsule's "Checking out X…";
+    /// <see cref="WritesChanged"/> tells when it changes. UI thread.</summary>
+    internal string? CheckingOut => _checkouts.Count > 0 ? _checkouts[^1].Target : null;
+
+    /// <summary>Checks out the local branch <paramref name="name"/>, the local changes as <paramref name="mode"/>
+    /// says (<see cref="GitOperations.AutostashMode.Stash"/> or <see cref="GitOperations.AutostashMode.Carry"/>: the
+    /// App never passes None, which runs the same checkout without listing the changed files for the link check, and
+    /// the status handed out can lag the tree, after this tab's own reset or an editor save); titled "Checkout
+    /// &lt;name&gt;". UI thread; returns there.</summary>
+    internal Task<bool> CheckoutBranchAsync(string name, GitOperations.AutostashMode mode) =>
+        CheckoutAsync(name, mode, (ops, ct) => ops.CheckoutAsync(name, mode, ct));
+
+    /// <summary>Creates <paramref name="localName"/> tracking the remote branch <paramref name="remoteBranch"/>
+    /// (<c>origin/x</c>) and checks it out, the local changes as <paramref name="mode"/> says (Stash or Carry, as for
+    /// <see cref="CheckoutBranchAsync"/>); titled "Checkout
+    /// &lt;localName&gt;". UI thread; returns there.</summary>
+    internal Task<bool> CheckoutTrackingAsync(string remoteBranch, string localName, GitOperations.AutostashMode mode) =>
+        CheckoutAsync(localName, mode, (ops, ct) => ops.CheckoutTrackingAsync(remoteBranch, localName, mode, ct));
+
+    /// <summary>Detaches HEAD at <paramref name="revision"/> (the changes carried), titled "Checkout
+    /// &lt;label&gt;" (a tag's name or the short hash). UI thread; returns there.</summary>
+    internal Task<bool> CheckoutCommitAsync(string revision, string label) =>
+        CheckoutAsync(label, GitOperations.AutostashMode.Carry, (ops, ct) => ops.CheckoutCommitAsync(revision, ct));
+
+    /// <summary>A checkout titled "Checkout &lt;target&gt;" (or <paramref name="title"/>: a merge that checks its
+    /// branch out first), busy as <see cref="WriteAction.Checkout"/> with its target in <see cref="CheckingOut"/>; a
+    /// stashing one changes the stashes. Changes kept in a stash are its failure toast ("Changes kept in stash
+    /// abc1234.", as on the Mac).</summary>
+    private async Task<bool> CheckoutAsync(
+        string target, GitOperations.AutostashMode mode, Func<GitOperations, CancellationToken, Task> write,
+        string? title = null)
+    {
+        var checkout = new RunningCheckout(target);
+        _checkouts.Add(checkout);
+        int refresh = 0;
+        try
+        {
+            OperationResult<bool> result = await RunAsync(
+                new RepoOperation(title ?? "Checkout " + target)
+                {
+                    Busy = [new WriteKey(WriteAction.Checkout)],
+                    ShowsSuccess = true,
+                    ChangesStashes = mode == GitOperations.AutostashMode.Stash,
+                },
+                async (ops, ct) =>
+                {
+                    await write(ops, ct).ConfigureAwait(false);
+                    return true;
+                });
+            refresh = result.Refresh;
+            return result.Done;
+        }
+        finally
+        {
+            _ = ReleaseCheckoutAsync(checkout, refresh);
+        }
+    }
+
+    /// <summary>A checkout shown in <see cref="CheckingOut"/>: its target (one object per checkout, so two of the same
+    /// target end apart).</summary>
+    private sealed class RunningCheckout(string target)
+    {
+        public string Target { get; } = target;
+    }
+
+    /// <summary>Takes <paramref name="checkout"/> out of <see cref="CheckingOut"/> once data with refs read by a pass
+    /// that took the write's refresh (<paramref name="refresh"/>, the serial <see cref="_shownSerial"/> reaches then)
+    /// is handed out, a failed write's too, or after <see cref="CheckoutHold"/>: the capsule never shows the old branch
+    /// in between, and an older pass's data does not end it. Then <see cref="WritesChanged"/>. The caller already has the
+    /// write's result. Never throws. UI thread.</summary>
+    private async Task ReleaseCheckoutAsync(RunningCheckout checkout, int refresh)
+    {
+        var shown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnLoaded(Graph.GraphData data)
+        {
+            // Drain sets _shownSerial before it raises Loaded.
+            if (data.Refs is not null && _shownSerial >= refresh)
+                shown.TrySetResult();
+        }
+
+        Loaded += OnLoaded;
+        try
+        {
+            // The refresh's data may have been handed out before the write's end came back here.
+            if (!_disposed && _shownSerial < refresh)
+                await Task.WhenAny(shown.Task, Task.Delay(CheckoutHold));
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("RepoTabSession checkout release", error);
+        }
+        finally
+        {
+            Loaded -= OnLoaded;
+            _checkouts.Remove(checkout);
+            if (!_disposed)
+            {
+                try
+                {
+                    WritesChanged?.Invoke();
+                }
+                catch (Exception error)
+                {
+                    CrashLog.Recovered("RepoTabSession.WritesChanged", error);
+                }
+            }
+        }
+    }
+
+    /// <summary>Fast-forwards the local <paramref name="branch"/> to <paramref name="source"/> (a full ref, named
+    /// <paramref name="sourceName"/>: <c>origin/x</c>); the checked-out branch moves its files too. Titled "Fast-forward
+    /// &lt;branch&gt; to &lt;sourceName&gt;"; not journaled. UI thread; returns there.</summary>
+    internal Task<bool> FastForwardAsync(string branch, string source, string sourceName) =>
+        RunAsync(new RepoOperation($"Fast-forward {branch} to {sourceName}") { ShowsSuccess = true },
+            (ops, ct) => ops.FastForwardAsync(branch, source, ct));
+
+    // Merge, rebase onto, cherry-pick and revert (RepoSession.Write merge, rebase, cherryPick and revert, run at
+    // RepoSession.swift 6196-6219 at 52c12c9; titled as RepoMenus.integrate, checkout(_:catchingUpTo:_:) and commit at
+    // GraphMenus.swift 357-361, 718-745 and 1392-1400). Each is journaled by the Core; one that stops on conflicts is its
+    // failure toast (git's words) and leaves the operation in progress, which the banner shows once its refresh is
+    // handed out. No prompt here: the menus and the checkout flow ask first, a QA probe passes its answers.
+
+    /// <summary>
+    /// Merges <paramref name="revision"/> (a full ref or a commit, named <paramref name="name"/>: <c>origin/x</c>) into
+    /// <paramref name="into"/> as <paramref name="mode"/> says (null: git's config decides); titled "Merge &lt;name&gt;
+    /// into &lt;into&gt;". <paramref name="checkoutFirst"/> null merges into the checked-out branch (which must be
+    /// <paramref name="into"/>); else <paramref name="into"/> is checked out first with the local changes as it says
+    /// (Stash or Carry; never None), shown in the branch capsule as a checkout, and a fast-forward-only merge into it
+    /// that has diverged from <paramref name="revision"/> is refused before the checkout
+    /// (<see cref="GitErrorKind.NonFastForward"/>, the Mac's words), so the user stays on their branch. UI thread;
+    /// returns there.
+    /// </summary>
+    internal Task<bool> MergeAsync(
+        string revision, string name, string into, GitOperations.MergeMode? mode,
+        GitOperations.AutostashMode? checkoutFirst = null)
+    {
+        string title = $"Merge {name} into {into}";
+        if (checkoutFirst is not { } checkoutMode)
+        {
+            return RunAsync(new RepoOperation(title) { ShowsSuccess = true },
+                (ops, ct) => ops.MergeAsync(revision, mode, ct));
+        }
+
+        return CheckoutAsync(into, checkoutMode, async (ops, ct) =>
+        {
+            // A branch that already contains `revision` goes on: git's `--ff-only` reports it up to date.
+            string target = "refs/heads/" + into;
+            if (mode == GitOperations.MergeMode.FastForwardOnly
+                && !await ops.IsAncestorAsync(target, revision, ct).ConfigureAwait(false)
+                && !await ops.IsAncestorAsync(revision, target, ct).ConfigureAwait(false))
+            {
+                throw GitError.NonFastForward(1,
+                    $"{into} has commits that {name} does not have, so it cannot be fast-forwarded to {name}.");
+            }
+
+            await ops.CheckoutAsync(into, checkoutMode, ct).ConfigureAwait(false);
+            await ops.MergeAsync(revision, mode, ct).ConfigureAwait(false);
+        }, title);
+    }
+
+    /// <summary>A "Merge &lt;name&gt; into &lt;into&gt;" chosen in a menu or a prompt for the checked-out branch
+    /// <paramref name="into"/>: <see cref="MergeAsync"/> into it, unless the refs handed out no longer have it checked
+    /// out (HEAD moved while the menu or the prompt was up) or a checkout runs (HEAD is moving): then a failure toast
+    /// with the Core's HeadMoved words, and nothing is changed. UI thread; returns there.</summary>
+    internal Task<bool> MergeIntoCurrentAsync(
+        string revision, string name, string into, GitOperations.MergeMode? mode)
+    {
+        if (CheckingOut is null && ShownRefs?.Head is Head.Branch head
+            && string.Equals(head.Name, into, StringComparison.Ordinal))
+        {
+            // Checked again in the write lane: a write queued ahead (an undo, a reset) can still move HEAD.
+            return RunAsync(new RepoOperation($"Merge {name} into {into}") { ShowsSuccess = true },
+                (ops, ct) => ops.MergeAsync(revision, mode, "refs/heads/" + into, ct));
+        }
+
+        if (!_disposed)
+        {
+            WriteFailed?.Invoke(
+                $"Merge {name} into {into}", new GitOperationError(GitOperationErrorKind.HeadMoved).Message);
+        }
+
+        return Task.FromResult(false);
+    }
+
+    /// <summary>
+    /// Rebases the checked-out branch onto <paramref name="upstream"/> (a full ref), titled <paramref name="title"/>
+    /// ("Rebase &lt;current&gt; onto &lt;name&gt;"). <paramref name="autostash"/> (Stash &amp; Rebase): the tracked
+    /// local changes are stashed and put back, and nothing changes when the rebase or the changes would conflict (the
+    /// Core's RebaseWouldConflict, its message naming the files); changes that still do not come back are a warning
+    /// ("Changes kept in stash abc1234."). Without it git refuses a dirty tree, and a conflict stops the rebase. UI
+    /// thread; returns there.
+    /// </summary>
+    internal Task<bool> RebaseAsync(string upstream, string title, bool autostash) =>
+        RunAsync(
+            new RepoOperation(title) { ShowsSuccess = true, ChangesStashes = autostash, AutostashIsDone = autostash },
+            (ops, ct) => ops.RebaseAsync(upstream, autostash, ct));
+
+    /// <summary>Cherry-picks <paramref name="commit"/> onto the checked-out branch; a merge relative to its parent
+    /// <paramref name="mainline"/> (1-based; null for a commit with one parent). Titled "Cherry-pick &lt;short
+    /// hash&gt;". UI thread; returns there.</summary>
+    internal Task<bool> CherryPickAsync(string commit, int? mainline) =>
+        RunAsync(new RepoOperation("Cherry-pick " + ShortHash(commit)) { ShowsSuccess = true },
+            (ops, ct) => ops.CherryPickAsync([commit], mainline, ct));
+
+    /// <summary>Reverts <paramref name="commit"/> on the checked-out branch; a merge keeps its parent
+    /// <paramref name="mainline"/>'s side (1-based; null for a commit with one parent). Titled "Revert &lt;short
+    /// hash&gt;". UI thread; returns there.</summary>
+    internal Task<bool> RevertAsync(string commit, int? mainline) =>
+        RunAsync(new RepoOperation("Revert " + ShortHash(commit)) { ShowsSuccess = true },
+            (ops, ct) => ops.RevertAsync(commit, mainline, ct));
+
+    private static string ShortHash(string hash) => hash[..Math.Min(7, hash.Length)];
+
+    /// <summary>Create Branch: <paramref name="name"/> at <paramref name="from"/>, checked out (the changes carried)
+    /// when <paramref name="checkout"/>; titled "Create branch &lt;name&gt;". UI thread; returns there.</summary>
+    internal Task<bool> CreateBranchAsync(string name, string from, bool checkout) =>
+        RunAsync(new RepoOperation("Create branch " + name) { ShowsSuccess = true },
+            (ops, ct) => ops.CreateBranchAsync(name, from, checkout, ct));
+
+    /// <summary>Rename: the local branch <paramref name="name"/> to <paramref name="newName"/>; titled "Rename
+    /// &lt;name&gt; to &lt;newName&gt;". UI thread; returns there.</summary>
+    internal Task<bool> RenameBranchAsync(string name, string newName) =>
+        RunAsync(new RepoOperation($"Rename {name} to {newName}") { ShowsSuccess = true },
+            (ops, ct) => ops.RenameBranchAsync(name, newName, ct));
+
+    /// <summary>What <see cref="DeleteBranchAsync"/> did.</summary>
+    internal enum DeleteBranchOutcome
+    {
+        Deleted,
+
+        /// <summary>git refused <c>-d</c>: the branch has commits no other branch has (its failure toast shown).
+        /// Delete Anyway runs it again with force.</summary>
+        NotMerged,
+
+        Failed,
+    }
+
+    /// <summary>Deletes the local branch <paramref name="name"/> (<c>-d</c>; <c>-D</c> with <paramref name="force"/>),
+    /// titled "Delete branch &lt;name&gt;". A refused <c>-d</c> ("not fully merged", FailureHints at 52c12c9) is
+    /// <see cref="DeleteBranchOutcome.NotMerged"/>, its toast led by the Mac's hint ("&lt;name&gt; has commits that no
+    /// other branch has.", RepoActionBar.swift 328-329 at 52c12c9; Delete Anyway is the dialog after it). UI thread;
+    /// returns there.</summary>
+    internal async Task<DeleteBranchOutcome> DeleteBranchAsync(string name, bool force)
+    {
+        bool notMerged = false;
+        var operation = new RepoOperation("Delete branch " + name)
+        {
+            ShowsSuccess = true,
+            // Set by the refusal below before the runner's catch asks.
+            Hint = _ => notMerged ? name + " has commits that no other branch has." : null,
+        };
+        bool done = await RunAsync(operation, async (ops, ct) =>
+        {
+            try
+            {
+                await ops.DeleteBranchAsync(name, force, ct).ConfigureAwait(false);
+            }
+            catch (GitError error) when (!force && error.StderrTail.Contains("not fully merged", StringComparison.Ordinal))
+            {
+                notMerged = true;
+                throw;
+            }
+        });
+        return done ? DeleteBranchOutcome.Deleted : notMerged ? DeleteBranchOutcome.NotMerged : DeleteBranchOutcome.Failed;
+    }
+
+    /// <summary>Create Tag: <paramref name="name"/> at <paramref name="at"/>, annotated with
+    /// <paramref name="message"/> (null: lightweight); titled "Create tag &lt;name&gt;". UI thread; returns
+    /// there.</summary>
+    internal Task<bool> CreateTagAsync(string name, string at, string? message) =>
+        RunAsync(new RepoOperation("Create tag " + name) { ShowsSuccess = true },
+            (ops, ct) => ops.CreateTagAsync(name, at, message, ct));
+
+    /// <summary>Deletes the tag <paramref name="name"/>, titled "Delete tag &lt;name&gt;". UI thread; returns
+    /// there.</summary>
+    internal Task<bool> DeleteTagAsync(string name) =>
+        RunAsync(new RepoOperation("Delete tag " + name) { ShowsSuccess = true },
+            (ops, ct) => ops.DeleteTagAsync(name, ct));
+
+    /// <summary>Resets the current branch to <paramref name="revision"/> with <paramref name="mode"/>, titled "Reset
+    /// &lt;branch&gt; to &lt;label&gt; (soft)" (<paramref name="branch"/> null: "HEAD"). Once the write lane is
+    /// taken, HEAD must still be <paramref name="branch"/> (the one the form named; null: detached): when it moved
+    /// meanwhile (a checkout ahead of it) nothing is reset and the failure toast says so
+    /// (<see cref="GitOperationErrorKind.HeadMoved"/>). UI thread; returns there.</summary>
+    internal Task<bool> ResetAsync(string revision, GitOperations.ResetMode mode, string label, string? branch) =>
+        RunAsync(
+            new RepoOperation($"Reset {branch ?? "HEAD"} to {label} ({mode.ToString().ToLowerInvariant()})")
+            {
+                ShowsSuccess = true,
+            },
+            (ops, ct) => ops.ResetAsync(revision, mode, branch is null ? "HEAD" : "refs/heads/" + branch, ct));
+
+    // The operation in progress (a stopped merge, rebase, cherry-pick, revert or git am) and the banner's Continue,
+    // Abort and Skip (RepoSession.swift 5240-5300 at 52c12c9: title(of:), isOperationStepRunning, canContinueOperation,
+    // continueOperation, abortOperation, skipOperation). The confirmations are the banner's (OperationBanner.cs); a QA
+    // probe passes its own answers.
+
+    /// <summary>A step of the operation banner.</summary>
+    internal enum OperationStep
+    {
+        Continue,
+        Abort,
+        Skip,
+    }
+
+    /// <summary>The operation in progress and its conflicted paths (top-level relative, raw), as read in the pump after
+    /// the status (<see cref="RepoState.ReadAsync"/>) and handed out in the same drain as that status's data; null
+    /// before the first read. <see cref="OperationStateChanged"/> tells when it changes. UI thread.</summary>
+    internal RepoState.Snapshot? OperationState { get; private set; }
+
+    /// <summary>The banner's step that runs, from its click until a pass read after it was handed out
+    /// (<see cref="ShownAfterAsync"/>; at most <see cref="CheckoutHold"/> after it ended, failed too); null when none.
+    /// Its buttons wait meanwhile, so a second click cannot start another step against an operation that already ended.
+    /// UI thread.</summary>
+    internal OperationStep? RunningOperationStep { get; private set; }
+
+    /// <summary><see cref="OperationState"/> changed (another operation, or another set of conflicted paths) or a step
+    /// started or ended (<see cref="RunningOperationStep"/>). UI thread.</summary>
+    internal event Action? OperationStateChanged;
+
+    /// <summary>Continue can run: an operation is in progress, no file is left with a conflict (git refuses
+    /// otherwise) and no step runs. UI thread.</summary>
+    internal bool CanContinueOperation =>
+        !_disposed && RunningOperationStep is null
+        && OperationState is { IsOperationInProgress: true, ConflictedPaths.Count: 0 };
+
+    /// <summary>The operation's name in the step titles: Merge, Rebase, Cherry-pick, Revert, Patch Apply.</summary>
+    internal static string OperationName(RepoState.Operation operation) => operation switch
+    {
+        RepoState.Operation.Merge => "Merge",
+        RepoState.Operation.Rebase => "Rebase",
+        RepoState.Operation.CherryPick => "Cherry-pick",
+        RepoState.Operation.Revert => "Revert",
+        RepoState.Operation.Am => "Patch Apply",
+        _ => "Operation",
+    };
+
+    /// <summary>A step's title (its button in a confirmation, its toasts): "Continue Merge", "Abort Rebase", "Skip
+    /// Commit" ("Skip Patch" in a git am).</summary>
+    internal static string StepTitle(OperationStep step, RepoState.Operation operation) => step switch
+    {
+        OperationStep.Continue => "Continue " + OperationName(operation),
+        OperationStep.Abort => "Abort " + OperationName(operation),
+        _ => operation == RepoState.Operation.Am ? "Skip Patch" : "Skip Commit",
+    };
+
+    /// <summary>The banner's Continue (no confirmation): commits the resolution of a merge, cherry-pick or revert, or
+    /// goes on with the next commit of a rebase, which may stop on new conflicts; journaled. Runs only while
+    /// <see cref="CanContinueOperation"/> and the operation in progress is still <paramref name="operation"/> (the one
+    /// the banner showed). A git am is refused by the Core (its failure toast). True when it went through. UI thread;
+    /// returns there.</summary>
+    internal Task<bool> ContinueOperationAsync(RepoState.Operation operation) =>
+        CanContinueOperation
+            ? RunOperationStepAsync(OperationStep.Continue, operation, (ops, ct) => ops.ContinueOperationAsync(operation, ct))
+            : Task.FromResult(false);
+
+    /// <summary>The banner's Abort, once confirmed: the branch, the index and the files go back to before the
+    /// operation, and the resolutions made so far are lost; not journaled. The Core's refusals (a git am without
+    /// ORIG_HEAD, a file below a link) are its failure toast. True when it went through. UI thread; returns
+    /// there.</summary>
+    internal Task<bool> AbortOperationAsync(RepoState.Operation operation) =>
+        RunOperationStepAsync(OperationStep.Abort, operation, (ops, ct) => ops.AbortOperationAsync(operation, ct));
+
+    /// <summary>The banner's Skip in a rebase, once confirmed: the commit being replayed is left out of the branch;
+    /// journaled. Nothing for another operation. True when it went through. UI thread; returns there.</summary>
+    internal Task<bool> SkipOperationAsync(RepoState.Operation operation) =>
+        operation == RepoState.Operation.Rebase
+            ? RunOperationStepAsync(OperationStep.Skip, operation, (ops, ct) => ops.SkipOperationAsync(operation, ct))
+            : Task.FromResult(false);
+
+    /// <summary>
+    /// Runs <paramref name="step"/> of <paramref name="operation"/> through <see cref="RunAsync{T}"/> (titled
+    /// <see cref="StepTitle"/>, with its success toast; it may put back a stopped pull's auto-stash, so the stashes are
+    /// stale until its refresh, and kept changes are a warning on a completed continue or skip) when that operation is
+    /// still the one in progress and no step runs. <see cref="RunningOperationStep"/> is set in the click's frame and
+    /// stays until data read after the write was handed out. UI thread; returns there.
+    /// </summary>
+    private async Task<bool> RunOperationStepAsync(
+        OperationStep step, RepoState.Operation operation, Func<GitOperations, CancellationToken, Task> write)
+    {
+        if (_disposed || RunningOperationStep is not null || operation == RepoState.Operation.None
+            || OperationState?.Operation != operation)
+        {
+            return false;
+        }
+
+        RunningOperationStep = step;
+        RaiseOperationStateChanged();
+        int refresh = 0;
+        bool done = false;
+        try
+        {
+            OperationResult<bool> result = await RunAsync(
+                new RepoOperation(StepTitle(step, operation))
+                {
+                    ShowsSuccess = true,
+                    ChangesStashes = true,
+                    AutostashIsDone = step != OperationStep.Abort,
+                },
+                async (ops, ct) =>
+                {
+                    await write(ops, ct).ConfigureAwait(false);
+                    return true;
+                });
+            (done, refresh) = (result.Done, result.Refresh);
+        }
+        finally
+        {
+            await ShownAfterAsync(refresh);
+            RunningOperationStep = null;
+            if (!_disposed)
+                RaiseOperationStateChanged();
+        }
+
+        return done;
+    }
+
+    /// <summary>Ends once data read by a pass that took the refresh with serial <paramref name="refresh"/> was handed
+    /// out, or a drain handed out such a pass's end with the operation state it read (one that posted no data: only
+    /// the operation changed, or the pass failed); at once for 0 (a write that never ran). A step changes the
+    /// stashes, so its write's moves (<see cref="AwaitRelease"/>) queue a drain when that pass ends. Else after
+    /// <see cref="CheckoutHold"/> (a hidden tab holds its refresh), or when the tab closed. Never throws. UI
+    /// thread.</summary>
+    private async Task ShownAfterAsync(int refresh)
+    {
+        if (_disposed || _shownSerial >= refresh || _drainedDone >= refresh)
+            return;
+        var shown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnLoaded(Graph.GraphData data)
+        {
+            // Drain sets _shownSerial (and the operation read beside the data) before it raises Loaded.
+            if (_shownSerial >= refresh)
+                shown.TrySetResult();
+        }
+
+        void OnHandedOut()
+        {
+            // Drain sets the operation state before it raises PassesHandedOut.
+            if (_drainedDone >= refresh)
+                shown.TrySetResult();
+        }
+
+        Loaded += OnLoaded;
+        PassesHandedOut += OnHandedOut;
+        try
+        {
+            // The session's token ends the wait when the tab closes (WhenAny never throws for a cancelled delay).
+            await Task.WhenAny(shown.Task, Task.Delay(CheckoutHold, _cancel.Token));
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("RepoTabSession operation step release", error);
+        }
+        finally
+        {
+            Loaded -= OnLoaded;
+            PassesHandedOut -= OnHandedOut;
+        }
+    }
+
+    /// <summary>Takes <paramref name="read"/> as <see cref="OperationState"/> when its operation or its conflicted
+    /// paths differ (the snapshot's record equality compares the list by reference); true when it changed. UI
+    /// thread.</summary>
+    private bool SetOperationState(RepoState.Snapshot read)
+    {
+        if (SameOperation(read, OperationState))
+            return false;
+        OperationState = read;
+        return true;
+    }
+
+    /// <summary>Tells <see cref="OperationStateChanged"/>; a handler's failure is logged, never thrown into a drain or
+    /// a step's end.</summary>
+    private void RaiseOperationStateChanged()
+    {
+        try
+        {
+            OperationStateChanged?.Invoke();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("RepoTabSession.OperationStateChanged", error);
+        }
+    }
+
+    /// <summary>The status handed out lists <paramref name="path"/> (a staged, unstaged, untracked or conflicted
+    /// change). UI thread.</summary>
+    internal bool HasLocalChange(string path) => EntryOf(path) is not null;
+
+    /// <summary>The status handed out stages <paramref name="path"/>'s deletion (a staged deletion, a staged rename's
+    /// old path): git cannot stash it alone (it saves the stash, then fails), so it has no Stash Changes item
+    /// (RepoMenus.wipExtras at 52c12c9). UI thread.</summary>
+    internal bool IsDeletedInIndex(string path) => EntryOf(path) is { Index: StatusEntryChange.Deleted };
+
+    /// <summary>Tells <see cref="HistoryChanged"/>; a handler's failure is logged, never thrown into a write's end or a
+    /// drain.</summary>
+    private void RaiseHistoryChanged()
+    {
+        try
+        {
+            HistoryChanged?.Invoke();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("RepoTabSession.HistoryChanged", error);
+        }
+    }
+}

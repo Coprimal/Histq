@@ -2,6 +2,7 @@ using System.Reflection;
 #if HISTQ_QA
 using Histq.App.Graph;
 #endif
+using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Shell.Tabs;
 using Histq.App.Theme;
@@ -100,6 +101,10 @@ public sealed partial class MainWindow : Window
 
     private WorkspaceDocument? _workspace;
 
+    /// <summary>The close was asked about already (<see cref="CloseConfirmed"/>): AppWindow.Closing lets it
+    /// through.</summary>
+    private bool _closeConfirmed;
+
 #if HISTQ_QA
     private GraphCanvas? _qaGraph;
 
@@ -187,6 +192,35 @@ public sealed partial class MainWindow : Window
             RestoreFrame(saved);
         _frame = new RectInt32(AppWindow.Position.X, AppWindow.Position.Y, AppWindow.Size.Width, AppWindow.Size.Height);
         AppWindow.Changed += OnAppWindowChanged;
+        AppWindow.Closing += OnAppWindowClosing;
+    }
+
+    /// <summary>Closes the window now: its close was asked about already (<see cref="WindowManager.TryCloseWindowAsync"/>,
+    /// File › Exit, Close Workspace), so AppWindow.Closing does not ask again.</summary>
+    internal void CloseConfirmed()
+    {
+        _closeConfirmed = true;
+        try
+        {
+            Close();
+        }
+        catch
+        {
+            // The window stays open: its next close asks again.
+            _closeConfirmed = false;
+            throw;
+        }
+    }
+
+    /// <summary>The title-bar close, Alt+F4 or the taskbar's Close: with unsaved editor text in a tab it is cancelled and
+    /// asks first (<see cref="WindowManager.TryCloseWindowAsync"/>, which closes the window once none cancels); else it
+    /// closes at once, as before.</summary>
+    private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (_closeConfirmed || !Manager.AsksBeforeClosing(this))
+            return;
+        args.Cancel = true;
+        _ = Manager.TryCloseWindowAsync(this);
     }
 
     /// <summary>
@@ -250,8 +284,27 @@ public sealed partial class MainWindow : Window
     /// <summary>Shows a warning toast at the window's bottom right (a refused tab move, a session not saved).</summary>
     internal void ShowToast(string title, string? detail) => Toasts.Show(title, detail);
 
+    /// <summary>Shows a success toast titled <paramref name="title"/> (<c>Undo Commit "Fix login"</c>), no detail.</summary>
+    internal void ShowSuccess(string title) => Toasts.ShowSuccess(title);
+
     /// <summary>The recent repos changed (saved after an open): its Welcome page lists them again.</summary>
     internal void ShowRecentRepos() => ContentHost.ShowRecentRepos();
+
+    /// <summary>The selected tab's mounted repo session (<see cref="TabContentHost.SelectedSession"/>); null for a
+    /// tab without one. UI thread.</summary>
+    internal RepoTabSession? SelectedSession => ContentHost.SelectedSession;
+
+    /// <summary>Tab <paramref name="id"/>'s mounted repo session (<see cref="TabContentHost.SessionOf"/>). UI
+    /// thread.</summary>
+    internal RepoTabSession? SessionOf(Guid id) => ContentHost.SessionOf(id);
+
+    /// <summary><see cref="SelectedSession"/> changed (<see cref="TabContentHost.SelectedSessionChanged"/>). UI
+    /// thread.</summary>
+    internal event Action<RepoTabSession?>? SelectedSessionChanged
+    {
+        add => ContentHost.SelectedSessionChanged += value;
+        remove => ContentHost.SelectedSessionChanged -= value;
+    }
 
     /// <summary>
     /// The window as the session saves it: its own native "group" <paramref name="order"/> (front first; Windows has no

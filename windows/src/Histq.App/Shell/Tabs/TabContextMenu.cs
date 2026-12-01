@@ -112,11 +112,18 @@ internal static class TabContextMenu
         menu.Items.Add(actions.Item("Close Tab", () => strip.CloseTab(id)));
         if (targets.Count > 1)
             menu.Items.Add(actions.Item("Close Tabs", () => CloseAll(window, targets)));
-        menu.Items.Add(actions.Item("Close Other Tabs", () => window.Apply(m => m.CloseOtherTabs(id)),
+        menu.Items.Add(actions.Item("Close Other Tabs",
+            () => _ = window.Manager.TryCloseTabsAsync(window, OthersOf(window.Tabs, id), m =>
+            {
+                // The tab kept may have closed while a prompt was up: then nothing closes.
+                if (m.Tabs.Any(tab => tab.Id == id))
+                    m.CloseOtherTabs(id);
+            }),
             enabled: normalCount - (tab.Archived ? 0 : 1) > 0));
         // The vertical tabs' menu says Below (TabMenu.entries(vertical:), TabStrip.swift:849).
         menu.Items.Add(actions.Item(strip.Vertical ? "Close Tabs Below" : "Close Tabs to the Right",
-            () => window.Apply(m => m.CloseTabsAfter(id)), enabled: !tab.Archived && index < normalCount - 1));
+            () => _ = window.Manager.TryCloseTabsAsync(window, AfterOf(window.Tabs, id), m => m.CloseTabsAfter(id)),
+            enabled: !tab.Archived && index < normalCount - 1));
         menu.Items.Add(new MenuFlyoutSeparator());
         foreach (MenuFlyoutItemBase entry in GroupEntries(actions, strip, window, model, targets))
             menu.Items.Add(entry);
@@ -141,7 +148,8 @@ internal static class TabContextMenu
             toolTip: tab.Archived ? "Unarchive the tab to pin it." : isRepo ? null : "A new tab has no repository to pin."));
         menu.Items.Add(tab.Archived
             ? actions.Item("Unarchive Tab", () => window.Apply(m => m.UnarchiveTab(id)))
-            : actions.Item("Archive This Tab", () => window.Apply(m => m.ArchiveTab(id)), enabled: isRepo,
+            : actions.Item("Archive This Tab",
+                () => _ = window.Manager.TryCloseTabsAsync(window, [id], m => m.ArchiveTab(id)), enabled: isRepo,
                 toolTip: isRepo ? null : "A new tab has no repository to archive."));
         menu.Items.Add(MoveToWindow(actions, window, tab));
         return menu;
@@ -168,7 +176,8 @@ internal static class TabContextMenu
         foreach (MainWindow destination in destinations)
         {
             string? refusal = window.Manager.MoveRefusal(id, window, destination);
-            submenu.Items.Add(actions.Item(destination.MoveTitle, () => window.Manager.MoveTab(id, window, destination),
+            submenu.Items.Add(actions.Item(destination.MoveTitle,
+                () => _ = window.Manager.TryMoveTabAsync(id, window, destination),
                 enabled: refusal is null, toolTip: refusal is null ? null : DisplayText.Sanitize(refusal)));
         }
 
@@ -303,14 +312,20 @@ internal static class TabContextMenu
             strip.ShowGroupFlyoutWhenPlaced(id);
     }
 
-    /// <summary>Closes <paramref name="ids"/>; the window closes when no tab is left.</summary>
-    private static void CloseAll(MainWindow window, IReadOnlySet<Guid> ids)
-    {
-        bool keep = true;
-        window.Apply(model => keep = model.CloseTabs(ids));
-        if (!keep)
-            window.Close();
-    }
+    /// <summary>Closes <paramref name="ids"/>, asking first about unsaved editor text; the window closes when no tab
+    /// is left.</summary>
+    private static void CloseAll(MainWindow window, IReadOnlySet<Guid> ids) =>
+        _ = window.Manager.CloseTabsAsync(window, ids, model => model.CloseTabs(ids));
+
+    /// <summary>The tabs Close Other Tabs closes (<see cref="WindowTabs.CloseOtherTabs"/>): all but
+    /// <paramref name="id"/> and the popped-out archived tab.</summary>
+    private static List<Guid> OthersOf(WindowTabs model, Guid id) =>
+        [.. model.Tabs.Where(tab => tab.Id != id && tab.Id != model.ArchivedOut?.Id).Select(tab => tab.Id)];
+
+    /// <summary>The tabs Close Tabs to the Right closes (<see cref="WindowTabs.CloseTabsAfter"/>): the tabs after
+    /// <paramref name="id"/> but the popped-out archived tab; none when <paramref name="id"/> is gone.</summary>
+    private static List<Guid> AfterOf(WindowTabs model, Guid id) =>
+        [.. model.Tabs.SkipWhile(tab => tab.Id != id).Skip(1).Where(tab => !tab.Archived).Select(tab => tab.Id)];
 
     /// <summary>Copy Path: the tab's folder as stored (as the footer shows it); a busy clipboard shows a toast.</summary>
     private static void CopyPath(MainWindow window, string path)

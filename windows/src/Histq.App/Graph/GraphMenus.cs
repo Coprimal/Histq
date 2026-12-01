@@ -1,15 +1,27 @@
 // The graph rows' read-only menus (ported from RepoMenus in App/Graph/GraphMenus.swift at 6fa6d40): a commit's Copy
-// submenu (SHA, Short SHA, Message: the subject, a blank line and the body), its author's Set Author Emoji… and Remove
-// Author Emoji, then a submenu per ref at the commit ("Branch main", "Remote Branch origin/main", "Tag v1.0") with that
-// ref's menu (RefMenus: hide, solo, pin, copy its name); a stash's Copy SHA. Checkout, reset, cherry-pick, patches and
-// the other operations come with their milestones; Copy › Link on <remote> with the hosting integrations (M8). A badge
-// has no menu of its own yet: its ref's menu is the commit menu's submenu. The compares (App/Graph/GraphMenus.swift at
+// submenu (SHA, Short SHA, Message: the subject, a blank line and the body), its author's Filter by This Author
+// (checked while the graph is filtered by them; picked again, every author shows), Set Author Emoji… and Remove Author
+// Emoji, then a submenu per ref at the commit ("Branch main", "Remote Branch origin/main", "Tag v1.0") with that
+// ref's menu (RefMenus: checkout, merge, rebase, rename, delete, hide, solo, pin, copy its name); a stash's Copy SHA.
+// The commit menu starts with "Checkout <branch>" for each local branch at the commit (off for the checked-out one)
+// and "Checkout This Commit (Detached)…" (off while HEAD is detached there), and has "Create Here" (Branch…, Tag…) and "Reset <branch> to
+// Here" (Soft…, Mixed…, Hard…) after the compares, with "Cherry-pick Commit" (off on HEAD's commit) and "Revert Commit"
+// between them ("Cherry-pick Merge…" and "Revert Merge…" on a merge, which ask for its mainline parent: the Mac always
+// takes parent 1) (RepoMenus.commit, GraphMenus.swift 340-366 at 52c12c9; each through CheckoutFlow or a form of
+// OperationDialogs, then the session's write). Patches and the other operations come with their milestones; Copy ›
+// Link on <remote> with the hosting integrations (M8). A right click on a badge opens its ref's menu instead
+// (RefMenus.Badge, the repo layout picks it). The compares (App/Graph/GraphMenus.swift at
 // fa39b0c): "Compare" on a row of a two-row selection comparePair accepts (the WIP row's menu too), "Compare with
 // Working Tree" on a commit, "Compare with Current Branch" in the submenu of a branch other than the checked-out one.
 // Every compare is between full object ids (a branch at the commit the refs gave it), labelled with the names. The WIP
-// row's menu ends with "Discard All Changes…" (RepoMenus.wip at fa39b0c; stash, patches and AI come later), which the
-// repo layout confirms and runs through its session.
+// row's menu has "Stash All Changes" and ends with "Discard All Changes…" (RepoMenus.wip at 52c12c9; patches and AI come
+// later), which the repo layout confirms and runs through its session. A stash row's menu, in the graph and the
+// sidebar's Stashes card (RepoMenus.stash at 52c12c9): Apply Stash, Pop Stash, Drop Stash… (confirmed), Copy SHA, each
+// on that row's stash by its hash; a stash file's Apply This File (RepoMenus.stashFile at 52c12c9). A reflog row's menu
+// (RepoMenus.reflog at 52c12c9): Checkout This Commit (Detached)… (confirmed), Create Branch Here…, Copy SHA.
 using Histq.App.Repo;
+using Histq.App.Shell;
+using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
 using Histq.App.Sidebar;
 using Histq.Core;
@@ -28,17 +40,45 @@ internal static class GraphMenus
         Action<CompareTarget> compare, Action? discardAll = null) => item.Kind switch
     {
         GraphItemKind.Commit => RefMenus.Build(actions => Commit(item.Id, data, host, actions, selection, compare)),
-        GraphItemKind.Stash => RefMenus.Build(actions => [actions.Item("Copy SHA", () => host.Copy(item.Id, "SHA"))]),
-        GraphItemKind.Wip => RefMenus.Build(actions => Wip(item, data, selection, compare, discardAll, actions)),
+        GraphItemKind.Stash => RefMenus.Build(actions => StashRow(item.Id, data.Snapshot.Stashes, host, actions)),
+        GraphItemKind.Wip => RefMenus.Build(actions => Wip(item, data, selection, compare, discardAll, host, actions)),
         _ => null,
     };
 
-    /// <summary>The WIP row's menu: Compare (a two-row selection), then Discard All Changes….</summary>
+    /// <summary>"File History" and "Blame" of a tracked file at <paramref name="revision"/> (null: HEAD's history, the
+    /// working tree's blame), opened in the graph's place with its placeholder at once (fileTools in
+    /// App/Graph/GraphMenus.swift at 52c12c9): disabled until the session has its first rows, or for a path that is not
+    /// safe. <paramref name="blame"/> false leaves Blame out (a deleted file has no lines to blame).</summary>
+    public static List<MenuFlyoutItemBase> FileTools(
+        string path, string? revision, bool blame, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        RepoTabSession session = host.Session;
+        bool enabled = session.HasRows && RepoPath.IsSafe(path);
+        List<MenuFlyoutItemBase> items =
+        [
+            actions.Item("File History", () => session.SelectTool(new RepoTool.History(path, revision, Follow: false)),
+                enabled: enabled),
+        ];
+        if (blame)
+            items.Add(actions.Item("Blame", () => session.SelectTool(new RepoTool.Blame(path, revision)), enabled: enabled));
+        return items;
+    }
+
+    /// <summary>What a disabled stash item says while <see cref="RepoTabSession.StashesStale"/>.</summary>
+    internal const string StashesStaleReason = "Reading the stashes again…";
+
+    /// <summary>The WIP row's menu: Compare (a two-row selection), Stash All Changes (titled "Stash", as the command
+    /// bar's), then Discard All Changes….</summary>
     private static List<MenuFlyoutItemBase> Wip(
         GraphItem item, GraphData data, IReadOnlyList<GraphItem> selection, Action<CompareTarget> compare,
-        Action? discardAll, TabContextMenu.MenuActions actions)
+        Action? discardAll, IRepoMenuHost host, TabContextMenu.MenuActions actions)
     {
         List<MenuFlyoutItemBase> items = CompareSelection(item, data, selection, compare, actions);
+        RepoTabSession session = host.Session;
+        bool stale = session.StashesStale;
+        items.Add(new MenuFlyoutSeparator());
+        items.Add(actions.Item("Stash All Changes", () => _ = session.StashAllAsync(),
+            enabled: !stale && !session.IsBusy(new WriteKey(WriteAction.Stash)), toolTip: stale ? StashesStaleReason : null));
         if (discardAll is not null)
         {
             items.Add(new MenuFlyoutSeparator());
@@ -46,6 +86,126 @@ internal static class GraphMenus
         }
 
         return items;
+    }
+
+    /// <summary>
+    /// A stash row's menu (RepoMenus.stash at 52c12c9), in the graph and the sidebar: Apply Stash, Pop Stash, Drop
+    /// Stash… (asks first), Copy SHA, each acting on the stash of commit <paramref name="hash"/> (git's
+    /// <c>stash@{n}</c> is looked up in the lane, so a stash list that moved on never hits another stash). Its selector
+    /// from <paramref name="stashes"/> (the data the menu opened on) titles the operations ("Apply stash@{1}"; "stash"
+    /// when it is not listed). The writes are off while <see cref="RepoTabSession.StashesStale"/>.
+    /// </summary>
+    public static List<MenuFlyoutItemBase> StashRow(
+        string hash, IReadOnlyList<Stash> stashes, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        RepoTabSession session = host.Session;
+        Stash? stash = stashes.FirstOrDefault(each => string.Equals(each.Hash, hash, StringComparison.Ordinal));
+        string? selector = stash?.Selector;
+        bool enabled = !session.StashesStale;
+        string? reason = enabled ? null : StashesStaleReason;
+        return
+        [
+            actions.Item("Apply Stash", () => _ = session.ApplyStashAsync(hash, selector), enabled, reason),
+            actions.Item("Pop Stash", () => _ = session.PopStashAsync(hash, selector), enabled, reason),
+            new MenuFlyoutSeparator(),
+            actions.Item("Drop Stash…", () => _ = ConfirmDropAsync(host, hash, stash), enabled, reason),
+            new MenuFlyoutSeparator(),
+            actions.Item("Copy SHA", () => host.Copy(hash, "SHA")),
+        ];
+    }
+
+    /// <summary>
+    /// A reflog row's menu (RepoMenus.reflog, GraphMenus.swift 1135-1146 at 52c12c9): its commit <paramref name="hash"/>,
+    /// which may be in no branch any more, checked out detached (confirmed first, through
+    /// <see cref="CheckoutFlow.StartDetached"/>, with the commit's subject when <paramref name="data"/> has its row; off
+    /// when HEAD is detached there already), Create Branch Here… (the Create Branch form, then the branch), Copy SHA.
+    /// </summary>
+    public static List<MenuFlyoutItemBase> Reflog(
+        string hash, GraphData? data, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        RepoSnapshot? snapshot = data?.Snapshot;
+        string? subject = snapshot is not null && snapshot.CommitIndex.TryGetValue(hash, out int index)
+            && index < snapshot.Commits.Count
+                ? snapshot.Commits[index].Subject
+                : null;
+        Refs? refs = data?.Refs ?? host.Refs;
+        bool detachedHere = refs?.Head is Head.Detached { Commit: { } at } && at == hash;
+        string shortHash = hash[..Math.Min(7, hash.Length)];
+        return
+        [
+            actions.Item("Checkout This Commit (Detached)…", () => CheckoutFlow.StartDetached(host, hash, subject),
+                enabled: !detachedHere),
+            actions.Item("Create Branch Here…", () => _ = CreateBranchAsync(host, hash, shortHash)),
+            new MenuFlyoutSeparator(),
+            actions.Item("Copy SHA", () => host.Copy(hash, "SHA")),
+        ];
+    }
+
+    /// <summary>Drop Stash…: "Drop stash@{1} (On main: tweaks)?" ("this stash" when it is not listed), then the drop
+    /// through the session (RepoMenus.stash at 52c12c9).</summary>
+    private static async Task ConfirmDropAsync(IRepoMenuHost host, string hash, Stash? stash)
+    {
+        try
+        {
+            string name = stash is null ? "this stash" : $"{stash.Selector} ({DisplayText.Sanitize(stash.Message)})";
+            if (host.XamlRoot is not { } root
+                || !await ConfirmDialog.AskAsync(root, $"Drop {name}?", "Its changes are lost. This cannot be undone.",
+                    "Drop Stash"))
+            {
+                return;
+            }
+
+            await host.Session.DropStashAsync(hash, stash?.Selector);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Drop Stash (not run)", error);
+        }
+    }
+
+    /// <summary>
+    /// A stash file's menu entries (RepoMenus.stashFile at 52c12c9): "Apply This File" (asks first when the file has
+    /// local changes: "Its unstaged changes are lost."), then its File History and Blame at the stash. Its untracked
+    /// files (from the stash's untracked-files commit) and a submodule have no history or blame; a file the stash did
+    /// not change (a full tree's listing) has only those.
+    /// </summary>
+    public static List<MenuFlyoutItemBase> StashFile(
+        FileChange file, string hash, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        if (file.Kind == FileChangeKind.Unchanged)
+            return FileTools(file.Path, hash, blame: true, host, actions);
+        // Off while the status handed out may be older than a stash write: it decides whether to ask first.
+        bool stale = host.Session.StashesStale;
+        MenuFlyoutItem apply = actions.Item("Apply This File", () => _ = ApplyStashFileAsync(host, hash, file),
+            enabled: !stale && RepoPath.IsSafe(file.Path), toolTip: stale ? StashesStaleReason : null);
+        if (file.Kind == FileChangeKind.Untracked || file.IsSubmodule)
+            return [apply];
+        List<MenuFlyoutItemBase> items = [apply, new MenuFlyoutSeparator()];
+        items.AddRange(FileTools(file.Path, hash, blame: file.Kind != FileChangeKind.Deleted, host, actions));
+        return items;
+    }
+
+    /// <summary>Apply This File: asks when the status handed out lists the file, then writes it from the stash.</summary>
+    private static async Task ApplyStashFileAsync(IRepoMenuHost host, string hash, FileChange file)
+    {
+        try
+        {
+            RepoTabSession session = host.Session;
+            if (session.HasLocalChange(file.Path)
+                && (host.XamlRoot is not { } root
+                    || !await ConfirmDialog.AskAsync(root,
+                        $"Replace {DisplayText.Sanitize(file.Name)} with its version from the stash?",
+                        "Its unstaged changes are lost.", "Apply File")))
+            {
+                return;
+            }
+
+            await session.ApplyStashFileAsync(hash, file);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Apply This File (not run)", error);
+        }
     }
 
     /// <summary>
@@ -131,6 +291,21 @@ internal static class GraphMenus
             ? snapshot.Commits[index]
             : null;
         string shortHash = hash[..Math.Min(7, hash.Length)];
+        // A first page may come without refs: the last ones read.
+        Refs? headRefs = data.Refs ?? host.Refs;
+        string? currentBranch = headRefs?.Head is Head.Branch checkedOut ? checkedOut.Name : null;
+        var items = new List<MenuFlyoutItemBase>();
+        foreach (LocalBranch branch in headRefs?.LocalBranches.Where(branch => branch.Commit == hash) ?? [])
+        {
+            string refName = branch.RefName;
+            items.Add(actions.Item($"Checkout {DisplayText.Sanitize(branch.Name)}", () => CheckoutFlow.Start(host, refName),
+                enabled: !string.Equals(branch.Name, currentBranch, StringComparison.Ordinal)));
+        }
+
+        bool detachedHere = headRefs?.Head is Head.Detached { Commit: { } at } && at == hash;
+        items.Add(actions.Item("Checkout This Commit (Detached)…",
+            () => CheckoutFlow.StartDetached(host, hash, commit?.Subject), enabled: !detachedHere));
+        items.Add(new MenuFlyoutSeparator());
         var copy = new MenuFlyoutSubItem { Text = "Copy" };
         copy.Items.Add(actions.Item("SHA", () => host.Copy(hash, "SHA")));
         copy.Items.Add(actions.Item("Short SHA", () => host.Copy(shortHash, "Short SHA")));
@@ -139,12 +314,42 @@ internal static class GraphMenus
             if (commit is not null)
                 host.Copy(commit.Body.Length == 0 ? commit.Subject : commit.Subject + "\n\n" + commit.Body, "Message");
         }, enabled: commit is not null));
-        var items = new List<MenuFlyoutItemBase> { copy, new MenuFlyoutSeparator() };
+        items.Add(copy);
+        items.Add(new MenuFlyoutSeparator());
         items.AddRange(CompareSelection(new GraphItem(GraphItemKind.Commit, hash), data, selection, compare, actions));
         items.Add(actions.Item("Compare with Working Tree", () => compare(CompareTarget.Of(hash, null))));
         items.Add(new MenuFlyoutSeparator());
+        var create = new MenuFlyoutSubItem { Text = "Create Here" };
+        create.Items.Add(actions.Item("Branch…", () => _ = CreateBranchAsync(host, hash, shortHash)));
+        create.Items.Add(actions.Item("Tag…", () => _ = CreateTagAsync(host, hash, shortHash)));
+        items.Add(create);
+        items.Add(new MenuFlyoutSeparator());
+        // Cherry-pick (not of HEAD's commit) and Revert (RepoMenus.commit at 52c12c9); a merge asks for its mainline.
+        bool merge = commit is { Parents.Count: > 1 };
+        bool isHead = headRefs?.Head?.Commit == hash;
+        IReadOnlyList<string> parents = commit?.Parents ?? [];
+        items.Add(actions.Item(merge ? "Cherry-pick Merge…" : "Cherry-pick Commit",
+            () => _ = PickOrRevertAsync(host, hash, shortHash, parents, snapshot, revert: false), enabled: !isHead));
+        items.Add(actions.Item(merge ? "Revert Merge…" : "Revert Commit",
+            () => _ = PickOrRevertAsync(host, hash, shortHash, parents, snapshot, revert: true)));
+        var reset = new MenuFlyoutSubItem { Text = $"Reset {DisplayText.Sanitize(currentBranch ?? "HEAD")} to Here" };
+        foreach (GitOperations.ResetMode mode in
+                 new[] { GitOperations.ResetMode.Soft, GitOperations.ResetMode.Mixed, GitOperations.ResetMode.Hard })
+        {
+            reset.Items.Add(actions.Item(mode + "…", () => _ = ResetAsync(host, hash, shortHash, currentBranch, mode)));
+        }
 
-        // The author's emoji (AvatarStore.canSetEmoji: an email, not a provider's no-reply address, not a bot).
+        items.Add(reset);
+        items.Add(new MenuFlyoutSeparator());
+
+        // Filter by This Author (RepoMenus.authorFilter at 52c12c9), then the author's emoji (AvatarStore.canSetEmoji: an
+        // email, not a provider's no-reply address, not a bot).
+        if (commit is not null)
+        {
+            items.Add(actions.Toggle("Filter by This Author", host.IsFilteredByAuthor(commit.AuthorEmail, commit.AuthorName),
+                () => host.FilterByAuthor(commit.AuthorEmail, commit.AuthorName)));
+        }
+
         if (commit is not null && AvatarRenderer.AllowsEmoji(AvatarRenderer.Identity(commit.AuthorEmail, commit.AuthorName)))
         {
             items.Add(actions.Item("Set Author Emoji…", () => host.AskAuthorEmoji(commit.AuthorEmail, commit.AuthorName)));
@@ -179,9 +384,90 @@ internal static class GraphMenus
         return items;
     }
 
+    /// <summary>Create Here › Branch…: the Create Branch form for commit <paramref name="hash"/> (shown as
+    /// <paramref name="label"/>), then the branch (checked out when the form says so).</summary>
+    private static async Task CreateBranchAsync(IRepoMenuHost host, string hash, string label)
+    {
+        try
+        {
+            if (host.XamlRoot is { } root && await OperationDialogs.CreateBranchAsync(root, label) is { } form)
+                await host.Session.CreateBranchAsync(form.Name, hash, form.Checkout);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Create Branch (not run)", error);
+        }
+    }
+
+    /// <summary>Create Here › Tag…: the Create Tag form for commit <paramref name="hash"/>, then the tag (annotated when
+    /// it has a message).</summary>
+    private static async Task CreateTagAsync(IRepoMenuHost host, string hash, string label)
+    {
+        try
+        {
+            if (host.XamlRoot is { } root && await OperationDialogs.CreateTagAsync(root, label) is { } form)
+                await host.Session.CreateTagAsync(form.Name, hash, form.Message);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Create Tag (not run)", error);
+        }
+    }
+
+    /// <summary>Cherry-pick or Revert (<paramref name="revert"/>) of commit <paramref name="hash"/> (shown as
+    /// <paramref name="label"/>): a merge (more than one of <paramref name="parents"/>) first asks for its mainline
+    /// parent (<see cref="OperationDialogs.MainlineAsync"/>, each parent's subject from <paramref name="snapshot"/>
+    /// when it is loaded); then the write through the session.</summary>
+    private static async Task PickOrRevertAsync(
+        IRepoMenuHost host, string hash, string label, IReadOnlyList<string> parents, RepoSnapshot snapshot, bool revert)
+    {
+        try
+        {
+            int? mainline = null;
+            if (parents.Count > 1)
+            {
+                var listed = parents.Select(parent =>
+                    (parent, snapshot.CommitIndex.TryGetValue(parent, out int at) && at < snapshot.Commits.Count
+                        && string.Equals(snapshot.Commits[at].Hash, parent, StringComparison.Ordinal)
+                            ? snapshot.Commits[at].Subject
+                            : (string?)null)).ToList();
+                if (host.XamlRoot is not { } root
+                    || await OperationDialogs.MainlineAsync(root, revert, label, listed) is not { } parent)
+                {
+                    return;
+                }
+
+                mainline = parent;
+            }
+
+            await (revert ? host.Session.RevertAsync(hash, mainline) : host.Session.CherryPickAsync(hash, mainline));
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered(revert ? "Revert (not run)" : "Cherry-pick (not run)", error);
+        }
+    }
+
+    /// <summary>Reset &lt;branch&gt; to Here › Soft…, Mixed… or Hard…: the reset form (<paramref name="mode"/> picked
+    /// first), then the reset of the checked-out branch (<paramref name="branch"/>; null: a detached HEAD) to
+    /// <paramref name="hash"/>.</summary>
+    private static async Task ResetAsync(
+        IRepoMenuHost host, string hash, string label, string? branch, GitOperations.ResetMode mode)
+    {
+        try
+        {
+            if (host.XamlRoot is { } root && await OperationDialogs.ResetAsync(root, label, branch, mode) is { } chosen)
+                await host.Session.ResetAsync(hash, chosen, label, branch);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Reset (not run)", error);
+        }
+    }
+
     /// <summary>The checked-out branch <paramref name="current"/> (at its tip) against branch <paramref name="name"/>
     /// at <paramref name="hash"/>; null without a checked-out branch with a commit.</summary>
-    private static CompareTarget? WithCurrent(LocalBranch? current, string name, string hash) =>
+    internal static CompareTarget? WithCurrent(LocalBranch? current, string name, string hash) =>
         current is { Commit: { } tip } && GitOperations.IsObjectID(tip) && GitOperations.IsObjectID(hash)
             ? new CompareTarget(tip, current.Name, hash, name)
             : null;

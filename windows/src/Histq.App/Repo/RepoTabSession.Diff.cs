@@ -111,9 +111,22 @@ internal sealed partial class RepoTabSession
     internal string WorktreeRoot => _directories?.Worktree ?? _path;
 
     /// <summary>Records <paramref name="target"/> as the open file (null: none) and tells <see cref="FileSelected"/>,
-    /// whose handler shows its diff's placeholder in the same call. UI thread.</summary>
+    /// whose handler shows its diff's placeholder in the same call. Leaving the editor's unsaved text asks first: the
+    /// switch then waits for Save or Don't Save and is dropped by Cancel (<see cref="LeaveKept"/>). UI thread.</summary>
     internal void SelectFile(FileTarget? target)
     {
+        // The editor belongs to its path in the working tree: any other file (or none) drops it.
+        if (Editor is not null && (target is null || !IsEditedFile(target)))
+        {
+            if (LeaveAsks)
+            {
+                LeaveThen(() => SelectFile(target));
+                return;
+            }
+
+            DropEditor();
+        }
+
         OpenFile = target;
         FileSelected?.Invoke(target);
     }

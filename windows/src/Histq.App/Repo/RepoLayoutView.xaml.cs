@@ -1,6 +1,7 @@
 using Histq.App.Detail;
 using Histq.App.Diff;
 using Histq.App.Graph;
+using Histq.App.History;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
 using Histq.App.Sidebar;
@@ -32,7 +33,7 @@ namespace Histq.App.Repo;
 /// It holds the graph's view of the repo (<see cref="RepoViewState"/>: hidden, soloed and pinned branches, hide stale),
 /// as on the Mac: a workspace window's from its workspace, else the folder's own file (read by the session before the
 /// first rows). The ref and commit menus (<see cref="IRepoMenuHost"/>: the sidebar's rows, the graph's rows) change it
-/// in the click's frame: the sidebar and the graph's "N hidden · Show All" chip follow at once (<see
+/// in the click's frame: the sidebar and the graph footer's "N hidden · Show All" chip follow at once (<see
 /// cref="LogFilter.For"/> on this thread), the session reads the log again through it, and it is saved
 /// (<see cref="WindowManager.SaveRepoView"/>).
 /// </para> Made by <see cref="TabContentHost"/> in the same call as the tab's selection, so its cards and
@@ -88,11 +89,25 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     private WorktreeChangesPanel? _worktreeDetail;
     private WipPanel? _wipDetail;
 
+    /// <summary>The operation banner over panel 2 (row 0 of column 2): above the graph, a diff or a tool alike.</summary>
+    private readonly OperationBanner _banner;
+
     /// <summary>The graph's card (the graph and its search bar), collapsed while a diff shows in its place.</summary>
     private readonly Border _graphCard;
 
     /// <summary>The open file's diff; null until the first file is opened.</summary>
     private DiffView? _diff;
+
+    /// <summary>The open tool's card in the graph's place (under an open diff); null until the first tool opens.</summary>
+    private Border? _toolCard;
+
+    /// <summary>The tool <see cref="_toolCard"/> holds a view for; null while no tool is open.</summary>
+    private RepoTool? _hostedTool;
+
+    /// <summary>The app, not the user, is selecting in the graph: the selection keeps the tool open. A tool's row
+    /// selecting its commit (RepoSession.selectKeepingTool, opensHistoryEntry), or new data (<see cref="OnLoaded"/>).
+    /// </summary>
+    private bool _keepsTool;
 
     /// <summary>The diff is being closed by Back or Esc: the graph takes the focus back (a sidebar ref or a parent link
     /// keeps it where it went).</summary>
@@ -126,9 +141,6 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     private bool _closed;
 
-    /// <summary>The search bar's last laid-out height: a reopened bar may not report its size again.</summary>
-    private double _searchHeight;
-
     /// <summary>Whether the layout was shown when its visibility last changed.</summary>
     private bool _isShown = true;
 
@@ -149,16 +161,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         (_graph, graphHost, _graphCard) = SwapInGraphView();
         _search = new GraphSearchBar(_graph);
         graphHost.Children.Add(_search);
-        // The hidden-branches chip sits above the open search bar, at the graph's bottom-right corner.
-        _search.SizeChanged += (_, e) =>
-        {
-            if (e.NewSize.Height == e.PreviousSize.Height)
-                return;
-            if (e.NewSize.Height > 0)
-                _searchHeight = e.NewSize.Height;
-            PlaceVisibilityChip();
-        };
-        _search.RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => PlaceVisibilityChip());
+        // The search bar floats over the graph's rows, right above the graph's footer while it shows.
+        _graph.FooterChanged += () => _search.Margin = new Thickness(0, 0, 0, _graph.FooterHeight);
         _dates = new GraphDateFormatter(_window.Manager.GraphLook.DateFormat);
         _detailCard = DetailPanel.Children.OfType<Border>().First();
         _graph.SelectionChanged += OnSelectionChanged;
@@ -167,6 +171,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _sidebar.RowInvoked += OnSidebarRowInvoked;
         _sidebar.SetHost(this);
         _graph.RowMenuRequested += OnGraphRowMenuRequested;
+        _graph.BadgeActivated += OnGraphBadgeActivated;
         _graph.ShowAllRequested += () => ((IRepoMenuHost)this).ShowAll();
 
         // Ctrl+F: the graph search of the shown tab (a kept tab's layout is Collapsed and leaves it to the others).
@@ -217,12 +222,33 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _detail.HeadMessageEdited += hash => _editedHead = hash;
         _session.ViewLoaded += OnViewLoaded;
         _session.FileSelected += OnFileSelected;
+        _session.ToolChanged += OnToolChanged;
         _session.Loaded += OnLoaded;
         _session.Failed += OnFailed;
         _session.WriteFailed += OnWriteFailed;
+        _session.OperationSucceeded += OnOperationSucceeded;
+        _session.LeaveKept += OnLeaveKept;
+        _session.AskLeave = AskLeaveAsync;
+        // Before Attach: it shows the operation handed out with the first data.
+        _banner = new OperationBanner(_session, FocusPanel2);
+        Grid.SetColumn(_banner, 2);
+        PanelsGrid.Children.Add(_banner);
+        _graph.HeadReach = () => _session.Reach;
         _session.Attach(DispatcherQueue.GetForCurrentThread());
         _session.Start();
         RegisterPropertyChangedCallback(VisibilityProperty, OnVisibilityChanged);
+    }
+
+    /// <summary>The keyboard focus goes to what panel 2 shows (the open diff's lines, the open tool's card, else the
+    /// graph): the operation banner collapses with the focus inside it.</summary>
+    private void FocusPanel2()
+    {
+        if (_diff is { Visibility: Visibility.Visible } diff)
+            diff.Lines.Focus(FocusState.Programmatic);
+        else if (_toolCard is { Visibility: Visibility.Visible } card)
+            card.Focus(FocusState.Programmatic);
+        else
+            _graph.Canvas.Focus(FocusState.Programmatic);
     }
 
     /// <summary>Unmounted: stops the load, the spinner's timer and the widths' updates, and releases the graph's canvas.
@@ -242,6 +268,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _worktreeDetail?.Release();
         _wipDetail?.Release();
         _diff?.Release();
+        ReleaseToolView();
         _graph.Release();
     }
 
@@ -264,14 +291,6 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     // Search and detail
 
-    /// <summary>Raises the graph's hidden-branches chip over the open search bar (its height), down to the corner when
-    /// it is closed. From the bar's size and visibility changes, never a layout pass.</summary>
-    private void PlaceVisibilityChip()
-    {
-        if (!_closed)
-            _graph.SetBottomInset(_search.IsOpen ? Math.Max(_search.ActualHeight, _searchHeight) : 0);
-    }
-
     /// <summary>Ctrl+F: the open diff's find in file while a diff shows (the graph's search stays closed behind it),
     /// else the graph's search.</summary>
     private void OnFindInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
@@ -285,14 +304,15 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             return;
         }
 
-        if (GraphFailure.Visibility == Visibility.Visible)
+        if (GraphFailure.Visibility == Visibility.Visible || IsToolOpen)
             return;
         _search.Open();
         args.Handled = true;
     }
 
-    /// <summary>Esc in the layout: closes the open diff's find bar, else the open diff (the graph shows again), else
-    /// the graph's open search bar.</summary>
+    /// <summary>Esc in the layout: closes the open diff's find bar, else the open diff (the tool or the graph shows
+    /// again), else the open tool (the graph shows again), else the graph's open search bar, else (in the graph's rows)
+    /// the focused line.</summary>
     private void OnLayoutKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (e.Key != VirtualKey.Escape)
@@ -305,9 +325,18 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
                 CloseDiff(focusGraph: true);
             e.Handled = true;
         }
+        else if (IsToolOpen)
+        {
+            _session.CloseTool();
+            e.Handled = true;
+        }
         else if (_search.IsOpen)
         {
             _search.Close();
+            e.Handled = true;
+        }
+        else if (HasFocusInside(_graph.Canvas) && _graph.ClearLineFocus())
+        {
             e.Handled = true;
         }
     }
@@ -330,10 +359,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     {
         if (_closed)
             return;
-        _detail.ShowOpenFile();
-        _compareDetail?.ShowOpenFile();
-        _multipleDetail?.ShowOpenFile();
-        _wipDetail?.ShowOpenFile();
+        ShowOpenFileRows();
         if (target is null)
         {
             bool focusGraph = _focusGraphOnClose;
@@ -344,6 +370,15 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             if (SetShown(open, false) is not false)
                 return;
             open.Cancel();
+            // An open tool shows again under the diff, else the graph.
+            if (_toolCard is { } tool && _hostedTool is not null)
+            {
+                SetShown(tool, true);
+                if (focusGraph)
+                    FocusToolNext();
+                return;
+            }
+
             SetShown(_graphCard, true);
             if (focusGraph)
                 _graph.Canvas.Focus(FocusState.Programmatic);
@@ -353,6 +388,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         DiffView diff = DiffPanel();
         diff.Open(target);
         SetShown(_graphCard, false);
+        if (_toolCard is { } toolCard)
+            SetShown(toolCard, false);
         SetShown(diff, true);
         if (_keepFocusOnOpen)
             return;
@@ -363,6 +400,30 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
                 diff.Lines.Focus(FocusState.Programmatic);
         });
     }
+
+    /// <summary>The detail panels' files cards draw the open file's row selected, or none.</summary>
+    private void ShowOpenFileRows()
+    {
+        _detail.ShowOpenFile();
+        _compareDetail?.ShowOpenFile();
+        _multipleDetail?.ShowOpenFile();
+        _wipDetail?.ShowOpenFile();
+    }
+
+    /// <summary>A way out of the edited file stayed (the leave prompt's Cancel): the clicked row gives the selection
+    /// back to the edited file's. The graph keeps the row a click moved to (its detail shows under the edited
+    /// file). A way out dropped while another one's prompt is up leaves that one's focus wish as it is.</summary>
+    private void OnLeaveKept()
+    {
+        if (!_session.LeavePending)
+            _focusGraphOnClose = false;
+        if (!_closed)
+            ShowOpenFileRows();
+    }
+
+    /// <summary>The leave prompt in this tab's window; Cancel once the tab is closed or out of a window.</summary>
+    private Task<LeaveAnswer> AskLeaveAsync(string fileName) =>
+        !_closed && XamlRoot is { } root ? LeaveDialog.AskAsync(root, fileName) : Task.FromResult(LeaveAnswer.Cancel);
 
     /// <summary>The keyboard focus is on <paramref name="element"/> or inside it (walked up the visual tree, never
     /// through FrameworkElement.Parent).</summary>
@@ -381,14 +442,17 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     }
 
     /// <summary>Back, Esc (<paramref name="focusGraph"/>: the graph takes the focus back), another selection: the
-    /// session's open file is cleared, which closes the diff.</summary>
+    /// session's open file is cleared, which closes the diff (once the leave prompt's Save or Don't Save goes on, when
+    /// the editor's text is unsaved).</summary>
     private void CloseDiff(bool focusGraph = false)
     {
         if (!IsDiffOpen)
             return;
-        _focusGraphOnClose = focusGraph;
+        // Taken (and cleared) by the close; a close that waits for the leave prompt keeps it until then, or until its
+        // Cancel (OnLeaveKept). With a prompt already up this close is dropped, so the pending way out's wish stays.
+        if (!_session.LeavePending)
+            _focusGraphOnClose = focusGraph;
         _session.SelectFile(null);
-        _focusGraphOnClose = false;
     }
 
     private DiffView DiffPanel()
@@ -405,9 +469,208 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
                 && string.Equals(selected.Id, target.Commit, StringComparison.Ordinal),
         };
         Grid.SetColumn(diff, 2);
+        Grid.SetRow(diff, 1);
         diff.CloseRequested += () => CloseDiff(focusGraph: true);
         PanelsGrid.Children.Add(diff);
         return _diff = diff;
+    }
+
+    // Tools
+
+    /// <summary>A tool (a file's history, its blame, the reflog) shows in the graph's place.</summary>
+    private bool IsToolOpen => _toolCard is { Visibility: Visibility.Visible };
+
+    /// <summary>
+    /// The session's tool opened, changed or closed (RepoLayoutView.swift's panel2 tool): opened, in this frame the
+    /// graph's card collapses (never released, as for the diff) and the tool's view shows with its placeholder, made
+    /// again only when another tool opens (a page or a batch leaves it to the view; a notice that collapses the focused
+    /// lines or rows hands the keyboard to the card, so Esc still closes the tool); closed, the graph shows again (an
+    /// open diff stays over it) and takes the focus back when it was inside the tool.
+    /// </summary>
+    private void OnToolChanged(RepoTool? tool)
+    {
+        if (_closed)
+            return;
+        if (tool is null)
+        {
+            if (_toolCard is not { } card || _hostedTool is null)
+                return;
+            bool focusGraph = HasFocusInside(card);
+            _hostedTool = null;
+            ReleaseToolView();
+            card.Child = null;
+            if (SetShown(card, false) is not false || IsDiffOpen)
+                return;
+            SetShown(_graphCard, true);
+            if (focusGraph)
+                _graph.Canvas.Focus(FocusState.Programmatic);
+            return;
+        }
+
+        Border host = ToolCard();
+        if (Equals(tool, _hostedTool))
+        {
+            // A notice in place of the focused lines or rows collapses them: the keyboard goes back to the card.
+            bool hadFocus = HasFocusInside(host);
+            ShowToolState(host.Child);
+            if (hadFocus && !HasShownFocusInside(host))
+                FocusToolNext();
+            return;
+        }
+
+        _hostedTool = tool;
+        ReleaseToolView();
+        host.Child = ToolView(tool);
+        if (IsDiffOpen)
+            return;
+        SetShown(_graphCard, false);
+        SetShown(host, true);
+        FocusToolNext();
+    }
+
+    /// <summary>The view of <paramref name="tool"/>, made when it opens and showing the session's state; each later
+    /// <see cref="RepoTabSession.ToolChanged"/> of the same tool is given to it (<see cref="ShowToolState"/>).</summary>
+    private UIElement ToolView(RepoTool tool)
+    {
+        UIElement view;
+        switch (tool)
+        {
+            case RepoTool.History history:
+                var file = new FileHistoryView(history, _dates);
+                file.EntryClicked += OnHistoryEntryClicked;
+                file.FollowToggled += () => _session.SelectTool(history with { Follow = !history.Follow });
+                file.CloseRequested += () => _session.CloseTool();
+                view = file;
+                break;
+            case RepoTool.Blame blame:
+                var lines = new BlameView(blame, _window.Manager, _dates);
+                lines.CommitClicked += SelectKeepingTool;
+                lines.CloseRequested += () => _session.CloseTool();
+                view = lines;
+                break;
+            default:
+                var reflog = new ReflogView(_dates);
+                reflog.EntryClicked += entry => SelectKeepingTool(entry.Hash);
+                reflog.RowMenu = (entry, actions) => GraphMenus.Reflog(entry.Hash, _graph.Data, this, actions);
+                reflog.CloseRequested += () => _session.CloseTool();
+                view = reflog;
+                break;
+        }
+
+        ShowToolState(view);
+        return view;
+    }
+
+    /// <summary>The session's state of the open tool in its <paramref name="view"/>.</summary>
+    private void ShowToolState(UIElement? view)
+    {
+        switch (view)
+        {
+            case FileHistoryView file:
+                file.Show(_session.ToolState);
+                break;
+            case ReflogView reflog:
+                reflog.Show(_session.ToolState);
+                break;
+            case BlameView blame:
+                blame.Show(_session.ToolState);
+                break;
+        }
+    }
+
+    /// <summary>The tool card's view is dropped (another tool, the close, the tab): its queued work stops.</summary>
+    private void ReleaseToolView()
+    {
+        switch (_toolCard?.Child)
+        {
+            case FileHistoryView file:
+                file.Release();
+                break;
+            case ReflogView reflog:
+                reflog.Release();
+                break;
+            case BlameView blame:
+                blame.Release();
+                break;
+        }
+    }
+
+    /// <summary>
+    /// A file history's row (RepoSession.openHistoryEntry): its commit is selected in the graph as a click does (the
+    /// detail follows; the history stays open), then the file's diff at that commit opens over the history, whose
+    /// close shows the history again. A commit the graph has no row for opens its diff alone.
+    /// </summary>
+    private void OnHistoryEntryClicked(FileHistoryEntry entry)
+    {
+        if (_closed)
+            return;
+        string hash = entry.Commit.Hash;
+        SelectKeepingTool(hash);
+        _session.SelectFile(new FileTarget(hash, FileChange.FromLetter(entry.Status ?? 'M', entry.Path, entry.OldPath)));
+    }
+
+    /// <summary>Selects commit <paramref name="hash"/>'s row in the graph (when it has one) as a click does, but the
+    /// open tool stays (RepoSession.selectKeepingTool): a reflog row's click, a history row's.</summary>
+    private void SelectKeepingTool(string hash)
+    {
+        if (_closed)
+            return;
+        _keepsTool = true;
+        try
+        {
+            _graph.Select(new GraphItem(GraphItemKind.Commit, hash), _search.IsOpen ? _search.ActualHeight : 0);
+        }
+        finally
+        {
+            _keepsTool = false;
+        }
+    }
+
+    /// <summary>The tool's view takes the keyboard (so Esc reaches the layout) on the next turn, once laid out, unless
+    /// it already has it: a blame's shown lines (so the arrow keys scroll them), else the card (a notice, a list's
+    /// skeleton). Focus left on a collapsed element (a blame's lines or a list a notice replaced) counts as lost.</summary>
+    private void FocusToolNext() =>
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_closed && IsToolOpen && !HasShownFocusInside(_toolCard!)
+                && (_toolCard!.Child as BlameView)?.Lines.Focus(FocusState.Programmatic) is not true)
+                _toolCard!.Focus(FocusState.Programmatic);
+        });
+
+    /// <summary>The keyboard focus is inside <paramref name="element"/> on an element that is shown (no collapsed
+    /// element between them).</summary>
+    private bool HasShownFocusInside(UIElement element)
+    {
+        if (XamlRoot is null)
+            return false;
+        for (var node = FocusManager.GetFocusedElement(XamlRoot) as DependencyObject; node is not null;
+             node = VisualTreeHelper.GetParent(node))
+        {
+            if (ReferenceEquals(node, element))
+                return true;
+            if (node is UIElement { Visibility: Visibility.Collapsed })
+                return false;
+        }
+
+        return false;
+    }
+
+    private Border ToolCard()
+    {
+        if (_toolCard is { } made)
+            return made;
+        var card = new Border
+        {
+            Style = (Style)Resources["PanelCardStyle"],
+            Visibility = Visibility.Collapsed,
+            IsTabStop = true,
+            UseSystemFocusVisuals = false,
+        };
+        AutomationProperties.SetName(card, "Tool");
+        Grid.SetColumn(card, 2);
+        Grid.SetRow(card, 1);
+        PanelsGrid.Children.Add(card);
+        return _toolCard = card;
     }
 
     /// <summary>
@@ -421,6 +684,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         if (_closed)
             return;
         CloseDiff();
+        if (!_keepsTool)
+            _session.CloseTool();
         _pendingReveal = null;
         _defaultSelected = true;
         _sidebar.ShowGraphSelection(item);
@@ -463,6 +728,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         if (_closed || _graph.Data is null)
             return;
         CloseDiff();
+        _session.CloseTool();
         CompareDetailPanel panel = CompareDetail();
         panel.Show(compare);
         ShowDetail(panel);
@@ -557,12 +823,21 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             _window.ShowToast(title, detail);
     }
 
+    /// <summary>An operation went through (Undo, Redo, Edit Message): its success toast in this window.</summary>
+    private void OnOperationSucceeded(string title)
+    {
+        if (!_closed)
+            _window.ShowSuccess(title);
+    }
+
     /// <summary>
     /// The WIP row's status changed (<paramref name="before"/> to <paramref name="after"/>) while its panel shows: an
     /// open WIP file's diff follows only when that file's own status entry changed (its kind, its staged and unstaged
     /// sides, its original path): read again on the side whose card lists the file now (a file just staged opens its
-    /// staged diff), or closed when its changes are gone. Another file's stage, unstage or discard leaves the diff and
-    /// its scroll as they are. The focus never moves (the user may be typing in the commit box).
+    /// staged diff), or closed when its changes are gone, unless it is the edited file, which follows its path
+    /// (followStatusForEditor at 52c12c9: saved back to HEAD, or deleted while untracked, its editor stays). Another
+    /// file's stage, unstage or discard leaves the diff and its scroll as they are. The focus never moves (the user may
+    /// be typing in the commit box).
     /// </summary>
     private void FollowOpenWipFile(WipPanel wip, WorkingStatus? before, WorkingStatus? after)
     {
@@ -572,7 +847,10 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             return;
         }
 
-        if (wip.Retarget(open) is not { } next)
+        FileTarget? retarget = wip.Retarget(open);
+        if (retarget is null && _session.IsEditedFile(open))
+            retarget = _session.WipFileTarget(open.File.Path);
+        if (retarget is not { } next)
         {
             CloseDiff();
             return;
@@ -687,6 +965,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         if (_closed)
             return;
         CloseDiff();
+        _session.CloseTool();
         _pendingReveal = null;
         if (!Reveal(row.Targets) && _graph.Data?.Snapshot.IsComplete != true)
             _pendingReveal = row.Targets;
@@ -709,10 +988,27 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         Resolve(targets) is { } item && _graph.Select(item, _search.IsOpen ? _search.ActualHeight : 0);
 
     /// <summary>A first page, the complete log or a reload: the graph shows it (an empty log leaves the graph empty,
-    /// as on the Mac).</summary>
+    /// as on the Mac). A reload that drops the selected row closes the open tool, as the Mac's dropVanishedSelection
+    /// does; the selections made after it are the app's, not the user's: the default row, a sidebar row's or the
+    /// edited HEAD's row found now keep the open tool.</summary>
     private void OnLoaded(GraphData data)
     {
         _graph.Show(data);
+        bool keeps = _keepsTool;
+        _keepsTool = true;
+        try
+        {
+            ShowLoaded(data);
+        }
+        finally
+        {
+            _keepsTool = keeps;
+        }
+    }
+
+    /// <summary>The body of <see cref="OnLoaded"/> after the graph shows the data.</summary>
+    private void ShowLoaded(GraphData data)
+    {
         if (data.Refs is { } refs)
             _refs = refs;
         UpdateVisibility();
@@ -811,6 +1107,10 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _session.SetView(view);
         _window.Manager.SaveRepoView(_window, _path, view);
     }
+
+    RepoTabSession IRepoMenuHost.Session => _session;
+
+    WindowManager IRepoMenuHost.Manager => _window.Manager;
 
     Refs? IRepoMenuHost.Refs => _refs;
 
@@ -918,6 +1218,16 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     void IRepoMenuHost.RemoveAuthorEmoji(string email, string name) =>
         _window.Manager.SetAuthorEmoji(AvatarRenderer.Identity(email, name), null);
 
+    bool IRepoMenuHost.IsFilteredByAuthor(string email, string name) => _graph.Authors.IsFiltered(email, name);
+
+    /// <summary>Filter by This Author: the graph's author filter shows the author at once (dims once marked), or every
+    /// author again when it was this one.</summary>
+    void IRepoMenuHost.FilterByAuthor(string email, string name)
+    {
+        if (!_closed)
+            _graph.Authors.Toggle(email, name);
+    }
+
     /// <summary>Set Author Emoji…: the dialog, then the emoji for every graph (authorEmojis).</summary>
     private async Task AskAuthorEmojiAsync(string email, string name)
     {
@@ -938,20 +1248,39 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         }
     }
 
-    /// <summary>A graph row's menu (a right click, the menu key): at the pointer, else at the row.</summary>
-    private void OnGraphRowMenuRequested(GraphItem item, Windows.Foundation.Point? position)
+    /// <summary>A graph row's menu (a right click, the menu key): at the pointer, else at the row. On a badge with a
+    /// ref (a branch, a tag), that ref's menu (<see cref="RefMenus.Badge"/>) instead of the row's.</summary>
+    private void OnGraphRowMenuRequested(GraphItem item, Windows.Foundation.Point? position, RefBadge? badge)
     {
-        if (_closed || _graph.Data is not { } data
-            || GraphMenus.For(item, data, this, _graph.SelectedItems, SelectCompare,
-                () => _ = ConfirmDiscardAllChangesAsync()) is not { } menu)
-        {
+        if (_closed || _graph.Data is not { } data)
             return;
-        }
+        string? hash = item.Kind == GraphItemKind.Commit ? item.Id : null;
+        MenuFlyout? menu = badge is not null && RefMenus.RefOf(badge) is { } target
+            ? RefMenus.Build(actions => RefMenus.Badge(target.Kind, target.Name, hash, this, actions, SelectCompare))
+            : GraphMenus.For(item, data, this, _graph.SelectedItems, SelectCompare,
+                () => _ = ConfirmDiscardAllChangesAsync());
+        if (menu is null)
+            return;
 
         GraphCanvas canvas = _graph.Canvas;
         long row = _graph.RowOf(item);
         var at = position ?? new Windows.Foundation.Point(24, Math.Max(0, canvas.TopOfRow(row) + canvas.RowHeight));
         menu.ShowAt(canvas, new Microsoft.UI.Xaml.Controls.Primitives.FlyoutShowOptions { Position = at });
+    }
+
+    /// <summary>A double-click on a badge with a ref: its checkout through the checkout flow (a branch, a remote
+    /// branch's local one, a tag as a detached HEAD, confirmed), as a sidebar row's double-click.</summary>
+    private void OnGraphBadgeActivated(GraphItem item, RefBadge badge)
+    {
+        if (_closed || RefMenus.RefOf(badge) is not { } target)
+            return;
+        string prefix = target.Kind switch
+        {
+            SidebarRowKind.Local => "refs/heads/",
+            SidebarRowKind.Remote => "refs/remotes/",
+            _ => "refs/tags/",
+        };
+        _ = CheckoutFlow.RunAsync(_session, XamlRoot, _window.Manager, prefix + target.Name);
     }
 
     private void OnFailed(string message)

@@ -365,15 +365,12 @@ public sealed partial class TabStrip : Panel, ITabDragHost
 
     void ITabDragHost.EndDrag() => EndDrag();
 
-    /// <summary>The close button: closes the tab; the window closes with its last tab.</summary>
+    /// <summary>The close button: closes the tab, asking first about its unsaved editor text
+    /// (<see cref="WindowManager.TryCloseTabsAsync"/>); the window closes with its last tab.</summary>
     internal void CloseTab(Guid id)
     {
-        if (_window is not { } window)
-            return;
-        bool keep = true;
-        window.Apply(model => keep = model.CloseTab(id));
-        if (!keep)
-            window.Close();
+        if (_window is { } window)
+            _ = window.Manager.CloseTabsAsync(window, [id], model => model.CloseTab(id));
     }
 
     /// <summary>A click on a group's chip: collapses or expands it.</summary>

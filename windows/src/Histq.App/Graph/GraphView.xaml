@@ -3,9 +3,9 @@
     The commit graph with its columns (ported from GraphView.swift at 6fa6d40): the column titles (Branch / Tag, Graph,
     Commit message, Author, Time) on a 26 epx header with a hairline below, then the rows, drawn by one viewport-sized
     Win2D canvas. The titles are made in GraphView.xaml.cs (one per column, with its resize grip); a right-click on the
-    header shows or hides the message, author and date columns. While branches are left out, the chip at the bottom-right
-    corner (above the open search bar) says so ("2 hidden · Show All", "Solo · Show All") and shows them all
-    (GraphVisibilityChip).
+    header shows or hides the message, author and date columns. Under the rows, the footer (GraphFooter, while it has
+    something to show): the author picker, and while branches are left out the chip that says so ("2 hidden · Show
+    All", "Solo · Show All") and shows them all (GraphVisibilityChip).
 -->
 <UserControl
     x:Class="Histq.App.Graph.GraphView"
@@ -16,6 +16,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="26" />
             <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
         <Grid x:Name="HeaderGrid" Background="Transparent">
@@ -44,33 +45,33 @@
 
         <graph:GraphCanvas x:Name="Rows" Grid.Row="1" />
 
-        <!-- Opaque (the graph card's surface, hover and press fills too), so the rows under it never show through: the
-             Mac's raised chip. 8 epx off the bottom (GraphView.xaml.cs raises it over the open search bar) and 16 off
-             the right, clear of the scroll bar's 12 epx zone. -->
-        <Button
-            x:Name="VisibilityChip"
-            Grid.Row="1"
-            BorderBrush="{StaticResource SheetCardBorderBrush}"
-            BorderThickness="1"
-            Height="22"
-            Margin="0,0,16,8"
-            Padding="10,0,10,0"
-            HorizontalAlignment="Right"
-            VerticalAlignment="Bottom"
-            Click="OnVisibilityChipClick"
-            CornerRadius="11"
-            ToolTipService.ToolTip="Show every branch in the graph"
-            Visibility="Collapsed">
-            <Button.Resources>
-                <SolidColorBrush x:Key="ButtonBackground" Color="{StaticResource SheetCardOpaqueColor}" />
-                <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="{StaticResource SurfaceColor}" />
-                <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="{StaticResource InputSurfaceColor}" />
-                <StaticResource x:Key="ButtonBorderBrush" ResourceKey="SheetCardBorderBrush" />
-                <StaticResource x:Key="ButtonBorderBrushPointerOver" ResourceKey="SheetCardBorderBrush" />
-                <StaticResource x:Key="ButtonBorderBrushPressed" ResourceKey="SheetCardBorderBrush" />
-            </Button.Resources>
-            <!-- The runs on one line: whitespace between inlines would show as extra spaces. -->
-            <TextBlock FontSize="11"><Run x:Name="VisibilitySummary" /><Run Text=" · " /><Run Foreground="{StaticResource BrandAccentBrush}" Text="Show All" /></TextBlock>
-        </Button>
+        <!-- The footer's trailing column: the chip, opaque (the graph card's surface, hover and press fills too), the
+             Mac's raised chip. -->
+        <graph:GraphFooter x:Name="Footer" Grid.Row="2" Visibility="Collapsed">
+            <Button
+                x:Name="VisibilityChip"
+                Grid.Column="3"
+                BorderBrush="{StaticResource SheetCardBorderBrush}"
+                BorderThickness="1"
+                Height="22"
+                Padding="10,0,10,0"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Center"
+                Click="OnVisibilityChipClick"
+                CornerRadius="11"
+                ToolTipService.ToolTip="Show every branch in the graph"
+                Visibility="Collapsed">
+                <Button.Resources>
+                    <SolidColorBrush x:Key="ButtonBackground" Color="{StaticResource SheetCardOpaqueColor}" />
+                    <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="{StaticResource SurfaceColor}" />
+                    <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="{StaticResource InputSurfaceColor}" />
+                    <StaticResource x:Key="ButtonBorderBrush" ResourceKey="SheetCardBorderBrush" />
+                    <StaticResource x:Key="ButtonBorderBrushPointerOver" ResourceKey="SheetCardBorderBrush" />
+                    <StaticResource x:Key="ButtonBorderBrushPressed" ResourceKey="SheetCardBorderBrush" />
+                </Button.Resources>
+                <!-- The runs on one line: whitespace between inlines would show as extra spaces. -->
+                <TextBlock FontSize="11"><Run x:Name="VisibilitySummary" /><Run Text=" · " /><Run Foreground="{StaticResource BrandAccentBrush}" Text="Show All" /></TextBlock>
+            </Button>
+        </graph:GraphFooter>
     </Grid>
 </UserControl>
