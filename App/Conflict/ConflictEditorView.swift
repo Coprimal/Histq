@@ -487,7 +487,7 @@ struct ConflictLeaveModal: View {
     var body: some View {
         // The prompt's own flag, not the live `editor.isDirty`: a compare may clear that while the prompt is up.
         let isEditor = session.conflictLeave?.isEditor == true
-        ModalCard(title: "Save changes to \(fileName)?",
+        ModalCard(title: "Save changes to `\(fileName)`?",
                   subtitle: isEditor ? "Your changes to this file will be lost if you don't save them."
                       : "Your conflict resolutions will be lost if you don't save them.",
                   systemImage: "exclamationmark.triangle", width: 460, takesFocus: true) {

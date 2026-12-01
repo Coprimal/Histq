@@ -4328,10 +4328,10 @@ final class RepoSession: Identifiable {
         case .unstage:
             run(.applyPatch(patch, .unstage), title: "Unstage \(what) of \(name)")
         case .discard:
-            confirm("Discard \(what) of \(name)?", message: "This cannot be undone.", button: "Discard",
+            confirm("Discard \(what) of `\(name)`?", message: "This cannot be undone.", button: "Discard",
                     write: .applyPatch(patch, .discard), operation: "Discard \(what) of \(name)")
         case .revert:
-            confirm("Revert \(what) of \(name)?",
+            confirm("Revert \(what) of `\(name)`?",
                     message: "The working tree gets these lines back as they were before the commit.",
                     button: "Revert", write: .applyPatch(patch, .revert), operation: "Revert \(what) of \(name)",
                     isDestructive: false)
@@ -5551,7 +5551,7 @@ final class RepoSession: Identifiable {
         let revision = file.kind == .untracked ? "\(hash)^3" : hash
         let short = String(hash.prefix(7))
         let isChanged = status.value?.entries.contains { $0.path == file.path } ?? false
-        confirm("Replace \(file.name) with its version from \(short)?",
+        confirm("Replace `\(file.name)` with its version from `\(short)`?",
                 message: isChanged
                     ? "Its staged and unstaged changes are lost."
                     : "The file in the working tree and the index becomes this version.",
