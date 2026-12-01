@@ -506,19 +506,18 @@ final class RefBadgeCellView: NSView {
         }
         for (index, rect, level) in layout.badges {
             let badge = badges[index]
-            // A ghost is faded as a whole (one transparency layer), so its fill and text do not show through each other;
-            // outside the stack, every badge but the checked-out branch's and the selected commit's branch's is a little
-            // fainter, so those stand out.
-            let alpha: CGFloat? = badge.isGhost ? Palette.graphGhostAlpha
-                : stack == nil && !badge.isHead && !litBranches.contains(badge.name)
-                ? Palette.graphNotHeadBadgeAlpha : nil
+            // A ghost is faded as a whole (one transparency layer), so its fill and text do not show through each other.
+            let alpha: CGFloat? = badge.isGhost ? Palette.graphGhostAlpha : nil
             if let alpha {
                 context.saveGState()
                 context.setAlpha(alpha)
                 context.beginTransparencyLayer(auxiliaryInfo: nil)
             }
-            // In the stack: the row's own badge as it is, those under it fainter, the hovered one lit.
-            let fill: Fill = stack == nil ? .normal
+            // In the stack: the row's own badge as it is, those under it fainter, the hovered one lit. Outside it, every
+            // badge but the checked-out branch's and the selected commit's branch's has a darker fill, so those stand
+            // out; its name stays full white, only without their shadow (user, 2026-11-30).
+            let fill: Fill = stack == nil
+                ? (!badge.isGhost && !badge.isHead && !litBranches.contains(badge.name) ? .notHead : .normal)
                 : index == hovered && !badge.isGhost ? .lit : index == 0 ? .normal : .faint
             drawBadge(badge, in: rect, level: level, fill: fill, context: context)
             if alpha != nil {
@@ -641,9 +640,10 @@ final class RefBadgeCellView: NSView {
                                 withAttributes: countAttributes)
     }
 
-    /// A badge's fill: as it is, fainter (the stack's badges under the row's own), or lit (the hovered one).
+    /// A badge's fill: as it is, fainter (the stack's badges under the row's own), lit (the hovered one), or darker
+    /// (`Palette.graphNotHeadBadgeAlpha`: a badge that is not the checked-out or the selected commit's branch's).
     private enum Fill {
-        case normal, faint, lit
+        case normal, faint, lit, notHead
     }
 
     /// Draws `badge` at `level` in `rect`, clipped to it; the name is clipped to the room between its icons.
@@ -664,6 +664,7 @@ final class RefBadgeCellView: NSView {
         let alpha = switch fill {
         case .normal: color.alphaComponent
         case .faint: color.alphaComponent * Style.faintFill
+        case .notHead: color.alphaComponent * Palette.graphNotHeadBadgeAlpha
         case .lit: max(color.alphaComponent, min(color.alphaComponent * Style.litFill, Style.litFillMax))
         }
         color.withAlphaComponent(alpha).setFill()

@@ -178,7 +178,8 @@ enum Palette {
     /// The faded ("ghost") badge of the branch a selected commit is on, and its line to the node: drawn whole at this
     /// opacity.
     static let graphGhostAlpha: CGFloat = 0.4
-    /// Every graph badge but the checked-out branch's: a little fainter (far less than a ghost), so HEAD's stands out.
+    /// Every graph badge but the checked-out branch's: its fill a little fainter (far less than a ghost), so HEAD's
+    /// stands out; its name and icons stay full white.
     static let graphNotHeadBadgeAlpha: CGFloat = 0.75
     /// Another worktree's WIP row (badge, node, band, text): faded so it does not read as this worktree's changes.
     static let graphOtherWorktreeAlpha: CGFloat = 0.45
