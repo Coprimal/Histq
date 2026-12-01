@@ -417,9 +417,9 @@ struct IntegrationsSettings: View {
 
     private func confirmDisconnect(_ profile: Profile, account: HostingAccount) {
         model.presentModal(.confirmation(ModalConfirmation(
-            title: "Disconnect \(account.login)?",
-            message: "Deletes the profile's token for \(account.host) from your login Keychain. Git then uses your own "
-                + "credential helper for \(account.host). The token stays valid on \(account.providerName) until you "
+            title: "Disconnect `\(account.login)`?",
+            message: "Deletes the profile's token for `\(account.host)` from your login Keychain. Git then uses your own "
+                + "credential helper for `\(account.host)`. The token stays valid on \(account.providerName) until you "
                 + "revoke it there.",
             button: "Disconnect", isDestructive: true) { disconnect(profile.id, account: account) }))
     }

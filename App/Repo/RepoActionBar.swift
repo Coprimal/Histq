@@ -451,7 +451,7 @@ enum FailureHints {
         case .pull:
             session.pull(RepoSession.preferredPullMode)
         case .forceDelete(let name):
-            session.confirm("Delete branch \(name) anyway?",
+            session.confirm("Delete branch `\(name)` anyway?",
                             message: "Its commits that no other branch has will be lost.", button: "Delete Branch",
                             write: .deleteBranch(name, force: true), operation: "Delete branch \(name)")
         case .forceRemoveWorktree(let path):
@@ -459,9 +459,9 @@ enum FailureHints {
             let changes = session.worktrees.value?.first { $0.path == path }?.changes?.detail
             RepoMenus.confirmForceRemove(path, name: name, changes: changes, session)
         case .forceRemoveSubmodule(let path):
-            session.confirm("Remove the submodule \(path) anyway?",
+            session.confirm("Remove the submodule `\(path)` anyway?",
                             message: "Its folder with its uncommitted changes and untracked files, its clone in "
-                                + ".git/modules and any commits not pushed from it are deleted. This cannot be undone.",
+                                + "`.git/modules` and any commits not pushed from it are deleted. This cannot be undone.",
                             button: "Remove Submodule", write: .removeSubmodule(path, force: true),
                             operation: "Remove submodule \(path)")
         }

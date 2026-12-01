@@ -29,7 +29,7 @@ struct ProfilesSettings: View {
 
     private func confirmDelete(_ profile: Profile) {
         model.presentModal(.confirmation(ModalConfirmation(
-            title: "Delete the profile \(profile.name)?",
+            title: "Delete the profile `\(profile.name)`?",
             message: "Repos that used it switch to the default profile. Its SSH key files stay on disk.",
             button: "Delete Profile", isDestructive: true) { library.delete(profile.id) }))
     }

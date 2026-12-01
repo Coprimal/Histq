@@ -200,7 +200,7 @@ enum RepoMenus {
         ] + wipPatch(session) + aiMenu(aiWorkingTree(session)) + [
             .separator,
             .action("Discard All Changes…", destructive: true) {
-                session.confirm("Discard all changes in \(session.url.lastPathComponent)?",
+                session.confirm("Discard all changes in `\(session.url.lastPathComponent)`?",
                                 message: "Every staged and unstaged change is lost, and untracked files are deleted. This cannot be undone.",
                                 button: "Discard All", write: .discardAll(includingUntracked: true),
                                 operation: "Discard all changes")
@@ -306,7 +306,7 @@ enum RepoMenus {
 
     static func stash(_ hash: String, _ session: RepoSession) -> [MenuEntry] {
         let stash = session.log.value?.stashes.first { $0.hash == hash }
-        let name = stash.map { "\($0.selector) (\($0.message))" } ?? "this stash"
+        let name = stash.map { "`\($0.selector)` (\($0.message))" } ?? "this stash"
         return [
             .action("Apply Stash") { session.run(.stashApply(hash: hash), title: "Apply \(stash?.selector ?? "stash")") },
             .action("Pop Stash") { session.run(.stashPop(hash: hash), title: "Pop \(stash?.selector ?? "stash")") },
@@ -627,7 +627,7 @@ enum RepoMenus {
         entries += [.separator, .action("Rename \(name)…") { session.dialog = .renameBranch(name) }]
         var deletes: [MenuEntry] = [
             .action("Delete \(name)…", enabled: !isCurrent, destructive: true) {
-                session.confirm("Delete branch \(name)?",
+                session.confirm("Delete branch `\(name)`?",
                                 message: "The local branch is deleted; git refuses if it has commits no other branch has.",
                                 button: "Delete Branch", write: .deleteBranch(name, force: false),
                                 operation: "Delete branch \(name)")
@@ -640,9 +640,9 @@ enum RepoMenus {
                 let short = localName(of: upstream)
                 let both = "\(name) and \(upstream.name)"
                 deletes.append(.action("Delete \(both)…", enabled: !isCurrent, destructive: true) {
-                    session.confirm("Delete \(both)?",
-                                    message: "The local branch is deleted, then \(short) is deleted on "
-                                        + "\(upstream.remote) for everyone. The remote branch cannot be brought back.",
+                    session.confirm("Delete `\(name)` and `\(upstream.name)`?",
+                                    message: "The local branch is deleted, then `\(short)` is deleted on "
+                                        + "`\(upstream.remote)` for everyone. The remote branch cannot be brought back.",
                                     button: "Delete Both",
                                     write: .deleteBranchAndRemote(name, remote: upstream.remote, remoteBranch: short),
                                     operation: "Delete \(both)")
@@ -881,8 +881,8 @@ enum RepoMenus {
     private static func deleteRemote(_ branch: RemoteBranch, _ session: RepoSession) -> MenuEntry {
         let short = localName(of: branch)
         return .action("Delete \(branch.name) from \(branch.remote)…", destructive: true) {
-            session.confirm("Delete \(short) from the remote \(branch.remote)?",
-                            message: "The branch is deleted on \(branch.remote) for everyone. This cannot be undone from here.",
+            session.confirm("Delete `\(short)` from the remote `\(branch.remote)`?",
+                            message: "The branch is deleted on `\(branch.remote)` for everyone. This cannot be undone from here.",
                             button: "Delete Remote Branch", write: .deleteRemoteBranch(short, remote: branch.remote),
                             operation: "Delete \(branch.name)")
         }
@@ -904,7 +904,7 @@ enum RepoMenus {
             }), .separator]
         }
         entries.append(.action("Delete \(name)…", destructive: true) {
-            session.confirm("Delete tag \(name)?", message: "The local tag is deleted; remotes keep theirs.",
+            session.confirm("Delete tag `\(name)`?", message: "The local tag is deleted; remotes keep theirs.",
                             button: "Delete Tag", write: .deleteTag(name), operation: "Delete tag \(name)")
         })
         entries += deleteRemotes.map { deleteRemoteTag(name, from: $0, session) }
@@ -930,8 +930,8 @@ enum RepoMenus {
     /// "Delete <name> from <remote>…": asks first, the tag is deleted there for everyone.
     private static func deleteRemoteTag(_ name: String, from remote: String, _ session: RepoSession) -> MenuEntry {
         .action("Delete \(name) from \(remote)…", destructive: true) {
-            session.confirm("Delete tag \(name) from the remote \(remote)?",
-                            message: "The tag is deleted on \(remote) for everyone.", button: "Delete Remote Tag",
+            session.confirm("Delete tag `\(name)` from the remote `\(remote)`?",
+                            message: "The tag is deleted on `\(remote)` for everyone.", button: "Delete Remote Tag",
                             write: .deleteRemoteTag(name, remote: remote), operation: "Delete \(name) from \(remote)")
         }
     }
@@ -979,13 +979,13 @@ enum RepoMenus {
             .action("Set URL…") { session.dialog = .setRemoteURL(name, url: url) },
             .separator,
             .action("Push Mirror to \(name)…", destructive: true) {
-                session.confirm("Push a mirror to \(name)?",
-                                message: "Every branch and tag of \(name) (\(url)) is replaced by this repository's: refs that do not exist here are deleted on \(name).",
+                session.confirm("Push a mirror to `\(name)`?",
+                                message: "Every branch and tag of `\(name)` (`\(url)`) is replaced by this repository's: refs that do not exist here are deleted on `\(name)`.",
                                 button: "Push Mirror", write: .pushMirror(remote: name), operation: "Push mirror to \(name)")
             },
             .action("Remove \(name)…", destructive: true) {
-                session.confirm("Remove the remote \(name)?",
-                                message: "Its remote-tracking branches are deleted here; the repository at \(url) is not touched.",
+                session.confirm("Remove the remote `\(name)`?",
+                                message: "Its remote-tracking branches are deleted here; the repository at `\(url)` is not touched.",
                                 button: "Remove Remote", write: .removeRemote(name), operation: "Remove remote \(name)")
             },
             .separator,
@@ -1008,9 +1008,9 @@ enum RepoMenus {
             },
             .separator,
             .action("Remove \(name)…", enabled: info != nil && reason == nil, destructive: true, toolTip: reason) {
-                let branch = info?.worktree.branch.map { " The branch \(RefBadge.shortBranch($0)) is kept." } ?? ""
-                session.confirm("Remove the worktree \(name)?",
-                                message: "Its folder \(ProfileLibrary.abbreviated(path)) is deleted.\(branch) Git "
+                let branch = info?.worktree.branch.map { " The branch `\(RefBadge.shortBranch($0))` is kept." } ?? ""
+                session.confirm("Remove the worktree `\(name)`?",
+                                message: "Its folder `\(ProfileLibrary.abbreviated(path))` is deleted.\(branch) Git "
                                     + "refuses when it has uncommitted changes or untracked files.",
                                 button: "Remove Worktree", write: .removeWorktree(path, force: false),
                                 operation: "Remove worktree \(name)")
@@ -1123,8 +1123,8 @@ enum RepoMenus {
 
     /// Removing a submodule (its menu, its detail's Remove…): names what is lost.
     static func confirmRemoveSubmodule(_ path: String, _ session: RepoSession) {
-        session.confirm("Remove the submodule \(path)?",
-                        message: "Its folder, its clone in .git/modules and any commits not pushed from it are "
+        session.confirm("Remove the submodule `\(path)`?",
+                        message: "Its folder, its clone in `.git/modules` and any commits not pushed from it are "
                             + "deleted, and the removal is staged. This cannot be undone.",
                         button: "Remove Submodule", write: .removeSubmodule(path, force: false),
                         operation: "Remove submodule \(path)")
@@ -1195,8 +1195,8 @@ enum RepoMenus {
     /// The forced removal, which deletes the worktree's changes with its folder.
     static func confirmForceRemove(_ path: String, name: String, changes: String?, _ session: RepoSession) {
         let what = changes.map { "Its uncommitted changes (\($0)), its untracked files" } ?? "Its uncommitted changes"
-        session.confirm("Force remove the worktree \(name)?",
-                        message: "\(what) and its folder \(ProfileLibrary.abbreviated(path)) are deleted. This "
+        session.confirm("Force remove the worktree `\(name)`?",
+                        message: "\(what) and its folder `\(ProfileLibrary.abbreviated(path))` are deleted. This "
                             + "cannot be undone.",
                         button: "Force Remove", write: .removeWorktree(path, force: true),
                         operation: "Force remove worktree \(name)")
@@ -1420,8 +1420,8 @@ enum RepoMenus {
             }
         }
         let commits = { (count: Int) in "\(count) \(count == 1 ? "commit" : "commits")" }
-        session.confirm("\(local.name) and \(remote.name) have diverged",
-                        message: "\(remote.name) (1) has \(commits(local.behind)) that \(local.name) (2) does not have, "
+        session.confirm("`\(local.name)` and `\(remote.name)` have diverged",
+                        message: "`\(remote.name)` (1) has \(commits(local.behind)) that `\(local.name)` (2) does not have, "
                             + "and (2) has \(commits(local.ahead)) of its own, so it cannot be fast-forwarded. "
                             + "Merge brings (1) into (2) with a merge commit"
                             + (isCurrent ? "." : "; Checkout Only checks (2) out as it is."),
@@ -1446,9 +1446,9 @@ enum RepoMenus {
             return
         }
         if preference == "always" { return session.run(write(true), title: title, key: .checkout) }
-        session.confirm("Checkout \(name) with uncommitted changes?",
-                        message: "Stash & Checkout puts your changes in a stash and brings them back on \(name). "
-                            + "Carry Changes takes them along as they are; if they conflict with \(name), the "
+        session.confirm("Checkout `\(name)` with uncommitted changes?",
+                        message: "Stash & Checkout puts your changes in a stash and brings them back on `\(name)`. "
+                            + "Carry Changes takes them along as they are; if they conflict with `\(name)`, the "
                             + "checkout stops and nothing changes.",
                         button: "Stash & Checkout", write: write(true), operation: title, key: .checkout,
                         isDestructive: false, secondary: ("Carry Changes", write(false)), asksAlways: true)
@@ -1503,7 +1503,7 @@ enum RepoMenus {
         {
             message = "\"\(log.commits[index].subject)\"\n\n" + message
         }
-        session.confirm("Check out \(tag == nil ? "commit" : "tag") \(label) as a detached HEAD?",
+        session.confirm("Check out \(tag == nil ? "commit" : "tag") `\(label)` as a detached HEAD?",
                         message: message, button: "Checkout", write: .checkoutCommit(hash),
                         operation: "Checkout \(label)", key: .checkout, isDestructive: false)
     }
@@ -1520,7 +1520,7 @@ enum RepoMenus {
             .action("Checkout File from This Commit") {
                 let isChanged = session.status.value?.entries.contains { $0.path == file.path } ?? false
                 if isChanged {
-                    session.confirm("Replace \(file.name) with its version from \(short)?",
+                    session.confirm("Replace `\(file.name)` with its version from `\(short)`?",
                                     message: "Its staged and unstaged changes are lost.", button: "Checkout File",
                                     write: write, operation: "Checkout \(file.name) from \(short)")
                 } else {
@@ -1545,7 +1545,7 @@ enum RepoMenus {
         let apply = MenuEntry.action("Apply This File") {
             let isChanged = session.status.value?.entries.contains { $0.path == file.path } ?? false
             if isChanged {
-                session.confirm("Replace \(file.name) with its version from the stash?",
+                session.confirm("Replace `\(file.name)` with its version from the stash?",
                                 message: "Its unstaged changes are lost.", button: "Apply File",
                                 write: write, operation: operation)
             } else {

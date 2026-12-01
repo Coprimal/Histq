@@ -387,7 +387,7 @@ struct WIPPanel: View {
         let hasUntracked = files.contains { $0.kind == .untracked }
         let message = (hasUntracked ? "Its untracked files are deleted. " : "") + "This cannot be undone."
         model.presentModal(.confirmation(ModalConfirmation(
-            title: "Discard the changes to \(Self.fileCount(files)) in \((folder as NSString).lastPathComponent)?",
+            title: "Discard the changes to \(Self.fileCount(files)) in `\((folder as NSString).lastPathComponent)`?",
             message: message, button: "Discard", isDestructive: true) {
             run(Self.discardWrites(files), busy: files.map { .discard($0.path) }, part: .unstaged)
         }))
@@ -443,7 +443,7 @@ struct WIPPanel: View {
     }
 
     private static func discardTitle(_ file: FileChange) -> String {
-        file.kind == .untracked ? "Delete \(file.name)?" : "Discard the changes to \(file.name)?"
+        file.kind == .untracked ? "Delete `\(file.name)`?" : "Discard the changes to `\(file.name)`?"
     }
 
     // MARK: Files

@@ -419,8 +419,8 @@ struct SubmoduleChangeCard: View {
             })
             actions.append(Action(title: "Discard", help: "Check out the commit the index records again") {
                 [session, path] in
-                session.confirm("Discard the changes to \(path)?",
-                                message: "Puts \(path) back on \(from.prefix(7)). Commits only on its current detached "
+                session.confirm("Discard the changes to `\(path)`?",
+                                message: "Puts `\(path)` back on `\(from.prefix(7))`. Commits only on its current detached "
                                     + "HEAD stay in its reflog.",
                                 button: "Discard", write: .discard([path]), operation: "Discard submodule \(path)")
             })

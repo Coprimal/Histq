@@ -5491,7 +5491,7 @@ private struct PRActionsCard: View {
         let pull = detail.pull
         let kind = session.github.kind
         model.presentModal(.confirmation(ModalConfirmation(
-            title: "Delete branch \(pull.head.ref)?",
+            title: "Delete branch `\(pull.head.ref)`?",
             message: "The branch is deleted on \(kind.name). Restore branch brings it back at its last commit.",
             button: "Delete Branch", isDestructive: true,
             perform: { [session, number = pull.number, branch = pull.head.ref] in
@@ -5943,9 +5943,9 @@ private struct PRActionsCard: View {
         let kind = session.github.kind
         model.presentModal(.confirmation(ModalConfirmation(
             title: "\(detail.layout.words.complete ?? method.buttonTitle) \(kind.reference(.pullRequest(pull.number)))?",
-            message: "\(kind.name) merges \(count) \(count == 1 ? "commit" : "commits") of \(pull.head.ref) into "
-                + "\(pull.base.ref), \(how)."
-                + (options.deleteSourceBranch == true ? " It then deletes \(pull.head.ref) on \(kind.name)." : "")
+            message: "\(kind.name) merges \(count) \(count == 1 ? "commit" : "commits") of `\(pull.head.ref)` into "
+                + "`\(pull.base.ref)`, \(how)."
+                + (options.deleteSourceBranch == true ? " It then deletes `\(pull.head.ref)` on \(kind.name)." : "")
                 + " Histq cannot undo a merge on \(kind.name).",
             button: method.buttonTitle, isDestructive: false,
             perform: { [session, sha = pull.head.sha, number = pull.number, head = pull.head.ref,
@@ -5988,10 +5988,10 @@ private struct PRActionsCard: View {
                 return
             }
             model.presentModal(.confirmation(ModalConfirmation(
-                title: "\(branch) already exists",
-                message: "The local branch \(branch) points at another commit than the "
+                title: "`\(branch)` already exists",
+                message: "The local branch `\(branch)` points at another commit than the "
                     + "\(session.github.kind.pullRequestNoun.lowercased())'s head "
-                    + "(\(String(pull.head.sha.prefix(7)))). Histq does not overwrite it. Check out the existing branch?",
+                    + "(`\(String(pull.head.sha.prefix(7)))`). Histq does not overwrite it. Check out the existing branch?",
                 button: "Checkout \(branch)", isDestructive: false,
                 perform: { [session] in session.run(.checkoutBranch(branch), title: "Checkout \(branch)") })))
             return

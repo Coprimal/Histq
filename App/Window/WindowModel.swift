@@ -1764,7 +1764,7 @@ final class WindowModel {
     /// The Delete Group confirmation's title, naming the group when it has a name.
     private static func deleteGroupTitle(_ name: String?) -> String {
         guard let name, !name.isEmpty else { return "Delete this group?" }
-        return "Delete the group \"\(name)\"?"
+        return "Delete the group `\(name)`?"
     }
 
     /// "Its 1 tab" / "Its N tabs", for the Delete Group confirmations.
