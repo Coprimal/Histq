@@ -260,7 +260,8 @@ final class RefBadgeCellView: NSView {
         let isCheck = name == headIcon
         // HEAD's check stands out: a solid white disc with a bold check in the graph's dark surface.
         let colors = isCheck ? [Palette.graphSurface, Palette.graphBadgeText] : [Palette.graphBadgeText]
-        let configuration = NSImage.SymbolConfiguration(pointSize: isCheck ? 13.5 : 12, weight: isCheck ? .bold : .regular)
+        // The others semibold: at regular their thin strokes greyed on the darker fills (user, 2026-11-30).
+        let configuration = NSImage.SymbolConfiguration(pointSize: isCheck ? 13.5 : 12, weight: isCheck ? .bold : .semibold)
             .applying(NSImage.SymbolConfiguration(paletteColors: colors))
         let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
             .withSymbolConfiguration(configuration)
@@ -273,9 +274,9 @@ final class RefBadgeCellView: NSView {
     /// A template image (Lucide, or a monochrome symbol) filled with the badge text color: it would draw black. Its
     /// 2 pt strokes, drawn at 15 pt, came out 1.25 pt and greyed by antialiasing on the checked-out branch's bright
     /// fill (user, 2026-11-20: the laptop looked fainter than the name): drawn again shifted by `bolden` each way, they
-    /// read as heavy as the name.
+    /// read as heavy as the name; 0.6 so they stay white, not grey, on the darker fills too (user, 2026-11-30).
     private static func tinted(_ template: NSImage) -> NSImage {
-        let bolden: CGFloat = 0.35
+        let bolden: CGFloat = 0.6
         return NSImage(size: template.size, flipped: false) { rect in
             for (dx, dy) in [(0, 0), (-bolden, 0), (bolden, 0), (0, -bolden), (0, bolden)] {
                 template.draw(in: rect.offsetBy(dx: dx, dy: dy))
