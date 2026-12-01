@@ -42,6 +42,9 @@ public struct AIChatEntry: Codable, Sendable, Equatable, Identifiable {
     public var isError: Bool
     /// A settings tool entry's card state (the app updates it on Apply and Cancel); nil on every other entry.
     public var settingState: SettingState?
+    /// Set only on a catch-up user entry: the request budget is raised so its large hidden context fits
+    /// (`AIChatHistory.budget(for:)`), and `AIChatHistory` omits other contexts before it. Nil on every other entry.
+    public var contextBudget: Int?
 
     /// UTF-8 bytes of tool output a tool entry keeps.
     public static let toolOutputLimit = 4 * 1024
@@ -50,7 +53,8 @@ public struct AIChatEntry: Codable, Sendable, Equatable, Identifiable {
     public init(
         id: UUID = UUID(), role: Role, text: String, modelText: String? = nil, hiddenContext: String? = nil,
         ignoreDigest: String? = nil, references: [AIChatReference]? = nil, toolCall: AIToolCall? = nil,
-        toolOutput: String? = nil, isError: Bool = false, settingState: SettingState? = nil
+        toolOutput: String? = nil, isError: Bool = false, settingState: SettingState? = nil,
+        contextBudget: Int? = nil
     ) {
         self.id = id
         self.role = role
@@ -63,6 +67,7 @@ public struct AIChatEntry: Codable, Sendable, Equatable, Identifiable {
         self.toolOutput = toolOutput
         self.isError = isError
         self.settingState = settingState
+        self.contextBudget = contextBudget
     }
 
     /// The entry of one tool call: `text` is the chat's row (UI only), the model gets `AIChatHistory.toolRunSentence`
@@ -88,7 +93,7 @@ public struct AIChatEntry: Codable, Sendable, Equatable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case id, role, text, modelText, hiddenContext, ignoreDigest, references, toolCall, toolOutput, isError
-        case settingState
+        case settingState, contextBudget
     }
 
     public init(from decoder: any Decoder) throws {
@@ -108,6 +113,7 @@ public struct AIChatEntry: Codable, Sendable, Equatable, Identifiable {
         isError = try container.decodeIfPresent(Bool.self, forKey: .isError) ?? false
         // Lenient: a state this build does not know reads as nil, never drops the entry.
         settingState = try? container.decodeIfPresent(SettingState.self, forKey: .settingState)
+        contextBudget = try? container.decodeIfPresent(Int.self, forKey: .contextBudget)
     }
 }
 
@@ -288,6 +294,17 @@ public enum AIChatHistory {
     static let restOmitted = "(rest of the context omitted)"
     static let blockCutNote = "[Histq: the rest of this data was left out to fit the size budget]\n"
 
+    /// The request budget for `entries` in UTF-8 bytes: the largest `contextBudget` (each clamped to
+    /// `AIPrompts.catchUpCeiling`, so a hand-edited file can't raise it further) plus `2 * AIPrompts.diffBudget` when
+    /// an entry has one, else `4 * AIPrompts.diffBudget`. Never below `4 * AIPrompts.diffBudget`, so a small catch-up
+    /// never leaves less room than an ordinary chat.
+    public static func budget(for entries: [AIChatEntry]) -> Int {
+        let normal = 4 * AIPrompts.diffBudget
+        guard let largest = entries.compactMap(\.contextBudget).map({ min($0, AIPrompts.catchUpCeiling) }).max()
+        else { return normal }
+        return max(normal, largest + 2 * AIPrompts.diffBudget)
+    }
+
     /// The model's view of `entries`: the last `entryLimit` that count (errors, empty entries and a leading
     /// assistant message are skipped). A user or tool entry becomes a user message of its hidden context, then
     /// `modelText ?? text`; a tool entry with a call becomes `toolRunSentence` (a settings call: its state sentence,
@@ -296,10 +313,10 @@ public enum AIChatHistory {
     /// `.aiignore`, nil when it could not be read) is replaced by `omittedContext`, so a context filtered with older
     /// rules is never sent again; a settings call's blocks hold no repository content and are exempt (its output is
     /// replayed only when it is one of `AISettingsTools`' fixed results, a `get_settings` output never). `budget` is in
-    /// UTF-8 bytes (as `AIPrompts.diffBudget`): past it, the oldest hidden contexts are replaced by `omittedContext`,
-    /// and when the newest message is still over it, its own context is cut (whole data blocks first, then one
-    /// block's text, the block still closed). Adjacent messages with the same role are then merged, so the list
-    /// alternates and starts and ends with a user message.
+    /// UTF-8 bytes (as `AIPrompts.diffBudget`): past it, the oldest hidden contexts are replaced by `omittedContext`
+    /// (those of entries with a `contextBudget` last), and when the newest message is still over it, its own context
+    /// is cut (whole data blocks first, then one block's text, the block still closed). Adjacent messages with the
+    /// same role are then merged, so the list alternates and starts and ends with a user message.
     public static func messages(from entries: [AIChatEntry], budget: Int, ignoreDigest: String?) -> [AIChatMessage] {
         var turns = Array(entries.compactMap { turn(for: $0, ignoreDigest: ignoreDigest) }.suffix(entryLimit))
         while turns.first?.role == .assistant { turns.removeFirst() }
@@ -323,6 +340,8 @@ public enum AIChatHistory {
         var body: String
         /// The body comes first (a tool entry's sentence before its blocks).
         var contextLast = false
+        /// From an entry with a `contextBudget`: `fit` omits every other context first.
+        var keepsContext = false
 
         var text: String {
             guard let context, !context.isEmpty else { return body }
@@ -355,7 +374,8 @@ public enum AIChatHistory {
                 context = omittedContext
             }
             return Turn(
-                role: .user, context: context, body: call == nil ? body : toolRunSentence, contextLast: call != nil)
+                role: .user, context: context, body: call == nil ? body : toolRunSentence, contextLast: call != nil,
+                keepsContext: entry.contextBudget != nil)
         }
     }
 
@@ -398,11 +418,14 @@ public enum AIChatHistory {
     private static func fit(_ turns: inout [Turn], budget: Int) {
         var total = size(turns)
         guard total > budget, let newest = turns.indices.last else { return }
-        for index in turns.indices where index != newest && total > budget {
-            guard let context = turns[index].context, !context.isEmpty, context != omittedContext else { continue }
-            let before = turns[index].text.utf8.count
-            turns[index].context = omittedContext
-            total += turns[index].text.utf8.count - before
+        // Every other context first (oldest first), then those of entries with a `contextBudget`.
+        for keeps in [false, true] {
+            for index in turns.indices where index != newest && turns[index].keepsContext == keeps && total > budget {
+                guard let context = turns[index].context, !context.isEmpty, context != omittedContext else { continue }
+                let before = turns[index].text.utf8.count
+                turns[index].context = omittedContext
+                total += turns[index].text.utf8.count - before
+            }
         }
         guard total > budget, let context = turns[newest].context, !context.isEmpty else { return }
         // The room left for the newest context, its separator before the body taken off.

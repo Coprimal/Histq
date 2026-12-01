@@ -178,6 +178,8 @@ public enum AIDataLabel: String, Sendable, CaseIterable {
     case conflictSideB = "conflict side B"
     case gitOperation = "git operation"
     case errorMessage = "error message"
+    case branchList = "branch list"
+    case commitList = "commit list"
     // The labels of the one-turn prompts (`make`), written there as they always were.
     case recentCommitSubjects = "recent commit subjects"
     case currentCommitMessage = "current commit message"
@@ -439,6 +441,18 @@ public enum AIPrompts {
         - Markdown is allowed. Be concise.
         """
 
+    private static let catchUpRules = """
+        The data blocks below list commits the user missed, newest first: their metadata and the lines each file \
+        changed, not their diffs. Each line of the branch list is a branch's index, name and tip commit; a commit's \
+        "branches" line gives the indices of the listed branches that contain it.
+        - Summarize what happened for someone back from a break: group the work by theme or area; highlight \
+        breaking changes, migrations, configuration and dependency changes; say who worked on what; say what is \
+        still in flight on branches that are not merged yet.
+        - Only state what the data shows; say when something is unclear. When the git tools are available, read a \
+        commit's diff with them before saying more than its message and stats show.
+        - Answer in the language of the chat. Markdown is allowed. Be concise.
+        """
+
     /// The user's own instructions (Settings › AI), cut to `maxInstructionCharacters`, as a paragraph that follows a
     /// task's rules and wins over them, except `except` and the data and answer rules; "" when blank, so the prompt
     /// stays exactly the default one.
@@ -605,6 +619,128 @@ public enum AIPrompts {
             - Say what each side changed\(base == nil ? "" : " compared to the base") and why they conflict.
             - Then suggest how to resolve it, and say what to check.
             """ + "\n\n" + dataBlocks(blocks, candidate: token)
+    }
+
+    /// The most UTF-8 bytes a Catch Up's hidden context holds (about 40k tokens).
+    public static let catchUpCeiling = 160_000
+
+    /// A Catch Up's hidden context (`chatCatchUpContext`) and what its commit list holds.
+    public struct CatchUpContext: Sendable, Equatable {
+        public let text: String
+        /// How many of the commits, the newest, the list holds.
+        public let included: Int
+        /// The file entries of the included commits (a file changed by two commits counts twice) and their lines
+        /// added and deleted, without the files `.aiignore` leaves out: the sums of the commits' `changes` lines.
+        public let files: Int
+        public let added: Int
+        public let deleted: Int
+    }
+
+    /// The hidden context of a Catch Up turn: the Catch Up rules, then the branch list (`branches`, each with its
+    /// position, the index `legend` uses) and the commit list (`commits`, newest first, `legend[i]` the branches
+    /// containing `commits[i]`) in two data blocks. Each commit lists its `refs` (hash to ref names, already
+    /// filtered by the caller), its message (body cut), its line counts from `stats` and up to 5 of its biggest
+    /// files. A file whose path or old path `ignore` matches is left out of the list and the counts; a lock or
+    /// generated file is counted but not listed. Over `ceiling` UTF-8 bytes the bodies are cut shorter, then
+    /// dropped, then the paths, then the oldest commits, until it fits (with no commit left it is returned as is).
+    /// The caller stamps the turn with `AIIgnore.digest(ignore)`.
+    public static func chatCatchUpContext(
+        commits: [Commit], legend: [[Int]], stats: [String: CommitStats], branches: [CatchUp.BranchTip],
+        refs: [String: [String]], ignore: AIIgnore?, ceiling: Int = catchUpCeiling, token: () -> String = randomToken
+    ) -> CatchUpContext {
+        let files = commits.map { commit in
+            stats[commit.hash]?.files.filter { file in
+                guard let ignore else { return true }
+                return !ignore.matches(file.path) && file.oldPath.map { ignore.matches($0) } != true
+            }
+        }
+        let branchList = branches.enumerated()
+            .map { "\($0.offset) \($0.element.name) \($0.element.hash.prefix(catchUpHashLength))" }
+            .joined(separator: "\n")
+        func build(count: Int, bodyLimit: Int, listsPaths: Bool) -> String {
+            let records = (0..<count).map { index in
+                catchUpRecord(
+                    commits[index], branches: legend.indices.contains(index) ? legend[index] : [],
+                    refs: refs[commits[index].hash] ?? [], files: files[index], bodyLimit: bodyLimit,
+                    listsPaths: listsPaths)
+            }
+            var head = catchUpRules
+            if count < commits.count {
+                head += "\n\nThe commit list holds only the newest \(count) of the \(commits.count) commits."
+            }
+            return head + "\n\n" + dataBlocks([
+                AIDataBlock(label: .branchList, text: branchList),
+                AIDataBlock(label: .commitList, text: records.joined(separator: "\n")),
+            ], candidate: token)
+        }
+        func result(_ text: String, included: Int) -> CatchUpContext {
+            let kept = files.prefix(included).compactMap { $0 }.joined()
+            return CatchUpContext(
+                text: text, included: included, files: kept.count, added: kept.reduce(0) { $0 + $1.added },
+                deleted: kept.reduce(0) { $0 + $1.deleted })
+        }
+
+        for (bodyLimit, listsPaths) in [(600, true), (200, true), (0, true), (0, false)] {
+            let text = build(count: commits.count, bodyLimit: bodyLimit, listsPaths: listsPaths)
+            if text.utf8.count <= ceiling { return result(text, included: commits.count) }
+        }
+        // The most commits that fit, by bisection; each build draws new tokens, so the text measured is the one kept.
+        var best = build(count: 0, bodyLimit: 0, listsPaths: false)
+        var low = 0
+        var high = commits.count - 1
+        while low < high {
+            let mid = (low + high + 1) / 2
+            let text = build(count: mid, bodyLimit: 0, listsPaths: false)
+            if text.utf8.count <= ceiling {
+                best = text
+                low = mid
+            } else {
+                high = mid - 1
+            }
+        }
+        return result(best, included: low)
+    }
+
+    /// The hash digits a Catch Up shows, for both the branch tips and the commits.
+    private static let catchUpHashLength = 10
+
+    /// One commit of a Catch Up's commit list (repository text, for a data block only), ending with a line break.
+    /// `files` is nil when its stats are unknown; a merge has none.
+    private static func catchUpRecord(
+        _ commit: Commit, branches: [Int], refs: [String], files: [CommitStats.File]?, bodyLimit: Int,
+        listsPaths: Bool
+    ) -> String {
+        var lines = [
+            "commit \(commit.hash.prefix(catchUpHashLength))",
+            "author: \(commit.authorName) <\(commit.authorEmail)>",
+            "date: \(commit.authorDate.formatted(.iso8601))",
+        ]
+        if !refs.isEmpty { lines.append("refs: " + refs.joined(separator: ", ")) }
+        if !branches.isEmpty { lines.append("branches: " + branches.map(String.init).joined(separator: " ")) }
+        if commit.isMerge { lines.append("merge: yes") }
+        lines.append("subject: " + commit.subject)
+        let body = commit.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if bodyLimit > 0, !body.isEmpty {
+            let cut = body.count > bodyLimit ? body.prefix(bodyLimit) + "..." : body
+            lines.append("body:")
+            lines += cut.split(separator: "\n", omittingEmptySubsequences: false).map { "  " + $0 }
+        }
+        if let files, !commit.isMerge {
+            let added = files.reduce(0) { $0 + $1.added }
+            let deleted = files.reduce(0) { $0 + $1.deleted }
+            lines.append("changes: +\(added) -\(deleted), \(files.count) file\(files.count == 1 ? "" : "s")")
+            if listsPaths {
+                // Biggest first, ties in git's order.
+                let listed = files.enumerated().filter { !isLockOrGenerated($0.element.path) }
+                    .sorted { a, b in
+                        let (x, y) = (a.element.added + a.element.deleted, b.element.added + b.element.deleted)
+                        return x != y ? x > y : a.offset < b.offset
+                    }
+                    .prefix(5)
+                lines += listed.map { "  " + ($0.element.oldPath.map { "\($0) -> " } ?? "") + $0.element.path }
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
     }
 
     /// The longest error message an Ask AI turn sends, in characters: its end (see `errorTail`).
