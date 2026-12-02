@@ -223,8 +223,8 @@ private struct TabContent: View {
 }
 
 /// The row under the page, on the window glass: Sidebar, the selected repo's folder and its running operation (any
-/// write, GitHub action or patch export, from the click's frame on: `RunningStatus`) at the leading edge, Histq's
-/// version and Detail at the trailing edge. A fixed height, so a status coming and going never moves the page.
+/// write, GitHub action or patch export, from the click's frame on: `RunningStatus`) at the leading edge, the Activity
+/// log (`ActivityLogModal`), Histq's version and Detail at the trailing edge. A fixed height, so a status coming and going never moves the page.
 struct WindowFooter: View {
     let model: WindowModel
     static let height: CGFloat = 30
@@ -258,6 +258,23 @@ struct WindowFooter: View {
                 RunningStatus(session: session, font: Self.textFont)
             }
             Spacer(minLength: 0)
+            Button {
+                if let id = model.selectedTabID { model.presentModal(.activityLog(tabID: id)) }
+            } label: {
+                Label("Activity Log", systemImage: "list.bullet.rectangle").labelStyle(.iconOnly).font(Self.iconFont)
+            }
+            .buttonStyle(RowIconButtonStyle())
+            .foregroundStyle(.secondary)
+            .help("Activity Log")
+            .disabled(session == nil)
+            #if DEBUG
+            // `-HistqOpenActivityLog YES`: the Activity log opens on the selected tab a few seconds after launch (QA).
+            .task {
+                guard AppState.launchFlag("-HistqOpenActivityLog") == "YES" else { return }
+                try? await Task.sleep(for: .seconds(6))
+                if let id = model.selectedTabID { model.presentModal(.activityLog(tabID: id)) }
+            }
+            #endif
             Text("v\(Self.version)")
                 .font(Self.textFont.monospaced())
                 .foregroundStyle(.secondary)

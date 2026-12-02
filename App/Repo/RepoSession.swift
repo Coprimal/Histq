@@ -539,6 +539,18 @@ struct RunningOperation: Identifiable, Hashable {
     let key: ActionBarAction?
 }
 
+/// One line of the footer's Activity log (`ActivityLogModal`): an operation's outcome as its toast said it, stamped
+/// when it was posted. Plain values only: a toast's action and Ask AI closures are not kept.
+struct ActivityEntry: Identifiable {
+    let id = UUID()
+    let date: Date
+    let kind: OperationToast.Kind
+    let title: String
+    let detail: String?
+    /// A failure's whole message (git's output).
+    let message: String?
+}
+
 /// A user operation that failed, shown in its toast, with the write (to retry it or force it) and the error
 /// (`GitError` cases get a hint).
 struct OperationFailure: Identifiable {
@@ -1050,6 +1062,11 @@ final class RepoSession: Identifiable {
     @ObservationIgnored private var listedRemoteTagsOnOpen = false
     /// The operations started from the action bar, the menus and the dialogs that are still running, oldest first.
     private(set) var running: [RunningOperation] = []
+    /// The outcomes of this tab's operations, newest first (the footer's Activity log): every toast it posted, whatever
+    /// Settings' Notifications level shows, a failure that turned into a question, and auto-fetch failures. In memory
+    /// for the tab's life, at most `activityLimit`.
+    private(set) var activity: [ActivityEntry] = []
+    static let activityLimit = 500
     /// The last operation that failed (its toast shows it, `report`). A new operation clears it.
     var failure: OperationFailure?
     /// The form a menu or a button asked for (create branch, tag, reset, remotes); `OperationDialogs` presents it.
@@ -1797,6 +1814,7 @@ final class RepoSession: Identifiable {
         } catch {
             if !Self.isCancellation(error) {
                 Self.logger.notice("auto-fetch failed: \(Self.message(for: error), privacy: .public)")
+                logActivity(.failure, title: "Auto-fetch failed", message: Self.message(for: error))
             }
             // The other remotes were fetched.
             guard let fetch = error as? RemoteFetchFailure else { return }
@@ -6661,7 +6679,12 @@ final class RepoSession: Identifiable {
                         Self.message(for: error)
                     }
                     let failure = OperationFailure(title: title, write: write, error: error, message: message)
-                    if !offerForcePush(after: failure, key: key), !offerCheckoutPull(after: failure) { report(failure) }
+                    if offerForcePush(after: failure, key: key) || offerCheckoutPull(after: failure) {
+                        logActivity(.failure, title: "\(title) failed", detail: "Histq asked how to go on.",
+                                    message: message)
+                    } else {
+                        report(failure)
+                    }
                 }
             }
             running.removeAll { $0.id == operation.id }
@@ -6923,6 +6946,12 @@ final class RepoSession: Identifiable {
             toast.askAI = { [weak self] in self?.askAIAboutFailure(title: title, message: message) }
         }
         postToast(toast)
+    }
+
+    /// Adds an outcome on top of the Activity log (`activity`), dropping the oldest past `activityLimit`.
+    func logActivity(_ kind: OperationToast.Kind, title: String, detail: String? = nil, message: String? = nil) {
+        activity.insert(ActivityEntry(date: .now, kind: kind, title: title, detail: detail, message: message), at: 0)
+        if activity.count > Self.activityLimit { activity.removeLast(activity.count - Self.activityLimit) }
     }
 
     /// Whether the action bar's `key` operation is running.

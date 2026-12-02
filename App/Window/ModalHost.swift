@@ -31,6 +31,8 @@ enum WindowModal: Identifiable {
     case fileSearch(tabID: UUID, mode: FileSearchMode)
     /// The offer to import these profiles of the window's workspace file (`ProfileImportSheet`).
     case importProfiles([Profile])
+    /// The footer's Activity log: the outcomes of the tab `tabID`'s operations (`ActivityLogModal`).
+    case activityLog(tabID: UUID)
 
     var id: String {
         switch self {
@@ -40,6 +42,7 @@ enum WindowModal: Identifiable {
         case .tabEmoji(let id): "tab emoji \(id)"
         case .fileSearch(let id, let mode): "file search \(id) \(mode)"
         case .importProfiles(let profiles): "import profiles \(profiles.map(\.id.uuidString).joined(separator: ","))"
+        case .activityLog(let id): "activity log \(id)"
         }
     }
 }
@@ -90,7 +93,7 @@ struct ModalHost: View {
         /// A click on the scrim cancels a confirmation, which has nothing to lose; a form keeps its input.
         var closesOnScrimTap: Bool {
             switch self {
-            case .window(.confirmation), .window(.fileSearch), .confirmation, .conflictSave, .conflictLeave: true
+            case .window(.confirmation), .window(.fileSearch), .window(.activityLog), .confirmation, .conflictSave, .conflictLeave: true
             default: false
             }
         }
@@ -214,6 +217,10 @@ struct ModalHost: View {
                 ProfileImportSheet.importProfiles(profiles, into: model.workspace)
             } onClose: {
                 model.closeModal()
+            }
+        case .window(.activityLog(let tabID)):
+            if let session = model.sessions[tabID] {
+                ActivityLogModal(session: session) { model.closeModal() }
             }
         case .confirmation(let session, let confirmation):
             ConfirmationModal(title: confirmation.title, message: confirmation.message, button: confirmation.button,

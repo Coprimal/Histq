@@ -601,7 +601,11 @@ final class WindowModel {
         }
         // A submodule's "Open in New Tab" opens its own repo: a tab outside this tab's group.
         session.openRepoInTab = { [weak self] url in self?.openTab(url) }
-        session.postToast = { [weak self] toast in self?.showToast(toast, from: id) }
+        // Logged before the Notifications level filters it: the Activity log keeps every outcome.
+        session.postToast = { [weak self, weak session] toast in
+            session?.logActivity(toast.kind, title: toast.title, detail: toast.detail, message: toast.message)
+            self?.showToast(toast, from: id)
+        }
         session.worktreeRemoved = { [weak self] path in self?.closeRemovedWorktreeTabs(path) }
         // A merge run in another worktree from this tab: that worktree's tab here rereads its refs (its Undo).
         session.refreshWorktreeTab = { [weak self] path in
