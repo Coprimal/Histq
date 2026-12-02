@@ -4,6 +4,15 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-02
+
+### Added
+- Catch Up From Here: right-click a commit (or open its detail panel) to have the AI summarize what changed since it. A sheet lets you narrow it by branches and authors before the summary goes to the AI chat; a Settings switch controls the warning shown before a large catch-up is sent.
+
+### Changed
+- AI chat answers are roomier, with softer text and clearer list rows and headings.
+- Settings › AI lists the AI provider groups first.
+
 ### Fixed
 - A worktree opened while an archived tab of its repository is popped out joins it beside the archive button, in one worktree box; popping an archived tab out also brings the other open tabs of its repository there (pinned or grouped ones too), and they turn back into normal tabs when it leaves.
 
