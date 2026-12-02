@@ -22,10 +22,13 @@ final class WindowModel {
         /// The repository's git common dir (`RepoGroupKey`), shared by its worktrees' tabs; nil until read (off the main
         /// thread) or for a Welcome tab. Tabs with the same key are kept side by side, in a worktree box.
         var repoKey: String?
+        /// The folder is a linked worktree, not its repo's main one (`RepoGroupKey.isLinkedWorktree`): its icon wears the
+        /// linked worktree's mark (`TabIcon`). Read with `repoKey`, never saved.
+        var isLinkedWorktree = false
         /// The name the user gave the tab (its menu's Set Alias…); nil shows the folder's name.
         var alias: String?
         /// The emoji the user gave the tab (its menu's Set Icon…), one `Character`, or an uploaded image's reference
-        /// (`CustomIcon.ref`); nil shows none.
+        /// (`CustomIcon.ref`); nil shows none. The same on every tab of a repo (`setEmoji`).
         var emoji: String?
         /// The tab sits in the pinned area at the far left (`pinnedCount`); a worktree box is pinned whole. A pinned
         /// tab is in no manual group.
@@ -436,10 +439,15 @@ final class WindowModel {
             var tab = Tab(repoURL: url)
             tab.repoKey = tabs[opener].repoKey
             tab.groupID = tabs[opener].groupID
+            // The repo's icon at once (`setEmoji`); read again with its worktree mark.
+            if tab.repoKey != nil {
+                tab.emoji = tabs[opener].emoji
+                tab.iconColor = tabs[opener].iconColor
+            }
             tabs.insert(tab, at: min(groupEnd(of: opener) + 1, normalEnd))
             normalize()
             selectedTabID = tab.id
-            if tab.repoKey == nil { resolveRepoKeys([tab.id]) }
+            resolveRepoKeys([tab.id])
         } else {
             let tab = Tab(repoURL: url)
             tabs.insert(tab, at: normalEnd)
@@ -809,7 +817,7 @@ final class WindowModel {
     /// every tab). It is popped out again, after the normal tabs, and selected when it was. `groups` is the window's manual group table; a tab's group not in it is dropped,
     /// as is an entry no tab is in. `closedGroups` are the window's closed groups; one with no repo tab is dropped.
     /// `repoKeys` (`RepoGroupKey` by repo path, read with a workspace file) are set before the tabs are put in order,
-    /// so the later `applyRepoKeys` finds them equal and changes nothing.
+    /// so the later `applyRepoKeys` finds them equal and only sets `isLinkedWorktree` and a missing icon.
     func restore(_ saved: [SavedTab], selected: Int?, missing: Set<String>, groups: [SavedTabGroup]? = nil,
                  closedGroups: [SavedClosedTabGroup]? = nil, repoKeys: [String: String] = [:]) {
         guard !saved.isEmpty else { return }
@@ -959,6 +967,7 @@ final class WindowModel {
         tabs[index].repoURL = url
         tabs[index].isMissing = false
         tabs[index].repoKey = nil
+        tabs[index].isLinkedWorktree = false
         resolveRepoKeys([id])
         if selectedTabID == id { activateSelectedTab() }
     }
@@ -1214,7 +1223,7 @@ final class WindowModel {
         if let archived = archivedIndex(of: path) { return openArchived(at: archived) }
         let tab = insertClosed(closed, path: path)
         normalize()
-        if !tab.isMissing, tab.repoKey == nil { resolveRepoKeys([tab.id]) }
+        if !tab.isMissing { resolveRepoKeys([tab.id]) }
         UITiming.select("reopen tab")
         selectedTabID = tab.id
         activateSelectedTab()
@@ -1242,7 +1251,7 @@ final class WindowModel {
             return
         }
         normalize()
-        resolveRepoKeys(tabs.filter { reopened.contains($0.id) && !$0.isMissing && $0.repoKey == nil }.map(\.id))
+        resolveRepoKeys(tabs.filter { reopened.contains($0.id) && !$0.isMissing }.map(\.id))
         UITiming.select("reopen tab")
         selectedTabID = tabs.first { reopened.contains($0.id) }?.id
         activateSelectedTab()
@@ -1475,16 +1484,24 @@ final class WindowModel {
     }
 
     /// A tab's menu › Set Icon…: `emoji` marks the tab, an uploaded image's reference (`CustomIcon.isRef`) as is, else
-    /// its last emoji only (`TabEmoji.normalized`); nil, or text with no emoji, removes it.
+    /// its last emoji only (`TabEmoji.normalized`); nil, or text with no emoji, removes it. Every tab of its repo (its
+    /// worktree box, `repoKey`) takes it too.
     func setEmoji(_ emoji: String?, for id: Tab.ID) {
-        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
-        tabs[index].emoji = CustomIcon.isRef(emoji) ? emoji : emoji.flatMap(TabEmoji.normalized)
+        let value = CustomIcon.isRef(emoji) ? emoji : emoji.flatMap(TabEmoji.normalized)
+        for index in repoTabIndices(of: id) { tabs[index].emoji = value }
     }
 
     /// A tab's menu › Icon Color: the book icon's color, an index into `Palette.graphLanes`; nil for the default.
+    /// Every tab of its repo takes it too.
     func setIconColor(_ color: Int?, for id: Tab.ID) {
-        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
-        tabs[index].iconColor = color
+        for index in repoTabIndices(of: id) { tabs[index].iconColor = color }
+    }
+
+    /// The indices of the tab `id` and the other tabs of its repo (`repoKey`), the popped-out archived tab's box
+    /// included (not the archive's stowed entries); just the tab's while its repo is unread.
+    private func repoTabIndices(of id: Tab.ID) -> [Int] {
+        guard let tab = tabs.first(where: { $0.id == id }) else { return [] }
+        return tabs.indices.filter { index in tab.repoKey.map { tabs[index].repoKey == $0 } ?? (tabs[index].id == id) }
     }
 
     /// A tab's menu › Pin Tab / Unpin Tab: pins or unpins the tab, with its whole worktree box (the tabs of its
@@ -1963,18 +1980,31 @@ final class WindowModel {
         let targets = ids.compactMap { id in tabs.first { $0.id == id }?.repoURL.map { (id, $0) } }
         guard !targets.isEmpty else { return }
         Task { [weak self] in
-            let keys = await Task.detached { targets.map { ($0.0, $0.1, RepoGroupKey.of($0.1)) } }.value
+            let keys = await Task.detached {
+                targets.map { ($0.0, $0.1, RepoGroupKey.of($0.1), RepoGroupKey.isLinkedWorktree($0.1)) }
+            }.value
             self?.applyRepoKeys(keys)
         }
     }
 
-    private func applyRepoKeys(_ keys: [(Tab.ID, URL, String?)]) {
+    /// Sets the tabs' `repoKey` and `isLinkedWorktree`. A tab with neither an icon nor an icon color takes those of
+    /// another tab of its repo, so a repo's tabs keep one icon (`setEmoji`).
+    private func applyRepoKeys(_ keys: [(Tab.ID, URL, String?, Bool)]) {
         // A tab closed or pointed elsewhere (Locate) meanwhile keeps what it has.
-        for (id, url, key) in keys {
-            guard let index = tabs.firstIndex(where: { $0.id == id }), tabs[index].repoURL == url,
-                  tabs[index].repoKey != key
-            else { continue }
-            tabs[index].repoKey = key
+        var applied: [Int] = []
+        for (id, url, key, linked) in keys {
+            guard let index = tabs.firstIndex(where: { $0.id == id }), tabs[index].repoURL == url else { continue }
+            if tabs[index].repoKey != key { tabs[index].repoKey = key }
+            if tabs[index].isLinkedWorktree != linked { tabs[index].isLinkedWorktree = linked }
+            applied.append(index)
+        }
+        // Once every key is set, so a tab finds its peer whatever their order.
+        for index in applied {
+            if let key = tabs[index].repoKey, tabs[index].emoji == nil, tabs[index].iconColor == nil,
+               let peer = tabs.first(where: { $0.repoKey == key && ($0.emoji != nil || $0.iconColor != nil) }) {
+                tabs[index].emoji = peer.emoji
+                tabs[index].iconColor = peer.iconColor
+            }
         }
         normalize()
     }

@@ -35,6 +35,10 @@ enum TabStripMetrics {
     /// The profile color dot on a tab's icon's lower-right corner, and the white ring around it (outside the color).
     static let iconDot: CGFloat = 6
     static let iconDotRing: CGFloat = 1
+    /// The linked worktree's mark on a tab's icon's lower-left corner (`TabIcon`): its square, and the gap cut out of
+    /// the icon around it.
+    static let worktreeMark: CGFloat = 7.5
+    static let worktreeMarkGap: CGFloat = 1
     /// How far a press moves before it reorders the tab.
     static let dragThreshold: CGFloat = 5
     /// A tab group's line: under its chip and tabs, around its selected tab (and the vertical tabs' bar).
@@ -466,7 +470,7 @@ private struct TabTrack: View {
         let offset = dragged ? dragOffset : (target.tabs[index] ?? 0) - (current.tabs[index] ?? 0)
         return TabItem(title: tab.title, help: tab.repoURL?.path ?? tab.title, emoji: tab.emoji,
                        symbol: TabIcon.symbol(of: tab), pinned: tab.pinned, iconColor: tab.iconColor,
-                       profileColor: profile?.color,
+                       linkedWorktree: tab.isLinkedWorktree, profileColor: profile?.color,
                        profileName: profile?.name, groupName: group?.group.name,
                        groupColor: group.map { TabGroupColors.line($0.group.colorIndex) },
                        selected: selected, multiSelected: !selected && model.multiSelection.contains(tab.id),
@@ -787,7 +791,8 @@ private struct ArchiveCluster: View {
         let profile = model.profile(of: tab)
         return TabItem(title: tab.title, help: tab.repoURL?.path ?? tab.title, emoji: tab.emoji,
                        symbol: TabIcon.symbol(of: tab), pinned: false, iconColor: tab.iconColor,
-                       profileColor: profile?.color, profileName: profile?.name, groupName: nil,
+                       linkedWorktree: tab.isLinkedWorktree, profileColor: profile?.color,
+                       profileName: profile?.name, groupName: nil,
                        groupColor: TabGroupColors.archiveLine,
                        selected: selected, multiSelected: false, dragged: false, namespace: namespace,
                        onSelect: { model.selectTab(id: tab.id) },
@@ -1135,6 +1140,8 @@ struct TabItem: View {
     let pinned: Bool
     /// The book's own color (`TabIcon`); nil for the default tab icon.
     let iconColor: Int?
+    /// A linked worktree's tab (`WindowModel.Tab.isLinkedWorktree`): its icon wears the worktree mark.
+    let linkedWorktree: Bool
     /// The profile's `#RRGGBB`; nil without a profile (no dot).
     let profileColor: String?
     let profileName: String?
@@ -1204,7 +1211,7 @@ struct TabItem: View {
 
     private var icon: TabIcon {
         TabIcon(emoji: emoji, symbol: symbol, iconColor: iconColor, selected: selected,
-                profileColor: profileColor, profileName: profileName)
+                profileColor: profileColor, profileName: profileName, linkedWorktree: linkedWorktree)
     }
 
     /// The name, centered: the icon's slot balances the close button's.
@@ -1258,8 +1265,9 @@ struct TabItem: View {
 /// A tab's icon in a `size` square: its emoji or uploaded image (Set Icon…; an image whose file is missing counts
 /// as none), else its symbol (`symbol(of:)`, the book of a repo tab) in its icon color, with the profile's color dot
 /// on its lower-right corner in a white ring. A book with neither its own icon nor its own color takes
-/// Settings › Appearance's default tab icon: its emoji or image, else its color. The top tabs and the vertical tabs
-/// share it.
+/// Settings › Appearance's default tab icon: its emoji or image, else its color. A linked worktree's tab (not its
+/// repo's main worktree) wears the worktree mark (the Worktrees card icon's git mark) bare on its lower-left corner,
+/// cut out of whichever icon it shows. The top tabs and the vertical tabs share it.
 struct TabIcon: View {
     /// The tab's own emoji or image reference (`WindowModel.Tab.emoji`); nil for none.
     let emoji: String?
@@ -1272,6 +1280,8 @@ struct TabIcon: View {
     /// The profile's `#RRGGBB`; nil without a profile (no dot).
     let profileColor: String?
     let profileName: String?
+    /// A linked worktree's tab: the worktree badge on the lower-left corner.
+    var linkedWorktree = false
     var size: CGFloat = TabStripMetrics.icon
 
     /// The emoji's font size as a share of `size`: an emoji glyph is drawn smaller than its point size, so this fills
@@ -1320,6 +1330,19 @@ struct TabIcon: View {
             }
         }
         .frame(width: size, height: size)
+        .mask {
+            // The mark's corner cut out of the icon, as the Worktrees card's folder stops short of its git mark.
+            Rectangle().overlay(alignment: .bottomLeading) {
+                if linkedWorktree {
+                    let cut = TabStripMetrics.worktreeMark + 2 * TabStripMetrics.worktreeMarkGap
+                    Circle()
+                        .frame(width: cut, height: cut)
+                        .offset(x: Self.dotInset - cut / 2, y: cut / 2 - Self.dotInset)
+                        .blendMode(.destinationOut)
+                }
+            }
+            .compositingGroup()
+        }
         // Keyed on the version too: an upload drops the cached image of its reference, which then loads again.
         .task(id: "\(ref ?? "")#\(imagesVersion)") {
             if let ref { await CustomIconImages.shared.load(ref) }
@@ -1339,6 +1362,21 @@ struct TabIcon: View {
                     .contentShape(Rectangle())
                     .help("Profile \(profileName ?? "")")
                     .offset(x: shift, y: shift)
+                    .accessibilityHidden(true)
+            }
+        }
+        .overlay(alignment: .bottomLeading) {
+            if linkedWorktree {
+                let mark = TabStripMetrics.worktreeMark
+                // The aligned mark's center stands its radius inside the corner; move it out to `dotInset`.
+                let shift = mark / 2 - Self.dotInset
+                // The git mark of the Worktrees card's icon (`SidebarMetrics.worktreeImage`), bare, in the tab's text
+                // color.
+                IconImage("lucide-folder-git-2-mark", size: mark)
+                    .foregroundStyle(selected ? Color.primary : Color.secondary)
+                    .contentShape(Rectangle())
+                    .help("Linked worktree")
+                    .offset(x: -shift, y: shift)
                     .accessibilityHidden(true)
             }
         }

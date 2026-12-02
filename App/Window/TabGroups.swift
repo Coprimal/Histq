@@ -14,16 +14,28 @@ enum RepoGroupKey {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: dotGit.path, isDirectory: &isDirectory) else { return nil }
         if isDirectory.boolValue { return dotGit.resolvingSymlinksInPath().path }
-        guard let text = try? String(contentsOf: dotGit, encoding: .utf8),
-              let line = text.split(whereSeparator: \.isNewline).first, line.hasPrefix("gitdir:")
-        else { return nil }
-        let gitDirPath = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
-        let gitDir = URL(filePath: gitDirPath, directoryHint: .isDirectory, relativeTo: folder).absoluteURL
+        guard let gitDir = gitDir(of: folder) else { return nil }
         guard let common = try? String(contentsOf: gitDir.appending(path: "commondir"), encoding: .utf8)
         else { return gitDir.resolvingSymlinksInPath().path }
         let commonPath = common.trimmingCharacters(in: .whitespacesAndNewlines)
         return URL(filePath: commonPath, directoryHint: .isDirectory, relativeTo: gitDir).absoluteURL
             .resolvingSymlinksInPath().path
+    }
+
+    /// The folder is a linked worktree (`git worktree add`), not its repository's main one: its `.git` is a `gitdir:`
+    /// file whose dir has a `commondir`. A submodule's `.git` file points to a dir with none.
+    static func isLinkedWorktree(_ folder: URL) -> Bool {
+        guard let gitDir = gitDir(of: folder) else { return false }
+        return FileManager.default.fileExists(atPath: gitDir.appending(path: "commondir").path)
+    }
+
+    /// The dir a `.git` file's `gitdir:` line names; nil when the folder's `.git` is no such file.
+    private static func gitDir(of folder: URL) -> URL? {
+        guard let text = try? String(contentsOf: folder.appending(path: ".git"), encoding: .utf8),
+              let line = text.split(whereSeparator: \.isNewline).first, line.hasPrefix("gitdir:")
+        else { return nil }
+        let gitDirPath = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
+        return URL(filePath: gitDirPath, directoryHint: .isDirectory, relativeTo: folder).absoluteURL
     }
 }
 

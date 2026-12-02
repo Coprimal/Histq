@@ -217,7 +217,7 @@ private struct VerticalTabList: View {
             : layout.group(at: index)
         let offset = dragged ? dragOffset : (target.tabs[index] ?? 0) - (current.tabs[index] ?? 0)
         return VerticalTabRow(title: tab.title, systemImage: TabIcon.symbol(of: tab), emoji: tab.emoji,
-                              iconColor: tab.iconColor,
+                              iconColor: tab.iconColor, linkedWorktree: tab.isLinkedWorktree,
                               help: tab.repoURL?.path ?? tab.title, profileColor: profile?.color, profileName: profile?.name,
                               groupName: group?.group.name,
                               selected: selected, multiSelected: !selected && model.multiSelection.contains(tab.id),
@@ -588,7 +588,7 @@ private struct VerticalArchiveFooter: View {
     private func poppedRow(_ tab: WindowModel.Tab) -> some View {
         let profile = model.profile(of: tab)
         return VerticalTabRow(title: tab.title, systemImage: TabIcon.symbol(of: tab), emoji: tab.emoji,
-                              iconColor: tab.iconColor,
+                              iconColor: tab.iconColor, linkedWorktree: tab.isLinkedWorktree,
                               help: tab.repoURL?.path ?? tab.title, profileColor: profile?.color,
                               profileName: profile?.name, groupName: nil,
                               selected: tab.id == model.selectedTabID, multiSelected: false, dragged: false,
@@ -695,6 +695,8 @@ private struct VerticalTabRow: View {
     let emoji: String?
     /// The book's own color (`TabIcon`); nil for the default tab icon.
     let iconColor: Int?
+    /// A linked worktree's tab: its icon wears the worktree mark (`TabIcon`).
+    let linkedWorktree: Bool
     let help: String
     /// The profile's `#RRGGBB`; nil without a profile (no dot).
     let profileColor: String?
@@ -761,7 +763,7 @@ private struct VerticalTabRow: View {
     /// white-ringed dot on its lower trailing corner.
     private var icon: some View {
         TabIcon(emoji: emoji, symbol: systemImage, iconColor: iconColor, selected: selected,
-                profileColor: profileColor, profileName: profileName)
+                profileColor: profileColor, profileName: profileName, linkedWorktree: linkedWorktree)
             .frame(width: 20)
             .accessibilityHidden(true)
     }
@@ -799,7 +801,7 @@ private struct VerticalPinnedGrid: View {
         let boxed = model.worktreeBoxes.contains { $0.range.contains(index) }
         let path = tab.repoURL?.path
         return VerticalPinnedCell(title: tab.title, emoji: tab.emoji, symbol: TabIcon.symbol(of: tab),
-                                  iconColor: tab.iconColor,
+                                  iconColor: tab.iconColor, linkedWorktree: tab.isLinkedWorktree,
                                   profileColor: profile?.color, profileName: profile?.name,
                                   boxed: boxed,
                                   selected: tab.id == model.selectedTabID,
@@ -833,6 +835,8 @@ private struct VerticalPinnedCell: View {
     /// The symbol shown without an emoji (`TabIcon.symbol(of:)`) and its own color (`TabIcon`).
     let symbol: String
     let iconColor: Int?
+    /// A linked worktree's tab: its icon wears the worktree mark (`TabIcon`).
+    let linkedWorktree: Bool
     /// The profile's `#RRGGBB`; nil without a profile (no dot).
     let profileColor: String?
     let profileName: String?
@@ -850,7 +854,7 @@ private struct VerticalPinnedCell: View {
 
     var body: some View {
         TabIcon(emoji: emoji, symbol: symbol, iconColor: iconColor, selected: selected,
-                profileColor: profileColor, profileName: profileName)
+                profileColor: profileColor, profileName: profileName, linkedWorktree: linkedWorktree)
             .accessibilityHidden(true)
             .frame(maxWidth: .infinity)
             .frame(height: VerticalTabsMetrics.pinnedCell)
