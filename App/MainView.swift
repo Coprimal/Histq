@@ -223,8 +223,8 @@ private struct TabContent: View {
 }
 
 /// The row under the page, on the window glass: Sidebar, the selected repo's folder and its running operation (any
-/// write, GitHub action or patch export, from the click's frame on: `RunningStatus`) at the leading edge, the Activity
-/// log (`ActivityLogModal`), Histq's version and Detail at the trailing edge. A fixed height, so a status coming and going never moves the page.
+/// write, GitHub action or patch export, from the click's frame on: `RunningStatus`) at the leading edge, Histq's
+/// version, the Activity log (`ActivityLogModal`) and Detail at the trailing edge. A fixed height, so a status coming and going never moves the page.
 struct WindowFooter: View {
     let model: WindowModel
     static let height: CGFloat = 30
@@ -258,6 +258,9 @@ struct WindowFooter: View {
                 RunningStatus(session: session, font: Self.textFont)
             }
             Spacer(minLength: 0)
+            Text("v\(Self.version)")
+                .font(Self.textFont.monospaced())
+                .foregroundStyle(.secondary)
             Button {
                 if let id = model.selectedTabID { model.presentModal(.activityLog(tabID: id)) }
             } label: {
@@ -275,9 +278,6 @@ struct WindowFooter: View {
                 if let id = model.selectedTabID { model.presentModal(.activityLog(tabID: id)) }
             }
             #endif
-            Text("v\(Self.version)")
-                .font(Self.textFont.monospaced())
-                .foregroundStyle(.secondary)
             toggle("Detail", systemImage: "sidebar.right", shown: $detailShown)
                 .disabled(session.map { RepoLayoutView.hidesDetail(session: $0, preset: preset) } ?? true)
         }
