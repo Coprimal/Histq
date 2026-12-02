@@ -47,8 +47,8 @@ struct RefBadge: Hashable {
     var remote: String?
     /// A local branch checked out in another worktree: the worktree icon in front, always shown.
     var isOtherWorktree = false
-    /// A local branch checked out in a linked worktree (not the main one, this tab's included): the tree in place of
-    /// the laptop.
+    /// A local branch checked out in a linked worktree (not the main one, this tab's included): the worktree mark in
+    /// place of the laptop.
     var isLinkedWorktree = false
 
     /// The name drawn in the badge.
