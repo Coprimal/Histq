@@ -1623,14 +1623,14 @@ enum RepoMenus {
             else if index == 0 { "No newer commits above this one." }
             else { nil }
         var entries: [MenuEntry] = [.action("Catch Up From Here…", enabled: reason == nil, toolTip: reason) {
-            session.openCatchUp(candidates: Array(0..<(index ?? 0)))
+            session.openCatchUp(above: hash)
         }]
         let selection = session.aiSelection
         if selection.count >= 2, selection.contains(hash), let commitIndex {
-            let indices = selection.compactMap { commitIndex[$0] }.sorted()
-            if indices.count >= 2 {
-                entries.append(.action("Catch Up on \(indices.count) Commits…") {
-                    session.openCatchUp(candidates: indices)
+            let found = selection.filter { commitIndex[$0] != nil }
+            if found.count >= 2 {
+                entries.append(.action("Catch Up on \(found.count) Commits…") {
+                    session.openCatchUp(commits: found)
                 })
             }
         }

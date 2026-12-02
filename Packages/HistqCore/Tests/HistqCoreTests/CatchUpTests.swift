@@ -137,13 +137,18 @@ struct CatchUpTests {
                 .init(path: "src/file\(index).swift", oldPath: nil, added: index + 1, deleted: 1, isBinary: false),
             ]))
         })
-        func build(ceiling: Int) -> AIPrompts.CatchUpContext {
+        func build(ceiling: Int, total: Int? = nil) -> AIPrompts.CatchUpContext {
             AIPrompts.chatCatchUpContext(
                 commits: commits, legend: [], stats: stats, branches: [Self.main], refs: [:], ignore: nil,
-                ceiling: ceiling)
+                total: total, ceiling: ceiling)
         }
         let full = build(ceiling: .max)
         #expect(full.included == count)
+        #expect(!full.text.contains("only the newest"))
+        // A list the caller capped says so, though it fits whole.
+        let capped = build(ceiling: .max, total: count + 10)
+        #expect(capped.included == count)
+        #expect(capped.text.contains("only the newest \(count) of the \(count + 10) commits"))
 
         let ceiling = full.text.utf8.count / 2
         let fitted = build(ceiling: ceiling)

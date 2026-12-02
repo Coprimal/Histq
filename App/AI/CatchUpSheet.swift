@@ -11,6 +11,8 @@ struct CatchUpSheet: View {
     let onClose: () -> Void
     /// The content showed: logged once.
     @State private var contentLogged = false
+    /// The AI may run git reads in the chat: each one resends the list too.
+    @AppStorage(PrefKey.aiChatReadsRepository.rawValue, store: Preferences.defaults) private var readsRepository = true
 
     private static let detail = "ai catch-up"
     /// Each list's height, loaded or not, so a repo with many branches scrolls and the placeholder has the same shape.
@@ -32,7 +34,9 @@ struct CatchUpSheet: View {
                         Text(AISetup.setUpHint)
                     }
                     Text("Hidden branches are not included.")
-                    Text("Each git read the AI makes during the answer resends this list and is not counted here.")
+                    Text(readsRepository
+                         ? "Follow-up questions and each git read the AI makes resend this list; they are not counted here."
+                         : "Follow-up questions resend this list; they are not counted here.")
                 }
                 .font(.settingsCaption)
                 .foregroundStyle(.secondary)

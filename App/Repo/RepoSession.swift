@@ -5087,9 +5087,22 @@ final class RepoSession: Identifiable {
         aiBatch = nil
     }
 
+    /// Catch Up From Here: every commit above `hash` in the log shown now. The index is looked up at the click, so a
+    /// log reload while the menu was open never shifts the range.
+    func openCatchUp(above hash: String) {
+        guard let index = log.value?.commitIndex[hash] else { return }
+        openCatchUp(candidates: Array(0..<index))
+    }
+
+    /// Catch Up on these commits (the selection): the ones found in the log shown now.
+    func openCatchUp(commits hashes: [String]) {
+        guard let commitIndex = log.value?.commitIndex else { return }
+        openCatchUp(candidates: hashes.compactMap { commitIndex[$0] }.sorted())
+    }
+
     /// Catch Up's click: the sheet opens in this call on the log and refs shown now; `candidates` are indices into
     /// `log.commits`. Nothing happens before the log loaded or without candidates.
-    func openCatchUp(candidates: [Int]) {
+    private func openCatchUp(candidates: [Int]) {
         guard let log = log.value, !candidates.isEmpty else { return }
         closeCatchUp()
         UITiming.select("ai catch-up")
