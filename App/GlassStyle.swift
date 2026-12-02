@@ -1403,13 +1403,17 @@ extension TextFieldStyle where Self == ModalTextFieldStyle {
 
 extension View {
     /// The `.textFieldStyle(.settings)` look for a multi-line `TextEditor`: its own background hidden and the text
-    /// inset, so the first line, the caret and the scroller sit inside the rounded corners.
-    func settingsTextEditor() -> some View {
-        modifier(SettingsTextEditorStyle())
+    /// inset, so the first line, the caret and the scroller sit inside the rounded corners. `verticalInset` 6: a
+    /// one-line editor as tall as a `.settings` field; `horizontalInset` 0: the caller insets the text itself (the
+    /// scroller then sits at the right edge).
+    func settingsTextEditor(verticalInset: CGFloat = 8, horizontalInset: CGFloat = 6) -> some View {
+        modifier(SettingsTextEditorStyle(verticalInset: verticalInset, horizontalInset: horizontalInset))
     }
 }
 
 private struct SettingsTextEditorStyle: ViewModifier {
+    let verticalInset: CGFloat
+    let horizontalInset: CGFloat
     @FocusState private var focused: Bool
     @Environment(\.tabIsShown) private var tabIsShown
     /// Set while the tab is hidden and until the turn after it shows again.
@@ -1429,8 +1433,8 @@ private struct SettingsTextEditorStyle: ViewModifier {
             }
             .scrollContentBackground(.hidden)
             .focused($focused)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 8)
+            .padding(.horizontal, horizontalInset)
+            .padding(.vertical, verticalInset)
             .modifier(SettingsInputChrome(focused: focused))
     }
 }

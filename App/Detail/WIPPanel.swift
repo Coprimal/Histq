@@ -728,36 +728,18 @@ private struct CommitBox: View {
     @Binding var busy: Set<WIPPanel.Busy>
     @Binding var error: String?
 
-    static let summaryLimit = 72
+    @FocusState private var summaryFocused: Bool
+    @FocusState private var descriptionFocused: Bool
 
     var body: some View {
         @Bindable var session = session
         let draft = session.commitDraft
-        let count = draft.summary.count
         SectionCard("Commit", systemImage: "checkmark.circle") {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    TextField("Summary", text: $session.commitDraft.summary)
-                        .textFieldStyle(.settings)
-                    Text("\(count)/\(Self.summaryLimit)")
-                        .font(.settingsCaption)
-                        .monospacedDigit()
-                        .foregroundStyle(count > Self.summaryLimit ? Color(nsColor: Palette.graphLanes[6]) : .secondary)
-                        .help("Keep the summary within \(Self.summaryLimit) characters")
-                }
-                TextEditor(text: $session.commitDraft.description)
-                    .font(.body)
-                    .settingsTextEditor()
-                    .frame(height: 72)
-                    .overlay(alignment: .topLeading) {
-                        if draft.description.isEmpty {
-                            Text("Description")
-                                .foregroundStyle(.tertiary)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 8)
-                                .allowsHitTesting(false)
-                        }
-                    }
+                CommitMessageField(placeholder: "Summary", text: $session.commitDraft.summary,
+                                   maxLines: CommitMessageMetrics.summaryLines, focus: $summaryFocused)
+                CommitMessageField(placeholder: "Description", text: $session.commitDraft.description,
+                                   maxLines: CommitMessageMetrics.descriptionLines, focus: $descriptionFocused)
                 HStack(spacing: 8) {
                     Toggle("Amend", isOn: amendBinding)
                         .toggleStyle(CompactSwitch())
@@ -766,6 +748,7 @@ private struct CommitBox: View {
                         .foregroundStyle(.secondary)
                     if busy.contains(.amendMessage) { ProgressView().controlSize(.mini) }
                     Spacer(minLength: 8)
+                    CommitSummaryCounter(summary: draft.summary)
                     Button(action: commit) {
                         HStack(spacing: 6) {
                             if busy.contains(.commit) { ProgressView().controlSize(.mini) }
@@ -813,6 +796,15 @@ private struct CommitBox: View {
                 session.commitDraft.summary = message
                 return commit()
             }
+            // `-HistqCommitDraft "<summary>[||<description>]"` (QA): fills the box once, nothing clicked; `\n` = a line
+            // break.
+            if let spec = AppState.launchFlag("-HistqCommitDraft"), !Self.commitBoxSeamTaken {
+                Self.commitBoxSeamTaken = true
+                let parts = spec.replacingOccurrences(of: "\\n", with: "\n").components(separatedBy: "||")
+                session.commitDraft.summary = parts[0]
+                session.commitDraft.description = parts.dropFirst().first ?? ""
+                return
+            }
             // `-HistqAI generate,amend`: Amend on as the toggle does, so the last message loads before the click.
             guard AIStub.seamHook == "generate", AIStub.seamOptions.contains("amend"), !session.commitDraft.amend
             else { return }
@@ -823,7 +815,7 @@ private struct CommitBox: View {
     }
 
     #if DEBUG
-    /// `-HistqCommitBox` typed and clicked once.
+    /// `-HistqCommitBox` typed and clicked, or `-HistqCommitDraft` filled, once.
     private static var commitBoxSeamTaken = false
     #endif
 

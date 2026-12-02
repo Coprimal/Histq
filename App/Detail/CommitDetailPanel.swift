@@ -534,6 +534,7 @@ private struct CommitInfoCard: View {
     @State private var saving = false
     @State private var copied = false
     @FocusState private var summaryFocused: Bool
+    @FocusState private var descriptionFocused: Bool
 
     var body: some View {
         SectionCard(commit.isStash ? "Stash" : "Commit",
@@ -693,32 +694,20 @@ private struct CommitInfoCard: View {
         return branch.upstream != nil && !branch.upstreamGone && branch.ahead == 0
     }
 
-    /// The inline editor in the message's place: summary, description, the pushed note, Cancel and Update Message.
+    /// The inline editor in the message's place: summary, description, the pushed note, the summary's counter, Cancel and
+    /// Update Message.
     private var editor: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("Summary", text: $summary)
-                .textFieldStyle(.settings)
-                .labelsHidden()
-                .focused($summaryFocused)
+            CommitMessageField(placeholder: "Summary", text: $summary, maxLines: CommitMessageMetrics.summaryLines,
+                               focus: $summaryFocused)
                 // Next run-loop turn, once the field is in the window.
                 .onAppear { DispatchQueue.main.async { summaryFocused = true } }
                 .onKeyPress(.escape) {
                     editing = false
                     return .handled
                 }
-            TextEditor(text: $description)
-                .font(.body)
-                .settingsTextEditor()
-                .frame(height: 72)
-                .overlay(alignment: .topLeading) {
-                    if description.isEmpty {
-                        Text("Description")
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 8)
-                            .allowsHitTesting(false)
-                    }
-                }
+            CommitMessageField(placeholder: "Description", text: $description,
+                               maxLines: CommitMessageMetrics.descriptionLines, focus: $descriptionFocused)
                 .onKeyPress(.escape) {
                     editing = false
                     return .handled
@@ -729,6 +718,7 @@ private struct CommitInfoCard: View {
                     .foregroundStyle(.secondary)
             }
             HStack(spacing: 8) {
+                CommitSummaryCounter(summary: summary)
                 Spacer(minLength: 0)
                 Button("Cancel") { editing = false }
                     .buttonStyle(RowTextButtonStyle(formRow: true))
