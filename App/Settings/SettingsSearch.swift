@@ -245,12 +245,12 @@ struct SettingsSearchItem: Identifiable {
               keywords: ["device code", "browser", "OAuth"]),
 
         // AI
-        .init(section: .ai, group: nil, title: "Show AI features", keywords: ["hide AI", "AI buttons"]),
         .init(section: .ai, group: "Provider", title: "Active provider", keywords: ["provider"] + providerNames),
         .init(section: .ai, group: nil, title: "API key", keywords: ["key", "token", "Keychain"] + providerNames),
         .init(section: .ai, group: nil, title: "Base URL", keywords: ["endpoint", "server", "custom"] + providerNames),
         .init(section: .ai, group: nil, title: "Model", keywords: ["load models", "LLM"] + providerNames),
         .init(section: .ai, group: nil, title: "Test connection", keywords: ["test", "check"]),
+        .init(section: .ai, group: nil, title: "Show AI features", keywords: ["hide AI", "AI buttons"]),
         .init(section: .ai, group: "Language", title: "Explanations",
               keywords: ["language", "output language", "explain"] + languageNames),
         .init(section: .ai, group: "Language", title: "Commit messages",

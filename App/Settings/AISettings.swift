@@ -270,6 +270,8 @@ struct AISettings: View {
 
     var body: some View {
         SettingsPageGate(section: .ai, isLoaded: setup.keysLoaded) {
+            providerGroup
+            providerDetailsGroup
             SettingsGroup(nil) {
                 SettingsSwitchRow(title: "Show AI features",
                                   hint: "Off hides every AI button. Nothing is sent until you click one.",
@@ -281,18 +283,16 @@ struct AISettings: View {
             chatGroup
             conflictResolutionGroup
             pullRequestGroup
-            providerGroup
-            providerDetailsGroup
         } skeleton: {
-            SettingsSkeletonGroup(rows: 1)
-            SettingsSkeletonGroup(rows: 2)
-            SettingsSkeletonGroup(rows: 2)
-            SettingsSkeletonGroup(rows: 1)
-            SettingsSkeletonGroup(rows: 2)
-            SettingsSkeletonGroup(rows: 1)
-            SettingsSkeletonGroup(rows: 1)
             SettingsSkeletonGroup(rows: 2)
             SettingsSkeletonGroup(rows: 4)
+            SettingsSkeletonGroup(rows: 1)
+            SettingsSkeletonGroup(rows: 2)
+            SettingsSkeletonGroup(rows: 2)
+            SettingsSkeletonGroup(rows: 1)
+            SettingsSkeletonGroup(rows: 2)
+            SettingsSkeletonGroup(rows: 1)
+            SettingsSkeletonGroup(rows: 1)
         }
         .onChange(of: model.settingsToken, initial: true) {
             if model.settingsSection == .ai { setup.reloadKeys() }
