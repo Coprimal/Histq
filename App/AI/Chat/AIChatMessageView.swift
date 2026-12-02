@@ -404,14 +404,122 @@ private enum AIChatSegment {
 }
 
 /// A text part. Its own view, so while the answer streams only the part whose text changed is parsed again.
+/// Headings (`## …`, or a line that is all bold) are a little bigger, list items (`- `, `* `, `1. `) are rows apart
+/// from each other, and the rest is inline Markdown in a softer white with taller lines.
 private struct AIChatMarkdownText: View {
     let text: String
 
     var body: some View {
-        Text(AIResultSheet.markdown(text))
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(AIChatBlock.split(text).enumerated()), id: \.offset) { index, block in
+                row(block)
+                    .padding(.top, index == 0 ? 0 : block.gapAbove)
+            }
+        }
+        .foregroundStyle(Color.white.opacity(0.86))
+        .lineSpacing(4)
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
     }
+
+    @ViewBuilder
+    private func row(_ block: AIChatBlock) -> some View {
+        switch block.kind {
+        case .heading:
+            Text(AIResultSheet.markdown(block.text))
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.primary)
+        case .item(let marker, let indent):
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(verbatim: marker).foregroundStyle(.secondary)
+                Text(AIResultSheet.markdown(block.text))
+            }
+            .padding(.leading, CGFloat(indent) * 14)
+        case .paragraph:
+            Text(AIResultSheet.markdown(block.text))
+        }
+    }
+}
+
+/// A block of a text part: a heading, a list item or a paragraph, with the space above it.
+private struct AIChatBlock {
+    enum Kind {
+        case heading
+        /// `marker` is "•" or the item's number ("1."); `indent` its nesting level.
+        case item(marker: String, indent: Int)
+        case paragraph
+    }
+
+    let kind: Kind
+    var text: String
+    /// Set by `split`: a blank line before the block.
+    var afterBlank = false
+
+    var gapAbove: CGFloat {
+        switch kind {
+        case .heading: 14
+        case .item: afterBlank ? 10 : 8
+        case .paragraph: 10
+        }
+    }
+
+    static func split(_ text: String) -> [AIChatBlock] {
+        var blocks: [AIChatBlock] = []
+        var blank = false
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                blank = true
+                continue
+            }
+            var block: AIChatBlock
+            if let heading = heading(trimmed) {
+                block = AIChatBlock(kind: .heading, text: heading)
+            } else if let (marker, rest) = item(trimmed) {
+                let spaces = line.prefix { $0 == " " }.count
+                block = AIChatBlock(kind: .item(marker: marker, indent: spaces / 2), text: rest)
+            } else if !blank, let last = blocks.last, !(last.kind.isHeading) {
+                // A line right under a paragraph or an item continues it.
+                blocks[blocks.count - 1].text += "\n" + trimmed
+                continue
+            } else {
+                block = AIChatBlock(kind: .paragraph, text: trimmed)
+            }
+            block.afterBlank = blank
+            blank = false
+            blocks.append(block)
+        }
+        return blocks
+    }
+
+    /// "## Title" → "Title"; a line that is all bold ("**Title**", "**Title:**") → "**Title**".
+    private static func heading(_ line: String) -> String? {
+        let hashes = line.prefix { $0 == "#" }.count
+        if (1...6).contains(hashes), line.dropFirst(hashes).first == " " {
+            return line.dropFirst(hashes).trimmingCharacters(in: .whitespaces)
+        }
+        if line.count > 4, line.hasPrefix("**"), line.hasSuffix("**") || line.hasSuffix("**:"),
+           !line.dropFirst(2).dropLast(line.hasSuffix(":") ? 3 : 2).contains("**") {
+            return line
+        }
+        return nil
+    }
+
+    /// "- text" / "* text" / "+ text" → ("•", "text"); "3. text" → ("3.", "text").
+    private static func item(_ line: String) -> (String, String)? {
+        if let first = line.first, "-*+".contains(first), line.dropFirst().first == " " {
+            return ("•", line.dropFirst(2).trimmingCharacters(in: .whitespaces))
+        }
+        let digits = line.prefix(while: \.isNumber)
+        if !digits.isEmpty, digits.count <= 3, line.dropFirst(digits.count).hasPrefix(". ") {
+            return (digits + ".", line.dropFirst(digits.count + 2).trimmingCharacters(in: .whitespaces))
+        }
+        return nil
+    }
+}
+
+private extension AIChatBlock.Kind {
+    var isHeading: Bool { if case .heading = self { true } else { false } }
 }
 
 /// A fenced code block: its language and a Copy button over the code, which scrolls sideways and never wraps.
