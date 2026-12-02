@@ -4,6 +4,15 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-02
+
+### Added
+- The commit summary and description fields grow with what you type, over several lines, and show a countdown counter for the remaining characters.
+- A new activity log button in the footer, right of the version, opens a list of the outcomes of the repository's operations.
+
+### Fixed
+- Worktree tabs of one repository share a single icon, and linked worktrees show a small worktree mark.
+
 ## [0.8.2] - 2026-12-02
 
 ### Added
