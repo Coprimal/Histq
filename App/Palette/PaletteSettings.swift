@@ -21,6 +21,7 @@ extension PaletteCommands {
     static func settings(into snapshot: inout PaletteSnapshot) {
         let defaults = Preferences.defaults
         let hiddenSections = SidebarSections.hiddenIDs
+        let catchUpWarnTokens = defaults.integer(forKey: PrefKey.aiCatchUpWarnTokens.rawValue)
         let scrollback = defaults.integer(forKey: PrefKey.terminalScrollback.rawValue)
         let rows: [[SettingsRow]] = [
             choice(.pullMode, .general, "Pull and fetch", "Pull",
@@ -68,6 +69,13 @@ extension PaletteCommands {
             toggle(.aiShowFeatures, "AI Features", show: true, .ai, nil),
             toggle(.aiCommitSummaryOnly, "Summary-Only Commit Messages", .ai, "Commit messages"),
             toggle(.aiChatReadsRepository, "Repository Reading in Chat", .ai, "Chat"),
+            // An Int, as the page stores it.
+            AISettings.offeredCatchUpWarnTokens.map { tokens in
+                SettingsRow(title: "Catch Up Warning: \(tokens / 1_000)k tokens", section: .ai, group: "Chat",
+                            isCurrent: tokens == catchUpWarnTokens) {
+                    defaults.set(tokens, forKey: PrefKey.aiCatchUpWarnTokens.rawValue)
+                }
+            },
             choice(.terminalCursor, .terminal, "Display", "Terminal Cursor",
                    ["block", "underline", "bar"].map { ($0, $0.capitalized) }),
             // An Int, as the page stores it.

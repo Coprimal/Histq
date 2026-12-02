@@ -16,11 +16,7 @@ extension RepoSession {
         let url = url
         return AIChatModel(
             storeURL: file,
-            system: {
-                AIPrompts.chatSystem(
-                    language: Self.aiLanguages().response,
-                    instructions: Preferences.defaults.string(forKey: PrefKey.aiExplainInstructions.rawValue) ?? "")
-            },
+            system: { Self.aiChatSystem() },
             ignoreDigest: { [weak self] in
                 guard let worktree = try? await self?.backend().directories.worktree else { return nil }
                 return try await Self.aiIgnoreDigest(worktree: worktree)
@@ -36,6 +32,31 @@ extension RepoSession {
                 }
                 return await Self.aiChatTool(call, backend: backend, cwd: url)
             })
+    }
+
+    /// The chat's system prompt with Settings › AI's language and Explain instructions as they are now.
+    static func aiChatSystem() -> String {
+        AIPrompts.chatSystem(
+            language: aiLanguages().response,
+            instructions: Preferences.defaults.string(forKey: PrefKey.aiExplainInstructions.rawValue) ?? "")
+    }
+
+    /// Catch Up's estimate overhead: the UTF-8 bytes every chat request sends besides the turn's text and context,
+    /// that is the system prompt plus the tools offered now (`AIChatModel.offeredTools`). The tools are counted as
+    /// the text-tool section (`AITextToolProtocol.systemSection`, after the 2-byte "\n\n" `AIToolLoop` joins it
+    /// with): exact for text-tool providers, a close approximation of the native tool specs (JSON) for the others.
+    static func catchUpOverheadBytes() -> Int {
+        aiChatSystem().utf8.count + 2 + AITextToolProtocol.systemSection(tools: AIChatModel.offeredTools()).utf8.count
+    }
+
+    /// Catch Up's numstat of `hashes` (`CommitStatsReader`), read off the main actor with the read environment (never
+    /// a profile); a hash whose object is gone is left out.
+    @concurrent
+    nonisolated static func catchUpStats(
+        _ hashes: [String], backend: Backend, cwd: URL
+    ) async throws -> [String: CommitStats] {
+        let env = try await backend.readEnvironment(cwd: cwd)
+        return try await CommitStatsReader.read(hashes, runner: backend.runner, cwd: cwd, env: env)
     }
 
     /// An Explain click (commit or working changes): a new chat with the job's label opens in this call and the card
@@ -192,6 +213,18 @@ extension RepoSession {
     func explainInChat(refs references: [AIChatReference]) {
         aiChat.isExpanded = true
         aiChat.explain(references)
+    }
+
+    /// Catch Up's Summarize (or Send Anyway): closes the sheet and sends its prebuilt list as a new chat in the
+    /// expanded card. Nothing happens while the sheet can't send (a build pending, an error, no commit kept).
+    func catchUpInChat() {
+        guard let request = catchUp, request.canSend, let prebuilt = request.prebuilt else { return }
+        let included = request.included
+        closeCatchUp()
+        aiChat.isExpanded = true
+        aiChat.startExplain(
+            label: "Catch up on \(included) commit\(included == 1 ? "" : "s")", modelText: CatchUpRequest.modelText,
+            logName: "catch-up", references: nil, context: { prebuilt }, budget: AIPrompts.catchUpCeiling)
     }
 
     /// The commits of the graph's selection an AI action takes, in graph order (newest first): the WIP row, stashes

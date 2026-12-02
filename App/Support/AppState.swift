@@ -276,6 +276,8 @@ enum PrefKey: String, CaseIterable {
     /// The AI chat may run read-only git commands on the repository (log, show, diff, blame, grep, a file at a
     /// commit); off offers it no tools. Files `.aiignore` matches are never read.
     case aiChatReadsRepository
+    /// The estimated token count above which the Catch Up sheet warns and asks "Send Anyway".
+    case aiCatchUpWarnTokens
     /// The operation toasts shown: a `ToastLevel` raw value, "all" or "errors" (a failure always shows).
     case toastLevel
     /// The refs an earlier build hid, full ref names by repo folder path: only read once per folder, to move them into
@@ -349,6 +351,7 @@ enum PrefKey: String, CaseIterable {
         case .aiChatCardWidth, .aiChatCardHeight: 0.0
         case .aiChatBubbleHidden: false
         case .aiChatReadsRepository: true
+        case .aiCatchUpWarnTokens: 30_000
         case .toastLevel: "all"
         case .hiddenRefs: [String: [String]]()
         case .onboardingDone: false

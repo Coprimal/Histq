@@ -65,6 +65,7 @@ struct ModalHost: View {
         case patch(RepoSession, PatchPreviewRequest)
         case ai(RepoSession, AIRun)
         case aiBatch(RepoSession, AIBatch)
+        case catchUp(RepoSession, CatchUpRequest)
         case conflictSave(RepoSession)
         case conflictLeave(RepoSession, String)
 
@@ -80,6 +81,7 @@ struct ModalHost: View {
             case .patch(_, let request): "patch \(request.id)"
             case .ai(_, let run): "ai \(run.id)"
             case .aiBatch(_, let batch): "ai batch \(batch.id)"
+            case .catchUp(_, let request): "catch up \(request.id)"
             case .conflictSave: "conflict save"
             case .conflictLeave(_, let name): "conflict leave \(name)"
             }
@@ -106,6 +108,7 @@ struct ModalHost: View {
         if let request = session.patchPreview { return .patch(session, request) }
         if let run = session.aiRun { return .ai(session, run) }
         if let batch = session.aiBatch { return .aiBatch(session, batch) }
+        if let request = session.catchUp { return .catchUp(session, request) }
         if let leave = session.conflictLeave { return .conflictLeave(session, leave.name) }
         if session.conflictSavePrompt { return .conflictSave(session) }
         return nil
@@ -247,6 +250,8 @@ struct ModalHost: View {
             AIResultSheet(session: session, run: run) { session.closeAI() }
         case .aiBatch(let session, let batch):
             AIBatchSheet(session: session, batch: batch) { session.closeAIBatch() }
+        case .catchUp(let session, let request):
+            CatchUpSheet(session: session, request: request) { session.closeCatchUp() }
         case .conflictSave(let session):
             ConflictSaveModal(session: session)
         case .conflictLeave(let session, let name):
@@ -285,6 +290,7 @@ struct ModalHost: View {
         case .patch(let session, _): session.patchPreview = nil
         case .ai(let session, _): session.closeAI()
         case .aiBatch(let session, _): session.closeAIBatch()
+        case .catchUp(let session, _): session.closeCatchUp()
         case .conflictSave(let session): session.cancelConflictSave()
         case .conflictLeave(let session, _): session.cancelConflictLeave()
         }

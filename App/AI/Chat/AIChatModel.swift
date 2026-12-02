@@ -257,14 +257,16 @@ final class AIChatModel {
     /// and the empty answer, in this call. `modelText` is the fixed sentence the model gets in place of `label`;
     /// `context` builds the hidden context (data blocks) off the main actor, with the digest of the `.aiignore` it
     /// was filtered with, and throws when nothing may be sent; `references` are kept on the user entry.
-    /// `logName` names the turn in the timing log (`ai <logName>`).
+    /// `logName` names the turn in the timing log (`ai <logName>`). `budget` (Catch Up only) is the user entry's
+    /// `contextBudget`, which raises the chat's request budget while that entry is sent (`AIChatHistory.budget`).
     func startExplain(
         label: String, modelText: String, logName: String, references: [AIChatReference]? = nil,
-        context: @escaping @Sendable () async throws -> Context
+        context: @escaping @Sendable () async throws -> Context, budget: Int? = nil
     ) {
         leaveConversation()
         conversationID = UUID()
-        let user = AIChatEntry(role: .user, text: label, modelText: modelText, references: references)
+        let user = AIChatEntry(
+            role: .user, text: label, modelText: modelText, references: references, contextBudget: budget)
         let assistant = AIChatEntry(role: .assistant, text: "")
         entries = [user, assistant]
         startTurn(userID: user.id, assistantID: assistant.id, logName: logName, context: context)
@@ -336,10 +338,7 @@ final class AIChatModel {
         let systemPrompt = system()
         let ignoreDigest = ignoreDigest
         let runTool = runTool
-        // The settings tools read no repository: always offered. The git tools only while the switch is on.
-        var tools = AISettingsTools.specs(ids: AISettingsCatalog.descriptors.map(\.id))
-        if Preferences.defaults.bool(forKey: PrefKey.aiChatReadsRepository.rawValue) { tools += AIGitTools.specs }
-        let loop = AIToolLoop(tools: tools, nativeTools: provider.supportsNativeTools)
+        let loop = AIToolLoop(tools: Self.offeredTools(), nativeTools: provider.supportsNativeTools)
         generation += 1
         let token = generation
         isGenerating = true
@@ -390,6 +389,14 @@ final class AIChatModel {
         }
     }
 
+    /// The tools every turn offers: the settings tools read no repository, so always; the git tools only while
+    /// `aiChatReadsRepository` is on. Also counted by Catch Up's estimate (`RepoSession.catchUpOverheadBytes`).
+    static func offeredTools() -> [AIToolSpec] {
+        var tools = AISettingsTools.specs(ids: AISettingsCatalog.descriptors.map(\.id))
+        if Preferences.defaults.bool(forKey: PrefKey.aiChatReadsRepository.rawValue) { tools += AIGitTools.specs }
+        return tools
+    }
+
     /// The turn's request: the hidden context and its digest are kept on the user entry (saved and replayed), then
     /// the history is taken from the entries (the empty answer is never in it), every context whose digest is not
     /// `ignoreDigest` omitted. Nil when the turn was stopped meanwhile.
@@ -401,8 +408,11 @@ final class AIChatModel {
             entries[index].hiddenContext = hidden.text
             entries[index].ignoreDigest = hidden.ignoreDigest
         }
-        let messages = AIChatHistory.messages(
-            from: entries, budget: 4 * AIPrompts.diffBudget, ignoreDigest: ignoreDigest)
+        // The budget of the last `entryLimit` entries, so a catch-up's raised budget ends once it leaves the window.
+        // `messages` drops skipped entries (the empty answer, errors) before its own suffix, so this window is never
+        // longer than the sent one: the raise can end a few entries before the catch-up entry is actually dropped.
+        let budget = AIChatHistory.budget(for: Array(entries.suffix(AIChatHistory.entryLimit)))
+        let messages = AIChatHistory.messages(from: entries, budget: budget, ignoreDigest: ignoreDigest)
         return AIChatRequest(model: model, system: system, messages: messages)
     }
 

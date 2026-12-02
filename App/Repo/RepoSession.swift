@@ -1074,6 +1074,8 @@ final class RepoSession: Identifiable {
     private(set) var aiRun: AIRun?
     /// The Suggest All card (`AIBatchSheet`): every unresolved conflict region of the open file, asked in turn.
     private(set) var aiBatch: AIBatch?
+    /// The Catch Up sheet (`CatchUpSheet`): the candidate commits captured at the click, filtered before sending.
+    private(set) var catchUp: CatchUpRequest?
     /// The tab's AI chat (`RepoSession+AIChat`): views observe the model itself. Only `close()` stops it, never
     /// `closeAI()` or `closeModals()`, so a tab switch leaves a running chat alone.
     @ObservationIgnored lazy var aiChat = makeAIChat()
@@ -1122,7 +1124,7 @@ final class RepoSession: Identifiable {
     var hasModal: Bool {
         dialog != nil || confirmation != nil || hostKeyCheck != nil || rebaseRequest != nil || worktreeForm != nil
             || pullRequestForm != nil || aiRun != nil || aiBatch != nil || conflictSavePrompt || conflictLeave != nil
-            || patchPreview != nil
+            || patchPreview != nil || catchUp != nil
     }
 
     /// Cancels every open modal, as their Cancel buttons do (a tab or page change). A close or quit's leave prompt
@@ -1138,6 +1140,7 @@ final class RepoSession: Identifiable {
         cancelConflictSave()
         if conflictLeave?.pinned != true { conflictLeave = nil }
         closeAI()
+        closeCatchUp()
     }
     /// The undo journal's next entries, read with the refs; the toolbar, the Edit menu and the palette show them.
     private(set) var undoStatus = UndoStatus()
@@ -1576,6 +1579,7 @@ final class RepoSession: Identifiable {
         // The tab is removed before the selection moves, so `ModalHost` never closes its modals: a running AI job
         // must stop here, before it sends the diff. The chat too (and its partial answer is saved).
         closeAI()
+        closeCatchUp()
         stopAIChat()
         endTerminal()
     }
@@ -5081,6 +5085,21 @@ final class RepoSession: Identifiable {
     func closeAIBatch() {
         aiBatch?.cancel()
         aiBatch = nil
+    }
+
+    /// Catch Up's click: the sheet opens in this call on the log and refs shown now; `candidates` are indices into
+    /// `log.commits`. Nothing happens before the log loaded or without candidates.
+    func openCatchUp(candidates: [Int]) {
+        guard let log = log.value, !candidates.isEmpty else { return }
+        closeCatchUp()
+        UITiming.select("ai catch-up")
+        catchUp = CatchUpRequest(log: log, refs: refs.value, candidates: candidates, session: self)
+    }
+
+    /// Catch Up's Cancel, Escape or send (and `closeModals`): stops the build in flight and closes the sheet.
+    func closeCatchUp() {
+        catchUp?.cancel()
+        catchUp = nil
     }
 
     /// The languages of Settings › AI: explanations, then commit messages (English for a missing or unknown value).

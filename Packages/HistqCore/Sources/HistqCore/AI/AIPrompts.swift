@@ -643,10 +643,13 @@ public enum AIPrompts {
     /// files. A file whose path or old path `ignore` matches is left out of the list and the counts; a lock or
     /// generated file is counted but not listed. Over `ceiling` UTF-8 bytes the bodies are cut shorter, then
     /// dropped, then the paths, then the oldest commits, until it fits (with no commit left it is returned as is).
+    /// `total` is how many commits the filters kept before the caller's cap (`CatchUp.Selection.total`), nil when
+    /// `commits` are all of them: an app note tells the model when the list holds fewer.
     /// The caller stamps the turn with `AIIgnore.digest(ignore)`.
     public static func chatCatchUpContext(
         commits: [Commit], legend: [[Int]], stats: [String: CommitStats], branches: [CatchUp.BranchTip],
-        refs: [String: [String]], ignore: AIIgnore?, ceiling: Int = catchUpCeiling, token: () -> String = randomToken
+        refs: [String: [String]], ignore: AIIgnore?, total: Int? = nil, ceiling: Int = catchUpCeiling,
+        token: () -> String = randomToken
     ) -> CatchUpContext {
         let files = commits.map { commit in
             stats[commit.hash]?.files.filter { file in
@@ -665,8 +668,9 @@ public enum AIPrompts {
                     listsPaths: listsPaths)
             }
             var head = catchUpRules
-            if count < commits.count {
-                head += "\n\nThe commit list holds only the newest \(count) of the \(commits.count) commits."
+            let all = total ?? commits.count
+            if count < all {
+                head += "\n\nThe commit list holds only the newest \(count) of the \(all) commits."
             }
             return head + "\n\n" + dataBlocks([
                 AIDataBlock(label: .branchList, text: branchList),

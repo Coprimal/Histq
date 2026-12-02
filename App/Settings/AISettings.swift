@@ -248,6 +248,8 @@ struct AISettings: View {
     private var pullRequestInstructions = ""
     @AppStorage(PrefKey.aiChatReadsRepository.rawValue, store: Preferences.defaults)
     private var chatReadsRepository = true
+    @AppStorage(PrefKey.aiCatchUpWarnTokens.rawValue, store: Preferences.defaults)
+    private var catchUpWarnTokens = 30_000
 
     private enum TestState: Equatable {
         case idle
@@ -286,7 +288,7 @@ struct AISettings: View {
             SettingsSkeletonGroup(rows: 2)
             SettingsSkeletonGroup(rows: 2)
             SettingsSkeletonGroup(rows: 1)
-            SettingsSkeletonGroup(rows: 1)
+            SettingsSkeletonGroup(rows: 2)
             SettingsSkeletonGroup(rows: 1)
             SettingsSkeletonGroup(rows: 1)
             SettingsSkeletonGroup(rows: 2)
@@ -604,8 +606,21 @@ struct AISettings: View {
                               hint: "Read-only git commands: log, show, diff, blame, grep and files at a commit. "
                                   + "Files in .aiignore are never read.",
                               isOn: $chatReadsRepository)
+            SettingsDivider()
+            LabeledContent {
+                CapsuleTabs(selection: $catchUpWarnTokens, tabs: Self.offeredCatchUpWarnTokens,
+                            title: { Text("\($0 / 1_000)k") }, compact: true)
+                    .fixedSize()
+            } label: {
+                Text("Catch Up warning above")
+                SettingsHint("The Catch Up sheet asks before sending a list above this many estimated tokens.")
+            }
+            .settingsSearchAnchor("Catch Up warning above")
         }
     }
+
+    /// The Catch Up warning thresholds, in estimated tokens.
+    static let offeredCatchUpWarnTokens = [10_000, 20_000, 30_000, 40_000]
 
     private var conflictResolutionGroup: some View {
         SettingsGroup("Conflict resolution") {

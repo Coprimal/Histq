@@ -374,6 +374,21 @@ private struct SelectedRowsCard: View {
                     .help(pair.head == nil ? "Compare the commit with the working tree" : "Compare the two commits")
                 }
                 patchMenu
+                catchUpButton
+            }
+        }
+    }
+
+    /// Catch Up on the selected commits (`aiSelection` found in the loaded log, 2 at least): the sheet opens in the
+    /// click. Hidden with AI features off; disabled with the set-up hint until AI is ready (`AIHookButton`).
+    @ViewBuilder private var catchUpButton: some View {
+        let commitIndex = session.log.value?.commitIndex
+        let indices = commitIndex.map { index in session.aiSelection.compactMap { index[$0] }.sorted() } ?? []
+        if indices.count >= 2 {
+            AIHookButton(title: "Catch Up", systemImage: "sparkles",
+                         help: "Catch up on the \(indices.count) selected commits with AI",
+                         seam: "catch-up-selection") {
+                session.openCatchUp(candidates: indices)
             }
         }
     }

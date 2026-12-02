@@ -413,7 +413,7 @@ enum RepoMenus {
             },
         ]
         entries += [.separator] + (onBadge ? [.submenu("Patch", patchEntries)] : patchEntries)
-        entries += aiMenu([aiCommit(hash, session)])
+        entries += aiMenu([aiCommit(hash, session)], extra: catchUpEntries(hash, session))
         let author = onBadge ? [] : commit.map {
             [authorFilter(email: $0.authorEmail, name: $0.authorName, session)]
                 + authorEmoji(email: $0.authorEmail, name: $0.authorName, session)
@@ -537,7 +537,8 @@ enum RepoMenus {
         let refEntries = self.ref(ref, session, grouped: true).filter { !isAI($0) }
         let branchAI: [AITarget] = if case .local(let name) = ref { [aiBranch(name, session)] } else { [] }
         // Reveal in Finder ends the menu.
-        let reveal = aiMenu(branchAI + [aiCommit(hash, session)]) + revealBranch(of: ref, session)
+        let reveal = aiMenu(branchAI + [aiCommit(hash, session)], extra: catchUpEntries(hash, session))
+            + revealBranch(of: ref, session)
         let actionTitles = Set(refEntries.compactMap { entry -> String? in
             if case .action = entry.kind { entry.title } else { nil }
         })
@@ -1585,8 +1586,9 @@ enum RepoMenus {
 
     /// The "AI" submenu, after a separator: each target's Explain (a new chat that sends at once; disabled with the
     /// set-up hint until a provider is set up), then each one's Add to AI Chat (it only attaches, so it stays enabled).
-    /// One target: "Explain" and "Add to AI Chat". Nothing while Settings › AI › Show AI features is off.
-    static func aiMenu(_ targets: [AITarget]) -> [MenuEntry] {
+    /// One target: "Explain" and "Add to AI Chat". `extra` follows after a separator, disabled with the set-up hint
+    /// too. Nothing while Settings › AI › Show AI features is off.
+    static func aiMenu(_ targets: [AITarget], extra: [MenuEntry] = []) -> [MenuEntry] {
         let setup = AISetup.shared
         guard setup.showFeatures, !targets.isEmpty else { return [] }
         let hint = setup.isReady ? nil : AISetup.setUpHint
@@ -1600,7 +1602,39 @@ enum RepoMenus {
             MenuEntry.action(several ? "Add \(target.noun) to AI Chat" : "Add to AI Chat", enabled: target.reason == nil,
                              toolTip: target.reason, target.add)
         }
-        return [.separator, .submenu("AI", explains + adds)]
+        let extras = extra.map { entry in
+            var entry = entry
+            if let hint, entry.isEnabled {
+                entry.isEnabled = false
+                entry.toolTip = hint
+            }
+            return entry
+        }
+        return [.separator, .submenu("AI", explains + adds + (extras.isEmpty ? [] : [.separator] + extras))]
+    }
+
+    /// "Catch Up From Here…" (the commits above the clicked one) and, when it is one of several selected commits,
+    /// "Catch Up on N Commits…" (those commits): the Catch Up sheet, from a commit row or a graph badge.
+    private static func catchUpEntries(_ hash: String, _ session: RepoSession) -> [MenuEntry] {
+        let commitIndex = session.log.value?.commitIndex
+        let index = commitIndex?[hash]
+        let reason: String? = if commitIndex == nil { "The graph is still loading." }
+            else if index == nil { "This commit is not in the loaded graph." }
+            else if index == 0 { "No newer commits above this one." }
+            else { nil }
+        var entries: [MenuEntry] = [.action("Catch Up From Here…", enabled: reason == nil, toolTip: reason) {
+            session.openCatchUp(candidates: Array(0..<(index ?? 0)))
+        }]
+        let selection = session.aiSelection
+        if selection.count >= 2, selection.contains(hash), let commitIndex {
+            let indices = selection.compactMap { commitIndex[$0] }.sorted()
+            if indices.count >= 2 {
+                entries.append(.action("Catch Up on \(indices.count) Commits…") {
+                    session.openCatchUp(candidates: indices)
+                })
+            }
+        }
+        return entries
     }
 
     /// The clicked commit, or the selected commits (`aiSelection`, as one reference) when it is one of several.
