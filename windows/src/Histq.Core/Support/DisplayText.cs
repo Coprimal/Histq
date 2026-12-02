@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Histq.Core;
 
@@ -9,7 +10,7 @@ namespace Histq.Core;
 /// repo as another), no control or line-breaking character (each run becomes one space), and at most a cap of text
 /// elements, an ellipsis ending a cut one. Display only: stored names keep their text.
 /// </summary>
-public static class DisplayText
+public static partial class DisplayText
 {
     /// <summary>The cap for a name or path shown in the UI or read by UI Automation.</summary>
     public const int MaxLength = 512;
@@ -77,6 +78,18 @@ public static class DisplayText
     }
 
     /// <summary>
+    /// <paramref name="text"/> with the userinfo of every URL removed (<c>scheme://user:pass@host</c> and
+    /// <c>scheme://user@host</c> become <c>scheme://host</c>), so a token or password git echoes in a remote's URL never
+    /// reaches the UI. Any scheme (https, ssh, git, ftp, ...); the userinfo runs from <c>://</c> to the last <c>@</c>
+    /// before a <c>/</c> or whitespace, so a password holding an <c>@</c> goes whole. The scp form
+    /// (<c>git@host:path</c>) has no secret and stays. Run it on the raw text, before any cap.
+    /// </summary>
+    public static string RedactUrlCredentials(string? text) =>
+        string.IsNullOrEmpty(text) || !text.Contains("://", StringComparison.Ordinal)
+            ? text ?? string.Empty
+            : UrlUserInfoPattern().Replace(text, "://");
+
+    /// <summary>
     /// A name or value handed to UI Automation (a graph row's, a diff line's): <see cref="Sanitize"/> at
     /// <see cref="MaxLength"/>, so a hostile subject reaches assistive tech and automation clients with no control or
     /// bidi formatting character, as at most <see cref="MaxLength"/> text elements cut on a text-element boundary. The
@@ -113,6 +126,9 @@ public static class DisplayText
     /// <see cref="MaxElementLength"/>.</summary>
     private static int NextElementLength(string text, int index) =>
         StringInfo.GetNextTextElementLength(text.AsSpan(index, Math.Min(text.Length - index, MaxElementLength + 1)));
+
+    [GeneratedRegex(@"://[^/\s]*@", RegexOptions.CultureInvariant)]
+    private static partial Regex UrlUserInfoPattern();
 
     private static bool IsBidi(char character) =>
         character is '\u061C' or '\u200E' or '\u200F' or (>= '\u202A' and <= '\u202E') or (>= '\u2066' and <= '\u2069');

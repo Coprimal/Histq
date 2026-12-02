@@ -64,6 +64,14 @@
 #       Checks a -HistqToolWalk output: ok, and medianFirstRowsMs <= limitMs (an integer; 160 for the file history
 #       gate). Prints each run's firstRowsMs, doneMs, chunksDoneMs (a blame) and rows, then PASS or FAIL; exits 1 on
 #       FAIL.
+#   windows/scripts/qa-data.sh check-ssh <ssh.json> [<ssh-connect.json>]
+#       Checks a -HistqSshProbe output: ok, ssh, ssh-keygen and ssh-keyscan resolved to Windows' own OpenSSH
+#       (System32\OpenSSH) and GIT_SSH_COMMAND running that ssh, the histq-qa key generated with an ed25519 public key
+#       line, its access list owner-only (inheritance off, only the current user), a second generate refused with
+#       KeyExists, at least one scanned host key line, trusted into the probe's known_hosts, and the scan's trust into
+#       the copy with a bogus changed key refused with KeyChanged and that copy unchanged. With the
+#       -HistqSshProbeConnect output too (same name): ok and ssh's exit code 0. Prints PASS or FAIL per check (INFO: the
+#       public key, fingerprints, ssh's stderr tail); exits 1 on any FAIL.
 #   windows/scripts/qa-data.sh check-oprun <op-run.json>
 #       Checks a -HistqOpRun output's undo and redo of each op. Its steps must start with "state", then each op
 #       (commit, amend, edit-message, stage <path>, unstage <path>, discard <path>, stash-save, stash-apply, stash-pop,
@@ -92,6 +100,83 @@
 #       "state;commit;state;undo;state;redo;state;stage src/app.txt;state;undo;state;redo;state", or on fx-ops
 #       "state;merge conflict;state;continue;state;resolve conflict.txt theirs;continue;state;undo;state;redo;state"
 #       and "state;merge conflict;state;abort;state".
+#   windows/scripts/qa-data.sh remote-ssh
+#       Prints the VM steps that point a fresh fx-ops copy's origin at the sshd localhost remote
+#       ssh://<user>@localhost/C:/HistqQA/remote.git (git remote set-url), make that bare remote (a remote-only tag, a
+#       branch deleted there), run -HistqOpRun's fetch steps with -HistqSshKey, and clean up (phase 1 Results: sshd on
+#       loopback, Git's bash as DefaultShell, the key in administrators_authorized_keys). Changes nothing itself.
+#   windows/scripts/qa-data.sh check-fetch <op-run.json> [--remote <name>] [--pruned <branch>] [--tag <tag>]
+#       [--expect-error <step>=<Type>]...
+#       Checks a -HistqOpRun output's fetch steps (fetch-all [prune], fetch <remote> [prune], fetch-tag <remote> <tag>,
+#       remote-tags <remote>, bg-fetch [prune]). <name> defaults to origin. --pruned: a "fetch-all prune" step had
+#       refs/remotes/<name>/<branch> before and not after (the branch the orchestrator deleted on the remote). --tag: a
+#       "fetch-tag <name> <tag>" step had no refs/tags/<tag> before and has it after (put it before every other fetch
+#       step: a plain fetch follows the remote's tags). Every bg-fetch step not expected to fail returned a non-empty
+#       tag list for <name>. --expect-error <step>=<Type> (a step's first word, an error type such as
+#       BackgroundFetchError, GitError, NetworkTokenWithheld or a RemoteFetchFailure's cause): each such step must fail
+#       with that type and leave refs/remotes and refs/tags as they were (e.g. a copy with http.proxy in its own config,
+#       not background-fetched: --expect-error bg-fetch=BackgroundFetchError). Any other step that is not "ok", or a
+#       run error, is a FAIL. Prints PASS or FAIL per check (INFO: each step's result, errors and tag counts); FAIL when
+#       nothing was checked; exits 1 on any FAIL. op-run.json's own "ok" is false whenever a step is false (an expected
+#       failure too): this check is the verdict.
+#   windows/scripts/qa-data.sh check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>]
+#       [--rescheduled <prefValue>] [--stopped]
+#       Checks a -HistqAutoFetchSeconds run's Probes/autofetch.json (a list of schedule and tick events, each with its
+#       tab's folder name and UTC time). <ref> is a full ref name (refs/remotes/origin/main, refs/tags/v1) or a
+#       remote branch's short name (origin/main). --pulled: a tick that ran had <ref> at another object (or none)
+#       before and at <hash> (full, or a prefix of 7+ characters) after. --pruned: a tick that ran had <ref> before and
+#       not after. --rescheduled: a "started" schedule event with that pref value came after an earlier schedule event
+#       of the same tab (a change of the interval, not the launch), its period the flag's seconds when given, else the
+#       minutes. --stopped: a tab's last schedule event is "stopped" and none of its ticks started after it. Every tick
+#       that ran must have no errorKind and no refsError. Prints PASS or FAIL per check (INFO: each event); FAIL when
+#       nothing was checked; exits 1 on any FAIL, 2 on bad arguments.
+#   windows/scripts/qa-data.sh check-hints <op-run.json> [--expect <step>=<kind>[,trust]]...
+#       Grades the failure hints of a -HistqOpRun output's fetch steps (the steps run on their own GitOperations, so
+#       op-run.json records, from the same exception, what the app's failure toast would show: failureKinds, hint,
+#       trustOffered, trustHost). <step> is a step's whole text ("fetch origin") or its first word ("fetch-all"); every
+#       step it matches is graded. <kind> is one of the step's failureKinds: a GitError kind (HostKey for an unknown
+#       host key, Auth, Timeout, Other, ...), HostKeyChanged (a changed key), a withheld token's reason (NoAccount,
+#       RepoNetworkConfig, SubmoduleRecursion, RemoteGroup), a RemoteFetchFailure's per-remote cause kind, or an error
+#       type without a kind (BackgroundFetchError). For each such step: it failed ("false") with that kind, its hint is
+#       present and not empty (not checked for bg-fetch, which the app only logs, or for Other and BackgroundFetchError,
+#       which have no hint), and Trust Host... is offered exactly when
+#       ",trust" is given. Every step whose kinds hold HostKeyChanged must not offer it (",trust" with HostKeyChanged is
+#       a bad argument). Prints PASS or FAIL per check (INFO: each step's result, kinds, hint, trust offer and host);
+#       FAIL when an expected step is missing, on a run error, or when nothing was checked; exits 1 on any FAIL, 2 on
+#       bad arguments.
+#       The phase 9 ssh scenario (VM; the sshd setup of "remote-ssh" steps 1-3, and step 4's key (histq-qa-p9) and
+#       its authorized_keys line only: its known_hosts append is skipped, so the loopback host's lines are NOT in the
+#       real known_hosts; step 5's BatchMode ls-remote then fails until the host is trusted, so confirm the setup only
+#       after 1's trust):
+#         1. Unknown host: run the app on a fresh fx-ops copy with
+#              -HistqSshKey C:\Users\<user>\.ssh\histq-qa-p9 -HistqOpRun "fetch origin;fetch-all"
+#            then: qa-data.sh check-hints op-run.json --expect "fetch origin=HostKey,trust" --expect fetch-all=HostKey,trust
+#            (the host-key hint, Trust Host... offered). Trust it without clicks: -HistqTrustHost localhost (or the
+#            name phase 1 recorded, [name]:port for another port) on its own state folder, then
+#              qa-data.sh check-trust trust-host.json --trusted
+#            and the op-run again: check-fetch op-run.json (the retry fetches).
+#         2. Changed key: ssh-keygen -R <host>, then add a line "<host> ssh-ed25519 <another key>" to the real
+#            known_hosts, <another key> a valid ed25519 blob that is not the host's (e.g. the second field of
+#            histq-qa-p9.pub: a made-up string may be skipped by ssh, which then reports HostKey, not a changed key);
+#            the op-run again, then
+#              qa-data.sh check-hints op-run.json --expect "fetch origin=HostKeyChanged" --expect fetch-all=HostKeyChanged
+#            (the changed-key hint, no trust offer); -HistqTrustHost <host> then
+#              qa-data.sh check-trust trust-host.json --refused KeyChanged
+#            (refused, known_hosts unchanged: nothing written).
+#         3. Sign-in refused: the host's real key trusted again (ssh-keygen -R <host>, then -HistqTrustHost <host>), the
+#            key's line removed from administrators_authorized_keys; the op-run again, then
+#              qa-data.sh check-hints op-run.json --expect fetch-all=Auth
+#            (the auth hint, no trust offer).
+#         Real clicks still check the toast's Trust Host... action and the dialog (phase 9's Phase verify). Clean up:
+#         ssh-keygen -R <host> (the real known_hosts), the key pair and its authorized_keys line, the copies, no git.exe
+#         left, (admin) Stop-Service sshd.
+#   windows/scripts/qa-data.sh check-trust <trust-host.json> [--trusted|--refused <kind>]
+#       Grades a -HistqTrustHost output (Probes/trust-host.json). --trusted (the default): ok and trusted, no
+#       errorKind, and at least one scanned key, each with a type and a SHA256: fingerprint. --refused <kind> (a
+#       HostKeyTrustErrorKind such as KeyChanged, NoKeys, ToolNotFound, InvalidHost, InvalidPort, or GitError.<kind>):
+#       not trusted, errorKind <kind>, known_hosts unchanged when the trust step failed, and for KeyChanged the scanned
+#       keys kept (with SHA256: fingerprints) and the failed step "trust". Prints PASS or FAIL per check (INFO: the host,
+#       each key's type and fingerprint, the error); exits 1 on any FAIL, 2 on bad arguments.
 #   windows/scripts/qa-data.sh check-rows <fixture> <rows.json>
 #       Compares the app's -HistqRowsProbe output with git log of the same fixture on the Mac (LogReader's arguments,
 #       date order): the first rows.json count of commits (50 by default), hash and parents in order, refs as an
@@ -129,13 +214,44 @@
 #       (check-oprun: one undo and redo of every journal kind but am and resolve). Each file must record the planned
 #       spec (an editor run: path and steps; the focus-line file records only the resolved hash, printed as INFO). Prints each check's lines, PASS or FAIL per run and a summary; exits 1
 #       on any FAIL or missing file.
+#   windows/scripts/qa-data.sh exit-m5-plan [results-dir]
+#       Prints the M5 exit run for Windows VM 2 (default results-dir ~/Downloads/HistqQA-probes/m5-exit): the setup
+#       (admin: Start-Service sshd; a fresh bare C:\HistqQA\remote.git cloned from fx-ops' origin with tag
+#       qa-remote-only added and branch feature deleted; the key histq-qa-m5x by ssh-keygen in the VM, its .pub
+#       appended to administrators_authorized_keys on a line of its own; a real known_hosts and known_hosts.old set
+#       aside, with a marker in C:\HistqQA\exit that the cleanup restores them from), then the probe runs in the order
+#       their VM state needs (unknown host, trusted, changed key, key no longer authorized): ssh and ssh-connect
+#       (check-ssh), network (the -HistqNetEnvProbe run), credential, hints-unknown (check-hints HostKey,trust), trust-host (check-trust --trusted),
+#       fetch and fetch-proxy (check-fetch), autofetch (check-autofetch --pulled --pruned), profile-commit (a seeded
+#       profile with SSH signing), hints-changed (HostKeyChanged), trust-changed (check-trust --refused KeyChanged) and
+#       hints-auth (Auth). For each: its needs, admin line, PowerShell launch (fresh fx-ops or fx-wip copy, emptied
+#       C:\HistqQA\state\m5-exit-<name>, seeded profiles.json / preferences.json where needed), the copy of its probe
+#       file to <results-dir>/<name>.json and its crash.log check. Then the cleanup and what is checked by hand: real
+#       clicks (phase 8 fetch and Tags, phase 9 Trust Host, Generate Key), the signed commit's verify-commit, the CI
+#       probes, the exit-m4 perf gates again with auto-fetch off and with -HistqAutoFetchSeconds 20, no prompt window,
+#       credential, key or process left, du before and after, sshd stopped. A results-dir that is empty, /, $HOME
+#       or holds a single quote is refused (exit 2); its First line removes only this plan's file names.
+#   windows/scripts/qa-data.sh exit-m5 <results-dir>
+#       Checks the M5 exit run's files in <results-dir>, named as exit-m5-plan names them: ssh.json, ssh-connect.json,
+#       network.json (the net env probe's file, copied to that name in the VM: the Mac's shell guard blocks its
+#       own name), credential.json, hints-unknown.json, trust-host.json, fetch.json, fetch-proxy.json,
+#       autofetch.json with autofetch-pulled.txt, profile-commit.json, hints-changed.json, trust-changed.json and
+#       hints-auth.json. A folder holding any other file (but .DS_Store, a WARN) is refused, nothing graded: a stale
+#       file is never graded. Each file must record the planned spec (name, host or op-run steps). Prints each check's
+#       lines, PASS or FAIL per run and a summary; exits 1 on any FAIL, missing file or refused folder, 2 on bad
+#       arguments.
 set -euo pipefail
 
 die() { echo "qa-data: $*" >&2; exit 1; }
 usage() {
   echo "usage: qa-data.sh fixtures [out] [name...] | perf-fixtures [out] | check-tool <tool-walk.json> <limitMs>" \
-    "| check-oprun <op-run.json> | check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
-    "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" >&2
+    "| check-ssh <ssh.json> [<ssh-connect.json>] | check-oprun <op-run.json> | remote-ssh" \
+    "| check-fetch <op-run.json> [--remote <name>] [--pruned <branch>] [--tag <tag>] [--expect-error <step>=<Type>]..." \
+    "| check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>] [--rescheduled <prefValue>] [--stopped]" \
+    "| check-hints <op-run.json> [--expect <step>=<kind>[,trust]]... | check-trust <trust-host.json> [--trusted|--refused <kind>]" \
+    "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
+    "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
+    "| exit-m5 <results-dir> | exit-m5-plan [results-dir]" >&2
   exit 2
 }
 
@@ -300,6 +416,78 @@ median = number(probe.get("medianFirstRowsMs"))
 ok = median is not None and median <= limit
 print(f"{'PASS' if ok else 'FAIL'}  medianFirstRowsMs <= {limit}: {json.dumps(probe.get('medianFirstRowsMs'))}")
 sys.exit(1 if failed or not ok else 0)
+PY
+}
+
+check_ssh() {
+  [ $# -ge 1 ] && [ $# -le 2 ] || usage
+  local file
+  for file in "$@"; do
+    [ -f "$file" ] || die "no such file: $file"
+  done
+  python3 -I - "$@" <<'PY'
+import json
+import sys
+
+
+def load(path):
+    with open(path, encoding="utf-8-sig") as f:
+        return json.load(f)
+
+
+probe = load(sys.argv[1])
+connect = load(sys.argv[2]) if len(sys.argv) > 2 else None
+failed = False
+
+
+def grade(ok, label, value):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {label}: {json.dumps(value)}")
+    failed |= not ok
+
+
+def count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def system32(path, name):
+    # GIT_SSH_COMMAND names ssh with forward slashes, the tools' paths have backslashes.
+    return isinstance(path, str) and path.replace("\\", "/").lower().endswith(f"/system32/openssh/{name}")
+
+
+print(f"INFO  name: {probe.get('name')}  host: {probe.get('host')}  key: {probe.get('keyPath')}")
+grade(probe.get("ok") is True, "ok", {"ok": probe.get("ok"), "error": probe.get("error")})
+tools = probe.get("tools") if isinstance(probe.get("tools"), dict) else {}
+for field, name in (("ssh", "ssh.exe"), ("keygen", "ssh-keygen.exe"), ("keyscan", "ssh-keyscan.exe")):
+    grade(system32(tools.get(field), name), f"tools.{field} in System32\\OpenSSH", tools.get(field))
+command = probe.get("gitSshCommand")
+program = command[1:].split("'", 1)[0] if isinstance(command, str) and command.startswith("'") else None
+grade(system32(program, "ssh.exe"), "gitSshCommand runs System32 OpenSSH ssh", command)
+public = probe.get("publicKey")
+grade(probe.get("generated") is True and isinstance(public, str) and public.startswith("ssh-ed25519 "),
+      "generated (ed25519 public key)", {"generated": probe.get("generated"), "error": probe.get("generateError")})
+print(f"INFO  publicKey: {public}")
+grade(probe.get("ownerOnly") is True and probe.get("aclProtected") is True, "ownerOnly (inheritance off)",
+      {"ownerOnly": probe.get("ownerOnly"), "aclProtected": probe.get("aclProtected"), "rules": probe.get("aclRules")})
+grade(probe.get("secondGenerate") == "KeyExists", "second generate refused (KeyExists)", probe.get("secondGenerate"))
+lines = count(probe.get("scanLines"))
+grade(lines is not None and lines >= 1, "scan lines >= 1", probe.get("scanLines"))
+for key in probe.get("scanKeys") or []:
+    print(f"INFO  scanned {key.get('type')} {key.get('fingerprint')}")
+known = count(probe.get("knownHostsLines"))
+grade(probe.get("trusted") is True and known is not None and known >= 1, "trusted into the probe known_hosts",
+      {"trusted": probe.get("trusted"), "knownHostsLines": probe.get("knownHostsLines"),
+       "knownHosts": probe.get("knownHosts")})
+grade(probe.get("changedTrust") == "KeyChanged", "changed key refused (KeyChanged)", probe.get("changedTrust"))
+grade(probe.get("changedFileUnchanged") is True, "changed known_hosts unchanged", probe.get("changedFileUnchanged"))
+if connect is not None:
+    print(f"INFO  connect: {connect.get('program')} as {connect.get('user')}@{connect.get('host')}")
+    print(f"INFO  stderrTail: {connect.get('stderrTail')}")
+    grade(connect.get("name") == probe.get("name"), "connect used the same name", connect.get("name"))
+    grade(connect.get("ok") is True, "connect ok", {"ok": connect.get("ok"), "error": connect.get("error")})
+    grade(count(connect.get("exitCode")) == 0, "connect exit code 0", connect.get("exitCode"))
+print("check-ssh: FAIL" if failed else "check-ssh: PASS")
+sys.exit(1 if failed else 0)
 PY
 }
 
@@ -891,6 +1079,508 @@ if version == "2":
 PY
 }
 
+remote_ssh() {
+  [ $# -eq 0 ] || usage
+  cat <<'NOTE'
+remote-ssh: fetch steps over the VM's sshd (PowerShell in the VM; <user> is the VM user, e.g. thi; admin steps by
+vmpal_exec_admin). Facts from phase 1 Results: sshd listens on 127.0.0.1 and ::1 only, DefaultShell is Git's bash, the
+user is an administrator, so its key goes in C:\ProgramData\ssh\administrators_authorized_keys; host name localhost.
+
+1. (admin) Start-Service sshd
+2. A fresh bare remote from the fx-ops fixture's origin (refs main, feature), with a remote-only tag and one branch
+   deleted there:
+     Remove-Item -Recurse -Force C:\HistqQA\remote.git -ErrorAction SilentlyContinue
+     git clone --bare C:\HistqQA\fx-src\ops\.git\origin.git C:\HistqQA\remote.git
+     git -C C:\HistqQA\remote.git tag qa-remote-only main
+     git -C C:\HistqQA\remote.git branch -D feature
+3. A fresh fx-ops copy (unzipped from fx-ops.zip; never the fixture source itself) whose origin is that remote:
+     git -C <copy> remote set-url origin ssh://<user>@localhost/C:/HistqQA/remote.git
+4. The key: a -HistqSshProbe <name> run's %USERPROFILE%\.ssh\histq-qa-<name>; (admin) its .pub line appended to
+   administrators_authorized_keys (ACL SYSTEM and Administrators only); that probe's scanned localhost lines
+   (<its state dir>\known_hosts) appended to the real %USERPROFILE%\.ssh\known_hosts (the op-run uses the real one).
+5. Confirm before the app runs (lists HEAD, main and qa-remote-only, no feature):
+     git -C <copy> -c core.sshCommand="C:/Windows/System32/OpenSSH/ssh.exe -o BatchMode=yes -o IdentitiesOnly=yes -i C:/Users/<user>/.ssh/histq-qa-<name>" ls-remote origin
+   If it fails, stop and fix the setup (the URL form thi@localhost:C:/HistqQA/remote.git also worked in phase 1).
+6. Run the app on the copy with
+     -HistqSshKey C:\Users\<user>\.ssh\histq-qa-<name> -HistqOpRun "remote-tags origin;fetch-tag origin qa-remote-only;fetch-all prune;bg-fetch"
+   (fetch-tag first: a plain fetch follows the remote's tags), then on the Mac:
+     qa-data.sh check-fetch op-run.json --pruned feature --tag qa-remote-only
+7. The proxy case: a second fresh copy set up as in 3, plus
+     git -C <copy2> config http.proxy http://127.0.0.1:9
+   run with -HistqSshKey ... -HistqOpRun "bg-fetch", then
+     qa-data.sh check-fetch op-run.json --expect-error bg-fetch=BackgroundFetchError
+8. Clean up: ssh-keygen -R localhost (real known_hosts), remove the key pair and its authorized_keys line, delete the
+   copies and C:\HistqQA\remote.git, check no git.exe is left, (admin) Stop-Service sshd.
+NOTE
+}
+
+check_fetch() {
+  [ $# -ge 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  python3 -I - "$@" <<'PY'
+import json
+import sys
+
+FETCH_KINDS = ("fetch-all", "fetch", "fetch-tag", "remote-tags", "bg-fetch")
+path = sys.argv[1]
+options = sys.argv[2:]
+remote = "origin"
+pruned = None
+tag = None
+expected = {}
+i = 0
+while i < len(options):
+    if options[i] not in ("--remote", "--pruned", "--tag", "--expect-error") or i + 1 >= len(options):
+        print(f"check-fetch: bad argument {options[i]!r}", file=sys.stderr)
+        sys.exit(2)
+    flag, value = options[i], options[i + 1]
+    i += 2
+    if flag == "--remote":
+        remote = value
+    elif flag == "--pruned":
+        pruned = value
+    elif flag == "--tag":
+        tag = value
+    else:
+        step, sep, kind = value.partition("=")
+        if not sep or not step or not kind:
+            print(f"check-fetch: --expect-error needs <step>=<Type>, not {value!r}", file=sys.stderr)
+            sys.exit(2)
+        expected[step] = kind
+
+with open(path, encoding="utf-8-sig") as f:
+    probe = json.load(f)
+steps = probe.get("steps") if isinstance(probe.get("steps"), list) else []
+failed = False
+checked = 0
+
+
+def grade(ok, label, value):
+    global failed, checked
+    print(f"{'PASS' if ok else 'FAIL'}  {label}: {json.dumps(value)}")
+    failed |= not ok
+    checked += 1
+
+
+def words(step):
+    return (step.get("step") or "").split()
+
+
+def refs(step, field):
+    return {entry.get("ref"): entry.get("object") for entry in step.get(field) or [] if isinstance(entry, dict)}
+
+
+def tags_of(step, name):
+    for entry in step.get("tags") or []:
+        if isinstance(entry, dict) and entry.get("remote") == name:
+            return entry.get("tags") or []
+    return None
+
+
+def error_types(step):
+    types = set()
+    for error in step.get("errors") or []:
+        if isinstance(error, dict):
+            types.update(value for value in (error.get("type"), error.get("cause")) if value)
+    return types
+
+
+print(f"INFO  spec: {probe.get('spec')}")
+if probe.get("error"):
+    grade(False, "run error", probe.get("error"))
+for step in steps:
+    w = words(step)
+    kind = w[0] if w else ""
+    listed = tags_of(step, remote)
+    print(f"INFO  [{step.get('index')}] {step.get('step')}: {step.get('result')}"
+          + (f"  {remote} tags: {len(listed)}" if listed is not None else "")
+          + (f"  message: {step.get('message')}" if step.get("message") else ""))
+    for error in step.get("errors") or []:
+        print(f"INFO      error: {json.dumps(error)}")
+    if kind in expected:
+        grade(step.get("result") == "false" and expected[kind] in error_types(step),
+              f"'{step.get('step')}' failed with {expected[kind]}",
+              {"result": step.get("result"), "errors": sorted(error_types(step))})
+        grade("refsBefore" in step and refs(step, "refsBefore") == refs(step, "refsAfter"),
+              f"'{step.get('step')}' left the refs unchanged",
+              {"before": len(refs(step, "refsBefore")), "after": len(refs(step, "refsAfter"))})
+    else:
+        grade(step.get("result") == "ok", f"'{step.get('step')}' ok",
+              {"result": step.get("result"), "errors": sorted(error_types(step))})
+
+if pruned is not None:
+    name = f"refs/remotes/{remote}/{pruned}"
+    runs = [step for step in steps if words(step) == ["fetch-all", "prune"]]
+    if not runs:
+        grade(False, "a 'fetch-all prune' step", None)
+    for step in runs:
+        before, after = refs(step, "refsBefore"), refs(step, "refsAfter")
+        grade(name in before and name not in after, f"'{step.get('step')}' pruned {name}",
+              {"before": name in before, "after": name in after})
+
+if tag is not None:
+    name = f"refs/tags/{tag}"
+    runs = [step for step in steps if words(step) == ["fetch-tag", remote, tag]]
+    if not runs:
+        grade(False, f"a 'fetch-tag {remote} {tag}' step", None)
+    for step in runs:
+        before, after = refs(step, "refsBefore"), refs(step, "refsAfter")
+        grade(name not in before and name in after, f"'{step.get('step')}' created {name}",
+              {"before": name in before, "after": after.get(name)})
+
+for step in steps:
+    w = words(step)
+    if w and w[0] == "bg-fetch" and "bg-fetch" not in expected:
+        listed = tags_of(step, remote)
+        grade(bool(listed), f"'{step.get('step')}' returned {remote}'s tags",
+              None if listed is None else [entry.get("name") for entry in listed])
+        if tag is not None and listed is not None:
+            print(f"INFO  {tag} in {remote}'s bg-fetch tags: {any(entry.get('name') == tag for entry in listed)}")
+
+for kind in expected:
+    if not any(words(step)[:1] == [kind] for step in steps):
+        grade(False, f"a '{kind}' step (expected to fail)", None)
+if not any(words(step)[:1] and words(step)[0] in FETCH_KINDS for step in steps):
+    grade(False, "a fetch step", [step.get("step") for step in steps])
+if checked == 0:
+    print("FAIL  nothing checked")
+    failed = True
+print("check-fetch: FAIL" if failed else "check-fetch: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_autofetch() {
+  [ $# -ge 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  python3 -I - "$@" <<'PY'
+import json
+import sys
+
+OFFERED = (3, 5, 10, 30)
+path = sys.argv[1]
+options = sys.argv[2:]
+pulled = []
+pruned = []
+rescheduled = []
+stopped = False
+i = 0
+
+
+def bad(message):
+    print(f"check-autofetch: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+def full_ref(name):
+    return name if name.startswith("refs/") else f"refs/remotes/{name}"
+
+
+while i < len(options):
+    flag = options[i]
+    if flag == "--stopped":
+        stopped = True
+        i += 1
+    elif flag == "--pulled" and i + 2 < len(options):
+        ref, wanted = options[i + 1], options[i + 2].lower()
+        if len(wanted) < 7 or any(c not in "0123456789abcdef" for c in wanted):
+            bad(f"--pulled needs a hash of 7+ hex characters, not {options[i + 2]!r}")
+        pulled.append((full_ref(ref), wanted))
+        i += 3
+    elif flag == "--pruned" and i + 1 < len(options):
+        pruned.append(full_ref(options[i + 1]))
+        i += 2
+    elif flag == "--rescheduled" and i + 1 < len(options):
+        try:
+            rescheduled.append(int(options[i + 1]))
+        except ValueError:
+            bad(f"--rescheduled needs a number, not {options[i + 1]!r}")
+        i += 2
+    else:
+        bad(f"bad argument {flag!r}")
+
+failed = False
+checked = 0
+
+
+def grade(ok, label, value):
+    global failed, checked
+    print(f"{'PASS' if ok else 'FAIL'}  {label}: {json.dumps(value)}")
+    failed |= not ok
+    checked += 1
+
+
+try:
+    with open(path, encoding="utf-8-sig") as f:
+        loaded = json.load(f)
+except (OSError, ValueError) as error:
+    loaded = None
+    grade(False, "autofetch.json is a JSON list", str(error))
+events = [e for e in loaded if isinstance(e, dict)] if isinstance(loaded, list) else []
+if loaded is not None and not isinstance(loaded, list):
+    grade(False, "autofetch.json is a JSON list", type(loaded).__name__)
+
+
+def time_of(event):
+    value = event.get("time")
+    return value if isinstance(value, str) else ""
+
+
+def refs(event, field):
+    return {entry.get("ref"): (entry.get("object") or "").lower()
+            for entry in event.get(field) or [] if isinstance(entry, dict)}
+
+
+schedules = [e for e in events if e.get("event") == "schedule"]
+ticks = [e for e in events if e.get("event") == "tick"]
+ran = [e for e in ticks if e.get("result") == "ran"]
+
+for e in events:
+    if e.get("event") == "schedule":
+        print(f"INFO  {time_of(e)} [{e.get('folder')}] schedule pref={e.get('prefValue')} {e.get('state')}"
+              f" period={e.get('effectivePeriodSeconds')}s override={e.get('overrideSeconds')}")
+    elif e.get("result") == "skipped":
+        print(f"INFO  {time_of(e)} [{e.get('folder')}] tick skipped: {e.get('reason')}")
+    else:
+        before, after = refs(e, "refsBefore"), refs(e, "refsAfter")
+        changed = sorted(r for r in set(before) | set(after) if before.get(r) != after.get(r))
+        print(f"INFO  {time_of(e)} [{e.get('folder')}] tick {e.get('result')}: refs {len(before)} -> {len(after)},"
+              f" changed {changed}" + (f", errorKind {e.get('errorKind')}" if e.get("errorKind") else "")
+              + (f", refsError {e.get('refsError')}" if e.get("refsError") else ""))
+
+for e in ran:
+    grade(not e.get("errorKind") and not e.get("refsError") and "refsBefore" in e and "refsAfter" in e,
+          f"tick at {time_of(e)} [{e.get('folder')}] ran clean",
+          {"errorKind": e.get("errorKind"), "refsError": e.get("refsError")})
+
+for ref, wanted in pulled:
+    hits = [e for e in ran
+            if refs(e, "refsAfter").get(ref, "").startswith(wanted)
+            and not refs(e, "refsBefore").get(ref, "").startswith(wanted)]
+    grade(bool(hits), f"a tick brought {ref} to {wanted}",
+          [time_of(e) for e in hits] or [refs(e, "refsAfter").get(ref) for e in ran])
+
+for ref in pruned:
+    hits = [e for e in ran if ref in refs(e, "refsBefore") and ref not in refs(e, "refsAfter")]
+    grade(bool(hits), f"a tick pruned {ref}", [time_of(e) for e in hits])
+
+for value in rescheduled:
+    hits = []
+    for n, e in enumerate(schedules):
+        if (e.get("state") == "started" and e.get("prefValue") == value
+                and any(s.get("folder") == e.get("folder") for s in schedules[:n])):
+            hits.append(e)
+    grade(bool(hits), f"a reschedule started at pref {value}",
+          [{"time": time_of(e), "folder": e.get("folder")} for e in hits])
+    for e in hits:
+        override = e.get("overrideSeconds")
+        expected = override if override is not None else value * 60
+        grade(value in OFFERED and e.get("effectivePeriodSeconds") == expected,
+              f"its period at {time_of(e)} is {expected}s", e.get("effectivePeriodSeconds"))
+
+if stopped:
+    hits = []
+    for folder in sorted({str(e.get("folder")) for e in schedules}):
+        mine = [e for e in schedules if str(e.get("folder")) == folder]
+        last = mine[-1]
+        later = [t for t in ticks if str(t.get("folder")) == folder and time_of(t) > time_of(last)]
+        print(f"INFO  [{folder}] last schedule: {last.get('state')} at {time_of(last)}, ticks after it: {len(later)}")
+        if last.get("state") == "stopped" and not later:
+            hits.append(folder)
+    grade(bool(hits), "a tab stopped with no tick after", hits)
+
+if checked == 0:
+    print("FAIL  nothing checked")
+    failed = True
+print("check-autofetch: FAIL" if failed else "check-autofetch: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_hints() {
+  [ $# -ge 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  python3 -I - "$@" <<'PY'
+import json
+import sys
+
+CHANGED = "HostKeyChanged"
+path = sys.argv[1]
+options = sys.argv[2:]
+expected = []
+i = 0
+
+
+def bad(message):
+    print(f"check-hints: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+while i < len(options):
+    if options[i] != "--expect" or i + 1 >= len(options):
+        bad(f"bad argument {options[i]!r}")
+    value = options[i + 1]
+    i += 2
+    step, sep, rest = value.partition("=")
+    kind, comma, flag = rest.partition(",")
+    if not sep or not step.strip() or not kind or (comma and flag != "trust"):
+        bad(f"--expect needs <step>=<kind>[,trust], not {value!r}")
+    if comma and kind == CHANGED:
+        bad(f"--expect {value!r}: a changed key never offers Trust Host")
+    expected.append((step.strip(), kind, bool(comma)))
+
+try:
+    with open(path, encoding="utf-8-sig") as f:
+        probe = json.load(f)
+except (OSError, ValueError) as error:
+    probe = str(error)
+if not isinstance(probe, dict):
+    print(f"FAIL  {path} is a JSON object: {json.dumps(probe if isinstance(probe, str) else type(probe).__name__)}")
+    print("check-hints: FAIL")
+    sys.exit(1)
+steps = [step for step in probe.get("steps") or [] if isinstance(step, dict)]
+failed = False
+checked = 0
+
+
+def grade(ok, label, value):
+    global failed, checked
+    print(f"{'PASS' if ok else 'FAIL'}  {label}: {json.dumps(value)}")
+    failed |= not ok
+    checked += 1
+
+
+def text(step):
+    return (step.get("step") or "").strip()
+
+
+def kinds(step):
+    return [kind for kind in step.get("failureKinds") or [] if isinstance(kind, str)]
+
+
+def matches(step, name):
+    words = text(step).split()
+    return text(step) == name or (bool(words) and words[0] == name)
+
+
+print(f"INFO  spec: {probe.get('spec')}")
+if probe.get("error"):
+    grade(False, "run error", probe.get("error"))
+for step in steps:
+    print(f"INFO  [{step.get('index')}] {step.get('step')}: {step.get('result')}"
+          + (f"  kinds: {kinds(step)}" if step.get("failureKinds") is not None else "")
+          + (f"  trustOffered: {step.get('trustOffered')}" if step.get("trustOffered") is not None else "")
+          + (f"  trustHost: {step.get('trustHost')}" if step.get("trustHost") else ""))
+    if step.get("hint"):
+        print(f"INFO      hint: {step.get('hint')}")
+
+for name, kind, trust in expected:
+    hits = [step for step in steps if matches(step, name)]
+    if not hits:
+        grade(False, f"a '{name}' step (expected to fail with {kind})", [text(step) for step in steps])
+    for step in hits:
+        label = f"[{step.get('index')}] '{text(step)}'"
+        grade(step.get("result") == "false" and kind in kinds(step), f"{label} failed with {kind}",
+              {"result": step.get("result"), "kinds": kinds(step)})
+        hint = step.get("hint")
+        if text(step).split()[0] != "bg-fetch" and kind not in ("Other", "BackgroundFetchError"):
+            grade(isinstance(hint, str) and hint.strip() != "", f"{label} has a hint", hint)
+        grade(step.get("trustOffered") is trust, f"{label} {'offers' if trust else 'does not offer'} Trust Host",
+              step.get("trustOffered"))
+
+for step in steps:
+    if CHANGED in kinds(step):
+        grade(step.get("trustOffered") is not True, f"[{step.get('index')}] '{text(step)}' (changed key) offers no trust",
+              step.get("trustOffered"))
+
+if checked == 0:
+    print("FAIL  nothing checked")
+    failed = True
+print("check-hints: FAIL" if failed else "check-hints: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_trust() {
+  [ $# -ge 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  python3 -I - "$@" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+options = sys.argv[2:]
+refused = None
+
+
+def bad(message):
+    print(f"check-trust: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+if options == ["--trusted"] or not options:
+    refused = None
+elif len(options) == 2 and options[0] == "--refused" and options[1]:
+    refused = options[1]
+else:
+    bad(f"bad arguments {options!r}: give --trusted or --refused <kind>")
+
+try:
+    with open(path, encoding="utf-8-sig") as f:
+        probe = json.load(f)
+except (OSError, ValueError) as error:
+    probe = str(error)
+if not isinstance(probe, dict):
+    print(f"FAIL  {path} is a JSON object: {json.dumps(probe if isinstance(probe, str) else type(probe).__name__)}")
+    print("check-trust: FAIL")
+    sys.exit(1)
+failed = False
+checked = 0
+
+
+def grade(ok, label, value):
+    global failed, checked
+    print(f"{'PASS' if ok else 'FAIL'}  {label}: {json.dumps(value)}")
+    failed |= not ok
+    checked += 1
+
+
+keys = [key for key in probe.get("keys") or [] if isinstance(key, dict)]
+print(f"INFO  host: {probe.get('host')}  knownHostsName: {probe.get('knownHostsName')}")
+for key in keys:
+    print(f"INFO  key: {key.get('type')} {key.get('fingerprint')}")
+if probe.get("error"):
+    print(f"INFO  error: {probe.get('error')}  (step {probe.get('failedStep')})")
+
+
+def fingerprinted():
+    return bool(keys) and all(key.get("type") and str(key.get("fingerprint") or "").startswith("SHA256:")
+                              for key in keys)
+
+
+if refused is None:
+    grade(probe.get("ok") is True and probe.get("trusted") is True, "trusted",
+          {"ok": probe.get("ok"), "trusted": probe.get("trusted")})
+    grade(not probe.get("errorKind"), "no errorKind", probe.get("errorKind"))
+    grade(fingerprinted(), "scanned keys with SHA256 fingerprints", len(keys))
+else:
+    grade(probe.get("trusted") is not True and probe.get("ok") is not True, "not trusted",
+          {"ok": probe.get("ok"), "trusted": probe.get("trusted")})
+    grade(probe.get("errorKind") == refused, f"refused with {refused}", probe.get("errorKind"))
+    if probe.get("failedStep") == "trust" or refused == "KeyChanged":
+        grade(probe.get("knownHostsUnchanged") is True, "known_hosts unchanged", probe.get("knownHostsUnchanged"))
+    if refused == "KeyChanged":
+        grade(probe.get("failedStep") == "trust", "refused at the trust step", probe.get("failedStep"))
+        grade(fingerprinted(), "the scanned keys kept, with SHA256 fingerprints", len(keys))
+
+if checked == 0:
+    print("FAIL  nothing checked")
+    failed = True
+print("check-trust: FAIL" if failed else "check-trust: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
 check_oprun() {
   [ $# -eq 1 ] || usage
   [ -f "$1" ] || die "no such file: $1"
@@ -1402,7 +2092,7 @@ exit_m4_plan() {
         "$root" "$fixture"
       printf 'commit --allow-empty -q -m Other-author; '
     fi
-    printf '$f="$env:USERPROFILE\\Downloads\\Histq-win-<RUN>\\<RUN>"; & $f\\vm-install.ps1 -Folder $f\\app -Wait -AppArgs %s\n' \
+    printf '$f="$env:USERPROFILE\\Downloads\\Histq-win-<RUN>\\<RUN>"; & $f\\vm-install.ps1 -Folder $f -Wait -AppArgs %s\n' \
       "$args"
     printf "  fetch: rm -f '%s/%s.json' '%s/incoming/%s' && \"\$VMPAL\" --cli cp 'Windows VM 2:%s\\\\Probes\\\\%s' '%s/incoming/' && mv '%s/incoming/%s' '%s/%s.json'\n" \
       "$dir" "$name" "$dir" "$probe" "$state" "$probe" "$dir" "$dir" "$probe" "$dir" "$name"
@@ -1586,6 +2276,535 @@ exit_m4() {
   [ -z "$failures" ]
 }
 
+# The M5 exit run (phase 10). VM facts from phases 1-9 Results: Windows VM 2's user thi is an administrator, so sshd
+# reads C:\ProgramData\ssh\administrators_authorized_keys; sshd listens on 127.0.0.1 and ::1 only, starts by hand
+# (Start-Service sshd, admin), runs Git's bash as DefaultShell; host localhost; remote URL
+# ssh://thi@localhost/C:/HistqQA/remote.git. The QA key C:\Users\thi\.ssh\histq-qa-m5x is made by ssh-keygen in the VM
+# (setup); -HistqSshProbe m5x-ssh makes its own histq-qa-m5x-ssh. The seeded profile's id, checked in profile-commit:
+m5_profile_id='3F2B6A10-4C1D-4E8F-9A7B-1C2D3E4F5A6B'
+m5_git="\$g='C:\Program Files\Git\cmd\git.exe'; "
+m5_admin_keys='C:\ProgramData\ssh\administrators_authorized_keys'
+
+# The M5 exit run's probe runs in VM order (each run's "needs" line says the state it expects), fields split at "|":
+# the result's name (<results-dir>/<name>.json), the fixture (fx-<fixture>.zip, its folder <fixture>; - for none: no
+# tab), the file copied back from <stateDir>\Probes, the check, the prep (see exit_m5_prep) and the probe's flags as
+# flag|value pairs (the first value is the spec its JSON records: a probe's name, the trusted host, op-run's steps).
+# Checks: ssh and ssh-connect (check-ssh; ssh-connect with ssh.json), netenv, credential, hints:<kind>[,trust]
+# (check-hints on "fetch origin" and fetch-all), trusted and refused:<kind> (check-trust), fetch and fetch-proxy
+# (check-fetch), autofetch (check-autofetch, the pulled hash from autofetch-pulled.txt) and commit (the seeded profile
+# bound, HEAD moved).
+exit_m5_runs() {
+  cat <<'RUNS'
+ssh|-|ssh.json|ssh|ssh-free|-HistqSshProbe|m5x-ssh
+ssh-connect|-|ssh-connect.json|ssh-connect|ssh-connect|-HistqSshProbeConnect|m5x-ssh
+network|-|network.json|netenv|netenv-copy|-HistqNetEnvProbe|m5x
+credential|-|credential.json|credential|-|-HistqCredentialProbe|m5x
+hints-unknown|ops|op-run.json|hints:HostKey,trust|origin-ssh|-HistqOpRun|fetch origin;fetch-all|-HistqSshKey|C:\Users\thi\.ssh\histq-qa-m5x
+trust-host|-|trust-host.json|trusted|-|-HistqTrustHost|localhost
+fetch|ops|op-run.json|fetch|origin-ssh|-HistqOpRun|remote-tags origin;fetch-tag origin qa-remote-only;fetch-all prune;bg-fetch|-HistqSshKey|C:\Users\thi\.ssh\histq-qa-m5x
+fetch-proxy|ops|op-run.json|fetch-proxy|proxy|-HistqOpRun|bg-fetch|-HistqSshKey|C:\Users\thi\.ssh\histq-qa-m5x
+autofetch|ops|autofetch.json|autofetch|autofetch|-HistqAutoFetchSeconds|20
+profile-commit|wip|op-run.json|commit|commit|-HistqOpRun|state;commit;state
+hints-changed|ops|op-run.json|hints:HostKeyChanged|changed-key|-HistqOpRun|fetch origin;fetch-all|-HistqSshKey|C:\Users\thi\.ssh\histq-qa-m5x
+trust-changed|-|trust-host.json|refused:KeyChanged|-|-HistqTrustHost|localhost
+hints-auth|ops|op-run.json|hints:Auth|auth|-HistqOpRun|fetch origin;fetch-all|-HistqSshKey|C:\Users\thi\.ssh\histq-qa-m5x
+RUNS
+}
+
+# The file names exit-m5 expects in its results folder, one per line: every run's <name>.json and the autofetch run's
+# autofetch-pulled.txt (the remote commit its first tick must pull, known only in the VM).
+exit_m5_expected() {
+  local name rest
+  while IFS='|' read -r name rest; do
+    [ -n "$name" ] && echo "$name.json"
+  done < <(exit_m5_runs)
+  echo autofetch-pulled.txt
+}
+
+# exit_m5_profiles <signing json> <signByDefault>: the seeded profiles.json, one default profile "QA M5" whose ssh key
+# is histq-qa-m5x (a profile needs every key, "signing" too, or the store reads nothing).
+exit_m5_profiles() {
+  printf '{"profiles":[{"id":"%s","name":"QA M5","color":"#3A8EE5","identity":{"name":"Histq QA M5","email":"qa-m5@histq.invalid"},"signing":%s,"signByDefault":%s,"ssh":{"keyFile":{"path":"C:\\\\Users\\\\thi\\\\.ssh\\\\histq-qa-m5x"}}}],"repoProfiles":{},"defaultProfileID":"%s"}' \
+    "$m5_profile_id" "$1" "$2" "$m5_profile_id"
+}
+
+# exit_m5_needs <name>: the VM state a run expects (so one run can be repeated after a fix round).
+exit_m5_needs() {
+  case "$1" in
+    ssh) echo "sshd running; no histq-qa-m5x-ssh key (the prep deletes a leftover one)" ;;
+    ssh-connect) echo "the ssh run's state folder kept (its known_hosts); histq-qa-m5x-ssh.pub authorized (admin line)" ;;
+    network) echo "sshd running; the real known_hosts has no localhost line (before trust-host)" ;;
+    credential) echo "nothing (Credential Manager in the exec session)" ;;
+    hints-unknown) echo "sshd running; histq-qa-m5x authorized (setup); no localhost line in the real known_hosts" ;;
+    trust-host) echo "sshd running; no localhost line in the real known_hosts (Trust Host writes the real one)" ;;
+    fetch | fetch-proxy) echo "sshd running; histq-qa-m5x authorized; localhost trusted (after trust-host); remote.git as set up" ;;
+    autofetch) echo "as fetch; the prep moves remote.git's main one commit on (written to pulled.txt)" ;;
+    profile-commit) echo "histq-qa-m5x (the profile's SSH signing key); no sshd needed" ;;
+    hints-changed) echo "sshd running; localhost trusted (the prep saves known_hosts, then swaps in a wrong ed25519 key)" ;;
+    trust-changed) echo "hints-changed's known_hosts (the wrong key) left as it is" ;;
+    hints-auth) echo "sshd running; the prep restores the trusted known_hosts; histq-qa-m5x NOT authorized (admin line)" ;;
+  esac
+}
+
+# exit_m5_keys_add <pub>: the admin PowerShell appending the key in <pub> to administrators_authorized_keys ($f) on a
+# line of its own: a newline first when the file does not end with one; a missing file is created with sshd's ACL
+# (SYSTEM and Administrators full control, inheritance off). A .pub without a key stops it, nothing written.
+exit_m5_keys_add() {
+  printf '%s' "\$f='$m5_admin_keys'; \$k=([string](Get-Content -TotalCount 1 '$1')).Trim(); "
+  printf '%s' "if (\$k -cnotmatch '^\S+\s+[A-Za-z0-9+/=]{20,}(\s|\$)') { throw '$1 holds no public key: $m5_admin_keys left as it is' }; "
+  printf '%s' "if (Test-Path \$f) { \$x=[IO.File]::ReadAllBytes(\$f); if (\$x.Length -gt 0 -and \$x[-1] -ne 10) { [IO.File]::AppendAllText(\$f, [string][char]10) } } "
+  printf '%s' "else { New-Item -ItemType File -ErrorAction Stop \$f | Out-Null; icacls \$f /inheritance:r /grant SYSTEM:F /grant Administrators:F | Out-Null; "
+  printf '%s' "if (\$LASTEXITCODE) { Remove-Item -Force \$f; throw \"icacls failed on \$f\" } }; Add-Content -Encoding ascii \$f \$k"
+}
+
+# exit_m5_pub_field <ps path expr>: the admin PowerShell setting $b to the base64 key field of that .pub; one that has
+# none (missing, empty, a single token) stops it before administrators_authorized_keys is touched.
+exit_m5_pub_field() {
+  printf '%s' "\$b=(([string](Get-Content -TotalCount 1 $1)).Trim() -split '\s+')[1]; "
+  printf '%s' "if ([string]\$b -cnotmatch '^[A-Za-z0-9+/=]{20,}\$') { throw ('no key field in ' + $1 + ': $m5_admin_keys left as it is') }; "
+}
+
+# exit_m5_keys_drop <condition>: the admin PowerShell dropping the lines of administrators_authorized_keys ($f) whose
+# blank-split fields $w meet <condition>; it rewrites the file only when a line matched and the kept ones are all the
+# others, after a copy to $f.m5x-bak (removed by Cleanup's admin line).
+exit_m5_keys_drop() {
+  printf '%s' "if (Test-Path \$f) { \$a=@([IO.File]::ReadAllLines(\$f)); "
+  printf '%s' "\$m=@(\$a | Where-Object { \$w=@(\$_.Trim() -split '\s+'); $1 }); "
+  printf '%s' "\$r=@(\$a | Where-Object { \$w=@(\$_.Trim() -split '\s+'); -not ($1) }); "
+  printf '%s' "if (\$m.Count -ge 1) { if (\$r.Count -ne \$a.Count - \$m.Count) { throw \"line counts disagree: \$f left as it is\" }; "
+  printf '%s' "Copy-Item -Force -ErrorAction Stop \$f \"\$f.m5x-bak\"; [IO.File]::WriteAllLines(\$f, [string[]]\$r) }; "
+  printf '%s' "\"administrators_authorized_keys: \$(\$m.Count) of \$(\$a.Count) line(s) dropped\" }; "
+}
+
+# exit_m5_admin <prep>: the admin step a run needs first (vmpal_exec_admin); nothing for most.
+exit_m5_admin() {
+  case "$1" in
+    ssh-connect)
+      exit_m5_keys_add 'C:\Users\thi\.ssh\histq-qa-m5x-ssh.pub' ;;
+    auth)
+      printf '%s' "\$f='$m5_admin_keys'; "
+      exit_m5_pub_field "'C:\Users\thi\.ssh\histq-qa-m5x.pub'"
+      exit_m5_keys_drop "\$w[1] -ceq \$b" ;;
+  esac
+}
+
+# exit_m5_prep <prep> <root> <state> <fixture>: the PowerShell a run's ps line does before the launch.
+exit_m5_prep() {
+  local prep="$1" root="$2" state="$3" repo="$2\\$4"
+  local origin="& \$g -C $repo remote set-url origin ssh://thi@localhost/C:/HistqQA/remote.git; "
+  local seed="New-Item -ItemType Directory -Force $state | Out-Null; "
+  case "$prep" in
+    -) ;;
+    ssh-free) printf '%s' "Remove-Item C:\Users\thi\.ssh\histq-qa-m5x-ssh, C:\Users\thi\.ssh\histq-qa-m5x-ssh.pub -ErrorAction SilentlyContinue; " ;;
+    ssh-connect) printf '%s' "Remove-Item -Force $state\Probes\ssh-connect.json -ErrorAction SilentlyContinue; " ;;
+    netenv-copy) ;;
+    origin-ssh) printf '%s' "$origin" ;;
+    proxy) printf '%s' "$origin& \$g -C $repo config http.proxy http://127.0.0.1:9; " ;;
+    autofetch)
+      printf '%s' "$origin$seed[IO.File]::WriteAllText('$state\profiles.json', '$(exit_m5_profiles '{"none":{}}' false)'); "
+      printf '%s' "[IO.File]::WriteAllText('$state\preferences.json', '{\"autoFetchMinutes\":3,\"pruneOnFetch\":true}'); "
+      printf '%s' "\$h=(& \$g -C C:\HistqQA\remote.git -c user.name=QA -c user.email=qa@histq.invalid commit-tree 'main^{tree}' -p main -m 'qa m5x remote commit'); "
+      printf '%s' "& \$g -C C:\HistqQA\remote.git update-ref refs/heads/main \$h; [IO.File]::WriteAllText('$root\pulled.txt', \$h); " ;;
+    commit)
+      printf '%s' "$seed[IO.File]::WriteAllText('$state\profiles.json', '$(exit_m5_profiles '{"ssh":{"keyPath":"C:\\Users\\thi\\.ssh\\histq-qa-m5x"}}' true)'); " ;;
+    changed-key)
+      printf '%s' "$origin\$k=\"\$env:USERPROFILE\.ssh\known_hosts\"; "
+      printf '%s' "if (-not (Test-Path C:\HistqQA\exit\known_hosts.trusted)) { Copy-Item \$k C:\HistqQA\exit\known_hosts.trusted }; "
+      printf '%s' "\$b=(Get-Content C:\Users\thi\.ssh\histq-qa-m5x.pub).Split(' ')[1]; [IO.File]::WriteAllText(\$k, \"localhost ssh-ed25519 \$b\" + [char]10); " ;;
+    auth)
+      printf '%s' "${origin}Copy-Item -Force C:\HistqQA\exit\known_hosts.trusted \"\$env:USERPROFILE\.ssh\known_hosts\"; " ;;
+    *) die "unknown exit prep '$prep'" ;;
+  esac
+}
+
+# The checks exit-m5 does not do: the interactive, CI and VM-side items of the M5 exit list (phase 10's Phase verify).
+exit_m5_manual() {
+  cat <<'NOTE'
+Not checked here (phase 10's Phase verify; record each in its ## Results). vm-install.ps1 stops every running Histq
+before it installs, so finish each real-click item and close its window before the next probe run:
+  (1) CI: the M5 part of NetworkTokenTests (gate/env, fetch/fetchAll) and the GitInvocation network tests green in the
+    MAC chain and on both CI archs; in the CI test log (x64 and ARM64) the WindowsGit probes (a)
+    TokenHelperAnswersItsHostOnly, (b1) BackgroundFetchHelpersFillNothingQuickly, (b2)
+    BackgroundFetchUnauthorizedFailsAsAuthQuickly, (c) PushHookSeesNoToken, (d) BackgroundFetchSshCommandRunsResolvedSsh
+    and SshCommandRunsResolvedSsh passed.
+  (1) Generate Key (UI path; after trust-host, before hints-changed): launch on an emptied state folder with
+    -HistqOpenSettings ssh, Generate Key with ~\.ssh\histq-qa-m5x-ui and comment histq-qa-m5x-ui (Cleanup's sweep finds its line by it): the dialog shows its ssh-ed25519 public key;
+    ssh-keygen -y -f matches the .pub; Get-Acl: protected, one FullControl rule for thi; (admin) its .pub appended to
+    administrators_authorized_keys (ssh-connect's admin line with histq-qa-m5x-ui.pub), then
+      & C:\Windows\System32\OpenSSH\ssh.exe -o BatchMode=yes -o IdentitiesOnly=yes -i $env:USERPROFILE\.ssh\histq-qa-m5x-ui thi@localhost exit
+    exits 0 with the known_hosts Trust Host wrote (no prompt, no host key question).
+  (3) Phase 8 by real clicks (after trust-host, before hints-changed; README VM chain 5b): a fresh fx-ops copy with the
+    ssh origin and the autofetch run's seeds (profile QA M5, autoFetchMinutes 3, pruneOnFetch on), launched with
+    -HistqAutoFetchSeconds 20 -HistqOpenSettings general on its own state folder: Settings > General, Fetch
+    automatically 3 -> 5 min, then Off; copy that Probes\autofetch.json OUTSIDE the results folder and grade it with
+      qa-data.sh check-autofetch <file> --rescheduled 5 --stopped
+    (no tick in the 2 min after Off). Repository > Fetch All and origin/main's menu > Fetch origin each pull a new
+    remote commit (commit-tree + update-ref on C:\HistqQA\remote.git, as the autofetch prep does), no prompt window.
+    Tags: Tag actions > Check Remote Tags shows qa-remote-only dimmed "On origin, not in this repo" with Fetch; the
+    Remote Only / Local Only / All Tags filters; Fetch on the row creates refs/tags/qa-remote-only.
+  (3) Phase 9 by real clicks on a fresh fx-ops copy with the ssh origin (README VM chain 5b), each in the state its
+    probe run left: after hints-unknown (localhost untrusted), origin/main's menu > Fetch origin -> the toast's hint
+    and "Trust Host..." -> dialog "Unknown host", localhost, ssh-rsa / ecdsa-sha2-nistp256 / ssh-ed25519 fingerprints
+    equal to ssh-keygen -lf C:\ProgramData\ssh\ssh_host_<type>_key.pub -> Trust Host -> the retry fetches; then
+    ssh-keygen -R localhost, so trust-host starts untrusted. After trust-changed: Fetch origin -> the changed-key
+    toast, no Trust Host action, known_hosts unchanged. After hints-auth: Repository > Fetch All -> the sign-in toast.
+  (4) Profile identity + SSH-signed commit, after profile-commit (in the VM, $g as in the ps lines):
+      & $g -C C:\HistqQA\exit\profile-commit\wip log -1 --format='%an <%ae>|%cn <%ce>'
+    -> Histq QA M5 <qa-m5@histq.invalid> both; then
+      [IO.File]::WriteAllText('C:\HistqQA\exit\allowed_signers', 'qa-m5@histq.invalid ' + (Get-Content C:\Users\thi\.ssh\histq-qa-m5x.pub) + [char]10)
+      & $g -C C:\HistqQA\exit\profile-commit\wip -c gpg.ssh.allowedSignersFile=C:/HistqQA/exit/allowed_signers verify-commit HEAD
+    -> Good "git" signature for qa-m5@histq.invalid with ED25519 key, exit 0.
+  (5) Regression, the M4 perf gates with auto-fetch, before Setup or after Cleanup (exit-m4-plan's last step deletes
+    C:\HistqQA\exit, which holds hints-auth's known_hosts.trusted, item (4)'s repo and the known_hosts markers
+    Cleanup restores from): repeat exit-m4-plan's runs tool-history, tool-blame and editor-recolour twice, each time
+    into its own fresh folder outside this results folder (qa-data.sh exit-m4-plan <folder> prints their fetch lines
+    for it):
+      off:  in each ps line, right before $f=..., add
+              New-Item -ItemType Directory -Force <its state folder> | Out-Null; [IO.File]::WriteAllText('<its state folder>\preferences.json', '{"autoFetchMinutes":0}');
+      on:   append ,'-HistqAutoFetchSeconds','"20"' to the ps line's -AppArgs (the default 3-minute interval is an
+            offered one, so the timer then runs every 20 s).
+    Grade each folder with qa-data.sh exit-m4 <folder>: those three runs must PASS (history <= 160 ms, blame <= 100
+    ms, recolour median <= 350 ms); it reports its other runs as missing (expected here, not a failure of this item).
+    After closing a streaming history on big-1m: no git process left apart from a running auto-fetch (Get-Process git).
+  (6) No credential prompt or GCM window on screen during and after the ssh runs (vmpal_tree); cmdkey /list lists no
+    Histq/ target; no histq-qa-* key left in %USERPROFILE%\.ssh after cleanup; no crash.log in any m5-exit-* state
+    folder (each run's crash line); no git, ssh, histq-askpass or git-credential-manager process left; du of
+    C:\HistqQA before (setup) and after (cleanup) recorded; sshd stopped (Get-Service sshd: Stopped, StartType Manual).
+NOTE
+}
+
+exit_m5_plan() {
+  [ $# -le 1 ] || usage
+  local dir="${1-$HOME/Downloads/HistqQA-probes/m5-exit}" count index=0
+  # The "First:" line's rm -rf is run as printed: no empty folder, /, $HOME or a quote that ends its quoting.
+  while [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
+  case "$dir" in
+    "" | "${HOME%/}" | *"'"*)
+      echo "qa-data: refused results folder '${1-}': empty, /, \$HOME or holding a single quote (its rm -rf line is run as printed)" >&2
+      exit 2 ;;
+  esac
+  local name fixture probe check prep rest state root args flags flag value admin
+  local du="'{0:N0} bytes' -f (Get-ChildItem C:\HistqQA -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum"
+  local ssh="\$s=\"\$env:USERPROFILE\.ssh\"; "
+  count="$(exit_m5_runs | grep -c .)"
+  echo "M5 exit run: $count probe runs in Windows VM 2 on the phase 10 CI build (README.md, VM chain), then:"
+  echo "  windows/scripts/qa-data.sh exit-m5 $dir"
+  echo "Fixtures (on the Mac): windows/scripts/qa-data.sh fixtures ~/Downloads/HistqQA-data ops wip; copy fx-ops.zip and"
+  echo "  fx-wip.zip to 'Windows VM 2:C:\\HistqQA\\data'."
+  echo "Each run: its \"admin\" line (when it has one) goes first to Windows VM 2's vmpal_exec_admin; its \"ps\" line is"
+  echo "  one PowerShell argument, given as is (no Mac shell quoting) to vmpal_exec: command powershell.exe, args"
+  echo "  -NoProfile -ExecutionPolicy Bypass -Command <ps>, timeoutSeconds 1800; replace <RUN> with the CI run id (the"
+  echo "  build unzipped in Downloads\\Histq-win-<RUN>\\<RUN>, with vm-install.ps1 beside its app folder). It empties the"
+  echo "  run's state folder (C:\\HistqQA\\state\\m5-exit-<name>; ssh-connect reuses the ssh run's) and unzips a fresh"
+  echo "  fixture first. Then its \"fetch\" line(s), then its \"crash\" line (expect no output). PowerShell 5 Start-Process"
+  echo "  splits an argument at spaces: every -AppArgs value is passed as '\"<value>\"' (\"fetch origin;fetch-all\" whole)."
+  # A fresh folder each round: a run that writes no probe file must be missing, never graded from an older round, and
+  # exit-m5 refuses a folder holding any other file (incoming copies land beside it, not in it).
+  # Only this plan's own file names are removed, never the folder: a results dir given by mistake loses nothing else.
+  local names
+  names=$(exit_m5_expected | tr '\n' ' ')
+  echo "  First: mkdir -p '$dir' '$dir-incoming' && (cd '$dir' && rm -f $names) && (cd '$dir-incoming' && rm -f $names)"
+  echo
+  echo "Setup (VM; facts from phase 1: sshd on 127.0.0.1 and ::1, Git's bash as DefaultShell, thi an administrator):"
+  echo "  du:    $du"
+  echo "  admin: Start-Service sshd"
+  printf '  ps:    %s' "$m5_git$ssh"
+  # Setup owns the real known_hosts (and known_hosts.old) only through its marker C:\HistqQA\exit\m5x-<name>.state:
+  # "saved" (moved to <name>.m5x-saved) or "none" (there was none); Cleanup acts on known_hosts only from it.
+  printf '%s' "foreach (\$n in 'known_hosts', 'known_hosts.old') { if ((Test-Path \"C:\HistqQA\exit\m5x-\$n.state\") -or (Test-Path \"\$s\\\$n.m5x-saved\")) { "
+  printf '%s' "throw \"C:\HistqQA\exit\m5x-\$n.state or \$s\\\$n.m5x-saved exists: run Cleanup before repeating Setup (a .m5x-saved copy without its marker: move it back to \$n by hand)\" } }; "
+  printf '%s' "Remove-Item -Recurse -Force C:\HistqQA\exit, C:\HistqQA\fx-src\ops, C:\HistqQA\remote.git, C:\HistqQA\state\m5-exit-*, \"\$s\histq-qa-m5x*\" -ErrorAction SilentlyContinue; "
+  printf '%s' "New-Item -ItemType Directory -Force \$s, C:\HistqQA\exit | Out-Null; "
+  printf '%s' "foreach (\$n in 'known_hosts', 'known_hosts.old') { if (Test-Path \"\$s\\\$n\") { Move-Item -ErrorAction Stop \"\$s\\\$n\" \"\$s\\\$n.m5x-saved\"; \$v='saved' } else { \$v='none' }; "
+  printf '%s' "Set-Content -Encoding ascii -ErrorAction Stop \"C:\HistqQA\exit\m5x-\$n.state\" \$v }; "
+  printf '%s' "Expand-Archive -Force C:\HistqQA\data\fx-ops.zip C:\HistqQA\fx-src; "
+  printf '%s' "& \$g clone -q --bare C:\HistqQA\fx-src\ops\.git\origin.git C:\HistqQA\remote.git; & \$g -C C:\HistqQA\remote.git tag qa-remote-only main; "
+  printf '%s' "& \$g -C C:\HistqQA\remote.git branch -D feature; "
+  printf '%s\n' "& C:\Windows\System32\OpenSSH\ssh-keygen.exe -q -t ed25519 -N '\"\"' -C histq-qa-m5x -f \"\$s\histq-qa-m5x\""
+  printf '  admin: %s\n' "$(exit_m5_keys_add 'C:\Users\thi\.ssh\histq-qa-m5x.pub')"
+  echo "  (The real known_hosts must have no localhost line until trust-host: Setup sets known_hosts and known_hosts.old"
+  echo "  aside as <name>.m5x-saved and records it in C:\\HistqQA\\exit\\m5x-<name>.state; Cleanup restores them from that"
+  echo "  marker only. Setup stops while a marker or a set-aside copy is still there: run Cleanup first.)"
+  while IFS='|' read -r name fixture probe check prep rest <&3; do
+    [ -n "$name" ] || continue
+    index=$((index + 1))
+    state="C:\\HistqQA\\state\\m5-exit-$name"
+    [ "$prep" = ssh-connect ] && state="C:\\HistqQA\\state\\m5-exit-ssh"
+    root="C:\\HistqQA\\exit\\$name"
+    # vm-install joins -AppArgs with spaces: every probe value is quoted for Histq.exe's own command line.
+    args="'-HistqStateDir','$state'"
+    [ "$fixture" = - ] || args="$args,'-HistqOpen','$root\\$fixture'"
+    flags="$rest"
+    while [ -n "$flags" ]; do
+      flag="${flags%%|*}"
+      flags="${flags#*|}"
+      value="${flags%%|*}"
+      if [ "$value" = "$flags" ]; then flags=""; else flags="${flags#*|}"; fi
+      args="$args,'$flag','\"$value\"'"
+    done
+    echo
+    if [ "$fixture" = - ]; then
+      echo "[$index/$count] $name  (no fixture, check $check)"
+    else
+      echo "[$index/$count] $name  (fx-$fixture.zip, check $check)"
+    fi
+    echo "  needs: $(exit_m5_needs "$name")"
+    admin="$(exit_m5_admin "$prep")"
+    [ -z "$admin" ] || echo "  admin: $admin"
+    printf '  ps:    '
+    if [ "$prep" != ssh-connect ]; then
+      if [ "$fixture" = - ]; then
+        printf 'Remove-Item -Recurse -Force %s -ErrorAction SilentlyContinue; ' "$state"
+      else
+        printf 'Remove-Item -Recurse -Force %s, %s -ErrorAction SilentlyContinue; ' "$root" "$state"
+        printf '%sExpand-Archive -Force C:\\HistqQA\\data\\fx-%s.zip %s; ' "$m5_git" "$fixture" "$root"
+      fi
+    fi
+    exit_m5_prep "$prep" "$root" "$state" "$fixture"
+    if [ "$check" = autofetch ]; then
+      # The app stays up (no probe quits it): a job closes its window once autofetch.json has a tick that ran (the
+      # first one does the pull and the prune), or after 5 minutes.
+      printf '%s' "\$c=Start-Job -ArgumentList '$state\Probes\autofetch.json' -ScriptBlock { param(\$p) \$end=(Get-Date).AddMinutes(5); "
+      printf '%s' "while ((Get-Date) -lt \$end) { Start-Sleep -Seconds 5; try { if (@((Get-Content -Raw -ErrorAction Stop \$p | ConvertFrom-Json) | Where-Object { \$_.result -eq 'ran' }).Count -ge 1) { break } } catch { } }; "
+      printf '%s' "Start-Sleep -Seconds 2; Get-Process Histq -ErrorAction SilentlyContinue | ForEach-Object { [void]\$_.CloseMainWindow() } }; "
+    fi
+    printf '$f="$env:USERPROFILE\\Downloads\\Histq-win-<RUN>\\<RUN>"; & $f\\vm-install.ps1 -Folder $f -Wait -AppArgs %s' "$args"
+    [ "$check" = autofetch ] && printf '; Remove-Job -Force $c'
+    # The Mac's shell guard blocks the net env probe's own file name: the VM copies it to <probe> first.
+    [ "$prep" = netenv-copy ] && printf '; Copy-Item -Force %s\\Probes\\netenv.json %s\\Probes\\%s' "$state" "$state" "$probe"
+    printf '\n'
+    if [ "$check" = autofetch ]; then
+      echo "         (if the window is still up after 6 minutes, close it with vmpal_act key alt+f4; autofetch.json is"
+      echo "         rewritten after every event, so it is whole either way)"
+    fi
+    printf "  fetch: rm -f '%s/%s.json' '%s-incoming/%s' && \"\$VMPAL\" --cli cp 'Windows VM 2:%s\\\\Probes\\\\%s' '%s-incoming/' && mv '%s-incoming/%s' '%s/%s.json'\n" \
+      "$dir" "$name" "$dir" "$probe" "$state" "$probe" "$dir" "$dir" "$probe" "$dir" "$name"
+    if [ "$check" = autofetch ]; then
+      printf "  fetch: rm -f '%s/autofetch-pulled.txt' '%s-incoming/pulled.txt' && \"\$VMPAL\" --cli cp 'Windows VM 2:%s\\\\pulled.txt' '%s-incoming/' && mv '%s-incoming/pulled.txt' '%s/autofetch-pulled.txt'\n" \
+        "$dir" "$dir" "$root" "$dir" "$dir" "$dir"
+    fi
+    printf '  crash: "$VMPAL" --cli exec "Windows VM 2" --timeout 1m -- powershell.exe -NoProfile -Command '
+    printf '"Get-Content %s\\Logs\\crash.log -ErrorAction SilentlyContinue"\n' "$state"
+  done 3< <(exit_m5_runs)
+  echo
+  echo "Cleanup (VM), after the manual items below:"
+  # The admin line first (it reads the .pub files the ps line deletes); sshd is stopped even when it throws.
+  printf '  admin: %s' "\$f='$m5_admin_keys'; try { \$d=@(); foreach (\$n in 'histq-qa-m5x', 'histq-qa-m5x-ssh', 'histq-qa-m5x-ui') { "
+  printf '%s' "\$p=\"C:\Users\thi\.ssh\\\$n.pub\"; if (Test-Path \$p) { $(exit_m5_pub_field "\$p")\$d+=\$b } }; "
+  exit_m5_keys_drop "(\$d -ccontains \$w[1]) -or (\$w[2] -clike 'histq-qa-m5x*')"
+  printf '%s\n' "Remove-Item -Force \"\$f.m5x-bak\" -ErrorAction SilentlyContinue } finally { Stop-Service sshd; Get-Service sshd | Select-Object Status, StartType }"
+  printf '  ps:    %s' "$ssh"
+  printf '%s' "Remove-Item -Force \"\$s\histq-qa-m5x*\" -ErrorAction SilentlyContinue; "
+  printf '%s' "foreach (\$n in 'known_hosts', 'known_hosts.old') { \$m=\"C:\HistqQA\exit\m5x-\$n.state\"; \$v=''; if (Test-Path \$m) { \$v=([string](Get-Content -TotalCount 1 \$m)).Trim() }; "
+  printf '%s' "if (\$v -eq 'saved' -and (Test-Path \"\$s\\\$n.m5x-saved\")) { Remove-Item -Force \"\$s\\\$n\" -ErrorAction SilentlyContinue; Move-Item -ErrorAction Stop \"\$s\\\$n.m5x-saved\" \"\$s\\\$n\"; Remove-Item \$m } "
+  printf '%s' "elseif (\$v -eq 'none') { Remove-Item -Force \"\$s\\\$n\" -ErrorAction SilentlyContinue; Remove-Item \$m } "
+  printf '%s' "elseif (Test-Path \"\$s\\\$n.m5x-saved\") { \"note: \$n left as it is (marker '\$v'); \$s\\\$n.m5x-saved is the copy Setup set aside: move it back by hand\" } "
+  printf '%s' "elseif (\$v) { \"note: \$n left as it is (marker '\$v', no set-aside copy)\" } else { \"note: no Setup marker for \$n (\$m): \$n left as it is\" } }; "
+  printf '%s' "Remove-Item -Recurse -Force C:\HistqQA\exit, C:\HistqQA\remote.git, C:\HistqQA\state\m5-exit-* -ErrorAction SilentlyContinue; "
+  printf '%s\n' "cmdkey /list | Select-String Histq/; Get-Process git, ssh, histq-askpass, git-credential-manager -ErrorAction SilentlyContinue"
+  echo "         (expect no cmdkey line, no process and, on the first run, no note; safe to run again. C:\\HistqQA\\fx-src\\ops, Setup's fresh"
+  echo "         fx-ops copy, is kept: the remote-ssh steps of earlier phases clone C:\\HistqQA\\remote.git from it)"
+  echo "  du:    $du"
+  echo "  Then the VM chain's step 7 (builds, Downloads zips) and rm -rf '$dir-incoming' on the Mac."
+  echo
+  exit_m5_manual
+}
+
+# exit_m5_probe <kind> <file> [args...]: the exit-m5 checks done here (name, host, netenv, credential, commit).
+exit_m5_probe() {
+  python3 -I - "$@" <<'PY'
+import json
+import re
+import sys
+
+kind, path, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+with open(path, encoding="utf-8-sig") as f:
+    probe = json.load(f)
+failed = False
+
+
+def v(value):
+    """A VM value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def j(value):
+    return v(json.dumps(value))
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+def number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def check_ok():
+    check(probe.get("ok") is True, f"ok: {j(probe.get('ok'))}" + (
+        f"  error: {v(probe.get('error'))}" if probe.get("error") else ""))
+
+
+def run(field):
+    value = probe.get(field)
+    return value if isinstance(value, dict) else {}
+
+
+if kind == "name":
+    check(probe.get("name") == args[0], f"the planned name: {j(probe.get('name'))}")
+elif kind == "host":
+    check(probe.get("host") == args[0], f"the planned host: {j(probe.get('host'))}")
+elif kind == "netenv":
+    check(probe.get("name") == args[0], f"the planned name: {j(probe.get('name'))}")
+    check_ok()
+    print(f"INFO  git: {v(probe.get('git'))}  askPass: {v(probe.get('askPass'))}  helpers: {v(probe.get('helpers'))}")
+    check(probe.get("askPassExists") is True and probe.get("askPassNextToApp") is True,
+          f"askpass exists next to Histq.exe: {j(probe.get('askPassExists'))}, "
+          f"{j(probe.get('askPassNextToApp'))}")
+    check(probe.get("fillSeeded") is True and probe.get("answered") is True,
+          f"(a) the seeded token answered its host {v(probe.get('fillHost'))}: seeded "
+          f"{j(probe.get('fillSeeded'))}, answered {j(probe.get('answered'))}, "
+          f"exit {v(probe.get('fillExitCode'))}")
+    check(probe.get("otherHostAnswered") is False,
+          f"(a) nothing for another host: otherHostAnswered {j(probe.get('otherHostAnswered'))}")
+    host_key, auth = run("hostKey"), run("auth")
+    print(f"INFO  hostKey: {v(host_key.get('url'))} {v(host_key.get('elapsedMs'))} ms  stderrTail: {v(host_key.get('stderrTail'))}")
+    check(host_key.get("kind") == "HostKey", f"background ls-remote to the untrusted sshd: {j(host_key.get('kind'))}")
+    print(f"INFO  auth: {v(auth.get('url'))}  stderrTail: {v(auth.get('stderrTail'))}")
+    elapsed, requests = number(auth.get("elapsedMs")), number(auth.get("requests"))
+    check(auth.get("kind") == "Auth" and elapsed is not None and elapsed < 10000,
+          f"background ls-remote to the 401 responder fails as Auth within 10 s: {j(auth.get('kind'))} in "
+          f"{v(auth.get('elapsedMs'))} ms")
+    check(requests is not None and requests >= 1, f"the responder was reached: {v(auth.get('requests'))} requests")
+elif kind == "credential":
+    check(probe.get("name") == args[0], f"the planned name: {j(probe.get('name'))}")
+    check_ok()
+    length = number(probe.get("secretLength"))
+    check(probe.get("written") is True and probe.get("readEqual") is True and length is not None
+          and number(probe.get("readLength")) == length,
+          f"written and read back equal: written {j(probe.get('written'))}, readEqual "
+          f"{j(probe.get('readEqual'))}, length {v(probe.get('readLength'))} of {v(probe.get('secretLength'))}")
+    check(probe.get("found") is True, f"listed: {j(probe.get('found'))}")
+    check(probe.get("overwriteEqual") is True, f"overwritten: {j(probe.get('overwriteEqual'))}")
+    check(number(probe.get("deleted")) == 1 and probe.get("missing") is True,
+          f"the profile's credential deleted (1) and missing after: {v(probe.get('deleted'))}, "
+          f"{j(probe.get('missing'))}")
+    check(probe.get("refused") is True, f"an oversized secret refused: {j(probe.get('refused'))}")
+    check(probe.get("win32Error") is None and probe.get("cleanupWin32Error") is None,
+          f"no Win32 error: {v(probe.get('win32Error'))} at {v(probe.get('failedStep'))}, cleanup {v(probe.get('cleanupWin32Error'))}")
+elif kind == "commit":
+    check_ok()
+    steps = probe.get("steps") or []
+    check(bool(steps) and all(s.get("result") == "ok" for s in steps),
+          "every step ok: " + ", ".join(f"{v(s.get('step'))}={v(s.get('result'))}" for s in steps))
+    for s in steps:
+        if s.get("toast"):
+            print(f"INFO  {v(s.get('step'))} toast: {v(s.get('toast'))}")
+    bound = str(probe.get("profileId") or "")
+    check(bound.lower() == args[0].lower(), f"the seeded profile bound: {j(probe.get('profileId'))}")
+    check(probe.get("profileMissing") is not True, f"profile not missing: {j(probe.get('profileMissing'))}")
+    states = [s.get("state") or {} for s in steps if s.get("step") == "state"]
+    before, after = (states[0], states[-1]) if len(states) >= 2 else ({}, {})
+    check(len(states) >= 2 and after.get("head") and after.get("head") != before.get("head")
+          and after.get("headRef") == before.get("headRef"),
+          f"the commit moved {v(before.get('headRef'))}: {v(before.get('head'))} -> {v(after.get('head'))}")
+else:
+    print(f"FAIL  unknown check '{kind}'")
+    failed = True
+sys.exit(1 if failed else 0)
+PY
+}
+
+# exit_m5_check <check> <file> <spec> <dir>: one run's check (see exit_m5_runs); exits 1 on a FAIL.
+exit_m5_check() {
+  local check="$1" file="$2" spec="$3" dir="$4" kind hash
+  case "$check" in
+    ssh) exit_m5_probe name "$file" "$spec" && check_ssh "$file" ;;
+    ssh-connect) exit_m5_probe name "$file" "$spec" && check_ssh "$dir/ssh.json" "$file" ;;
+    netenv) exit_m5_probe netenv "$file" "$spec" ;;
+    credential) exit_m5_probe credential "$file" "$spec" ;;
+    hints:*)
+      kind="${check#hints:}"
+      exit_m4_probe spec "$file" "$spec" && check_hints "$file" --expect "fetch origin=$kind" --expect "fetch-all=$kind" ;;
+    trusted) exit_m5_probe host "$file" "$spec" && check_trust "$file" --trusted ;;
+    refused:*) exit_m5_probe host "$file" "$spec" && check_trust "$file" --refused "${check#refused:}" ;;
+    fetch) exit_m4_probe spec "$file" "$spec" && check_fetch "$file" --pruned feature --tag qa-remote-only ;;
+    fetch-proxy) exit_m4_probe spec "$file" "$spec" && check_fetch "$file" --expect-error bg-fetch=BackgroundFetchError ;;
+    autofetch)
+      [ -f "$dir/autofetch-pulled.txt" ] || { echo "FAIL  missing $dir/autofetch-pulled.txt (the commit to pull)"; return 1; }
+      hash="$(tr -d ' \r\n' <"$dir/autofetch-pulled.txt")"
+      case "$hash" in
+        *[!0-9a-f]*) hash="" ;;
+      esac
+      [ ${#hash} -eq 40 ] || { echo "FAIL  autofetch-pulled.txt is not one 40-hex commit hash"; return 1; }
+      echo "INFO  the remote commit to pull: $hash"
+      check_autofetch "$file" --pulled origin/main "$hash" --pruned origin/feature ;;
+    commit) exit_m4_probe spec "$file" "$spec" && exit_m5_probe commit "$file" "$m5_profile_id" ;;
+    *) die "unknown exit check '$check'" ;;
+  esac
+}
+
+exit_m5() {
+  [ $# -eq 1 ] || usage
+  local dir="$1" expected entry base unknown="" passed=0 failures="" total=0
+  local name fixture probe check prep rest spec file out
+  [ -d "$dir" ] || { echo "qa-data: no such folder: $dir" >&2; exit 2; }
+  # Only this plan's files: a stale or misnamed one is never graded (the M4 lesson), so the folder is refused.
+  expected="$(exit_m5_expected | tr '\n' ' ')"
+  while IFS= read -r entry; do
+    base="${entry##*/}"
+    if [ "$base" = .DS_Store ]; then
+      echo "WARN  ignored: $base"
+    elif [ ! -f "$entry" ] || ! has_word "$base" "$expected"; then
+      unknown="$unknown $base"
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1)
+  if [ -n "$unknown" ]; then
+    echo "FAIL  not from exit-m5-plan's list (stale or misnamed, never graded):$unknown"
+    echo "exit-m5: FAIL, $dir refused: empty it and copy the run's files again (expected: ${expected% })"
+    exit 1
+  fi
+  while IFS='|' read -r name fixture probe check prep rest <&3; do
+    [ -n "$name" ] || continue
+    total=$((total + 1))
+    # The first flag's value: the spec the probe's JSON records.
+    spec="${rest#*|}"
+    spec="${spec%%|*}"
+    file="$dir/$name.json"
+    if [ "$fixture" = - ]; then
+      echo "== $name ($name.json from $probe)"
+    else
+      echo "== $name ($name.json from fx-$fixture's $probe)"
+    fi
+    if [ ! -f "$file" ]; then
+      echo "FAIL  $name: missing $file"
+      failures="$failures $name"
+      continue
+    fi
+    # A subshell: a FAIL (exit 1, or die in a checker) ends only this check.
+    if out="$( (exit_m5_check "$check" "$file" "$spec" "$dir") 2>&1)"; then
+      printf '%s\n' "$out" | sed 's/^/  /'
+      echo "PASS  $name"
+      passed=$((passed + 1))
+    else
+      printf '%s\n' "$out" | sed 's/^/  /'
+      echo "FAIL  $name"
+      failures="$failures $name"
+    fi
+  done 3< <(exit_m5_runs)
+  echo
+  if [ -n "$failures" ]; then
+    echo "exit-m5: FAIL, $passed of $total passed; failed:$failures"
+  else
+    echo "exit-m5: PASS, $passed of $total passed"
+  fi
+  exit_m5_manual
+  [ -z "$failures" ]
+}
+
 [ $# -ge 1 ] || usage
 command="$1"
 shift
@@ -1593,12 +2812,20 @@ case "$command" in
   fixtures) fixtures "$@" ;;
   perf-fixtures) perf_fixtures "$@" ;;
   check-tool) check_tool "$@" ;;
+  check-ssh) check_ssh "$@" ;;
   check-oprun) check_oprun "$@" ;;
+  remote-ssh) remote_ssh "$@" ;;
+  check-fetch) check_fetch "$@" ;;
+  check-autofetch) check_autofetch "$@" ;;
+  check-hints) check_hints "$@" ;;
+  check-trust) check_trust "$@" ;;
   check-rows) check_rows "$@" ;;
   check-scroll) check_scroll "$@" ;;
   dump) dump "$@" ;;
   check) check "$@" ;;
   exit-m4) exit_m4 "$@" ;;
   exit-m4-plan) exit_m4_plan "$@" ;;
+  exit-m5) exit_m5 "$@" ;;
+  exit-m5-plan) exit_m5_plan "$@" ;;
   *) usage ;;
 esac

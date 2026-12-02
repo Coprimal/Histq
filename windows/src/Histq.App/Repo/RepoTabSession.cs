@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using Histq.App.Graph;
+using Histq.App.Settings;
 using Histq.App.Shell;
 using Histq.Core;
 using Histq.Platform.SystemServices;
@@ -258,7 +259,8 @@ internal sealed partial class RepoTabSession : IDisposable
         Request(load: true);
     }
 
-    /// <summary>Starts the load on a worker; at most once. Call on the UI thread after hooking the events.</summary>
+    /// <summary>Starts the load on a worker and the auto-fetch timer (RepoTabSession.Network.cs); at most once. Call on
+    /// the UI thread after hooking the events.</summary>
     public void Start()
     {
         if (_started || _disposed)
@@ -266,6 +268,7 @@ internal sealed partial class RepoTabSession : IDisposable
         _started = true;
         Mark?.Invoke("sessionStart");
         Request(load: true, worktrees: true);
+        StartAutoFetch();
     }
 
     /// <summary>The refs changed (a commit, a checkout, a branch or worktree added or removed): reloads the log and
@@ -300,8 +303,8 @@ internal sealed partial class RepoTabSession : IDisposable
             _hidden = !shown;
     }
 
-    /// <summary>Stops the reads (their git processes are killed) and raises nothing more. UI thread; the tab closed, or
-    /// its layout was unmounted (keep-alive) or its window closed.</summary>
+    /// <summary>Stops the reads (their git processes are killed) and the auto-fetch timer, and raises nothing more. UI
+    /// thread; the tab closed, or its layout was unmounted (keep-alive) or its window closed.</summary>
     public void Dispose()
     {
         if (_disposed)
@@ -318,6 +321,7 @@ internal sealed partial class RepoTabSession : IDisposable
             _watcher = null;
         }
 
+        StopAutoFetch();
         watcher?.Dispose();
     }
 
@@ -1033,6 +1037,8 @@ internal sealed partial class RepoTabSession : IDisposable
                 ShownStatus = data.Snapshot.Status;
                 NewestStash = data.Snapshot.Stashes.Count > 0 ? data.Snapshot.Stashes[0] : null;
                 ShownRefs = data.Refs ?? ShownRefs;
+                if (data.Refs is not null)
+                    ListRemoteTagsOnOpen();
                 Loaded?.Invoke(data);
                 UpdateReach(data);
                 NoteStatusRead();
@@ -1167,6 +1173,244 @@ internal sealed partial class RepoTabSession : IDisposable
         CrashLog.Recovered("RepoTabSession.Load (history not read)", error);
         return "Histq couldn't read the history: " + error.Message;
     }
+
+    // The tab's profile (RepoSession.swift at 24127bc: profile, missingProfile, resolveProfile, setProfile and
+    // writeProfile, 1645-1720). The session keeps the profile's id and reads the profile from the library by it, under
+    // _gate (never in the write lane), at each bind, pick and library change: a Settings edit reaches the next write, and
+    // a deleted profile falls back to the default one (in an Untitled window only).
+
+    /// <summary>Completed by the first profile bind or pick that ran (whatever it found, also when it failed or the tab
+    /// closed); never faults.</summary>
+    private readonly TaskCompletionSource _profileResolved = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    // UI thread: the window's scope (a workspace window's embedded profiles: its tab keeps a missing profile id as
+    // missing; null for an Untitled window), the profile choices asked for (numbered: an older one never replaces a
+    // newer one; counted under _gate, as a swap off the UI thread reads it), and the latest choice once one is known.
+    private IReadOnlyList<Profile>? _workspaceProfiles;
+    private int _profileRequests;
+    private bool _profileChosen;
+    private Guid? _profileChoice;
+
+    // Under _gate: the library (set by BindProfileAsync), then what the writes use now (swapped under _gate, never in
+    // the write lane): the choice it came from, the id, the profile, the id of a missing workspace profile, and a
+    // generation that tells OperationsWithProfile its operations are stale.
+    private ProfileLibrary? _profiles;
+    private int _profileApplied;
+    private Guid? _profileId;
+    private Profile? _profile;
+    private string? _missingProfile;
+    private int _profileGeneration;
+
+    /// <summary>
+    /// Ends once the tab's profile is first bound (<see cref="BindProfileAsync"/>) or picked
+    /// (<see cref="SetProfileAsync(Guid?)"/>), also when that failed (no profile then, logged) or the tab closed. Every
+    /// write, auto-fetch and remote-tags listing awaits it first, so none runs with a profile not resolved yet. It is
+    /// completed outside the write lane, whatever the lane runs; await it before entering the lane (never in a
+    /// <see cref="GitRunner.MutateAsync{T}"/> body: the lane would wait for the library's read). Any thread.
+    /// </summary>
+    internal Task ProfileResolved => _profileResolved.Task;
+
+    /// <summary>The id of the tab's profile as the writes use it now; null for none. Any thread.</summary>
+    internal Guid? ProfileId
+    {
+        get { lock (_gate) return _profileId; }
+    }
+
+    /// <summary>The profile the writes use now (<see cref="ProfileId"/>'s profile, or the default profile when it was
+    /// deleted, in an Untitled window); null for none. Any thread.</summary>
+    internal Profile? CurrentProfile
+    {
+        get { lock (_gate) return _profile; }
+    }
+
+    /// <summary>The name of the tab's profile when this machine's library does not have its id (or could not be read) in
+    /// a workspace window's tab: the workspace file's name for it, else the id (RepoSession.MissingProfile.name; raw:
+    /// sanitize it to show it); null otherwise. The writes that need a profile are refused while it
+    /// is set (<see cref="ProfileMissingError"/>). Any thread.</summary>
+    internal string? MissingProfileName
+    {
+        get { lock (_gate) return _missingProfile; }
+    }
+
+    /// <summary>
+    /// Binds the tab's profile when its layout takes the session: <paramref name="saved"/> (the tab's own choice:
+    /// <see cref="SavedProfile.None"/> is no profile, never a fallback), else the profile remembered for the repo, falling
+    /// back to the library's default profile (<see cref="ProfileStore.ProfileForRepo"/>, read off the UI thread once the
+    /// library is read), else none. <paramref name="workspace"/>: the profiles the tab's workspace window embeds (null
+    /// for an Untitled window); in a workspace window an id the library lacks is a missing profile, never the default
+    /// one. Returns the choice the repo resolved to, for the tab to
+    /// save (as the Mac saves a resolved tab's profile); null when <paramref name="saved"/> was given, a pick came first,
+    /// or the library could not be read. <see cref="ProfileResolved"/> ends with it whatever happens. UI thread.
+    /// </summary>
+    internal async Task<SavedProfile?> BindProfileAsync(
+        SavedProfile? saved, ProfileLibrary library, IReadOnlyList<Profile>? workspace)
+    {
+        lock (_gate)
+            _profiles = library;
+        _workspaceProfiles = workspace;
+        if (saved is { } chosen)
+        {
+            await SetProfileAsync(chosen.ProfileId);
+            return null;
+        }
+
+        int request;
+        lock (_gate)
+            request = ++_profileRequests;
+        Guid? id = null;
+        bool known = false;
+        try
+        {
+            if (await library.LoadedAsync() is not null)
+            {
+                string path = _path;
+                id = await Task.Run(() => library.Store?.ProfileForRepo(path)?.Id);
+                known = true;
+            }
+        }
+        catch (Exception error)
+        {
+            // ProfileForRepo reads the disk (the repo's key): the tab then has no profile, and resolves again next time.
+            Trace.WriteLine($"Histq: the repo's profile not read: {error.GetType().Name}");
+        }
+
+        if (_disposed)
+        {
+            _profileResolved.TrySetResult();
+            return null;
+        }
+
+        // A pick (or a restore) while the repo's profile was read wins (the Mac's `guard !profileResolved`).
+        if (!IsNewestProfileRequest(request) || _profileChosen)
+            return null;
+        _profileChosen = true;
+        _profileChoice = id;
+        await ApplyProfileAsync(request, id, library, workspace);
+        return known ? new SavedProfile(id) : null;
+    }
+
+    /// <summary>
+    /// The tab's profile becomes <paramref name="id"/> (null: none): the next write to start uses it. The swap runs under
+    /// the session's lock, never in the write lane: it does not wait for a write in flight (that write keeps the
+    /// operations it captured), and it drops the kept operations, so the next write makes them with the new profile's
+    /// environment and reads the new missing-profile state. When the library is read already, the swap is done when
+    /// this returns; otherwise when the task ends. The caller saves the choice (<see cref="WindowTabs.SetProfile"/>,
+    /// <see cref="ProfileStore.Remember"/>). Only after <see cref="BindProfileAsync"/>. UI thread; the task ends once
+    /// the swap ran (or the tab closed); never faults.
+    /// </summary>
+    internal Task SetProfileAsync(Guid? id)
+    {
+        ProfileLibrary library;
+        int request;
+        lock (_gate)
+        {
+            library = _profiles ?? throw new InvalidOperationException("the session's profile is not bound yet");
+            request = ++_profileRequests;
+        }
+
+        _profileChosen = true;
+        _profileChoice = id;
+        return ApplyProfileAsync(request, id, library, _workspaceProfiles);
+    }
+
+    /// <summary><see cref="SetProfileAsync(Guid?)"/> with a tab's saved choice.</summary>
+    internal Task SetProfileAsync(SavedProfile profile) => SetProfileAsync(profile.ProfileId);
+
+    /// <summary>
+    /// The library changed (an edit, a delete, an import): the tab's profile is read again by its id, in the window's
+    /// scope <paramref name="workspace"/> as it is now (as for <see cref="BindProfileAsync"/>; a deleted one falls back
+    /// to the default profile in an Untitled window, and is missing in a workspace window's tab). Swapped as
+    /// <see cref="SetProfileAsync(Guid?)"/> does (under the session's lock, not waiting for a write in flight), so the
+    /// next write uses the new state. Nothing before the first choice is known (the bind's own read gives it). UI
+    /// thread; never faults.
+    /// </summary>
+    internal Task RefreshProfileAsync(IReadOnlyList<Profile>? workspace)
+    {
+        _workspaceProfiles = workspace;
+        ProfileLibrary? library;
+        lock (_gate)
+            library = _profiles;
+        if (!_profileChosen || library is null || _disposed)
+            return Task.CompletedTask;
+        int request;
+        lock (_gate)
+            request = ++_profileRequests;
+        return ApplyProfileAsync(request, _profileChoice, library, workspace);
+    }
+
+    /// <summary>Once the library is read, swaps in choice <paramref name="request"/> under the session's lock, never in
+    /// the write lane (on the calling thread when the library was read already); a newer choice already in wins.
+    /// <see cref="ProfileResolved"/> ends after it when it is the newest choice asked for (also when it failed) or the
+    /// tab closed: an older choice never lets a write start before a pick made meanwhile is in (that pick's own apply
+    /// ends it). Never faults.</summary>
+    private async Task ApplyProfileAsync(
+        int request, Guid? id, ProfileLibrary library, IReadOnlyList<Profile>? workspace)
+    {
+        try
+        {
+            await library.LoadedAsync().ConfigureAwait(false);
+            // The tab closed: nothing writes any more.
+            if (!_cancel.IsCancellationRequested)
+                SwapProfile(request, id, library.Store, workspace);
+        }
+        catch (Exception error)
+        {
+            Trace.WriteLine($"Histq: the tab's profile not set: {error.GetType().Name}");
+        }
+        finally
+        {
+            if (IsNewestProfileRequest(request) || _cancel.IsCancellationRequested)
+                _profileResolved.TrySetResult();
+        }
+    }
+
+    /// <summary>Whether <paramref name="request"/> is the newest profile choice asked for. Any thread.</summary>
+    private bool IsNewestProfileRequest(int request)
+    {
+        lock (_gate)
+            return request == _profileRequests;
+    }
+
+    /// <summary>Makes choice <paramref name="request"/> (unless a newer one is in already) what the writes use, read
+    /// from <paramref name="store"/> (null: not read), and drops the kept operations. Memory only, under _gate, never in
+    /// the write lane: a write that starts after it reads the new state. Any thread.</summary>
+    private void SwapProfile(int request, Guid? id, ProfileStore? store, IReadOnlyList<Profile>? workspace)
+    {
+        Profile? profile = null;
+        string? missing = null;
+        if (id is { } wanted)
+        {
+            profile = store?.ProfileById(wanted);
+            if (profile is null)
+            {
+                // A workspace tab never falls back to this machine's default identity.
+                if (workspace is not null)
+                    missing = MissingName(wanted, workspace);
+                else
+                    profile = store?.DefaultProfile;
+            }
+        }
+
+        lock (_gate)
+        {
+            if (request < _profileApplied)
+                return;
+            _profileApplied = request;
+            _profileId = id;
+            _profile = profile;
+            _missingProfile = missing;
+            _profileGeneration++;
+            _operations = null;
+        }
+    }
+
+    /// <summary>The workspace file's name for profile <paramref name="id"/>, trimmed, else the id (upper case, as the
+    /// Mac's <c>uuidString</c>); raw (sanitize it to show it). The command bar's profile chip names a missing profile
+    /// with it too.</summary>
+    internal static string MissingName(Guid id, IReadOnlyList<Profile> workspace) =>
+        workspace.FirstOrDefault(profile => profile.Id == id)?.Name.Trim() is { Length: > 0 } name
+            ? name
+            : id.ToString("D").ToUpperInvariant();
 
     private static Action<Process>? JoinJob()
     {

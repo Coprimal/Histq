@@ -1,7 +1,8 @@
 // Ported from RepoSession.swift at 52c12c9: UndoStatus (490), historyAvailability, undo and redo (5361-5394), the
 // write runner's mapping of a write to its operation (perform and run, 6104 and 6249), lastNotUndoable (1121); the
 // success toast from ToastHost.swift at 52c12c9 (46); the failure hints from FailureHints.hint (RepoActionBar.swift
-// 328-413 at 52c12c9) and the conflict stop's detail (OperationToast.failure, ToastHost.swift 98-105).
+// 328-413 at 52c12c9; the sign-in, host key, token and per-remote fetch ones at 24127bc, 346-397 and 419-425) and the
+// conflict stop's detail (OperationToast.failure, ToastHost.swift 98-105).
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Histq.App.Shell;
@@ -80,6 +81,19 @@ internal sealed record RepoOperation(string Title)
     /// <summary>Its own hint for a failure (raw: the toast sanitizes it), else null: a refused <c>branch -d</c> says the
     /// branch has commits no other branch has. Asked before the error's own hint.</summary>
     public Func<Exception, string?>? Hint { get; init; }
+
+    /// <summary>It makes commits or writes to a remote (the Mac's <c>Write.needsProfile</c>): a workspace tab whose
+    /// profile this machine does not have refuses it (<see cref="ProfileMissingError"/>), so it never acts with the
+    /// user's own identity instead.</summary>
+    public bool NeedsProfile { get; init; }
+
+    /// <summary>It talks to a remote (the Mac's <c>Write.isNetwork</c>): its operations get the profile's account
+    /// tokens, read for it off the UI thread. Local writes never get them.</summary>
+    public bool IsNetwork { get; init; }
+
+    /// <summary>A user fetch's own remote and how it runs again: a failure on an unknown host key then also raises
+    /// <see cref="RepoTabSession.HostKeyUntrusted"/>. Null for every other operation.</summary>
+    public FetchRetry? Retry { get; init; }
 }
 
 /// <summary>What <see cref="RepoTabSession.RunAsync{T}"/> did: whether the operation went through, and its value then
@@ -206,7 +220,8 @@ internal sealed partial class RepoTabSession
     /// then): its controls busy and its files moved from now,
     /// <see cref="HistoryChanged"/> at once (Undo and Redo turn off in the click's frame), the write off the UI thread
     /// in the write lane between the own-change marks, then the refresh (also after a failure: it may have done part of
-    /// its work). A failure raises <see cref="WriteFailed"/> (none for a cancelled session); a success sets the last
+    /// its work). A failure raises <see cref="WriteFailed"/> (none for a cancelled session), just after
+    /// <see cref="HostKeyUntrusted"/> for a fetch's unknown host key (<see cref="RepoOperation.Retry"/>); a success sets the last
     /// not-undoable reason, then <paramref name="warning"/> may turn its value into a warning toast (a stash apply that
     /// cannot be undone: <see cref="WriteFailed"/> with that detail), else, with
     /// <see cref="RepoOperation.ShowsSuccess"/>, it raises <see cref="OperationSucceeded"/>.
@@ -245,7 +260,7 @@ internal sealed partial class RepoTabSession
         {
             try
             {
-                value = await RunWriteAsync(write, refresh);
+                value = await RunWriteAsync(operation, write, refresh);
                 done = true;
             }
             catch (GitError error) when (operation.AutostashIsDone && error.Kind == GitErrorKind.AutostashKept)
@@ -262,6 +277,8 @@ internal sealed partial class RepoTabSession
                     string title = error is GitError { Kind: GitErrorKind.Conflict }
                         ? operation.Title + " stopped on conflicts"
                         : operation.Title;
+                    // Just before its failure: the window's toast for it then offers Trust Host….
+                    OfferHostKeyTrust(operation, error);
                     WriteFailed?.Invoke(title, FailureDetail(operation, error));
                 }
             }
@@ -306,39 +323,153 @@ internal sealed partial class RepoTabSession
     /// 227 at 52c12c9); the rest are counted on one more line.</summary>
     private const int FailureLines = 6;
 
-    /// <summary>The most text elements of one of those lines, and of the hint.</summary>
+    /// <summary>The most text elements of one of those lines.</summary>
     private const int FailureLineLength = 200;
 
+    /// <summary>The most text elements of the hint: a sign-in hint with its no-account note, or the hints of several
+    /// failed remotes joined, run past one line's cap. The toast's own cap of a detail line (ToastHost's DetailLimit).</summary>
+    private const int FailureHintLength = 300;
+
+    /// <summary>The most text elements of a host, remote group or config key named in a hint.</summary>
+    private const int HintNameLength = 100;
+
     /// <summary>A failed operation's toast text: its hint, when the failure is a known case
-    /// (<see cref="RepoOperation.Hint"/>, else <see cref="FailureHint"/>), on the first line, then the message
-    /// (git's stderr as it wrote it, or Histq's words) at most <see cref="FailureLines"/> lines of
-    /// <see cref="FailureLineLength"/> text elements, each sanitized.</summary>
+    /// (<see cref="RepoOperation.Hint"/>, else <see cref="FailureHint"/>), on the first line (at most
+    /// <see cref="FailureHintLength"/> text elements), then the message (git's stderr as it wrote it, or Histq's words)
+    /// at most <see cref="FailureLines"/> lines of <see cref="FailureLineLength"/> text elements, each sanitized.</summary>
     private static string FailureDetail(RepoOperation operation, Exception error)
     {
         string message = CappedLines(WriteText(error), FailureLines, FailureLineLength);
         return (operation.Hint?.Invoke(error) ?? FailureHint(error)) is { } hint
-            ? DisplayText.Sanitize(hint, FailureLineLength) + "\n" + message
+            ? DisplayText.Sanitize(hint, FailureHintLength) + "\n" + message
             : message;
     }
 
     /// <summary>
-    /// The Mac's hint for a failure of a known kind (FailureHints.hint, RepoActionBar.swift 382-413 at 52c12c9), the ones
-    /// a local operation can meet: a rolled-back Stash &amp; Rebase (its message names the files), a branch that
-    /// cannot be fast-forwarded (not a push's), a git that took too long; a stop on conflicts gets the detail of the
-    /// Mac's "stopped on conflicts" toast (OperationToast.failure, ToastHost.swift 101-104), as its banner takes over.
-    /// None for another git's index.lock (<see cref="WriteText"/> already says it all) or for changes kept in a stash
-    /// (the Mac's runner shows only "Changes kept in stash abc1234.", RepoSession.swift 6398-6400).
+    /// The Mac's hint for a failure of a known kind (FailureHints.hint, RepoActionBar.swift 382-413 at 52c12c9 and
+    /// 346-397 at 24127bc): a fetch of several remotes (<see cref="FetchFailureHint"/>), a sign-in after the token was
+    /// kept back (<see cref="WithheldHint"/>), a missing histq-askpass.exe (Windows only), a rolled-back Stash &amp;
+    /// Rebase (its message names the files), a sign-in git was refused, an unknown or a changed host key (the unknown
+    /// one is what <see cref="IsUnknownHostKey"/> offers to trust), a branch that cannot be fast-forwarded (not a
+    /// push's), a git that took too long; a stop on conflicts gets the detail of the Mac's "stopped on conflicts" toast
+    /// (OperationToast.failure, ToastHost.swift 101-104), as its banner takes over. None for another git's index.lock
+    /// (<see cref="WriteText"/> already says it all) or for changes kept in a stash (the Mac's runner shows only
+    /// "Changes kept in stash abc1234.", RepoSession.swift 6398-6400). Names in it are sanitized; the toast sanitizes
+    /// the whole hint again.
     /// </summary>
     private static string? FailureHint(Exception error) => error switch
     {
+        RemoteFetchFailure fetch => FetchFailureHint(fetch),
+        NetworkTokenWithheld withheld => WithheldHint(withheld.Reason),
+        AskPassMissingError => "Reinstall Histq to put it back.",
         GitOperationError { Kind: GitOperationErrorKind.RebaseWouldConflict } =>
             "Commit or stash your changes, then rebase again to resolve the conflicts.",
+        GitError { Kind: GitErrorKind.Auth } => AuthHint,
+        GitError { Kind: GitErrorKind.HostKey } git => HostKeyTrust.IsKeyChanged(git)
+            ? "The host's SSH key has changed since the last connection. Someone may be intercepting it. Histq will not "
+                + "trust the new key: check it with the host, then fix %USERPROFILE%\\.ssh\\known_hosts yourself."
+            : "This host's SSH key is not trusted yet. Compare its fingerprints before trusting it.",
         GitError { Kind: GitErrorKind.Conflict } => "Resolve the conflicted files to continue.",
         GitError { Kind: GitErrorKind.NonFastForward } =>
             "The branches have diverged: this cannot be done as a fast-forward.",
         GitError { Kind: GitErrorKind.Timeout } => "Git took too long and was stopped.",
         _ => null,
     };
+
+#if HISTQ_QA
+    /// <summary>The hint line a failed operation's toast shows for <paramref name="error"/>: <see cref="FailureHint"/>
+    /// sanitized and capped as <see cref="FailureDetail"/> does; null when it has none. For the QA op-run, whose fetch
+    /// steps do not go through the operation runner.</summary>
+    internal static string? QaFailureHint(Exception error) =>
+        FailureHint(error) is { } hint ? DisplayText.Sanitize(hint, FailureHintLength) : null;
+#endif
+
+    /// <summary>A refused sign-in (authText, RepoActionBar.swift 419-420 at 24127bc).</summary>
+    private const string AuthHint = "Git could not sign in to the remote. Check that your SSH key is loaded (ssh-add) or "
+        + "that a credential helper knows this host.";
+
+    /// <summary>Added to <see cref="AuthHint"/> for an https remote on a host the tab's profile has no account for
+    /// (noAccountText, RepoActionBar.swift 422-425 at 24127bc). The Mac points at Settings › Integrations, where an
+    /// account is added; here the accounts are only listed, in Settings › Profiles.</summary>
+    private static string NoAccountHint(string host) =>
+        $"{Shown(host)} has no account in this tab's profile (Settings › Profiles lists its accounts): use SSH, or a "
+        + "credential helper of your own.";
+
+    /// <summary>Why the token gate kept the account token back (RepoActionBar.swift 366-382 at 24127bc).</summary>
+    private static string WithheldHint(NetworkTokenWithheld.WithheldReason reason) => reason switch
+    {
+        NetworkTokenWithheld.WithheldReason.RepoNetworkConfig config =>
+            $"This repository sets its own network settings ({ShownKeys(config.Keys)}), so Histq did not send your "
+            + "account token. Remove them from its config, or sign in with a credential helper of your own.",
+        NetworkTokenWithheld.WithheldReason.SubmoduleRecursion recursion =>
+            $"Submodule recursion is on ({ShownKeys(recursion.Keys)}), so Histq did not send your account token. Turn "
+            + "it off, or sign in with a credential helper of your own.",
+        NetworkTokenWithheld.WithheldReason.NoAccount account => AuthHint + " " + NoAccountHint(account.Host),
+        NetworkTokenWithheld.WithheldReason.RemoteGroup group =>
+            $"A remote group has the name {Shown(group.Name)} (remotes.{Shown(group.Name)} in your git config), so git "
+            + "fetches the group's remotes and Histq did not send your account token. Rename or remove the group, or "
+            + "sign in with a credential helper of your own.",
+        _ => AuthHint,
+    };
+
+    /// <summary>
+    /// A fetch in which remotes failed (RepoActionBar.swift 346-365 at 24127bc): one failed remote gets its own cause's
+    /// hint; several get the sign-in hint once, then each other hint once, then each host without an account. The
+    /// message under the hint names each failed remote with git's words.
+    /// </summary>
+    private static string? FetchFailureHint(RemoteFetchFailure fetch)
+    {
+        if (fetch.Failures.Count == 1)
+            return FailureHint(fetch.Failures[0].Error);
+        var texts = new List<string>();
+        var notes = new List<string>();
+        foreach (RemoteFetchFailure.Failure failure in fetch.Failures)
+        {
+            if (failure.Error is NetworkTokenWithheld { Reason: NetworkTokenWithheld.WithheldReason.NoAccount account })
+            {
+                texts.Add(AuthHint);
+                notes.Add(NoAccountHint(account.Host));
+            }
+            else if (FailureHint(failure.Error) is { } text)
+            {
+                texts.Add(text);
+            }
+        }
+
+        List<string> unique = [.. texts.Concat(notes).Distinct(StringComparer.Ordinal)];
+        return unique.Count == 0 ? null : string.Join(" ", unique);
+    }
+
+    private static string Shown(string name) => DisplayText.Sanitize(name, HintNameLength);
+
+    private static string ShownKeys(IReadOnlyList<string> keys) => string.Join(", ", keys.Select(Shown));
+
+    /// <summary>
+    /// Whether <paramref name="error"/> is ssh refusing a host whose key known_hosts does not have yet: a
+    /// <see cref="GitErrorKind.HostKey"/> <see cref="GitError"/>, or a <see cref="RemoteFetchFailure"/> of one remote
+    /// whose cause is one (what the Mac's checkHostKey looks at, RepoSession.swift 6964-6967 at 24127bc). Never for a
+    /// changed key (<see cref="HostKeyTrust.IsKeyChanged"/>: it is refused, not trusted) or for several failed remotes.
+    /// <paramref name="host"/> is the host ssh named (<see cref="HostKeyTrust.HostFromGitError"/>), null when it named
+    /// none (only "Host key verification failed."): the caller then takes it from a remote's URL
+    /// (<see cref="HostKeyTrust.HostFromRemoteUrl"/>) as the Mac's remoteHost does (6969, 7008-7023): the failed
+    /// <paramref name="remote"/>, else the operation's own remote, the current branch's upstream's, else the first remote
+    /// with an ssh URL. <paramref name="remote"/> is the failed remote of a <see cref="RemoteFetchFailure"/> (raw: a name
+    /// <c>git remote</c> listed), the one a retry fetches; null for a plain <see cref="GitError"/>.
+    /// </summary>
+    internal static bool IsUnknownHostKey(Exception error, out HostKeyTrust.Host? host, out string? remote)
+    {
+        RemoteFetchFailure.Failure? single = error is RemoteFetchFailure { Failures.Count: 1 } fetch ? fetch.Failures[0] : null;
+        remote = single?.Remote;
+        if ((single?.Error ?? error) is GitError { Kind: GitErrorKind.HostKey } git && !HostKeyTrust.IsKeyChanged(git))
+        {
+            host = HostKeyTrust.HostFromGitError(git);
+            return true;
+        }
+
+        host = null;
+        remote = null;
+        return false;
+    }
 
     /// <summary>A write ended: the journal's titles are read again, and only then does it stop counting as running,
     /// so Undo never names the entry this write stepped or added. The caller already has its result (a line staged from
@@ -359,21 +490,27 @@ internal sealed partial class RepoTabSession
     }
 
     /// <summary>
-    /// Off the UI thread: <paramref name="write"/> between the watcher's own-change marks, then (also after a failure)
-    /// the refresh of the status and the refs (a load, so a pass always hands out data) through <see cref="Request"/>,
-    /// held while hidden; <paramref name="refresh"/> gets the serial a pass must take. A cancelled session runs nothing.
+    /// Off the UI thread: once the tab's profile is resolved (<see cref="ProfileResolved"/>), <paramref name="write"/>
+    /// with the operations of <paramref name="operation"/> (<see cref="WriteOperationsAsync"/>: refused there when it
+    /// needs a missing profile) between the watcher's own-change marks, then (also after a failure) the refresh of the
+    /// status and the refs (a load, so a pass always hands out data) through <see cref="Request"/>, held while hidden;
+    /// <paramref name="refresh"/> gets the serial a pass must take. A cancelled session runs nothing.
     /// </summary>
-    private Task<T> RunWriteAsync<T>(Func<GitOperations, CancellationToken, Task<T>> write, StrongBox<int> refresh) =>
+    private Task<T> RunWriteAsync<T>(
+        RepoOperation operation, Func<GitOperations, CancellationToken, Task<T>> write, StrongBox<int> refresh) =>
         Task.Run(async () =>
     {
         _cancel.Token.ThrowIfCancellationRequested();
+        // Here, before the write lane: a wait inside it would hold the lane while the library is read.
+        await ProfileResolved.WaitAsync(_cancel.Token).ConfigureAwait(false);
         RepoWatcher? watcher;
         lock (_gate)
             watcher = _watcher;
         watcher?.BeginOwnChange();
         try
         {
-            return await write(Operations(), _cancel.Token).ConfigureAwait(false);
+            GitOperations ops = await WriteOperationsAsync(operation).ConfigureAwait(false);
+            return await write(ops, _cancel.Token).ConfigureAwait(false);
         }
         finally
         {
@@ -501,7 +638,10 @@ internal sealed partial class RepoTabSession
         StashesStale
             ? Task.FromResult(false)
             : RunAsync(
-                new RepoOperation("Stash") { Busy = [new WriteKey(WriteAction.Stash)], ShowsSuccess = true, ChangesStashes = true },
+                new RepoOperation("Stash")
+                {
+                    Busy = [new WriteKey(WriteAction.Stash)], ShowsSuccess = true, ChangesStashes = true, NeedsProfile = true,
+                },
                 (ops, ct) => ops.StashPushAsync(null, null, ct));
 
     /// <summary>A WIP file's or folder's "Stash Changes in &lt;name&gt;" (RepoMenus.wipExtras at 52c12c9): only
@@ -511,7 +651,10 @@ internal sealed partial class RepoTabSession
         StashesStale
             ? Task.FromResult(false)
             : RunAsync(
-                new RepoOperation("Stash " + name) { Busy = [new WriteKey(WriteAction.Stash)], ShowsSuccess = true, ChangesStashes = true },
+                new RepoOperation("Stash " + name)
+                {
+                    Busy = [new WriteKey(WriteAction.Stash)], ShowsSuccess = true, ChangesStashes = true, NeedsProfile = true,
+                },
                 (ops, ct) => ops.StashPushAsync(null, [path], ct));
 
     /// <summary>A stash row's Apply Stash (RepoMenus.stash at 52c12c9): the stash of commit <paramref name="hash"/>,
@@ -633,6 +776,8 @@ internal sealed partial class RepoTabSession
                     Busy = [new WriteKey(WriteAction.Checkout)],
                     ShowsSuccess = true,
                     ChangesStashes = mode == GitOperations.AutostashMode.Stash,
+                    // A title: a merge that checks its branch out first, which commits.
+                    NeedsProfile = title is not null,
                 },
                 async (ops, ct) =>
                 {
@@ -729,7 +874,7 @@ internal sealed partial class RepoTabSession
         string title = $"Merge {name} into {into}";
         if (checkoutFirst is not { } checkoutMode)
         {
-            return RunAsync(new RepoOperation(title) { ShowsSuccess = true },
+            return RunAsync(new RepoOperation(title) { ShowsSuccess = true, NeedsProfile = true },
                 (ops, ct) => ops.MergeAsync(revision, mode, ct));
         }
 
@@ -761,7 +906,7 @@ internal sealed partial class RepoTabSession
             && string.Equals(head.Name, into, StringComparison.Ordinal))
         {
             // Checked again in the write lane: a write queued ahead (an undo, a reset) can still move HEAD.
-            return RunAsync(new RepoOperation($"Merge {name} into {into}") { ShowsSuccess = true },
+            return RunAsync(new RepoOperation($"Merge {name} into {into}") { ShowsSuccess = true, NeedsProfile = true },
                 (ops, ct) => ops.MergeAsync(revision, mode, "refs/heads/" + into, ct));
         }
 
@@ -784,21 +929,24 @@ internal sealed partial class RepoTabSession
     /// </summary>
     internal Task<bool> RebaseAsync(string upstream, string title, bool autostash) =>
         RunAsync(
-            new RepoOperation(title) { ShowsSuccess = true, ChangesStashes = autostash, AutostashIsDone = autostash },
+            new RepoOperation(title)
+            {
+                ShowsSuccess = true, ChangesStashes = autostash, AutostashIsDone = autostash, NeedsProfile = true,
+            },
             (ops, ct) => ops.RebaseAsync(upstream, autostash, ct));
 
     /// <summary>Cherry-picks <paramref name="commit"/> onto the checked-out branch; a merge relative to its parent
     /// <paramref name="mainline"/> (1-based; null for a commit with one parent). Titled "Cherry-pick &lt;short
     /// hash&gt;". UI thread; returns there.</summary>
     internal Task<bool> CherryPickAsync(string commit, int? mainline) =>
-        RunAsync(new RepoOperation("Cherry-pick " + ShortHash(commit)) { ShowsSuccess = true },
+        RunAsync(new RepoOperation("Cherry-pick " + ShortHash(commit)) { ShowsSuccess = true, NeedsProfile = true },
             (ops, ct) => ops.CherryPickAsync([commit], mainline, ct));
 
     /// <summary>Reverts <paramref name="commit"/> on the checked-out branch; a merge keeps its parent
     /// <paramref name="mainline"/>'s side (1-based; null for a commit with one parent). Titled "Revert &lt;short
     /// hash&gt;". UI thread; returns there.</summary>
     internal Task<bool> RevertAsync(string commit, int? mainline) =>
-        RunAsync(new RepoOperation("Revert " + ShortHash(commit)) { ShowsSuccess = true },
+        RunAsync(new RepoOperation("Revert " + ShortHash(commit)) { ShowsSuccess = true, NeedsProfile = true },
             (ops, ct) => ops.RevertAsync(commit, mainline, ct));
 
     private static string ShortHash(string hash) => hash[..Math.Min(7, hash.Length)];
@@ -860,7 +1008,7 @@ internal sealed partial class RepoTabSession
     /// <paramref name="message"/> (null: lightweight); titled "Create tag &lt;name&gt;". UI thread; returns
     /// there.</summary>
     internal Task<bool> CreateTagAsync(string name, string at, string? message) =>
-        RunAsync(new RepoOperation("Create tag " + name) { ShowsSuccess = true },
+        RunAsync(new RepoOperation("Create tag " + name) { ShowsSuccess = true, NeedsProfile = true },
             (ops, ct) => ops.CreateTagAsync(name, at, message, ct));
 
     /// <summary>Deletes the tag <paramref name="name"/>, titled "Delete tag &lt;name&gt;". UI thread; returns
@@ -988,6 +1136,8 @@ internal sealed partial class RepoTabSession
                     ShowsSuccess = true,
                     ChangesStashes = true,
                     AutostashIsDone = step != OperationStep.Abort,
+                    // Continue and Skip commit; Abort only goes back.
+                    NeedsProfile = step != OperationStep.Abort,
                 },
                 async (ops, ct) =>
                 {

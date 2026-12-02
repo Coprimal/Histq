@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using Histq.App.Shell.Dialogs;
 using Histq.Core;
+using Microsoft.UI.Xaml;
 using Windows.Storage;
 using Windows.Storage.Pickers;
 using WinRT.Interop;
@@ -12,8 +14,9 @@ namespace Histq.App.Shell;
 /// file (<c>*.histqws</c>) is read through <see cref="WorkspaceDocument.Open"/> (8 MB cap, received paths never probed
 /// under UNC) and written through <see cref="SessionStore.WriteNowAsync"/>, both off the UI thread: a menu click returns
 /// at once, and its window opens (or its label changes) once the file is read or written. A workspace opens in its own
-/// windows; opening one that is open already brings its front window forward. Problems show as warning toasts (the
-/// Mac's alert sheets).
+/// windows; opening one that is open already brings its front window forward, and one whose tabs name profiles this
+/// machine lacks offers to import them (<see cref="ProfileImportDialog"/>). Problems show as warning toasts (the Mac's
+/// alert sheets).
 /// </summary>
 internal sealed partial class WindowManager
 {
@@ -216,6 +219,8 @@ internal sealed partial class WindowManager
             OpenBackToFront(PlaceWorkspace(read, null));
             Seed(read.Document);
             _store.Schedule();
+            // Not awaited: the open (and the QA runs that await it) never waits for the dialog.
+            _ = OfferProfileImportAsync(read.Document);
         }
         catch (Exception error)
         {
@@ -253,10 +258,11 @@ internal sealed partial class WindowManager
         List<WorkspaceFile.LiveWindow> windows =
             [.. WindowsOf(workspace).Select(member => member.Tabs.LiveWindow(member.WindowId))];
         WorkspaceDocument copy = workspace.Copy();
+        IReadOnlyList<Profile> library = ProfileLibrary.Profiles;
         (WorkspaceDocument.Rebinding rebinding, WorkspaceFile file) = await Task.Run(() =>
         {
             WorkspaceDocument.Rebinding rebound = copy.Rebound(path);
-            return (rebound, copy.Build(windows, path, rebound.Originals, rebound.Carried));
+            return (rebound, copy.Build(windows, path, rebound.Originals, rebound.Carried, library: library));
         });
         if (!_workspaces.Contains(workspace) || workspace.IsClosing
             || !await WriteNewFileAsync(window, rebinding.Key, workspace, file, path))
@@ -278,11 +284,13 @@ internal sealed partial class WindowManager
     {
         List<MainWindow> untitled = [.. _windows.Where(other => other.Workspace is null).OrderBy(other => other.Sequence)];
         List<WorkspaceFile.LiveWindow> windows = [.. untitled.Select(member => member.Tabs.LiveWindow(member.WindowId))];
+        IReadOnlyList<Profile> library = ProfileLibrary.Profiles;
         (WorkspaceDocument workspace, WorkspaceFile file) = await Task.Run(() =>
         {
             var created = new WorkspaceDocument(path);
             created.WindowOrder.AddRange(windows.Select(live => live.Id));
-            return (created, created.Build(windows));
+            // The profiles the tabs picked are embedded from the library (a new file embeds none).
+            return (created, created.Build(windows, library: library));
         });
         if (!await WriteNewFileAsync(window, workspace.Key, null, file, path) || _quitting)
             return;
@@ -292,7 +300,12 @@ internal sealed partial class WindowManager
 
         _workspaces.Add(workspace);
         foreach (MainWindow member in joining)
+        {
             member.Workspace = workspace;
+            // Its sessions take the workspace scope (a deleted profile is missing, never the default) for their writes.
+            RefreshProfiles(member);
+        }
+
         AddRecentWorkspace(workspace.Key);
         _store.Schedule();
     }
@@ -366,6 +379,185 @@ internal sealed partial class WindowManager
         }
 
         return string.IsNullOrEmpty(path) || _quitting || !_windows.Contains(window) ? null : path;
+    }
+
+    /// <summary>
+    /// Once the profiles file is read after <paramref name="workspace"/> opened (Open Workspace…, a reopen at launch):
+    /// the library's definition of each profile the file embeds becomes its baseline, so a later edit in Settings is
+    /// written to the file (Workspace.swift open). Then, when its tabs name profiles the file defines and the library
+    /// lacks, its front window offers to import them (HistqApp.swift offerProfileImport): Import adds them (never
+    /// replacing a local one) and makes them the baseline, Skip gives those tabs No Profile, Cancel leaves them missing.
+    /// Nothing when the profiles file cannot be read, the workspace closed meanwhile or another dialog is up there. Not
+    /// awaited; UI thread; never faults.
+    /// </summary>
+    private async Task OfferProfileImportAsync(WorkspaceDocument workspace)
+    {
+        try
+        {
+            if (await ProfileLibrary.LoadedAsync() is not { } store || !IsOpen(workspace))
+                return;
+            workspace.AdoptBaseline(store.Profiles);
+            List<Profile> missing = MissingProfiles(workspace, store);
+            if (missing.Count == 0 || _windows.Find(window => window.Workspace == workspace) is not { } front
+                || await LoadedRootAsync(front) is not { } root || !IsOpen(workspace) || !_windows.Contains(front))
+                return;
+
+            await AskImportAsync(root, workspace, missing);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Workspace profile import (not offered)", error);
+        }
+    }
+
+    /// <summary>
+    /// The profile picker's "Import name…" (ProfilePicker.swift's import entry): offers the definition of profile
+    /// <paramref name="id"/> that <paramref name="window"/>'s workspace file embeds, as the offer at open does (Import,
+    /// Skip, Cancel). Nothing when the window has no open workspace, the library is not loaded or has the profile now,
+    /// the file does not define it, or another dialog is up there (click it again). Not awaited; UI thread; never faults.
+    /// </summary>
+    internal void OfferProfileImport(MainWindow window, Guid id) => _ = OfferPickerImportAsync(window, id);
+
+    private async Task OfferPickerImportAsync(MainWindow window, Guid id)
+    {
+        try
+        {
+            if (window.Workspace is not { } workspace || !IsOpen(workspace) || !_windows.Contains(window)
+                || ProfileLibrary.Store is not { } store || store.ProfileById(id) is not null
+                || workspace.Profiles.Find(profile => profile.Id == id) is not { } embedded
+                || await LoadedRootAsync(window) is not { } root || !IsOpen(workspace) || !_windows.Contains(window))
+            {
+                return;
+            }
+
+            await AskImportAsync(root, workspace, [embedded]);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Workspace profile import (picker)", error);
+        }
+    }
+
+    /// <summary>Asks in <paramref name="root"/>'s window whether to import <paramref name="profiles"/> (definitions
+    /// <paramref name="workspace"/>'s file embeds), then Import adds them (<see cref="ImportProfiles"/>), Skip gives
+    /// their tabs No Profile (<see cref="SkipProfiles"/>), and Cancel or a dialog already up changes nothing.</summary>
+    private async Task AskImportAsync(XamlRoot root, WorkspaceDocument workspace, List<Profile> profiles)
+    {
+        switch (await ProfileImportDialog.AskAsync(root, profiles, workspace.Name))
+        {
+            case ProfileImportChoice.Import:
+                ImportProfiles(workspace, profiles);
+                break;
+            case ProfileImportChoice.Skip:
+                if (IsOpen(workspace))
+                    SkipProfiles(workspace, [.. profiles.Select(profile => profile.Id)]);
+                break;
+        }
+    }
+
+    /// <summary><paramref name="workspace"/> is open and not closing.</summary>
+    private bool IsOpen(WorkspaceDocument workspace) => !_quitting && _workspaces.Contains(workspace) && !workspace.IsClosing;
+
+    /// <summary>The profiles <paramref name="workspace"/>'s file defines that its windows' repo tabs name and
+    /// <paramref name="store"/> lacks (the missing-profile badge's condition, WindowModel.missingProfile(of:)), once
+    /// each, in tab order.</summary>
+    private List<Profile> MissingProfiles(WorkspaceDocument workspace, ProfileStore store)
+    {
+        var missing = new List<Profile>();
+        foreach (MainWindow window in WindowsOf(workspace))
+        {
+            foreach (WindowTabs.Tab tab in window.Tabs.Tabs)
+            {
+                if (tab is { Path: not null, IsMissing: false, Profile.ProfileId: { } id } && store.ProfileById(id) is null
+                    && !missing.Exists(profile => profile.Id == id)
+                    && workspace.Profiles.Find(profile => profile.Id == id) is { } embedded)
+                {
+                    missing.Add(embedded);
+                }
+            }
+        }
+
+        return missing;
+    }
+
+    /// <summary>Import: <paramref name="profiles"/> join the library without their UNC, device or relative key paths
+    /// (<see cref="ProfileImportDialog.Importable"/>), never replacing a local profile, and those added become
+    /// <paramref name="workspace"/>'s baseline (ProfileImportSheet.importProfiles). The library's change refreshes the
+    /// tabs' sessions and chips.</summary>
+    private void ImportProfiles(WorkspaceDocument workspace, IReadOnlyList<Profile> profiles)
+    {
+        List<Profile> importable = [.. profiles.Select(ProfileImportDialog.Importable)];
+        IReadOnlyList<Profile> added = [];
+        // The change runs before UpdateAsync returns (again if another change won the race): the last run's added.
+        _ = ProfileLibrary.UpdateAsync(store =>
+        {
+            (ProfileStore next, IReadOnlyList<Profile> imported) = store.ImportProfiles(importable);
+            added = imported;
+            return next;
+        });
+        workspace.AdoptBaseline(added);
+    }
+
+    /// <summary>Skip: each of <paramref name="workspace"/>'s tabs that still names one of <paramref name="ids"/> (and
+    /// the library still lacks it) gets No Profile (<see cref="SavedProfile.None"/>, never the default profile); the
+    /// repo's remembered profile stays.</summary>
+    private void SkipProfiles(WorkspaceDocument workspace, HashSet<Guid> ids)
+    {
+        ProfileStore? store = ProfileLibrary.Store;
+        foreach (MainWindow window in WindowsOf(workspace))
+        {
+            List<Guid> skipped = [.. window.Tabs.Tabs
+                .Where(tab => tab.Profile is { ProfileId: { } id } && ids.Contains(id) && store?.ProfileById(id) is null)
+                .Select(tab => tab.Id)];
+            foreach (Guid tabId in skipped)
+            {
+                if (window.SessionOf(tabId) is { } session)
+                {
+                    try
+                    {
+                        _ = session.SetProfileAsync(SavedProfile.None);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // Not bound yet: its bind reads the tab's choice, saved just below.
+                    }
+                }
+
+                window.Apply(model => model.SetProfile(tabId, SavedProfile.None));
+            }
+        }
+    }
+
+    /// <summary>A window's workspace changed (Save As from Untitled): each mounted session reads its profile again in
+    /// the window's scope now, so its writes and the chip agree.</summary>
+    private static void RefreshProfiles(MainWindow window)
+    {
+        List<Profile>? scope = window.Workspace is { } workspace ? [.. workspace.Profiles] : null;
+        foreach (WindowTabs.Tab tab in window.Tabs.Tabs)
+            _ = window.SessionOf(tab.Id)?.RefreshProfileAsync(scope);
+    }
+
+    /// <summary><paramref name="window"/>'s XamlRoot once its content is loaded (a window just opened may not be yet);
+    /// null when it does not load within a few seconds.</summary>
+    private static async Task<XamlRoot?> LoadedRootAsync(MainWindow window)
+    {
+        if (window.Content is FrameworkElement { IsLoaded: false } content)
+        {
+            var loaded = new TaskCompletionSource();
+            void OnLoaded(object sender, RoutedEventArgs e) => loaded.TrySetResult();
+            content.Loaded += OnLoaded;
+            try
+            {
+                if (!content.IsLoaded)
+                    await Task.WhenAny(loaded.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+            }
+            finally
+            {
+                content.Loaded -= OnLoaded;
+            }
+        }
+
+        return window.Content?.XamlRoot;
     }
 
     /// <summary>The open workspace whose file is <paramref name="key"/> and that has a window; null when none.</summary>

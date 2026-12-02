@@ -62,10 +62,34 @@ jobs:
           git --version
           where.exe git
 
+      # histq-askpass.exe for the network probes (WindowsGitProbeTests fail without it): GIT_ASKPASS of every network
+      # environment in the tests points at this real exe through HISTQ_ASKPASS_EXE.
+      - name: Build askpass
+        working-directory: windows
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'askpass'
+          dotnet build src/Histq.AskPass/Histq.AskPass.csproj -c Debug -r win-x64 -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Join-Path $out 'histq-askpass.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "histq-askpass.exe was not built at $exe" }
+          "HISTQ_ASKPASS_EXE=$exe" >> $env:GITHUB_ENV
+          "HISTQ_ASKPASS_EXE: $exe"
+
       # Run from windows/ so global.json applies.
       - name: Test
         working-directory: windows
         run: dotnet test tests/Histq.Core.Tests/Histq.Core.Tests.csproj
+
+      # The M5 gate reads each WindowsGit probe by name (which ssh ran, the helper list, timings): list them in full.
+      - name: WindowsGit probes
+        working-directory: windows
+        run: dotnet test tests/Histq.Core.Tests/Histq.Core.Tests.csproj --no-build --filter "Category=WindowsGit" --logger "console;verbosity=detailed"
+
+      # Credential Manager round trips under Histq/qa.<guid>.<host> targets. Detailed, so a 1312 skip (no logon session
+      # on the runner) shows its reason.
+      - name: Platform tests
+        working-directory: windows
+        run: dotnet test tests/Histq.Platform.Tests/Histq.Platform.Tests.csproj --logger "console;verbosity=detailed"
 
   # Same as test, on a native ARM64 runner (the QA VM is ARM64).
   test-arm64:
@@ -90,9 +114,33 @@ jobs:
           git --version
           where.exe git
 
+      # histq-askpass.exe for the network probes (WindowsGitProbeTests fail without it): GIT_ASKPASS of every network
+      # environment in the tests points at this real exe through HISTQ_ASKPASS_EXE.
+      - name: Build askpass
+        working-directory: windows
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'askpass'
+          dotnet build src/Histq.AskPass/Histq.AskPass.csproj -c Debug -r win-arm64 -o $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Join-Path $out 'histq-askpass.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "histq-askpass.exe was not built at $exe" }
+          "HISTQ_ASKPASS_EXE=$exe" >> $env:GITHUB_ENV
+          "HISTQ_ASKPASS_EXE: $exe"
+
       - name: Test
         working-directory: windows
         run: dotnet test tests/Histq.Core.Tests/Histq.Core.Tests.csproj
+
+      # The M5 gate reads each WindowsGit probe by name (which ssh ran, the helper list, timings): list them in full.
+      - name: WindowsGit probes
+        working-directory: windows
+        run: dotnet test tests/Histq.Core.Tests/Histq.Core.Tests.csproj --no-build --filter "Category=WindowsGit" --logger "console;verbosity=detailed"
+
+      # Credential Manager round trips under Histq/qa.<guid>.<host> targets. Detailed, so a 1312 skip (no logon session
+      # on the runner) shows its reason.
+      - name: Platform tests
+        working-directory: windows
+        run: dotnet test tests/Histq.Platform.Tests/Histq.Platform.Tests.csproj --logger "console;verbosity=detailed"
 
   # Publishes an unpackaged, self-contained app folder per architecture for the QA VM (artifact Histq-win-<arch>).
   package:
@@ -127,6 +175,7 @@ jobs:
 
       # Unpackaged (WindowsPackageType None) and self-contained (.NET and the Windows App SDK runtime are copied
       # next to Histq.exe), so the published folder runs on a clean machine without installing any runtime.
+      # histq-askpass.exe (git/ssh askpass, same .NET runtime) is published into the same folder.
       # An x64 runner cross-publishes ARM64. Release also compiles the QA flags (-p:HistqQa=true) for gate re-measures.
       - name: Publish
         working-directory: windows
@@ -134,12 +183,16 @@ jobs:
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           if ($env:CONFIGURATION -cnotin 'Debug', 'Release') { throw "Unknown configuration '$env:CONFIGURATION' (expected Debug or Release)" }
-          $publishArgs = @(
-            'src/Histq.App/Histq.App.csproj', '-c', $env:CONFIGURATION, '-r', "win-$env:ARCH",
+          $commonArgs = @(
+            '-c', $env:CONFIGURATION, '-r', "win-$env:ARCH",
             "-p:Platform=$env:PLATFORM_NAME", "-p:Version=0.0.$env:RUN_NUMBER", '-o', $env:APP_DIR
           )
-          if ($env:CONFIGURATION -eq 'Release') { $publishArgs += '-p:HistqQa=true' }
           "Configuration: $env:CONFIGURATION, arch: $env:ARCH"
+          # histq-askpass.exe first, into the same folder: where a shared runtime file differs, the App's copy stays.
+          dotnet publish src/Histq.AskPass/Histq.AskPass.csproj @commonArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $publishArgs = @('src/Histq.App/Histq.App.csproj') + $commonArgs
+          if ($env:CONFIGURATION -eq 'Release') { $publishArgs += '-p:HistqQa=true' }
           dotnet publish @publishArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -162,13 +215,13 @@ jobs:
           $expected = if ($env:ARCH -eq 'arm64') { 0xAA64 } else { 0x8664 }
           $errors = @()
 
-          foreach ($name in @('Histq.exe', 'Microsoft.WindowsAppRuntime.dll', 'Microsoft.ui.xaml.dll')) {
+          foreach ($name in @('Histq.exe', 'histq-askpass.exe', 'Microsoft.WindowsAppRuntime.dll', 'Microsoft.ui.xaml.dll')) {
             if (-not (Test-Path -LiteralPath (Join-Path $env:APP_DIR $name))) {
               $errors += "Missing $name in the publish folder (is the app still unpackaged and self-contained?)"
             }
           }
 
-          foreach ($name in @('Histq.exe', 'Microsoft.ui.xaml.dll')) {
+          foreach ($name in @('Histq.exe', 'histq-askpass.exe', 'Microsoft.ui.xaml.dll')) {
             $path = Join-Path $env:APP_DIR $name
             if (-not (Test-Path -LiteralPath $path)) { continue }
             $machine = Get-PeMachine $path

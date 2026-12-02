@@ -24,6 +24,9 @@ internal enum AppCommand
     /// Ctrl+Y).</summary>
     Undo,
     Redo,
+
+    /// <summary>Settings… (Ctrl+,, the Mac's Cmd+,): the app's one Settings window (<see cref="WindowManager.OpenSettings"/>).</summary>
+    Settings,
 }
 
 /// <summary>
@@ -37,12 +40,16 @@ internal enum AppCommand
 /// a text field, the editor or a dialog's text field (those keep their own text undo). Registered once on the window's root, so they work
 /// wherever the focus is and each fires once; the menu items only show their text. Ctrl+F is the shown repo tab's own
 /// (RepoLayoutView: the open diff's find in file while a diff shows, else the graph's search), so a kept tab's layout
-/// leaves it to the tab on screen.
+/// leaves it to the tab on screen. Ctrl+, opens Settings (<see cref="WindowManager.OpenSettings"/>) wherever the focus
+/// is, a text field too, as the Mac's Cmd+,.
 /// </summary>
 internal static class Accelerators
 {
     private const VirtualKeyModifiers Ctrl = VirtualKeyModifiers.Control;
     private const VirtualKeyModifiers CtrlShift = VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift;
+
+    /// <summary>The comma key (VK_OEM_COMMA): VirtualKey has no member for it.</summary>
+    private const VirtualKey Comma = (VirtualKey)188;
 
     private static readonly (AppCommand Command, VirtualKey Key, VirtualKeyModifiers Modifiers)[] Shortcuts =
     [
@@ -57,9 +64,11 @@ internal static class Accelerators
     ];
 
     /// <summary>The shortcut a menu item shows: the command's first one ("Ctrl+Shift+T"); Redo shows Windows' own
-    /// Ctrl+Y (Ctrl+Shift+Z works too).</summary>
+    /// Ctrl+Y (Ctrl+Shift+Z works too); Settings shows Ctrl+,.</summary>
     public static string ShortcutText(AppCommand command)
     {
+        if (command == AppCommand.Settings)
+            return "Ctrl+,";
         if (command is AppCommand.Undo or AppCommand.Redo)
             return command == AppCommand.Undo ? "Ctrl+Z" : "Ctrl+Y";
         var (_, key, modifiers) = Array.Find(Shortcuts, shortcut => shortcut.Command == command);
@@ -110,6 +119,9 @@ internal static class Accelerators
                 if (window.SelectedSession is { } session && window.Content?.XamlRoot is { } root)
                     _ = command == AppCommand.Undo ? session.UndoAsync(root) : session.RedoAsync(root);
                 break;
+            case AppCommand.Settings:
+                window.Manager.OpenSettings();
+                break;
         }
     }
 
@@ -136,6 +148,7 @@ internal static class Accelerators
         // Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y here as well, and only with the focus outside text: this runs before the
         // focused control sees the key, so a text field, the editor (its own PreviewKeyDown steps its text undo) and a
         // dialog's text field get it untouched, and the journal never steps then.
+        // Ctrl+, here too (no accelerator: VirtualKey has no comma), and with the focus in text as well: it is app-level.
         scope.PreviewKeyDown += (_, e) =>
         {
             if (!IsDown(VirtualKey.Control) || IsDown(VirtualKey.Menu) || IsDown(VirtualKey.LeftWindows)
@@ -145,7 +158,8 @@ internal static class Accelerators
             bool history = e.Key == VirtualKey.Z || (e.Key == VirtualKey.Y && !shift);
             if (history && (scope.XamlRoot is not { } focusRoot || HasTextFocus(focusRoot)))
                 return;
-            bool ours = history || e.Key == VirtualKey.Tab
+            bool settings = e.Key == Comma && !shift;
+            bool ours = history || settings || e.Key == VirtualKey.Tab
                 || (!shift && (e.Key == VirtualKey.Q || e.Key is >= VirtualKey.Number1 and <= VirtualKey.Number9));
             // A dialog up in this window (an unsaved-edit prompt) keeps them: the tabs behind it never switch.
             if (ours && scope.XamlRoot is { } root
@@ -176,6 +190,12 @@ internal static class Accelerators
                 // A held key repeats nothing: one press, one step.
                 if (!e.KeyStatus.WasKeyDown)
                     Run(e.Key == VirtualKey.Z && !shift ? AppCommand.Undo : AppCommand.Redo, window);
+            }
+            else if (settings)
+            {
+                e.Handled = true;
+                if (!e.KeyStatus.WasKeyDown)
+                    Run(AppCommand.Settings, window);
             }
         };
     }

@@ -325,12 +325,11 @@ internal sealed class GroupFlyout : TabFlyout
     private static List<Guid> MembersOf(WindowTabs model, Guid id) =>
         [.. model.Tabs.Where(tab => tab.GroupId == id && !tab.Pinned && !tab.Archived).Select(tab => tab.Id)];
 
-    /// <summary>The Delete Group confirmation's title, naming the group (sanitized) when it has a name.</summary>
-    internal static string DeleteGroupTitle(string? name)
-    {
-        string shown = DisplayText.Sanitize(name);
-        return shown.Length == 0 ? "Delete this group?" : $"Delete the group \"{shown}\"?";
-    }
+    /// <summary>The Delete Group confirmation's title, naming the group as inline code when it has a name.</summary>
+    internal static DialogText DeleteGroupTitle(string? name) =>
+        DisplayText.Sanitize(name).Length == 0
+            ? new DialogText("Delete this group?")
+            : new DialogText("Delete the group ").Code(name!).Text("?");
 
     /// <summary>"Its 1 tab" / "Its N tabs".</summary>
     internal static string ItsTabs(int count) =>

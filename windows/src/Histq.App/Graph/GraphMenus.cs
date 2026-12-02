@@ -147,10 +147,11 @@ internal static class GraphMenus
     {
         try
         {
-            string name = stash is null ? "this stash" : $"{stash.Selector} ({DisplayText.Sanitize(stash.Message)})";
+            DialogText title = stash is null
+                ? new DialogText("Drop this stash?")
+                : new DialogText("Drop ").Code(stash.Selector).Text(" (").Text(stash.Message).Text(")?");
             if (host.XamlRoot is not { } root
-                || !await ConfirmDialog.AskAsync(root, $"Drop {name}?", "Its changes are lost. This cannot be undone.",
-                    "Drop Stash"))
+                || !await ConfirmDialog.AskAsync(root, title, "Its changes are lost. This cannot be undone.", "Drop Stash"))
             {
                 return;
             }
@@ -194,7 +195,7 @@ internal static class GraphMenus
             if (session.HasLocalChange(file.Path)
                 && (host.XamlRoot is not { } root
                     || !await ConfirmDialog.AskAsync(root,
-                        $"Replace {DisplayText.Sanitize(file.Name)} with its version from the stash?",
+                        new DialogText("Replace ").Code(file.Name).Text(" with its version from the stash?"),
                         "Its unstaged changes are lost.", "Apply File")))
             {
                 return;

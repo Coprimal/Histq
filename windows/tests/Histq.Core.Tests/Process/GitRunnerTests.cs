@@ -2,7 +2,8 @@
 // codes and stdin reach the caller, a capped run fails once git writes more stdout than its cap, cancelling a stream
 // really stops the child process and its children, a stream cuts an over-long line (yielded before EOF) and resumes at
 // the next one, NUL-split output keeps non-ASCII text, a timeout kills git, writes run one at a time in call order,
-// and GitExecutable rejects a git older than 2.36 while accepting 2.36 itself. Fake gits are bash scripts (`bash -c`),
+// GitExecutable rejects a git older than 2.36 while accepting 2.36 itself, and the stderr of a failed ssh or https
+// login and of a refused host key maps to Auth and HostKey. Fake gits are bash scripts (`bash -c`),
 // so the same tests run on the Mac and on Windows.
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -326,6 +327,42 @@ public sealed class GitRunnerTests
             Fixtures.RemoveTempDirectory(folder);
         }
     }
+
+    // Failed logins: ssh's refused key, an https remote that needs a user (git never prompts), a refused password.
+    public static TheoryData<string> AuthStderr => new()
+    {
+        "git@github.com: Permission denied (publickey).\r\nfatal: Could not read from remote repository.\n\n"
+        + "Please make sure you have the correct access rights\nand the repository exists.\n",
+        "fatal: could not read Username for 'https://x': terminal prompts disabled\n",
+        "fatal: could not read Password for 'https://user@x': terminal prompts disabled\n",
+        "remote: Invalid username or password.\nfatal: Authentication failed for 'https://x/repo.git/'\n",
+        "fatal: unable to get password from user\n",
+    };
+
+    // A failed login is Auth.
+    [Theory]
+    [MemberData(nameof(AuthStderr))]
+    public void AuthStderrIsAuth(string stderr) =>
+        Assert.Equal(GitErrorKind.Auth, GitError.Classify(128, stderr, "").Kind);
+
+    // A host key ssh refuses: unknown under BatchMode, changed, or of no type both sides offer.
+    public static TheoryData<string> HostKeyStderr => new()
+    {
+        "Host key verification failed.\r\nfatal: Could not read from remote repository.\n\n"
+        + "Please make sure you have the correct access rights\nand the repository exists.\n",
+        "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n"
+        + "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n"
+        + "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n"
+        + "Host key verification failed.\r\nfatal: Could not read from remote repository.\n",
+        "Unable to negotiate with 10.0.0.1 port 22: no matching host key type found. Their offer: ssh-dss\r\n"
+        + "fatal: Could not read from remote repository.\n",
+    };
+
+    // A refused host key is HostKey, even when the same stderr also says the read failed.
+    [Theory]
+    [MemberData(nameof(HostKeyStderr))]
+    public void HostKeyStderrIsHostKey(string stderr) =>
+        Assert.Equal(GitErrorKind.HostKey, GitError.Classify(128, stderr, "").Kind);
 
     // Helpers.
 

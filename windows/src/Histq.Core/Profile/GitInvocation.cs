@@ -13,22 +13,25 @@
 // UTF-8 log output (a repo's `i18n.logOutputEncoding` such as UTF-16 would put NUL bytes in the NUL-terminated log
 // records). Writes (user actions) keep the normal behavior, so git-lfs and hooks work.
 //
-// Only reads and writes are here (GitInvocation.swift's read/write parts); the network accesses (token-carrying
-// commands, background fetch) and their credentials come with the network milestone. A credential variable in the
-// base is still dropped, so no read or write ever carries one. Neither access sets GIT_ASKPASS or SSH_ASKPASS (as on
-// the Mac): GIT_TERMINAL_PROMPT=0 and ssh's BatchMode keep them from prompting.
+// Reads and writes are here; the network accesses (token-carrying commands, background fetch), their credentials, the
+// token gate and the pre-push wrapper are in GitInvocation.Network.cs. A credential variable in the base is dropped,
+// so no read or write ever carries one. Neither read nor write sets GIT_ASKPASS or SSH_ASKPASS (as on the Mac):
+// GIT_TERMINAL_PROMPT=0 and ssh's BatchMode keep them from prompting.
 //
 // Windows forms (roadmap "POSIX git strings"): the base environment keeps the system variables a Windows process needs
 // and HOME is %USERPROFILE%; `core.hooksPath` is NUL (see NoHooksPath); the ssh command is still run by git's sh, so
-// a key path is single-quoted in C:/ form.
+// the resolved ssh.exe (SshTools) and a key path are single-quoted in C:/ form.
 using System.Globalization;
 using System.Text;
 
 namespace Histq.Core;
 
-public static class GitInvocation
+public static partial class GitInvocation
 {
-    /// <summary>What a git command may do: a user action (<see cref="Write"/>) or an automatic read.</summary>
+    /// <summary>
+    /// What a git command may do: a user action (<see cref="Write"/>), a user action that passed the token gate
+    /// (<see cref="Network"/>), an automatic read, or a fetch nobody clicked (<see cref="BackgroundFetch"/>).
+    /// </summary>
     public abstract record Access
     {
         private Access()
@@ -45,7 +48,33 @@ public static class GitInvocation
         public static Access Read(IReadOnlyList<string> filterDrivers, IReadOnlyList<string>? diffDrivers = null) =>
             new ReadAccess(filterDrivers, diffDrivers ?? []);
 
+        /// <summary>
+        /// A user action that talks to a remote and passed the token gate (<see cref="NetworkTokenAsync"/>):
+        /// <see cref="Write"/> plus the hardened block of <paramref name="kind"/> and the profile's token helper.
+        /// </summary>
+        public static Access Network(NetworkKind kind) => new NetworkAccess(kind);
+
+        /// <summary>
+        /// A fetch nobody clicked, with the user's own <paramref name="credentialHelpers"/> (see
+        /// <see cref="CredentialHelpersAsync"/>).
+        /// </summary>
+        public static Access BackgroundFetch(IReadOnlyList<ConfigEntry> credentialHelpers) =>
+            new BackgroundFetchAccess(credentialHelpers);
+
+        /// <summary>The accesses that talk to a remote and so may carry the token.</summary>
+        internal bool IsNetwork => this is NetworkAccess or BackgroundFetchAccess;
+
         public sealed record WriteAccess : Access;
+
+        public sealed record NetworkAccess(NetworkKind Kind) : Access;
+
+        public sealed record BackgroundFetchAccess(IReadOnlyList<ConfigEntry> CredentialHelpers) : Access
+        {
+            public bool Equals(BackgroundFetchAccess? other) =>
+                other is not null && CredentialHelpers.SequenceEqual(other.CredentialHelpers);
+
+            public override int GetHashCode() => CredentialHelpers.Count;
+        }
 
         public sealed record ReadAccess(IReadOnlyList<string> FilterDrivers, IReadOnlyList<string> DiffDrivers) : Access
         {
@@ -66,6 +95,9 @@ public static class GitInvocation
 
         /// <summary>The config names a diff driver whose name is not valid UTF-8, so it cannot be disabled.</summary>
         DiffDriverNotUTF8,
+
+        /// <summary>The user's config has a credential helper entry that is not valid UTF-8, so it cannot be passed on.</summary>
+        CredentialHelperNotUTF8,
 
         /// <summary>
         /// <c>git config --show-origin --list</c> printed something that is not <c>&lt;origin&gt;\0&lt;key&gt;[\n&lt;value&gt;]\0</c>
@@ -89,6 +121,7 @@ public static class GitInvocation
         {
             ReadSafetyErrorKind.FilterDriverNotUTF8 => "The repository names a filter driver that is not valid UTF-8.",
             ReadSafetyErrorKind.DiffDriverNotUTF8 => "The repository names a diff driver that is not valid UTF-8.",
+            ReadSafetyErrorKind.CredentialHelperNotUTF8 => "A credential helper in the git config is not valid UTF-8.",
             _ => "The git config listing is malformed.",
         };
     }
@@ -100,8 +133,20 @@ public static class GitInvocation
     /// </summary>
     public static string NoHooksPath { get; } = OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
 
-    /// <summary>The program of <c>GIT_SSH_COMMAND</c>, found on git's PATH.</summary>
-    internal const string SshProgram = "ssh";
+    /// <summary>
+    /// The program of <c>GIT_SSH_COMMAND</c>: the ssh of <see cref="SshTools.Default"/> (resolved once, thread-safe, on
+    /// first use: Windows' own OpenSSH, else the one Git for Windows ships), or the plain <c>ssh</c> found on git's PATH
+    /// when none was found.
+    /// </summary>
+    internal static string SshProgram => (SshToolsOverride.Value ?? SshTools.Default).Ssh ?? PlainSsh;
+
+    /// <summary>
+    /// Tests only: the tools <see cref="SshProgram"/> takes instead of <see cref="SshTools.Default"/>, for the current
+    /// async flow only, so tests running in parallel never see each other's.
+    /// </summary>
+    internal static readonly AsyncLocal<SshTools?> SshToolsOverride = new();
+
+    private const string PlainSsh = "ssh";
 
     /// <summary>The variables the Mac base environment inherits: the user and the ssh and gpg agents.</summary>
     internal static readonly string[] PosixInheritedKeys = ["USER", "LOGNAME", "TMPDIR", "SSH_AUTH_SOCK", "GNUPGHOME"];
@@ -184,12 +229,19 @@ public static class GitInvocation
     }
 
     /// <summary>
-    /// <paramref name="base"/> plus the profile and, for reads, their safety block. Config entries are appended after
-    /// any <c>GIT_CONFIG_*</c> entries already in <paramref name="base"/>; within command scope the last one wins. A
-    /// credential variable in <paramref name="base"/> is dropped: no read or write may carry a token.
+    /// <paramref name="base"/> plus the profile and, for reads, background fetches and token-carrying commands, their
+    /// safety block. Config entries are appended after any <c>GIT_CONFIG_*</c> entries already in
+    /// <paramref name="base"/>; within command scope the last one wins. A credential variable in
+    /// <paramref name="base"/> is dropped: only the token helpers may set one.
     /// </summary>
+    /// <param name="credentials">The tokens git may use. Only <see cref="Access.Network"/> and
+    /// <see cref="Access.BackgroundFetch"/> use them, and only those <see cref="UsableCredentials"/> keeps; every other
+    /// access drops them. They do not check the URLs: pass only the set the gate matched
+    /// (<see cref="NetworkTokenAsync"/>, <see cref="TokenDecision.Attach"/>).</param>
+    /// <exception cref="AskPassMissingError">A network access on Windows without histq-askpass.exe next to the app.</exception>
     public static Dictionary<string, string> Environment(
-        Profile? profile, IReadOnlyDictionary<string, string> @base, Access? access = null)
+        Profile? profile, IReadOnlyDictionary<string, string> @base, Access? access = null,
+        IReadOnlyList<GitCredential>? credentials = null)
     {
         access ??= Access.Write;
         var env = new Dictionary<string, string>(GitRunner.EnvironmentKeyComparer);
@@ -232,6 +284,11 @@ public static class GitInvocation
                 config.Add(("diff." + driver + ".textconv", ""));
                 config.Add(("diff." + driver + ".command", ""));
             }
+        }
+
+        if (access.IsNetwork)
+        {
+            AddNetworkBlock(access, credentials ?? [], env, config);
         }
 
         Append(config, env);
@@ -314,21 +371,32 @@ public static class GitInvocation
 
     /// <summary>
     /// <c>ssh -o BatchMode=yes</c>, plus <c>-i '&lt;path&gt;' -o IdentitiesOnly=yes</c> for a key file. Git runs it
-    /// with its sh (<c>/bin/sh -c</c>, Git for Windows' own sh on Windows), so the path is single-quoted, and on
-    /// Windows written with forward slashes (<c>C:/Users/...</c>): a backslash is a legal file name character
-    /// elsewhere, so only Windows converts it.
+    /// with its sh (<c>/bin/sh -c</c>, Git for Windows' own sh on Windows), so the resolved program and the key path are
+    /// single-quoted (<c>C:/Program Files/...</c> stays one word), and on Windows written with forward slashes
+    /// (<c>C:/Users/...</c>): a backslash is a legal file name character elsewhere, so only Windows converts it. A key
+    /// path that is a UNC or device path gives a form that cannot authenticate (no key, no agent, no public key auth):
+    /// ssh must never open a file on an SMB server, whatever a crafted profiles.json or workspace says, and the run
+    /// fails as Auth instead of logging in with an agent or default key of another account. Ported from
+    /// GitInvocation.swift at 24127bc (sshCommand).
     /// </summary>
-    internal static string SshCommand(ProfileSshKey key) => key switch
+    internal static string SshCommand(ProfileSshKey key)
     {
-        ProfileSshKey.KeyFile file =>
-            $"{SshProgram} -o BatchMode=yes -i {ShellQuoted(ShellPath(file.Path))} -o IdentitiesOnly=yes",
-        _ => $"{SshProgram} -o BatchMode=yes",
-    };
+        var program = SshProgram;
+        var ssh = program == PlainSsh ? program : ShellQuoted(ShellPath(program));
+        return key switch
+        {
+            ProfileSshKey.KeyFile file when SshKeyGenerator.IsUncOrDevicePath(file.Path) =>
+                $"{ssh} -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o PubkeyAuthentication=no",
+            ProfileSshKey.KeyFile file =>
+                $"{ssh} -o BatchMode=yes -i {ShellQuoted(ShellPath(file.Path))} -o IdentitiesOnly=yes",
+            _ => $"{ssh} -o BatchMode=yes",
+        };
+    }
 
     /// <summary><paramref name="path"/> as git's sh takes it: <c>C:/...</c> on Windows, unchanged elsewhere.</summary>
     internal static string ShellPath(string path) => OperatingSystem.IsWindows() ? path.Replace('\\', '/') : path;
 
-    /// <summary>POSIX single quoting: <c>'</c> becomes <c>'\''</c>.</summary>
+    /// <summary>POSIX single quoting: <c>'</c> becomes <c>'\''</c>. Ported from GitInvocation.swift at 24127bc (shellQuoted).</summary>
     internal static string ShellQuoted(string text) =>
         "'" + text.Replace("'", @"'\''", StringComparison.Ordinal) + "'";
 
@@ -362,7 +430,11 @@ public static class GitInvocation
 
     /// <summary>
     /// A signing method without a key (<see cref="ProfileSigning.IsUsable"/> false) signs nothing, as
-    /// <see cref="ProfileSigning.None"/>: never an empty <c>user.signingKey</c>.
+    /// <see cref="ProfileSigning.None"/>. An SSH key path that is a UNC or device path (ssh-keygen would open it on an
+    /// SMB server) fails closed instead: <c>gpg.format=ssh</c> with an empty <c>user.signingKey</c> (which beats the
+    /// user's own) makes git refuse to sign ("user.signingKey needs to be set for ssh signing") without running
+    /// ssh-keygen, so a signed commit fails rather than being made unsigned or signed with another key. A key literal
+    /// (<c>key::ssh-ed25519 ...</c>) is kept.
     /// </summary>
     private static List<(string, string)> SigningConfig(Profile profile)
     {
@@ -370,6 +442,8 @@ public static class GitInvocation
         return profile.Signing switch
         {
             _ when !profile.Signing.IsUsable => [("commit.gpgSign", "false")],
+            ProfileSigning.Ssh ssh when SshKeyGenerator.IsUncOrDevicePath(ssh.KeyPath) =>
+                [("gpg.format", "ssh"), ("user.signingKey", ""), ("commit.gpgSign", sign)],
             ProfileSigning.Gpg gpg => [("gpg.format", "openpgp"), ("user.signingKey", gpg.KeyID), ("commit.gpgSign", sign)],
             ProfileSigning.Ssh ssh => [("gpg.format", "ssh"), ("user.signingKey", ssh.KeyPath), ("commit.gpgSign", sign)],
             _ => [("commit.gpgSign", "false")],

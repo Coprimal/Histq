@@ -9,6 +9,7 @@
 // check are the callers' (the checkout flow, the ref menus).
 using Histq.Core;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 
 namespace Histq.App.Shell.Dialogs;
@@ -26,7 +27,7 @@ internal static class CheckoutPrompt
     }
 
     /// <summary>
-    /// Asks how to check out <paramref name="name"/> (raw: sanitized here) with the local changes:
+    /// Asks how to check out <paramref name="name"/> (raw: shown as sanitized inline code) with the local changes:
     /// <see cref="GitOperations.AutostashMode.Stash"/> (Stash &amp; Checkout, Enter's: it loses nothing),
     /// <see cref="GitOperations.AutostashMode.Carry"/> (Carry Changes), or null (Cancel, Esc, or another dialog up in
     /// <paramref name="root"/>'s window). With "Always do this" ticked, the answer is queued as
@@ -38,27 +39,28 @@ internal static class CheckoutPrompt
             return null;
         try
         {
-            string shown = DisplayText.Sanitize(name);
+            var title = new DialogText("Checkout ").Code(name).Text(" with uncommitted changes?");
             var always = new CheckBox { Content = "Always do this" };
             var panel = new StackPanel { Spacing = 12, MinWidth = 360 };
-            panel.Children.Add(new TextBlock
-            {
-                Text = $"Stash & Checkout puts your changes in a stash and brings them back on {shown}. "
-                    + $"Carry Changes takes them along as they are; if they conflict with {shown}, the "
-                    + "checkout stops and nothing changes.",
-                TextWrapping = TextWrapping.Wrap,
-            });
+            panel.Children.Add(new DialogText("Stash & Checkout puts your changes in a stash and brings them back on ")
+                .Code(name)
+                .Text(". Carry Changes takes them along as they are; if they conflict with ")
+                .Code(name)
+                .Text(", the checkout stops and nothing changes.")
+                .MessageBlock());
             panel.Children.Add(always);
             var dialog = new ContentDialog
             {
                 XamlRoot = root,
-                Title = $"Checkout {shown} with uncommitted changes?",
+                Title = title.TitleBlock(),
                 Content = panel,
                 PrimaryButtonText = "Stash & Checkout",
                 SecondaryButtonText = "Carry Changes",
                 CloseButtonText = "Cancel",
                 DefaultButton = ContentDialogButton.Primary,
             };
+            // A TextBlock title gives the dialog no name of its own.
+            AutomationProperties.SetName(dialog, title.ToString());
             if (Application.Current.Resources.TryGetValue("DefaultContentDialogStyle", out object? style)
                 && style is Style dialogStyle)
                 dialog.Style = dialogStyle;
@@ -124,8 +126,9 @@ internal static class CheckoutPrompt
     }
 
     /// <summary>
-    /// "&lt;local&gt; and &lt;remote&gt; have diverged" (names raw: sanitized here), with how many commits each side
-    /// has (<paramref name="behind"/>: the remote's that the local branch lacks; <paramref name="ahead"/>: its own):
+    /// "&lt;local&gt; and &lt;remote&gt; have diverged" (names raw: shown as sanitized inline code, numbered remote (1)
+    /// and local (2) in the message as the Mac's 2e50910 does), with how many commits each side has
+    /// (<paramref name="behind"/>: the remote's that the local branch lacks; <paramref name="ahead"/>: its own):
     /// <see cref="DivergedChoice.Merge"/> (the button reads Merge when <paramref name="isCurrent"/>, else Checkout
     /// &amp; Merge, which is Enter's), <see cref="DivergedChoice.CheckoutOnly"/> (only for a branch that is not
     /// checked out), or null (Cancel, Esc, or another dialog up in <paramref name="root"/>'s window).
@@ -138,24 +141,23 @@ internal static class CheckoutPrompt
         try
         {
             static string Commits(int count) => count == 1 ? "1 commit" : $"{count} commits";
-            string name = DisplayText.Sanitize(local);
-            string other = DisplayText.Sanitize(remote);
+            var title = new DialogText().Code(local).Text(" and ").Code(remote).Text(" have diverged");
+            var message = new DialogText().Code(remote)
+                .Text($" (1) has {Commits(behind)} that ").Code(local)
+                .Text($" (2) does not have, and (2) has {Commits(ahead)} of its own, so it cannot be fast-forwarded. "
+                    + "Merge brings (1) into (2) with a merge commit"
+                    + (isCurrent ? "." : "; Checkout Only checks (2) out as it is."));
             var dialog = new ContentDialog
             {
                 XamlRoot = root,
-                Title = $"{name} and {other} have diverged",
-                Content = new TextBlock
-                {
-                    Text = $"{other} has {Commits(behind)} that {name} does not have, and {name} has {Commits(ahead)} "
-                        + $"of its own, so it cannot be fast-forwarded. Merge brings {other} into {name} with a merge "
-                        + "commit" + (isCurrent ? "." : $"; Checkout Only checks {name} out as it is."),
-                    TextWrapping = TextWrapping.Wrap,
-                },
+                Title = title.TitleBlock(),
+                Content = message.MessageBlock(),
                 PrimaryButtonText = isCurrent ? "Merge" : "Checkout & Merge",
                 SecondaryButtonText = isCurrent ? "" : "Checkout Only",
                 CloseButtonText = "Cancel",
                 DefaultButton = ContentDialogButton.Primary,
             };
+            AutomationProperties.SetName(dialog, title.ToString());
             Styled(dialog);
             return await dialog.ShowAsync() switch
             {

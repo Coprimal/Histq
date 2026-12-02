@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using Histq.App.Diff;
+using Histq.App.Settings;
 using Histq.App.Shell;
+using Histq.App.Support;
 using Histq.Core;
 
 namespace Histq.App.Repo;
@@ -61,6 +63,13 @@ internal enum WriteAction
 /// <summary>A control whose write runs: a row's action (its root-relative path) or a card's (no path).</summary>
 internal readonly record struct WriteKey(WriteAction Action, string Path = "");
 
+/// <summary>A write that needs the tab's profile (<see cref="RepoOperation.NeedsProfile"/>), refused in a workspace
+/// tab whose profile this machine does not have (RepoSession.ProfileError at 24127bc). <paramref name="name"/> is
+/// raw: the failure toast sanitizes the message.</summary>
+internal sealed class ProfileMissingError(string name) : Exception(
+    $"This workspace tab's profile {name} is not in Settings › Profiles: pick a profile for the tab to commit or reach "
+    + "a remote.");
+
 /// <summary>A file drawn in Staged (<paramref name="ToStaged"/>) or back in Unstaged while write
 /// <paramref name="Write"/> runs, as it was clicked (WIPPanel.Move at fa39b0c).</summary>
 internal sealed record WipMove(FileChange File, bool ToStaged, int Write);
@@ -68,8 +77,9 @@ internal sealed record WipMove(FileChange File, bool ToStaged, int Write);
 /// <summary>
 /// The tab's writes (ported from RepoSession.perform and the WIP panel's run in App/Repo/RepoSession.swift and
 /// App/Detail/WIPPanel.swift at fa39b0c): one <see cref="GitOperations"/> per tab, on the session's runner (its write
-/// lane), with the write environment (<c>GitInvocation.Environment(null, base, Access.Write)</c>: the user's own
-/// identity and signing until profiles come) and the worktree's undo journal (<c>Root\undo\&lt;stateKey&gt;.json</c>).
+/// lane), with the write environment of the tab's profile (<c>GitInvocation.Environment(profile, base,
+/// Access.Write)</c>: its identity, signing and SSH key; the user's own without one) and the worktree's undo journal
+/// (<c>Root\undo\&lt;stateKey&gt;.json</c>); a network write's also get the profile's account tokens.
 /// <para>
 /// Every write runs through the operation runner (<see cref="RunAsync{T}"/>, RepoTabSession.Ops.cs) off the UI thread
 /// between the watcher's own-change marks (so its own file changes never trigger a
@@ -87,8 +97,9 @@ internal sealed record WipMove(FileChange File, bool ToStaged, int Write);
 /// </summary>
 internal sealed partial class RepoTabSession
 {
-    /// <summary>The tab's operations, made at the first write once the worktree's top folder is known (under _gate).</summary>
-    private GitOperations? _operations;
+    /// <summary>The tab's operations and the profile they were made with, made at the first write once the worktree's
+    /// top folder is known (under _gate); dropped when the profile is swapped (<see cref="SetProfileAsync(Guid?)"/>).</summary>
+    private (GitOperations Ops, Profile? Profile)? _operations;
 
     // UI thread: the busy controls (a count each: two writes may share one), the moved files by path, the serial each
     // ended move write's refresh needs, the move writes' numbers.
@@ -184,7 +195,7 @@ internal sealed partial class RepoTabSession
         string text = NormalizeMessage(message);
         // A success toast, as on the Mac (WIPPanel.swift commit at 52c12c9).
         return WriteAsync("Commit", [new WriteKey(WriteAction.Commit)], ops => ops.CommitAsync(text, ct: _cancel.Token),
-            autostashIsDone: true, showsSuccess: true);
+            autostashIsDone: true, showsSuccess: true, needsProfile: true);
     }
 
     /// <summary>Amends HEAD with the index and <paramref name="message"/> (normalised); null keeps HEAD's message as it
@@ -193,7 +204,7 @@ internal sealed partial class RepoTabSession
     {
         string? text = message is null ? null : NormalizeMessage(message);
         return WriteAsync("Amend", [new WriteKey(WriteAction.Commit)], ops => ops.AmendAsync(text, ct: _cancel.Token),
-            showsSuccess: true);
+            showsSuccess: true, needsProfile: true);
     }
 
     /// <summary>Replaces HEAD's message with <paramref name="message"/> (normalised), keeping its tree, parents,
@@ -217,7 +228,7 @@ internal sealed partial class RepoTabSession
             if (commit is not null && !string.Equals(head, commit, StringComparison.Ordinal))
                 throw new GitOperationError(GitOperationErrorKind.Unsupported, "editing a commit that is no longer HEAD");
             await ops.EditHeadMessageAsync(head, text, ct: _cancel.Token).ConfigureAwait(false);
-        }, showsSuccess: true);
+        }, showsSuccess: true, needsProfile: true);
     }
 
     /// <summary>A merge, rebase, cherry-pick, revert or patch apply is in progress in the worktree (one
@@ -288,19 +299,22 @@ internal sealed partial class RepoTabSession
     /// sanitized line by line.</summary>
     internal static string WriteMessage(Exception error) => CappedLines(WriteText(error));
 
-    /// <summary><see cref="WriteMessage"/> raw: the runner's failure toast caps and sanitizes it with its hint
-    /// (<see cref="FailureDetail"/>).</summary>
+    /// <summary><see cref="WriteMessage"/> before its cap: the runner's failure toast caps and sanitizes it with its
+    /// hint (<see cref="FailureDetail"/>). Each URL's userinfo is removed here, before the display caps
+    /// (<see cref="DisplayText.RedactUrlCredentials"/>: git's stderr may echo a remote's URL with its password; the
+    /// runner's 8 KiB stderr tail can still start mid-URL, which this does not catch).</summary>
     private static string WriteText(Exception error) =>
-        error switch
+        DisplayText.RedactUrlCredentials(error switch
         {
             GitError { Kind: GitErrorKind.IndexLock } =>
                 "Another git process is using this repository: its index.lock file exists. Wait for it to finish, then "
                 + "try again. Histq never deletes the lock; if no git is running, remove .git/index.lock yourself.",
             GitError git => string.IsNullOrWhiteSpace(git.StderrTail) ? "git failed." : git.StderrTail,
-            GitOperationError or UndoError or GitExecutableError => error.Message,
+            GitOperationError or UndoError or GitExecutableError or ProfileMissingError or RemoteFetchFailure
+                or NetworkTokenWithheld or AskPassMissingError => error.Message,
             InvalidOperationException => "Histq is still reading this repository. Try again in a moment.",
             _ => UnexpectedWrite(error),
-        };
+        });
 
     private static string UnexpectedWrite(Exception error)
     {
@@ -315,12 +329,13 @@ internal sealed partial class RepoTabSession
     /// Runs <paramref name="write"/> through the operation runner (<see cref="RunAsync(RepoOperation, Func{GitOperations, Task})"/>)
     /// with <paramref name="busy"/> busy and <paramref name="moving"/> drawn in Staged (<paramref name="toStaged"/>) or
     /// Unstaged from now; a failure raises <see cref="WriteFailed"/>, a success with <paramref name="showsSuccess"/> a
-    /// success toast. UI thread; returns there.
+    /// success toast; <paramref name="needsProfile"/>: <see cref="RepoOperation.NeedsProfile"/>. UI thread; returns
+    /// there.
     /// </summary>
     private Task<bool> WriteAsync(
         string title, IReadOnlyList<WriteKey> busy, Func<GitOperations, Task> write,
         IReadOnlyList<FileChange>? moving = null, bool toStaged = false, bool autostashIsDone = false,
-        bool showsSuccess = false) =>
+        bool showsSuccess = false, bool needsProfile = false) =>
         RunAsync(
             new RepoOperation(title)
             {
@@ -329,23 +344,69 @@ internal sealed partial class RepoTabSession
                 ToStaged = toStaged,
                 AutostashIsDone = autostashIsDone,
                 ShowsSuccess = showsSuccess,
+                NeedsProfile = needsProfile,
             },
             (ops, _) => write(ops));
 
     /// <summary>
-    /// The tab's operations: the runner's lane, the write environment, the worktree's top folder (git's status paths
-    /// are relative to it) and its undo journal (none without a state folder, or when its key cannot be read). Kept
-    /// once the top folder is known; until then (the watcher not set up yet) made for this write in the tab's folder.
-    /// Off the UI thread (the journal's key reads the disk).
+    /// The operations <paramref name="operation"/> runs with: <see cref="Operations"/>, or for a network write
+    /// <see cref="NetworkOperationsAsync"/>. Throws <see cref="ProfileMissingError"/> for a write that needs a profile in
+    /// a workspace tab whose profile is missing here. The missing name and the operations come from one read of the
+    /// profile state (<see cref="OperationsWithProfile"/>), so a swap never pairs an old "not missing" with a new
+    /// profile. Off the UI thread, after <see cref="ProfileResolved"/>, never in the write lane.
     /// </summary>
-    private GitOperations Operations()
+    private Task<GitOperations> WriteOperationsAsync(RepoOperation operation)
+    {
+        (GitOperations ops, Profile? profile, string? missing) = OperationsWithProfile();
+        if (operation.NeedsProfile && missing is { } name)
+            throw new ProfileMissingError(name);
+        return operation.IsNetwork ? NetworkOperationsAsync(ops, profile) : Task.FromResult(ops);
+    }
+
+    /// <summary>
+    /// The tab's operations: the runner's lane, the write environment of the tab's profile (no account token), the
+    /// worktree's top folder (git's status paths are relative to it) and its undo journal (none without a state folder,
+    /// or when its key cannot be read). Kept once the top folder is known, until the profile is swapped; until then
+    /// (the watcher not set up yet) made for this write in the tab's folder. Off the UI thread (the journal's key reads
+    /// the disk).
+    /// </summary>
+    private GitOperations Operations() => OperationsWithProfile().Ops;
+
+    /// <summary>
+    /// The operations of a network write (<see cref="RepoOperation.IsNetwork"/>, a background fetch): <paramref name="local"/>
+    /// (<see cref="OperationsWithProfile"/>) with the account tokens of <paramref name="profile"/>, the profile they were
+    /// made with (<see cref="HostingTokens.CredentialsAsync"/>, read from the credential store for each call, never
+    /// kept). Off the UI thread, after <see cref="ProfileResolved"/>; never inside the write lane.
+    /// </summary>
+    private async Task<GitOperations> NetworkOperationsAsync(GitOperations local, Profile? profile)
+    {
+        IReadOnlyDictionary<string, string> @base = _base ?? throw new InvalidOperationException("git is not resolved yet");
+        ProfileLibrary? library;
+        lock (_gate)
+            library = _profiles;
+        IReadOnlyList<GitCredential> credentials = library is null
+            ? []
+            : await HostingTokens.CredentialsAsync(profile, library.Credentials).ConfigureAwait(false);
+        return new GitOperations(local.Runner, local.Cwd, profile, @base, local.Journal, credentials);
+    }
+
+    /// <summary><see cref="Operations"/> with the profile they were made with and the missing profile's name
+    /// (<see cref="MissingProfileName"/>), all read in one <c>_gate</c> section, so they come from the same swap. A swap
+    /// while they are made never leaves them kept with the old profile.</summary>
+    private (GitOperations Ops, Profile? Profile, string? Missing) OperationsWithProfile()
     {
         GitRunner runner = _runner ?? throw new InvalidOperationException("git is not resolved yet");
         IReadOnlyDictionary<string, string> @base = _base ?? throw new InvalidOperationException("git is not resolved yet");
+        Profile? profile;
+        string? missing;
+        int generation;
         lock (_gate)
         {
+            missing = _missingProfile;
             if (_operations is { } made)
-                return made;
+                return (made.Ops, made.Profile, missing);
+            profile = _profile;
+            generation = _profileGeneration;
         }
 
         string? top = _directories?.Worktree;
@@ -363,12 +424,17 @@ internal sealed partial class RepoTabSession
             }
         }
 
-        var operations = new GitOperations(
-            runner, root, GitInvocation.Environment(null, @base, GitInvocation.Access.Write), journal);
+        (GitOperations Ops, Profile? Profile) operations = (new GitOperations(runner, root, profile, @base, journal), profile);
         if (top is null)
-            return operations;
+            return (operations.Ops, operations.Profile, missing);
         lock (_gate)
-            return _operations ??= operations;
+        {
+            // The profile was swapped meanwhile: these are for this write only (with the missing name read with them).
+            if (generation != _profileGeneration)
+                return (operations.Ops, operations.Profile, missing);
+            (GitOperations Ops, Profile? Profile) kept = _operations ??= operations;
+            return (kept.Ops, kept.Profile, missing);
+        }
     }
 
     /// <summary>HEAD's commit (<c>rev-parse --verify</c> with the read environment in <paramref name="root"/>); null

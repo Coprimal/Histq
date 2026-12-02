@@ -22,6 +22,18 @@ public sealed class DisplayTextTests
     public void TurnsEachRunOfControlCharactersIntoOneSpace(string text, string expected) =>
         Assert.Equal(expected, DisplayText.Sanitize(text));
 
+    // Security: a token or password git echoes in a remote's URL never reaches a toast.
+    [Theory]
+    [InlineData("fatal: unable to access 'https://u:p@h.example/x/'", "fatal: unable to access 'https://h.example/x/'")]
+    [InlineData("https://u:p@h.example/x", "https://h.example/x")]
+    [InlineData("https://tok@h/x", "https://h/x")]
+    [InlineData("ssh://git:pw@h:22/x and ftp://a@b/c", "ssh://h:22/x and ftp://b/c")]
+    [InlineData("https://u:p@ss@h/x", "https://h/x")]
+    [InlineData("git@github.com:org/repo.git", "git@github.com:org/repo.git")]
+    [InlineData("https://h/x user@mail and file:///a@b", "https://h/x user@mail and file:///a@b")]
+    public void RedactsUrlCredentials(string text, string expected) =>
+        Assert.Equal(expected, DisplayText.RedactUrlCredentials(text));
+
     [Fact]
     public void ReturnsACleanShortTextAsIs()
     {

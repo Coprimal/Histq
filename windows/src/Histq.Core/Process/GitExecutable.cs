@@ -7,7 +7,8 @@
 // developer folder it names runs instead. Git older than 2.36 is rejected: GIT_CONFIG_COUNT needs 2.31,
 // `worktree list --porcelain -z` and a boolean core.fsmonitor need 2.36. Unlike the Mac, a searched git that cannot be
 // used (too old, no version, does not start) moves the search on to the next folder, and a UNC or device path is never
-// run (Windows would connect to its server).
+// run (Windows would connect to its server). SshTools finds ssh, ssh-keygen and ssh-keyscan the same way (Windows'
+// own OpenSSH first, then the one Git for Windows ships next to git).
 using System.Globalization;
 using System.Text;
 using IOPath = System.IO.Path;
@@ -448,7 +449,7 @@ public sealed record GitExecutable(string ExecutablePath, GitVersion Version)
     /// A file (not a folder) that can run: on Windows an <c>.exe</c> (a <c>.bat</c> or <c>.cmd</c> would run through
     /// cmd.exe, which re-parses the arguments), elsewhere one with an execute bit.
     /// </summary>
-    private static bool IsExecutable(string path)
+    internal static bool IsExecutable(string path)
     {
         if (!File.Exists(path))
         {
@@ -469,5 +470,118 @@ public sealed record GitExecutable(string ExecutablePath, GitVersion Version)
         {
             return false;
         }
+    }
+}
+
+/// <summary>An OpenSSH tool Histq runs.</summary>
+public enum SshTool
+{
+    Ssh,
+    Keygen,
+    Keyscan,
+}
+
+/// <summary>
+/// The OpenSSH tools, each an absolute path, or null when it is not available (the UI says so). On Windows each is taken
+/// from <c>%SystemRoot%\System32\OpenSSH</c> first, then from Git for Windows' <c>usr\bin</c> next to the git found;
+/// elsewhere (the Mac, where the tests run) from the fully qualified folders of PATH. Like git, a tool is never looked up
+/// in the current directory or a UNC folder, so the path handed to the runner is always absolute.
+/// </summary>
+public sealed record SshTools(string? Ssh, string? Keygen, string? Keyscan)
+{
+    private static readonly Lazy<SshTools> LazyDefault = new(() => Resolve(DefaultDirectories()));
+
+    /// <summary>The tools of this machine, resolved once (thread-safe) on first use.</summary>
+    public static SshTools Default => LazyDefault.Value;
+
+    /// <summary>The file name of <paramref name="tool"/>: <c>ssh-keygen.exe</c> on Windows, else <c>ssh-keygen</c>.</summary>
+    public static string FileName(SshTool tool)
+    {
+        var name = tool switch
+        {
+            SshTool.Ssh => "ssh",
+            SshTool.Keygen => "ssh-keygen",
+            _ => "ssh-keyscan",
+        };
+        return OperatingSystem.IsWindows() ? name + ".exe" : name;
+    }
+
+    /// <summary>
+    /// The Windows search order: <c>&lt;systemRoot&gt;\System32\OpenSSH</c>, then the <c>usr\bin</c> of the Git for
+    /// Windows install that holds <paramref name="gitPath"/>: <c>Git\cmd\git.exe</c>, <c>Git\bin\git.exe</c>,
+    /// <c>Git\mingw64\bin\git.exe</c>, <c>Git\mingw32\bin\git.exe</c> or <c>Git\clangarm64\bin\git.exe</c> lead to
+    /// <c>Git\usr\bin</c>. Any other layout, or an install folder that is a drive root (<c>C:\bin\git.exe</c> would
+    /// name <c>C:\usr\bin</c>, a folder any user can make), adds no Git folder. Either part is skipped when its value is
+    /// unset. Pure string work, so it runs on any OS.
+    /// </summary>
+    public static IReadOnlyList<string> WindowsSearchDirectories(string? systemRoot, string? gitPath)
+    {
+        var folders = new List<string>();
+        var root = systemRoot?.Trim().TrimEnd('\\', '/');
+        if (!string.IsNullOrEmpty(root))
+        {
+            folders.Add(root + @"\System32\OpenSSH");
+        }
+
+        if (!string.IsNullOrWhiteSpace(gitPath) && GitInstallFolder(gitPath.Trim()) is { } install)
+        {
+            folders.Add(install + @"\usr\bin");
+        }
+
+        return folders;
+    }
+
+    /// <summary>The Git for Windows install folder that holds <paramref name="gitPath"/>; null for another layout or a
+    /// drive root.</summary>
+    private static string? GitInstallFolder(string gitPath)
+    {
+        var windows = PathFlavor.Windows;
+        var folder = windows.Parent(gitPath);
+        var name = windows.LastComponent(folder).ToLowerInvariant();
+        if (name is not ("cmd" or "bin"))
+        {
+            return null;
+        }
+
+        var install = windows.Parent(folder);
+        if (name == "bin" && windows.LastComponent(install).ToLowerInvariant() is "mingw64" or "mingw32" or "clangarm64")
+        {
+            install = windows.Parent(install);
+        }
+
+        var isRoot = windows.KeysEqual(windows.Parent(install), install);
+        return isRoot ? null : install.TrimEnd('\\');
+    }
+
+    /// <summary>
+    /// The folders searched when none are given: on Windows <see cref="WindowsSearchDirectories"/> of
+    /// <c>%SystemRoot%</c> and the first git of <see cref="GitExecutable.DefaultDirectories"/> (found by a file check
+    /// only: no process runs); elsewhere the entries of PATH.
+    /// </summary>
+    public static IReadOnlyList<string> DefaultDirectories()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return (Environment.GetEnvironmentVariable("PATH") ?? "").Split(':');
+        }
+
+        var git = GitExecutable.Candidates(GitExecutable.DefaultDirectories(), GitExecutable.IsExecutable).FirstOrDefault();
+        return WindowsSearchDirectories(Environment.GetEnvironmentVariable("SystemRoot"), git);
+    }
+
+    /// <summary>
+    /// Each tool from the first of <paramref name="directories"/> that holds it (<paramref name="isExecutable"/>
+    /// replaces the file check in tests). Folders that are not fully qualified, or are UNC or device paths, are skipped
+    /// unchecked.
+    /// </summary>
+    public static SshTools Resolve(IReadOnlyList<string> directories, Func<string, bool>? isExecutable = null)
+    {
+        isExecutable ??= GitExecutable.IsExecutable;
+        var usable = directories
+            .Where(folder => IOPath.IsPathFullyQualified(folder) && !PathFlavor.Host.IsUncOrDevice(folder))
+            .ToList();
+        string? Find(SshTool tool) =>
+            usable.Select(folder => IOPath.Combine(folder, FileName(tool))).FirstOrDefault(isExecutable);
+        return new SshTools(Find(SshTool.Ssh), Find(SshTool.Keygen), Find(SshTool.Keyscan));
     }
 }

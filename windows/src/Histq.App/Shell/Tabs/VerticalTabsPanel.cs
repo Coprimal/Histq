@@ -269,12 +269,26 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
     internal event EventHandler? GeometryChanged;
 
     /// <summary>The window whose tabs it shows; call before the first <see cref="Sync"/>. Until the window closes, the
-    /// tabs' icons are drawn again when the icon images change.</summary>
+    /// tabs' icons are drawn again when the icon images change, and the panel is synced again when the profiles change
+    /// (their dots).</summary>
     internal void Attach(MainWindow window)
     {
         _window = window;
         CustomIconImages.Shared.Changed += OnIconImagesChanged;
-        window.Closed += (_, _) => CustomIconImages.Shared.Changed -= OnIconImagesChanged;
+        window.Manager.ProfileLibrary.Changed += OnProfilesChanged;
+        window.Closed += (_, _) =>
+        {
+            CustomIconImages.Shared.Changed -= OnIconImagesChanged;
+            window.Manager.ProfileLibrary.Changed -= OnProfilesChanged;
+        };
+    }
+
+    /// <summary>The profiles were read or changed: the tabs' profile dots are drawn again, while the panel is the one
+    /// shown (the strip is synced when it shows). UI thread.</summary>
+    private void OnProfilesChanged(object? sender, EventArgs e)
+    {
+        if (_model is { } model && _window?.TabPosition == TabPosition.Left)
+            Sync(model);
     }
 
     // Actions: each goes through MainWindow.Apply, which syncs the panel again.
@@ -465,7 +479,7 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
         VerticalTabLayout layout = VerticalTabLayout.Compute(tabs, groups, listBoxes, _metrics);
 
         TabIconState Icon(WindowTabs.Tab tab, bool isSelected) =>
-            new(tab.Emoji, TabStrip.GlyphOf(tab), tab.IconColor, isSelected, null, null, defaultEmoji, defaultColor);
+            TabStrip.IconState(tab, isSelected, _window, defaultEmoji, defaultColor);
 
         // The pinned grid, a flare below the list's top (room for a selected first row's flare).
         var cells = new List<PinnedCellState>();

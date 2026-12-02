@@ -21,7 +21,7 @@ namespace Histq.App.Shell.Tabs;
 /// Set Icon…, Icon Color ›, Pin Tab / Unpin Tab (Pin / Unpin Worktree Tabs on a boxed tab) and Archive This Tab
 /// (Unarchive Tab on the popped-out archived tab), off for a Welcome tab, then Move Tab to Window › (each other
 /// window, off with its refusal as tooltip). Every item but Close Tabs and the group items acts on the right-clicked tab
-/// alone. Profile › arrives with M5. A
+/// alone, then Profile › (<see cref="ProfilePicker.Entries"/>, for a repo tab whose folder is there). A
 /// worktree head's (a Windows addition, §3.5): Pin / Unpin Worktree Tabs, Move Worktree Tabs to New Group, Close
 /// Worktree Tabs. Menus are built when they open; an item's action runs once the menu has closed, so the focus is back
 /// on the row before the action syncs it.
@@ -152,6 +152,17 @@ internal static class TabContextMenu
                 () => _ = window.Manager.TryCloseTabsAsync(window, [id], m => m.ArchiveTab(id)), enabled: isRepo,
                 toolTip: isRepo ? null : "A new tab has no repository to archive."));
         menu.Items.Add(MoveToWindow(actions, window, tab));
+        // The tab's profiles, as the command bar's chip lists them, so a tab switches without being selected first
+        // (TabMenu.profile).
+        if (revealable)
+        {
+            menu.Items.Add(new MenuFlyoutSeparator());
+            var profile = new MenuFlyoutSubItem { Text = "Profile" };
+            foreach (MenuFlyoutItemBase entry in ProfilePicker.Entries(window, id, actions.Pick))
+                profile.Items.Add(entry);
+            menu.Items.Add(profile);
+        }
+
         return menu;
     }
 
@@ -423,7 +434,9 @@ internal static class TabContextMenu
             return item;
         }
 
-        private void Pick(Action action)
+        /// <summary>Keeps <paramref name="action"/> for when the menu has closed (at once when it has): a clicked item's
+        /// action, for items built elsewhere.</summary>
+        internal void Pick(Action action)
         {
             _pending = action;
             if (_closed)

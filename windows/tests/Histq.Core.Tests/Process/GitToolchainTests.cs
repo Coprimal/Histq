@@ -58,33 +58,42 @@ public sealed class GitToolchainTests
     [Fact]
     public void ReadSafetyKeysAreUnchanged()
     {
-        var @base = GitInvocation.PosixBaseEnvironment(
-            GitExecutable.FixedPath, "/Users/someone",
-            new Dictionary<string, string> { ["SSH_AUTH_SOCK"] = "/tmp/agent", ["USER"] = "someone", ["SECRET"] = "no" });
-        var read = GitInvocation.Environment(null, @base, GitInvocation.Access.Read(["lfs"], ["img"]));
-        (string Key, string Value)[] config =
-        [
-            ("core.fsmonitor", "false"), ("log.showSignature", "false"), ("diff.submodule", "short"),
-            ("diff.autoRefreshIndex", "false"), ("core.hooksPath", GitInvocation.NoHooksPath), ("diff.external", ""),
-            ("i18n.logOutputEncoding", "UTF-8"),
-            ("filter.lfs.clean", ""), ("filter.lfs.smudge", ""), ("filter.lfs.process", ""),
-            ("filter.lfs.required", "false"), ("diff.img.textconv", ""), ("diff.img.command", ""),
-        ];
-        var expected = new Dictionary<string, string>(StringComparer.Ordinal)
+        // No ssh found, so GIT_SSH_COMMAND is the plain form whatever this machine has.
+        GitInvocation.SshToolsOverride.Value = new SshTools(null, null, null);
+        try
         {
-            ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-            ["HOME"] = "/Users/someone", ["SSH_AUTH_SOCK"] = "/tmp/agent", ["USER"] = "someone",
-            ["GIT_TERMINAL_PROMPT"] = "0", ["LC_ALL"] = "C", ["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes",
-            ["GIT_OPTIONAL_LOCKS"] = "0", ["GIT_NO_LAZY_FETCH"] = "1", ["GIT_ALLOW_PROTOCOL"] = "",
-            ["GIT_CONFIG_COUNT"] = config.Length.ToString(System.Globalization.CultureInfo.InvariantCulture),
-        };
-        for (var index = 0; index < config.Length; index++)
-        {
-            expected[$"GIT_CONFIG_KEY_{index}"] = config[index].Key;
-            expected[$"GIT_CONFIG_VALUE_{index}"] = config[index].Value;
-        }
+            var @base = GitInvocation.PosixBaseEnvironment(
+                GitExecutable.FixedPath, "/Users/someone",
+                new Dictionary<string, string> { ["SSH_AUTH_SOCK"] = "/tmp/agent", ["USER"] = "someone", ["SECRET"] = "no" });
+            var read = GitInvocation.Environment(null, @base, GitInvocation.Access.Read(["lfs"], ["img"]));
+            (string Key, string Value)[] config =
+            [
+                ("core.fsmonitor", "false"), ("log.showSignature", "false"), ("diff.submodule", "short"),
+                ("diff.autoRefreshIndex", "false"), ("core.hooksPath", GitInvocation.NoHooksPath), ("diff.external", ""),
+                ("i18n.logOutputEncoding", "UTF-8"),
+                ("filter.lfs.clean", ""), ("filter.lfs.smudge", ""), ("filter.lfs.process", ""),
+                ("filter.lfs.required", "false"), ("diff.img.textconv", ""), ("diff.img.command", ""),
+            ];
+            var expected = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                ["HOME"] = "/Users/someone", ["SSH_AUTH_SOCK"] = "/tmp/agent", ["USER"] = "someone",
+                ["GIT_TERMINAL_PROMPT"] = "0", ["LC_ALL"] = "C", ["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes",
+                ["GIT_OPTIONAL_LOCKS"] = "0", ["GIT_NO_LAZY_FETCH"] = "1", ["GIT_ALLOW_PROTOCOL"] = "",
+                ["GIT_CONFIG_COUNT"] = config.Length.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            };
+            for (var index = 0; index < config.Length; index++)
+            {
+                expected[$"GIT_CONFIG_KEY_{index}"] = config[index].Key;
+                expected[$"GIT_CONFIG_VALUE_{index}"] = config[index].Value;
+            }
 
-        GitInvocationTests.AssertSameEnvironment(expected, read, "the read environment changed");
+            GitInvocationTests.AssertSameEnvironment(expected, read, "the read environment changed");
+        }
+        finally
+        {
+            GitInvocation.SshToolsOverride.Value = null;
+        }
     }
 
     // Fixed-folder git.

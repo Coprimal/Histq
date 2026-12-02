@@ -1,9 +1,11 @@
 using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Shell.Dialogs;
+using Histq.App.Shell.Tabs;
 using Histq.App.Sidebar;
 using Histq.App.Support;
 using Histq.Core;
+using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
@@ -15,13 +17,14 @@ namespace Histq.App.Shell;
 /// <summary>
 /// The command bar at the top of the sheet (design header-and-tab-row.md §1.3, ported from App/Window/HeaderToolbar.swift
 /// at 6fa6d40): the repo dropdown (the selected tab's folder name, "Histq" on a Welcome tab; its menu lists the window's
-/// repo tabs, the recent repos not open here and Open…), the Row Height capsule (the graphs' row density, as on the
-/// Mac) and the workspace dropdown (workspace windows only, with its
+/// repo tabs, the recent repos not open here, Open… and Settings…), the Row Height capsule (the graphs' row density,
+/// as on the Mac) and the workspace dropdown (workspace windows only, with its
 /// read-only or not-saved warning; its menu has the workspace commands and the other recent workspaces), the History
 /// capsule (Undo and Redo of the selected tab's journal, HeaderToolbar.swift 538-543 at 52c12c9) and the Stash and Pop
 /// capsule (RepoActionBar.swift 237-245), and the branch dropdown after the repo's (<see cref="BranchPicker"/>: the
 /// current branch, a picker of the local and remote branches whose pick, <see cref="BranchPicker.BranchPicked"/>, is
-/// checked out in the followed tab). The profile chip and the other action capsules are absent until the milestone that
+/// checked out in the followed tab), then the profile chip (HeaderToolbar.swift's profileItem: the selected tab's
+/// profile, its picker <see cref="ProfilePicker"/>). The other action capsules are absent until the milestone that
 /// implements each action. A ToolBar named "Command bar" in UI Automation.
 /// <para>
 /// The action buttons follow the selected tab's session (<see cref="MainWindow.SelectedSessionChanged"/>): its writes
@@ -56,12 +59,17 @@ public sealed partial class CommandBar : UserControl
     /// <summary>What the workspace label shows now, so it is only written when it changes.</summary>
     private (string Text, string ToolTip, bool IsWarning)? _workspaceShown;
 
+    /// <summary>What the profile chip shows now (null: hidden), so it is only written when it changes.</summary>
+    private ProfileChip? _profileShown;
+    private bool _profileUpdated;
+
     public CommandBar()
     {
         InitializeComponent();
         _branch = new BranchPicker(BranchButton, BranchTitle, BranchTip, BranchIcon);
         RepoMenu.Opening += (_, _) => FillRepoMenu();
         WorkspaceMenu.Opening += (_, _) => FillWorkspaceMenu();
+        ProfileMenu.Opening += (_, _) => FillProfileMenu();
         RowHeightMenu.Opening += (_, _) => FillRowHeightMenu();
         UndoButton.Click += (_, _) => Accelerators.Run(AppCommand.Undo, _window);
         RedoButton.Click += (_, _) => Accelerators.Run(AppCommand.Redo, _window);
@@ -100,9 +108,71 @@ public sealed partial class CommandBar : UserControl
         _window = window;
         _branch.BranchPicked += OnBranchPicked;
         window.SelectedSessionChanged += Follow;
+        // The library outlives the window: a closed window's bar is let go.
+        window.Manager.ProfileLibrary.Changed += OnProfilesChanged;
         // The static gate must not keep a closed window's bar (Unloaded may not come then).
-        window.Closed += (_, _) => StopDialogs();
+        window.Closed += (_, _) =>
+        {
+            StopDialogs();
+            window.Manager.ProfileLibrary.Changed -= OnProfilesChanged;
+        };
         Follow(window.SelectedSession);
+        UpdateProfile();
+    }
+
+    /// <summary>The profiles were read or changed (an edit, a delete, a new default): the chip shows them. UI
+    /// thread.</summary>
+    private void OnProfilesChanged(object? sender, EventArgs e) => UpdateProfile();
+
+    /// <summary>
+    /// The profile chip from the selected tab (<see cref="ProfilePicker.ChipOf"/>): its profile's dot and name, a
+    /// hollow ring and "No Profile" for none, the orange warning and the name for a missing workspace profile; hidden
+    /// without a repo tab. Written only when it changed. UI thread.
+    /// </summary>
+    private void UpdateProfile()
+    {
+        WindowTabs tabs = _window.Tabs;
+        ProfileChip? chip = tabs.SelectedIndex is { } index ? ProfilePicker.ChipOf(tabs.Tabs[index], _window) : null;
+        if (_profileUpdated && chip == _profileShown)
+            return;
+        _profileUpdated = true;
+        _profileShown = chip;
+        if (chip is not { } shown)
+        {
+            ProfileButton.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        ProfileTitle.Text = shown.Title;
+        ToolTipService.SetToolTip(ProfileButton, shown.ToolTip);
+        AutomationProperties.SetHelpText(ProfileButton, shown.ToolTip);
+        AutomationProperties.SetName(ProfileButton,
+            shown.IsMissing ? $"Profile {shown.Title}, missing" : $"Profile {shown.Title}");
+        ProfileWarning.Visibility = shown.IsMissing ? Visibility.Visible : Visibility.Collapsed;
+        ProfileDot.Visibility = shown.IsMissing ? Visibility.Collapsed : Visibility.Visible;
+        if (shown.Hex is { } hex)
+        {
+            ProfileDot.Fill = TabColors.Brush(TabStrip.ProfileColor(hex));
+            ProfileDot.Stroke = null;
+        }
+        else
+        {
+            ProfileDot.Fill = null;
+            ProfileDot.Stroke = TabColors.Brush(Colors.White, 0.6);
+        }
+
+        ProfileButton.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>The profile picker, built as it opens, for the selected tab (<see cref="ProfilePicker.Entries"/>); a
+    /// pick runs at once.</summary>
+    private void FillProfileMenu()
+    {
+        ProfileMenu.Items.Clear();
+        if (_window.Tabs.SelectedTabId is not { } id)
+            return;
+        foreach (MenuFlyoutItemBase entry in ProfilePicker.Entries(_window, id, action => action()))
+            ProfileMenu.Items.Add(entry);
     }
 
     /// <summary>The action buttons follow <paramref name="session"/> (the selected tab's) from now.</summary>
@@ -204,6 +274,8 @@ public sealed partial class CommandBar : UserControl
     /// only shortens the tab itself) and its path as tooltip.</summary>
     internal void Update()
     {
+        // Before the early return: a pick or a library change on the same tab repaints the chip.
+        UpdateProfile();
         WindowTabs tabs = _window.Tabs;
         string? path = tabs.SelectedIndex is { } index ? tabs.Tabs[index].Path : null;
         if (_repoShown && string.Equals(path, _repoPath, StringComparison.Ordinal))
@@ -221,6 +293,9 @@ public sealed partial class CommandBar : UserControl
     /// </summary>
     internal void ShowWorkspace(WorkspaceDocument? workspace)
     {
+        // A workspace's tabs name profiles by its file: a missing one shows as such.
+        if (_window is not null)
+            UpdateProfile();
         if (workspace is null)
         {
             _workspaceShown = null;
@@ -261,9 +336,9 @@ public sealed partial class CommandBar : UserControl
 
     /// <summary>
     /// The repo menu, built as it opens: the window's repo tabs (the selected one checked; a pick selects that tab at
-    /// once, as a click on it does), the recent repos not open here (a pick opens it), then Open… and, on a repo tab,
-    /// Show Reflog (disabled until its first rows). Listing compares paths as strings only, so a UNC entry is never
-    /// probed until it is picked.
+    /// once, as a click on it does), the recent repos not open here (a pick opens it), then Open…, Settings… and, on a
+    /// repo tab, Fetch All and Show Reflog (both disabled until its first rows: git is resolved then). Listing compares
+    /// paths as strings only, so a UNC entry is never probed until it is picked.
     /// </summary>
     private void FillRepoMenu()
     {
@@ -306,11 +381,23 @@ public sealed partial class CommandBar : UserControl
         var openItem = new MenuFlyoutItem { Text = "Open…", KeyboardAcceleratorTextOverride = "Ctrl+O" };
         openItem.Click += (_, _) => _window.Manager.ChooseFolder(_window);
         RepoMenu.Items.Add(openItem);
+        // On every tab, a Welcome one too (the repository's actions below are for a repo tab only).
+        var settings = new MenuFlyoutItem
+        {
+            Text = "Settings…",
+            KeyboardAcceleratorTextOverride = Accelerators.ShortcutText(AppCommand.Settings),
+        };
+        settings.Click += (_, _) => _window.Manager.OpenSettings();
+        RepoMenu.Items.Add(settings);
 
         // The repository's own actions (RepoMenus.repository at 52c12c9), for a repo tab: disabled until its first rows.
         if (_window.SelectedSession is not { } session)
             return;
         AddSeparator();
+        // The Mac's Pull ▾ menu's Fetch All (GraphMenus.pull at 24127bc), here until M6's Pull capsule.
+        MenuFlyoutItem fetch = Plain("Fetch All", () => _ = session.FetchAllAsync());
+        fetch.IsEnabled = session.HasRows;
+        RepoMenu.Items.Add(fetch);
         MenuFlyoutItem reflog = Plain("Show Reflog", () => session.SelectTool(new RepoTool.Reflog()));
         reflog.IsEnabled = session.HasRows;
         RepoMenu.Items.Add(reflog);

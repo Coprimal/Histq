@@ -552,15 +552,14 @@ public sealed partial class WipPanel : UserControl
         }
     }
 
-    private async Task<bool> ConfirmAsync(string title, string message, string button) =>
+    private async Task<bool> ConfirmAsync(DialogText title, string message, string button) =>
         !_released && XamlRoot is { } root && await ConfirmDialog.AskAsync(root, title, message, button);
 
     private async Task ConfirmDiscardAsync(FileChange file)
     {
         bool untracked = file.Kind == FileChangeKind.Untracked;
-        string name = DisplayText.Sanitize(file.Name);
-        if (!await ConfirmAsync(untracked ? $"Delete {name}?" : $"Discard the changes to {name}?", "This cannot be undone.",
-                untracked ? "Delete" : "Discard"))
+        DialogText title = new DialogText(untracked ? "Delete " : "Discard the changes to ").Code(file.Name).Text("?");
+        if (!await ConfirmAsync(title, "This cannot be undone.", untracked ? "Delete" : "Discard"))
         {
             return;
         }
@@ -573,8 +572,8 @@ public sealed partial class WipPanel : UserControl
         if (files.Count == 0)
             return;
         bool hasUntracked = files.Any(file => file.Kind == FileChangeKind.Untracked);
-        string name = DisplayText.Sanitize(folder[(folder.LastIndexOf('/') + 1)..]);
-        if (!await ConfirmAsync($"Discard the changes to {FileCount(files)} in {name}?",
+        string name = folder[(folder.LastIndexOf('/') + 1)..];
+        if (!await ConfirmAsync(new DialogText($"Discard the changes to {FileCount(files)} in ").Code(name).Text("?"),
                 (hasUntracked ? "Its untracked files are deleted. " : "") + "This cannot be undone.", "Discard"))
         {
             return;
@@ -591,7 +590,7 @@ public sealed partial class WipPanel : UserControl
         if (files.Count == 0)
             return;
         bool hasUntracked = files.Any(file => file.Kind == FileChangeKind.Untracked);
-        if (!await ConfirmAsync($"Discard the unstaged changes to {FileCount(files)}?",
+        if (!await ConfirmAsync(new DialogText($"Discard the unstaged changes to {FileCount(files)}?"),
                 "Staged changes stay. " + (hasUntracked ? "Untracked files are deleted. " : "") + "This cannot be undone.",
                 "Discard All"))
         {
@@ -606,8 +605,8 @@ public sealed partial class WipPanel : UserControl
     {
         List<FileChange> files = _stagedFiles;
         if (files.Count == 0
-            || !await ConfirmAsync($"Unstage {FileCount(files)}?", "Their changes stay in the working tree, in Unstaged.",
-                "Unstage All"))
+            || !await ConfirmAsync(new DialogText($"Unstage {FileCount(files)}?"),
+                "Their changes stay in the working tree, in Unstaged.", "Unstage All"))
         {
             return;
         }

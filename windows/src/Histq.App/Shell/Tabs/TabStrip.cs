@@ -280,12 +280,26 @@ public sealed partial class TabStrip : Panel, ITabDragHost
     internal event EventHandler? FlyoutClosed;
 
     /// <summary>The window whose tabs it shows; call before the first <see cref="Sync"/>. Until the window closes, the
-    /// tabs' icons are drawn again when the icon images change (an image loaded, uploaded or removed).</summary>
+    /// tabs' icons are drawn again when the icon images change (an image loaded, uploaded or removed), and the row is
+    /// synced again when the profiles change (their dots).</summary>
     internal void Attach(MainWindow window)
     {
         _window = window;
         CustomIconImages.Shared.Changed += OnIconImagesChanged;
-        window.Closed += (_, _) => CustomIconImages.Shared.Changed -= OnIconImagesChanged;
+        window.Manager.ProfileLibrary.Changed += OnProfilesChanged;
+        window.Closed += (_, _) =>
+        {
+            CustomIconImages.Shared.Changed -= OnIconImagesChanged;
+            window.Manager.ProfileLibrary.Changed -= OnProfilesChanged;
+        };
+    }
+
+    /// <summary>The profiles were read or changed: the tabs' profile dots are drawn again, while the row is the one
+    /// shown (the panel is synced when it shows). UI thread.</summary>
+    private void OnProfilesChanged(object? sender, EventArgs e)
+    {
+        if (_model is { } model && _window?.TabPosition == TabPosition.Top)
+            Sync(model);
     }
 
     /// <summary>Raised on the UI thread, outside any layout pass.</summary>
@@ -441,8 +455,7 @@ public sealed partial class TabStrip : Panel, ITabDragHost
                 tab.Pinned,
                 isSelected,
                 !isSelected && model.MultiSelection.Contains(tab.Id),
-                new TabIconState(tab.Emoji, GlyphOf(tab), tab.IconColor, isSelected, null, null, defaultEmoji,
-                    defaultColor)));
+                IconState(tab, isSelected, _window, defaultEmoji, defaultColor)));
             MoveTo(view, tab.Archived ? _leadItems : tab.Pinned ? _wellItems : _trackItems);
             view.Visibility = hidden.Contains(index) ? Visibility.Collapsed : Visibility.Visible;
         }
@@ -1850,6 +1863,48 @@ public sealed partial class TabStrip : Panel, ITabDragHost
 
     internal static TabGlyph GlyphOf(WindowTabs.Tab tab) =>
         tab.IsMissing ? TabGlyph.Missing : tab.Path is null ? TabGlyph.Welcome : TabGlyph.Book;
+
+    /// <summary>A tab's icon: its emoji, glyph and color, and its profile's dot (<see cref="ProfileOf"/>).</summary>
+    internal static TabIconState IconState(
+        WindowTabs.Tab tab, bool isSelected, MainWindow? window, string defaultEmoji, int defaultColor)
+    {
+        Profile? profile = ProfileOf(tab, window);
+        return new TabIconState(tab.Emoji, GlyphOf(tab), tab.IconColor, isSelected,
+            profile is null ? null : ProfileColor(profile.Color), profile is null ? null : DisplayText.Sanitize(profile.Name),
+            defaultEmoji, defaultColor);
+    }
+
+    /// <summary>
+    /// The profile a repo tab's dot shows (WindowModel.profile(of:) at 24127bc): its saved choice read from the loaded
+    /// library (an id the library no longer has: the default profile in an Untitled window, none in a workspace window),
+    /// as its session resolves it. Null for none, a Welcome or missing tab, a library not read, and a tab whose choice is
+    /// not known yet: the repo's remembered profile is read off the UI thread when its layout binds, which saves it on
+    /// the tab. UI thread; reads no disk.
+    /// </summary>
+    internal static Profile? ProfileOf(WindowTabs.Tab tab, MainWindow? window)
+    {
+        if (tab.Path is null || tab.IsMissing || tab.Profile is not { ProfileId: { } id }
+            || window?.Manager.ProfileLibrary.Store is not { } store)
+        {
+            return null;
+        }
+
+        return store.ProfileById(id) ?? (window.Workspace is null ? store.DefaultProfile : null);
+    }
+
+    /// <summary>A profile's <c>#RRGGBB</c> color (ProfileColors.color at 24127bc); the first lane color when it does
+    /// not parse.</summary>
+    internal static Windows.UI.Color ProfileColor(string hex)
+    {
+        string digits = hex.StartsWith('#') ? hex[1..] : hex;
+        if (digits.Length != 6
+            || !uint.TryParse(digits, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out uint value))
+        {
+            return TabColors.Lane(0);
+        }
+
+        return Windows.UI.Color.FromArgb(255, (byte)(value >> 16), (byte)(value >> 8), (byte)value);
+    }
 
     /// <summary>The folder a worktree box's repository lives in: its common dir's parent for a <c>.git</c> dir, else
     /// the common dir's own name without <c>.git</c> (a bare repository), sanitized for display.</summary>

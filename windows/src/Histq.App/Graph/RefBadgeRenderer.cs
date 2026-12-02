@@ -153,8 +153,9 @@ internal sealed record RefBadge(
 /// its icons are Segoe Fluent glyphs (HEAD's check, the laptop, the cloud, the tag, the worktree folder), then ↑↓
 /// counts. A line in the lane color runs from the last badge to the column's right edge, where the graph column
 /// continues it to the node. Every badge but the checked-out branch's (or a detached HEAD's) and those of the branches
-/// that hold the selected commit is a little fainter (GraphNotHeadBadgeOpacity), as is "+N", so those stand out; the
-/// checked-out branch's name has a faint dark shadow (OnPrimaryShadowColor).
+/// that hold the selected commit has a darker fill (its alpha times GraphNotHeadBadgeOpacity), its name and icons
+/// still full white, so those stand out; "+N" is faded whole by the same amount. The checked-out branch's name has a
+/// faint dark shadow (OnPrimaryShadowColor).
 /// <para>
 /// Text widths are measured once per text (a text layout on a miss, then the cache), so scrolling makes no text object
 /// per row. Not ported yet: the hover stack of every badge, pull request chips, ghost badges, remote owner logos.
@@ -193,13 +194,16 @@ internal sealed class RefBadgeRenderer : IDisposable
     private readonly CanvasTextFormat _headName = Format("Segoe UI Variable Text", 12.5f);
     private readonly CanvasTextFormat _count = Format("Segoe UI Variable Text", 11f);
     private readonly CanvasTextFormat _chip = Format("Segoe UI Variable Text", 11f, centered: true);
-    private readonly CanvasTextFormat _icon = Format(IconFont, 12f, centered: true);
+    // The ref icons semibold: at regular their thin strokes greyed on the darker fills. Ported from GraphCells.swift
+    // at 24127bc (SF Symbols .regular → .semibold; HEAD's check stays as it is, the Mac's stayed .bold).
+    private readonly CanvasTextFormat _icon =
+        Format(IconFont, 12f, centered: true, Microsoft.UI.Text.FontWeights.SemiBold);
     private readonly CanvasTextFormat _headIcon = Format(IconFont, 13.5f, centered: true);
 
     private readonly Dictionary<(string Text, CanvasTextFormat Format), float> _widths = [];
 
-    /// <summary>The not-head badges' opacity and the head name's shadow, read from the palette on the first draw (the
-    /// UI thread); NaN until then.</summary>
+    /// <summary>The not-head badges' fill factor (and "+N"'s opacity) and the head name's shadow, read from the palette
+    /// on the first draw (the UI thread); NaN until then.</summary>
     private float _notHeadAlpha = float.NaN;
     private Color _headShadow;
 
@@ -301,7 +305,7 @@ internal sealed class RefBadgeRenderer : IDisposable
                 float full = Size(ds, badges[i]).Full;
                 DrawBadge(
                     ds, badges[i], Level.Full, left, y, full, height, color, metrics.Gradient,
-                    BadgeAlpha(badges[i], alpha, lit));
+                    alpha, FillAlpha(badges[i], lit));
                 _hits.Add(new BadgeHit(row, left, left + full, inset, inset + height, badges[i]));
                 left += full + Gap;
             }
@@ -315,7 +319,7 @@ internal sealed class RefBadgeRenderer : IDisposable
             {
                 DrawBadge(
                     ds, badges[0], fit.Level, left, y, fit.Width, height, color, metrics.Gradient,
-                    BadgeAlpha(badges[0], alpha, lit));
+                    alpha, FillAlpha(badges[0], lit));
                 _hits.Add(new BadgeHit(row, left, left + fit.Width, inset, inset + height, badges[0]));
                 left += fit.Width + Gap;
                 shown = 1;
@@ -333,7 +337,7 @@ internal sealed class RefBadgeRenderer : IDisposable
             (string text, float chipWidth) = Chip(ds, badges.Count - shown);
             if (left + chipWidth <= x + width)
             {
-                // "+N" stands for badges that are not the checked-out branch's: as faint as they are.
+                // "+N" stands for badges that are not the checked-out branch's: faded whole, as the Mac's still is.
                 float chipAlpha = alpha * _notHeadAlpha;
                 ds.FillRoundedRectangle(
                     left, y, chipWidth, height, Radius, Radius, GraphPalette.Faded(GraphPalette.TagFill, chipAlpha));
@@ -356,10 +360,12 @@ internal sealed class RefBadgeRenderer : IDisposable
             boldLine ? metrics.BoldLineWidth : RefsLineWidth(head));
     }
 
-    /// <summary>A badge's opacity in a row drawn at <paramref name="alpha"/>: whole for the checked-out branch, a
-    /// detached HEAD and the lit branches, a little fainter for the others.</summary>
-    private float BadgeAlpha(RefBadge badge, float alpha, IReadOnlySet<string> lit) =>
-        badge.IsHead || lit.Contains(badge.Name) ? alpha : alpha * _notHeadAlpha;
+    /// <summary>A badge's fill factor: whole for the checked-out branch, a detached HEAD and the lit branches; for the
+    /// others GraphNotHeadBadgeOpacity, a darker fill on the graph's dark surface, so those stand out while every name
+    /// stays full white. Ported from GraphCells.swift at 24127bc (Fill.notHead: the fill's alpha times
+    /// graphNotHeadBadgeAlpha, the text left out).</summary>
+    private float FillAlpha(RefBadge badge, IReadOnlySet<string> lit) =>
+        badge.IsHead || lit.Contains(badge.Name) ? 1f : _notHeadAlpha;
 
     /// <summary>One of <paramref name="badges"/> is the checked-out branch or a detached HEAD.</summary>
     public static bool HasHead(IReadOnlyList<RefBadge> badges)
@@ -378,10 +384,12 @@ internal sealed class RefBadgeRenderer : IDisposable
 
     public static float RefsLineAlpha(bool head) => head ? 1f : 0.7f;
 
-    private static CanvasTextFormat Format(string family, float size, bool centered = false) => new()
+    private static CanvasTextFormat Format(
+        string family, float size, bool centered = false, Windows.UI.Text.FontWeight? weight = null) => new()
     {
         FontFamily = family,
         FontSize = size,
+        FontWeight = weight ?? Microsoft.UI.Text.FontWeights.Normal,
         WordWrapping = CanvasWordWrapping.NoWrap,
         VerticalAlignment = CanvasVerticalAlignment.Center,
         HorizontalAlignment = centered ? CanvasHorizontalAlignment.Center : CanvasHorizontalAlignment.Left,
@@ -473,12 +481,13 @@ internal sealed class RefBadgeRenderer : IDisposable
 
     private void DrawBadge(
         CanvasDrawingSession ds, RefBadge badge, Level level, float x, float y, float width, float height, int color,
-        bool gradient, float alpha)
+        bool gradient, float alpha, float fillAlpha)
     {
         Color fill = badge.Kind == RefBadgeKind.Tag
             ? GraphPalette.TagFill
             : GraphPalette.BadgeFill(color, gradient, badge.IsHead);
-        ds.FillRoundedRectangle(x, y, width, height, Radius, Radius, GraphPalette.Faded(fill, alpha));
+        // Only the fill takes fillAlpha: the name and icons fade with the row alone.
+        ds.FillRoundedRectangle(x, y, width, height, Radius, Radius, GraphPalette.Faded(fill, alpha * fillAlpha));
         Color text = GraphPalette.Faded(GraphPalette.BadgeText, alpha);
         Sized sized = Size(ds, badge);
         (string[] leading, string[] trailing, string? counts) = (sized.Leading, sized.Trailing, sized.Counts);

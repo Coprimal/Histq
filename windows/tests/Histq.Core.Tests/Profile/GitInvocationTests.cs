@@ -2,8 +2,9 @@
 // (its `.git/config`, `.git/info/attributes`, hooks, submodules) runs none of the commands the repo configures. Every
 // marker case first proves, with the plain (write) environment, that its repo does run the marker script, so a passing
 // guard means the override works, not that the fixture never fires. The read environment cache must never return
-// drivers that are out of date. Ported from GitInvocationTests.swift at 6fa6d40 (read and write cases only; the network,
-// token, credential and terminal cases come with the network milestone).
+// drivers that are out of date. Account tokens reach only the network environments, whose askpass never prompts. Ported
+// from GitInvocationTests.swift at 6fa6d40 and 24127bc (the terminal cases come with the terminal; the GitOperations
+// halves are in NetworkTokenTests, e.g. NetworkTokenTests.TokenOnlyInNetworkEnvironmentsOperations).
 using System.Globalization;
 using System.Text;
 
@@ -126,6 +127,8 @@ public sealed class GitInvocationTests
     [Fact]
     public async Task SshKeyPathIsOneArgument()
     {
+        // No ssh found: the command runs the plain `ssh`, which the fake function below replaces.
+        GitInvocation.SshToolsOverride.Value = new SshTools(null, null, null);
         using var sandbox = await Sandbox.CreateAsync();
         var keyPath = Path.Combine(sandbox.Root, "my key's dir", "id_ed25519");
         var profile = TestProfile with { Ssh = new ProfileSshKey.KeyFile(keyPath) };
@@ -139,6 +142,68 @@ public sealed class GitInvocationTests
             timeout: TimeSpan.FromSeconds(10), ct: Token);
         var argv = output.Text.Split('\0')[..^1];
         Assert.Equal(["-o", "BatchMode=yes", "-i", Fixtures.ShellPath(keyPath), "-o", "IdentitiesOnly=yes"], argv);
+    }
+
+    // A resolved ssh program whose path has a space and a single quote (`C:/Program Files/...`) runs as one word.
+    [Fact]
+    public async Task SshProgramPathIsOneArgument()
+    {
+        using var sandbox = await Sandbox.CreateAsync();
+        var program = Path.Combine(sandbox.Root, "Program Files", "Open'SSH", "ssh");
+        Fixtures.WriteScript("printf '%s\\0' \"$@\"", program);
+        GitInvocation.SshToolsOverride.Value = new SshTools(program, null, null);
+        var command = GitInvocation.Environment(null, sandbox.Base)["GIT_SSH_COMMAND"];
+        Assert.StartsWith(GitInvocation.ShellQuoted(Fixtures.ShellPath(program)) + " ", command, StringComparison.Ordinal);
+
+        var shell = new GitRunner(OperatingSystem.IsWindows() ? await Fixtures.BashAsync() : "/bin/sh");
+        var output = await shell.RunAsync(
+            ["-c", command], sandbox.Root, sandbox.Base, timeout: TimeSpan.FromSeconds(10), ct: Token);
+        Assert.Equal(["-o", "BatchMode=yes"], output.Text.Split('\0')[..^1]);
+    }
+
+    public static TheoryData<string> UncKeyPaths => new()
+    {
+        @"\\server\share\id_ed25519", "//server/share/id_ed25519", @"\\?\UNC\server\share\id_ed25519",
+        @"\\.\pipe\id_ed25519", @"\??\UNC\server\share\id_ed25519", " \\\\server\\share\\id_ed25519",
+    };
+
+    // A UNC or device key path (a crafted profiles.json or workspace) never reaches ssh or git, and the run fails
+    // rather than switching identity: the SSH command offers no key at all (no -i, no agent, no public key auth) and
+    // SSH signing stays on with an empty key, which git refuses. Neither ssh nor ssh-keygen opens a file over SMB.
+    [Theory]
+    [MemberData(nameof(UncKeyPaths))]
+    public void UncKeyPathIsNeverUsed(string path)
+    {
+        var profile = TestProfile with
+        {
+            Ssh = new ProfileSshKey.KeyFile(path), Signing = new ProfileSigning.Ssh(path), SignByDefault = true,
+        };
+        var env = GitInvocation.Environment(profile, new Dictionary<string, string>());
+
+        var ssh = env["GIT_SSH_COMMAND"];
+        Assert.Equal(
+            GitInvocation.SshCommand(new ProfileSshKey.Agent())
+            + " -o IdentitiesOnly=yes -o IdentityAgent=none -o PubkeyAuthentication=no", ssh);
+        Assert.DoesNotContain(" -i ", ssh, StringComparison.Ordinal);
+        Assert.DoesNotContain("server", ssh, StringComparison.Ordinal);
+        Assert.DoesNotContain("pipe", ssh, StringComparison.Ordinal);
+        var config = ConfigEntries(env);
+        Assert.DoesNotContain(config, entry => entry.Contains("server", StringComparison.Ordinal)
+                                               || entry.Contains("pipe", StringComparison.Ordinal));
+        Assert.Equal("gpg.format=ssh", Assert.Single(config, entry => entry.StartsWith("gpg.format=", StringComparison.Ordinal)));
+        Assert.Equal("user.signingKey=", Assert.Single(config, entry => entry.StartsWith("user.signingKey=", StringComparison.Ordinal)));
+        Assert.Equal("commit.gpgSign=true", Assert.Single(config, entry => entry.StartsWith("commit.gpgSign=", StringComparison.Ordinal)));
+    }
+
+    // An SSH signing key given as a literal (`key::ssh-ed25519 ...`, base64 with `//` in it) is not a path: kept as is.
+    [Fact]
+    public void SshSigningKeyLiteralIsKept()
+    {
+        const string literal = "key::ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA//histq";
+        var profile = TestProfile with { Signing = new ProfileSigning.Ssh(literal), SignByDefault = true };
+        var config = ConfigEntries(GitInvocation.Environment(profile, new Dictionary<string, string>()));
+        Assert.Contains("user.signingKey=" + literal, config);
+        Assert.Contains("commit.gpgSign=true", config);
     }
 
     public static TheoryData<string, string> BlankSigningKeys => new()
@@ -421,6 +486,302 @@ public sealed class GitInvocationTests
                 Sandbox.MakeStatDirty(Path.Combine(repo, "tracked.txt"));
                 return new Built(repo);
             });
+
+    // Account tokens: which environments carry them, and the network accesses' no-prompt block.
+
+    /// <summary>
+    /// A made-up token (a canary); the tests look for it where it must never be. The hosts are <c>.invalid</c>, so no
+    /// real credential can ever answer for them. No assertion prints a value that may hold it: checks compare first,
+    /// then report a bool.
+    /// </summary>
+    internal const string FakeToken = "ghp_HistqFakeToken0123456789";
+
+    internal const string TokenHost = "git.histq.invalid";
+
+    private const string TokenHelperKey = "credential.https://git.histq.invalid.helper";
+
+    internal static readonly GitCredential Credential = new(HostingKind.GitHub, TokenHost, "x-access-token", FakeToken);
+
+    internal static readonly GitCredential[] Credentials = [Credential];
+
+    internal static Profile TokenProfile =>
+        TestProfile.WithAccount(new HostingAccount(HostingKind.GitHub, TokenHost, "octo"))
+            with { Ssh = new ProfileSshKey.KeyFile("/keys/id_ed25519") };
+
+    private static readonly GitInvocation.Access NetworkFetch =
+        GitInvocation.Access.Network(new GitInvocation.NetworkKind.Fetch());
+
+    /// <summary>Whether <paramref name="env"/> has any variable that carries a credential (<c>HISTQ_GIT_TOKEN*</c>, <c>HISTQ_GIT_USER_*</c>).</summary>
+    internal static bool HasCredentialVariable(IReadOnlyDictionary<string, string> env) =>
+        env.Keys.Any(key => key.StartsWith("HISTQ_GIT_TOKEN", StringComparison.OrdinalIgnoreCase)
+                            || key.StartsWith("HISTQ_GIT_USER_", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// A user helper in a temp global config (after a reset, so no system helper runs) that touches
+    /// <c>user-helper-ran</c> and answers <c>user</c>/<c>user-secret</c>; the base using it, the marker and the helper.
+    /// </summary>
+    private static (Dictionary<string, string> Base, string Marker, string Helper) BaseWithUserHelper(Sandbox sandbox)
+    {
+        var marker = Path.Combine(sandbox.Root, "user-helper-ran");
+        var script = Path.Combine(sandbox.Root, "bin", "user-helper.sh");
+        Fixtures.WriteScript(
+            $"touch '{Fixtures.ShellPath(marker)}'\nprintf 'username=user\\npassword=user-secret\\n'", script);
+        var helper = $"!'{Fixtures.ShellPath(script)}'";
+        var global = Path.Combine(sandbox.Root, "home", ".gitconfig");
+        File.WriteAllText(global, $"[credential]\n\thelper =\n\thelper = {helper}\n");
+        var @base = new Dictionary<string, string>(sandbox.Base, GitRunner.EnvironmentKeyComparer)
+        {
+            ["GIT_CONFIG_GLOBAL"] = global,
+        };
+        return (@base, marker, helper);
+    }
+
+    // Only network environments carry the token, in HISTQ_GIT_TOKEN_0 alone; reads and writes never. (The Mac case's
+    // GitOperations half is NetworkTokenTests.TokenOnlyInNetworkEnvironmentsOperations; its terminal half comes with
+    // the terminal.)
+    [Fact]
+    public async Task TokenOnlyInNetworkEnvironments()
+    {
+        using var sandbox = await Sandbox.CreateAsync();
+        var repo = await sandbox.MakeRepoAsync("repo");
+        var profile = TokenProfile;
+
+        // Stale credential variables in the base (another index, the old single variable) never get through.
+        var stale = new Dictionary<string, string>(sandbox.Base, GitRunner.EnvironmentKeyComparer);
+        foreach (var key in new[] { "HISTQ_GIT_TOKEN", "HISTQ_GIT_TOKEN_0", "HISTQ_GIT_TOKEN_3", "HISTQ_GIT_USER_0", "HISTQ_GIT_USER_3" })
+        {
+            stale[key] = "stale-value";
+        }
+
+        var network = GitInvocation.Environment(profile, stale, NetworkFetch, Credentials);
+        // Compared first, so a failure never prints an environment that holds the token.
+        var tokenKeys = network.Where(pair => pair.Value.Contains(FakeToken, StringComparison.Ordinal))
+            .Select(pair => pair.Key).ToList();
+        var histqKeys = network.Keys.Where(key => key.StartsWith("HISTQ_", StringComparison.Ordinal))
+            .Order(StringComparer.Ordinal).ToList();
+        var username = network.GetValueOrDefault("HISTQ_GIT_USER_0");
+        var staleKept = network.Values.Contains("stale-value");
+        var staleWrite = HasCredentialVariable(GitInvocation.Environment(profile, stale, GitInvocation.Access.Write));
+        var networkEntries = ConfigEntries(network);
+        Assert.Equal(["HISTQ_GIT_TOKEN_0"], tokenKeys);
+        Assert.Equal(["HISTQ_GIT_TOKEN_0", "HISTQ_GIT_USER_0"], histqKeys);
+        Assert.Equal("x-access-token", username);
+        Assert.False(staleKept);
+        Assert.False(staleWrite);
+        Assert.Equal([$"{TokenHelperKey}=", $"{TokenHelperKey}={GitInvocation.TokenHelper(0)}"], networkEntries[^2..]);
+        var networkKeys = (await sandbox.Runner.RunAsync(
+            ["config", "--name-only", "--get-regexp", @"^credential\."], repo, network, ct: Token)).Text;
+        Assert.True(networkKeys.Contains(TokenHelperKey, StringComparison.Ordinal), "positive control: git sees the helper");
+
+        (string Name, IReadOnlyDictionary<string, string> Env)[] others =
+        [
+            ("write", GitInvocation.Environment(profile, sandbox.Base, GitInvocation.Access.Write, Credentials)),
+            ("read", GitInvocation.Environment(profile, sandbox.Base, GitInvocation.Access.Read([]), Credentials)),
+            ("read in repo", await GitInvocation.ReadEnvironmentAsync(profile, sandbox.Base, sandbox.Runner, repo, ct: Token)),
+        ];
+        foreach (var (name, env) in others)
+        {
+            var carries = HasCredentialVariable(env);
+            var leaked = env.Values.Any(value => value.Contains(FakeToken, StringComparison.Ordinal));
+            var helper = ConfigEntries(env).Any(entry => entry.StartsWith("credential.", StringComparison.Ordinal));
+            Assert.False(carries, name);
+            Assert.False(leaked, name);
+            Assert.False(helper, name);
+            // Exit 1: no credential key in any scope.
+            var keys = await sandbox.Runner.RunAsync(
+                ["config", "--get-regexp", @"^credential\."], repo, env, allowedExitCodes: [0, 1], ct: Token);
+            Assert.True(keys.ExitCode == 1, $"{name}: a credential key is set");
+        }
+    }
+
+    // Windows form: every network access gets an askpass that fails, SSH_ASKPASS_REQUIRE=never and an empty
+    // GIT_PROXY_COMMAND; a background fetch also runs the user's helpers non-interactively (GCM_INTERACTIVE and
+    // credential.interactive never) and an ssh that gives up. Reads and writes get none of it and keep
+    // GIT_ALLOW_PROTOCOL as before the network accesses (empty for a read, unset for a write).
+    [Fact]
+    public void NetworkAccessesNeverPrompt()
+    {
+        var @base = new Dictionary<string, string> { ["PATH"] = "/usr/bin:/bin", ["HOME"] = "/tmp" };
+        var helpers = new[] { new GitInvocation.ConfigEntry("credential.helper", "manager") };
+        var hooks = Path.Combine(Path.GetTempPath(), "hooks");
+        (string Name, GitInvocation.Access Access)[] accesses =
+        [
+            ("fetch", NetworkFetch),
+            ("push", GitInvocation.Access.Network(new GitInvocation.NetworkKind.Push(hooks))),
+            ("background", GitInvocation.Access.BackgroundFetch(helpers)),
+        ];
+        foreach (var (name, access) in accesses)
+        {
+            var env = GitInvocation.Environment(TokenProfile, @base, access);
+            Assert.Equal(GitInvocation.AskPassProgram, env.GetValueOrDefault("GIT_ASKPASS"));
+            Assert.Equal(GitInvocation.AskPassProgram, env.GetValueOrDefault("SSH_ASKPASS"));
+            Assert.Equal("never", env.GetValueOrDefault("SSH_ASKPASS_REQUIRE"));
+            Assert.Equal("", env.GetValueOrDefault("GIT_PROXY_COMMAND"));
+            Assert.Equal("0", env.GetValueOrDefault("GIT_TERMINAL_PROMPT"));
+            Assert.Contains("-o BatchMode=yes", env["GIT_SSH_COMMAND"], StringComparison.Ordinal);
+            var entries = ConfigEntries(env);
+            if (name == "background")
+            {
+                Assert.Equal("never", env.GetValueOrDefault("GCM_INTERACTIVE"));
+                Assert.Equal("ssh:https:git", env.GetValueOrDefault("GIT_ALLOW_PROTOCOL"));
+                Assert.Contains("-o ConnectTimeout=15", env["GIT_SSH_COMMAND"], StringComparison.Ordinal);
+                // The reset, the user's helpers in their order, then never interactive.
+                Assert.Equal(["credential.helper=", "credential.helper=manager", "credential.interactive=never"], entries[^3..]);
+                Assert.Contains($"core.hooksPath={GitInvocation.NoHooksPath}", entries);
+            }
+            else
+            {
+                Assert.Equal("https", env.GetValueOrDefault("GIT_ALLOW_PROTOCOL"));
+                Assert.Contains($"core.hooksPath={(name == "push" ? hooks : GitInvocation.NoHooksPath)}", entries);
+            }
+        }
+
+        string[] networkOnly = ["GIT_ASKPASS", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "GIT_PROXY_COMMAND", "GCM_INTERACTIVE"];
+        var read = GitInvocation.Environment(TokenProfile, @base, GitInvocation.Access.Read([]), Credentials);
+        var write = GitInvocation.Environment(TokenProfile, @base, GitInvocation.Access.Write, Credentials);
+        foreach (var (name, env) in new[] { ("read", read), ("write", write) })
+        {
+            Assert.False(HasCredentialVariable(env), name);
+            Assert.DoesNotContain(networkOnly, env.ContainsKey);
+            Assert.DoesNotContain("credential.interactive=never", ConfigEntries(env));
+        }
+
+        Assert.Equal("", read.GetValueOrDefault("GIT_ALLOW_PROTOCOL"));
+        Assert.False(write.ContainsKey("GIT_ALLOW_PROTOCOL"));
+    }
+
+    // Git credential fill gives the token for the profile's host only, runs no other helper, and the token is in no
+    // argument.
+    [Fact]
+    public async Task CredentialFillIsScopedToTheHost()
+    {
+        using var sandbox = await Sandbox.CreateAsync();
+        var (@base, userMarker, _) = BaseWithUserHelper(sandbox);
+        var trace = Path.Combine(sandbox.Root, "trace.txt");
+        var env = GitInvocation.Environment(TokenProfile, @base, NetworkFetch, Credentials);
+        // GIT_TRACE logs the argv of every command git runs, the helper's shell included.
+        env["GIT_TRACE"] = trace;
+        string[] fill = ["credential", "fill"];
+
+        var mine = await sandbox.Runner.RunAsync(
+            fill, sandbox.Root, env, Encoding.UTF8.GetBytes($"protocol=https\nhost={TokenHost}\n\n"),
+            TimeSpan.FromSeconds(30), ct: Token);
+        var user = mine.Text.Contains("username=x-access-token\n", StringComparison.Ordinal);
+        var filled = mine.Text.Contains($"password={FakeToken}\n", StringComparison.Ordinal);
+        Assert.True(user, "git credential fill did not give the username");
+        Assert.True(filled, "git credential fill did not give the token");
+        Assert.False(File.Exists(userMarker), "the user's helper ran for the profile's host");
+        var traced = await File.ReadAllTextAsync(trace, Token);
+        Assert.True(traced.Contains("run_command", StringComparison.Ordinal), "positive control: the trace lists the helper's command");
+        var traceHasToken = traced.Contains(FakeToken, StringComparison.Ordinal);
+        Assert.False(traceHasToken, "the token is in an argument");
+
+        var other = await sandbox.Runner.RunAsync(
+            fill, sandbox.Root, env, "protocol=https\nhost=other.histq.invalid\n\n"u8.ToArray(),
+            TimeSpan.FromSeconds(30), Sandbox.AnyExit, ct: Token);
+        var otherHasToken = other.Text.Contains(FakeToken, StringComparison.Ordinal)
+                            || other.StderrTail.Contains(FakeToken, StringComparison.Ordinal);
+        Assert.False(otherHasToken, "another host got the token");
+        // A token-carrying command resets every helper: the user's own would run with HISTQ_GIT_TOKEN_0 in its
+        // environment (another host is only reached after a redirect; the gate let no other URL through).
+        Assert.False(other.Text.Contains("password=", StringComparison.Ordinal), "a helper answered for another host");
+        Assert.False(File.Exists(userMarker), "the user's helper ran");
+    }
+
+    // A GitLab credential's helper answers the username it was given (oauth2) with its token.
+    [Fact]
+    public async Task GitLabCredentialAnswersOAuth2()
+    {
+        using var sandbox = await Sandbox.CreateAsync();
+        var credential = new GitCredential(HostingKind.GitLab, TokenHost, "oauth2", FakeToken);
+        var env = GitInvocation.Environment(TokenProfile, sandbox.Base, NetworkFetch, [credential]);
+        Assert.Equal("oauth2", env.GetValueOrDefault("HISTQ_GIT_USER_0"));
+        var fill = await sandbox.Runner.RunAsync(
+            ["credential", "fill"], sandbox.Root, env, Encoding.UTF8.GetBytes($"protocol=https\nhost={TokenHost}\n\n"),
+            TimeSpan.FromSeconds(30), ct: Token);
+        var answered = fill.Text == $"protocol=https\nhost={TokenHost}\nusername=oauth2\npassword={FakeToken}\n";
+        Assert.True(answered, "the helper did not answer username=oauth2 with the token");
+    }
+
+    // A host that could widen or bend the config key, or a token that could break the helper, adds nothing. A null
+    // host or token stands for the good one (so the canary is never in a test name).
+    [Theory]
+    [InlineData("*.histq.invalid", null)]
+    [InlineData("histq.invalid/x", null)]
+    [InlineData("user@histq.invalid", null)]
+    [InlineData("histq .invalid", null)]
+    [InlineData("histq.invalid\n", null)]
+    [InlineData(null, "two words")]
+    [InlineData(null, "tok\nhost=evil.invalid")]
+    [InlineData(null, @"tok\nhost=evil.invalid")]
+    [InlineData(null, "")]
+    public void UnsafeHostOrTokenAddsNothing(string? host, string? token)
+    {
+        var credential = new GitCredential(HostingKind.GitHub, host ?? TokenHost, "x-access-token", token ?? FakeToken);
+        var env = GitInvocation.Environment(TokenProfile, new Dictionary<string, string>(), NetworkFetch, [credential]);
+        var carries = HasCredentialVariable(env);
+        var helper = ConfigEntries(env).Any(entry => entry.StartsWith("credential.", StringComparison.Ordinal));
+        Assert.False(carries);
+        Assert.False(helper);
+    }
+
+    // A credential's ToString, its interpolation and a decision that holds it never show its token.
+    [Fact]
+    public void CredentialDescriptionRedactsToken()
+    {
+        var decision = new GitInvocation.TokenDecision.Attach(Credentials);
+        string[] texts = [Credential.ToString(), $"{Credential}", string.Join(", ", Credentials), decision.ToString()];
+        var leaked = texts.Any(text => text.Contains(FakeToken, StringComparison.Ordinal));
+        Assert.False(leaked, "a description shows the token");
+        Assert.False(Credential.ToString().Contains(FakeToken, StringComparison.Ordinal), "ToString shows the token");
+        // Positive control: the credential's own descriptions show it (a record list prints only its type name).
+        Assert.True(texts[..3].All(text => text.Contains(TokenHost, StringComparison.Ordinal)), "the host is not shown");
+    }
+
+    // The background fetch adds the token helper after its reset and the user's replayed helpers.
+    [Fact]
+    public async Task BackgroundFetchCarriesTokenHelperLast()
+    {
+        using var sandbox = await Sandbox.CreateAsync();
+        var (@base, _, userHelper) = BaseWithUserHelper(sandbox);
+        var repo = await sandbox.MakeRepoAsync("repo");
+        await sandbox.GitAsync(["remote", "add", "origin", $"https://{TokenHost}/octo/repo.git"], repo);
+        // As the background fetch lists them and gives them to a remote the gate let through.
+        var helpers = await GitInvocation.CredentialHelpersAsync(
+            sandbox.Runner, repo, GitInvocation.Environment(null, @base, GitInvocation.Access.Read([])), Token);
+        var access = GitInvocation.Access.BackgroundFetch(helpers);
+        var fetchOrigin = new GitInvocation.NetworkTarget.Fetch(["origin"]);
+        var decision = await GitInvocation.NetworkTokenAsync(fetchOrigin, Credentials, @base, sandbox.Runner, repo, Token);
+        Assert.Equal(new GitInvocation.TokenDecision.Attach(Credentials), decision);
+
+        var env = GitInvocation.Environment(TokenProfile, @base, access, Credentials);
+        var entries = ConfigEntries(env);
+        var reset = entries.LastIndexOf("credential.helper=");
+        var replayed = entries.LastIndexOf($"credential.helper={userHelper}");
+        Assert.True(reset >= 0 && replayed >= 0 && reset < replayed, "the user's helper is not replayed after the reset");
+        Assert.Equal([$"{TokenHelperKey}=", $"{TokenHelperKey}={GitInvocation.TokenHelper(0)}"], entries[^2..]);
+        var carries = env.GetValueOrDefault("HISTQ_GIT_TOKEN_0") == FakeToken;
+        Assert.True(carries, "the background fetch does not carry the token");
+        Assert.Equal("https", env.GetValueOrDefault("GIT_ALLOW_PROTOCOL"));
+        var filled = await sandbox.Runner.RunAsync(
+            ["credential", "fill"], repo, env, Encoding.UTF8.GetBytes($"protocol=https\nhost={TokenHost}\n\n"),
+            TimeSpan.FromSeconds(30), ct: Token);
+        var gaveToken = filled.Text.Contains($"password={FakeToken}\n", StringComparison.Ordinal);
+        Assert.True(gaveToken, "git credential fill did not give the token");
+
+        var withoutToken = GitInvocation.Environment(TokenProfile, @base, access);
+        Assert.False(HasCredentialVariable(withoutToken));
+        Assert.DoesNotContain(ConfigEntries(withoutToken), entry => entry.StartsWith(TokenHelperKey, StringComparison.Ordinal));
+        Assert.Equal("ssh:https:git", withoutToken.GetValueOrDefault("GIT_ALLOW_PROTOCOL"));
+
+        // Each remote is gated on its own: origin keeps its token beside a remote on another host, which gets none.
+        await sandbox.GitAsync(["remote", "add", "other", "https://other.histq.invalid/octo/repo.git"], repo);
+        var originDecision = await GitInvocation.NetworkTokenAsync(fetchOrigin, Credentials, @base, sandbox.Runner, repo, Token);
+        var otherDecision = await GitInvocation.NetworkTokenAsync(
+            new GitInvocation.NetworkTarget.Fetch(["other"]), Credentials, @base, sandbox.Runner, repo, Token);
+        Assert.Equal(new GitInvocation.TokenDecision.Attach(Credentials), originDecision);
+        Assert.Equal(new GitInvocation.TokenDecision.OtherUrl(), otherDecision);
+    }
 
     // Harness.
 
@@ -858,4 +1219,51 @@ internal sealed class Sandbox : IDisposable
     /// <summary>Changes the file's mtime but not its content, so git must re-read it to know it is unchanged.</summary>
     public static void MakeStatDirty(string file) =>
         File.SetLastWriteTimeUtc(file, DateTimeOffset.FromUnixTimeSeconds(1_000_000_000).UtcDateTime);
+}
+
+/// <summary>The tests that change <see cref="GitInvocation.AskPassOverride"/>, a process-wide value: never in parallel with any other.</summary>
+[CollectionDefinition(AskPassOverrideTests.Collection, DisableParallelization = true)]
+public sealed class AskPassOverrideCollection;
+
+/// <summary>A network environment fails closed when its askpass program is missing; reads and writes never need one.</summary>
+[Collection(Collection)]
+public sealed class AskPassOverrideTests
+{
+    public const string Collection = "AskPass override";
+
+    // A network access whose askpass program is missing throws AskPassMissingError instead of building an environment
+    // in which git could prompt.
+    [Fact]
+    public void MissingAskPassFailsClosed()
+    {
+        var saved = GitInvocation.AskPassOverride;
+        var missing = Path.Combine(Path.GetTempPath(), $"HistqNoAskPass-{Guid.NewGuid():N}", "histq-askpass.exe");
+        var @base = new Dictionary<string, string> { ["PATH"] = "/usr/bin:/bin", ["HOME"] = "/tmp" };
+        try
+        {
+            GitInvocation.AskPassOverride = missing;
+            GitInvocation.Access[] network =
+            [
+                GitInvocation.Access.Network(new GitInvocation.NetworkKind.Fetch()),
+                GitInvocation.Access.Network(new GitInvocation.NetworkKind.Push(Path.GetTempPath())),
+                GitInvocation.Access.BackgroundFetch([]),
+            ];
+            foreach (var access in network)
+            {
+                var error = Assert.Throws<AskPassMissingError>(() => GitInvocation.Environment(
+                    GitInvocationTests.TokenProfile, @base, access, GitInvocationTests.Credentials));
+                Assert.Equal(missing, error.Path);
+            }
+
+            foreach (var access in new[] { GitInvocation.Access.Write, GitInvocation.Access.Read([]) })
+            {
+                var env = GitInvocation.Environment(GitInvocationTests.TokenProfile, @base, access);
+                Assert.False(env.ContainsKey("GIT_ASKPASS"));
+            }
+        }
+        finally
+        {
+            GitInvocation.AskPassOverride = saved;
+        }
+    }
 }

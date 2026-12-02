@@ -19,6 +19,8 @@
         <SolidColorBrush x:Key="SidebarClearBrush" Color="Transparent" />
         <!-- A worktree's pencil (uncommitted changes): the orange of lane 1, as on the Mac. -->
         <SolidColorBrush x:Key="SidebarChangesBrush" Color="{StaticResource Lane1Color}" />
+        <!-- A tag a remote has at another commit: the Mac's orange triangle. -->
+        <SolidColorBrush x:Key="SidebarMismatchBrush" Color="{StaticResource Lane1Color}" />
 
         <!-- The rows: a neutral capsule when selected, a hover capsule otherwise (SidebarItemStyle on the Mac). -->
         <StaticResource x:Key="ListViewItemBackgroundPointerOver" ResourceKey="HoverFillBrush" />
@@ -68,10 +70,13 @@
         </Style>
 
         <!-- Icon slot, name (cut in the middle on the Mac, at the end here), a pin (pinned) and a filter (soloed), a pencil
-             for uncommitted changes, the trailing detail (ahead/behind, branch, stash@{n}), then a hidden ref's eye, which
-             shows it again (disabled for a branch hidden as stale), or while hovered a shown ref's eye, which hides it;
-             both eyes reach into the capsule's padding, so their hover circle meets its edge (a4e2f0f). A folder row has
-             a chevron there instead. -->
+             for uncommitted changes, a hidden ref's eye, which shows it again (disabled for a branch hidden as stale),
+             or while hovered a shown ref's eye, which hides it, then the trailing detail (ahead/behind, branch,
+             stash@{n}): the eye before it, so the one a hover adds never pushes the counts aside (ported from
+             SidebarView.swift at 24127bc). A tag's remote status takes the detail's place (TagStatusMark at 24127bc:
+             a cloud, "Local only", an orange triangle), and a remote-only tag's row has a cloud and a Fetch button
+             there. Last in a row without a detail or a mark, both eyes reach into the capsule's padding, so their
+             hover circle meets its edge (a4e2f0f; SidebarRow.EyeMargin). A folder row has a chevron last. -->
         <DataTemplate x:Key="SidebarRowTemplate" x:DataType="sidebar:SidebarRow">
             <Grid
                 Padding="{x:Bind Indent}"
@@ -128,17 +133,17 @@
                     Glyph="&#xE70F;"
                     Visibility="{x:Bind ChangesVisibility}" />
                 <TextBlock
-                    Grid.Column="5"
+                    Grid.Column="6"
                     VerticalAlignment="Center"
                     FontSize="11"
                     Opacity="0.6"
                     Text="{x:Bind Detail}"
                     TextWrapping="NoWrap" />
                 <Button
-                    Grid.Column="6"
+                    Grid.Column="5"
                     Width="22"
                     Height="22"
-                    Margin="0,0,-10,0"
+                    Margin="{x:Bind EyeMargin}"
                     Padding="0"
                     VerticalAlignment="Center"
                     AutomationProperties.Name="Show Again"
@@ -152,10 +157,10 @@
                     <FontIcon FontSize="11" Glyph="&#xED1A;" />
                 </Button>
                 <Button
-                    Grid.Column="6"
+                    Grid.Column="5"
                     Width="22"
                     Height="22"
-                    Margin="0,0,-10,0"
+                    Margin="{x:Bind EyeMargin}"
                     Padding="0"
                     VerticalAlignment="Center"
                     AutomationProperties.Name="Hide"
@@ -175,6 +180,52 @@
                     Glyph="{x:Bind FolderGlyph, Mode=OneWay}"
                     Opacity="0.72"
                     Visibility="{x:Bind FolderVisibility}" />
+                <StackPanel
+                    Grid.Column="6"
+                    VerticalAlignment="Center"
+                    Orientation="Horizontal"
+                    Spacing="4"
+                    Visibility="{x:Bind MarksVisibility}">
+                    <FontIcon
+                        VerticalAlignment="Center"
+                        AutomationProperties.Name="{x:Bind StatusTooltip}"
+                        FontSize="11"
+                        Glyph="&#xE753;"
+                        Opacity="{x:Bind NameOpacity}"
+                        ToolTipService.ToolTip="{x:Bind StatusTooltip}"
+                        Visibility="{x:Bind CloudVisibility}" />
+                    <TextBlock
+                        VerticalAlignment="Center"
+                        FontSize="11"
+                        Opacity="0.6"
+                        Text="Local only"
+                        TextWrapping="NoWrap"
+                        ToolTipService.ToolTip="{x:Bind StatusTooltip}"
+                        Visibility="{x:Bind LocalOnlyVisibility}" />
+                    <FontIcon
+                        VerticalAlignment="Center"
+                        AutomationProperties.Name="{x:Bind StatusTooltip}"
+                        FontSize="11"
+                        Foreground="{StaticResource SidebarMismatchBrush}"
+                        Glyph="&#xE7BA;"
+                        ToolTipService.ToolTip="{x:Bind StatusTooltip}"
+                        Visibility="{x:Bind MismatchVisibility}" />
+                    <Button
+                        Height="20"
+                        MinWidth="0"
+                        MinHeight="0"
+                        Padding="8,0,8,0"
+                        VerticalAlignment="Center"
+                        AutomationProperties.Name="{x:Bind FetchTooltip}"
+                        Background="{StaticResource HoverFillBrush}"
+                        BorderThickness="0"
+                        Click="OnTagFetchClick"
+                        CornerRadius="10"
+                        ToolTipService.ToolTip="{x:Bind FetchTooltip}"
+                        Visibility="{x:Bind FetchVisibility}">
+                        <TextBlock FontSize="11" Text="Fetch" />
+                    </Button>
+                </StackPanel>
             </Grid>
         </DataTemplate>
 

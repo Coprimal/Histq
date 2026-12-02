@@ -8,7 +8,10 @@
 // also gets Merge <it> into <current> (Fast-forward if possible, Fast-forward only, Always create a merge commit),
 // Rebase <current> onto <it>, and on a local branch Merge <current> into <it> and Fast-forward <it> to <current>
 // (RepoMenus.integrate, GraphMenus.swift 706-750 at 52c12c9). The other operation items (pull, push, remote deletes,
-// pull requests) come with their milestones. The checkout flow every checkout goes through (CheckoutFlow:
+// pull requests) come with their milestones. A remote branch's menu also fetches its remote (the remote's own menu's
+// "Fetch <remote>", GraphMenus.swift 973-976 at 24127bc); the Tags card's menu (tagsView 950-960) filters it and checks
+// the remotes' tags, and a remote-only tag's (remoteOnlyTag 916-928) fetches it from each remote or copies its name
+// (deleting it on a remote comes with M6). The checkout flow every checkout goes through (CheckoutFlow:
 // RepoMenus.checkout, checkout(_:catchingUpTo:_:), checkoutAskingIfDirty and confirmDetached, GraphMenus.swift
 // 1351-1427 and 1465-1478 at 52c12c9) is here too.
 using Histq.App.Graph;
@@ -91,8 +94,8 @@ internal static class RefMenus
     /// <summary>
     /// A branch's or tag's menu items (<paramref name="kind"/> Local, Remote or Tag; <paramref name="name"/> its short
     /// name, raw): a local branch's "Checkout &lt;name&gt;" (off for the checked-out one), "Rename &lt;name&gt;…" and
-    /// "Delete &lt;name&gt;…" (off for the checked-out one); a remote branch's "Checkout &lt;local name&gt;"; a tag's
-    /// "Delete &lt;name&gt;…"; then its visibility, then Copy › Branch Name or Tag Name.
+    /// "Delete &lt;name&gt;…" (off for the checked-out one); a remote branch's "Checkout &lt;local name&gt;" and
+    /// "Fetch &lt;remote&gt;"; a tag's "Delete &lt;name&gt;…"; then its visibility, then Copy › Branch Name or Tag Name.
     /// </summary>
     public static List<MenuFlyoutItemBase> Ref(
         SidebarRowKind kind, string name, IRepoMenuHost host, TabContextMenu.MenuActions actions)
@@ -126,6 +129,15 @@ internal static class RefMenus
                 items.Add(actions.Item($"Checkout {local}", () => CheckoutFlow.Start(host, "refs/remotes/" + name)));
                 if (current is not null)
                     items.AddRange(Integrate(name, "refs/remotes/" + name, current, twoWay: false, host, actions));
+                // Its remote as the refs read it (a remote's name may hold a slash: never split from the branch's).
+                if (remote is not null)
+                {
+                    string fetched = remote.Remote;
+                    items.Add(new MenuFlyoutSeparator());
+                    items.Add(actions.Item($"Fetch {DisplayText.Sanitize(fetched)}",
+                        () => _ = host.Session.FetchRemoteAsync(fetched)));
+                }
+
                 items.AddRange(Visibility("refs/remotes/" + name, true, true, host, actions));
                 items.Add(Copy(host, actions, ("Branch Name", name)));
                 break;
@@ -299,9 +311,8 @@ internal static class RefMenus
     {
         try
         {
-            string shown = DisplayText.Sanitize(name);
             if (host.XamlRoot is not { } root
-                || !await ConfirmDialog.AskAsync(root, $"Delete branch {shown}?",
+                || !await ConfirmDialog.AskAsync(root, new DialogText("Delete branch ").Code(name).Text("?"),
                     "The local branch is deleted; git refuses if it has commits no other branch has.", "Delete Branch"))
             {
                 return;
@@ -309,7 +320,7 @@ internal static class RefMenus
 
             if (await host.Session.DeleteBranchAsync(name, force: false) != RepoTabSession.DeleteBranchOutcome.NotMerged
                 || host.XamlRoot is not { } again
-                || !await ConfirmDialog.AskAsync(again, $"Delete branch {shown} anyway?",
+                || !await ConfirmDialog.AskAsync(again, new DialogText("Delete branch ").Code(name).Text(" anyway?"),
                     "Its commits that no other branch has will be lost.", "Delete Anyway"))
             {
                 return;
@@ -329,7 +340,7 @@ internal static class RefMenus
         try
         {
             if (host.XamlRoot is not { } root
-                || !await ConfirmDialog.AskAsync(root, $"Delete tag {DisplayText.Sanitize(name)}?",
+                || !await ConfirmDialog.AskAsync(root, new DialogText("Delete tag ").Code(name).Text("?"),
                     "The local tag is deleted; remotes keep theirs.", "Delete Tag"))
             {
                 return;
@@ -356,6 +367,46 @@ internal static class RefMenus
             actions.Item("Show All Branches", host.ShowAll,
                 enabled: host.ViewKnown && (visibility.Hidden.Count > 0 || visibility.Solo.Count > 0)),
         ];
+    }
+
+    /// <summary>
+    /// The Tags card's menu (tagsView at 24127bc): All Tags, Local Only or Remote Only (the checked one lists;
+    /// <paramref name="setFilter"/> applies a pick), then Check Remote Tags (off while it runs).
+    /// </summary>
+    public static List<MenuFlyoutItemBase> TagsView(
+        RepoTabSession session, Action<TagsFilter> setFilter, TabContextMenu.MenuActions actions)
+    {
+        TagsFilter filter = session.TagsFilter;
+        bool checking = session.CheckingRemoteTags;
+        return
+        [
+            actions.Toggle("All Tags", filter == TagsFilter.All, () => setFilter(TagsFilter.All)),
+            actions.Toggle("Local Only", filter == TagsFilter.LocalOnly, () => setFilter(TagsFilter.LocalOnly)),
+            actions.Toggle("Remote Only", filter == TagsFilter.RemoteOnly, () => setFilter(TagsFilter.RemoteOnly)),
+            new MenuFlyoutSeparator(),
+            actions.Item(checking ? "Checking Remote Tags…" : "Check Remote Tags",
+                () => _ = session.CheckRemoteTagsAsync(), enabled: !checking),
+        ];
+    }
+
+    /// <summary>
+    /// The menu of a tag only <paramref name="remotes"/> have (remoteOnlyTag at 24127bc; <paramref name="name"/> and the
+    /// remotes raw): "Fetch from &lt;remote&gt;" for each, then Copy › Tag Name. Its Delete from each remote comes with
+    /// M6.
+    /// </summary>
+    public static List<MenuFlyoutItemBase> RemoteOnlyTag(
+        string name, IReadOnlyList<string> remotes, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        var items = new List<MenuFlyoutItemBase>();
+        foreach (string remote in remotes)
+        {
+            items.Add(actions.Item($"Fetch from {DisplayText.Sanitize(remote)}",
+                () => _ = host.Session.FetchTagAsync(remote, name)));
+        }
+
+        items.Add(new MenuFlyoutSeparator());
+        items.Add(Copy(host, actions, ("Tag Name", name)));
+        return items;
     }
 
     /// <summary>A Copy submenu of <paramref name="copies"/> (title, raw text).</summary>
@@ -644,8 +695,8 @@ internal static class CheckoutFlow
             message = $"\"{DisplayText.Sanitize(subject)}\"\n\n" + message;
         if (root is null
             || !await ConfirmDialog.AskAsync(root,
-                $"Check out {(tag is null ? "commit" : "tag")} {DisplayText.Sanitize(label)} as a detached HEAD?", message,
-                "Checkout"))
+                new DialogText($"Check out {(tag is null ? "commit" : "tag")} ").Code(label).Text(" as a detached HEAD?"),
+                message, "Checkout"))
         {
             return;
         }

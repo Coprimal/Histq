@@ -1,10 +1,23 @@
 // Shared test support: temp folders, the hermetic base environment every test git call must use (so the user's
 // global config (signing, hooks, pull settings) and the system config never affect Core tests), and the fixture repos
 // of `scripts/make-fixtures.sh`, built once per test run and copied for each test.
+using System.Runtime.CompilerServices;
+
 namespace Histq.Core.Tests;
 
 internal static class Fixtures
 {
+    /// <summary>Points the network environments' askpass at <c>HISTQ_ASKPASS_EXE</c> when it is set, once for the whole test run.</summary>
+    [ModuleInitializer]
+    internal static void UseAskPassFromEnvironment()
+    {
+        // Windows CI builds histq-askpass.exe and exports its path; off Windows the default /usr/bin/false is used.
+        if (Environment.GetEnvironmentVariable("HISTQ_ASKPASS_EXE") is { Length: > 0 } askPass)
+        {
+            GitInvocation.AskPassOverride = askPass;
+        }
+    }
+
     /// <summary>The null device: <c>NUL</c> on Windows, else <c>/dev/null</c>.</summary>
     public static string NullDevice => OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
 
@@ -90,7 +103,8 @@ internal static class Fixtures
         }
 
         environment["USERPROFILE"] = home;
-        foreach (var name in new[] { "SystemRoot", "ComSpec", "TEMP", "TMP", "PATH" })
+        // ProgramData: Windows OpenSSH reads %ProgramData%\ssh; without it ssh-keygen and ssh exit 255 silently.
+        foreach (var name in new[] { "SystemRoot", "ComSpec", "TEMP", "TMP", "ProgramData", "PATH" })
         {
             var value = Environment.GetEnvironmentVariable(name);
             if (!string.IsNullOrEmpty(value))

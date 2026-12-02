@@ -1,6 +1,7 @@
 // Runs git as a child process: an argument list (never a shell), stdout and stderr drained concurrently as raw bytes,
 // a bounded stderr tail, cancellation that kills the whole process tree (Windows has no SIGINT for a child), optional
-// timeouts for reads and a serialized lane for writes (no timeout, never killed: see MutateAsync).
+// timeouts for reads and a serialized lane for writes (no timeout, never killed: see MutateAsync), but for the network
+// commands run inside it (fetch and its kin), which carry the network timeout.
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
@@ -134,8 +135,11 @@ public sealed class GitError : Exception, IEquatable<GitError>
             return Conflict(exit, stderrTail);
         }
 
+        // "unable to get password from user": no helper answered under `credential.interactive=never` (background
+        // fetch, user decision 2026-12-01).
         if (Has(["permission denied (publickey", "authentication failed", "could not read username",
-                "could not read password", "terminal prompts disabled", "invalid username or password"], err))
+                "could not read password", "terminal prompts disabled", "invalid username or password",
+                "unable to get password from user"], err))
         {
             return Auth(exit, stderrTail);
         }
@@ -287,7 +291,9 @@ public sealed class GitRunner
     /// halfway can leave the index or a ref half written; so a body runs its commands without a timeout and without
     /// <paramref name="ct"/>, which cancels only a write still waiting in the lane. A write that finds another git's
     /// <c>index.lock</c> fails with <see cref="GitErrorKind.IndexLock"/>, which is reported to the user; Histq never
-    /// deletes <c>index.lock</c> (its owner may still be writing).
+    /// deletes <c>index.lock</c> (its owner may still be writing). The one exception: a network command inside the lane
+    /// (a fetch, <see cref="GitOperations.NetworkExecAsync"/>, or a background fetch) carries the network timeout and
+    /// is stopped after it, since a dead host would otherwise hold the lane forever.
     /// </remarks>
     public async Task<T> MutateAsync<T>(Func<CancellationToken, Task<T>> body, CancellationToken ct = default)
     {

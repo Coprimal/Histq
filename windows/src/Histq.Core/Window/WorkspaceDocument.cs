@@ -1,8 +1,8 @@
 // An open workspace file (`*.histqws`): everything capture needs to write the file back as it was read: the stored path
 // strings, the repos and profiles in file order, the repos that did not resolve, the graph views and the embedded
 // profiles. The file is read and resolved off the UI thread (Open is synchronous; the app runs it on a worker). Ported
-// from Workspace.swift at 6fa6d40; the profile baseline (it needs the profile library) and the pre-close snapshot stay
-// in the app.
+// from Workspace.swift at 6fa6d40, with the profile baseline of 24127bc (adoptBaseline; the library's profiles are
+// passed in by the app); the pre-close snapshot stays in the app.
 namespace Histq.Core;
 
 /// <summary>One open workspace. Its windows point to it; capture builds its <see cref="WorkspaceFile"/> from them and
@@ -25,7 +25,8 @@ public sealed class WorkspaceDocument
         IEnumerable<KeyValuePair<string, WorkspaceFile.Original>> originals, IEnumerable<string> repoOrder,
         IEnumerable<Guid> profileOrder, IEnumerable<Guid> windowOrder,
         IEnumerable<KeyValuePair<string, WorkspaceFile.Repo>> repos, IEnumerable<string> missing,
-        IEnumerable<KeyValuePair<string, RepoViewState>> views)
+        IEnumerable<KeyValuePair<string, RepoViewState>> views,
+        IEnumerable<KeyValuePair<Guid, Profile>>? baseline = null)
     {
         var comparer = PathFlavor.Host.KeyComparer;
         FilePath = filePath;
@@ -40,6 +41,7 @@ public sealed class WorkspaceDocument
         Repos = new(repos, comparer);
         Missing = new(missing, comparer);
         Views = new(views, comparer);
+        ProfileBaseline = new(baseline ?? []);
     }
 
     /// <summary>A workspace as <see cref="Open"/> read it: the document, the file in absolute paths (each window with
@@ -76,6 +78,11 @@ public sealed class WorkspaceDocument
 
     /// <summary>The profiles embedded in the file, as read.</summary>
     public List<Profile> Profiles { get; }
+
+    /// <summary>The library's definition of each embedded profile as it was when the workspace opened (or when it was
+    /// imported from the file): a library profile that differs from it was edited in Settings since, so
+    /// <see cref="Build"/> writes the library's. An embedded id with no baseline is written as embedded.</summary>
+    public Dictionary<Guid, Profile> ProfileBaseline { get; }
 
     /// <summary>The stored <c>path</c> / <c>home</c> strings by absolute path (<see cref="WorkspaceFile.Resolved.Originals"/>).</summary>
     public Dictionary<string, WorkspaceFile.Original> Originals { get; private set; }
@@ -194,6 +201,20 @@ public sealed class WorkspaceDocument
         }
     }
 
+    /// <summary>Each of <paramref name="profiles"/> that the file embeds becomes the baseline of its id: the library's
+    /// profiles once it is read after the open, and the profiles just imported from this file, so a later edit in
+    /// Settings is written to it.</summary>
+    public void AdoptBaseline(IEnumerable<Profile> profiles)
+    {
+        foreach (var profile in profiles)
+        {
+            if (Profiles.Exists(embedded => embedded.Id == profile.Id))
+            {
+                ProfileBaseline[profile.Id] = profile;
+            }
+        }
+    }
+
     /// <summary>The graph view the workspace has for the repo at <paramref name="repoPath"/>; null when it has none.</summary>
     public RepoViewState? View(string repoPath) =>
         Views.TryGetValue(PathFlavor.Host.Standardized(repoPath), out var view) ? view : null;
@@ -249,20 +270,24 @@ public sealed class WorkspaceDocument
     /// <summary>A copy of the document's state, for work off the UI thread (Save As builds and rebases on it) while the
     /// UI thread keeps the document.</summary>
     public WorkspaceDocument Copy() =>
-        new(FilePath, Key, IsReadOnly, Profiles, Originals, RepoOrder, ProfileOrder, WindowOrder, Repos, Missing, Views);
+        new(FilePath, Key, IsReadOnly, Profiles, Originals, RepoOrder, ProfileOrder, WindowOrder, Repos, Missing, Views,
+            ProfileBaseline);
 
     /// <summary>
     /// The workspace file as <paramref name="windows"/> have it now (their tabs and manual groups), saved at
     /// <paramref name="filePath"/> (default <see cref="FilePath"/>) with these stored strings and carried repos (default
     /// the document's): the stored strings of every unchanged path, the graph view of each tab's repo (closed groups'
-    /// and archived tabs' too; a repo with no view gets no entry), and the embedded profiles the tabs use (this build
-    /// has no profile library: an id the file does not embed is not written). Building may read the disk (the file's
+    /// and archived tabs' too; a repo with no view gets no entry), and the profiles the tabs use: an id the file embeds
+    /// is written as embedded unless <paramref name="library"/> has it changed from its baseline (edited in Settings
+    /// since the open: the library's is written); an id it does not embed is written from <paramref name="library"/>
+    /// (a profile picked for a tab), and dropped when the library lacks it too. Building may read the disk (the file's
     /// own links, a real path for another drive).
     /// </summary>
     public WorkspaceFile Build(
         IReadOnlyList<WorkspaceFile.LiveWindow> windows, string? filePath = null,
         IReadOnlyDictionary<string, WorkspaceFile.Original>? originals = null,
-        IReadOnlyDictionary<string, WorkspaceFile.Repo>? carried = null, string? homePath = null)
+        IReadOnlyDictionary<string, WorkspaceFile.Repo>? carried = null, string? homePath = null,
+        IReadOnlyList<Profile>? library = null)
     {
         var flavor = PathFlavor.Host;
         var tabs = windows.SelectMany(window =>
@@ -279,8 +304,28 @@ public sealed class WorkspaceDocument
             }
         }
 
+        var profiles = new List<Profile>();
+        foreach (var id in used)
+        {
+            var defined = library?.FirstOrDefault(profile => profile.Id == id);
+            var embedded = Profiles.Find(profile => profile.Id == id);
+            if (embedded is null)
+            {
+                if (defined is not null)
+                {
+                    profiles.Add(defined);
+                }
+            }
+            else
+            {
+                profiles.Add(defined is not null && ProfileBaseline.TryGetValue(id, out var baseline) && defined != baseline
+                    ? defined
+                    : embedded);
+            }
+        }
+
         return WorkspaceFile.Build(
-            windows, views, Profiles.Where(profile => used.Contains(profile.Id)).ToList(), carried ?? Repos,
+            windows, views, profiles, carried ?? Repos,
             originals ?? Originals, RepoOrder, ProfileOrder, filePath ?? FilePath, homePath ?? HomePath);
     }
 

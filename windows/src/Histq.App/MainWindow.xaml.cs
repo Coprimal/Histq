@@ -4,6 +4,7 @@ using Histq.App.Graph;
 #endif
 using Histq.App.Repo;
 using Histq.App.Shell;
+using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
 using Histq.App.Theme;
 using Histq.Core;
@@ -283,6 +284,40 @@ public sealed partial class MainWindow : Window
 
     /// <summary>Shows a warning toast at the window's bottom right (a refused tab move, a session not saved).</summary>
     internal void ShowToast(string title, string? detail) => Toasts.Show(title, detail);
+
+    /// <summary>
+    /// Shows a fetch's failure toast (<paramref name="title"/>, <paramref name="detail"/>) whose unknown host key can be
+    /// trusted: its "Trust Host…" action opens <see cref="TrustHostDialog"/> over this window (the card stays while
+    /// another dialog is up here) with <paramref name="host"/>, <paramref name="scan"/> and
+    /// <see cref="RepoTabSession.TrustHostKeyAsync"/>; once the host is trusted and the dialog closed,
+    /// <paramref name="retry"/> runs (once). UI thread.
+    /// </summary>
+    internal void ShowHostKeyToast(
+        string title, string detail, Func<CancellationToken, Task<HostKeyTrust.Host?>> host,
+        Func<HostKeyTrust.Host, CancellationToken, Task<HostKeyTrust.Scan>> scan, Func<Task> retry) =>
+        Toasts.Show(title, detail, new ToastAction("Trust Host…", () =>
+        {
+            if (Content?.XamlRoot is not { } root || DialogGate.IsShowing(root))
+                return false;
+            _ = TrustHostAsync(root, host, scan, retry);
+            return true;
+        }));
+
+    /// <summary>The Trust Host dialog, then the retry when the host was trusted. Never throws (logged).</summary>
+    private static async Task TrustHostAsync(
+        XamlRoot root, Func<CancellationToken, Task<HostKeyTrust.Host?>> host,
+        Func<HostKeyTrust.Host, CancellationToken, Task<HostKeyTrust.Scan>> scan, Func<Task> retry)
+    {
+        try
+        {
+            if (await TrustHostDialog.AskAsync(root, host, scan, RepoTabSession.TrustHostKeyAsync))
+                await retry();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("MainWindow.TrustHost", error);
+        }
+    }
 
     /// <summary>Shows a success toast titled <paramref name="title"/> (<c>Undo Commit "Fix login"</c>), no detail.</summary>
     internal void ShowSuccess(string title) => Toasts.ShowSuccess(title);

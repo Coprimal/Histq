@@ -1,6 +1,8 @@
 #if HISTQ_QA
 using System.Diagnostics;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -15,6 +17,7 @@ using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
 using Histq.App.Sidebar;
 using Histq.Core;
+using Histq.Platform.SystemServices;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 
@@ -47,8 +50,21 @@ namespace Histq.App
     /// <item>The repo tab flags <c>-HistqFind</c>, <c>-HistqShowHidden</c>, <c>-HistqScrollProbe</c> (without
     /// <c>-HistqSpikeLog</c>), <c>-HistqRowsProbe</c>, <c>-HistqLoadProbe</c>, <c>-HistqOpenFile</c>,
     /// <c>-HistqDiffScrollProbe</c>, <c>-HistqWatchProbe</c>, <c>-HistqStageFileProbe</c>,
-    /// <c>-HistqStageLineProbe</c>, <c>-HistqToolWalk</c>, <c>-HistqEditorRun</c> and <c>-HistqOpRun</c>: see
-    /// <see cref="QaRepoProbes"/>.</item>
+    /// <c>-HistqStageLineProbe</c>, <c>-HistqToolWalk</c>, <c>-HistqEditorRun</c> and <c>-HistqOpRun</c> (with
+    /// <c>-HistqSshKey &lt;path&gt;</c> for its fetch steps): see <see cref="QaRepoProbes"/>.</item>
+    /// <item><c>-HistqSshProbe &lt;name&gt;</c> and <c>-HistqSshProbeConnect &lt;name&gt;</c> (with
+    /// <c>-HistqSshHost &lt;host&gt;</c>): the SSH key, host key and connect checks, see <see cref="QaSshProbe"/>.</item>
+    /// <item><c>-HistqNetEnvProbe &lt;name&gt;</c>: the network environments (askpass, token helper, background fetch),
+    /// see <see cref="QaNetEnvProbe"/>.</item>
+    /// <item><c>-HistqCredentialProbe &lt;name&gt;</c>: the credential store's write, read, list and delete, see
+    /// <see cref="QaCredentialProbe"/>.</item>
+    /// <item><c>-HistqTrustHost &lt;host&gt;</c>: the Trust Host dialog's scan and trust without clicks (writes the real
+    /// known_hosts), see <see cref="QaTrustHostProbe"/>.</item>
+    /// <item><c>-HistqOpenSettings &lt;pane&gt;</c>: once the launch's windows are restored, the Settings window opens at
+    /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>; unknown: the pane shown last), as Settings… does
+    /// (<see cref="WindowManager.OpenSettings"/>), for the VM checks.</item>
+    /// <item><c>-HistqAutoFetchSeconds &lt;n&gt;</c>: the auto-fetch timer's period in seconds while an offered interval
+    /// is set, and <c>Probes\autofetch.json</c>, see <see cref="QaAutoFetch"/> (read by the tabs, not here).</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -60,6 +76,7 @@ namespace Histq.App
         private const string SaveWorkspaceFlag = "-HistqSaveWorkspace";
         private const string TabPositionName = "-HistqTabPosition";
         private const string OpenFolderName = "-HistqOpen";
+        private const string OpenSettingsFlag = "-HistqOpenSettings";
 
         /// <summary>How long the save waits for the repo key reads and folder checks.</summary>
         private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
@@ -90,11 +107,32 @@ namespace Histq.App
         /// <summary>The repo tab flags (<see cref="QaRepoProbes"/>); null without any.</summary>
         private readonly QaRepoProbes? _repoProbes;
 
+        /// <summary>The SSH probe (<see cref="QaSshProbe"/>); null without its flags.</summary>
+        private readonly QaSshProbe? _sshProbe;
+
+        /// <summary>The network environment probe (<see cref="QaNetEnvProbe"/>); null without its flag.</summary>
+        private readonly QaNetEnvProbe? _netEnvProbe;
+
+        /// <summary>The credential store probe (<see cref="QaCredentialProbe"/>); null without its flag.</summary>
+        private readonly QaCredentialProbe? _credentialProbe;
+
+        /// <summary>The Trust Host probe (<see cref="QaTrustHostProbe"/>); null without its flag.</summary>
+        private readonly QaTrustHostProbe? _trustHostProbe;
+
+        /// <summary>The Settings pane to open at launch; null without the flag.</summary>
+        private readonly string? _openSettings;
+
         private QaFlags(
             string? openWorkspace, string? saveWorkspace, QaTabProbes? tabProbes, QaRowClickProbe? rowProbe,
-            QaRepoProbes? repoProbes)
+            QaRepoProbes? repoProbes, QaSshProbe? sshProbe, QaNetEnvProbe? netEnvProbe,
+            QaCredentialProbe? credentialProbe, QaTrustHostProbe? trustHostProbe, string? openSettings)
         {
+            _trustHostProbe = trustHostProbe;
+            _openSettings = openSettings;
             _repoProbes = repoProbes;
+            _sshProbe = sshProbe;
+            _netEnvProbe = netEnvProbe;
+            _credentialProbe = credentialProbe;
             OpenWorkspace = openWorkspace;
             SaveWorkspace = saveWorkspace;
             _tabProbes = tabProbes;
@@ -123,7 +161,9 @@ namespace Histq.App
             var flags = new LaunchFlags(arguments);
             return new QaFlags(
                 NonEmpty(flags.String(OpenWorkspaceFlag)), NonEmpty(flags.String(SaveWorkspaceFlag)),
-                QaTabProbes.Read(arguments), QaRowClickProbe.Read(arguments), QaRepoProbes.Read(arguments));
+                QaTabProbes.Read(arguments), QaRowClickProbe.Read(arguments), QaRepoProbes.Read(arguments),
+                QaSshProbe.Read(arguments), QaNetEnvProbe.Read(arguments), QaCredentialProbe.Read(arguments),
+                QaTrustHostProbe.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)));
         }
 
         /// <summary>
@@ -138,6 +178,27 @@ namespace Histq.App
             _tabProbes?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _rowProbe?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _repoProbes?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _sshProbe?.Start(paths);
+            _netEnvProbe?.Start(paths);
+            _credentialProbe?.Start(paths);
+            _trustHostProbe?.Start(paths);
+            if (_openSettings is { } pane)
+                _ = OpenSettingsAsync(windows, restored, pane);
+        }
+
+        /// <summary><c>-HistqOpenSettings</c>: Settings at <paramref name="pane"/> once the launch's windows are up. UI
+        /// thread (the await resumes there); never faults.</summary>
+        private static async Task OpenSettingsAsync(WindowManager windows, Task restored, string pane)
+        {
+            try
+            {
+                await restored;
+                windows.OpenSettings(pane);
+            }
+            catch (Exception error)
+            {
+                Trace.WriteLine($"Histq: {OpenSettingsFlag} failed: {error.Message}");
+            }
         }
 
         /// <summary>The workspace flags' run (none: a completed task); it never faults.</summary>
@@ -1972,19 +2033,50 @@ namespace Histq.App
     /// for a tracked file not on disk, "directory" for a gitlink), <c>refs</c> (<c>ref</c>, <c>object</c> and
     /// <c>upstream</c>, none without one, of <c>for-each-ref refs/heads refs/tags refs/stash</c>), <c>stashes</c> (<c>stash list --format=%H</c>, newest
     /// first), <c>operation</c> (Merge, Rebase, Cherry-pick, Revert, Patch Apply; none when none) and
-    /// <c>conflicted</c> (<see cref="RepoState.ReadAsync"/>)). After each write step the run waits until the write and
+    /// <c>conflicted</c> (<see cref="RepoState.ReadAsync"/>)). The fetch steps (the tab has no profile and no fetch
+    /// call yet, so each runs on its own <see cref="GitOperations"/> on the tab's runner and folder, with the write
+    /// environment over the tab's base, no undo journal, no credentials and a 45 s network limit; Core takes the write
+    /// lane): <c>fetch-all [prune]</c> (<see cref="GitOperations.FetchAllAsync"/>), <c>fetch &lt;remote&gt;
+    /// [prune]</c> (<see cref="GitOperations.FetchAsync"/>), <c>fetch-tag &lt;remote&gt; &lt;tag&gt;</c>
+    /// (<see cref="GitOperations.FetchTagAsync"/>), <c>remote-tags &lt;remote&gt;</c>
+    /// (<see cref="GitOperations.RemoteTagsAsync"/>) and <c>bg-fetch [prune]</c>
+    /// (<see cref="GitOperations.BackgroundFetchAllAsync"/>); <c>--prune</c> only with <c>prune</c>, the remote and tag
+    /// names checked by Core. <c>-HistqSshKey &lt;path&gt;</c> (a fully qualified path of an existing private key, never
+    /// read here) makes their profile a QA one whose ssh key is that file (<see cref="ProfileSshKey.KeyFile"/>); without
+    /// it there is no profile (ssh as the user's own). Host keys come from the user's real known_hosts. A fetch step's
+    /// typed failure (<see cref="GitError"/>, <see cref="GitOperationError"/>, <see cref="NetworkTokenWithheld"/>,
+    /// <see cref="RemoteFetchFailure"/>, <see cref="GitInvocation.BackgroundFetchError"/>) makes it "false" with
+    /// <c>errors</c> and the run goes on. After each write step the run waits until the write and
     /// its end's journal read are done, no stash write's refresh is pending, no checkout shows as running and no banner
     /// step runs (<see cref="RepoTabSession.IsWriting"/>, <see cref="RepoTabSession.StashesStale"/>,
     /// <see cref="RepoTabSession.CheckingOut"/>, <see cref="RepoTabSession.RunningOperationStep"/>, checked again on
     /// each WritesChanged, HistoryChanged, OperationStateChanged and Loaded); a stash step reads the newest stash only
     /// then.
-    /// <c>Probes\op-run.json</c>: <c>spec</c>, then <c>steps</c>, each with <c>index</c> (from 0), <c>step</c>,
+    /// <c>Probes\op-run.json</c>: <c>spec</c>, <c>profileId</c> (the tab's profile once it is bound, which the run
+    /// awaits before its first step; left out for none) and <c>profileMissing</c> (a workspace tab whose profile this
+    /// machine lacks), then <c>steps</c>, each with <c>index</c> (from 0), <c>step</c>,
     /// <c>result</c> ("ok", "false" when the call returned false, "error" for the step that failed the run),
     /// <c>ms</c>, <c>message</c> (an undo's or redo's tooltip, "no stash"), <c>stash</c> (the stash a stash-apply,
     /// -pop or -drop took), <c>toast</c> (the failure or warning toast's title and detail: a conflicting pop's names
     /// the stash and says it is kept) and <c>success</c> (the success toast's title); a <c>state</c> step with
-    /// <c>after</c> (the last write step before it; none before the first) and <c>state</c>. <c>ok</c> is true when
-    /// every step's result is "ok". <c>qa-data.sh check-oprun</c> checks each op's undo and redo from it. Every write and
+    /// <c>after</c> (the last write step before it; none before the first) and <c>state</c>; a fetch step with
+    /// <c>refsBefore</c> and <c>refsAfter</c> (<c>ref</c> and <c>object</c> of <c>for-each-ref refs/remotes
+    /// refs/tags</c>), <c>tags</c> (remote-tags and bg-fetch, a RemoteFetchFailure's too: <c>remote</c> and its
+    /// <c>tags</c>, each <c>name</c> and peeled <c>object</c>, sorted; none and <c>message</c> "pushes elsewhere" when
+    /// remote-tags returns null) and <c>errors</c> (each <c>type</c>, <c>kind</c> (a GitError's or
+    /// GitOperationError's kind, a withheld token's reason), <c>gitKind</c> (a withheld token's git error kind),
+    /// <c>remote</c> and <c>cause</c> (one entry per failed remote of a RemoteFetchFailure, its error's type),
+    /// <c>keyChanged</c> (true for a HostKey GitError ssh reported as a changed key) and the sanitized <c>message</c>,
+    /// URL credentials removed); a failed fetch step also records what the app's failure toast would show for the same
+    /// exception (these steps bypass the session's runner, so no WriteFailed or HostKeyUntrusted fires and
+    /// <c>toast</c> stays empty): <c>failureKinds</c> (each error's kind once, in order, <c>HostKeyChanged</c> for a
+    /// changed key), <c>hint</c> (the toast's hint line, <see cref="RepoTabSession.QaFailureHint"/>: sanitized, capped;
+    /// none when there is none, and never for bg-fetch, which the app only logs), <c>trustOffered</c> (whether the toast
+    /// would offer Trust Host…: <see cref="RepoTabSession.IsUnknownHostKey"/> for fetch-all, fetch and fetch-tag, whose
+    /// session calls carry a retry; false for remote-tags, bg-fetch and a changed key) and <c>trustHost</c> (the host ssh
+    /// named, <c>name</c> or <c>[name]:port</c>, when offered). <c>ok</c> is true when
+    /// every step's result is "ok". <c>qa-data.sh check-oprun</c> checks each op's undo and redo from it,
+    /// <c>check-hints</c> the fetch steps' failure kinds, hints and trust offers. Every write and
     /// wait is bounded (2 minutes); a timeout fails the run with the steps done so far.</item>
     /// </list>
     /// The probes run in that order (load, rows, scroll, open file, diff scroll, watch, stage file, stage line, tool
@@ -2014,6 +2106,7 @@ namespace Histq.App
         private const string ToolWalkFlag = "-HistqToolWalk";
         private const string EditorRunFlag = "-HistqEditorRun";
         private const string OpRunFlag = "-HistqOpRun";
+        private const string SshKeyFlag = "-HistqSshKey";
         private const string OpCommitMessage = "QA commit";
         private const string OpAmendMessage = "QA amend";
         private const string OpEditMessage = "QA edited message";
@@ -2025,6 +2118,10 @@ namespace Histq.App
         private static readonly TimeSpan LoadLimit = TimeSpan.FromMinutes(5);
         private static readonly TimeSpan WatchLimit = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan StepLimit = TimeSpan.FromMinutes(2);
+
+        /// <summary>The network limit of an op-run fetch step: with its two ref reads it stays within
+        /// <see cref="StepLimit"/>, so git is stopped before the run gives up.</summary>
+        private static readonly TimeSpan NetLimit = TimeSpan.FromSeconds(45);
         private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(15);
 
         private readonly string? _find;
@@ -2061,6 +2158,9 @@ namespace Histq.App
 
         /// <summary><c>-HistqOpRun</c>'s steps; null without it.</summary>
         private string? _opRun;
+
+        /// <summary><c>-HistqSshKey</c>'s key path (the op-run fetch steps' QA profile); null without it.</summary>
+        private string? _sshKey;
 
         /// <summary>An unknown <c>-HistqScrollPacing</c>: the scroll probe fails with it (exit 1).</summary>
         private string? _pacingError;
@@ -2114,6 +2214,7 @@ namespace Histq.App
                 _toolWalk = QaFlags.NonEmpty(flags.String(ToolWalkFlag)),
                 _editorRun = QaFlags.NonEmpty(flags.String(EditorRunFlag)),
                 _opRun = QaFlags.NonEmpty(flags.String(OpRunFlag)),
+                _sshKey = QaFlags.NonEmpty(flags.String(SshKeyFlag)),
             };
             return find is null && !probes._showHidden && !probes.Exits && probes._openFile is null
                 && probes._authorFilter is null && probes._focusLine is null
@@ -3441,8 +3542,12 @@ namespace Histq.App
             "commit", "amend", "edit-message", "stage", "unstage", "discard", "stash-save", "stash-apply", "stash-pop",
             "stash-drop", "checkout", "branch-create", "branch-rename", "branch-delete", "tag-create", "tag-delete",
             "reset", "merge", "ff", "rebase", "pick", "revert", "continue", "abort", "skip", "resolve", "undo", "redo",
-            "state",
+            "state", "fetch-all", "fetch", "fetch-tag", "remote-tags", "bg-fetch",
         ];
+
+        /// <summary>The <c>-HistqOpRun</c> steps that run on their own <see cref="GitOperations"/>
+        /// (<see cref="RunFetchStepAsync"/>).</summary>
+        private static readonly string[] FetchKinds = ["fetch-all", "fetch", "fetch-tag", "remote-tags", "bg-fetch"];
 
         /// <summary>One <c>-HistqOpRun</c> step: its text, its kind, the path of a stage, unstage or discard (the rest of
         /// the step) and the rest split at spaces (the arguments of a checkout, branch, tag or reset step).</summary>
@@ -3506,6 +3611,10 @@ namespace Histq.App
             "rebase" => args.Length == 1 || (args.Length == 2 && args[1] == "stash"),
             "pick" or "revert" => args.Length == 1 || (args.Length == 2 && OpMainline(args[1]) is not null),
             "resolve" => args.Length == 2 && args[1] is "ours" or "theirs",
+            "fetch-all" or "bg-fetch" => args.Length == 0 || (args.Length == 1 && args[0] == "prune"),
+            "fetch" => args.Length == 1 || (args.Length == 2 && args[1] == "prune"),
+            "fetch-tag" => args.Length == 2,
+            "remote-tags" => args.Length == 1,
             _ => args.Length == 0,
         };
 
@@ -3545,7 +3654,19 @@ namespace Histq.App
                 if (session.QaGit is not ({ } runner, { } environment))
                     throw new InvalidOperationException("the session has no git runner");
                 string root = session.WorktreeRoot;
+                Profile? profile = steps.Any(step => FetchKinds.Contains(step.Kind, StringComparer.Ordinal))
+                    ? FetchProfile(_sshKey)
+                    : null;
                 await QaTabProbes.FramesAsync(QuietFrames);
+                // The tab's profile bound first (out of the write lane), so the steps write with it.
+                if (await Task.WhenAny(session.ProfileResolved, Task.Delay(StepLimit)) != session.ProfileResolved)
+                {
+                    throw new TimeoutException(
+                        $"{OpRunFlag}: the tab's profile was not bound {StepLimit.TotalMinutes} minutes after the start");
+                }
+
+                result.ProfileId = session.ProfileId;
+                result.ProfileMissing = session.MissingProfileName is not null;
                 await OpIdleAsync(session, "the start");
                 string? after = null;
                 for (int index = 0; index < steps.Count; index++)
@@ -3559,6 +3680,19 @@ namespace Histq.App
                         current.After = after;
                         current.State = await Task.Run(() => ReadOpStateAsync(runner, environment, root));
                         current.Result = "ok";
+                    }
+                    else if (FetchKinds.Contains(step.Kind, StringComparer.Ordinal))
+                    {
+                        OpStep record = current;
+                        Task<bool> fetch = Task.Run(() => RunFetchStepAsync(step, record, runner, environment, root, profile));
+                        if (await Task.WhenAny(fetch, Task.Delay(StepLimit)) != fetch)
+                        {
+                            throw new TimeoutException(
+                                $"{OpRunFlag}: '{step.Text}' did not end within {StepLimit.TotalMinutes} minutes");
+                        }
+
+                        current.Result = await fetch ? "ok" : "false";
+                        after = step.Text;
                     }
                     else
                     {
@@ -3613,8 +3747,9 @@ namespace Histq.App
                         + "branch-rename <old> <new>, branch-delete <name> [force], tag-create <name> [<at> [message…]], "
                         + "tag-delete <name>, reset <soft|mixed|hard> <rev>, merge <rev> [ff|ff-only|no-ff], "
                         + "ff <branch> <source>, rebase <upstream> [stash], pick <rev> [<mainline>], "
-                        + "revert <rev> [<mainline>], continue, abort, skip, resolve <path> <ours|theirs>, undo, redo "
-                        + "or state");
+                        + "revert <rev> [<mainline>], continue, abort, skip, resolve <path> <ours|theirs>, undo, redo, "
+                        + "state, fetch-all [prune], fetch <remote> [prune], fetch-tag <remote> <tag>, "
+                        + "remote-tags <remote> or bg-fetch [prune]");
                 }
 
                 steps.Add(new OpStepSpec(text, kind, path, args));
@@ -4136,6 +4271,185 @@ namespace Histq.App
                 return state;
             });
 
+        /// <summary>The op-run fetch steps' profile: with <c>-HistqSshKey</c> a QA profile whose ssh key is that file
+        /// (fully qualified and existing, else the run fails; the key is never read here), else none.</summary>
+        private static Profile? FetchProfile(string? key)
+        {
+            if (key is null)
+                return null;
+            if (!Path.IsPathFullyQualified(key) || !File.Exists(key))
+                throw new ArgumentException($"{SshKeyFlag} must be the full path of an existing key file");
+            return new Profile(
+                "QA", "#3B82F6", new ProfileIdentity("Histq QA", "qa@histq.invalid"), ssh: new ProfileSshKey.KeyFile(key));
+        }
+
+        /// <summary>
+        /// A fetch step (<see cref="FetchKinds"/>) on its own <see cref="GitOperations"/>: the tab's runner and folder,
+        /// <paramref name="profile"/>'s write environment over <paramref name="base"/>, no journal, no credentials,
+        /// <see cref="NetLimit"/>. Records the remote and tag refs before and after, the tags returned and each typed
+        /// failure (then false); any other exception fails the run. Off the UI thread.
+        /// </summary>
+        private static async Task<bool> RunFetchStepAsync(
+            OpStepSpec step, OpStep record, GitRunner runner, IReadOnlyDictionary<string, string> @base, string root,
+            Profile? profile)
+        {
+            var git = (runner, @base, root);
+            string[] a = step.Args;
+            bool prune = step.Kind switch
+            {
+                "fetch-all" or "bg-fetch" => a.Length == 1,
+                "fetch" => a.Length == 2,
+                _ => false,
+            };
+            var operations = new GitOperations(runner, root, profile, @base, networkTimeout: NetLimit);
+            record.RefsBefore = await ReadFetchRefsAsync(git).ConfigureAwait(false);
+            bool done = true;
+            try
+            {
+                switch (step.Kind)
+                {
+                    case "fetch-all":
+                        await operations.FetchAllAsync(prune).ConfigureAwait(false);
+                        break;
+                    case "fetch":
+                        await operations.FetchAsync(a[0], prune).ConfigureAwait(false);
+                        break;
+                    case "fetch-tag":
+                        await operations.FetchTagAsync(a[0], a[1]).ConfigureAwait(false);
+                        break;
+                    case "remote-tags":
+                        IReadOnlyDictionary<string, string>? listed = await operations.RemoteTagsAsync(a[0]).ConfigureAwait(false);
+                        if (listed is null)
+                            record.Message = "pushes elsewhere";
+                        else
+                            record.Tags = [FetchTags(a[0], listed)];
+                        break;
+                    default:
+                        record.Tags = FetchTagLists(await GitOperations.BackgroundFetchAllAsync(
+                            prune, profile, @base, runner, root, timeout: NetLimit).ConfigureAwait(false));
+                        break;
+                }
+            }
+            catch (Exception error) when (error is GitError or GitOperationError or NetworkTokenWithheld
+                                              or RemoteFetchFailure or GitInvocation.BackgroundFetchError)
+            {
+                done = false;
+                record.Errors = FetchErrors(error);
+                if (error is RemoteFetchFailure { Tags.Count: > 0 } failure)
+                    record.Tags = FetchTagLists(failure.Tags);
+                RecordHint(step, record, error);
+            }
+
+            record.RefsAfter = await ReadFetchRefsAsync(git).ConfigureAwait(false);
+            return done;
+        }
+
+        /// <summary>The remote-tracking branches and tags with their objects (<c>for-each-ref refs/remotes
+        /// refs/tags</c>), in git's order.</summary>
+        private static async Task<List<OpRef>> ReadFetchRefsAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git)
+        {
+            GitResult result = await git.Runner.RunAsync(
+                ["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/remotes", "refs/tags"], git.Root, git.Env,
+                null, timeout: WatchLimit).ConfigureAwait(false);
+            return
+            [
+                .. result.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Select(line => line.Split('\0'))
+                    .Select(fields => new OpRef { Ref = fields[0], Object = fields.Length > 1 ? fields[1] : null }),
+            ];
+        }
+
+        /// <summary>Each remote's tags, by remote name.</summary>
+        private static List<OpRemoteTags> FetchTagLists(
+            IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> tags) =>
+            [.. tags.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => FetchTags(pair.Key, pair.Value))];
+
+        /// <summary>One remote's tags, by name.</summary>
+        private static OpRemoteTags FetchTags(string remote, IReadOnlyDictionary<string, string> tags) => new()
+        {
+            Remote = remote,
+            Tags =
+            [
+                .. tags.OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                    .Select(pair => new OpTag { Name = pair.Key, Object = pair.Value }),
+            ],
+        };
+
+        /// <summary>A fetch step's typed failure: one entry, or one per failed remote of a
+        /// <see cref="RemoteFetchFailure"/>; messages sanitized.</summary>
+        private static List<OpFetchError> FetchErrors(Exception error)
+        {
+            if (error is not RemoteFetchFailure failure)
+                return [FetchError(error)];
+            List<OpFetchError> errors = [];
+            foreach (RemoteFetchFailure.Failure entry in failure.Failures)
+            {
+                OpFetchError described = FetchError(entry.Error);
+                described.Cause = described.Type;
+                described.Type = nameof(RemoteFetchFailure);
+                described.Remote = entry.Remote;
+                errors.Add(described);
+            }
+
+            return errors;
+        }
+
+        /// <summary>
+        /// What the app's failure toast would say for a failed fetch step's <paramref name="error"/> (the step ran on its
+        /// own <see cref="GitOperations"/>, so the session's runner raised nothing): <c>failureKinds</c> (each error's
+        /// kind, <c>HostKeyChanged</c> for a changed key), <c>hint</c> (<see cref="RepoTabSession.QaFailureHint"/>; none
+        /// for bg-fetch, whose failure the app only logs) and <c>trustOffered</c> (<see cref="RepoTabSession.IsUnknownHostKey"/>
+        /// for the steps whose session call has a retry, Fetch All, a remote's Fetch and Fetch Tag; never for
+        /// remote-tags or bg-fetch, nor for a changed key) with <c>trustHost</c>, the host ssh named.
+        /// </summary>
+        private static void RecordHint(OpStepSpec step, OpStep record, Exception error)
+        {
+            record.FailureKinds =
+            [
+                .. (record.Errors ?? []).Select(entry => entry.KeyChanged == true
+                    ? "HostKeyChanged"
+                    : entry.Kind ?? entry.Cause ?? entry.Type ?? "unknown").Distinct(StringComparer.Ordinal),
+            ];
+            if (step.Kind != "bg-fetch")
+                record.Hint = RepoTabSession.QaFailureHint(error);
+            HostKeyTrust.Host? named = null;
+            record.TrustOffered = step.Kind is "fetch-all" or "fetch" or "fetch-tag"
+                && RepoTabSession.IsUnknownHostKey(error, out named, out _);
+            if (record.TrustOffered == true && named is not null)
+                record.TrustHost = DisplayText.Sanitize(named.KnownHostsName, 100);
+        }
+
+        private static OpFetchError FetchError(Exception error)
+        {
+            var described = new OpFetchError
+            {
+                Type = error.GetType().Name,
+                Message = DisplayText.Sanitize(DisplayText.RedactUrlCredentials(error.Message), 500),
+            };
+            switch (error)
+            {
+                case GitError git:
+                    described.Kind = git.Kind.ToString();
+                    if (HostKeyTrust.IsKeyChanged(git))
+                        described.KeyChanged = true;
+                    break;
+                case GitOperationError operation:
+                    described.Kind = operation.Kind.ToString();
+                    break;
+                case NetworkTokenWithheld withheld:
+                    described.Kind = withheld.Reason.GetType().Name;
+                    described.GitKind = withheld.Error.Kind.ToString();
+                    break;
+                case GitInvocation.BackgroundFetchError background:
+                    described.Message = DisplayText.Sanitize(
+                        DisplayText.RedactUrlCredentials($"{error.Message} ({string.Join(", ", background.Keys)})"), 500);
+                    break;
+            }
+
+            return described;
+        }
+
         private void Write<T>(string name, T result) => WriteText(name, JsonSerializer.Serialize(result, QaFlags.JsonOptions));
 
         private void WriteText(string name, string json)
@@ -4307,6 +4621,8 @@ namespace Histq.App
         {
             public bool Ok { get; set; }
             public string? Spec { get; set; }
+            public Guid? ProfileId { get; set; }
+            public bool? ProfileMissing { get; set; }
             public List<OpStep> Steps { get; set; } = [];
             public string? Error { get; set; }
         }
@@ -4323,6 +4639,42 @@ namespace Histq.App
             public string? Success { get; set; }
             public string? After { get; set; }
             public OpState? State { get; set; }
+            public List<OpRef>? RefsBefore { get; set; }
+            public List<OpRef>? RefsAfter { get; set; }
+            public List<OpRemoteTags>? Tags { get; set; }
+            public List<OpFetchError>? Errors { get; set; }
+            public List<string>? FailureKinds { get; set; }
+            public string? Hint { get; set; }
+            public bool? TrustOffered { get; set; }
+            public string? TrustHost { get; set; }
+        }
+
+        private sealed class OpRemoteTags
+        {
+            public string? Remote { get; set; }
+            public List<OpTag> Tags { get; set; } = [];
+        }
+
+        private sealed class OpTag
+        {
+            public string? Name { get; set; }
+
+            /// <summary>The peeled object id the remote lists.</summary>
+            public string? Object { get; set; }
+        }
+
+        private sealed class OpFetchError
+        {
+            public string? Type { get; set; }
+            public string? Kind { get; set; }
+            public string? GitKind { get; set; }
+            public string? Remote { get; set; }
+            public string? Cause { get; set; }
+
+            /// <summary>True for a HostKey GitError whose key changed (<see cref="HostKeyTrust.IsKeyChanged"/>); none
+            /// otherwise.</summary>
+            public bool? KeyChanged { get; set; }
+            public string? Message { get; set; }
         }
 
         private sealed class OpState
@@ -4369,6 +4721,1392 @@ namespace Histq.App
             public double? CommitMs { get; set; }
             public double? AppearMs { get; set; }
             public bool MeetsCriteria { get; set; }
+        }
+    }
+
+    /// <summary>
+    /// The SSH checks (QA builds only), run on a worker as soon as <see cref="QaFlags.Start"/> runs (Core calls only: no
+    /// repo tab is needed), then the process exits. <c>&lt;name&gt;</c> is letters, digits, <c>_</c> and <c>-</c> (not
+    /// first); the key is <c>%USERPROFILE%\.ssh\histq-qa-&lt;name&gt;</c>, the probe's known_hosts
+    /// <c>&lt;stateDir&gt;\known_hosts</c> (never the real one). <c>-HistqSshHost &lt;host&gt;</c> replaces the host
+    /// <c>localhost</c>. No JSON holds private key content.
+    /// <list type="bullet">
+    /// <item><c>-HistqSshProbe &lt;name&gt;</c>: <c>Probes\ssh.json</c>: <c>tools</c> (<see cref="SshTools.Default"/>),
+    /// <c>gitSshCommand</c> (the <c>GIT_SSH_COMMAND</c> of <see cref="GitInvocation.Environment"/>, built from the ssh
+    /// git runs), then the key generated (<c>generated</c>, <c>publicKey</c>, the private key's access list:
+    /// <c>aclProtected</c> (inheritance off), <c>aclRules</c>, <c>ownerOnly</c> (protected, and only Allow rules of the
+    /// current user, none inherited), <c>secondGenerate</c> (the error kind of a second generate at the same path,
+    /// "generated" when it was not refused)), the host scanned (<c>scanKeys</c>, <c>scanLines</c>) and trusted into the
+    /// probe's known_hosts (<c>trusted</c>, <c>knownHostsLines</c>), then a copy of it,
+    /// <c>&lt;stateDir&gt;\known_hosts-changed</c>, with a bogus <c>&lt;host&gt; ssh-ed25519 &lt;other key&gt;</c> line
+    /// added: <c>changedTrust</c> (the error kind of trusting the scan into it, "trusted" when it was not refused) and
+    /// <c>changedFileUnchanged</c> (its bytes the same after).</item>
+    /// <item><c>-HistqSshProbeConnect &lt;name&gt;</c> (a later launch on the same state folder, once the public key is
+    /// in the host's authorized_keys): runs the resolved ssh with <c>-o BatchMode=yes -o ConnectTimeout=10 -o
+    /// UserKnownHostsFile=&lt;probe known_hosts&gt; -o IdentitiesOnly=yes -i &lt;key&gt; &lt;user&gt;@&lt;host&gt;
+    /// exit</c> (the user is <see cref="Environment.UserName"/>; 30 s at most): <c>Probes\ssh-connect.json</c>:
+    /// <c>program</c>, <c>arguments</c>, <c>exitCode</c>, <c>stderrTail</c> (sanitized).</item>
+    /// </list>
+    /// Each file has <c>ok</c> and <c>error</c> (sanitized; the checks that failed, or ssh's exit code). The process exits
+    /// 0 when ok, 1 otherwise, 2 for a bad name or both flags, 3 when not done in 2 minutes. <c>qa-data.sh check-ssh</c> grades both files.
+    /// </summary>
+    internal sealed class QaSshProbe
+    {
+        private const string ProbeFlag = "-HistqSshProbe";
+        private const string ConnectFlag = "-HistqSshProbeConnect";
+        private const string HostFlag = "-HistqSshHost";
+        private const string DefaultHost = "localhost";
+        private const string KeyPrefix = "histq-qa-";
+        private const int StderrChars = 1000;
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan ConnectLimit = TimeSpan.FromSeconds(30);
+
+        private readonly string? _name;
+        private readonly bool _connect;
+        private readonly string _host;
+        private readonly string? _flagError;
+        private string _file = string.Empty;
+        private int _finished;
+
+        private QaSshProbe(string? name, bool connect, string host, string? flagError)
+        {
+            _name = name;
+            _connect = connect;
+            _host = host;
+            _flagError = flagError;
+        }
+
+        /// <summary>The probe of <paramref name="arguments"/>; null without either flag.</summary>
+        public static QaSshProbe? Read(IReadOnlyList<string> arguments)
+        {
+            bool probe = arguments.Contains(ProbeFlag, StringComparer.Ordinal);
+            bool connect = arguments.Contains(ConnectFlag, StringComparer.Ordinal);
+            if (!probe && !connect)
+                return null;
+            var flags = new LaunchFlags(arguments);
+            string? name = flags.String(connect ? ConnectFlag : ProbeFlag);
+            string host = QaFlags.NonEmpty(flags.String(HostFlag)) ?? DefaultHost;
+            string? error = probe && connect
+                ? $"give {ProbeFlag} or {ConnectFlag}, not both"
+                : IsValidName(name) ? null : $"the name must be 1-64 letters, digits, _ or - (not first), not '{name}'";
+            return new QaSshProbe(IsValidName(name) ? name : null, connect, host, error);
+        }
+
+        private static bool IsValidName(string? name) =>
+            name is { Length: > 0 and <= 64 } && name[0] != '-'
+            && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');
+
+        /// <summary>Runs the probe on a worker; it writes its file and exits the process.</summary>
+        public void Start(StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", _connect ? "ssh-connect.json" : "ssh.json");
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish(new SshFailure { Error = $"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes" }, 3),
+                TaskScheduler.Default);
+            _ = Task.Run(() => RunAsync(paths));
+        }
+
+        private async Task RunAsync(StatePaths paths)
+        {
+            if (_flagError is not null || _name is null)
+            {
+                Finish(new SshFailure { Error = DisplayText.Sanitize(_flagError ?? "no name", 500) }, 2);
+                return;
+            }
+
+            string key = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh", KeyPrefix + _name);
+            string knownHosts = Path.Combine(paths.Root, "known_hosts");
+            if (_connect)
+            {
+                var connect = new SshConnectResult { Name = _name, Host = _host, KeyPath = key, KnownHosts = knownHosts };
+                try
+                {
+                    await ConnectAsync(connect, key, knownHosts).ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    connect.Error = Shown(error);
+                }
+
+                if (connect.Error is null && connect.ExitCode != 0)
+                    connect.Error = $"ssh exited with {connect.ExitCode}";
+                connect.Ok = connect.Error is null;
+                Finish(connect, connect.Ok ? 0 : 1);
+                return;
+            }
+
+            var result = new SshProbeResult { Name = _name, Host = _host, KeyPath = key, KnownHosts = knownHosts };
+            try
+            {
+                await ProbeAsync(result, key, knownHosts).ConfigureAwait(false);
+                List<string> failed = FailedChecks(result);
+                if (failed.Count > 0)
+                    result.Error = "checks failed: " + string.Join(", ", failed);
+            }
+            catch (Exception error)
+            {
+                result.Error = Shown(error);
+            }
+
+            result.Ok = result.Error is null;
+            Finish(result, result.Ok ? 0 : 1);
+        }
+
+        /// <summary>ssh.json's steps; an unexpected error ends them (the caller records it).</summary>
+        private async Task ProbeAsync(SshProbeResult result, string key, string knownHosts)
+        {
+            SshTools tools = SshTools.Default;
+            result.Tools = new SshToolPaths { Ssh = tools.Ssh, Keygen = tools.Keygen, Keyscan = tools.Keyscan };
+            Dictionary<string, string> environment = GitInvocation.BaseEnvironment();
+            result.GitSshCommand = GitInvocation.Environment(null, environment)["GIT_SSH_COMMAND"];
+
+            var generator = new SshKeyGenerator(environment);
+            string comment = KeyPrefix + _name;
+            try
+            {
+                result.PublicKey = await generator.GenerateAsync(key, comment).ConfigureAwait(false);
+                result.Generated = true;
+            }
+            catch (SshKeyGeneratorError error)
+            {
+                result.GenerateError = $"{error.Kind}: {DisplayText.Sanitize(error.Message, 500)}";
+            }
+
+            if (File.Exists(key))
+                ReadAcl(result, key);
+            try
+            {
+                await generator.GenerateAsync(key, comment).ConfigureAwait(false);
+                result.SecondGenerate = "generated";
+            }
+            catch (SshKeyGeneratorError error)
+            {
+                result.SecondGenerate = error.Kind.ToString();
+            }
+
+            var host = new HostKeyTrust.Host(_host);
+            HostKeyTrust.Scan scan = await new HostKeyTrust(environment).ScanAsync(host).ConfigureAwait(false);
+            result.ScanKeys = [.. scan.Keys.Select(scanned => new ScannedKey { Type = scanned.Type, Fingerprint = scanned.Fingerprint })];
+            result.ScanLines = scan.Keys.Count;
+            // The path is always given: a null one would write the user's real known_hosts.
+            HostKeyTrust.Trust(scan, knownHosts);
+            result.Trusted = true;
+            result.KnownHostsLines = File.ReadAllLines(knownHosts).Count(line => line.Trim().Length > 0);
+
+            string changed = knownHosts + "-changed";
+            File.Copy(knownHosts, changed, overwrite: true);
+            File.AppendAllText(changed, $"{host.KnownHostsName} ssh-ed25519 {BogusEd25519Blob()}\n");
+            result.ChangedKnownHosts = changed;
+            byte[] before = File.ReadAllBytes(changed);
+            try
+            {
+                HostKeyTrust.Trust(scan, changed);
+                result.ChangedTrust = "trusted";
+            }
+            catch (HostKeyTrustError error)
+            {
+                result.ChangedTrust = error.Kind.ToString();
+            }
+
+            result.ChangedFileUnchanged = before.AsSpan().SequenceEqual(File.ReadAllBytes(changed));
+        }
+
+        /// <summary>The private key's access list (read only: its content is never opened).</summary>
+        private static void ReadAcl(SshProbeResult result, string key)
+        {
+            FileSecurity security = new FileInfo(key).GetAccessControl();
+            using var identity = WindowsIdentity.GetCurrent();
+            SecurityIdentifier? user = identity.User;
+            List<FileSystemAccessRule> rules =
+                [.. security.GetAccessRules(true, true, typeof(SecurityIdentifier)).OfType<FileSystemAccessRule>()];
+            result.AclProtected = security.AreAccessRulesProtected;
+            result.AclRules = [.. rules.Select(rule =>
+                $"{rule.IdentityReference.Value} {rule.FileSystemRights} {rule.AccessControlType}"
+                + (rule.IsInherited ? " inherited" : "") + (rule.IdentityReference.Equals(user) ? " (current user)" : ""))];
+            result.OwnerOnly = security.AreAccessRulesProtected && rules.Count > 0 && user is not null
+                && rules.All(rule => rule.AccessControlType == AccessControlType.Allow && !rule.IsInherited
+                                     && rule.IdentityReference.Equals(user));
+        }
+
+        /// <summary>A valid ed25519 public key blob (the type, then 32 fixed bytes) that no host has.</summary>
+        private static string BogusEd25519Blob()
+        {
+            byte[] type = Encoding.ASCII.GetBytes("ssh-ed25519");
+            var blob = new List<byte>();
+            blob.AddRange([0, 0, 0, (byte)type.Length]);
+            blob.AddRange(type);
+            blob.AddRange([0, 0, 0, 32]);
+            blob.AddRange(Enumerable.Repeat((byte)0x42, 32));
+            return Convert.ToBase64String([.. blob]);
+        }
+
+        private static List<string> FailedChecks(SshProbeResult result)
+        {
+            var failed = new List<string>();
+            if (!result.Generated)
+                failed.Add("generated");
+            if (result.OwnerOnly is not true)
+                failed.Add("ownerOnly");
+            if (result.SecondGenerate != nameof(SshKeyGeneratorErrorKind.KeyExists))
+                failed.Add("secondGenerate");
+            if (result.ScanLines is not > 0)
+                failed.Add("scanLines");
+            if (!result.Trusted)
+                failed.Add("trusted");
+            if (result.ChangedTrust != nameof(HostKeyTrustErrorKind.KeyChanged))
+                failed.Add("changedTrust");
+            if (result.ChangedFileUnchanged is not true)
+                failed.Add("changedFileUnchanged");
+            return failed;
+        }
+
+        /// <summary>ssh-connect.json's run: the key and probe known_hosts of the earlier launch, never generated here.</summary>
+        private async Task ConnectAsync(SshConnectResult result, string key, string knownHosts)
+        {
+            HostKeyTrust.Validate(new HostKeyTrust.Host(_host));
+            if (!File.Exists(key))
+                throw new FileNotFoundException($"no key at {key}: run {ProbeFlag} {_name} first");
+            if (!File.Exists(knownHosts))
+                throw new FileNotFoundException($"no probe known_hosts at {knownHosts}: run {ProbeFlag} {_name} on this state folder first");
+            string ssh = SshTools.Default.Ssh ?? throw new InvalidOperationException($"{SshTools.FileName(SshTool.Ssh)} is not available");
+            result.Program = ssh;
+            result.User = Environment.UserName;
+            // ssh splits this option's value at spaces (several files), so a path with one is quoted.
+            string file = knownHosts.Replace('\\', '/');
+            if (file.Any(char.IsWhiteSpace))
+                file = $"\"{file}\"";
+            List<string> arguments =
+            [
+                "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "UserKnownHostsFile=" + file,
+                "-o", "IdentitiesOnly=yes", "-i", key, $"{result.User}@{_host}", "exit",
+            ];
+            result.Arguments = arguments;
+            try
+            {
+                GitResult run = await new GitRunner(ssh).RunAsync(
+                    arguments, Path.GetTempPath(), GitInvocation.BaseEnvironment(), timeout: ConnectLimit,
+                    allowedExitCodes: [.. Enumerable.Range(0, 256)]).ConfigureAwait(false);
+                result.ExitCode = run.ExitCode;
+                result.StderrTail = Tail(run.StderrTail);
+            }
+            catch (GitError error)
+            {
+                result.ExitCode = error.ExitCode;
+                result.StderrTail = Tail(error.StderrTail);
+                result.Error = $"{error.Kind}: {DisplayText.Sanitize(error.Message, 500)}";
+            }
+        }
+
+        private static string Tail(string text) =>
+            DisplayText.Sanitize(text.Length > StderrChars ? text[^StderrChars..] : text, StderrChars);
+
+        private static string Shown(Exception error) =>
+            DisplayText.Sanitize($"{error.GetType().Name}: {error.Message}", 500);
+
+        /// <summary>Writes <paramref name="result"/>, then exits with <paramref name="code"/>; once. Any thread.</summary>
+        private void Finish(object result, int code)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                File.WriteAllText(_file, JsonSerializer.Serialize(result, result.GetType(), QaFlags.JsonOptions));
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.Message}");
+            }
+
+            Environment.Exit(code);
+        }
+
+        private sealed class SshFailure
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+        }
+
+        /// <summary>ssh.json.</summary>
+        private sealed class SshProbeResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public string Name { get; set; } = string.Empty;
+            public string Host { get; set; } = string.Empty;
+            public SshToolPaths? Tools { get; set; }
+            public string? GitSshCommand { get; set; }
+            public string KeyPath { get; set; } = string.Empty;
+            public bool Generated { get; set; }
+            public string? GenerateError { get; set; }
+            public string? PublicKey { get; set; }
+            public bool? AclProtected { get; set; }
+            public List<string>? AclRules { get; set; }
+            public bool? OwnerOnly { get; set; }
+            public string? SecondGenerate { get; set; }
+            public string KnownHosts { get; set; } = string.Empty;
+            public List<ScannedKey>? ScanKeys { get; set; }
+            public int? ScanLines { get; set; }
+            public bool Trusted { get; set; }
+            public int? KnownHostsLines { get; set; }
+            public string? ChangedKnownHosts { get; set; }
+            public string? ChangedTrust { get; set; }
+            public bool? ChangedFileUnchanged { get; set; }
+        }
+
+        private sealed class SshToolPaths
+        {
+            public string? Ssh { get; set; }
+            public string? Keygen { get; set; }
+            public string? Keyscan { get; set; }
+        }
+
+        private sealed class ScannedKey
+        {
+            public string Type { get; set; } = string.Empty;
+            public string Fingerprint { get; set; } = string.Empty;
+        }
+
+        /// <summary>ssh-connect.json.</summary>
+        private sealed class SshConnectResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public string Name { get; set; } = string.Empty;
+            public string Host { get; set; } = string.Empty;
+            public string? User { get; set; }
+            public string? Program { get; set; }
+            public List<string>? Arguments { get; set; }
+            public string KeyPath { get; set; } = string.Empty;
+            public string KnownHosts { get; set; } = string.Empty;
+            public int? ExitCode { get; set; }
+            public string? StderrTail { get; set; }
+        }
+    }
+
+    /// <summary>
+    /// <c>-HistqNetEnvProbe &lt;name&gt;</c> (QA builds only): the network environments of the installed app, written
+    /// to <c>&lt;stateDir&gt;\Probes\netenv.json</c>, then the process exits (0 when every check passes, 1 otherwise, 2
+    /// for a bad flag, 3 when the run takes too long). Through the app's resolved git (<see cref="GitWarmup.GitAsync"/>,
+    /// no gitPath preference) and its real base environment:
+    /// <list type="number">
+    /// <item><c>askPass</c>: the <c>GIT_ASKPASS</c> of a Network(Fetch) environment, which must be histq-askpass.exe
+    /// next to Histq.exe.</item>
+    /// <item>Probe (a): <c>git credential fill</c> in a Network(Fetch) environment seeded with one in-memory canary
+    /// credential for <c>127.0.0.1:&lt;port&gt;</c>: <c>answered</c> (its username and token came back) and
+    /// <c>otherHostAnswered</c> (any password for the next port). The token is compared in memory, never written.</item>
+    /// <item><c>hostKey</c>: a BackgroundFetch <c>ls-remote ssh://&lt;user&gt;@localhost/C:/HistqQA/remote.git</c>
+    /// with the VM's own credential helpers replayed, to the VM's sshd, whose key the real known_hosts does not hold
+    /// (the orchestrator sees to that): expected <c>HostKey</c>, with no window.</item>
+    /// <item><c>auth</c>: a BackgroundFetch <c>ls-remote</c> to an in-process loopback responder that answers 401
+    /// (Basic), with the VM's own helpers (GCM) replayed and, QA only, <c>GIT_ALLOW_PROTOCOL=http</c> and
+    /// <c>GCM_ALLOW_UNSAFE_REMOTES=true</c>: expected <c>Auth</c> within 10 s.</item>
+    /// </list>
+    /// Every error is written as a sanitized <c>error</c>.
+    /// </summary>
+    internal sealed class QaNetEnvProbe
+    {
+        private const string Flag = "-HistqNetEnvProbe";
+        private const string SshRemote = "localhost/C:/HistqQA/remote.git";
+        private const string GitHubUsername = "x-access-token";
+        private const int StderrChars = 1000;
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan AuthLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan SshLimit = TimeSpan.FromSeconds(30);
+
+        private readonly string? _name;
+        private readonly string? _flagError;
+        private string _file = string.Empty;
+        private int _finished;
+
+        private QaNetEnvProbe(string? name, string? flagError)
+        {
+            _name = name;
+            _flagError = flagError;
+        }
+
+        /// <summary>The probe of <paramref name="arguments"/>; null without the flag.</summary>
+        public static QaNetEnvProbe? Read(IReadOnlyList<string> arguments)
+        {
+            if (!arguments.Contains(Flag, StringComparer.Ordinal))
+                return null;
+            string? name = new LaunchFlags(arguments).String(Flag);
+            bool valid = name is { Length: > 0 and <= 64 } && name[0] != '-'
+                && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');
+            return valid
+                ? new QaNetEnvProbe(name, null)
+                : new QaNetEnvProbe(null, $"the name must be 1-64 letters, digits, _ or - (not first), not '{name}'");
+        }
+
+        /// <summary>Runs the probe on a worker; it writes its file and exits the process.</summary>
+        public void Start(StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "netenv.json");
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish(
+                    new NetEnvResult
+                    {
+                        Name = _name ?? "",
+                        Error = $"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes",
+                    },
+                    3),
+                TaskScheduler.Default);
+            _ = Task.Run(RunAsync);
+        }
+
+        private async Task RunAsync()
+        {
+            var result = new NetEnvResult { Name = _name ?? "" };
+            if (_flagError is not null)
+            {
+                result.Error = DisplayText.Sanitize(_flagError, 500);
+                Finish(result, 2);
+                return;
+            }
+
+            try
+            {
+                await ProbeAsync(result).ConfigureAwait(false);
+                List<string> failed = FailedChecks(result);
+                if (failed.Count > 0)
+                    result.Error = "checks failed: " + string.Join(", ", failed);
+            }
+            catch (Exception error)
+            {
+                result.Error = DisplayText.Sanitize($"{error.GetType().Name}: {error.Message}", 500);
+            }
+
+            result.Ok = result.Error is null;
+            Finish(result, result.Ok ? 0 : 1);
+        }
+
+        private static async Task ProbeAsync(NetEnvResult result)
+        {
+            GitExecutable git = await GitWarmup.GitAsync(null).ConfigureAwait(false);
+            result.Git = git.ExecutablePath;
+            var runner = new GitRunner(git.ExecutablePath);
+            Dictionary<string, string> @base = GitInvocation.BaseEnvironment(gitExecutable: git.ExecutablePath);
+            string cwd = Path.GetTempPath();
+            GitInvocation.Access fetch = GitInvocation.Access.Network(new GitInvocation.NetworkKind.Fetch());
+
+            // The askpass the network environments run (Core's AskPassProgram is internal).
+            string askPass = GitInvocation.Environment(null, @base, fetch)["GIT_ASKPASS"];
+            string appFolder = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
+            result.AskPass = askPass;
+            result.AskPassExists = File.Exists(askPass);
+            result.AskPassNextToApp = string.Equals(
+                    Path.GetDirectoryName(Path.GetFullPath(askPass)), appFolder, StringComparison.OrdinalIgnoreCase)
+                && File.Exists(Path.Combine(appFolder, "Histq.exe"));
+
+            await FillAsync(result, runner, @base, cwd, fetch).ConfigureAwait(false);
+
+            Dictionary<string, string> readEnv = GitInvocation.Environment(null, @base, GitInvocation.Access.Read([]));
+            IReadOnlyList<GitInvocation.ConfigEntry> helpers =
+                await GitInvocation.CredentialHelpersAsync(runner, cwd, readEnv).ConfigureAwait(false);
+            result.Helpers = [.. helpers.Select(entry => DisplayText.Sanitize($"{entry.Key}={entry.Value}", 300))];
+            Dictionary<string, string> background =
+                GitInvocation.Environment(null, @base, GitInvocation.Access.BackgroundFetch(helpers));
+
+            result.HostKey = await LsRemoteAsync(
+                runner, cwd, background, $"ssh://{Environment.UserName}@{SshRemote}", SshLimit).ConfigureAwait(false);
+
+            var http = new Dictionary<string, string>(background, GitRunner.EnvironmentKeyComparer)
+            {
+                // QA only: plain http to the in-process responder, and GCM allowed to answer for it.
+                ["GIT_ALLOW_PROTOCOL"] = "http",
+                ["GCM_ALLOW_UNSAFE_REMOTES"] = "true",
+            };
+            await using var responder = UnauthorizedResponder.Start();
+            result.Auth = await LsRemoteAsync(
+                runner, cwd, http, $"http://127.0.0.1:{responder.Port}/r.git", AuthLimit).ConfigureAwait(false);
+            result.Auth.Requests = responder.Requests;
+        }
+
+        /// <summary>Probe (a): the seeded token for its host, nothing for the next port. Only booleans are recorded.</summary>
+        private static async Task FillAsync(
+            NetEnvResult result, GitRunner runner, Dictionary<string, string> @base, string cwd,
+            GitInvocation.Access fetch)
+        {
+            const int port = 47123;
+            string canary = $"histq-qa-canary-{Guid.NewGuid():N}";
+            var credential = new GitCredential(HostingKind.GitHub, $"127.0.0.1:{port}", "histq-qa", canary);
+            Dictionary<string, string> env = GitInvocation.Environment(null, @base, fetch, [credential]);
+            result.FillHost = $"127.0.0.1:{port}";
+            result.FillSeeded = env.ContainsKey("HISTQ_GIT_TOKEN_0");
+
+            GitResult own = await FillOnceAsync(runner, cwd, env, $"127.0.0.1:{port}").ConfigureAwait(false);
+            Dictionary<string, string> fields = Fields(own.Text);
+            result.FillExitCode = own.ExitCode;
+            result.Answered = own.ExitCode == 0
+                && fields.GetValueOrDefault("username") == GitHubUsername
+                && fields.GetValueOrDefault("password") == canary;
+
+            GitResult other = await FillOnceAsync(runner, cwd, env, $"127.0.0.1:{port + 1}").ConfigureAwait(false);
+            result.OtherHostAnswered = Fields(other.Text).ContainsKey("password")
+                || other.Text.Contains(canary, StringComparison.Ordinal);
+        }
+
+        private static Task<GitResult> FillOnceAsync(
+            GitRunner runner, string cwd, Dictionary<string, string> env, string host) =>
+            runner.RunAsync(
+                ["credential", "fill"], cwd, env, Encoding.UTF8.GetBytes($"protocol=https\nhost={host}\n\n"),
+                TimeSpan.FromSeconds(30), [.. Enumerable.Range(0, 256)]);
+
+        /// <summary>The <c>key=value</c> lines of a credential answer (the last of each key).</summary>
+        private static Dictionary<string, string> Fields(string text)
+        {
+            var fields = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (string line in text.Split('\n'))
+            {
+                int equals = line.IndexOf('=', StringComparison.Ordinal);
+                if (equals > 0)
+                    fields[line[..equals]] = line[(equals + 1)..].TrimEnd('\r');
+            }
+
+            return fields;
+        }
+
+        /// <summary>One background <c>ls-remote</c>: the kind it failed with ("ok" when it did not) and its time.</summary>
+        private static async Task<LsRemoteResult> LsRemoteAsync(
+            GitRunner runner, string cwd, Dictionary<string, string> env, string url, TimeSpan limit)
+        {
+            var run = new LsRemoteResult { Url = DisplayText.Sanitize(url, 300) };
+            var clock = Stopwatch.StartNew();
+            try
+            {
+                await runner.RunAsync(["ls-remote", url], cwd, env, timeout: limit).ConfigureAwait(false);
+                run.Kind = "ok";
+            }
+            catch (GitError error)
+            {
+                run.Kind = error.Kind.ToString();
+                run.ExitCode = error.ExitCode;
+                string tail = error.StderrTail;
+                run.StderrTail = DisplayText.Sanitize(tail.Length > StderrChars ? tail[^StderrChars..] : tail, StderrChars);
+            }
+
+            run.ElapsedMs = clock.ElapsedMilliseconds;
+            return run;
+        }
+
+        private static List<string> FailedChecks(NetEnvResult result)
+        {
+            var failed = new List<string>();
+            if (!result.AskPassExists)
+                failed.Add("askPassExists");
+            if (!result.AskPassNextToApp)
+                failed.Add("askPassNextToApp");
+            if (!result.FillSeeded)
+                failed.Add("fillSeeded");
+            if (!result.Answered)
+                failed.Add("answered");
+            if (result.OtherHostAnswered)
+                failed.Add("otherHostAnswered");
+            if (result.HostKey?.Kind != nameof(GitErrorKind.HostKey))
+                failed.Add("hostKey");
+            if (result.Auth?.Kind != nameof(GitErrorKind.Auth))
+                failed.Add("auth");
+            if (result.Auth is not { ElapsedMs: < 10_000 })
+                failed.Add("authMs");
+            return failed;
+        }
+
+        /// <summary>Writes <paramref name="result"/>, then exits with <paramref name="code"/>; once. Any thread.</summary>
+        private void Finish(NetEnvResult result, int code)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                File.WriteAllText(_file, JsonSerializer.Serialize(result, QaFlags.JsonOptions));
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.Message}");
+            }
+
+            Environment.Exit(code);
+        }
+
+        /// <summary>netenv.json. Never a token: only whether the seeded one came back.</summary>
+        private sealed class NetEnvResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public string Name { get; set; } = string.Empty;
+            public string? Git { get; set; }
+            public string? AskPass { get; set; }
+            public bool AskPassExists { get; set; }
+            public bool AskPassNextToApp { get; set; }
+            public string? FillHost { get; set; }
+            public bool FillSeeded { get; set; }
+            public int? FillExitCode { get; set; }
+            public bool Answered { get; set; }
+            public bool OtherHostAnswered { get; set; }
+            public List<string>? Helpers { get; set; }
+            public LsRemoteResult? HostKey { get; set; }
+            public LsRemoteResult? Auth { get; set; }
+        }
+
+        /// <summary>One background ls-remote of netenv.json.</summary>
+        private sealed class LsRemoteResult
+        {
+            public string Url { get; set; } = string.Empty;
+            public string? Kind { get; set; }
+            public int? ExitCode { get; set; }
+            public long ElapsedMs { get; set; }
+            public int? Requests { get; set; }
+            public string? StderrTail { get; set; }
+        }
+
+        /// <summary>
+        /// A loopback http responder that answers every request <c>401 Unauthorized</c> with
+        /// <c>WWW-Authenticate: Basic realm="histq"</c>, after reading its headers. Dispose it to stop it.
+        /// </summary>
+        private sealed class UnauthorizedResponder : IAsyncDisposable
+        {
+            private static readonly byte[] Response = Encoding.ASCII.GetBytes(
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"histq\"\r\nContent-Length: 0\r\n"
+                + "Connection: close\r\n\r\n");
+
+            private readonly System.Net.Sockets.TcpListener _listener;
+            private readonly CancellationTokenSource _stop = new();
+            private readonly Task _loop;
+            private int _requests;
+
+            private UnauthorizedResponder(System.Net.Sockets.TcpListener listener)
+            {
+                _listener = listener;
+                _loop = Task.Run(() => AcceptAsync(_stop.Token));
+            }
+
+            public int Port => ((System.Net.IPEndPoint)_listener.LocalEndpoint).Port;
+
+            public int Requests => Volatile.Read(ref _requests);
+
+            public static UnauthorizedResponder Start()
+            {
+                var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                listener.Start();
+                return new UnauthorizedResponder(listener);
+            }
+
+            private async Task AcceptAsync(CancellationToken ct)
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    System.Net.Sockets.TcpClient client;
+                    try
+                    {
+                        client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                    }
+                    catch (Exception error) when (error is OperationCanceledException
+                                                      or System.Net.Sockets.SocketException or ObjectDisposedException)
+                    {
+                        return;
+                    }
+
+                    using (client)
+                    {
+                        try
+                        {
+                            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+                            System.Net.Sockets.NetworkStream stream = client.GetStream();
+                            var buffer = new byte[4096];
+                            var request = new List<byte>();
+                            while (!EndsHeaders(request))
+                            {
+                                int read = await stream.ReadAsync(buffer, timeout.Token).ConfigureAwait(false);
+                                if (read == 0)
+                                    break;
+                                request.AddRange(buffer.AsSpan(0, read));
+                            }
+
+                            Interlocked.Increment(ref _requests);
+                            await stream.WriteAsync(Response, timeout.Token).ConfigureAwait(false);
+                        }
+                        catch (Exception error) when (error is OperationCanceledException or IOException
+                                                          or System.Net.Sockets.SocketException)
+                        {
+                            // The next connection gets its own answer.
+                        }
+                    }
+                }
+            }
+
+            private static bool EndsHeaders(List<byte> request)
+            {
+                for (int i = 3; i < request.Count; i++)
+                {
+                    if (request[i - 3] == '\r' && request[i - 2] == '\n' && request[i - 1] == '\r' && request[i] == '\n')
+                        return true;
+                }
+
+                return false;
+            }
+
+            public async ValueTask DisposeAsync()
+            {
+                await _stop.CancelAsync().ConfigureAwait(false);
+                _listener.Stop();
+                try
+                {
+                    await _loop.ConfigureAwait(false);
+                }
+                catch (Exception error) when (error is OperationCanceledException
+                                                  or System.Net.Sockets.SocketException or ObjectDisposedException)
+                {
+                }
+
+                _stop.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
+    /// <c>-HistqCredentialProbe &lt;name&gt;</c> (QA builds only): the app's own <see cref="CredentialStore"/> in its own
+    /// process (Credential Manager answers 1312 to a session without a logon), written to
+    /// <c>&lt;stateDir&gt;\Probes\credential.json</c>, then the process exits (0 when every check passes, 1 otherwise or
+    /// when a step threw, 2 for a bad flag, 3 when the run takes too long). On the target
+    /// <c>Histq/qa.&lt;new guid&gt;.example.com</c>: a random secret is written (<c>written</c>, <c>secretLength</c>),
+    /// read back (<c>readEqual</c>, <c>readLength</c>), listed under <c>qa.</c> (<c>found</c>), replaced by a second one
+    /// and read again (<c>overwriteEqual</c>), deleted with <see cref="ICredentialStore.DeleteProfile"/>
+    /// (<c>deleted</c>, the count: 1 expected) and read again (<c>missing</c>); an oversized secret is refused before
+    /// Credential Manager is called (<c>refused</c>). A step not reached leaves its field out. A
+    /// <see cref="System.ComponentModel.Win32Exception"/> records its <c>win32Error</c> code and <c>failedStep</c> only;
+    /// the target is deleted at the end whatever happened (a failure there: <c>cleanupWin32Error</c>). Never a secret,
+    /// nor the target's name: only lengths, booleans, counts and Win32 codes.
+    /// </summary>
+    internal sealed class QaCredentialProbe
+    {
+        private const string Flag = "-HistqCredentialProbe";
+        private const string Kind = "qa";
+        private const string Host = "example.com";
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(1);
+
+        private readonly string? _name;
+        private readonly string? _flagError;
+        private string _file = string.Empty;
+        private int _finished;
+
+        private QaCredentialProbe(string? name, string? flagError)
+        {
+            _name = name;
+            _flagError = flagError;
+        }
+
+        /// <summary>The probe of <paramref name="arguments"/>; null without the flag.</summary>
+        public static QaCredentialProbe? Read(IReadOnlyList<string> arguments)
+        {
+            if (!arguments.Contains(Flag, StringComparer.Ordinal))
+                return null;
+            string? name = new LaunchFlags(arguments).String(Flag);
+            bool valid = name is { Length: > 0 and <= 64 } && name[0] != '-'
+                && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');
+            return valid
+                ? new QaCredentialProbe(name, null)
+                : new QaCredentialProbe(null, $"the name must be 1-64 letters, digits, _ or - (not first), not '{name}'");
+        }
+
+        /// <summary>Runs the probe on a worker (Credential Manager blocks); it writes its file and exits the process.</summary>
+        public void Start(StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "credential.json");
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish(
+                    new CredentialResult
+                    {
+                        Name = _name ?? "",
+                        Error = $"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes",
+                    },
+                    3),
+                TaskScheduler.Default);
+            _ = Task.Run(Run);
+        }
+
+        private void Run()
+        {
+            var result = new CredentialResult { Name = _name ?? "" };
+            if (_flagError is not null)
+            {
+                result.Error = DisplayText.Sanitize(_flagError, 500);
+                Finish(result, 2);
+                return;
+            }
+
+            try
+            {
+                Probe(result);
+                List<string> failed = FailedChecks(result);
+                if (result.Error is null && failed.Count > 0)
+                    result.Error = "checks failed: " + string.Join(", ", failed);
+            }
+            catch (Exception error)
+            {
+                result.Error = DisplayText.Sanitize($"{error.GetType().Name}: {error.Message}", 500);
+            }
+
+            result.Ok = result.Error is null;
+            Finish(result, result.Ok ? 0 : 1);
+        }
+
+        /// <summary>The steps; the target is deleted before it returns (Finish's exit skips any finally after it).</summary>
+        private static void Probe(CredentialResult result)
+        {
+            var store = new CredentialStore();
+            var profileId = Guid.NewGuid();
+            var target = new CredentialTarget(Kind, profileId, Host);
+            string step = "write";
+            try
+            {
+                string first = Secret();
+                result.SecretLength = first.Length;
+                store.Write(target, first);
+                result.Written = true;
+
+                step = "read";
+                string? back = store.Read(target);
+                result.ReadLength = back?.Length;
+                result.ReadEqual = string.Equals(back, first, StringComparison.Ordinal);
+
+                step = "list";
+                result.Found = store.List(Kind + ".").Any(listed => listed.ProfileId == profileId);
+
+                step = "overwrite";
+                string second = Secret();
+                store.Write(target, second);
+                result.OverwriteEqual = string.Equals(store.Read(target), second, StringComparison.Ordinal);
+
+                step = "deleteProfile";
+                result.Deleted = store.DeleteProfile(profileId);
+
+                step = "readDeleted";
+                result.Missing = store.Read(target) is null;
+            }
+            catch (System.ComponentModel.Win32Exception error)
+            {
+                // The code only: the message is the system's text, and the step says where.
+                result.Win32Error = error.NativeErrorCode;
+                result.FailedStep = step;
+                result.Error = $"Win32 error {error.NativeErrorCode} at '{step}'";
+            }
+            finally
+            {
+                Cleanup(store, target, result);
+            }
+
+            // No Credential Manager call: the size is checked first, so it runs even when the write above failed.
+            try
+            {
+                store.Write(target, new string('x', CredentialStore.MaxSecretBytes + 1));
+                result.Refused = false;
+            }
+            catch (CredentialTooLargeException)
+            {
+                result.Refused = true;
+            }
+            catch (System.ComponentModel.Win32Exception error)
+            {
+                result.Refused = false;
+                result.Win32Error ??= error.NativeErrorCode;
+                result.FailedStep ??= "oversized";
+            }
+            finally
+            {
+                if (result.Refused != true)
+                    Cleanup(store, target, result);
+            }
+        }
+
+        /// <summary>Deletes the target (gone already is fine); a failure records its code only, never over the first.</summary>
+        private static void Cleanup(CredentialStore store, CredentialTarget target, CredentialResult result)
+        {
+            try
+            {
+                store.Delete(target);
+            }
+            catch (System.ComponentModel.Win32Exception error)
+            {
+                result.CleanupWin32Error ??= error.NativeErrorCode;
+            }
+        }
+
+        /// <summary>A random 64-character hex secret.</summary>
+        private static string Secret() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+
+        private static List<string> FailedChecks(CredentialResult result)
+        {
+            var failed = new List<string>();
+            if (result.Written != true)
+                failed.Add("written");
+            if (result.ReadEqual != true)
+                failed.Add("readEqual");
+            if (result.Found != true)
+                failed.Add("found");
+            if (result.OverwriteEqual != true)
+                failed.Add("overwriteEqual");
+            if (result.Deleted != 1)
+                failed.Add("deleted");
+            if (result.Missing != true)
+                failed.Add("missing");
+            if (result.Refused != true)
+                failed.Add("refused");
+            if (result.CleanupWin32Error is not null)
+                failed.Add("cleanup");
+            return failed;
+        }
+
+        /// <summary>Writes <paramref name="result"/>, then exits with <paramref name="code"/>; once. Any thread.</summary>
+        private void Finish(CredentialResult result, int code)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                File.WriteAllText(_file, JsonSerializer.Serialize(result, QaFlags.JsonOptions));
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.Message}");
+            }
+
+            Environment.Exit(code);
+        }
+
+        /// <summary>credential.json. Never a secret or a target name: lengths, booleans, a count and Win32 codes.</summary>
+        private sealed class CredentialResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public string Name { get; set; } = string.Empty;
+            public int? SecretLength { get; set; }
+            public bool? Written { get; set; }
+            public int? ReadLength { get; set; }
+            public bool? ReadEqual { get; set; }
+            public bool? Found { get; set; }
+            public bool? OverwriteEqual { get; set; }
+            public int? Deleted { get; set; }
+            public bool? Missing { get; set; }
+            public bool? Refused { get; set; }
+            public int? Win32Error { get; set; }
+            public string? FailedStep { get; set; }
+            public int? CleanupWin32Error { get; set; }
+        }
+    }
+
+    /// <summary>
+    /// <c>-HistqTrustHost &lt;host&gt;</c> (QA builds only): the Trust Host dialog's scan and trust without its clicks,
+    /// for the phase 9 ssh scenario, run on a worker as soon as <see cref="QaFlags.Start"/> runs (no tab is needed), then
+    /// the process exits. <c>&lt;host&gt;</c> is <c>name</c> or <c>[name]:port</c>, checked by
+    /// <see cref="HostKeyTrust.Validate"/>. The keys are scanned as <see cref="RepoTabSession.ScanHostKeyAsync"/> does
+    /// (ssh-keyscan of <see cref="SshTools.Default"/> with the base environment a tab's git runs with, built here from the
+    /// app's resolved git without the gitPath preference), then written by <see cref="RepoTabSession.TrustHostKeyAsync"/>
+    /// as the dialog's Trust Host does: into the user's REAL <c>%USERPROFILE%\.ssh\known_hosts</c> (unlike
+    /// <see cref="QaSshProbe"/>; clean it with <c>ssh-keygen -R &lt;host&gt;</c>). Writes
+    /// <c>&lt;stateDir&gt;\Probes\trust-host.json</c>: <c>host</c> (as given, sanitized), <c>knownHostsName</c>,
+    /// <c>keys</c> (each <c>type</c> and SHA256 <c>fingerprint</c>, sanitized; kept when the trust is refused),
+    /// <c>trusted</c>, <c>failedStep</c> (host, git, scan or trust), <c>errorKind</c> (a
+    /// <see cref="HostKeyTrustErrorKind"/> such as KeyChanged, NoKeys, ToolNotFound or InvalidHost;
+    /// <c>GitError.&lt;kind&gt;</c>; else the exception's type), <c>knownHostsUnchanged</c> (a failed trust step:
+    /// known_hosts' bytes the same after, a missing file still missing), <c>ok</c> (trusted) and <c>error</c> (sanitized,
+    /// URL credentials removed). Exits 0 when trusted, 1 when not (refused or failed; <c>qa-data.sh check-trust</c> is the
+    /// verdict), 2 for a bad host, 3 when not done in 2 minutes.
+    /// </summary>
+    internal sealed class QaTrustHostProbe
+    {
+        private const string Flag = "-HistqTrustHost";
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(2);
+
+        private readonly string _given;
+        private readonly HostKeyTrust.Host? _host;
+        private readonly HostKeyTrustError? _flagError;
+        private string _file = string.Empty;
+        private int _finished;
+
+        private QaTrustHostProbe(string given, HostKeyTrust.Host? host, HostKeyTrustError? flagError)
+        {
+            _given = given;
+            _host = host;
+            _flagError = flagError;
+        }
+
+        /// <summary>The probe of <paramref name="arguments"/>; null without the flag.</summary>
+        public static QaTrustHostProbe? Read(IReadOnlyList<string> arguments)
+        {
+            if (!arguments.Contains(Flag, StringComparer.Ordinal))
+                return null;
+            string given = new LaunchFlags(arguments).String(Flag) ?? string.Empty;
+            try
+            {
+                HostKeyTrust.Host host = Parse(given);
+                HostKeyTrust.Validate(host);
+                return new QaTrustHostProbe(given, host, null);
+            }
+            catch (HostKeyTrustError error)
+            {
+                return new QaTrustHostProbe(given, null, error);
+            }
+        }
+
+        /// <summary><c>name</c>, or <c>[name]:port</c> (a port that is not a number: an invalid host; one out of range
+        /// is refused by <see cref="HostKeyTrust.Validate"/>).</summary>
+        private static HostKeyTrust.Host Parse(string text)
+        {
+            if (!text.StartsWith('['))
+                return new HostKeyTrust.Host(text);
+            int close = text.IndexOf("]:", StringComparison.Ordinal);
+            if (close < 2 || !int.TryParse(text.AsSpan(close + 2), System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out int port))
+                throw HostKeyTrustError.InvalidHost(text);
+            return new HostKeyTrust.Host(text[1..close], port);
+        }
+
+        /// <summary>Runs the probe on a worker; it writes its file and exits the process.</summary>
+        public void Start(StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "trust-host.json");
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish(
+                    new TrustHostResult
+                    {
+                        Host = DisplayText.Sanitize(_given, 300),
+                        Error = $"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes",
+                    },
+                    3),
+                TaskScheduler.Default);
+            _ = Task.Run(RunAsync);
+        }
+
+        private async Task RunAsync()
+        {
+            var result = new TrustHostResult { Host = DisplayText.Sanitize(_given, 300) };
+            if (_host is null)
+            {
+                result.FailedStep = "host";
+                result.ErrorKind = _flagError?.Kind.ToString();
+                result.Error = Shown(_flagError);
+                Finish(result, 2);
+                return;
+            }
+
+            result.KnownHostsName = DisplayText.Sanitize(_host.KnownHostsName, 300);
+            string step = "git";
+            try
+            {
+                GitExecutable git = await GitWarmup.GitAsync(null).ConfigureAwait(false);
+                Dictionary<string, string> @base = GitInvocation.BaseEnvironment(gitExecutable: git.ExecutablePath);
+                step = "scan";
+                HostKeyTrust.Scan scan = await Task.Run(() => new HostKeyTrust(@base).ScanAsync(_host)).ConfigureAwait(false);
+                result.Keys =
+                [
+                    .. scan.Keys.Select(key => new TrustKey
+                    {
+                        Type = DisplayText.Sanitize(key.Type, 40),
+                        Fingerprint = DisplayText.Sanitize(key.Fingerprint, 100),
+                    }),
+                ];
+                step = "trust";
+                string knownHosts = HostKeyTrust.DefaultKnownHosts;
+                byte[]? before = File.Exists(knownHosts) ? File.ReadAllBytes(knownHosts) : null;
+                try
+                {
+                    await RepoTabSession.TrustHostKeyAsync(scan).ConfigureAwait(false);
+                    result.Trusted = true;
+                }
+                catch (Exception)
+                {
+                    byte[]? after = File.Exists(knownHosts) ? File.ReadAllBytes(knownHosts) : null;
+                    result.KnownHostsUnchanged = before is null ? after is null : after is not null && before.AsSpan().SequenceEqual(after);
+                    throw;
+                }
+            }
+            catch (Exception error)
+            {
+                result.FailedStep = step;
+                result.ErrorKind = error switch
+                {
+                    HostKeyTrustError trust => trust.Kind.ToString(),
+                    GitError gitError => "GitError." + gitError.Kind,
+                    _ => error.GetType().Name,
+                };
+                result.Error = Shown(error);
+            }
+
+            result.Ok = result.Trusted;
+            Finish(result, result.Ok ? 0 : 1);
+        }
+
+        private static string Shown(Exception? error) => error is null
+            ? "no host"
+            : DisplayText.Sanitize(DisplayText.RedactUrlCredentials($"{error.GetType().Name}: {error.Message}"), 500);
+
+        /// <summary>Writes <paramref name="result"/>, then exits with <paramref name="code"/>; once. Any thread.</summary>
+        private void Finish(TrustHostResult result, int code)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                File.WriteAllText(_file, JsonSerializer.Serialize(result, QaFlags.JsonOptions));
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.Message}");
+            }
+
+            Environment.Exit(code);
+        }
+
+        /// <summary>trust-host.json.</summary>
+        private sealed class TrustHostResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public string Host { get; set; } = string.Empty;
+            public string? KnownHostsName { get; set; }
+            public List<TrustKey>? Keys { get; set; }
+            public bool Trusted { get; set; }
+            public string? FailedStep { get; set; }
+            public string? ErrorKind { get; set; }
+            public bool? KnownHostsUnchanged { get; set; }
+        }
+
+        private sealed class TrustKey
+        {
+            public string Type { get; set; } = string.Empty;
+            public string Fingerprint { get; set; } = string.Empty;
+        }
+    }
+
+    /// <summary>
+    /// <c>-HistqAutoFetchSeconds &lt;n&gt;</c> (QA builds only; n from 5 to 600, anything else reads as absent): every
+    /// tab's auto-fetch timer runs every n seconds instead of the interval's minutes, but only while
+    /// <see cref="PrefKey.AutoFetchMinutes"/> holds an offered value (<see cref="RepoTabSession.OfferedAutoFetchMinutes"/>:
+    /// Off, or a hand-written value, still stops the timer). Read once, from the launch arguments, at the first use.
+    /// With the flag, <c>&lt;stateDir&gt;\Probes\autofetch.json</c> (the state dir resolved as Program resolves it) is a
+    /// JSON list of this process's auto-fetch events in the order they were recorded, rewritten whole and atomically
+    /// (a temp file moved over it) after each one; each event names its tab by the repo folder's name
+    /// (<c>folder</c>) and has its UTC <c>time</c> (fixed width: they compare as strings):
+    /// <list type="bullet">
+    /// <item><c>event: "schedule"</c>: the tab's first interval read (at its start, <c>stopped</c> too when it starts
+    /// with Off or a value not offered), then each read that gives a new interval (a change of the preference that
+    /// changes it): <c>prefValue</c> (the stored value read), <c>state</c> (<c>started</c> or
+    /// <c>stopped</c>), <c>effectivePeriodSeconds</c> (the timer's period; 0 when stopped) and
+    /// <c>overrideSeconds</c>.</item>
+    /// <item><c>event: "tick"</c>: one timer tick, <c>time</c> its start: <c>result</c> <c>skipped</c> with a
+    /// <c>reason</c> (an operation of the tab runs, git not resolved yet, the tab closed during the fetch), or <c>ran</c> with <c>refsBefore</c> and
+    /// <c>refsAfter</c> (<c>ref</c> and <c>object</c> of <c>for-each-ref refs/remotes refs/tags</c>), <c>errorKind</c>
+    /// (the failure's kind as the tab logs it, never git's words or a URL) and <c>refsError</c> (a refs read that
+    /// failed: its type only).</item>
+    /// </list>
+    /// <c>qa-data.sh check-autofetch</c> grades the file.
+    /// </summary>
+    internal static class QaAutoFetch
+    {
+        private const string Flag = "-HistqAutoFetchSeconds";
+
+        private static readonly TimeSpan RefsLimit = TimeSpan.FromSeconds(30);
+
+        /// <summary>The flag's seconds; null without a valid flag.</summary>
+        private static readonly int? Seconds = ReadSeconds();
+
+        /// <summary>autofetch.json; null without the flag.</summary>
+        private static readonly string? ProbeFile = Seconds is null
+            ? null
+            : Path.Combine(
+                StatePaths.Resolve([.. Environment.GetCommandLineArgs().Skip(1)], Environment.GetEnvironmentVariable).Root,
+                "Probes", "autofetch.json");
+
+        private static readonly Lock Gate = new();
+        private static readonly Lock WriteGate = new();
+        private static readonly List<AutoFetchEvent> Events = [];
+
+        /// <summary>The timer's period while the interval is an offered one; null without the flag.</summary>
+        public static TimeSpan? Period => Seconds is { } seconds ? TimeSpan.FromSeconds(seconds) : null;
+
+        private static int? ReadSeconds()
+        {
+            var flags = new LaunchFlags([.. Environment.GetCommandLineArgs().Skip(1)]);
+            int? seconds = flags.Int(Flag);
+            if (seconds is >= 5 and <= 600)
+                return seconds;
+            if (flags.String(Flag) is not null)
+                Trace.WriteLine($"Histq: {Flag} needs a number of seconds from 5 to 600; ignored");
+            return null;
+        }
+
+        /// <summary>A schedule event of the tab at <paramref name="path"/>: the interval read from
+        /// <paramref name="prefValue"/> started a timer at <paramref name="period"/>, or stopped it (null).</summary>
+        public static void Scheduled(string path, int prefValue, TimeSpan? period)
+        {
+            if (ProbeFile is null)
+                return;
+            Append(new AutoFetchEvent
+            {
+                Time = Now(),
+                Folder = FolderName(path),
+                Event = "schedule",
+                PrefValue = prefValue,
+                State = period is null ? "stopped" : "started",
+                EffectivePeriodSeconds = period?.TotalSeconds ?? 0,
+                OverrideSeconds = Seconds,
+            });
+        }
+
+        /// <summary>A tick of the tab at <paramref name="path"/> that did not fetch, for <paramref name="reason"/>.</summary>
+        public static void Skipped(string path, string reason)
+        {
+            if (ProbeFile is null)
+                return;
+            Append(new AutoFetchEvent
+            {
+                Time = Now(),
+                Folder = FolderName(path),
+                Event = "tick",
+                Result = "skipped",
+                Reason = reason,
+            });
+        }
+
+        /// <summary>A tick that fetches starts: its time and the refs before (off the UI thread); null without the
+        /// flag. Never throws.</summary>
+        public static async Task<AutoFetchEvent?> BeginTickAsync(
+            string path, GitRunner? runner, IReadOnlyDictionary<string, string>? @base)
+        {
+            if (ProbeFile is null)
+                return null;
+            var tick = new AutoFetchEvent { Time = Now(), Folder = FolderName(path), Event = "tick", Result = "ran" };
+            (tick.RefsBefore, tick.RefsError) = await ReadRefsAsync(path, runner, @base);
+            return tick;
+        }
+
+        /// <summary>The tick <paramref name="tick"/> ended (null: nothing to record): skipped for
+        /// <paramref name="skipped"/> when nothing ran, else the refs after and <paramref name="errorKind"/>. Never
+        /// throws.</summary>
+        public static async Task EndTickAsync(
+            AutoFetchEvent? tick, string path, GitRunner? runner, IReadOnlyDictionary<string, string>? @base,
+            string? skipped, string? errorKind)
+        {
+            if (tick is null)
+                return;
+            if (skipped is not null)
+            {
+                tick.Result = "skipped";
+                tick.Reason = skipped;
+                tick.RefsBefore = null;
+                tick.RefsError = null;
+            }
+            else
+            {
+                tick.ErrorKind = errorKind;
+                (List<AutoFetchRef>? after, string? error) = await ReadRefsAsync(path, runner, @base);
+                tick.RefsAfter = after;
+                tick.RefsError ??= error;
+            }
+
+            Append(tick);
+        }
+
+        /// <summary>The remote-tracking branches and tags with their objects, in git's order, off the UI thread; or
+        /// the read's failure type.</summary>
+        private static Task<(List<AutoFetchRef>? Refs, string? Error)> ReadRefsAsync(
+            string path, GitRunner? runner, IReadOnlyDictionary<string, string>? @base) =>
+            Task.Run<(List<AutoFetchRef>?, string?)>(async () =>
+            {
+                if (runner is null || @base is null)
+                    return (null, "git not resolved");
+                try
+                {
+                    GitResult result = await runner.RunAsync(
+                        ["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/remotes", "refs/tags"], path,
+                        @base, timeout: RefsLimit).ConfigureAwait(false);
+                    return (
+                    [
+                        .. result.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                            .Select(line => line.Split('\0'))
+                            .Select(fields => new AutoFetchRef
+                            {
+                                Ref = fields[0],
+                                Object = fields.Length > 1 ? fields[1] : null,
+                            }),
+                    ], null);
+                }
+                catch (Exception error)
+                {
+                    return (null, error.GetType().Name);
+                }
+            });
+
+        /// <summary>Adds <paramref name="item"/> to the list, then rewrites autofetch.json off the caller's
+        /// thread.</summary>
+        private static void Append(AutoFetchEvent item)
+        {
+            lock (Gate)
+                Events.Add(item);
+            _ = Task.Run(Write);
+        }
+
+        /// <summary>The whole list, written to a temp file moved over autofetch.json (the latest list wins: each write
+        /// takes it as it is then). A failure is only traced.</summary>
+        private static void Write()
+        {
+            try
+            {
+                lock (WriteGate)
+                {
+                    string json;
+                    lock (Gate)
+                        json = JsonSerializer.Serialize(Events, QaFlags.JsonOptions);
+                    string file = ProbeFile!;
+                    Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                    string temp = file + ".partial";
+                    File.WriteAllText(temp, json);
+                    File.Move(temp, file, overwrite: true);
+                }
+            }
+            catch (Exception error)
+            {
+                Trace.WriteLine($"Histq: autofetch.json not written: {error.GetType().Name}");
+            }
+        }
+
+        private static string Now() =>
+            DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", System.Globalization.CultureInfo.InvariantCulture);
+
+        private static string FolderName(string path) =>
+            Path.GetFileName(Path.TrimEndingDirectorySeparator(path));
+
+        /// <summary>One autofetch.json entry.</summary>
+        internal sealed class AutoFetchEvent
+        {
+            public string? Time { get; set; }
+            public string? Folder { get; set; }
+            public string? Event { get; set; }
+            public int? PrefValue { get; set; }
+            public string? State { get; set; }
+            public double? EffectivePeriodSeconds { get; set; }
+            public int? OverrideSeconds { get; set; }
+            public string? Result { get; set; }
+            public string? Reason { get; set; }
+            public List<AutoFetchRef>? RefsBefore { get; set; }
+            public List<AutoFetchRef>? RefsAfter { get; set; }
+            public string? ErrorKind { get; set; }
+            public string? RefsError { get; set; }
+        }
+
+        internal sealed class AutoFetchRef
+        {
+            public string? Ref { get; set; }
+            public string? Object { get; set; }
         }
     }
 

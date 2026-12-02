@@ -152,8 +152,9 @@
     <x:Double x:Key="BadgeFillOpacity">0.38</x:Double>
     <!-- The checked-out branch's badge: brighter, its lane color at 0.6. -->
     <x:Double x:Key="HeadBadgeFillOpacity">0.6</x:Double>
-    <!-- Every graph badge but the checked-out branch's and the selected commit's branch's, and the "+N" chip: a little
-         fainter (far less than a faded row), so those stand out. -->
+    <!-- Every graph badge but the checked-out branch's and the selected commit's branch's: its fill's alpha times this
+         (a little darker, far less than a faded row), its name and icons full white, so those stand out; the "+N"
+         chip is faded whole by it. -->
     <x:Double x:Key="GraphNotHeadBadgeOpacity">0.75</x:Double>
     <!-- A stash row's node, band and line, outside the lane colors: a neutral grey. -->
     <Color x:Key="GraphStashColor">#FF8E8E93</Color>

@@ -472,6 +472,36 @@ public sealed class SessionStoreTests
         Assert.Null(Assert.Single(Assert.Single(empty.Resolved.Windows).Tabs).Path);
     }
 
+    [Fact]
+    public void WorkspaceEmbedsLibraryProfilesOnlyWhenPickedOrEditedSinceTheBaseline()
+    {
+        using var folder = new TempFolder();
+        var shared = new Profile("Work", "#3478F6", new ProfileIdentity("Jane", "jane@work.example"));
+        var picked = new Profile("Home", "#34C759", new ProfileIdentity("Jane", "jane@home.example"));
+        var edited = shared with { Identity = new ProfileIdentity("Jane D", "jane@work.example") };
+        var document = new WorkspaceDocument(folder.Path("team.histqws"));
+        document.AdoptProfile(shared);
+        WorkspaceFile.LiveWindow[] windows =
+        [
+            new(Guid.NewGuid(), [
+                new SavedTab(Profile: new SavedProfile(shared.Id)),
+                new SavedTab(Profile: new SavedProfile(picked.Id)),
+                new SavedTab(Profile: new SavedProfile(Guid.NewGuid())),
+            ]),
+        ];
+
+        // No baseline: the file's own definition stays, whatever the library has; a picked one comes from the library
+        // (after the file's own, in its profile order).
+        Assert.Equal([shared, picked], document.Build(windows, homePath: folder.Root, library: [edited, picked]).Profiles);
+        Assert.Equal([shared], document.Build(windows, homePath: folder.Root).Profiles);
+
+        document.AdoptBaseline([shared, picked]);
+        Assert.Equal([shared], document.ProfileBaseline.Values);
+        Assert.Equal([shared, picked], document.Build(windows, homePath: folder.Root, library: [shared, picked]).Profiles);
+        // Edited in Settings since the baseline: the library's is written, by a copy (Save As, the writer) too.
+        Assert.Equal([edited, picked], document.Copy().Build(windows, homePath: folder.Root, library: [edited, picked]).Profiles);
+    }
+
     // Preferences and recent lists.
 
     [Fact]

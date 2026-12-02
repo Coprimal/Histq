@@ -38,7 +38,7 @@ internal static class OperationDialogs
     {
         TextBox name = NameBox("Branch name", "feature/name", null);
         var checkout = new CheckBox { Content = "Check out the new branch", IsChecked = true };
-        var dialog = new OperationFormDialog(root, $"Create a branch at {Shown(label)}", "Create Branch",
+        var dialog = new OperationFormDialog(root, new DialogText($"Create a branch at {label}"), "Create Branch",
             () => name.Text.Trim().Length > 0, name, name, checkout);
         return await dialog.AskAsync() ? new CreateBranchResult(name.Text.Trim(), checkout.IsChecked == true) : null;
     }
@@ -61,7 +61,7 @@ internal static class OperationDialogs
                 MaxWidth = 340,
             }]
             : [field];
-        var dialog = new OperationFormDialog(root, $"Rename branch {Shown(name)}", "Rename",
+        var dialog = new OperationFormDialog(root, new DialogText($"Rename branch {name}"), "Rename",
             () => field.Text.Trim().Length > 0, field, fields);
         return await dialog.AskAsync() ? field.Text.Trim() : null;
     }
@@ -84,7 +84,7 @@ internal static class OperationDialogs
             Visibility = Visibility.Collapsed,
         };
         AutomationProperties.SetName(message, "Message");
-        var dialog = new OperationFormDialog(root, $"Create a tag at {Shown(label)}", "Create Tag",
+        var dialog = new OperationFormDialog(root, new DialogText($"Create a tag at {label}"), "Create Tag",
             () => name.Text.Trim().Length > 0 && (annotated.IsChecked != true || message.Text.Trim().Length > 0),
             name, name, annotated, message);
         annotated.Checked += (_, _) => message.Visibility = Visibility.Visible;
@@ -134,8 +134,12 @@ internal static class OperationDialogs
             MaxWidth = 340,
         });
 
-        var dialog = new OperationFormDialog(root, $"Reset {target} to {Shown(label)}", "Reset", () => true, null,
-            modes, warning) { DestructivePrimary = true };
+        // The branch and the place as inline code, as the confirmations name them (a hard reset is destructive too).
+        var title = new DialogText("Reset ").Code(branch ?? "HEAD").Text(" to ").Code(label);
+        var dialog = new OperationFormDialog(root, title, "Reset", () => true, null, modes, warning)
+        {
+            DestructivePrimary = true,
+        };
         void Apply()
         {
             bool hard = modes.SelectedIndex == Index(GitOperations.ResetMode.Hard);
@@ -190,7 +194,8 @@ internal static class OperationDialogs
             MaxWidth = 340,
         };
         string verb = revert ? "Revert" : "Cherry-pick";
-        var dialog = new OperationFormDialog(root, $"{verb} merge {Shown(label)}", verb, () => true, null, note, choices);
+        var dialog = new OperationFormDialog(root, new DialogText($"{verb} merge {label}"), verb, () => true, null, note,
+            choices);
         dialog.Opened += (_, _) =>
             (choices.ContainerFromIndex(choices.SelectedIndex) as Control)?.Focus(FocusState.Programmatic);
         if (!await dialog.AskAsync() || choices.SelectedIndex < 0)
@@ -235,14 +240,16 @@ internal sealed partial class OperationFormDialog : ContentDialog
     private readonly Func<bool> _canSubmit;
     private bool _submitted;
 
-    public OperationFormDialog(XamlRoot root, string title, string action, Func<bool> canSubmit, TextBox? nameBox,
+    public OperationFormDialog(XamlRoot root, DialogText title, string action, Func<bool> canSubmit, TextBox? nameBox,
         params UIElement[] fields)
     {
         _canSubmit = canSubmit;
         XamlRoot = root;
         if (Application.Current.Resources.TryGetValue("DefaultContentDialogStyle", out object? style) && style is Style dialogStyle)
             Style = dialogStyle;
-        Title = title;
+        Title = title.TitleBlock();
+        // A TextBlock title gives the dialog no name of its own.
+        AutomationProperties.SetName(this, title.ToString());
         PrimaryButtonText = action;
         CloseButtonText = "Cancel";
         DefaultButton = ContentDialogButton.Primary;

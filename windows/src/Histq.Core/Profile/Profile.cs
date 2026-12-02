@@ -150,7 +150,7 @@ public sealed record Profile
     /// there or <paramref name="host"/> is not a valid host.
     /// </summary>
     public HostingAccount? AccountForHost(string host) =>
-        ValidatedHost(host) is null ? null : Accounts.FirstOrDefault(account => SameHost(account.Host, host));
+        HostingHttp.ValidatedHost(host) is null ? null : Accounts.FirstOrDefault(account => SameHost(account.Host, host));
 
     /// <summary>This profile with <paramref name="account"/> added, or put in place of the account on its host: a
     /// profile has one account per host.</summary>
@@ -189,34 +189,6 @@ public sealed record Profile
         && UnknownAccounts.Zip(other.UnknownAccounts).All(pair => JsonElement.DeepEquals(pair.First, pair.Second));
 
     public override int GetHashCode() => HashCode.Combine(Id, Name, Color, Identity, Signing, SignByDefault, Ssh, Accounts.Count);
-
-    /// <summary>
-    /// <paramref name="host"/> lower-cased when it is a valid <c>name[:port]</c>: ASCII letters, digits, <c>.</c>,
-    /// <c>_</c> and <c>-</c>, 1 to 253 characters, not starting with <c>.</c> or <c>-</c>; a port of ASCII digits in
-    /// 1...65535. Else null. The Swift HostingHTTP.validatedHost; the hosting port moves it there.
-    /// </summary>
-    internal static string? ValidatedHost(string host)
-    {
-        var colon = host.IndexOf(':', StringComparison.Ordinal);
-        var name = colon < 0 ? host : host[..colon];
-        var nameOK = name.Length is > 0 and <= 253 && name[0] != '.' && name[0] != '-'
-            && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
-        if (!nameOK)
-        {
-            return null;
-        }
-
-        if (colon >= 0)
-        {
-            var port = host[(colon + 1)..];
-            if (port.Length == 0 || !port.All(char.IsAsciiDigit) || !int.TryParse(port, out var number) || number is < 1 or > 65535)
-            {
-                return null;
-            }
-        }
-
-        return host.ToLowerInvariant();
-    }
 
     private static bool SameHost(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 

@@ -2,8 +2,21 @@
 // (a) security: the read environment's core.hooksPath (GitInvocation.NoHooksPath, NUL on Windows) keeps a repo's hook
 // from running, while the same hook does run without it; (b) LC_ALL=C keeps a non-ASCII commit subject and path intact
 // through the -z log and status bytes; (c) an empty-valued variable reaches git as set-but-empty (the read environment
-// relies on that for its empty GIT_CONFIG_VALUE_n overrides and GIT_ALLOW_PROTOCOL).
+// relies on that for its empty GIT_CONFIG_VALUE_n overrides and GIT_ALLOW_PROTOCOL); (d) the write environment's
+// GIT_SSH_COMMAND runs the ssh.exe SshTools resolved (Windows' own OpenSSH, else Git's usr/bin one), not one on PATH.
+//
+// The network gate probes (phase 4 of the M5 plan), each with the real environment of GitInvocation.Environment and
+// GIT_ASKPASS pointed at the real histq-askpass.exe (HISTQ_ASKPASS_EXE, built by the CI job; missing fails, never
+// skips): (a) the token helper answers `git credential fill` for its own host and port alone; (b) the user's own
+// helpers (Git for Windows' system credential.helper=manager) are replayed non-interactively by the background fetch,
+// (b1) `credential fill` for an unknown host and (b2) an ls-remote against a local 401 responder, both within 10 s;
+// (c) a token-carrying push runs the repo's own pre-push hook without either canary token in its environment; (d) the
+// background fetch's GIT_SSH_COMMAND runs the resolved ssh.exe too. Canary tokens are compared in memory only: no
+// assertion message, output line or trace holds one.
+using System.Diagnostics;
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 
 namespace Histq.Core.Tests;
@@ -103,6 +116,423 @@ public sealed class WindowsGitProbeTests
         env.Remove($"GIT_CONFIG_VALUE_{count}");
         var unset = await copy.Runner.RunAsync(get, copy.Root, env, allowedExitCodes: Sandbox.AnyExit, ct: Token);
         Assert.True(unset.ExitCode != 0, "git took a missing GIT_CONFIG_VALUE_n as set");
+    }
+
+    // (d) An ssh fetch with the write environment fails (nothing listens on port 1), and git's trace shows it ran the
+    // resolved ssh.exe in its C:/ form. Which one the runner has is written to the test output.
+    [Fact]
+    public async Task SshCommandRunsResolvedSsh()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = await Fixtures.CopyAsync();
+        await AssertRunsResolvedSshAsync(copy, GitInvocation.Environment(null, copy.Base, GitInvocation.Access.Write));
+    }
+
+    // (d) The same with the background fetch's environment (its ssh options added): it fails without a prompt and runs
+    // the resolved ssh.exe.
+    [Fact]
+    public async Task BackgroundFetchSshCommandRunsResolvedSsh()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        RequireAskPass();
+        using var copy = await Fixtures.CopyAsync();
+        await AssertRunsResolvedSshAsync(
+            copy, GitInvocation.Environment(null, copy.Base, GitInvocation.Access.BackgroundFetch([])));
+    }
+
+    private static async Task AssertRunsResolvedSshAsync(FixtureCopy copy, Dictionary<string, string> env)
+    {
+        var ssh = SshTools.Default.Ssh;
+        Assert.True(ssh is not null, "no ssh.exe in System32\\OpenSSH or next to git");
+        var expected = Fixtures.ShellPath(ssh);
+        var systemOpenSsh = expected.EndsWith("/System32/OpenSSH/ssh.exe", StringComparison.OrdinalIgnoreCase);
+        Assert.True(
+            systemOpenSsh || expected.EndsWith("/usr/bin/ssh.exe", StringComparison.OrdinalIgnoreCase),
+            $"resolved ssh: {expected}");
+        Output(systemOpenSsh ? $"ssh: Windows OpenSSH ({expected})" : $"ssh: Git for Windows fallback ({expected})");
+
+        env["GIT_TRACE"] = "1";
+        var result = await copy.Runner.RunAsync(
+            ["ls-remote", "ssh://git@127.0.0.1:1/x"], copy.Root, env, timeout: TimeSpan.FromSeconds(30),
+            allowedExitCodes: Sandbox.AnyExit, ct: Token);
+        Assert.True(result.ExitCode != 0, "ls-remote to port 1 succeeded");
+        var stderr = result.StderrTail;
+        var runCommand = stderr.Split('\n').Where(line => line.Contains("run_command", StringComparison.Ordinal)).ToList();
+        Assert.True(
+            runCommand.Any(line => line.Contains(expected, StringComparison.OrdinalIgnoreCase)),
+            $"no run_command line names {expected}:\n{stderr}");
+    }
+
+    // (a) `git credential fill` in the token environment answers the seeded credential's username and token for its
+    // host and port, and nothing (no password line) for the same address on another port or another host.
+    [Fact]
+    public async Task TokenHelperAnswersItsHostOnly()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        RequireAskPass();
+        using var copy = await Fixtures.CopyAsync();
+        const int port = 47123;
+        var canary = Canary();
+        var credential = new GitCredential(HostingKind.GitHub, $"127.0.0.1:{port}", "histq-qa", canary);
+        var env = GitInvocation.Environment(
+            null, copy.Base, GitInvocation.Access.Network(new GitInvocation.NetworkKind.Fetch()), [credential]);
+        Assert.True(env.ContainsKey("HISTQ_GIT_TOKEN_0"), "the credential was not seeded (dropped as unusable)");
+
+        var own = await FillAsync(copy, env, $"127.0.0.1:{port}", TimeSpan.FromSeconds(30));
+        Assert.True(own.ExitCode == 0, $"credential fill for its own host: exit {own.ExitCode}: {own.StderrTail}");
+        var answer = Fields(own);
+        Assert.True(
+            answer.GetValueOrDefault("username") == credential.GitUsername,
+            "the username line is not the credential's git username");
+        Assert.True(answer.GetValueOrDefault("password") == canary, "the password line is not the seeded token");
+
+        foreach (var other in new[] { $"127.0.0.1:{port + 1}", "other.histq.invalid" })
+        {
+            var result = await FillAsync(copy, env, other, TimeSpan.FromSeconds(30));
+            var fields = Fields(result);
+            Assert.False(fields.ContainsKey("password"), $"credential fill answered a password for {other}");
+            Assert.False(
+                result.Text.Contains(canary, StringComparison.Ordinal), $"the token reached the answer for {other}");
+        }
+    }
+
+    // (b1) The user's own helpers (read from the runner's real system and global config) replayed by the background
+    // fetch answer `credential fill` for an unknown host within 10 s, with no username or password. GCM's trace is
+    // written to the test output, never asserted on.
+    [Fact]
+    public async Task BackgroundFetchHelpersFillNothingQuickly()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        RequireAskPass();
+        using var copy = await Fixtures.CopyAsync();
+        var (env, trace, _) = await RealBackgroundFetchAsync(copy);
+        try
+        {
+            var clock = Stopwatch.StartNew();
+            GitResult result;
+            try
+            {
+                result = await FillAsync(copy, env, "histq-qa.invalid", TimeSpan.FromSeconds(10));
+            }
+            catch (GitError error) when (error.Kind == GitErrorKind.Timeout)
+            {
+                Assert.Fail("credential fill with the replayed helpers did not return within 10 s");
+                return;
+            }
+
+            clock.Stop();
+            Output($"credential fill: exit {result.ExitCode} in {clock.ElapsedMilliseconds} ms");
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"took {clock.ElapsedMilliseconds} ms");
+            var keys = Fields(result).Keys.ToList();
+            Assert.True(
+                !keys.Contains("username") && !keys.Contains("password"),
+                $"credential fill answered: {string.Join(", ", keys)}");
+        }
+        finally
+        {
+            OutputTrace(trace);
+        }
+    }
+
+    // (b2) An ls-remote over http to a local responder that answers every request 401 (Basic), with the user's helpers
+    // replayed non-interactively, fails as Auth within 10 s. Only GIT_ALLOW_PROTOCOL=http and
+    // GCM_ALLOW_UNSAFE_REMOTES=true are added by the test, so GCM reaches its interactivity decision. Without any
+    // helper in the runner's config (no GCM) only the timing is asserted.
+    [Fact]
+    public async Task BackgroundFetchUnauthorizedFailsAsAuthQuickly()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        RequireAskPass();
+        using var copy = await Fixtures.CopyAsync();
+        var (env, trace, hasHelpers) = await RealBackgroundFetchAsync(copy);
+        env["GIT_ALLOW_PROTOCOL"] = "http";
+        env["GCM_ALLOW_UNSAFE_REMOTES"] = "true";
+        await using var responder = UnauthorizedResponder.Start();
+        try
+        {
+            var clock = Stopwatch.StartNew();
+            GitError? failure = null;
+            try
+            {
+                await copy.Runner.RunAsync(
+                    ["ls-remote", $"http://127.0.0.1:{responder.Port}/r.git"], copy.Root, env,
+                    timeout: TimeSpan.FromSeconds(10), ct: Token);
+            }
+            catch (GitError error)
+            {
+                failure = error;
+            }
+
+            clock.Stop();
+            Assert.True(failure is not null, "ls-remote against the 401 responder succeeded");
+            Output($"ls-remote: {failure.Kind} in {clock.ElapsedMilliseconds} ms, {responder.Requests} request(s)");
+            Assert.True(failure.Kind != GitErrorKind.Timeout, "ls-remote did not return within 10 s");
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"took {clock.ElapsedMilliseconds} ms");
+            if (!hasHelpers)
+            {
+                Output("no credential helper in the runner's git config (no GCM): only the timing is asserted");
+                return;
+            }
+
+            Assert.True(
+                failure.Kind == GitErrorKind.Auth, $"classified {failure.Kind} (exit {failure.ExitCode}):\n{failure.StderrTail}");
+        }
+        finally
+        {
+            OutputTrace(trace);
+        }
+    }
+
+    // (c) A token-carrying push (Network(Push), the pre-push wrapper of PrePushHooksFolderAsync) to a local bare repo runs
+    // the repo's own pre-push hook, whose whole environment holds neither canary token (the GitHub-style one in
+    // HISTQ_GIT_TOKEN_n, the Azure DevOps one in a GIT_CONFIG_VALUE_n header), no HISTQ_GIT_* variable, and the write
+    // environment's GIT_CONFIG_COUNT. Only GIT_ALLOW_PROTOCOL=file is added by the test.
+    [Fact]
+    public async Task PushHookSeesNoToken()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        RequireAskPass();
+        using var copy = await Fixtures.CopyAsync();
+        var repo = copy.Repo("graph");
+        var bare = Path.Combine(copy.Root, "push-target.git");
+        await copy.GitAsync(["init", "-q", "--bare", bare], copy.Root, ct: Token);
+        var dump = Path.Combine(copy.Folder, "hook-env");
+        var marker = Path.Combine(copy.Folder, "hook-ran");
+        Fixtures.WriteScript(
+            $"env > '{Fixtures.ShellPath(dump)}'\ntouch '{Fixtures.ShellPath(marker)}'\nexit 0",
+            Path.Combine(repo, ".git", "hooks", "pre-push"));
+
+        var github = Canary();
+        var azure = Canary();
+        GitCredential[] credentials =
+        [
+            new(HostingKind.GitHub, "github.com", "histq-qa", github),
+            new(HostingKind.AzureDevOps, AzureDevOpsClient.Host, "histq-qa", azure),
+        ];
+        var writeEnv = GitInvocation.Environment(null, copy.Base, GitInvocation.Access.Write);
+        var hooks = await GitInvocation.PrePushHooksFolderAsync(copy.Runner, repo, writeEnv, credentials, Token);
+        try
+        {
+            var env = GitInvocation.Environment(
+                null, copy.Base, GitInvocation.Access.Network(new GitInvocation.NetworkKind.Push(hooks)), credentials);
+            // Not vacuous: the push's environment does carry both canaries.
+            Assert.True(env.GetValueOrDefault("HISTQ_GIT_TOKEN_0") == github, "the GitHub-style token is not in the push env");
+            Assert.True(
+                env.Any(pair => pair.Key.StartsWith("GIT_CONFIG_VALUE_", StringComparison.OrdinalIgnoreCase)
+                                && pair.Value.Contains(azure, StringComparison.Ordinal)),
+                "the Azure DevOps header is not in the push env");
+            env["GIT_ALLOW_PROTOCOL"] = "file";
+
+            var url = "file://" + (Fixtures.ShellPath(bare).StartsWith('/') ? "" : "/") + Fixtures.ShellPath(bare);
+            var push = await copy.Runner.RunAsync(
+                ["push", url, "HEAD:refs/heads/probe"], repo, env, timeout: TimeSpan.FromSeconds(30),
+                allowedExitCodes: Sandbox.AnyExit, ct: Token);
+            Assert.True(push.ExitCode == 0, $"push: exit {push.ExitCode}: {push.StderrTail}");
+            Assert.True(File.Exists(marker), "the repo's pre-push hook did not run");
+            Assert.True(File.Exists(dump), "the hook wrote no env dump");
+
+            var text = await File.ReadAllTextAsync(dump, Token);
+            Assert.False(text.Contains(github, StringComparison.Ordinal), "the GitHub-style token reached the hook");
+            Assert.False(text.Contains(azure, StringComparison.Ordinal), "the Azure DevOps token reached the hook");
+            var lines = text.Split('\n');
+            var histq = lines
+                .Where(line => line.StartsWith("HISTQ_GIT_", StringComparison.OrdinalIgnoreCase))
+                .Select(line => line.Split('=', 2)[0])
+                .ToList();
+            Assert.True(histq.Count == 0, $"HISTQ_GIT_* in the hook's env: {string.Join(", ", histq)}");
+            var count = lines.Where(line => line.StartsWith("GIT_CONFIG_COUNT=", StringComparison.Ordinal))
+                .Select(line => line["GIT_CONFIG_COUNT=".Length..].TrimEnd('\r'))
+                .ToList();
+            var expected = writeEnv["GIT_CONFIG_COUNT"];
+            Assert.True(
+                count.Count == 1 && count[0] == expected,
+                $"GIT_CONFIG_COUNT in the hook: {string.Join(", ", count)}; in the write env: {expected}");
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(hooks);
+        }
+    }
+
+    /// <summary>
+    /// Fails (never skips) on Windows unless <c>HISTQ_ASKPASS_EXE</c> names an existing file, which the network
+    /// environments then take as their askpass (the test assembly's module initializer sets it).
+    /// </summary>
+    private static void RequireAskPass()
+    {
+        var path = Environment.GetEnvironmentVariable("HISTQ_ASKPASS_EXE");
+        Assert.True(!string.IsNullOrEmpty(path), "HISTQ_ASKPASS_EXE is not set: build Histq.AskPass and export its path");
+        Assert.True(File.Exists(path), $"HISTQ_ASKPASS_EXE names no file: {path}");
+        Assert.True(GitInvocation.AskPassOverride == path, "the network environments do not use HISTQ_ASKPASS_EXE");
+    }
+
+    /// <summary>A fresh canary token (printable ASCII, usable as a token); never printed.</summary>
+    private static string Canary() => $"histq-qa-canary-{Guid.NewGuid():N}";
+
+    /// <summary><c>git credential fill</c> for <c>https://&lt;host&gt;</c> in <paramref name="env"/>, any exit.</summary>
+    private static Task<GitResult> FillAsync(
+        FixtureCopy copy, IReadOnlyDictionary<string, string> env, string host, TimeSpan timeout) =>
+        copy.Runner.RunAsync(
+            ["credential", "fill"], copy.Root, env, Encoding.UTF8.GetBytes($"protocol=https\nhost={host}\n\n"),
+            timeout, Sandbox.AnyExit, ct: Token);
+
+    /// <summary>The <c>key=value</c> lines of a credential answer (the last of each key).</summary>
+    private static Dictionary<string, string> Fields(GitResult result)
+    {
+        var fields = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var line in result.Text.Split('\n'))
+        {
+            var equals = line.IndexOf('=', StringComparison.Ordinal);
+            if (equals > 0)
+            {
+                fields[line[..equals]] = line[(equals + 1)..].TrimEnd('\r');
+            }
+        }
+
+        return fields;
+    }
+
+    /// <summary>
+    /// The background fetch environment built from the real base environment (the runner's own system and global
+    /// config, so Git for Windows' credential.helper=manager is seen), its helpers listed by CredentialHelpersAsync,
+    /// with GCM_TRACE pointed at a file in the copy's folder (returned), and whether there is any helper. The helpers
+    /// are written to the test output.
+    /// </summary>
+    private static async Task<(Dictionary<string, string> Env, string Trace, bool HasHelpers)> RealBackgroundFetchAsync(
+        FixtureCopy copy)
+    {
+        var @base = GitInvocation.BaseEnvironment(gitExecutable: copy.Runner.Executable);
+        var readEnv = GitInvocation.Environment(null, @base, GitInvocation.Access.Read([]));
+        var helpers = await GitInvocation.CredentialHelpersAsync(copy.Runner, copy.Root, readEnv, Token);
+        Output(helpers.Count == 0
+            ? "credential helpers: none"
+            : "credential helpers: " + string.Join("; ", helpers.Select(entry => $"{entry.Key}={entry.Value}")));
+        var env = GitInvocation.Environment(null, @base, GitInvocation.Access.BackgroundFetch(helpers));
+        Assert.True(env["GIT_ASKPASS"] == GitInvocation.AskPassOverride, "GIT_ASKPASS is not HISTQ_ASKPASS_EXE");
+        var trace = Path.Combine(copy.Folder, "gcm-trace.txt");
+        env["GCM_TRACE"] = trace;
+        return (env, trace, helpers.Count > 0);
+    }
+
+    /// <summary>Writes GCM's trace (no secret in it) to the test output; never parsed.</summary>
+    private static void OutputTrace(string trace)
+    {
+        try
+        {
+            Output(File.Exists(trace) ? "GCM_TRACE:\n" + File.ReadAllText(trace) : "GCM_TRACE: no file written");
+        }
+        catch (IOException error)
+        {
+            Output($"GCM_TRACE: not read ({error.Message})");
+        }
+    }
+
+    private static void Output(string text) => TestContext.Current.TestOutputHelper?.WriteLine(text);
+
+    /// <summary>
+    /// A loopback http responder that answers every request <c>401 Unauthorized</c> with
+    /// <c>WWW-Authenticate: Basic realm="histq"</c>, after reading its headers. Dispose it to stop it.
+    /// </summary>
+    private sealed class UnauthorizedResponder : IAsyncDisposable
+    {
+        private static readonly byte[] Response = Encoding.ASCII.GetBytes(
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"histq\"\r\nContent-Length: 0\r\n"
+            + "Connection: close\r\n\r\n");
+
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _stop = new();
+        private readonly Task _loop;
+        private int _requests;
+
+        private UnauthorizedResponder(TcpListener listener)
+        {
+            _listener = listener;
+            _loop = Task.Run(() => AcceptAsync(_stop.Token));
+        }
+
+        public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+        public int Requests => Volatile.Read(ref _requests);
+
+        public static UnauthorizedResponder Start()
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            return new UnauthorizedResponder(listener);
+        }
+
+        private async Task AcceptAsync(CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                }
+                catch (Exception error) when (error is OperationCanceledException or SocketException or ObjectDisposedException)
+                {
+                    return;
+                }
+
+                using (client)
+                {
+                    try
+                    {
+                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+                        var stream = client.GetStream();
+                        var buffer = new byte[4096];
+                        var request = new List<byte>();
+                        while (!EndsHeaders(request))
+                        {
+                            var read = await stream.ReadAsync(buffer, timeout.Token).ConfigureAwait(false);
+                            if (read == 0)
+                            {
+                                break;
+                            }
+
+                            request.AddRange(buffer.AsSpan(0, read));
+                        }
+
+                        Interlocked.Increment(ref _requests);
+                        await stream.WriteAsync(Response, timeout.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception error) when (error is OperationCanceledException or IOException or SocketException)
+                    {
+                        // The next connection gets its own answer.
+                    }
+                }
+            }
+        }
+
+        private static bool EndsHeaders(List<byte> request)
+        {
+            for (var i = 3; i < request.Count; i++)
+            {
+                if (request[i - 3] == '\r' && request[i - 2] == '\n' && request[i - 1] == '\r' && request[i] == '\n')
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _stop.CancelAsync().ConfigureAwait(false);
+            _listener.Stop();
+            try
+            {
+                await _loop.ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is OperationCanceledException or SocketException or ObjectDisposedException)
+            {
+            }
+
+            _stop.Dispose();
+        }
     }
 
     /// <summary>The last command-scope value of <paramref name="key"/> in <paramref name="env"/> (the one git uses).</summary>

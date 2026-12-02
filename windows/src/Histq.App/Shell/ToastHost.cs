@@ -19,7 +19,9 @@ namespace Histq.App.Shell;
 /// <see cref="Duration"/>, a success after <see cref="SuccessDuration"/>; the pointer over the cards holds every timer
 /// until it leaves. The same kind, title and detail again restarts that card instead of stacking a copy. A detail keeps
 /// its line breaks (a failure's hint, then git's lines, each sanitized); its first <see cref="DetailRows"/> rows show.
-/// Only the cards take clicks. Call on the UI thread.
+/// A warning may carry one <see cref="ToastAction"/> (a failed fetch's "Trust Host…"): its button under the detail, and
+/// the card then has no timer: it stays until dismissed or its action runs, and a new card pushes out the oldest card
+/// without an action first. Only the cards take clicks. Call on the UI thread.
 /// </summary>
 public sealed partial class ToastHost : StackPanel
 {
@@ -51,6 +53,9 @@ public sealed partial class ToastHost : StackPanel
     /// <summary>The lane color of a success's check (the Mac's <c>Palette.graphLanes[2]</c>, green).</summary>
     private const int SuccessLane = 2;
 
+    /// <summary>The most text elements of an action's label; it is sanitized too.</summary>
+    private const int ActionLabelLimit = 40;
+
     private readonly List<Card> _cards = [];
     private bool _held;
 
@@ -66,30 +71,57 @@ public sealed partial class ToastHost : StackPanel
     }
 
     /// <summary>Shows a warning card: <paramref name="title"/> ("Move Tab to Window"), and what happened under it (its
-    /// lines kept). Both are sanitized and capped first.</summary>
-    public void Show(string title, string? detail) => Add(title, detail, success: false);
+    /// lines kept). Both are sanitized and capped first. With <paramref name="action"/>, its button shows under the
+    /// detail and the card stays until dismissed or the action runs; the same card shown again takes the new action.</summary>
+    public void Show(string title, string? detail, ToastAction? action = null) => Add(title, detail, success: false, action);
 
     /// <summary>Shows a success card: <paramref name="title"/> alone (<c>Undo Commit "Fix login"</c>, "Edit Message"),
     /// sanitized and capped first. The Mac's success card says "Done" under it; this one has no detail.</summary>
     public void ShowSuccess(string title) => Add(title, null, success: true);
 
-    private void Add(string title, string? detail, bool success)
+    private void Add(string title, string? detail, bool success, ToastAction? action = null)
     {
         title = DisplayText.Sanitize(title, TitleLimit);
         detail = detail is null ? null : SanitizeLines(detail);
         if (_cards.Find(card => card.Same(success, title, detail)) is { } shown)
         {
+            // The newest action wins: an older one may run a stale retry.
+            if (action is not null)
+                shown.SetAction(action);
             shown.Restart(_held);
             return;
         }
 
         var card = new Card(this, success, title, detail);
+        if (action is not null)
+            card.SetAction(action);
         _cards.Add(card);
         Children.Add(card.View);
         while (_cards.Count > Limit)
-            Dismiss(_cards[0]);
+            Dismiss(_cards.Find(old => old != card && !old.HasAction) ?? _cards[0]);
         card.Restart(_held);
         card.Announce();
+    }
+
+    /// <summary>A card's action button was clicked: its action runs once (a failure is logged), and the card closes when
+    /// the action says it ran.</summary>
+    private void RunAction(Card card)
+    {
+        if (!_cards.Contains(card) || card.Action is not { } action)
+            return;
+        bool ran;
+        try
+        {
+            ran = action.Run();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("ToastHost.RunAction", error);
+            ran = true;
+        }
+
+        if (ran)
+            Dismiss(card);
     }
 
     /// <summary><paramref name="detail"/>'s first <see cref="DetailLines"/> lines, each sanitized and cut to
@@ -130,6 +162,7 @@ public sealed partial class ToastHost : StackPanel
         private readonly string _title;
         private readonly string? _detail;
         private readonly DispatcherQueueTimer _timer;
+        private readonly Button _actionButton;
         private DateTime _started;
         private TimeSpan _left;
 
@@ -177,6 +210,14 @@ public sealed partial class ToastHost : StackPanel
                 IsTextSelectionEnabled = true,
                 Visibility = detail is null ? Visibility.Collapsed : Visibility.Visible,
             });
+            _actionButton = new Button
+            {
+                Margin = new Thickness(0, 6, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Visibility = Visibility.Collapsed,
+            };
+            _actionButton.Click += (_, _) => _host.RunAction(this);
+            texts.Children.Add(_actionButton);
             Grid.SetColumn(texts, 1);
             grid.Children.Add(texts);
 
@@ -214,6 +255,23 @@ public sealed partial class ToastHost : StackPanel
 
         public Border View { get; }
 
+        /// <summary>Its action, if any (one per card).</summary>
+        public ToastAction? Action { get; private set; }
+
+        public bool HasAction => Action is not null;
+
+        /// <summary>Shows <paramref name="action"/>'s button (its label sanitized), replacing any earlier action; the
+        /// card has no timer from now on.</summary>
+        public void SetAction(ToastAction action)
+        {
+            Action = action;
+            string label = DisplayText.Sanitize(action.Label, ActionLabelLimit);
+            _actionButton.Content = label;
+            AutomationProperties.SetName(_actionButton, label);
+            _actionButton.Visibility = Visibility.Visible;
+            _timer.Stop();
+        }
+
         public bool Same(bool success, string title, string? detail) =>
             _success == success && string.Equals(_title, title, StringComparison.Ordinal)
             && string.Equals(_detail, detail, StringComparison.Ordinal);
@@ -221,11 +279,12 @@ public sealed partial class ToastHost : StackPanel
         /// <summary>Its whole time on screen.</summary>
         private TimeSpan Full => _success ? SuccessDuration : Duration;
 
-        /// <summary>A full time on screen again (its timer waits while <paramref name="held"/>).</summary>
+        /// <summary>A full time on screen again (its timer waits while <paramref name="held"/>). A card with an action
+        /// has no timer.</summary>
         public void Restart(bool held)
         {
             _left = Full;
-            if (held)
+            if (held || HasAction)
                 _timer.Stop();
             else
                 Resume();
@@ -233,12 +292,16 @@ public sealed partial class ToastHost : StackPanel
 
         public void Pause()
         {
+            if (HasAction)
+                return;
             _timer.Stop();
             _left = Max(TimeSpan.Zero, _left - (DateTime.UtcNow - _started));
         }
 
         public void Resume()
         {
+            if (HasAction)
+                return;
             _started = DateTime.UtcNow;
             _timer.Interval = _left;
             _timer.Start();
@@ -257,3 +320,8 @@ public sealed partial class ToastHost : StackPanel
         private static TimeSpan Max(TimeSpan a, TimeSpan b) => a > b ? a : b;
     }
 }
+
+/// <summary>A warning card's one action (<see cref="ToastHost.Show"/>): its button's <paramref name="Label"/> (raw: the
+/// card sanitizes it) and what a click runs, on the UI thread. <paramref name="Run"/> returns true when it ran (the card
+/// closes), false when it could not run now (the card stays, its button still there).</summary>
+public sealed record ToastAction(string Label, Func<bool> Run);

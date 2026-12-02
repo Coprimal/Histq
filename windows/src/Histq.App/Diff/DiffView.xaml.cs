@@ -615,13 +615,13 @@ public sealed partial class DiffView : UserControl
             if (count == 0)
                 return;
             string what = DiffHunkActions.LineCount(count, lower: true);
-            string name = DisplayText.Sanitize(file.Path[(file.Path.LastIndexOf('/') + 1)..]);
+            string name = file.Path[(file.Path.LastIndexOf('/') + 1)..];
             bool asked = action switch
             {
                 PatchBuilder.Action.Discard => await AskAsync(
-                    $"Discard {what} of {name}?", "This cannot be undone.", "Discard"),
+                    new DialogText($"Discard {what} of ").Code(name).Text("?"), "This cannot be undone.", "Discard"),
                 PatchBuilder.Action.Revert => await AskAsync(
-                    $"Revert {what} of {name}?",
+                    new DialogText($"Revert {what} of ").Code(name).Text("?"),
                     "The working tree gets these lines back as they were before the commit.", "Revert"),
                 _ => true,
             };
@@ -656,7 +656,7 @@ public sealed partial class DiffView : UserControl
         }
     }
 
-    private async Task<bool> AskAsync(string title, string message, string button) =>
+    private async Task<bool> AskAsync(DialogText title, string message, string button) =>
         XamlRoot is { } root && await ConfirmDialog.AskAsync(root, title, message, button);
 
     /// <summary>The mode tabs' selection, the switches' state and names, and the jumps (lines only).</summary>

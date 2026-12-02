@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Globalization;
 using Histq.App.Graph;
+using Histq.App.Repo;
 using Histq.App.Shell.Tabs;
 using Histq.App.Theme;
 using Histq.Core;
@@ -29,6 +30,10 @@ internal enum SidebarRowKind
 
     /// <summary>A folder of slash-named refs in the Local, Remote or Tags card (<c>feature</c> of <c>feature/a</c>).</summary>
     Folder,
+
+    /// <summary>A tag only some remotes have (no local ref): the Tags card lists it dimmed, never selected or hidden,
+    /// with a Fetch button.</summary>
+    RemoteTag,
 }
 
 /// <summary>
@@ -86,6 +91,38 @@ public sealed partial class SidebarRow : INotifyPropertyChanged
 
     public string ShowAgainTooltip { get; internal init; } = "Show Again";
 
+    /// <summary>A tag's remote status at the row's end (TagStatusMark at 24127bc): a cloud while the remotes that have
+    /// it agree (and on a remote-only row), "Local only" when no remote has it, an orange triangle when one has it at
+    /// another commit; each with <see cref="StatusTooltip"/>.</summary>
+    public Visibility CloudVisibility { get; internal init; } = Visibility.Collapsed;
+
+    public Visibility LocalOnlyVisibility { get; internal init; } = Visibility.Collapsed;
+
+    public Visibility MismatchVisibility { get; internal init; } = Visibility.Collapsed;
+
+    /// <summary>The status mark's tooltip and UI Automation name (sanitized).</summary>
+    public string StatusTooltip { get; internal init; } = "";
+
+    /// <summary>A remote-only tag's Fetch button (a menu of its remotes when several have it).</summary>
+    public Visibility FetchVisibility { get; internal init; } = Visibility.Collapsed;
+
+    /// <summary>The Fetch button's tooltip and UI Automation name (sanitized).</summary>
+    public string FetchTooltip { get; internal init; } = "";
+
+    /// <summary>The trailing marks (status, Fetch) show.</summary>
+    public Visibility MarksVisibility =>
+        CloudVisibility == Visibility.Visible || LocalOnlyVisibility == Visibility.Visible
+        || MismatchVisibility == Visibility.Visible || FetchVisibility == Visibility.Visible
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+    /// <summary>The eyes' margin. Ported from SidebarView.swift at 24127bc (eyeTrailing): last in a row without a detail
+    /// or a mark, an eye reaches 10 epx into the capsule's padding, so its hover circle meets the capsule's edge
+    /// (a4e2f0f), and 4 more over the grid's spacing before the empty detail column after it; before a detail or a mark
+    /// it keeps its place, so it never covers them.</summary>
+    public Thickness EyeMargin =>
+        Detail.Length == 0 && MarksVisibility == Visibility.Collapsed ? new Thickness(0, 0, -14, 0) : new Thickness(0);
+
     /// <summary>A folder row's chevron: down while expanded, right while collapsed.</summary>
     public string FolderGlyph => _collapsed ? SidebarView.CollapsedGlyph : SidebarView.ExpandedGlyph;
 
@@ -130,6 +167,9 @@ public sealed partial class SidebarRow : INotifyPropertyChanged
 
     /// <summary>A remote branch's or its folder's remote (raw); null otherwise.</summary>
     internal string? Group { get; init; }
+
+    /// <summary>A remote-only tag's remotes, sorted by name (raw); null for any other row.</summary>
+    internal IReadOnlyList<string>? RemoteOnly { get; init; }
 
     /// <summary>The graph rows a click reveals, in order of preference: the changes' row (this worktree's WIP, another
     /// worktree's row), then the commit.</summary>
@@ -200,7 +240,8 @@ public sealed partial class SidebarCard : Grid
 /// "soloed" end their UI Automation names. A ref row's right click opens its menu (<see cref="RefMenus.Ref"/>), a stash
 /// row's the graph row's (<see cref="GraphMenus.StashRow"/>: Apply, Pop, Drop…, Copy SHA; StashRow at 52c12c9), the Local
 /// and Remote headers' "…" Hide Stale Branches and Show All Branches. A shown branch or tag (not the checked-out branch)
-/// has an eye while hovered, which hides it; both eyes sit at the capsule's edge (a4e2f0f).
+/// has an eye while hovered, which hides it; both eyes sit before the row's ahead/behind (829565f), or at the capsule's
+/// edge in a row without one (a4e2f0f).
 /// </para>
 /// <para>
 /// Slash-named refs show as a tree (<see cref="RefTree"/>, 3cfeed3): a <c>feature</c> folder row with <c>feature/a</c>
@@ -211,6 +252,14 @@ public sealed partial class SidebarCard : Grid
 /// double-click open, the other operation items of the menus, the Remote and Worktrees cards' other header menus, the
 /// Submodules and PRs cards,
 /// remotes with no fetched branch, owner avatars, the "Show Sections" button to Settings.
+/// </para>
+/// <para>
+/// The Tags card shows where each tag lives (SidebarView.swift 799-989 at 24127bc, <see cref="TagRemoteStatus"/> of the
+/// session's <see cref="RepoTabSession.RemoteTags"/>): a cloud, "Local only" or an orange triangle at a local tag's end,
+/// and the tags only a remote has as dimmed rows with a Fetch button (never selected or hidden; their menu fetches them
+/// or copies their name), as its "…" menu's filter keeps them (All Tags, Local Only, Remote Only); Check Remote Tags
+/// there lists every remote, the card's count turning into a spinner while a listing runs (after the spinner delay) and
+/// the filter's empty row saying it checks. A remote branch's menu fetches its remote.
 /// </para>
 /// </summary>
 public sealed partial class SidebarView : UserControl
@@ -232,6 +281,9 @@ public sealed partial class SidebarView : UserControl
 
     /// <summary>A hidden ref's name and icon, listed while its card lists the hidden rows.</summary>
     private const double HiddenOpacity = 0.4;
+
+    /// <summary>A remote-only tag's name and icon (RemoteOnlyTagRow at 24127bc).</summary>
+    private const double RemoteOnlyOpacity = 0.5;
 
     /// <summary>One nesting step: a remote's branches under its row, a folder's rows under the folder's.</summary>
     private const double NestedIndent = 16;
@@ -267,6 +319,15 @@ public sealed partial class SidebarView : UserControl
 
     /// <summary>The graph's selected stash, by hash; null when the graph selects another row.</summary>
     private string? _graphStash;
+
+    /// <summary>The tab's session (from the host, once the first data comes): the Tags card's remote status and
+    /// filter.</summary>
+    private RepoTabSession? _session;
+
+    /// <summary>The Tags card's spinner waits for the spinner delay, and the wait's number (a newer one or the end of the
+    /// loading drops it).</summary>
+    private bool _tagsSpinnerPending;
+    private int _tagsSpinnerTurn;
 
     /// <summary>The Local, Remote and Tags cards' collapsed folders, by their row's key (<c>refs/tags/backup/</c>): as the
     /// Mac's RepoSession.collapsedRefFolders, kept for the layout's life (up to KeptLayouts recent tabs; the Mac keeps
@@ -326,6 +387,12 @@ public sealed partial class SidebarView : UserControl
     /// </summary>
     internal void Show(GraphData data)
     {
+        if (_session is null && _host?.Session is { } session)
+        {
+            _session = session;
+            session.RemoteTagsChanged += OnRemoteTagsChanged;
+        }
+
         Refs? previous = _refs;
         bool viewChanged = _host is { } host && !(host.View.Equals(_view) && host.Visibility.Equals(_visibility));
         if (viewChanged)
@@ -428,6 +495,9 @@ public sealed partial class SidebarView : UserControl
     /// revealed.</summary>
     internal void Click(SidebarRow row)
     {
+        // A remote-only tag has no local commit to reveal and is never selected.
+        if (row.Kind == SidebarRowKind.RemoteTag)
+            return;
         if (row.Kind is SidebarRowKind.Local or SidebarRowKind.Remote or SidebarRowKind.Tag)
         {
             _selectedRef = row.Key;
@@ -552,29 +622,253 @@ public sealed partial class SidebarView : UserControl
         return rows;
     }
 
-    private List<SidebarRow> TagRows(Refs refs) =>
-        [.. refs.Tags.Select(tag =>
+    /// <summary>
+    /// The Tags card's rows (TagList at 24127bc): the local tags with their remote status and the tags only a remote has
+    /// (<see cref="TagRemoteStatus.Classify"/> over the session's remotes but those that push elsewhere than they fetch),
+    /// those <see cref="RepoTabSession.TagsFilter"/> keeps: All lists both, by name; Local Only the local tags no remote
+    /// has; Remote Only the remote-only ones. Also sets the card's empty row for the filter (TagRows.emptyText, and
+    /// while some remote is unknown the filter's "not checked" row with its tooltip) and keeps it open while empty
+    /// under a filter.
+    /// </summary>
+    private List<SidebarRow> TagRows(Refs refs)
+    {
+        RepoTabSession? session = _session;
+        TagsFilter filter = session?.TagsFilter ?? TagsFilter.All;
+        IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> listed =
+            session?.RemoteTags ?? new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal);
+        IReadOnlyList<string> remotes = session?.RemoteNames ?? [];
+        IReadOnlyCollection<string> unlistable = session?.RemoteTagsUnlistable ?? [];
+        List<string> listable = [.. remotes.Where(remote => !unlistable.Contains(remote, StringComparer.Ordinal))];
+        (IReadOnlyDictionary<string, TagRemoteStatus> statuses, IReadOnlyList<TagRemoteStatus.RemoteOnlyTag> remoteOnly) =
+            TagRemoteStatus.Classify(refs.Tags, listable, listed);
+        TagRemoteStatus StatusOf(TagRef tag) => statuses.GetValueOrDefault(tag.Name) ?? new TagRemoteStatus.Unknown();
+
+        List<SidebarRow> rows = filter switch
         {
-            RefLook look = LookOf(tag.RefName);
-            string name = DisplayText.Sanitize(tag.Name);
-            (string leafName, Thickness inset) = TreePlace(tag.Name, 0);
-            return new SidebarRow(
-                SidebarRowKind.Tag, tag.RefName, leafName, name + look.Spoken,
-                [new GraphItem(GraphItemKind.Commit, tag.Commit ?? tag.Target)], tag.Name)
+            TagsFilter.LocalOnly => [.. refs.Tags.Where(tag => StatusOf(tag) is TagRemoteStatus.LocalOnly)
+                .Select(tag => LocalTagRow(tag, StatusOf(tag)))],
+            TagsFilter.RemoteOnly => [.. remoteOnly.Select(RemoteOnlyTagRow)],
+            _ when remoteOnly.Count == 0 => [.. refs.Tags.Select(tag => LocalTagRow(tag, StatusOf(tag)))],
+            _ => [.. refs.Tags.Select(tag => LocalTagRow(tag, StatusOf(tag)))
+                .Concat(remoteOnly.Select(RemoteOnlyTagRow))
+                .OrderBy(row => row.TreeName, StringComparer.Ordinal)],
+        };
+
+        bool isChecked = listable.Count > 0 && listable.All(listed.ContainsKey);
+        (string Text, string? Help) empty = filter != TagsFilter.All && !isChecked && rows.Count == 0
+            ? UncheckedText(session, remotes, listable)
+            : filter switch
             {
-                Glyph = TagGlyph,
-                Indent = inset,
-                TreeName = tag.Name,
-                CanHide = !look.Hidden,
-                NameOpacity = look.Hidden ? HiddenOpacity : SidebarRow.SecondaryOpacity,
-                IsHidden = look.Hidden,
-                ShowAgainVisibility = Shown(look.Hidden),
-                // The full name (the row shows its last part), then the tag's kind.
-                Tooltip = name + "\n" + (tag.IsAnnotated
-                    ? "Annotated tag: its own object, with a message, author and date"
-                    : "Lightweight tag: only a name pointing at a commit, no message"),
+                TagsFilter.LocalOnly => ("No local-only tags", null),
+                TagsFilter.RemoteOnly => ("No remote-only tags", null),
+                _ => ("No tags", null),
             };
-        })];
+        (_tags.NoneText, _tags.EmptyTooltip) = empty;
+        _tags.KeepsOpenWhenEmpty = filter != TagsFilter.All;
+        return rows;
+    }
+
+    /// <summary>Local Only's or Remote Only's empty row while some remote is unknown, and its tooltip: it checks now, a
+    /// check failed, none ran yet, or no remote can be checked (TagList.uncheckedText at 24127bc).</summary>
+    private static (string Text, string? Help) UncheckedText(
+        RepoTabSession? session, IReadOnlyList<string> remotes, IReadOnlyList<string> listable)
+    {
+        if (session is null)
+            return ("Remote tags not checked yet", null);
+        if (session.RemoteTagsLoading)
+            return ("Checking remote tags…", null);
+        if (session.RemoteNames is null)
+            return ("Remote tags not checked yet", "Check Remote Tags in the card's menu");
+        if (listable.Count > 0)
+        {
+            return listable.Any(remote => session.RemoteTagsStateOf(remote) == RemoteTagsState.Failed)
+                ? ("Remote tags could not be checked", "Check Remote Tags in the card's menu to try again")
+                : ("Remote tags not checked yet", "Check Remote Tags in the card's menu");
+        }
+
+        return remotes.Count == 0
+            ? ("No remotes", "This repository has no remote")
+            : ("No remote can be checked", "Each remote pushes elsewhere than it fetches");
+    }
+
+    /// <summary>A local tag's row, with its remote status mark (TagStatusMark at 24127bc) and the same in words for UI
+    /// Automation.</summary>
+    private SidebarRow LocalTagRow(TagRef tag, TagRemoteStatus status)
+    {
+        RefLook look = LookOf(tag.RefName);
+        string name = DisplayText.Sanitize(tag.Name);
+        (string leafName, Thickness inset) = TreePlace(tag.Name, 0);
+        (string tooltip, string spoken) = status switch
+        {
+            TagRemoteStatus.Synced synced => ("On " + RemoteList(synced.Remotes), ", on " + RemoteList(synced.Remotes)),
+            TagRemoteStatus.LocalOnly local =>
+                ($"Not on {RemoteList(local.Checked)} (not pushed, or deleted there)", ", local only"),
+            TagRemoteStatus.Mismatch mismatch => MismatchText(mismatch),
+            _ => ("", ""),
+        };
+        return new SidebarRow(
+            SidebarRowKind.Tag, tag.RefName, leafName, name + spoken + look.Spoken,
+            [new GraphItem(GraphItemKind.Commit, tag.Commit ?? tag.Target)], tag.Name)
+        {
+            Glyph = TagGlyph,
+            Indent = inset,
+            TreeName = tag.Name,
+            CanHide = !look.Hidden,
+            NameOpacity = look.Hidden ? HiddenOpacity : SidebarRow.SecondaryOpacity,
+            IsHidden = look.Hidden,
+            ShowAgainVisibility = Shown(look.Hidden),
+            CloudVisibility = Shown(status is TagRemoteStatus.Synced),
+            LocalOnlyVisibility = Shown(status is TagRemoteStatus.LocalOnly),
+            MismatchVisibility = Shown(status is TagRemoteStatus.Mismatch),
+            StatusTooltip = tooltip,
+            // The full name (the row shows its last part), then the tag's kind.
+            Tooltip = name + "\n" + (tag.IsAnnotated
+                ? "Annotated tag: its own object, with a message, author and date"
+                : "Lightweight tag: only a name pointing at a commit, no message"),
+        };
+    }
+
+    /// <summary>A mismatch's tooltip, one line per remote ("origin has it at abc1234, this repo at def5678"), and the
+    /// same for UI Automation.</summary>
+    private static (string Tooltip, string Spoken) MismatchText(TagRemoteStatus.Mismatch mismatch)
+    {
+        List<string> lines = [.. mismatch.Entries.Select(entry =>
+            $"{DisplayText.Sanitize(entry.Remote)} has it at {ShortId(entry.RemoteObject)}, this repo at {ShortId(entry.LocalObject)}")];
+        return (string.Join("\n", lines), ", " + string.Join("; ", lines));
+    }
+
+    /// <summary>An object id's first 7 characters, sanitized (a remote's listing is not trusted).</summary>
+    private static string ShortId(string id) => DisplayText.Sanitize(id.Length > 7 ? id[..7] : id);
+
+    /// <summary>Remote names, sanitized, comma-separated.</summary>
+    private static string RemoteList(IReadOnlyList<string> remotes) =>
+        string.Join(", ", remotes.Select(remote => DisplayText.Sanitize(remote)));
+
+    /// <summary>A tag only <paramref name="tag"/>'s remotes have (RemoteOnlyTagRow at 24127bc): dimmed, with a cloud and
+    /// a Fetch button; its key is the tag's would-be ref name.</summary>
+    private static SidebarRow RemoteOnlyTagRow(TagRemoteStatus.RemoteOnlyTag tag)
+    {
+        string name = DisplayText.Sanitize(tag.Name);
+        (string leafName, Thickness inset) = TreePlace(tag.Name, 0);
+        string onRemotes = $"On {RemoteList(tag.Remotes)}, not in this repo";
+        return new SidebarRow(SidebarRowKind.RemoteTag, "refs/tags/" + tag.Name, leafName, $"Tag {name}, {onRemotes}", [], tag.Name)
+        {
+            Glyph = TagGlyph,
+            Indent = inset,
+            TreeName = tag.Name,
+            NameOpacity = RemoteOnlyOpacity,
+            Tooltip = name,
+            CloudVisibility = Visibility.Visible,
+            StatusTooltip = onRemotes,
+            FetchVisibility = Visibility.Visible,
+            FetchTooltip = tag.Remotes.Count == 1
+                ? $"Fetch {name} from {DisplayText.Sanitize(tag.Remotes[0])}"
+                : $"Fetch {name} from a remote",
+            RemoteOnly = tag.Remotes,
+        };
+    }
+
+    /// <summary>The session's remote tags, their listings or the filter changed: the Tags card's rows are made again
+    /// when a mark or a row changed (a new list scrolls to the top, so an auto-fetch that found nothing new leaves it),
+    /// else only its empty row; its spinner follows the listings. UI thread.</summary>
+    private void OnRemoteTagsChanged()
+    {
+        UpdateTagsSpinner();
+        if (_refs is not { } refs)
+            return;
+        List<SidebarRow> rows = TagRows(refs);
+        if (_tags.Rows is { } old && SameMarks(old, rows))
+        {
+            ShowEmptyText(_tags, _tags.Rows, _tags.Shown.Count == 0);
+            UpdateCard(_tags);
+        }
+        else
+        {
+            SetRows(_tags, rows);
+        }
+    }
+
+    /// <summary>The same rows with the same marks, in the same order.</summary>
+    private static bool SameMarks(IReadOnlyList<SidebarRow> old, IReadOnlyList<SidebarRow> rows) =>
+        old.Count == rows.Count && old.Zip(rows).All(pair =>
+            pair.First.Kind == pair.Second.Kind
+            && string.Equals(pair.First.Key, pair.Second.Key, StringComparison.Ordinal)
+            && pair.First.CloudVisibility == pair.Second.CloudVisibility
+            && pair.First.LocalOnlyVisibility == pair.Second.LocalOnlyVisibility
+            && pair.First.MismatchVisibility == pair.Second.MismatchVisibility
+            && string.Equals(pair.First.StatusTooltip, pair.Second.StatusTooltip, StringComparison.Ordinal)
+            && string.Equals(pair.First.FetchTooltip, pair.Second.FetchTooltip, StringComparison.Ordinal));
+
+    /// <summary>The Tags card's count turns into a spinner while a listing of remote tags runs, after the spinner delay
+    /// (a quick listing never flashes it), and back when none runs. UI thread.</summary>
+    private void UpdateTagsSpinner()
+    {
+        if (_tags.Spinner is not { } spinner)
+            return;
+        if (_session?.RemoteTagsLoading != true)
+        {
+            _tagsSpinnerTurn++;
+            _tagsSpinnerPending = false;
+            spinner.IsActive = false;
+            spinner.Visibility = Visibility.Collapsed;
+            _tags.CountText.Visibility = Visibility.Visible;
+            return;
+        }
+
+        if (_tagsSpinnerPending || spinner.Visibility == Visibility.Visible)
+            return;
+        _tagsSpinnerPending = true;
+        _ = ShowTagsSpinnerAsync(++_tagsSpinnerTurn, spinner);
+    }
+
+    private async Task ShowTagsSpinnerAsync(int turn, ProgressRing spinner)
+    {
+        await Task.Delay(PaletteResources.TimeSpan("SpinnerDelay"));
+        if (turn != _tagsSpinnerTurn || _session?.RemoteTagsLoading != true)
+            return;
+        _tagsSpinnerPending = false;
+        _tags.CountText.Visibility = Visibility.Collapsed;
+        spinner.Visibility = Visibility.Visible;
+        spinner.IsActive = true;
+    }
+
+    /// <summary>The Tags card's "…": the filter (All Tags, Local Only, Remote Only), then Check Remote Tags.</summary>
+    private void ShowTagsViewMenu(Button button)
+    {
+        if (_session is { } session && RefMenus.Build(actions => RefMenus.TagsView(session, SetTagsFilter, actions)) is { } menu)
+            menu.ShowAt(button);
+    }
+
+    /// <summary>A filter of the Tags card's menu: its rows change at once.</summary>
+    private void SetTagsFilter(TagsFilter filter)
+    {
+        if (_session is not { } session || session.TagsFilter == filter)
+            return;
+        session.TagsFilter = filter;
+        if (_refs is { } refs)
+            SetRows(_tags, TagRows(refs));
+    }
+
+    /// <summary>A remote-only tag's Fetch button: fetches it from its one remote, or opens a menu of its remotes.</summary>
+    private void OnTagFetchClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { DataContext: SidebarRow { RemoteOnly: { Count: > 0 } remotes } row } button
+            || _session is not { } session)
+        {
+            return;
+        }
+
+        string tag = ShortName(row.Key);
+        if (remotes.Count == 1)
+        {
+            _ = session.FetchTagAsync(remotes[0], tag);
+            return;
+        }
+
+        RefMenus.Build(actions => remotes.Select(remote =>
+            (MenuFlyoutItemBase)actions.Item(DisplayText.Sanitize(remote), () => _ = session.FetchTagAsync(remote, tag))))
+            ?.ShowAt(button);
+    }
 
     /// <summary>
     /// A ref's place in its card's folder tree (<see cref="RefTree"/> of <paramref name="treeName"/>, raw): its row's name,
@@ -700,7 +994,17 @@ public sealed partial class SidebarView : UserControl
     {
         public required SidebarRowKind Kind { get; init; }
         public required string Title { get; init; }
-        public required string NoneText { get; init; }
+        /// <summary>The empty row when it has no rows, and that row's tooltip (the Tags card's change with its
+        /// filter).</summary>
+        public required string NoneText { get; set; }
+        public string? EmptyTooltip { get; set; }
+
+        /// <summary>It stays open with no rows, its empty row showing (the Tags card under a filter: keepsOpenWhenEmpty
+        /// at 24127bc).</summary>
+        public bool KeepsOpenWhenEmpty { get; set; }
+
+        /// <summary>The Tags card's spinner in place of its count while remote tags are listed; null for the others.</summary>
+        public ProgressRing? Spinner { get; init; }
         public required string Noun { get; init; }
         public required SidebarCard Root { get; init; }
         public required FontIcon Chevron { get; init; }
@@ -710,7 +1014,8 @@ public sealed partial class SidebarView : UserControl
         /// <summary>The header's eye while some rows are hidden (HiddenRowsToggle): lists them or leaves them out.</summary>
         public required Button EyeButton { get; init; }
 
-        /// <summary>The Local and Remote cards' "…" menu (Hide Stale Branches, Show All Branches); null for the others.</summary>
+        /// <summary>The Local and Remote cards' "…" menu (Hide Stale Branches, Show All Branches), the Tags card's
+        /// (its filter, Check Remote Tags); null for the others.</summary>
         public Button? MenuButton { get; init; }
         public required TextBox Filter { get; init; }
         public required Grid Body { get; init; }
@@ -750,7 +1055,7 @@ public sealed partial class SidebarView : UserControl
         public int Count => (Rows?.Count ?? 0) - (ShowsHidden ? 0 : HiddenCount);
 
         /// <summary>Its rows show (a card with none listed stays collapsed).</summary>
-        public bool IsOpen => Expanded && (Rows is null || Count > 0);
+        public bool IsOpen => Expanded && (Rows is null || Count > 0 || KeepsOpenWhenEmpty);
     }
 
     private Card MakeCard(SidebarRowKind kind, string title, string glyph, string noneText, string noun, double[] skeleton)
@@ -799,6 +1104,22 @@ public sealed partial class SidebarView : UserControl
         var count = new TextBlock { FontSize = 12, Opacity = 0.6, VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(count, 1);
         header.Children.Add(count);
+        ProgressRing? spinner = null;
+        if (kind == SidebarRowKind.Tag)
+        {
+            // In the count's place while remote tags are listed.
+            spinner = new ProgressRing
+            {
+                Width = 12,
+                Height = 12,
+                IsActive = false,
+                Visibility = Visibility.Collapsed,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            AutomationProperties.SetName(spinner, "Checking remote tags");
+            Grid.SetColumn(spinner, 1);
+            header.Children.Add(spinner);
+        }
 
         var search = new Button
         {
@@ -836,11 +1157,21 @@ public sealed partial class SidebarView : UserControl
         Button eye = HeaderButton(EyeSlashGlyph, 3);
         eye.Visibility = Visibility.Collapsed;
         Button? more = null;
-        if (kind is SidebarRowKind.Local or SidebarRowKind.Remote)
+        if (kind is SidebarRowKind.Local or SidebarRowKind.Remote or SidebarRowKind.Tag)
         {
             more = HeaderButton(MoreGlyph, 4);
-            AutomationProperties.SetName(more, kind == SidebarRowKind.Local ? "Local branch actions" : "Remote actions");
-            ToolTipService.SetToolTip(more, kind == SidebarRowKind.Local ? "Local branches" : "Remotes");
+            AutomationProperties.SetName(more, kind switch
+            {
+                SidebarRowKind.Local => "Local branch actions",
+                SidebarRowKind.Remote => "Remote actions",
+                _ => "Tag actions",
+            });
+            ToolTipService.SetToolTip(more, kind switch
+            {
+                SidebarRowKind.Local => "Local branches",
+                SidebarRowKind.Remote => "Remotes",
+                _ => "Tags",
+            });
         }
 
         root.Children.Add(header);
@@ -918,6 +1249,7 @@ public sealed partial class SidebarView : UserControl
             SearchButton = search,
             EyeButton = eye,
             MenuButton = more,
+            Spinner = spinner,
             Filter = filter,
             Body = body,
             List = list,
@@ -932,7 +1264,9 @@ public sealed partial class SidebarView : UserControl
         };
         toggle.Click += (_, _) => ToggleExpanded(card);
         eye.Click += (_, _) => ToggleShowsHidden(card);
-        if (more is not null)
+        if (more is not null && kind == SidebarRowKind.Tag)
+            more.Click += (_, _) => ShowTagsViewMenu(more);
+        else if (more is not null)
             more.Click += (_, _) => ShowBranchViewMenu(more);
         list.ContextRequested += (_, e) => OnRowContextRequested(card, e);
         list.DoubleTapped += (_, e) => OnRowDoubleTapped(card, e);
@@ -950,13 +1284,16 @@ public sealed partial class SidebarView : UserControl
         {
             if (e.ClickedItem is SidebarRow { Kind: SidebarRowKind.Folder } folder)
                 ToggleFolder(card, folder);
+            else if (e.ClickedItem is SidebarRow { Kind: SidebarRowKind.RemoteTag })
+                RestoreSelection(card);
             else if (e.ClickedItem is SidebarRow row)
                 Click(row);
         };
-        // A folder row is never selected: a click on it gives the selection back to the selected ref's row.
+        // A folder row and a remote-only tag's are never selected: a click on one gives the selection back to the
+        // selected ref's row.
         list.SelectionChanged += (_, _) =>
         {
-            if (list.SelectedItem is SidebarRow { Kind: SidebarRowKind.Folder })
+            if (list.SelectedItem is SidebarRow { Kind: SidebarRowKind.Folder or SidebarRowKind.RemoteTag })
                 RestoreSelection(card);
         };
         return card;
@@ -1058,11 +1395,19 @@ public sealed partial class SidebarView : UserControl
             none = shown.Count == 0;
         }
 
+        ShowEmptyText(card, rows, none);
+        RestoreSelection(card);
+    }
+
+    /// <summary>The card's empty row when its list holds none (<paramref name="none"/>): why, its tooltip when it has
+    /// one.</summary>
+    private static void ShowEmptyText(Card card, IReadOnlyList<SidebarRow> rows, bool none)
+    {
         card.EmptyText.Text = rows.Count == 0 ? card.NoneText
             : card.Count == 0 ? $"All {card.Noun} are hidden"
             : "No matching " + card.Noun;
+        ToolTipService.SetToolTip(card.EmptyText, rows.Count == 0 ? card.EmptyTooltip : null);
         card.EmptyText.Visibility = none ? Visibility.Visible : Visibility.Collapsed;
-        RestoreSelection(card);
     }
 
     /// <summary>
@@ -1143,15 +1488,17 @@ public sealed partial class SidebarView : UserControl
         if (card.List.SelectionMode == ListViewSelectionMode.None || card.Rows is null)
             return;
         string? key = card.Kind == SidebarRowKind.Stash ? _graphStash : _selectedRef;
-        SidebarRow? row = key is null ? null : card.Shown.FirstOrDefault(row => string.Equals(row.Key, key, StringComparison.Ordinal));
+        // A remote-only tag's row shares the key a deleted local tag had, but is never selected.
+        SidebarRow? row = key is null ? null : card.Shown.FirstOrDefault(
+            row => row.Kind != SidebarRowKind.RemoteTag && string.Equals(row.Key, key, StringComparison.Ordinal));
         if (!ReferenceEquals(card.List.SelectedItem, row))
             card.List.SelectedItem = row;
     }
 
     private void ToggleExpanded(Card card)
     {
-        // A card with no rows stays collapsed.
-        if (card.Rows is { Count: 0 })
+        // A card with no rows stays collapsed (the Tags card under a filter can open on its empty row).
+        if (card.Rows is { Count: 0 } && !card.KeepsOpenWhenEmpty)
             return;
         card.Expanded = !card.Expanded;
         UpdateCard(card);
@@ -1183,15 +1530,20 @@ public sealed partial class SidebarView : UserControl
             ? card.List.ItemFromContainer(container) as SidebarRow
             : (e.OriginalSource as FrameworkElement)?.DataContext as SidebarRow;
         if (row is null || _host is not { } host
-            || row.Kind is not (SidebarRowKind.Local or SidebarRowKind.Remote or SidebarRowKind.Tag or SidebarRowKind.Stash))
+            || row.Kind is not (SidebarRowKind.Local or SidebarRowKind.Remote or SidebarRowKind.Tag or SidebarRowKind.Stash
+                or SidebarRowKind.RemoteTag))
         {
             return;
         }
 
         e.Handled = true;
-        MenuFlyout? built = row.Kind == SidebarRowKind.Stash
-            ? RefMenus.Build(actions => GraphMenus.StashRow(row.Key, _stashList ?? [], host, actions))
-            : RefMenus.Build(actions => RefMenus.Ref(row.Kind, ShortName(row.Key), host, actions));
+        MenuFlyout? built = row.Kind switch
+        {
+            SidebarRowKind.Stash => RefMenus.Build(actions => GraphMenus.StashRow(row.Key, _stashList ?? [], host, actions)),
+            SidebarRowKind.RemoteTag => RefMenus.Build(
+                actions => RefMenus.RemoteOnlyTag(ShortName(row.Key), row.RemoteOnly ?? [], host, actions)),
+            _ => RefMenus.Build(actions => RefMenus.Ref(row.Kind, ShortName(row.Key), host, actions)),
+        };
         if (built is not { } menu)
             return;
         if (e.TryGetPosition(card.List, out Windows.Foundation.Point point))

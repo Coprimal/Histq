@@ -1,5 +1,5 @@
-using Histq.Core;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 
 namespace Histq.App.Shell.Dialogs;
@@ -29,8 +29,9 @@ internal static class LeaveDialog
     internal static int QaAsked { get; private set; }
 #endif
 
-    /// <summary>The user's answer for <paramref name="fileName"/> (raw: sanitized here). Cancel while another dialog is
-    /// up in <paramref name="root"/>'s window, or when its window is gone: never Don't Save unasked.</summary>
+    /// <summary>The user's answer for <paramref name="fileName"/> (raw: shown as sanitized inline code). Cancel while
+    /// another dialog is up in <paramref name="root"/>'s window, or when its window is gone: never Don't Save
+    /// unasked.</summary>
     public static async Task<LeaveAnswer> AskAsync(XamlRoot root, string fileName)
     {
         if (!DialogGate.TryEnter(root))
@@ -45,10 +46,11 @@ internal static class LeaveDialog
                 return queued;
             }
 #endif
+            var title = new DialogText("Save changes to ").Code(fileName).Text("?");
             var dialog = new ContentDialog
             {
                 XamlRoot = root,
-                Title = "Save changes to " + DisplayText.Sanitize(fileName) + "?",
+                Title = title.TitleBlock(),
                 Content = new TextBlock
                 {
                     Text = "Your changes to this file will be lost if you don't save them.",
@@ -59,6 +61,8 @@ internal static class LeaveDialog
                 CloseButtonText = "Cancel",
                 DefaultButton = ContentDialogButton.Close,
             };
+            // A TextBlock title gives the dialog no name of its own.
+            AutomationProperties.SetName(dialog, title.ToString());
             if (Application.Current.Resources.TryGetValue("DefaultContentDialogStyle", out object? style)
                 && style is Style dialogStyle)
                 dialog.Style = dialogStyle;

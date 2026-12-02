@@ -2,6 +2,7 @@ using Histq.App.Detail;
 using Histq.App.Diff;
 using Histq.App.Graph;
 using Histq.App.History;
+using Histq.App.Settings;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
 using Histq.App.Sidebar;
@@ -141,6 +142,10 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     private bool _closed;
 
+    /// <summary>A fetch's unknown host key, until its failure's toast takes it (<see cref="OnWriteFailed"/>). UI
+    /// thread.</summary>
+    private (Func<CancellationToken, Task<HostKeyTrust.Host?>> Host, Func<Task> Retry)? _untrustedHost;
+
     /// <summary>Whether the layout was shown when its visibility last changed.</summary>
     private bool _isShown = true;
 
@@ -226,6 +231,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _session.Loaded += OnLoaded;
         _session.Failed += OnFailed;
         _session.WriteFailed += OnWriteFailed;
+        _session.HostKeyUntrusted += OnHostKeyUntrusted;
         _session.OperationSucceeded += OnOperationSucceeded;
         _session.LeaveKept += OnLeaveKept;
         _session.AskLeave = AskLeaveAsync;
@@ -236,8 +242,53 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _graph.HeadReach = () => _session.Reach;
         _session.Attach(DispatcherQueue.GetForCurrentThread());
         _session.Start();
+        _ = BindProfileAsync();
         RegisterPropertyChangedCallback(VisibilityProperty, OnVisibilityChanged);
     }
+
+    /// <summary>
+    /// Binds the session's profile (a launch session's too: <see cref="GitWarmup"/> leaves it unbound): the tab's saved
+    /// choice, else the repo's remembered one or the default profile, read off the UI thread
+    /// (<see cref="RepoTabSession.BindProfileAsync"/>); a choice the repo resolved to is saved on the tab, so its dot
+    /// shows it and the next launch restores it (as the Mac saves a resolved tab's profile). From now until
+    /// <see cref="Close"/>, each change of the profiles reads the session's profile again by its id. UI thread.
+    /// </summary>
+    private async Task BindProfileAsync()
+    {
+        try
+        {
+            ProfileLibrary library = _window.Manager.ProfileLibrary;
+            library.Changed += OnProfilesChanged;
+            SavedProfile? resolved = await _session.BindProfileAsync(ProfileTab()?.Profile, library, WorkspaceProfiles());
+            // Never over a choice the tab got meanwhile (a pick, a restore).
+            if (_closed || resolved is not { } choice || ProfileTab() is not { Profile: null } tab)
+                return;
+            _window.Apply(tabs => tabs.SetProfile(tab.Id, choice));
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("RepoLayoutView profile (not bound)", error);
+        }
+    }
+
+    /// <summary>The window's tab of this repo (a window has one tab per folder); null when it is gone.</summary>
+    private WindowTabs.Tab? ProfileTab()
+    {
+        PathFlavor host = PathFlavor.Host;
+        string key = host.Standardized(_path);
+        return _window.Tabs.Tabs.FirstOrDefault(tab => tab.Path is { } path && host.KeysEqual(host.Standardized(path), key));
+    }
+
+    /// <summary>The profiles changed (read, edited, deleted, imported): the session reads its profile again by its id,
+    /// in the window's scope as it is now. UI thread.</summary>
+    private void OnProfilesChanged(object? sender, EventArgs e)
+    {
+        if (!_closed)
+            _ = _session.RefreshProfileAsync(WorkspaceProfiles());
+    }
+
+    /// <summary>The profiles the window's workspace embeds, a copy; null for an Untitled window.</summary>
+    private List<Profile>? WorkspaceProfiles() => _window.Workspace is { } workspace ? [.. workspace.Profiles] : null;
 
     /// <summary>The keyboard focus goes to what panel 2 shows (the open diff's lines, the open tool's card, else the
     /// graph): the operation banner collapses with the focus inside it.</summary>
@@ -258,6 +309,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         if (_closed)
             return;
         _closed = true;
+        _window.Manager.ProfileLibrary.Changed -= OnProfilesChanged;
         _session.Dispose();
         _spinnerTimer.Stop();
         _window.Manager.PanelWidthsChanged -= OnPanelWidthsChanged;
@@ -816,12 +868,24 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         return _wipDetail = panel;
     }
 
-    /// <summary>A write failed (the session's message, capped and sanitized): one toast in this window.</summary>
+    /// <summary>A write failed (the session's message, capped and sanitized): one toast in this window; a fetch's
+    /// unknown host key (<see cref="OnHostKeyUntrusted"/>, raised just before) gets its Trust Host… action.</summary>
     private void OnWriteFailed(string title, string detail)
     {
-        if (!_closed)
+        (Func<CancellationToken, Task<HostKeyTrust.Host?>> Host, Func<Task> Retry)? untrusted = _untrustedHost;
+        _untrustedHost = null;
+        if (_closed)
+            return;
+        if (untrusted is { } offer)
+            _window.ShowHostKeyToast(title, detail, offer.Host, _session.ScanHostKeyAsync, offer.Retry);
+        else
             _window.ShowToast(title, detail);
     }
+
+    /// <summary>The session's <see cref="RepoTabSession.HostKeyUntrusted"/>: kept for the failure it comes with (the
+    /// next <see cref="OnWriteFailed"/>, in the same call). UI thread.</summary>
+    private void OnHostKeyUntrusted(Func<CancellationToken, Task<HostKeyTrust.Host?>> host, Func<Task> retry) =>
+        _untrustedHost = _closed ? null : (host, retry);
 
     /// <summary>An operation went through (Undo, Redo, Edit Message): its success toast in this window.</summary>
     private void OnOperationSucceeded(string title)
@@ -895,9 +959,9 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     {
         try
         {
-            string name = DisplayText.Sanitize(PathFlavor.Host.LastComponent(_path));
             if (_closed || XamlRoot is not { } root
-                || !await ConfirmDialog.AskAsync(root, $"Discard all changes in {name}?",
+                || !await ConfirmDialog.AskAsync(root,
+                    new DialogText("Discard all changes in ").Code(PathFlavor.Host.LastComponent(_path)).Text("?"),
                     "Every staged and unstaged change is lost, and untracked files are deleted. This cannot be undone.",
                     "Discard All"))
             {

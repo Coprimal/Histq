@@ -1,11 +1,14 @@
 using System.Diagnostics;
 using Histq.App.Graph;
 using Histq.App.Repo;
+using Histq.App.Settings;
 using Histq.App.Shell.Tabs;
 using Histq.App.Sidebar;
 using Histq.Core;
 using Histq.Platform.IO;
+using Histq.Platform.SystemServices;
 using Histq.Platform.UI;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Windows.Storage;
@@ -68,6 +71,9 @@ internal sealed partial class WindowManager
     /// <summary>A folder, file or git picker is open (one at a time).</summary>
     private bool _picking;
 
+    /// <summary>The Settings window while it is open (<see cref="OpenSettings"/>); never in <see cref="_windows"/>.</summary>
+    private SettingsWindow? _settings;
+
     /// <summary>The windows whose tab or window close, Exit or Close Workspace is asking about unsaved editor text
     /// (<see cref="AskThenAsync"/>): another close there that would ask too is dropped. UI thread.</summary>
     private readonly HashSet<MainWindow> _askingToClose = [];
@@ -106,6 +112,11 @@ internal sealed partial class WindowManager
         GraphLook look = GraphLook.Read(preferences);
         GraphLook = look with { AuthorEmojis = AuthorEmojiDialog.Capped(look.AuthorEmojis) };
         SidebarSections = SidebarSections.Read(preferences);
+        // Read now, off the UI thread, so the first tabs find their profile without waiting long.
+        ProfileLibrary = new ProfileLibrary(
+            ProfileStore.FileFor(((App)Application.Current).StatePaths.Root), DispatcherQueue.GetForCurrentThread(),
+            new CredentialStore());
+        ProfileLibrary.LoadIfNeeded();
         _store.WriteResult = OnWorkspaceWritten;
     }
 
@@ -149,6 +160,9 @@ internal sealed partial class WindowManager
     /// <summary>The workspace files opened lately by identity key, most recent first (File › Recent Workspaces). Read
     /// on the UI thread; changed only on the write worker (Add, Clear), which swap in a new list.</summary>
     public RecentRepos RecentWorkspaces { get; }
+
+    /// <summary>The profiles every window shares (profiles.json) and their account tokens; read at launch.</summary>
+    internal ProfileLibrary ProfileLibrary { get; }
 
     /// <summary>
     /// Opens the windows of <paramref name="loaded"/>: the Untitled ones and those of every workspace that was open,
@@ -217,6 +231,52 @@ internal sealed partial class WindowManager
         if (window.AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
             presenter.Restore();
         window.Activate();
+    }
+
+    /// <summary>
+    /// Settings… and Ctrl+,: the app's one Settings window, showing <paramref name="pane"/> (a
+    /// <see cref="SettingsPanes"/> id; null or unknown: the pane shown last, General at first). Open already, it comes
+    /// forward (restored when minimized) at that pane. It never blocks or closes a main window, its close never quits,
+    /// and it closes with the last main window (<see cref="OnClosed"/>), so the process can exit. None while quitting
+    /// or with no main window. UI thread.
+    /// </summary>
+    public void OpenSettings(string? pane = null)
+    {
+        if (_quitting || _windows.Count == 0)
+            return;
+        if (_settings is { } open)
+        {
+            open.Select(pane);
+            if (open.AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
+                presenter.Restore();
+            open.Activate();
+            return;
+        }
+
+        var window = new SettingsWindow(this, pane, _windows[0]);
+        window.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_settings, window))
+                _settings = null;
+        };
+        _settings = window;
+        window.Activate();
+    }
+
+    /// <summary>Closes the Settings window, if open: the last main window closed.</summary>
+    private void CloseSettings()
+    {
+        if (_settings is not { } settings)
+            return;
+        _settings = null;
+        try
+        {
+            settings.Close();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Settings close", error);
+        }
     }
 
     /// <summary>
@@ -463,9 +523,36 @@ internal sealed partial class WindowManager
         }
     }
 
-    /// <summary>Saves <paramref name="value"/> as <paramref name="key"/> on the write worker; the task ends once it is
-    /// written (after every write queued before it).</summary>
-    public Task SetPreference<T>(PrefKey key, T value) => Persist(() => Preferences.Set(key, value), key.Name);
+    /// <summary>Saves <paramref name="value"/> as <paramref name="key"/> on the write worker, then raises
+    /// <see cref="PreferenceChanged"/> there; the task ends once it is written (after every write queued before
+    /// it).</summary>
+    public Task SetPreference<T>(PrefKey key, T value) => Persist(() =>
+    {
+        Preferences.Set(key, value);
+        RaisePreferenceChanged(key);
+    }, key.Name);
+
+    /// <summary>
+    /// A preference was written through <see cref="SetPreference"/> (raised for every key, after the write, on the
+    /// write worker, never on a UI thread): its key. Static, since the repo sessions follow it from the moment they start,
+    /// a launch folder's before any window exists (each one subscribes in <c>Start</c> and unsubscribes in
+    /// <c>Dispose</c>). A handler reads the new value from <see cref="Preferences"/>; it must be quick (the writes queued
+    /// after it wait) and marshal what it does on a UI thread itself.
+    /// </summary>
+    internal static event Action<PrefKey>? PreferenceChanged;
+
+    /// <summary>Tells <see cref="PreferenceChanged"/>; a handler's failure is logged, never reported as the write's.</summary>
+    private static void RaisePreferenceChanged(PrefKey key)
+    {
+        try
+        {
+            PreferenceChanged?.Invoke(key);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("WindowManager.PreferenceChanged", error);
+        }
+    }
 
     /// <summary>Where every window's tabs show: the preference (in a QA build, the <c>-HistqTabPosition</c> flag over it)
     /// as first read, then what View › Move Tabs to the Left / Top chose (the flag counts at startup only). New windows
@@ -851,7 +938,7 @@ internal sealed partial class WindowManager
                 continue;
             try
             {
-                files[workspace.Key] = (Builder(workspace, members), workspace.IsReadOnly);
+                files[workspace.Key] = (Builder(workspace, members, ProfileLibrary.Profiles), workspace.IsReadOnly);
             }
             catch (Exception error)
             {
@@ -875,16 +962,21 @@ internal sealed partial class WindowManager
             .ToList();
     }
 
-    /// <summary><paramref name="workspace"/>'s file as <paramref name="members"/> have it now.</summary>
-    private static WorkspaceFile Build(WorkspaceDocument workspace, List<MainWindow> members) =>
-        workspace.Build([.. members.Select(window => window.Tabs.LiveWindow(window.WindowId))]);
+    /// <summary><paramref name="workspace"/>'s file as <paramref name="members"/> have it now, with the profiles of
+    /// <paramref name="library"/> (a snapshot of <see cref="ProfileLibrary.Profiles"/>) its tabs picked or Settings
+    /// edited (<see cref="WorkspaceDocument.Build"/>).</summary>
+    private static WorkspaceFile Build(
+        WorkspaceDocument workspace, List<MainWindow> members, IReadOnlyList<Profile> library) =>
+        workspace.Build([.. members.Select(window => window.Tabs.LiveWindow(window.WindowId))], library: library);
 
     /// <summary>
     /// <paramref name="workspace"/>'s file as <paramref name="members"/> have it now, built later on the session writer's
     /// chain (building may read the disk, so never on the UI thread): the windows' tabs and a copy of the document are
-    /// taken here, so the build never reads what the UI thread changes meanwhile.
+    /// taken here, so the build never reads what the UI thread changes meanwhile. <paramref name="library"/> is a
+    /// snapshot of <see cref="ProfileLibrary.Profiles"/> (an immutable store's list).
     /// </summary>
-    private static Func<WorkspaceFile> Builder(WorkspaceDocument workspace, List<MainWindow> members)
+    private static Func<WorkspaceFile> Builder(
+        WorkspaceDocument workspace, List<MainWindow> members, IReadOnlyList<Profile> library)
     {
         List<WorkspaceFile.LiveWindow> windows = [.. members.Select(window => window.Tabs.LiveWindow(window.WindowId))];
         WorkspaceDocument copy = workspace.Copy();
@@ -892,7 +984,7 @@ internal sealed partial class WindowManager
         {
             try
             {
-                return copy.Build(windows);
+                return copy.Build(windows, library: library);
             }
             catch (Exception error)
             {
@@ -972,7 +1064,8 @@ internal sealed partial class WindowManager
     /// <summary>
     /// Opens the Untitled windows of <paramref name="loaded"/> and the windows of the <paramref name="workspaces"/> read
     /// (one file named by two layouts opens once), back to front so the front one ends in front; one Welcome window when
-    /// there is none. Each workspace then seeds the writer with its file as captured now, and the capture starts.
+    /// there is none. Each workspace then seeds the writer with its file as captured now (and fills its profile baseline,
+    /// offering to import the profiles it lacks: <see cref="OfferProfileImportAsync"/>), and the capture starts.
     /// </summary>
     private void Place(SessionStore.Loaded? loaded, List<(string Path, WorkspaceDocument.Opened Read)> workspaces)
     {
@@ -997,7 +1090,11 @@ internal sealed partial class WindowManager
             Open(null, null, null);
         OpenBackToFront(placed);
         foreach (WorkspaceDocument workspace in restored)
+        {
             Seed(workspace);
+            _ = OfferProfileImportAsync(workspace);
+        }
+
         _store.Start(Capture);
     }
 
@@ -1052,7 +1149,7 @@ internal sealed partial class WindowManager
     {
         try
         {
-            _store.Seed(workspace.Key, Build(workspace, WindowsOf(workspace)));
+            _store.Seed(workspace.Key, Build(workspace, WindowsOf(workspace), ProfileLibrary.Profiles));
         }
         catch (Exception error)
         {
@@ -1100,7 +1197,7 @@ internal sealed partial class WindowManager
 
     /// <summary>
     /// A window closed. During File › Exit nothing changes. The last window quits, saving the session with it (its
-    /// workspace stays open for the next launch). Another window leaves the session; when it was the last window of
+    /// workspace stays open for the next launch); the Settings window closes with the last one, so the process exits. Another window leaves the session; when it was the last window of
     /// its workspace, the workspace closes as Close Workspace closes it (its file written one last time, its layout kept
     /// with <c>open</c> false).
     /// </summary>
@@ -1113,6 +1210,8 @@ internal sealed partial class WindowManager
         {
             // File › Exit saved the session with every window already.
             _windows.Remove(window);
+            if (_windows.Count == 0)
+                CloseSettings();
             return;
         }
 
@@ -1122,6 +1221,7 @@ internal sealed partial class WindowManager
             _store.Flush();
             FlushWrites();
             _windows.Remove(window);
+            CloseSettings();
             return;
         }
 
@@ -1243,11 +1343,14 @@ internal sealed partial class WindowManager
         return _writes;
     }
 
-    /// <summary>Quitting: waits (a few seconds at most) for the queued preference writes, so the last open is kept.</summary>
+    /// <summary>Quitting: waits (a few seconds at most each) for the queued preference writes, so the last open is kept,
+    /// and for the profile saves still running, so a profile change made just before the quit is kept.</summary>
     private void FlushWrites()
     {
         if (!_writes.Wait(WriteFlushTimeout))
             Trace.WriteLine("Histq: preference writes still running at quit");
+        if (!ProfileLibrary.WaitForSaves(WriteFlushTimeout))
+            Trace.WriteLine("Histq: profile saves still running at quit");
     }
 
     /// <summary>Counts <paramref name="check"/> (a repo key read or a folder check, which never faults) in
