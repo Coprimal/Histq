@@ -1,0 +1,7 @@
+<!-- @license lucide-static v0.460.0 - ISC -->
+<!-- A graph badge's copy (GraphCells) of lucide-laptop-minimal, redrawn on the pixel grid of its slot: 1.5 pt strokes whose outer
+     edges fall on whole pixels, so they stay sharp at 1x and 2x. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 15 15" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="1.75" y="2.75" width="11.5" height="7.5" rx="1.25"/>
+  <path d="M1.25 12.75h12.5"/>
+</svg>

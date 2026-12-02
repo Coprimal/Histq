@@ -249,11 +249,14 @@ final class RefBadgeCellView: NSView {
 
     /// SF Symbols in the badge text color (pure white on every badge, like its name: user, 2026-11-18), drawn at a
     /// size that fills their slot (the cloud and tag are 16 pt wide at 12 pt, scaled down to 15; at 10.5 pt they
-    /// stayed 14). A Lucide icon (24 pt) is tinted the same color.
+    /// stayed 14). A Lucide icon (24 pt) is tinted the same color, from its badge copy (`<name>-px`) when it has one.
     @MainActor private static func symbol(_ name: String) -> NSImage? {
         if let cached = symbols[name] { return cached }
         if name.hasPrefix("lucide-") {
-            let image = NSImage.icon(name, accessibilityDescription: nil, size: 24).map(tinted)
+            let pixelGrid = name + "-px"
+            let image = NSImage.icon(NSImage(named: pixelGrid) == nil ? name : pixelGrid, accessibilityDescription: nil,
+                                     size: 24)
+                .map(tinted)
             symbols[name] = image
             return image
         }
@@ -271,16 +274,15 @@ final class RefBadgeCellView: NSView {
 
     @MainActor private static var symbols: [String: NSImage?] = [:]
 
-    /// A template image (Lucide, or a monochrome symbol) filled with the badge text color: it would draw black. Its
-    /// 2 pt strokes, drawn at 15 pt, came out 1.25 pt and greyed by antialiasing on the checked-out branch's bright
-    /// fill (user, 2026-11-20: the laptop looked fainter than the name): drawn again shifted by `bolden` each way, they
-    /// read as heavy as the name; 0.6 so they stay white, not grey, on the darker fills too (user, 2026-11-30).
+    /// A template image (Lucide, or a monochrome symbol) filled with the badge text color: it would draw black. A
+    /// Lucide icon's 2 pt strokes, drawn at 15 pt, came out 1.25 pt and greyed by antialiasing on the checked-out
+    /// branch's bright fill (user, 2026-11-20: the laptop looked fainter than the name), and their edges fell between
+    /// pixels: its badge copy (`<name>-px`) is redrawn on its slot's pixel grid, 1.5 pt strokes with their outer edges
+    /// on whole pixels at 1x and 2x. Drawing it again shifted a fraction of a pixel each way, as before, blurred its
+    /// edges next to the SF Symbols' (user, 2026-12-02).
     private static func tinted(_ template: NSImage) -> NSImage {
-        let bolden: CGFloat = 0.6
-        return NSImage(size: template.size, flipped: false) { rect in
-            for (dx, dy) in [(0, 0), (-bolden, 0), (bolden, 0), (0, -bolden), (0, bolden)] {
-                template.draw(in: rect.offsetBy(dx: dx, dy: dy))
-            }
+        NSImage(size: template.size, flipped: false) { rect in
+            template.draw(in: rect)
             Palette.graphBadgeText.setFill()
             rect.fill(using: .sourceAtop)
             return true
@@ -764,7 +766,10 @@ final class RefBadgeCellView: NSView {
         let scale = min(1, slot / max(size.width, size.height))
         let width = size.width * scale
         let height = size.height * scale
-        image.draw(in: CGRect(x: x + (slot - width) / 2, y: midY - height / 2, width: width, height: height))
+        // On whole device pixels: off them, every edge is antialiased into two half-lit ones.
+        let rect = CGRect(x: x + (slot - width) / 2, y: midY - height / 2, width: width, height: height)
+        image.draw(in: backingAlignedRect(rect, options: [.alignMinXNearest, .alignMinYNearest, .alignWidthNearest,
+                                                         .alignHeightNearest]))
     }
 }
 

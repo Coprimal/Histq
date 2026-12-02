@@ -1,0 +1,10 @@
+<!-- @license lucide-static v0.460.0 - ISC -->
+<!-- A graph badge's copy (GraphCells) of lucide-git-pull-request-arrow, redrawn on the pixel grid of its slot: 1.5 pt strokes whose outer
+     edges fall on whole pixels, so they stay sharp at 1x and 2x. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="2.25" cy="3" r="1.5"/>
+  <path d="M2.25 4.5v6"/>
+  <circle cx="9.75" cy="9" r="1.5"/>
+  <path d="M7.5 4.25 6 2.75l1.5-1.5"/>
+  <path d="M6 2.75h2.75a1 1 0 0 1 1 1V7.5"/>
+</svg>
