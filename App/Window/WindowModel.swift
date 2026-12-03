@@ -502,6 +502,32 @@ final class WindowModel {
         activateSelectedTab()
     }
 
+    /// The indices of the tabs the strip shows, in its order: the normal tabs outside collapsed groups. ⌘1…⌘9 and
+    /// ⌃Tab / ⌃⇧Tab count these.
+    var shownTabIndices: [Int] {
+        (0..<normalEnd).filter { !isHidden($0) }
+    }
+
+    /// File › Select Tab 1…9 (⌘1…⌘9): selects the shown tab `number` (1-based); nothing when there is no such tab.
+    func selectShownTab(number: Int) {
+        let shown = shownTabIndices
+        guard shown.indices.contains(number - 1) else { return }
+        selectTab(at: shown[number - 1])
+    }
+
+    /// File › Select Next / Previous Tab (⌃Tab / ⌃⇧Tab): selects the shown tab `offset` away from the selected one,
+    /// wrapping at either end; the first shown tab when the selected one is not shown (the popped-out archived tab).
+    func selectAdjacentShownTab(offset: Int) {
+        let shown = shownTabIndices
+        guard !shown.isEmpty else { return }
+        guard let position = selectedIndex.flatMap({ shown.firstIndex(of: $0) }) else {
+            selectTab(at: shown[0])
+            return
+        }
+        let count = shown.count
+        selectTab(at: shown[((position + offset) % count + count) % count])
+    }
+
     /// Shows the selected repo tab (creating its session on first use). A new session, or one whose detail is not
     /// loaded, selects its current selection again: its detail goes to the loading state now and reloads. A loaded
     /// detail stays as it is; the changes its watcher held while the tab was hidden are read as it shows
@@ -1791,7 +1817,7 @@ final class WindowModel {
         let count = tabs.filter { $0.groupID == id && !$0.pinned && !$0.archived }.count
         presentModal(.confirmation(ModalConfirmation(
             title: Self.deleteGroupTitle(groups.first { $0.id == id }?.name),
-            message: "\(Self.tabCount(count)) close. ⇧⌘T brings them back.",
+            message: "\(Self.tabCount(count)) close. \(Self.reopenClosedTabHint) brings them back.",
             button: "Delete Group", isDestructive: true) { [weak self] in self?.deleteGroup(id) }))
     }
 
@@ -1800,8 +1826,14 @@ final class WindowModel {
         guard let group = closedGroups.first(where: { $0.id == id }) else { return }
         presentModal(.confirmation(ModalConfirmation(
             title: Self.deleteGroupTitle(group.name),
-            message: "It leaves Closed Groups. ⇧⌘T brings \(Self.tabCount(group.tabs.count).lowercased()) back.",
+            message: "It leaves Closed Groups. \(Self.reopenClosedTabHint) brings "
+                + "\(Self.tabCount(group.tabs.count).lowercased()) back.",
             button: "Delete Group", isDestructive: true) { [weak self] in self?.deleteClosedGroup(id) }))
+    }
+
+    /// Reopen Closed Tab's key for the hints that name it ("⇧⌘T brings them back."), or its title when it has none.
+    static var reopenClosedTabHint: String {
+        ShortcutStore.shared.display(.reopenClosedTab) ?? ShortcutCommand.reopenClosedTab.title
     }
 
     /// The Delete Group confirmation's title, naming the group when it has a name.

@@ -1183,6 +1183,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         entry.model.reopenClosedTab()
     }
 
+    /// File › Select Next Tab (⌃Tab): the shown tab after the selected one, wrapping.
+    @objc func selectNextTab(_ sender: Any?) {
+        guard !isOnboarding(for: #selector(selectNextTab(_:))), let model = target()?.model, !model.isShowingModal
+        else { return }
+        model.selectAdjacentShownTab(offset: 1)
+    }
+
+    /// File › Select Previous Tab (⌃⇧Tab): the shown tab before the selected one, wrapping.
+    @objc func selectPreviousTab(_ sender: Any?) {
+        guard !isOnboarding(for: #selector(selectPreviousTab(_:))), let model = target()?.model, !model.isShowingModal
+        else { return }
+        model.selectAdjacentShownTab(offset: -1)
+    }
+
+    /// File › Select Tab 1…9 (⌘1…⌘9, hidden items; the item's tag): the shown tab with that number.
+    @objc func selectTabNumber(_ sender: NSMenuItem) {
+        guard !isOnboarding(for: #selector(selectTabNumber(_:))), let model = target()?.model, !model.isShowingModal
+        else { return }
+        model.selectShownTab(number: sender.tag)
+    }
+
     /// ⌘K: opens the key window's command palette, or closes it. A main menu item, so it works wherever the focus is
     /// (the AppKit toolbar, a table, the palette's own field).
     @objc func toggleCommandPalette(_ sender: Any?) {
@@ -1261,6 +1282,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc func resetLayout(_ sender: Any?) {
         guard !isOnboarding(for: #selector(resetLayout(_:))) else { return }
         LayoutPreset.reset()
+    }
+
+    /// View › Show/Hide Sidebar (⌘J): flips the panel as the footer's toggle does; the windows follow it live.
+    @objc func toggleSidebarPanel(_ sender: Any?) {
+        guard !isOnboarding(for: #selector(toggleSidebarPanel(_:))), canTogglePanel(detail: false) else { return }
+        let key = PrefKey.showSidebar.rawValue
+        Preferences.defaults.set(!Preferences.defaults.bool(forKey: key), forKey: key)
+    }
+
+    /// View › Show/Hide Detail (⌥⌘J): flips the panel as the footer's toggle does; the windows follow it live.
+    @objc func toggleDetailPanel(_ sender: Any?) {
+        guard !isOnboarding(for: #selector(toggleDetailPanel(_:))), canTogglePanel(detail: true) else { return }
+        let key = PrefKey.showDetail.rawValue
+        Preferences.defaults.set(!Preferences.defaults.bool(forKey: key), forKey: key)
+    }
+
+    /// Whether the Sidebar (or Detail) toggle can act, as the footer's: a repo tab with nothing over it, and the panel
+    /// not hidden by the layout (Focus; Detail also beside an open pull request outside Stacked).
+    private func canTogglePanel(detail: Bool) -> Bool {
+        guard let session = uncoveredSession() else { return false }
+        let preset = LayoutPreset.current
+        return detail ? !RepoLayoutView.hidesDetail(session: session, preset: preset) : preset != .focus
+    }
+
+    /// View › Zoom In / Zoom Out / Actual Size (the item's tag: 1, -1, 0): sets the code font size (Appearance › Code
+    /// font size) the code views follow live.
+    @objc func zoomCodeFont(_ sender: NSMenuItem) {
+        guard !isOnboarding(for: #selector(zoomCodeFont(_:))), let size = Self.zoomedCodeFontSize(sender.tag) else {
+            return
+        }
+        Preferences.defaults.set(size, forKey: PrefKey.codeFontSize.rawValue)
+    }
+
+    /// The code font size a zoom step sets: the next listed size up (1) or down (-1), or 12 (0); nil at either end of
+    /// the list, or at 12 already.
+    private static func zoomedCodeFontSize(_ step: Int) -> Double? {
+        let current = Preferences.defaults.double(forKey: PrefKey.codeFontSize.rawValue)
+        let sizes = AppearanceSettings.codeFontSizes
+        return switch step {
+        case 1: sizes.first { $0 > current }
+        case -1: sizes.last { $0 < current }
+        default: current == 12 ? nil : 12
+        }
+    }
+
+    // MARK: Repository menu
+
+    /// The selected repo tab when no modal, Settings, palette or onboarding card covers the window: the Repository
+    /// menu's and the panel toggles' subject, in `validateMenuItem` and again in each action.
+    private func uncoveredSession() -> RepoSession? {
+        guard let model = target()?.model, !model.isShowingModal else { return nil }
+        return model.actionSession
+    }
+
+    /// Repository › Fetch All / Pull / Push / Create Branch… / Stash / Pop Stash (the item's `representedObject`): the
+    /// toolbar button's action, enabled as it is.
+    @objc func performRepoAction(_ sender: NSMenuItem) {
+        guard !isOnboarding(for: #selector(performRepoAction(_:))),
+              let action = sender.representedObject as? ToolbarAction, let session = uncoveredSession(),
+              action.isEnabled(session), !session.isRunning(action.key)
+        else { return }
+        action.perform(session)
+    }
+
+    /// Repository › File History…: the file search that opens a file's history, as the palette's row.
+    @objc func showFileHistory(_ sender: Any?) {
+        guard !isOnboarding(for: #selector(showFileHistory(_:))), let model = target()?.model,
+              uncoveredSession() != nil, let tabID = model.selectedTabID
+        else { return }
+        UITiming.select("file search")
+        model.presentModal(.fileSearch(tabID: tabID, mode: .history))
+    }
+
+    /// Repository › Open in Terminal: the repo's folder in Terminal.app.
+    @objc func openInTerminal(_ sender: Any?) {
+        guard !isOnboarding(for: #selector(openInTerminal(_:))), let session = uncoveredSession(),
+              let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal")
+        else { return }
+        NSWorkspace.shared.open([session.url], withApplicationAt: terminal,
+                                configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    /// Repository › Show in Finder: the repo's folder selected in a Finder window.
+    @objc func showInFinder(_ sender: Any?) {
+        guard !isOnboarding(for: #selector(showInFinder(_:))), let session = uncoveredSession() else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([session.url])
     }
 
     @objc func checkForUpdates(_ sender: Any?) {
@@ -1589,12 +1696,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     // MARK: Onboarding
 
-    /// The main-menu actions a window's onboarding refuses, its cards and its tour alike: every window-scoped one (tabs,
-    /// Open…, Clone…, Apply Patch…, the palette, new window, the workspace items, Settings…, Find, Show Terminal, Move
-    /// Tabs, the layout presets, Reset Layout), in `validateMenuItem` and in each action (a key equivalent the menu
-    /// missed). Quit, Hide, About, Check for Updates, the Edit text commands, Close Window (which ends the onboarding),
-    /// Minimize and Zoom stay live. Customize Toolbar is off through the toolbar (`HeaderToolbar`), Undo / Redo
-    /// through the graph table that answers them (`GraphTableView`, via `isOnboarding(in:)`).
+    /// The main-menu actions a window's onboarding refuses, its cards and its tour alike: every window-scoped one
+    /// (tabs, the tab switches, Open…, Clone…, Apply Patch…, the palette, new window, the workspace items, Settings…,
+    /// Find, Show Terminal, Move Tabs, the Sidebar and Detail toggles, the layout presets, Reset Layout, the code font
+    /// zoom, the Repository menu), in `validateMenuItem` and in each action (a key equivalent the menu missed). Quit,
+    /// Hide, About, Check for Updates, the Edit text commands, Close Window (which ends the onboarding), Minimize and
+    /// Zoom stay live. Customize Toolbar is off through the toolbar (`HeaderToolbar`), Undo / Redo through the graph
+    /// table that answers them (`GraphTableView`, via `isOnboarding(in:)`).
     private static let refusedWhileOnboarding: Set<Selector> = [
         #selector(newWindowAction(_:)), #selector(newTab(_:)), #selector(openDocument(_:)),
         #selector(cloneRepository(_:)), #selector(applyPatch(_:)), #selector(applyClipboardPatch(_:)),
@@ -1603,6 +1711,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         #selector(chooseLayout(_:)), #selector(resetLayout(_:)), #selector(newWorkspace(_:)),
         #selector(openWorkspaceDocument(_:)), #selector(openRecentWorkspace(_:)), #selector(clearRecentWorkspaces(_:)),
         #selector(saveWorkspaceAs(_:)), #selector(closeWorkspace(_:)), #selector(findCommits(_:)),
+        #selector(toggleSidebarPanel(_:)), #selector(toggleDetailPanel(_:)), #selector(zoomCodeFont(_:)),
+        #selector(performRepoAction(_:)), #selector(showFileHistory(_:)), #selector(openInTerminal(_:)),
+        #selector(showInFinder(_:)), #selector(selectNextTab(_:)), #selector(selectPreviousTab(_:)),
+        #selector(selectTabNumber(_:)),
     ]
 
     /// Whether `action` is refused now: it is one of `refusedWhileOnboarding` and the window it acts on runs the
@@ -1706,7 +1818,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if menuItem.action == #selector(chooseLayout(_:)) {
             menuItem.state = menuItem.representedObject as? String == LayoutPreset.current.rawValue ? .on : .off
         }
+        if menuItem.action == #selector(toggleSidebarPanel(_:)) {
+            let shown = Preferences.defaults.bool(forKey: PrefKey.showSidebar.rawValue)
+            menuItem.title = shown ? "Hide Sidebar" : "Show Sidebar"
+        }
+        if menuItem.action == #selector(toggleDetailPanel(_:)) {
+            let shown = Preferences.defaults.bool(forKey: PrefKey.showDetail.rawValue)
+            menuItem.title = shown ? "Hide Detail" : "Show Detail"
+        }
         if isOnboarding(for: menuItem.action) { return false }
+        if menuItem.action == #selector(toggleSidebarPanel(_:)) { return canTogglePanel(detail: false) }
+        if menuItem.action == #selector(toggleDetailPanel(_:)) { return canTogglePanel(detail: true) }
+        if menuItem.action == #selector(zoomCodeFont(_:)) { return Self.zoomedCodeFontSize(menuItem.tag) != nil }
+        if menuItem.action == #selector(performRepoAction(_:)) {
+            guard let action = menuItem.representedObject as? ToolbarAction, let session = uncoveredSession() else {
+                return false
+            }
+            return action.isEnabled(session) && !session.isRunning(action.key)
+        }
+        if menuItem.action == #selector(showFileHistory(_:)) {
+            return uncoveredSession() != nil && target()?.model.selectedTabID != nil
+        }
+        if menuItem.action == #selector(openInTerminal(_:)) || menuItem.action == #selector(showInFinder(_:)) {
+            return uncoveredSession() != nil
+        }
+        // The tab switches need no repo (Welcome tabs count), only nothing over the window.
+        if menuItem.action == #selector(selectNextTab(_:)) || menuItem.action == #selector(selectPreviousTab(_:))
+            || menuItem.action == #selector(selectTabNumber(_:)) {
+            return target()?.model.isShowingModal == false
+        }
         if menuItem.action == #selector(closeTab(_:)) { return NSApp.keyWindow != nil }
         if menuItem.action == #selector(saveEditedFile(_:)) { return editorSession() != nil }
         // Close Workspace only on a workspace window; Save Workspace As… on any window (an Untitled one saves every
@@ -1741,8 +1881,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return true
     }
 
-    /// App menu (About, Check for Updates, Settings, Hide, Quit), File, Edit, View (the terminal, the tab position, the layout presets), Window and
-    /// Help (Show Onboarding…; macOS adds its search field) menus: without Edit, text fields lose copy and paste.
+    /// App menu (About, Check for Updates, Settings, Hide, Quit), File, Edit, View (the terminal, the panel toggles,
+    /// the tab position, the layout presets, zoom), Repository (the toolbar's actions, File History…, Open in
+    /// Terminal, Show in Finder), Window and Help (Show Onboarding…; macOS adds its search field) menus: without Edit,
+    /// text fields lose copy and paste.
     /// Rebindable items carry their `ShortcutCommand` id as identifier and no key here: `applyShortcuts()` keys them
     /// from the registry. The macOS and text editing items (Hide, Quit, Undo/Redo, Cut…, Minimize) keep literal keys.
     private func makeMainMenu() -> NSMenu {
@@ -1793,6 +1935,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             .keyed(.closeTab, target: self)
         fileMenu.addItem(withTitle: "Reopen Closed Tab", action: #selector(reopenClosedTab(_:)), keyEquivalent: "")
             .keyed(.reopenClosedTab, target: self)
+        fileMenu.addItem(.separator())
+        fileMenu.addItem(withTitle: ShortcutCommand.nextTab.title, action: #selector(selectNextTab(_:)),
+                         keyEquivalent: "").keyed(.nextTab, target: self)
+        fileMenu.addItem(withTitle: ShortcutCommand.previousTab.title, action: #selector(selectPreviousTab(_:)),
+                         keyEquivalent: "").keyed(.previousTab, target: self)
+        // Hidden, as the menu would grow by nine rows: their keys still work (`allowsKeyEquivalentWhenHidden`).
+        let numbered: [ShortcutCommand] = [.tab1, .tab2, .tab3, .tab4, .tab5, .tab6, .tab7, .tab8, .tab9]
+        for (offset, command) in numbered.enumerated() {
+            let item = fileMenu.addItem(withTitle: command.title, action: #selector(selectTabNumber(_:)),
+                                        keyEquivalent: "")
+            item.tag = offset + 1
+            item.isHidden = true
+            item.allowsKeyEquivalentWhenHidden = true
+            item.keyed(command, target: self)
+        }
+        fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "")
             .keyed(.closeWindow, target: nil)
         let editMenu = NSMenu(title: "Edit")
@@ -1800,6 +1958,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // AppKit declares no Swift method for them, so the graph table's own `undo(_:)`/`redo(_:)` name the selectors.
         editMenu.addItem(withTitle: "Undo", action: #selector(GraphTableView.undo(_:)), keyEquivalent: "z")
         editMenu.addItem(withTitle: "Redo", action: #selector(GraphTableView.redo(_:)), keyEquivalent: "Z")
+        // ⌘Y, Redo's other key: hidden and reserved (no command id, so `applyShortcuts()` never re-keys it).
+        let redoAlternate = editMenu.addItem(withTitle: "Redo", action: #selector(GraphTableView.redo(_:)),
+                                             keyEquivalent: "y")
+        redoAlternate.isHidden = true
+        redoAlternate.allowsKeyEquivalentWhenHidden = true
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
@@ -1813,6 +1976,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let viewMenu = NSMenu(title: "View")
         viewMenu.addItem(withTitle: "Show Terminal", action: #selector(toggleTerminal(_:)), keyEquivalent: "")
             .keyed(.toggleTerminal, target: self)
+        viewMenu.addItem(withTitle: "Hide Sidebar", action: #selector(toggleSidebarPanel(_:)), keyEquivalent: "")
+            .keyed(.toggleSidebar, target: self)
+        viewMenu.addItem(withTitle: "Hide Detail", action: #selector(toggleDetailPanel(_:)), keyEquivalent: "")
+            .keyed(.toggleDetail, target: self)
         viewMenu.addItem(withTitle: "Move Tabs to the Left", action: #selector(toggleTabPosition(_:)), keyEquivalent: "")
             .keyed(.toggleTabPosition, target: self)
         viewMenu.addItem(.separator())
@@ -1828,9 +1995,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         viewMenu.addItem(withTitle: "Reset Layout", action: #selector(resetLayout(_:)), keyEquivalent: "")
             .keyed(.resetLayout, target: self)
         viewMenu.addItem(.separator())
+        let zooms: [(ShortcutCommand, Int)] = [(.zoomIn, 1), (.zoomOut, -1), (.actualSize, 0)]
+        for (command, step) in zooms {
+            let item = viewMenu.addItem(withTitle: command.title, action: #selector(zoomCodeFont(_:)),
+                                        keyEquivalent: "")
+            item.tag = step
+            item.keyed(command, target: self)
+        }
+        viewMenu.addItem(.separator())
         // Target nil: AppKit enables it only when the key window has a customizable toolbar.
         viewMenu.addItem(withTitle: "Customize Toolbar…",
                          action: #selector(NSWindow.runToolbarCustomizationPalette(_:)), keyEquivalent: "")
+        // No Enter Full Screen item: AppKit adds its own (fn-F) to a menu titled "View", so it is not in the registry.
+        let repositoryMenu = NSMenu(title: "Repository")
+        let repoActions: [(ToolbarAction, ShortcutCommand)] = [
+            (.fetch, .fetchAll), (.pull, .pull), (.push, .push), (.branch, .createBranch), (.stash, .stash),
+            (.pop, .popStash),
+        ]
+        for (action, command) in repoActions {
+            let item = repositoryMenu.addItem(withTitle: command.title, action: #selector(performRepoAction(_:)),
+                                              keyEquivalent: "")
+            item.representedObject = action
+            item.keyed(command, target: self)
+        }
+        repositoryMenu.addItem(.separator())
+        repositoryMenu.addItem(withTitle: ShortcutCommand.fileHistory.title, action: #selector(showFileHistory(_:)),
+                               keyEquivalent: "").keyed(.fileHistory, target: self)
+        repositoryMenu.addItem(.separator())
+        repositoryMenu.addItem(withTitle: ShortcutCommand.openInTerminal.title, action: #selector(openInTerminal(_:)),
+                               keyEquivalent: "").keyed(.openInTerminal, target: self)
+        repositoryMenu.addItem(withTitle: ShortcutCommand.showInFinder.title, action: #selector(showInFinder(_:)),
+                               keyEquivalent: "").keyed(.showInFinder, target: self)
         let windowMenu = NSMenu(title: "Window")
         windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
@@ -1840,7 +2035,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             .keyed(.showOnboarding, target: self)
         NSApp.helpMenu = helpMenu
         let mainMenu = NSMenu()
-        for submenu in [appMenu, fileMenu, editMenu, viewMenu, windowMenu, helpMenu] {
+        for submenu in [appMenu, fileMenu, editMenu, viewMenu, repositoryMenu, windowMenu, helpMenu] {
             let item = NSMenuItem()
             item.submenu = submenu
             mainMenu.addItem(item)

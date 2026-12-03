@@ -140,6 +140,9 @@ struct GraphView: NSViewRepresentable {
     var dropEntries: @MainActor (RefBadge, RefBadge) -> [MenuEntry] = { _, _ in [] }
     var canUndo: @MainActor (_ redo: Bool) -> Bool = { _ in false }
     var onUndo: @MainActor (_ redo: Bool) -> Void = { _ in }
+    /// Stage File / Unstage File (S / U) while the table has the focus (`unstage` true for U); true when it acted on
+    /// the open WIP file.
+    var onStageFile: @MainActor (_ unstage: Bool) -> Bool = { _ in false }
     /// The open pull requests by remote branch (`HostingStore.branchPullRequests`): their chips on the branch badges.
     var pullRequests: [String: RefBadge.PullRequest] = [:]
     /// The repo's remote names (`RepoSession.remotes`): with one remote, a remote branch's badge drops the remote
@@ -382,7 +385,39 @@ final class GraphTableView: NSTableView {
         {
             return
         }
+        // The table's keys (`ShortcutCommand` scope `.table`): before `super`, so a bare letter never type-selects.
+        // Refused while the onboarding runs, as Undo / Redo.
+        if !isOnboarding, handleShortcut(event) { return }
         super.keyDown(with: event)
+    }
+
+    /// Next / Previous Commit move the selection one row (clamped), First / Last Commit select the first / last row,
+    /// through the usual selection-did-change report; Stage File / Unstage File act on the open WIP file. True when the
+    /// key was used (a move key always is, even at the end of the rows).
+    private func handleShortcut(_ event: NSEvent) -> Bool {
+        let store = ShortcutStore.shared
+        let last = numberOfRows - 1
+        let row: Int
+        if store.matches(.nextCommit, event: event) {
+            row = selectedRow < 0 ? 0 : selectedRow + 1
+        } else if store.matches(.previousCommit, event: event) {
+            row = selectedRow < 0 ? 0 : selectedRow - 1
+        } else if store.matches(.firstCommit, event: event) {
+            row = 0
+        } else if store.matches(.lastCommit, event: event) {
+            row = last
+        } else if store.matches(.stageFile, event: event) {
+            return controller?.stageFile(unstage: false) ?? false
+        } else if store.matches(.unstageFile, event: event) {
+            return controller?.stageFile(unstage: true) ?? false
+        } else {
+            return false
+        }
+        guard last >= 0 else { return true }
+        let target = min(max(row, 0), last)
+        selectRowIndexes(IndexSet(integer: target), byExtendingSelection: false)
+        scrollRowToVisible(target)
+        return true
     }
 
     // Edit › Undo / Redo (⌘Z / ⇧⌘Z) reach the table only while it is the first responder. Refused while the
@@ -2086,6 +2121,10 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         guard canHistory(redo: redo) else { return }
         view?.onUndo(redo)
     }
+
+    // MARK: Stage keys
+
+    func stageFile(unstage: Bool) -> Bool { view?.onStageFile(unstage) ?? false }
 
     // MARK: Menus
 

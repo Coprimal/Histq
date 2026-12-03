@@ -1,5 +1,8 @@
 // The working tree in the detail panel, each part in its own card: the conflicted files (open the conflict editor,
 // stage), the unstaged files (stage, discard), the staged files (unstage), and the commit box (summary with a 72-character counter, description, Amend, Commit with its registry key (⌘↩ by default), and the AI buttons Explain and Generate Message).
+// Registry keys (off while a modal, Settings or the palette shows): Stage All (⇧⌘S) and Unstage All (⇧⌘U, still asks)
+// on the card buttons; Stage All & Commit (⇧⌘↩) and Focus Commit Message (⇧⌘M) on hidden buttons in the commit box,
+// so they work only while it shows.
 // Every write goes through `RepoSession.perform` (write environment, off the main actor); the control that started
 // it shows a spinner at once, and an error shows in its card.
 import HistqCore
@@ -33,6 +36,10 @@ struct WIPPanel: View {
     private var commitBoxPosition = "bottom"
     /// The window's modal (`ModalHost`) asks before a discard.
     @Environment(WindowModel.self) private var model
+    private let shortcuts = ShortcutStore.shared
+
+    /// The cards' keys are window-wide: off while a modal, Settings or the palette covers the page.
+    private var keysOff: Bool { model.isShowingModal }
 
     fileprivate enum Busy: Hashable {
         case stage(String), unstage(String), discard(String), stageAll, unstageAll, discardAll, commit, amendMessage
@@ -57,7 +64,7 @@ struct WIPPanel: View {
         // card and the commit box are hidden (the box stays while Amend is on, so an edited message is not lost).
         let showCommitBox = !staged.isEmpty || session.commitDraft.amend
         VStack(spacing: SectionCardMetrics.spacing) {
-            if commitBoxOnTop && showCommitBox { commitBox(staged: staged, unstaged: unstaged) }
+            if commitBoxOnTop && showCommitBox { commitBox(staged: staged, unstaged: unstaged, conflicted: conflicted) }
             // During an operation the card stays once its files are resolved, saying nothing is left.
             if !conflicted.isEmpty || session.repoState?.isOperationInProgress == true {
                 conflictedCard(conflicted)
@@ -69,15 +76,15 @@ struct WIPPanel: View {
             if unstaged.isEmpty && staged.isEmpty {
                 Spacer(minLength: 0)
             }
-            if !commitBoxOnTop && showCommitBox { commitBox(staged: staged, unstaged: unstaged) }
+            if !commitBoxOnTop && showCommitBox { commitBox(staged: staged, unstaged: unstaged, conflicted: conflicted) }
         }
     }
 
     private var commitBoxOnTop: Bool { commitBoxPosition == "top" }
 
-    private func commitBox(staged: [FileChange], unstaged: [FileChange]) -> some View {
+    private func commitBox(staged: [FileChange], unstaged: [FileChange], conflicted: [FileChange]) -> some View {
         CommitBox(session: session, stagedCount: staged.count, changeCount: staged.count + unstaged.count,
-                  busy: $busy, error: errorBinding(.commit))
+                  hasConflicts: !conflicted.isEmpty, busy: $busy, error: errorBinding(.commit))
             .spotlightTarget(.commitBox)
     }
 
@@ -177,8 +184,11 @@ struct WIPPanel: View {
                 FileListModeToggle(card: .unstaged)
                 headerButton("Discard All", systemImage: "arrow.uturn.backward", busy: .discardAll,
                              disabled: files.isEmpty, fill: Palette.destructiveFill) { confirmDiscardAll(files) }
-                headerButton("Stage All", busy: .stageAll, disabled: files.isEmpty, fill: Palette.stageAllFill) {
-                    run([.stageAll], busy: [.stageAll], part: .unstaged, moving: files, toStaged: true)
+                headerButton("Stage All", busy: .stageAll, disabled: files.isEmpty, fill: Palette.stageAllFill,
+                             shortcut: keysOff ? nil : shortcuts.swiftUI(.stageAll),
+                             help: shortcuts.help("Stage All", .stageAll)) {
+                    // The lists read now: a key shortcut can run the action an earlier render made.
+                    run([.stageAll], busy: [.stageAll], part: .unstaged, moving: currentLists.unstaged, toStaged: true)
                 }
             }
         }
@@ -223,7 +233,8 @@ struct WIPPanel: View {
             HStack(spacing: 10) {
                 FileListModeToggle(card: .staged)
                 headerButton("Unstage All", busy: .unstageAll, disabled: files.isEmpty,
-                             fill: Palette.destructiveFill) { confirmUnstageAll(files) }
+                             fill: Palette.destructiveFill, shortcut: keysOff ? nil : shortcuts.swiftUI(.unstageAll),
+                             help: shortcuts.help("Unstage All", .unstageAll)) { confirmUnstageAll(currentLists.staged) }
             }
         }
     }
@@ -256,9 +267,10 @@ struct WIPPanel: View {
     }
 
     /// A card header's colored button: `title`, or only `systemImage` (with `title` as its tooltip) where the header
-    /// has no room for another label.
+    /// has no room for another label; `help` (with its key) replaces the tooltip.
     private func headerButton(_ title: String, systemImage: String? = nil, busy key: Busy, disabled: Bool,
-                              fill: Color, action: @escaping () -> Void) -> some View
+                              fill: Color, shortcut: KeyboardShortcut? = nil, help: String? = nil,
+                              action: @escaping () -> Void) -> some View
     {
         Button(action: action) {
             HStack(spacing: 4) {
@@ -273,8 +285,9 @@ struct WIPPanel: View {
             .fixedSize()
         }
         .buttonStyle(RowTextButtonStyle(fill: fill))
+        .keyboardShortcut(shortcut)
         .disabled(disabled || busy.contains(key))
-        .help(systemImage == nil ? "" : title)
+        .help(help ?? (systemImage == nil ? "" : title))
         .accessibilityLabel(title)
     }
 
@@ -378,7 +391,7 @@ struct WIPPanel: View {
     }
 
     /// A rename's old path too, or its deletion stays staged.
-    private static func unstagePaths(_ file: FileChange) -> [String] {
+    static func unstagePaths(_ file: FileChange) -> [String] {
         [file.originalPath, file.path].compactMap { $0 }
     }
 
@@ -404,6 +417,12 @@ struct WIPPanel: View {
             button: "Discard All", isDestructive: true) {
             run(Self.discardWrites(files), busy: [.discardAll], part: .unstaged)
         }))
+    }
+
+    /// The status's lists at the moment of the call, not the render's: SwiftUI can hand a key shortcut the action a
+    /// render made before the latest status (⇧⌘U then asked about the files staged before ⇧⌘S).
+    private var currentLists: (conflicted: [FileChange], unstaged: [FileChange], staged: [FileChange]) {
+        Self.lists(session.status.value, moves: moves)
     }
 
     /// Asks, then unstages every file of the Staged card (`files`), moving them to Unstaged at once.
@@ -527,7 +546,7 @@ struct WIPPanel: View {
     }
 
     /// Changes in the working tree and untracked files (conflicts have their own card).
-    fileprivate static func unstaged(_ status: WorkingStatus) -> [FileChange] {
+    static func unstaged(_ status: WorkingStatus) -> [FileChange] {
         status.entries.compactMap { entry in
             switch entry.kind {
             case .untracked: FileChange(kind: .untracked, path: entry.path)
@@ -538,7 +557,7 @@ struct WIPPanel: View {
         }
     }
 
-    fileprivate static func staged(_ status: WorkingStatus) -> [FileChange] {
+    static func staged(_ status: WorkingStatus) -> [FileChange] {
         status.entries.compactMap { entry in
             entry.isStaged
                 ? FileChange(letter: entry.index.rawValue, path: entry.path, originalPath: entry.originalPath,
@@ -725,6 +744,8 @@ private struct CommitBox: View {
     let stagedCount: Int
     /// Staged and unstaged files: Explain needs at least one.
     let changeCount: Int
+    /// Files git left with conflicts: Stage All & Commit would stage them as they are, so it waits for them.
+    let hasConflicts: Bool
     @Binding var busy: Set<WIPPanel.Busy>
     @Binding var error: String?
 
@@ -768,6 +789,7 @@ private struct CommitBox: View {
                 ErrorText(message: error)
             }
             .padding(.top, SectionCardMetrics.accessoryGap)
+            .background { hiddenKeys }
         } accessory: {
             // AI: Explain opens the tab's AI chat, Generate Message the result card; nothing is sent before the click.
             HStack(spacing: 6) {
@@ -819,6 +841,22 @@ private struct CommitBox: View {
         #endif
     }
 
+    /// Stage All & Commit and Focus Commit Message have no control of their own: zero-size, invisible buttons carry
+    /// their keys (`.hidden()` would drop them).
+    private var hiddenKeys: some View {
+        ZStack {
+            Button("Stage All & Commit", action: stageAllAndCommit)
+                .keyboardShortcut(keysOff ? nil : shortcuts.swiftUI(.stageAllAndCommit))
+                .disabled(!canStageAllAndCommit)
+            Button("Focus Commit Message") { summaryFocused = true }
+                .keyboardShortcut(keysOff ? nil : shortcuts.swiftUI(.focusCommitMessage))
+        }
+        .buttonStyle(.plain)
+        .frame(width: 0, height: 0)
+        .opacity(0)
+        .accessibilityHidden(true)
+    }
+
     #if DEBUG
     /// `-HistqCommitBox` typed and clicked, or `-HistqCommitDraft` filled, once.
     private static var commitBoxSeamTaken = false
@@ -847,8 +885,25 @@ private struct CommitBox: View {
     private var canCommit: Bool {
         let draft = session.commitDraft
         let hasSummary = !draft.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return hasSummary && (draft.amend || stagedCount > 0) && !busy.contains(.commit)
+        return hasSummary && (draft.amend || current.staged > 0) && !busy.contains(.commit)
             && !busy.contains(.amendMessage)
+    }
+
+    /// The staged, all-changed and conflicted counts from the session's status now: a key shortcut can run an action
+    /// an earlier render made, whose `stagedCount` and `changeCount` are stale.
+    private var current: (staged: Int, changes: Int, conflicts: Int) {
+        guard session.status.value != nil else { return (stagedCount, changeCount, hasConflicts ? 1 : 0) }
+        let lists = WIPPanel.lists(session.status.value, moves: [:])
+        return (lists.staged.count, lists.staged.count + lists.unstaged.count, lists.conflicted.count)
+    }
+
+    /// As `canCommit`, with the unstaged files counted (Stage All runs first).
+    private var canStageAllAndCommit: Bool {
+        let draft = session.commitDraft
+        let hasSummary = !draft.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let now = current
+        return hasSummary && now.conflicts == 0 && (draft.amend || now.changes > 0) && !busy.contains(.commit)
+            && !busy.contains(.amendMessage) && !busy.contains(.stageAll)
     }
 
     /// The summary, a blank line and the description (when there is one).
@@ -895,6 +950,17 @@ private struct CommitBox: View {
 
     private func commit() {
         guard canCommit else { return }
+        send(stagingAll: false)
+    }
+
+    /// Stage All, then the commit (or amend), in one go.
+    private func stageAllAndCommit() {
+        guard canStageAllAndCommit else { return }
+        send(stagingAll: true)
+    }
+
+    /// Commits (or amends) the draft, after a Stage All when `stagingAll`.
+    private func send(stagingAll: Bool) {
         let write: RepoSession.Write = session.commitDraft.amend ? .amend(message: message) : .commit(message: message)
         let title = session.commitDraft.amend ? "Amend" : "Commit"
         let timingID = UITiming.nextOpID()
@@ -908,7 +974,11 @@ private struct CommitBox: View {
         error = nil
         let endOperation = session.beginOperation(title)
         Task {
+            // The write that failed, for the failure's hint.
+            var sending: RepoSession.Write = stagingAll ? .stageAll : write
             do {
+                if stagingAll { try await session.perform(.stageAll) }
+                sending = write
                 try await session.perform(write, timingID: timingID)
                 session.postToast(.success(title))
             } catch {
@@ -920,10 +990,10 @@ private struct CommitBox: View {
                     session.commitDraft = draft
                     UITiming.opFeedback("commit-box restored")
                     // Only in its toast, not in the card too.
-                    session.report(OperationFailure(title: title, write: write, error: error, message: text))
+                    session.report(OperationFailure(title: title, write: sending, error: error, message: text))
                 } else {
                     // As `report`, with an action, so the toast stays until the message is put back or it is closed.
-                    let failure = OperationFailure(title: title, write: write, error: error,
+                    let failure = OperationFailure(title: title, write: sending, error: error,
                                                    message: text + "\n\nCommit message:\n" + sent)
                     session.failure = failure
                     var toast = OperationToast.failure(title, error: error, message: failure.message,

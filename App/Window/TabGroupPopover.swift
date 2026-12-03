@@ -43,7 +43,8 @@ struct TabGroupPopover: View {
                     model.closeGroup(groupID)
                 }
                 row("Delete Group", systemImage: "trash", disabled: holdsAll,
-                    help: holdsAll ? Self.holdsAllHelp : "Close the group and its tabs; ⇧⌘T brings them back.") {
+                    help: holdsAll ? Self.holdsAllHelp
+                        : "Close the group and its tabs; \(WindowModel.reopenClosedTabHint) brings them back.") {
                     model.confirmDeleteGroup(groupID)
                 }
                 row("Ungroup", systemImage: "square.dashed") { model.ungroup(groupID) }

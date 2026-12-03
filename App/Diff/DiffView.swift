@@ -685,6 +685,22 @@ private struct DiffContent: View {
         }
     }
 
+    /// Gives `table` the keyboard once it is in a window and the table the key was pressed in has let go of it (that
+    /// one goes away as the file moves), unless something else took it meanwhile.
+    private static func refocus(_ table: NSView, triesLeft: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak table] in
+            guard let table else { return }
+            let window = table.window
+            let responder = window?.firstResponder
+            if window == nil || (responder is DiffTableView && responder !== table) {
+                if triesLeft > 0 { refocus(table, triesLeft: triesLeft - 1) }
+                return
+            }
+            guard let window, responder === window || responder == nil else { return }
+            window.makeFirstResponder(table)
+        }
+    }
+
     @ViewBuilder private func sectionBody(_ section: DiffSection, isFirst: Bool) -> some View {
         let rows = section.rows(session.diffMode)
         if rows.isEmpty {
@@ -697,12 +713,21 @@ private struct DiffContent: View {
                 section: section, mode: session.diffMode, loadID: detail.loadID, repo: session.url.lastPathComponent,
                 reverts: session.revertsCommitHunks, readOnly: detail.ignoresWhitespace, wraps: wrapLines,
                 jump: session.diffJump, isFirst: isFirst, search: session.diffSearch.tableSearch(for: section.side),
-                onTable: { [session] table in if isFirst { session.diffTable = table } },
+                onTable: { [session] table in
+                    guard isFirst else { return }
+                    session.diffTable = table
+                    // After S / U from this table: the new side's table takes the keyboard once it is in the window
+                    // (made before it is added, so wait for that a few run-loop turns).
+                    guard session.diffTableRefocus, table.window?.firstResponder !== table else { return }
+                    session.diffTableRefocus = false
+                    Self.refocus(table, triesLeft: 20)
+                },
                 onApply: { [session] action, lines, file in session.apply(action, lines: lines, of: file) },
                 onClose: { [session] in
                     // Esc in the table: the find bar first, then the file.
                     if session.diffSearch.isOpen { session.diffSearch.close() } else { session.closeFileAsking() }
-                })
+                },
+                onStageFile: { [session] unstage in unstage ? session.unstageOpenFile() : session.stageOpenFile() })
                 .frame(maxHeight: .infinity)
         }
     }

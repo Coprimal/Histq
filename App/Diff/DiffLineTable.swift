@@ -372,6 +372,9 @@ struct DiffLineTable: NSViewRepresentable {
     var inlineThreads: DiffInlineThreads?
     var onApply: @MainActor (PatchBuilder.Action, Set<DiffLineID>, FileDiff) -> Void = { _, _, _ in }
     var onClose: @MainActor () -> Void = {}
+    /// Stage File / Unstage File (`ShortcutCommand.stageFile` / `.unstageFile`, S / U by default) pressed in the
+    /// table: true when the open working-tree file was staged or unstaged (the key is taken), false to pass it on.
+    var onStageFile: @MainActor (_ unstage: Bool) -> Bool = { _ in false }
     /// The code font size: a new one reloads the rows at it.
     @AppStorage(PrefKey.codeFontSize.rawValue, store: Preferences.defaults) private(set) var fontSize = 12.0
     @Environment(\.tabIsShown) private var tabIsShown
@@ -417,6 +420,8 @@ struct DiffLineTable: NSViewRepresentable {
         // The tab showing again moves the keyboard itself (`WindowModel.focusShownTab`).
         if scroll.isHidden == tabIsShown { scroll.isHidden = !tabIsShown }
         context.coordinator.update(self)
+        // A kept table can become the file's first (its side above went away after a stage), so report it again.
+        if let table = scroll.documentView { onTable(table) }
     }
 }
 
@@ -1028,9 +1033,22 @@ final class DiffTableView: NSTableView {
         if event.keyCode == 53 {
             if controller?.editsInPlace == true { return }
             controller?.close()
+        } else if stageKey(event) {
+            return
         } else {
             super.keyDown(with: event)
         }
+    }
+
+    /// S / U (the registry's Stage File / Unstage File): the open working-tree file, as the graph's keys do; never
+    /// while a comment is edited in a thread row, nor while the onboarding runs over the window.
+    private func stageKey(_ event: NSEvent) -> Bool {
+        guard controller?.editsInPlace != true, (NSApp.delegate as? AppDelegate)?.isOnboarding(in: window) != true
+        else { return false }
+        let store = ShortcutStore.shared
+        if store.matches(.stageFile, event: event) { return controller?.stageFile(unstage: false) ?? false }
+        if store.matches(.unstageFile, event: event) { return controller?.stageFile(unstage: true) ?? false }
+        return false
     }
 
     @objc func copy(_ sender: Any?) {
@@ -1430,6 +1448,11 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
 
     func close() {
         view?.onClose()
+    }
+
+    /// Stage File / Unstage File from the table's keys (`DiffLineTable.onStageFile`).
+    func stageFile(unstage: Bool) -> Bool {
+        view?.onStageFile(unstage) ?? false
     }
 
     // MARK: Threads

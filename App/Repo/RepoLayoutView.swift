@@ -673,6 +673,9 @@ private struct CommitListPanel: View {
                           },
                           canUndo: { [session] redo in session.historyAvailability(redo: redo).isEnabled },
                           onUndo: { [session] redo in if redo { session.redo() } else { session.undo() } },
+                          onStageFile: { [session] unstage in
+                              unstage ? session.unstageOpenFile() : session.stageOpenFile()
+                          },
                           pullRequests: session.github.branchPullRequests,
                           remotes: session.remotes.map(\.name),
                           otherWorktreeBranches: Set((session.worktrees.value ?? [])

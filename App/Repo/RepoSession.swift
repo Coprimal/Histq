@@ -981,6 +981,11 @@ final class RepoSession: Identifiable {
     /// tab shows (`WindowModel.focusShownTab`).
     @ObservationIgnored weak var diffTable: NSView?
     @ObservationIgnored weak var blameTable: NSView?
+    /// Stage File / Unstage File ran while one of the diff's tables had the keyboard: the table that is first once the
+    /// file moves takes it back (`DiffView`'s `onTable`), so U right after S still reaches it.
+    @ObservationIgnored var diffTableRefocus = false
+    /// Counts Stage File / Unstage File writes, so only the latest one drops `diffTableRefocus` when it is done.
+    @ObservationIgnored private var stageWriteSerial = 0
     /// The branch each commit of `log` is on, computed off the main actor for each log snapshot and refs change.
     private(set) var branchMap = BranchMap()
     /// The commits of `log` on another worktree's branch only, computed off the main actor with `branchMap` and when
@@ -1029,6 +1034,8 @@ final class RepoSession: Identifiable {
     /// Shows an operation's outcome as a toast in the tab's window (`ToastHost`). Set by `WindowModel` when it makes
     /// the session.
     @ObservationIgnored var postToast: @MainActor (OperationToast) -> Void = { _ in }
+    /// A Stage File / Unstage File key's write is running (`stageOpenFile`): a repeat waits for it.
+    @ObservationIgnored private var isStagingOpenFile = false
     /// Closes the tabs of a worktree this tab just removed (its folder is gone). Set by `WindowModel` when it makes the
     /// session.
     @ObservationIgnored var worktreeRemoved: @MainActor (String) -> Void = { _ in }
@@ -6967,6 +6974,56 @@ final class RepoSession: Identifiable {
         let id = nextOperationID
         running.append(RunningOperation(id: id, title: title, key: nil))
         return { [weak self] in self?.running.removeAll { $0.id == id } }
+    }
+
+    /// Stage File (S in the graph or the diff): stages the open WIP file when the status lists it unstaged or
+    /// untracked, as its row's Stage button does (a conflicted file is left to its card). False when it did nothing.
+    func stageOpenFile() -> Bool {
+        guard let path = openWIPPath,
+              let file = status.value.flatMap({ WIPPanel.unstaged($0).first { $0.path == path } })
+        else { return false }
+        return writeOpenFile(.stage([file.path]), title: "Stage")
+    }
+
+    /// Unstage File (U): unstages the open WIP file when the status lists it staged, with a rename's old path, as its
+    /// row's Unstage button does. False when it did nothing.
+    func unstageOpenFile() -> Bool {
+        guard let path = openWIPPath,
+              let file = status.value.flatMap({ WIPPanel.staged($0).first { $0.path == path } })
+        else { return false }
+        return writeOpenFile(.unstage(WIPPanel.unstagePaths(file)), title: "Unstage")
+    }
+
+    /// The open file's path when it is one of the working tree's.
+    private var openWIPPath: String? {
+        openFile?.source == .wip ? openFile?.path : nil
+    }
+
+    /// Runs a Stage File / Unstage File write as the WIP panel does (in the footer, no success toast); a failure shows
+    /// as a toast. While one runs, another key press is taken but does nothing.
+    private func writeOpenFile(_ write: Write, title: String) -> Bool {
+        guard !isStagingOpenFile else { return true }
+        isStagingOpenFile = true
+        if diffTable?.window?.firstResponder is DiffTableView { diffTableRefocus = true }
+        stageWriteSerial += 1
+        let serial = stageWriteSerial
+        let end = beginOperation(title)
+        Task { [weak self] in
+            do {
+                try await self?.perform(write)
+            } catch is CancellationError {
+                self?.diffTableRefocus = false
+            } catch {
+                self?.diffTableRefocus = false
+                self?.postToast(.failure(title, error: error, message: Self.writeMessage(for: error)))
+            }
+            end()
+            self?.isStagingOpenFile = false
+            // No new table took the keyboard (the focused one stayed): drop the flag so it can't steal focus later.
+            try? await Task.sleep(for: .seconds(1))
+            if self?.stageWriteSerial == serial { self?.diffTableRefocus = false }
+        }
+        return true
     }
 
     /// Asks for a confirmation before `write` (a destructive operation); `OperationDialogs` shows it, naming the

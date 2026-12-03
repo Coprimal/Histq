@@ -184,7 +184,7 @@ public enum ShortcutCommand: String, CaseIterable, Sendable {
          closeWorkspace, save, closeTab, reopenClosedTab, closeWindow
     case find
     case toggleTerminal, toggleSidebar, toggleDetail, toggleTabPosition, layoutClassic, layoutStacked, layoutColumns,
-         layoutFocus, resetLayout, zoomIn, zoomOut, actualSize, enterFullScreen
+         layoutFocus, resetLayout, zoomIn, zoomOut, actualSize
     case nextTab, previousTab, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9
     case fetchAll, pull, push, createBranch, stash, popStash, fileHistory, openInTerminal, showInFinder
     case nextCommit, previousCommit, firstCommit, lastCommit
@@ -228,7 +228,6 @@ public enum ShortcutCommand: String, CaseIterable, Sendable {
         case .zoomIn: "Zoom In"
         case .zoomOut: "Zoom Out"
         case .actualSize: "Actual Size"
-        case .enterFullScreen: "Enter Full Screen"
         case .nextTab: "Select Next Tab"
         case .previousTab: "Select Previous Tab"
         case .tab1, .tab2, .tab3, .tab4, .tab5, .tab6, .tab7, .tab8, .tab9: "Select Tab \(rawValue.dropFirst(3))"
@@ -268,7 +267,7 @@ public enum ShortcutCommand: String, CaseIterable, Sendable {
              .saveWorkspaceAs, .closeWorkspace, .save, .closeTab, .reopenClosedTab, .closeWindow: .file
         case .find: .edit
         case .toggleTerminal, .toggleSidebar, .toggleDetail, .toggleTabPosition, .layoutClassic, .layoutStacked,
-             .layoutColumns, .layoutFocus, .resetLayout, .zoomIn, .zoomOut, .actualSize, .enterFullScreen: .view
+             .layoutColumns, .layoutFocus, .resetLayout, .zoomIn, .zoomOut, .actualSize: .view
         case .nextTab, .previousTab, .tab1, .tab2, .tab3, .tab4, .tab5, .tab6, .tab7, .tab8, .tab9: .tabs
         case .fetchAll, .pull, .push, .createBranch, .stash, .popStash, .fileHistory, .openInTerminal,
              .showInFinder: .repository
@@ -308,7 +307,6 @@ public enum ShortcutCommand: String, CaseIterable, Sendable {
         case .zoomIn: ["@=", "@+"]
         case .zoomOut: ["@-"]
         case .actualSize: ["@0"]
-        case .enterFullScreen: ["^@f"]
         case .nextTab: ["^tab"]
         case .previousTab: ["^$tab"]
         case .tab1, .tab2, .tab3, .tab4, .tab5, .tab6, .tab7, .tab8, .tab9: ["@" + rawValue.dropFirst(3)]
