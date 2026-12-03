@@ -4,6 +4,15 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-02
+
+### Added
+- Settings › Keyboard Shortcuts lists every command with its key and lets you record your own; a footer button and ⌘/ open it. New commands come with default keys.
+
+### Fixed
+- Graph badge icons are sharper, redrawn on the pixel grid.
+- A linked worktree's badge in the graph shows the worktree git mark instead of the pine tree.
+
 ## [0.8.3] - 2026-12-02
 
 ### Added
