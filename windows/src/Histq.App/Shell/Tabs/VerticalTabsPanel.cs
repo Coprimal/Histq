@@ -64,7 +64,8 @@ internal static class TabPositions
 /// row (its color at 0.38, its name, the tab count when collapsed) before its rows, which sit 12 epx in, right of a
 /// 2 epx rail in the group's color; each worktree box as a rounded outline round its rows, headed by a line with the
 /// branch glyph and the repository's folder name (a Windows addition), its edge in the group's color at 0.45 inside a
-/// manual group; then, above the footer, the popped-out archived tab (a dashed orange outline, the archive's line down
+/// manual group; then, above the footer, the archive's tabs (the popped-out archived tab, then the other tabs of its
+/// repo, two or more in a worktree box, cc771fc at 888c259; each a dashed orange outline, the archive's line down
 /// to the archive button), and the footer: the closed groups button with its count, the archive button, New Tab and
 /// All Tabs. The selected row has no fill of its own: it is part of the sheet's figure (<see cref="SelectedRowRect"/>,
 /// <see cref="SheetTabShape.Create"/> joined on the left), cut out of a box it stands in.
@@ -74,7 +75,7 @@ internal static class TabPositions
 /// list scrolls by its own offset (a wheel, the selection brought into view), so the sheet's joined row follows the
 /// rows in the same frame (<see cref="GeometryChanged"/>). Elements are kept per tab, group and box across syncs, each
 /// on the canvas recorded for it. UI Automation: a Tab control named "Vertical tabs" whose children come in tab order
-/// (the pinned grid, the list's headers, worktree heads and rows, the popped-out row, the footer buttons).
+/// (the pinned grid, the list's headers, worktree heads and rows, the archive's rows, the footer buttons).
 /// </para>
 /// <para>
 /// Interactions (VerticalTabsPanel.swift:237, 314-430, 562, 767), through the strip's <see cref="TabDragController"/>
@@ -84,7 +85,7 @@ internal static class TabPositions
 /// is drawn with the unit at its target (<see cref="VerticalTabLayout.WithPositions"/>), the unit's elements under the
 /// pointer; the drop moves it through <see cref="WindowTabs.MoveUnit"/>, out of the window a lone tab moves to the
 /// Histq window under the pointer, anything else snaps back. A header released before the threshold collapses or
-/// expands its group; its right click opens the group flyout. A pinned cell and the popped-out row are pressed alone
+/// expands its group; its right click opens the group flyout. A pinned cell and the archive's rows are pressed alone
 /// and never drag. Rows, cells and heads have the shared tab menu (<see cref="TabContextMenu"/>, "Close Tabs Below");
 /// the footer's buttons open the row's flyouts to the trailing side.
 /// </para>
@@ -125,7 +126,7 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
     private readonly RectangleGeometry _viewportClip = new();
     private readonly VerticalPinnedGrid _grid;
 
-    // The bottom: the popped-out row and the footer buttons, the archive's line behind, the dashed outline over them.
+    // The bottom: the archive's rows and the footer buttons, the archive's line behind, the dashed outline over them.
     private readonly Canvas _bottom = new();
     private readonly Canvas _bottomBack = new();
     private readonly Canvas _bottomItems = new();
@@ -164,8 +165,9 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
     private bool _pressHeld;
 
     // The last sync's snapshot, which the list is placed from: the tabs, groups and list boxes, the layout at rest, and
-    // where the rows start in the list's content (below the pinned grid).
+    // where the rows start in the list's content (below the pinned grid); the archive's tabs from _normalEnd on.
     private IReadOnlyList<WindowTabs.Tab> _tabs = [];
+    private int _normalEnd;
     private IReadOnlyList<TabGroup> _groups = [];
     private IReadOnlyList<WorktreeBox> _listBoxes = [];
     private VerticalTabLayout? _layout;
@@ -176,7 +178,7 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
     private TabDrag? _dragShown;
     private double _lift;
 
-    /// <summary>The selected row in the list's content (an unscrolled list), or the popped-out row in the bottom's
+    /// <summary>The selected row in the list's content (an unscrolled list), or an archive's row in the bottom's
     /// coordinates; null when the selection is a pinned cell, hidden, or none.</summary>
     private Rect? _selectedInList;
     private Rect? _selectedInBottom;
@@ -351,12 +353,12 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
 
     void ITabDragHost.ToggleGroup(Guid id) => ToggleGroup(id);
 
-    /// <summary>The popped-out row and the pinned cells (the Mac's VerticalPinnedCell and popped row presses).</summary>
+    /// <summary>The archive's rows and the pinned cells (the Mac's VerticalPinnedCell and archive row presses).</summary>
     bool ITabDragHost.PressesAlone(Guid id) =>
-        _model is { } model && (model.ArchivedOut?.Id == id || model.Tabs.Any(tab => tab.Id == id && tab.Pinned));
+        _model is { } model && (model.IsInArchive(id) || model.Tabs.Any(tab => tab.Id == id && tab.Pinned));
 
     /// <summary>The list's content (it scrolls with the rows) for a row, header or head of the list; none for the
-    /// popped-out row.</summary>
+    /// archive's rows.</summary>
     UIElement? ITabDragHost.SpaceOf(FrameworkElement element) =>
         _homes.TryGetValue(element, out Canvas? home) && ReferenceEquals(home, _items) ? _content : null;
 
@@ -475,6 +477,7 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
         IReadOnlyList<WorktreeBox> boxes = model.WorktreeBoxes;
         Guid? selected = model.SelectedTabId;
         int pinned = model.PinnedCount;
+        int normalEnd = model.NormalEnd;
         List<WorktreeBox> listBoxes = boxes.Where(box => !tabs[box.First].Pinned).ToList();
         VerticalTabLayout layout = VerticalTabLayout.Compute(tabs, groups, listBoxes, _metrics);
 
@@ -499,7 +502,7 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
         _grid.Visibility = pinned > 0 ? Visibility.Visible : Visibility.Collapsed;
         double rowsTop = (pinned > 0 ? _flare + gridHeight : 0) + _flare;
 
-        // The rows: the list's (placed by PlaceList), then the popped-out one at the bottom (by SyncBottom).
+        // The rows: the list's (placed by PlaceList), then the archive's at the bottom (by SyncBottom).
         var liveTabs = new HashSet<Guid>();
         for (int index = pinned; index < tabs.Count; index++)
         {
@@ -520,10 +523,10 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
             string toolTip = TabStrip.TabToolTip(title, tab);
             if (group is not null && TabStrip.GroupName(group) is { Length: > 0 } groupName)
                 toolTip = $"{toolTip}\nGroup {groupName}";
-            row.Update(new TabItemState(title, TabStrip.TabName(title, tab, group, box), toolTip, false, isSelected,
-                !isSelected && model.MultiSelection.Contains(tab.Id), Icon(tab, isSelected)));
-            MoveTo(row, tab.Archived ? _bottomItems : _items);
-            if (tab.Archived)
+            row.Update(new TabItemState(title, TabStrip.TabName(title, tab, group, box, index >= normalEnd), toolTip,
+                false, isSelected, !isSelected && model.MultiSelection.Contains(tab.Id), Icon(tab, isSelected)));
+            MoveTo(row, index >= normalEnd ? _bottomItems : _items);
+            if (index >= normalEnd)
             {
                 row.Visibility = Visibility.Visible;
                 Canvas.SetZIndex(row, 0);
@@ -579,6 +582,7 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
         RemoveStale(_heads, liveBoxes);
 
         _tabs = tabs;
+        _normalEnd = normalEnd;
         _groups = groups;
         _listBoxes = listBoxes;
         _layout = layout;
@@ -632,7 +636,7 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
         for (int index = 0; index < _tabs.Count; index++)
         {
             WindowTabs.Tab tab = _tabs[index];
-            if (tab.Pinned || tab.Archived || !_rows.TryGetValue(tab.Id, out VerticalTabRow? row))
+            if (tab.Pinned || index >= _normalEnd || !_rows.TryGetValue(tab.Id, out VerticalTabRow? row))
                 continue;
             if (!layout.Rows.TryGetValue(index, out double top))
             {
@@ -742,10 +746,12 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
     }
 
     /// <summary>
-    /// The bottom: the popped-out archived row (indented as a group's row, right of the archive's line) a flare's room
-    /// above and below, then the footer buttons (closed groups, archive, New Tab, All Tabs); the archive's line from the
-    /// row's top down to the archive button, and the row's dashed orange outline (design §3.7), open on the sheet's
-    /// side while the row is selected (the sheet's figure fills it then).
+    /// The bottom: the archive's rows (<see cref="WindowTabs.ArchiveTabs"/>: the popped-out archived tab, then the other
+    /// tabs of its repo; indented as a group's rows, right of the archive's line, cc771fc's VerticalArchiveFooter at
+    /// 888c259) a flare's room above and below, two or more in a worktree box with the selected row cut out, then the
+    /// footer buttons (closed groups, archive, New Tab, All Tabs); the archive's line from the first row's top down to
+    /// the archive button, and each row's dashed orange outline (design §3.7), open on the sheet's side while the row is
+    /// selected (the sheet's figure fills it then).
     /// </summary>
     private void SyncBottom(WindowTabs model)
     {
@@ -769,20 +775,44 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
 
         double archiveX = _rowInset + (closedShown ? _square + _stowGap : 0);
         double footerTop = 0;
-        if (model.ArchivedOut is { } popped && _rows.TryGetValue(popped.Id, out VerticalTabRow? row))
+        IReadOnlyList<WindowTabs.Tab> archiveTabs = model.ArchiveTabs;
+        if (archiveTabs.Count > 0)
         {
             double x = archiveX + _indent;
-            var rect = new Rect(x, _flare, _width - x, _rowHeight);
-            Place(row, rect);
-            bool selected = popped.Id == model.SelectedTabId;
-            if (selected)
-                _selectedInBottom = rect;
-            footerTop = _flare + _rowHeight + _flare;
+            double spacing = _metrics.Gap;
+            double rowsHeight = archiveTabs.Count * _rowHeight + (archiveTabs.Count - 1) * spacing;
+            footerTop = _flare + rowsHeight + _flare;
+            var rects = new List<(Rect Rect, bool Selected)>();
+            for (int at = 0; at < archiveTabs.Count; at++)
+            {
+                WindowTabs.Tab tab = archiveTabs[at];
+                if (!_rows.TryGetValue(tab.Id, out VerticalTabRow? row))
+                    continue;
+                var rect = new Rect(x, _flare + at * (_rowHeight + spacing), _width - x, _rowHeight);
+                Place(row, rect);
+                bool selected = tab.Id == model.SelectedTabId;
+                if (selected)
+                    _selectedInBottom = rect;
+                rects.Add((rect, selected));
+            }
+
+            // The box behind the rows, as the list draws one: from the rows' leading inset to a hair short of the
+            // sheet, a little above the first row and below the last.
+            if (archiveTabs.Count > 1)
+            {
+                double boxX = x - _rowInset;
+                var box = new Rect(boxX, _flare - _boxOutset, Math.Max(0, _width - _boxTrailing - boxX),
+                    rowsHeight + 2 * _boxOutset);
+                AddPath(_bottomBack, SheetTabShape.Box(box, _boxRadius, false, _selectedInBottom, joinedLeft: true),
+                    TabColors.Brush(PaletteResources.Color("WorktreeBoxFillColor")));
+                AddPath(_bottomBack, SheetTabShape.Box(box, _boxRadius, true, _selectedInBottom, joinedLeft: true),
+                    TabColors.Brush(PaletteResources.Color("WorktreeBoxBorderColor")));
+            }
 
             Brush orange = TabColors.Brush(TabColors.Archive);
             if (archiveShown)
             {
-                // Down the middle of the row's indent, on to the archive button's top edge (its rounded corner dips
+                // Down the middle of the rows' indent, on to the archive button's top edge (its rounded corner dips
                 // below its frame's top at the line's x by this much).
                 double radius = ((CornerRadius)Application.Current.Resources["SquareButtonCornerRadius"]).TopLeft;
                 double dx = Math.Max(radius - _indent / 2, 0);
@@ -800,24 +830,27 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
             }
 
             double thickness = _outline;
-            Geometry outline = selected
-                ? SheetTabShape.LeftOutline(rect, thickness)
-                : SheetTabShape.RoundedRect(
-                    new Rect(rect.X + thickness / 2, rect.Y + thickness / 2,
-                        Math.Max(0, rect.Width - _hoverTrailing - thickness), rect.Height - thickness),
-                    rect.Height / 2);
-            _bottomOverlay.Children.Add(new Path
+            foreach ((Rect rect, bool selected) in rects)
             {
-                Data = outline,
-                Stroke = orange,
-                StrokeThickness = thickness,
-                StrokeDashArray = new DoubleCollection
+                Geometry outline = selected
+                    ? SheetTabShape.LeftOutline(rect, thickness)
+                    : SheetTabShape.RoundedRect(
+                        new Rect(rect.X + thickness / 2, rect.Y + thickness / 2,
+                            Math.Max(0, rect.Width - _hoverTrailing - thickness), rect.Height - thickness),
+                        rect.Height / 2);
+                _bottomOverlay.Children.Add(new Path
                 {
-                    PaletteResources.Double("ArchiveDashOn") / thickness,
-                    PaletteResources.Double("ArchiveDashOff") / thickness,
-                },
-                IsHitTestVisible = false,
-            });
+                    Data = outline,
+                    Stroke = orange,
+                    StrokeThickness = thickness,
+                    StrokeDashArray = new DoubleCollection
+                    {
+                        PaletteResources.Double("ArchiveDashOn") / thickness,
+                        PaletteResources.Double("ArchiveDashOff") / thickness,
+                    },
+                    IsHitTestVisible = false,
+                });
+            }
         }
 
         // The footer: the stow buttons 8 apart, New Tab and All Tabs a tab gap apart, centered on the stow buttons.
@@ -852,7 +885,7 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
     // Order and automation.
 
     /// <summary>The panel's shown items in tab order: the pinned grid, each group's header before its first row, each
-    /// worktree head before its box's rows, the rows, the popped-out row, the footer buttons.</summary>
+    /// worktree head before its box's rows, the rows, the archive's rows, the footer buttons.</summary>
     private void Order(
         IReadOnlyList<WindowTabs.Tab> tabs, IReadOnlyList<TabGroup> groups, IReadOnlyList<WorktreeBox> boxes,
         VerticalTabLayout layout)
@@ -1089,7 +1122,7 @@ internal sealed partial class VerticalTabsPanelAutomationPeer(VerticalTabsPanel 
 }
 
 /// <summary>
-/// A vertical tab (a row, the popped-out row, a pinned cell) in UI Automation: a TabItem with the SelectionItem pattern,
+/// A vertical tab (a row, an archive's row, a pinned cell) in UI Automation: a TabItem with the SelectionItem pattern,
 /// so vmpal_tree sees which is selected; its selection container is the panel.
 /// </summary>
 internal sealed partial class VerticalTabAutomationPeer(

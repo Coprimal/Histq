@@ -18,10 +18,21 @@
 // link; the abort of a `git am` with no ORIG_HEAD is refused (git would empty the tree and delete the branch); merge and
 // rebase never let git auto-stash from config; a commit concluding a merge is refused when its auto-stash writes below a
 // link; a merge, cherry-pick or stash apply leaves a file added in a folder our side renamed where it was (no directory
-// rename detection), so a link at the would-be destination folder is never written through.
-// Ported from GitOperationsTests.swift at fa39b0c (87 re-scoped to the M3 operations, 113, 289-400) and at 52c12c9
-// (38, 66, 160, 206, 248; the conflict labels come with the conflict editor in M7); its remote and force-with-lease
-// cases (131, 179) come with those operations in M6.
+// rename detection), so a link at the would-be destination folder is never written through; a commit whose git folder
+// is on a share while its files are local is refused with GitDirOnShare (Windows). Push (M6): a
+// force-with-lease push is refused once the origin moved (and accepted with the right sha), a lease that is not an
+// object id and a remote `git remote` does not list (an option-like name too) are refused before git runs. Pull (M6):
+// one without the auto-stash never lets git auto-stash from config, and its merge or rebase is refused when a file it
+// writes lies below a folder link. Remotes (M6): add, rename, set URL and remove round-trip; a bad new name or URL, and
+// a remove, rename or set URL of a remote `git remote` does not list, are refused before git runs. Checkout files (M6):
+// a changed file takes a commit's version in the index and the working tree, a stash's untracked file comes back from
+// `<hash>^3`, a leading-dash, glob or pathspec-magic path and an option-like revision stay literal, a previous-branch
+// revision (`-`, `@{-N}`) is refused, and a path below a folder link (or a folder path holding one), a file whose path
+// is itself a folder link, or a real folder holding one, are refused with the outside file untouched, while on Windows
+// a true symlink there runs (git removes the link, the outside folder stays), and a revision path that is not UTF-8 is
+// refused as UnreadablePath.
+// Ported from GitOperationsTests.swift at fa39b0c (87 re-scoped to the M3 operations, 113, 289-400), at 52c12c9
+// (38, 66, 160, 206, 248; the conflict labels come with the conflict editor in M7) and at 888c259 (131, 179).
 using System.Text;
 
 namespace Histq.Core.Tests;
@@ -118,6 +129,123 @@ public sealed class GitOperationsTests
         Assert.Equal(
             new GitOperationError(GitOperationErrorKind.NoPaths),
             await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.StageAsync([], Token)));
+    }
+
+    // Force-with-lease is refused after the origin moved (NonFastForward, the origin's main unchanged), and accepted with
+    // the origin's sha; a lease that is not an object id is refused before git runs (Swift 131).
+    [Fact]
+    public async Task ForceWithLeaseRefusesAfterOriginMoved()
+    {
+        using var fx = await Repo.CreateAsync();
+        var origin = fx.Copy.Repo("graph-origin.git");
+        var expected = await fx.GitAsync("rev-parse", "origin/main");
+        Assert.Equal(expected, await fx.GitAsync("rev-parse", "main"));
+
+        // Someone else pushes to origin's main (origin/main here is not fetched, so it is stale).
+        var moved = await fx.GitAsync("commit-tree", "-p", "main", "-m", "pushed elsewhere", "main^{tree}");
+        await fx.GitAsync("push", "-q", "origin", $"{moved}:refs/heads/main");
+        // Local main is rewritten.
+        var rewritten = await fx.GitAsync("commit-tree", "-p", "main", "-m", "rewritten", "main^{tree}");
+        await fx.GitAsync("update-ref", "refs/heads/main", rewritten);
+
+        var refused = await Assert.ThrowsAsync<GitError>(() =>
+            fx.Ops.PushAsync("main", "origin", forceWithLease: expected, ct: Token));
+        Assert.Equal(GitErrorKind.NonFastForward, refused.Kind);
+        Assert.Equal(moved, await fx.Copy.GitAsync(["rev-parse", "refs/heads/main"], origin, ct: Token));
+
+        await fx.Ops.PushAsync("main", "origin", forceWithLease: moved, ct: Token);
+        Assert.Equal(rewritten, await fx.Copy.GitAsync(["rev-parse", "refs/heads/main"], origin, ct: Token));
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.InvalidObjectID, "main"),
+            await Assert.ThrowsAsync<GitOperationError>(() =>
+                fx.Ops.PushAsync("main", "origin", forceWithLease: "main", ct: Token)));
+    }
+
+    // Security: a push, mirror or remote rename to a remote `git remote` does not list (an option, a URL or path, an
+    // unknown name) is refused before git runs; the origin's refs stay. (Not a Mac case: the Mac passes the remote as
+    // given.)
+    [Fact]
+    public async Task PushRefusesUnlistedRemotes()
+    {
+        using var fx = await Repo.CreateAsync();
+        var origin = fx.Copy.Repo("graph-origin.git");
+        var refsBefore = await fx.Copy.GitAsync(["for-each-ref", "--format=%(refname) %(objectname)"], origin, ct: Token);
+        await fx.GitAsync("commit", "-q", "--allow-empty", "-m", "to push");
+
+        foreach (var remote in new[] { "-x", "--mirror", "nosuch", "../graph-origin.git" })
+        {
+            var expected = new GitOperationError(GitOperationErrorKind.InvalidRemoteName, remote);
+            Assert.Equal(
+                expected, await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.PushAsync("main", remote, ct: Token)));
+            Assert.Equal(
+                expected, await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.PushMirrorAsync(remote, Token)));
+            Assert.Equal(
+                expected,
+                await Assert.ThrowsAsync<GitOperationError>(() =>
+                    fx.Ops.RenameRemoteBranchAsync("feature", "renamed", remote, Token)));
+        }
+
+        Assert.Equal(
+            refsBefore, await fx.Copy.GitAsync(["for-each-ref", "--format=%(refname) %(objectname)"], origin, ct: Token));
+    }
+
+    // Remote add, rename and remove round-trip, and set URL changes the URL (Swift 179). Security: a bad new name (an
+    // option, a space, a slash, `..`, a `.lock` suffix) for add and rename, a bad URL (an option, empty, a line break, a
+    // bidi control) for add and set URL, and a remove, rename or set URL of a remote `git remote` does not list (an
+    // option, an unknown name, a path) are refused before git runs: the remotes and the repo's config stay as they were.
+    // (The bad URLs beyond the option and the unlisted remotes are not in the Mac case.)
+    [Fact]
+    public async Task RemoteRoundTrip()
+    {
+        using var fx = await Repo.CreateAsync();
+        const string url = "../graph-origin.git";
+
+        await fx.Ops.AddRemoteAsync("backup", url, Token);
+        Assert.Equal(["backup", "origin"], await fx.LinesAsync("remote"));
+        await fx.Ops.RenameRemoteAsync("backup", "mirror.2", Token);
+        Assert.Equal(["mirror.2", "origin"], await fx.LinesAsync("remote"));
+        Assert.Equal(url, await fx.GitAsync("config", "remote.mirror.2.url"));
+        await fx.Ops.SetRemoteUrlAsync("mirror.2", "../elsewhere.git", Token);
+        Assert.Equal("../elsewhere.git", await fx.GitAsync("config", "remote.mirror.2.url"));
+        await fx.Ops.RemoveRemoteAsync("mirror.2", Token);
+        Assert.Equal(["origin"], await fx.LinesAsync("remote"));
+
+        var configBefore = await fx.GitAsync("config", "--local", "--list");
+        foreach (var name in new[] { "-x", "bad name", "a/b", "..", "x.lock" })
+        {
+            var expected = new GitOperationError(GitOperationErrorKind.InvalidRemoteName, name);
+            Assert.Equal(
+                expected, await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.AddRemoteAsync(name, url, Token)));
+            Assert.Equal(
+                expected,
+                await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.RenameRemoteAsync("origin", name, Token)));
+        }
+
+        foreach (var bad in new[] { "-oProxyCommand=touch /tmp/x", "", "../x\n.git", "../x\u202e.git" })
+        {
+            var expected = new GitOperationError(GitOperationErrorKind.InvalidRemoteURL, bad);
+            Assert.Equal(
+                expected, await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.AddRemoteAsync("evil", bad, Token)));
+            Assert.Equal(
+                expected,
+                await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.SetRemoteUrlAsync("origin", bad, Token)));
+        }
+
+        foreach (var remote in new[] { "-x", "nosuch", "../graph-origin.git" })
+        {
+            var expected = new GitOperationError(GitOperationErrorKind.InvalidRemoteName, remote);
+            Assert.Equal(
+                expected, await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.RemoveRemoteAsync(remote, Token)));
+            Assert.Equal(
+                expected,
+                await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.RenameRemoteAsync(remote, "renamed", Token)));
+            Assert.Equal(
+                expected,
+                await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.SetRemoteUrlAsync(remote, url, Token)));
+        }
+
+        Assert.Equal(["origin"], await fx.LinesAsync("remote"));
+        Assert.Equal(configBefore, await fx.GitAsync("config", "--local", "--list"));
     }
 
     // Ignore appends one line to the top level's .gitignore, keeping its bytes (CRLF, no final newline) and mode, from
@@ -989,6 +1117,63 @@ public sealed class GitOperationsTests
         await AssertRefusedAsync(fx, "j/x", outside, () => fx.Ops.CommitAsync("Merge topic", ct: Token));
     }
 
+    // A commit in a local worktree whose `.git` file names its git folder through the admin share
+    // (`//localhost/C$/...`) is refused before git runs with GitDirOnShare (the auto-stash files git would put back
+    // cannot be checked there), HEAD unchanged. Windows only; skipped when the admin share is not reachable.
+    [Fact]
+    public async Task CommitRefusesAGitFolderOnAShare()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Windows has shares (UNC paths); PathFlavor.Host has none here.");
+        using var fx = await Repo.CreateAsync();
+        var gitDir = Path.Combine(fx.Copy.Folder, "graph.git");
+        var root = Path.GetPathRoot(gitDir) ?? "";
+        Assert.SkipUnless(root.Length == 3 && root[1] == ':', $"The fixture copy {gitDir} is not on a drive.");
+        var share = $@"\\localhost\{char.ToUpperInvariant(root[0])}$";
+        Assert.SkipUnless(Directory.Exists(share + @"\"), $"{share} is not reachable on this runner.");
+        Directory.Move(fx.PathOf(".git"), gitDir);
+        var shared = (share + @"\" + gitDir[root.Length..]).Replace('\\', '/');
+        await File.WriteAllTextAsync(fx.PathOf(".git"), $"gitdir: {shared}\n", Token);
+        // Git for Windows sees a git folder reached through a share as owned by someone else ("dubious ownership"), and
+        // reads safe.directory only from protected config: command-scope `safe.directory=*` for this row's git calls
+        // and operations only (never the product's runner, never the other rows).
+        var safe = new Dictionary<string, string>(fx.Copy.Base, GitRunner.EnvironmentKeyComparer);
+        var index = int.Parse(safe.GetValueOrDefault("GIT_CONFIG_COUNT", "0"), System.Globalization.CultureInfo.InvariantCulture);
+        safe[$"GIT_CONFIG_KEY_{index}"] = "safe.directory";
+        safe[$"GIT_CONFIG_VALUE_{index}"] = "*";
+        safe["GIT_CONFIG_COUNT"] = (index + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var copy = fx.Copy with { Base = safe };
+        var ops = new GitOperations(fx.Copy.Runner, fx.Folder, GitInvocation.Environment(null, safe, GitInvocation.Access.Write));
+        var sanity = await fx.Copy.Runner.RunAsync(
+            ["rev-parse", "--path-format=absolute", "--git-path", "MERGE_AUTOSTASH"], fx.Folder, safe,
+            allowedExitCodes: [0, 128], ct: Token);
+        // A refusal fails with git's own words (a GitError carries none), so it can be diagnosed.
+        Assert.True(sanity.ExitCode == 0,
+            $"git rev-parse --git-path through {shared} exited with {sanity.ExitCode}: {sanity.StderrTail.Trim()}");
+
+        var printed = sanity.Text.TrimEnd('\n');
+        Assert.True(PathFlavor.Host.IsUncOrDevice(printed), printed);
+        await File.WriteAllTextAsync(fx.PathOf("staged.txt"), "staged\n", Token);
+        await copy.GitAsync(["add", "--", "staged.txt"], fx.Folder, ct: Token);
+        var head = await copy.GitAsync(["rev-parse", "HEAD"], fx.Folder, ct: Token);
+
+        var error = await Assert.ThrowsAsync<GitOperationError>(async () =>
+        {
+            try
+            {
+                await ops.CommitAsync("On a share", ct: Token);
+            }
+            catch (GitError gitError)
+            {
+                Assert.Fail($"CommitAsync: {gitError.Message} {gitError.StderrTail}");
+            }
+        });
+        Assert.Equal(new GitOperationError(GitOperationErrorKind.GitDirOnShare), error);
+        Assert.Equal(
+            "This repository's git folder is on a network share while its files are on this computer, so Histq cannot check the files git would put back (for a commit, its auto-stash) and stopped before git changed your files. It can be done from a terminal.",
+            error.Message);
+        Assert.Equal(head, await copy.GitAsync(["rev-parse", "HEAD"], fx.Folder, ct: Token));
+    }
+
     // Our side renamed old/sub/ to d/sub/, the other side added old/sub/new2 and old/sub/deep/new, and d/sub/deep is a
     // link to a folder outside. Even at git's default (`merge.directoryRenames=conflict`), a merge, cherry-pick or stash
     // apply would move both files into d/sub/ and write d/sub/deep/new, a path no listing names (through the link on
@@ -1082,6 +1267,45 @@ public sealed class GitOperationsTests
         Assert.Equal(stash, await fx.GitAsync("rev-parse", "refs/stash"));
         Assert.Equal("dirty\n", await File.ReadAllTextAsync(fx.PathOf("README.md"), Token));
         Assert.Equal(RepoState.Operation.None, (await fx.StateAsync()).Operation);
+    }
+
+    // A pull without the auto-stash never lets git auto-stash from config either: feature is one commit behind
+    // origin/feature, whose change to src/feature.swift overlaps the dirty one, so git refuses and nothing is stashed.
+    [Theory]
+    [InlineData(GitOperations.PullMode.FastForward)]
+    [InlineData(GitOperations.PullMode.Rebase)]
+    public async Task PullIgnoresAutostashConfig(GitOperations.PullMode mode)
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        await fx.GitAsync("config", "rebase.autoStash", "true");
+        await fx.GitAsync("config", "merge.autoStash", "true");
+        await fx.GitAsync("switch", "-q", "feature");
+        await File.WriteAllTextAsync(fx.PathOf("src/feature.swift"), "dirty\n", Token);
+        var head = await fx.GitAsync("rev-parse", "HEAD");
+        var stash = await fx.GitAsync("rev-parse", "refs/stash");
+
+        await Assert.ThrowsAsync<GitError>(() => fx.Ops.PullAsync(mode, ct: Token));
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD"));
+        Assert.Equal(stash, await fx.GitAsync("rev-parse", "refs/stash"));
+        Assert.Equal("dirty\n", await File.ReadAllTextAsync(fx.PathOf("src/feature.swift"), Token));
+        Assert.Equal(RepoState.Operation.None, (await fx.StateAsync()).Operation);
+    }
+
+    // A pull (merge or rebase) of an upstream that adds j/x: the fetch runs, then the merge or rebase is refused.
+    [Theory]
+    [InlineData(GitOperations.PullMode.FastForward)]
+    [InlineData(GitOperations.PullMode.Rebase)]
+    public async Task PullRefusesIncomingFilesBelowALink(GitOperations.PullMode mode)
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        // origin's main (main's upstream) gets a commit adding j/x; main stays one behind.
+        await BranchAddingAsync(fx, "incoming", "j/x");
+        await fx.GitAsync("push", "-q", "origin", "incoming:main");
+        var outside = await LinkOutsideAsync(fx, "j", "x");
+
+        await AssertRefusedAsync(fx, "j/x", outside, () => fx.Ops.PullAsync(mode, ct: Token));
     }
 
     // The abort of a stopped merge (no ORIG_HEAD) that staged j/x, its folder then swapped for a link (the abort resets
@@ -1178,6 +1402,270 @@ public sealed class GitOperationsTests
         Assert.Equal(files, await fx.GitAsync("ls-files"));
         Assert.Equal("main\n", await File.ReadAllTextAsync(fx.PathOf("README.md"), Token));
         Assert.Equal(RepoState.Operation.Am, (await fx.StateAsync()).Operation);
+    }
+
+    // Checkout files (M6): a changed file (staged and unstaged) takes an older commit's version in the index and the
+    // working tree; HEAD stays.
+    [Fact]
+    public async Task CheckoutFilesReplacesAChangedFileWithTheCommitsVersion()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        var old = await CommitTextAsync(fx, "README.md", "old\n");
+        var head = await CommitTextAsync(fx, "README.md", "new\n");
+        await File.WriteAllTextAsync(fx.PathOf("README.md"), "staged\n", Token);
+        await fx.GitAsync("add", "--", "README.md");
+        await File.WriteAllTextAsync(fx.PathOf("README.md"), "unstaged\n", Token);
+
+        await fx.Ops.CheckoutFilesAsync(["README.md"], old, Token);
+        Assert.Equal("old\n", await File.ReadAllTextAsync(fx.PathOf("README.md"), Token));
+        Assert.Equal("old", await fx.GitAsync("show", ":README.md"));
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD"));
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.NoPaths),
+            await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.CheckoutFilesAsync([], old, Token)));
+    }
+
+    // Checkout files: a stash's untracked file comes back from its third parent (`<hash>^3`), into the index and the
+    // working tree; the stash list stays.
+    [Fact]
+    public async Task CheckoutFilesTakesAStashsUntrackedFile()
+    {
+        using var fx = await Repo.CreateAsync();
+        var stash = await fx.GitAsync("rev-parse", "stash@{0}");
+        var stashes = await fx.GitAsync("stash", "list", "--format=%H");
+        Assert.False(File.Exists(fx.PathOf("scratch.txt")));
+
+        await fx.Ops.CheckoutFilesAsync(["scratch.txt"], stash + "^3", Token);
+        Assert.Equal("scratch\n", await File.ReadAllTextAsync(fx.PathOf("scratch.txt"), Token));
+        Assert.Equal("scratch", await fx.GitAsync("show", ":scratch.txt"));
+        Assert.Equal(stashes, await fx.GitAsync("stash", "list", "--format=%H"));
+    }
+
+    // Checkout files: a path that starts with a dash is a path, a glob or pathspec magic matches only a file of that
+    // name (none here: git refuses; on Windows a colon is refused before git runs), and an option-like revision is a
+    // revision git does not find; the other changed file and HEAD stay.
+    [Fact]
+    public async Task CheckoutFilesKeepsPathsAndRevisionLiteral()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        await CommitTextAsync(fx, "-rf", "TRACKED\n");
+        var head = await fx.GitAsync("rev-parse", "HEAD");
+        await File.WriteAllTextAsync(fx.PathOf("-rf"), "changed\n", Token);
+        await File.WriteAllTextAsync(fx.PathOf("README.md"), "changed\n", Token);
+
+        await fx.Ops.CheckoutFilesAsync(["-rf"], "HEAD", Token);
+        Assert.Equal("TRACKED\n", await File.ReadAllTextAsync(fx.PathOf("-rf"), Token));
+
+        await Assert.ThrowsAsync<GitError>(() => fx.Ops.CheckoutFilesAsync(["*.md"], "HEAD", Token));
+        foreach (var magic in new[] { ":(glob)*.md", ":/README.md" })
+        {
+            var error = await Assert.ThrowsAnyAsync<Exception>(() => fx.Ops.CheckoutFilesAsync([magic], "HEAD", Token));
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.Equal(
+                    new GitOperationError(GitOperationErrorKind.PathInsideLink, magic), Assert.IsType<GitOperationError>(error));
+            }
+            else
+            {
+                Assert.IsType<GitError>(error);
+            }
+        }
+
+        await Assert.ThrowsAsync<GitError>(() => fx.Ops.CheckoutFilesAsync(["README.md"], "--detach", Token));
+        // A previous branch: checkout and ls-tree read it differently.
+        foreach (var previous in new[] { "-", "@{-1}", "@{-1}~1" })
+        {
+            Assert.Equal(
+                new GitOperationError(GitOperationErrorKind.Unsupported, previous),
+                await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.CheckoutFilesAsync(["README.md"], previous, Token)));
+        }
+
+        Assert.Equal("changed\n", await File.ReadAllTextAsync(fx.PathOf("README.md"), Token));
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD"));
+        Assert.Equal("refs/heads/main", await fx.GitAsync("symbolic-ref", "HEAD"));
+    }
+
+    // Checkout files (security): a path below a folder link, or a folder path (the link itself, the top level) whose
+    // files at the revision lie below one, is refused before git runs; the outside file, the link, HEAD and the status
+    // stay. With a tag of the branch's name on a commit without j/x: checkout takes the branch, and so does the guard.
+    [Theory]
+    [InlineData("j/x", false)]
+    [InlineData("j", false)]
+    [InlineData(".", false)]
+    [InlineData(".", true)]
+    public async Task CheckoutFilesRefusesAPathBelowALink(string path, bool tagOfTheSameName)
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        await BranchAddingAsync(fx, "incoming", "j/x");
+        if (tagOfTheSameName)
+        {
+            await fx.GitAsync("tag", "incoming", "main");
+        }
+
+        var outside = await LinkOutsideAsync(fx, "j", "x");
+
+        await AssertRefusedAsync(fx, "j/x", outside, () => fx.Ops.CheckoutFilesAsync([path], "incoming", Token));
+    }
+
+    // Checkout files (security, leaf link): the revision has a file d/j where the working tree has a folder link (d a
+    // real folder). The forced checkout replaces whatever is at d/j (Git for Windows walks a junction as a plain folder
+    // and deletes what it points at), so it is refused naming d/j, for the file and for its folder; the outside file,
+    // the link, HEAD and the status stay.
+    [Theory]
+    [InlineData("d/j")]
+    [InlineData("d")]
+    public async Task CheckoutFilesRefusesAFileWhosePathIsAFolderLink(string path)
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        await BranchAddingAsync(fx, "incoming", "d/j");
+        Directory.CreateDirectory(fx.PathOf("d"));
+        var outside = Path.Combine(fx.Copy.Folder, "outside-j");
+        Directory.CreateDirectory(outside);
+        await File.WriteAllTextAsync(Path.Combine(outside, "x"), "OUTSIDE\n", Token);
+        var link = Path.Combine(fx.PathOf("d"), "j");
+        Fixtures.MakeFolderLink(link, outside);
+        var head = await fx.GitAsync("rev-parse", "HEAD", "--symbolic-full-name", "HEAD");
+        var status = await fx.GitAsync("status", "--porcelain");
+
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.PathInsideLink, "d/j"),
+            await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.CheckoutFilesAsync([path], "incoming", Token)));
+        Assert.Equal("OUTSIDE\n", await File.ReadAllTextAsync(Path.Combine(outside, "x"), Token));
+        Assert.Equal(RepoPath.EntryKind.Link, RepoPath.Lstat(link));
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD", "--symbolic-full-name", "HEAD"));
+        Assert.Equal(status, await fx.GitAsync("status", "--porcelain"));
+    }
+
+    // Checkout files (security, real folder at a file's path): the revision has a file a where the working tree has a
+    // real folder a/ holding a folder link a/j to a folder outside. The forced checkout removes the folder a to write
+    // the file (Git for Windows walks the junction as a plain folder and deletes what it points at), so it is refused
+    // naming the link a/j; the outside file, the link, HEAD and the status stay.
+    [Fact]
+    public async Task CheckoutFilesRefusesAFileWhosePathIsARealFolderHoldingALink()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        await BranchAddingAsync(fx, "incoming", "a");
+        Directory.CreateDirectory(fx.PathOf("a"));
+        var outside = Path.Combine(fx.Copy.Folder, "outside-a-j");
+        Directory.CreateDirectory(outside);
+        await File.WriteAllTextAsync(Path.Combine(outside, "x"), "OUTSIDE\n", Token);
+        var link = Path.Combine(fx.PathOf("a"), "j");
+        Fixtures.MakeFolderLink(link, outside);
+        var head = await fx.GitAsync("rev-parse", "HEAD", "--symbolic-full-name", "HEAD");
+        var status = await fx.GitAsync("status", "--porcelain");
+
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.PathInsideLink, "a/j"),
+            await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.CheckoutFilesAsync(["a"], "incoming", Token)));
+        Assert.Equal("OUTSIDE\n", await File.ReadAllTextAsync(Path.Combine(outside, "x"), Token));
+        Assert.Equal(RepoPath.EntryKind.Link, RepoPath.Lstat(link));
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD", "--symbolic-full-name", "HEAD"));
+        Assert.Equal(status, await fx.GitAsync("status", "--porcelain"));
+    }
+
+    // Checkout files (security, Windows, true symlink): Git for Windows reports a true folder symlink
+    // (IO_REPARSE_TAG_SYMLINK) as a symlink and removes the link itself, so the forced checkout of a revision's file
+    // runs where the working tree has one to a folder outside: at the file's path (leaf: d/j, d a real folder) or inside
+    // a real folder at the file's path (walk: a/j). Afterwards the path is the revision's file, and the outside folder
+    // and its file are intact. A junction at the same place is classified as no true symlink, and is refused
+    // (CheckoutFilesRefusesAFileWhosePathIsAFolderLink, CheckoutFilesRefusesAFileWhosePathIsARealFolderHoldingALink).
+    // Skipped off Windows (only Windows tells a true symlink from a junction) and where Windows refuses a symlink.
+    [Theory]
+    [InlineData("d/j", "d/j")]
+    [InlineData("a", "a/j")]
+    public async Task CheckoutFilesRunsOverATrueSymlinkAtAFilesPath(string tracked, string linkPath)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Windows tells a true symlink from a junction.");
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        await BranchAddingAsync(fx, "incoming", tracked);
+        var outside = Path.Combine(fx.Copy.Folder, "outside-true-symlink");
+        Directory.CreateDirectory(outside);
+        await File.WriteAllTextAsync(Path.Combine(outside, "x"), "OUTSIDE\n", Token);
+        // Native separators: mklink (a cmd built-in) would read `/j` as a switch.
+        var link = Path.GetFullPath(fx.PathOf(linkPath));
+        Directory.CreateDirectory(Path.GetDirectoryName(link)!);
+        Fixtures.MakeFolderLink(link, outside);
+        Assert.Equal(RepoPath.EntryKind.Link, RepoPath.Lstat(link));
+        Assert.False(RepoPath.IsWindowsSymlink(link));
+        Directory.Delete(link);
+        try
+        {
+            Directory.CreateSymbolicLink(link, outside);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Assert.Skip($"{SymlinkSkip}: {error.Message}");
+        }
+
+        Assert.True(RepoPath.IsWindowsSymlink(link));
+        var before = Directory.GetFileSystemEntries(outside, "*", SearchOption.AllDirectories);
+
+        await fx.Ops.CheckoutFilesAsync([tracked], "incoming", Token);
+
+        Assert.Equal(RepoPath.EntryKind.File, RepoPath.Lstat(fx.PathOf(tracked)));
+        Assert.Equal("TRACKED\n", await File.ReadAllTextAsync(fx.PathOf(tracked), Token));
+        Assert.Equal(before, Directory.GetFileSystemEntries(outside, "*", SearchOption.AllDirectories));
+        Assert.Equal("OUTSIDE\n", await File.ReadAllTextAsync(Path.Combine(outside, "x"), Token));
+    }
+
+    // Checkout files (security, strict decode): a commit whose tree holds d/x\206 (a name that is not UTF-8, made with
+    // mktree: no file system here takes it) is refused (UnreadablePath) when its folder d is listed, naming the path as
+    // git quotes it: Git for Windows writes it as d/x86, not the d/x\uFFFD a lossy decode gives. Nothing is written;
+    // HEAD and the status stay.
+    [Fact]
+    public async Task CheckoutFilesRefusesARevisionPathThatIsNotUTF8()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        var blob = await fx.Copy.GitAsync(["hash-object", "-w", "--stdin"], fx.Folder, "pwned\n"u8.ToArray(), Token);
+        byte[] Entry(string mode, string type, string hash, byte[] name) =>
+            [.. Encoding.ASCII.GetBytes($"{mode} {type} {hash}\t"), .. name, 0];
+        var inner = await fx.Copy.GitAsync(
+            ["mktree", "-z"], fx.Folder, Entry("100644", "blob", blob, [(byte)'x', 0x86]), Token);
+        var tree = await fx.Copy.GitAsync(["mktree", "-z"], fx.Folder, Entry("040000", "tree", inner, "d"u8.ToArray()), Token);
+        var commit = await fx.GitAsync("commit-tree", "-m", "Not UTF-8", tree);
+        var head = await fx.GitAsync("rev-parse", "HEAD", "--symbolic-full-name", "HEAD");
+        var status = await fx.GitAsync("status", "--porcelain");
+
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.UnreadablePath, @"d/x\206"),
+            await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.CheckoutFilesAsync(["d"], commit, Token)));
+        Assert.False(Directory.Exists(fx.PathOf("d")));
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD", "--symbolic-full-name", "HEAD"));
+        Assert.Equal(status, await fx.GitAsync("status", "--porcelain"));
+    }
+
+    // Stash apply (security, strict decode): a stash whose tree adds x\206 (a name that is not UTF-8, made with mktree)
+    // is refused (UnreadablePath) before git runs, naming the path as git quotes it: the apply guard lists the stash's
+    // files strictly (UndoJournal.StashTouchedAsync), as Git for Windows writes such a name under another name than a
+    // lossy decode gives. HEAD, the status and the stash stay.
+    [Fact]
+    public async Task StashApplyRefusesAStashPathThatIsNotUTF8()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        var blob = await fx.Copy.GitAsync(["hash-object", "-w", "--stdin"], fx.Folder, "pwned\n"u8.ToArray(), Token);
+        var tree = await fx.Copy.GitAsync(
+            ["mktree", "-z"], fx.Folder, [.. Encoding.ASCII.GetBytes($"100644 blob {blob}\t"), (byte)'x', 0x86, 0], Token);
+        // A stash-like commit: HEAD and an index commit as parents (git drops a repeated parent).
+        var index = await fx.GitAsync("commit-tree", "-p", "HEAD", "-m", "index on main", "HEAD^{tree}");
+        var commit = await fx.GitAsync("commit-tree", "-p", "HEAD", "-p", index, "-m", "On main: not UTF-8", tree);
+        await fx.GitAsync("stash", "store", "-m", "On main: not UTF-8", commit);
+        var head = await fx.GitAsync("rev-parse", "HEAD", "--symbolic-full-name", "HEAD");
+        var status = await fx.GitAsync("status", "--porcelain");
+
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.UnreadablePath, @"x\206"),
+            await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.StashApplyAsync(commit, Token)));
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD", "--symbolic-full-name", "HEAD"));
+        Assert.Equal(status, await fx.GitAsync("status", "--porcelain"));
+        Assert.Equal(commit, await fx.GitAsync("rev-parse", "stash@{0}"));
     }
 
     /// <summary>Runs <paramref name="operation"/>, which must be refused with

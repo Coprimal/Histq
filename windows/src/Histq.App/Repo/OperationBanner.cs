@@ -1,5 +1,7 @@
 // Ported from App/Repo/OperationBanner.swift at 52c12c9 (the card, its texts and tones) and RepoSession.swift at
-// 52c12c9 (5279 the Abort confirmation, 5291 the Skip confirmation).
+// 52c12c9 (5279 the Abort confirmation, 5291 the Skip confirmation); the git am parts from OperationBanner.swift at
+// 888c259 (Skip in a patch apply and its help 46-50, the title 87, the noun 98, the icon 109) and RepoSession.swift at
+// 888c259 (skipOperation's "Skip this patch?" 5528-5540).
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
 using Histq.App.Theme;
@@ -16,14 +18,17 @@ namespace Histq.App.Repo;
 /// <summary>
 /// The card at the top of panel 2 while a merge, rebase, cherry-pick, revert or patch apply (<c>git am</c>) is stopped
 /// (<see cref="RepoTabSession.OperationState"/>): what is in progress, how many files still have conflicts, and its
-/// buttons: Continue (disabled until no file is conflicted, no confirmation), Abort (confirmed) and, in a rebase, Skip
-/// (confirmed). Each runs through the session's runner (its failure toast says why it was refused); the status read after
-/// it updates the banner, or collapses it once the operation is over, in the frame the rows and the WIP change. A
-/// running step shows a small spinner on its button, and every button waits until it ends. Collapsed while nothing is
-/// in progress.
+/// buttons: Continue (disabled until no file is conflicted, no confirmation), Abort (confirmed) and, in a rebase or a
+/// patch apply, Skip (confirmed). Each runs through the session's runner (its failure toast says why it was refused);
+/// the status read after it updates the banner, or collapses it once the operation is over, in the frame the rows and
+/// the WIP change. A running step shows a small spinner on its button, and every button waits until it ends. Collapsed
+/// while nothing is in progress.
 /// <para>
 /// The Mac's title names both sides from RepoState's labels ("Merging feature into main"); those come with the
-/// conflict editor (M7), so the title is the Mac's leading verb alone ("Merging", "Rebasing", ...).
+/// conflict editor (M7), so the title is the Mac's leading verb alone ("Merging", "Rebasing", ...). A patch apply's
+/// is "Applying patch 2/3 onto main": the counters read off the UI thread from git am's own files
+/// (<see cref="RepoTabSession.ReadAmProgressAsync"/>, again each time the banner shows a change), the branch from the
+/// refs handed out; without the Mac's patch subject (patch content).
 /// </para>
 /// </summary>
 internal sealed partial class OperationBanner : Grid
@@ -45,6 +50,11 @@ internal sealed partial class OperationBanner : Grid
     private readonly StepButton _abort;
     private readonly StepButton _continue;
     private readonly SolidColorBrush _secondary;
+
+    /// <summary>A git am's counters as last read (null: not read, or none), and the read's number: an older read's
+    /// answer is dropped.</summary>
+    private RepoTabSession.AmProgress? _amProgress;
+    private int _amTurn;
 
     /// <param name="session">The tab's session: its operation state and steps.</param>
     /// <param name="focusAway">Moves the keyboard focus out (to what panel 2 shows) when the banner collapses with it
@@ -128,6 +138,8 @@ internal sealed partial class OperationBanner : Grid
     {
         if (_session.OperationState is not { IsOperationInProgress: true } state)
         {
+            // The next git am starts without this one's counters.
+            _amProgress = null;
             Hide();
             return;
         }
@@ -145,20 +157,27 @@ internal sealed partial class OperationBanner : Grid
         _card.BorderBrush = new SolidColorBrush(WithAlpha(tone, 0.3));
         _tint.Background = new SolidColorBrush(WithAlpha(tone, 0.12));
 
-        string title = Title(operation);
-        _title.Text = title;
-        ToolTipService.SetToolTip(_title, title);
         _detail.Text = conflicts == 0
             ? "All conflicts are resolved. Continue to finish."
             : conflicts == 1
                 ? "1 conflicted file left. Resolve it to continue."
                 : $"{conflicts} conflicted files left. Resolve them to continue.";
         _detail.Foreground = conflicts == 0 ? _secondary : toneBrush;
-        AutomationProperties.SetName(_title, title + ". " + _detail.Text);
+        if (operation == RepoState.Operation.Am)
+        {
+            ShowTitle(AmTitle(_amProgress, HeadLabel()));
+            _ = ReadAmProgressAsync();
+        }
+        else
+        {
+            _amProgress = null;
+            ShowTitle(Title(operation));
+        }
 
-        _skip.Visibility = operation == RepoState.Operation.Rebase ? Visibility.Visible : Visibility.Collapsed;
+        bool am = operation == RepoState.Operation.Am;
+        _skip.Visibility = operation == RepoState.Operation.Rebase || am ? Visibility.Visible : Visibility.Collapsed;
         _skip.Show(running == RepoTabSession.OperationStep.Skip, enabled: !busy,
-            "Leave the commit being replayed out of the branch");
+            am ? "Leave this patch out" : "Leave the commit being replayed out of the branch");
         _abort.Show(running == RepoTabSession.OperationStep.Abort, enabled: !busy,
             "Go back to before the " + Noun(operation));
         _continue.Show(running == RepoTabSession.OperationStep.Continue, enabled: _session.CanContinueOperation,
@@ -168,6 +187,55 @@ internal sealed partial class OperationBanner : Grid
         Visibility = Visibility.Visible;
         Announce();
     }
+
+    /// <summary>The title line, its tooltip and the banner's automation name (the title and the detail).</summary>
+    private void ShowTitle(string title)
+    {
+        _title.Text = title;
+        ToolTipService.SetToolTip(_title, title);
+        AutomationProperties.SetName(_title, title + ". " + _detail.Text);
+    }
+
+    /// <summary>Reads the git am's counters off the UI thread, then shows them in the title while that am is still the
+    /// operation shown; a newer read wins. Never throws.</summary>
+    private async Task ReadAmProgressAsync()
+    {
+        int turn = ++_amTurn;
+        try
+        {
+            RepoTabSession.AmProgress? progress = await _session.ReadAmProgressAsync();
+            if (turn != _amTurn || _session.OperationState is not { Operation: RepoState.Operation.Am }
+                || progress == _amProgress)
+            {
+                return;
+            }
+
+            _amProgress = progress;
+            ShowTitle(AmTitle(progress, HeadLabel()));
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Operation banner am progress (not shown)", error);
+        }
+    }
+
+    /// <summary>The checked-out branch as the refs handed out name it, else a detached HEAD's short hash, else "HEAD"
+    /// (RepoState.headLabel at 888c259), sanitized.</summary>
+    private string HeadLabel() => DisplayText.Sanitize(_session.ShownRefs?.Head switch
+    {
+        Head.Branch branch => branch.Name,
+        Head.Unborn unborn => unborn.Name,
+        Head.Detached { Commit: { } commit } => commit[..Math.Min(7, commit.Length)],
+        _ => "HEAD",
+    }, BranchLength);
+
+    /// <summary>The most text elements of the branch in the title.</summary>
+    private const int BranchLength = 100;
+
+    /// <summary>"Applying patch 2/3 onto main" (OperationBanner.title at 888c259, the Mac's "Patch N/M" label
+    /// lower-cased, without its subject); "Applying patch onto main" without the counters.</summary>
+    internal static string AmTitle(RepoTabSession.AmProgress? progress, string head) =>
+        progress is { } at ? $"Applying patch {at.Next}/{at.Last} onto {head}" : $"Applying patch onto {head}";
 
     /// <summary>Screen readers read the banner that just showed (its title's live region changed).</summary>
     private void Announce()
@@ -247,21 +315,26 @@ internal sealed partial class OperationBanner : Grid
         }
     }
 
-    /// <summary>Skip in a rebase, after the Mac's confirmation (RepoSession.skipOperation): "Skip this commit?".</summary>
+    /// <summary>Skip in a rebase or a patch apply, after the Mac's confirmation (RepoSession.skipOperation at 888c259):
+    /// "Skip this commit?", "Skip this patch?".</summary>
     private async Task SkipAsync()
     {
         try
         {
-            if (_session.OperationState is not { Operation: RepoState.Operation.Rebase }
+            if (_session.OperationState is not { Operation: RepoState.Operation.Rebase or RepoState.Operation.Am } state
                 || _session.RunningOperationStep is not null || XamlRoot is not { } root)
             {
                 return;
             }
 
-            if (await ConfirmDialog.AskAsync(root, "Skip this commit?", "The rebased branch will not have its changes.",
-                    RepoTabSession.StepTitle(RepoTabSession.OperationStep.Skip, RepoState.Operation.Rebase)))
+            RepoState.Operation operation = state.Operation;
+            bool am = operation == RepoState.Operation.Am;
+            if (await ConfirmDialog.AskAsync(root, am ? "Skip this patch?" : "Skip this commit?",
+                    am ? "The branch will not have its changes." : "The rebased branch will not have its changes.",
+                    RepoTabSession.StepTitle(RepoTabSession.OperationStep.Skip, operation)))
             {
-                await _session.SkipOperationAsync(RepoState.Operation.Rebase);
+                // The session checks again: the operation shown must still be the one in progress.
+                await _session.SkipOperationAsync(operation);
             }
         }
         catch (Exception error)

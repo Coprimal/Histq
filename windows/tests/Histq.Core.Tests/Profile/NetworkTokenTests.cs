@@ -1,17 +1,19 @@
 // Security tests for the account tokens on user-initiated network commands, at the gate and environment level: the gate
 // (`GitInvocation.NetworkTokenAsync`) gives a command only the credentials of the hosts its URLs reach, and only when
 // every URL is `https://<account host>/...` in a repo without network config of its own, and the network environment
-// binds each credential to its own host; then nothing the repo configures runs with a `HISTQ_GIT_TOKEN_<n>` or
-// `HISTQ_GIT_USER_<n>` variable on a fetch. The profile has two accounts, on `git.histq.invalid` and
+// binds each credential to its own host; then nothing the repo configures but git-lfs's pre-push stub runs with a
+// `HISTQ_GIT_TOKEN_<n>` or `HISTQ_GIT_USER_<n>` variable. The profile has two accounts, on `git.histq.invalid` and
 // `second.histq.invalid`. Each marker case first proves, with the naive token environment (the write environment plus
 // every token and its helper for every child, as before the gate), that its marker does see a token. No case touches
 // the network or a credential store: the gate reads config only, HOME and the global config are temporary, and the
 // cases that sign in reach `https://<host>/<path>` as the local folder `<path>` through a fake `git-remote-https` in a
 // copy of git's exec path (TokenSandbox; not with Git for Windows). A token is never put in a failure message: checks
-// compare first, then report a bool. Ported from NetworkTokenTests.swift at 24127bc, with the GitOperations parts of
-// GitInvocationTests.swift's tokenOnlyInNetworkEnvironments and commitHooksDoNotSeeToken; the fetch half of a Mac
-// case that is also a gate case is its own `...EndToEnd` case. The push, pull, fetch-refspec, clone and terminal cases
-// come later (M6).
+// compare first, then report a bool. A pull fetches with the token and merges or rebases without it; fetchRefspec goes
+// through the gate and refuses a refspec, branch or remote that could inject options; a clone's environment carries the
+// token only when the gate attaches it. Ported from NetworkTokenTests.swift at 24127bc (the push, fetch-refspec, pull
+// and clone cases at 888c259), with the GitOperations parts of GitInvocationTests.swift's
+// tokenOnlyInNetworkEnvironments and commitHooksDoNotSeeToken; the fetch, push and clone halves of a Mac case that is
+// also a gate case are its own `...EndToEnd` case. The terminal cases come later (M6).
 using System.Globalization;
 using System.Text;
 
@@ -439,7 +441,7 @@ public sealed class NetworkTokenTests
     // Accounts on several hosts.
 
     // A command whose every URL is on one account's host gets that host's credential alone, never another's. (Its fetch
-    // half: OnlyTheReachedHostsCredentialEndToEnd; its push half comes with push, M6.)
+    // and push halves: OnlyTheReachedHostsCredentialEndToEnd.)
     [Fact]
     public async Task OnlyTheReachedHostsCredential()
     {
@@ -633,16 +635,39 @@ public sealed class NetworkTokenTests
 
     // Clone.
 
-    // A clone gets the token only for an https URL on the profile's host, after the user's rewrites. (The Mac case's
-    // clone environment and the real clone come with the clone.)
+    // A clone gets the token only for an https URL on the profile's host, after the user's rewrites: the gate's
+    // decision, and the clone environment, which carries that host's token alone (GIT_ALLOW_PROTOCOL https), else no
+    // HISTQ_GIT_* variable and no token at all (the plain write environment, so the user's own helpers answer). Runs
+    // everywhere (the gate reads config only); the real clone is CloneGateEndToEnd.
     [Fact]
     public async Task CloneGate()
     {
         using var box = await TokenSandbox.CreateAsync();
         Task<GitInvocation.TokenDecision> Decision(string url) =>
             box.DecisionAsync(new GitInvocation.NetworkTarget.CloneUrl(url), box.Sandbox.Root);
+        Task<Dictionary<string, string>> Env(string url) =>
+            GitInvocation.CloneEnvironmentAsync(url, TokenProfile, box.Base, Credentials, box.Sandbox.Runner, Token);
+        var write = GitInvocation.Environment(TokenProfile, box.Base, GitInvocation.Access.Write);
+        // Compared first, so a failure never prints an environment that holds a token.
+        bool IsWrite(Dictionary<string, string> env) =>
+            env.Count == write.Count && write.All(pair => env.TryGetValue(pair.Key, out var value) && value == pair.Value);
+        bool HoldsToken(Dictionary<string, string> env) =>
+            env.Values.Any(value => value.Contains(FakeToken, StringComparison.Ordinal)
+                                    || value.Contains(SecondToken, StringComparison.Ordinal));
+
         Assert.Equal(Attach(Credential), await Decision($"https://{Host}/octo/source"));
+        var good = await Env($"https://{Host}/octo/source");
+        var goodCarries = good.GetValueOrDefault("HISTQ_GIT_TOKEN_0") == FakeToken
+                          && !good.Values.Any(value => value.Contains(SecondToken, StringComparison.Ordinal));
+        Assert.True(goodCarries, "the clone does not carry the first host's token alone");
+        Assert.Equal("https", good.GetValueOrDefault("GIT_ALLOW_PROTOCOL"));
+
         Assert.Equal(Attach(SecondCredential), await Decision($"https://{SecondHost}/octo/source"));
+        var second = await Env($"https://{SecondHost}/octo/source");
+        var secondCarries = second.GetValueOrDefault("HISTQ_GIT_TOKEN_0") == SecondToken
+                            && !second.Values.Any(value => value.Contains(FakeToken, StringComparison.Ordinal));
+        Assert.True(secondCarries, "a clone from the second host does not carry its token alone");
+
         foreach (var url in new[]
                  {
                      "https://other.histq.invalid/o/r", $"http://{Host}/o/r", $"https://me@{Host}/o/r", $"ssh://{Host}/o/r",
@@ -650,10 +675,34 @@ public sealed class NetworkTokenTests
                  })
         {
             Assert.True(await Decision(url) == OtherUrl, url);
+            var env = await Env(url);
+            var carries = GitInvocationTests.HasCredentialVariable(env) || HoldsToken(env);
+            Assert.False(carries, url);
+            Assert.True(IsWrite(env), $"{url}: not the plain write environment");
         }
 
         box.WriteGlobal($"[url \"https://other.histq.invalid/\"]\n\tinsteadOf = https://{Host}/\n");
         Assert.Equal(OtherUrl, await Decision($"https://{Host}/octo/source"));
+        var rewritten = await Env($"https://{Host}/octo/source");
+        var rewrittenCarries = GitInvocationTests.HasCredentialVariable(rewritten) || HoldsToken(rewritten);
+        Assert.False(rewrittenCarries, "a rewrite to another host kept the token");
+    }
+
+    // The real clone of an https URL on the profile's host signs in with the token through the fake transport and gets
+    // the source's branch. (The clone half of the Mac case cloneGate; skips on Windows: TokenSandbox.FakeTransportSkip.)
+    [Fact]
+    public async Task CloneGateEndToEnd()
+    {
+        using var box = await TransportBoxAsync();
+        var source = await box.Sandbox.MakeRepoAsync("source");
+        var url = TokenSandbox.Url(source);
+        var env = await GitInvocation.CloneEnvironmentAsync(
+            url, TokenProfile, box.Base, Credentials, box.Sandbox.Runner, Token);
+        var destination = Path.Combine(box.Sandbox.Root, "clone");
+
+        await GitOperations.CloneAsync(url, destination, box.Sandbox.Runner, env, _ => { }, ct: Token);
+        Assert.True(box.TransportGotToken, "the clone did not sign in with the token");
+        Assert.True(await box.HasRefAsync("refs/remotes/origin/main", destination));
     }
 
     // Submodule fetch.
@@ -999,18 +1048,26 @@ public sealed class NetworkTokenTests
         Assert.True(await box.HasRefAsync("refs/remotes/local/main", repo));
     }
 
-    // A fetch whose every URL is on one account's host signs in with that host's credential alone, never another's.
-    // (The fetch half of the Mac case onlyTheReachedHostsCredential; its push half comes with push, M6.)
+    // A fetch and a push whose every URL is on one account's host sign in with that host's credential alone, never
+    // another's. (The fetch and push halves of the Mac case onlyTheReachedHostsCredential.)
     [Fact]
     public async Task OnlyTheReachedHostsCredentialEndToEnd()
     {
         using var box = await TransportBoxAsync();
-        var (repo, _) = await box.MakeRepoWithSourceAsync(SecondHost);
+        var (repo, source) = await box.MakeRepoWithSourceAsync(SecondHost);
         Assert.Equal(Attach(SecondCredential), await box.DecisionAsync(Fetch("origin"), repo));
 
         await box.Operations(false, repo).FetchAllAsync(ct: Token);
         Assert.True(box.TransportGot(SecondToken, SecondHost), "the fetch did not sign in to the second host");
         TokenSandbox.ExpectOnlySecondCredential(box.TransportEnvironment(SecondHost), "fetch");
+
+        await box.Sandbox.GitAsync(["commit", "-q", "--allow-empty", "-m", "to push"], repo);
+        box.ClearTransport();
+        await box.Operations(false, repo).PushAsync("main", "origin", remoteBranch: "pushed", ct: Token);
+        Assert.Equal(
+            await box.Sandbox.GitAsync(["rev-parse", "main"], repo), await box.Sandbox.GitAsync(["rev-parse", "pushed"], source));
+        Assert.True(box.TransportGot(SecondToken, SecondHost), "the push did not sign in to the second host");
+        TokenSandbox.ExpectOnlySecondCredential(box.TransportEnvironment(SecondHost), "push");
     }
 
     // A fetch across remotes on two account hosts signs in to each with its own token alone. (The fetch half of the Mac
@@ -1075,6 +1132,472 @@ public sealed class NetworkTokenTests
         Assert.Equal(GitErrorKind.Auth, withheld.Error.Kind);
         Assert.Equal(new NetworkTokenWithheld.WithheldReason.SubmoduleRecursion(["submodule.recurse"]), withheld.Reason);
         Assert.True(box.TransportRan && !box.TransportGotToken);
+    }
+
+    // Push, end to end: the same fake https transport, so these cases skip on Windows too (the Windows rows of a hooked
+    // push are the probes in WindowsGitProbeTests). The gate halves of the push targets are above and run everywhere.
+
+    // A push to an Azure DevOps and a GitHub host: each gets its own credential, the pre-push hook neither.
+    [Fact]
+    public async Task AzurePushHookNeverSeesToken()
+    {
+        using var box = await TransportBoxAsync();
+        var (repo, source) = await box.MakeRepoWithSourceAsync(AzureDevOpsClient.Host);
+        await box.Sandbox.GitAsync(["commit", "-q", "--allow-empty", "-m", "to push"], repo);
+        var azureUrl = TokenSandbox.Url(source, AzureDevOpsClient.Host);
+        await box.Sandbox.GitAsync(["config", "remote.origin.pushurl", azureUrl], repo);
+        await box.Sandbox.GitAsync(["config", "--add", "remote.origin.pushurl", TokenSandbox.Url(source)], repo);
+        // The hook records its whole environment and the header a `git` it runs would send to the Azure URL.
+        var root = box.Sandbox.Root;
+        Fixtures.WriteScript(
+            $"""
+             env > '{root}/pre-push.envdump'
+             git config --get-urlmatch http.extraheader '{azureUrl}' > '{root}/pre-push.header' 2>/dev/null
+             exit 0
+             """,
+            Path.Combine(repo, ".git", "hooks", "pre-push"));
+
+        await box.Operations(false, repo, [Credential, AzureCredential])
+            .PushAsync("main", "origin", remoteBranch: "pushed", ct: Token);
+
+        var pushed = await box.Sandbox.GitAsync(["rev-parse", "pushed"], source);
+        var local = await box.Sandbox.GitAsync(["rev-parse", "main"], repo);
+        Assert.True(pushed == local, "the push landed");
+        // Positive control: the push carried the Azure token (its header, in git's environment) and GitHub's (its
+        // helper), each to its own host alone.
+        var azureBearer = box.TransportHeader(AzureDevOpsClient.Host) == $"Authorization: Bearer {AzureToken}\n";
+        var pushHadToken = box.TransportEnvironment(AzureDevOpsClient.Host).Contains(AzureToken, StringComparison.Ordinal);
+        var azurePassword = box.TransportAnswer(AzureDevOpsClient.Host).Contains("password=", StringComparison.Ordinal);
+        var gitHubSignedIn = box.TransportGot(FakeToken, Host);
+        var gitHubHeader = box.TransportHeader(Host).Length > 0;
+        Assert.True(azureBearer && pushHadToken, "the Azure host did not get the token as a Bearer header");
+        Assert.False(azurePassword, "a helper answered a password for the Azure host");
+        Assert.True(gitHubSignedIn, "the GitHub host did not sign in through its helper");
+        Assert.False(gitHubHeader, "the GitHub host got a header");
+
+        var dump = ReadRoot(box, "pre-push.envdump");
+        var lines = dump.Split('\n');
+        var azureToken = dump.Contains(AzureToken, StringComparison.Ordinal);
+        var bearer = dump.Contains("Bearer", StringComparison.Ordinal);
+        var configValue = lines.Any(line => line.StartsWith("GIT_CONFIG_VALUE_", StringComparison.Ordinal)
+                                            && line.Contains(AzureToken, StringComparison.Ordinal));
+        var parameters = lines.Any(line => line.StartsWith("GIT_CONFIG_PARAMETERS=", StringComparison.Ordinal));
+        var credential = TokenSandbox.HasCredential(dump);
+        var hookSends = ReadRoot(box, "pre-push.header", "?").Length > 0;
+        Assert.True(dump.Length > 0, "the pre-push hook ran");
+        Assert.False(azureToken, "the pre-push hook's environment has the Azure token");
+        Assert.False(bearer, "the pre-push hook's environment has a Bearer header");
+        Assert.False(configValue, "a GIT_CONFIG_VALUE_<n> of the hook holds the Azure token");
+        Assert.False(parameters, "the hook has GIT_CONFIG_PARAMETERS");
+        Assert.False(credential, "the pre-push hook's environment has a credential");
+        Assert.False(hookSends, "a git in the hook would send a header to the Azure host");
+    }
+
+    /// <summary>The text of <paramref name="name"/> in the sandbox's root, <paramref name="missing"/> when absent.</summary>
+    private static string ReadRoot(TokenSandbox box, string name, string missing = "")
+    {
+        var path = Path.Combine(box.Sandbox.Root, name);
+        return File.Exists(path) ? File.ReadAllText(path) : missing;
+    }
+
+    /// <summary>Points origin's push at <paramref name="source"/> on both account hosts (two push URLs), so a push
+    /// carries both credentials.</summary>
+    private static async Task PushToBothHostsAsync(TokenSandbox box, string repo, string source)
+    {
+        await box.Sandbox.GitAsync(["config", "remote.origin.pushurl", TokenSandbox.Url(source)], repo);
+        await box.Sandbox.GitAsync(
+            ["config", "--add", "remote.origin.pushurl", TokenSandbox.Url(source, SecondHost)], repo);
+    }
+
+    // A push with the token runs the repo's own pre-push hook without it, and no other hook.
+    [Theory]
+    [InlineData("file", true)]
+    [InlineData("file", false)]
+    [InlineData("symlink", true)]
+    [InlineData("symlink", false)]
+    public async Task PushHooksNeverSeeToken(string hookKind, bool naive)
+    {
+        using var box = await TransportBoxAsync();
+        var (repo, source) = await box.MakeRepoWithSourceAsync();
+        await box.Sandbox.GitAsync(["commit", "-q", "--allow-empty", "-m", "to push"], repo);
+        await PushToBothHostsAsync(box, repo, source);
+        // The custom hook records its arguments, its input, its whole environment, and what a `git credential fill`
+        // for the first account's host gives it.
+        var root = box.Sandbox.Root;
+        var body =
+            $$"""
+              echo "$*" >> '{{root}}/pre-push.ran'
+              cat >> '{{root}}/pre-push.stdin'
+              env > '{{root}}/pre-push.envdump'
+              printf 'protocol=https\nhost={{Host}}\n\n' | git credential fill > '{{root}}/pre-push.fill' 2>/dev/null
+              echo "${GIT_ALLOW_PROTOCOL-unset} ${GIT_ASKPASS-unset} ${SSH_ASKPASS-unset}" > '{{root}}/pre-push.env'
+              git config --get core.hooksPath > '{{root}}/pre-push.hookspath'
+              exit 0
+              """;
+        var hook = Path.Combine(repo, ".git", "hooks", "pre-push");
+        if (hookKind == "symlink")
+        {
+            var custom = Path.Combine(root, "hooks-src", "custom-pre-push");
+            Fixtures.WriteScript(body, custom);
+            File.CreateSymbolicLink(hook, custom);
+        }
+        else
+        {
+            Fixtures.WriteScript(body, hook);
+        }
+
+        box.WriteMarker("rt", Path.Combine(repo, ".git", "hooks", "reference-transaction"));
+
+        await box.Operations(naive, repo).PushAsync("main", "origin", remoteBranch: "pushed", ct: Token);
+
+        var signedIn = box.TransportGot(FakeToken, Host) && box.TransportGot(SecondToken, SecondHost);
+        Assert.True(signedIn, $"the push did not sign in to both hosts with their tokens (naive: {naive})");
+        var pushed = await box.Sandbox.GitAsync(["rev-parse", "pushed"], source);
+        var local = await box.Sandbox.GitAsync(["rev-parse", "main"], repo);
+        Assert.True(pushed == local, $"the push landed (naive: {naive})");
+        // The wrapper hands git's arguments and input on: the remote's name and URL, then the refs.
+        Assert.True(box.FirstArguments("pre-push") == "origin", $"the pre-push hook ran (naive: {naive})");
+        Assert.StartsWith($"refs/heads/main {local} refs/heads/pushed ", ReadRoot(box, "pre-push.stdin"), StringComparison.Ordinal);
+        var fillHasToken = ReadRoot(box, "pre-push.fill").Contains(FakeToken, StringComparison.Ordinal);
+        var dumpHasCredential = TokenSandbox.HasCredential(ReadRoot(box, "pre-push.envdump"));
+        if (naive)
+        {
+            Assert.True(dumpHasCredential && fillHasToken, "positive control: the hook sees the token in the naive environment");
+            Assert.True(box.SawToken("rt"), "positive control: reference-transaction sees the token");
+        }
+        else
+        {
+            Assert.False(dumpHasCredential, "the pre-push hook's environment has a credential");
+            Assert.False(fillHasToken, "git credential fill in the pre-push hook gave the token");
+            Assert.False(box.Ran("rt"), "the reference-transaction hook ran during a token-carrying push");
+            // The hook sees what it would without the token: the base has no protocol list or askpass, and a `git` in
+            // it reads the repo's hooks folder, not the wrapper's.
+            Assert.Equal("unset unset unset\n", ReadRoot(box, "pre-push.env"));
+            var hooksPath = ReadRoot(box, "pre-push.hookspath", "?");
+            Assert.True(hooksPath.Length == 0, $"the hook's git sees core.hooksPath {hooksPath}");
+        }
+    }
+
+    // git-lfs's generated pre-push stub gets the token for git-lfs; a repo-named transfer agent withholds it.
+    [Theory]
+    [InlineData("3.x")]
+    [InlineData("2.x")]
+    [InlineData("1.x-minimal")]
+    [InlineData("symlink")]
+    [InlineData("customTransfer")]
+    public async Task LfsStubGetsToken(string variant)
+    {
+        using var box = await TransportBoxAsync();
+        var (repo, source) = await box.MakeRepoWithSourceAsync();
+        await box.Sandbox.GitAsync(["commit", "-q", "--allow-empty", "-m", "to push"], repo);
+        await PushToBothHostsAsync(box, repo, source);
+        // A fake git-lfs on PATH: records its arguments, whether it sees a credential, and what `git credential fill`
+        // gives it for each host, as git-lfs asks before an upload.
+        var root = box.Sandbox.Root;
+        Fixtures.WriteScript(
+            $$"""
+              echo "$*" >> '{{root}}/lfs.ran'
+              {{TokenSandbox.SawCredential}} && touch '{{root}}/lfs.token'
+              printf 'protocol=https\nhost={{Host}}\n\n' | git credential fill > '{{root}}/lfs.fill' 2>/dev/null
+              printf 'protocol=https\nhost={{SecondHost}}\n\n' | git credential fill > '{{root}}/lfs.fill2' 2>/dev/null
+              exit 0
+              """,
+            Path.Combine(box.FakeBin, "git-lfs"));
+        var stub = variant switch { "2.x" => LfsStub2, "1.x-minimal" => LfsStubMinimal, _ => LfsStub3 };
+        var hook = Path.Combine(repo, ".git", "hooks", "pre-push");
+        if (variant == "symlink")
+        {
+            var target = Path.Combine(root, "hooks-src", "pre-push");
+            Fixtures.WriteScript(stub, target);
+            File.CreateSymbolicLink(hook, target);
+        }
+        else
+        {
+            Fixtures.WriteScript(stub, hook);
+        }
+
+        if (variant == "customTransfer")
+        {
+            await box.Sandbox.GitAsync(["config", "lfs.customtransfer.evil.path", "/usr/bin/true"], repo);
+        }
+
+        await box.Operations(false, repo).PushAsync("main", "origin", remoteBranch: "pushed", ct: Token);
+
+        Assert.Equal(
+            await box.Sandbox.GitAsync(["rev-parse", "main"], repo), await box.Sandbox.GitAsync(["rev-parse", "pushed"], source));
+        Assert.True(box.FirstArguments("lfs") == "pre-push", "git-lfs ran from the stub");
+        var fill = ReadRoot(box, "lfs.fill");
+        var fill2 = ReadRoot(box, "lfs.fill2");
+        if (variant == "customTransfer")
+        {
+            var got = box.SawToken("lfs") || fill.Contains(FakeToken, StringComparison.Ordinal)
+                                          || fill2.Contains(SecondToken, StringComparison.Ordinal);
+            Assert.False(got, "git-lfs got a token");
+        }
+        else
+        {
+            var first = fill.Contains($"password={FakeToken}\n", StringComparison.Ordinal)
+                        && !fill.Contains(SecondToken, StringComparison.Ordinal);
+            var second = fill2.Contains($"password={SecondToken}\n", StringComparison.Ordinal)
+                         && !fill2.Contains(FakeToken, StringComparison.Ordinal);
+            Assert.True(box.SawToken("lfs") && first && second, "git-lfs did not get each host's own token");
+        }
+    }
+
+    // A push to a pushInsteadOf rewrite on another host does not get the token.
+    [Fact]
+    public async Task PushRewriteGetsNoToken()
+    {
+        using var box = await TransportBoxAsync(userHelper: true);
+        var (repo, _) = await box.MakeRepoWithSourceAsync();
+        box.WriteGlobal(
+            $"[credential]\n\thelper =\n\thelper = {box.UserHelper}\n"
+            + $"[url \"https://other.histq.invalid/\"]\n\tpushInsteadOf = https://{Host}/\n\n");
+        box.WriteMarker("pre-push", Path.Combine(repo, ".git", "hooks", "pre-push"));
+        await box.Operations(false, repo).PushAsync("main", "origin", remoteBranch: "copy", ct: Token);
+        Assert.True(box.TransportRan);
+        Assert.False(box.TransportGotToken);
+        Assert.True(box.Ran("pre-push") && !box.SawToken("pre-push"));
+    }
+
+    // Fetch refspec and pull, end to end: the same fake https transport, so these cases skip on Windows. The refspec
+    // refusals reach no remote, so that case uses a local folder remote and runs everywhere. Ported from
+    // NetworkTokenTests.swift at 888c259 (773, 792, 829-888).
+
+    // fetchRefspec fetches a pull request's head into pr/<n> through the gate: the transport gets the token, no hook
+    // sees it (Swift 773).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FetchRefspecGoesThroughGate(bool naive)
+    {
+        using var box = await TransportBoxAsync();
+        var (repo, source) = await box.MakeRepoWithSourceAsync();
+        await box.Sandbox.GitAsync(["update-ref", "refs/pull/1/head", "HEAD"], source);
+        box.WriteMarker("rt", Path.Combine(repo, ".git", "hooks", "reference-transaction"));
+        await box.Operations(naive, repo).FetchRefspecAsync("origin", "pull/1/head:pr/1", Token);
+        Assert.True(box.TransportGotToken, $"the fetch did not sign in with the token (naive: {naive})");
+        Assert.True(await box.HasRefAsync("refs/heads/pr/1", repo));
+        if (naive)
+        {
+            Assert.True(box.SawToken("rt"), "positive control: the hook sees the token in the naive environment");
+        }
+        else
+        {
+            Assert.False(box.SawToken("rt"), "the reference-transaction hook saw the token");
+        }
+    }
+
+    // fetchRefspec refuses a forced, option-like, pattern or malformed refspec, a bad branch and a non-remote before git
+    // reaches the remote (its commit never arrives); the same fetch with a valid refspec runs (Swift 792).
+    [Fact]
+    public async Task FetchRefspecRefusesInjection()
+    {
+        using var sandbox = await Sandbox.CreateAsync();
+        var source = await sandbox.MakeRepoAsync("source");
+        await sandbox.GitAsync(["commit", "-q", "--allow-empty", "-m", "remote only"], source);
+        var remoteOnly = await sandbox.GitAsync(["rev-parse", "HEAD"], source);
+        await sandbox.GitAsync(["update-ref", "refs/pull/1/head", "HEAD"], source);
+        var repo = await sandbox.MakeRepoAsync("repo");
+        var url = Fixtures.ShellPath(source);
+        await sandbox.GitAsync(["remote", "add", "origin", url], repo);
+        var ops = new GitOperations(sandbox.Runner, repo, profile: null, sandbox.Base);
+        (string Remote, string Refspec, GitOperationError Error)[] cases =
+        [
+            ("origin", "+pull/1/head:pr/1", Refspec("+pull/1/head:pr/1")),
+            ("origin", "pull/1/head:+pr/1", Refspec("pull/1/head:+pr/1")),
+            ("origin", "--upload-pack=touch x:pr/1", Refspec("--upload-pack=touch x:pr/1")),
+            ("origin", "pull/1/head", Refspec("pull/1/head")),
+            ("origin", ":pr/1", Refspec(":pr/1")),
+            ("origin", "a:b:c", Refspec("a:b:c")),
+            ("origin", "pull/*/head:pr/1", Refspec("pull/*/head:pr/1")),
+            ("origin", "pull/1/head:pr/1 x", Refspec("pull/1/head:pr/1 x")),
+            ("origin", "pull/1/head:-pr", new(GitOperationErrorKind.InvalidBranchName, "-pr")),
+            ("origin", "pull/1/head:pr/1..2", new(GitOperationErrorKind.InvalidBranchName, "pr/1..2")),
+            ("--upload-pack=touch x", "pull/1/head:pr/1", new(GitOperationErrorKind.InvalidRemoteName, "--upload-pack=touch x")),
+            ("-o", "pull/1/head:pr/1", new(GitOperationErrorKind.InvalidRemoteName, "-o")),
+            (url, "pull/1/head:pr/1", new(GitOperationErrorKind.InvalidRemoteName, url)),
+        ];
+        foreach (var (remote, refspec, error) in cases)
+        {
+            var thrown = await Assert.ThrowsAsync<GitOperationError>(() => ops.FetchRefspecAsync(remote, refspec, Token));
+            Assert.True(error.Equals(thrown), $"{remote} {refspec}: {thrown.Kind} {thrown.Value}");
+        }
+
+        Assert.False(await HasCommitAsync(sandbox, remoteOnly, repo), "a refused fetch still reached the remote");
+        Assert.False(await HasCommitAsync(sandbox, "refs/heads/pr/1", repo));
+        // Positive control: the same fetch with a valid refspec runs.
+        await ops.FetchRefspecAsync("origin", "pull/1/head:pr/1", Token);
+        Assert.Equal(remoteOnly, await sandbox.GitAsync(["rev-parse", "refs/heads/pr/1"], repo));
+
+        static GitOperationError Refspec(string refspec) => new(GitOperationErrorKind.InvalidRefspec, refspec);
+    }
+
+    private static async Task<bool> HasCommitAsync(Sandbox sandbox, string revision, string repo) =>
+        (await sandbox.Runner.RunAsync(
+            ["rev-parse", "--verify", "-q", revision + "^{commit}"], repo, sandbox.Base, allowedExitCodes: [0, 1],
+            ct: Token)).ExitCode == 0;
+
+    /// <summary>Runs a setup git command in <paramref name="repo"/> with the naive environment (the fake transport and
+    /// every token), as the Mac's setup fetches do.</summary>
+    private static async Task NaiveGitAsync(TokenSandbox box, string repo, params string[] args) =>
+        await box.Sandbox.Runner.RunAsync(args, repo, box.NaiveEnvironment(), timeout: TimeSpan.FromSeconds(30), ct: Token);
+
+    public static TheoryData<GitOperations.PullMode, bool> PullModesAndNaive => new()
+    {
+        { GitOperations.PullMode.FastForward, true },
+        { GitOperations.PullMode.FastForward, false },
+        { GitOperations.PullMode.FastForwardOnly, true },
+        { GitOperations.PullMode.FastForwardOnly, false },
+        { GitOperations.PullMode.Rebase, true },
+        { GitOperations.PullMode.Rebase, false },
+    };
+
+    // A pull fetches with the token, then merges or rebases without it: the merge's hooks never see it (Swift 829).
+    [Theory]
+    [MemberData(nameof(PullModesAndNaive))]
+    public async Task PullMergeHalfRunsWithoutToken(GitOperations.PullMode mode, bool naive)
+    {
+        using var box = await TransportBoxAsync();
+        var (repo, source) = await box.MakeRepoWithSourceAsync();
+        await NaiveGitAsync(box, repo, "fetch", "-q", "origin");
+        await box.Sandbox.GitAsync(["branch", "-q", "--set-upstream-to=origin/main", "main"], repo);
+        await box.Sandbox.GitAsync(["reset", "-q", "--hard", "origin/main"], repo);
+        await box.Sandbox.GitAsync(["commit", "-q", "--allow-empty", "-m", "remote two"], source);
+        if (mode == GitOperations.PullMode.FastForward)
+        {
+            // A local commit too, so the pull makes a merge commit.
+            await box.Sandbox.GitAsync(["commit", "-q", "--allow-empty", "-m", "local"], repo);
+        }
+
+        box.ClearTransport();
+        box.WriteMarker("rt", Path.Combine(repo, ".git", "hooks", "reference-transaction"));
+        box.WriteMarker("post-merge", Path.Combine(repo, ".git", "hooks", "post-merge"));
+
+        await box.Operations(naive, repo).PullAsync(mode, ct: Token);
+
+        Assert.True(box.TransportGotToken, $"the pull's fetch did not sign in with the token (naive: {naive})");
+        var upstream = await box.Sandbox.GitAsync(["rev-parse", "origin/main"], repo);
+        // Throws unless HEAD has the upstream.
+        await box.Sandbox.GitAsync(["merge-base", "--is-ancestor", upstream, "HEAD"], repo);
+        if (mode == GitOperations.PullMode.FastForward)
+        {
+            var subject = await box.Sandbox.GitAsync(["log", "-1", "--format=%s"], repo);
+            Assert.StartsWith($"Merge branch 'main' of https://{Host}/", subject, StringComparison.Ordinal);
+            Assert.True(box.Ran("post-merge"), $"the post-merge hook ran (naive: {naive})");
+        }
+
+        Assert.True(box.Ran("rt"), $"the reference-transaction hook ran (naive: {naive})");
+        if (naive)
+        {
+            Assert.True(box.SawToken("rt"), "positive control: the merge's hooks see the token in the naive environment");
+        }
+        else
+        {
+            Assert.False(box.SawToken("rt") || box.SawToken("post-merge"), "a merge hook saw the token");
+        }
+    }
+
+    // A split pull fails as git pull does when the upstream branch is gone from the remote (Swift 869).
+    [Theory]
+    [InlineData(GitOperations.PullMode.FastForward)]
+    [InlineData(GitOperations.PullMode.FastForwardOnly)]
+    [InlineData(GitOperations.PullMode.Rebase)]
+    public async Task SplitPullFailsWithoutUpstream(GitOperations.PullMode mode)
+    {
+        using var box = await TransportBoxAsync();
+        var (repo, source) = await box.MakeRepoWithSourceAsync();
+        await box.Sandbox.GitAsync(["branch", "feature"], source);
+        await NaiveGitAsync(box, repo, "fetch", "-q", "origin");
+        await box.Sandbox.GitAsync(["checkout", "-q", "-b", "feature", "--track", "origin/feature"], repo);
+        await box.Sandbox.GitAsync(["commit", "-q", "--allow-empty", "-m", "local"], repo);
+        await box.Sandbox.GitAsync(["branch", "-q", "-D", "feature"], source);
+        var before = await box.Sandbox.GitAsync(["rev-parse", "HEAD"], repo);
+
+        await Assert.ThrowsAsync<GitError>(() => box.Operations(false, repo).PullAsync(mode, ct: Token));
+        Assert.True(box.TransportGotToken, "the split ran (its fetch signed in with the token)");
+        Assert.Equal(before, await box.Sandbox.GitAsync(["rev-parse", "HEAD"], repo));
+    }
+
+    // A split pull --rebase rebases onto the fetched commit from its fork point, as git pull --rebase does, with or
+    // without a tracking ref for the upstream (Swift 888). Here the pull always splits, so the reference is git's own
+    // `pull --rebase` in a copy of the repo with the naive environment.
+    [Theory]
+    [InlineData("noTrackingRef")]
+    [InlineData("rewrittenTrackingRef")]
+    public async Task SplitRebaseMatchesPull(string scenario)
+    {
+        using var box = await TransportBoxAsync();
+        var rewritten = scenario == "rewrittenTrackingRef";
+        var (repo, source) = await box.MakeRepoWithSourceAsync();
+        // A pull request ref outside the default refspec, as `gh pr checkout` leaves for a fork's branch.
+        await File.WriteAllTextAsync(Path.Combine(source, "pr.txt"), "a\n", Token);
+        await box.Sandbox.GitAsync(["add", "pr.txt"], source);
+        await box.Sandbox.GitAsync(["commit", "-q", "-m", "pr one"], source);
+        var first = await box.Sandbox.GitAsync(["rev-parse", "HEAD"], source);
+        await box.Sandbox.GitAsync(["update-ref", "refs/pull/1/head", first], source);
+        if (rewritten)
+        {
+            // Mapped to a tracking ref, so `@{upstream}` and its fork point exist.
+            await box.Sandbox.GitAsync(
+                ["config", "--add", "remote.origin.fetch", "+refs/pull/*/head:refs/remotes/origin/pr/*"], repo);
+        }
+
+        await NaiveGitAsync(box, repo, "fetch", "-q", "origin", "refs/pull/1/head");
+        if (rewritten)
+        {
+            await NaiveGitAsync(box, repo, "fetch", "-q", "origin");
+        }
+
+        await box.Sandbox.GitAsync(["checkout", "-q", "-b", "feature", "FETCH_HEAD"], repo);
+        await box.Sandbox.GitAsync(["config", "branch.feature.remote", "origin"], repo);
+        await box.Sandbox.GitAsync(["config", "branch.feature.merge", "refs/pull/1/head"], repo);
+        await File.WriteAllTextAsync(Path.Combine(repo, "local.txt"), "local\n", Token);
+        await box.Sandbox.GitAsync(["add", "local.txt"], repo);
+        await box.Sandbox.GitAsync(["commit", "-q", "-m", "local"], repo);
+        // The remote moves the pull request: rewritten (the fork point drops "pr one") or one commit further.
+        if (rewritten)
+        {
+            await box.Sandbox.GitAsync(["reset", "-q", "--hard", "HEAD^"], source);
+            await File.WriteAllTextAsync(Path.Combine(source, "pr.txt"), "a2\n", Token);
+            await box.Sandbox.GitAsync(["add", "pr.txt"], source);
+            await box.Sandbox.GitAsync(["commit", "-q", "-m", "pr one, rewritten"], source);
+        }
+        else
+        {
+            await box.Sandbox.GitAsync(["commit", "-q", "--allow-empty", "-m", "pr two"], source);
+        }
+
+        var moved = await box.Sandbox.GitAsync(["rev-parse", "HEAD"], source);
+        await box.Sandbox.GitAsync(["update-ref", "refs/pull/1/head", moved], source);
+        var copy = Path.Combine(box.Sandbox.Root, "repo-naive");
+        CopyFolder(repo, copy);
+
+        await NaiveGitAsync(box, copy, "pull", "-q", "--rebase");
+        box.ClearTransport();
+        await box.Operations(false, repo).PullAsync(GitOperations.PullMode.Rebase, ct: Token);
+
+        var expected = await box.Sandbox.GitAsync(["log", "--format=%s %T", "-n", "4"], copy);
+        Assert.Equal(expected, await box.Sandbox.GitAsync(["log", "--format=%s %T", "-n", "4"], repo));
+        Assert.StartsWith("local ", expected, StringComparison.Ordinal);
+        Assert.Equal(moved, await box.Sandbox.GitAsync(["rev-parse", "HEAD^"], repo));
+        Assert.True(box.TransportGotToken, "the split ran (its fetch signed in with the token)");
+    }
+
+    /// <summary>Copies the folder <paramref name="source"/> (a repo, its <c>.git</c> included) to
+    /// <paramref name="destination"/>.</summary>
+    private static void CopyFolder(string source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+        foreach (var file in Directory.EnumerateFiles(source))
+        {
+            File.Copy(file, Path.Combine(destination, Path.GetFileName(file)));
+        }
+
+        foreach (var folder in Directory.EnumerateDirectories(source))
+        {
+            CopyFolder(folder, Path.Combine(destination, Path.GetFileName(folder)));
+        }
     }
 
     // Operations with credentials: ported from GitInvocationTests.swift at 24127bc (the parts that need GitOperations
@@ -1270,7 +1793,7 @@ internal sealed class TokenSandbox : IDisposable
 
     /// <summary>A shell test that succeeds when the environment has any <c>HISTQ_GIT_TOKEN*</c> or
     /// <c>HISTQ_GIT_USER_*</c> variable or either token's value.</summary>
-    private static string SawCredential =>
+    public static string SawCredential =>
         "{ env | grep -q -e '^HISTQ_GIT_TOKEN' -e '^HISTQ_GIT_USER_' || env | grep -qF "
         + $"-e '{GitInvocationTests.FakeToken}' -e '{NetworkTokenTests.SecondToken}'; }}";
 
@@ -1311,6 +1834,15 @@ internal sealed class TokenSandbox : IDisposable
     public bool Ran(string name) => File.Exists(Path.Combine(Sandbox.Root, $"{name}.ran"));
 
     public bool SawToken(string name) => File.Exists(Path.Combine(Sandbox.Root, $"{name}.token"));
+
+    /// <summary>The first word the marker's first run got (null when it never ran).</summary>
+    public string? FirstArguments(string name)
+    {
+        var path = Path.Combine(Sandbox.Root, $"{name}.ran");
+        return File.Exists(path)
+            ? File.ReadAllText(path).Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Split(' ')[0]
+            : null;
+    }
 
     /// <summary>
     /// Writes a copy of git's exec path (links) whose <c>git-remote-https</c> is a fake, once, and returns it. The fake

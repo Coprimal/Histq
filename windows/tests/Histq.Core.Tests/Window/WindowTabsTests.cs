@@ -118,6 +118,148 @@ public sealed class WindowTabsTests
         Assert.True(model.ArchivedTabs[0].Archived);
     }
 
+    /// <summary>The repo keys each tab of <paramref name="model"/> asks for (<see cref="WindowTabs.RepoKeysNeeded"/>),
+    /// applied at once: a <c>/w/</c> folder is a worktree of the repo "W", any other folder its own repo.</summary>
+    private static void ReadKeysAtOnce(WindowTabs model) =>
+        model.RepoKeysNeeded = targets => model.ApplyRepoKeys(targets.Select(target =>
+            (target.Id, target.Path, (string?)(target.Path.StartsWith("/w/", StringComparison.Ordinal) ? "W" : target.Path))));
+
+    /// <summary>/r/a, /r/b, the popped-out archived /w/x1 and /w/x2 of its repo, with /r/y in the archive.</summary>
+    private static WindowTabs WithArchiveBox()
+    {
+        var model = new WindowTabs(PathFlavor.Posix, _ => true);
+        ReadKeysAtOnce(model);
+        foreach (var path in new[] { "/r/a", "/w/x1", "/w/x2", "/r/b", "/r/y" })
+        {
+            model.OpenTab(path);
+        }
+
+        model.ArchiveTab(Id(model, "/r/y"));
+        model.ArchiveTab(Id(model, "/w/x1"));
+        model.OpenArchived(0);
+        return model;
+    }
+
+    // Ported from WindowModel.swift at 888c259 (cc771fc): the archive's tabs are last, the popped-out archived tab then
+    // the other tabs of its repo, in no worktree box of the normal tabs and never pinned or grouped.
+    [Fact]
+    public void ArchiveTabsAreLastWithThePoppedTabFirst()
+    {
+        var model = WithArchiveBox();
+
+        Assert.Equal(["/r/a", "/r/b", "/w/x1", "/w/x2"], model.Tabs.Select(tab => tab.Path));
+        Assert.Equal("/w/x1", model.ArchivedOut?.Path);
+        Assert.Equal(["/w/x1", "/w/x2"], model.ArchiveTabs.Select(tab => tab.Path));
+        Assert.True(model.IsInArchive(Id(model, "/w/x2")));
+        Assert.False(model.IsInArchive(Id(model, "/r/b")));
+        Assert.Empty(model.WorktreeBoxes);
+        Assert.Equal("/w/x1", SelectedPath(model));
+
+        model.SetPinned(true, Id(model, "/w/x2"));
+        Assert.Null(model.CreateGroup([Id(model, "/w/x2")]));
+        Assert.All(model.ArchiveTabs, tab => Assert.False(tab.Pinned));
+        Assert.All(model.ArchiveTabs, tab => Assert.Null(tab.GroupId));
+    }
+
+    // Ported from WindowModel.swift at 888c259: the normal tabs end at the first archived tab, not before the last tab.
+    [Fact]
+    public void NormalEndIsTheFirstArchivedIndex()
+    {
+        var model = new WindowTabs(PathFlavor.Posix, _ => true);
+        ReadKeysAtOnce(model);
+        model.OpenTab("/r/a");
+        model.OpenTab("/w/x1");
+        Assert.Equal(model.Tabs.Count, model.NormalEnd);
+        Assert.Empty(model.ArchiveTabs);
+
+        model = WithArchiveBox();
+        Assert.Equal(2, model.NormalEnd);
+        Assert.Equal(model.Tabs.ToList().FindIndex(tab => tab.Archived), model.NormalEnd);
+
+        // A new tab goes before the archive's tabs.
+        model.OpenTab("/r/c");
+        Assert.Equal(["/r/a", "/r/b", "/r/c", "/w/x1", "/w/x2"], model.Tabs.Select(tab => tab.Path));
+    }
+
+    // Ported from WindowModel.swift at 888c259: opening another archive entry stows the popped-out tab (not the last
+    // tab) at the archive's front; the other tabs of its repo stay as normal tabs and the new entry is out, its repo read.
+    [Fact]
+    public void OpeningAnotherArchivedEntryPopsTheRightTab()
+    {
+        var model = WithArchiveBox();
+        var asked = new List<string>();
+        var read = model.RepoKeysNeeded!;
+        model.RepoKeysNeeded = targets =>
+        {
+            asked.AddRange(targets.Select(target => target.Path));
+            read(targets);
+        };
+
+        model.OpenArchived(0);
+
+        Assert.Equal(["/w/x1"], model.ArchivedTabs.Select(entry => entry.Path));
+        Assert.Equal("/r/y", model.ArchivedOut?.Path);
+        Assert.Equal(["/r/a", "/r/b", "/w/x2", "/r/y"], model.Tabs.Select(tab => tab.Path));
+        Assert.False(model.Tabs.Single(tab => tab.Path == "/w/x2").Archived);
+        Assert.Equal(["/r/y"], model.ArchiveTabs.Select(tab => tab.Path));
+        Assert.Equal(["/r/y"], asked);
+        Assert.Equal("/r/y", model.Tabs.Single(tab => tab.Path == "/r/y").RepoKey);
+        Assert.Equal("/r/y", SelectedPath(model));
+    }
+
+    // Ported from WindowModel.swift at 888c259: closing a selected tab inside the archive's tabs selects the next of
+    // them, else the one before; Close Tabs to the Right leaves the archive's tabs.
+    [Fact]
+    public void ClosingInsideTheArchiveStaysInItAndCloseToTheRightKeepsIt()
+    {
+        var model = WithArchiveBox();
+        model.OpenTab("/w/x3");
+        Assert.Equal(["/r/a", "/r/b", "/w/x1", "/w/x2", "/w/x3"], model.Tabs.Select(tab => tab.Path));
+
+        model.SelectTab(Id(model, "/w/x2"));
+        Assert.True(model.CloseTab(Id(model, "/w/x2")));
+        Assert.Equal("/w/x3", SelectedPath(model));
+
+        Assert.True(model.CloseTab(Id(model, "/w/x3")));
+        Assert.Equal("/w/x1", SelectedPath(model));
+
+        model.OpenTab("/w/x4");
+        model.SelectTab(Id(model, "/r/b"));
+        model.CloseTabsAfter(Id(model, "/r/a"));
+        Assert.Equal(["/r/a", "/w/x1", "/w/x4"], model.Tabs.Select(tab => tab.Path));
+        Assert.Equal("/r/a", SelectedPath(model));
+    }
+
+    // Ported from WindowModel.swift at 888c259: a session saved with a normal tab selected and the popped-out tab
+    // followed by its repo's other tab keeps it out, with that tab after it in the archive; the stowed entries stay in
+    // the archive. Saved and restored again, it is the same.
+    [Fact]
+    public void RestoreKeepsThePoppedTabOutBeforeItsRepoTab()
+    {
+        SavedTab[] saved =
+        [
+            new("/r/a"), new("/w/x1", Archived: true), new("/w/x2"), new("/r/s", Archived: true),
+        ];
+        var keys = new Dictionary<string, string> { ["/w/x1"] = "W", ["/w/x2"] = "W", ["/r/a"] = "/r/a" };
+        var model = new WindowTabs(PathFlavor.Posix, _ => true);
+
+        model.Restore(saved, 0, new HashSet<string>(), repoKeys: keys);
+
+        Assert.Equal(["/r/a", "/w/x1", "/w/x2"], model.Tabs.Select(tab => tab.Path));
+        Assert.Equal("/w/x1", model.ArchivedOut?.Path);
+        Assert.Equal(["/w/x1", "/w/x2"], model.ArchiveTabs.Select(tab => tab.Path));
+        Assert.Equal("W", model.ArchivedOut?.RepoKey);
+        Assert.Equal(["/r/s"], model.ArchivedTabs.Select(entry => entry.Path));
+        Assert.Equal("/r/a", SelectedPath(model));
+
+        var again = new WindowTabs(PathFlavor.Posix, _ => true);
+        again.Restore(model.SavedTabs, model.SavedSelectedIndex, new HashSet<string>(), repoKeys: keys);
+        Assert.Equal(["/r/a", "/w/x1", "/w/x2"], again.Tabs.Select(tab => tab.Path));
+        Assert.Equal("/w/x1", again.ArchivedOut?.Path);
+        Assert.Equal(["/r/s"], again.ArchivedTabs.Select(entry => entry.Path));
+        Assert.Equal("/r/a", SelectedPath(again));
+    }
+
     // Key contract: whether a reopen or an open pops an archive entry out (which stows the popped-out tab, so its unsaved
     // editor text is asked about first).
     [Fact]
@@ -668,6 +810,126 @@ public sealed class WindowTabsTests
         {
             Fixtures.RemoveTempDirectory(root);
         }
+    }
+
+    // Key feature (closeRemovedWorktreeTabs, WindowModel.swift 1136-1156 at 888c259): once a removed worktree's tabs
+    // closed, Ctrl+Shift+T no longer reopens it, while another folder's closed tab (one with the same name in another
+    // parent too) still comes back.
+    [Fact]
+    public void ForgetWorktreeDropsItsClosedTabs()
+    {
+        var model = Open("/r/main", "/r/wt", "/s/wt", "/r/other");
+        model.CloseTab(Id(model, "/r/wt"));
+        model.CloseTab(Id(model, "/s/wt"));
+        model.CloseTab(Id(model, "/r/other"));
+
+        model.ForgetWorktree("/r/wt");
+
+        model.ReopenClosedTab();
+        model.ReopenClosedTab();
+        Assert.False(model.CanReopenClosedTab);
+        Assert.Equal(["/r/main", "/r/other", "/s/wt"], model.Tabs.Select(tab => tab.Path!).Order(StringComparer.Ordinal));
+    }
+
+    // Key feature (closeRemovedWorktreeTabs, WindowModel.swift 1144-1146 at 888c259): the archive forgets a removed
+    // worktree, also its popped-out tab, which its close has just stowed; another archived repo stays.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ForgetWorktreeDropsItsArchiveEntry(bool poppedOut)
+    {
+        var model = Open("/r/main", "/r/wt", "/r/other");
+        model.ArchiveTab(Id(model, "/r/wt"));
+        model.ArchiveTab(Id(model, "/r/other"));
+        if (poppedOut)
+        {
+            model.OpenArchived(model.ArchivedTabs.ToList().FindIndex(entry => entry.Path == "/r/wt"));
+            Assert.Equal("/r/wt", model.ArchivedOut?.Path);
+            model.CloseTab(Id(model, "/r/wt"));
+        }
+
+        model.ForgetWorktree("/r/wt");
+
+        Assert.Equal(["/r/other"], model.ArchivedTabs.Select(entry => entry.Path));
+        Assert.False(model.CanReopenClosedTab);
+        Assert.Equal(["/r/main"], model.Tabs.Select(tab => tab.Path));
+    }
+
+    // Key feature (closeRemovedWorktreeTabs, WindowModel.swift 1148-1153 at 888c259): every closed group forgets a
+    // removed worktree; one left with another repo tab stays with it, one left with no repo tab (a Welcome tab only)
+    // goes.
+    [Fact]
+    public void ForgetWorktreeDropsItFromClosedGroups()
+    {
+        var model = Open("/r/main", "/r/wt", "/r/other");
+        var shared = model.CreateGroup([Id(model, "/r/wt"), Id(model, "/r/other")])!.Value;
+        model.SelectTab(Id(model, "/r/main"));
+        model.CloseGroup(shared);
+        model.OpenTab("/r/wt");
+        model.OpenTab(null);
+        var welcome = model.SelectedTabId!.Value;
+        var alone = model.CreateGroup([Id(model, "/r/wt"), welcome])!.Value;
+        model.SelectTab(Id(model, "/r/main"));
+        model.CloseGroup(alone);
+        Assert.Equal([alone, shared], model.ClosedGroups.Select(group => group.Id));
+
+        model.ForgetWorktree("/r/wt");
+
+        Assert.Equal([shared], model.ClosedGroups.Select(group => group.Id));
+        Assert.Equal(["/r/other"], model.ClosedGroups[0].Tabs.Select(entry => entry.Path));
+    }
+
+    // Key feature (worktreeKey, WindowModel.swift 1158-1162 at 888c259): a path written through a linked parent folder
+    // names the same worktree, either way round, before and after its folder is gone (only the parent's links are
+    // read); a folder of the same name elsewhere does not.
+    [Fact]
+    public void ForgetWorktreeMatchesThroughALinkedParent()
+    {
+        var links = new Dictionary<string, string>(StringComparer.Ordinal) { ["/link"] = "/real" };
+        var model = new WindowTabs(PathFlavor.Posix, _ => true, linkTarget: links.GetValueOrDefault);
+        foreach (var path in new[] { "/main", "/real/wt", "/link/other", "/elsewhere/wt" })
+        {
+            model.OpenTab(path);
+        }
+
+        Assert.Equal([Id(model, "/real/wt")], model.WorktreeTabIds("/link/wt"));
+        Assert.Equal([Id(model, "/link/other")], model.WorktreeTabIds("/real/other"));
+
+        model.CloseTab(Id(model, "/real/wt"));
+        model.CloseTab(Id(model, "/link/other"));
+        model.ForgetWorktree("/link/wt");
+        model.ForgetWorktree("/real/other");
+
+        Assert.False(model.CanReopenClosedTab);
+        Assert.Equal(["/main", "/elsewhere/wt"], model.Tabs.Select(tab => tab.Path));
+    }
+
+    // Key feature (UI rule: a click is never blocked on I/O): a removed worktree whose folder name no open tab, archive
+    // entry, closed tab or closed group has is matched with no link read, so a Remove clicked in such a window reads
+    // nothing on the UI thread; a folder of the same name elsewhere has the links read.
+    [Fact]
+    public void WorktreeMatchReadsNoLinkWithoutASameNamedFolder()
+    {
+        var probed = new List<string>();
+        var model = new WindowTabs(PathFlavor.Posix, _ => true, linkTarget: Record<string?>(probed, null));
+        foreach (var path in new[] { "/r/main", "/r/other", "/r/archived", "/r/closed", "/r/grouped" })
+        {
+            model.OpenTab(path);
+        }
+
+        model.ArchiveTab(Id(model, "/r/archived"));
+        model.CloseTab(Id(model, "/r/closed"));
+        var group = model.CreateGroup([Id(model, "/r/grouped")])!.Value;
+        model.SelectTab(Id(model, "/r/main"));
+        model.CloseGroup(group);
+
+        Assert.Empty(model.WorktreeTabIds("/r/wt"));
+        model.ForgetWorktree("/r/wt");
+        Assert.Empty(probed);
+
+        model.OpenTab("/s/wt");
+        Assert.Empty(model.WorktreeTabIds("/r/wt"));
+        Assert.NotEmpty(probed);
     }
 
     private static Func<string, T> Record<T>(List<string> probed, T result) => path =>

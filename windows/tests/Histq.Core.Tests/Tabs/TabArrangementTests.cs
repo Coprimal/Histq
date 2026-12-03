@@ -1,6 +1,7 @@
 // Key feature test for manual tab groups: after the tabs are put in order, a group never splits a worktree box, an
 // ungrouped tab joining a grouped box takes the box's group, and pinned tabs lose their group; a drop between two tabs
-// of a group joins it, and a dragged box always moves whole. Ported from TabArrangementTests.swift at 6fa6d40.
+// of a group joins it, a dragged box always moves whole, and every tab of the archived tab's repo joins it in the
+// archive. Ported from TabArrangementTests.swift at 888c259.
 namespace Histq.Core.Tests;
 
 using Entry = TabArrangement.Entry;
@@ -94,7 +95,7 @@ public sealed class TabArrangementTests
         var x = new Entry(Guid.NewGuid(), Repo: "s", Group: g);
         var y = new Entry(Guid.NewGuid(), Repo: "s", Group: g);
         var q = new Entry(Guid.NewGuid());
-        var z = new Entry(Guid.NewGuid(), Repo: "r", Archived: true);
+        var z = new Entry(Guid.NewGuid(), Repo: "t", Archived: true);
         var tabs = TabArrangement.Normalized([p, w1, w2, a, x, y, q, z]).Tabs;
         foreach (var target in new Guid?[] { g, null })
         {
@@ -112,5 +113,37 @@ public sealed class TabArrangementTests
                 Assert.Equal(z.Id, ids[^1]);
             }
         }
+    }
+
+    // Every tab of the archived tab's repo joins it in the archive, in one box, ungrouped and unpinned. Ported from
+    // TabArrangementTests.swift at 888c259.
+    [Fact]
+    public void ArchivePullsInItsRepo()
+    {
+        var g = Guid.NewGuid();
+        var p = new Entry(Guid.NewGuid(), Repo: "r", Pinned: true);
+        var a = new Entry(Guid.NewGuid(), Group: g);
+        var w = new Entry(Guid.NewGuid(), Repo: "r", Group: g);
+        var q = new Entry(Guid.NewGuid(), Repo: "s");
+        var z = new Entry(Guid.NewGuid(), Repo: "r", Archived: true);
+        var result = TabArrangement.Normalized([p, a, w, q, z]);
+        Assert.Equal([a.Id, q.Id, z.Id, p.Id, w.Id], result.Tabs.Select(entry => entry.Id));
+        Assert.All(result.Tabs.TakeLast(3), entry => Assert.True(!entry.Pinned && entry.Group is null));
+        Assert.Equal(
+            [
+                new Segment.Group(g, [new Segment.Tab(a.Id)]),
+                new Segment.Tab(q.Id),
+                new Segment.Box("r", [z.Id, p.Id, w.Id]),
+            ],
+            TabArrangement.Segments(result.Tabs));
+        Assert.True(TabArrangement.ArchiveIds(result.Tabs).SetEquals([z.Id, p.Id, w.Id]));
+        // The archive's tabs never move, and nothing drops among them.
+        Assert.Empty(TabArrangement.Destinations(new Unit.Tab(w.Id), null, result.Tabs));
+        Assert.Empty(TabArrangement.Destinations(new Unit.Box("r"), null, result.Tabs));
+        Assert.All(TabArrangement.Destinations(new Unit.Tab(q.Id), null, result.Tabs), place => Assert.True(place <= 2));
+        // A tab of that repo opened later (added before the archive) joins it last.
+        var n = new Entry(Guid.NewGuid(), Repo: "r");
+        var opened = TabArrangement.Normalized([.. result.Tabs.Take(2), n, .. result.Tabs.TakeLast(3)]);
+        Assert.Equal([z.Id, p.Id, w.Id, n.Id], opened.Tabs.TakeLast(4).Select(entry => entry.Id));
     }
 }

@@ -153,6 +153,60 @@ internal static class ConfirmDialog
     public static Task<bool> AskAsync(XamlRoot root, DialogText title, DialogText message, string button) =>
         ShowAsync(root, title.TitleBlock(), title.ToString(), message.MessageBlock(), button);
 
+    /// <summary>
+    /// A confirmation with an optional second action and an "Always do this" box (ConfirmationModal with secondary,
+    /// always and cancel, App/Repo/OperationDialogs.swift at 888c259): <paramref name="button"/>,
+    /// <paramref name="secondary"/> (null: none) and <paramref name="cancel"/>; a destructive one keeps Cancel as Enter's,
+    /// another makes <paramref name="button"/> Enter's. Returns what was picked, null when it was not shown (another
+    /// dialog is up in <paramref name="root"/>'s window), and whether "Always do this" (shown with
+    /// <paramref name="asksAlways"/>) was ticked; storing that is the caller's.
+    /// </summary>
+    public static async Task<(ConfirmChoice? Choice, bool Always)> ChooseAsync(
+        XamlRoot root, DialogText title, DialogText message, string button, string? secondary, string cancel,
+        bool isDestructive, bool asksAlways)
+    {
+        if (!DialogGate.TryEnter(root))
+            return (null, false);
+        try
+        {
+            CheckBox? always = asksAlways ? new CheckBox { Content = "Always do this" } : null;
+            UIElement content = message.MessageBlock();
+            if (always is not null)
+            {
+                var panel = new StackPanel { Spacing = 12, MinWidth = 360 };
+                panel.Children.Add(content);
+                panel.Children.Add(always);
+                content = panel;
+            }
+
+            var dialog = new ContentDialog
+            {
+                XamlRoot = root,
+                Title = title.TitleBlock(),
+                Content = content,
+                PrimaryButtonText = button,
+                SecondaryButtonText = secondary ?? "",
+                CloseButtonText = cancel,
+                DefaultButton = isDestructive ? ContentDialogButton.Close : ContentDialogButton.Primary,
+            };
+            AutomationProperties.SetName(dialog, title.ToString());
+            if (Application.Current.Resources.TryGetValue("DefaultContentDialogStyle", out object? style)
+                && style is Style dialogStyle)
+                dialog.Style = dialogStyle;
+            ConfirmChoice choice = await dialog.ShowAsync() switch
+            {
+                ContentDialogResult.Primary => ConfirmChoice.Primary,
+                ContentDialogResult.Secondary when secondary is not null => ConfirmChoice.Secondary,
+                _ => ConfirmChoice.Cancel,
+            };
+            return (choice, always?.IsChecked == true);
+        }
+        finally
+        {
+            DialogGate.Exit(root);
+        }
+    }
+
     private static TextBlock Plain(string message) => new() { Text = message, TextWrapping = TextWrapping.Wrap };
 
     /// <summary><paramref name="name"/>: the dialog's automation name when its title is not a string (which
@@ -185,4 +239,15 @@ internal static class ConfirmDialog
             DialogGate.Exit(root);
         }
     }
+}
+
+/// <summary>What <see cref="ConfirmDialog.ChooseAsync"/>'s user picked.</summary>
+internal enum ConfirmChoice
+{
+    /// <summary>The cancel button or Esc.</summary>
+    Cancel,
+
+    Primary,
+
+    Secondary,
 }

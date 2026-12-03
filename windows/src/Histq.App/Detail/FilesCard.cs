@@ -202,6 +202,20 @@ internal sealed partial class FilesCard : Grid
         set => _list.StashHash = value;
     }
 
+    /// <summary>The commit the rows are of (<see cref="FileListView.CommitHash"/>).</summary>
+    internal Func<string?>? CommitHash
+    {
+        get => _list.CommitHash;
+        set => _list.CommitHash = value;
+    }
+
+    /// <summary>The commit whose file rows get Copy as Patch and Save as Patch… (<see cref="FileListView.PatchCommit"/>).</summary>
+    internal Func<string?>? PatchCommit
+    {
+        get => _list.PatchCommit;
+        set => _list.PatchCommit = value;
+    }
+
     /// <summary>The filter's query.</summary>
     internal string Query => _list.Query;
 

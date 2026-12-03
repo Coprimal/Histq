@@ -2,7 +2,12 @@
 // write runner's mapping of a write to its operation (perform and run, 6104 and 6249), lastNotUndoable (1121); the
 // success toast from ToastHost.swift at 52c12c9 (46); the failure hints from FailureHints.hint (RepoActionBar.swift
 // 328-413 at 52c12c9; the sign-in, host key, token and per-remote fetch ones at 24127bc, 346-397 and 419-425) and the
-// conflict stop's detail (OperationToast.failure, ToastHost.swift 98-105).
+// failure toast's title, hint and message (OperationToast.failure, ToastHost.swift 96-114 at 888c259); the running
+// operations the footer shows (RunningOperation and running, RepoSession.swift 534 and 1052 at 888c259); the push
+// failure hint (FailureHints.hint, RepoActionBar.swift 398-400 at 888c259) and the failure an offer answers instead of
+// a toast (offerForcePush and offerCheckoutPull in run, RepoActionBar.swift 87-161 at 888c259). The writes after which
+// the submodules follow the commits HEAD records (movesSubmodules, the gitlinks read before them and the auto-update
+// after them in run, RepoSession.swift 6572-6574, 6640-6645 and 6671-6684 at 888c259; RepoTabSession.Submodules.cs).
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Histq.App.Shell;
@@ -91,9 +96,21 @@ internal sealed record RepoOperation(string Title)
     /// tokens, read for it off the UI thread. Local writes never get them.</summary>
     public bool IsNetwork { get; init; }
 
-    /// <summary>A user fetch's own remote and how it runs again: a failure on an unknown host key then also raises
-    /// <see cref="RepoTabSession.HostKeyUntrusted"/>. Null for every other operation.</summary>
+    /// <summary>A network write's own remote (a user fetch, a push, a pull; null: the upstream's) and how it runs again: a
+    /// failure on an unknown host key then also raises <see cref="RepoTabSession.HostKeyUntrusted"/> (the Mac's
+    /// checkHostKey for any write with a remote). Null for every other operation.</summary>
     public FetchRetry? Retry { get; init; }
+
+    /// <summary>Asked with a failure on the UI thread before its toast: true when the operation's own flow answers it
+    /// with an offer instead (a rejected push's Force Push, a pull of a branch that is not checked out's Checkout &amp;
+    /// Pull: offerForcePush and offerCheckoutPull, RepoActionBar.swift 87-161 at 888c259), and no failure toast is shown.
+    /// Null: every failure is a toast.</summary>
+    public Func<Exception, bool>? OffersInstead { get; init; }
+
+    /// <summary>It may move HEAD or the working tree to other commits (the Mac's movesSubmodules): HEAD's gitlinks are
+    /// read before it, and once it went through (no operation in progress, no conflict) the submodules still on their
+    /// old commit follow, when <see cref="PrefKey.AutoUpdateSubmodules"/> is on.</summary>
+    public bool MovesSubmodules { get; init; }
 }
 
 /// <summary>What <see cref="RepoTabSession.RunAsync{T}"/> did: whether the operation went through, and its value then
@@ -108,7 +125,8 @@ internal readonly record struct OperationResult<T>(bool Done, T? Value, int Refr
 /// here on) on the session's runner (its write lane), off the UI thread, between the watcher's own-change marks; then
 /// asks for the refresh of the status and the refs (held while the tab is hidden) and reads the journal's next titles
 /// again before Undo turns on: it never names an entry already stepped. A failure is one <see cref="WriteFailed"/>
-/// toast (UndoError's refusals in their own words; <see cref="FailureDetail"/>: the Mac's hint, then the message capped);
+/// toast (UndoError's refusals in their own words; <see cref="Failure"/>: "&lt;title&gt; failed", the Mac's hint, git's
+/// whole message);
 /// a success with <see cref="RepoOperation.ShowsSuccess"/> one <see cref="OperationSucceeded"/>.
 /// </para>
 /// <para>
@@ -143,9 +161,21 @@ internal sealed partial class RepoTabSession
     /// <see cref="Availability"/>. UI thread.</summary>
     internal event Action? HistoryChanged;
 
-    /// <summary>An operation with <see cref="RepoOperation.ShowsSuccess"/> went through: its raw title, for a success
-    /// toast in this tab's window. UI thread.</summary>
-    internal event Action<string>? OperationSucceeded;
+    /// <summary>An operation with <see cref="RepoOperation.ShowsSuccess"/> went through, or a push or a pull did
+    /// (RepoTabSession.Remote.cs): its raw title and what it changed (raw; null: none, the toast has no detail), for a
+    /// success toast in this tab's window. UI thread.</summary>
+    internal event Action<string, string?>? OperationSucceeded;
+
+    /// <summary>UI thread: the operations running, oldest first (the Mac's <c>running</c>); one object per operation, so
+    /// two of the same title end apart.</summary>
+    private readonly List<RunningOperation> _running = [];
+
+    /// <summary><see cref="RunningTitle"/> may have changed: an operation started or ended. UI thread.</summary>
+    internal event Action? RunningChanged;
+
+    /// <summary>The newest operation still running (raw: the footer sanitizes it), whatever started it; null when none.
+    /// Set in the click's frame (<see cref="RunAsync{T}"/> adds it before its first await). UI thread.</summary>
+    internal string? RunningTitle => _running.Count > 0 ? _running[^1].Title : null;
 
     /// <summary>The journal's next entries as last read. UI thread.</summary>
     internal UndoStatus History => _undoStatus;
@@ -200,7 +230,10 @@ internal sealed partial class RepoTabSession
     {
         if (_disposed || !Availability(redo, root).IsEnabled || (redo ? _undoStatus.Redo : _undoStatus.Undo) is not { } title)
             return false;
-        var operation = new RepoOperation((redo ? "Redo " : "Undo ") + title) { ShowsSuccess = true, ChangesStashes = true };
+        var operation = new RepoOperation((redo ? "Redo " : "Undo ") + title)
+        {
+            ShowsSuccess = true, ChangesStashes = true, MovesSubmodules = true,
+        };
         OperationResult<UndoJournal.Entry> result = await RunAsync(
             operation, (ops, ct) => redo ? ops.RedoAsync(ct) : ops.UndoAsync(ct));
         return result.Done;
@@ -250,9 +283,11 @@ internal sealed partial class RepoTabSession
             _stashWrites[moveWrite] = int.MaxValue;
 
         _runningWrites++;
+        RunningOperation running = BeginRunning(operation.Title);
         WritesChanged?.Invoke();
         RaiseHistoryChanged();
         var refresh = new StrongBox<int>();
+        var submodules = new StrongBox<IReadOnlyDictionary<string, string>?>();
         bool done = false;
         bool kept = false;
         T? value = default;
@@ -260,31 +295,32 @@ internal sealed partial class RepoTabSession
         {
             try
             {
-                value = await RunWriteAsync(operation, write, refresh);
+                value = await RunWriteAsync(operation, write, refresh, submodules);
                 done = true;
             }
             catch (GitError error) when (operation.AutostashIsDone && error.Kind == GitErrorKind.AutostashKept)
             {
                 done = kept = true;
                 if (!_disposed)
-                    WriteFailed?.Invoke(operation.Title, CappedLines(error.Message, FailureLines, FailureLineLength));
+                    WriteFailed?.Invoke(Warning(operation.Title, error.Message));
             }
             catch (Exception error)
             {
-                // A stop on conflicts is titled as the Mac's (OperationToast.failure, ToastHost.swift at 52c12c9).
-                if (!_disposed && error is not OperationCanceledException)
+#if HISTQ_QA
+                QaOperationFailed?.Invoke(operation.Title, error);
+#endif
+                if (!_disposed && error is not OperationCanceledException && operation.OffersInstead?.Invoke(error) != true)
                 {
-                    string title = error is GitError { Kind: GitErrorKind.Conflict }
-                        ? operation.Title + " stopped on conflicts"
-                        : operation.Title;
                     // Just before its failure: the window's toast for it then offers Trust Host….
                     OfferHostKeyTrust(operation, error);
-                    WriteFailed?.Invoke(title, FailureDetail(operation, error));
+                    WriteFailed?.Invoke(Failure(operation, error));
                 }
             }
             finally
             {
-                // Also when a failure's handler throws: no control stays busy, no move stays drawn.
+                // Also when a failure's handler throws: the footer's running status ends with the write (its
+                // handlers' failures are logged), no control stays busy, no move stays drawn.
+                EndRunning(running);
                 foreach (WriteKey key in operation.Busy)
                 {
                     int count = _busy.GetValueOrDefault(key) - 1;
@@ -305,9 +341,12 @@ internal sealed partial class RepoTabSession
                 _lastNotUndoable = operation.NotUndoable;
                 // Kept changes already had their warning, and there is no value to look at.
                 if (!kept && warning is not null && warning(value!) is { } detail)
-                    WriteFailed?.Invoke(operation.Title, CappedLines(detail, FailureLines, FailureLineLength));
+                    WriteFailed?.Invoke(Warning(operation.Title, detail));
                 else if (!kept && operation.ShowsSuccess)
-                    OperationSucceeded?.Invoke(operation.Title);
+                    OperationSucceeded?.Invoke(operation.Title, null);
+                // Not after changes kept in a stash: the write stopped short (the Mac's catch of autostashKept).
+                if (!kept && submodules.Value is { } before)
+                    _ = AutoUpdateSubmodulesAfterAsync(before);
             }
         }
         finally
@@ -319,8 +358,8 @@ internal sealed partial class RepoTabSession
         return new(done, value, refresh.Value);
     }
 
-    /// <summary>The most lines of git's message a failure toast shows (the Mac's card shows its first 6, ToastHost.swift
-    /// 227 at 52c12c9); the rest are counted on one more line.</summary>
+    /// <summary>The most lines of a warning toast's detail (the Mac's card shows the first 6 of a message); the rest are
+    /// counted on one more line. A failure's message is capped by the card (ToastHost), whole behind its Copy.</summary>
     private const int FailureLines = 6;
 
     /// <summary>The most text elements of one of those lines.</summary>
@@ -333,17 +372,28 @@ internal sealed partial class RepoTabSession
     /// <summary>The most text elements of a host, remote group or config key named in a hint.</summary>
     private const int HintNameLength = 100;
 
-    /// <summary>A failed operation's toast text: its hint, when the failure is a known case
-    /// (<see cref="RepoOperation.Hint"/>, else <see cref="FailureHint"/>), on the first line (at most
-    /// <see cref="FailureHintLength"/> text elements), then the message (git's stderr as it wrote it, or Histq's words)
-    /// at most <see cref="FailureLines"/> lines of <see cref="FailureLineLength"/> text elements, each sanitized.</summary>
-    private static string FailureDetail(RepoOperation operation, Exception error)
+    /// <summary>A failed operation's toast (OperationToast.failure, ToastHost.swift 96-114 at 888c259): titled
+    /// "&lt;title&gt; failed", or "&lt;title&gt; stopped on conflicts" for a stop on conflicts; its hint, when the
+    /// failure is a known case (<see cref="RepoOperation.Hint"/>, else <see cref="FailureHint"/>; at most
+    /// <see cref="FailureHintLength"/> text elements, sanitized), as its detail; the whole message (git's stderr as it
+    /// wrote it, redacted, or Histq's words, <see cref="WriteText"/>) for the card's first lines and its Copy
+    /// button.</summary>
+    private static WriteProblem Failure(RepoOperation operation, Exception error)
     {
-        string message = CappedLines(WriteText(error), FailureLines, FailureLineLength);
-        return (operation.Hint?.Invoke(error) ?? FailureHint(error)) is { } hint
-            ? DisplayText.Sanitize(hint, FailureHintLength) + "\n" + message
-            : message;
+        string title = error is GitError { Kind: GitErrorKind.Conflict }
+            ? operation.Title + " stopped on conflicts"
+            : operation.Title + " failed";
+        string? hint = (operation.Hint?.Invoke(error) ?? FailureHint(error)) is { } text
+            ? DisplayText.Sanitize(text, FailureHintLength)
+            : null;
+        return new WriteProblem(ToastKind.Failure, title, hint, WriteText(error));
     }
+
+    /// <summary>A warning's toast (OperationToast.warning): <paramref name="title"/> as is, and
+    /// <paramref name="detail"/> at most <see cref="FailureLines"/> lines of <see cref="FailureLineLength"/> text
+    /// elements, each sanitized.</summary>
+    private static WriteProblem Warning(string title, string detail) =>
+        new(ToastKind.Warning, title, CappedLines(detail, FailureLines, FailureLineLength));
 
     /// <summary>
     /// The Mac's hint for a failure of a known kind (FailureHints.hint, RepoActionBar.swift 382-413 at 52c12c9 and
@@ -376,9 +426,19 @@ internal sealed partial class RepoTabSession
         _ => null,
     };
 
+    /// <summary>A push's own hint (<see cref="RepoOperation.Hint"/>; FailureHints.hint, RepoActionBar.swift 398-400 at
+    /// 888c259): a push the remote refused as not a fast-forward (its branch has commits this one lacks, or a lease that
+    /// no longer holds). Null otherwise: <see cref="FailureHint"/> then maps the rest (sign-in, host key, timeout).
+    /// A pull has no hint of its own on the Mac: its diverged branch, conflicts, sign-in, host key and timeout are
+    /// <see cref="FailureHint"/>'s.</summary>
+    internal static string? PushFailureHint(Exception error) =>
+        error is GitError { Kind: GitErrorKind.NonFastForward }
+            ? "The remote has commits this branch does not have. Pull first, then push again."
+            : null;
+
 #if HISTQ_QA
     /// <summary>The hint line a failed operation's toast shows for <paramref name="error"/>: <see cref="FailureHint"/>
-    /// sanitized and capped as <see cref="FailureDetail"/> does; null when it has none. For the QA op-run, whose fetch
+    /// sanitized and capped as <see cref="Failure"/> does; null when it has none. For the QA op-run, whose fetch
     /// steps do not go through the operation runner.</summary>
     internal static string? QaFailureHint(Exception error) =>
         FailureHint(error) is { } hint ? DisplayText.Sanitize(hint, FailureHintLength) : null;
@@ -494,10 +554,13 @@ internal sealed partial class RepoTabSession
     /// with the operations of <paramref name="operation"/> (<see cref="WriteOperationsAsync"/>: refused there when it
     /// needs a missing profile) between the watcher's own-change marks, then (also after a failure) the refresh of the
     /// status and the refs (a load, so a pass always hands out data) through <see cref="Request"/>, held while hidden;
-    /// <paramref name="refresh"/> gets the serial a pass must take. A cancelled session runs nothing.
+    /// <paramref name="refresh"/> gets the serial a pass must take. A write that <see cref="RepoOperation.MovesSubmodules"/>
+    /// first reads HEAD's gitlinks into <paramref name="submodules"/> (null: no auto-update after it). A cancelled
+    /// session runs nothing.
     /// </summary>
     private Task<T> RunWriteAsync<T>(
-        RepoOperation operation, Func<GitOperations, CancellationToken, Task<T>> write, StrongBox<int> refresh) =>
+        RepoOperation operation, Func<GitOperations, CancellationToken, Task<T>> write, StrongBox<int> refresh,
+        StrongBox<IReadOnlyDictionary<string, string>?> submodules) =>
         Task.Run(async () =>
     {
         _cancel.Token.ThrowIfCancellationRequested();
@@ -510,6 +573,8 @@ internal sealed partial class RepoTabSession
         try
         {
             GitOperations ops = await WriteOperationsAsync(operation).ConfigureAwait(false);
+            if (operation.MovesSubmodules)
+                submodules.Value = await RecordedSubmodulesAsync(ops.Runner, ops.Cwd, _cancel.Token).ConfigureAwait(false);
             return await write(ops, _cancel.Token).ConfigureAwait(false);
         }
         finally
@@ -721,6 +786,19 @@ internal sealed partial class RepoTabSession
                 new RepoOperation($"Apply {file.Name} from stash") { ShowsSuccess = true },
                 (ops, ct) => ops.StashRestoreFileAsync(hash, file.Path, file.Kind == FileChangeKind.Untracked, ct));
 
+    /// <summary>A commit's file's Checkout File from This Commit and a file history entry's Checkout This Version
+    /// (ported from RepoSession.swift checkoutVersion at 888c259), once confirmed as the caller decides:
+    /// <paramref name="path"/> as <paramref name="revision"/> has it written to the index and the working tree
+    /// (<see cref="GitOperations.CheckoutFilesAsync"/>), titled "Checkout &lt;name&gt; from &lt;short&gt;". Not journaled.
+    /// False when it failed. UI thread; returns there.</summary>
+    internal Task<bool> CheckoutVersionAsync(string path, string revision) =>
+        RunAsync(
+            new RepoOperation($"Checkout {path[(path.LastIndexOf('/') + 1)..]} from {ShortHash(revision)}")
+            {
+                ShowsSuccess = true,
+            },
+            (ops, ct) => ops.CheckoutFilesAsync([path], revision, ct));
+
     // Checkout, branches, tags, reset (the writes of RepoMenus and OperationDialogView.finish at 52c12c9, titled as
     // there). Each takes what to do as it is: the checkout flow (RefMenus.cs: CheckoutFlow) asks first, a QA probe
     // passes its own answers. Names are raw (the toasts sanitize the titles); the Core checks them.
@@ -778,6 +856,7 @@ internal sealed partial class RepoTabSession
                     ChangesStashes = mode == GitOperations.AutostashMode.Stash,
                     // A title: a merge that checks its branch out first, which commits.
                     NeedsProfile = title is not null,
+                    MovesSubmodules = true,
                 },
                 async (ops, ct) =>
                 {
@@ -848,7 +927,13 @@ internal sealed partial class RepoTabSession
     /// <paramref name="sourceName"/>: <c>origin/x</c>); the checked-out branch moves its files too. Titled "Fast-forward
     /// &lt;branch&gt; to &lt;sourceName&gt;"; not journaled. UI thread; returns there.</summary>
     internal Task<bool> FastForwardAsync(string branch, string source, string sourceName) =>
-        RunAsync(new RepoOperation($"Fast-forward {branch} to {sourceName}") { ShowsSuccess = true },
+        RunAsync(
+            new RepoOperation($"Fast-forward {branch} to {sourceName}")
+            {
+                ShowsSuccess = true,
+                // Only the checked-out branch moves its files.
+                MovesSubmodules = ShownRefs?.Head is Head.Branch head && string.Equals(head.Name, branch, StringComparison.Ordinal),
+            },
             (ops, ct) => ops.FastForwardAsync(branch, source, ct));
 
     // Merge, rebase onto, cherry-pick and revert (RepoSession.Write merge, rebase, cherryPick and revert, run at
@@ -874,7 +959,7 @@ internal sealed partial class RepoTabSession
         string title = $"Merge {name} into {into}";
         if (checkoutFirst is not { } checkoutMode)
         {
-            return RunAsync(new RepoOperation(title) { ShowsSuccess = true, NeedsProfile = true },
+            return RunAsync(new RepoOperation(title) { ShowsSuccess = true, NeedsProfile = true, MovesSubmodules = true },
                 (ops, ct) => ops.MergeAsync(revision, mode, ct));
         }
 
@@ -906,14 +991,18 @@ internal sealed partial class RepoTabSession
             && string.Equals(head.Name, into, StringComparison.Ordinal))
         {
             // Checked again in the write lane: a write queued ahead (an undo, a reset) can still move HEAD.
-            return RunAsync(new RepoOperation($"Merge {name} into {into}") { ShowsSuccess = true, NeedsProfile = true },
+            return RunAsync(
+                new RepoOperation($"Merge {name} into {into}")
+                {
+                    ShowsSuccess = true, NeedsProfile = true, MovesSubmodules = true,
+                },
                 (ops, ct) => ops.MergeAsync(revision, mode, "refs/heads/" + into, ct));
         }
 
         if (!_disposed)
         {
-            WriteFailed?.Invoke(
-                $"Merge {name} into {into}", new GitOperationError(GitOperationErrorKind.HeadMoved).Message);
+            WriteFailed?.Invoke(new WriteProblem(ToastKind.Failure, $"Merge {name} into {into} failed", null,
+                new GitOperationError(GitOperationErrorKind.HeadMoved).Message));
         }
 
         return Task.FromResult(false);
@@ -932,6 +1021,7 @@ internal sealed partial class RepoTabSession
             new RepoOperation(title)
             {
                 ShowsSuccess = true, ChangesStashes = autostash, AutostashIsDone = autostash, NeedsProfile = true,
+                MovesSubmodules = true,
             },
             (ops, ct) => ops.RebaseAsync(upstream, autostash, ct));
 
@@ -939,14 +1029,19 @@ internal sealed partial class RepoTabSession
     /// <paramref name="mainline"/> (1-based; null for a commit with one parent). Titled "Cherry-pick &lt;short
     /// hash&gt;". UI thread; returns there.</summary>
     internal Task<bool> CherryPickAsync(string commit, int? mainline) =>
-        RunAsync(new RepoOperation("Cherry-pick " + ShortHash(commit)) { ShowsSuccess = true, NeedsProfile = true },
+        RunAsync(
+            new RepoOperation("Cherry-pick " + ShortHash(commit))
+            {
+                ShowsSuccess = true, NeedsProfile = true, MovesSubmodules = true,
+            },
             (ops, ct) => ops.CherryPickAsync([commit], mainline, ct));
 
     /// <summary>Reverts <paramref name="commit"/> on the checked-out branch; a merge keeps its parent
     /// <paramref name="mainline"/>'s side (1-based; null for a commit with one parent). Titled "Revert &lt;short
     /// hash&gt;". UI thread; returns there.</summary>
     internal Task<bool> RevertAsync(string commit, int? mainline) =>
-        RunAsync(new RepoOperation("Revert " + ShortHash(commit)) { ShowsSuccess = true, NeedsProfile = true },
+        RunAsync(
+            new RepoOperation("Revert " + ShortHash(commit)) { ShowsSuccess = true, NeedsProfile = true, MovesSubmodules = true },
             (ops, ct) => ops.RevertAsync(commit, mainline, ct));
 
     private static string ShortHash(string hash) => hash[..Math.Min(7, hash.Length)];
@@ -1027,13 +1122,154 @@ internal sealed partial class RepoTabSession
             new RepoOperation($"Reset {branch ?? "HEAD"} to {label} ({mode.ToString().ToLowerInvariant()})")
             {
                 ShowsSuccess = true,
+                MovesSubmodules = mode == GitOperations.ResetMode.Hard,
             },
             (ops, ct) => ops.ResetAsync(revision, mode, branch is null ? "HEAD" : "refs/heads/" + branch, ct));
 
+    // Apply Patch (ported from RepoSession.swift at 888c259: the writes applyPatchToWorkingTree and applyPatchCommits
+    // 6369-6370, their toasts 6595-6610 and 6626-6627, needsProfile 853, movesSubmodules 6676; the reasons of
+    // ApplyPatchModal.swift 121-149 and GraphMenus.swift 1146 at 888c259). The Apply Patch dialog
+    // (Shell/Dialogs/ApplyPatchDialog.cs) asks them; a series that stops on conflicts is its failure toast ("… stopped on
+    // conflicts", the Mac's OperationToast.failure) and the operation banner takes over once its refresh is handed out.
+    // Windows: the conflicted file is not selected after a conflicting apply (the conflict editor comes with M7).
+
+    /// <summary>The title of an apply to the working tree (the Mac's run title).</summary>
+    internal const string ApplyPatchTitle = "Apply Patch";
+
+    /// <summary>Why the Repository menu's Apply Patch… and Apply Patch from Clipboard are off (GraphMenus.swift 1146 at
+    /// 888c259): an operation in progress; null when they are on. UI thread.</summary>
+    internal string? ApplyPatchMenuReason =>
+        OperationState is { IsOperationInProgress: true } ? new UndoError(UndoErrorKind.OperationInProgress).Message : null;
+
+    /// <summary>Why a patch cannot be applied now (ApplyPatchModal.sharedReason and commitsReason at 888c259): an
+    /// operation in progress, conflicted files, and for <paramref name="asCommits"/> staged changes; null when it can.
+    /// From the status and the operation state handed out. UI thread.</summary>
+    internal string? ApplyPatchReason(bool asCommits)
+    {
+        if (ApplyPatchMenuReason is { } reason)
+            return reason;
+        if (ShownStatus is { Conflicted.Count: > 0 } || OperationState is { ConflictedPaths.Count: > 0 })
+            return "Resolve the conflicted files first.";
+        if (asCommits && ShownStatus is { Staged.Count: > 0 })
+            return "Commit or unstage the staged changes first.";
+        return null;
+    }
+
+    /// <summary>
+    /// Apply to Working Tree (applyPatchToWorkingTree): <paramref name="patch"/> (as <see cref="PatchFile.Validate"/>
+    /// returned it) applied to the working tree, not journaled, titled <see cref="ApplyPatchTitle"/>; its success toast
+    /// says how ("Applied to the working tree (unstaged). …", "Applied with a 3-way merge; the changes are staged."),
+    /// a 3-way apply that left conflicts is a warning ("Applied with conflicts"). True when it went through. UI thread;
+    /// returns there.
+    /// </summary>
+    internal async Task<bool> ApplyPatchToWorkingTreeAsync(byte[] patch)
+    {
+        OperationResult<GitOperations.PatchApplyOutcome> result = await RunAsync(
+            new RepoOperation(ApplyPatchTitle),
+            (ops, ct) => ops.ApplyPatchToWorkingTreeAsync(patch, ct),
+            outcome => outcome == GitOperations.PatchApplyOutcome.Conflicts ? "Applied with conflicts" : null);
+        if (result.Done && !_disposed && result.Value != GitOperations.PatchApplyOutcome.Conflicts)
+        {
+            OperationSucceeded?.Invoke(ApplyPatchTitle, result.Value == GitOperations.PatchApplyOutcome.Merged
+                ? "Applied with a 3-way merge; the changes are staged."
+                : "Applied to the working tree (unstaged). Discard the changes to take it back.");
+        }
+
+        return result.Done;
+    }
+
+    /// <summary>
+    /// Apply as Commits (applyPatchCommits): the mail series <paramref name="patch"/> of <paramref name="count"/>
+    /// patches applied as commits with <c>git am</c>, journaled (Undo and Redo step the whole series), titled as its
+    /// journal entry ("Apply patch", "Apply 3 patches"); its success toast says "Applied 3 commits.". A stop on
+    /// conflicts leaves the am in progress for the operation banner. It makes commits (the tab's profile) and may move
+    /// the submodules' gitlinks. True when it went through. UI thread; returns there.
+    /// </summary>
+    internal async Task<bool> ApplyPatchCommitsAsync(byte[] patch, int count)
+    {
+        string title = ApplyCommitsTitle(count);
+        bool done = await RunAsync(
+            new RepoOperation(title) { NeedsProfile = true, MovesSubmodules = true },
+            (ops, ct) => ops.ApplyMailboxAsync(patch, count, ct));
+        if (done && !_disposed)
+            OperationSucceeded?.Invoke(title, count == 1 ? "Applied 1 commit." : $"Applied {count} commits.");
+        return done;
+    }
+
+    /// <summary>"Apply patch", "Apply 3 patches": the title of Apply as Commits, as Core titles its journal
+    /// entry.</summary>
+    internal static string ApplyCommitsTitle(int count) => count == 1 ? "Apply patch" : $"Apply {count} patches";
+
+    /// <summary>Where a stopped <c>git am</c> is: the patch it stopped at (<paramref name="Next"/>) of
+    /// <paramref name="Last"/> (amLabel, RepoState.swift 111-120 at 888c259, without the patch's subject).</summary>
+    internal readonly record struct AmProgress(int Next, int Last);
+
+    /// <summary>The most bytes read of <c>rebase-apply/next</c> or <c>last</c>: a number.</summary>
+    private const int AmCounterBytes = 32;
+
+    /// <summary>
+    /// The <c>rebase-apply/next</c> and <c>last</c> counters of a stopped <c>git am</c> in the tab's git dir, read off
+    /// the UI thread (a few bytes each, digits only); null when they cannot be read (no am, a folder or file that is a
+    /// link, anything that is not a number from 1 to <c>last</c>) or the tab closed. Never throws. UI thread; returns
+    /// there.
+    /// </summary>
+    internal async Task<AmProgress?> ReadAmProgressAsync()
+    {
+        if (_disposed || _runner is null)
+            return null;
+        CancellationToken token = _cancel.Token;
+        try
+        {
+            return await Task.Run(async () =>
+            {
+                Dictionary<string, string> env = await ReadEnvironmentAsync(_path, token).ConfigureAwait(false);
+                if (await DirectoriesAsync(env, token).ConfigureAwait(false) is not { } directories)
+                    return (AmProgress?)null;
+                string folder = Path.Combine(directories.GitDir, "rebase-apply");
+                int? next = ReadAmCounter(folder, "next");
+                int? last = ReadAmCounter(folder, "last");
+                return next is { } n && last is { } l && n >= 1 && n <= l ? new AmProgress(n, l) : null;
+            }, token);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            Debug.WriteLine($"RepoTabSession: the am progress not read: {error.GetType().Name}");
+            return null;
+        }
+    }
+
+    /// <summary>The number in <paramref name="folder"/>'s file <paramref name="name"/> (its first line, digits only);
+    /// null when the folder or the file is a link (never followed), missing, or holds anything else. Off the UI
+    /// thread.</summary>
+    private static int? ReadAmCounter(string folder, string name)
+    {
+        string path = Path.Combine(folder, name);
+        try
+        {
+            if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0
+                || (File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+            {
+                return null;
+            }
+
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var buffer = new byte[AmCounterBytes];
+            int read = stream.Read(buffer, 0, buffer.Length);
+            string text = System.Text.Encoding.ASCII.GetString(buffer, 0, read).Split('\n')[0].Trim();
+            return text.Length is > 0 and <= 9 && text.All(char.IsAsciiDigit)
+                ? int.Parse(text, System.Globalization.CultureInfo.InvariantCulture)
+                : null;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     // The operation in progress (a stopped merge, rebase, cherry-pick, revert or git am) and the banner's Continue,
-    // Abort and Skip (RepoSession.swift 5240-5300 at 52c12c9: title(of:), isOperationStepRunning, canContinueOperation,
-    // continueOperation, abortOperation, skipOperation). The confirmations are the banner's (OperationBanner.cs); a QA
-    // probe passes its own answers.
+    // Abort and Skip (RepoSession.swift 5469-5540 at 888c259: OperationStep, title(of:), isOperationStepRunning,
+    // canContinueOperation, continueOperation, abortOperation, skipOperation). The confirmations are the banner's
+    // (OperationBanner.cs); a QA probe passes its own answers.
 
     /// <summary>A step of the operation banner.</summary>
     internal enum OperationStep
@@ -1087,8 +1323,8 @@ internal sealed partial class RepoTabSession
     /// <summary>The banner's Continue (no confirmation): commits the resolution of a merge, cherry-pick or revert, or
     /// goes on with the next commit of a rebase, which may stop on new conflicts; journaled. Runs only while
     /// <see cref="CanContinueOperation"/> and the operation in progress is still <paramref name="operation"/> (the one
-    /// the banner showed). A git am is refused by the Core (its failure toast). True when it went through. UI thread;
-    /// returns there.</summary>
+    /// the banner showed). The Core refuses a git am begun with apply options (its failure toast). True when it went
+    /// through. UI thread; returns there.</summary>
     internal Task<bool> ContinueOperationAsync(RepoState.Operation operation) =>
         CanContinueOperation
             ? RunOperationStepAsync(OperationStep.Continue, operation, (ops, ct) => ops.ContinueOperationAsync(operation, ct))
@@ -1101,10 +1337,11 @@ internal sealed partial class RepoTabSession
     internal Task<bool> AbortOperationAsync(RepoState.Operation operation) =>
         RunOperationStepAsync(OperationStep.Abort, operation, (ops, ct) => ops.AbortOperationAsync(operation, ct));
 
-    /// <summary>The banner's Skip in a rebase, once confirmed: the commit being replayed is left out of the branch;
-    /// journaled. Nothing for another operation. True when it went through. UI thread; returns there.</summary>
+    /// <summary>The banner's Skip in a rebase or a git am, once confirmed: the commit being replayed, or the patch
+    /// being applied, is left out of the branch; journaled. Nothing for another operation. True when it went through.
+    /// UI thread; returns there.</summary>
     internal Task<bool> SkipOperationAsync(RepoState.Operation operation) =>
-        operation == RepoState.Operation.Rebase
+        operation is RepoState.Operation.Rebase or RepoState.Operation.Am
             ? RunOperationStepAsync(OperationStep.Skip, operation, (ops, ct) => ops.SkipOperationAsync(operation, ct))
             : Task.FromResult(false);
 
@@ -1138,6 +1375,7 @@ internal sealed partial class RepoTabSession
                     AutostashIsDone = step != OperationStep.Abort,
                     // Continue and Skip commit; Abort only goes back.
                     NeedsProfile = step != OperationStep.Abort,
+                    MovesSubmodules = step != OperationStep.Abort,
                 },
                 async (ops, ct) =>
                 {
@@ -1245,6 +1483,46 @@ internal sealed partial class RepoTabSession
         catch (Exception error)
         {
             CrashLog.Recovered("RepoTabSession.HistoryChanged", error);
+        }
+    }
+
+    /// <summary>An operation in <see cref="RunningTitle"/>: its title (one object per operation).</summary>
+    private sealed class RunningOperation(string title)
+    {
+        public string Title { get; } = title;
+    }
+
+    /// <summary>Puts <paramref name="title"/> in <see cref="RunningTitle"/> now, the newest, then
+    /// <see cref="RunningChanged"/>; <see cref="EndRunning"/> takes it out. UI thread.</summary>
+    private RunningOperation BeginRunning(string title)
+    {
+        var operation = new RunningOperation(title);
+        _running.Add(operation);
+        RaiseRunningChanged();
+        return operation;
+    }
+
+    /// <summary>Takes <paramref name="operation"/> out of <see cref="RunningTitle"/> (also for a closed tab), then
+    /// <see cref="RunningChanged"/>. UI thread.</summary>
+    private void EndRunning(RunningOperation operation)
+    {
+        _running.Remove(operation);
+        RaiseRunningChanged();
+    }
+
+    /// <summary>Tells <see cref="RunningChanged"/> unless the tab closed; a handler's failure is logged, never thrown
+    /// into a write's start or end.</summary>
+    private void RaiseRunningChanged()
+    {
+        if (_disposed)
+            return;
+        try
+        {
+            RunningChanged?.Invoke();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("RepoTabSession.RunningChanged", error);
         }
     }
 }

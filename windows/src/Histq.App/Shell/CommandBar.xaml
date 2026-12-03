@@ -3,12 +3,14 @@
     The command bar at the top of the page sheet (design header-and-tab-row.md §1.3), client area: nothing here drags
     the window. Leading: the repo dropdown, the branch dropdown and the profile chip (repo tabs only), then the workspace
     dropdown (workspace windows only). The other trailing capsules come with the milestone that implements each action
-    (absent until then). Trailing: History (Undo, Redo), Stash and Pop, Row Height (the graphs' row density).
+    (absent until then). Trailing: History (Undo, Redo), Sync (Pull ▾, Push ▾, Fetch), Stash and Pop, Row Height (the
+    graphs' row density).
 -->
 <UserControl
     x:Class="Histq.App.Shell.CommandBar"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:shell="using:Histq.App.Shell"
     Height="{StaticResource CommandBarHeight}">
     <UserControl.Resources>
         <!-- Capsules: fill white 0.06, hover 0.10, pressed 0.20, no border (design §1.3). -->
@@ -32,6 +34,7 @@
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
@@ -202,10 +205,85 @@
             </Border>
         </StackPanel>
 
+        <!-- Sync (HeaderToolbar.swift's syncGroup at 888c259): Pull ▾, Push ▾ and Fetch in one capsule, a Group named
+             "Sync" in UI Automation. Pull and Push are split: the button runs the default (Pull in the preferred mode,
+             Push of the current branch), the arrow beside it opens its menu (filled when it opens). Each tooltip sits on
+             a hit-testable wrapper, so a greyed button still says why. Enabled state and tooltips in code. -->
+        <shell:CommandCapsule
+            Grid.Column="6"
+            VerticalAlignment="Center"
+            AutomationProperties.Name="Sync"
+            Orientation="Horizontal">
+            <Border x:Name="PullTip" Background="Transparent">
+                <Button
+                    x:Name="PullButton"
+                    Width="32"
+                    Height="{StaticResource CommandButtonHeight}"
+                    Padding="0"
+                    AutomationProperties.Name="Pull"
+                    CornerRadius="14,0,0,14"
+                    IsEnabled="False">
+                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE74B;" />
+                </Button>
+            </Border>
+            <Button
+                x:Name="PullOptionsButton"
+                Width="20"
+                Height="{StaticResource CommandButtonHeight}"
+                Padding="0"
+                AutomationProperties.Name="Pull options"
+                CornerRadius="0"
+                IsEnabled="False"
+                ToolTipService.ToolTip="Pull options">
+                <FontIcon FontSize="10" Glyph="&#xE70D;" />
+                <Button.Flyout>
+                    <MenuFlyout x:Name="PullMenu" Placement="BottomEdgeAlignedLeft" />
+                </Button.Flyout>
+            </Button>
+            <Border x:Name="PushTip" Background="Transparent">
+                <Button
+                    x:Name="PushButton"
+                    Width="32"
+                    Height="{StaticResource CommandButtonHeight}"
+                    Padding="0"
+                    AutomationProperties.Name="Push"
+                    CornerRadius="0"
+                    IsEnabled="False">
+                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE74A;" />
+                </Button>
+            </Border>
+            <Button
+                x:Name="PushOptionsButton"
+                Width="20"
+                Height="{StaticResource CommandButtonHeight}"
+                Padding="0"
+                AutomationProperties.Name="Push options"
+                CornerRadius="0"
+                IsEnabled="False"
+                ToolTipService.ToolTip="Push options">
+                <FontIcon FontSize="10" Glyph="&#xE70D;" />
+                <Button.Flyout>
+                    <MenuFlyout x:Name="PushMenu" Placement="BottomEdgeAlignedLeft" />
+                </Button.Flyout>
+            </Button>
+            <Border x:Name="FetchTip" Background="Transparent">
+                <Button
+                    x:Name="FetchButton"
+                    Width="32"
+                    Height="{StaticResource CommandButtonHeight}"
+                    Padding="0"
+                    AutomationProperties.Name="Fetch"
+                    CornerRadius="0,14,14,0"
+                    IsEnabled="False">
+                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE895;" />
+                </Button>
+            </Border>
+        </shell:CommandCapsule>
+
         <!-- Stash and Pop (HeaderToolbar.swift's branchGroup; its Create Branch button is not ported yet): Stash every
              change, Pop the newest stash. One capsule, as History. -->
         <StackPanel
-            Grid.Column="6"
+            Grid.Column="7"
             VerticalAlignment="Center"
             Orientation="Horizontal">
             <Border x:Name="StashTip" Background="Transparent">
@@ -238,7 +316,7 @@
              capsule at the trailing end. Its menu is filled when it opens. -->
         <DropDownButton
             x:Name="RowHeightButton"
-            Grid.Column="7"
+            Grid.Column="8"
             Height="{StaticResource CommandButtonHeight}"
             Padding="10,0,8,0"
             VerticalAlignment="Center"

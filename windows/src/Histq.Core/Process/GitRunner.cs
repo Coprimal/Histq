@@ -11,15 +11,17 @@ using System.Threading.Channels;
 namespace Histq.Core;
 
 /// <summary>The outcome of a git command that exited with an allowed code.</summary>
-public sealed class GitResult(int exitCode, byte[] stdout, string stderrTail)
+/// <param name="stderrCut">The tail is the end of a longer stderr: its first line may be a cut URL
+/// (<see cref="DisplayText.RedactUrlCredentials"/>).</param>
+public sealed class GitResult(int exitCode, byte[] stdout, string stderrTail, bool stderrCut = false)
 {
     public int ExitCode { get; } = exitCode;
 
     /// <summary>Everything the command wrote to stdout.</summary>
     public byte[] Stdout { get; } = stdout;
 
-    /// <summary>The last 8 KB of stderr.</summary>
-    public string StderrTail { get; } = stderrTail;
+    /// <summary>The last 8 KB of stderr, with every URL's userinfo removed (and its first line dropped when cut).</summary>
+    public string StderrTail { get; } = DisplayText.RedactUrlCredentials(stderrTail, stderrCut);
 
     /// <summary><see cref="Stdout"/> decoded as UTF-8 (invalid bytes replaced).</summary>
     public string Text => Encoding.UTF8.GetString(Stdout);
@@ -47,8 +49,9 @@ public enum GitErrorKind
 
 /// <summary>
 /// Why a git command failed. Every kind but <see cref="GitErrorKind.Timeout"/>, <see cref="GitErrorKind.LaunchFailed"/>
-/// and <see cref="GitErrorKind.AutostashKept"/> carries the exit code and the last 8 KB of stderr. Equal when the kind,
-/// exit code and stderr tail are equal.
+/// and <see cref="GitErrorKind.AutostashKept"/> carries the exit code and the last 8 KB of stderr. Every text it carries
+/// passes through <see cref="DisplayText.RedactUrlCredentials"/> once, here, so no reader ever sees a URL's userinfo.
+/// Equal when the kind, exit code and stderr tail are equal.
 /// </summary>
 public sealed class GitError : Exception, IEquatable<GitError>
 {
@@ -94,19 +97,24 @@ public sealed class GitError : Exception, IEquatable<GitError>
 
     public static GitError Other(int exit, string stderrTail) => WithExit(GitErrorKind.Other, exit, stderrTail);
 
-    public static GitError LaunchFailed(string message) => new(GitErrorKind.LaunchFailed, null, message, message);
+    public static GitError LaunchFailed(string message)
+    {
+        var shown = DisplayText.RedactUrlCredentials(message);
+        return new(GitErrorKind.LaunchFailed, null, shown, shown);
+    }
 
     public static GitError AutostashKept(string hash) =>
         new(GitErrorKind.AutostashKept, null, hash, $"Changes kept in stash {hash[..Math.Min(7, hash.Length)]}.");
 
-    private static GitError WithExit(GitErrorKind kind, int exit, string stderrTail) =>
-        new(kind, exit, stderrTail, $"git exited with code {exit}.");
+    private static GitError WithExit(GitErrorKind kind, int exit, string stderrTail, bool stderrCut = false) =>
+        new(kind, exit, DisplayText.RedactUrlCredentials(stderrTail, stderrCut), $"git exited with code {exit}.");
 
     /// <summary>
     /// Classifies a failed command from its stderr tail and the end of its stdout (merge, rebase and stash report
-    /// <c>CONFLICT (...)</c> on stdout).
+    /// <c>CONFLICT (...)</c> on stdout). The kind is read from the whole raw tail; the error keeps it redacted, without
+    /// its first line when <paramref name="stderrCut"/> (the tail is the end of a longer stderr).
     /// </summary>
-    internal static GitError Classify(int exit, string stderrTail, string stdoutTail)
+    internal static GitError Classify(int exit, string stderrTail, string stdoutTail, bool stderrCut = false)
     {
         var err = stderrTail.ToLowerInvariant();
         var all = err + "\n" + stdoutTail.ToLowerInvariant();
@@ -115,24 +123,24 @@ public sealed class GitError : Exception, IEquatable<GitError>
 
         if (Has(["host key verification failed", "remote host identification has changed", "no matching host key"], err))
         {
-            return HostKey(exit, stderrTail);
+            return WithExit(GitErrorKind.HostKey, exit, stderrTail, stderrCut);
         }
 
         if (err.Contains("index.lock", StringComparison.Ordinal) && err.Contains("file exists", StringComparison.Ordinal))
         {
-            return IndexLock(exit, stderrTail);
+            return WithExit(GitErrorKind.IndexLock, exit, stderrTail, stderrCut);
         }
 
         if (Has(["non-fast-forward", "[rejected]", "updates were rejected", "not possible to fast-forward",
                 "diverging branches can't be fast-forwarded"], err))
         {
-            return NonFastForward(exit, stderrTail);
+            return WithExit(GitErrorKind.NonFastForward, exit, stderrTail, stderrCut);
         }
 
         if (Has(["conflict (", "automatic merge failed", "could not apply", "unmerged files", "unmerged paths",
                 "needs merge"], all))
         {
-            return Conflict(exit, stderrTail);
+            return WithExit(GitErrorKind.Conflict, exit, stderrTail, stderrCut);
         }
 
         // "unable to get password from user": no helper answered under `credential.interactive=never` (background
@@ -141,10 +149,10 @@ public sealed class GitError : Exception, IEquatable<GitError>
                 "could not read password", "terminal prompts disabled", "invalid username or password",
                 "unable to get password from user"], err))
         {
-            return Auth(exit, stderrTail);
+            return WithExit(GitErrorKind.Auth, exit, stderrTail, stderrCut);
         }
 
-        return Other(exit, stderrTail);
+        return WithExit(GitErrorKind.Other, exit, stderrTail, stderrCut);
     }
 
     public bool Equals(GitError? other) =>
@@ -239,7 +247,7 @@ public sealed class GitRunner
             throw error;
         }
 
-        return new GitResult(outcome.ExitCode, outcome.Stdout, outcome.StderrText);
+        return new GitResult(outcome.ExitCode, outcome.Stdout, outcome.StderrText, outcome.StderrCut);
     }
 
     /// <summary>
@@ -356,6 +364,9 @@ internal sealed class ChildProcess
     {
         public string StderrText => Encoding.UTF8.GetString(StderrTail);
 
+        /// <summary>The stderr tail reached its cap, so it may be the end of a longer stderr whose first line was cut.</summary>
+        public bool StderrCut => StderrTail.Length >= TailBytes;
+
         /// <summary>Collected stdout went over its byte cap: the process was killed and <see cref="Stdout"/> is cut.</summary>
         public bool StdoutOverCap { get; init; }
 
@@ -369,7 +380,7 @@ internal sealed class ChildProcess
 
             return allowed.Contains(ExitCode)
                 ? null
-                : GitError.Classify(ExitCode, StderrText, Encoding.UTF8.GetString(StdoutTail));
+                : GitError.Classify(ExitCode, StderrText, Encoding.UTF8.GetString(StdoutTail), StderrCut);
         }
     }
 

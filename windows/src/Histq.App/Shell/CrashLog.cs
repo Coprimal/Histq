@@ -14,7 +14,8 @@ namespace Histq.App.Shell;
 /// handlers never mark it handled). <see cref="Recovered"/> appends an exception the app gets past but must not hide (a
 /// tab row decoration drawn plainly), once per kind. Each entry is one synchronous append under a short lock wait, so a
 /// dying process still writes it and no thread waits long; a failed write is dropped. Only the exceptions' own text is
-/// written (their stacks name local source and module paths), nothing else about the tabs.
+/// written (their stacks name local source and module paths), nothing else about the tabs, and with every URL's userinfo
+/// removed (<see cref="DisplayText.RedactUrlCredentials"/>: a message can quote git's stderr or a remote's URL).
 /// </summary>
 internal static class CrashLog
 {
@@ -68,13 +69,14 @@ internal static class CrashLog
             if (fatal && s_lastThrown is { } thrown && (error is null || !Chain(error, 0).Any(item => ReferenceEquals(item.Exception, thrown))))
                 text.Append("Last exception thrown before it (first chance):\n").Append(Entry("first chance", thrown, null));
 
+            string shown = DisplayText.RedactUrlCredentials(text.ToString());
             if (!Gate.TryEnter(TimeSpan.FromSeconds(1)))
                 return;
             try
             {
                 string file = Path.Combine(paths.Directory("Logs"), "crash.log");
                 using var stream = new FileStream(file, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-                byte[] bytes = Encoding.UTF8.GetBytes(text.ToString());
+                byte[] bytes = Encoding.UTF8.GetBytes(shown);
                 stream.Write(bytes, 0, bytes.Length);
                 stream.Flush(flushToDisk: true);
             }

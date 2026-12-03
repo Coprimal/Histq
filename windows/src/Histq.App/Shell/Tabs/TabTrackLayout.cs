@@ -62,8 +62,9 @@ internal sealed record TabMetrics(
 /// (whole epx), from what the chips, the worktree heads and the gaps leave of the track; past the minimum the track
 /// scrolls. One <see cref="TabGroupSpans"/> over every tab places them all, by their real indices: the pinned tabs first
 /// (the pinned well, which does not scroll), then the track's chips, heads and tabs (a collapsed group's tabs take no
-/// room), the popped-out archived tab last with no room (it stands beside the archive button). A worktree box outside
-/// the well starts with its head, which is part of its first tab's extent, so the box's span covers it.
+/// room), the archive's tabs last with no room (from <see cref="NormalEnd"/>: the popped-out archived tab, then the
+/// other tabs of its repo; they stand beside the archive button, ported from TabStrip.swift at 888c259). A worktree
+/// box outside the well starts with its head, which is part of its first tab's extent, so the box's span covers it.
 /// </summary>
 internal sealed class TabTrackLayout
 {
@@ -89,6 +90,7 @@ internal sealed class TabTrackLayout
         Overflows = overflows;
         Headed = headed;
         Hidden = hidden;
+        NormalEnd = ArchiveStart(tabs);
     }
 
     public IReadOnlyList<WindowTabs.Tab> Tabs { get; }
@@ -127,8 +129,12 @@ internal sealed class TabTrackLayout
     /// <summary>The tabs of collapsed groups: no element shows them.</summary>
     public IReadOnlySet<int> Hidden { get; }
 
-    /// <summary>The popped-out archived tab's index (always the last tab), or null.</summary>
-    public int? Popped => Tabs.Count > 0 && Tabs[^1].Archived ? Tabs.Count - 1 : null;
+    /// <summary>The first of the archive's tabs (the popped-out archived tab, <see cref="WindowTabs.NormalEnd"/>), else
+    /// the tab count: the archive's tabs stand beside the archive button, not in the track.</summary>
+    public int NormalEnd { get; }
+
+    /// <summary>The tab at <paramref name="index"/> is one of the archive's tabs.</summary>
+    public bool InArchive(int index) => index >= NormalEnd;
 
     /// <summary>
     /// Lays out <paramref name="model"/>'s tabs for a track <paramref name="available"/> epx wide (may be 0 or less in a
@@ -151,10 +157,11 @@ internal sealed class TabTrackLayout
                 hidden.Add(index);
         }
 
+        int normalEnd = ArchiveStart(tabs);
         var headed = boxes.Where(box => !tabs[box.First].Pinned && !hidden.Contains(box.First))
             .Select(box => box.First).ToHashSet();
         int shown = Enumerable.Range(0, tabs.Count)
-            .Count(index => !tabs[index].Pinned && !tabs[index].Archived && !hidden.Contains(index));
+            .Count(index => !tabs[index].Pinned && index < normalEnd && !hidden.Contains(index));
         double chips = groups.Sum(chipWidth);
         int items = shown + groups.Count;
         double gaps = metrics.Gap * Math.Max(items - 1, 0) + 2 * metrics.Flare;
@@ -163,7 +170,7 @@ internal sealed class TabTrackLayout
             Math.Floor((available - gaps - chips - heads) / Math.Max(shown, 1)), metrics.MinWidth, metrics.MaxWidth);
 
         double Extent(int index) =>
-            tabs[index].Archived ? 0
+            index >= normalEnd ? 0
             : tabs[index].Pinned ? metrics.PinnedWidth
             : tabWidth + (headed.Contains(index) ? metrics.HeadWidth : 0);
 
@@ -177,6 +184,16 @@ internal sealed class TabTrackLayout
             items > 0 && rowWidth > available, headed, hidden);
     }
 
+    /// <summary>The first archived tab's index in <paramref name="tabs"/> (<see cref="WindowTabs.NormalEnd"/> of the
+    /// snapshot), else the tab count.</summary>
+    private static int ArchiveStart(IReadOnlyList<WindowTabs.Tab> tabs)
+    {
+        int index = 0;
+        while (index < tabs.Count && !tabs[index].Archived)
+            index++;
+        return index;
+    }
+
     /// <summary>This layout with its tabs and headers at <paramref name="positions"/> (a drag's target,
     /// <see cref="TabGroupSpans.PositionsFor"/> over the same spans): the boxes, group extents and elements follow.</summary>
     public TabTrackLayout WithPositions(TabGroupSpans.Positions positions) => new(
@@ -186,9 +203,10 @@ internal sealed class TabTrackLayout
     /// <summary>A spans-space position from a track content position (<see cref="ContentX"/>'s inverse).</summary>
     public double SpansX(double contentX) => contentX - _metrics.Flare + Origin;
 
-    /// <summary>The tab at <paramref name="index"/> sits in the track (not pinned, not popped out, not collapsed).</summary>
+    /// <summary>The tab at <paramref name="index"/> sits in the track (not pinned, not in the archive, not collapsed).
+    /// </summary>
     public bool InTrack(int index) =>
-        index >= 0 && index < Tabs.Count && !Tabs[index].Pinned && !Tabs[index].Archived && !Hidden.Contains(index);
+        index >= 0 && index < NormalEnd && !Tabs[index].Pinned && !Hidden.Contains(index);
 
     /// <summary>A spans-space position along the track's content (which starts with a flare's room).</summary>
     public double ContentX(double position) => position - Origin + _metrics.Flare;
@@ -205,7 +223,7 @@ internal sealed class TabTrackLayout
 
     /// <summary>The tab element's width at <paramref name="index"/>.</summary>
     public double TabElementWidth(int index) =>
-        Tabs[index].Archived ? _metrics.ArchivedWidth
+        InArchive(index) ? _metrics.ArchivedWidth
         : Tabs[index].Pinned ? _metrics.PinnedWidth
         : TabWidth;
 

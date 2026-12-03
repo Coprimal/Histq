@@ -6,6 +6,15 @@
 // `C:foo`), UNC and device paths, NTFS alternate data streams (any colon), the reserved device names, a trailing dot or
 // space (Windows drops them, so `.git.` is `.git`) and the 8.3 short name `GIT~1`. Folders and the leaf are checked
 // without following links: a symlink or a junction (any reparse point that names another place) is refused.
+// FirstLinkIn (a folder git deletes as a whole, such as a worktree to remove) is a Windows addition, ported for the
+// worktree remove of GitOperations.swift at 888c259 (removeWorktree 1129-1150), which has no such guard. Where a forced
+// write replaces an entry (IsBelowLink's leaf, and FirstLinkIn with allowTrueSymlinks), a true Windows symlink
+// (IO_REPARSE_TAG_SYMLINK, IsWindowsSymlink) is fine: Git for Windows reports it as a symlink and removes the link
+// itself; a junction, a mount point or any other reparse point is walked as a plain folder, so it is refused. A folder
+// git deletes as a whole (a worktree to remove) stays strict: any link below it is refused, a true symlink too.
+using System.Runtime.InteropServices;
+using System.Security;
+
 namespace Histq.Core;
 
 public static class RepoPath
@@ -151,9 +160,13 @@ public static class RepoPath
     /// drive-relative path; a colon on Windows). <c>.</c> components are skipped. The folders are walked from
     /// <paramref name="cwd"/> down; the walk stops at the first missing folder or file (git then finds no such path).
     /// <paramref name="folders"/> caches what each folder is across many paths. The session checks the files of a hunk
-    /// or line apply with it too.
+    /// or line apply with it too. <paramref name="leaf"/>: the leaf counts too when it is a folder link or an entry
+    /// that cannot be read (<see cref="IsFolderLinkOrOther"/>), for a write that replaces whatever is at the path (a
+    /// forced checkout of a file removes a folder there, and Git for Windows walks a junction as a plain folder); a
+    /// file link, and on Windows a true symlink (<see cref="IsWindowsSymlink"/>), is fine (git removes the link itself).
     /// </summary>
-    public static bool IsBelowLink(string cwd, string relative, Dictionary<string, EntryKind>? folders = null)
+    public static bool IsBelowLink(
+        string cwd, string relative, Dictionary<string, EntryKind>? folders = null, bool leaf = false)
     {
         if (relative.Length == 0 || Path.IsPathRooted(relative)
             || (OperatingSystem.IsWindows() && relative.Contains(':', StringComparison.Ordinal)))
@@ -201,7 +214,194 @@ public static class RepoPath
             }
         }
 
-        return false;
+        return leaf && kept.Count > 0 && IsFolderLinkOrOther(Path.Combine(folder, kept[^1]));
+    }
+
+    /// <summary>Whether <paramref name="path"/> is a folder link (a junction, a folder symlink, a mount point: a
+    /// <see cref="EntryKind.Link"/> with the directory attribute) or an entry that cannot be read
+    /// (<see cref="EntryKind.Other"/>), read without following a link; an attribute read that fails counts (fail
+    /// closed). On Windows a true symlink does not (<see cref="IsWindowsSymlink"/>: git removes the link itself); off
+    /// Windows every folder symlink does.</summary>
+    internal static bool IsFolderLinkOrOther(string path)
+    {
+        switch (Lstat(path))
+        {
+            case EntryKind.Other:
+                return true;
+            case EntryKind.Link when IsWindowsSymlink(path):
+                return false;
+            case EntryKind.Link:
+                try
+                {
+                    return File.GetAttributes(path).HasFlag(FileAttributes.Directory);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
+                                                  or NotSupportedException)
+                {
+                    return true;
+                }
+
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// The paths of a NUL-separated git listing (<c>-z</c>: raw bytes, never quoted), empty fields dropped, each with
+    /// its first <paramref name="skip"/> bytes dropped (a status record's <c>XY </c>; a field no longer than that is
+    /// dropped). Decoded strictly: Git for Windows writes a name that is not UTF-8 under another name than a lossy
+    /// decode gives (0x80-0x9F as two hex digits, 0xA0-0xFF as U+00A0-U+00FF), so a link guard would read the wrong
+    /// entry; such a path throws <see cref="GitOperationErrorKind.UnreadablePath"/> (<see cref="DecodeListed"/>).
+    /// </summary>
+    internal static List<string> ListedPaths(ReadOnlySpan<byte> listing, int skip = 0)
+    {
+        var paths = new List<string>();
+        while (listing.Length > 0)
+        {
+            var end = listing.IndexOf((byte)0);
+            var field = end < 0 ? listing : listing[..end];
+            listing = end < 0 ? [] : listing[(end + 1)..];
+            if (field.Length > skip)
+            {
+                paths.Add(DecodeListed(field[skip..]));
+            }
+        }
+
+        return paths;
+    }
+
+    /// <summary>
+    /// The mode and path of each record of a NUL-separated git listing whose records are <c>&lt;mode&gt; SP ... TAB
+    /// &lt;path&gt;</c> (<c>ls-tree -r -z</c>: <c>&lt;mode&gt; SP &lt;type&gt; SP &lt;oid&gt; TAB &lt;path&gt;</c>;
+    /// <c>ls-files -s -z</c>: <c>&lt;mode&gt; SP &lt;oid&gt; SP &lt;stage&gt; TAB &lt;path&gt;</c>): the mode is the text
+    /// before the first space, the path everything after the first tab (a path may hold a tab), decoded strictly
+    /// (<see cref="DecodeListed"/>). Empty records are dropped; a record without a space before its first tab throws
+    /// <see cref="GitError"/> (fail closed: a guard must not skip what it cannot read).
+    /// </summary>
+    internal static List<(string Mode, string Path)> ListedEntries(ReadOnlySpan<byte> listing)
+    {
+        var entries = new List<(string Mode, string Path)>();
+        while (listing.Length > 0)
+        {
+            var end = listing.IndexOf((byte)0);
+            var record = end < 0 ? listing : listing[..end];
+            listing = end < 0 ? [] : listing[(end + 1)..];
+            if (record.Length == 0)
+            {
+                continue;
+            }
+
+            var tab = record.IndexOf((byte)'\t');
+            var space = tab < 0 ? -1 : record[..tab].IndexOf((byte)' ');
+            if (space <= 0)
+            {
+                throw GitError.Other(0, "a git listing Histq cannot read");
+            }
+
+            entries.Add((System.Text.Encoding.ASCII.GetString(record[..space]), DecodeListed(record[(tab + 1)..])));
+        }
+
+        return entries;
+    }
+
+    /// <summary><paramref name="path"/> (a path git listed, raw bytes) as text when it is valid UTF-8; else throws
+    /// <see cref="GitOperationErrorKind.UnreadablePath"/> with the path quoted as git quotes it (<see cref="Escaped"/>),
+    /// so a guard never checks another name than the one git writes.</summary>
+    internal static string DecodeListed(ReadOnlySpan<byte> path) =>
+        GitInvocation.DecodeUTF8(path) ?? throw new GitOperationError(GitOperationErrorKind.UnreadablePath, Escaped(path));
+
+    /// <summary><paramref name="bytes"/> with printable ASCII kept, a backslash doubled and every other byte as
+    /// <c>\ooo</c> (octal, as git quotes a path: <c>x\206/y</c>).</summary>
+    internal static string Escaped(ReadOnlySpan<byte> bytes)
+    {
+        var text = new System.Text.StringBuilder(bytes.Length);
+        foreach (var b in bytes)
+        {
+            if (b == (byte)'\\')
+            {
+                text.Append(@"\\");
+            }
+            else if (b is >= 0x20 and < 0x7F)
+            {
+                text.Append((char)b);
+            }
+            else
+            {
+                text.Append('\\').Append(Convert.ToString(b, 8).PadLeft(3, '0'));
+            }
+        }
+
+        return text.ToString();
+    }
+
+    /// <summary>
+    /// The first folder link git could follow out of <paramref name="folder"/> before it deletes or overwrites the
+    /// files there (Git for Windows takes a junction for a plain folder: <c>git worktree remove</c> deleted the files
+    /// it points at): <paramref name="folder"/> itself when it is a link or not a folder, else the full path of the
+    /// first folder link (a junction, a folder symlink, a mount point) anywhere below it, hidden and system folders
+    /// too; null when there is none or <paramref name="folder"/> is missing. Every real folder below is walked, read
+    /// without following any link; a file link (git removes the link itself) and a reparse point that names no other
+    /// place (<see cref="Lstat"/>) are fine. <paramref name="allowTrueSymlinks"/>: on Windows a true symlink below
+    /// <paramref name="folder"/> is fine too (<see cref="IsWindowsSymlink"/>: Git for Windows removes the link, not
+    /// what it points at; <paramref name="folder"/> itself is refused whatever link it is), only for a real folder at a
+    /// file's path a forced write replaces; a worktree remove leaves it false (any folder link refused). A folder that
+    /// cannot be read is returned (fail closed). Used before a worktree remove, by the submodule remove and update, and
+    /// for a real folder at a file's path a forced write replaces.
+    /// </summary>
+    public static string? FirstLinkIn(string folder, bool allowTrueSymlinks = false)
+    {
+        switch (Lstat(folder))
+        {
+            case EntryKind.Missing:
+                return null;
+            case EntryKind.Directory:
+                break;
+            default:
+                return folder;
+        }
+
+        var options = new EnumerationOptions
+        {
+            AttributesToSkip = 0,
+            IgnoreInaccessible = false,
+            RecurseSubdirectories = false,
+            ReturnSpecialDirectories = false,
+        };
+        var pending = new Stack<string>([folder]);
+        while (pending.TryPop(out var current))
+        {
+            try
+            {
+                foreach (var entry in new DirectoryInfo(current).EnumerateFileSystemInfos("*", options))
+                {
+                    if (!entry.Attributes.HasFlag(FileAttributes.Directory))
+                    {
+                        continue;
+                    }
+
+                    switch (Lstat(entry.FullName))
+                    {
+                        case EntryKind.Directory:
+                            pending.Push(entry.FullName);
+                            break;
+                        case EntryKind.Missing:
+                            // Gone meanwhile: nothing to follow.
+                            break;
+                        case EntryKind.Link when allowTrueSymlinks && IsWindowsSymlink(entry.FullName):
+                            // A forced write: Git for Windows removes a true symlink as a link.
+                            break;
+                        default:
+                            return entry.FullName;
+                    }
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException)
+            {
+                return current;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -240,6 +440,31 @@ public static class RepoPath
         return attributes.HasFlag(FileAttributes.Device) ? EntryKind.Other : EntryKind.File;
     }
 
+    /// <summary>
+    /// Whether <paramref name="path"/> is a true Windows symlink (reparse tag <c>IO_REPARSE_TAG_SYMLINK</c>), read
+    /// without following it (<c>FindFirstFileW</c>: <c>dwReserved0</c> holds the tag of a reparse point). Git for
+    /// Windows reports such a link as a symlink and removes the link itself, never what it points at; it walks a
+    /// junction, a mount point or any other reparse point as a plain folder. False off Windows, and when the tag cannot
+    /// be read (fail closed: the caller refuses the link).
+    /// </summary>
+    internal static bool IsWindowsSymlink(string path)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        var handle = FindFirstFileW(path, out var data);
+        if (handle == -1 || handle == 0)
+        {
+            return false;
+        }
+
+        FindClose(handle);
+        return ((FileAttributes)data.Attributes).HasFlag(FileAttributes.ReparsePoint)
+            && data.Reserved0 == ReparseData.SymlinkTag;
+    }
+
     /// <summary>The components of <paramref name="relative"/>, empty ones kept: split on <c>/</c>, and on <c>\</c> too
     /// by Windows rules.</summary>
     internal static string[] Parts(string relative, PathFlavor flavor) =>
@@ -249,6 +474,38 @@ public static class RepoPath
     private static bool IsPlainReparsePoint(string path) =>
         OperatingSystem.IsWindows() && WorkspaceDisk.WindowsReparseReader?.Invoke(path) is { } data
         && ReparseData.Target(data) is null;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern nint FindFirstFileW(string fileName, out FindData data);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FindClose(nint handle);
+
+    /// <summary>WIN32_FIND_DATAW (the three FILETIMEs as pairs of DWORDs, so no field is padded).</summary>
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct FindData
+    {
+        public uint Attributes;
+        public uint CreationLow;
+        public uint CreationHigh;
+        public uint AccessLow;
+        public uint AccessHigh;
+        public uint WriteLow;
+        public uint WriteHigh;
+        public uint SizeHigh;
+        public uint SizeLow;
+
+        /// <summary>The reparse tag when <see cref="Attributes"/> has FILE_ATTRIBUTE_REPARSE_POINT.</summary>
+        public uint Reserved0;
+        public uint Reserved1;
+
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string FileName;
+
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+        public string AlternateFileName;
+    }
 
     /// <summary><c>.git</c> in any case once the code points HFS+ ignores are dropped.</summary>
     private static bool IsDotGit(string part)
@@ -267,7 +524,7 @@ public static class RepoPath
 
     /// <summary>One component by the Windows rules: no colon, no character NTFS forbids, no trailing dot or space, not
     /// a reserved device name (the part before the first dot, its trailing spaces dropped), not <c>GIT~n</c>.</summary>
-    private static bool IsSafeWindowsName(string part)
+    internal static bool IsSafeWindowsName(string part)
     {
         foreach (var c in part)
         {

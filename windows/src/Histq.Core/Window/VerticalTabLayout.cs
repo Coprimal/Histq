@@ -4,10 +4,11 @@ namespace Histq.Core;
 /// Where the vertical tabs' list puts its rows (design header-and-tab-row.md §4, ported from VerticalTabList's rows,
 /// App/Window/VerticalTabsPanel.swift at 6fa6d40): one <see cref="TabGroupSpans"/> over every tab by its real index,
 /// each manual group's header row before its first row, the items <see cref="Metrics.Gap"/> apart. The pinned tabs (the
-/// grid above the list) and the popped-out archived tab (above the footer) take no height; the pinned tabs' gaps are
-/// taken off every position (<see cref="Origin"/>, as the Mac's <c>base</c>), so the first item stands at 0. A worktree
-/// box in the list starts with its head line (a Windows addition: the branch glyph and the repo's folder name), part of
-/// its first row's extent, so the box's span covers it. A collapsed group is its header alone: its rows and boxes are
+/// grid above the list) and the archive's tabs (above the footer: every tab from the first archived one on,
+/// <see cref="WindowTabs.NormalEnd"/>, as VerticalTabsPanel.swift's <c>index &lt; model.normalEnd</c> at 888c259) take no
+/// height and have no row or box head; the pinned tabs' gaps are taken off every position (<see cref="Origin"/>, as the
+/// Mac's <c>base</c>), so the first item stands at 0. A worktree box in the list starts with its head line (a Windows
+/// addition: the branch glyph and the repo's folder name), part of its first row's extent, so the box's span covers it. A collapsed group is its header alone: its rows and boxes are
 /// not shown. Positions are along the list, from its first item's top; the panel adds its own padding. A drag draws the
 /// list with its unit at its target through <see cref="WithPositions"/> (as TabTrackLayout.WithPositions for the strip).
 /// </summary>
@@ -24,11 +25,15 @@ public sealed class VerticalTabLayout
     private readonly IReadOnlyList<WorktreeBox> listBoxes;
     private readonly Metrics metrics;
 
+    /// <summary>The first of the archive's tabs (the first archived index), else the tab count.</summary>
+    private readonly int normalEnd;
+
     private VerticalTabLayout(
         IReadOnlyList<WindowTabs.Tab> tabs, IReadOnlyList<TabGroup> groups, IReadOnlyList<WorktreeBox> listBoxes,
-        Metrics metrics, TabGroupSpans spans, TabGroupSpans.Positions positions, double origin)
+        Metrics metrics, int normalEnd, TabGroupSpans spans, TabGroupSpans.Positions positions, double origin)
     {
         this.tabs = tabs;
+        this.normalEnd = normalEnd;
         this.groups = groups;
         this.listBoxes = listBoxes;
         this.metrics = metrics;
@@ -50,7 +55,7 @@ public sealed class VerticalTabLayout
     public double Origin { get; }
 
     /// <summary>Each shown row's top by tab index (past its box's head line when it is its box's first row). Pinned
-    /// tabs, the popped-out archived tab and a collapsed group's tabs have none.</summary>
+    /// tabs, the archive's tabs and a collapsed group's tabs have none.</summary>
     public IReadOnlyDictionary<int, double> Rows { get; private set; } = new Dictionary<int, double>();
 
     /// <summary>Each manual group's header row top (none for a group a drag leaves empty).</summary>
@@ -70,18 +75,25 @@ public sealed class VerticalTabLayout
     /// <summary>From the first item's top to the last one's end; 0 with no item.</summary>
     public double Height { get; private set; }
 
-    /// <param name="tabs">The window's tabs in order (pinned first, the popped-out archived tab last).</param>
+    /// <param name="tabs">The window's tabs in order (pinned first, the archive's tabs last: the popped-out archived tab,
+    /// then the other tabs of its repo).</param>
     /// <param name="groups">The manual groups' runs.</param>
     /// <param name="boxes">The worktree boxes of the list: the pinned ones (the grid's) left out.</param>
     public static VerticalTabLayout Compute(
         IReadOnlyList<WindowTabs.Tab> tabs, IReadOnlyList<TabGroup> groups, IReadOnlyList<WorktreeBox> boxes,
         Metrics metrics)
     {
-        var listBoxes = boxes.Where(box => box.First < tabs.Count && !tabs[box.First].Pinned).ToList();
+        var normalEnd = 0;
+        while (normalEnd < tabs.Count && !tabs[normalEnd].Archived)
+        {
+            normalEnd += 1;
+        }
+
+        var listBoxes = boxes.Where(box => box.First < normalEnd && !tabs[box.First].Pinned).ToList();
         var boxStarts = listBoxes.Select(box => box.First).ToHashSet();
 
         double Extent(int index) =>
-            tabs[index].Pinned || tabs[index].Archived ? 0
+            tabs[index].Pinned || index >= normalEnd ? 0
             : metrics.RowHeight + (boxStarts.Contains(index) ? metrics.HeadHeight : 0);
 
         var spans = new TabGroupSpans(tabs, groups, listBoxes, metrics.RowHeight, metrics.Gap, _ => metrics.HeaderHeight,
@@ -90,14 +102,14 @@ public sealed class VerticalTabLayout
 
         // The pinned tabs stand first and take no height, but each still counts its gap.
         var origin = tabs.TakeWhile(tab => tab.Pinned).Count() * metrics.Gap;
-        return new VerticalTabLayout(tabs, groups, listBoxes, metrics, spans, positions, origin);
+        return new VerticalTabLayout(tabs, groups, listBoxes, metrics, normalEnd, spans, positions, origin);
     }
 
     /// <summary>This layout with its tabs and headers at <paramref name="positions"/> (a drag's target,
     /// <see cref="TabGroupSpans.PositionsFor"/> over <see cref="Spans"/>): the rows, headers, rails, boxes and heads
     /// follow.</summary>
     public VerticalTabLayout WithPositions(TabGroupSpans.Positions positions) =>
-        new(tabs, groups, listBoxes, metrics, Spans, positions, Origin);
+        new(tabs, groups, listBoxes, metrics, normalEnd, Spans, positions, Origin);
 
     /// <summary>
     /// Places every item from <see cref="Positions"/>. A box's head line stands at its span's start and its rows follow
@@ -123,7 +135,7 @@ public sealed class VerticalTabLayout
             heads[box.Key] = span.Start - Origin;
             var top = span.Start - Origin + metrics.HeadHeight;
             foreach (var index in Enumerable.Range(box.First, box.Last - box.First + 1)
-                         .Where(index => Positions.Tabs.ContainsKey(index) && !tabs[index].Archived)
+                         .Where(index => Positions.Tabs.ContainsKey(index) && index < normalEnd)
                          .OrderBy(index => Positions.Tabs[index]))
             {
                 rows[index] = top;
@@ -135,7 +147,7 @@ public sealed class VerticalTabLayout
 
         foreach (var item in Spans.Items)
         {
-            if (item is not TabGroupSpans.Item.Tab tab || tabs[tab.Index].Pinned || tabs[tab.Index].Archived
+            if (item is not TabGroupSpans.Item.Tab tab || tabs[tab.Index].Pinned || tab.Index >= normalEnd
                 || boxed.Contains(tab.Index) || !Positions.Tabs.TryGetValue(tab.Index, out var position))
             {
                 continue;

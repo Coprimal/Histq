@@ -3,7 +3,8 @@
 // Ctrl+Shift+T reopens and the tabs whose layouts stay mounted. The app holds the repo sessions, the unsaved-edits
 // prompts and the pages, and reads the tabs back after each call. Ported from WindowModel.swift at 6fa6d40 (its tab
 // parts and the tab side of a move between windows; sessions, Settings, toasts and the onboarding demo tab stay in the
-// app).
+// app); its archive range (the popped-out archived tab with the other tabs of its repo) and the forgetting of a removed
+// worktree (ForgetWorktree) ported from WindowModel.swift at 888c259.
 using System.Globalization;
 
 namespace Histq.Core;
@@ -17,6 +18,8 @@ public sealed class WindowTabs
 
     private readonly PathFlavor flavor;
     private readonly Func<string, bool> folderExists;
+    private readonly Func<string, string?>? linkTarget;
+    private readonly Func<string, bool>? isLocalRoot;
     private readonly bool received;
     private readonly List<Tab> tabs = [new Tab()];
     private readonly List<SavedTab> archivedTabs = [];
@@ -31,7 +34,7 @@ public sealed class WindowTabs
     /// checked on this OS, never under a UNC or device path, and a tab whose check is deferred is not shown as a repo
     /// until it returns (<see cref="Tab.IsChecking"/>).</summary>
     public WindowTabs()
-        : this(PathFlavor.Host, null, received: true)
+        : this(PathFlavor.Host, null, received: true, WorkspaceDisk.Host.LinkTarget, WorkspaceDisk.HostIsLocalRoot)
     {
     }
 
@@ -41,14 +44,24 @@ public sealed class WindowTabs
     /// (<see cref="SavedSession.IsUserRepository"/>). Never for a window holding tabs read from a received
     /// <c>.histqws</c>: those use <see cref="WindowTabs()"/>.
     /// </summary>
-    public static WindowTabs ForUserTabs() => new(PathFlavor.Host, SavedSession.IsUserRepository);
+    public static WindowTabs ForUserTabs() =>
+        new(PathFlavor.Host, SavedSession.IsUserRepository, linkTarget: WorkspaceDisk.Host.LinkTarget,
+            isLocalRoot: WorkspaceDisk.HostIsLocalRoot);
 
     /// <param name="folderExists">Whether a repo folder is there (else its tab shows "Repo not found").</param>
     /// <param name="received">The window's tabs come from a received <c>.histqws</c> (<see cref="WindowTabs()"/>).</param>
-    internal WindowTabs(PathFlavor flavor, Func<string, bool>? folderExists, bool received = false)
+    /// <param name="linkTarget">Reads a link's target without following it (<see cref="WorkspaceDisk.LinkTarget"/>),
+    /// for the worktree key of <see cref="ForgetWorktree"/>; null compares the paths as written.</param>
+    /// <param name="isLocalRoot">A drive root whose links may be read (<see cref="WorkspaceDisk.ResolveLinks"/>: a
+    /// mapped network drive is not); null for any.</param>
+    internal WindowTabs(
+        PathFlavor flavor, Func<string, bool>? folderExists, bool received = false,
+        Func<string, string?>? linkTarget = null, Func<string, bool>? isLocalRoot = null)
     {
         this.flavor = flavor;
         this.received = received;
+        this.linkTarget = linkTarget;
+        this.isLocalRoot = isLocalRoot;
         this.folderExists = folderExists ?? (path => !flavor.IsUncOrDevice(path) && Directory.Exists(path));
         selectedTabId = tabs[0].Id;
         recentlyShown = [tabs[0].Id];
@@ -62,8 +75,10 @@ public sealed class WindowTabs
     /// <param name="Emoji">The tab's emoji, or an uploaded image's reference (<see cref="CustomIcon.Ref"/>); null for none.</param>
     /// <param name="Pinned">In the pinned area at the far left; a worktree box is pinned whole, and in no manual group.</param>
     /// <param name="IconColor">The book icon's color, an index into the graph lane palette; null for the default.</param>
-    /// <param name="Archived">The archived tab popped out beside the archive button: always the last tab, at most one,
-    /// never pinned, in no box and in no manual group.</param>
+    /// <param name="Archived">The archived tab popped out beside the archive button: at most one, never pinned and in no
+    /// manual group. The other tabs of its repo join it there, in its box, after it, ungrouped and unpinned
+    /// (<see cref="TabArrangement.Normalized"/>): the archive's tabs, the last tabs (from <see cref="NormalEnd"/>).
+    /// Ported from WindowModel.swift at 888c259.</param>
     /// <param name="GroupId">The manual group it is in; null for none.</param>
     /// <param name="Profile">Its profile as last known (restored, or set by the app from its session); null when not
     /// known yet.</param>
@@ -100,7 +115,7 @@ public sealed class WindowTabs
     public IReadOnlyList<Tab> Tabs => tabs;
 
     /// <summary>The window's archive: the stowed archived tabs, most recently archived first, each with
-    /// <c>archived</c> set. <see cref="OpenArchived"/> pops one out as the last tab.</summary>
+    /// <c>archived</c> set. <see cref="OpenArchived"/> pops one out after the normal tabs.</summary>
     public IReadOnlyList<SavedTab> ArchivedTabs => archivedTabs;
 
     /// <summary>The window's closed groups, most recently closed first, each with its tabs (<c>tabGroup</c>,
@@ -141,8 +156,9 @@ public sealed class WindowTabs
     public IReadOnlyList<Guid> ShownTabs =>
         tabs.Where((_, index) => !IsHidden(index)).Select(tab => tab.Id).ToList();
 
-    /// <summary>The archived tab popped out, the last tab; null when none is out.</summary>
-    public Tab? ArchivedOut => tabs.Count > 0 && tabs[^1].Archived ? tabs[^1] : null;
+    /// <summary>The archived tab popped out beside the archive button, the first of the archive's tabs; null when none
+    /// is out. Ported from WindowModel.swift at 888c259.</summary>
+    public Tab? ArchivedOut => tabs.Find(tab => tab.Archived);
 
     /// <summary>The number of pinned tabs, which come first.</summary>
     public int PinnedCount => tabs.TakeWhile(tab => tab.Pinned).Count();
@@ -150,8 +166,17 @@ public sealed class WindowTabs
     /// <summary>A tab was closed in this window that <see cref="ReopenClosedTab"/> can reopen.</summary>
     public bool CanReopenClosedTab => closedTabs.Count > 0;
 
-    /// <summary>Where the normal tabs end (the popped-out archived tab comes after them): new tabs go here.</summary>
-    private int NormalEnd => tabs.Count - (ArchivedOut is null ? 0 : 1);
+    /// <summary>Where the normal tabs end (the archive's tabs, the popped-out archived tab and the other tabs of its
+    /// repo, come after them): new tabs go here. Ported from WindowModel.swift at 888c259.</summary>
+    public int NormalEnd => tabs.FindIndex(tab => tab.Archived) is var index and >= 0 ? index : tabs.Count;
+
+    /// <summary>The archive's tabs, from <see cref="NormalEnd"/> on: the popped-out archived tab, then the other tabs of
+    /// its repo. Ported from WindowModel.swift at 888c259.</summary>
+    public IReadOnlyList<Tab> ArchiveTabs => tabs.GetRange(NormalEnd, tabs.Count - NormalEnd);
+
+    /// <summary>The tab <paramref name="id"/> is one of the archive's tabs (<see cref="ArchiveTabs"/>). Ported from
+    /// WindowModel.swift at 888c259.</summary>
+    public bool IsInArchive(Guid id) => IndexOf(id) is { } index && index >= NormalEnd;
 
     // Open and select.
 
@@ -238,13 +263,13 @@ public sealed class WindowTabs
     public void SetProfile(Guid id, SavedProfile? profile) => Update(id, tab => tab with { Profile = profile });
 
     /// <summary>Sets the repo keys read for <see cref="RepoKeysNeeded"/> and puts the tabs in order. A tab closed or
-    /// pointed elsewhere meanwhile keeps what it has; the popped-out archived tab never joins a box.</summary>
+    /// pointed elsewhere meanwhile keeps what it has. Ported from WindowModel.swift at 888c259.</summary>
     public void ApplyRepoKeys(IEnumerable<(Guid Id, string Path, string? Key)> keys)
     {
         foreach (var (id, path, key) in keys)
         {
             if (IndexOf(id) is { } index && string.Equals(tabs[index].Path, path, StringComparison.Ordinal)
-                && !tabs[index].Archived && !string.Equals(tabs[index].RepoKey, key, StringComparison.Ordinal))
+                && !string.Equals(tabs[index].RepoKey, key, StringComparison.Ordinal))
             {
                 tabs[index] = tabs[index] with { RepoKey = key };
             }
@@ -276,7 +301,7 @@ public sealed class WindowTabs
     }
 
     /// <summary>Close Tabs to the Right: the tabs after <paramref name="id"/>, which is selected when the selected tab was
-    /// one of them. The popped-out archived tab stays.</summary>
+    /// one of them. The archive's tabs stay. Ported from WindowModel.swift at 888c259.</summary>
     public void CloseTabsAfter(Guid id)
     {
         if (IndexOf(id) is not { } index)
@@ -284,7 +309,7 @@ public sealed class WindowTabs
             return;
         }
 
-        var closing = tabs.Skip(index + 1).Where(tab => !tab.Archived).Select(tab => tab.Id).ToHashSet();
+        var closing = tabs.Take(NormalEnd).Skip(index + 1).Select(tab => tab.Id).ToHashSet();
         CloseTabs(id, closing.Contains);
     }
 
@@ -371,8 +396,9 @@ public sealed class WindowTabs
         }
     }
 
-    /// <summary>The archive's row <paramref name="index"/> pops out, last and selected. The tab popped out before goes
-    /// back to the archive's front: at most one archived tab is out.</summary>
+    /// <summary>The archive's row <paramref name="index"/> pops out, after the normal tabs, and is selected. The tab
+    /// popped out before goes back to the archive's front: at most one archived tab is out. Once its repo is read, the
+    /// other tabs of that repo join it in the archive, in its box. Ported from WindowModel.swift at 888c259.</summary>
     public void OpenArchived(int index)
     {
         if (index < 0 || index >= archivedTabs.Count || archivedTabs[index].Path is not { } path)
@@ -385,18 +411,25 @@ public sealed class WindowTabs
         archivedTabs.RemoveAt(index);
         if (ArchivedOut is not null)
         {
-            Remove(tabs.Count - 1);
+            Remove(NormalEnd);
         }
 
         var tab = new Tab(path, IsMissingNow(path), Alias: entry.Alias, Emoji: entry.Mark,
             IconColor: entry.IconColor, Archived: true, Profile: entry.Profile, IsChecking: ChecksPending);
+        // After the tabs of the one popped out before, normal tabs now.
         tabs.Add(tab);
         Select(tab.Id);
+        if (!tab.IsMissing)
+        {
+            RequestRepoKeys([tab.Id]);
+        }
+
         RequestFolderChecks([tab.Id]);
     }
 
     /// <summary>Unarchive Tab: the popped-out tab becomes a normal tab at the start of the unpinned area, in no group,
-    /// and rejoins its worktree box once its repo is read. The selection stays.</summary>
+    /// with the other archive's tabs (its worktree box) right after it. The selection stays. Ported from
+    /// WindowModel.swift at 888c259.</summary>
     public void UnarchiveTab(Guid id)
     {
         if (IndexOf(id) is not { } index || !tabs[index].Archived)
@@ -407,7 +440,8 @@ public sealed class WindowTabs
         var tab = tabs[index] with { Archived = false };
         tabs.RemoveAt(index);
         tabs.Insert(PinnedCount, tab);
-        if (!tab.IsMissing)
+        Normalize();
+        if (!tab.IsMissing && tab.RepoKey is null)
         {
             RequestRepoKeys([id]);
         }
@@ -427,6 +461,87 @@ public sealed class WindowTabs
         {
             RememberClosed(new ClosedTab(entry, null, null, null, NormalEnd));
         }
+    }
+
+    // Worktrees. Ported from WindowModel.swift at 888c259 (closeRemovedWorktreeTabs and worktreeKey, 1136-1162).
+
+    /// <summary>The tabs of the worktree <paramref name="path"/>, in tab order: their folder is that one by its worktree
+    /// key (the folder's parent with its links resolved, then its name), so a path written through a linked parent
+    /// matches. Links are read only once a tab's folder has the same name (<see cref="WorktreeMatcher"/>): none when no
+    /// tab's does. No other I/O.</summary>
+    public IReadOnlyList<Guid> WorktreeTabIds(string path)
+    {
+        var isRemoved = WorktreeMatcher(path);
+        return tabs.Where(tab => isRemoved(tab.Path)).Select(tab => tab.Id).ToList();
+    }
+
+    /// <summary>
+    /// A worktree was removed (its folder is gone): the archive, the stack Ctrl+Shift+T reopens and every closed group
+    /// forget it, matched as <see cref="WorktreeTabIds"/> matches; a closed group left with no repo tab goes. Call it
+    /// after the worktree's tabs closed, so a popped-out tab of that worktree, stowed in the archive by its close, is
+    /// forgotten too. Open tabs stay.
+    /// </summary>
+    public void ForgetWorktree(string path)
+    {
+        var isRemoved = WorktreeMatcher(path);
+        archivedTabs.RemoveAll(entry => isRemoved(entry.Path));
+        closedTabs.RemoveAll(closed => isRemoved(closed.Saved.Path));
+        for (var index = closedGroups.Count - 1; index >= 0; index--)
+        {
+            var group = closedGroups[index];
+            var kept = group.Tabs.Where(entry => !isRemoved(entry.Path)).ToList();
+            if (kept.Count == group.Tabs.Count)
+            {
+                continue;
+            }
+
+            if (kept.Exists(entry => entry.Path is not null))
+            {
+                closedGroups[index] = group with { Tabs = kept };
+            }
+            else
+            {
+                closedGroups.RemoveAt(index);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether a tab's or entry's folder is the worktree <paramref name="path"/>: the same name first (no I/O), then the
+    /// same <see cref="WorktreeKey"/>, <paramref name="path"/>'s read once, at the first folder of the same name. Reads
+    /// none of the window's tabs and only the link reader given at construction: the app matches folders it read from
+    /// the tabs off the UI thread with it (one thread at a time).
+    /// </summary>
+    public Func<string?, bool> WorktreeMatcher(string path)
+    {
+        var removed = flavor.Standardized(path);
+        var name = flavor.LastComponent(removed);
+        string? key = null;
+        return candidate =>
+        {
+            if (candidate is null)
+            {
+                return false;
+            }
+
+            var standardized = flavor.Standardized(candidate);
+            return flavor.KeysEqual(flavor.LastComponent(standardized), name)
+                && flavor.KeysEqual(WorktreeKey(standardized), key ??= WorktreeKey(removed));
+        };
+    }
+
+    /// <summary>
+    /// A worktree folder's path as a removal compares it (the Mac's worktreeKey), the same before and after the folder
+    /// is gone: its parent's links resolved (<see cref="WorkspaceDisk.ResolveLinks"/>: each link's target read without
+    /// following it, never through a UNC or device path or a root <c>isLocalRoot</c> refuses, and no existence
+    /// check), then its name. As written when the links cannot be read (no reader, or a refused path).
+    /// </summary>
+    private string WorktreeKey(string standardized)
+    {
+        var resolved = linkTarget is null
+            ? null
+            : WorkspaceDisk.ResolveLinks(flavor.Parent(standardized), flavor, linkTarget, isLocalRoot);
+        return resolved is null ? standardized : flavor.Resolve(resolved, flavor.LastComponent(standardized));
     }
 
     /// <summary>
@@ -507,8 +622,8 @@ public sealed class WindowTabs
     /// to the end of the pinned area, unpinned ones to the start of the others. The selection stays.</summary>
     public void SetPinned(bool pinned, Guid id)
     {
-        // The popped-out archived tab is never pinned.
-        if (tabs.Find(tab => tab.Id == id) is not { Archived: false } target)
+        // The archive's tabs are never pinned. Ported from WindowModel.swift at 888c259.
+        if (tabs.Find(tab => tab.Id == id) is not { } target || IsInArchive(id))
         {
             return;
         }
@@ -537,32 +652,32 @@ public sealed class WindowTabs
 
     // Boxes and groups.
 
-    /// <summary>The runs of two or more neighboring tabs of one repository, in tab order; the popped-out archived tab is
-    /// in none.</summary>
+    /// <summary>The runs of two or more neighboring normal tabs of one repository, in tab order. The archive's tabs are
+    /// in none: the archive draws their box. Ported from WindowModel.swift at 888c259.</summary>
     public IReadOnlyList<WorktreeBox> WorktreeBoxes
     {
         get
         {
             var boxes = new List<WorktreeBox>();
             var start = 0;
-            while (start < tabs.Count)
+            var end = NormalEnd;
+            while (start < end)
             {
-                var end = start;
-                if (tabs[start].RepoKey is { } key && !tabs[start].Archived)
+                var last = start;
+                if (tabs[start].RepoKey is { } key)
                 {
-                    while (end + 1 < tabs.Count && string.Equals(tabs[end + 1].RepoKey, key, StringComparison.Ordinal)
-                           && !tabs[end + 1].Archived)
+                    while (last + 1 < end && string.Equals(tabs[last + 1].RepoKey, key, StringComparison.Ordinal))
                     {
-                        end++;
+                        last++;
                     }
 
-                    if (end > start)
+                    if (last > start)
                     {
-                        boxes.Add(new WorktreeBox(key, start, end));
+                        boxes.Add(new WorktreeBox(key, start, last));
                     }
                 }
 
-                start = end + 1;
+                start = last + 1;
             }
 
             return boxes;
@@ -643,7 +758,7 @@ public sealed class WindowTabs
         if (SelectedIndex is { } selected && run.Contains(selected))
         {
             var shown = Enumerable.Range(0, NormalEnd).Where(index => !run.Contains(index) && !IsHidden(index)).ToList();
-            int? popped = ArchivedOut is null ? null : tabs.Count - 1;
+            int? popped = ArchivedOut is null ? null : NormalEnd;
             if ((FirstWhere(shown, index => index > run.Last) ?? LastOf(shown) ?? popped) is { } next)
             {
                 SelectTab(next);
@@ -846,7 +961,7 @@ public sealed class WindowTabs
         var leaving = members.Select(tab => tab.Id).ToHashSet();
         if (selectedTabId is { } current && leaving.Contains(current))
         {
-            int? popped = ArchivedOut is null ? null : tabs.Count - 1;
+            int? popped = ArchivedOut is null ? null : NormalEnd;
             if ((ShownNeighbor(leaving) ?? popped) is { } next)
             {
                 SelectTab(next);
@@ -895,7 +1010,7 @@ public sealed class WindowTabs
         var leaving = members.Select(tab => tab.Id).ToHashSet();
         if (selectedTabId is { } selected && leaving.Contains(selected))
         {
-            int? popped = ArchivedOut is null ? null : tabs.Count - 1;
+            int? popped = ArchivedOut is null ? null : NormalEnd;
             if ((ShownNeighbor(leaving) ?? popped) is { } next)
             {
                 SelectTab(next);
@@ -1236,11 +1351,14 @@ public sealed class WindowTabs
     // Session state.
 
     /// <summary>
-    /// Restores the tabs saved by the session. The archived entries go back to the archive, but the selected one: it is
-    /// popped out again, last and selected. A tab's group not in <paramref name="groups"/> is dropped, as is a table entry
-    /// no tab is in; a closed group with no repo tab is dropped. <paramref name="repoKeys"/> (by repo path) are set
+    /// Restores the tabs saved by the session. The archived entries go back to the archive, but the one that was out: the
+    /// selected one, else one saved before a normal tab (the archive's other tabs come after it, the stowed entries only
+    /// after every tab). It is popped out again, after the normal tabs, and selected when it was; archived tabs keep
+    /// their repo key, so its box forms again. A tab's group not in <paramref name="groups"/> is dropped, as is a table
+    /// entry no tab is in; a closed group with no repo tab is dropped. <paramref name="repoKeys"/> (by repo path) are set
     /// before the tabs are put in order. A tab in <paramref name="checking"/> and not in <paramref name="missing"/> comes
-    /// back checking (<see cref="Tab.IsChecking"/>) until the caller's folder check returns.
+    /// back checking (<see cref="Tab.IsChecking"/>) until the caller's folder check returns. Ported from
+    /// WindowModel.swift at 888c259.
     /// </summary>
     public void Restore(
         IReadOnlyList<SavedTab> saved, int? selected, IReadOnlySet<string> missing,
@@ -1259,6 +1377,11 @@ public sealed class WindowTabs
         SavedTab? popped = null;
         int? selectedEntry = null;
         archivedTabs.Clear();
+        bool IsOut(int offset) => saved[offset].Archived == true && saved[offset].Path is not null;
+        int? outEntry = selected is { } chosen && chosen >= 0 && chosen < saved.Count && IsOut(chosen)
+            ? chosen
+            : FirstWhere(Enumerable.Range(0, saved.Count).ToList(),
+                offset => IsOut(offset) && saved.Skip(offset + 1).Any(entry => entry.Archived != true));
         for (var offset = 0; offset < saved.Count; offset++)
         {
             var entry = saved[offset];
@@ -1271,7 +1394,7 @@ public sealed class WindowTabs
             {
                 // An archived tab is in no group.
                 var stowed = entry with { TabGroup = null };
-                if (offset == selected)
+                if (offset == outEntry)
                 {
                     popped = stowed;
                 }
@@ -1284,7 +1407,11 @@ public sealed class WindowTabs
 
         if (popped is not null)
         {
-            selectedEntry = entries.Count;
+            if (outEntry == selected)
+            {
+                selectedEntry = entries.Count;
+            }
+
             entries.Add(popped);
         }
 
@@ -1293,7 +1420,7 @@ public sealed class WindowTabs
             var archived = entry.Archived == true;
             var isMissing = entry.Path is { } path && missing.Contains(path);
             string? key = null;
-            if (!archived && !isMissing && entry.Path is { } repo)
+            if (!isMissing && entry.Path is { } repo)
             {
                 repoKeys?.TryGetValue(repo, out key);
             }
@@ -1315,7 +1442,7 @@ public sealed class WindowTabs
             new ManualTabGroup(group.Id, group.Name, Math.Clamp(group.Color, 0, 8), group.Collapsed ?? false)));
         Normalize();
         Select(selectedId);
-        RequestRepoKeys(tabs.Where(tab => !tab.IsMissing && !tab.Archived).Select(tab => tab.Id));
+        RequestRepoKeys(tabs.Where(tab => !tab.IsMissing).Select(tab => tab.Id));
     }
 
     /// <summary>The tabs as the session saves them, in order, then the stowed archived tabs.</summary>
@@ -1392,8 +1519,10 @@ public sealed class WindowTabs
         return tabs.Count > 0;
     }
 
-    /// <summary>After the selected tab at <paramref name="index"/> left: the next shown normal tab, else the one
-    /// before, else a tab of a collapsed group; the popped-out archived tab only when no normal tab is left.</summary>
+    /// <summary>After the selected tab at <paramref name="index"/> left: one of the archive's tabs selects the next of
+    /// them, else the one before. Otherwise the next shown normal tab, else the one before, else a tab of a collapsed
+    /// group; the popped-out archived tab only when no normal tab is left. Ported from WindowModel.swift at
+    /// 888c259.</summary>
     private void SelectNeighbor(int index)
     {
         if (tabs.Count == 0)
@@ -1402,9 +1531,15 @@ public sealed class WindowTabs
             return;
         }
 
+        if (index > NormalEnd && NormalEnd < tabs.Count)
+        {
+            Select(tabs[Math.Min(index, tabs.Count - 1)].Id);
+            return;
+        }
+
         var next = Math.Min(index, NormalEnd - 1);
         var shown = Enumerable.Range(0, NormalEnd).Where(at => !IsHidden(at)).ToList();
-        var fallback = NormalEnd > 0 ? next : tabs.Count - 1;
+        var fallback = NormalEnd > 0 ? next : NormalEnd;
         Select(tabs[FirstWhere(shown, at => at >= next) ?? LastOf(shown) ?? fallback].Id);
     }
 
@@ -1426,7 +1561,8 @@ public sealed class WindowTabs
 
     /// <summary><see cref="CloseTabs(IReadOnlySet{Guid})"/>, each closed tab on the reopen stack with
     /// <paramref name="batch"/>. The selection moves first: to the next shown tab after the last closed one, else the
-    /// one before, else a tab of a collapsed group, else the popped-out archived tab.</summary>
+    /// one before, else a tab of a collapsed group, else the first of the archive's tabs not closed. Ported from
+    /// WindowModel.swift at 888c259.</summary>
     private bool CloseTabs(IReadOnlySet<Guid> ids, Guid? batch)
     {
         var last = tabs.FindLastIndex(tab => ids.Contains(tab.Id));
@@ -1438,7 +1574,8 @@ public sealed class WindowTabs
         if (selectedTabId is { } selected && ids.Contains(selected))
         {
             var rest = Enumerable.Range(0, NormalEnd).Where(index => !ids.Contains(tabs[index].Id)).ToList();
-            int? popped = ArchivedOut is { } outTab && !ids.Contains(outTab.Id) ? tabs.Count - 1 : null;
+            var popped = FirstWhere(
+                Enumerable.Range(NormalEnd, tabs.Count - NormalEnd).ToList(), index => !ids.Contains(tabs[index].Id));
             if ((ShownNeighbor(ids) ?? FirstWhere(rest, index => index > last) ?? LastOf(rest) ?? popped) is { } next)
             {
                 SelectTab(next);
@@ -1588,11 +1725,11 @@ public sealed class WindowTabs
     }
 
     /// <summary>The tabs a manual group can hold among <paramref name="ids"/>, each with its whole worktree box: pinned
-    /// tabs and the popped-out archived tab are skipped.</summary>
+    /// tabs and the archive's tabs are skipped. Ported from WindowModel.swift at 888c259.</summary>
     private HashSet<Guid> Groupable(IEnumerable<Guid> ids)
     {
         var picked = ids.ToHashSet();
-        var eligible = tabs.Where(tab => !tab.Pinned && !tab.Archived).ToList();
+        var eligible = tabs.Take(NormalEnd).Where(tab => !tab.Pinned).ToList();
         var keys = eligible.Where(tab => picked.Contains(tab.Id)).Select(tab => tab.RepoKey).OfType<string>()
             .ToHashSet(StringComparer.Ordinal);
         return eligible.Where(tab => picked.Contains(tab.Id) || (tab.RepoKey is { } key && keys.Contains(key)))

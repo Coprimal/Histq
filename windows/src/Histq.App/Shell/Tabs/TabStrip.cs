@@ -22,8 +22,9 @@ namespace Histq.App.Shell.Tabs;
 /// <summary>
 /// The tab row in the title bar (design header-and-tab-row.md §3.1-3.9, ported from TabStrip, TabTrack and
 /// ArchiveCluster in App/Window/TabStrip.swift and WorktreeBoxShape in App/Window/TabGroups.swift at 6fa6d40), left to
-/// right: the closed groups button (with its count) and the archive button, the popped-out archived tab beside it
-/// (dashed orange outline, the archive's line from the button), the pinned well (fixed, never scrolls) and its divider,
+/// right: the closed groups button (with its count) and the archive button, the archive's tabs beside it (the
+/// popped-out archived tab, then the other tabs of its repo, two or more in a worktree box, cc771fc at 888c259; each a
+/// dashed orange outline, the archive's line from the button), the pinned well (fixed, never scrolls) and its divider,
 /// the scrolling track (group chips and underlines, worktree boxes with their heads, the tabs; cut edges fade), the scroll
 /// arrows while the track overflows, New Tab and All Tabs. It draws <see cref="MainWindow.Tabs"/> after each
 /// <see cref="Sync"/>; every change goes through <see cref="MainWindow.Apply"/> (a press selects at once). Elements are
@@ -262,7 +263,7 @@ public sealed partial class TabStrip : Panel, ITabDragHost
         Children.Add(_viewport);
         Children.Add(_arrows);
         Children.Add(_buttons);
-        // Last, so the popped-out tab's flares lie over the archive button and the well's edge.
+        // Last, so the archive's tabs' flares lie over the archive button and the well's edge.
         Children.Add(_lead);
 
         _drag = new TabDragController(this);
@@ -365,7 +366,7 @@ public sealed partial class TabStrip : Panel, ITabDragHost
 
     void ITabDragHost.ToggleGroup(Guid id) => ToggleGroup(id);
 
-    bool ITabDragHost.PressesAlone(Guid id) => IsPopped(id);
+    bool ITabDragHost.PressesAlone(Guid id) => IsInArchive(id);
 
     UIElement? ITabDragHost.SpaceOf(FrameworkElement element) => SpaceOf(element);
 
@@ -428,6 +429,7 @@ public sealed partial class TabStrip : Panel, ITabDragHost
         IReadOnlyList<TabGroup> groups = model.ManualGroups;
         IReadOnlyList<WorktreeBox> boxes = model.WorktreeBoxes;
         Guid? selected = model.SelectedTabId;
+        int normalEnd = model.NormalEnd;
         var hidden = new HashSet<int>(groups.Where(group => group.Group.Collapsed)
             .SelectMany(group => Enumerable.Range(group.First, group.Count)));
 
@@ -450,13 +452,13 @@ public sealed partial class TabStrip : Panel, ITabDragHost
             string title = DisplayText.Sanitize(tab.Title);
             view.Update(new TabItemState(
                 title,
-                TabName(title, tab, group, box),
+                TabName(title, tab, group, box, index >= normalEnd),
                 TabToolTip(title, tab),
                 tab.Pinned,
                 isSelected,
                 !isSelected && model.MultiSelection.Contains(tab.Id),
                 IconState(tab, isSelected, _window, defaultEmoji, defaultColor)));
-            MoveTo(view, tab.Archived ? _leadItems : tab.Pinned ? _wellItems : _trackItems);
+            MoveTo(view, index >= normalEnd ? _leadItems : tab.Pinned ? _wellItems : _trackItems);
             view.Visibility = hidden.Contains(index) ? Visibility.Collapsed : Visibility.Visible;
         }
 
@@ -586,8 +588,8 @@ public sealed partial class TabStrip : Panel, ITabDragHost
 
     /// <summary>
     /// The row's items in TabArrangement order for UI Automation: the stow buttons, the pinned tabs, the track (each
-    /// group's chip before its tabs, each worktree head before its box), the popped-out archived tab last (as the model
-    /// keeps it), then the scroll arrows, New Tab and All Tabs. Tabs of a collapsed group have no element shown.
+    /// group's chip before its tabs, each worktree head before its box), the archive's tabs last (as the model keeps
+    /// them), then the scroll arrows, New Tab and All Tabs. Tabs of a collapsed group have no element shown.
     /// </summary>
     internal IEnumerable<FrameworkElement> AutomationOrder()
     {
@@ -623,8 +625,11 @@ public sealed partial class TabStrip : Panel, ITabDragHost
                     yield return view;
             }
 
-            if (layout.Popped is { } popped && _tabViews.TryGetValue(layout.Tabs[popped].Id, out TabItemView? poppedView))
-                yield return poppedView;
+            for (int index = layout.NormalEnd; index < layout.Tabs.Count; index++)
+            {
+                if (_tabViews.TryGetValue(layout.Tabs[index].Id, out TabItemView? archived))
+                    yield return archived;
+            }
 
             if (layout.Overflows)
             {
@@ -639,7 +644,7 @@ public sealed partial class TabStrip : Panel, ITabDragHost
 
     /// <summary>
     /// The row's keyboard focus group in the order it is drawn (<see cref="TabKeyboard"/>): <see cref="AutomationOrder"/>
-    /// with the popped-out archived tab right after the stow buttons, where it stands, and without the scroll arrows.
+    /// with the archive's tabs right after the stow buttons, where they stand, and without the scroll arrows.
     /// Only shown items.
     /// </summary>
     internal IEnumerable<FrameworkElement> FocusOrder()
@@ -647,12 +652,13 @@ public sealed partial class TabStrip : Panel, ITabDragHost
         List<FrameworkElement> order = [.. AutomationOrder().Where(element =>
             element.Visibility == Visibility.Visible && !ReferenceEquals(element, _scrollLeft)
             && !ReferenceEquals(element, _scrollRight))];
-        if (order.FirstOrDefault(element => element is TabItemView view && ReferenceEquals(HomeOf(view), _leadItems))
-            is { } popped)
+        List<FrameworkElement> archived = [.. order.Where(element =>
+            element is TabItemView view && ReferenceEquals(HomeOf(view), _leadItems))];
+        if (archived.Count > 0)
         {
-            order.Remove(popped);
-            order.Insert(order.TakeWhile(element =>
-                ReferenceEquals(element, _closedGroups) || ReferenceEquals(element, _archive)).Count(), popped);
+            order.RemoveAll(archived.Contains);
+            order.InsertRange(order.TakeWhile(element =>
+                ReferenceEquals(element, _closedGroups) || ReferenceEquals(element, _archive)).Count(), archived);
         }
 
         return order;
@@ -730,7 +736,8 @@ public sealed partial class TabStrip : Panel, ITabDragHost
             return new Size(0, height);
         }
 
-        // Lead: the closed groups button, the archive button 8 apart, the popped-out tab a tab gap after it.
+        // Lead: the closed groups button, the archive button 8 apart, the archive's tabs a tab gap after it, a tab gap
+        // apart.
         double x = 0;
         _closedX = 0;
         if (_closedShown)
@@ -743,12 +750,12 @@ public sealed partial class TabStrip : Panel, ITabDragHost
             x += _m.SquareSize;
         }
 
-        int? popped = model.ArchivedOut is null ? null : model.Tabs.Count - 1;
-        if (popped is not null)
+        int archiveCount = model.Tabs.Count - model.NormalEnd;
+        if (archiveCount > 0)
         {
             x += _m.Gap;
             _poppedX = x;
-            x += _m.ArchivedWidth;
+            x += archiveCount * _m.ArchivedWidth + (archiveCount - 1) * _m.Gap;
         }
 
         _leadWidth = x;
@@ -799,7 +806,7 @@ public sealed partial class TabStrip : Panel, ITabDragHost
             LayOutDrag(layout, drag);
         else
             _dragLayout = null;
-        PlaceItems(Shown!, popped);
+        PlaceItems(Shown!);
         ApplyLift();
         _offset = Math.Clamp(_offset, 0, Math.Max(0, layout.RowWidth - _trackWidth));
         _scroll.X = -_offset;
@@ -850,9 +857,9 @@ public sealed partial class TabStrip : Panel, ITabDragHost
 
     // Layout.
 
-    /// <summary>Puts every element where the layout says: the stow buttons and popped tab in the lead, the pinned tabs
-    /// in the well, the chips, heads and tabs along the track's content.</summary>
-    private void PlaceItems(TabTrackLayout layout, int? popped)
+    /// <summary>Puts every element where the layout says: the stow buttons and the archive's tabs in the lead, the
+    /// pinned tabs in the well, the chips, heads and tabs along the track's content.</summary>
+    private void PlaceItems(TabTrackLayout layout)
     {
         double height = _m.Height;
         double squareTop = (height - _m.SquareSize) / 2;
@@ -863,8 +870,8 @@ public sealed partial class TabStrip : Panel, ITabDragHost
         {
             if (!_tabViews.TryGetValue(layout.Tabs[index].Id, out TabItemView? view))
                 continue;
-            if (index == popped)
-                Place(view, _poppedX, 0, _m.ArchivedWidth, height);
+            if (layout.InArchive(index))
+                Place(view, ArchiveTabX(layout, index), 0, _m.ArchivedWidth, height);
             else if (!layout.Hidden.Contains(index))
                 Place(view, layout.TabX(index), 0, layout.TabElementWidth(index), height);
         }
@@ -888,6 +895,11 @@ public sealed partial class TabStrip : Panel, ITabDragHost
         _content.Width = layout.RowWidth;
         _content.Height = height;
     }
+
+    /// <summary>Where the archive's tab at <paramref name="index"/> starts in the lead: the first at
+    /// <see cref="_poppedX"/>, each next one a tab's width and a gap further.</summary>
+    private double ArchiveTabX(TabTrackLayout layout, int index) =>
+        _poppedX + (index - layout.NormalEnd) * (_m.ArchivedWidth + _m.Gap);
 
     private static void Place(FrameworkElement element, double x, double y, double width, double height)
     {
@@ -1060,8 +1072,8 @@ public sealed partial class TabStrip : Panel, ITabDragHost
         if (Shown is not { } layout)
             return null;
         double height = _m.Height;
-        if (layout.Tabs[index].Archived)
-            return new Rect(_poppedX, 0, _m.ArchivedWidth, height);
+        if (layout.InArchive(index))
+            return new Rect(ArchiveTabX(layout, index), 0, _m.ArchivedWidth, height);
         // A lifted tab stands where the pointer holds it (a drag, or its snap back).
         double lift = _liftedRange is { } lifted && index >= lifted.First && index <= lifted.Last ? _lift : 0;
         if (index < layout.PinnedCount)
@@ -1313,7 +1325,7 @@ public sealed partial class TabStrip : Panel, ITabDragHost
     private TabTrackLayout? Shown => _dragLayout ?? _layout;
 
     /// <summary>The canvas a pressed element's pointer is measured in, the one it stands on: the track's content (so a
-    /// scroll moves the pointer's position with the tabs) or the pinned well; null for the popped-out archived tab.</summary>
+    /// scroll moves the pointer's position with the tabs) or the pinned well; null for the archive's tabs.</summary>
     internal UIElement? SpaceOf(FrameworkElement element) =>
         ReferenceEquals(HomeOf(element), _trackItems) ? _content
         : ReferenceEquals(HomeOf(element), _wellItems) ? _well
@@ -1324,8 +1336,9 @@ public sealed partial class TabStrip : Panel, ITabDragHost
     internal double SpansX(UIElement space, double x) =>
         ReferenceEquals(space, _content) && _layout is { } layout ? layout.SpansX(x) : x;
 
-    /// <summary>The popped-out archived tab: a press selects it alone, it never drags.</summary>
-    internal bool IsPopped(Guid id) => _model?.ArchivedOut?.Id == id;
+    /// <summary>One of the archive's tabs (<see cref="WindowTabs.IsInArchive"/>): a press selects it alone, it never
+    /// drags.</summary>
+    internal bool IsInArchive(Guid id) => _model?.IsInArchive(id) == true;
 
     internal void SetPressHeld(bool held)
     {
@@ -1349,7 +1362,7 @@ public sealed partial class TabStrip : Panel, ITabDragHost
         if (moved)
         {
             _layoutVersion++;
-            PlaceItems(_dragLayout!, layout.Popped);
+            PlaceItems(_dragLayout!);
             Lift(layout, drag);
         }
 
@@ -1365,7 +1378,7 @@ public sealed partial class TabStrip : Panel, ITabDragHost
         _dragLayout = null;
         _layoutVersion++;
         if (_layout is { } layout)
-            PlaceItems(layout, layout.Popped);
+            PlaceItems(layout);
         // Lifted by the drag's translation from its place at rest, where the pointer let it go.
         _snapFrom = drag.Translation;
         if (!_uiSettings.AnimationsEnabled || Math.Abs(_snapFrom) < 0.5)
@@ -1617,33 +1630,47 @@ public sealed partial class TabStrip : Panel, ITabDragHost
             }
         }
 
-        // The archive: its line from the button to the popped-out tab (open under it while selected), and the tab's
-        // dashed orange outline (design §3.7).
-        if (layout.Popped is { } popped && _archiveShown)
+        // The archive (cc771fc's ArchiveCluster, TabStrip.swift at 888c259): its line from the button to the last of
+        // its tabs (open under the selected one), two or more tabs in a worktree box with the selected tab cut out,
+        // and each tab's dashed orange outline (design §3.7).
+        int archiveCount = layout.Tabs.Count - layout.NormalEnd;
+        if (archiveCount > 0 && _archiveShown)
         {
             Brush orange = TabColors.Brush(TabColors.Archive);
             double thickness = _m.Outline;
-            var tabRect = new Rect(_poppedX, 0, _m.ArchivedWidth, height);
-            bool selected = layout.Tabs[popped].Id == _selectedId;
-            Add(_leadBack, Line(_archiveX, tabRect.X + tabRect.Width, thickness, inLead), orange);
-            Geometry outline = selected && !_sliding
-                ? SheetTabShape.Outline(tabRect, thickness)
-                : SheetTabShape.RoundedRect(
-                    new Rect(tabRect.X + thickness / 2, thickness / 2, tabRect.Width - thickness,
-                        height - _m.BottomInset - thickness),
-                    height);
-            _leadOverlay.Children.Add(new Path
+            double end = ArchiveTabX(layout, layout.Tabs.Count - 1) + _m.ArchivedWidth;
+            if (archiveCount > 1)
             {
-                Data = outline,
-                Stroke = orange,
-                StrokeThickness = thickness,
-                StrokeDashArray = new DoubleCollection
+                var box = new Rect(_poppedX + _m.BoxInset, 0, Math.Max(0, end - _poppedX - 2 * _m.BoxInset),
+                    height - _m.BottomInset);
+                AddFill(_leadBack, SheetTabShape.Box(box, height, false, inLead), "WorktreeBoxFillColor");
+                AddFill(_leadBack, SheetTabShape.Box(box, height, true, inLead), "WorktreeBoxBorderColor");
+            }
+
+            Add(_leadBack, Line(_archiveX, end, thickness, inLead), orange);
+            for (int index = layout.NormalEnd; index < layout.Tabs.Count; index++)
+            {
+                var tabRect = new Rect(ArchiveTabX(layout, index), 0, _m.ArchivedWidth, height);
+                bool selected = layout.Tabs[index].Id == _selectedId;
+                Geometry outline = selected && !_sliding
+                    ? SheetTabShape.Outline(tabRect, thickness)
+                    : SheetTabShape.RoundedRect(
+                        new Rect(tabRect.X + thickness / 2, thickness / 2, tabRect.Width - thickness,
+                            height - _m.BottomInset - thickness),
+                        height);
+                _leadOverlay.Children.Add(new Path
                 {
-                    PaletteResources.Double("ArchiveDashOn") / thickness,
-                    PaletteResources.Double("ArchiveDashOff") / thickness,
-                },
-                IsHitTestVisible = false,
-            });
+                    Data = outline,
+                    Stroke = orange,
+                    StrokeThickness = thickness,
+                    StrokeDashArray = new DoubleCollection
+                    {
+                        PaletteResources.Double("ArchiveDashOn") / thickness,
+                        PaletteResources.Double("ArchiveDashOff") / thickness,
+                    },
+                    IsHitTestVisible = false,
+                });
+            }
         }
     }
 
@@ -1834,14 +1861,16 @@ public sealed partial class TabStrip : Panel, ITabDragHost
 
     // Names (design §3.12) and texts.
 
-    /// <summary>A tab's UI Automation name: its title, then "pinned", "archived", "in group &lt;name&gt;" and
-    /// "worktree of &lt;repo&gt;" as they apply. <paramref name="title"/> is the tab's sanitized title.</summary>
-    internal static string TabName(string title, WindowTabs.Tab tab, TabGroup? group, WorktreeBox? box)
+    /// <summary>A tab's UI Automation name: its title, then "pinned", "archived" (one of the archive's tabs,
+    /// <paramref name="inArchive"/>), "in group &lt;name&gt;" and "worktree of &lt;repo&gt;" as they apply.
+    /// <paramref name="title"/> is the tab's sanitized title.</summary>
+    internal static string TabName(
+        string title, WindowTabs.Tab tab, TabGroup? group, WorktreeBox? box, bool inArchive = false)
     {
         var parts = new List<string> { title };
         if (tab.Pinned)
             parts.Add("pinned");
-        if (tab.Archived)
+        if (inArchive)
             parts.Add("archived");
         if (group is not null)
         {

@@ -354,8 +354,6 @@ public sealed class GitInvocationTests
                 var repo = await sandbox.MakeRepoAsync("super");
                 var sub = await sandbox.AddSubmoduleAsync(source, "sub", repo);
                 var before = await sandbox.GitAsync(["rev-parse", "HEAD"], repo);
-                await sandbox.GitAsync(["config", "user.name", "Repo Local"], sub);
-                await sandbox.GitAsync(["config", "user.email", "local@histq.invalid"], sub);
                 await File.WriteAllTextAsync(Path.Combine(sub, "tracked.txt"), "changed\n", Token);
                 await sandbox.GitAsync(["commit", "-q", "-a", "-m", "change"], sub);
                 await sandbox.GitAsync(["commit", "-q", "-a", "-m", "bump sub"], repo);
@@ -1188,11 +1186,20 @@ internal sealed class Sandbox : IDisposable
         return (runner, () => Volatile.Read(ref count));
     }
 
-    /// <summary>Runs a setup command with the hermetic environment; returns its trimmed stdout.</summary>
+    /// <summary>Runs a setup command with the hermetic environment; returns its trimmed stdout. A failure names the
+    /// command, its folder and git's stderr.</summary>
     public async Task<string> GitAsync(IReadOnlyList<string> args, string dir, byte[]? stdin = null)
     {
-        var result = await Runner.RunAsync(args, dir, Base, stdin, TimeSpan.FromSeconds(30), ct: Token);
-        return result.Text.Trim();
+        try
+        {
+            var result = await Runner.RunAsync(args, dir, Base, stdin, TimeSpan.FromSeconds(30), ct: Token);
+            return result.Text.Trim();
+        }
+        catch (GitError error)
+        {
+            throw new InvalidOperationException(
+                $"git {string.Join(' ', args)} in {dir}: {error.Message}\n{error.StderrTail}", error);
+        }
     }
 
     /// <summary>A repo with a repo-local identity and one commit of <c>tracked.txt</c>.</summary>
@@ -1208,12 +1215,19 @@ internal sealed class Sandbox : IDisposable
         return repo;
     }
 
-    /// <summary>Clones <paramref name="source"/> as the populated submodule <paramref name="path"/> of <paramref name="repo"/> and commits it; returns its folder.</summary>
+    /// <summary>Clones <paramref name="source"/> as the populated submodule <paramref name="path"/> of <paramref name="repo"/> and commits it; returns its folder.
+    /// The URL in <c>.gitmodules</c> is relative to <paramref name="repo"/> (<c>../sub-source</c>), one Histq's update and sync accept.
+    /// The clone gets the same repo-local identity as <see cref="MakeRepoAsync"/>, so a test can commit in it where git
+    /// cannot guess one (the Windows runners).</summary>
     public async Task<string> AddSubmoduleAsync(string source, string path, string repo)
     {
-        await GitAsync(["-c", "protocol.file.allow=always", "submodule", "add", "-q", Fixtures.ShellPath(source), path], repo);
+        var url = Path.GetRelativePath(repo, source).Replace('\\', '/');
+        await GitAsync(["-c", "protocol.file.allow=always", "submodule", "add", "-q", url.StartsWith("../", StringComparison.Ordinal) ? url : "./" + url, path], repo);
         await GitAsync(["commit", "-q", "-m", $"add {path}"], repo);
-        return Path.Combine(repo, path);
+        var sub = Path.Combine(repo, path);
+        await GitAsync(["config", "user.name", "Repo Local"], sub);
+        await GitAsync(["config", "user.email", "local@histq.invalid"], sub);
+        return sub;
     }
 
     /// <summary>Changes the file's mtime but not its content, so git must re-read it to know it is unchanged.</summary>

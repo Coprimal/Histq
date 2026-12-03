@@ -1,4 +1,7 @@
 using Histq.App.Graph;
+using Histq.App.Repo;
+using Histq.App.Shell;
+using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
 using Histq.App.Sidebar;
 using Histq.App.Theme;
@@ -57,7 +60,9 @@ internal sealed record FileRowAction(string Glyph, string Name, bool Busy, Actio
 /// <see cref="FileClicked"/>; a folder row is never selected. A row's menu (a right click, Shift+F10, the menu key):
 /// Copy Relative Path, Copy Full Path (with Windows' separators) and Reveal in Explorer, after a tracked file's File
 /// History and Blame (none for a deleted file) when the list is given <see cref="HistoryRevision"/> (a stash's file adds
-/// Apply This File first, <see cref="StashHash"/>); a folder's: Reveal in Explorer.
+/// Apply This File first, <see cref="StashHash"/>; a commit's file Checkout File from This Commit,
+/// <see cref="CommitHash"/>, then Copy as Patch and Save as Patch… when it is not a merge, <see cref="PatchCommit"/>); a
+/// folder's: Reveal in Explorer.
 /// A WIP card gives its rows action buttons (<see cref="RowActions"/>, at the row's end) and menu entries before those
 /// (<see cref="RowMenu"/>), and lists new files in place (<see cref="Update"/>: the scroll position kept).
 /// <para>
@@ -133,6 +138,16 @@ internal sealed partial class FileListView : Grid
     /// other list. A stash's file rows have Apply This File before their File History and Blame
     /// (<see cref="GraphMenus.StashFile"/>).</summary>
     internal Func<string?>? StashHash { get; set; }
+
+    /// <summary>The commit whose files the list shows (its hash), asked when a menu opens; null (or unset) for any other
+    /// list (a stash, a compare, the WIP). A commit's file rows have Checkout File from This Commit before their File
+    /// History and Blame (none for a deleted file or a submodule).</summary>
+    internal Func<string?>? CommitHash { get; set; }
+
+    /// <summary>The commit whose file rows get Copy as Patch and Save as Patch… of their change (the commit's own, as a
+    /// mail: CommitDetailPanel.swift 83-90 at 888c259), asked when a menu opens; null (or unset) for a merge commit, a
+    /// stash or any other list. A file the commit did not change has none.</summary>
+    internal Func<string?>? PatchCommit { get; set; }
 
     /// <summary>Folders and their files (the tree), else one row per path.</summary>
     internal bool IsTree { get; private set; } = true;
@@ -422,6 +437,12 @@ internal sealed partial class FileListView : Grid
     private List<MenuFlyoutItemBase> Entries(FileListRow row, TabContextMenu.MenuActions actions)
     {
         var items = new List<MenuFlyoutItemBase>();
+        // A commit's file: Copy as Patch and Save as Patch…, after Checkout File from This Commit (or alone: a submodule).
+        List<MenuFlyoutItemBase> patch = row.File is { Kind: not FileChangeKind.Unchanged } changed
+            && PatchCommit?.Invoke() is { } patchCommit && GitOperations.IsObjectID(patchCommit) && MenuHost() is { } patchHost
+                ? GraphMenus.FilePatch(changed.Path, changed.OriginalPath, new PatchFile.FileSource.Commit(patchCommit),
+                    patchHost, actions)
+                : [];
         if (RowMenu is { } own)
         {
             items.AddRange(own(row, actions));
@@ -439,8 +460,24 @@ internal sealed partial class FileListView : Grid
         else if (row.File is { Kind: not FileChangeKind.Untracked, IsSubmodule: false } tracked
             && HistoryRevision is { } revision && MenuHost() is { } host)
         {
+            if (tracked.Kind != FileChangeKind.Deleted && CommitHash?.Invoke() is { } commit)
+            {
+                items.Add(actions.Item("Checkout File from This Commit", () => _ = CheckoutFileAsync(host, tracked, commit),
+                    enabled: RepoPath.IsSafe(tracked.Path)));
+                items.Add(new MenuFlyoutSeparator());
+            }
+
+            items.AddRange(patch);
+            items.Add(new MenuFlyoutSeparator());
+            patch = [];
             items.AddRange(GraphMenus.FileTools(
                 tracked.Path, revision(), blame: tracked.Kind != FileChangeKind.Deleted, host, actions));
+            items.Add(new MenuFlyoutSeparator());
+        }
+
+        if (patch.Count > 0)
+        {
+            items.AddRange(patch);
             items.Add(new MenuFlyoutSeparator());
         }
 
@@ -460,18 +497,36 @@ internal sealed partial class FileListView : Grid
         return items;
     }
 
-    /// <summary>The repo layout the list is in, whose session its File History and Blame open in; null outside one.</summary>
-    private IRepoMenuHost? MenuHost()
+    /// <summary>
+    /// Checkout File from This Commit (ported from GraphMenus.swift checkoutFile at 888c259): asks first only when the
+    /// status handed out lists the file ("Its staged and unstaged changes are lost."), then writes the file as
+    /// <paramref name="commit"/> has it to the index and the working tree.
+    /// </summary>
+    private static async Task CheckoutFileAsync(IRepoMenuHost host, FileChange file, string commit)
     {
-        for (DependencyObject? parent = VisualTreeHelper.GetParent(this); parent is not null;
-             parent = VisualTreeHelper.GetParent(parent))
+        try
         {
-            if (parent is IRepoMenuHost host)
-                return host;
-        }
+            RepoTabSession session = host.Session;
+            if (session.HasLocalChange(file.Path)
+                && (host.XamlRoot is not { } root
+                    || !await ConfirmDialog.AskAsync(root,
+                        new DialogText("Replace ").Code(file.Name).Text(" with its version from ")
+                            .Code(CompareTarget.Short(commit)).Text("?"),
+                        "Its staged and unstaged changes are lost.", "Checkout File")))
+            {
+                return;
+            }
 
-        return null;
+            await session.CheckoutVersionAsync(file.Path, commit);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Checkout File from This Commit (not run)", error);
+        }
     }
+
+    /// <summary>The repo layout the list is in, whose session its File History and Blame open in; null outside one.</summary>
+    private IRepoMenuHost? MenuHost() => GraphMenus.HostOf(this);
 
     /// <summary>A size as Finder writes it: "345 bytes", "12 KB", "1.2 MB" (powers of 1000).</summary>
     internal static string FormatSize(long size)

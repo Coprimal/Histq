@@ -582,7 +582,7 @@ internal sealed partial class WindowManager
         MainWindow target = window is not null && _windows.Contains(window) ? window
             : _windows.Count > 0 ? _windows[0]
             : Open(null, null, null);
-        target.ShowToast(title, detail);
+        target.ShowToast(ToastKind.Warning, title, detail, null);
     }
 
     /// <summary>The file's name as a toast shows it (the toast sanitizes it).</summary>

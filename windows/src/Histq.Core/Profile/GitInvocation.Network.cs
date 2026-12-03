@@ -602,6 +602,25 @@ public static partial class GitInvocation
             : "/";
 
     /// <summary>
+    /// The environment of a clone of <paramref name="url"/> (<see cref="GitOperations.CloneAsync"/>):
+    /// <see cref="Access.Network"/> (<see cref="NetworkKind.Fetch"/>) with the credentials of the URL's host alone when
+    /// the gate attaches them (<see cref="NetworkTarget.CloneUrl"/>: an https URL on an account's host, after the user's
+    /// rewrites), else the plain write environment, so the user's own helpers answer. Ported from GitInvocation.swift at
+    /// 888c259 (cloneEnvironment 295-307).
+    /// </summary>
+    /// <exception cref="AskPassMissingError">The gate attached a token on Windows without histq-askpass.exe.</exception>
+    public static async Task<Dictionary<string, string>> CloneEnvironmentAsync(
+        string url, Profile? profile, IReadOnlyDictionary<string, string> @base, IReadOnlyList<GitCredential> credentials,
+        GitRunner runner, CancellationToken ct = default)
+    {
+        var decision = await NetworkTokenAsync(new NetworkTarget.CloneUrl(url), credentials, @base, runner, RootFolder, ct)
+            .ConfigureAwait(false);
+        return decision is TokenDecision.Attach attach
+            ? Environment(profile, @base, Access.Network(new NetworkKind.Fetch()), attach.Credentials)
+            : Environment(profile, @base, Access.Write);
+    }
+
+    /// <summary>
     /// The Azure DevOps account's credential (kind <see cref="HostingKind.AzureDevOps"/>, host <c>dev.azure.com</c>)
     /// bound to the legacy host of <paramref name="url"/>, <c>https://&lt;org&gt;.visualstudio.com/...</c>: exactly one
     /// label before <c>visualstudio.com</c>, of ASCII letters, digits and <c>-</c> (not first nor last), not

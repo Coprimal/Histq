@@ -60,6 +60,32 @@ namespace Histq.App
     /// <see cref="QaCredentialProbe"/>.</item>
     /// <item><c>-HistqTrustHost &lt;host&gt;</c>: the Trust Host dialog's scan and trust without clicks (writes the real
     /// known_hosts), see <see cref="QaTrustHostProbe"/>.</item>
+    /// <item><c>-HistqPushProbe &lt;name&gt;</c> with <c>-HistqPushRepo &lt;folder&gt;</c> and <c>-HistqPushUrl &lt;ssh
+    /// url&gt;</c>: the push gate over ssh (a seeded canary credential withheld, the hook, a stale lease), see
+    /// <see cref="QaPushProbe"/>.</item>
+    /// <item><c>-HistqCloneProbe &lt;name&gt;</c> with <c>-HistqCloneUrl &lt;url&gt;</c> and <c>-HistqCloneDest
+    /// &lt;folder&gt;</c> (and <c>-HistqSshKey &lt;path&gt;</c> for an ssh URL): a clone with the app's environment,
+    /// see <see cref="QaCloneProbe"/>.</item>
+    /// <item><c>-HistqToastProbe &lt;name&gt;</c> (with a repo tab, alone): the toast levels, kinds, titles,
+    /// durations, the Copy text's redaction, the footer's running status timing and a closed tab's cards, see
+    /// <see cref="QaToastProbe"/>.</item>
+    /// <item><c>-HistqSyncProbe &lt;name&gt;</c> (with a repo tab whose <c>origin</c> is a local bare repository,
+    /// alone): Pull (fast-forward only), Push, a rejected push and its Force Push offer, a first push, with the
+    /// footer's click timing, see <see cref="QaSyncProbe"/>.</item>
+    /// <item><c>-HistqWorktreeProbe &lt;name&gt;</c> (with a repo tab that has a <c>main</c> branch, alone): a
+    /// worktree added, opened in a tab, merged into from the main tab, undone in its own tab, removed, and a Checkout
+    /// File, with the footer's click timing, see <see cref="QaWorktreeProbe"/>.</item>
+    /// <item><c>-HistqSubmoduleProbe &lt;name&gt;</c> (with a repo tab on a branch whose first submodule is checked out,
+    /// alone): the submodule auto-update after a checkout that moves its gitlink, with the preference on and off, see
+    /// <see cref="QaSubmoduleProbe"/>.</item>
+    /// <item><c>-HistqCloneDialogProbe &lt;name&gt;</c> with <c>-HistqCloneUrl &lt;url&gt;</c> and <c>-HistqCloneDest
+    /// &lt;folder&gt;</c> (and <c>-HistqSshKey &lt;path&gt;</c> for an ssh URL; alone): Repository › Clone… with its
+    /// submodules, opened in a tab, and a failing clone of a URL with a password (no userinfo shown), see
+    /// <see cref="QaCloneDialogProbe"/>.</item>
+    /// <item><c>-HistqPatchProbe &lt;name&gt;</c> (with a repo tab on a fresh fx-ops copy, alone): Copy as Patch and
+    /// Save as Patch of two commits, the branch reset back by raw git, the saved series applied as commits, undone and
+    /// redone, a conflicting mailbox's am banner and Abort, with the footer's click timing, see
+    /// <see cref="QaPatchProbe"/>.</item>
     /// <item><c>-HistqOpenSettings &lt;pane&gt;</c>: once the launch's windows are restored, the Settings window opens at
     /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>; unknown: the pane shown last), as Settings… does
     /// (<see cref="WindowManager.OpenSettings"/>), for the VM checks.</item>
@@ -119,15 +145,50 @@ namespace Histq.App
         /// <summary>The Trust Host probe (<see cref="QaTrustHostProbe"/>); null without its flag.</summary>
         private readonly QaTrustHostProbe? _trustHostProbe;
 
+        /// <summary>The push probe (<see cref="QaPushProbe"/>); null without its flag.</summary>
+        private readonly QaPushProbe? _pushProbe;
+
+        /// <summary>The toast probe (<see cref="QaToastProbe"/>); null without its flag.</summary>
+        private readonly QaToastProbe? _toastProbe;
+
+        /// <summary>The clone probe (<see cref="QaCloneProbe"/>); null without its flag.</summary>
+        private readonly QaCloneProbe? _cloneProbe;
+
+        /// <summary>The sync probe (<see cref="QaSyncProbe"/>); null without its flag.</summary>
+        private readonly QaSyncProbe? _syncProbe;
+
+        /// <summary>The worktree probe (<see cref="QaWorktreeProbe"/>); null without its flag.</summary>
+        private readonly QaWorktreeProbe? _worktreeProbe;
+
+        /// <summary>The submodule probe (<see cref="QaSubmoduleProbe"/>); null without its flag.</summary>
+        private readonly QaSubmoduleProbe? _submoduleProbe;
+
+        /// <summary>The Clone dialog probe (<see cref="QaCloneDialogProbe"/>); null without its flag.</summary>
+        private readonly QaCloneDialogProbe? _cloneDialogProbe;
+
+        /// <summary>The patch probe (<see cref="QaPatchProbe"/>); null without its flag.</summary>
+        private readonly QaPatchProbe? _patchProbe;
+
         /// <summary>The Settings pane to open at launch; null without the flag.</summary>
         private readonly string? _openSettings;
 
         private QaFlags(
             string? openWorkspace, string? saveWorkspace, QaTabProbes? tabProbes, QaRowClickProbe? rowProbe,
             QaRepoProbes? repoProbes, QaSshProbe? sshProbe, QaNetEnvProbe? netEnvProbe,
-            QaCredentialProbe? credentialProbe, QaTrustHostProbe? trustHostProbe, string? openSettings)
+            QaCredentialProbe? credentialProbe, QaTrustHostProbe? trustHostProbe, QaPushProbe? pushProbe,
+            QaToastProbe? toastProbe, QaCloneProbe? cloneProbe, QaSyncProbe? syncProbe, QaWorktreeProbe? worktreeProbe,
+            QaSubmoduleProbe? submoduleProbe, QaCloneDialogProbe? cloneDialogProbe, QaPatchProbe? patchProbe,
+            string? openSettings)
         {
+            _patchProbe = patchProbe;
+            _submoduleProbe = submoduleProbe;
+            _cloneDialogProbe = cloneDialogProbe;
+            _cloneProbe = cloneProbe;
+            _syncProbe = syncProbe;
+            _worktreeProbe = worktreeProbe;
             _trustHostProbe = trustHostProbe;
+            _pushProbe = pushProbe;
+            _toastProbe = toastProbe;
             _openSettings = openSettings;
             _repoProbes = repoProbes;
             _sshProbe = sshProbe;
@@ -163,7 +224,10 @@ namespace Histq.App
                 NonEmpty(flags.String(OpenWorkspaceFlag)), NonEmpty(flags.String(SaveWorkspaceFlag)),
                 QaTabProbes.Read(arguments), QaRowClickProbe.Read(arguments), QaRepoProbes.Read(arguments),
                 QaSshProbe.Read(arguments), QaNetEnvProbe.Read(arguments), QaCredentialProbe.Read(arguments),
-                QaTrustHostProbe.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)));
+                QaTrustHostProbe.Read(arguments), QaPushProbe.Read(arguments), QaToastProbe.Read(arguments),
+                QaCloneProbe.Read(arguments), QaSyncProbe.Read(arguments), QaWorktreeProbe.Read(arguments),
+                QaSubmoduleProbe.Read(arguments), QaCloneDialogProbe.Read(arguments), QaPatchProbe.Read(arguments),
+                NonEmpty(flags.String(OpenSettingsFlag)));
         }
 
         /// <summary>
@@ -178,10 +242,18 @@ namespace Histq.App
             _tabProbes?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _rowProbe?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _repoProbes?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _toastProbe?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _syncProbe?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _worktreeProbe?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _submoduleProbe?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _cloneDialogProbe?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _patchProbe?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);
             _trustHostProbe?.Start(paths);
+            _pushProbe?.Start(paths);
+            _cloneProbe?.Start(paths);
             if (_openSettings is { } pane)
                 _ = OpenSettingsAsync(windows, restored, pane);
         }
@@ -2046,7 +2118,83 @@ namespace Histq.App
     /// it there is no profile (ssh as the user's own). Host keys come from the user's real known_hosts. A fetch step's
     /// typed failure (<see cref="GitError"/>, <see cref="GitOperationError"/>, <see cref="NetworkTokenWithheld"/>,
     /// <see cref="RemoteFetchFailure"/>, <see cref="GitInvocation.BackgroundFetchError"/>) makes it "false" with
-    /// <c>errors</c> and the run goes on. After each write step the run waits until the write and
+    /// <c>errors</c> and the run goes on. The pull steps (no session call exists for them yet, so each runs on the
+    /// tab's own operations with the tab's profile, its account tokens and its undo journal,
+    /// <see cref="RepoTabSession.QaOperationsAsync"/>, so an undo or redo after them steps that journal; Core takes the
+    /// write lane; <c>&lt;mode&gt;</c> is <c>fastForward</c>, <c>fastForwardOnly</c> or <c>rebase</c>):
+    /// <c>pull &lt;mode&gt; [autostash]</c> (<see cref="GitOperations.PullAsync"/>: the checked-out branch from its
+    /// upstream; with <c>autostash</c> git's auto-stash), <c>pull-branch &lt;branch&gt; &lt;mode&gt;</c>
+    /// (<see cref="GitOperations.PullBranchAsync"/>: a branch that is not checked out, from its upstream as the branch
+    /// menu's Pull does: the upstream's short name, read when the step runs, cut at its first <c>/</c> into the remote
+    /// and the remote's branch; false with <c>message</c> "no upstream" and no call without one), <c>fetch-refspec
+    /// &lt;remote&gt; &lt;refspec&gt;</c> (<see cref="GitOperations.FetchRefspecAsync"/>, e.g.
+    /// <c>pull/12/head:pr/12</c>) and <c>prune-if-deleted &lt;remote&gt; &lt;branch&gt;</c>
+    /// (<see cref="GitOperations.PruneRemoteBranchIfDeletedAsync"/>); the names and the refspec checked by Core. A pull
+    /// that stops on conflicts with the local changes kept by git (outcome AutostashPending) is "false"; a prune that
+    /// keeps the ref is "ok". A pull step's typed failure (<see cref="GitError"/>, <see cref="GitOperationError"/>,
+    /// <see cref="NetworkTokenWithheld"/>) makes it "false" with <c>errors</c> and the run goes on. The remote and
+    /// upstream steps run the same way (core steps: no session call exists for them until the remote dialogs; local
+    /// config writes, no journal entry, Core takes the write lane and checks the names and URLs, a refusal is "false"
+    /// with <c>errors</c>): <c>remote-add &lt;name&gt; &lt;url&gt;</c> (<see cref="GitOperations.AddRemoteAsync"/>),
+    /// <c>remote-rename &lt;name&gt; &lt;new&gt;</c> (<see cref="GitOperations.RenameRemoteAsync"/>), <c>remote-url
+    /// &lt;name&gt; &lt;url&gt;</c> (<see cref="GitOperations.SetRemoteUrlAsync"/>), <c>remote-remove &lt;name&gt;</c>
+    /// (<see cref="GitOperations.RemoveRemoteAsync"/>) and <c>set-upstream &lt;branch&gt; &lt;upstream&gt;</c>
+    /// (<see cref="GitOperations.SetUpstreamAsync"/>, e.g. <c>set-upstream main origin/main</c>); a URL is the rest of
+    /// the step after the name's first space (it may hold spaces or a drive colon, never <c>;</c>), e.g.
+    /// <c>remote-add up C:\HistqQA\remote.git</c> or <c>remote-url up ssh://thi@localhost/C:/HistqQA/remote.git</c>.
+    /// The remote menus' network writes run through the session's own calls (their confirms live in the menus, so
+    /// none is asked; a refusal or git failure is "false" with <c>errors</c> from
+    /// <see cref="RepoTabSession.QaOperationFailed"/> and the failure toast): <c>push-tag &lt;remote&gt; &lt;tag&gt;</c>
+    /// (<see cref="RepoTabSession.PushTagAsync"/>), <c>delete-remote-tag &lt;remote&gt; &lt;tag&gt;</c>
+    /// (<see cref="RepoTabSession.DeleteRemoteTagAsync"/>), <c>delete-remote-branch &lt;remote&gt; &lt;branch&gt;</c>
+    /// (<see cref="RepoTabSession.DeleteRemoteBranchAsync"/>, the branch's name on the remote), <c>delete-both
+    /// &lt;branch&gt;</c> (<see cref="RepoTabSession.DeleteBranchAndRemoteAsync"/>: the local branch, then its upstream
+    /// on the remote, the remote and its branch from the upstream's short name read when the step runs, cut at its
+    /// first <c>/</c> as pull-branch does; false with <c>message</c> "no upstream" and no call without one; the menu's
+    /// same-commit and not-checked-out conditions are not checked: git's own <c>branch -d</c> refuses) and
+    /// <c>push-mirror &lt;remote&gt;</c> (<see cref="RepoTabSession.PushMirrorAsync"/>); and one core step,
+    /// <c>rename-remote-branch &lt;remote&gt; &lt;name&gt; &lt;new&gt;</c>
+    /// (<see cref="GitOperations.RenameRemoteBranchAsync"/>: no session call exists; it pushes
+    /// <c>refs/remotes/&lt;remote&gt;/&lt;name&gt;</c>, so that ref must be there).
+    /// The worktree, checkout-file and patch steps are core steps too (no session call exists for them until the
+    /// worktree and patch UI; on the tab's own operations with its undo journal, so an <c>undo</c> or <c>redo</c> after
+    /// <c>am</c> steps its entry; Core takes the write lane, checks the paths, names and patches, and refuses a write
+    /// below a folder link; a refusal or git failure, a <see cref="PatchFile.InputError"/> or an
+    /// <see cref="UndoError"/> is "false" with <c>errors</c>): <c>worktree-add &lt;source&gt; &lt;path&gt;</c>
+    /// (<see cref="GitOperations.AddWorktreeAsync"/>; the source is an existing local branch's short name, else any
+    /// revision checked out detached, or <c>new:&lt;name&gt;@&lt;rev&gt;</c> for a new branch started there, cut at
+    /// the first <c>@</c>; a revision is resolved to its commit id before the call, as
+    /// <see cref="GitOperations.WorktreeSource.Commit"/> takes an object id, and one that names no commit fails the
+    /// run; the path is absolute and its parent must exist), <c>worktree-remove [force] &lt;path&gt;</c>
+    /// (<see cref="GitOperations.RemoveWorktreeAsync"/>; the path as the app lists it, native: <c>C:\a\wt one</c>, not
+    /// <c>C:/a/wt one</c>), <c>worktree-prune</c> (<see cref="GitOperations.PruneWorktreesAsync"/>),
+    /// <c>checkout-file &lt;rev&gt; &lt;path&gt;</c> (<see cref="GitOperations.CheckoutFilesAsync"/>, one path
+    /// relative to the worktree's top folder; not journaled), <c>apply-patch &lt;file&gt;</c>
+    /// (<see cref="GitOperations.ApplyPatchToWorkingTreeAsync"/>; Conflicts is "false") and <c>am &lt;file&gt;</c>
+    /// (<see cref="GitOperations.ApplyMailboxAsync"/>, the count from <see cref="PatchFile.MailCount"/>; a file that is
+    /// not a mailbox is "false" with <c>message</c> "not a mailbox" and no call). A path or file is the rest of the step
+    /// after the arguments before it (it may hold spaces or a drive colon, never <c>;</c>), e.g. <c>worktree-add
+    /// ff-target C:\HistqQA\state\wt one</c>; a patch file is a full path (else the run fails), read whole, one larger
+    /// than <see cref="PatchFile.MaxBytes"/> refused unread, and one that cannot be read fails the run.
+    /// The submodule steps are core steps too (no session call exists for them until the submodule panel; on the tab's
+    /// own operations with its profile and account tokens, so an update's fetch inside a submodule gets a token only
+    /// through the gate (<c>NetworkTarget.Submodule</c>) and ssh uses the tab's profile key; <c>-HistqSshKey</c> is not
+    /// used by them; nothing journaled; Core takes the write lane, checks the URLs and paths and refuses a submodule
+    /// folder below, at or holding a link; a refusal (<see cref="SubmoduleOperationError"/>,
+    /// <see cref="GitOperationError"/>), a git failure or a <see cref="SubmoduleUpdateFailure"/> is "false" with
+    /// <c>errors</c>): <c>submodule-list</c> (<see cref="SubmoduleReader.ListAsync"/>, a read with no call),
+    /// <c>submodule-update [init] [&lt;path&gt;]</c> (<see cref="GitOperations.UpdateSubmodulesAsync"/>, recursive;
+    /// every submodule without a path; <c>init</c> runs <c>submodule init</c> first), <c>submodule-sync
+    /// [&lt;path&gt;]</c> (<see cref="GitOperations.SyncSubmodulesAsync"/>), <c>submodule-add &lt;path&gt;
+    /// &lt;url&gt;</c> (<see cref="GitOperations.AddSubmoduleAsync"/>, recursive, the remote's default branch),
+    /// <c>submodule-remove [force] &lt;path&gt;</c> (<see cref="GitOperations.RemoveSubmoduleAsync"/>),
+    /// <c>submodule-url &lt;path&gt; &lt;url&gt;</c> (<see cref="GitOperations.SetSubmoduleUrlAsync"/>) and
+    /// <c>submodule-branch &lt;path&gt; &lt;branch&gt;</c> (<see cref="GitOperations.SetSubmoduleBranchAsync"/>). A
+    /// submodule path is relative to the top folder with <c>/</c>; the path of an update, sync or remove is the rest of
+    /// the step (it may hold spaces), the URL of an add or url step the rest after the path (so that path holds no
+    /// space), e.g. <c>submodule-add libs/sub ssh://thi@localhost/C:/HistqQA/sub.git</c>.
+    /// The step's text in the JSON (<c>spec</c>, <c>step</c>, <c>after</c>, <c>error</c>) has its URL credentials
+    /// removed. After each write step the run waits until the write and
     /// its end's journal read are done, no stash write's refresh is pending, no checkout shows as running and no banner
     /// step runs (<see cref="RepoTabSession.IsWriting"/>, <see cref="RepoTabSession.StashesStale"/>,
     /// <see cref="RepoTabSession.CheckingOut"/>, <see cref="RepoTabSession.RunningOperationStep"/>, checked again on
@@ -2074,7 +2222,56 @@ namespace Histq.App
     /// none when there is none, and never for bg-fetch, which the app only logs), <c>trustOffered</c> (whether the toast
     /// would offer Trust Host…: <see cref="RepoTabSession.IsUnknownHostKey"/> for fetch-all, fetch and fetch-tag, whose
     /// session calls carry a retry; false for remote-tags, bg-fetch and a changed key) and <c>trustHost</c> (the host ssh
-    /// named, <c>name</c> or <c>[name]:port</c>, when offered). <c>ok</c> is true when
+    /// named, <c>name</c> or <c>[name]:port</c>, when offered); a pull step with <c>refsBefore</c> and
+    /// <c>refsAfter</c> (first <c>HEAD</c> with HEAD's commit, no object when unborn, then <c>ref</c> and <c>object</c>
+    /// of <c>for-each-ref refs/heads refs/remotes refs/tags refs/stash</c>; a refused pull or pull-branch has still
+    /// fetched, so its remote-tracking refs can move while HEAD and <c>refs/heads</c> stay; a <c>state</c> step around
+    /// it shows the files), <c>outcome</c> (a pull's Done or AutostashPending, a prune-if-deleted's "pruned" or
+    /// "kept"; none otherwise), <c>errors</c> (as a fetch step's) and <c>message</c> ("no upstream"); no toast fields
+    /// (failureKinds, hint, trust); a remote or upstream step with the same <c>refsBefore</c>, <c>refsAfter</c> and
+    /// <c>errors</c>, a remote step also with <c>remotesBefore</c> and <c>remotesAfter</c> (<c>git remote -v</c>: each
+    /// <c>name</c>, <c>url</c>, URL credentials removed and sanitized, and <c>direction</c>, fetch or push, in git's
+    /// order) and a set-upstream step with <c>upstreamBefore</c> and <c>upstreamAfter</c> (the branch's upstream as a
+    /// full ref, <c>refs/remotes/origin/main</c>; none without one); a remote menus step (push-tag, delete-remote-tag,
+    /// delete-remote-branch, delete-both, push-mirror, rename-remote-branch) with the same <c>refsBefore</c>,
+    /// <c>refsAfter</c> and <c>errors</c>, and <c>remoteRefs</c> (each <c>remote</c> with <c>before</c> and
+    /// <c>after</c>: <c>ref</c> and <c>object</c> of <c>ls-remote --refs &lt;remote&gt;</c> in the tab's base
+    /// environment, heads, tags and any other ref such as those a mirror push writes, no peeled lines; or
+    /// <c>beforeError</c> / <c>afterError</c>, sanitized, URL credentials removed, when the listing fails; the step's
+    /// remote, and for push-mirror <c>origin</c> too); a push-tag, delete-remote-tag or push-mirror step (each lists
+    /// its remote's tags again after it went through) also with <c>tagsGenerationBefore</c> and
+    /// <c>tagsGenerationAfter</c> (<see cref="RepoTabSession.RemoteTagsGenerationOf"/> of its remote before the call
+    /// and once the wait ended), <c>tagsListed</c> (each <see cref="RepoTabSession.RemoteTagsListed"/> seen during the
+    /// step, any remote: <c>remote</c>, <c>generation</c>, <c>landed</c>), <c>tagsRelisted</c> (true when a listing of
+    /// its remote newer than <c>tagsGenerationBefore</c> landed within 20 s of the call's end; false on a timeout or a
+    /// call that did not go through, which lists nothing) and <c>guardOk</c> (false when a listing landed carrying a
+    /// generation lower than one already landed for the same remote during the run); a worktree, checkout-file or patch
+    /// step with the same <c>refsBefore</c>, <c>refsAfter</c> and <c>errors</c> (a <see cref="PatchFile.InputError"/>'s or
+    /// <see cref="UndoError"/>'s kind as <c>kind</c>), <c>statusBefore</c> and <c>statusAfter</c> (the tab's worktree's
+    /// <c>status --porcelain=v1 --untracked-files=all</c> lines, sanitized), <c>journal</c> (the tab's journal after
+    /// it: <c>undo</c> and <c>redo</c>, each entry's <c>kind</c> (Am, ...) and sanitized <c>title</c>, oldest first, the
+    /// last being the one Undo or Redo steps; none with <c>journalError</c> when it cannot be read); a worktree step
+    /// also with <c>worktreesBefore</c> and <c>worktreesAfter</c> (as the app lists them, <c>worktree list --porcelain
+    /// -z</c>, the main one first: each native <c>path</c>, <c>head</c>, <c>branch</c> (full ref; none when detached),
+    /// <c>detached</c>, <c>main</c> and <c>prunable</c> (git's reason; none otherwise)) and a worktree-add step with
+    /// <c>source</c> (<c>branch:&lt;x&gt;</c>, <c>commit:&lt;id&gt;</c> or <c>new:&lt;name&gt;@&lt;id&gt;</c>); an
+    /// apply-patch step with <c>outcome</c> (Applied, Merged or Conflicts); an am step with <c>mails</c>; a
+    /// checkout-file step with <c>fileBlob</c> (the file's blob at the revision), <c>fileHash</c> (<c>hash-object</c> of
+    /// the file on disk) and <c>fileMatches</c>; a submodule-list step with <c>submodules</c> (each <c>path</c>,
+    /// <c>name</c>, <c>url</c> (URL credentials removed), <c>branch</c> (the configured one), <c>state</c>
+    /// (NotInitialized, NotCheckedOut or CheckedOut), <c>recorded</c> (the commit the index records), <c>head</c> and
+    /// <c>headBranch</c> (when checked out; no branch when detached), <c>changes</c> and <c>moved</c>; all
+    /// sanitized); a submodule write step with the same <c>refsBefore</c>, <c>refsAfter</c>, <c>errors</c> (a
+    /// <see cref="SubmoduleOperationError"/>'s kind as <c>kind</c>), <c>statusBefore</c>, <c>statusAfter</c> and
+    /// <c>journal</c>, and <c>submodulesBefore</c> and <c>submodulesAfter</c> (as <c>submodules</c>),
+    /// <c>gitmodulesBefore</c> and <c>gitmodulesAfter</c> (<c>.gitmodules</c>'s <c>key=value</c> entries, URL
+    /// credentials removed; none when the file is not there), <c>submoduleConfigBefore</c> and
+    /// <c>submoduleConfigAfter</c> (the repo's own <c>submodule.*</c> entries, the same way), <c>skipped</c> (an
+    /// update's submodules left for their update mode: <c>path</c>, <c>mode</c>) and <c>submoduleFailures</c> (an
+    /// update's or add's failed submodules: <c>path</c>, git's sanitized <c>message</c>); a submodule-remove step also
+    /// with <c>folderBefore</c> and <c>folderAfter</c> (the submodule's folder exists) and <c>modulesBefore</c> and
+    /// <c>modulesAfter</c> (its <c>.git/modules/&lt;name&gt;</c> exists; none when the path was no listed submodule).
+    /// <c>ok</c> is true when
     /// every step's result is "ok". <c>qa-data.sh check-oprun</c> checks each op's undo and redo from it,
     /// <c>check-hints</c> the fetch steps' failure kinds, hints and trust offers. Every write and
     /// wait is bounded (2 minutes); a timeout fails the run with the steps done so far.</item>
@@ -2396,7 +2593,8 @@ namespace Histq.App
             }
             catch (Exception error)
             {
-                failure = error.ToString();
+                // An op-run step's text (in its parse or timeout message) may hold a URL with credentials.
+                failure = DisplayText.RedactUrlCredentials(error.ToString());
             }
 
             if (!Exits)
@@ -2847,7 +3045,7 @@ namespace Histq.App
             var result = new StageLineResult { Path = path, Line = line, Text = table.QaRowText(row) };
             RepoTabSession session = layout.QaSession;
             // The diff is read again after a failed write too: the session's failure (its toast) is what says so.
-            void OnWriteFailed(string title, string detail) => result.WriteError ??= title + ": " + detail;
+            void OnWriteFailed(WriteProblem problem) => result.WriteError ??= ToastText(problem);
             session.WriteFailed += OnWriteFailed;
             try
             {
@@ -3542,15 +3740,68 @@ namespace Histq.App
             "commit", "amend", "edit-message", "stage", "unstage", "discard", "stash-save", "stash-apply", "stash-pop",
             "stash-drop", "checkout", "branch-create", "branch-rename", "branch-delete", "tag-create", "tag-delete",
             "reset", "merge", "ff", "rebase", "pick", "revert", "continue", "abort", "skip", "resolve", "undo", "redo",
-            "state", "fetch-all", "fetch", "fetch-tag", "remote-tags", "bg-fetch",
+            "state", "fetch-all", "fetch", "fetch-tag", "remote-tags", "bg-fetch", "pull", "pull-branch", "fetch-refspec",
+            "prune-if-deleted", "remote-add", "remote-rename", "remote-url", "remote-remove", "set-upstream",
+            "push-tag", "delete-remote-tag", "delete-remote-branch", "delete-both", "push-mirror", "rename-remote-branch",
+            "worktree-add", "worktree-remove", "worktree-prune", "checkout-file", "apply-patch", "am", "submodule-list",
+            "submodule-update", "submodule-sync", "submodule-add", "submodule-remove", "submodule-url",
+            "submodule-branch",
         ];
 
         /// <summary>The <c>-HistqOpRun</c> steps that run on their own <see cref="GitOperations"/>
         /// (<see cref="RunFetchStepAsync"/>).</summary>
         private static readonly string[] FetchKinds = ["fetch-all", "fetch", "fetch-tag", "remote-tags", "bg-fetch"];
 
-        /// <summary>One <c>-HistqOpRun</c> step: its text, its kind, the path of a stage, unstage or discard (the rest of
-        /// the step) and the rest split at spaces (the arguments of a checkout, branch, tag or reset step).</summary>
+        /// <summary>The <c>-HistqOpRun</c> steps that run on the tab's own operations, no session call
+        /// (<see cref="RunCoreStepAsync"/>).</summary>
+        private static readonly string[] CoreKinds =
+        [
+            "pull", "pull-branch", "fetch-refspec", "prune-if-deleted", "remote-add", "remote-rename", "remote-url",
+            "remote-remove", "set-upstream", "rename-remote-branch", "worktree-add", "worktree-remove", "worktree-prune",
+            "checkout-file", "apply-patch", "am", "submodule-list", "submodule-update", "submodule-sync",
+            "submodule-add", "submodule-remove", "submodule-url", "submodule-branch",
+        ];
+
+        /// <summary>The core steps that write submodules (their JSON records the submodules, <c>.gitmodules</c> and the
+        /// repo's <c>submodule.*</c> config before and after); declared before <see cref="TreeKinds"/>, which spreads
+        /// it.</summary>
+        private static readonly string[] SubmoduleWriteKinds =
+        [
+            "submodule-update", "submodule-sync", "submodule-add", "submodule-remove", "submodule-url",
+            "submodule-branch",
+        ];
+
+        /// <summary>The core steps that change a worktree, its files, the worktree list or the submodules (their JSON
+        /// records <c>statusBefore</c>, <c>statusAfter</c> and <c>journal</c>).</summary>
+        private static readonly string[] TreeKinds =
+        [
+            "worktree-add", "worktree-remove", "worktree-prune", "checkout-file", "apply-patch", "am",
+            .. SubmoduleWriteKinds,
+        ];
+
+        /// <summary>The core steps that change the worktree list (their JSON records <c>worktreesBefore</c> and
+        /// <c>worktreesAfter</c>).</summary>
+        private static readonly string[] WorktreeKinds = ["worktree-add", "worktree-remove", "worktree-prune"];
+
+        /// <summary>The <c>-HistqOpRun</c> steps of the remote menus that run through the session's own network writes
+        /// (<see cref="RunRemoteWriteStepAsync"/>).</summary>
+        private static readonly string[] RemoteWriteKinds =
+            ["push-tag", "delete-remote-tag", "delete-remote-branch", "delete-both", "push-mirror"];
+
+        /// <summary>The remote write steps after which the session lists the remote's tags again (their JSON records
+        /// the remote-tags generations and listings).</summary>
+        private static readonly string[] TagsRelistKinds = ["push-tag", "delete-remote-tag", "push-mirror"];
+
+        /// <summary>How long a tag step waits for its remote's tags to be listed again after the call.</summary>
+        private static readonly TimeSpan RelistLimit = TimeSpan.FromSeconds(20);
+
+        /// <summary>The <c>-HistqOpRun</c> steps that change a remote (their JSON records <c>remotesBefore</c> and
+        /// <c>remotesAfter</c>).</summary>
+        private static readonly string[] RemoteKinds = ["remote-add", "remote-rename", "remote-url", "remote-remove"];
+
+        /// <summary>One <c>-HistqOpRun</c> step: its text, its kind, the path of a stage, unstage or discard or the file
+        /// of an apply-patch or am (the rest of the step) and the rest split at spaces (the arguments of a checkout,
+        /// branch, tag or reset step).</summary>
         private sealed record OpStepSpec(string Text, string Kind, string? Path, string[] Args);
 
         /// <summary>A checkout step's <c>&lt;ref&gt; [as &lt;local&gt;] [stash|carry]</c>; null when malformed. The mode
@@ -3615,7 +3866,42 @@ namespace Histq.App
             "fetch" => args.Length == 1 || (args.Length == 2 && args[1] == "prune"),
             "fetch-tag" => args.Length == 2,
             "remote-tags" => args.Length == 1,
+            "pull" => (args.Length == 1 || (args.Length == 2 && args[1] == "autostash")) && OpPullMode(args[0]) is not null,
+            "pull-branch" => args.Length == 2 && OpPullMode(args[1]) is not null,
+            "fetch-refspec" or "prune-if-deleted" => args.Length == 2,
+            "remote-add" or "remote-url" => args.Length >= 2,
+            "remote-rename" or "set-upstream" => args.Length == 2,
+            "remote-remove" => args.Length == 1,
+            "push-tag" or "delete-remote-tag" or "delete-remote-branch" => args.Length == 2,
+            "delete-both" or "push-mirror" => args.Length == 1,
+            "rename-remote-branch" => args.Length == 3,
+            "worktree-add" => args.Length >= 2
+                && (!args[0].StartsWith("new:", StringComparison.Ordinal) || OpNewWorktreeBranch(args[0]) is not null),
+            "worktree-remove" => args.Length >= 1 && (args[0] != "force" || args.Length >= 2),
+            "checkout-file" => args.Length >= 2,
+            "apply-patch" or "am" => !string.IsNullOrEmpty(path),
+            "submodule-update" or "submodule-sync" => true,
+            "submodule-add" or "submodule-url" => args.Length >= 2,
+            "submodule-remove" => args.Length >= 1 && (args[0] != "force" || args.Length >= 2),
+            "submodule-branch" => args.Length == 2,
             _ => args.Length == 0,
+        };
+
+        /// <summary>A worktree-add step's <c>new:&lt;name&gt;@&lt;rev&gt;</c> cut at its first <c>@</c> (the branch name
+        /// holds none, the revision may: <c>new:x@main@{1}</c>); null when the name or the revision is empty.</summary>
+        private static (string Name, string Revision)? OpNewWorktreeBranch(string text)
+        {
+            int at = text.IndexOf('@', StringComparison.Ordinal);
+            return at > "new:".Length && at < text.Length - 1 ? (text["new:".Length..at], text[(at + 1)..]) : null;
+        }
+
+        /// <summary>A pull step's mode by its stored preference name; null for another word.</summary>
+        private static GitOperations.PullMode? OpPullMode(string text) => text switch
+        {
+            "fastForward" => GitOperations.PullMode.FastForward,
+            "fastForwardOnly" => GitOperations.PullMode.FastForwardOnly,
+            "rebase" => GitOperations.PullMode.Rebase,
+            _ => null,
         };
 
         /// <summary>A pick or revert step's mainline parent (1-based); null when <paramref name="text"/> is not a
@@ -3626,28 +3912,35 @@ namespace Histq.App
                 ? mainline
                 : null;
 
+        /// <summary>A failure's or a warning's toast as one text for the probes' JSON: "&lt;title&gt;: &lt;detail&gt;",
+        /// then git's whole message (redacted) on the next lines.</summary>
+        private static string ToastText(WriteProblem problem) =>
+            problem.Title + ": " + string.Join("\n", new[] { problem.Detail, problem.Message }.OfType<string>());
+
         /// <summary><c>-HistqOpRun</c>: the steps in order (<see cref="RunOpStepAsync"/>, <see cref="ReadOpStateAsync"/>),
         /// each write awaited until the tab is idle again, written to op-run.json with the steps done so far and the error
         /// when one fails (then thrown on).</summary>
         private async Task OpRunAsync(RepoLayoutView layout, string spec)
         {
-            var result = new OpRunResult { Spec = spec };
+            var result = new OpRunResult { Spec = DisplayText.RedactUrlCredentials(spec) };
             RepoTabSession session = layout.QaSession;
             OpStep? current = null;
-            void OnFailed(string title, string detail)
+            void OnFailed(WriteProblem problem)
             {
                 if (current is not null)
-                    current.Toast ??= title + ": " + detail;
+                    current.Toast ??= ToastText(problem);
             }
 
-            void OnSucceeded(string title)
+            void OnSucceeded(string title, string? detail)
             {
                 if (current is not null)
                     current.Success ??= title;
             }
 
+            var tagsWatch = new OpTagsWatch();
             session.WriteFailed += OnFailed;
             session.OperationSucceeded += OnSucceeded;
+            session.RemoteTagsListed += tagsWatch.OnListed;
             try
             {
                 List<OpStepSpec> steps = ParseOpRun(spec);
@@ -3672,7 +3965,7 @@ namespace Histq.App
                 for (int index = 0; index < steps.Count; index++)
                 {
                     OpStepSpec step = steps[index];
-                    current = new OpStep { Index = index, Step = step.Text };
+                    current = new OpStep { Index = index, Step = DisplayText.RedactUrlCredentials(step.Text) };
                     result.Steps.Add(current);
                     var clock = Stopwatch.StartNew();
                     if (step.Kind == "state")
@@ -3692,14 +3985,34 @@ namespace Histq.App
                         }
 
                         current.Result = await fetch ? "ok" : "false";
-                        after = step.Text;
+                        after = DisplayText.RedactUrlCredentials(step.Text);
+                    }
+                    else if (CoreKinds.Contains(step.Kind, StringComparer.Ordinal))
+                    {
+                        OpStep record = current;
+                        Task<bool> core = Task.Run(() => RunCoreStepAsync(session, step, record, (runner, environment, root)));
+                        if (await Task.WhenAny(core, Task.Delay(StepLimit)) != core)
+                        {
+                            throw new TimeoutException(
+                                $"{OpRunFlag}: '{step.Text}' did not end within {StepLimit.TotalMinutes} minutes");
+                        }
+
+                        current.Result = await core ? "ok" : "false";
+                        await OpIdleAsync(session, $"'{step.Text}'");
+                        after = DisplayText.RedactUrlCredentials(step.Text);
+                    }
+                    else if (RemoteWriteKinds.Contains(step.Kind, StringComparer.Ordinal))
+                    {
+                        bool done = await RunRemoteWriteStepAsync(session, step, current, (runner, environment, root), tagsWatch);
+                        current.Result = done ? "ok" : "false";
+                        after = DisplayText.RedactUrlCredentials(step.Text);
                     }
                     else
                     {
                         bool done = await RunOpStepAsync(session, step, current, (runner, environment, root));
                         await OpIdleAsync(session, $"'{step.Text}'");
                         current.Result = done ? "ok" : "false";
-                        after = step.Text;
+                        after = DisplayText.RedactUrlCredentials(step.Text);
                     }
 
                     current.Ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
@@ -3712,7 +4025,8 @@ namespace Histq.App
             {
                 if (current is not null)
                     current.Result = "error";
-                result.Error = error.Message;
+                // A step's text (in a parse or timeout message) may hold a URL with credentials.
+                result.Error = DisplayText.RedactUrlCredentials(error.Message);
                 Write("op-run.json", result);
                 throw;
             }
@@ -3720,6 +4034,7 @@ namespace Histq.App
             {
                 session.WriteFailed -= OnFailed;
                 session.OperationSucceeded -= OnSucceeded;
+                session.RemoteTagsListed -= tagsWatch.OnListed;
             }
 
             Write("op-run.json", result);
@@ -3749,7 +4064,18 @@ namespace Histq.App
                         + "ff <branch> <source>, rebase <upstream> [stash], pick <rev> [<mainline>], "
                         + "revert <rev> [<mainline>], continue, abort, skip, resolve <path> <ours|theirs>, undo, redo, "
                         + "state, fetch-all [prune], fetch <remote> [prune], fetch-tag <remote> <tag>, "
-                        + "remote-tags <remote> or bg-fetch [prune]");
+                        + "remote-tags <remote>, bg-fetch [prune], pull <fastForward|fastForwardOnly|rebase> [autostash], "
+                        + "pull-branch <branch> <fastForward|fastForwardOnly|rebase>, fetch-refspec <remote> <refspec>, "
+                        + "prune-if-deleted <remote> <branch>, remote-add <name> <url>, remote-rename <name> <new>, "
+                        + "remote-url <name> <url>, remote-remove <name>, set-upstream <branch> <upstream>, "
+                        + "push-tag <remote> <tag>, delete-remote-tag <remote> <tag>, "
+                        + "delete-remote-branch <remote> <branch>, delete-both <branch>, push-mirror <remote>, "
+                        + "rename-remote-branch <remote> <name> <new>, worktree-add <branch|commit|new:<name>@<rev>> <path>, "
+                        + "worktree-remove [force] <path>, worktree-prune, checkout-file <rev> <path>, "
+                        + "apply-patch <file>, am <file>, submodule-list, submodule-update [init] [<path>], "
+                        + "submodule-sync [<path>], "
+                        + "submodule-add <path> <url>, submodule-remove [force] <path>, submodule-url <path> <url> "
+                        + "or submodule-branch <path> <branch>");
                 }
 
                 steps.Add(new OpStepSpec(text, kind, path, args));
@@ -4159,7 +4485,7 @@ namespace Histq.App
         /// handed out) and no banner step runs (<see cref="RepoTabSession.RunningOperationStep"/>: until data read after
         /// it is handed out), checked again on each WritesChanged, HistoryChanged, OperationStateChanged and Loaded;
         /// throws after <see cref="StepLimit"/>.</summary>
-        private static async Task OpIdleAsync(RepoTabSession session, string what)
+        internal static async Task OpIdleAsync(RepoTabSession session, string what)
         {
             bool Idle() =>
                 !session.IsWriting && !session.StashesStale && session.CheckingOut is null
@@ -4273,7 +4599,7 @@ namespace Histq.App
 
         /// <summary>The op-run fetch steps' profile: with <c>-HistqSshKey</c> a QA profile whose ssh key is that file
         /// (fully qualified and existing, else the run fails; the key is never read here), else none.</summary>
-        private static Profile? FetchProfile(string? key)
+        internal static Profile? FetchProfile(string? key)
         {
             if (key is null)
                 return null;
@@ -4344,13 +4670,775 @@ namespace Histq.App
             return done;
         }
 
-        /// <summary>The remote-tracking branches and tags with their objects (<c>for-each-ref refs/remotes
-        /// refs/tags</c>), in git's order.</summary>
-        private static async Task<List<OpRef>> ReadFetchRefsAsync(
+        /// <summary>
+        /// A core step (<see cref="CoreKinds"/>: pull, remote, worktree, checkout-file, patch and submodule steps) on
+        /// the tab's own operations with its profile, account tokens and undo journal
+        /// (<see cref="RepoTabSession.QaOperationsAsync"/>; no session call exists for these yet), Core taking
+        /// the write lane. A pull-branch step pulls the branch from its upstream as the branch menu's Pull does: the
+        /// upstream's short name, read when the step runs, cut at its first <c>/</c> into the remote and its branch;
+        /// without one it is false with <c>message</c> "no upstream" and no call. Records HEAD and the local, remote,
+        /// tag and stash refs before and after, the outcome (a pull's <see cref="GitOperations.PullOutcome"/>, a prune's
+        /// "pruned" or "kept") and each typed failure (then false); a pull whose auto-stash git keeps on a stop
+        /// (AutostashPending) is false too, a prune that keeps the ref true. A worktree, checkout-file or patch step
+        /// (<see cref="TreeKinds"/>) also records the status before and after and the journal after, a worktree step the
+        /// worktree list before and after, a checkout-file step its file's blob and hash. A submodule-list step only
+        /// reads the submodules (<see cref="SubmoduleReader.ListAsync"/> in the tab's base environment); a submodule
+        /// write step (<see cref="SubmoduleWriteKinds"/>, update recursive and add recursive with no branch, as the
+        /// app's menus and Add dialog do) also records the submodules, <c>.gitmodules</c> and the repo's
+        /// <c>submodule.*</c> config before and after, an update's skipped and failed submodules, and a remove whether
+        /// the submodule's folder and its git folder exist before and after. Any other exception fails the run. Off the
+        /// UI thread.
+        /// </summary>
+        private static async Task<bool> RunCoreStepAsync(
+            RepoTabSession session, OpStepSpec step, OpStep record,
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git)
+        {
+            string[] a = step.Args;
+            if (step.Kind == "submodule-list")
+            {
+                record.Submodules = OpSubmodules(await SubmoduleReader.ListAsync(git.Runner, git.Root, git.Env)
+                    .ConfigureAwait(false));
+                return true;
+            }
+
+            (string Remote, string Branch)? upstream = null;
+            if (step.Kind == "pull-branch")
+            {
+                upstream = await ReadUpstreamAsync(git, a[0]).ConfigureAwait(false);
+                if (upstream is null)
+                {
+                    record.Message = "no upstream";
+                    return false;
+                }
+            }
+
+            GitOperations operations = await session.QaOperationsAsync().ConfigureAwait(false);
+            record.RefsBefore = await ReadCoreRefsAsync(git).ConfigureAwait(false);
+            bool remotes = RemoteKinds.Contains(step.Kind, StringComparer.Ordinal);
+            if (remotes)
+                record.RemotesBefore = await ReadRemotesAsync(git).ConfigureAwait(false);
+            if (step.Kind == "set-upstream")
+                record.UpstreamBefore = await ReadUpstreamRefAsync(git, a[0]).ConfigureAwait(false);
+            if (step.Kind == "rename-remote-branch")
+                record.RemoteRefs = await ReadRemoteRefsBeforeAsync(git, [a[0]]).ConfigureAwait(false);
+            bool tree = TreeKinds.Contains(step.Kind, StringComparer.Ordinal);
+            bool worktrees = WorktreeKinds.Contains(step.Kind, StringComparer.Ordinal);
+            if (worktrees)
+                record.WorktreesBefore = await ReadWorktreesAsync(git).ConfigureAwait(false);
+            if (tree)
+                record.StatusBefore = await ReadStatusAsync(git).ConfigureAwait(false);
+            bool submodules = SubmoduleWriteKinds.Contains(step.Kind, StringComparer.Ordinal);
+            (string Folder, string? Modules)? removal = null;
+            if (submodules)
+            {
+                IReadOnlyList<Submodule> before = await SubmoduleReader.ListAsync(git.Runner, git.Root, git.Env)
+                    .ConfigureAwait(false);
+                record.SubmodulesBefore = OpSubmodules(before);
+                record.GitmodulesBefore = await ReadGitmodulesAsync(git).ConfigureAwait(false);
+                record.SubmoduleConfigBefore = await ReadSubmoduleConfigAsync(git).ConfigureAwait(false);
+                if (step.Kind == "submodule-remove")
+                {
+                    removal = await OpRemovalFoldersAsync(git, OpSubmoduleRemovePath(step), before)
+                        .ConfigureAwait(false);
+                    record.FolderBefore = Directory.Exists(removal.Value.Folder);
+                    record.ModulesBefore = removal.Value.Modules is { } modules ? Directory.Exists(modules) : null;
+                }
+            }
+
+            bool done = true;
+            try
+            {
+                switch (step.Kind)
+                {
+                    case "pull":
+                        GitOperations.PullOutcome outcome = await operations
+                            .PullAsync(OpPullMode(a[0])!.Value, autostash: a.Length == 2).ConfigureAwait(false);
+                        record.Outcome = outcome.ToString();
+                        done = outcome == GitOperations.PullOutcome.Done;
+                        break;
+                    case "pull-branch":
+                        await operations.PullBranchAsync(a[0], upstream!.Value.Remote, upstream.Value.Branch,
+                            OpPullMode(a[1])!.Value).ConfigureAwait(false);
+                        break;
+                    case "fetch-refspec":
+                        await operations.FetchRefspecAsync(a[0], a[1]).ConfigureAwait(false);
+                        break;
+                    case "prune-if-deleted":
+                        record.Outcome = await operations.PruneRemoteBranchIfDeletedAsync(a[0], a[1]).ConfigureAwait(false)
+                            ? "pruned"
+                            : "kept";
+                        break;
+                    case "remote-add":
+                        await operations.AddRemoteAsync(a[0], OpRestAfterFirst(step)).ConfigureAwait(false);
+                        break;
+                    case "remote-rename":
+                        await operations.RenameRemoteAsync(a[0], a[1]).ConfigureAwait(false);
+                        break;
+                    case "remote-url":
+                        await operations.SetRemoteUrlAsync(a[0], OpRestAfterFirst(step)).ConfigureAwait(false);
+                        break;
+                    case "remote-remove":
+                        await operations.RemoveRemoteAsync(a[0]).ConfigureAwait(false);
+                        break;
+                    case "rename-remote-branch":
+                        await operations.RenameRemoteBranchAsync(a[1], a[2], a[0]).ConfigureAwait(false);
+                        break;
+                    case "set-upstream":
+                        await operations.SetUpstreamAsync(a[0], a[1]).ConfigureAwait(false);
+                        break;
+                    case "worktree-add":
+                        (GitOperations.WorktreeSource source, string? newBranch, record.Source) =
+                            await OpWorktreeSourceAsync(git, step).ConfigureAwait(false);
+                        await operations.AddWorktreeAsync(OpRestAfterFirst(step), source, newBranch).ConfigureAwait(false);
+                        break;
+                    case "worktree-remove":
+                        bool force = a[0] == "force";
+                        await operations.RemoveWorktreeAsync(force ? OpRestAfterFirst(step) : step.Path!, force)
+                            .ConfigureAwait(false);
+                        break;
+                    case "worktree-prune":
+                        await operations.PruneWorktreesAsync().ConfigureAwait(false);
+                        break;
+                    case "checkout-file":
+                        await operations.CheckoutFilesAsync([OpRestAfterFirst(step)], a[0]).ConfigureAwait(false);
+                        break;
+                    case "apply-patch":
+                        GitOperations.PatchApplyOutcome applied = await operations
+                            .ApplyPatchToWorkingTreeAsync(await OpPatchBytesAsync(step).ConfigureAwait(false))
+                            .ConfigureAwait(false);
+                        record.Outcome = applied.ToString();
+                        done = applied != GitOperations.PatchApplyOutcome.Conflicts;
+                        break;
+                    case "am":
+                        byte[] mailbox = await OpPatchBytesAsync(step).ConfigureAwait(false);
+                        int mails = PatchFile.MailCount(mailbox);
+                        record.Mails = mails;
+                        if (!PatchFile.IsMailbox(mailbox))
+                        {
+                            record.Message = "not a mailbox";
+                            done = false;
+                            break;
+                        }
+
+                        await operations.ApplyMailboxAsync(mailbox, mails).ConfigureAwait(false);
+                        break;
+                    case "submodule-update":
+                        (bool initialize, string? only) = OpSubmoduleUpdateArgs(step);
+                        record.Skipped = OpSkipped(await operations
+                            .UpdateSubmodulesAsync(only is null ? [] : [only], initialize, recursive: true)
+                            .ConfigureAwait(false));
+                        break;
+                    case "submodule-sync":
+                        await operations.SyncSubmodulesAsync(step.Path is null ? [] : [step.Path])
+                            .ConfigureAwait(false);
+                        break;
+                    case "submodule-add":
+                        await operations.AddSubmoduleAsync(OpRestAfterFirst(step), a[0], branch: null, recursive: true)
+                            .ConfigureAwait(false);
+                        break;
+                    case "submodule-remove":
+                        await operations.RemoveSubmoduleAsync(OpSubmoduleRemovePath(step), force: a[0] == "force")
+                            .ConfigureAwait(false);
+                        break;
+                    case "submodule-url":
+                        await operations.SetSubmoduleUrlAsync(a[0], OpRestAfterFirst(step)).ConfigureAwait(false);
+                        break;
+                    case "submodule-branch":
+                        await operations.SetSubmoduleBranchAsync(a[0], a[1]).ConfigureAwait(false);
+                        break;
+                    default:
+                        throw new ArgumentException($"{OpRunFlag}: unknown core step '{step.Text}'");
+                }
+            }
+            catch (Exception error) when (error is GitError or GitOperationError or NetworkTokenWithheld
+                                              or PatchFile.InputError or UndoError or SubmoduleOperationError
+                                              or SubmoduleUpdateFailure)
+            {
+                done = false;
+                record.Errors = FetchErrors(error);
+                if (error is SubmoduleUpdateFailure failure)
+                {
+                    record.SubmoduleFailures =
+                    [
+                        .. failure.Failures.Select(entry => new OpSubmoduleFailure
+                        {
+                            Path = DisplayText.Sanitize(entry.Path, 500),
+                            Message = DisplayText.Sanitize(DisplayText.RedactUrlCredentials(entry.Message), 500),
+                        }),
+                    ];
+                    record.Skipped = OpSkipped(failure.Skipped);
+                }
+            }
+
+            record.RefsAfter = await ReadCoreRefsAsync(git).ConfigureAwait(false);
+            if (remotes)
+                record.RemotesAfter = await ReadRemotesAsync(git).ConfigureAwait(false);
+            if (step.Kind == "set-upstream")
+                record.UpstreamAfter = await ReadUpstreamRefAsync(git, a[0]).ConfigureAwait(false);
+            if (record.RemoteRefs is { } listed)
+                await ReadRemoteRefsAfterAsync(git, listed, [a[0]]).ConfigureAwait(false);
+            if (worktrees)
+                record.WorktreesAfter = await ReadWorktreesAsync(git).ConfigureAwait(false);
+            if (submodules)
+            {
+                record.SubmodulesAfter = OpSubmodules(await SubmoduleReader.ListAsync(git.Runner, git.Root, git.Env)
+                    .ConfigureAwait(false));
+                record.GitmodulesAfter = await ReadGitmodulesAsync(git).ConfigureAwait(false);
+                record.SubmoduleConfigAfter = await ReadSubmoduleConfigAsync(git).ConfigureAwait(false);
+            }
+
+            if (removal is { } removed)
+            {
+                record.FolderAfter = Directory.Exists(removed.Folder);
+                record.ModulesAfter = removed.Modules is { } modules ? Directory.Exists(modules) : null;
+            }
+
+            if (tree)
+            {
+                record.StatusAfter = await ReadStatusAsync(git).ConfigureAwait(false);
+                (record.Journal, record.JournalError) = ReadJournal(operations);
+            }
+
+            if (step.Kind == "checkout-file")
+                await ReadCheckedOutFileAsync(git, a[0], OpRestAfterFirst(step), record).ConfigureAwait(false);
+            return done;
+        }
+
+        /// <summary>
+        /// A worktree-add step's source: <c>new:&lt;name&gt;@&lt;rev&gt;</c> is a new branch <c>&lt;name&gt;</c> started at
+        /// the revision's commit; else an existing local branch (<c>refs/heads/&lt;x&gt;</c>), else any revision (a tag,
+        /// <c>HEAD~1</c>, a hash) detached at its commit. A revision is resolved to its commit id here
+        /// (<see cref="OpCommitOfAsync"/>; throws when it names none), since <see cref="GitOperations.WorktreeSource.Commit"/>
+        /// takes an object id only. With the source as the JSON's <c>source</c>: <c>branch:&lt;x&gt;</c>,
+        /// <c>commit:&lt;id&gt;</c> or <c>new:&lt;name&gt;@&lt;id&gt;</c>.
+        /// </summary>
+        private static async Task<(GitOperations.WorktreeSource Source, string? NewBranch, string Shown)> OpWorktreeSourceAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, OpStepSpec step)
+        {
+            string text = step.Args[0];
+            if (text.StartsWith("new:", StringComparison.Ordinal))
+            {
+                (string name, string revision) = OpNewWorktreeBranch(text)!.Value;
+                string start = await OpCommitOfAsync(git, revision, step).ConfigureAwait(false);
+                return (new GitOperations.WorktreeSource.Commit(start), name, $"new:{name}@{start}");
+            }
+
+            if (await OpRefExistsAsync(git, "refs/heads/" + text).ConfigureAwait(false))
+                return (new GitOperations.WorktreeSource.Branch(text), null, "branch:" + text);
+            string id = await OpCommitOfAsync(git, text, step).ConfigureAwait(false);
+            return (new GitOperations.WorktreeSource.Commit(id), null, "commit:" + id);
+        }
+
+        /// <summary>An apply-patch or am step's file (the rest of the step): a fully qualified path (else the run
+        /// fails), read whole; one larger than <see cref="PatchFile.MaxBytes"/> is refused unread
+        /// (<see cref="PatchFile.InputError"/>, the step false). A file that cannot be read fails the run.</summary>
+        private static async Task<byte[]> OpPatchBytesAsync(OpStepSpec step)
+        {
+            string file = step.Path!;
+            if (!Path.IsPathFullyQualified(file))
+                throw new ArgumentException($"{OpRunFlag}: '{step.Text}': the patch file must be a full path");
+            if (new FileInfo(file).Length > PatchFile.MaxBytes)
+                throw new PatchFile.InputError(PatchFile.InputErrorKind.TooLarge);
+            return await File.ReadAllBytesAsync(file).ConfigureAwait(false);
+        }
+
+        /// <summary>A submodule-update step's <c>[init] [&lt;path&gt;]</c>: whether to initialize first and the one
+        /// path (the rest of the step after <c>init</c>); null for every submodule.</summary>
+        private static (bool Initialize, string? Path) OpSubmoduleUpdateArgs(OpStepSpec step)
+        {
+            if (step.Args.Length == 0)
+                return (false, null);
+            if (step.Args[0] != "init")
+                return (false, step.Path);
+            return (true, step.Args.Length == 1 ? null : OpRestAfterFirst(step));
+        }
+
+        /// <summary>A submodule-remove step's path: the rest of the step after <c>force</c>, else the whole
+        /// rest.</summary>
+        private static string OpSubmoduleRemovePath(OpStepSpec step) =>
+            step.Args[0] == "force" ? OpRestAfterFirst(step) : step.Path!;
+
+        /// <summary>
+        /// A submodule-remove step's folders: the submodule's worktree folder and its git folder
+        /// (<see cref="GitOperations.ModulesFolder"/> of its name in <paramref name="listed"/>, below the folder git
+        /// keeps <c>modules</c> in, <c>rev-parse --git-path modules</c>); no git folder when the path is not listed or
+        /// its name is refused.
+        /// </summary>
+        private static async Task<(string Folder, string? Modules)> OpRemovalFoldersAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, string path,
+            IReadOnlyList<Submodule> listed)
+        {
+            string folder = Path.Combine(git.Root, path.Replace('/', Path.DirectorySeparatorChar));
+            Submodule? submodule =
+                listed.FirstOrDefault(entry => string.Equals(entry.Path, path, StringComparison.Ordinal));
+            if (submodule is null)
+                return (folder, null);
+            GitResult result = await git.Runner.RunAsync(
+                ["rev-parse", "--path-format=absolute", "--git-path", "modules"], git.Root, git.Env, null,
+                timeout: WatchLimit).ConfigureAwait(false);
+            string modules = Path.GetFullPath(result.Text.TrimEnd('\n', '\r'));
+            string? gitDir = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(modules));
+            if (gitDir is null)
+                return (folder, null);
+            try
+            {
+                return (folder, GitOperations.ModulesFolder(submodule.Name, gitDir));
+            }
+            catch (SubmoduleOperationError)
+            {
+                return (folder, null);
+            }
+        }
+
+        /// <summary>The submodules as <see cref="SubmoduleReader.ListAsync"/> lists them, for the JSON (names, paths,
+        /// URLs and branches sanitized, URL credentials removed).</summary>
+        private static List<OpSubmodule> OpSubmodules(IReadOnlyList<Submodule> listed) =>
+        [
+            .. listed.Select(submodule => new OpSubmodule
+            {
+                Path = DisplayText.Sanitize(submodule.Path, 500),
+                Name = DisplayText.Sanitize(submodule.Name, 500),
+                Url = submodule.Url is null
+                    ? null
+                    : DisplayText.Sanitize(DisplayText.RedactUrlCredentials(submodule.Url), 500),
+                Branch = submodule.Branch is null ? null : DisplayText.Sanitize(submodule.Branch, 200),
+                State = submodule.State.GetType().Name,
+                Recorded = submodule.RecordedCommit,
+                Head = (submodule.State as SubmoduleState.CheckedOut)?.Head,
+                HeadBranch = (submodule.State as SubmoduleState.CheckedOut)?.Branch is { } branch
+                    ? DisplayText.Sanitize(branch, 200)
+                    : null,
+                Changes = submodule.ChangeCount,
+                Moved = submodule.IsMoved,
+            }),
+        ];
+
+        /// <summary>The submodules an update skipped for their update mode, for the JSON (paths and modes
+        /// sanitized).</summary>
+        private static List<OpSkippedSubmodule> OpSkipped(IReadOnlyList<SkippedSubmodule> skipped) =>
+        [
+            .. skipped.Select(entry => new OpSkippedSubmodule
+            {
+                Path = DisplayText.Sanitize(entry.Path, 500),
+                Mode = DisplayText.Sanitize(entry.Mode, 200),
+            }),
+        ];
+
+        /// <summary><c>.gitmodules</c>'s entries (<c>config -z --file .gitmodules --list</c>, each
+        /// <c>key=value</c>, URL credentials removed, sanitized), in file order; null when the file is not
+        /// there.</summary>
+        private static async Task<List<string>?> ReadGitmodulesAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git) =>
+            File.Exists(Path.Combine(git.Root, ".gitmodules"))
+                ? await ReadConfigEntriesAsync(git, ["config", "-z", "--file", ".gitmodules", "--list"])
+                    .ConfigureAwait(false)
+                : null;
+
+        /// <summary>The repo's own <c>submodule.*</c> config entries (<c>config -z --local --get-regexp</c>, each
+        /// <c>key=value</c>, URL credentials removed, sanitized); empty when there are none.</summary>
+        private static Task<List<string>> ReadSubmoduleConfigAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git) =>
+            ReadConfigEntriesAsync(git, ["config", "-z", "--local", "--get-regexp", "^submodule\\."]);
+
+        /// <summary>The entries a <c>config -z</c> listing prints (<c>key</c>, newline, <c>value</c>, NUL), each as
+        /// <c>key=value</c>, URL credentials removed, sanitized; exit 1 (no entry) is an empty list.</summary>
+        private static async Task<List<string>> ReadConfigEntriesAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, string[] args)
+        {
+            GitResult result = await git.Runner.RunAsync(
+                args, git.Root, git.Env, null, timeout: WatchLimit, allowedExitCodes: [0, 1]).ConfigureAwait(false);
+            return
+            [
+                .. result.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries).Select(entry =>
+                {
+                    int newline = entry.IndexOf('\n', StringComparison.Ordinal);
+                    string line = newline < 0 ? entry : entry[..newline] + "=" + entry[(newline + 1)..];
+                    return DisplayText.Sanitize(DisplayText.RedactUrlCredentials(line), 500);
+                }),
+            ];
+        }
+
+        /// <summary>The worktrees as the app lists them (<see cref="StashWorktreeReader.WorktreesAsync"/>: <c>worktree
+        /// list --porcelain -z</c>, native paths, the main one first).</summary>
+        internal static async Task<List<OpWorktree>> ReadWorktreesAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git)
+        {
+            WorktreeList listed = await StashWorktreeReader.WorktreesAsync(git.Runner, git.Root, git.Env)
+                .ConfigureAwait(false);
+            return
+            [
+                .. listed.Select(worktree => new OpWorktree
+                {
+                    Path = DisplayText.Sanitize(worktree.Path, 500),
+                    Head = worktree.Head,
+                    Branch = worktree.Branch is null ? null : DisplayText.Sanitize(worktree.Branch, 200),
+                    Detached = worktree.IsDetached,
+                    Main = worktree.IsMain,
+                    Prunable = worktree.PrunableReason is null ? null : DisplayText.Sanitize(worktree.PrunableReason, 200),
+                }),
+            ];
+        }
+
+        /// <summary>The tab's worktree's status lines (<c>status --porcelain=v1 --untracked-files=all</c>, sanitized,
+        /// without optional locks: the read never rewrites the index), in git's order.</summary>
+        private static async Task<List<string>> ReadStatusAsync(
             (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git)
         {
             GitResult result = await git.Runner.RunAsync(
-                ["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/remotes", "refs/tags"], git.Root, git.Env,
+                ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"], git.Root, git.Env, null,
+                timeout: WatchLimit)
+                .ConfigureAwait(false);
+            return
+            [
+                .. result.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                    .Select(line => DisplayText.Sanitize(line.TrimEnd('\r'), 500))
+                    .Where(line => line.Length > 0),
+            ];
+        }
+
+        /// <summary>The journal the step wrote to (<see cref="GitOperations.Journal"/>, the tab's): its undo and redo
+        /// entries' kinds and titles, oldest first (the last of each is the one Undo or Redo steps); none with
+        /// <c>journalError</c> when there is no journal or it cannot be read.</summary>
+        internal static (OpJournal? Journal, string? Error) ReadJournal(GitOperations operations)
+        {
+            if (operations.Journal is not { } journal)
+                return (null, "no journal");
+            try
+            {
+                UndoJournal.State state = journal.Load();
+                return (new OpJournal
+                {
+                    Undo = [.. state.Undo.Select(OpJournalEntryOf)],
+                    Redo = [.. state.Redo.Select(OpJournalEntryOf)],
+                }, null);
+            }
+            catch (UndoError error)
+            {
+                return (null, error.Kind.ToString());
+            }
+        }
+
+        private static OpJournalEntry OpJournalEntryOf(UndoJournal.Entry entry) =>
+            new() { Kind = entry.Kind.ToString(), Title = DisplayText.Sanitize(entry.Title, 200) };
+
+        /// <summary>A checkout-file step's file after it: <c>fileBlob</c> (<c>rev-parse &lt;rev&gt;:&lt;path&gt;</c>, the
+        /// path with <c>/</c>; none when the revision has no such file), <c>fileHash</c> (<c>hash-object</c> of the file
+        /// on disk, with the repo's filters; none when it is not there) and <c>fileMatches</c> (both there and
+        /// equal).</summary>
+        private static async Task ReadCheckedOutFileAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, string revision, string path,
+            OpStep record)
+        {
+            GitResult blob = await git.Runner.RunAsync(
+                ["rev-parse", "-q", "--verify", "--end-of-options", revision + ":" + path.Replace('\\', '/')], git.Root,
+                git.Env, null, timeout: WatchLimit, allowedExitCodes: [0, 1, 128]).ConfigureAwait(false);
+            GitResult hash = await git.Runner.RunAsync(
+                ["hash-object", "--", path], git.Root, git.Env, null, timeout: WatchLimit, allowedExitCodes: [0, 128])
+                .ConfigureAwait(false);
+            record.FileBlob = blob.ExitCode == 0 ? blob.Text.Trim() : null;
+            record.FileHash = hash.ExitCode == 0 ? hash.Text.Trim() : null;
+            record.FileMatches = record.FileBlob is not null && record.FileBlob == record.FileHash;
+        }
+
+        /// <summary>
+        /// A remote menus step (<see cref="RemoteWriteKinds"/>) through the session's own network write, as the menu
+        /// calls it once confirmed, awaited (at most <see cref="StepLimit"/>), then until the tab is idle. A delete-both
+        /// step takes the remote and its branch from the local branch's upstream (<see cref="ReadUpstreamAsync"/>); false
+        /// with <c>message</c> "no upstream" and no call without one. Records the local refs and the remote's refs
+        /// (<c>ls-remote</c>; for push-mirror <c>origin</c>'s too) before and after, the typed failure the session
+        /// raised (<see cref="RepoTabSession.QaOperationFailed"/>), and for a step that lists its remote's tags again
+        /// (<see cref="TagsRelistKinds"/>) the remote-tags generations, the listings seen (<paramref name="tags"/>) and
+        /// whether the listing after the call landed within <see cref="RelistLimit"/>. UI thread (the session's calls and
+        /// its remote-tags state live there).
+        /// </summary>
+        private static async Task<bool> RunRemoteWriteStepAsync(
+            RepoTabSession session, OpStepSpec step, OpStep record,
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, OpTagsWatch tags)
+        {
+            string[] a = step.Args;
+            string remote;
+            Func<Task<bool>> call;
+            switch (step.Kind)
+            {
+                case "push-tag":
+                    remote = a[0];
+                    call = () => session.PushTagAsync(a[0], a[1]);
+                    break;
+                case "delete-remote-tag":
+                    remote = a[0];
+                    call = () => session.DeleteRemoteTagAsync(a[0], a[1]);
+                    break;
+                case "delete-remote-branch":
+                    remote = a[0];
+                    call = () => session.DeleteRemoteBranchAsync(a[0], a[1]);
+                    break;
+                case "delete-both":
+                    if (await ReadUpstreamAsync(git, a[0]) is not { } upstream)
+                    {
+                        record.Message = "no upstream";
+                        return false;
+                    }
+
+                    remote = upstream.Remote;
+                    call = () => session.DeleteBranchAndRemoteAsync(a[0], upstream.Remote, upstream.Branch);
+                    break;
+                case "push-mirror":
+                    remote = a[0];
+                    call = () => session.PushMirrorAsync(a[0]);
+                    break;
+                default:
+                    throw new ArgumentException($"{OpRunFlag}: unknown remote step '{step.Text}'");
+            }
+
+            string[] listedRemotes = step.Kind == "push-mirror" && remote != "origin" ? [remote, "origin"] : [remote];
+            record.RemoteRefs = await ReadRemoteRefsBeforeAsync(git, listedRemotes);
+            record.RefsBefore = await ReadCoreRefsAsync(git);
+            bool relists = TagsRelistKinds.Contains(step.Kind, StringComparer.Ordinal);
+            int generationBefore = session.RemoteTagsGenerationOf(remote);
+            if (relists)
+            {
+                record.TagsGenerationBefore = generationBefore;
+                record.TagsListed = [];
+                record.GuardOk = true;
+                tags.Step = record;
+            }
+
+            void OnOperationFailed(string _, Exception error) => (record.Errors ??= []).AddRange(FetchErrors(error));
+            session.QaOperationFailed += OnOperationFailed;
+            bool done;
+            try
+            {
+                Task<bool> write = call();
+                if (await Task.WhenAny(write, Task.Delay(StepLimit)) != write)
+                {
+                    throw new TimeoutException(
+                        $"{OpRunFlag}: '{step.Text}' did not end within {StepLimit.TotalMinutes} minutes");
+                }
+
+                done = await write;
+                await OpIdleAsync(session, $"'{step.Text}'");
+                if (relists)
+                {
+                    // The call lists the remote's tags again only once it went through (fire and forget: it lands
+                    // after the call returned, with a generation newer than the one before the call).
+                    record.TagsRelisted = done && await tags.LandedAsync(remote, generationBefore, RelistLimit);
+                    record.TagsGenerationAfter = session.RemoteTagsGenerationOf(remote);
+                }
+            }
+            finally
+            {
+                session.QaOperationFailed -= OnOperationFailed;
+                tags.Step = null;
+            }
+
+            record.RefsAfter = await ReadCoreRefsAsync(git);
+            await ReadRemoteRefsAfterAsync(git, record.RemoteRefs, listedRemotes);
+            return done;
+        }
+
+        /// <summary>Each of <paramref name="remotes"/>'s refs before a step (<see cref="ReadRemoteRefsAsync"/>).</summary>
+        private static async Task<List<OpRemoteRefs>> ReadRemoteRefsBeforeAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, string[] remotes)
+        {
+            List<OpRemoteRefs> listed = [];
+            foreach (string remote in remotes)
+            {
+                (List<OpRef>? refs, string? error) = await ReadRemoteRefsAsync(git, remote).ConfigureAwait(false);
+                listed.Add(new OpRemoteRefs
+                {
+                    Remote = DisplayText.Sanitize(remote, 200), Before = refs, BeforeError = error,
+                });
+            }
+
+            return listed;
+        }
+
+        /// <summary>Each of <paramref name="remotes"/>'s refs after a step, into <paramref name="listed"/> (same
+        /// order).</summary>
+        private static async Task ReadRemoteRefsAfterAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, List<OpRemoteRefs> listed,
+            string[] remotes)
+        {
+            for (int i = 0; i < remotes.Length && i < listed.Count; i++)
+                (listed[i].After, listed[i].AfterError) = await ReadRemoteRefsAsync(git, remotes[i]).ConfigureAwait(false);
+        }
+
+        /// <summary><paramref name="remote"/>'s refs (<c>ls-remote --refs</c>: no peeled lines, no HEAD) with their
+        /// objects, in git's order, in the tab's base environment with <see cref="NetLimit"/>; null with git's message
+        /// (URL credentials removed, sanitized) when the listing fails.</summary>
+        private static async Task<(List<OpRef>? Refs, string? Error)> ReadRemoteRefsAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, string remote)
+        {
+            try
+            {
+                GitResult result = await git.Runner.RunAsync(
+                    ["ls-remote", "--refs", "--end-of-options", remote], git.Root, git.Env, null, timeout: NetLimit)
+                    .ConfigureAwait(false);
+                return (
+                [
+                    .. result.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                        .Select(line => line.Split('\t'))
+                        .Where(fields => fields.Length == 2)
+                        .Select(fields => new OpRef { Ref = fields[1], Object = fields[0] }),
+                ], null);
+            }
+            catch (GitError error)
+            {
+                return (null, DisplayText.Sanitize(DisplayText.RedactUrlCredentials(error.Message), 500));
+            }
+        }
+
+        /// <summary>
+        /// <see cref="RepoTabSession.RemoteTagsListed"/> over a whole <c>-HistqOpRun</c>: the newest generation that
+        /// landed for each remote, and the listings seen during the tag step running (<see cref="Step"/>), whose
+        /// <c>guardOk</c> turns false when a listing lands with a generation lower than one already landed for its
+        /// remote. UI thread.
+        /// </summary>
+        private sealed class OpTagsWatch
+        {
+            private readonly Dictionary<string, int> _newestLanded = new(StringComparer.Ordinal);
+            private readonly List<(string Remote, int Generation, bool Landed)> _seen = [];
+
+            /// <summary>The tag step whose listings are recorded now; null between them.</summary>
+            internal OpStep? Step { get; set; }
+
+            internal void OnListed(string remote, int generation, bool landed)
+            {
+                bool older = landed && _newestLanded.TryGetValue(remote, out int newest) && generation < newest;
+                if (landed && !older)
+                    _newestLanded[remote] = generation;
+                _seen.Add((remote, generation, landed));
+                if (Step is not { } step)
+                    return;
+                (step.TagsListed ??= []).Add(new OpTagsListing
+                {
+                    Remote = DisplayText.Sanitize(remote, 200), Generation = generation, Landed = landed,
+                });
+                if (older)
+                    step.GuardOk = false;
+            }
+
+            /// <summary>Waits (at most <paramref name="limit"/>) until a listing of <paramref name="remote"/> newer than
+            /// <paramref name="generation"/> has landed; false on the timeout.</summary>
+            internal async Task<bool> LandedAsync(string remote, int generation, TimeSpan limit)
+            {
+                var since = Stopwatch.StartNew();
+                while (!_seen.Any(entry => entry.Landed && entry.Generation > generation
+                                           && string.Equals(entry.Remote, remote, StringComparison.Ordinal)))
+                {
+                    if (since.Elapsed > limit)
+                        return false;
+                    await Task.Delay(25);
+                }
+
+                return true;
+            }
+        }
+
+        /// <summary>The local <paramref name="branch"/>'s upstream as the remote and its branch, from the upstream's short
+        /// name (<c>origin/feature</c>) cut at its first <c>/</c>, as the graph's refs name a remote branch's remote; null
+        /// without an upstream, or for one that is a local branch.</summary>
+        private static async Task<(string Remote, string Branch)?> ReadUpstreamAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, string branch)
+        {
+            string reference = "refs/heads/" + branch;
+            GitResult result = await git.Runner.RunAsync(
+                ["for-each-ref", "--format=%(refname)%00%(upstream:short)", reference], git.Root, git.Env, null,
+                timeout: WatchLimit).ConfigureAwait(false);
+            // The pattern also matches the branches below it (refs/heads/<branch>/x): only the exact ref counts.
+            foreach (string line in result.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                string[] fields = line.Split('\0');
+                if (fields[0] != reference || fields.Length < 2)
+                    continue;
+                int slash = fields[1].IndexOf('/', StringComparison.Ordinal);
+                return slash > 0 && slash < fields[1].Length - 1 ? (fields[1][..slash], fields[1][(slash + 1)..]) : null;
+            }
+
+            return null;
+        }
+
+        /// <summary>A remote-add or remote-url step's URL: the rest of the step after its first argument (the name),
+        /// whatever it holds (spaces, a drive colon).</summary>
+        private static string OpRestAfterFirst(OpStepSpec step)
+        {
+            string rest = step.Path!;
+            return rest[(rest.IndexOf(' ', StringComparison.Ordinal) + 1)..].TrimStart();
+        }
+
+        /// <summary>The local <paramref name="branch"/>'s upstream as a full ref (<c>refs/remotes/origin/main</c>), none
+        /// without one (<c>for-each-ref</c>, the exact ref only).</summary>
+        private static async Task<string?> ReadUpstreamRefAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, string branch)
+        {
+            string reference = "refs/heads/" + branch;
+            GitResult result = await git.Runner.RunAsync(
+                ["for-each-ref", "--format=%(refname)%00%(upstream)", reference], git.Root, git.Env, null,
+                timeout: WatchLimit).ConfigureAwait(false);
+            foreach (string line in result.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                string[] fields = line.Split('\0');
+                if (fields[0] == reference)
+                    return fields.Length > 1 && fields[1].Length > 0 ? fields[1] : null;
+            }
+
+            return null;
+        }
+
+        /// <summary>The remotes as <c>git remote -v</c> lists them: each <c>name</c>, <c>url</c> (URL credentials removed,
+        /// sanitized) and <c>direction</c> (fetch, push), in git's order.</summary>
+        private static async Task<List<OpRemote>> ReadRemotesAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git)
+        {
+            GitResult result = await git.Runner.RunAsync(
+                ["remote", "-v"], git.Root, git.Env, null, timeout: WatchLimit).ConfigureAwait(false);
+            List<OpRemote> remotes = [];
+            foreach (string line in result.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                int tab = line.IndexOf('\t', StringComparison.Ordinal);
+                if (tab <= 0)
+                    continue;
+                string rest = line[(tab + 1)..];
+                int open = rest.LastIndexOf(" (", StringComparison.Ordinal);
+                int close = open < 0 ? -1 : rest.IndexOf(')', open);
+                remotes.Add(new OpRemote
+                {
+                    Name = DisplayText.Sanitize(line[..tab], 200),
+                    Url = DisplayText.Sanitize(DisplayText.RedactUrlCredentials(open < 0 ? rest : rest[..open]), 500),
+                    Direction = close < 0 ? null : rest[(open + 2)..close],
+                });
+            }
+
+            return remotes;
+        }
+
+        /// <summary>A pull step's refs: HEAD's commit as the ref <c>HEAD</c> (no object when unborn), then the local
+        /// branches, remote-tracking branches, tags and stash (<see cref="ReadRefsAsync"/>).</summary>
+        private static async Task<List<OpRef>> ReadCoreRefsAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git)
+        {
+            GitResult head = await git.Runner.RunAsync(
+                ["rev-parse", "--verify", "-q", "HEAD"], git.Root, git.Env, null, timeout: WatchLimit,
+                allowedExitCodes: [0, 1]).ConfigureAwait(false);
+            List<OpRef> refs = [new OpRef { Ref = "HEAD", Object = head.ExitCode == 0 ? head.Text.Trim() : null }];
+            refs.AddRange(await ReadRefsAsync(git, ["refs/heads", "refs/remotes", "refs/tags", "refs/stash"])
+                .ConfigureAwait(false));
+            return refs;
+        }
+
+        /// <summary>The remote-tracking branches and tags with their objects (<c>for-each-ref refs/remotes
+        /// refs/tags</c>), in git's order.</summary>
+        private static Task<List<OpRef>> ReadFetchRefsAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git) =>
+            ReadRefsAsync(git, ["refs/remotes", "refs/tags"]);
+
+        /// <summary>The refs under <paramref name="patterns"/> with their objects (<c>for-each-ref</c>), in git's
+        /// order.</summary>
+        private static async Task<List<OpRef>> ReadRefsAsync(
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, string[] patterns)
+        {
+            GitResult result = await git.Runner.RunAsync(
+                ["for-each-ref", "--format=%(refname)%00%(objectname)", .. patterns], git.Root, git.Env,
                 null, timeout: WatchLimit).ConfigureAwait(false);
             return
             [
@@ -4440,6 +5528,15 @@ namespace Histq.App
                 case NetworkTokenWithheld withheld:
                     described.Kind = withheld.Reason.GetType().Name;
                     described.GitKind = withheld.Error.Kind.ToString();
+                    break;
+                case PatchFile.InputError input:
+                    described.Kind = input.Kind.ToString();
+                    break;
+                case UndoError undo:
+                    described.Kind = undo.Kind.ToString();
+                    break;
+                case SubmoduleOperationError submodule:
+                    described.Kind = submodule.Kind.ToString();
                     break;
                 case GitInvocation.BackgroundFetchError background:
                     described.Message = DisplayText.Sanitize(
@@ -4647,6 +5744,211 @@ namespace Histq.App
             public string? Hint { get; set; }
             public bool? TrustOffered { get; set; }
             public string? TrustHost { get; set; }
+
+            /// <summary>A pull step's outcome: a pull's Done or AutostashPending, a prune's "pruned" or "kept", an
+            /// apply-patch's Applied, Merged or Conflicts; none otherwise.</summary>
+            public string? Outcome { get; set; }
+
+            /// <summary>A worktree-add step's source as resolved: <c>branch:&lt;x&gt;</c>, <c>commit:&lt;id&gt;</c> or
+            /// <c>new:&lt;name&gt;@&lt;id&gt;</c>.</summary>
+            public string? Source { get; set; }
+
+            /// <summary>A worktree step's worktrees before and after it (as the app lists them, the main one
+            /// first).</summary>
+            public List<OpWorktree>? WorktreesBefore { get; set; }
+            public List<OpWorktree>? WorktreesAfter { get; set; }
+
+            /// <summary>A worktree, checkout-file, patch or submodule write step's status lines (<c>status
+            /// --porcelain=v1 --untracked-files=all</c>) before and after it.</summary>
+            public List<string>? StatusBefore { get; set; }
+            public List<string>? StatusAfter { get; set; }
+
+            /// <summary>A worktree, checkout-file, patch or submodule write step's journal after it; none with
+            /// <c>journalError</c> (the <see cref="UndoErrorKind"/>, or "no journal") when it cannot be read.</summary>
+            public OpJournal? Journal { get; set; }
+            public string? JournalError { get; set; }
+
+            /// <summary>An am step's mail count (<see cref="PatchFile.MailCount"/>).</summary>
+            public int? Mails { get; set; }
+
+            /// <summary>A checkout-file step's file at the revision (blob id), on disk after it (<c>hash-object</c>)
+            /// and whether they are equal.</summary>
+            public string? FileBlob { get; set; }
+            public string? FileHash { get; set; }
+            public bool? FileMatches { get; set; }
+
+            /// <summary>A remote step's remotes before and after it (<c>git remote -v</c>, URL credentials
+            /// removed).</summary>
+            public List<OpRemote>? RemotesBefore { get; set; }
+            public List<OpRemote>? RemotesAfter { get; set; }
+
+            /// <summary>A set-upstream step's branch's upstream before and after it (a full ref); none without
+            /// one.</summary>
+            public string? UpstreamBefore { get; set; }
+            public string? UpstreamAfter { get; set; }
+
+            /// <summary>A remote menus step's remotes' refs before and after it (<c>ls-remote --refs</c>).</summary>
+            public List<OpRemoteRefs>? RemoteRefs { get; set; }
+
+            /// <summary>A tag step's remote's remote-tags generation before the call and once the wait ended.</summary>
+            public int? TagsGenerationBefore { get; set; }
+            public int? TagsGenerationAfter { get; set; }
+
+            /// <summary>The remote-tags listings that ended during a tag step, any remote, in order.</summary>
+            public List<OpTagsListing>? TagsListed { get; set; }
+
+            /// <summary>A tag step's remote was listed again (a generation newer than before the call landed) within
+            /// the wait.</summary>
+            public bool? TagsRelisted { get; set; }
+
+            /// <summary>No listing landed during a tag step with a generation lower than one already landed for the
+            /// same remote in the run.</summary>
+            public bool? GuardOk { get; set; }
+
+            /// <summary>A submodule-list step's submodules (<see cref="SubmoduleReader.ListAsync"/>).</summary>
+            public List<OpSubmodule>? Submodules { get; set; }
+
+            /// <summary>A submodule write step's submodules before and after it.</summary>
+            public List<OpSubmodule>? SubmodulesBefore { get; set; }
+            public List<OpSubmodule>? SubmodulesAfter { get; set; }
+
+            /// <summary>A submodule-update step's submodules skipped for their update mode (also on a
+            /// failure).</summary>
+            public List<OpSkippedSubmodule>? Skipped { get; set; }
+
+            /// <summary>A submodule-update (or add) step's failed submodules
+            /// (<see cref="SubmoduleUpdateFailure"/>).</summary>
+            public List<OpSubmoduleFailure>? SubmoduleFailures { get; set; }
+
+            /// <summary>A submodule write step's <c>.gitmodules</c> entries (<c>key=value</c>) before and after it;
+            /// none when the file is not there.</summary>
+            public List<string>? GitmodulesBefore { get; set; }
+            public List<string>? GitmodulesAfter { get; set; }
+
+            /// <summary>A submodule write step's <c>submodule.*</c> entries of the repo's own config before and after
+            /// it.</summary>
+            public List<string>? SubmoduleConfigBefore { get; set; }
+            public List<string>? SubmoduleConfigAfter { get; set; }
+
+            /// <summary>A submodule-remove step: whether the submodule's worktree folder exists before and after
+            /// it.</summary>
+            public bool? FolderBefore { get; set; }
+            public bool? FolderAfter { get; set; }
+
+            /// <summary>A submodule-remove step: whether its git folder (<c>.git/modules/&lt;name&gt;</c>) exists
+            /// before and after it; none when the path was not listed as a submodule.</summary>
+            public bool? ModulesBefore { get; set; }
+            public bool? ModulesAfter { get; set; }
+        }
+
+        private sealed class OpSubmodule
+        {
+            /// <summary>From the repository root, with <c>/</c>, sanitized.</summary>
+            public string? Path { get; set; }
+            public string? Name { get; set; }
+
+            /// <summary>The <c>.gitmodules</c> URL, URL credentials removed, sanitized.</summary>
+            public string? Url { get; set; }
+
+            /// <summary>The branch <c>.gitmodules</c> configures; none without one.</summary>
+            public string? Branch { get; set; }
+
+            /// <summary>NotInitialized, NotCheckedOut or CheckedOut.</summary>
+            public string? State { get; set; }
+
+            /// <summary>The commit the parent's index records.</summary>
+            public string? Recorded { get; set; }
+
+            /// <summary>The checked-out commit; none unless checked out.</summary>
+            public string? Head { get; set; }
+
+            /// <summary>The checked-out branch's short name; none when detached or not checked out.</summary>
+            public string? HeadBranch { get; set; }
+
+            /// <summary>The submodule's status entries, untracked files included.</summary>
+            public int Changes { get; set; }
+
+            /// <summary>Checked out on another commit than the recorded one.</summary>
+            public bool Moved { get; set; }
+        }
+
+        private sealed class OpSkippedSubmodule
+        {
+            public string? Path { get; set; }
+
+            /// <summary>The configured update mode (rebase, merge, none, !command), sanitized.</summary>
+            public string? Mode { get; set; }
+        }
+
+        private sealed class OpSubmoduleFailure
+        {
+            public string? Path { get; set; }
+
+            /// <summary>Git's message, URL credentials removed, sanitized.</summary>
+            public string? Message { get; set; }
+        }
+
+        internal sealed class OpWorktree
+        {
+            /// <summary>The native path, sanitized.</summary>
+            public string? Path { get; set; }
+            public string? Head { get; set; }
+
+            /// <summary>The checked-out branch's full ref; none when detached.</summary>
+            public string? Branch { get; set; }
+            public bool Detached { get; set; }
+            public bool Main { get; set; }
+
+            /// <summary>Why git would prune it (its folder is gone); none otherwise.</summary>
+            public string? Prunable { get; set; }
+        }
+
+        internal sealed class OpJournal
+        {
+            /// <summary>Oldest first: the last is the entry Undo steps.</summary>
+            public List<OpJournalEntry> Undo { get; set; } = [];
+
+            /// <summary>Oldest first: the last is the entry Redo steps.</summary>
+            public List<OpJournalEntry> Redo { get; set; } = [];
+        }
+
+        internal sealed class OpJournalEntry
+        {
+            /// <summary>The <see cref="UndoJournal.Kind"/>, e.g. Am.</summary>
+            public string? Kind { get; set; }
+
+            /// <summary>The title the Undo and Redo labels show, sanitized.</summary>
+            public string? Title { get; set; }
+        }
+
+        private sealed class OpRemoteRefs
+        {
+            public string? Remote { get; set; }
+            public List<OpRef>? Before { get; set; }
+            public List<OpRef>? After { get; set; }
+
+            /// <summary>Why the listing before (or after) failed: git's message, URL credentials removed,
+            /// sanitized.</summary>
+            public string? BeforeError { get; set; }
+            public string? AfterError { get; set; }
+        }
+
+        private sealed class OpTagsListing
+        {
+            public string? Remote { get; set; }
+            public int Generation { get; set; }
+            public bool Landed { get; set; }
+        }
+
+        private sealed class OpRemote
+        {
+            public string? Name { get; set; }
+
+            /// <summary>The URL, URL credentials removed, sanitized.</summary>
+            public string? Url { get; set; }
+
+            /// <summary>fetch or push.</summary>
+            public string? Direction { get; set; }
         }
 
         private sealed class OpRemoteTags
@@ -5888,6 +7190,4351 @@ namespace Histq.App
     }
 
     /// <summary>
+    /// <c>-HistqPushProbe &lt;name&gt; -HistqPushRepo &lt;folder&gt; -HistqPushUrl &lt;ssh url&gt;</c> (QA builds only):
+    /// the M6 push gate from the installed app, run on a worker as soon as <see cref="QaFlags.Start"/> runs (no tab is
+    /// needed), written to <c>&lt;stateDir&gt;\Probes\push.json</c>, then the process exits (0 when every check passes,
+    /// 1 otherwise or when a step threw, 2 for a bad flag, 3 when not done in 3 minutes). <c>&lt;folder&gt;</c> is the top
+    /// of a fresh fx-ops copy (fully qualified, existing) whose only push URL of <c>origin</c> must be
+    /// <c>&lt;ssh url&gt;</c> (an <c>ssh://</c> URL, e.g. <c>ssh://thi@localhost/C:/HistqQA/remote.git</c>; the probe
+    /// checks it, never sets it). Its profile is the one a tab of that folder gets (<see cref="ProfileStore.ProfileForRepo"/>
+    /// of the state folder's profiles.json: the remembered one, else the default; none fails): its write environment
+    /// carries the ssh key. Steps:
+    /// <list type="number">
+    /// <item>A canary token is written to the credential store as <c>Histq/qa.&lt;profile id&gt;.localhost</c> and read
+    /// back (<c>credentialPresent</c>), then given to <see cref="GitOperations"/> as a GitHub credential for
+    /// <c>localhost</c>. The gate's decision for the push to origin (<c>decision</c>, expected <c>OtherUrl</c>: no token
+    /// for an ssh URL) and, as the control, for <c>https://localhost/...</c> (<c>controlDecision</c> <c>Attach</c>,
+    /// <c>controlHoldsCanary</c>).</item>
+    /// <item>The probe writes the repo's pre-push hook (where <c>rev-parse --git-path hooks/pre-push</c> says): it
+    /// dumps its environment and touches a marker in <c>Probes</c>. A new commit on the current branch
+    /// (<c>commit-tree</c>, <c>pushedSha</c>) is pushed with <see cref="GitOperations.PushAsync"/>; the remote ref
+    /// (<c>ls-remote</c> in the profile's write environment) before (<c>remoteBefore</c>) and after
+    /// (<c>remoteAfterPush</c>, <c>pushed</c>); <c>hookRan</c>, <c>hookEnvDumped</c>, <c>hookSawCanary</c> and
+    /// <c>hookHistqVarCount</c> (<c>HISTQ_GIT_*</c> variables); the dump is deleted once read.</item>
+    /// <item>The branch rewritten (<c>rewrittenSha</c>, a sibling of the pushed commit) and pushed with a lease on
+    /// <c>remoteBefore</c> (<c>leaseSha</c>), stale since the push: <c>leaseErrorKind</c> (expected
+    /// <c>NonFastForward</c>), <c>remoteAfterLease</c> (expected the pushed commit), <c>leaseRefused</c>.</item>
+    /// </list>
+    /// The credential is deleted whatever happened, before the file is written (the watchdog's exit too):
+    /// <c>credentialGone</c> (read again: missing), <c>cleanupWin32Error</c>. Records kinds, shas, booleans and a count;
+    /// a run that stopped says where in <c>failedStep</c>, <c>errorKind</c> and a sanitized <c>error</c> (URL credentials
+    /// removed). Never the token: the text is checked for it before it is written. <c>qa-data.sh check-push</c> grades
+    /// the file.
+    /// </summary>
+    internal sealed class QaPushProbe
+    {
+        private const string Flag = "-HistqPushProbe";
+        private const string RepoFlag = "-HistqPushRepo";
+        private const string UrlFlag = "-HistqPushUrl";
+        private const string Kind = "qa";
+        private const string Host = "localhost";
+        private const string CanaryPrefix = "histq-qa-canary-";
+        private const string Remote = "origin";
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(3);
+        private static readonly TimeSpan NetLimit = TimeSpan.FromSeconds(60);
+        private static readonly TimeSpan GitLimit = TimeSpan.FromSeconds(30);
+
+        private readonly string? _name;
+        private readonly string? _repo;
+        private readonly string? _url;
+        private readonly string? _flagError;
+        private readonly Lock _cleanupGate = new();
+        private string _root = string.Empty;
+        private string _file = string.Empty;
+        private string _dump = string.Empty;
+        private string _marker = string.Empty;
+        private string _step = "git";
+        private (CredentialStore Store, CredentialTarget Target)? _seeded;
+        private volatile string? _canary;
+        private int _finished;
+
+        private QaPushProbe(string? name, string? repo, string? url, string? flagError)
+        {
+            _name = name;
+            _repo = repo;
+            _url = url;
+            _flagError = flagError;
+        }
+
+        /// <summary>The probe of <paramref name="arguments"/>; null without the flag.</summary>
+        public static QaPushProbe? Read(IReadOnlyList<string> arguments)
+        {
+            if (!arguments.Contains(Flag, StringComparer.Ordinal))
+                return null;
+            var flags = new LaunchFlags(arguments);
+            string? name = flags.String(Flag);
+            string? repo = flags.String(RepoFlag);
+            string? url = flags.String(UrlFlag);
+            bool validName = name is { Length: > 0 and <= 64 } && name[0] != '-'
+                && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');
+            if (!validName)
+                return new QaPushProbe(null, null, null, $"the name must be 1-64 letters, digits, _ or - (not first), not '{name}'");
+            if (repo is null || !Path.IsPathFullyQualified(repo) || !Directory.Exists(repo))
+                return new QaPushProbe(name, null, null, $"{RepoFlag} must be the full path of an existing folder");
+            bool validUrl = url is { Length: > 0 and <= 300 }
+                && url.StartsWith("ssh://", StringComparison.Ordinal)
+                && url.All(c => c is > ' ' and < '\x7f' and not '\'' and not '"' and not '\\');
+            if (!validUrl)
+                return new QaPushProbe(name, null, null, $"{UrlFlag} must be an ssh:// URL without spaces or quotes");
+            return new QaPushProbe(name, Path.GetFullPath(repo), url, null);
+        }
+
+        /// <summary>Runs the probe on a worker; it writes its file and exits the process.</summary>
+        public void Start(StatePaths paths)
+        {
+            _root = paths.Root;
+            string probes = Path.Combine(paths.Root, "Probes");
+            _file = Path.Combine(probes, "push.json");
+            _dump = Path.Combine(probes, "push-hook-env");
+            _marker = Path.Combine(probes, "push-hook-ran");
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish(
+                    new PushResult
+                    {
+                        Name = _name ?? "",
+                        FailedStep = _step,
+                        Error = $"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes",
+                    },
+                    3),
+                TaskScheduler.Default);
+            _ = Task.Run(RunAsync);
+        }
+
+        private async Task RunAsync()
+        {
+            var result = new PushResult { Name = _name ?? "" };
+            if (_flagError is not null)
+            {
+                result.Error = DisplayText.Sanitize(_flagError, 500);
+                Finish(result, 2);
+                return;
+            }
+
+            try
+            {
+                await ProbeAsync(result).ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                result.FailedStep = _step;
+                result.ErrorKind = error switch
+                {
+                    GitError gitError => "GitError." + gitError.Kind,
+                    GitOperationError operationError => "GitOperationError." + operationError.Kind,
+                    System.ComponentModel.Win32Exception win32 => "Win32." + win32.NativeErrorCode,
+                    _ => error.GetType().Name,
+                };
+                result.Error = DisplayText.Sanitize(
+                    DisplayText.RedactUrlCredentials($"{error.GetType().Name}: {error.Message}"), 500);
+            }
+
+            Cleanup(result);
+            List<string> failed = FailedChecks(result);
+            if (result.Error is null && failed.Count > 0)
+                result.Error = "checks failed: " + string.Join(", ", failed);
+            result.Ok = result.Error is null;
+            Finish(result, result.Ok ? 0 : 1);
+        }
+
+        private async Task ProbeAsync(PushResult result)
+        {
+            string repo = _repo!;
+            GitExecutable git = await GitWarmup.GitAsync(null).ConfigureAwait(false);
+            var runner = new GitRunner(git.ExecutablePath);
+            Dictionary<string, string> @base = GitInvocation.BaseEnvironment(gitExecutable: git.ExecutablePath);
+
+            _step = "profile";
+            Profile? profile = ProfileStore.Load(ProfileStore.FileFor(_root)).ProfileForRepo(repo);
+            result.ProfileFound = profile is not null;
+            if (profile is null)
+                throw new InvalidOperationException("no profile for the repo in the state folder's profiles.json");
+            result.ProfileSshKey = profile.Ssh is ProfileSshKey.KeyFile;
+            Dictionary<string, string> writeEnv = GitInvocation.Environment(profile, @base, GitInvocation.Access.Write);
+
+            _step = "origin";
+            string[] urls = Lines(await GitAsync(runner, repo, writeEnv, "remote", "get-url", "--push", "--all", Remote)
+                .ConfigureAwait(false));
+            result.OriginMatches = urls.Length == 1 && urls[0] == _url;
+            if (result.OriginMatches != true)
+                throw new InvalidOperationException($"the push URL of {Remote} is not the {UrlFlag} URL");
+
+            _step = "credential";
+            var store = new CredentialStore();
+            var target = new CredentialTarget(Kind, profile.Id, Host);
+            string canary = CanaryPrefix + Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+            _canary = canary;
+            // Under the gate: a watchdog exit that already started its cleanup stops the write here, else waits for it
+            // and deletes what it wrote.
+            lock (_cleanupGate)
+            {
+                if (Volatile.Read(ref _finished) == 1)
+                    throw new OperationCanceledException("the run is finishing");
+                _seeded = (store, target);
+                store.Write(target, canary);
+            }
+
+            string? back = store.Read(target);
+            result.CredentialPresent = string.Equals(back, canary, StringComparison.Ordinal);
+            if (result.CredentialPresent != true)
+                throw new InvalidOperationException("the seeded credential did not read back");
+            GitCredential[] credentials = [new GitCredential(HostingKind.GitHub, Host, "histq-qa", back!)];
+
+            _step = "gate";
+            GitInvocation.TokenDecision decision = await GitInvocation.NetworkTokenAsync(
+                new GitInvocation.NetworkTarget.Push(Remote), credentials, @base, runner, repo).ConfigureAwait(false);
+            result.Decision = decision.GetType().Name;
+            GitInvocation.TokenDecision control = await GitInvocation.NetworkTokenAsync(
+                new GitInvocation.NetworkTarget.CloneUrl($"https://{Host}/histq-qa/probe.git"), credentials, @base,
+                runner, repo).ConfigureAwait(false);
+            result.ControlDecision = control.GetType().Name;
+            result.ControlHoldsCanary = control is GitInvocation.TokenDecision.Attach attach
+                && attach.Credentials.Any(credential => string.Equals(credential.Token, canary, StringComparison.Ordinal));
+
+            _step = "hook";
+            string hook = (await GitAsync(
+                runner, repo, writeEnv, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push")
+                .ConfigureAwait(false)).Trim();
+            Directory.CreateDirectory(Path.GetDirectoryName(_dump)!);
+            File.Delete(_dump);
+            File.Delete(_marker);
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(hook))!);
+            File.WriteAllText(
+                hook, $"#!/bin/sh\nenv > {ShellQuoted(_dump)}\ntouch {ShellQuoted(_marker)}\nexit 0\n");
+
+            _step = "commit";
+            string branch = (await GitAsync(runner, repo, writeEnv, "symbolic-ref", "--short", "HEAD")
+                .ConfigureAwait(false)).Trim();
+            string parent = (await GitAsync(runner, repo, writeEnv, "rev-parse", "--verify", "HEAD^{commit}")
+                .ConfigureAwait(false)).Trim();
+            string pushed = await CommitAsync(runner, repo, writeEnv, parent, "histq push probe").ConfigureAwait(false);
+            await GitAsync(runner, repo, writeEnv, "update-ref", "refs/heads/" + branch, pushed, parent).ConfigureAwait(false);
+            result.PushedSha = pushed;
+
+            _step = "remoteBefore";
+            var ops = new GitOperations(runner, repo, profile, @base, credentials: credentials, networkTimeout: NetLimit);
+            string? before = await RemoteRefAsync(runner, repo, ops.NetworkEnv, branch).ConfigureAwait(false);
+            result.RemoteBefore = before;
+            if (before is null)
+                throw new InvalidOperationException("the remote has no such branch");
+
+            _step = "push";
+            await ops.PushAsync(branch, Remote).ConfigureAwait(false);
+            result.RemoteAfterPush = await RemoteRefAsync(runner, repo, ops.NetworkEnv, branch).ConfigureAwait(false);
+            result.Pushed = result.RemoteAfterPush == pushed && pushed != before;
+            result.HookRan = File.Exists(_marker);
+            result.HookEnvDumped = File.Exists(_dump);
+            ReadDump(result, canary);
+
+            _step = "lease";
+            string rewritten = await CommitAsync(runner, repo, writeEnv, parent, "histq push probe rewritten")
+                .ConfigureAwait(false);
+            await GitAsync(runner, repo, writeEnv, "update-ref", "refs/heads/" + branch, rewritten, pushed)
+                .ConfigureAwait(false);
+            result.RewrittenSha = rewritten;
+            result.LeaseSha = before;
+            try
+            {
+                await ops.PushAsync(branch, Remote, forceWithLease: before).ConfigureAwait(false);
+                result.LeaseErrorKind = "none";
+            }
+            catch (GitError error)
+            {
+                result.LeaseErrorKind = error.Kind.ToString();
+            }
+
+            ReadDump(result, canary);
+            result.RemoteAfterLease = await RemoteRefAsync(runner, repo, ops.NetworkEnv, branch).ConfigureAwait(false);
+            result.LeaseRefused = result.LeaseErrorKind == nameof(GitErrorKind.NonFastForward)
+                && result.RemoteAfterLease == pushed;
+        }
+
+        /// <summary>Checks the hook's env dump, if any, for the canary and <c>HISTQ_GIT_*</c> (adding to what an earlier
+        /// read found), then deletes it.</summary>
+        private void ReadDump(PushResult result, string canary)
+        {
+            if (!File.Exists(_dump))
+                return;
+            string text = File.ReadAllText(_dump);
+            File.Delete(_dump);
+            result.HookSawCanary = result.HookSawCanary == true || text.Contains(canary, StringComparison.Ordinal);
+            result.HookHistqVarCount = (result.HookHistqVarCount ?? 0) + text.Split('\n')
+                .Count(line => line.StartsWith("HISTQ_GIT_", StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>A commit with <paramref name="parent"/>'s tree on top of it (no hook runs); its sha.</summary>
+        private static async Task<string> CommitAsync(
+            GitRunner runner, string repo, IReadOnlyDictionary<string, string> env, string parent, string message) =>
+            (await GitAsync(runner, repo, env, "commit-tree", "-p", parent, "-m", message, parent + "^{tree}")
+                .ConfigureAwait(false)).Trim();
+
+        /// <summary>The sha of <c>refs/heads/&lt;branch&gt;</c> on the remote (<c>ls-remote</c>); null when it has none.</summary>
+        private static async Task<string?> RemoteRefAsync(
+            GitRunner runner, string repo, IReadOnlyDictionary<string, string> env, string branch)
+        {
+            GitResult listed = await runner.RunAsync(
+                ["ls-remote", "--end-of-options", Remote, "refs/heads/" + branch], repo, env, timeout: NetLimit)
+                .ConfigureAwait(false);
+            return Lines(listed.Text).Select(line => line.Split('\t')).FirstOrDefault(fields => fields.Length == 2)?[0];
+        }
+
+        private static async Task<string> GitAsync(
+            GitRunner runner, string repo, IReadOnlyDictionary<string, string> env, params string[] args) =>
+            (await runner.RunAsync(args, repo, env, timeout: GitLimit).ConfigureAwait(false)).Text;
+
+        private static string[] Lines(string text) =>
+            text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        /// <summary><paramref name="path"/> in single quotes for the hook's sh, with forward slashes; refused when it holds
+        /// a quote.</summary>
+        private static string ShellQuoted(string path) => path.Contains('\'', StringComparison.Ordinal)
+            ? throw new InvalidOperationException("the state folder's path holds a single quote")
+            : "'" + path.Replace('\\', '/') + "'";
+
+        /// <summary>Deletes the seeded credential (once; any thread) and records whether it is gone; a Win32 failure
+        /// records its code only. Also deletes a dump left behind.</summary>
+        private void Cleanup(PushResult result)
+        {
+            (CredentialStore Store, CredentialTarget Target)? seeded;
+            lock (_cleanupGate)
+            {
+                seeded = _seeded;
+                _seeded = null;
+            }
+
+            try
+            {
+                if (_dump.Length > 0)
+                    File.Delete(_dump);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+            }
+
+            if (seeded is not { } entry)
+                return;
+            try
+            {
+                entry.Store.Delete(entry.Target);
+                result.CredentialGone = entry.Store.Read(entry.Target) is null;
+            }
+            catch (System.ComponentModel.Win32Exception error)
+            {
+                result.CredentialGone = false;
+                result.CleanupWin32Error = error.NativeErrorCode;
+            }
+        }
+
+        private static List<string> FailedChecks(PushResult result)
+        {
+            var failed = new List<string>();
+            if (result.ProfileFound != true)
+                failed.Add("profileFound");
+            if (result.OriginMatches != true)
+                failed.Add("originMatches");
+            if (result.CredentialPresent != true)
+                failed.Add("credentialPresent");
+            if (result.Decision != nameof(GitInvocation.TokenDecision.OtherUrl))
+                failed.Add("decision");
+            if (result.ControlDecision != nameof(GitInvocation.TokenDecision.Attach) || result.ControlHoldsCanary != true)
+                failed.Add("controlDecision");
+            if (result.Pushed != true)
+                failed.Add("pushed");
+            if (result.HookRan != true || result.HookEnvDumped != true)
+                failed.Add("hookRan");
+            if (result.HookSawCanary != false || result.HookHistqVarCount != 0)
+                failed.Add("hookEnv");
+            if (result.LeaseRefused != true)
+                failed.Add("leaseRefused");
+            if (result.CredentialGone != true)
+                failed.Add("credentialGone");
+            return failed;
+        }
+
+        /// <summary>Deletes the credential, writes <paramref name="result"/> (never with the token in it), then exits with
+        /// <paramref name="code"/>; once. Any thread.</summary>
+        private void Finish(PushResult result, int code)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            Cleanup(result);
+            try
+            {
+                string text = JsonSerializer.Serialize(result, QaFlags.JsonOptions);
+                // The prefix stays, so check-push still fails on it; the value never reaches the file.
+                if (_canary is { } canary)
+                    text = text.Replace(canary, CanaryPrefix + "REMOVED", StringComparison.Ordinal);
+                Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                File.WriteAllText(_file, text);
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.GetType().Name}");
+            }
+
+            Environment.Exit(code);
+        }
+
+        /// <summary>push.json: kinds, shas, booleans and a count (and a sanitized error); never the token.</summary>
+        private sealed class PushResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public string Name { get; set; } = string.Empty;
+            public string? FailedStep { get; set; }
+            public string? ErrorKind { get; set; }
+            public bool? ProfileFound { get; set; }
+            public bool? ProfileSshKey { get; set; }
+            public bool? OriginMatches { get; set; }
+            public bool? CredentialPresent { get; set; }
+            public string? Decision { get; set; }
+            public string? ControlDecision { get; set; }
+            public bool? ControlHoldsCanary { get; set; }
+            public string? RemoteBefore { get; set; }
+            public string? PushedSha { get; set; }
+            public string? RemoteAfterPush { get; set; }
+            public bool? Pushed { get; set; }
+            public bool? HookRan { get; set; }
+            public bool? HookEnvDumped { get; set; }
+            public bool? HookSawCanary { get; set; }
+            public int? HookHistqVarCount { get; set; }
+            public string? LeaseSha { get; set; }
+            public string? RewrittenSha { get; set; }
+            public string? LeaseErrorKind { get; set; }
+            public string? RemoteAfterLease { get; set; }
+            public bool? LeaseRefused { get; set; }
+            public bool? CredentialGone { get; set; }
+            public int? CleanupWin32Error { get; set; }
+        }
+    }
+
+    /// <summary>
+    /// <c>-HistqCloneProbe &lt;name&gt; -HistqCloneUrl &lt;url&gt; -HistqCloneDest &lt;dest&gt;</c> (QA builds only;
+    /// with <c>-HistqSshKey &lt;path&gt;</c> for an ssh URL): a clone as the Clone dialog will run one
+    /// (<see cref="GitOperations.CloneAsync"/> called directly, no tab is needed), run on a worker as soon as
+    /// <see cref="QaFlags.Start"/> runs, written to <c>&lt;stateDir&gt;\Probes\clone.json</c>, then the process exits (0
+    /// when the clone went through and its HEAD is the remote's, 1 otherwise or when a step threw, 2 for a bad flag, 3
+    /// when not done in 4 minutes; <c>exit</c> in the file). The URL and the folder are flags of their own, not values after
+    /// <c>-HistqCloneProbe</c>: a bare launch argument that is an existing folder opens as a tab (Program's positional
+    /// arguments), so a local remote such as <c>C:\HistqQA\remote.git</c> would open. <c>&lt;dest&gt;</c> is one argument
+    /// (a folder with spaces quoted for the shell; PowerShell 5 passes <c>'"C:\a b"'</c>); Core refuses one that is not
+    /// fully qualified, exists, or whose parent folder is missing (an IOException, recorded). The environment is the
+    /// app's: git of the gitPath preference with its base environment, then <see cref="GitInvocation.CloneEnvironmentAsync"/>
+    /// with the default profile of the state folder's profiles.json (as the Mac's clone opens it with no profile picked;
+    /// none when there is none) and its account tokens from the credential store
+    /// (<see cref="Support.HostingTokens.CredentialsAsync"/>), so a token is attached only when the gate attaches it.
+    /// <c>-HistqSshKey</c> (a fully qualified path of an existing private key, never read here) replaces that profile by
+    /// a QA one whose ssh key is that file and which has no accounts, so an ssh clone runs without a prompt (host keys
+    /// from the user's real known_hosts). <c>-HistqStateDir</c> is not required (nothing in the state folder changes);
+    /// give it to read a QA state's profiles and preferences. The clone is given <see cref="CloneLimit"/>; a clone that
+    /// fails or is stopped leaves the folder as git left it (delete it before the next run). clone.json: <c>name</c>,
+    /// <c>url</c> (URL credentials removed, sanitized), <c>dest</c> (sanitized), <c>profile</c> (<c>sshKey</c>,
+    /// <c>default</c> or <c>none</c>), <c>credentialCount</c> (tokens handed to the gate, never their values),
+    /// <c>cloned</c>, <c>elapsedMs</c> (the clone call alone), <c>progressLines</c> (non-blank stderr lines handed to the
+    /// progress callback) and <c>lastProgress</c> (the last one, URL credentials removed, sanitized), <c>head</c> and
+    /// <c>headRef</c> of the clone (<c>rev-parse --verify HEAD</c>, <c>symbolic-ref HEAD</c>), <c>remoteHead</c>
+    /// (<c>ls-remote &lt;url&gt; HEAD</c> in the clone's environment; <c>remoteHeadError</c>, sanitized, when it fails),
+    /// <c>headMatches</c>; a run that stopped says where in <c>failedStep</c> (git, profile, env, clone, head,
+    /// remoteHead), with <c>errorType</c>, <c>errorKind</c> (a GitError's or GitOperationError's kind, a withheld
+    /// token's reason), <c>gitExitCode</c> (a GitError's) and a sanitized <c>error</c> (URL credentials removed; a
+    /// bad flag, the <c>-HistqSshKey</c> path too, is exit 2 with only <c>error</c>). Never a token.
+    /// </summary>
+    internal sealed class QaCloneProbe
+    {
+        private const string Flag = "-HistqCloneProbe";
+        private const string UrlFlag = "-HistqCloneUrl";
+        private const string DestFlag = "-HistqCloneDest";
+        private const string SshKeyFlag = "-HistqSshKey";
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(4);
+
+        /// <summary>The clone's time limit, under the watchdog's.</summary>
+        private static readonly TimeSpan CloneLimit = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan NetLimit = TimeSpan.FromSeconds(45);
+        private static readonly TimeSpan GitLimit = TimeSpan.FromSeconds(30);
+
+        private readonly string? _name;
+        private readonly string? _url;
+        private readonly string? _dest;
+        private readonly string? _sshKey;
+        private readonly string? _flagError;
+        private string _file = string.Empty;
+        private string _step = "git";
+        private int _progressLines;
+        private string? _lastProgress;
+        private int _finished;
+
+        private QaCloneProbe(string? name, string? url, string? dest, string? sshKey, string? flagError)
+        {
+            _name = name;
+            _url = url;
+            _dest = dest;
+            _sshKey = sshKey;
+            _flagError = flagError;
+        }
+
+        /// <summary>The probe of <paramref name="arguments"/>; null without the flag.</summary>
+        public static QaCloneProbe? Read(IReadOnlyList<string> arguments)
+        {
+            if (!arguments.Contains(Flag, StringComparer.Ordinal))
+                return null;
+            var flags = new LaunchFlags(arguments);
+            string? name = flags.String(Flag);
+            bool validName = name is { Length: > 0 and <= 64 } && name[0] != '-'
+                && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');
+            if (!validName)
+                return new QaCloneProbe(null, null, null, null, $"the name must be 1-64 letters, digits, _ or - (not first), not '{name}'");
+            string? url = QaFlags.NonEmpty(flags.String(UrlFlag));
+            if (url is null)
+                return new QaCloneProbe(name, null, null, null, $"{UrlFlag} must be given");
+            string? dest = QaFlags.NonEmpty(flags.String(DestFlag));
+            if (dest is null)
+                return new QaCloneProbe(name, url, null, null, $"{DestFlag} must be given");
+            string? key = QaFlags.NonEmpty(flags.String(SshKeyFlag));
+            if (key is not null && (!Path.IsPathFullyQualified(key) || !File.Exists(key)))
+                return new QaCloneProbe(name, url, dest, null, $"{SshKeyFlag} must be the full path of an existing key file");
+            return new QaCloneProbe(name, url, dest, key, null);
+        }
+
+        /// <summary>Runs the probe on a worker; it writes its file and exits the process.</summary>
+        public void Start(StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "clone.json");
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish(
+                    new CloneResult
+                    {
+                        Name = _name ?? "",
+                        FailedStep = _step,
+                        ProgressLines = Volatile.Read(ref _progressLines),
+                        Error = $"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes",
+                    },
+                    3),
+                TaskScheduler.Default);
+            _ = Task.Run(() => RunAsync(paths));
+        }
+
+        private async Task RunAsync(StatePaths paths)
+        {
+            var result = new CloneResult
+            {
+                Name = _name ?? "",
+                Url = _url is null ? null : DisplayText.Sanitize(DisplayText.RedactUrlCredentials(_url), 500),
+                Dest = _dest is null ? null : DisplayText.Sanitize(_dest, 500),
+            };
+            if (_flagError is not null)
+            {
+                result.Error = DisplayText.Sanitize(DisplayText.RedactUrlCredentials(_flagError), 500);
+                Finish(result, 2);
+                return;
+            }
+
+            try
+            {
+                await ProbeAsync(paths, result).ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                result.FailedStep = _step;
+                result.ErrorType = error.GetType().Name;
+                result.ErrorKind = error switch
+                {
+                    GitError gitError => gitError.Kind.ToString(),
+                    GitOperationError operationError => operationError.Kind.ToString(),
+                    NetworkTokenWithheld withheld => withheld.Reason.GetType().Name,
+                    _ => null,
+                };
+                if (error is GitError { ExitCode: { } gitExit })
+                    result.GitExitCode = gitExit;
+                result.Error = DisplayText.Sanitize(DisplayText.RedactUrlCredentials(error.Message), 500);
+            }
+
+            result.ProgressLines = Volatile.Read(ref _progressLines);
+            result.LastProgress = Volatile.Read(ref _lastProgress);
+            result.Ok = result.Error is null && result.Cloned == true && result.HeadMatches == true;
+            Finish(result, result.Ok ? 0 : 1);
+        }
+
+        private async Task ProbeAsync(StatePaths paths, CloneResult result)
+        {
+            string url = _url!;
+            string dest = _dest!;
+            Preferences preferences = Preferences.Load(Preferences.In(paths));
+            GitExecutable git = await GitWarmup.GitAsync(preferences.Get<string>(PrefKey.GitPath)).ConfigureAwait(false);
+            var runner = new GitRunner(git.ExecutablePath);
+            Dictionary<string, string> @base = GitInvocation.BaseEnvironment(gitExecutable: git.ExecutablePath);
+
+            _step = "profile";
+            Profile? profile;
+            if (_sshKey is not null)
+            {
+                profile = QaRepoProbes.FetchProfile(_sshKey);
+                result.Profile = "sshKey";
+            }
+            else
+            {
+                profile = ProfileStore.Load(ProfileStore.FileFor(paths.Root)).DefaultProfile;
+                result.Profile = profile is null ? "none" : "default";
+            }
+
+            IReadOnlyList<GitCredential> credentials =
+                await Support.HostingTokens.CredentialsAsync(profile, new CredentialStore()).ConfigureAwait(false);
+            result.CredentialCount = credentials.Count;
+
+            _step = "env";
+            Dictionary<string, string> env = await GitInvocation.CloneEnvironmentAsync(
+                url, profile, @base, credentials, runner).ConfigureAwait(false);
+
+            _step = "clone";
+            var clock = Stopwatch.StartNew();
+            await GitOperations.CloneAsync(url, dest, runner, env, OnProgress, CloneLimit).ConfigureAwait(false);
+            result.ElapsedMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            result.Cloned = true;
+
+            _step = "head";
+            string folder = Path.TrimEndingDirectorySeparator(dest);
+            GitResult head = await runner.RunAsync(
+                ["rev-parse", "--verify", "-q", "HEAD"], folder, env, null, timeout: GitLimit, allowedExitCodes: [0, 1])
+                .ConfigureAwait(false);
+            result.Head = head.ExitCode == 0 ? head.Text.Trim() : null;
+            GitResult headRef = await runner.RunAsync(
+                ["symbolic-ref", "-q", "HEAD"], folder, env, null, timeout: GitLimit, allowedExitCodes: [0, 1])
+                .ConfigureAwait(false);
+            result.HeadRef = headRef.ExitCode == 0 ? headRef.Text.Trim() : null;
+
+            _step = "remoteHead";
+            try
+            {
+                // In the clone's parent, where the clone ran, so a relative local URL means the same folder.
+                GitResult listed = await runner.RunAsync(
+                    ["ls-remote", "--end-of-options", url, "HEAD"], Path.GetDirectoryName(folder)!, env, null,
+                    timeout: NetLimit)
+                    .ConfigureAwait(false);
+                result.RemoteHead = listed.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Select(line => line.Split('\t'))
+                    .FirstOrDefault(fields => fields.Length == 2 && fields[1] == "HEAD")?[0];
+            }
+            catch (GitError error)
+            {
+                result.RemoteHeadError = DisplayText.Sanitize(
+                    DisplayText.RedactUrlCredentials($"{error.Kind}: {error.Message}"), 500);
+            }
+
+            result.HeadMatches = result.Head is not null && result.Head == result.RemoteHead;
+        }
+
+        /// <summary>A progress line from the clone's stream (any thread): counted when not blank, the last one kept
+        /// redacted.</summary>
+        private void OnProgress(string line)
+        {
+            string text = line.Trim();
+            if (text.Length == 0)
+                return;
+            Interlocked.Increment(ref _progressLines);
+            Volatile.Write(ref _lastProgress, DisplayText.Sanitize(DisplayText.RedactUrlCredentials(text), 300));
+        }
+
+        /// <summary>Writes <paramref name="result"/>, then exits with <paramref name="code"/>; once. Any thread.</summary>
+        private void Finish(CloneResult result, int code)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            result.Exit = code;
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                File.WriteAllText(_file, JsonSerializer.Serialize(result, QaFlags.JsonOptions));
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.GetType().Name}");
+            }
+
+            Environment.Exit(code);
+        }
+
+        /// <summary>clone.json: kinds, shas, counts and redacted texts; never a token.</summary>
+        private sealed class CloneResult
+        {
+            public bool Ok { get; set; }
+
+            /// <summary>The process's exit code (0, 1, 2, 3).</summary>
+            public int Exit { get; set; }
+            public string? Error { get; set; }
+            public string Name { get; set; } = string.Empty;
+            public string? Url { get; set; }
+            public string? Dest { get; set; }
+            public string? FailedStep { get; set; }
+            public string? ErrorType { get; set; }
+            public string? ErrorKind { get; set; }
+
+            /// <summary>Git's exit code when a GitError stopped the run (none for a timeout or a start failure).</summary>
+            public int? GitExitCode { get; set; }
+            public string? Profile { get; set; }
+            public int? CredentialCount { get; set; }
+            public bool? Cloned { get; set; }
+            public double? ElapsedMs { get; set; }
+            public int ProgressLines { get; set; }
+            public string? LastProgress { get; set; }
+            public string? Head { get; set; }
+            public string? HeadRef { get; set; }
+            public string? RemoteHead { get; set; }
+            public string? RemoteHeadError { get; set; }
+            public bool? HeadMatches { get; set; }
+        }
+    }
+
+    /// <summary>
+    /// <c>-HistqToastProbe &lt;name&gt;</c> (QA builds only; with a repo tab, e.g. <c>-HistqOpen &lt;fresh fx-ops
+    /// copy&gt;</c>; run it alone): the phase-2 failure surface in the installed app, on the front window's selected
+    /// repo tab once its log is complete, written to <c>&lt;stateDir&gt;\Probes\toasts.json</c>, then the process quits
+    /// as File › Exit saves and exits (0 when every check passes, 1 otherwise or when a step threw, 2 for a bad name or
+    /// no QA state folder, 3 when not done in 3 minutes). The exit code is advisory (<see cref="FailedChecks"/> checks
+    /// less than the grader): <c>qa-data.sh check-toasts</c> on the file is the verdict. <c>-HistqStateDir
+    /// &lt;dir&gt;</c> (or <c>HISTQ_DATA_ROOT</c>, <see cref="StatePaths.IsStateDirMode"/>) is required: the levels step
+    /// changes the ToastLevel preference, so the probe refuses to run on the real <c>%APPDATA%\Histq</c> (exit 2; only
+    /// <c>Probes\toasts.json</c> with that error is written there), and puts the stored level back before it quits (also
+    /// after a failed step, the watchdog or an unhandled exception, as far as the exit lets it). Nothing is written to
+    /// the repository: each operation's write does nothing, waits or throws. Steps:
+    /// <list type="number">
+    /// <item><c>running</c> (3 runs): an operation whose write waits <see cref="RunningHold"/> is started as a click
+    /// starts one (<see cref="RepoTabSession.RunAsync(RepoOperation, Func{GitOperations, CancellationToken, Task})"/> on
+    /// the UI thread); in that same turn the footer's running status is read (<c>titleAtClick</c>,
+    /// <c>spinnerAtClick</c>), then each drawn frame: <c>titleFrame</c> and <c>titleMs</c> (the first frame showing
+    /// the title, 1 = the first after the click), <c>spinnerMs</c> (the click to the first frame with the ring shown; null when it never
+    /// showed) and, once the operation ended, <c>hiddenAfter</c>. <c>spinnerDelayMs</c> is the SpinnerDelay
+    /// resource.</item>
+    /// <item><c>levels</c>, for the ToastLevel <c>all</c> then <c>errors</c> (set through
+    /// <see cref="WindowManager.SetPreference"/> as Settings does; <c>levelApplied</c> once the window's toasts follow
+    /// it): a success (an operation with <see cref="RepoOperation.ShowsSuccess"/>), a failure (a write throwing a
+    /// <see cref="GitErrorKind.Auth"/> <see cref="GitError"/> whose stderr holds a seeded
+    /// <c>https://qa:&lt;password&gt;@host/qa.git/</c> line, so its hint and the redacted message come from the
+    /// app's own path) and a warning (a write whose value the operation's warning turns into one) are raised one after
+    /// another through the tab's session; their cards are timed until they close (<c>durationMs</c>, polled every
+    /// <see cref="Poll"/>), then an action card (a success with an action, the only kind "errors" could hide) is shown
+    /// through <see cref="MainWindow.ShowToast(ToastKind, string, string?, string?, ToastAction?, object?)"/> and
+    /// checked still up after <see cref="ActionWait"/>. Each toast records its <c>role</c>, the <c>operation</c>
+    /// title raised, the event's <c>kind</c> and <c>title</c>, <c>raised</c>, <c>shown</c> (a card with exactly those
+    /// texts, kind and owner is up: <see cref="ToastHost.QaFind"/>), <c>look</c> (the kind its icon's colour draws),
+    /// <c>hasDetail</c>, <c>hasAction</c>, <c>hasCopy</c> and, for a card with a message, the Copy text built by the
+    /// card's own builder: <c>copyHasTitle</c>, <c>copyHasHost</c> (the seeded URL's host and path kept) and
+    /// <c>copyHasUserinfo</c> (a URL's userinfo or the seeded password left in it); then <c>autoDismiss</c>,
+    /// <c>durationMs</c> or, for the action card, <c>stillShown</c> and <c>shownForMs</c>. <c>held</c>: the pointer
+    /// held the cards' timers at some poll (the durations then run long).</item>
+    /// <item><c>close</c>: with the last action card still up, a Welcome tab is opened (the window stays) and the repo
+    /// tab closed as its close button closes it: <c>ownedBefore</c>, <c>ownedAfter</c> (the cards owned by its layout,
+    /// at most <see cref="CloseLimit"/> after), <c>layoutClosed</c>, <c>closeMs</c>.</item>
+    /// </list>
+    /// Records kinds, titles, booleans, counts and timings only: never the seeded password, a message or a Copy text.
+    /// <c>qa-data.sh check-toasts</c> grades the file.
+    /// </summary>
+    internal sealed class QaToastProbe
+    {
+        private const string Flag = "-HistqToastProbe";
+        private const int RunningRuns = 3;
+
+        /// <summary>The seeded stderr: git's refused sign-in naming a URL with userinfo.</summary>
+        private const string SeededStderr =
+            "remote: Invalid username or password.\nfatal: Authentication failed for 'https://qa:" + SeededPassword
+            + "@host/qa.git/'\n";
+
+        private const string SeededPassword = "secret";
+
+        /// <summary>What the redacted message must still hold of the seeded URL.</summary>
+        private const string SeededHost = "://host/qa.git/";
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(3);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan LoadLimit = TimeSpan.FromSeconds(90);
+        private static readonly TimeSpan LevelLimit = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan RunningHold = TimeSpan.FromMilliseconds(800);
+        private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(50);
+
+        /// <summary>The timed cards' longest wait: 6 s and some slack.</summary>
+        private static readonly TimeSpan DismissLimit = TimeSpan.FromSeconds(9);
+
+        /// <summary>How long the action card must stay: past a failure's 6 s.</summary>
+        private static readonly TimeSpan ActionWait = TimeSpan.FromSeconds(6.5);
+
+        private static readonly TimeSpan CloseLimit = TimeSpan.FromSeconds(5);
+
+        /// <summary>How long an exit waits for the ToastLevel restore (queued after the other preference writes).</summary>
+        private static readonly TimeSpan RestoreLimit = TimeSpan.FromSeconds(3);
+
+        private readonly string? _name;
+        private readonly string? _flagError;
+        private readonly ToastsResult _result = new();
+        private readonly Stopwatch _clock = new();
+        private string _file = string.Empty;
+        private string _step = "load";
+        private int _finished;
+        private bool _stateDirMode;
+        private WindowManager? _manager;
+
+        /// <summary>What <see cref="_result"/>'s lists and close are changed (UI thread) and serialized
+        /// (<see cref="Finish"/>, any thread) under.</summary>
+        private readonly object _resultGate = new();
+
+        /// <summary>The ToastLevel stored before the levels step; null until read. Set on the UI thread, read by
+        /// <see cref="RestoreLevel"/> on any thread.</summary>
+        private volatile string? _savedLevel;
+
+        /// <summary>The restore's write once queued (<see cref="RestoreLevel"/>); null before.</summary>
+        private Task? _restore;
+
+        private readonly object _restoreGate = new();
+
+        /// <summary>The toasts raised but not yet seen in an event, by the title of their operation. UI thread.</summary>
+        private readonly Dictionary<string, ProbeToast> _awaiting = new(StringComparer.Ordinal);
+
+        private QaToastProbe(string? name, string? flagError)
+        {
+            _name = name;
+            _flagError = flagError;
+        }
+
+        /// <summary>The probe of <paramref name="arguments"/>; null without the flag.</summary>
+        public static QaToastProbe? Read(IReadOnlyList<string> arguments)
+        {
+            if (!arguments.Contains(Flag, StringComparer.Ordinal))
+                return null;
+            string? name = new LaunchFlags(arguments).String(Flag);
+            bool valid = name is { Length: > 0 and <= 64 } && name[0] != '-'
+                && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');
+            return valid
+                ? new QaToastProbe(name, null)
+                : new QaToastProbe(null, $"the name must be 1-64 letters, digits, _ or - (not first), not '{name}'");
+        }
+
+        /// <summary>Runs the probe once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "toasts.json");
+            _stateDirMode = paths.IsStateDirMode;
+            _manager = windows;
+            _result.Name = _name ?? string.Empty;
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3),
+                TaskScheduler.Default);
+            Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1);
+            _ = RunAsync(windows, ready);
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready)
+        {
+            if (_flagError is not null)
+            {
+                await Task.Run(() => Finish(_flagError, 2));
+                return;
+            }
+
+            if (!_stateDirMode)
+            {
+                await Task.Run(() => Finish(
+                    $"{StatePaths.StateDirFlag} <dir> is required: the probe changes the ToastLevel preference and "
+                    + "must not run on the real state folder", 2));
+                return;
+            }
+
+            string? failure = null;
+            try
+            {
+                // Resumes on the UI thread (its SynchronizationContext), as every await below.
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                await ProbeAsync(windows);
+            }
+            catch (Exception error)
+            {
+                failure = $"{_step}: {error.GetType().Name}: {error.Message}";
+            }
+            finally
+            {
+                // Before QaQuit waits for the preference writes, so the stored level is what is saved.
+                await RestoreLevel();
+            }
+
+            if (failure is null && FailedChecks() is { Count: > 0 } failed)
+                failure = "checks failed: " + string.Join(", ", failed);
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1));
+        }
+
+        private async Task ProbeAsync(WindowManager windows)
+        {
+            (MainWindow window, RepoLayoutView layout) = await LayoutAsync(windows);
+            Guid tab = window.Tabs.SelectedTabId ?? throw new InvalidOperationException("no tab is selected");
+            RepoTabSession session = layout.QaSession;
+            ToastHost host = window.QaToasts;
+            _clock.Start();
+            session.WriteFailed += OnWriteFailed;
+            session.OperationSucceeded += OnSucceeded;
+            try
+            {
+                _step = "running";
+                for (int run = 1; run <= RunningRuns; run++)
+                {
+                    ProbeRunning running = await RunningAsync(window, session, $"QA toast running {run}");
+                    lock (_resultGate)
+                        _result.Running.Add(running);
+                }
+
+                _step = "level read";
+                _savedLevel = await Task.Run(() => windows.Preferences.Get<string>(PrefKey.ToastLevel));
+                foreach (string level in new[] { "all", "errors" })
+                {
+                    _step = "level " + level;
+                    host.DismissOwned(layout);
+                    ProbeLevel probed = await LevelAsync(windows, window, layout, host, level);
+                    lock (_resultGate)
+                        _result.Levels.Add(probed);
+                }
+            }
+            finally
+            {
+                session.WriteFailed -= OnWriteFailed;
+                session.OperationSucceeded -= OnSucceeded;
+            }
+
+            _step = "close";
+            ProbeClose close = await CloseAsync(windows, window, layout, host, tab);
+            lock (_resultGate)
+                _result.Close = close;
+        }
+
+        /// <summary>The front window and its shown repo layout once its log is complete; throws when it failed or never
+        /// came.</summary>
+        internal static async Task<(MainWindow Window, RepoLayoutView Layout)> LayoutAsync(WindowManager windows)
+        {
+            var clock = Stopwatch.StartNew();
+            while (clock.Elapsed < LoadLimit)
+            {
+                if (windows.Windows.Count > 0 && windows.Windows[0] is { } window
+                    && window.QaContentHost.QaShownLayout(window.Tabs) is { } layout)
+                {
+                    if (layout.QaLoadFailed)
+                        throw new InvalidOperationException("the repo tab's graph load failed");
+                    if (layout.QaGraph.Data?.Snapshot.IsComplete == true)
+                        return (window, layout);
+                }
+
+                await Task.Delay(Poll);
+            }
+
+            throw new TimeoutException($"no repo tab with a complete log was shown within {LoadLimit.TotalSeconds} s");
+        }
+
+        /// <summary>One click → running status timing: the operation started as a click starts it, the footer read in
+        /// that turn, then frame by frame until it ended and the footer hid.</summary>
+        private static async Task<ProbeRunning> RunningAsync(MainWindow window, RepoTabSession session, string title)
+        {
+            var result = new ProbeRunning
+            {
+                Operation = title,
+                SpinnerDelayMs = Theme.PaletteResources.TimeSpan("SpinnerDelay").TotalMilliseconds,
+            };
+            await QaTabProbes.FramesAsync(2);
+            var clock = new Stopwatch();
+            TimeSpan? previous = null;
+            int frames = 0;
+
+            void OnRendering(object? sender, object e)
+            {
+                if (e is not RenderingEventArgs args || args.RenderingTime == previous)
+                    return;
+                previous = args.RenderingTime;
+                frames++;
+                (string? shown, bool spinner) = window.QaRunningStatus;
+                if (result.TitleFrame is null && shown is not null && shown.StartsWith(title, StringComparison.Ordinal))
+                {
+                    result.TitleFrame = frames;
+                    result.TitleMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                }
+                if (result.SpinnerMs is null && spinner)
+                {
+                    result.SpinnerMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                    result.SpinnerFrame = frames;
+                }
+            }
+
+            CompositionTarget.Rendering += OnRendering;
+            try
+            {
+                clock.Start();
+                Task<bool> run = session.RunAsync(
+                    new RepoOperation(title), (_, ct) => Task.Delay(RunningHold, ct));
+                // The click's turn: nothing was drawn since the call.
+                (string? atClick, bool spinnerAtClick) = window.QaRunningStatus;
+                result.TitleAtClick = atClick is not null && atClick.StartsWith(title, StringComparison.Ordinal);
+                result.SpinnerAtClick = spinnerAtClick;
+                result.Done = await run;
+                result.EndMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                await QaTabProbes.FramesAsync(2);
+            }
+            finally
+            {
+                CompositionTarget.Rendering -= OnRendering;
+            }
+
+            result.HiddenAfter = window.QaRunningStatus.Title is null;
+            return result;
+        }
+
+        /// <summary>One level: its success, failure and warning through the session, timed until they close, then the
+        /// action card kept past <see cref="ActionWait"/>.</summary>
+        private async Task<ProbeLevel> LevelAsync(
+            WindowManager windows, MainWindow window, RepoLayoutView layout, ToastHost host, string level)
+        {
+            var result = new ProbeLevel { Level = level };
+            await windows.SetPreference(PrefKey.ToastLevel, level);
+            var wait = Stopwatch.StartNew();
+            bool errorsOnly = level == "errors";
+            while (ToastHost.QaErrorsOnly != errorsOnly && wait.Elapsed < LevelLimit)
+                await Task.Delay(Poll);
+            result.LevelApplied = ToastHost.QaErrorsOnly == errorsOnly;
+            if (!result.LevelApplied)
+                throw new TimeoutException($"the toasts did not follow the level {level} within {LevelLimit.TotalSeconds} s");
+
+            RepoTabSession session = layout.QaSession;
+            ProbeToast success = Expect("success", $"QA toast success ({level})");
+            await session.RunAsync(new RepoOperation(success.Operation) { ShowsSuccess = true }, (_, _) => Task.CompletedTask);
+            Look(host, layout, success);
+            ProbeToast failure = Expect("failure", $"QA toast failure ({level})");
+            await session.RunAsync(
+                new RepoOperation(failure.Operation), (_, _) => throw GitError.Auth(128, SeededStderr));
+            Look(host, layout, failure);
+            ProbeToast warning = Expect("warning", $"QA toast warning ({level})");
+            await session.RunAsync(
+                new RepoOperation(warning.Operation), (_, _) => Task.FromResult(true),
+                _ => "QA toast warning detail");
+            Look(host, layout, warning);
+            ProbeToast[] timed = [success, failure, warning];
+            result.Toasts.AddRange(timed);
+            foreach (ProbeToast toast in timed)
+                _awaiting.Remove(toast.Operation);
+
+            // The cards close on their own: each timed from its event to the poll that no longer finds it.
+            wait.Restart();
+            while (wait.Elapsed < DismissLimit && timed.Any(toast => toast.Shown && toast.DurationMs is null))
+            {
+                await Task.Delay(Poll);
+                result.Held |= host.QaHeld;
+                foreach (ProbeToast toast in timed.Where(toast => toast.Shown && toast.DurationMs is null))
+                {
+                    if (!host.QaFind(toast.Kind, toast.Title, toast.Detail, toast.Message, layout).Shown)
+                        toast.DurationMs = Math.Round(Now() - toast.EventMs, 1);
+                }
+            }
+
+            foreach (ProbeToast toast in timed.Where(toast => toast.Shown))
+                toast.AutoDismiss = toast.DurationMs is not null;
+
+            // Raised alone: with the three above it would push the oldest out (at most 3 cards).
+            var action = new ProbeToast
+            {
+                Role = "action",
+                Operation = $"QA toast action ({level})",
+                Kind = ToastKind.Success,
+                Raised = true,
+            };
+            action.Title = action.Operation;
+            action.EventMs = Now();
+            window.ShowToast(ToastKind.Success, action.Title, null, null, new ToastAction("QA", () => false), layout);
+            Look(host, layout, action);
+            result.Toasts.Add(action);
+            wait.Restart();
+            while (wait.Elapsed < ActionWait && host.QaFind(action.Kind, action.Title, null, null, layout).Shown)
+            {
+                await Task.Delay(Poll);
+                result.Held |= host.QaHeld;
+            }
+
+            action.StillShown = host.QaFind(action.Kind, action.Title, null, null, layout).Shown;
+            action.ShownForMs = Math.Round(Now() - action.EventMs, 1);
+            action.AutoDismiss = !action.StillShown;
+            return result;
+        }
+
+        /// <summary>A toast about to be raised through the session: its event fills in its kind and texts.</summary>
+        private ProbeToast Expect(string role, string operation)
+        {
+            var toast = new ProbeToast { Role = role, Operation = operation };
+            _awaiting[operation] = toast;
+            return toast;
+        }
+
+        /// <summary>The session's failure or warning (after the layout's handler made its card): its kind and texts.</summary>
+        private void OnWriteFailed(WriteProblem problem)
+        {
+            string operation = problem.Kind == ToastKind.Failure && problem.Title.EndsWith(" failed", StringComparison.Ordinal)
+                ? problem.Title[..^" failed".Length]
+                : problem.Title;
+            if (!_awaiting.TryGetValue(operation, out ProbeToast? toast))
+                return;
+            toast.Raised = true;
+            toast.EventMs = Now();
+            toast.Kind = problem.Kind;
+            toast.Title = problem.Title;
+            toast.Detail = problem.Detail;
+            toast.Message = problem.Message;
+        }
+
+        /// <summary>The session's success (after the layout's handler).</summary>
+        private void OnSucceeded(string title, string? detail)
+        {
+            if (!_awaiting.TryGetValue(title, out ProbeToast? toast))
+                return;
+            toast.Raised = true;
+            toast.EventMs = Now();
+            toast.Kind = ToastKind.Success;
+            toast.Title = title;
+        }
+
+        /// <summary>What the card of <paramref name="toast"/> shows now, if it is up; its Copy text checked here and
+        /// never kept.</summary>
+        private static void Look(ToastHost host, RepoLayoutView layout, ProbeToast toast)
+        {
+            toast.HasDetail = !string.IsNullOrWhiteSpace(toast.Detail);
+            if (!toast.Raised)
+                return;
+            (bool shown, ToastKind? look, bool hasAction, string? copy) =
+                host.QaFind(toast.Kind, toast.Title, toast.Detail, toast.Message, layout);
+            toast.Shown = shown;
+            if (!shown)
+                return;
+            toast.Look = look?.ToString();
+            toast.HasAction = hasAction;
+            toast.HasCopy = copy is not null;
+            if (copy is null)
+                return;
+            toast.CopyHasTitle = copy.StartsWith(DisplayText.Sanitize(toast.Title), StringComparison.Ordinal);
+            toast.CopyHasHost = copy.Contains(SeededHost, StringComparison.Ordinal);
+            toast.CopyHasUserinfo = copy.Contains(SeededPassword, StringComparison.Ordinal)
+                || !string.Equals(DisplayText.RedactUrlCredentials(copy), copy, StringComparison.Ordinal);
+        }
+
+        /// <summary>The repo tab closed as its close button closes it, a Welcome tab opened first so the window stays;
+        /// then its layout's cards until none is left (at most <see cref="CloseLimit"/>).</summary>
+        private static async Task<ProbeClose> CloseAsync(
+            WindowManager windows, MainWindow window, RepoLayoutView layout, ToastHost host, Guid tab)
+        {
+            var result = new ProbeClose { OwnedBefore = host.QaOwned(layout) };
+            window.Apply(model => model.OpenTab(null));
+            var clock = Stopwatch.StartNew();
+            await windows.CloseTabsAsync(window, [tab], model => model.CloseTab(tab));
+            while (clock.Elapsed < CloseLimit && (!layout.QaClosed || host.QaOwned(layout) > 0))
+                await Task.Delay(Poll);
+            result.CloseMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            result.OwnedAfter = host.QaOwned(layout);
+            result.LayoutClosed = layout.QaClosed;
+            result.TabGone = window.Tabs.Tabs.All(other => other.Id != tab);
+            return result;
+        }
+
+        private double Now() => _clock.Elapsed.TotalMilliseconds;
+
+        /// <summary>The checks of <c>qa-data.sh check-toasts</c> in short, for the exit code; the grader is the
+        /// verdict.</summary>
+        private List<string> FailedChecks()
+        {
+            var failed = new List<string>();
+            if (_result.Running.Count != RunningRuns || _result.Running.Any(run =>
+                    !run.Done || !run.TitleAtClick || run.SpinnerAtClick || run.TitleFrame != 1
+                    || run.SpinnerMs is not { } spinner || spinner < run.SpinnerDelayMs || !run.HiddenAfter))
+            {
+                failed.Add("running");
+            }
+
+            if (_result.Levels.Count != 2)
+                failed.Add("levels");
+            foreach (ProbeLevel level in _result.Levels)
+            {
+                bool errors = level.Level == "errors";
+                foreach (ProbeToast toast in level.Toasts)
+                {
+                    bool hidden = errors && toast.Role == "success";
+                    bool ok = toast.Raised && toast.Shown != hidden && (hidden || toast.Look == toast.Kind.ToString())
+                        && toast.Role switch
+                        {
+                            "success" => hidden || toast.DurationMs is >= 2700 and <= 4500,
+                            "failure" => toast.HasDetail && toast.HasCopy && toast.CopyHasHost == true
+                                && toast.CopyHasUserinfo == false && toast.DurationMs is >= 5700 and <= 7500,
+                            "warning" => toast.HasDetail && toast.DurationMs is >= 5700 and <= 7500,
+                            _ => toast.HasAction && toast.StillShown == true,
+                        };
+                    if (!ok)
+                        failed.Add($"{level.Level}.{toast.Role}");
+                }
+            }
+
+            if (_result.Close is not { OwnedBefore: > 0, OwnedAfter: 0, LayoutClosed: true })
+                failed.Add("close");
+            return failed;
+        }
+
+        /// <summary>Puts back the ToastLevel read before the levels step, once (nothing before that read): queued after
+        /// every preference write, so the probe's own level never outlives it. A later call gets the same write, so
+        /// <see cref="Finish"/> also waits for a restore still queued. The task never faults.</summary>
+        private Task RestoreLevel()
+        {
+            lock (_restoreGate)
+            {
+                if (_restore is null && _savedLevel is { } saved && _manager is { } manager)
+                    _restore = manager.SetPreference(PrefKey.ToastLevel, saved);
+                return _restore ?? Task.CompletedTask;
+            }
+        }
+
+        /// <summary>Puts the stored ToastLevel back when the run did not (the watchdog, an unhandled exception), writes
+        /// toasts.json (with <paramref name="error"/>, sanitized; a snapshot taken under <see cref="_resultGate"/>), then
+        /// exits with <paramref name="code"/>; once. Any thread.</summary>
+        private void Finish(string? error, int code)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            try
+            {
+                if (!RestoreLevel().Wait(RestoreLimit))
+                    Trace.WriteLine("Histq: the toast probe's ToastLevel restore still running at exit");
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: the toast probe's ToastLevel not restored: {failure.GetType().Name}");
+            }
+
+            try
+            {
+                string text;
+                lock (_resultGate)
+                {
+                    _result.Error = error is null
+                        ? null
+                        : DisplayText.Sanitize(DisplayText.RedactUrlCredentials(error), 500)
+                            .Replace(SeededPassword, "REMOVED", StringComparison.Ordinal);
+                    _result.Ok = error is null;
+                    text = JsonSerializer.Serialize(_result, QaFlags.JsonOptions);
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                File.WriteAllText(_file, text);
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.GetType().Name}");
+            }
+
+            Environment.Exit(code);
+        }
+
+        /// <summary>toasts.json: kinds, titles, booleans, counts and timings; never a message or a Copy text.</summary>
+        private sealed class ToastsResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public string Name { get; set; } = string.Empty;
+            public List<ProbeRunning> Running { get; set; } = [];
+            public List<ProbeLevel> Levels { get; set; } = [];
+            public ProbeClose? Close { get; set; }
+        }
+
+        private sealed class ProbeRunning
+        {
+            public string Operation { get; set; } = string.Empty;
+            public bool Done { get; set; }
+            public bool TitleAtClick { get; set; }
+            public bool SpinnerAtClick { get; set; }
+            public int? TitleFrame { get; set; }
+            public double? TitleMs { get; set; }
+            public double? SpinnerMs { get; set; }
+            public int? SpinnerFrame { get; set; }
+            public double SpinnerDelayMs { get; set; }
+            public double? EndMs { get; set; }
+            public bool HiddenAfter { get; set; }
+        }
+
+        private sealed class ProbeLevel
+        {
+            public string Level { get; set; } = string.Empty;
+            public bool LevelApplied { get; set; }
+            public bool Held { get; set; }
+            public List<ProbeToast> Toasts { get; set; } = [];
+        }
+
+        private sealed class ProbeToast
+        {
+            public string Role { get; set; } = string.Empty;
+            public string Operation { get; set; } = string.Empty;
+
+            [JsonConverter(typeof(JsonStringEnumConverter<ToastKind>))]
+            public ToastKind Kind { get; set; }
+
+            public string Title { get; set; } = string.Empty;
+            public bool Raised { get; set; }
+            public bool Shown { get; set; }
+            public string? Look { get; set; }
+            public bool HasDetail { get; set; }
+            public bool HasAction { get; set; }
+            public bool HasCopy { get; set; }
+            public bool? CopyHasTitle { get; set; }
+            public bool? CopyHasHost { get; set; }
+            public bool? CopyHasUserinfo { get; set; }
+            public bool? AutoDismiss { get; set; }
+            public double? DurationMs { get; set; }
+            public bool? StillShown { get; set; }
+            public double? ShownForMs { get; set; }
+
+            /// <summary>The probe's clock at the toast's event. Not written.</summary>
+            [JsonIgnore]
+            public double EventMs { get; set; }
+
+            /// <summary>The event's detail and message, to find the card. Never written.</summary>
+            [JsonIgnore]
+            public string? Detail { get; set; }
+
+            [JsonIgnore]
+            public string? Message { get; set; }
+        }
+
+        private sealed class ProbeClose
+        {
+            public int OwnedBefore { get; set; }
+            public int OwnedAfter { get; set; }
+            public bool LayoutClosed { get; set; }
+            public bool TabGone { get; set; }
+            public double CloseMs { get; set; }
+        }
+    }
+
+    /// <summary>
+    /// <c>-HistqSyncProbe &lt;name&gt;</c> (QA builds only; with a repo tab, e.g. <c>-HistqOpen &lt;fresh fx-ops
+    /// copy&gt;</c>; run it alone): the phase-6 Pull and Push flows of the installed app, on the front window's selected
+    /// repo tab once its log is complete, each run through the session's own call and, where the footer's timing is
+    /// measured, through the Sync capsule button's click (its <c>ButtonAutomationPeer</c> invoke runs the same Click
+    /// handler a press runs), written to <c>&lt;stateDir&gt;\Probes\sync.json</c>, then the process quits as File › Exit
+    /// saves and exits (0 when every check passes, 1 otherwise or when a step threw, 2 for a bad name or no QA state
+    /// folder, 3 when not done in 5 minutes). <c>-HistqStateDir &lt;dir&gt;</c> (or <c>HISTQ_DATA_ROOT</c>) is required:
+    /// the pull step changes the PullMode preference (put back before the exit, also after a failed step, the watchdog
+    /// or an unhandled exception, as far as the exit lets it).
+    /// <para>Preconditions (checked first, <c>preconditions</c>; any miss fails the run before a write): HEAD on a
+    /// branch whose upstream is <c>origin/&lt;same name&gt;</c>, the branch at its remote-tracking commit, a clean tree
+    /// (no staged, unstaged or conflicted entry: a dirty one takes the auto-stash path), <c>origin</c>'s URL a local
+    /// bare repository (a path or a <c>file://</c> URL, e.g. <c>C:\HistqQA\remote.git</c>; the probe moves its branch
+    /// itself), that bare repository's branch ahead of the local one (the fixture's "one extra commit"), and auto-fetch
+    /// off (AutoFetchMinutes not an offered interval, e.g. <c>preferences.json</c> <c>{"autoFetchMinutes":0}</c>: a
+    /// fetch between the remote's move and the rejected push would turn its hint into the offer).</para>
+    /// Steps, in order (every commit is a <c>commit-tree</c> of its parent's tree, so the tree stays clean; the identity
+    /// is the repo's <c>user.name</c> / <c>user.email</c>, else "Histq QA" / <c>qa@histq.invalid</c>):
+    /// <list type="number">
+    /// <item><c>pull</c>: PullMode set to <c>fastForwardOnly</c> (read back), then the Pull button clicked (the preferred
+    /// mode): HEAD moves to the remote's commit, the remote-tracking ref too.</item>
+    /// <item><c>push</c>: a new local commit on the branch (<c>update-ref</c>), once the tab shows it 1 ahead, the Push
+    /// button clicked: the remote's branch moves to it.</item>
+    /// <item><c>push-rejected</c>: the bare repository's branch moved on by a commit of its own (<c>commit-tree</c> and
+    /// <c>update-ref</c> run in the bare repository, so the fixture's remote-tracking ref stays stale) and a different
+    /// local commit made: the Push button clicked, git refuses it as not a fast-forward and, the branch not behind its
+    /// stale remote-tracking ref, no offer is asked: the failure toast with the push hint; the remote unchanged.</item>
+    /// <item><c>fetch</c>: Fetch All (the session call the Fetch button makes), until the tab shows the branch 1 ahead
+    /// and 1 behind.</item>
+    /// <item><c>push-lease</c>: the Push button clicked again, the sync prompt answered Force Push when it is the Force
+    /// Push offer (its secondary button "Pull"): the push with a lease on the fetched commit replaces the remote's
+    /// commit.</item>
+    /// <item><c>push-new-branch</c>: a new local branch <c>histq-sync-&lt;name&gt;-&lt;hex&gt;</c> (no upstream, unique
+    /// per run) pushed as the branch menu's Push does (<see cref="RepoTabSession.PushAsync"/>), the first-push dialog
+    /// answered (the request's default remote, the same name, upstream on): the remote gets the branch, its upstream is
+    /// set. The branch stays, locally and on the remote.</item>
+    /// </list>
+    /// The prompts (<see cref="RepoTabSession.AskSync"/>, <see cref="RepoTabSession.AskPushNewBranch"/>) are answered by
+    /// the probe instead of their dialogs, at once (a completed task), and recorded; any other prompt is answered "no
+    /// answer" (null, as Esc). The session's own delegates are put back afterwards. Each step records <c>before</c> and
+    /// <c>after</c> (<c>head</c>, <c>branch</c>, <c>tracking</c>, <c>remote</c> from <c>ls-remote</c>, <c>upstream</c>),
+    /// the commits the probe <c>made</c>, its <c>toasts</c> (kind, title, detail: the success outcome or the failure's
+    /// hint, git's message), the <c>errorKinds</c> each failed operation threw (also a rejection turned into an offer),
+    /// the <c>prompts</c> asked and their answers, the first-push request, and <c>timing</c>: <c>titleAtClick</c> (the
+    /// footer's running status read in the click's own turn shows the operation), <c>runningChangedFrames</c> and
+    /// <c>runningChangedMs</c> (frames drawn and time from the click to the session's first RunningChanged for it: 0
+    /// frames when the click's handler ran in its turn), <c>titleFrame</c> and <c>titleMs</c> (the first frame showing
+    /// it), <c>spinnerMs</c>; then <c>failed</c>, the checks the step missed. Every text recorded is sanitized with URL
+    /// credentials removed.
+    /// </summary>
+    internal sealed class QaSyncProbe
+    {
+        private const string Flag = "-HistqSyncProbe";
+        private const string Remote = "origin";
+        private const string PullModeValue = "fastForwardOnly";
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(5);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan StepLimit = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan ShownLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan GitLimit = TimeSpan.FromSeconds(60);
+        private static readonly TimeSpan RestoreLimit = TimeSpan.FromSeconds(3);
+        private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(50);
+
+        private readonly string? _name;
+        private readonly string? _flagError;
+        private readonly SyncResult _result = new();
+        private string _file = string.Empty;
+        private string _step = "load";
+        private int _finished;
+        private bool _stateDirMode;
+        private WindowManager? _manager;
+
+        /// <summary>What <see cref="_result"/> is changed (UI thread) and serialized (<see cref="Finish"/>, any thread)
+        /// under.</summary>
+        private readonly object _resultGate = new();
+
+        /// <summary>The PullMode stored before the pull step; null until read.</summary>
+        private volatile string? _savedPullMode;
+
+        private Task? _restore;
+        private readonly object _restoreGate = new();
+
+        /// <summary>The step running: the events, prompts and errors go to it. UI thread.</summary>
+        private SyncStep? _current;
+
+        /// <summary>The titles that end <see cref="_current"/>'s wait (a toast whose title starts with one); null: the
+        /// step ends with its own call's task. UI thread.</summary>
+        private string[]? _endsOn;
+
+        private TaskCompletionSource? _ended;
+
+        /// <summary>The answer of a sync prompt in the step running. UI thread.</summary>
+        private Func<SyncPrompt, ConfirmChoice?> _answer = _ => null;
+
+        private QaSyncProbe(string? name, string? flagError)
+        {
+            _name = name;
+            _flagError = flagError;
+        }
+
+        /// <summary>The probe of <paramref name="arguments"/>; null without the flag.</summary>
+        public static QaSyncProbe? Read(IReadOnlyList<string> arguments)
+        {
+            if (!arguments.Contains(Flag, StringComparer.Ordinal))
+                return null;
+            string? name = new LaunchFlags(arguments).String(Flag);
+            bool valid = name is { Length: > 0 and <= 64 } && name[0] != '-'
+                && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');
+            return valid
+                ? new QaSyncProbe(name, null)
+                : new QaSyncProbe(null, $"the name must be 1-64 letters, digits, _ or - (not first), not '{name}'");
+        }
+
+        /// <summary>Runs the probe once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "sync.json");
+            _stateDirMode = paths.IsStateDirMode;
+            _manager = windows;
+            _result.Name = _name ?? string.Empty;
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3),
+                TaskScheduler.Default);
+            Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1);
+            _ = RunAsync(windows, ready);
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready)
+        {
+            if (_flagError is not null)
+            {
+                await Task.Run(() => Finish(_flagError, 2));
+                return;
+            }
+
+            if (!_stateDirMode)
+            {
+                await Task.Run(() => Finish(
+                    $"{StatePaths.StateDirFlag} <dir> is required: the probe changes the PullMode preference and must "
+                    + "not run on the real state folder", 2));
+                return;
+            }
+
+            string? failure = null;
+            try
+            {
+                // Resumes on the UI thread (its SynchronizationContext), as every await below.
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                await ProbeAsync(windows);
+            }
+            catch (Exception error)
+            {
+                failure = $"{_step}: {error.GetType().Name}: {error.Message}";
+                lock (_resultGate)
+                    _result.FailedStep = _step;
+            }
+            finally
+            {
+                // Before QaQuit waits for the preference writes, so the stored mode is what is saved.
+                await RestorePullMode();
+            }
+
+            if (failure is null && FailedChecks() is { Count: > 0 } failed)
+                failure = "checks failed: " + string.Join(", ", failed);
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1));
+        }
+
+        private async Task ProbeAsync(WindowManager windows)
+        {
+            (MainWindow window, RepoLayoutView layout) = await QaToastProbe.LayoutAsync(windows);
+            RepoTabSession session = layout.QaSession;
+            if (!ReferenceEquals(window.SelectedSession, session))
+                throw new InvalidOperationException("the command bar does not follow the shown repo tab's session");
+            if (session.QaGit is not ({ } runner, { } environment))
+                throw new InvalidOperationException("the session has no git runner");
+            var git = new SyncGit(runner, environment, session.WorktreeRoot);
+            Shell.CommandBar bar = window.QaCommandBar;
+
+            _step = "profile";
+            if (await Task.WhenAny(session.ProfileResolved, Task.Delay(StepLimit)) != session.ProfileResolved)
+                throw new TimeoutException($"the tab's profile was not bound within {StepLimit.TotalMinutes} minutes");
+            await QaRepoProbes.OpIdleAsync(session, "the start");
+
+            Func<SyncPrompt, Task<ConfirmChoice?>>? askSync = session.AskSync;
+            Func<PushNewBranchRequest, Task<PushNewBranchAnswer?>>? askPushNewBranch = session.AskPushNewBranch;
+            session.AskSync = AskSync;
+            session.AskPushNewBranch = AskPushNewBranch;
+            session.WriteFailed += OnWriteFailed;
+            session.OperationSucceeded += OnSucceeded;
+            session.QaOperationFailed += OnOperationFailed;
+            try
+            {
+                await StepsAsync(windows, window, session, git, bar);
+            }
+            finally
+            {
+                session.AskSync = askSync;
+                session.AskPushNewBranch = askPushNewBranch;
+                session.WriteFailed -= OnWriteFailed;
+                session.OperationSucceeded -= OnSucceeded;
+                session.QaOperationFailed -= OnOperationFailed;
+            }
+        }
+
+        private async Task StepsAsync(
+            WindowManager windows, MainWindow window, RepoTabSession session, SyncGit git, Shell.CommandBar bar)
+        {
+            _step = "preconditions";
+            (string branch, string bare, (string Name, string Email) identity) =
+                await PreconditionsAsync(windows, session, git);
+            string name = _name!;
+            string upstream = $"{Remote}/{branch}";
+
+            // 1. Pull (fast-forward only) through the Pull button: the preferred mode.
+            _step = "pull";
+            _savedPullMode = await Task.Run(() => windows.Preferences.Get<string>(PrefKey.PullMode));
+            await windows.SetPreference(PrefKey.PullMode, PullModeValue);
+            bool modeSet = string.Equals(
+                await Task.Run(() => windows.Preferences.Get<string>(PrefKey.PullMode)), PullModeValue,
+                StringComparison.Ordinal);
+            SyncStep pull = NewStep("pull", "Pull button (PullMode fastForwardOnly)", branch);
+            pull.PullModeSet = modeSet;
+            if (!modeSet)
+                throw new InvalidOperationException("the PullMode preference did not read back as " + PullModeValue);
+            await StepAsync(pull, window, session, git, "Pull", ["Pull"], await ClickWhenEnabledAsync(bar.QaPullButton, pull));
+            await RestorePullMode();
+
+            // 2. A new local commit, pushed through the Push button.
+            _step = "push";
+            string pulled = pull.After?.Head ?? throw new InvalidOperationException("no HEAD after the pull");
+            string pushed = await git.CommitAsync(identity, pulled, $"histq sync probe {name}: push");
+            await git.UpdateRefAsync("refs/heads/" + branch, pushed, pulled);
+            await WaitShownAsync(session, refs => Local(refs, branch) is { Ahead: 1, Behind: 0 } local
+                && local.Commit == pushed, "the new commit 1 ahead");
+            SyncStep push = NewStep("push", "Push button", branch);
+            push.Made = [pushed];
+            await StepAsync(push, window, session, git, PushTitle(session, branch), ["Push ", "Force push "],
+                await ClickWhenEnabledAsync(bar.QaPushButton, push));
+
+            // 3. The remote moved on, a different local commit: rejected, the hint (the remote-tracking ref is stale).
+            _step = "push-rejected";
+            string remoteMoved = await git.BareCommitAsync(bare, identity, pushed, $"histq sync probe {name}: remote");
+            await git.BareUpdateRefAsync(bare, "refs/heads/" + branch, remoteMoved, pushed);
+            string diverged = await git.CommitAsync(identity, pushed, $"histq sync probe {name}: local");
+            await git.UpdateRefAsync("refs/heads/" + branch, diverged, pushed);
+            await WaitShownAsync(session, refs => Local(refs, branch) is { Ahead: 1, Behind: 0 } local
+                && local.Commit == diverged && Tracking(refs, upstream)?.Commit == pushed, "the diverged commit 1 ahead");
+            SyncStep rejected = NewStep("push-rejected", "Push button", branch);
+            rejected.Made = [remoteMoved, diverged];
+            _answer = _ => null;
+            await StepAsync(rejected, window, session, git, PushTitle(session, branch), ["Push ", "Force push "],
+                await ClickWhenEnabledAsync(bar.QaPushButton, rejected));
+
+            // 4. Fetch All: the branch now 1 ahead and 1 behind its remote-tracking ref.
+            _step = "fetch";
+            SyncStep fetch = NewStep("fetch", "FetchAllAsync (the Fetch button's call)", branch);
+            await StepAsync(fetch, window, session, git, "Fetch", null, () => session.FetchAllAsync());
+            await WaitShownAsync(session, refs => Local(refs, branch) is { Ahead: 1, Behind: 1 }
+                && Tracking(refs, upstream)?.Commit == remoteMoved, "the branch 1 ahead and 1 behind");
+            fetch.Shown = true;
+
+            // 5. Push again: the Force Push offer accepted, the lease push replaces the remote's commit.
+            _step = "push-lease";
+            SyncStep lease = NewStep("push-lease", "Push button, Force Push offer answered Force Push", branch);
+            _answer = prompt => prompt.Secondary == "Pull"
+                && prompt.Title.ToString().StartsWith("Force push ", StringComparison.Ordinal)
+                    ? ConfirmChoice.Primary
+                    : null;
+            await StepAsync(lease, window, session, git, PushTitle(session, branch), ["Force push ", "Push "],
+                await ClickWhenEnabledAsync(bar.QaPushButton, lease));
+            _answer = _ => null;
+
+            // 6. A new branch's first push, as the branch menu's Push: the first-push dialog answered.
+            _step = "push-new-branch";
+            string probeBranch = $"histq-sync-{name}-{Convert.ToHexString(RandomNumberGenerator.GetBytes(3)).ToLowerInvariant()}";
+            lock (_resultGate)
+                _result.ProbeBranch = probeBranch;
+            if (await git.LsRemoteAsync(probeBranch) is not null)
+                throw new InvalidOperationException("the remote already has the probe's branch");
+            await git.TextAsync("branch", "--no-track", probeBranch, diverged);
+            await WaitShownAsync(session, refs => Local(refs, probeBranch) is { Upstream: null }, "the new branch");
+            SyncStep first = NewStep("push-new-branch", "PushAsync (the branch menu's Push), first-push dialog answered",
+                probeBranch);
+            await StepAsync(first, window, session, git, $"Push {probeBranch} to {Remote}/{probeBranch}",
+                ["Push "], () => session.PushAsync(probeBranch));
+        }
+
+        /// <summary>Checks what the run needs before any write (<c>preconditions</c>); throws on the first miss after
+        /// recording all. The branch, the bare repository's folder and the commit identity.</summary>
+        private async Task<(string Branch, string Bare, (string Name, string Email) Identity)> PreconditionsAsync(
+            WindowManager windows, RepoTabSession session, SyncGit git)
+        {
+            var pre = new SyncPreconditions();
+            lock (_resultGate)
+                _result.Preconditions = pre;
+            string? branch = (session.ShownRefs?.Head as Head.Branch)?.Name;
+            pre.Branch = branch is null ? null : Shown(branch);
+            if (branch is null)
+                throw new InvalidOperationException("HEAD is not on a branch");
+            lock (_resultGate)
+                _result.Branch = Shown(branch);
+            string? upstream = await git.UpstreamAsync(branch);
+            pre.Upstream = upstream is null ? null : Shown(upstream);
+            pre.UpstreamIsOrigin = upstream == $"refs/remotes/{Remote}/{branch}";
+            pre.DefaultRemote = session.DefaultRemote is { } remote ? Shown(remote) : null;
+
+            string url = (await git.TextAsync("remote", "get-url", Remote)).Trim();
+            pre.OriginUrl = Shown(url);
+            string? bare = LocalFolder(url, git.Root);
+            pre.OriginLocal = bare is not null;
+            pre.OriginBare = bare is not null
+                && string.Equals((await git.BareTextAsync(bare, "rev-parse", "--is-bare-repository")).Trim(), "true",
+                    StringComparison.Ordinal);
+
+            string? local = await git.RevAsync("refs/heads/" + branch);
+            string? tracking = await git.RevAsync($"refs/remotes/{Remote}/{branch}");
+            string? remoteTip = await git.LsRemoteAsync(branch);
+            pre.InSync = local is not null && local == tracking;
+            pre.RemoteAhead = bare is not null && local is not null && remoteTip is not null && remoteTip != local
+                && await git.BareIsAncestorAsync(bare, local, remoteTip);
+            WorkingStatus? status = session.ShownStatus;
+            pre.CleanTree = status is null
+                || (status.Staged.Count == 0 && status.Unstaged.Count == 0 && status.Conflicted.Count == 0);
+            // An auto-fetch between the remote's move and the rejected push would turn its hint into the offer.
+            int autoFetch = await Task.Run(() => windows.Preferences.Get<int>(PrefKey.AutoFetchMinutes));
+            pre.AutoFetchOff = !RepoTabSession.OfferedAutoFetchMinutes.Contains(autoFetch);
+
+            var missing = new List<string>();
+            if (!pre.UpstreamIsOrigin)
+                missing.Add($"the branch's upstream is not {Remote}/{branch}");
+            if (!pre.OriginLocal || !pre.OriginBare)
+                missing.Add($"{Remote}'s URL is not a local bare repository");
+            if (!pre.InSync)
+                missing.Add("the branch is not at its remote-tracking commit");
+            if (!pre.RemoteAhead)
+                missing.Add($"{Remote}'s branch is not ahead of the local one");
+            if (!pre.CleanTree)
+                missing.Add("the tree has staged, unstaged or conflicted changes");
+            if (pre.DefaultRemote != Remote)
+                missing.Add($"the tab's default remote is not {Remote}");
+            if (!pre.AutoFetchOff)
+                missing.Add("auto-fetch is on (seed preferences.json with autoFetchMinutes 0)");
+            pre.Ok = missing.Count == 0;
+            if (missing.Count > 0)
+                throw new InvalidOperationException(string.Join("; ", missing));
+
+            string userName = (await git.ConfigAsync("user.name")) ?? "Histq QA";
+            string userEmail = (await git.ConfigAsync("user.email")) ?? "qa@histq.invalid";
+            return (branch, bare!, (userName, userEmail));
+        }
+
+        private SyncStep NewStep(string id, string via, string branch)
+        {
+            var step = new SyncStep { Id = id, Via = via, Branch = Shown(branch) };
+            step.RawBranch = branch;
+            lock (_resultGate)
+                _result.Steps.Add(step);
+            return step;
+        }
+
+        /// <summary>The Push button's operation title for <paramref name="branch"/> (RunPushAsync's).</summary>
+        private static string PushTitle(RepoTabSession session, string branch) =>
+            session.PushTargetOf(branch) is { RemoteBranch: { } remoteBranch } target
+                ? $"Push {branch} to {target.Remote}/{remoteBranch}"
+                : $"Push {branch}";
+
+        /// <summary>A click on <paramref name="button"/> as a press makes it: its automation peer's invoke raises Click
+        /// (refused, with the reason, when the button is off).</summary>
+        private static Func<Task?> Click(Microsoft.UI.Xaml.Controls.Button button, SyncStep step) => () =>
+        {
+            step.Timing.EnabledAtClick = button.IsEnabled;
+            if (!button.IsEnabled)
+                throw new InvalidOperationException($"the {button.Name} is off");
+            new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(button).Invoke();
+            return null;
+        };
+
+        /// <summary><see cref="Click"/> once <paramref name="button"/> is on (at most <see cref="ShownLimit"/>: the bar
+        /// follows the session's data).</summary>
+        private static async Task<Func<Task?>> ClickWhenEnabledAsync(Microsoft.UI.Xaml.Controls.Button button, SyncStep step)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!button.IsEnabled && clock.Elapsed < ShownLimit)
+                await Task.Delay(Poll);
+            return Click(button, step);
+        }
+
+        /// <summary>
+        /// One step: the refs before, then <paramref name="act"/> (a click, or a session call whose task it returns) with
+        /// the footer watched from that turn (<see cref="ClickWatch"/>), then the wait for its end: the first toast whose
+        /// title starts with one of <paramref name="endsOn"/> (null: the call's task), the tab idle again, the refs
+        /// after. A step that does not end within <see cref="StepLimit"/> throws.
+        /// </summary>
+        private async Task StepAsync(
+            SyncStep step, MainWindow window, RepoTabSession session, SyncGit git, string expectedTitle,
+            string[]? endsOn, Func<Task?> act)
+        {
+            step.Timing.ExpectedTitle = Shown(expectedTitle);
+            step.Before = await RefsAsync(git, step.RawBranch);
+            await QaTabProbes.FramesAsync(2);
+            var clock = Stopwatch.StartNew();
+            _ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _endsOn = endsOn;
+            _current = step;
+            Task? call;
+            using (var watch = new ClickWatch(window, session, expectedTitle, step.Timing))
+            {
+                watch.Start();
+                call = act();
+                watch.AtClick();
+                Task end = endsOn is null ? call ?? Task.CompletedTask : _ended.Task;
+                if (await Task.WhenAny(end, Task.Delay(StepLimit)) != end)
+                    throw new TimeoutException($"{step.Id} did not end within {StepLimit.TotalMinutes} minutes");
+                if (call is Task<bool> returned)
+                {
+                    if (await Task.WhenAny(returned, Task.Delay(StepLimit)) != returned)
+                        throw new TimeoutException($"{step.Id}'s call did not return within {StepLimit.TotalMinutes} minutes");
+                    step.Returned = await returned;
+                }
+
+                step.Ended = true;
+                await QaRepoProbes.OpIdleAsync(session, step.Id);
+                await QaTabProbes.FramesAsync(2);
+            }
+
+            _current = null;
+            _endsOn = null;
+            step.Ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            step.After = await RefsAsync(git, step.RawBranch);
+        }
+
+        /// <summary>The probe's sync prompt: recorded, answered by <see cref="_answer"/> at once.</summary>
+        private Task<ConfirmChoice?> AskSync(SyncPrompt prompt)
+        {
+            ConfirmChoice? answer = _answer(prompt);
+            _current?.Prompts.Add(new SyncPromptRecord
+            {
+                Title = Shown(prompt.Title.ToString()),
+                Button = Shown(prompt.Button),
+                Secondary = prompt.Secondary is { } secondary ? Shown(secondary) : null,
+                Answer = answer?.ToString() ?? "none",
+            });
+            return Task.FromResult(answer);
+        }
+
+        /// <summary>The probe's first-push dialog: recorded, answered at once with the request's default remote, the
+        /// same name and upstream on (none without a default remote).</summary>
+        private Task<PushNewBranchAnswer?> AskPushNewBranch(PushNewBranchRequest request)
+        {
+            PushNewBranchAnswer? answer = request.DefaultRemote is { } remote
+                ? new PushNewBranchAnswer(remote, request.Branch, true)
+                : null;
+            if (_current is { } step)
+            {
+                step.PushNewBranch = new SyncPushNewBranch
+                {
+                    Branch = Shown(request.Branch),
+                    Remotes = [.. request.Remotes.Select(Shown)],
+                    DefaultRemote = request.DefaultRemote is { } shown ? Shown(shown) : null,
+                    AnswerRemote = answer is null ? null : Shown(answer.Remote),
+                    AnswerBranch = answer is null ? null : Shown(answer.RemoteBranch),
+                    AnswerSetUpstream = answer?.SetUpstream,
+                };
+            }
+
+            return Task.FromResult(answer);
+        }
+
+        private void OnWriteFailed(WriteProblem problem) => Toast(problem.Kind, problem.Title, problem.Detail, problem.Message);
+
+        private void OnSucceeded(string title, string? detail) => Toast(ToastKind.Success, title, detail, null);
+
+        /// <summary>A toast of the step running: recorded; the step's end when its title starts with one of
+        /// <see cref="_endsOn"/>.</summary>
+        private void Toast(ToastKind kind, string title, string? detail, string? message)
+        {
+            if (_current is not { } step)
+                return;
+            step.Toasts.Add(new SyncToast
+            {
+                Kind = kind.ToString(),
+                Title = Shown(title),
+                Detail = detail is null ? null : Shown(detail),
+                Message = message is null ? null : Shown(message),
+                Ms = step.Timing.Since(),
+            });
+            if (_endsOn is { } ends && ends.Any(prefix => title.StartsWith(prefix, StringComparison.Ordinal)))
+                _ended?.TrySetResult();
+        }
+
+        /// <summary>A failed operation's exception (<see cref="RepoTabSession.QaOperationFailed"/>), also one an offer
+        /// takes over: its kind.</summary>
+        private void OnOperationFailed(string operation, Exception error) =>
+            _current?.ErrorKinds.Add(new SyncError { Operation = Shown(operation), Kind = ErrorKind(error) });
+
+        private static string ErrorKind(Exception error) => error switch
+        {
+            GitError gitError => "GitError." + gitError.Kind,
+            GitOperationError operationError => "GitOperationError." + operationError.Kind,
+            NetworkTokenWithheld withheld => "NetworkTokenWithheld." + withheld.Reason.GetType().Name,
+            _ => error.GetType().Name,
+        };
+
+        /// <summary>Waits until the tab's refs as handed out satisfy <paramref name="shown"/>; throws after
+        /// <see cref="ShownLimit"/>.</summary>
+        private static async Task WaitShownAsync(RepoTabSession session, Func<Refs, bool> shown, string what)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!(session.ShownRefs is { } refs && shown(refs)))
+            {
+                if (clock.Elapsed > ShownLimit)
+                    throw new TimeoutException($"the tab did not show {what} within {ShownLimit.TotalSeconds} s");
+                await Task.Delay(Poll);
+            }
+        }
+
+        private static LocalBranch? Local(Refs refs, string branch) =>
+            refs.LocalBranches.FirstOrDefault(local => string.Equals(local.Name, branch, StringComparison.Ordinal));
+
+        private static RemoteBranch? Tracking(Refs refs, string name) =>
+            refs.RemoteBranches.FirstOrDefault(remote => string.Equals(remote.Name, name, StringComparison.Ordinal));
+
+        /// <summary>HEAD, the branch, its remote-tracking ref, the remote's branch (<c>ls-remote</c>) and the branch's
+        /// upstream.</summary>
+        private static async Task<SyncRefs> RefsAsync(SyncGit git, string branch) => new()
+        {
+            Head = await git.RevAsync("HEAD"),
+            Branch = await git.RevAsync("refs/heads/" + branch),
+            Tracking = await git.RevAsync($"refs/remotes/{Remote}/{branch}"),
+            Remote = await git.LsRemoteAsync(branch),
+            Upstream = await git.UpstreamAsync(branch) is { } upstream ? Shown(upstream) : null,
+        };
+
+        /// <summary>The folder of a local remote URL (a fully qualified path, a <c>file://</c> URL, or a path relative to
+        /// the worktree <paramref name="root"/> as git reads one) when it exists; null otherwise (any other URL).</summary>
+        private static string? LocalFolder(string url, string root)
+        {
+            string? path = url.StartsWith("file://", StringComparison.OrdinalIgnoreCase)
+                ? Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) ? uri.LocalPath : null
+                : Path.IsPathFullyQualified(url) ? url
+                : url.Length > 0 && !url.Contains(':', StringComparison.Ordinal) && !Path.IsPathRooted(url)
+                    ? Path.Combine(root, url)
+                    : null;
+            return path is not null && Directory.Exists(path) ? Path.GetFullPath(path) : null;
+        }
+
+        private static string Shown(string text) => DisplayText.Sanitize(DisplayText.RedactUrlCredentials(text), 500);
+
+        /// <summary>The checks, each step's misses in its <c>failed</c>; the names of the steps that missed any.</summary>
+        private List<string> FailedChecks()
+        {
+            lock (_resultGate)
+            {
+                var failed = new List<string>();
+                if (_result.Preconditions is not { Ok: true })
+                    failed.Add("preconditions");
+                string hint = RepoTabSession.PushFailureHint(GitError.NonFastForward(1, string.Empty)) ?? string.Empty;
+                SyncStep? pull = Find("pull");
+                SyncStep? push = Find("push");
+                SyncStep? rejected = Find("push-rejected");
+                SyncStep? fetch = Find("fetch");
+                SyncStep? lease = Find("push-lease");
+                SyncStep? first = Find("push-new-branch");
+                if (pull is null || push is null || rejected is null || fetch is null || lease is null || first is null)
+                    failed.Add("steps");
+
+                if (pull is not null)
+                {
+                    Check(pull, "pullModeSet", pull.PullModeSet == true);
+                    Check(pull, "success", pull.Toasts.Any(toast => toast is { Kind: "Success", Title: "Pull" }));
+                    Check(pull, "headMoved", pull.Before?.Remote is { } remote && pull.Before.Head != remote
+                        && pull.After?.Head == remote);
+                    Check(pull, "trackingMoved", pull.After?.Tracking is { } tracking && tracking == pull.Before?.Remote);
+                    CheckClickFrame(pull);
+                }
+
+                if (push is not null)
+                {
+                    string? made = push.Made?.FirstOrDefault();
+                    Check(push, "success", push.Toasts.Any(toast => toast.Kind == "Success")
+                        && push.Toasts.All(toast => toast.Kind == "Success"));
+                    Check(push, "remoteMoved", made is not null && push.Before?.Remote != made && push.After?.Remote == made);
+                    Check(push, "trackingMoved", made is not null && push.After?.Tracking == made);
+                    CheckClickFrame(push);
+                }
+
+                if (rejected is not null)
+                {
+                    string? remoteMoved = rejected.Made?.ElementAtOrDefault(0);
+                    string? diverged = rejected.Made?.ElementAtOrDefault(1);
+                    Check(rejected, "failure", rejected.Toasts.Any(toast => toast.Kind == "Failure"));
+                    Check(rejected, "hint", rejected.Toasts.Any(toast => toast.Kind == "Failure" && toast.Detail == hint));
+                    Check(rejected, "nonFastForward",
+                        rejected.ErrorKinds.Any(error => error.Kind == "GitError." + GitErrorKind.NonFastForward));
+                    Check(rejected, "noPrompt", rejected.Prompts.Count == 0);
+                    Check(rejected, "remoteKept", remoteMoved is not null && rejected.After?.Remote == remoteMoved);
+                    Check(rejected, "branchKept", diverged is not null && rejected.After?.Branch == diverged);
+                    CheckClickFrame(rejected);
+                }
+
+                if (fetch is not null)
+                {
+                    Check(fetch, "done", fetch.Returned == true && fetch.Shown == true);
+                    Check(fetch, "trackingMoved", rejected?.Made?.ElementAtOrDefault(0) is { } moved
+                        && fetch.After?.Tracking == moved);
+                    CheckClickFrame(fetch);
+                }
+
+                if (lease is not null)
+                {
+                    string? diverged = rejected?.Made?.ElementAtOrDefault(1);
+                    Check(lease, "offer", lease.Prompts.Count == 1 && lease.Prompts[0] is { Secondary: "Pull", Answer: "Primary" });
+                    Check(lease, "nonFastForward",
+                        lease.ErrorKinds.Any(error => error.Kind == "GitError." + GitErrorKind.NonFastForward));
+                    Check(lease, "success", lease.Toasts.Any(toast => toast.Kind == "Success"
+                        && toast.Title.StartsWith("Force push ", StringComparison.Ordinal))
+                        && lease.Toasts.All(toast => toast.Kind == "Success"));
+                    Check(lease, "remoteReplaced", diverged is not null && lease.After?.Remote == diverged);
+                    Check(lease, "trackingMoved", diverged is not null && lease.After?.Tracking == diverged);
+                    CheckClickFrame(lease);
+                }
+
+                if (first is not null)
+                {
+                    string? diverged = rejected?.Made?.ElementAtOrDefault(1);
+                    Check(first, "dialog", first.PushNewBranch is { DefaultRemote: Remote, AnswerRemote: Remote, AnswerSetUpstream: true }
+                        && first.PushNewBranch.AnswerBranch == first.Branch);
+                    Check(first, "returned", first.Returned == true);
+                    Check(first, "success", first.Toasts.Any(toast => toast.Kind == "Success")
+                        && first.Toasts.All(toast => toast.Kind == "Success"));
+                    Check(first, "remoteCreated", first.Before?.Remote is null && diverged is not null
+                        && first.After?.Remote == diverged);
+                    Check(first, "upstreamSet", first.Before?.Upstream is null
+                        && first.After?.Upstream == Shown($"refs/remotes/{Remote}/{first.RawBranch}")
+                        && first.After?.Tracking == diverged);
+                }
+
+                failed.AddRange(_result.Steps.Where(step => step.Failed.Count > 0).Select(step => step.Id));
+                return failed;
+            }
+
+            SyncStep? Find(string id) => _result.Steps.FirstOrDefault(step => step.Id == id);
+        }
+
+        private static void Check(SyncStep step, string check, bool ok)
+        {
+            if (!ok && !step.Failed.Contains(check))
+                step.Failed.Add(check);
+        }
+
+        /// <summary>The UI rule: the running status shows in the click's own turn (the step's operation, no prompt
+        /// before it), and the first frame drawn after it shows it.</summary>
+        private static void CheckClickFrame(SyncStep step)
+        {
+            SyncTiming timing = step.Timing;
+            Check(step, "titleAtClick", timing.TitleAtClick);
+            Check(step, "runningChangedInClick", timing.RunningChangedFrames == 0);
+            Check(step, "titleFrame", timing.TitleFrame == 1);
+        }
+
+        /// <summary>Puts back the PullMode read before the pull step, once (nothing before that read); a later call
+        /// gets the same write. The task never faults.</summary>
+        private Task RestorePullMode()
+        {
+            lock (_restoreGate)
+            {
+                if (_restore is null && _savedPullMode is { } saved && _manager is { } manager)
+                    _restore = manager.SetPreference(PrefKey.PullMode, saved);
+                return _restore ?? Task.CompletedTask;
+            }
+        }
+
+        /// <summary>Puts the stored PullMode back when the run did not, writes sync.json (with <paramref name="error"/>,
+        /// sanitized, URL credentials removed), then exits with <paramref name="code"/>; once. Any thread.</summary>
+        private void Finish(string? error, int code)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            try
+            {
+                if (!RestorePullMode().Wait(RestoreLimit))
+                    Trace.WriteLine("Histq: the sync probe's PullMode restore still running at exit");
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: the sync probe's PullMode not restored: {failure.GetType().Name}");
+            }
+
+            try
+            {
+                string text;
+                lock (_resultGate)
+                {
+                    _result.Error = error is null ? null : Shown(error);
+                    _result.Ok = error is null;
+                    _result.Exit = code;
+                    text = JsonSerializer.Serialize(_result, QaFlags.JsonOptions);
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                File.WriteAllText(_file, text);
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.GetType().Name}");
+            }
+
+            Environment.Exit(code);
+        }
+
+        /// <summary>
+        /// The footer watched from a click's turn: what it shows in that turn (<see cref="AtClick"/>), the frames drawn
+        /// until the session's first RunningChanged for the operation and the first frame showing its title, and the
+        /// ring's first frame. UI thread.
+        /// </summary>
+        internal sealed class ClickWatch : IDisposable
+        {
+            private readonly MainWindow _window;
+            private readonly RepoTabSession _session;
+            private readonly string _title;
+            private readonly string _shownTitle;
+            private readonly SyncTiming _timing;
+            private TimeSpan? _previous;
+            private int _frames;
+            private bool _started;
+
+            public ClickWatch(MainWindow window, RepoTabSession session, string title, SyncTiming timing)
+            {
+                _window = window;
+                _session = session;
+                _title = title;
+                _shownTitle = DisplayText.Sanitize(title);
+                _timing = timing;
+                _timing.SpinnerDelayMs = Theme.PaletteResources.TimeSpan("SpinnerDelay").TotalMilliseconds;
+            }
+
+            public void Start()
+            {
+                CompositionTarget.Rendering += OnRendering;
+                _session.RunningChanged += OnRunningChanged;
+                _started = true;
+                _timing.Clock.Start();
+            }
+
+            /// <summary>The click's turn: nothing was drawn since <see cref="Start"/>.</summary>
+            public void AtClick()
+            {
+                (string? shown, bool spinner) = _window.QaRunningStatus;
+                _timing.StatusAtClick = shown is null ? null : Shown(shown);
+                _timing.TitleAtClick = Matches(shown);
+                _timing.SpinnerAtClick = spinner;
+                _timing.FramesAtClick = _frames;
+            }
+
+            private bool Matches(string? shown) => shown is not null && shown.StartsWith(_shownTitle, StringComparison.Ordinal);
+
+            private void OnRunningChanged()
+            {
+                if (_timing.RunningChangedMs is null && _session.RunningTitle is { } running
+                    && running.StartsWith(_title, StringComparison.Ordinal))
+                {
+                    _timing.RunningChangedMs = _timing.Since();
+                    _timing.RunningChangedFrames = _frames;
+                }
+            }
+
+            private void OnRendering(object? sender, object e)
+            {
+                if (e is not RenderingEventArgs args || args.RenderingTime == _previous)
+                    return;
+                _previous = args.RenderingTime;
+                _frames++;
+                (string? shown, bool spinner) = _window.QaRunningStatus;
+                if (_timing.TitleFrame is null && Matches(shown))
+                {
+                    _timing.TitleFrame = _frames;
+                    _timing.TitleMs = _timing.Since();
+                }
+
+                if (_timing.SpinnerMs is null && spinner)
+                    _timing.SpinnerMs = _timing.Since();
+            }
+
+            public void Dispose()
+            {
+                if (!_started)
+                    return;
+                CompositionTarget.Rendering -= OnRendering;
+                _session.RunningChanged -= OnRunningChanged;
+                _started = false;
+            }
+        }
+
+        /// <summary>The probe's git: the tab's runner and base environment in its worktree, and its <c>origin</c>'s bare
+        /// repository (<c>--git-dir</c>). Each call resumes off the UI thread's context only inside.</summary>
+        internal sealed record SyncGit(GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root)
+        {
+            public async Task<string> TextAsync(params string[] args) =>
+                (await Runner.RunAsync(args, Root, Env, timeout: GitLimit).ConfigureAwait(false)).Text;
+
+            public async Task<string> BareTextAsync(string bare, params string[] args) =>
+                (await Runner.RunAsync(["--git-dir=" + bare, .. args], bare, Env, timeout: GitLimit)
+                    .ConfigureAwait(false)).Text;
+
+            /// <summary>The commit <paramref name="reference"/> names; null when it names none.</summary>
+            public async Task<string?> RevAsync(string reference)
+            {
+                GitResult result = await Runner.RunAsync(
+                    ["rev-parse", "--verify", "-q", reference + "^{commit}"], Root, Env, timeout: GitLimit,
+                    allowedExitCodes: [0, 1]).ConfigureAwait(false);
+                return result.ExitCode == 0 && result.Text.Trim() is { Length: > 0 } sha ? sha : null;
+            }
+
+            /// <summary>The sha of <c>refs/heads/&lt;branch&gt;</c> on <c>origin</c> (<c>ls-remote</c>); null when it has
+            /// none.</summary>
+            public async Task<string?> LsRemoteAsync(string branch)
+            {
+                string listed = await TextAsync("ls-remote", "--end-of-options", Remote, "refs/heads/" + branch)
+                    .ConfigureAwait(false);
+                return listed.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Select(line => line.Split('\t'))
+                    .FirstOrDefault(fields => fields.Length == 2 && fields[1] == "refs/heads/" + branch)?[0];
+            }
+
+            /// <summary>The branch's upstream as a full ref; null without one (<c>for-each-ref</c>, the exact ref
+            /// only).</summary>
+            public async Task<string?> UpstreamAsync(string branch)
+            {
+                string reference = "refs/heads/" + branch;
+                string text = await TextAsync("for-each-ref", "--format=%(refname)%00%(upstream)", reference)
+                    .ConfigureAwait(false);
+                foreach (string line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    string[] fields = line.Split('\0');
+                    if (fields[0] == reference)
+                        return fields.Length > 1 && fields[1].Length > 0 ? fields[1] : null;
+                }
+
+                return null;
+            }
+
+            /// <summary>The repo's own config value of <paramref name="key"/>; null when unset or empty.</summary>
+            public async Task<string?> ConfigAsync(string key)
+            {
+                GitResult result = await Runner.RunAsync(
+                    ["config", "--get", key], Root, Env, timeout: GitLimit, allowedExitCodes: [0, 1])
+                    .ConfigureAwait(false);
+                return result.ExitCode == 0 && result.Text.Trim() is { Length: > 0 } value ? value : null;
+            }
+
+            /// <summary>A commit with <paramref name="parent"/>'s tree on top of it (no hook runs); its sha.</summary>
+            public async Task<string> CommitAsync((string Name, string Email) identity, string parent, string message) =>
+                (await TextAsync(
+                    "-c", "user.name=" + identity.Name, "-c", "user.email=" + identity.Email,
+                    "commit-tree", "-p", parent, "-m", message, parent + "^{tree}").ConfigureAwait(false)).Trim();
+
+            public Task UpdateRefAsync(string reference, string value, string old) =>
+                TextAsync("update-ref", reference, value, old);
+
+            /// <summary><see cref="CommitAsync"/> in the bare repository.</summary>
+            public async Task<string> BareCommitAsync(
+                string bare, (string Name, string Email) identity, string parent, string message) =>
+                (await BareTextAsync(bare,
+                    "-c", "user.name=" + identity.Name, "-c", "user.email=" + identity.Email,
+                    "commit-tree", "-p", parent, "-m", message, parent + "^{tree}").ConfigureAwait(false)).Trim();
+
+            public Task BareUpdateRefAsync(string bare, string reference, string value, string old) =>
+                BareTextAsync(bare, "update-ref", reference, value, old);
+
+            /// <summary><paramref name="ancestor"/> is an ancestor of <paramref name="commit"/> in the bare repository
+            /// (false when it lacks either).</summary>
+            public async Task<bool> BareIsAncestorAsync(string bare, string ancestor, string commit) =>
+                (await Runner.RunAsync(
+                    ["--git-dir=" + bare, "merge-base", "--is-ancestor", ancestor, commit], bare, Env,
+                    timeout: GitLimit, allowedExitCodes: [0, 1, 128]).ConfigureAwait(false)).ExitCode == 0;
+        }
+
+        /// <summary>sync.json: shas, kinds, sanitized titles and texts, booleans and timings.</summary>
+        private sealed class SyncResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public int Exit { get; set; }
+            public string Name { get; set; } = string.Empty;
+            public string? FailedStep { get; set; }
+            public string? Branch { get; set; }
+            public string? ProbeBranch { get; set; }
+            public SyncPreconditions? Preconditions { get; set; }
+            public List<SyncStep> Steps { get; set; } = [];
+        }
+
+        private sealed class SyncPreconditions
+        {
+            public bool Ok { get; set; }
+            public string? Branch { get; set; }
+            public string? Upstream { get; set; }
+            public bool UpstreamIsOrigin { get; set; }
+            public string? DefaultRemote { get; set; }
+            public string? OriginUrl { get; set; }
+            public bool OriginLocal { get; set; }
+            public bool OriginBare { get; set; }
+            public bool InSync { get; set; }
+            public bool RemoteAhead { get; set; }
+            public bool CleanTree { get; set; }
+            public bool AutoFetchOff { get; set; }
+        }
+
+        private sealed class SyncStep
+        {
+            public string Id { get; set; } = string.Empty;
+            public string Via { get; set; } = string.Empty;
+            public string Branch { get; set; } = string.Empty;
+            public bool? PullModeSet { get; set; }
+            public List<string>? Made { get; set; }
+            public SyncRefs? Before { get; set; }
+            public SyncRefs? After { get; set; }
+            public bool Ended { get; set; }
+            public bool? Returned { get; set; }
+            public bool? Shown { get; set; }
+            public double? Ms { get; set; }
+            public List<SyncToast> Toasts { get; set; } = [];
+            public List<SyncError> ErrorKinds { get; set; } = [];
+            public List<SyncPromptRecord> Prompts { get; set; } = [];
+            public SyncPushNewBranch? PushNewBranch { get; set; }
+            public SyncTiming Timing { get; set; } = new();
+            public List<string> Failed { get; set; } = [];
+
+            /// <summary>The branch as git names it. Not written (<see cref="Branch"/> is its shown form).</summary>
+            [JsonIgnore]
+            public string RawBranch { get; set; } = string.Empty;
+        }
+
+        private sealed class SyncRefs
+        {
+            public string? Head { get; set; }
+            public string? Branch { get; set; }
+            public string? Tracking { get; set; }
+            public string? Remote { get; set; }
+            public string? Upstream { get; set; }
+        }
+
+        private sealed class SyncToast
+        {
+            public string Kind { get; set; } = string.Empty;
+            public string Title { get; set; } = string.Empty;
+            public string? Detail { get; set; }
+            public string? Message { get; set; }
+            public double? Ms { get; set; }
+        }
+
+        private sealed class SyncError
+        {
+            public string Operation { get; set; } = string.Empty;
+            public string Kind { get; set; } = string.Empty;
+        }
+
+        private sealed class SyncPromptRecord
+        {
+            public string Title { get; set; } = string.Empty;
+            public string Button { get; set; } = string.Empty;
+            public string? Secondary { get; set; }
+            public string Answer { get; set; } = string.Empty;
+        }
+
+        private sealed class SyncPushNewBranch
+        {
+            public string Branch { get; set; } = string.Empty;
+            public List<string> Remotes { get; set; } = [];
+            public string? DefaultRemote { get; set; }
+            public string? AnswerRemote { get; set; }
+            public string? AnswerBranch { get; set; }
+            public bool? AnswerSetUpstream { get; set; }
+        }
+
+        internal sealed class SyncTiming
+        {
+            public string ExpectedTitle { get; set; } = string.Empty;
+            public bool? EnabledAtClick { get; set; }
+            public string? StatusAtClick { get; set; }
+            public bool TitleAtClick { get; set; }
+            public bool SpinnerAtClick { get; set; }
+            public int? FramesAtClick { get; set; }
+            public double? RunningChangedMs { get; set; }
+            public int? RunningChangedFrames { get; set; }
+            public int? TitleFrame { get; set; }
+            public double? TitleMs { get; set; }
+            public double? SpinnerMs { get; set; }
+            public double SpinnerDelayMs { get; set; }
+
+            /// <summary>Runs from the click. Not written.</summary>
+            [JsonIgnore]
+            public Stopwatch Clock { get; } = new();
+
+            public double Since() => Math.Round(Clock.Elapsed.TotalMilliseconds, 1);
+        }
+    }
+
+    /// <summary>
+    /// <c>-HistqWorktreeProbe &lt;name&gt;</c> (QA builds only; with a repo tab, e.g. <c>-HistqOpen &lt;fresh fx-ops
+    /// copy&gt;</c>; run it alone): the phase-10 worktree flows of the installed app on the front window's selected repo
+    /// tab (the main tab) once its log is complete, each through the call its menu item or dialog makes, written to
+    /// <c>&lt;stateDir&gt;\Probes\worktree.json</c>, then the process quits as File › Exit saves and exits (0 when every
+    /// check passes, 1 otherwise or when a step threw, 2 for a bad name or no QA state folder, 3 when not done in 5
+    /// minutes). <c>-HistqStateDir &lt;dir&gt;</c> (or <c>HISTQ_DATA_ROOT</c>) is required: the worktree is made in
+    /// <c>&lt;stateDir&gt;\wt &lt;name&gt;</c> (a space in its path) and the app's recent repos get it. No preference is
+    /// changed.
+    /// <para>Preconditions (checked first, <c>preconditions</c>; any miss fails the run before a write): the repo has a
+    /// <c>main</c> branch, the folder <c>wt &lt;name&gt;</c> is not in the state folder yet, the probe's branch
+    /// <c>histq-wt-&lt;name&gt;-&lt;hex&gt;</c> (unique per run) does not exist. A dirty tree is fine.</para>
+    /// Steps, in order (the commit is a <c>commit-tree</c> of its parent's tree, so no tree changes; the identity is the
+    /// repo's <c>user.name</c> / <c>user.email</c>, else "Histq QA" / <c>qa@histq.invalid</c>):
+    /// <list type="number">
+    /// <item><c>add</c> (main tab): the Add Worktree dialog's submit without its dialog
+    /// (<see cref="RepoTabSession.PrepareAddWorktreeAsync"/>: the state folder, <c>wt &lt;name&gt;</c>, start the branch
+    /// <c>main</c>, the new branch; then <see cref="RepoTabSession.AddWorktreeAsync"/>): listed with the new branch at
+    /// <c>main</c>'s commit, its folder made.</item>
+    /// <item><c>open</c>: the worktree row's Open in New Tab (<see cref="WindowManager.OpenWorktree"/>, the listed path):
+    /// its tab selected in the call's own turn, one more tab, its log loaded (<c>loadedMs</c>).</item>
+    /// <item><c>merge</c> (main tab selected again): <c>main</c> moved on by a commit (<c>update-ref</c>), then the branch
+    /// menu's "Merge main into &lt;branch&gt;" › Fast-forward if possible
+    /// (<see cref="WindowManager.MergeInWorktreeAsync"/>, titled as RefMenus titles it): the worktree's branch and HEAD at
+    /// the new commit, the worktree tab's Undo on (its label), its journal one entry longer, the main tab's journal
+    /// unchanged.</item>
+    /// <item><c>undo</c> (worktree tab selected): its session's Undo (<see cref="RepoTabSession.UndoAsync"/>, the Undo
+    /// button's call): the branch and HEAD back, the entry in its redo list, the main tab's journal unchanged.</item>
+    /// <item><c>remove</c> (main tab): the worktree row's Remove (<see cref="WindowManager.RemoveWorktreeAsync"/>, not
+    /// forced; the menu's confirmation is the caller's): not listed any more, its folder deleted, its tab closed (the tab
+    /// count as before <c>open</c>). A refusal is recorded (the failure toast's text, git's message), never retried with
+    /// force; the worktree tab is not closed first, so a folder held open by it shows here.</item>
+    /// <item><c>checkout-file</c> (main tab): Checkout File from This Commit (<see cref="RepoTabSession.CheckoutVersionAsync"/>)
+    /// of a regular file that is clean in the status and differs between HEAD and one of its 30 newest ancestors: the
+    /// file on disk (<c>hash-object</c>, the repo's filters) is that commit's blob. <c>skipped</c> (with the reason,
+    /// not a failure) when no such file is found. It leaves the file changed (staged) in the fixture copy.</item>
+    /// </list>
+    /// Each step records <c>worktreesBefore</c> / <c>worktreesAfter</c> (as the app lists them), <c>refsBefore</c> /
+    /// <c>refsAfter</c> (<c>main</c>, the probe's <c>branch</c>, the main worktree's <c>head</c>, the worktree's
+    /// <c>worktreeHead</c>, none once its folder is gone), <c>tabsBefore</c> / <c>tabsAfter</c> (every window's tabs),
+    /// <c>toasts</c> (<c>tab</c> main or worktree, kind, title, detail, git's message), <c>errors</c> (each failed
+    /// operation's exception kind and message), the journals (<c>mainJournal…</c>, <c>worktreeJournal…</c>: each tab's
+    /// own, read through its operations), and <c>timing</c> as <see cref="QaSyncProbe"/>'s (the footer's running status
+    /// in the click's own turn, the frames to the session's RunningChanged and to the first frame showing it); then
+    /// <c>failed</c>, the checks the step missed. Every text recorded is sanitized.
+    /// </summary>
+    internal sealed class QaWorktreeProbe
+    {
+        private const string Flag = "-HistqWorktreeProbe";
+        private const string MainBranch = "main";
+        private const string MainRef = "refs/heads/" + MainBranch;
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(5);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan StepLimit = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan ShownLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan LoadLimit = TimeSpan.FromSeconds(90);
+        private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(50);
+
+        private readonly string? _name;
+        private readonly string? _flagError;
+        private readonly WorktreeResult _result = new();
+        private string _file = string.Empty;
+        private string _stateRoot = string.Empty;
+        private string _step = "load";
+        private int _finished;
+        private bool _stateDirMode;
+
+        /// <summary>What <see cref="_result"/> is changed (UI thread) and serialized (<see cref="Finish"/>, any thread)
+        /// under.</summary>
+        private readonly object _resultGate = new();
+
+        /// <summary>The step running: the toasts and errors go to it. UI thread.</summary>
+        private WorktreeStep? _current;
+
+        /// <summary>The probe's branch (raw) and the worktree's path as the list has it; empty until known.</summary>
+        private string _branch = string.Empty;
+        private string _worktreePath = string.Empty;
+
+        /// <summary>Takes the probe's handlers off a session it listens to (<see cref="Listen"/>). UI thread.</summary>
+        private readonly List<Action> _listening = [];
+
+        private QaWorktreeProbe(string? name, string? flagError)
+        {
+            _name = name;
+            _flagError = flagError;
+        }
+
+        /// <summary>The probe of <paramref name="arguments"/>; null without the flag.</summary>
+        public static QaWorktreeProbe? Read(IReadOnlyList<string> arguments)
+        {
+            if (!arguments.Contains(Flag, StringComparer.Ordinal))
+                return null;
+            string? name = new LaunchFlags(arguments).String(Flag);
+            bool valid = name is { Length: > 0 and <= 64 } && name[0] != '-'
+                && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');
+            return valid
+                ? new QaWorktreeProbe(name, null)
+                : new QaWorktreeProbe(null, $"the name must be 1-64 letters, digits, _ or - (not first), not '{name}'");
+        }
+
+        /// <summary>Runs the probe once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "worktree.json");
+            _stateRoot = paths.Root;
+            _stateDirMode = paths.IsStateDirMode;
+            _result.Name = _name ?? string.Empty;
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3),
+                TaskScheduler.Default);
+            Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1);
+            _ = RunAsync(windows, ready);
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready)
+        {
+            if (_flagError is not null)
+            {
+                await Task.Run(() => Finish(_flagError, 2));
+                return;
+            }
+
+            if (!_stateDirMode)
+            {
+                await Task.Run(() => Finish(
+                    $"{StatePaths.StateDirFlag} <dir> is required: the probe makes its worktree in the state folder and "
+                    + "must not run on the real one", 2));
+                return;
+            }
+
+            string? failure = null;
+            try
+            {
+                // Resumes on the UI thread (its SynchronizationContext), as every await below.
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                await ProbeAsync(windows);
+            }
+            catch (Exception error)
+            {
+                failure = $"{_step}: {error.GetType().Name}: {error.Message}";
+                lock (_resultGate)
+                    _result.FailedStep = _step;
+            }
+
+            if (failure is null && FailedChecks() is { Count: > 0 } failed)
+                failure = "checks failed: " + string.Join(", ", failed);
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1));
+        }
+
+        private async Task ProbeAsync(WindowManager windows)
+        {
+            (MainWindow window, RepoLayoutView layout) = await QaToastProbe.LayoutAsync(windows);
+            RepoTabSession main = layout.QaSession;
+            if (!ReferenceEquals(window.SelectedSession, main))
+                throw new InvalidOperationException("the command bar does not follow the shown repo tab's session");
+            if (windows.TabOf(main) is not { } found)
+                throw new InvalidOperationException("the shown repo tab's session has no tab");
+            if (main.QaGit is not ({ } runner, { } environment))
+                throw new InvalidOperationException("the session has no git runner");
+            var git = new QaSyncProbe.SyncGit(runner, environment, main.WorktreeRoot);
+
+            _step = "profile";
+            if (await Task.WhenAny(main.ProfileResolved, Task.Delay(StepLimit)) != main.ProfileResolved)
+                throw new TimeoutException($"the tab's profile was not bound within {StepLimit.TotalMinutes} minutes");
+            await QaRepoProbes.OpIdleAsync(main, "the start");
+
+            try
+            {
+                Listen(main, "main");
+                await StepsAsync(windows, window, found.Id, main, git);
+            }
+            finally
+            {
+                foreach (Action stop in _listening)
+                    stop();
+                _listening.Clear();
+            }
+        }
+
+        private async Task StepsAsync(
+            WindowManager windows, MainWindow window, Guid mainTab, RepoTabSession main, QaSyncProbe.SyncGit git)
+        {
+            _step = "preconditions";
+            string name = _name!;
+            string folderName = $"wt {name}";
+            string branch = $"histq-wt-{name}-{Convert.ToHexString(RandomNumberGenerator.GetBytes(3)).ToLowerInvariant()}";
+            _branch = branch;
+            var pre = new WorktreePreconditions();
+            lock (_resultGate)
+            {
+                _result.Preconditions = pre;
+                _result.Branch = Shown(branch);
+            }
+
+            string? start = await git.RevAsync(MainRef);
+            pre.Main = start;
+            pre.Head = (main.ShownRefs?.Head as Head.Branch)?.Name is { } head ? Shown(head) : null;
+            string folder = Path.Combine(_stateRoot, folderName);
+            pre.Folder = Shown(folder);
+            pre.FolderFree = !Directory.Exists(folder) && !File.Exists(folder);
+            pre.BranchFree = await git.RevAsync("refs/heads/" + branch) is null;
+            var missing = new List<string>();
+            if (start is null)
+                missing.Add($"the repo has no {MainBranch} branch");
+            if (!pre.FolderFree)
+                missing.Add($"{folder} already exists (use a fresh state folder or another name)");
+            if (!pre.BranchFree)
+                missing.Add($"the branch {branch} already exists");
+            pre.Ok = missing.Count == 0;
+            if (missing.Count > 0)
+                throw new InvalidOperationException(string.Join("; ", missing));
+            string userName = (await git.ConfigAsync("user.name")) ?? "Histq QA";
+            string userEmail = (await git.ConfigAsync("user.email")) ?? "qa@histq.invalid";
+
+            // 1. Add: the dialog's submit (start the branch main, a new branch), folder with a space.
+            _step = "add";
+            WorktreeStep add = NewStep("add", "PrepareAddWorktreeAsync + AddWorktreeAsync (the Add Worktree dialog's submit)");
+            add.Expected = start;
+            await SelectAsync(window, mainTab, main);
+            (WorktreeAdd? request, string? problem) = await main.PrepareAddWorktreeAsync(
+                _stateRoot, folderName, new WorktreeStart.Branch(MainBranch), branch);
+            add.Problem = problem is null ? null : Shown(problem);
+            if (request is null)
+                throw new InvalidOperationException("the add was refused: " + problem);
+            // Its HEAD is read once the folder is there; the listed path replaces it below.
+            _worktreePath = request.Path;
+            add.Returned = await TimedAsync(add, windows, window, main, git, "Add worktree " + folderName,
+                () => main.AddWorktreeAsync(request));
+            Worktree? listed = (await StashWorktreeReader.WorktreesAsync(git.Runner, git.Root, git.Env))
+                .FirstOrDefault(each => string.Equals(each.Branch, "refs/heads/" + branch, StringComparison.Ordinal));
+            add.Listed = listed is not null;
+            add.FolderExists = Directory.Exists(request.Path);
+            if (listed is null)
+                throw new InvalidOperationException("the new worktree is not listed");
+            _worktreePath = listed.Path;
+            string listedName = PathFlavor.Host.LastComponent(listed.Path);
+            lock (_resultGate)
+                _result.WorktreePath = Shown(listed.Path);
+
+            // 2. Open in New Tab: selected in the call's turn, then its log.
+            _step = "open";
+            WorktreeStep open = NewStep("open", "WindowManager.OpenWorktree (the worktree row's Open in New Tab)");
+            RepoTabSession worktree = await OpenAsync(open, windows, window, main, git);
+            Guid worktreeTab = window.Tabs.SelectedTabId ?? throw new InvalidOperationException("no tab selected");
+            Listen(worktree, "worktree");
+            if (await Task.WhenAny(worktree.ProfileResolved, Task.Delay(StepLimit)) != worktree.ProfileResolved)
+                throw new TimeoutException("the worktree tab's profile was not bound");
+            await QaRepoProbes.OpIdleAsync(worktree, "the worktree tab's start");
+
+            // 3. main moved on, then merged into the worktree's branch from the main tab.
+            _step = "merge";
+            string moved = await git.CommitAsync((userName, userEmail), start!, $"histq worktree probe {name}: main");
+            await git.UpdateRefAsync(MainRef, moved, start!);
+            WorktreeStep merge = NewStep("merge",
+                "WindowManager.MergeInWorktreeAsync from the main tab (Merge main into <branch>, fast-forward if possible)");
+            merge.Made = [moved];
+            merge.Expected = moved;
+            await SelectAsync(window, mainTab, main);
+            merge.WorktreeTabMounted = ReferenceEquals(window.SessionOf(worktreeTab), worktree);
+            (merge.MainJournalBefore, merge.MainJournalBeforeError) = await JournalAsync(main);
+            (merge.WorktreeJournalBefore, merge.WorktreeJournalBeforeError) = await JournalAsync(worktree);
+            string title = $"Merge {MainBranch} into {branch} (in worktree {listedName})";
+            RepoTabSession.MergeInWorktreeOutcome merged = await TimedAsync(merge, windows, window, main, git, title,
+                () => windows.MergeInWorktreeAsync(main, _worktreePath, branch, MainRef,
+                    GitOperations.MergeMode.FastForward, title));
+            merge.Outcome = merged.ToString();
+            HistoryAvailability undoable = await AvailabilityAsync(worktree);
+            merge.UndoEnabled = undoable.IsEnabled;
+            merge.UndoLabel = Shown(undoable.ToolTip);
+            (merge.MainJournalAfter, merge.MainJournalAfterError) = await JournalAsync(main);
+            (merge.WorktreeJournalAfter, merge.WorktreeJournalAfterError) = await JournalAsync(worktree);
+
+            // 4. Undo in the worktree's own tab.
+            _step = "undo";
+            WorktreeStep undo = NewStep("undo", "the worktree tab's UndoAsync (the Undo button's call)");
+            undo.Expected = start;
+            await SelectAsync(window, worktreeTab, worktree);
+            await AvailabilityAsync(worktree);
+            undo.Returned = await TimedAsync(undo, windows, window, worktree, git, "Undo ", () => worktree.UndoAsync(null));
+            (undo.MainJournalAfter, undo.MainJournalAfterError) = await JournalAsync(main);
+            (undo.WorktreeJournalAfter, undo.WorktreeJournalAfterError) = await JournalAsync(worktree);
+            undo.RedoLabel = Shown(worktree.Availability(true, null).ToolTip);
+
+            // 5. Remove from the main tab: unlisted, folder gone, its tab closed.
+            _step = "remove";
+            WorktreeStep remove = NewStep("remove", "WindowManager.RemoveWorktreeAsync from the main tab (not forced)");
+            await SelectAsync(window, mainTab, main);
+            RepoTabSession.RemoveWorktreeOutcome removed = await TimedAsync(remove, windows, window, main, git,
+                "Remove worktree " + listedName, () => windows.RemoveWorktreeAsync(main, _worktreePath, false));
+            remove.Outcome = removed.ToString();
+            remove.Listed = remove.WorktreesAfter?.Any(each => each.Branch == Shown("refs/heads/" + branch)) == true;
+            remove.FolderExists = Directory.Exists(_worktreePath);
+            remove.WorktreeTabs = windows.Windows.Sum(each => each.Tabs.WorktreeTabIds(_worktreePath).Count);
+            remove.WorktreeTabClosed = windows.TabOf(worktree) is null;
+
+            // 6. Checkout File from This Commit in the main tab.
+            _step = "checkout-file";
+            WorktreeStep checkout = NewStep("checkout-file", "CheckoutVersionAsync (Checkout File from This Commit)");
+            if (await CheckoutCandidateAsync(git) is not ({ } file, { } revision))
+            {
+                checkout.Skipped = "no regular file clean in the status differs between HEAD and its 30 newest ancestors";
+                return;
+            }
+
+            checkout.File = Shown(file);
+            checkout.Revision = revision;
+            await SelectAsync(window, mainTab, main);
+            checkout.Returned = await TimedAsync(checkout, windows, window, main, git,
+                $"Checkout {file[(file.LastIndexOf('/') + 1)..]} from ", () => main.CheckoutVersionAsync(file, revision));
+            GitResult blob = await git.Runner.RunAsync(
+                ["rev-parse", "-q", "--verify", "--end-of-options", revision + ":" + file], git.Root, git.Env,
+                timeout: StepLimit, allowedExitCodes: [0, 1, 128]);
+            GitResult hash = await git.Runner.RunAsync(
+                ["hash-object", "--", file], git.Root, git.Env, timeout: StepLimit, allowedExitCodes: [0, 128]);
+            checkout.FileBlob = blob.ExitCode == 0 ? blob.Text.Trim() : null;
+            checkout.FileHash = hash.ExitCode == 0 ? hash.Text.Trim() : null;
+            checkout.FileMatches = checkout.FileBlob is { Length: > 0 } wanted && wanted == checkout.FileHash;
+        }
+
+        /// <summary>The <c>open</c> step: the call's own turn read (the worktree's tab selected, a session mounted for
+        /// it), then the wait for its log; its session.</summary>
+        private async Task<RepoTabSession> OpenAsync(
+            WorktreeStep step, WindowManager windows, MainWindow window, RepoTabSession main, QaSyncProbe.SyncGit git)
+        {
+            step.WorktreesBefore = await QaRepoProbes.ReadWorktreesAsync((git.Runner, git.Env, git.Root));
+            step.RefsBefore = await RefsAsync(git);
+            step.TabsBefore = TabCount(windows);
+            await QaTabProbes.FramesAsync(2);
+            var clock = Stopwatch.StartNew();
+            _current = step;
+            windows.OpenWorktree(main, _worktreePath);
+            IReadOnlyList<Guid> ids = window.Tabs.WorktreeTabIds(_worktreePath);
+            step.SelectedAtClick = window.Tabs.SelectedTabId is { } selected && ids.Contains(selected);
+            step.SessionAtClick = window.SelectedSession is { } shown && !ReferenceEquals(shown, main);
+            RepoTabSession? opened = null;
+            while (opened is null)
+            {
+                if (clock.Elapsed > LoadLimit)
+                    throw new TimeoutException($"the worktree's tab did not load within {LoadLimit.TotalSeconds} s");
+                if (window.QaContentHost.QaShownLayout(window.Tabs) is { } layout && !ReferenceEquals(layout.QaSession, main)
+                    && window.Tabs.SelectedTabId is { } id && window.Tabs.WorktreeTabIds(_worktreePath).Contains(id))
+                {
+                    if (layout.QaLoadFailed)
+                        throw new InvalidOperationException("the worktree tab's graph load failed");
+                    if (layout.QaGraph.Data?.Snapshot.IsComplete == true)
+                        opened = layout.QaSession;
+                }
+
+                if (opened is null)
+                    await Task.Delay(Poll);
+            }
+
+            step.LoadedMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            step.Ended = true;
+            await QaTabProbes.FramesAsync(2);
+            _current = null;
+            step.Ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            step.TabsAfter = TabCount(windows);
+            step.WorktreeTabs = windows.Windows.Sum(each => each.Tabs.WorktreeTabIds(_worktreePath).Count);
+            step.SameWindow = windows.TabOf(opened)?.Window == window;
+            step.WorktreesAfter = await QaRepoProbes.ReadWorktreesAsync((git.Runner, git.Env, git.Root));
+            step.RefsAfter = await RefsAsync(git);
+            return opened;
+        }
+
+        /// <summary>
+        /// One timed step on <paramref name="session"/>'s tab (selected): the worktrees, refs and tabs before, then
+        /// <paramref name="act"/> with the footer watched from that turn (<see cref="QaSyncProbe.ClickWatch"/>), its task
+        /// awaited (at most <see cref="StepLimit"/>), the tab idle again, then the same after. The task's value.
+        /// </summary>
+        private async Task<T> TimedAsync<T>(
+            WorktreeStep step, WindowManager windows, MainWindow window, RepoTabSession session, QaSyncProbe.SyncGit git,
+            string expectedTitle, Func<Task<T>> act)
+        {
+            var timing = new QaSyncProbe.SyncTiming { ExpectedTitle = Shown(expectedTitle) };
+            step.Timing = timing;
+            step.TabSelected = ReferenceEquals(window.SelectedSession, session);
+            step.WorktreesBefore = await QaRepoProbes.ReadWorktreesAsync((git.Runner, git.Env, git.Root));
+            step.RefsBefore = await RefsAsync(git);
+            step.TabsBefore = TabCount(windows);
+            await QaTabProbes.FramesAsync(2);
+            var clock = Stopwatch.StartNew();
+            _current = step;
+            T value;
+            using (var watch = new QaSyncProbe.ClickWatch(window, session, expectedTitle, timing))
+            {
+                watch.Start();
+                Task<T> call = act();
+                watch.AtClick();
+                if (await Task.WhenAny(call, Task.Delay(StepLimit)) != call)
+                    throw new TimeoutException($"{step.Id} did not end within {StepLimit.TotalMinutes} minutes");
+                value = await call;
+                step.Ended = true;
+                await QaRepoProbes.OpIdleAsync(session, step.Id);
+                await QaTabProbes.FramesAsync(2);
+            }
+
+            _current = null;
+            step.Ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            step.TabsAfter = TabCount(windows);
+            step.WorktreesAfter = await QaRepoProbes.ReadWorktreesAsync((git.Runner, git.Env, git.Root));
+            step.RefsAfter = await RefsAsync(git);
+            return value;
+        }
+
+        /// <summary>Selects tab <paramref name="id"/> as a tab click does and waits until <paramref name="session"/> is
+        /// the window's selected one (the footer follows it).</summary>
+        private static async Task SelectAsync(MainWindow window, Guid id, RepoTabSession session)
+        {
+            if (!ReferenceEquals(window.SelectedSession, session))
+                window.Apply(model => model.SelectTab(id));
+            var clock = Stopwatch.StartNew();
+            while (!ReferenceEquals(window.SelectedSession, session))
+            {
+                if (clock.Elapsed > ShownLimit)
+                    throw new TimeoutException("the tab's session was not selected");
+                await Task.Delay(Poll);
+            }
+
+            await QaTabProbes.FramesAsync(2);
+        }
+
+        /// <summary>Undo's availability without a window, waited for (polled) up to <see cref="SettleLimit"/>: the
+        /// worktree tab reads its journal's titles after its refs.</summary>
+        private static async Task<HistoryAvailability> AvailabilityAsync(RepoTabSession session)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!session.Availability(false, null).IsEnabled && clock.Elapsed < SettleLimit)
+                await Task.Delay(Poll);
+            return session.Availability(false, null);
+        }
+
+        /// <summary>The tab's own journal, read through its operations (<see cref="RepoTabSession.QaOperationsAsync"/>),
+        /// off the UI thread.</summary>
+        private static async Task<(QaRepoProbes.OpJournal? Journal, string? Error)> JournalAsync(RepoTabSession session)
+        {
+            try
+            {
+                return await Task.Run(async () => QaRepoProbes.ReadJournal(await session.QaOperationsAsync()));
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                return (null, error.GetType().Name);
+            }
+        }
+
+        /// <summary>A regular file that is clean in the status and differs between HEAD and one of its 30 newest
+        /// ancestors (the newest such): its path (with <c>/</c>) and that commit; null when none.</summary>
+        private static async Task<(string File, string Revision)?> CheckoutCandidateAsync(QaSyncProbe.SyncGit git)
+        {
+            string status = await git.TextAsync("--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=no");
+            var dirty = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string entry in status.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+                dirty.Add(entry.Length > 3 ? entry[3..] : entry);
+            string[] commits = (await git.TextAsync("rev-list", "--max-count=30", "HEAD"))
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            foreach (string commit in commits.Skip(1))
+            {
+                string changed = await git.TextAsync(
+                    "diff", "-z", "--name-only", "--no-renames", "--diff-filter=M", commit, "HEAD", "--");
+                foreach (string file in changed.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (dirty.Contains(file))
+                        continue;
+                    string tree = await git.TextAsync("--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", file);
+                    string[] fields = tree.Split('\0', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Split('\t') ?? [];
+                    if (fields.Length == 2 && fields[1] == file
+                        && (fields[0].StartsWith("100644 blob ", StringComparison.Ordinal)
+                            || fields[0].StartsWith("100755 blob ", StringComparison.Ordinal)))
+                    {
+                        return (file, commit);
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private WorktreeStep NewStep(string id, string via)
+        {
+            var step = new WorktreeStep { Id = id, Via = via };
+            lock (_resultGate)
+                _result.Steps.Add(step);
+            return step;
+        }
+
+        private static int TabCount(WindowManager windows) => windows.Windows.Sum(window => window.Tabs.Tabs.Count);
+
+        /// <summary><c>main</c>, the probe's branch, the main worktree's HEAD and the worktree's HEAD (none once its
+        /// folder is gone or before it exists).</summary>
+        private async Task<WorktreeRefs> RefsAsync(QaSyncProbe.SyncGit git)
+        {
+            var refs = new WorktreeRefs
+            {
+                Main = await git.RevAsync(MainRef),
+                Branch = _branch.Length == 0 ? null : await git.RevAsync("refs/heads/" + _branch),
+                Head = await git.RevAsync("HEAD"),
+            };
+            if (_worktreePath.Length > 0 && Directory.Exists(_worktreePath))
+            {
+                try
+                {
+                    refs.WorktreeHead = await (git with { Root = _worktreePath }).RevAsync("HEAD");
+                }
+                catch (Exception error) when (error is GitError or IOException)
+                {
+                    refs.WorktreeHeadError = Shown(error.Message);
+                }
+            }
+
+            return refs;
+        }
+
+        /// <summary>Records <paramref name="session"/>'s toasts and errors as <paramref name="tab"/>'s.</summary>
+        private void Listen(RepoTabSession session, string tab)
+        {
+            session.WriteFailed += OnWriteFailed;
+            session.OperationSucceeded += OnSucceeded;
+            session.QaOperationFailed += OnOperationFailed;
+
+            void OnWriteFailed(WriteProblem problem) =>
+                Toast(tab, problem.Kind, problem.Title, problem.Detail, problem.Message);
+
+            void OnSucceeded(string title, string? detail) => Toast(tab, ToastKind.Success, title, detail, null);
+
+            void OnOperationFailed(string operation, Exception error) =>
+                _current?.Errors.Add(new WorktreeError
+                {
+                    Tab = tab,
+                    Operation = Shown(operation),
+                    Kind = error switch
+                    {
+                        GitError gitError => "GitError." + gitError.Kind,
+                        GitOperationError operationError => "GitOperationError." + operationError.Kind,
+                        UndoError undoError => "UndoError." + undoError.Kind,
+                        _ => error.GetType().Name,
+                    },
+                    Message = Shown(error.Message),
+                });
+
+            _listening.Add(() =>
+            {
+                session.WriteFailed -= OnWriteFailed;
+                session.OperationSucceeded -= OnSucceeded;
+                session.QaOperationFailed -= OnOperationFailed;
+            });
+        }
+
+        /// <summary>A toast of the step running: recorded.</summary>
+        private void Toast(string tab, ToastKind kind, string title, string? detail, string? message)
+        {
+            if (_current is not { } step)
+                return;
+            step.Toasts.Add(new WorktreeToast
+            {
+                Tab = tab,
+                Kind = kind.ToString(),
+                Title = Shown(title),
+                Detail = detail is null ? null : Shown(detail),
+                Message = message is null ? null : Shown(message),
+                Ms = step.Timing?.Since(),
+            });
+        }
+
+        private static string Shown(string text) => DisplayText.Sanitize(DisplayText.RedactUrlCredentials(text), 500);
+
+        /// <summary>The checks, each step's misses in its <c>failed</c>; the names of the steps that missed any.</summary>
+        private List<string> FailedChecks()
+        {
+            lock (_resultGate)
+            {
+                var failed = new List<string>();
+                if (_result.Preconditions is not { Ok: true })
+                    failed.Add("preconditions");
+                WorktreeStep? add = Find("add");
+                WorktreeStep? open = Find("open");
+                WorktreeStep? merge = Find("merge");
+                WorktreeStep? undo = Find("undo");
+                WorktreeStep? remove = Find("remove");
+                WorktreeStep? checkout = Find("checkout-file");
+                if (add is null || open is null || merge is null || undo is null || remove is null || checkout is null)
+                    failed.Add("steps");
+
+                if (add is not null)
+                {
+                    Check(add, "returned", add.Returned == true);
+                    Check(add, "success", add.Toasts.Any(toast => toast.Kind == "Success")
+                        && add.Toasts.All(toast => toast.Kind == "Success"));
+                    Check(add, "listed", add.Listed == true
+                        && add.WorktreesAfter?.Count == add.WorktreesBefore?.Count + 1);
+                    Check(add, "folderMade", add.FolderExists == true);
+                    Check(add, "branchAtMain", add.Expected is not null && add.RefsAfter?.Branch == add.Expected
+                        && add.RefsAfter?.WorktreeHead == add.Expected);
+                    CheckClickFrame(add);
+                }
+
+                if (open is not null)
+                {
+                    Check(open, "selectedAtClick", open.SelectedAtClick == true);
+                    Check(open, "sessionAtClick", open.SessionAtClick == true);
+                    Check(open, "loaded", open.Ended && open.LoadedMs is not null);
+                    Check(open, "oneTabMore", open.TabsAfter == open.TabsBefore + 1 && open.WorktreeTabs == 1);
+                    Check(open, "sameWindow", open.SameWindow == true);
+                }
+
+                if (merge is not null)
+                {
+                    Check(merge, "merged", merge.Outcome == nameof(RepoTabSession.MergeInWorktreeOutcome.Merged));
+                    Check(merge, "success", merge.Toasts.Any(toast => toast.Kind == "Success" && toast.Tab == "main")
+                        && merge.Toasts.All(toast => toast.Kind == "Success"));
+                    Check(merge, "branchMoved", merge.Expected is not null && merge.RefsBefore?.Branch != merge.Expected
+                        && merge.RefsAfter?.Branch == merge.Expected && merge.RefsAfter?.WorktreeHead == merge.Expected);
+                    Check(merge, "worktreeTabMounted", merge.WorktreeTabMounted == true);
+                    Check(merge, "undoInWorktreeTab", merge.UndoEnabled == true
+                        && merge.UndoLabel?.StartsWith("Undo ", StringComparison.Ordinal) == true);
+                    Check(merge, "worktreeJournal", merge.WorktreeJournalBefore is { } before
+                        && merge.WorktreeJournalAfter is { } after && after.Undo.Count == before.Undo.Count + 1
+                        && after.Undo[^1].Kind == nameof(UndoJournal.Kind.Merge));
+                    Check(merge, "mainJournalKept", merge.MainJournalBeforeError is null
+                        && Same(merge.MainJournalBefore, merge.MainJournalAfter));
+                    CheckClickFrame(merge);
+                }
+
+                if (undo is not null)
+                {
+                    string? mergedTitle = merge?.WorktreeJournalAfter?.Undo.LastOrDefault()?.Title;
+                    Check(undo, "returned", undo.Returned == true);
+                    Check(undo, "success", undo.Toasts.Any(toast => toast.Kind == "Success" && toast.Tab == "worktree")
+                        && undo.Toasts.All(toast => toast.Kind == "Success"));
+                    Check(undo, "branchBack", undo.Expected is not null && undo.RefsAfter?.Branch == undo.Expected
+                        && undo.RefsAfter?.WorktreeHead == undo.Expected);
+                    Check(undo, "worktreeJournal", merge?.WorktreeJournalAfter is { } merged
+                        && undo.WorktreeJournalAfter is { } after && after.Undo.Count == merged.Undo.Count - 1
+                        && after.Redo.Count == merged.Redo.Count + 1 && mergedTitle is not null
+                        && after.Redo[^1].Title == mergedTitle);
+                    Check(undo, "mainJournalKept", merge is not null && merge.MainJournalBeforeError is null
+                        && Same(merge.MainJournalBefore, undo.MainJournalAfter));
+                    CheckClickFrame(undo);
+                }
+
+                if (remove is not null)
+                {
+                    Check(remove, "removed", remove.Outcome == nameof(RepoTabSession.RemoveWorktreeOutcome.Removed));
+                    Check(remove, "success", remove.Toasts.Any(toast => toast.Kind == "Success")
+                        && remove.Toasts.All(toast => toast.Kind == "Success"));
+                    Check(remove, "unlisted", remove.Listed == false
+                        && remove.WorktreesAfter?.Count == remove.WorktreesBefore?.Count - 1);
+                    Check(remove, "folderDeleted", remove.FolderExists == false);
+                    Check(remove, "tabClosed", remove.WorktreeTabClosed == true && remove.WorktreeTabs == 0
+                        && open?.TabsBefore is { } count && remove.TabsAfter == count);
+                    CheckClickFrame(remove);
+                }
+
+                if (checkout is not null && checkout.Skipped is null)
+                {
+                    Check(checkout, "returned", checkout.Returned == true);
+                    Check(checkout, "success", checkout.Toasts.Any(toast => toast.Kind == "Success")
+                        && checkout.Toasts.All(toast => toast.Kind == "Success"));
+                    Check(checkout, "fileMatches", checkout.FileMatches == true);
+                    CheckClickFrame(checkout);
+                }
+
+                failed.AddRange(_result.Steps.Where(step => step.Failed.Count > 0).Select(step => step.Id));
+                return failed;
+            }
+
+            WorktreeStep? Find(string id) => _result.Steps.FirstOrDefault(step => step.Id == id);
+        }
+
+        /// <summary>Two journal reads hold the same entries (both read).</summary>
+        private static bool Same(QaRepoProbes.OpJournal? first, QaRepoProbes.OpJournal? second) =>
+            first is not null && second is not null
+            && JsonSerializer.Serialize(first, QaFlags.JsonOptions) == JsonSerializer.Serialize(second, QaFlags.JsonOptions);
+
+        private static void Check(WorktreeStep step, string check, bool ok)
+        {
+            if (!ok && !step.Failed.Contains(check))
+                step.Failed.Add(check);
+        }
+
+        /// <summary>The UI rule: the step ran in its tab (selected), the running status shows in the click's own turn,
+        /// and the first frame drawn after it shows it.</summary>
+        private static void CheckClickFrame(WorktreeStep step)
+        {
+            QaSyncProbe.SyncTiming? timing = step.Timing;
+            Check(step, "tabSelected", step.TabSelected == true);
+            Check(step, "titleAtClick", timing?.TitleAtClick == true);
+            Check(step, "runningChangedInClick", timing?.RunningChangedFrames == 0);
+            Check(step, "titleFrame", timing?.TitleFrame == 1);
+        }
+
+        /// <summary>Writes worktree.json (with <paramref name="error"/>, sanitized), then exits with
+        /// <paramref name="code"/>; once. Any thread.</summary>
+        private void Finish(string? error, int code)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            try
+            {
+                string? text = null;
+                lock (_resultGate)
+                {
+                    _result.Error = error is null ? null : Shown(error);
+                    _result.Ok = error is null;
+                    _result.Exit = code;
+                }
+
+                // From the watchdog the UI thread may still change a step's lists (not all under the gate): a
+                // serialization that met one changing is tried again, so worktree.json is written on that path too.
+                for (int attempt = 1; text is null; attempt++)
+                {
+                    try
+                    {
+                        lock (_resultGate)
+                            text = JsonSerializer.Serialize(_result, QaFlags.JsonOptions);
+                    }
+                    catch (InvalidOperationException) when (attempt < 5)
+                    {
+                        Thread.Sleep(50);
+                    }
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                File.WriteAllText(_file, text);
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.GetType().Name}");
+            }
+
+            Environment.Exit(code);
+        }
+
+        /// <summary>worktree.json: shas, kinds, sanitized titles, paths and texts, booleans, counts and timings.</summary>
+        private sealed class WorktreeResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public int Exit { get; set; }
+            public string Name { get; set; } = string.Empty;
+            public string? FailedStep { get; set; }
+            public string? Branch { get; set; }
+            public string? WorktreePath { get; set; }
+            public WorktreePreconditions? Preconditions { get; set; }
+            public List<WorktreeStep> Steps { get; set; } = [];
+        }
+
+        private sealed class WorktreePreconditions
+        {
+            public bool Ok { get; set; }
+            public string? Main { get; set; }
+            public string? Head { get; set; }
+            public string? Folder { get; set; }
+            public bool FolderFree { get; set; }
+            public bool BranchFree { get; set; }
+        }
+
+        private sealed class WorktreeStep
+        {
+            public string Id { get; set; } = string.Empty;
+            public string Via { get; set; } = string.Empty;
+            public string? Skipped { get; set; }
+            public string? Problem { get; set; }
+
+            /// <summary>The commit the step should leave the probe's branch (and the worktree's HEAD) at; none for open,
+            /// remove and checkout-file.</summary>
+            public string? Expected { get; set; }
+            public List<string>? Made { get; set; }
+            public bool? TabSelected { get; set; }
+            public bool Ended { get; set; }
+            public bool? Returned { get; set; }
+            public string? Outcome { get; set; }
+            public double? Ms { get; set; }
+            public List<QaRepoProbes.OpWorktree>? WorktreesBefore { get; set; }
+            public List<QaRepoProbes.OpWorktree>? WorktreesAfter { get; set; }
+            public WorktreeRefs? RefsBefore { get; set; }
+            public WorktreeRefs? RefsAfter { get; set; }
+            public int? TabsBefore { get; set; }
+            public int? TabsAfter { get; set; }
+
+            /// <summary>The worktree's tabs, every window (open: after it; remove: after it).</summary>
+            public int? WorktreeTabs { get; set; }
+            public bool? Listed { get; set; }
+            public bool? FolderExists { get; set; }
+            public bool? SelectedAtClick { get; set; }
+            public bool? SessionAtClick { get; set; }
+            public double? LoadedMs { get; set; }
+            public bool? SameWindow { get; set; }
+            public bool? WorktreeTabMounted { get; set; }
+            public bool? WorktreeTabClosed { get; set; }
+            public bool? UndoEnabled { get; set; }
+            public string? UndoLabel { get; set; }
+            public string? RedoLabel { get; set; }
+            public QaRepoProbes.OpJournal? MainJournalBefore { get; set; }
+            public string? MainJournalBeforeError { get; set; }
+            public QaRepoProbes.OpJournal? MainJournalAfter { get; set; }
+            public string? MainJournalAfterError { get; set; }
+            public QaRepoProbes.OpJournal? WorktreeJournalBefore { get; set; }
+            public string? WorktreeJournalBeforeError { get; set; }
+            public QaRepoProbes.OpJournal? WorktreeJournalAfter { get; set; }
+            public string? WorktreeJournalAfterError { get; set; }
+            public string? File { get; set; }
+            public string? Revision { get; set; }
+            public string? FileBlob { get; set; }
+            public string? FileHash { get; set; }
+            public bool? FileMatches { get; set; }
+            public List<WorktreeToast> Toasts { get; set; } = [];
+            public List<WorktreeError> Errors { get; set; } = [];
+            /// <summary>The click timing of a step run through <see cref="TimedAsync"/>; none for open.</summary>
+            public QaSyncProbe.SyncTiming? Timing { get; set; }
+            public List<string> Failed { get; set; } = [];
+        }
+
+        private sealed class WorktreeRefs
+        {
+            public string? Main { get; set; }
+            public string? Branch { get; set; }
+            public string? Head { get; set; }
+            public string? WorktreeHead { get; set; }
+            public string? WorktreeHeadError { get; set; }
+        }
+
+        private sealed class WorktreeToast
+        {
+            public string Tab { get; set; } = string.Empty;
+            public string Kind { get; set; } = string.Empty;
+            public string Title { get; set; } = string.Empty;
+            public string? Detail { get; set; }
+            public string? Message { get; set; }
+            public double? Ms { get; set; }
+        }
+
+        private sealed class WorktreeError
+        {
+            public string Tab { get; set; } = string.Empty;
+            public string Operation { get; set; } = string.Empty;
+            public string Kind { get; set; } = string.Empty;
+            public string Message { get; set; } = string.Empty;
+        }
+    }
+
+    /// <summary>
+    /// <c>-HistqSubmoduleProbe &lt;name&gt;</c> (QA builds only; with a repo tab on a branch that has a checked-out
+    /// submodule, e.g. <c>-HistqOpen &lt;fresh fx-ops copy with the phase 9 submodule&gt;</c>; run it alone): the phase-11
+    /// auto-update of the submodules after a write that moves a gitlink, on the front window's selected repo tab once its
+    /// log is complete, written to <c>&lt;stateDir&gt;\Probes\submodules.json</c>, then the process quits as File › Exit
+    /// saves and exits (0 when every check passes, 1 otherwise or when a step threw, 2 for a bad name or no QA state
+    /// folder, 3 when not done in 6 minutes). <c>-HistqStateDir &lt;dir&gt;</c> (or <c>HISTQ_DATA_ROOT</c>) is required:
+    /// the probe changes <see cref="PrefKey.AutoUpdateSubmodules"/> (through <see cref="WindowManager.SetPreference"/>, as
+    /// Settings does) and puts the stored value back before it quits (also after a failed step or the watchdog, as far as
+    /// the exit lets it).
+    /// <para>Preconditions (<c>preconditions</c>; any miss fails the run before a write): HEAD is on a branch, and the
+    /// first top-level submodule of the session's list is checked out, clean and on its recorded commit; one on a branch
+    /// (as <c>git submodule add</c> leaves it, which the auto-update leaves alone) is detached first on the same commit
+    /// (<c>detachedByProbe</c>). Made
+    /// without changing a file of either worktree: in the submodule a commit with its HEAD's tree on top of HEAD
+    /// (<c>commit-tree</c>; nothing to fetch), in the repo a commit on top of HEAD whose only change moves that gitlink to
+    /// it (a temporary index in the state folder: <c>read-tree</c>, <c>update-index --cacheinfo</c>, <c>write-tree</c>,
+    /// <c>commit-tree</c>; no ref). The identity is the repo's <c>user.name</c> / <c>user.email</c>, else "Histq QA" /
+    /// <c>qa@histq.invalid</c>.</para>
+    /// Steps, each a checkout as the graph's menu runs it (<see cref="RepoTabSession.CheckoutCommitAsync"/> forward to
+    /// the made commit, <see cref="RepoTabSession.CheckoutBranchAsync"/> back to the branch, the changes carried):
+    /// <c>on-forward</c> and <c>on-back</c> with the preference on (the submodule follows: its HEAD at the new commit, then
+    /// back at the recorded one, waited for up to <see cref="FollowLimit"/>), <c>off-forward</c> and <c>off-back</c> with
+    /// it off (its HEAD stays on the recorded commit, read <see cref="StayWait"/> after the tab is idle). Each step
+    /// records <c>autoUpdate</c>, <c>returned</c>, <c>expected</c>, <c>headBefore</c> / <c>headAfter</c> (the
+    /// submodule's HEAD), <c>followed</c> (<c>headAfter</c> is <c>expected</c>), <c>waitedMs</c>, <c>submodules</c> (the
+    /// reader's list after it: name, path, state, recorded commit, HEAD, moved, change count), <c>sessionCount</c> (the
+    /// tab's own list), <c>toasts</c> (kind, title, detail) and <c>errors</c>; then <c>failed</c>. <c>prefStored</c> /
+    /// <c>prefRestored</c>. Every text recorded is sanitized with its URLs' userinfo removed.
+    /// </summary>
+    internal sealed class QaSubmoduleProbe
+    {
+        private const string Flag = "-HistqSubmoduleProbe";
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(6);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan StepLimit = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan ListLimit = TimeSpan.FromSeconds(60);
+
+        /// <summary>How long a step with the preference on waits for the submodule to follow.</summary>
+        private static readonly TimeSpan FollowLimit = TimeSpan.FromSeconds(60);
+
+        /// <summary>How long a step with the preference off waits, once the tab is idle, before it reads the submodule.</summary>
+        private static readonly TimeSpan StayWait = TimeSpan.FromSeconds(3);
+        private static readonly TimeSpan RestoreLimit = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(200);
+
+        private readonly string? _name;
+        private readonly string? _flagError;
+        private readonly SubmoduleResult _result = new();
+        private readonly object _resultGate = new();
+        private readonly object _restoreGate = new();
+        private readonly List<Action> _listening = [];
+        private string _file = string.Empty;
+        private string _stateRoot = string.Empty;
+        private string _step = "load";
+        private int _finished;
+        private bool _stateDirMode;
+        private WindowManager? _manager;
+
+        /// <summary>The stored preference before the probe changed it; null until read.</summary>
+        private bool? _savedPref;
+        private Task? _restore;
+
+        /// <summary>The step running: the toasts and errors go to it. UI thread.</summary>
+        private SubmoduleStep? _current;
+
+        private QaSubmoduleProbe(string? name, string? flagError)
+        {
+            _name = name;
+            _flagError = flagError;
+        }
+
+        /// <summary>The probe of <paramref name="arguments"/>; null without the flag.</summary>
+        public static QaSubmoduleProbe? Read(IReadOnlyList<string> arguments)
+        {
+            if (!arguments.Contains(Flag, StringComparer.Ordinal))
+                return null;
+            string? name = new LaunchFlags(arguments).String(Flag);
+            bool valid = name is { Length: > 0 and <= 64 } && name[0] != '-'
+                && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');
+            return valid
+                ? new QaSubmoduleProbe(name, null)
+                : new QaSubmoduleProbe(null, $"the name must be 1-64 letters, digits, _ or - (not first), not '{name}'");
+        }
+
+        /// <summary>Runs the probe once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "submodules.json");
+            _stateRoot = paths.Root;
+            _stateDirMode = paths.IsStateDirMode;
+            _manager = windows;
+            _result.Name = _name ?? string.Empty;
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3),
+                TaskScheduler.Default);
+            Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1);
+            _ = RunAsync(windows, ready);
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready)
+        {
+            if (_flagError is not null)
+            {
+                await Task.Run(() => Finish(_flagError, 2));
+                return;
+            }
+
+            if (!_stateDirMode)
+            {
+                await Task.Run(() => Finish(
+                    $"{StatePaths.StateDirFlag} <dir> is required: the probe changes the autoUpdateSubmodules preference "
+                    + "and must not run on the real state folder", 2));
+                return;
+            }
+
+            string? failure = null;
+            try
+            {
+                // Resumes on the UI thread (its SynchronizationContext), as every await below.
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                await ProbeAsync(windows);
+            }
+            catch (Exception error)
+            {
+                failure = $"{_step}: {error.GetType().Name}: {error.Message}";
+                lock (_resultGate)
+                    _result.FailedStep = _step;
+            }
+            finally
+            {
+                foreach (Action stop in _listening)
+                    stop();
+                _listening.Clear();
+                // Before QaQuit waits for the preference writes, so the stored value is what is saved.
+                await RestorePref();
+                lock (_resultGate)
+                    _result.PrefRestored = _savedPref is null || _restore is { IsCompletedSuccessfully: true };
+            }
+
+            if (failure is null && FailedChecks() is { Count: > 0 } failed)
+                failure = "checks failed: " + string.Join(", ", failed);
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1));
+        }
+
+        private async Task ProbeAsync(WindowManager windows)
+        {
+            (MainWindow window, RepoLayoutView layout) = await QaToastProbe.LayoutAsync(windows);
+            RepoTabSession session = layout.QaSession;
+            if (session.QaGit is not ({ } runner, { } environment))
+                throw new InvalidOperationException("the session has no git runner");
+            var git = new QaSyncProbe.SyncGit(runner, environment, session.WorktreeRoot);
+
+            _step = "profile";
+            if (await Task.WhenAny(session.ProfileResolved, Task.Delay(StepLimit)) != session.ProfileResolved)
+                throw new TimeoutException($"the tab's profile was not bound within {StepLimit.TotalMinutes} minutes");
+            await QaRepoProbes.OpIdleAsync(session, "the start");
+
+            _step = "preconditions";
+            var pre = new SubmodulePreconditions();
+            lock (_resultGate)
+                _result.Preconditions = pre;
+            string? branch = (session.ShownRefs?.Head as Head.Branch)?.Name;
+            pre.Branch = branch is null ? null : Shown(branch);
+            var clock = Stopwatch.StartNew();
+            session.LoadSubmodules();
+            while (session.Submodules is null && session.SubmodulesFailure is null && clock.Elapsed < ListLimit)
+                await Task.Delay(Poll);
+            IReadOnlyList<Submodule> list = session.Submodules ?? [];
+            Submodule? submodule = list.FirstOrDefault(each => !SubmoduleDetail.IsNestedIn(each.Path, list));
+            string? folder = submodule is null ? null : session.SubmoduleFolder(submodule.Path);
+            pre.Path = submodule is null ? null : Shown(submodule.Path);
+            pre.Recorded = submodule?.RecordedCommit;
+            pre.Head = (submodule?.State as SubmoduleState.CheckedOut)?.Head;
+            pre.Detached = submodule?.State is SubmoduleState.CheckedOut { Branch: null };
+            if (submodule is { State: SubmoduleState.CheckedOut { Branch: not null }, ChangeCount: 0, IsMoved: false }
+                && folder is not null)
+            {
+                // `git submodule add` leaves it on a branch, where the auto-update leaves it alone: detached first, on
+                // the same commit (no file changes).
+                await (git with { Root = folder }).TextAsync("checkout", "--detach");
+                pre.DetachedByProbe = true;
+                pre.Detached = true;
+            }
+
+            pre.Clean = submodule?.ChangeCount == 0;
+            pre.ListFailure = session.SubmodulesFailure is { } listFailure ? Shown(listFailure) : null;
+            bool stored = await Task.Run(() => windows.Preferences.Get<bool>(PrefKey.AutoUpdateSubmodules));
+            pre.PrefStored = stored;
+            var missing = new List<string>();
+            if (branch is null)
+                missing.Add("HEAD is not on a branch");
+            if (submodule is null || folder is null)
+                missing.Add("the repo has no top-level submodule");
+            else if (pre.Head is null)
+                missing.Add($"{submodule.Path} is not checked out");
+            else if (pre.Detached != true || pre.Clean != true || submodule.IsMoved)
+                missing.Add($"{submodule.Path} must be detached, clean and on its recorded commit");
+            pre.Ok = missing.Count == 0;
+            if (missing.Count > 0)
+                throw new InvalidOperationException(string.Join("; ", missing));
+            string path = submodule!.Path;
+            string recorded = submodule.RecordedCommit;
+            SubmoduleSnapshot Snapshot(Submodule each) => new()
+            {
+                Name = Shown(each.Name),
+                Path = Shown(each.Path),
+                State = each.State switch
+                {
+                    SubmoduleState.CheckedOut => "checkedOut",
+                    SubmoduleState.NotCheckedOut => "notCheckedOut",
+                    _ => "notInitialized",
+                },
+                Recorded = each.RecordedCommit,
+                Head = (each.State as SubmoduleState.CheckedOut)?.Head,
+                Moved = each.IsMoved,
+                Changes = each.ChangeCount,
+            };
+
+            _step = "make";
+            string userName = (await git.ConfigAsync("user.name")) ?? "Histq QA";
+            string userEmail = (await git.ConfigAsync("user.email")) ?? "qa@histq.invalid";
+            var sub = git with { Root = folder! };
+            string moved = await sub.CommitAsync((userName, userEmail), recorded, $"histq submodule probe {_name}");
+            string head = await git.RevAsync("HEAD") ?? throw new InvalidOperationException("HEAD names no commit");
+            string index = Path.Combine(_stateRoot, $"submodule-probe-{_name}.index");
+            string commit;
+            try
+            {
+                var temporary = git with { Env = new Dictionary<string, string>(git.Env) { ["GIT_INDEX_FILE"] = index } };
+                await temporary.TextAsync("read-tree", "HEAD");
+                await temporary.TextAsync("update-index", "--cacheinfo", $"160000,{moved},{path}");
+                string tree = (await temporary.TextAsync("write-tree")).Trim();
+                commit = (await git.TextAsync(
+                    "-c", "user.name=" + userName, "-c", "user.email=" + userEmail,
+                    "commit-tree", "-p", head, "-m", $"histq submodule probe {_name}: move {path}", tree)).Trim();
+            }
+            finally
+            {
+                File.Delete(index);
+            }
+
+            lock (_resultGate)
+            {
+                _result.SubmoduleCommit = moved;
+                _result.Commit = commit;
+                _result.Head = head;
+            }
+
+            Listen(session);
+            string label = commit[..Math.Min(7, commit.Length)];
+            foreach ((string id, bool on, bool forward) in new[]
+            {
+                ("on-forward", true, true), ("on-back", true, false), ("off-forward", false, true), ("off-back", false, false),
+            })
+            {
+                _step = id;
+                var step = new SubmoduleStep { Id = id, AutoUpdate = on };
+                lock (_resultGate)
+                    _result.Steps.Add(step);
+                if (await Task.Run(() => windows.Preferences.Get<bool>(PrefKey.AutoUpdateSubmodules)) != on)
+                {
+                    lock (_restoreGate)
+                        _savedPref ??= stored;
+                    await windows.SetPreference(PrefKey.AutoUpdateSubmodules, on);
+                }
+
+                // With it on the submodule follows the commit HEAD records; with it off it stays on the recorded one.
+                step.Expected = on && forward ? moved : recorded;
+                step.HeadBefore = await sub.RevAsync("HEAD");
+                var stepClock = Stopwatch.StartNew();
+                _current = step;
+                Task<bool> checkout = forward
+                    ? session.CheckoutCommitAsync(commit, label)
+                    : session.CheckoutBranchAsync(branch!, GitOperations.AutostashMode.Carry);
+                if (await Task.WhenAny(checkout, Task.Delay(StepLimit)) != checkout)
+                    throw new TimeoutException($"{id}: the checkout did not end within {StepLimit.TotalMinutes} minutes");
+                step.Returned = await checkout;
+                await QaRepoProbes.OpIdleAsync(session, id);
+                if (on)
+                {
+                    while (await sub.RevAsync("HEAD") != step.Expected && stepClock.Elapsed < FollowLimit)
+                        await Task.Delay(Poll);
+                }
+                else
+                {
+                    await Task.Delay(StayWait);
+                }
+
+                // The auto-update is an operation of its own, after the checkout's.
+                await QaRepoProbes.OpIdleAsync(session, id);
+                step.HeadAfter = await sub.RevAsync("HEAD");
+                step.Followed = step.HeadAfter == step.Expected;
+                step.WaitedMs = Math.Round(stepClock.Elapsed.TotalMilliseconds, 1);
+                step.RepoHead = await git.RevAsync("HEAD");
+                step.Submodules = [.. (await SubmoduleReader.ListAsync(git.Runner, git.Root, git.Env)).Select(Snapshot)];
+                step.SessionCount = session.Submodules?.Count;
+                _current = null;
+            }
+        }
+
+        /// <summary>Records <paramref name="session"/>'s toasts and errors in the step running.</summary>
+        private void Listen(RepoTabSession session)
+        {
+            session.WriteFailed += OnWriteFailed;
+            session.OperationSucceeded += OnSucceeded;
+            session.QaOperationFailed += OnOperationFailed;
+
+            void OnWriteFailed(WriteProblem problem) => Toast(problem.Kind, problem.Title, problem.Detail);
+
+            void OnSucceeded(string title, string? detail) => Toast(ToastKind.Success, title, detail);
+
+            void OnOperationFailed(string operation, Exception error) =>
+                _current?.Errors.Add(Shown($"{Shown(operation)}: {error.GetType().Name}: {error.Message}"));
+
+            _listening.Add(() =>
+            {
+                session.WriteFailed -= OnWriteFailed;
+                session.OperationSucceeded -= OnSucceeded;
+                session.QaOperationFailed -= OnOperationFailed;
+            });
+        }
+
+        private void Toast(ToastKind kind, string title, string? detail)
+        {
+            if (_current is not { } step)
+                return;
+            step.Toasts.Add(new SubmoduleToast
+            {
+                Kind = kind.ToString(),
+                Title = Shown(title),
+                Detail = detail is null ? null : Shown(detail),
+            });
+        }
+
+        private static string Shown(string text) => DisplayText.Sanitize(DisplayText.RedactUrlCredentials(text), 500);
+
+        /// <summary>The checks, each step's misses in its <c>failed</c>; the names of the steps that missed any.</summary>
+        private List<string> FailedChecks()
+        {
+            lock (_resultGate)
+            {
+                var failed = new List<string>();
+                if (_result.Preconditions is not { Ok: true })
+                    failed.Add("preconditions");
+                if (_result.Steps.Count != 4)
+                    failed.Add("steps");
+                if (_result.PrefRestored != true)
+                    failed.Add("prefRestored");
+                foreach (SubmoduleStep step in _result.Steps)
+                {
+                    Check(step, "returned", step.Returned == true);
+                    Check(step, "followed", step.Followed == true);
+                    bool updated = step.Toasts.Any(toast => toast.Kind == nameof(ToastKind.Success)
+                        && toast.Title.StartsWith("Updated ", StringComparison.Ordinal));
+                    // Forward with it on: the update's own toast names it; with it off nothing runs.
+                    if (step.AutoUpdate && step.Id.EndsWith("forward", StringComparison.Ordinal))
+                        Check(step, "updatedToast", updated);
+                    if (!step.AutoUpdate)
+                        Check(step, "noUpdate", !updated);
+                    // No failure and no warning (a submodule left alone or failed is one).
+                    Check(step, "noFailure", step.Errors.Count == 0
+                        && step.Toasts.All(toast => toast.Kind == nameof(ToastKind.Success)));
+                }
+
+                failed.AddRange(_result.Steps.Where(step => step.Failed.Count > 0).Select(step => step.Id));
+                return failed;
+            }
+        }
+
+        private static void Check(SubmoduleStep step, string check, bool ok)
+        {
+            if (!ok && !step.Failed.Contains(check))
+                step.Failed.Add(check);
+        }
+
+        /// <summary>Puts back the preference read before the first step changed it, once (nothing before that): queued
+        /// after every preference write. The task never faults.</summary>
+        private Task RestorePref()
+        {
+            lock (_restoreGate)
+            {
+                if (_restore is null && _savedPref is { } saved && _manager is { } manager)
+                    _restore = manager.SetPreference(PrefKey.AutoUpdateSubmodules, saved);
+                return _restore ?? Task.CompletedTask;
+            }
+        }
+
+        /// <summary>Puts the preference back when the run did not, writes submodules.json (with
+        /// <paramref name="error"/>, sanitized), then exits with <paramref name="code"/>; once. Any thread.</summary>
+        private void Finish(string? error, int code)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            try
+            {
+                if (!RestorePref().Wait(RestoreLimit))
+                    Trace.WriteLine("Histq: the submodule probe's preference restore still running at exit");
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: the submodule probe's preference not restored: {failure.GetType().Name}");
+            }
+
+            try
+            {
+                string? text = null;
+                lock (_resultGate)
+                {
+                    _result.Error = error is null ? null : Shown(error);
+                    _result.Ok = error is null;
+                    _result.Exit = code;
+                }
+
+                for (int attempt = 1; text is null; attempt++)
+                {
+                    try
+                    {
+                        lock (_resultGate)
+                            text = JsonSerializer.Serialize(_result, QaFlags.JsonOptions);
+                    }
+                    catch (InvalidOperationException) when (attempt < 5)
+                    {
+                        Thread.Sleep(50);
+                    }
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                File.WriteAllText(_file, text);
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.GetType().Name}");
+            }
+
+            Environment.Exit(code);
+        }
+
+        /// <summary>submodules.json: shas, kinds, sanitized names, titles and texts, booleans, counts and timings.</summary>
+        private sealed class SubmoduleResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public int Exit { get; set; }
+            public string Name { get; set; } = string.Empty;
+            public string? FailedStep { get; set; }
+            public SubmodulePreconditions? Preconditions { get; set; }
+
+            /// <summary>The repo's HEAD before the steps, the commit made in the submodule and the one made in the repo
+            /// (which records the submodule at it).</summary>
+            public string? Head { get; set; }
+            public string? SubmoduleCommit { get; set; }
+            public string? Commit { get; set; }
+            public List<SubmoduleStep> Steps { get; set; } = [];
+            public bool? PrefRestored { get; set; }
+        }
+
+        private sealed class SubmodulePreconditions
+        {
+            public bool Ok { get; set; }
+            public string? Branch { get; set; }
+            public string? Path { get; set; }
+            public string? Recorded { get; set; }
+            public string? Head { get; set; }
+            public bool? Detached { get; set; }
+
+            /// <summary>It was on a branch and the probe detached it (same commit).</summary>
+            public bool? DetachedByProbe { get; set; }
+            public bool? Clean { get; set; }
+            public string? ListFailure { get; set; }
+            public bool? PrefStored { get; set; }
+        }
+
+        private sealed class SubmoduleStep
+        {
+            public string Id { get; set; } = string.Empty;
+            public bool AutoUpdate { get; set; }
+            public bool? Returned { get; set; }
+            public string? Expected { get; set; }
+            public string? HeadBefore { get; set; }
+            public string? HeadAfter { get; set; }
+            public bool? Followed { get; set; }
+            public double? WaitedMs { get; set; }
+            public string? RepoHead { get; set; }
+            public List<SubmoduleSnapshot>? Submodules { get; set; }
+            public int? SessionCount { get; set; }
+            public List<SubmoduleToast> Toasts { get; set; } = [];
+            public List<string> Errors { get; set; } = [];
+            public List<string> Failed { get; set; } = [];
+        }
+
+        private sealed class SubmoduleSnapshot
+        {
+            public string Name { get; set; } = string.Empty;
+            public string Path { get; set; } = string.Empty;
+            public string State { get; set; } = string.Empty;
+            public string? Recorded { get; set; }
+            public string? Head { get; set; }
+            public bool Moved { get; set; }
+            public int Changes { get; set; }
+        }
+
+        private sealed class SubmoduleToast
+        {
+            public string Kind { get; set; } = string.Empty;
+            public string Title { get; set; } = string.Empty;
+            public string? Detail { get; set; }
+        }
+    }
+
+    /// <summary>
+    /// <c>-HistqCloneDialogProbe &lt;name&gt; -HistqCloneUrl &lt;url&gt; -HistqCloneDest &lt;dest&gt;</c> (QA builds
+    /// only; with <c>-HistqSshKey &lt;path&gt;</c> for an ssh URL; run it alone): the phase-11 Repository › Clone… flow of
+    /// the installed app on the front window, written to <c>&lt;stateDir&gt;\Probes\clonedialog.json</c>, then the
+    /// process quits as File › Exit saves and exits (0 when every check passes, 1 otherwise or when a step threw, 2 for
+    /// a bad flag or no QA state folder, 3 when not done in 8 minutes). The URL and the folder are flags of their own,
+    /// not values after <c>-HistqCloneDialogProbe</c>: a bare launch argument that is an existing folder opens as a tab
+    /// (<see cref="LaunchFlags.Positional"/> gives a flag one value), so a local remote such as
+    /// <c>C:\HistqQA\remote.git</c> would open. <c>&lt;dest&gt;</c> is a fully qualified folder that does not exist yet
+    /// (a space in it is fine; PowerShell 5 passes <c>'"C:\a b"'</c>). <c>-HistqStateDir &lt;dir&gt;</c> (or
+    /// <c>HISTQ_DATA_ROOT</c>) is required: the clone opens in a tab and goes into the recent repos. The clone runs as
+    /// the state folder's default profile (as the menu's clone does), or with <c>-HistqSshKey</c> (a fully qualified
+    /// existing private key, never read here) as a QA profile with that key and no accounts, so an ssh clone runs
+    /// without a prompt; the VM passes the key, it does not seed profiles.json.
+    /// <para>Each run opens the dialog as the menu item does (<see cref="WindowManager.CloneAsync"/>), fills it as a user
+    /// would (the URL, the location and the folder name from the destination, "Clone submodules" on) and presses Clone
+    /// (<see cref="CloneForm"/>'s own start, the button's); its progress lines are read where the dialog shows them (the
+    /// form's only writer of its progress text) and its toasts where the flow raises them (then found on the window's
+    /// toast host).</para>
+    /// <list type="number">
+    /// <item><c>clone</c>: <c>&lt;url&gt;</c> into <c>&lt;dest&gt;</c>: <c>dialogAtClick</c> (the dialog made in the
+    /// call's own turn), <c>cloneEnabled</c>, <c>startingAtSubmit</c> / <c>inputsOffAtSubmit</c> (the press's own turn),
+    /// <c>ms</c>, <c>lineCount</c> and <c>lastLine</c> (as shown), <c>toasts</c> (kind, title, detail, message: as
+    /// raised, redacted and sanitized), then the tab: <c>tabOpened</c> (the window's selected tab is the clone, its log
+    /// loaded: <c>loadedMs</c>), <c>tabsBefore</c> / <c>tabsAfter</c>, its <c>head</c> and <c>headRef</c>,
+    /// <c>originHead</c> (<c>refs/remotes/origin/HEAD</c>), <c>headMatchesOrigin</c>, <c>submodules</c> (the reader's
+    /// list: name, path, state, recorded commit, HEAD, moved, change count), <c>submodulesCheckedOut</c> (at least one,
+    /// all checked out on their recorded commit) and <c>submoduleWarning</c> (a "Cloning submodules failed"
+    /// toast).</item>
+    /// <item><c>userinfo</c>: a clone of <c>https://qa:&lt;random&gt;@127.0.0.1:&lt;closed port&gt;/x.git</c> (a port
+    /// bound and released first, so the connection is refused without any network) into
+    /// <c>&lt;stateDir&gt;\clone-userinfo &lt;name&gt;</c>, with one seeded git-like line holding that URL pushed
+    /// through the dialog's progress text right after the press (so the redaction is exercised even when git prints no
+    /// URL). Booleans and counts only, never a text (README Secrets): <c>lineCount</c>, <c>rawLinesWithUserinfo</c>
+    /// (lines given to the dialog that held the userinfo), <c>seededShown</c>, <c>shownLinesWithUserinfo</c>,
+    /// <c>errorTextUserinfoShown</c>, <c>failureToast</c> (a "Clone failed" failure toast raised), <c>toastShown</c> (that
+    /// card is up), <c>toastUserinfoShown</c> (its title, detail or message), <c>copyUserinfoShown</c> (its Copy text),
+    /// <c>userinfoShown</c> (any of them; false expected) and <c>folderLeft</c> (the destination exists after).</item>
+    /// <item><c>cancel</c>: a clone of <c>https://127.0.0.1:&lt;port&gt;/x.git</c> from a loopback listener that accepts
+    /// and never answers (git waits in its handshake) into <c>&lt;stateDir&gt;\clone-cancel &lt;name&gt;</c>; once git
+    /// made its <c>.git</c> folder (<c>gitFolderBeforeStop</c>, waited for up to <see cref="StopWait"/>) Cancel is
+    /// pressed: <c>stoppingShown</c>, then the outcome (<c>Stopped</c>), <c>folderLeft</c> (false: the unfinished
+    /// folder removed) and no toast. <c>skipped</c> (not graded, but recorded) when the clone ended by itself first or
+    /// no <c>.git</c> folder came in time.</item>
+    /// </list>
+    /// A run that stopped says where in <c>failedStep</c>; every step lists <c>failed</c>, the checks it missed.
+    /// </summary>
+    internal sealed partial class QaCloneDialogProbe
+    {
+        private const string Flag = "-HistqCloneDialogProbe";
+        private const string UrlFlag = "-HistqCloneUrl";
+        private const string DestFlag = "-HistqCloneDest";
+        private const string SshKeyFlag = "-HistqSshKey";
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(8);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan FlowLimit = TimeSpan.FromMinutes(3);
+        private static readonly TimeSpan LoadLimit = TimeSpan.FromSeconds(90);
+        private static readonly TimeSpan FillWait = TimeSpan.FromMilliseconds(400);
+
+        /// <summary>How long the cancel step waits for git's <c>.git</c> folder before it presses Cancel.</summary>
+        private static readonly TimeSpan StopWait = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan GitLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(50);
+
+        private readonly string? _name;
+        private readonly string? _url;
+        private readonly string? _dest;
+        private readonly string? _sshKey;
+        private readonly string? _flagError;
+        private readonly CloneDialogResult _result = new();
+        private readonly object _resultGate = new();
+        private string _file = string.Empty;
+        private string _stateRoot = string.Empty;
+        private string _step = "load";
+        private int _finished;
+        private bool _stateDirMode;
+
+        /// <summary>The userinfo step's password, kept out of the written error text; null before.</summary>
+        private volatile string? _secret;
+
+        /// <summary>The toasts the clone flow raised during the step running (raw texts, never written out as such).
+        /// UI thread.</summary>
+        private List<(ToastKind Kind, string Title, string? Detail, string? Message)>? _toasts;
+
+        private QaCloneDialogProbe(string? name, string? url, string? dest, string? sshKey, string? flagError)
+        {
+            _name = name;
+            _url = url;
+            _dest = dest;
+            _sshKey = sshKey;
+            _flagError = flagError;
+        }
+
+        /// <summary>The probe of <paramref name="arguments"/>; null without the flag.</summary>
+        public static QaCloneDialogProbe? Read(IReadOnlyList<string> arguments)
+        {
+            if (!arguments.Contains(Flag, StringComparer.Ordinal))
+                return null;
+            var flags = new LaunchFlags(arguments);
+            string? name = flags.String(Flag);
+            bool validName = name is { Length: > 0 and <= 64 } && name[0] != '-'
+                && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');
+            if (!validName)
+                return new QaCloneDialogProbe(null, null, null, null, $"the name must be 1-64 letters, digits, _ or - (not first), not '{name}'");
+            string? url = QaFlags.NonEmpty(flags.String(UrlFlag));
+            if (url is null)
+                return new QaCloneDialogProbe(name, null, null, null, $"{UrlFlag} must be given");
+            string? dest = QaFlags.NonEmpty(flags.String(DestFlag));
+            if (dest is null || !Path.IsPathFullyQualified(dest))
+                return new QaCloneDialogProbe(name, url, null, null, $"{DestFlag} must be given as a full path");
+            string? key = QaFlags.NonEmpty(flags.String(SshKeyFlag));
+            if (key is not null && (!Path.IsPathFullyQualified(key) || !File.Exists(key)))
+                return new QaCloneDialogProbe(name, url, dest, null, $"{SshKeyFlag} must be the full path of an existing key file");
+            return new QaCloneDialogProbe(name, url, dest, key, null);
+        }
+
+        /// <summary>Runs the probe once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "clonedialog.json");
+            _stateRoot = paths.Root;
+            _stateDirMode = paths.IsStateDirMode;
+            _result.Name = _name ?? string.Empty;
+            _result.Url = _url is null ? null : Shown(_url);
+            _result.Dest = _dest is null ? null : Shown(_dest);
+            _result.Profile = _sshKey is null ? "default" : "sshKey";
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3),
+                TaskScheduler.Default);
+            Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1);
+            _ = RunAsync(windows, ready);
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready)
+        {
+            if (_flagError is not null)
+            {
+                await Task.Run(() => Finish(_flagError, 2));
+                return;
+            }
+
+            if (!_stateDirMode)
+            {
+                await Task.Run(() => Finish(
+                    $"{StatePaths.StateDirFlag} <dir> is required: the clone opens in a tab and goes into the recent "
+                    + "repos, which must not be the real state folder's", 2));
+                return;
+            }
+
+            string? failure = null;
+            WindowManager.QaCloneToastRaised += OnToast;
+            try
+            {
+                // Resumes on the UI thread (its SynchronizationContext), as every await below.
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                await ProbeAsync(windows);
+            }
+            catch (Exception error)
+            {
+                failure = $"{_step}: {error.GetType().Name}: {error.Message}";
+                lock (_resultGate)
+                    _result.FailedStep = _step;
+            }
+            finally
+            {
+                WindowManager.QaCloneToastRaised -= OnToast;
+            }
+
+            if (failure is null && FailedChecks() is { Count: > 0 } failed)
+                failure = "checks failed: " + string.Join(", ", failed);
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1));
+        }
+
+        private void OnToast(MainWindow window, ToastKind kind, string title, string? detail, string? message) =>
+            _toasts?.Add((kind, title, detail, message));
+
+        private async Task ProbeAsync(WindowManager windows)
+        {
+            if (windows.Windows.Count == 0)
+                throw new InvalidOperationException("no window is open");
+            MainWindow window = windows.Windows[0];
+            Func<CancellationToken, Task<CloneContext>>? context = _sshKey is null
+                ? null
+                : ct => SshContextAsync(windows, ct);
+
+            // A fresh state folder opens on the Welcome tab alone: nothing to settle, so the window's content may not
+            // be in its XamlRoot yet, and CloneAsync then shows no dialog.
+            _step = "window";
+            var waited = Stopwatch.StartNew();
+            while (window.Content?.XamlRoot is not { } root || DialogGate.IsShowing(root))
+            {
+                if (waited.Elapsed >= SettleLimit)
+                    throw new InvalidOperationException(window.Content?.XamlRoot is null
+                        ? "the window's content has no XamlRoot"
+                        : "another dialog is up in the window");
+                await Task.Delay(Poll);
+            }
+
+            // 1. The clone, with its submodules, opened in a tab.
+            _step = "clone";
+            string folder = Path.TrimEndingDirectorySeparator(_dest!);
+            var clone = new CloneDialogStep { Id = "clone" };
+            lock (_resultGate)
+                _result.Steps.Add(clone);
+            (CloneForm form, var toasts) = await DialogRunAsync(clone, windows, window, context, _url!, folder, null);
+            List<(string Raw, string Shown)> lines = form.QaLines();
+            clone.LastLine = lines.Count > 0 ? Shown(lines[^1].Shown) : null;
+            clone.Toasts = [.. toasts.Select(toast => new CloneDialogToast
+            {
+                Kind = toast.Kind.ToString(),
+                Title = Shown(toast.Title),
+                Detail = toast.Detail is null ? null : Shown(toast.Detail),
+                Message = toast.Message is null ? null : Shown(toast.Message),
+            })];
+            clone.SubmoduleWarning = toasts.Any(toast => toast.Kind == ToastKind.Warning
+                && string.Equals(toast.Title, "Cloning submodules failed", StringComparison.Ordinal));
+
+            _step = "tab";
+            var clock = Stopwatch.StartNew();
+            RepoLayoutView? layout = null;
+            while (layout is null)
+            {
+                if (clock.Elapsed > LoadLimit)
+                    throw new TimeoutException($"the clone's tab did not load within {LoadLimit.TotalSeconds} s");
+                if (window.Tabs.SelectedIndex is { } index && window.Tabs.Tabs[index].Path is { } path
+                    && PathFlavor.Host.KeysEqual(PathFlavor.Host.Standardized(path), PathFlavor.Host.Standardized(folder))
+                    && window.QaContentHost.QaShownLayout(window.Tabs) is { } shown)
+                {
+                    if (shown.QaLoadFailed)
+                        throw new InvalidOperationException("the clone's tab failed to load");
+                    if (shown.QaGraph.Data?.Snapshot.IsComplete == true)
+                        layout = shown;
+                }
+
+                if (layout is null)
+                    await Task.Delay(Poll);
+            }
+
+            clone.TabOpened = true;
+            clone.LoadedMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            clone.TabsAfter = window.Tabs.Tabs.Count;
+
+            _step = "head";
+            if (layout.QaSession.QaGit is not ({ } runner, { } environment))
+                throw new InvalidOperationException("the clone's session has no git runner");
+            var git = new QaSyncProbe.SyncGit(runner, environment, folder);
+            clone.Head = await git.RevAsync("HEAD");
+            GitResult headRef = await runner.RunAsync(
+                ["symbolic-ref", "-q", "HEAD"], folder, environment, null, timeout: GitLimit, allowedExitCodes: [0, 1]);
+            clone.HeadRef = headRef.ExitCode == 0 ? Shown(headRef.Text.Trim()) : null;
+            clone.OriginHead = await git.RevAsync("refs/remotes/origin/HEAD");
+            clone.HeadMatchesOrigin = clone.Head is not null && clone.Head == clone.OriginHead;
+
+            _step = "submodules";
+            IReadOnlyList<Submodule> submodules = await SubmoduleReader.ListAsync(runner, folder, environment);
+            clone.Submodules = [.. submodules.Select(each => new CloneDialogSubmodule
+            {
+                Name = Shown(each.Name),
+                Path = Shown(each.Path),
+                State = each.State switch
+                {
+                    SubmoduleState.CheckedOut => "checkedOut",
+                    SubmoduleState.NotCheckedOut => "notCheckedOut",
+                    _ => "notInitialized",
+                },
+                Recorded = each.RecordedCommit,
+                Head = (each.State as SubmoduleState.CheckedOut)?.Head,
+                Moved = each.IsMoved,
+                Changes = each.ChangeCount,
+            })];
+            clone.SubmodulesCheckedOut = submodules.Count > 0
+                && submodules.All(each => each.State is SubmoduleState.CheckedOut && !each.IsMoved);
+
+            // 2. A failing clone of a URL with a password: no userinfo shown anywhere.
+            _step = "userinfo";
+            var userinfo = new CloneDialogStep { Id = "userinfo" };
+            lock (_resultGate)
+                _result.Steps.Add(userinfo);
+            string secret = "s" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant();
+            _secret = secret;
+            var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+            listener.Stop();
+            string url = string.Create(
+                System.Globalization.CultureInfo.InvariantCulture, $"https://qa:{secret}@127.0.0.1:{port}/x.git");
+            string seed = $"fatal: unable to access '{url}/': seeded by the probe";
+            string failing = Path.Combine(_stateRoot, $"clone-userinfo {_name}");
+            if (Directory.Exists(failing) || File.Exists(failing))
+                throw new InvalidOperationException($"{failing} already exists (use a fresh state folder or another name)");
+            (CloneForm failForm, var failToasts) = await DialogRunAsync(userinfo, windows, window, null, url, failing, seed);
+            List<(string Raw, string Shown)> failLines = failForm.QaLines();
+            userinfo.RawLinesWithUserinfo = failLines.Count(line => HasUserinfo(line.Raw, secret));
+            userinfo.ShownLinesWithUserinfo = failLines.Count(line => HasUserinfo(line.Shown, secret));
+            userinfo.SeededShown = failLines.Any(line => string.Equals(line.Raw, seed, StringComparison.Ordinal));
+            userinfo.ErrorTextUserinfoShown = HasUserinfo(failForm.QaErrorText, secret);
+            int found = failToasts.FindIndex(
+                each => each.Kind == ToastKind.Failure && string.Equals(each.Title, "Clone failed", StringComparison.Ordinal));
+            (ToastKind Kind, string Title, string? Detail, string? Message)? failed = found < 0 ? null : failToasts[found];
+            userinfo.FailureToast = failed is not null;
+            userinfo.Toasts = [.. failToasts.Select(each => new CloneDialogToast
+            {
+                Kind = each.Kind.ToString(),
+                Title = Shown(each.Title),
+            })];
+            if (failed is { } raised)
+            {
+                userinfo.ToastUserinfoShown = HasUserinfo(raised.Title, secret) || HasUserinfo(raised.Detail, secret)
+                    || HasUserinfo(raised.Message, secret);
+                (bool cardShown, _, _, string? copy) =
+                    window.QaToasts.QaFind(raised.Kind, raised.Title, raised.Detail, raised.Message, null);
+                userinfo.ToastShown = cardShown;
+                userinfo.CopyUserinfoShown = HasUserinfo(copy, secret);
+            }
+
+            userinfo.UserinfoShown = userinfo.ShownLinesWithUserinfo > 0 || userinfo.ErrorTextUserinfoShown == true
+                || userinfo.ToastUserinfoShown == true || userinfo.CopyUserinfoShown == true;
+            userinfo.FolderLeft = Directory.Exists(failing);
+
+            // 3. Cancel while git waits on a server that never answers: git stops and its folder is removed.
+            _step = "cancel";
+            var cancel = new CloneDialogStep { Id = "cancel" };
+            lock (_resultGate)
+                _result.Steps.Add(cancel);
+            string stopped = Path.Combine(_stateRoot, $"clone-cancel {_name}");
+            if (Directory.Exists(stopped) || File.Exists(stopped))
+                throw new InvalidOperationException($"{stopped} already exists (use a fresh state folder or another name)");
+            var silent = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            var held = new List<System.Net.Sockets.TcpClient>();
+            silent.Start();
+            try
+            {
+                int silentPort = ((System.Net.IPEndPoint)silent.LocalEndpoint).Port;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        // Accepted and never answered: git's TLS handshake waits.
+                        while (true)
+                        {
+                            System.Net.Sockets.TcpClient client = await silent.AcceptTcpClientAsync();
+                            lock (held)
+                                held.Add(client);
+                        }
+                    }
+                    catch (Exception error) when (error is System.Net.Sockets.SocketException or ObjectDisposedException
+                                                      or InvalidOperationException)
+                    {
+                        // The listener stopped.
+                    }
+                });
+                string silentUrl = string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture, $"https://127.0.0.1:{silentPort}/x.git");
+                (_, var cancelToasts) = await DialogRunAsync(cancel, windows, window, null, silentUrl, stopped, null, async form =>
+                {
+                    // Git makes the folder and its .git before it reaches the server.
+                    var wait = Stopwatch.StartNew();
+                    while (!Directory.Exists(Path.Combine(stopped, ".git")) && wait.Elapsed < StopWait
+                           && form.QaOutcome is null)
+                    {
+                        await Task.Delay(Poll);
+                    }
+
+                    if (form.QaOutcome is not null || !Directory.Exists(Path.Combine(stopped, ".git")))
+                    {
+                        cancel.Skipped = form.QaOutcome is null
+                            ? "git made no .git folder in time; stopped anyway"
+                            : "the clone ended by itself before Cancel";
+                    }
+
+                    cancel.GitFolderBeforeStop = Directory.Exists(Path.Combine(stopped, ".git"));
+                    form.QaStop();
+                    cancel.StoppingShown = string.Equals(
+                        form.QaLineText, CloneFlow.ShownProgress("Stopping…"), StringComparison.Ordinal);
+                });
+                cancel.Toasts = [.. cancelToasts.Select(each => new CloneDialogToast
+                {
+                    Kind = each.Kind.ToString(),
+                    Title = Shown(each.Title),
+                })];
+                cancel.FolderLeft = Directory.Exists(stopped);
+            }
+            finally
+            {
+                silent.Stop();
+                lock (held)
+                {
+                    foreach (System.Net.Sockets.TcpClient client in held)
+                        client.Dispose();
+                }
+            }
+        }
+
+        /// <summary>
+        /// One Clone dialog run on <paramref name="window"/>: opened as the menu item opens it, filled, Clone pressed
+        /// (then <paramref name="seed"/>, when given, shown through the form's progress text in the same turn, and
+        /// <paramref name="during"/> run while the clone runs), the flow awaited (at most <see cref="FlowLimit"/>;
+        /// Cancel then, and the run fails). A form whose Clone is off closes and fails the run with its problem. The
+        /// form and the toasts the flow raised.
+        /// </summary>
+        private async Task<(CloneForm Form, List<(ToastKind Kind, string Title, string? Detail, string? Message)> Toasts)>
+            DialogRunAsync(
+                CloneDialogStep step, WindowManager windows, MainWindow window,
+                Func<CancellationToken, Task<CloneContext>>? context, string url, string folder, string? seed,
+                Func<CloneForm, Task>? during = null)
+        {
+            step.FolderBefore = Directory.Exists(folder) || File.Exists(folder);
+            step.TabsBefore = window.Tabs.Tabs.Count;
+            var toasts = new List<(ToastKind Kind, string Title, string? Detail, string? Message)>();
+            CloneForm? form = null;
+            void OnOpened(CloneForm opened) => form = opened;
+            CloneForm.QaOpened += OnOpened;
+            Task flow;
+            try
+            {
+                flow = windows.CloneAsync(window, context);
+            }
+            finally
+            {
+                CloneForm.QaOpened -= OnOpened;
+            }
+
+            step.DialogAtClick = form is not null;
+            if (form is null)
+                throw new InvalidOperationException("the Clone dialog did not open (another dialog is up?)");
+            await QaTabProbes.FramesAsync(2);
+            form.QaFill(url, Path.GetDirectoryName(folder)!, Path.GetFileName(folder), submodules: true);
+            // TextChanged comes after the change: the form settles first.
+            await Task.Delay(FillWait);
+            await QaTabProbes.FramesAsync(2);
+            step.CloneEnabled = form.QaCloneEnabled;
+            if (step.CloneEnabled != true)
+            {
+                string problem = Shown(form.QaErrorText);
+                form.QaStop();
+                await flow;
+                throw new InvalidOperationException($"{step.Id}: Clone is off: {problem}");
+            }
+
+            _toasts = toasts;
+            var clock = Stopwatch.StartNew();
+            _ = form.QaSubmitAsync();
+            step.StartingAtSubmit = form.QaStatusShown
+                && string.Equals(form.QaLineText, CloneFlow.ShownProgress("Starting…"), StringComparison.Ordinal);
+            step.InputsOffAtSubmit = !form.QaInputsEnabled;
+            if (seed is not null)
+                form.QaShow(seed);
+            if (during is not null)
+                await during(form);
+            if (await Task.WhenAny(flow, Task.Delay(FlowLimit)) != flow)
+            {
+                form.QaStop();
+                throw new TimeoutException($"{step.Id}: the clone did not end within {FlowLimit.TotalMinutes} minutes");
+            }
+
+            await flow;
+            // A toast raised after the flow's tab open is in this turn already.
+            _toasts = null;
+            step.Ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            step.LineCount = form.QaLines().Count;
+            step.Outcome = form.QaOutcome;
+            step.FolderAfter = Directory.Exists(folder);
+            step.TabsAfter = window.Tabs.Tabs.Count;
+            return (form, toasts);
+        }
+
+        /// <summary>The clone's context with <c>-HistqSshKey</c>: git of the gitPath preference, a QA profile with the
+        /// key, no accounts. Off the UI thread.</summary>
+        private async Task<CloneContext> SshContextAsync(WindowManager windows, CancellationToken ct)
+        {
+            GitExecutable git = await GitWarmup.GitAsync(windows.Preferences.Get<string>(PrefKey.GitPath), ct)
+                .ConfigureAwait(false);
+            return new CloneContext(
+                new GitRunner(git.ExecutablePath), QaRepoProbes.FetchProfile(_sshKey),
+                GitInvocation.BaseEnvironment(gitExecutable: git.ExecutablePath), []);
+        }
+
+        /// <summary><paramref name="text"/> holds the seeded password or any URL userinfo (<c>scheme://…@</c>).</summary>
+        private static bool HasUserinfo(string? text, string secret) =>
+            text is not null && (text.Contains(secret, StringComparison.Ordinal) || UserinfoPattern().IsMatch(text));
+
+        private static string Shown(string text) => DisplayText.Sanitize(DisplayText.RedactUrlCredentials(text), 500);
+
+        /// <summary>The checks, each step's misses in its <c>failed</c>; the names of the steps that missed any.</summary>
+        private List<string> FailedChecks()
+        {
+            lock (_resultGate)
+            {
+                var failed = new List<string>();
+                CloneDialogStep? clone = _result.Steps.FirstOrDefault(step => step.Id == "clone");
+                CloneDialogStep? userinfo = _result.Steps.FirstOrDefault(step => step.Id == "userinfo");
+                if (clone is null || userinfo is null)
+                    failed.Add("steps");
+                if (clone is not null)
+                {
+                    Check(clone, "dialogAtClick", clone.DialogAtClick == true);
+                    Check(clone, "cloneEnabled", clone.CloneEnabled == true);
+                    Check(clone, "startingAtSubmit", clone.StartingAtSubmit == true && clone.InputsOffAtSubmit == true);
+                    Check(clone, "cloned", clone.Outcome == nameof(CloneOutcome.Cloned));
+                    Check(clone, "tabOpened", clone.TabOpened == true);
+                    Check(clone, "headMatchesOrigin", clone.HeadMatchesOrigin == true);
+                    Check(clone, "submodulesCheckedOut", clone.SubmodulesCheckedOut == true);
+                    Check(clone, "noWarning", clone.SubmoduleWarning != true
+                        && clone.Toasts?.All(toast => toast.Kind == nameof(ToastKind.Success)) != false);
+                }
+
+                if (userinfo is not null)
+                {
+                    Check(userinfo, "dialogAtClick", userinfo.DialogAtClick == true);
+                    Check(userinfo, "startingAtSubmit", userinfo.StartingAtSubmit == true);
+                    Check(userinfo, "failed", userinfo.Outcome == nameof(CloneOutcome.Failed));
+                    Check(userinfo, "failureToast", userinfo.FailureToast == true && userinfo.ToastShown == true);
+                    Check(userinfo, "seededShown", userinfo.SeededShown == true);
+                    Check(userinfo, "noUserinfo", userinfo.UserinfoShown == false);
+                    Check(userinfo, "folderRemoved", userinfo.FolderLeft == false);
+                }
+
+                CloneDialogStep? cancel = _result.Steps.FirstOrDefault(step => step.Id == "cancel");
+                if (cancel is null && userinfo is not null)
+                    failed.Add("steps");
+                if (cancel is not null)
+                {
+                    Check(cancel, "dialogAtClick", cancel.DialogAtClick == true);
+                    // Graded only when Cancel stopped a git that had made its folder.
+                    if (cancel.Skipped is null)
+                    {
+                        Check(cancel, "stoppingShown", cancel.StoppingShown == true);
+                        Check(cancel, "stopped", cancel.Outcome == nameof(CloneOutcome.Stopped));
+                        Check(cancel, "folderRemoved", cancel.FolderLeft == false);
+                        Check(cancel, "noToast", cancel.Toasts is null or { Count: 0 });
+                    }
+                }
+
+                failed.AddRange(_result.Steps.Where(step => step.Failed.Count > 0).Select(step => step.Id));
+                return failed;
+            }
+        }
+
+        private static void Check(CloneDialogStep step, string check, bool ok)
+        {
+            if (!ok && !step.Failed.Contains(check))
+                step.Failed.Add(check);
+        }
+
+        /// <summary>Writes clonedialog.json (with <paramref name="error"/>, sanitized), then exits with
+        /// <paramref name="code"/>; once. Any thread.</summary>
+        private void Finish(string? error, int code)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            try
+            {
+                string? text = null;
+                lock (_resultGate)
+                {
+                    _result.Error = error is null ? null : Shown(error);
+                    if (_result.Error is not null && _secret is { } secret)
+                        _result.Error = _result.Error.Replace(secret, "REMOVED", StringComparison.Ordinal);
+                    _result.Ok = error is null;
+                    _result.Exit = code;
+                }
+
+                for (int attempt = 1; text is null; attempt++)
+                {
+                    try
+                    {
+                        lock (_resultGate)
+                            text = JsonSerializer.Serialize(_result, QaFlags.JsonOptions);
+                    }
+                    catch (InvalidOperationException) when (attempt < 5)
+                    {
+                        Thread.Sleep(50);
+                    }
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                File.WriteAllText(_file, text);
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.GetType().Name}");
+            }
+
+            Environment.Exit(code);
+        }
+
+        [System.Text.RegularExpressions.GeneratedRegex(@"[A-Za-z][A-Za-z0-9+.\-]*://[^\s/@]*@")]
+        private static partial System.Text.RegularExpressions.Regex UserinfoPattern();
+
+        /// <summary>clonedialog.json: shas, kinds, sanitized names and titles, booleans, counts and timings; the userinfo
+        /// step holds no text from git or a toast.</summary>
+        private sealed class CloneDialogResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public int Exit { get; set; }
+            public string Name { get; set; } = string.Empty;
+            public string? Url { get; set; }
+            public string? Dest { get; set; }
+            public string? Profile { get; set; }
+            public string? FailedStep { get; set; }
+            public List<CloneDialogStep> Steps { get; set; } = [];
+        }
+
+        private sealed class CloneDialogStep
+        {
+            public string Id { get; set; } = string.Empty;
+            public bool? DialogAtClick { get; set; }
+            public bool? CloneEnabled { get; set; }
+            public bool? StartingAtSubmit { get; set; }
+            public bool? InputsOffAtSubmit { get; set; }
+            public string? Outcome { get; set; }
+            public double? Ms { get; set; }
+            public int? LineCount { get; set; }
+            public string? LastLine { get; set; }
+            public bool? FolderBefore { get; set; }
+            public bool? FolderAfter { get; set; }
+            public int? TabsBefore { get; set; }
+            public int? TabsAfter { get; set; }
+            public List<CloneDialogToast>? Toasts { get; set; }
+            public bool? TabOpened { get; set; }
+            public double? LoadedMs { get; set; }
+            public string? Head { get; set; }
+            public string? HeadRef { get; set; }
+            public string? OriginHead { get; set; }
+            public bool? HeadMatchesOrigin { get; set; }
+            public List<CloneDialogSubmodule>? Submodules { get; set; }
+            public bool? SubmodulesCheckedOut { get; set; }
+            public bool? SubmoduleWarning { get; set; }
+            public int? RawLinesWithUserinfo { get; set; }
+            public int? ShownLinesWithUserinfo { get; set; }
+            public bool? SeededShown { get; set; }
+            public bool? ErrorTextUserinfoShown { get; set; }
+            public bool? FailureToast { get; set; }
+            public bool? ToastShown { get; set; }
+            public bool? ToastUserinfoShown { get; set; }
+            public bool? CopyUserinfoShown { get; set; }
+            public bool? UserinfoShown { get; set; }
+            public bool? FolderLeft { get; set; }
+
+            /// <summary>The cancel step: why its checks were not graded (the clone ended first, or git made no .git
+            /// folder in time); null when they were.</summary>
+            public string? Skipped { get; set; }
+            public bool? GitFolderBeforeStop { get; set; }
+            public bool? StoppingShown { get; set; }
+            public List<string> Failed { get; set; } = [];
+        }
+
+        private sealed class CloneDialogToast
+        {
+            public string Kind { get; set; } = string.Empty;
+            public string Title { get; set; } = string.Empty;
+            public string? Detail { get; set; }
+            public string? Message { get; set; }
+        }
+
+        private sealed class CloneDialogSubmodule
+        {
+            public string Name { get; set; } = string.Empty;
+            public string Path { get; set; } = string.Empty;
+            public string State { get; set; } = string.Empty;
+            public string? Recorded { get; set; }
+            public string? Head { get; set; }
+            public bool Moved { get; set; }
+            public int Changes { get; set; }
+        }
+    }
+
+    /// <summary>
     /// <c>-HistqAutoFetchSeconds &lt;n&gt;</c> (QA builds only; n from 5 to 600, anything else reads as absent): every
     /// tab's auto-fetch timer runs every n seconds instead of the interval's minutes, but only while
     /// <see cref="PrefKey.AutoFetchMinutes"/> holds an offered value (<see cref="RepoTabSession.OfferedAutoFetchMinutes"/>:
@@ -6110,6 +11757,744 @@ namespace Histq.App
         }
     }
 
+    /// <summary>
+    /// <c>-HistqPatchProbe &lt;name&gt;</c> (QA builds only; with a repo tab on a fresh fx-ops copy, e.g. <c>-HistqOpen
+    /// &lt;copy&gt;</c>; run it alone): the phase-12 patch flows of the installed app on the front window's selected repo
+    /// tab once its log is complete, each through the call its menu item or dialog button makes, written to
+    /// <c>&lt;stateDir&gt;\Probes\patch.json</c>, then the process quits as File › Exit saves and exits (0 when every
+    /// check passes, 1 otherwise or when a step threw, 2 for a bad name or no QA state folder, 3 when not done in 5
+    /// minutes). <c>-HistqStateDir &lt;dir&gt;</c> (or <c>HISTQ_DATA_ROOT</c>) is required: the saved patch is written to
+    /// <c>&lt;stateDir&gt;\Probes\patch &lt;name&gt;.patch</c> (a space in its path) and deleted at the end. No preference
+    /// is changed; the fixture copy is left with the series applied again (redo).
+    /// <para>Preconditions (checked first, <c>preconditions</c>; any miss fails the run before a write): HEAD on a branch
+    /// whose two newest commits have one parent each, nothing staged, no conflicted file, no operation in progress, a
+    /// <c>conflict</c> branch whose tip HEAD does not contain (fx-ops: its change of conflict.txt), no patch file
+    /// yet. fx-ops' unstaged app.txt is fine.</para>
+    /// Steps, in order:
+    /// <list type="number">
+    /// <item><c>copy</c>: Copy 2 Commits as Patch of HEAD and HEAD~1 (<see cref="RepoTabSession.CopyPatchAsync"/>), then
+    /// the clipboard's text read back: its UTF-8 byte count, LF only, its mail count.</item>
+    /// <item><c>save</c>: Save 2 Commits as Patch… without its picker (<see cref="RepoTabSession.QaSavePatchAsync"/>, the
+    /// export the picked file gets): the file's byte count, LF only, its mail count, the same bytes as the clipboard's.</item>
+    /// <item><c>reset</c>: <c>git reset --keep HEAD~2</c> run raw (the tab sees it through its watcher).</item>
+    /// <item><c>preview</c>: the Apply Patch dialog's read of the saved file (<see cref="RepoTabSession.ReadPatchFileAsync"/>):
+    /// its verdict kind, file count, mailbox and mail count.</item>
+    /// <item><c>apply</c>: Apply as Commits (<see cref="RepoTabSession.ApplyPatchCommitsAsync"/>): two commits on the reset
+    /// HEAD whose tree is the first HEAD's, the journal's last entry an <c>Am</c> titled "Apply 2 patches", Undo's
+    /// label.</item>
+    /// <item><c>undo</c> and <c>redo</c>: the Undo and Redo buttons' calls (<see cref="RepoTabSession.UndoAsync"/>,
+    /// <see cref="RepoTabSession.RedoAsync"/>): HEAD back at the reset commit, then at the applied one again.</item>
+    /// <item><c>conflict</c>: Copy as Patch of the <c>conflict</c> branch's tip, Apply Patch from Clipboard's read
+    /// (<see cref="RepoTabSession.ReadClipboardPatchAsync"/>), Apply as Commits: it stops, the am is in progress and the
+    /// banner shows "Applying patch 1/1 onto &lt;branch&gt;" with Skip (its text recorded).</item>
+    /// <item><c>abort</c>: the banner's Abort once confirmed (<see cref="RepoTabSession.AbortOperationAsync"/>): HEAD back,
+    /// no operation in progress, the banner gone.</item>
+    /// </list>
+    /// Never recorded: a patch's text, a path or a commit's subject. Each step records shas (<c>headBefore</c>,
+    /// <c>headAfter</c>), byte counts and LF-only flags, mail and file counts, the journal's counts and its last entries'
+    /// kinds and titles (Histq's own), the toasts' kinds and titles, the errors' kinds, the banner's title (Histq's words
+    /// and the branch), <c>ms</c> and <c>timing</c> as <see cref="QaSyncProbe"/>'s (the footer's running status in the
+    /// click's own turn, the frames to the session's RunningChanged and to the first frame showing it); then
+    /// <c>failed</c>, the checks the step missed.
+    /// </summary>
+    internal sealed class QaPatchProbe
+    {
+        private const string Flag = "-HistqPatchProbe";
+        private const string ConflictRef = "refs/heads/conflict";
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(5);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan StepLimit = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan ShownLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan GitLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(50);
+
+        private readonly string? _name;
+        private readonly string? _flagError;
+        private readonly PatchResult _result = new();
+        private string _file = string.Empty;
+        private string _patchFile = string.Empty;
+        private string _step = "load";
+        private int _finished;
+        private bool _stateDirMode;
+
+        /// <summary>What <see cref="_result"/> is changed (UI thread) and serialized (<see cref="Finish"/>, any thread)
+        /// under.</summary>
+        private readonly object _resultGate = new();
+
+        /// <summary>The step running: the toasts and errors go to it. UI thread.</summary>
+        private PatchStep? _current;
+
+        /// <summary>Takes the probe's handlers off the session (<see cref="Listen"/>). UI thread.</summary>
+        private readonly List<Action> _listening = [];
+
+        private QaPatchProbe(string? name, string? flagError)
+        {
+            _name = name;
+            _flagError = flagError;
+        }
+
+        /// <summary>The probe of <paramref name="arguments"/>; null without the flag.</summary>
+        public static QaPatchProbe? Read(IReadOnlyList<string> arguments)
+        {
+            if (!arguments.Contains(Flag, StringComparer.Ordinal))
+                return null;
+            string? name = new LaunchFlags(arguments).String(Flag);
+            bool valid = name is { Length: > 0 and <= 64 } && name[0] != '-'
+                && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');
+            return valid
+                ? new QaPatchProbe(name, null)
+                : new QaPatchProbe(null, $"the name must be 1-64 letters, digits, _ or - (not first), not '{name}'");
+        }
+
+        /// <summary>Runs the probe once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "patch.json");
+            _patchFile = Path.Combine(paths.Root, "Probes", $"patch {_name ?? "x"}.patch");
+            _stateDirMode = paths.IsStateDirMode;
+            _result.Name = _name ?? string.Empty;
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3),
+                TaskScheduler.Default);
+            Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1);
+            _ = RunAsync(windows, ready);
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready)
+        {
+            if (_flagError is not null)
+            {
+                await Task.Run(() => Finish(_flagError, 2));
+                return;
+            }
+
+            if (!_stateDirMode)
+            {
+                await Task.Run(() => Finish(
+                    $"{StatePaths.StateDirFlag} <dir> is required: the probe writes its patch file in the state folder "
+                    + "and must not run on the real one", 2));
+                return;
+            }
+
+            string? failure = null;
+            try
+            {
+                // Resumes on the UI thread (its SynchronizationContext), as every await below.
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                await ProbeAsync(windows);
+            }
+            catch (Exception error)
+            {
+                failure = $"{_step}: {error.GetType().Name}: {error.Message}";
+                lock (_resultGate)
+                    _result.FailedStep = _step;
+            }
+            finally
+            {
+                try
+                {
+                    File.Delete(_patchFile);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    // Left in the state folder: the next run's precondition says so.
+                }
+            }
+
+            if (failure is null && FailedChecks() is { Count: > 0 } failed)
+                failure = "checks failed: " + string.Join(", ", failed);
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1));
+        }
+
+        private async Task ProbeAsync(WindowManager windows)
+        {
+            (MainWindow window, RepoLayoutView layout) = await QaToastProbe.LayoutAsync(windows);
+            RepoTabSession session = layout.QaSession;
+            if (!ReferenceEquals(window.SelectedSession, session))
+                throw new InvalidOperationException("the command bar does not follow the shown repo tab's session");
+            if (session.QaGit is not ({ } runner, { } environment))
+                throw new InvalidOperationException("the session has no git runner");
+            var git = new QaSyncProbe.SyncGit(runner, environment, session.WorktreeRoot);
+
+            _step = "profile";
+            if (await Task.WhenAny(session.ProfileResolved, Task.Delay(StepLimit)) != session.ProfileResolved)
+                throw new TimeoutException($"the tab's profile was not bound within {StepLimit.TotalMinutes} minutes");
+            await QaRepoProbes.OpIdleAsync(session, "the start");
+
+            try
+            {
+                Listen(session);
+                await StepsAsync(window, layout, session, git);
+            }
+            finally
+            {
+                foreach (Action stop in _listening)
+                    stop();
+                _listening.Clear();
+            }
+        }
+
+        private async Task StepsAsync(MainWindow window, RepoLayoutView layout, RepoTabSession session, QaSyncProbe.SyncGit git)
+        {
+            _step = "preconditions";
+            var pre = new PatchPreconditions();
+            lock (_resultGate)
+                _result.Preconditions = pre;
+            string? head = await git.RevAsync("HEAD");
+            string? parent = await git.RevAsync("HEAD~1");
+            string? start = await git.RevAsync("HEAD~2");
+            string? conflictTip = await git.RevAsync(ConflictRef);
+            pre.Head = head;
+            pre.Base = start;
+            pre.Conflict = conflictTip;
+            pre.Branch = session.ShownRefs?.Head is Head.Branch branch ? Shown(branch.Name) : null;
+            pre.NoMerges = start is not null
+                && (await git.TextAsync("rev-list", "--count", "--min-parents=2", start + "..HEAD")).Trim() == "0";
+            pre.Staged = (await RunAsync(git, ["diff", "--cached", "--quiet"], [0, 1])).ExitCode == 1;
+            pre.Conflicted = session.ShownStatus?.Conflicted.Count ?? 0;
+            pre.OperationInProgress = session.OperationState?.IsOperationInProgress == true;
+            pre.ConflictOutsideHead = conflictTip is not null
+                && (await RunAsync(git, ["merge-base", "--is-ancestor", conflictTip, "HEAD"], [0, 1])).ExitCode == 1;
+            pre.PatchFileFree = !File.Exists(_patchFile) && !Directory.Exists(_patchFile);
+            var missing = new List<string>();
+            if (head is null || parent is null || start is null || pre.Branch is null)
+                missing.Add("HEAD is not on a branch with two commits before it");
+            if (!pre.NoMerges)
+                missing.Add("a merge is among HEAD's two newest commits");
+            if (pre.Staged || pre.Conflicted > 0 || pre.OperationInProgress)
+                missing.Add("something is staged or conflicted, or an operation is in progress");
+            if (!pre.ConflictOutsideHead)
+                missing.Add($"no {ConflictRef} outside HEAD");
+            if (!pre.PatchFileFree)
+                missing.Add($"{_patchFile} already exists (use a fresh state folder or another name)");
+            pre.Ok = missing.Count == 0;
+            if (missing.Count > 0)
+                throw new InvalidOperationException(string.Join("; ", missing));
+            string headTree = await TreeAsync(git, head!);
+
+            // 1. Copy 2 Commits as Patch (graph order: newest first), then the clipboard read back.
+            _step = "copy";
+            var series = new PatchExport.Commits([head!, parent!]);
+            PatchStep copy = NewStep("copy", "CopyPatchAsync (Copy 2 Commits as Patch)");
+            await TimedAsync(copy, window, session, git, "Copy as Patch", async () =>
+            {
+                await session.CopyPatchAsync(series);
+                return true;
+            });
+            string? text = await ClipboardTextAsync();
+            byte[] copied = text is null ? [] : Encoding.UTF8.GetBytes(text);
+            copy.Bytes = copied.Length;
+            copy.LfOnly = text is not null && !text.Contains('\r', StringComparison.Ordinal);
+            copy.Mails = PatchFile.MailCount(copied);
+
+            // 2. Save 2 Commits as Patch… to the probe's file (the picker's part skipped).
+            _step = "save";
+            PatchStep save = NewStep("save", "QaSavePatchAsync (Save 2 Commits as Patch… once its file is picked)");
+            // A picked file's folder exists; the probe's own Probes folder is made only by Finish otherwise.
+            Directory.CreateDirectory(Path.GetDirectoryName(_patchFile)!);
+            await TimedAsync(save, window, session, git, "Save as Patch", async () =>
+            {
+                await session.QaSavePatchAsync(series, _patchFile);
+                return true;
+            });
+            byte[] saved = File.Exists(_patchFile) ? await File.ReadAllBytesAsync(_patchFile) : [];
+            save.Bytes = saved.Length;
+            save.LfOnly = saved.Length > 0 && Array.IndexOf(saved, (byte)'\r') < 0;
+            save.Mails = PatchFile.MailCount(saved);
+            save.SameAsClipboard = saved.Length > 0 && saved.AsSpan().SequenceEqual(copied);
+
+            // 3. The branch two commits back, by raw git; the tab follows through its watcher.
+            _step = "reset";
+            PatchStep reset = NewStep("reset", "git reset --keep HEAD~2 (raw)");
+            reset.HeadBefore = head;
+            // An unzipped fixture's index holds stale stat data, which reset --keep takes as local changes.
+            await git.TextAsync("update-index", "-q", "--refresh");
+            var clock = Stopwatch.StartNew();
+            await git.TextAsync("reset", "-q", "--keep", start!);
+            await WaitAsync(() => session.ShownRefs?.Head?.Commit == start, ShownLimit, "the tab did not show the reset");
+            await QaRepoProbes.OpIdleAsync(session, "reset");
+            reset.Ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            reset.HeadAfter = await git.RevAsync("HEAD");
+
+            // 4. The Apply Patch dialog's read of the saved file.
+            _step = "preview";
+            PatchStep preview = NewStep("preview", "ReadPatchFileAsync (Apply Patch…'s preview)");
+            clock.Restart();
+            PatchPreviewLoad load = await session.ReadPatchFileAsync(_patchFile);
+            preview.Ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            Record(preview, load);
+            if (load is not { Data: { } data, Preview: { } read })
+                throw new InvalidOperationException("the saved patch has no preview");
+
+            // 5. Apply as Commits.
+            _step = "apply";
+            PatchStep apply = NewStep("apply", "ApplyPatchCommitsAsync (Apply as Commits)");
+            apply.Returned = await TimedAsync(apply, window, session, git, RepoTabSession.ApplyCommitsTitle(read.MailCount),
+                () => session.ApplyPatchCommitsAsync(data, read.MailCount));
+            apply.Commits = int.TryParse((await git.TextAsync("rev-list", "--count", start! + "..HEAD")).Trim(),
+                System.Globalization.CultureInfo.InvariantCulture, out int commits) ? commits : null;
+            apply.TreeMatches = apply.HeadAfter is { } applied && await TreeAsync(git, applied) == headTree;
+            await JournalAsync(apply, session);
+            apply.UndoLabel = Shown((await AvailabilityAsync(session, redo: false)).ToolTip);
+
+            // 6. Undo, 7. Redo.
+            _step = "undo";
+            PatchStep undo = NewStep("undo", "UndoAsync (the Undo button's call)");
+            undo.Returned = await TimedAsync(undo, window, session, git, "Undo ", () => session.UndoAsync(null));
+            await JournalAsync(undo, session);
+            undo.RedoLabel = Shown((await AvailabilityAsync(session, redo: true)).ToolTip);
+
+            _step = "redo";
+            PatchStep redo = NewStep("redo", "RedoAsync (the Redo button's call)");
+            redo.Returned = await TimedAsync(redo, window, session, git, "Redo ", () => session.RedoAsync(null));
+            redo.TreeMatches = redo.HeadAfter is { } redone && await TreeAsync(git, redone) == headTree;
+            await JournalAsync(redo, session);
+
+            // 8. A conflicting one-patch mailbox from the clipboard: the am stops, the banner shows.
+            _step = "conflict";
+            PatchStep conflict = NewStep("conflict",
+                "CopyPatchAsync of the conflict branch's tip, ReadClipboardPatchAsync, ApplyPatchCommitsAsync");
+            await session.CopyPatchAsync(new PatchExport.Commits([conflictTip!]));
+            await QaRepoProbes.OpIdleAsync(session, "the conflict's copy");
+            clock.Restart();
+            PatchPreviewLoad mail = await session.ReadClipboardPatchAsync();
+            conflict.PreviewMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            Record(conflict, mail);
+            if (mail is not { Data: { } mailData, Preview: { } mailPreview })
+                throw new InvalidOperationException("the clipboard's mailbox has no preview");
+            clock.Restart();
+            conflict.Returned = await TimedAsync(conflict, window, session, git,
+                RepoTabSession.ApplyCommitsTitle(mailPreview.MailCount),
+                () => session.ApplyPatchCommitsAsync(mailData, mailPreview.MailCount));
+            OperationBanner banner = layout.QaBanner;
+            await WaitAsync(
+                () => session.OperationState is { Operation: RepoState.Operation.Am } && banner.QaShown
+                    && banner.QaTitle.StartsWith("Applying patch 1/", StringComparison.Ordinal),
+                ShownLimit, "the am banner did not show its counters");
+            conflict.BannerMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            conflict.BannerText = Shown(banner.QaTitle);
+            conflict.BannerSkip = banner.QaSkipShown;
+            conflict.Operation = session.OperationState?.Operation.ToString();
+            conflict.ConflictedFiles = session.OperationState?.ConflictedPaths.Count;
+
+            // 9. The banner's Abort (its confirmation answered).
+            _step = "abort";
+            PatchStep abort = NewStep("abort", "AbortOperationAsync(Am) (the banner's Abort, confirmed)");
+            abort.Returned = await TimedAsync(abort, window, session, git,
+                RepoTabSession.StepTitle(RepoTabSession.OperationStep.Abort, RepoState.Operation.Am),
+                () => session.AbortOperationAsync(RepoState.Operation.Am));
+            await WaitAsync(() => session.OperationState is { IsOperationInProgress: false } && !banner.QaShown,
+                ShownLimit, "the banner did not go after the abort");
+            abort.Operation = session.OperationState?.Operation.ToString();
+            abort.BannerShown = banner.QaShown;
+        }
+
+        /// <summary>
+        /// One timed step on <paramref name="session"/>'s tab: HEAD before, then <paramref name="act"/> with the footer
+        /// watched from that turn (<see cref="QaSyncProbe.ClickWatch"/>), its task awaited (at most
+        /// <see cref="StepLimit"/>), the tab idle again, then HEAD after. The task's value.
+        /// </summary>
+        private async Task<T> TimedAsync<T>(
+            PatchStep step, MainWindow window, RepoTabSession session, QaSyncProbe.SyncGit git, string expectedTitle,
+            Func<Task<T>> act)
+        {
+            var timing = new QaSyncProbe.SyncTiming { ExpectedTitle = Shown(expectedTitle) };
+            step.Timing = timing;
+            step.TabSelected = ReferenceEquals(window.SelectedSession, session);
+            step.HeadBefore = await git.RevAsync("HEAD");
+            await QaTabProbes.FramesAsync(2);
+            var clock = Stopwatch.StartNew();
+            _current = step;
+            T value;
+            using (var watch = new QaSyncProbe.ClickWatch(window, session, expectedTitle, timing))
+            {
+                watch.Start();
+                Task<T> call = act();
+                watch.AtClick();
+                if (await Task.WhenAny(call, Task.Delay(StepLimit)) != call)
+                    throw new TimeoutException($"{step.Id} did not end within {StepLimit.TotalMinutes} minutes");
+                value = await call;
+                step.Ended = true;
+                await QaRepoProbes.OpIdleAsync(session, step.Id);
+                await QaTabProbes.FramesAsync(2);
+            }
+
+            _current = null;
+            step.Ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            step.HeadAfter = await git.RevAsync("HEAD");
+            return value;
+        }
+
+        /// <summary>A patch read's shape: its byte count, LF only, its mail count, the verdict's kind, the file count,
+        /// whether it failed (never its words: they may quote the patch).</summary>
+        private static void Record(PatchStep step, PatchPreviewLoad load)
+        {
+            step.HasError = load.Error is not null;
+            step.Bytes = load.Data?.Length;
+            step.LfOnly = load.Data is { Length: > 0 } bytes && Array.IndexOf(bytes, (byte)'\r') < 0;
+            step.Mails = load.Preview?.MailCount;
+            step.IsMailbox = load.Preview?.IsMailbox;
+            step.Files = load.Preview?.Files.Count;
+            step.Verdict = load.Preview?.Result switch
+            {
+                PatchPreview.Verdict.Clean => "clean",
+                PatchPreview.Verdict.ThreeWay => "threeWay",
+                PatchPreview.Verdict.Fails => "fails",
+                _ => null,
+            };
+        }
+
+        /// <summary>The tab's journal after a step (read through its operations, off the UI thread): its counts and
+        /// its last undo and redo entries' kinds and titles.</summary>
+        private static async Task JournalAsync(PatchStep step, RepoTabSession session)
+        {
+            try
+            {
+                (QaRepoProbes.OpJournal? journal, string? error) =
+                    await Task.Run(async () => QaRepoProbes.ReadJournal(await session.QaOperationsAsync()));
+                step.JournalError = error;
+                if (journal is null)
+                    return;
+                step.UndoEntries = journal.Undo.Count;
+                step.RedoEntries = journal.Redo.Count;
+                step.LastUndo = journal.Undo.LastOrDefault();
+                step.LastRedo = journal.Redo.LastOrDefault();
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                step.JournalError = error.GetType().Name;
+            }
+        }
+
+        /// <summary>Undo's (or Redo's) availability without a window, waited for (polled) up to
+        /// <see cref="SettleLimit"/>: the tab reads its journal's titles after its write.</summary>
+        private static async Task<HistoryAvailability> AvailabilityAsync(RepoTabSession session, bool redo)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!session.Availability(redo, null).IsEnabled && clock.Elapsed < SettleLimit)
+                await Task.Delay(Poll);
+            return session.Availability(redo, null);
+        }
+
+        private static async Task WaitAsync(Func<bool> done, TimeSpan limit, string what)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!done())
+            {
+                if (clock.Elapsed > limit)
+                    throw new TimeoutException(what);
+                await Task.Delay(Poll);
+            }
+        }
+
+        /// <summary>The clipboard's text now (null: none). UI thread.</summary>
+        private static async Task<string?> ClipboardTextAsync()
+        {
+            global::Windows.ApplicationModel.DataTransfer.DataPackageView content =
+                global::Windows.ApplicationModel.DataTransfer.Clipboard.GetContent();
+            return content.Contains(global::Windows.ApplicationModel.DataTransfer.StandardDataFormats.Text)
+                ? await content.GetTextAsync()
+                : null;
+        }
+
+        private static Task<GitResult> RunAsync(QaSyncProbe.SyncGit git, string[] args, int[] allowed) =>
+            git.Runner.RunAsync(args, git.Root, git.Env, timeout: GitLimit, allowedExitCodes: allowed);
+
+        private static async Task<string> TreeAsync(QaSyncProbe.SyncGit git, string commit) =>
+            (await git.TextAsync("rev-parse", "--verify", "-q", commit + "^{tree}")).Trim();
+
+        private PatchStep NewStep(string id, string via)
+        {
+            var step = new PatchStep { Id = id, Via = via };
+            lock (_resultGate)
+                _result.Steps.Add(step);
+            return step;
+        }
+
+        /// <summary>Records the session's toasts (kind and title only: a detail or git's message may quote the patch)
+        /// and its operations' error kinds.</summary>
+        private void Listen(RepoTabSession session)
+        {
+            session.WriteFailed += OnWriteFailed;
+            session.OperationSucceeded += OnSucceeded;
+            session.QaOperationFailed += OnOperationFailed;
+
+            void OnWriteFailed(WriteProblem problem) => Toast(problem.Kind, problem.Title);
+
+            void OnSucceeded(string title, string? detail) => Toast(ToastKind.Success, title);
+
+            void OnOperationFailed(string operation, Exception error) =>
+                _current?.Errors.Add(error switch
+                {
+                    GitError gitError => "GitError." + gitError.Kind,
+                    GitOperationError operationError => "GitOperationError." + operationError.Kind,
+                    UndoError undoError => "UndoError." + undoError.Kind,
+                    _ => error.GetType().Name,
+                });
+
+            _listening.Add(() =>
+            {
+                session.WriteFailed -= OnWriteFailed;
+                session.OperationSucceeded -= OnSucceeded;
+                session.QaOperationFailed -= OnOperationFailed;
+            });
+        }
+
+        private void Toast(ToastKind kind, string title)
+        {
+            if (_current is not { } step)
+                return;
+            step.Toasts.Add(new PatchToast { Kind = kind.ToString(), Title = Shown(title), Ms = step.Timing?.Since() });
+        }
+
+        private static string Shown(string text) => DisplayText.Sanitize(DisplayText.RedactUrlCredentials(text), 500);
+
+        /// <summary>The checks, each step's misses in its <c>failed</c>; the names of the steps that missed any.</summary>
+        private List<string> FailedChecks()
+        {
+            lock (_resultGate)
+            {
+                var failed = new List<string>();
+                PatchPreconditions? pre = _result.Preconditions;
+                if (pre is not { Ok: true })
+                    failed.Add("preconditions");
+                string[] ids = ["copy", "save", "reset", "preview", "apply", "undo", "redo", "conflict", "abort"];
+                if (ids.Any(id => Find(id) is null))
+                    failed.Add("steps");
+
+                if (Find("copy") is { } copy)
+                {
+                    Check(copy, "success", OnlySuccess(copy, "Copied patch"));
+                    Check(copy, "text", copy.Bytes > 0 && copy.LfOnly == true && copy.Mails == 2);
+                    CheckClickFrame(copy);
+                }
+
+                if (Find("save") is { } save)
+                {
+                    Check(save, "success", OnlySuccess(save, "Saved patch"));
+                    Check(save, "file", save.Bytes > 0 && save.LfOnly == true && save.Mails == 2);
+                    Check(save, "sameAsClipboard", save.SameAsClipboard == true);
+                    CheckClickFrame(save);
+                }
+
+                if (Find("reset") is { } reset)
+                    Check(reset, "headBack", pre?.Base is { } start && reset.HeadAfter == start);
+
+                if (Find("preview") is { } preview)
+                {
+                    Check(preview, "read", preview.HasError == false && preview.IsMailbox == true && preview.Mails == 2
+                        && preview.Files > 0 && preview.LfOnly == true);
+                    Check(preview, "clean", preview.Verdict == "clean");
+                }
+
+                PatchStep? apply = Find("apply");
+                if (apply is not null)
+                {
+                    Check(apply, "returned", apply.Returned == true);
+                    Check(apply, "success", OnlySuccess(apply, "Apply 2 patches"));
+                    Check(apply, "twoCommits", apply.Commits == 2 && apply.HeadAfter != pre?.Base);
+                    Check(apply, "treeMatches", apply.TreeMatches == true);
+                    Check(apply, "journal", apply.LastUndo is { Kind: nameof(UndoJournal.Kind.Am), Title: "Apply 2 patches" });
+                    Check(apply, "undoLabel", apply.UndoLabel == "Undo Apply 2 patches");
+                    CheckClickFrame(apply);
+                }
+
+                if (Find("undo") is { } undo)
+                {
+                    Check(undo, "returned", undo.Returned == true);
+                    Check(undo, "success", OnlySuccess(undo, "Undo Apply 2 patches"));
+                    Check(undo, "headBack", pre?.Base is { } start && undo.HeadAfter == start);
+                    Check(undo, "journal", undo.LastRedo is { Kind: nameof(UndoJournal.Kind.Am), Title: "Apply 2 patches" }
+                        && apply?.UndoEntries is { } entries && undo.UndoEntries == entries - 1);
+                    Check(undo, "redoLabel", undo.RedoLabel == "Redo Apply 2 patches");
+                    CheckClickFrame(undo);
+                }
+
+                if (Find("redo") is { } redo)
+                {
+                    Check(redo, "returned", redo.Returned == true);
+                    Check(redo, "success", OnlySuccess(redo, "Redo Apply 2 patches"));
+                    Check(redo, "headAgain", apply?.HeadAfter is { } applied && redo.HeadAfter == applied);
+                    Check(redo, "treeMatches", redo.TreeMatches == true);
+                    Check(redo, "journal", redo.LastUndo is { Kind: nameof(UndoJournal.Kind.Am), Title: "Apply 2 patches" });
+                    CheckClickFrame(redo);
+                }
+
+                if (Find("conflict") is { } conflict)
+                {
+                    Check(conflict, "read", conflict.HasError == false && conflict.IsMailbox == true && conflict.Mails == 1
+                        && conflict.LfOnly == true);
+                    Check(conflict, "stopped", conflict.Returned == false
+                        && conflict.Toasts.Count == 1 && conflict.Toasts[0].Kind == nameof(ToastKind.Failure)
+                        && conflict.Toasts[0].Title == "Apply patch stopped on conflicts");
+                    Check(conflict, "am", conflict.Operation == nameof(RepoState.Operation.Am) && conflict.ConflictedFiles > 0);
+                    Check(conflict, "banner", pre?.Branch is { } branch && conflict.BannerText == $"Applying patch 1/1 onto {branch}"
+                        && conflict.BannerSkip == true);
+                    Check(conflict, "headKept", conflict.HeadAfter == conflict.HeadBefore);
+                    CheckClickFrame(conflict);
+                }
+
+                if (Find("abort") is { } abort)
+                {
+                    Check(abort, "returned", abort.Returned == true);
+                    Check(abort, "success", OnlySuccess(abort, "Abort Patch Apply"));
+                    Check(abort, "headBack", Find("conflict")?.HeadBefore is { } before && abort.HeadAfter == before);
+                    Check(abort, "noOperation", abort.Operation == nameof(RepoState.Operation.None) && abort.BannerShown == false);
+                    CheckClickFrame(abort);
+                }
+
+                failed.AddRange(_result.Steps.Where(step => step.Failed.Count > 0).Select(step => step.Id));
+                return failed;
+            }
+
+            PatchStep? Find(string id) => _result.Steps.FirstOrDefault(step => step.Id == id);
+        }
+
+        /// <summary>A success toast titled <paramref name="title"/>, and only success toasts (a submodule auto-update
+        /// after a write may add its own).</summary>
+        private static bool OnlySuccess(PatchStep step, string title) =>
+            step.Toasts.Any(toast => toast.Kind == nameof(ToastKind.Success) && toast.Title == title)
+            && step.Toasts.All(toast => toast.Kind == nameof(ToastKind.Success));
+
+        private static void Check(PatchStep step, string check, bool ok)
+        {
+            if (!ok && !step.Failed.Contains(check))
+                step.Failed.Add(check);
+        }
+
+        /// <summary>The UI rule: the step ran in its tab (selected), the running status shows in the click's own turn,
+        /// and the first frame drawn after it shows it.</summary>
+        private static void CheckClickFrame(PatchStep step)
+        {
+            QaSyncProbe.SyncTiming? timing = step.Timing;
+            Check(step, "tabSelected", step.TabSelected == true);
+            Check(step, "titleAtClick", timing?.TitleAtClick == true);
+            Check(step, "runningChangedInClick", timing?.RunningChangedFrames == 0);
+            Check(step, "titleFrame", timing?.TitleFrame == 1);
+        }
+
+        /// <summary>Writes patch.json (with <paramref name="error"/>, sanitized), then exits with
+        /// <paramref name="code"/>; once. Any thread.</summary>
+        private void Finish(string? error, int code)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            try
+            {
+                string? text = null;
+                lock (_resultGate)
+                {
+                    _result.Error = error is null ? null : Shown(error);
+                    _result.Ok = error is null;
+                    _result.Exit = code;
+                }
+
+                // From the watchdog the UI thread may still change a step's lists (not all under the gate): a
+                // serialization that met one changing is tried again, so patch.json is written on that path too.
+                for (int attempt = 1; text is null; attempt++)
+                {
+                    try
+                    {
+                        lock (_resultGate)
+                            text = JsonSerializer.Serialize(_result, QaFlags.JsonOptions);
+                    }
+                    catch (InvalidOperationException) when (attempt < 5)
+                    {
+                        Thread.Sleep(50);
+                    }
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                File.WriteAllText(_file, text);
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.GetType().Name}");
+            }
+
+            Environment.Exit(code);
+        }
+
+        /// <summary>patch.json: shas, kinds, Histq's titles, counts, flags and timings; never a patch's text.</summary>
+        private sealed class PatchResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public int Exit { get; set; }
+            public string Name { get; set; } = string.Empty;
+            public string? FailedStep { get; set; }
+            public PatchPreconditions? Preconditions { get; set; }
+            public List<PatchStep> Steps { get; set; } = [];
+        }
+
+        private sealed class PatchPreconditions
+        {
+            public bool Ok { get; set; }
+            public string? Head { get; set; }
+            public string? Base { get; set; }
+            public string? Conflict { get; set; }
+            public string? Branch { get; set; }
+            public bool NoMerges { get; set; }
+            public bool Staged { get; set; }
+            public int Conflicted { get; set; }
+            public bool OperationInProgress { get; set; }
+            public bool ConflictOutsideHead { get; set; }
+            public bool PatchFileFree { get; set; }
+        }
+
+        private sealed class PatchStep
+        {
+            public string Id { get; set; } = string.Empty;
+            public string Via { get; set; } = string.Empty;
+            public bool? TabSelected { get; set; }
+            public bool Ended { get; set; }
+            public bool? Returned { get; set; }
+            public double? Ms { get; set; }
+            public string? HeadBefore { get; set; }
+            public string? HeadAfter { get; set; }
+
+            /// <summary>A patch's UTF-8 byte count (the clipboard's text, the saved file, a read's data).</summary>
+            public int? Bytes { get; set; }
+            public bool? LfOnly { get; set; }
+            public int? Mails { get; set; }
+            public bool? SameAsClipboard { get; set; }
+            public bool? HasError { get; set; }
+            public bool? IsMailbox { get; set; }
+            public int? Files { get; set; }
+            public string? Verdict { get; set; }
+            public double? PreviewMs { get; set; }
+            public int? Commits { get; set; }
+            public bool? TreeMatches { get; set; }
+            public int? UndoEntries { get; set; }
+            public int? RedoEntries { get; set; }
+            public QaRepoProbes.OpJournalEntry? LastUndo { get; set; }
+            public QaRepoProbes.OpJournalEntry? LastRedo { get; set; }
+            public string? JournalError { get; set; }
+            public string? UndoLabel { get; set; }
+            public string? RedoLabel { get; set; }
+            public string? Operation { get; set; }
+            public int? ConflictedFiles { get; set; }
+            public string? BannerText { get; set; }
+            public bool? BannerSkip { get; set; }
+            public bool? BannerShown { get; set; }
+            public double? BannerMs { get; set; }
+            public List<PatchToast> Toasts { get; set; } = [];
+            public List<string> Errors { get; set; } = [];
+            public QaSyncProbe.SyncTiming? Timing { get; set; }
+            public List<string> Failed { get; set; } = [];
+        }
+
+        private sealed class PatchToast
+        {
+            public string Kind { get; set; } = string.Empty;
+            public string Title { get; set; } = string.Empty;
+            public double? Ms { get; set; }
+        }
+    }
+
     /// <summary>A tab's content as the click probe reads it (<see cref="TabContentHost.QaState"/>).</summary>
     /// <param name="Kind">"repo", "missing", "welcome", or "none" when nothing is mounted for the tab.</param>
     /// <param name="Visible">The content is Visible (the selected tab's).</param>
@@ -6127,6 +12512,12 @@ namespace Histq.App
         /// <summary>The selected tab's area.</summary>
         internal TabContentHost QaContentHost => ContentHost;
 
+        /// <summary>The window's toasts (<see cref="QaToastProbe"/>).</summary>
+        internal ToastHost QaToasts => Toasts;
+
+        /// <summary>The window's command bar (<see cref="QaSyncProbe"/> clicks its Sync capsule).</summary>
+        internal Shell.CommandBar QaCommandBar => AppCommandBar;
+
         /// <summary>The shown tabs view draws the tab <paramref name="id"/> as selected.</summary>
         internal bool QaShowsSelected(Guid id) =>
             TabPosition == TabPosition.Left ? VerticalTabs.QaShowsSelected(id) : AppTitleBar.TabStrip.QaShowsSelected(id);
@@ -6135,6 +12526,14 @@ namespace Histq.App
 
 namespace Histq.App.Shell
 {
+    /// <summary>The Sync capsule's buttons <see cref="QaSyncProbe"/> clicks.</summary>
+    public sealed partial class CommandBar
+    {
+        internal Microsoft.UI.Xaml.Controls.Button QaPullButton => PullButton;
+
+        internal Microsoft.UI.Xaml.Controls.Button QaPushButton => PushButton;
+    }
+
     /// <summary>The workspace commands as <see cref="QaFlags"/> drives them, through the same paths as the menus, with
     /// the outcome checked here (those paths report a failure only as a toast and a trace line).</summary>
     internal sealed partial class WindowManager
@@ -6260,6 +12659,56 @@ namespace Histq.App.Shell
         }
     }
 
+    /// <summary>What the toast probe reads of a window's cards (<see cref="QaToastProbe"/>).</summary>
+    public sealed partial class ToastHost
+    {
+        /// <summary>The level hides success cards now ("errors", as read off the UI thread).</summary>
+        internal static bool QaErrorsOnly => s_errorsOnly;
+
+        /// <summary>The pointer over the cards holds their timers.</summary>
+        internal bool QaHeld => _held;
+
+        /// <summary>The cards of <paramref name="owner"/> up now.</summary>
+        internal int QaOwned(object owner) => _cards.Count(card => ReferenceEquals(card.Owner, owner));
+
+        /// <summary>
+        /// The card that <see cref="Show(ToastKind, string, string?, string?, ToastAction?, object?, string?)"/> with
+        /// these raw texts (no key) made, if it is up now: the texts normalized as <see cref="Add"/> stores them, so a hit
+        /// is that very card. Its look (the kind its icon's colour draws; null for none of the three), whether it has an
+        /// action, and the text its Copy button copies (<see cref="CopyText"/> of its own texts; null without a
+        /// message).
+        /// </summary>
+        internal (bool Shown, ToastKind? Look, bool HasAction, string? CopyText) QaFind(
+            ToastKind kind, string title, string? detail, string? message, object? owner)
+        {
+            title = DisplayText.Sanitize(title, TitleLimit);
+            detail = string.IsNullOrWhiteSpace(detail) ? null : SanitizeLines(DisplayText.RedactUrlCredentials(detail));
+            message = kind != ToastKind.Failure || string.IsNullOrWhiteSpace(message)
+                ? null
+                : DisplayText.RedactUrlCredentials(message).Trim();
+            if (_cards.Find(card => card.Same(kind, title, detail, message, owner, null)) is not { } found)
+                return (false, null, false, null);
+            return (true, QaLook(found), found.HasAction, message is null ? null : CopyText(title, detail, message));
+        }
+
+        /// <summary>The kind <paramref name="card"/>'s icon draws: its lane colour (the card's success, warning and
+        /// failure lanes).</summary>
+        private static ToastKind? QaLook(Card card)
+        {
+            if (card.View.Child is not Microsoft.UI.Xaml.Controls.Grid { Children.Count: > 0 } grid
+                || grid.Children[0] is not Microsoft.UI.Xaml.Controls.FontIcon { Foreground: SolidColorBrush brush })
+            {
+                return null;
+            }
+
+            if (brush.Color.Equals(TabColors.Lane(2)))
+                return ToastKind.Success;
+            if (brush.Color.Equals(TabColors.Lane(1)))
+                return ToastKind.Warning;
+            return brush.Color.Equals(TabColors.Lane(6)) ? ToastKind.Failure : null;
+        }
+    }
+
     /// <summary>What the tab click probe reads of a window's tab content (<see cref="QaTabProbes"/>).</summary>
     public sealed partial class TabContentHost
     {
@@ -6357,6 +12806,9 @@ namespace Histq.App.Repo
         /// <summary>The tab's session and folder (<see cref="QaRepoProbes"/>' watch probe).</summary>
         internal RepoTabSession QaSession => _session;
 
+        /// <summary>Unmounted (<see cref="Close"/> ran; <see cref="QaToastProbe"/>).</summary>
+        internal bool QaClosed => _closed;
+
         internal string QaPath => _path;
 
         /// <summary>The open file's diff (made at the first open; <see cref="QaRowClickProbe"/>' files mode,
@@ -6375,6 +12827,22 @@ namespace Histq.App.Repo
 
         /// <summary>Esc's close of the open diff (<see cref="QaRepoProbes"/>' editor run <c>leave:esc</c>).</summary>
         internal void QaCloseDiff() => CloseDiff(focusGraph: true);
+
+        /// <summary>The operation banner (<see cref="QaPatchProbe"/>).</summary>
+        internal OperationBanner QaBanner => _banner;
+    }
+
+    /// <summary>What the patch probe reads of the operation banner (<see cref="QaPatchProbe"/>).</summary>
+    internal sealed partial class OperationBanner
+    {
+        /// <summary>The banner shows (an operation in progress).</summary>
+        internal bool QaShown => Visibility == Visibility.Visible;
+
+        /// <summary>The title line as shown.</summary>
+        internal string QaTitle => _title.Text;
+
+        /// <summary>The Skip button shows.</summary>
+        internal bool QaSkipShown => _skip.Visibility == Visibility.Visible;
     }
 
     /// <summary>What the watch probe reads of a session (<see cref="QaRepoProbes"/>).</summary>
@@ -6393,6 +12861,25 @@ namespace Histq.App.Repo
         /// <summary>The session's git runner (in the app's process job) and base environment; nulls before they are
         /// set up.</summary>
         internal (GitRunner? Runner, IReadOnlyDictionary<string, string>? Environment) QaGit => (_runner, _base);
+
+        /// <summary>The operations an op-run pull step runs on (<see cref="QaRepoProbes"/>): the tab's own
+        /// (<see cref="OperationsWithProfile"/>, with its undo journal) with the account tokens of the profile they were
+        /// made with (<see cref="NetworkOperationsAsync"/>), as a network write gets them; every such step fetches. Off
+        /// the UI thread, after <see cref="ProfileResolved"/>; never inside the write lane.</summary>
+        internal Task<GitOperations> QaOperationsAsync()
+        {
+            (GitOperations ops, Profile? profile, _) = OperationsWithProfile();
+            return NetworkOperationsAsync(ops, profile);
+        }
+
+        /// <summary>Save as Patch… without its picker (<see cref="QaPatchProbe"/>): the export the picked file gets,
+        /// to <paramref name="path"/>.</summary>
+        internal Task QaSavePatchAsync(PatchExport target, string path) => SavePatchToAsync(target, path);
+
+        /// <summary>An operation's write threw (raised by <see cref="RunAsync{T}"/> before its failure toast or the
+        /// offer that takes its place): its title and the exception, for <see cref="QaSyncProbe"/>'s error kinds. UI
+        /// thread.</summary>
+        internal event Action<string, Exception>? QaOperationFailed;
     }
 }
 
@@ -6545,6 +13032,7 @@ namespace Histq.App.Sidebar
                 SidebarRowKind.Remote => _remote,
                 SidebarRowKind.Tag => _tags,
                 SidebarRowKind.Worktree => _worktrees,
+                SidebarRowKind.Submodule => _submodules,
                 _ => _stashes,
             };
             SidebarTab tab = row.Kind == SidebarRowKind.Tag ? SidebarTab.Tags : SidebarTab.Branches;
@@ -6732,6 +13220,70 @@ namespace Histq.App.Editor
             selection.SetRange(selection.StartPosition, selection.StartPosition + 1);
             selection.SetText(Microsoft.UI.Text.TextSetOptions.None, string.Empty);
         }
+    }
+}
+namespace Histq.App.Shell
+{
+    /// <summary>The clone flow's toasts, for <see cref="QaCloneDialogProbe"/>.</summary>
+    internal sealed partial class WindowManager
+    {
+        /// <summary>A toast the clone flow raised in a window (its raw texts, as given to the toast host). UI
+        /// thread.</summary>
+        internal static event Action<MainWindow, ToastKind, string, string?, string?>? QaCloneToastRaised;
+
+        partial void QaCloneToast(MainWindow window, ToastKind kind, string title, string? detail, string? message) =>
+            QaCloneToastRaised?.Invoke(window, kind, title, detail, message);
+    }
+}
+
+namespace Histq.App.Shell.Dialogs
+{
+    /// <summary>What <see cref="QaCloneDialogProbe"/> reads and drives in the Clone dialog.</summary>
+    internal sealed partial class CloneForm
+    {
+        /// <summary>A Clone dialog's form, as it is made (before it shows). UI thread.</summary>
+        internal static Action<CloneForm>? QaOpened;
+
+        /// <summary>Each line the progress text showed: the raw line given and the text shown (memory only).</summary>
+        private readonly List<(string Raw, string Shown)> _qaLines = [];
+
+        partial void QaShownLine(string raw, string shown) => _qaLines.Add((raw, shown));
+
+        internal List<(string Raw, string Shown)> QaLines() => [.. _qaLines];
+
+        internal string QaLineText => _line.Text;
+
+        internal string QaErrorText => _error.Text;
+
+        internal bool QaStatusShown => _status.Visibility == Visibility.Visible;
+
+        internal bool QaInputsEnabled => _url.IsEnabled && _name.IsEnabled && _choose.IsEnabled && _submodules.IsEnabled;
+
+        internal bool QaCloneEnabled => Dialog.IsPrimaryButtonEnabled;
+
+        /// <summary>The outcome's kind once the clone ended (<c>Cloned</c>, <c>Failed</c>, <c>Stopped</c>); null
+        /// before or without one.</summary>
+        internal string? QaOutcome => Run is { IsCompletedSuccessfully: true } run ? run.Result.GetType().Name : null;
+
+        /// <summary>Fills the form as typing does: the URL (its repository name proposed at once), the location, the
+        /// folder name and "Clone submodules".</summary>
+        internal void QaFill(string url, string parent, string name, bool submodules)
+        {
+            _url.Text = url;
+            OnUrlChanged();
+            SetParent(parent);
+            _name.Text = name;
+            _submodules.IsChecked = submodules;
+        }
+
+        /// <summary>Clone, as the button presses it.</summary>
+        internal Task QaSubmitAsync() => StartAsync();
+
+        /// <summary>A line through the progress text's only writer.</summary>
+        internal void QaShow(string raw) => ShowLine(raw);
+
+        /// <summary>Cancel, as the button presses it while the clone runs.</summary>
+        internal void QaStop() => Stop();
     }
 }
 #endif

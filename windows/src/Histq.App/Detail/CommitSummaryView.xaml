@@ -83,20 +83,24 @@
                         IsTextSelectionEnabled="True"
                         TextWrapping="Wrap" />
                 </StackPanel>
-                <!-- The inline editor in the message's place (HEAD only): summary, description, the pushed note, Cancel
-                     and Update Message. -->
+                <!-- The inline editor in the message's place (HEAD only): summary and description (one line tall,
+                     growing to 3 and 8 lines, then they scroll), the pushed note, the summary's counter, Cancel and
+                     Update Message. -->
                 <StackPanel
                     x:Name="MessageEditor"
                     Spacing="8"
                     Visibility="Collapsed">
                     <TextBox
                         x:Name="EditSummaryBox"
-                        AcceptsReturn="False"
+                        MaxHeight="72"
+                        AcceptsReturn="True"
                         AutomationProperties.Name="Summary"
-                        PlaceholderText="Summary" />
+                        PlaceholderText="Summary"
+                        ScrollViewer.VerticalScrollBarVisibility="Auto"
+                        TextWrapping="Wrap" />
                     <TextBox
                         x:Name="EditDescriptionBox"
-                        Height="72"
+                        MaxHeight="172"
                         AcceptsReturn="True"
                         AutomationProperties.Name="Description"
                         PlaceholderText="Description"
@@ -109,17 +113,27 @@
                         Text="Already pushed: a force push will be needed."
                         TextWrapping="Wrap"
                         Visibility="Collapsed" />
-                    <StackPanel
-                        HorizontalAlignment="Right"
-                        Orientation="Horizontal"
-                        Spacing="8">
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            x:Name="EditCounter"
+                            VerticalAlignment="Center"
+                            FontSize="12"
+                            ToolTipService.ToolTip="Keep the summary within 72 characters" />
                         <Button
                             x:Name="EditCancelButton"
+                            Grid.Column="2"
                             Padding="12,4,12,4"
                             Content="Cancel"
                             CornerRadius="12" />
                         <Button
                             x:Name="EditSaveButton"
+                            Grid.Column="3"
                             Padding="12,4,12,4"
                             AutomationProperties.Name="Update Message"
                             Background="{StaticResource BrandAccentBrush}"
@@ -138,7 +152,7 @@
                                 <TextBlock Text="Update Message" />
                             </StackPanel>
                         </Button>
-                    </StackPanel>
+                    </Grid>
                 </StackPanel>
                 <StackPanel x:Name="AuthorRow" Spacing="2">
                     <TextBlock

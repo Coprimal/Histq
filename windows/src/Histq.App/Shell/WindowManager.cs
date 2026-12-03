@@ -2,8 +2,10 @@ using System.Diagnostics;
 using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Settings;
+using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
 using Histq.App.Sidebar;
+using Histq.App.Support;
 using Histq.Core;
 using Histq.Platform.IO;
 using Histq.Platform.SystemServices;
@@ -372,6 +374,107 @@ internal sealed partial class WindowManager
         _ = AddRecentOnceOpenedAsync(
             TryOpenArchivedAsync(window, model => model.OpensArchived(path), model => model.OpenTab(path)), path);
     }
+
+    /// <summary>
+    /// Repository › Clone… (the Mac's File › Clone…, App/HistqApp.swift 1766 at 888c259): the Clone dialog
+    /// (<see cref="CloneDialog"/>) over <paramref name="window"/> at once, the clone run in it off the UI thread (the
+    /// window's close stops it). Once it went through, the repo opens in a tab of that window (<see cref="OpenRepo"/>:
+    /// the selected Welcome tab filled, else a new tab) and a failed submodule step shows the "Cloning submodules
+    /// failed" warning; a failed clone shows "Clone failed" with git's words (redacted), a stopped one a warning only
+    /// when its unfinished folder could not be removed. <paramref name="context"/> replaces what the clone runs as (QA:
+    /// a probe's SSH key); null: <see cref="CloneContextAsync"/>. UI thread; never throws; ends once the dialog closed
+    /// and the repo's tab was asked for.
+    /// </summary>
+    internal async Task CloneAsync(MainWindow window, Func<CancellationToken, Task<CloneContext>>? context = null)
+    {
+        using var closed = new CancellationTokenSource();
+        void OnClosed(object sender, WindowEventArgs args) => closed.Cancel();
+        window.Closed += OnClosed;
+        try
+        {
+            if (window.Content?.XamlRoot is not { } root)
+                return;
+            var request = new CloneDialogRequest(
+                DefaultCloneParent(), () => PickFolderAsync(window), context ?? CloneContextAsync, closed.Token);
+            CloneOutcome? outcome = await CloneDialog.AskAsync(root, request);
+            // The await resumes on the UI thread; the window may have closed meanwhile.
+            if (outcome is null || _quitting || !_windows.Contains(window))
+                return;
+            switch (outcome)
+            {
+                case CloneOutcome.Cloned cloned:
+                    OpenRepo(window, cloned.Folder);
+                    if (cloned.SubmoduleWarning is { } warning)
+                        ShowCloneToast(window, ToastKind.Warning, "Cloning submodules failed", warning, null);
+                    break;
+                case CloneOutcome.Failed failed:
+                    ShowCloneToast(window, ToastKind.Failure, "Clone failed", failed.Leftover, failed.Message);
+                    break;
+                case CloneOutcome.Stopped { Leftover: { } leftover }:
+                    ShowCloneToast(window, ToastKind.Warning, "Clone stopped", leftover, null);
+                    break;
+            }
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Clone (not run)", error);
+        }
+        finally
+        {
+            window.Closed -= OnClosed;
+        }
+    }
+
+    /// <summary>Where the Clone dialog puts a clone at first (the Mac's cloneParent): the folder of the most recent
+    /// repo, else the user's profile folder; a UNC or device folder is never proposed (the as-typed check would reach
+    /// its host). Text only.</summary>
+    private string DefaultCloneParent()
+    {
+        string? recent = RecentRepos.Paths.FirstOrDefault();
+        string? parent = recent is null ? null : Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(recent));
+        return parent is { Length: > 0 } && !PathFlavor.Host.IsUncOrDevice(parent)
+            ? parent
+            : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    }
+
+    /// <summary>
+    /// What a clone from the Clone dialog runs as (WelcomeView.clone at 888c259, a typed URL): git of the gitPath
+    /// preference (<see cref="GitWarmup.GitAsync"/>) with its base environment, in the app's job as the tabs' git; the
+    /// default profile once the profiles are read (none when there is none or they cannot be read) and its account
+    /// tokens from the credential store, so <see cref="GitInvocation.CloneEnvironmentAsync"/> attaches one only when
+    /// the gate allows it. Off the UI thread.
+    /// </summary>
+    private async Task<CloneContext> CloneContextAsync(CancellationToken ct)
+    {
+        GitExecutable git = await GitWarmup.GitAsync(Preferences.Get<string>(PrefKey.GitPath), ct).ConfigureAwait(false);
+        Action<Process>? join = null;
+        try
+        {
+            join = ChildProcessJob.Shared.Assign;
+        }
+        catch (Exception error) when (error is System.ComponentModel.Win32Exception)
+        {
+            Trace.WriteLine($"Histq: the clone's git runs outside the app's job: {error.Message}");
+        }
+
+        var runner = new GitRunner(git.ExecutablePath, join);
+        Dictionary<string, string> @base = GitInvocation.BaseEnvironment(gitExecutable: git.ExecutablePath);
+        Profile? profile = (await ProfileLibrary.LoadedAsync().ConfigureAwait(false))?.DefaultProfile;
+        ct.ThrowIfCancellationRequested();
+        IReadOnlyList<GitCredential> credentials =
+            await HostingTokens.CredentialsAsync(profile, ProfileLibrary.Credentials).ConfigureAwait(false);
+        return new CloneContext(runner, profile, @base, credentials);
+    }
+
+    /// <summary>A toast of the clone in <paramref name="window"/> (QA builds: recorded for the Clone dialog
+    /// probe).</summary>
+    private void ShowCloneToast(MainWindow window, ToastKind kind, string title, string? detail, string? message)
+    {
+        window.ShowToast(kind, title, detail, message);
+        QaCloneToast(window, kind, title, detail, message);
+    }
+
+    partial void QaCloneToast(MainWindow window, ToastKind kind, string title, string? detail, string? message);
 
     /// <summary>Puts <paramref name="path"/> first in the recent repos once <paramref name="opened"/> says
     /// <see cref="OpenRepo"/> opened it.</summary>
@@ -787,6 +890,155 @@ internal sealed partial class WindowManager
     internal bool ArchivedOutAsks(MainWindow window) =>
         window.Tabs.ArchivedOut is { } shown && window.SessionOf(shown.Id) is { LeaveAsks: true };
 
+    // Worktrees (ported from WindowModel.swift at 888c259: wire's openInTab and asksBeforeRemovingWorktree, 595-615;
+    // closeRemovedWorktreeTabs, 1136-1156).
+
+    /// <summary>The window and the tab whose mounted repo layout runs <paramref name="session"/>; null when none does (its
+    /// tab closed). UI thread.</summary>
+    internal (MainWindow Window, Guid Id)? TabOf(RepoTabSession session)
+    {
+        foreach (MainWindow window in _windows)
+        {
+            foreach (WindowTabs.Tab tab in window.Tabs.Tabs)
+            {
+                if (ReferenceEquals(window.SessionOf(tab.Id), session))
+                    return (window, tab.Id);
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// A worktree's Open in New Tab (another worktree of <paramref name="session"/>'s repo): it opens in that tab's
+    /// window beside the tab's group and is selected at once (<see cref="WindowTabs.OpenTab"/> with the tab as the
+    /// opener; its tab when one has it, its archive entry popped out, asking first about the popped-out tab's unsaved
+    /// text), then goes first in the recent repos, as <see cref="OpenRepo"/>. UI thread.
+    /// </summary>
+    internal void OpenWorktree(RepoTabSession session, string path)
+    {
+        if (TabOf(session) is not { } found)
+            return;
+        (MainWindow window, Guid id) = found;
+        _ = AddRecentOnceOpenedAsync(
+            TryOpenArchivedAsync(window, model => model.OpensArchived(path), model => model.OpenTab(path, opener: id)),
+            path);
+    }
+
+    /// <summary>
+    /// Removes the worktree <paramref name="path"/> from <paramref name="session"/>'s tab: first each tab of that
+    /// worktree with unsaved editor text, in every window, asks (its tab selected; the Mac's asksBeforeRemovingWorktree)
+    /// and a Cancel keeps the worktree (<see cref="RepoTabSession.RemoveWorktreeOutcome.Failed"/>); then the write
+    /// (<see cref="RepoTabSession.RemoveWorktreeAsync"/>); once it went through, its tabs close
+    /// (<see cref="CloseRemovedWorktree"/>). UI thread; returns there.
+    /// </summary>
+    internal async Task<RepoTabSession.RemoveWorktreeOutcome> RemoveWorktreeAsync(
+        RepoTabSession session, string path, bool force)
+    {
+        if (!await AskBeforeRemovingWorktreeAsync(path))
+            return RepoTabSession.RemoveWorktreeOutcome.Failed;
+        RepoTabSession.RemoveWorktreeOutcome outcome = await session.RemoveWorktreeAsync(path, force);
+        if (outcome == RepoTabSession.RemoveWorktreeOutcome.Removed)
+            CloseRemovedWorktree(path);
+        return outcome;
+    }
+
+    /// <summary>
+    /// "Merge … into &lt;branch&gt;" or "Fast-forward &lt;branch&gt; to …" run inside the other worktree
+    /// <paramref name="path"/> from <paramref name="session"/>'s tab (<see cref="RepoTabSession.MergeInWorktreeAsync"/>,
+    /// whose arguments these are). Its window side (RepoSession.run 6625-6650 and WindowModel.swift 607-610 at 888c259):
+    /// once it went through, or stopped on conflicts, each open tab of that worktree, in every window, reads its refs
+    /// again (<see cref="RefreshWorktreeTabs"/>: its Undo then names the merge); a stop on conflicts also opens or selects
+    /// that worktree's tab beside <paramref name="session"/>'s (<see cref="OpenWorktree"/>). UI thread; returns there.
+    /// </summary>
+    internal async Task<RepoTabSession.MergeInWorktreeOutcome> MergeInWorktreeAsync(
+        RepoTabSession session, string path, string branch, string revision, GitOperations.MergeMode? mode,
+        string title)
+    {
+        RepoTabSession.MergeInWorktreeOutcome outcome =
+            await session.MergeInWorktreeAsync(path, branch, revision, mode, title);
+        if (outcome == RepoTabSession.MergeInWorktreeOutcome.Failed)
+            return outcome;
+        RefreshWorktreeTabs(path);
+        if (outcome == RepoTabSession.MergeInWorktreeOutcome.Conflicts)
+            OpenWorktree(session, path);
+        return outcome;
+    }
+
+    /// <summary>A write ran inside the worktree <paramref name="path"/> from another worktree's tab: each mounted tab of
+    /// it, in every window, reads its refs and status again (<see cref="RepoTabSession.RefreshRefs"/>; its Undo titles
+    /// are read with them). Paths match by the worktree key. UI thread.</summary>
+    private void RefreshWorktreeTabs(string path)
+    {
+        foreach (MainWindow window in _windows)
+        {
+            foreach (Guid id in window.Tabs.WorktreeTabIds(path))
+                window.SessionOf(id)?.RefreshRefs();
+        }
+    }
+
+    /// <summary>
+    /// A worktree was removed (its folder is gone): every window closes its tabs (<see cref="WindowTabs.CloseTab(Guid)"/>,
+    /// their layouts unmounted and sessions disposed by the sync, none archived, no leave prompt: they asked before the
+    /// removal), but not the window's last tab, which shows "Repo not found"; then, after that loop, the window forgets
+    /// it (<see cref="WindowTabs.ForgetWorktree"/>: reopen stack, archive, a popped-out tab of it just stowed included,
+    /// and closed groups). Paths match by the worktree key (a linked parent resolved). UI thread.
+    /// </summary>
+    internal void CloseRemovedWorktree(string path)
+    {
+        foreach (MainWindow window in _windows.ToList())
+        {
+            window.Apply(model =>
+            {
+                Guid? last = null;
+                foreach (Guid id in model.WorktreeTabIds(path))
+                {
+                    if (model.Tabs.Count > 1)
+                        model.CloseTab(id);
+                    else
+                        last = id;
+                }
+
+                model.ForgetWorktree(path);
+                if (last is { } kept && model.Tabs.FirstOrDefault(tab => tab.Id == kept)?.Path is { } folder)
+                    model.ApplyFolderChecks([(kept, folder, false)]);
+            });
+        }
+    }
+
+    /// <summary>Each tab of the worktree <paramref name="path"/> with unsaved editor text, window by window, shows and
+    /// asks (<see cref="AskThenAsync"/>). True when none cancelled (a window closed meanwhile counts as answered). A
+    /// window with no tab that asks, or no tab whose folder has the worktree's name, is passed over with no I/O, in the
+    /// click's turn; else those tabs' folders are matched off the UI thread (<see cref="WindowTabs.WorktreeMatcher"/>:
+    /// their links read).</summary>
+    private async Task<bool> AskBeforeRemovingWorktreeAsync(string path)
+    {
+        foreach (MainWindow window in _windows.ToList())
+        {
+            if (!_windows.Contains(window) || Asking(window, null).Count == 0)
+                continue;
+            // Only the tabs whose folder has the worktree's name can be it (no I/O): none, and the click's turn goes on.
+            PathFlavor flavor = PathFlavor.Host;
+            string name = flavor.LastComponent(flavor.Standardized(path));
+            (Guid Id, string Path)[] folders = [.. window.Tabs.Tabs
+                .Where(tab => tab.Path is { } folder && flavor.KeysEqual(flavor.LastComponent(flavor.Standardized(folder)), name))
+                .Select(tab => (tab.Id, tab.Path!))];
+            if (folders.Length == 0)
+                continue;
+            Func<string?, bool> matches = window.Tabs.WorktreeMatcher(path);
+            List<Guid> ids = await Task.Run(() => folders.Where(each => matches(each.Path)).Select(each => each.Id).ToList());
+            if (!_windows.Contains(window) || Asking(window, ids).Count == 0)
+                continue;
+            if (_askingToClose.Contains(window))
+                return false;
+            Show(window);
+            if (!await AskThenAsync(window, ids, () => { }) && _windows.Contains(window))
+                return false;
+        }
+
+        return true;
+    }
+
     // Moving a tab to another window.
 
     /// <summary>The windows a tab of <paramref name="source"/> can move to: every other open window, in the order they
@@ -820,7 +1072,7 @@ internal sealed partial class WindowManager
     {
         if (MoveRefusal(id, source, destination) is { } reason)
         {
-            source.ShowToast("Move Tab to Window", reason);
+            source.ShowToast(ToastKind.Warning, "Move Tab to Window", reason, null);
             return false;
         }
 
@@ -832,7 +1084,7 @@ internal sealed partial class WindowManager
         });
         if (moved is null)
         {
-            source.ShowToast("Move Tab to Window", "The tab or the window is gone.");
+            source.ShowToast(ToastKind.Warning, "Move Tab to Window", "The tab or the window is gone.", null);
             return false;
         }
 
@@ -890,7 +1142,7 @@ internal sealed partial class WindowManager
             return null;
         if (MoveRefusal(tab.Id, source, destination) is { } reason)
         {
-            source.ShowToast("Move Tab to Window", reason);
+            source.ShowToast(ToastKind.Warning, "Move Tab to Window", reason, null);
             return null;
         }
 
@@ -1281,7 +1533,7 @@ internal sealed partial class WindowManager
 
     /// <summary>A folder picker owned by <paramref name="window"/> (one picker at a time): the folder picked, or null
     /// (cancelled, a library or other virtual folder with no path, a picker already open or failing).</summary>
-    private async Task<string?> PickFolderAsync(MainWindow window)
+    internal async Task<string?> PickFolderAsync(MainWindow window)
     {
         if (_picking)
             return null;
@@ -1447,7 +1699,7 @@ internal sealed partial class WindowManager
     }
 
     /// <summary>session.json could not be written (<see cref="SessionStore.SessionWriteFailed"/>, marshalled to the UI
-    /// thread): a warning toast in the front window; none while quitting or with no window left. The toast says only
+    /// thread): a failure toast in the front window; none while quitting or with no window left. The toast says only
     /// that (the error, with its paths, goes to the trace log).</summary>
     public void ShowSessionWriteFailed()
     {

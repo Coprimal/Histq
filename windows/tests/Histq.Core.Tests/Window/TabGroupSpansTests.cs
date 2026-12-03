@@ -187,4 +187,80 @@ public sealed class TabGroupSpansTests
         // Over the histq worktree pair, between Docs and t1: no group.
         Assert.Null(spans.DragTarget(t1, -Tab / 2, null, entries).Group);
     }
+
+    /// <summary>The archive's box (ported from TabArrangement.swift at 888c259): Docs (api, readme), t1, then the archive's
+    /// tabs, last in normalized order: the popped-out archived web tab, then its repo's other two tabs. They take no
+    /// room (the strip draws them beside the archive button), and the window's worktree boxes stop before them.</summary>
+    private static (TabGroupSpans Spans, IReadOnlyList<TabArrangement.Entry> Entries) ArchiveRow()
+    {
+        WindowTabs.Tab[] tabs =
+        [
+            new("/r/api", GroupId: Docs),
+            new("/r/readme", GroupId: Docs),
+            new("/r/t1"),
+            new("/r/web", RepoKey: "/r/web/.git", Archived: true),
+            new("/r/web-w2", RepoKey: "/r/web/.git"),
+            new("/r/web-w3", RepoKey: "/r/web/.git"),
+        ];
+        var group = new TabGroup(new ManualTabGroup(Docs, "Docs", 1, Collapsed: false), 0, 1);
+        var spans = new TabGroupSpans(tabs, [group], [], Tab, Gap, _ => 60, index => index >= 3 ? 0 : Tab);
+        var entries = tabs.Select(tab => new TabArrangement.Entry(tab.Id, tab.RepoKey, tab.GroupId, tab.Pinned, tab.Archived))
+            .ToList();
+        return (spans, entries);
+    }
+
+    [Fact]
+    public void ArchivedTabAndItsRepoTabsAreOneBoxAtTheEndArchivedFirst()
+    {
+        var (spans, entries) = ArchiveRow();
+        var web = new TabArrangement.Unit.Box("/r/web/.git");
+
+        // The row is in normalized order already.
+        Assert.Equal(entries.Select(entry => entry.Id), TabArrangement.Normalized(entries).Tabs.Select(entry => entry.Id));
+        Assert.Equal(
+            new TabArrangement.Segment.Box("/r/web/.git", [entries[3].Id, entries[4].Id, entries[5].Id]),
+            TabArrangement.Segments(entries)[^1]);
+        Assert.Equal((3, 5), TabGroupSpans.RangeOf(web, entries));
+        Assert.True(entries[3].Archived);
+        // In no manual group.
+        Assert.All([3, 4, 5], index => Assert.Null(spans.GroupAt(index)));
+        Assert.Null(spans.GroupOf(web, entries));
+    }
+
+    [Fact]
+    public void ArchiveTabsAndTheirBoxHaveNoDestination()
+    {
+        var (spans, entries) = ArchiveRow();
+        var rest = spans.PositionsFor(Enumerable.Range(0, entries.Count).ToList(), null, null);
+        TabArrangement.Unit[] units =
+        [
+            new TabArrangement.Unit.Tab(entries[3].Id),
+            new TabArrangement.Unit.Tab(entries[4].Id),
+            new TabArrangement.Unit.Box("/r/web/.git"),
+        ];
+
+        foreach (var unit in units)
+        {
+            var range = TabGroupSpans.RangeOf(unit, entries)!.Value;
+            Assert.Empty(TabArrangement.Destinations(unit, null, entries));
+            Assert.Empty(TabArrangement.Destinations(unit, Docs, entries));
+            // Released over readme, inside Docs: it stays where it is, in no group.
+            var target = spans.DragTarget(unit, rest.Tabs[1] - rest.Tabs[range.First], null, entries);
+            Assert.Equal((range.First, (Guid?)null), target);
+        }
+    }
+
+    [Fact]
+    public void OtherUnitsDropOnlyBeforeTheArchiveTabs()
+    {
+        var (spans, entries) = ArchiveRow();
+        var t1 = new TabArrangement.Unit.Tab(entries[2].Id);
+        var docs = new TabArrangement.Unit.Group(Docs);
+
+        Assert.All(TabArrangement.Destinations(t1, null, entries), place => Assert.True(place < 3));
+        Assert.All(TabArrangement.Destinations(docs, null, entries), place => Assert.True(place < 3));
+        // Dragged far past the row's end, each stops at the last place before the archive's tabs.
+        Assert.Equal(2, spans.DragTarget(t1, 10 * Tab, null, entries).Index);
+        Assert.Equal(1, spans.DragTarget(docs, 10 * Tab, Docs, entries).Index);
+    }
 }

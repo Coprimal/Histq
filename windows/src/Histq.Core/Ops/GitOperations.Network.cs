@@ -10,7 +10,7 @@
 // fetch runs with the BackgroundFetch environment (the user's own helpers, never an interactive one) and does not run
 // at all in a repo whose own config sets http.* or a remote proxy (GitInvocation.BackgroundFetchError).
 //
-// Not here yet (M6): pullBranch, fetchRefspec, pruneRemoteBranchIfDeleted.
+// Pull, pullBranch, fetchRefspec, pruneRemoteBranchIfDeleted and pullRequestFiles are in GitOperations.Pull.cs.
 //
 // Ported from GitOperations.swift at 24127bc (fetchAll 380-415, fetch(remote:prune:) 417-426, remoteTags(on:) 454-470,
 // pushesWhereItFetches 471-484, remoteTagObjects 485-498, backgroundFetchAll 499-564, backgroundRemoteTags 566-592,

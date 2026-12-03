@@ -2,20 +2,25 @@
 // submenu (SHA, Short SHA, Message: the subject, a blank line and the body), its author's Filter by This Author
 // (checked while the graph is filtered by them; picked again, every author shows), Set Author Emoji… and Remove Author
 // Emoji, then a submenu per ref at the commit ("Branch main", "Remote Branch origin/main", "Tag v1.0") with that
-// ref's menu (RefMenus: checkout, merge, rebase, rename, delete, hide, solo, pin, copy its name); a stash's Copy SHA.
+// ref's menu (RefMenus: checkout, a local branch's Pull <name> ▸ and Push <name> (GraphMenus.swift 590-603 and 663-677
+// at 888c259), merge, rebase, rename, delete, hide, solo, pin, copy its name); a stash's Copy SHA.
 // The commit menu starts with "Checkout <branch>" for each local branch at the commit (off for the checked-out one)
 // and "Checkout This Commit (Detached)…" (off while HEAD is detached there), and has "Create Here" (Branch…, Tag…) and "Reset <branch> to
 // Here" (Soft…, Mixed…, Hard…) after the compares, with "Cherry-pick Commit" (off on HEAD's commit) and "Revert Commit"
 // between them ("Cherry-pick Merge…" and "Revert Merge…" on a merge, which ask for its mainline parent: the Mac always
 // takes parent 1) (RepoMenus.commit, GraphMenus.swift 340-366 at 52c12c9; each through CheckoutFlow or a form of
-// OperationDialogs, then the session's write). Patches and the other operations come with their milestones; Copy ›
-// Link on <remote> with the hosting integrations (M8). A right click on a badge opens its ref's menu instead
-// (RefMenus.Badge, the repo layout picks it). The compares (App/Graph/GraphMenus.swift at
+// OperationDialogs, then the session's write). The other operations come with their milestones; Copy › Link on <remote>
+// with the hosting integrations (M8). Patches (ported from GraphMenus.swift at 888c259: wipPatch 214-245, filePatch
+// 246-259, the commit menu's Copy as Patch / Save as Patch… 400-415, patchSelection 451-467): the commit menu's "Copy as
+// Patch" and "Save as Patch…" ("Copy N Commits as Patch" on the clicked row of a multi-selection), off with the reason
+// for a merge or a selection that is not only commits; the WIP row's "Copy as Patch" and "Save as Patch" submenus by
+// part; a file's (FilePatch). The badge's Patch submenu is not here: the badge menu has no commit items on Windows. A
+// right click on a badge opens its ref's menu instead (RefMenus.Badge, the repo layout picks it). The compares (App/Graph/GraphMenus.swift at
 // fa39b0c): "Compare" on a row of a two-row selection comparePair accepts (the WIP row's menu too), "Compare with
 // Working Tree" on a commit, "Compare with Current Branch" in the submenu of a branch other than the checked-out one.
 // Every compare is between full object ids (a branch at the commit the refs gave it), labelled with the names. The WIP
-// row's menu has "Stash All Changes" and ends with "Discard All Changes…" (RepoMenus.wip at 52c12c9; patches and AI come
-// later), which the repo layout confirms and runs through its session. A stash row's menu, in the graph and the
+// row's menu has "Stash All Changes", the patch submenus and ends with "Discard All Changes…" (RepoMenus.wip at 52c12c9;
+// AI comes later), which the repo layout confirms and runs through its session. A stash row's menu, in the graph and the
 // sidebar's Stashes card (RepoMenus.stash at 52c12c9): Apply Stash, Pop Stash, Drop Stash… (confirmed), Copy SHA, each
 // on that row's stash by its hash; a stash file's Apply This File (RepoMenus.stashFile at 52c12c9). A reflog row's menu
 // (RepoMenus.reflog at 52c12c9): Checkout This Commit (Detached)… (confirmed), Create Branch Here…, Copy SHA.
@@ -25,7 +30,9 @@ using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
 using Histq.App.Sidebar;
 using Histq.Core;
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 
 namespace Histq.App.Graph;
 
@@ -68,7 +75,7 @@ internal static class GraphMenus
     internal const string StashesStaleReason = "Reading the stashes again…";
 
     /// <summary>The WIP row's menu: Compare (a two-row selection), Stash All Changes (titled "Stash", as the command
-    /// bar's), then Discard All Changes….</summary>
+    /// bar's), Copy as Patch ▸ and Save as Patch ▸ (<see cref="WipPatch"/>), then Discard All Changes….</summary>
     private static List<MenuFlyoutItemBase> Wip(
         GraphItem item, GraphData data, IReadOnlyList<GraphItem> selection, Action<CompareTarget> compare,
         Action? discardAll, IRepoMenuHost host, TabContextMenu.MenuActions actions)
@@ -79,6 +86,8 @@ internal static class GraphMenus
         items.Add(new MenuFlyoutSeparator());
         items.Add(actions.Item("Stash All Changes", () => _ = session.StashAllAsync(),
             enabled: !stale && !session.IsBusy(new WriteKey(WriteAction.Stash)), toolTip: stale ? StashesStaleReason : null));
+        items.Add(new MenuFlyoutSeparator());
+        items.AddRange(WipPatch(host, actions));
         if (discardAll is not null)
         {
             items.Add(new MenuFlyoutSeparator());
@@ -207,6 +216,103 @@ internal static class GraphMenus
         {
             CrashLog.Recovered("Apply This File (not run)", error);
         }
+    }
+
+    /// <summary>Why a merge commit has no Copy as Patch (mergeHasNoPatch at 888c259).</summary>
+    private const string MergeHasNoPatch = "A merge commit has no single patch.";
+
+    /// <summary>
+    /// The commits of a multi-selection that Copy as Patch and Save as Patch export, in graph order (newest first), and
+    /// why they cannot (patchSelection, GraphMenus.swift 451-467 at 888c259): a stash or the WIP row in the selection, a
+    /// merge commit among them (a commit the snapshot does not list counts as no merge); null when they can.
+    /// </summary>
+    public static (IReadOnlyList<string> Commits, string? Reason) PatchSelection(
+        IReadOnlyList<GraphItem> selection, RepoSnapshot snapshot)
+    {
+        List<string> commits = [.. selection.Where(item => item.Kind == GraphItemKind.Commit).Select(item => item.Id)];
+        if (commits.Count != selection.Count)
+            return (commits, "Only commits make a patch: the selection has a stash or the working tree.");
+        bool hasMerge = commits.Exists(hash => snapshot.CommitIndex.TryGetValue(hash, out int index)
+            && index < snapshot.Commits.Count && snapshot.Commits[index].Parents.Count > 1);
+        return (commits, hasMerge ? MergeHasNoPatch + " Leave it out of the selection." : null);
+    }
+
+    /// <summary>
+    /// The WIP row's "Copy as Patch" and "Save as Patch" submenus (wipPatch, GraphMenus.swift 214-245 at 888c259): its
+    /// Unstaged Changes (with the untracked files, not a nested repo's folder), Staged Changes or All Changes, each off
+    /// when that part is empty; both submenus and their items off while files are conflicted ("Resolve the conflicted
+    /// files first.": the diff would hold combined sections that do not apply). From the status handed out.
+    /// </summary>
+    private static List<MenuFlyoutItemBase> WipPatch(IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        RepoTabSession session = host.Session;
+        WorkingStatus? status = session.ShownStatus;
+        bool hasUnstaged = status is not null
+            && (status.Unstaged.Count > 0 || status.Untracked.Any(entry => !entry.Path.EndsWith('/')));
+        bool hasStaged = status is { Staged.Count: > 0 };
+        bool conflicted = status is { Conflicted.Count: > 0 };
+        string? reason = conflicted ? "Resolve the conflicted files first." : null;
+        (string Title, PatchFile.WorkingTreePart Part, bool HasChanges)[] parts =
+        [
+            ("Unstaged Changes", PatchFile.WorkingTreePart.Unstaged, hasUnstaged),
+            ("Staged Changes", PatchFile.WorkingTreePart.Staged, hasStaged),
+            ("All Changes", PatchFile.WorkingTreePart.All, hasUnstaged || hasStaged),
+        ];
+
+        MenuFlyoutSubItem Submenu(string title, string ellipsis, Action<PatchExport> perform)
+        {
+            var submenu = new MenuFlyoutSubItem { Text = title, IsEnabled = !conflicted };
+            if (reason is not null)
+                ToolTipService.SetToolTip(submenu, reason);
+            foreach ((string Title, PatchFile.WorkingTreePart Part, bool HasChanges) part in parts)
+            {
+                var target = new PatchExport.WorkingTree(part.Part);
+                submenu.Items.Add(actions.Item(part.Title + ellipsis, () => perform(target),
+                    enabled: part.HasChanges && !conflicted, toolTip: reason));
+            }
+
+            return submenu;
+        }
+
+        return
+        [
+            Submenu("Copy as Patch", "", target => _ = session.CopyPatchAsync(target)),
+            Submenu("Save as Patch", "…", target => SavePatch(host, target)),
+        ];
+    }
+
+    /// <summary>"Copy as Patch" and "Save as Patch…" of one file's change from <paramref name="source"/>, after a
+    /// separator (filePatch, GraphMenus.swift 246-259 at 888c259); <paramref name="originalPath"/> is a rename's old
+    /// path.</summary>
+    public static List<MenuFlyoutItemBase> FilePatch(
+        string path, string? originalPath, PatchFile.FileSource source, IRepoMenuHost host,
+        TabContextMenu.MenuActions actions)
+    {
+        var target = new PatchExport.File(path, originalPath, source);
+        return
+        [
+            new MenuFlyoutSeparator(),
+            actions.Item("Copy as Patch", () => _ = host.Session.CopyPatchAsync(target)),
+            actions.Item("Save as Patch…", () => SavePatch(host, target)),
+        ];
+    }
+
+    /// <summary>Save as Patch…: the save picker owned by the window that shows <paramref name="host"/>'s tab, then the
+    /// export (<see cref="RepoTabSession.SavePatchAsync"/>; <paramref name="subject"/>: one commit's subject).</summary>
+    public static void SavePatch(IRepoMenuHost host, PatchExport target, string? subject = null) =>
+        _ = host.Session.SavePatchAsync(target, host.Manager.TabOf(host.Session)?.Window, subject);
+
+    /// <summary>The repo layout <paramref name="element"/> is in (its menus' host); null outside one.</summary>
+    public static IRepoMenuHost? HostOf(DependencyObject element)
+    {
+        for (DependencyObject? parent = VisualTreeHelper.GetParent(element); parent is not null;
+             parent = VisualTreeHelper.GetParent(parent))
+        {
+            if (parent is IRepoMenuHost host)
+                return host;
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -341,6 +447,19 @@ internal static class GraphMenus
         }
 
         items.Add(reset);
+        items.Add(new MenuFlyoutSeparator());
+
+        // The clicked row in a multi-selection of commits: export them all, as one series (the Mac's 400-415).
+        (IReadOnlyList<string> selected, string? selectionReason) = PatchSelection(selection, snapshot);
+        bool several = selected.Count >= 2 && selected.Contains(hash, StringComparer.Ordinal);
+        var patch = new PatchExport.Commits(several ? selected : [hash]);
+        string? patchReason = several ? selectionReason : merge ? MergeHasNoPatch : null;
+        string what = several ? $" {selected.Count.ToString(System.Globalization.CultureInfo.CurrentCulture)} Commits" : "";
+        string? subject = several ? null : commit?.Subject;
+        items.Add(actions.Item($"Copy{what} as Patch", () => _ = host.Session.CopyPatchAsync(patch),
+            enabled: patchReason is null, toolTip: patchReason));
+        items.Add(actions.Item($"Save{what} as Patch…", () => SavePatch(host, patch, subject),
+            enabled: patchReason is null, toolTip: patchReason));
         items.Add(new MenuFlyoutSeparator());
 
         // Filter by This Author (RepoMenus.authorFilter at 52c12c9), then the author's emoji (AvatarStore.canSetEmoji: an

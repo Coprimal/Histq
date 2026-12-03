@@ -21,8 +21,10 @@ namespace Histq.App.Detail;
 /// <para>
 /// <see cref="Show"/> puts the rows (a virtualized list: each row's texts are made only when its container shows it,
 /// sanitized there) and the files' skeleton in place in the call's frame; the files are read off the UI thread
-/// (<see cref="RepoTabSession.ReadCompareFilesAsync"/>), cancelled by the next selection. The Patch menu (copy or save
-/// the selected commits as one patch) comes with the patches (M6). Code only, no XAML.
+/// (<see cref="RepoTabSession.ReadCompareFilesAsync"/>), cancelled by the next selection. The Patch menu after Compare
+/// copies or saves the selected commits as one patch (patchMenu, CommitDetailPanel.swift 396-417 at 888c259), off with
+/// the reason (<see cref="GraphMenus.PatchSelection"/>: a merge commit, a stash or the WIP row in the selection). Code
+/// only, no XAML.
 /// </para>
 /// </summary>
 internal sealed partial class MultipleSelectionPanel : Grid
@@ -40,6 +42,8 @@ internal sealed partial class MultipleSelectionPanel : Grid
     private readonly Border _rowsCard;
     private readonly TextBlock _rowsCount;
     private readonly Button _compare;
+    private readonly DropDownButton _patch;
+    private readonly Border _patchTip;
     private readonly ListView _rows;
     private readonly Border _filesCard;
     private readonly FilesCard _files;
@@ -48,6 +52,9 @@ internal sealed partial class MultipleSelectionPanel : Grid
     private GraphDateFormatter? _dates;
     private CompareTarget? _pair;
     private CompareTarget? _diff;
+
+    /// <summary>The selected commits the Patch menu exports (graph order).</summary>
+    private IReadOnlyList<string> _patchCommits = [];
 
     /// <param name="session">The tab's session: it reads the files and records the open file.</param>
     /// <param name="tree">The rows show as a tree (fileListMode), else as paths.</param>
@@ -61,7 +68,7 @@ internal sealed partial class MultipleSelectionPanel : Grid
         var rows = new Grid();
         rows.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         rows.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        Grid header = FilesCard.Header(RowsGlyph, "Commits", 4);
+        Grid header = FilesCard.Header(RowsGlyph, "Commits", 5);
         _rowsCount = new TextBlock { FontSize = 12, Opacity = 0.6, VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(_rowsCount, 2);
         header.Children.Add(_rowsCount);
@@ -76,6 +83,31 @@ internal sealed partial class MultipleSelectionPanel : Grid
         };
         Grid.SetColumn(_compare, 3);
         header.Children.Add(_compare);
+        var patchMenu = new MenuFlyout();
+        var copyPatch = new MenuFlyoutItem { Text = "Copy as Patch" };
+        copyPatch.Click += (_, _) => _ = _session.CopyPatchAsync(new PatchExport.Commits(_patchCommits));
+        var savePatch = new MenuFlyoutItem { Text = "Save as Patch…" };
+        savePatch.Click += (_, _) =>
+        {
+            if (GraphMenus.HostOf(this) is { } host)
+                GraphMenus.SavePatch(host, new PatchExport.Commits(_patchCommits));
+        };
+        patchMenu.Items.Add(copyPatch);
+        patchMenu.Items.Add(savePatch);
+        _patch = new DropDownButton
+        {
+            Content = "Patch",
+            Flyout = patchMenu,
+            FontSize = 12,
+            Padding = new Thickness(10, 2, 8, 2),
+            VerticalAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(11),
+        };
+        AutomationProperties.SetName(_patch, "Patch of the selected commits");
+        // A greyed button shows no tooltip: its hit-testable holder carries it.
+        _patchTip = new Border { Child = _patch, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
+        Grid.SetColumn(_patchTip, 4);
+        header.Children.Add(_patchTip);
         rows.Children.Add(header);
         _rows = new ListView
         {
@@ -163,6 +195,10 @@ internal sealed partial class MultipleSelectionPanel : Grid
         _pair = GraphMenus.ComparePair(items, snapshot);
         _compare.Visibility = _pair is null ? Visibility.Collapsed : Visibility.Visible;
         ToolTipService.SetToolTip(_compare, _pair?.Head is null ? "Compare the commit with the working tree" : "Compare the two commits");
+        (IReadOnlyList<string> commits, string? reason) = GraphMenus.PatchSelection(items, snapshot);
+        _patchCommits = commits;
+        _patch.IsEnabled = reason is null && commits.Count > 0;
+        Histq.App.Shell.CommandBar.SetTip(_patch, _patchTip, reason ?? "Copy or save the selected commits as one patch");
 
         (CompareTarget Target, bool IsRange)? diff = GraphMenus.CombinedDiff(items, snapshot);
         _diff = diff?.Target;

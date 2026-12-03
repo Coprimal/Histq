@@ -27,8 +27,11 @@
 // Token: ported from GitOperations.swift at 24127bc (NetworkTokenWithheld 59-79, RemoteFetchFailure 81-103,
 // NetworkCredential and init 150-204, network exec 1977-2059). With a credential, each network command asks
 // GitInvocation.NetworkTokenAsync first (per call, for the remotes it contacts) and gets the tokens of the hosts it
-// reaches only when the gate lets it; see NetworkExecAsync. The fetch family is in GitOperations.Network.cs; not here
-// yet: pull, push, remotes, worktrees (M6).
+// reaches only when the gate lets it; see NetworkExecAsync. The fetch family is in GitOperations.Network.cs, the push
+// family in GitOperations.Push.cs, pull, pullBranch, fetchRefspec, pruneRemoteBranchIfDeleted and pullRequestFiles in
+// GitOperations.Pull.cs, the remotes in GitOperations.Remotes.cs and the worktrees in GitOperations.Worktrees.cs; their
+// error cases are all here (GitOperationErrorKind, the M6 cases ported from GitOperations.swift at 888c259 23-59 with
+// their messages from RepoSession.swift 7161-7192).
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -52,7 +55,8 @@ public enum GitOperationErrorKind
 
     /// <summary>A path git could read or write outside the worktree through (<see cref="RepoPath.IsBelowLink"/>): below
     /// a folder that is a link (a symlink, a junction, a mount point), or not a plain path (<c>..</c>, an empty
-    /// component, a drive). <see cref="GitOperationError.Value"/> is the path.</summary>
+    /// component, a drive), or itself a folder link (or holding one) where a write replaces it.
+    /// <see cref="GitOperationError.Value"/> is the path.</summary>
     PathInsideLink,
 
     /// <summary>Something the operation does not take (<see cref="GitOperationError.Value"/> names it).</summary>
@@ -77,6 +81,49 @@ public enum GitOperationErrorKind
     /// <see cref="GitOperationError.Value"/> is the HEAD expected (a full ref name, or <c>HEAD</c> for a detached
     /// one).</summary>
     HeadMoved,
+
+    /// <summary>A remote URL or path that is empty, starts with <c>-</c> or holds a control character.
+    /// <see cref="GitOperationError.Value"/> is the URL.</summary>
+    InvalidRemoteURL,
+
+    /// <summary>A <c>fetchRefspec</c> refspec that is not <c>&lt;remote ref&gt;:&lt;new local branch&gt;</c> (a force
+    /// <c>+</c>, an option, a pattern). <see cref="GitOperationError.Value"/> is the refspec.</summary>
+    InvalidRefspec,
+
+    /// <summary>A new worktree's folder that is relative, has <c>..</c>, control characters, a missing parent or already
+    /// exists. <see cref="GitOperationError.Value"/> is the path.</summary>
+    InvalidWorktreePath,
+
+    /// <summary>A path <c>git worktree list</c> does not have. <see cref="GitOperationError.Value"/> is the path.</summary>
+    NotAWorktree,
+
+    /// <summary>The main worktree cannot be removed. <see cref="GitOperationError.Value"/> is its path.</summary>
+    MainWorktree,
+
+    /// <summary>The worktree the operations run in (removing it deletes the caller's folder).
+    /// <see cref="GitOperationError.Value"/> is its path.</summary>
+    CurrentWorktree,
+
+    /// <summary>A pull of a branch that is not checked out stopped on conflicts before changing it:
+    /// <see cref="GitOperationError.Value"/> is the branch, <see cref="GitOperationError.Paths"/> the conflicted files
+    /// (empty when git does not name them, as for a rebase).</summary>
+    PullWouldConflict,
+
+    /// <summary>A pull of a branch that is not checked out cannot merge or rebase it without a checkout, for
+    /// <see cref="GitOperationError.Reason"/>; <see cref="GitOperationError.Value"/> is the branch, which was not
+    /// changed.</summary>
+    PullNeedsCheckout,
+
+    /// <summary>The repository's git folder is on a network share (its <c>.git</c> file names a UNC path) while its files
+    /// are local, so the git-folder files an operation would read or put back (a commit's auto-stash, a stopped
+    /// sequence's or rebase's state, FETCH_HEAD) cannot be checked. Windows only: no Mac counterpart.</summary>
+    GitDirOnShare,
+
+    /// <summary>A path git listed (or a patch names) that is not valid UTF-8: Git for Windows writes such a name under
+    /// another name than a lossy decode gives, so no link guard can check it (<see cref="RepoPath.DecodeListed"/>).
+    /// <see cref="GitOperationError.Value"/> is the path as git quotes it (<c>x\206/y</c>). Windows only: no Mac
+    /// counterpart.</summary>
+    UnreadablePath,
 }
 
 /// <summary>A write refused before git ran. Equal when the kind, value, paths and local-changes flag are equal.</summary>
@@ -87,13 +134,15 @@ public sealed class GitOperationError : Exception, IEquatable<GitOperationError>
     {
     }
 
-    private GitOperationError(GitOperationErrorKind kind, string value, IReadOnlyList<string> paths, bool localChanges)
-        : base(MessageFor(kind, value, paths, localChanges))
+    private GitOperationError(
+        GitOperationErrorKind kind, string value, IReadOnlyList<string> paths, bool localChanges, string reason = "")
+        : base(MessageFor(kind, value, paths, localChanges, reason))
     {
         Kind = kind;
         Value = value;
         Paths = paths;
         LocalChanges = localChanges;
+        Reason = reason;
     }
 
     public GitOperationErrorKind Kind { get; }
@@ -101,28 +150,46 @@ public sealed class GitOperationError : Exception, IEquatable<GitOperationError>
     /// <summary>The refused name, id or thing, raw (sanitize it for display).</summary>
     public string Value { get; }
 
-    /// <summary><see cref="GitOperationErrorKind.RebaseWouldConflict"/>: the conflicted files, top-level relative, raw;
-    /// empty for the other kinds.</summary>
+    /// <summary><see cref="GitOperationErrorKind.RebaseWouldConflict"/> and
+    /// <see cref="GitOperationErrorKind.PullWouldConflict"/>: the conflicted files, top-level relative, raw; empty for
+    /// the other kinds.</summary>
     public IReadOnlyList<string> Paths { get; }
 
     /// <summary><see cref="GitOperationErrorKind.RebaseWouldConflict"/>: the local changes, not a commit, would
     /// conflict.</summary>
     public bool LocalChanges { get; }
 
+    /// <summary><see cref="GitOperationErrorKind.PullNeedsCheckout"/>: why the branch needs a checkout, raw; empty for
+    /// the other kinds.</summary>
+    public string Reason { get; }
+
     /// <summary>A rebase with stashed local changes that was rolled back (<see cref="GitOperationErrorKind.RebaseWouldConflict"/>).</summary>
     public static GitOperationError RebaseWouldConflict(IReadOnlyList<string> paths, bool localChanges) =>
         new(GitOperationErrorKind.RebaseWouldConflict, "", paths, localChanges);
 
+    /// <summary>A pull of <paramref name="branch"/> (not checked out) that would stop on conflicts in
+    /// <paramref name="paths"/> (<see cref="GitOperationErrorKind.PullWouldConflict"/>).</summary>
+    public static GitOperationError PullWouldConflict(string branch, IReadOnlyList<string> paths) =>
+        new(GitOperationErrorKind.PullWouldConflict, branch, paths, false);
+
+    /// <summary>A pull of <paramref name="branch"/> (not checked out) that needs a checkout for
+    /// <paramref name="reason"/> (<see cref="GitOperationErrorKind.PullNeedsCheckout"/>).</summary>
+    public static GitOperationError PullNeedsCheckout(string branch, string reason) =>
+        new(GitOperationErrorKind.PullNeedsCheckout, branch, [], false, reason);
+
     public bool Equals(GitOperationError? other) =>
         other is not null && Kind == other.Kind && string.Equals(Value, other.Value, StringComparison.Ordinal)
-        && LocalChanges == other.LocalChanges && Paths.SequenceEqual(other.Paths, StringComparer.Ordinal);
+        && LocalChanges == other.LocalChanges && Paths.SequenceEqual(other.Paths, StringComparer.Ordinal)
+        && string.Equals(Reason, other.Reason, StringComparison.Ordinal);
 
     public override bool Equals(object? obj) => Equals(obj as GitOperationError);
 
     public override int GetHashCode() =>
-        HashCode.Combine(Kind, StringComparer.Ordinal.GetHashCode(Value), LocalChanges, Paths.Count);
+        HashCode.Combine(Kind, StringComparer.Ordinal.GetHashCode(Value), LocalChanges, Paths.Count,
+            StringComparer.Ordinal.GetHashCode(Reason));
 
-    private static string MessageFor(GitOperationErrorKind kind, string value, IReadOnlyList<string> paths, bool localChanges) => kind switch
+    private static string MessageFor(
+        GitOperationErrorKind kind, string value, IReadOnlyList<string> paths, bool localChanges, string reason) => kind switch
     {
         GitOperationErrorKind.InvalidBranchName => $"\"{value}\" is not a valid branch name.",
         GitOperationErrorKind.InvalidTagName => $"\"{value}\" is not a valid tag name.",
@@ -140,6 +207,23 @@ public sealed class GitOperationError : Exception, IEquatable<GitOperationError>
             (localChanges ? "Your uncommitted changes would conflict with the rebased branch" : "The rebase would stop on conflicts")
             + (paths.Count == 0 ? "" : " in " + PathList(paths))
             + ", so nothing was changed: the branch and your changes are as they were.",
+        GitOperationErrorKind.InvalidRemoteURL => "That is not a valid remote URL.",
+        GitOperationErrorKind.InvalidRefspec => $"\"{value}\" is not a ref and a new branch name.",
+        GitOperationErrorKind.InvalidWorktreePath =>
+            $"{value} cannot be a new worktree: its parent folder must exist and it must not.",
+        GitOperationErrorKind.NotAWorktree => $"{value} is not a worktree of this repository.",
+        GitOperationErrorKind.MainWorktree => "The main worktree cannot be removed.",
+        GitOperationErrorKind.CurrentWorktree => "This tab's own worktree cannot be removed from here.",
+        GitOperationErrorKind.PullWouldConflict =>
+            $"Pulling {value} would stop on conflicts"
+            + (paths.Count == 0 ? "" : " in " + PathList(paths))
+            + $", so nothing was changed: {value} is as it was.",
+        GitOperationErrorKind.PullNeedsCheckout =>
+            $"{value} can only be pulled once it is checked out ({reason}), so nothing was changed.",
+        GitOperationErrorKind.GitDirOnShare =>
+            "This repository's git folder is on a network share while its files are on this computer, so Histq cannot check the files git would put back (for a commit, its auto-stash) and stopped before git changed your files. It can be done from a terminal.",
+        GitOperationErrorKind.UnreadablePath =>
+            "A path in this change is not valid UTF-8, so Histq cannot check where git would write it and stopped before git changed your files. It can be done from a terminal.",
         _ => $"Histq does not support {value}.",
     };
 
@@ -453,8 +537,11 @@ public sealed partial class GitOperations
     /// <summary>
     /// Discards the unstaged changes of tracked <paramref name="paths"/> (the working tree takes the index version). A
     /// gitlink (a moved submodule) is left out of the journaled restore; one that is checked out goes back to its
-    /// recorded commit in the same lane, after the files, with a local <c>submodule update --checkout --no-fetch</c>
-    /// (not journaled); one that is not checked out is left alone.
+    /// recorded commit by a submodule update in the same lane, after the files (not journaled: the journal skips
+    /// gitlinks), whatever its configured update mode; one that is not checked out is left alone. Throws
+    /// <see cref="SubmoduleUpdateFailure"/> when a submodule failed to update or, not initialized, stays away from its
+    /// recorded commit, and <see cref="GitOperationError"/> (<see cref="GitOperationErrorKind.PathInsideLink"/>) when a
+    /// submodule's folder is below a link, is one or holds one.
     /// </summary>
     public async Task DiscardAsync(IReadOnlyList<string> paths, CancellationToken ct = default)
     {
@@ -767,22 +854,70 @@ public sealed partial class GitOperations
     {
         var top = (await UndoJournal.TopLevelAsync(this).ConfigureAwait(false)).Ops.Cwd;
         var output = (await ExecAsync(["status", "--porcelain=v1", "-z", "--untracked-files=no", "--no-renames"])
-            .ConfigureAwait(false)).Text;
+            .ConfigureAwait(false)).Stdout;
         // `XY <path>` records, top-level relative.
-        var paths = output.Split('\0', StringSplitOptions.RemoveEmptyEntries).Where(record => record.Length > 3)
-            .Select(record => record[3..]);
-        RequireInside(top, paths);
+        RequireInside(top, RepoPath.ListedPaths(output, skip: 3));
     }
 
     /// <summary>Inside the lane: refuses with <see cref="GitOperationErrorKind.PathInsideLink"/> when a path that
     /// <paramref name="listing"/> (a <c>git diff --name-only -z --no-relative</c>, so top-level relative whatever
     /// <c>diff.relative</c> says) prints lies below a link: a folder pathspec may hold a junction the explicit paths do
-    /// not show. <paramref name="stdin"/>: the listing's input (a <c>diff-tree --stdin</c>'s commits).</summary>
+    /// not show. <paramref name="stdin"/>: the listing's input (a <c>diff-tree --stdin</c>'s commits). The listing is
+    /// decoded strictly (<see cref="RepoPath.ListedPaths"/>: a path that is not UTF-8 is refused with
+    /// <see cref="GitOperationErrorKind.UnreadablePath"/>).</summary>
     internal async Task RequireWritesInsideAsync(IReadOnlyList<string> listing, byte[]? stdin = null)
     {
         var top = (await UndoJournal.TopLevelAsync(this).ConfigureAwait(false)).Ops.Cwd;
-        var output = (await ExecAsync(listing, stdin).ConfigureAwait(false)).Text;
-        RequireInside(top, output.Split('\0', StringSplitOptions.RemoveEmptyEntries));
+        var output = (await ExecAsync(listing, stdin).ConfigureAwait(false)).Stdout;
+        RequireInside(top, RepoPath.ListedPaths(output));
+    }
+
+    /// <summary>
+    /// Inside the lane, before a forced write that replaces whatever is at each listed file's path (a forced checkout of
+    /// the listed files, am's 3-way fallback): refuses with <see cref="GitOperationErrorKind.PathInsideLink"/> when a
+    /// path that <paramref name="listing"/> prints (an <c>ls-tree -r -z --full-name</c> or an <c>ls-files -s -z</c>,
+    /// top-level relative, with modes: <see cref="RepoPath.ListedEntries"/>) lies below a link, is itself a folder link
+    /// (<see cref="RepoPath.IsBelowLink"/>'s leaf), or is a real folder holding a folder link anywhere below it
+    /// (<see cref="RepoPath.FirstLinkIn"/>, the value then the link's top-level relative path): git removes a folder at a
+    /// file's path to write the file, and Git for Windows walks a junction there as a plain folder, deleting the files it
+    /// points at. A true Windows symlink, at the path or below such a folder, is fine (git removes the link itself);
+    /// this is the only guard that allows one (the walk passes <c>allowTrueSymlinks</c>, a worktree remove does not). A
+    /// gitlink (mode 160000) is only checked for links above it: git never replaces a submodule's folder with a file.
+    /// Each folder is read, and each walked, once per call.
+    /// </summary>
+    internal async Task RequireReplacesInsideAsync(IReadOnlyList<string> listing)
+    {
+        var top = (await UndoJournal.TopLevelAsync(this).ConfigureAwait(false)).Ops.Cwd;
+        var output = (await ExecAsync(listing).ConfigureAwait(false)).Stdout;
+        var folders = new Dictionary<string, RepoPath.EntryKind>(PathFlavor.Host.KeyComparer);
+        var walks = new Dictionary<string, string?>(PathFlavor.Host.KeyComparer);
+        foreach (var (mode, path) in RepoPath.ListedEntries(output))
+        {
+            var gitlink = mode == "160000";
+            if (RepoPath.IsBelowLink(top, path, folders, leaf: !gitlink))
+            {
+                throw new GitOperationError(GitOperationErrorKind.PathInsideLink, path);
+            }
+
+            var full = Path.Combine(top, path);
+            if (gitlink || RepoPath.Lstat(full) != RepoPath.EntryKind.Directory)
+            {
+                continue;
+            }
+
+            if (!walks.TryGetValue(full, out var link))
+            {
+                link = RepoPath.FirstLinkIn(full, allowTrueSymlinks: true);
+                walks.Add(full, link);
+            }
+
+            if (link is not null)
+            {
+                throw new GitOperationError(
+                    GitOperationErrorKind.PathInsideLink,
+                    Path.GetRelativePath(top, link).Replace(Path.DirectorySeparatorChar, '/'));
+            }
+        }
     }
 
     /// <summary>The first of <paramref name="paths"/> (relative to <paramref name="top"/>) below a link throws; each
@@ -866,9 +1001,17 @@ public sealed partial class GitOperations
     }
 
     /// <summary>Puts the checked-out submodules at <paramref name="gitlinks"/> back on their recorded commits (this
-    /// level only, never initialized or fetched here). Only calls ExecAsync: it runs inside the caller's lane.</summary>
-    private Task UpdateGitlinksAsync(IReadOnlyList<string> gitlinks) =>
-        ExecAsync(["--literal-pathspecs", "submodule", "update", "--checkout", "--no-fetch", "--", .. gitlinks]);
+    /// level only, never initialized here; <see cref="UpdateLevelAsync"/> restoring). Only calls ExecAsync: it runs
+    /// inside the caller's lane.</summary>
+    private async Task UpdateGitlinksAsync(IReadOnlyList<string> gitlinks)
+    {
+        var report = await UpdateLevelAsync(gitlinks, initialize: false, recursive: false, prefix: "", restoring: true)
+            .ConfigureAwait(false);
+        if (report.Failures.Count > 0)
+        {
+            throw report;
+        }
+    }
 
     private static string[] SigningFlags(CommitSigning signing) => signing switch
     {

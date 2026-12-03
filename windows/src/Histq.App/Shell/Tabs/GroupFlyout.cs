@@ -320,10 +320,10 @@ internal sealed class GroupFlyout : TabFlyout
         }
     }
 
-    /// <summary>The tabs Close Group and Delete Group close, and Move Group to New Window moves: the group's, but pinned
-    /// and archived ones.</summary>
+    /// <summary>The tabs Close Group and Delete Group close, and Move Group to New Window moves: the group's before the
+    /// archive's tabs (<see cref="WindowTabs.NormalEnd"/>, cc771fc's eligible tabs), but pinned ones.</summary>
     private static List<Guid> MembersOf(WindowTabs model, Guid id) =>
-        [.. model.Tabs.Where(tab => tab.GroupId == id && !tab.Pinned && !tab.Archived).Select(tab => tab.Id)];
+        [.. model.Tabs.Take(model.NormalEnd).Where(tab => tab.GroupId == id && !tab.Pinned).Select(tab => tab.Id)];
 
     /// <summary>The Delete Group confirmation's title, naming the group as inline code when it has a name.</summary>
     internal static DialogText DeleteGroupTitle(string? name) =>

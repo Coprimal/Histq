@@ -2,7 +2,8 @@
 <!--
     A repo tab's sidebar, panel 1 (ported from SidebarView.swift at 6fa6d40 and fa39b0c): the tab picker across its width (Branches,
     Tags), then the shown tab's sections, each its own card on the page sheet (no panel container): the Branches tab's
-    Local, Remote and Worktrees cards in the sidebarSectionOrder / hiddenSidebarSections order, then Stashes; the Tags
+    Local, Remote, Worktrees and Submodules (only in a repo that has some) cards in the sidebarSectionOrder /
+    hiddenSidebarSections order, then Stashes; the Tags
     tab's Tags card. The cards are made in SidebarView.xaml.cs; the templates of their rows are here. Each expanded card
     with rows takes an equal share of the height and scrolls its virtualized list inside. Slash-named refs list as a
     folder tree: a folder row (folder icon, name, chevron) with its refs one step in.

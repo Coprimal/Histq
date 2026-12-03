@@ -16,9 +16,14 @@
 // cherry-pick, revert and reset (soft, mixed, hard) undoes and redoes to equal HEAD, refs, index and files; a tampered
 // upstream remote or tag is refused; a commit made outside Histq, or a stale stage over a checkout, makes undo refuse
 // with RepositoryChanged; a stopped merge is pending until its continue records one entry, also across a stash drop,
-// apply or pop, and its abort forgets the pending entry; an auto-stash records no stash entry. Ported from UndoJournalTests.swift at fa39b0c (95-235 and
-// 340-424) and at 52c12c9 (239, 252, 267, 282, 296, 310, 426, 477, 495, 523, 550, 568, 646, 666, 708, 745, 776, 795,
-// 811, 846, 859); the stash case that needs pull (596) comes with it in M6.
+// apply or pop, and its abort forgets the pending entry; a stash push that ends a stopped merge (a pull's holding
+// its auto-stash too) records nothing; an auto-stash records no stash entry. Apply as commits (am): a 2-patch series
+// is one entry that undoes and redoes; a stopped series is pending until the continue that completes it records one
+// entry, its abort forgets it, and a skip into the next conflicting patch drops the skipped patch's resolves; its
+// continue or skip is refused when a remaining patch writes below a link, or when the session holds apply options.
+// Ported from UndoJournalTests.swift at fa39b0c (95-235 and 340-424), at 52c12c9 (239, 252, 267, 282, 296, 310, 426,
+// 477, 495, 523, 550, 568, 646, 666, 708, 745, 776, 795, 811, 846, 859) and at 888c259 (596), and PatchFileTests.swift
+// at 888c259 (214).
 using System.Text;
 using System.Text.Json.Nodes;
 
@@ -1183,6 +1188,53 @@ public sealed class UndoJournalTests
         Assert.Empty(await fx.GitAsync("status", "--porcelain"));
     }
 
+    // A stash push that ends a stopped merge records nothing; with an auto-stash a pull's stopped merge holds, git's
+    // entry stays on top of the pushed one (Swift 596).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StashPushEndingStoppedMergeRecordsNothing(bool autostash)
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        // As in AutoStashTests: a local commit on feature conflicts with origin/feature's; README.md is held.
+        await fx.GitAsync("switch", "-q", "feature");
+        var feature = Path.Combine(fx.Folder, "src", "feature.swift");
+        var text = await File.ReadAllTextAsync(feature, Token);
+        await File.WriteAllTextAsync(
+            feature, text.Replace("print(\"feature\")", "print(\"local\")", StringComparison.Ordinal), Token);
+        await fx.GitAsync("commit", "-q", "-am", "Local feature change");
+        var older = await fx.StashesAsync();
+        var readme = Path.Combine(fx.Folder, "README.md");
+        if (autostash)
+        {
+            await File.WriteAllTextAsync(readme, await File.ReadAllTextAsync(readme, Token) + "local edit\n", Token);
+            Assert.Equal(
+                GitOperations.PullOutcome.AutostashPending,
+                await fx.Ops.PullAsync(GitOperations.PullMode.FastForward, autostash: true, Token));
+        }
+        else
+        {
+            await Assert.ThrowsAsync<GitError>(() => fx.Ops.MergeAsync("origin/feature", ct: Token));
+        }
+
+        // A push fails on a conflict: resolve it first. Editing README.md again puts the auto-stash's one path in the
+        // pushed state too, so only the stash list and the ended merge tell git's entry from this push's.
+        await File.WriteAllTextAsync(feature, "resolved\n", Token);
+        await fx.GitAsync("add", "--", "src/feature.swift");
+        await File.WriteAllTextAsync(readme, "second edit\n", Token);
+
+        await fx.Ops.StashPushAsync(ct: Token);
+        var stashes = await fx.StashesAsync();
+        Assert.Equal(older, stashes.Skip(autostash ? 2 : 1));
+        if (autostash)
+        {
+            Assert.Contains("local edit", await fx.GitAsync("show", $"{stashes[0]}:README.md"), StringComparison.Ordinal);
+        }
+
+        Assert.DoesNotContain(fx.Journal.Load().Undo, entry => entry.Kind == UndoJournal.Kind.StashSave);
+    }
+
     // A Stash & Checkout records the checkout only, no stash entry (Swift 550, its auto-stash half).
     [Fact]
     public async Task AutostashRecordsNoStashEntry()
@@ -1211,6 +1263,222 @@ public sealed class UndoJournalTests
         await fx.GitAsync("commit", "-qam", "Main");
         return await fx.GitAsync("rev-parse", "HEAD");
     }
+
+    // Apply as commits: a 2-patch mail series is one am entry; undo puts HEAD, the index and the files back, redo the
+    // two commits (the roadmap exit "apply patch as commits then undo it").
+    [Fact]
+    public async Task AppliedMailSeriesIsOneEntryThatUndoesAndRedoes()
+    {
+        using var fx = await Repo.CreateAsync();
+        var (series, main) = await MailSeriesAsync(fx, conflicting: false);
+        var before = await fx.StateAsync();
+
+        await fx.Ops.ApplyMailboxAsync(series, 2, Token);
+        var applied = await fx.StateAsync();
+        Assert.Equal("Change b\nChange a", await fx.GitAsync("log", "-2", "--format=%s"));
+        Assert.Equal(main, await fx.GitAsync("rev-parse", "HEAD~2"));
+        var entry = Assert.Single(fx.Journal.Load().Undo);
+        Assert.Equal((UndoJournal.Kind.Am, "Apply 2 patches"), (entry.Kind, entry.Title));
+
+        Assert.Equal(UndoJournal.Kind.Am, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal(before, await fx.StateAsync());
+        Assert.Equal("a\n", Encoding.UTF8.GetString(fx.Bytes("am-a.txt")));
+        Assert.Equal(UndoJournal.Kind.Am, (await fx.Ops.RedoAsync(Token)).Kind);
+        Assert.Equal(applied, await fx.StateAsync());
+        Assert.Equal("A1\n", Encoding.UTF8.GetString(fx.Bytes("am-a.txt")));
+    }
+
+    // A series that stops is pending, also when its continue stops again at the next patch; the continue that completes
+    // it records one am entry (the series' own title), which undo takes back to before the series and redo replays.
+    [Fact]
+    public async Task StoppedAmIsPendingUntilContinue()
+    {
+        using var fx = await Repo.CreateAsync();
+        var (series, main) = await MailSeriesAsync(fx, conflicting: true);
+
+        var error = await Assert.ThrowsAsync<GitError>(() => fx.Ops.ApplyMailboxAsync(series, 2, Token));
+        Assert.Equal(GitErrorKind.Conflict, error.Kind);
+        var stopped = fx.Journal.Load();
+        Assert.Null(stopped.NextUndo);
+        Assert.Equal(UndoJournal.Kind.Am, stopped.Pending?.Kind);
+
+        await ResolveAsync(fx, "am-a.txt");
+        await Assert.ThrowsAsync<GitError>(() => fx.Ops.ContinueOperationAsync(RepoState.Operation.Am, Token));
+        Assert.Equal("2", await AmFileAsync(fx, "next"));
+        var again = fx.Journal.Load();
+        Assert.Null(again.NextUndo);
+        Assert.Equal(UndoJournal.Kind.Am, again.Pending?.Kind);
+
+        await ResolveAsync(fx, "am-b.txt");
+        await fx.Ops.ContinueOperationAsync(RepoState.Operation.Am, Token);
+        var applied = await fx.StateAsync();
+        Assert.Equal(main, await fx.GitAsync("rev-parse", "HEAD~2"));
+        var done = fx.Journal.Load();
+        Assert.Null(done.Pending);
+        var entry = Assert.Single(done.Undo);
+        Assert.Equal((UndoJournal.Kind.Am, "Apply 2 patches"), (entry.Kind, entry.Title));
+
+        Assert.Equal(UndoJournal.Kind.Am, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal(main, await fx.GitAsync("rev-parse", "HEAD"));
+        Assert.Empty(await fx.GitAsync("status", "--porcelain"));
+        Assert.Equal(UndoJournal.Kind.Am, (await fx.Ops.RedoAsync(Token)).Kind);
+        Assert.Equal(applied, await fx.StateAsync());
+    }
+
+    // The abort of a stopped series forgets its pending entry and records none.
+    [Fact]
+    public async Task StoppedAmAbortForgetsPending()
+    {
+        using var fx = await Repo.CreateAsync();
+        var (series, main) = await MailSeriesAsync(fx, conflicting: true);
+        await Assert.ThrowsAsync<GitError>(() => fx.Ops.ApplyMailboxAsync(series, 2, Token));
+        Assert.Equal(UndoJournal.Kind.Am, fx.Journal.Load().Pending?.Kind);
+
+        await fx.Ops.AbortOperationAsync(RepoState.Operation.Am, Token);
+        var aborted = fx.Journal.Load();
+        Assert.Null(aborted.Pending);
+        Assert.Null(aborted.NextUndo);
+        Assert.Equal(main, await fx.GitAsync("rev-parse", "HEAD"));
+        Assert.Empty(await fx.GitAsync("status", "--porcelain"));
+    }
+
+    // A skip into the next conflicting patch drops the skipped patch's resolves: HEAD stays the same across the skip,
+    // so only am's patch number (`rebase-apply/next`) tells the two stops apart (PatchFileTests.swift 214 at 888c259;
+    // its "Patch 2/2: Change b" conflict label comes with the conflict editor, M7, and is checked as the patch number).
+    [Fact]
+    public async Task AmSkipIntoTheNextConflictDropsTheResolves()
+    {
+        using var fx = await Repo.CreateAsync();
+        var (series, _) = await MailSeriesAsync(fx, conflicting: true);
+        await Assert.ThrowsAsync<GitError>(() => fx.Ops.ApplyMailboxAsync(series, 2, Token));
+        var start = await fx.Journal.BeginResolveAsync("am-a.txt", fx.Ops);
+        Assert.NotNull(start);
+        await ResolveAsync(fx, "am-a.txt");
+        await fx.Journal.FinishResolveAsync(start, "Resolve am-a.txt", fx.Ops);
+        Assert.NotNull((await fx.Journal.LoadAsync(fx.Ops)).NextResolveUndo);
+        var head = await fx.GitAsync("rev-parse", "HEAD");
+
+        await Assert.ThrowsAsync<GitError>(() => fx.Ops.SkipOperationAsync(RepoState.Operation.Am, Token));
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD"));
+        Assert.Equal("2", await AmFileAsync(fx, "next"));
+        Assert.Equal("am-b.txt", await fx.GitAsync("diff", "--name-only", "--diff-filter=U"));
+        var state = await fx.Journal.LoadAsync(fx.Ops);
+        Assert.Null(state.NextResolveUndo);
+        Assert.Equal(UndoJournal.Kind.Am, state.Pending?.Kind);
+    }
+
+    // Security (junctions): the continue or skip of a stopped series whose remaining patch adds j/y, j an untracked
+    // link made after the stop (so neither the series' own guard nor HEAD's files name it), is refused before git runs,
+    // with the outside folder, the link, HEAD, am's patch number and the journal unchanged. A junction on Windows, a
+    // folder symlink elsewhere.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AmContinueOrSkipRefusesARemainingPatchBelowALink(bool skip)
+    {
+        using var fx = await Repo.CreateAsync();
+        var (series, _) = await MailSeriesAsync(fx, conflicting: true, second: "j/y");
+        await Assert.ThrowsAsync<GitError>(() => fx.Ops.ApplyMailboxAsync(series, 2, Token));
+        var outside = Path.Combine(fx.Copy.Folder, "outside-j");
+        Directory.CreateDirectory(outside);
+        Fixtures.MakeFolderLink(Path.Combine(fx.Folder, "j"), outside);
+        await ResolveAsync(fx, "am-a.txt");
+        var head = await fx.GitAsync("rev-parse", "HEAD");
+        var journal = File.ReadAllBytes(fx.Journal.File);
+
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.PathInsideLink, "j/y"),
+            await Assert.ThrowsAsync<GitOperationError>(() => skip
+                ? fx.Ops.SkipOperationAsync(RepoState.Operation.Am, Token)
+                : fx.Ops.ContinueOperationAsync(RepoState.Operation.Am, Token)));
+        Assert.Empty(Directory.GetFileSystemEntries(outside));
+        Assert.Equal(RepoPath.EntryKind.Link, RepoPath.Lstat(Path.Combine(fx.Folder, "j")));
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD"));
+        Assert.Equal("1", await AmFileAsync(fx, "next"));
+        Assert.Equal(journal, File.ReadAllBytes(fx.Journal.File));
+    }
+
+    // An am session begun with apply options (`--directory`, `-p`: am replays them on resume, moving the paths it writes
+    // away from those the listing reads) is refused before git runs, for continue and skip, with HEAD, am's patch
+    // number and the journal unchanged.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AmContinueOrSkipRefusesASessionWithApplyOptions(bool skip)
+    {
+        using var fx = await Repo.CreateAsync();
+        var (series, _) = await MailSeriesAsync(fx, conflicting: true);
+        await Assert.ThrowsAsync<GitError>(() => fx.Ops.ApplyMailboxAsync(series, 2, Token));
+        await File.WriteAllTextAsync(
+            await fx.GitAsync("rev-parse", "--path-format=absolute", "--git-path", "rebase-apply/apply-opt"),
+            " '--directory=j'", Token);
+        await ResolveAsync(fx, "am-a.txt");
+        var head = await fx.GitAsync("rev-parse", "HEAD");
+        var journal = File.ReadAllBytes(fx.Journal.File);
+
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.Unsupported, "a git am begun with apply options"),
+            await Assert.ThrowsAsync<GitOperationError>(() => skip
+                ? fx.Ops.SkipOperationAsync(RepoState.Operation.Am, Token)
+                : fx.Ops.ContinueOperationAsync(RepoState.Operation.Am, Token)));
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD"));
+        Assert.Equal("1", await AmFileAsync(fx, "next"));
+        Assert.Equal(journal, File.ReadAllBytes(fx.Journal.File));
+    }
+
+    /// <summary>From a clean tree: <c>am-a.txt</c> and <c>am-b.txt</c> committed on main ("Base"), and the mail series
+    /// of a <c>topic</c> branch off it whose patches change am-a.txt ("Change a") and then write
+    /// <paramref name="second"/> ("Change b"). Ends on main, which also changes both files when
+    /// <paramref name="conflicting"/> (each patch then stops); returns the series and main's commit.</summary>
+    private static async Task<(byte[] Series, string Main)> MailSeriesAsync(
+        Repo fx, bool conflicting, string second = "am-b.txt")
+    {
+        await fx.CleanAsync();
+        await WriteAsync(fx, "am-a.txt", "a\n");
+        await WriteAsync(fx, "am-b.txt", "b\n");
+        await fx.GitAsync("add", "--", "am-a.txt", "am-b.txt");
+        await fx.GitAsync("commit", "-qm", "Base");
+        await fx.GitAsync("switch", "-q", "-c", "topic");
+        await WriteAsync(fx, "am-a.txt", "A1\n");
+        await fx.GitAsync("commit", "-qam", "Change a");
+        await WriteAsync(fx, second, "B1\n");
+        await fx.GitAsync("add", "--", second);
+        await fx.GitAsync("commit", "-qm", "Change b");
+        var readEnv = await GitInvocation.ReadEnvironmentAsync(
+            null, fx.Copy.Base, fx.Copy.Runner, fx.Folder, ct: Token);
+        var series = await PatchFile.CommitsAsync(
+            [await fx.GitAsync("rev-parse", "topic"), await fx.GitAsync("rev-parse", "topic~1")],
+            fx.Copy.Runner, fx.Folder, readEnv, Token);
+        await fx.GitAsync("switch", "-q", "main");
+        if (conflicting)
+        {
+            await WriteAsync(fx, "am-a.txt", "A2\n");
+            await WriteAsync(fx, "am-b.txt", "B2\n");
+            await fx.GitAsync("commit", "-qam", "Main");
+        }
+
+        return (series, await fx.GitAsync("rev-parse", "HEAD"));
+    }
+
+    private static async Task WriteAsync(Repo fx, string path, string text)
+    {
+        var full = Path.Combine(fx.Folder, path);
+        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        await File.WriteAllTextAsync(full, text, Token);
+    }
+
+    /// <summary>Resolves the conflicted <paramref name="path"/> as a terminal would: its content written, then
+    /// <c>git add</c>.</summary>
+    private static async Task ResolveAsync(Repo fx, string path)
+    {
+        await WriteAsync(fx, path, "resolved\n");
+        await fx.GitAsync("add", "--", path);
+    }
+
+    /// <summary>The file <paramref name="name"/> of the am session (<c>rebase-apply/</c>), trimmed.</summary>
+    private static async Task<string> AmFileAsync(Repo fx, string name) =>
+        File.ReadAllText(await fx.GitAsync("rev-parse", "--path-format=absolute", "--git-path", "rebase-apply/" + name))
+            .Trim();
 
     // A resolved conflict is recorded in its operation's own lists and decodes, but stepping it is refused until the
     // conflict editor (M7); the history stays (Swift 859 re-scoped: its undo and redo come in M7).

@@ -89,12 +89,30 @@
                     FontSize="12"
                     Opacity="0.6"
                     TextTrimming="CharacterEllipsis" />
-                <TextBlock
-                    x:Name="RunningStatusText"
+                <!-- The selected tab's newest running operation (MainWindow.xaml.cs): a ring and its pulsing title in the
+                     running-status blue from the click's frame; the ring keeps its place and fades in after
+                     SpinnerDelay. Collapsed while nothing runs. -->
+                <StackPanel
+                    x:Name="RunningStatus"
                     Grid.Column="1"
                     VerticalAlignment="Center"
-                    FontSize="12"
-                    Opacity="0.6" />
+                    Orientation="Horizontal"
+                    Spacing="6"
+                    Visibility="Collapsed">
+                    <ProgressRing
+                        x:Name="RunningSpinner"
+                        Width="12"
+                        Height="12"
+                        MinWidth="0"
+                        MinHeight="0"
+                        VerticalAlignment="Center"
+                        IsActive="False"
+                        Opacity="0" />
+                    <TextBlock
+                        x:Name="RunningStatusText"
+                        VerticalAlignment="Center"
+                        FontSize="12" />
+                </StackPanel>
             </Grid>
             <TextBlock
                 x:Name="VersionText"

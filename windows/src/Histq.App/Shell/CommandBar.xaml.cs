@@ -20,8 +20,9 @@ namespace Histq.App.Shell;
 /// repo tabs, the recent repos not open here, Open… and Settings…), the Row Height capsule (the graphs' row density,
 /// as on the Mac) and the workspace dropdown (workspace windows only, with its
 /// read-only or not-saved warning; its menu has the workspace commands and the other recent workspaces), the History
-/// capsule (Undo and Redo of the selected tab's journal, HeaderToolbar.swift 538-543 at 52c12c9) and the Stash and Pop
-/// capsule (RepoActionBar.swift 237-245), and the branch dropdown after the repo's (<see cref="BranchPicker"/>: the
+/// capsule (Undo and Redo of the selected tab's journal, HeaderToolbar.swift 538-543 at 52c12c9), the Sync capsule (Pull ▾,
+/// Push ▾ and Fetch, HeaderToolbar.swift's syncGroup at 888c259) and the Stash and Pop capsule (RepoActionBar.swift
+/// 237-245), and the branch dropdown after the repo's (<see cref="BranchPicker"/>: the
 /// current branch, a picker of the local and remote branches whose pick, <see cref="BranchPicker.BranchPicked"/>, is
 /// checked out in the followed tab), then the profile chip (HeaderToolbar.swift's profileItem: the selected tab's
 /// profile, its picker <see cref="ProfilePicker"/>). The other action capsules are absent until the milestone that
@@ -45,6 +46,10 @@ public sealed partial class CommandBar : UserControl
 
     private readonly BranchPicker _branch;
 
+    /// <summary>The repo menu's items that run once it closed (Clone…, the Submodules submenu's): one for the menu's
+    /// life, as <see cref="TabContextMenu.MenuActions"/> listens to its Closed.</summary>
+    private readonly TabContextMenu.MenuActions _repoActions;
+
     /// <summary>The selected tab's session the action buttons follow; null for a Welcome or missing repo tab.</summary>
     private RepoTabSession? _session;
 
@@ -67,14 +72,25 @@ public sealed partial class CommandBar : UserControl
     {
         InitializeComponent();
         _branch = new BranchPicker(BranchButton, BranchTitle, BranchTip, BranchIcon);
+        _repoActions = new TabContextMenu.MenuActions(RepoMenu);
         RepoMenu.Opening += (_, _) => FillRepoMenu();
         WorkspaceMenu.Opening += (_, _) => FillWorkspaceMenu();
         ProfileMenu.Opening += (_, _) => FillProfileMenu();
         RowHeightMenu.Opening += (_, _) => FillRowHeightMenu();
+        PullMenu.Opening += (_, _) => FillPullMenu();
+        PushMenu.Opening += (_, _) => FillPushMenu();
         UndoButton.Click += (_, _) => Accelerators.Run(AppCommand.Undo, _window);
         RedoButton.Click += (_, _) => Accelerators.Run(AppCommand.Redo, _window);
         StashButton.Click += (_, _) => _ = _session?.StashAllAsync();
         PopButton.Click += (_, _) => _ = _session?.PopNewestStashAsync();
+        // The preferred mode (null: the session reads PrefKey.PullMode), as ToolbarAction.perform at 888c259.
+        PullButton.Click += (_, _) => _ = _session?.PullAsync();
+        PushButton.Click += (_, _) =>
+        {
+            if (_session is { } session && CurrentBranch(session) is { } branch)
+                _ = session.PushAsync(branch);
+        };
+        FetchButton.Click += (_, _) => _ = _session?.FetchAllAsync();
         Loaded += (_, _) =>
         {
             _root = XamlRoot;
@@ -184,6 +200,7 @@ public sealed partial class CommandBar : UserControl
         {
             old.HistoryChanged -= UpdateActions;
             old.WritesChanged -= UpdateActions;
+            old.RemoteTagsChanged -= UpdateActions;
             old.Loaded -= OnSessionLoaded;
         }
 
@@ -192,6 +209,8 @@ public sealed partial class CommandBar : UserControl
         {
             session.HistoryChanged += UpdateActions;
             session.WritesChanged += UpdateActions;
+            // The remote names Push's target falls back to (DefaultRemote) come with it.
+            session.RemoteTagsChanged += UpdateActions;
             session.Loaded += OnSessionLoaded;
         }
 
@@ -222,7 +241,8 @@ public sealed partial class CommandBar : UserControl
     }
 
     /// <summary>
-    /// The branch dropdown (<see cref="BranchPicker.Update"/>), then Undo, Redo, Stash and Pop from the followed session: History from <see cref="RepoTabSession.Availability"/> (off
+    /// The branch dropdown (<see cref="BranchPicker.Update"/>), then Undo, Redo, Sync (<see cref="UpdateSync"/>), Stash and
+    /// Pop from the followed session: History from <see cref="RepoTabSession.Availability"/> (off
     /// while a write runs or a dialog is up here; the tooltip names the step or says why not); Stash while the status
     /// has changes, Pop while a stash exists, both off while a stash write's data is not handed out yet
     /// (<see cref="RepoTabSession.StashesStale"/>) and each while its own write runs (HeaderToolbar.swift ToolbarAction at
@@ -243,6 +263,8 @@ public sealed partial class CommandBar : UserControl
             SetTip(button, tip, availability.ToolTip);
         }
 
+        UpdateSync(session);
+
         // Until a stash write's data is handed out, the status and the newest stash may be older than it.
         bool stale = session?.StashesStale == true;
         bool stashing = stale || session?.IsBusy(new WriteKey(WriteAction.Stash)) == true;
@@ -258,6 +280,90 @@ public sealed partial class CommandBar : UserControl
             : popping ? "Pop: running…"
             : newest is null ? "No stash to pop"
             : $"Pop {newest.Selector}: {DisplayText.Sanitize(newest.Message)}");
+    }
+
+    /// <summary>
+    /// Pull ▾, Push ▾ and Fetch from <paramref name="session"/> (ToolbarAction isEnabled and help, HeaderToolbar.swift
+    /// 530-534 and 1440-1458 at 888c259): Pull with a current branch, Push with a current branch that has a push target
+    /// ("Add a remote to push" without one), Fetch once the tab has its first rows (git is resolved then); each off while
+    /// its own operation runs (<see cref="WriteAction.Pull"/>, <see cref="WriteAction.Push"/>, <see cref="WriteAction.Fetch"/>),
+    /// its tooltip then "Pull: running…". An arrow is enabled with its button (HeaderToolbar.swift 714). Without a
+    /// session all are off.
+    /// </summary>
+    private void UpdateSync(RepoTabSession? session)
+    {
+        string? branch = session is null ? null : CurrentBranch(session);
+
+        bool pulling = session?.IsBusy(new WriteKey(WriteAction.Pull)) == true;
+        PullButton.IsEnabled = PullOptionsButton.IsEnabled = !pulling && branch is not null;
+        SetTip(PullButton, PullTip, pulling ? "Pull: running…" : "Pull the current branch");
+
+        bool pushing = session?.IsBusy(new WriteKey(WriteAction.Push)) == true;
+        bool target = branch is not null && session!.PushTargetOf(branch) is not null;
+        PushButton.IsEnabled = PushOptionsButton.IsEnabled = !pushing && target;
+        SetTip(PushButton, PushTip,
+            pushing ? "Push: running…" : branch is not null && !target ? "Add a remote to push" : "Push the current branch");
+
+        bool fetching = session?.IsBusy(new WriteKey(WriteAction.Fetch)) == true;
+        FetchButton.IsEnabled = !fetching && session?.HasRows == true;
+        SetTip(FetchButton, FetchTip, fetching ? "Fetch: running…" : "Fetch all remotes");
+    }
+
+    /// <summary>The checked-out branch of <paramref name="session"/>'s refs as handed out (RepoSession.currentBranch at
+    /// 888c259: an unborn branch too), raw; null when detached or before the refs are read. UI thread.</summary>
+    private static string? CurrentBranch(RepoTabSession session) => session.ShownRefs?.Head switch
+    {
+        Head.Branch branch => branch.Name,
+        Head.Unborn unborn => unborn.Name,
+        _ => null,
+    };
+
+    /// <summary>
+    /// Pull ▾, built as it opens (GraphMenus.pull at 888c259): Fetch All, then Pull (fast-forward if possible), Pull
+    /// (fast-forward only) and Pull (rebase), the pulls enabled with a current branch and off while a pull runs, Fetch All
+    /// off while a fetch runs.
+    /// </summary>
+    private void FillPullMenu()
+    {
+        PullMenu.Items.Clear();
+        if (_session is not { } session)
+            return;
+        MenuFlyoutItem fetch = Plain("Fetch All", () => _ = session.FetchAllAsync());
+        fetch.IsEnabled = session.HasRows && !session.IsBusy(new WriteKey(WriteAction.Fetch));
+        PullMenu.Items.Add(fetch);
+        PullMenu.Items.Add(new MenuFlyoutSeparator());
+        bool enabled = CurrentBranch(session) is not null && !session.IsBusy(new WriteKey(WriteAction.Pull));
+        foreach (var (text, mode) in new[]
+        {
+            ("Pull (fast-forward if possible)", GitOperations.PullMode.FastForward),
+            ("Pull (fast-forward only)", GitOperations.PullMode.FastForwardOnly),
+            ("Pull (rebase)", GitOperations.PullMode.Rebase),
+        })
+        {
+            MenuFlyoutItem item = Plain(text, () => _ = session.PullAsync(mode));
+            item.IsEnabled = enabled;
+            PullMenu.Items.Add(item);
+        }
+    }
+
+    /// <summary>
+    /// Push ▾, built as it opens (GraphMenus.push at 888c259): Push, then Force Push (with lease)… (confirmed by the
+    /// session first), enabled when the push target has a lease; empty without a current branch or a push target. Off
+    /// while a push runs.
+    /// </summary>
+    private void FillPushMenu()
+    {
+        PushMenu.Items.Clear();
+        if (_session is not { } session || CurrentBranch(session) is not { } branch
+            || session.PushTargetOf(branch) is not { } target)
+            return;
+        bool idle = !session.IsBusy(new WriteKey(WriteAction.Push));
+        MenuFlyoutItem push = Plain("Push", () => _ = session.PushAsync(branch));
+        push.IsEnabled = idle;
+        PushMenu.Items.Add(push);
+        MenuFlyoutItem force = Plain("Force Push (with lease)…", () => _ = session.PushAsync(branch, force: true));
+        force.IsEnabled = idle && target.Lease is not null;
+        PushMenu.Items.Add(force);
     }
 
     /// <summary>The tooltip on the button's hit-testable wrapper (a greyed button shows none) and the button's help
@@ -336,9 +442,15 @@ public sealed partial class CommandBar : UserControl
 
     /// <summary>
     /// The repo menu, built as it opens: the window's repo tabs (the selected one checked; a pick selects that tab at
-    /// once, as a click on it does), the recent repos not open here (a pick opens it), then Open…, Settings… and, on a
-    /// repo tab, Fetch All and Show Reflog (both disabled until its first rows: git is resolved then). Listing compares
-    /// paths as strings only, so a UNC entry is never probed until it is picked.
+    /// once, as a click on it does), the recent repos not open here (a pick opens it), then Open…, Clone… (the Mac's
+    /// File › Clone…, HistqApp.swift 1766 at 888c259: the Clone dialog, <see cref="WindowManager.CloneAsync"/>, on a
+    /// Welcome tab too), Settings… and, on a repo tab, Show Reflog, Apply Patch… and Apply Patch from Clipboard (the
+    /// Apply Patch dialog, <see cref="ApplyPatchDialog"/>; off with the reason during an operation) and the
+    /// Submodules submenu (the Mac's RepoMenus.repository, GraphMenus.swift 1140-1166 at 888c259: Add Submodule…,
+    /// Update All, Sync All, as the Submodules card's menu, <see cref="SidebarView.SubmodulesMenu"/>, so a repo with no
+    /// submodules, which has no card, can add one), each disabled until its first rows (git is resolved then). Fetch All is the Sync capsule's
+    /// (the Mac's repository menu has none). Listing compares paths as strings only, so a UNC entry is never probed
+    /// until it is picked.
     /// </summary>
     private void FillRepoMenu()
     {
@@ -381,6 +493,8 @@ public sealed partial class CommandBar : UserControl
         var openItem = new MenuFlyoutItem { Text = "Open…", KeyboardAcceleratorTextOverride = "Ctrl+O" };
         openItem.Click += (_, _) => _window.Manager.ChooseFolder(_window);
         RepoMenu.Items.Add(openItem);
+        MainWindow window = _window;
+        RepoMenu.Items.Add(_repoActions.Item("Clone…", () => _ = window.Manager.CloneAsync(window)));
         // On every tab, a Welcome one too (the repository's actions below are for a repo tab only).
         var settings = new MenuFlyoutItem
         {
@@ -394,13 +508,25 @@ public sealed partial class CommandBar : UserControl
         if (_window.SelectedSession is not { } session)
             return;
         AddSeparator();
-        // The Mac's Pull ▾ menu's Fetch All (GraphMenus.pull at 24127bc), here until M6's Pull capsule.
-        MenuFlyoutItem fetch = Plain("Fetch All", () => _ = session.FetchAllAsync());
-        fetch.IsEnabled = session.HasRows;
-        RepoMenu.Items.Add(fetch);
         MenuFlyoutItem reflog = Plain("Show Reflog", () => session.SelectTool(new RepoTool.Reflog()));
         reflog.IsEnabled = session.HasRows;
         RepoMenu.Items.Add(reflog);
+        // Apply Patch… and Apply Patch from Clipboard (RepoMenus.repository at 888c259): the preview dialog, off with the
+        // reason during an operation; run once the menu closed (a picker or a dialog opens).
+        AddSeparator();
+        string? applyReason = session.ApplyPatchMenuReason;
+        bool canApply = session.HasRows && applyReason is null;
+        RepoMenu.Items.Add(_repoActions.Item("Apply Patch…", () => _ = ApplyPatchDialog.FromFileAsync(window, session),
+            enabled: canApply, toolTip: applyReason));
+        RepoMenu.Items.Add(_repoActions.Item("Apply Patch from Clipboard",
+            () => _ = ApplyPatchDialog.FromClipboardAsync(window, session), enabled: canApply, toolTip: applyReason));
+        if (_window.SelectedMenuHost is not { } host || !ReferenceEquals(host.Session, session))
+            return;
+        AddSeparator();
+        var submodules = new MenuFlyoutSubItem { Text = "Submodules", IsEnabled = session.HasRows };
+        foreach (MenuFlyoutItemBase item in SidebarView.SubmodulesMenu(host, _repoActions))
+            submodules.Items.Add(item);
+        RepoMenu.Items.Add(submodules);
     }
 
     /// <summary>
@@ -453,6 +579,22 @@ public sealed partial class CommandBar : UserControl
     {
         if (RepoMenu.Items.Count > 0)
             RepoMenu.Items.Add(new MenuFlyoutSeparator());
+    }
+}
+
+/// <summary>A capsule of the command bar's buttons (Sync): a Group in UI Automation, named by its
+/// <see cref="AutomationProperties.NameProperty"/>, so vmpal_tree finds its buttons under it.</summary>
+public sealed partial class CommandCapsule : StackPanel
+{
+    protected override AutomationPeer OnCreateAutomationPeer() => new CommandCapsuleAutomationPeer(this);
+
+    private sealed partial class CommandCapsuleAutomationPeer(CommandCapsule owner) : FrameworkElementAutomationPeer(owner)
+    {
+        protected override AutomationControlType GetAutomationControlTypeCore() => AutomationControlType.Group;
+
+        protected override string GetClassNameCore() => nameof(CommandCapsule);
+
+        protected override bool IsControlElementCore() => true;
     }
 }
 

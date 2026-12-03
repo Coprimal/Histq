@@ -1039,6 +1039,7 @@ internal sealed partial class RepoTabSession : IDisposable
                 ShownRefs = data.Refs ?? ShownRefs;
                 if (data.Refs is not null)
                     ListRemoteTagsOnOpen();
+                LoadSubmodulesAfter(data);
                 Loaded?.Invoke(data);
                 UpdateReach(data);
                 NoteStatusRead();

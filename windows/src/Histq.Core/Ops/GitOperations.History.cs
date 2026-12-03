@@ -23,10 +23,12 @@
 // changed files (they reset the stopped changes); continue, skip and abort of a merge or rebase also the files of the
 // auto-stash git puts back (`MERGE_AUTOSTASH`, `rebase-*/autostash`). Where the first side does not resolve (an unborn
 // HEAD, a root commit's parent) every file of the second side is listed instead. Continue of a merge (apart from its
-// auto-stash) or of a single stopped pick or revert only commits (no listing); continue and skip of `git am` are
-// refused (its patches name files no listing reads here), and so is its abort with no ORIG_HEAD on a born HEAD (git
-// would reset to the empty tree and delete the branch). A merge or rebase without Stash & Rebase turns git's own
-// auto-stash off (`merge.autoStash`, `rebase.autoStash`), and a merge, revert or tag opens no editor.
+// auto-stash) or of a single stopped pick or revert only commits (no listing); continue and skip of `git am` list the
+// paths of every mail it has left and every file of HEAD and of the index (RequireAmRestInsideAsync in
+// GitOperations.Patch.cs, as ApplyMailboxAsync), and refuse an am begun with apply options; its abort with no
+// ORIG_HEAD on a born HEAD is refused (git would reset to the empty tree and delete the branch). A merge or rebase
+// without Stash & Rebase turns git's own auto-stash off (`merge.autoStash`, `rebase.autoStash`), and a merge, revert
+// or tag opens no editor.
 // Directory renames: every write that runs git's merge machinery (merge, fast-forward, rebase, cherry-pick, revert,
 // their continue, skip and abort, a stash apply or pop, a commit that applies `MERGE_AUTOSTASH`) turns git's directory
 // rename detection off (`merge.directoryRenames=false`, NoDirectoryRenames). With it on, even at git's default
@@ -292,15 +294,11 @@ public sealed partial class GitOperations
     /// <summary>Continues the stopped <paramref name="operation"/> (<c>--continue</c>, no editor). A continue that
     /// completes it makes it undoable as a whole (back to before it started). Refused with
     /// <see cref="GitOperationErrorKind.PathInsideLink"/> when a file the rest of the operation writes lies below a link,
-    /// and with <see cref="GitOperationErrorKind.Unsupported"/> for <c>git am</c>.</summary>
+    /// and with <see cref="GitOperationErrorKind.Unsupported"/> for a <c>git am</c> begun with apply options or whose
+    /// session cannot be read.</summary>
     public Task ContinueOperationAsync(RepoState.Operation operation, CancellationToken ct = default)
     {
         var args = SequencerArguments(operation, "--continue");
-        if (operation == RepoState.Operation.Am)
-        {
-            throw new GitOperationError(GitOperationErrorKind.Unsupported, "continuing git am");
-        }
-
         return JournaledAsync(JournalKind(operation), "Continue", UndoJournal.Mode.Carry, ops => ops.ExecAsync(args),
             completesOperation: true, guard: ops => ops.RequireRestInsideAsync(operation), ct: ct);
     }
@@ -320,8 +318,8 @@ public sealed partial class GitOperations
         }, ct);
     }
 
-    /// <summary>Skips the current commit of a rebase, cherry-pick or revert (<c>git merge</c> has no <c>--skip</c>;
-    /// <c>git am</c> is refused as for continue). Refused like <see cref="ContinueOperationAsync"/>, and when a changed
+    /// <summary>Skips the current commit of a rebase, cherry-pick or revert, or the current patch of a <c>git am</c>
+    /// (<c>git merge</c> has no <c>--skip</c>). Refused like <see cref="ContinueOperationAsync"/>, and when a changed
     /// file it resets lies below a link.</summary>
     public Task SkipOperationAsync(RepoState.Operation operation, CancellationToken ct = default)
     {
@@ -331,11 +329,6 @@ public sealed partial class GitOperations
         }
 
         var args = SequencerArguments(operation, "--skip");
-        if (operation == RepoState.Operation.Am)
-        {
-            throw new GitOperationError(GitOperationErrorKind.Unsupported, "skipping in git am");
-        }
-
         return JournaledAsync(JournalKind(operation), "Skip", UndoJournal.Mode.Carry, ops => ops.ExecAsync(args),
             completesOperation: true,
             guard: async ops =>
@@ -524,7 +517,8 @@ public sealed partial class GitOperations
     /// cherry-pick or revert sequence what each pick or revert of a commit left in <c>sequencer/todo</c> writes
     /// (<see cref="RequireCommitInsideAsync"/>, <c>m</c> from <c>sequencer/opts</c>); a rebase <c>HEAD
     /// &lt;orig-head&gt;</c> plus every file a commit of <c>&lt;onto&gt;..&lt;orig-head&gt;</c> touches, plus the files
-    /// of its auto-stash.
+    /// of its auto-stash; a <c>git am</c> the paths of every mail it has left and every file of HEAD and of the index
+    /// (<see cref="RequireAmRestInsideAsync"/>).
     /// </summary>
     private async Task RequireRestInsideAsync(RepoState.Operation operation)
     {
@@ -554,6 +548,9 @@ public sealed partial class GitOperations
                 await RequireDiffInsideAsync("HEAD", origHead).ConfigureAwait(false);
                 // The commits left to replay are among these.
                 await RequireCommitsInsideAsync(onto, origHead).ConfigureAwait(false);
+                return;
+            case RepoState.Operation.Am:
+                await RequireAmRestInsideAsync().ConfigureAwait(false);
                 return;
         }
     }
@@ -719,17 +716,26 @@ public sealed partial class GitOperations
             .ConfigureAwait(false)).ExitCode == 0;
 
     /// <summary>The per-worktree git-dir paths of <paramref name="names"/> (<c>rev-parse --git-path</c>), absolute and
-    /// native; throws <see cref="GitError"/> when git prints something else (a path on a share among them), so a guard
-    /// that needs them refuses.</summary>
+    /// native, so a guard that needs them refuses otherwise: a path on a share while the worktree is local throws
+    /// <see cref="GitOperationErrorKind.GitDirOnShare"/>, anything else git prints <see cref="GitError"/>.</summary>
     private async Task<string[]> GitPathsAsync(IReadOnlyList<string> names)
     {
         var text = (await ExecAsync(
             ["rev-parse", "--path-format=absolute", .. names.SelectMany(name => new[] { "--git-path", name })])
             .ConfigureAwait(false)).Text;
-        var paths = text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(path => LocalPath(path, Cwd)).ToList();
-        return paths.Count == names.Count && paths.All(path => path is not null)
-            ? paths.Select(path => path!).ToArray()
-            : throw GitError.Other(0, "unexpected rev-parse --git-path output");
+        var printed = text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        var paths = printed.Select(path => LocalPath(path, Cwd)).ToList();
+        if (paths.Count == names.Count && paths.All(path => path is not null))
+        {
+            return paths.Select(path => path!).ToArray();
+        }
+
+        var onShare = paths.Count == names.Count && printed.Zip(paths).Any(pair => pair.Second is null
+            && (PathFlavor.Host.IsUncOrDevice(pair.First)
+                || PathFlavor.Host.IsUncOrDevice(StashWorktreeReader.NativePath(pair.First))));
+        throw onShare
+            ? new GitOperationError(GitOperationErrorKind.GitDirOnShare)
+            : GitError.Other(0, "unexpected rev-parse --git-path output");
     }
 
     /// <summary>Config for a merge or rebase without Stash &amp; Rebase: git itself never stashes, applies or resets the

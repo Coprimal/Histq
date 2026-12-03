@@ -102,6 +102,25 @@ public sealed class UndoError : Exception, IEquatable<UndoError>
     };
 }
 
+/// <summary>The reasons of <see cref="UndoJournal.NotUndoable"/> (the Mac's <c>reason</c>).</summary>
+public static class NotUndoableReasons
+{
+    /// <summary>Why <paramref name="operation"/> cannot be undone, for the greyed Undo's tooltip.</summary>
+    public static string Reason(this UndoJournal.NotUndoable operation) => operation switch
+    {
+        UndoJournal.NotUndoable.Push => "A push changed the remote; Histq cannot take it back.",
+        UndoJournal.NotUndoable.Fetch => "A fetch only updates remote branches; there is nothing local to undo.",
+        UndoJournal.NotUndoable.Pull => "A pull also fetched from the remote; Histq cannot take it back.",
+        UndoJournal.NotUndoable.DeleteRemoteBranch =>
+            "Deleting a remote branch changed the remote; Histq cannot take it back.",
+        UndoJournal.NotUndoable.RenameRemoteBranch =>
+            "Renaming a remote branch changed the remote; Histq cannot take it back.",
+        UndoJournal.NotUndoable.DeleteRemoteTag => "Deleting a remote tag changed the remote; Histq cannot take it back.",
+        UndoJournal.NotUndoable.PushTag => "Pushing a tag changed the remote; Histq cannot take it back.",
+        _ => throw new ArgumentOutOfRangeException(nameof(operation), operation, null),
+    };
+}
+
 public sealed partial class UndoJournal
 {
     /// <summary>The operations the journal records (resolve entries are read, never stepped, until M7).</summary>
@@ -130,6 +149,19 @@ public sealed partial class UndoJournal
         [JsonStringEnumMemberName("stashApply")] StashApply,
         [JsonStringEnumMemberName("stashPop")] StashPop,
         [JsonStringEnumMemberName("resolve")] Resolve,
+    }
+
+    /// <summary>Operations that change something the journal cannot take back; <see cref="NotUndoableReasons.Reason"/>
+    /// gives the greyed Undo's tooltip. Ported from UndoJournal.swift at 888c259 (NotUndoable, 74-90).</summary>
+    public enum NotUndoable
+    {
+        Push,
+        Fetch,
+        Pull,
+        DeleteRemoteBranch,
+        RenameRemoteBranch,
+        DeleteRemoteTag,
+        PushTag,
     }
 
     /// <summary>How an operation moved the index and the working tree, which says how to move them back.</summary>
@@ -931,7 +963,7 @@ public sealed partial class UndoJournal
     /// <summary>
     /// Saves what a discard is about to throw away: tracked changes with <c>stash create</c> (which touches no ref),
     /// untracked files as blobs, every path relative to the worktree's top level. Fails on an unborn branch, and on an
-    /// untracked path that is unsafe or lies under a link (git would read through it).
+    /// untracked path that is unsafe, lies under a link (git would read through it) or is not UTF-8.
     /// </summary>
     internal static async Task<Content> CaptureContentAsync(GitOperations cwdOps, ContentScope scope)
     {
@@ -962,7 +994,8 @@ public sealed partial class UndoJournal
                 .ConfigureAwait(false);
             // A nested repository shows as `dir/`; `clean -fd` keeps it, so the journal does too.
             var files = new List<(string Path, FileKind Kind)>();
-            foreach (var path in listed.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+            // Decoded strictly (RepoPath.ListedPaths): each path goes to FileKindOf's link guard.
+            foreach (var path in RepoPath.ListedPaths(listed.Stdout))
             {
                 if (path.EndsWith('/'))
                 {
@@ -1212,7 +1245,8 @@ public sealed partial class UndoJournal
                     .ConfigureAwait(false);
             }
         }
-        catch (GitOperationError error) when (error.Kind == GitOperationErrorKind.PathInsideLink)
+        catch (GitOperationError error)
+            when (error.Kind is GitOperationErrorKind.PathInsideLink or GitOperationErrorKind.UnreadablePath)
         {
             throw UndoError.UnsafePath(error.Value);
         }

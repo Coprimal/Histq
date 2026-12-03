@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Runtime.InteropServices;
+using Histq.App.Settings;
 using Histq.App.Shell.Tabs;
 using Histq.App.Theme;
 using Histq.Core;
@@ -8,53 +11,90 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Windows.ApplicationModel.DataTransfer;
 
 namespace Histq.App.Shell;
 
+/// <summary>A toast's look and time on screen (OperationToast.Kind, App/Window/ToastHost.swift 22 at 888c259):
+/// <see cref="Warning"/> ran, but something needs a look (changes kept in a stash, a busy clipboard).</summary>
+public enum ToastKind
+{
+    Success,
+    Failure,
+    Warning,
+}
+
 /// <summary>
-/// The window's toasts at its bottom right (a minimal port of ToastHost, App/Window/ToastHost.swift at 6fa6d40; the
-/// success card ported from ToastHost.swift at 52c12c9): warning cards (an orange mark, the title, the detail, a Dismiss
-/// button) and success cards (a green check and the title alone, <see cref="ShowSuccess"/>), newest at the bottom, at
-/// most <see cref="Limit"/> (a new one pushes the oldest out). Each closes by itself, a warning after
-/// <see cref="Duration"/>, a success after <see cref="SuccessDuration"/>; the pointer over the cards holds every timer
-/// until it leaves. The same kind, title and detail again restarts that card instead of stacking a copy. A detail keeps
-/// its line breaks (a failure's hint, then git's lines, each sanitized); its first <see cref="DetailRows"/> rows show.
-/// A warning may carry one <see cref="ToastAction"/> (a failed fetch's "Trust Host…"): its button under the detail, and
-/// the card then has no timer: it stays until dismissed or its action runs, and a new card pushes out the oldest card
-/// without an action first. Only the cards take clicks. Call on the UI thread.
+/// The window's toasts at its bottom right (ported from App/Window/ToastHost.swift at 888c259): a card per outcome, of
+/// a kind (<see cref="ToastKind"/>; the Mac's icon and lane color: a green check for a success, an orange mark for a
+/// warning, a red one for a failure), newest at the bottom, at most <see cref="Limit"/> (a new one pushes the oldest
+/// out, the oldest without an action first). A card shows its title, its detail (a failure's hint, its lines kept) and,
+/// for a failure, the first <see cref="MessageLines"/> lines of git's message, whose whole text (with the title and the
+/// detail) a Copy button puts on the clipboard, off the UI thread. Each closes by itself, a success after
+/// <see cref="SuccessDuration"/>, a failure or a warning after <see cref="Duration"/> (Mac 127); the pointer over the
+/// cards holds every timer until it leaves. A card may carry one <see cref="ToastAction"/> (a failed fetch's "Trust
+/// Host…"): its button under the text, and the card then has no timer: it stays until dismissed or its action runs.
+/// A card may have an owner (a tab's layout: <see cref="DismissOwned"/> closes its cards when the layout closes) and a
+/// key (the host of a Trust Host card): the same kind, title, detail, message, owner and key again restarts that card
+/// instead of stacking a copy, so two tabs never share one; a new card with an owner's key replaces that owner's card
+/// with the key, so a tab has one Trust Host card per host. Settings › General › Notifications
+/// (<see cref="PrefKey.ToastLevel"/>, <see cref="FollowLevel"/>): "errors" hides the success cards, in one place
+/// (<see cref="Add"/>), never a failure, a warning or a card with an action. Every text is sanitized
+/// (<see cref="DisplayText"/>): it reaches UI Automation's live region too. Only the cards take clicks. Call on the UI
+/// thread.
 /// </summary>
 public sealed partial class ToastHost : StackPanel
 {
-    /// <summary>The most cards on screen at once.</summary>
+    /// <summary>The most cards on screen at once (the Mac's limit).</summary>
     private const int Limit = 3;
 
     private const double CardWidth = 320;
 
-    /// <summary>The most text elements of a title and of each line of a detail; both are sanitized
-    /// (<see cref="DisplayText"/>), as they reach UI Automation's live region too (as one line).</summary>
+    /// <summary>The most text elements of a title and of each line of a detail.</summary>
     private const int TitleLimit = 120;
 
     private const int DetailLimit = 300;
 
-    /// <summary>The most lines of a detail kept, a guard only: the callers cap theirs first and count the lines they
-    /// leave out (a failure's toast: its hint and at most 6 of git's lines, RepoTabSession.FailureDetail).</summary>
+    /// <summary>The most lines of a detail kept, a guard only (a hint is one line or two).</summary>
     private const int DetailLines = 24;
 
-    /// <summary>The detail's rows on the card (wrapped lines count), the last cut with an ellipsis: a hint and about the
-    /// 6 lines of git's message the Mac's card shows.</summary>
+    /// <summary>The detail's rows on the card (wrapped lines count), the last cut with an ellipsis.</summary>
     private const int DetailRows = 8;
 
-    /// <summary>A warning's time on screen (the Mac's failure and warning duration).</summary>
+    /// <summary>The lines of a failure's message on the card (the Mac's card shows its first 6); the rest are counted on
+    /// one more line, and the Copy button copies them all.</summary>
+    private const int MessageLines = 6;
+
+    /// <summary>The most text elements of one of those lines.</summary>
+    private const int MessageLineLimit = 200;
+
+    /// <summary>The most text elements of one line of the copied text: each line is sanitized (no bidi or control
+    /// character reaches the clipboard), not cut short.</summary>
+    private const int CopyLineLimit = 4096;
+
+    /// <summary>A failure's and a warning's time on screen (the Mac's).</summary>
     private static readonly TimeSpan Duration = TimeSpan.FromSeconds(6);
 
-    /// <summary>A success's time on screen (the Mac's, ToastHost.swift 127 at 52c12c9).</summary>
+    /// <summary>A success's time on screen (the Mac's).</summary>
     private static readonly TimeSpan SuccessDuration = TimeSpan.FromSeconds(3);
 
-    /// <summary>The lane color of a success's check (the Mac's <c>Palette.graphLanes[2]</c>, green).</summary>
-    private const int SuccessLane = 2;
+    /// <summary>How long the Copy button shows its check after a copy (the Mac's).</summary>
+    private static readonly TimeSpan CopiedDuration = TimeSpan.FromSeconds(1.5);
 
     /// <summary>The most text elements of an action's label; it is sanitized too.</summary>
     private const int ActionLabelLimit = 40;
+
+    /// <summary>CLIPBRD_E_CANT_OPEN: another app holds the clipboard.</summary>
+    private const int ClipboardCantOpen = unchecked((int)0x800401D0);
+
+    /// <summary>Serializes the level's reads: the one after a change always lands last.</summary>
+    private static readonly Lock LevelGate = new();
+
+    /// <summary>The stored level is "errors": success cards are not shown. Set off the UI thread, read in
+    /// <see cref="Add"/>.</summary>
+    private static volatile bool s_errorsOnly;
+
+    private static int s_followingLevel;
 
     private readonly List<Card> _cards = [];
     private bool _held;
@@ -70,20 +110,85 @@ public sealed partial class ToastHost : StackPanel
         PointerCanceled += (_, _) => Hold(false);
     }
 
-    /// <summary>Shows a warning card: <paramref name="title"/> ("Move Tab to Window"), and what happened under it (its
-    /// lines kept). Both are sanitized and capped first. With <paramref name="action"/>, its button shows under the
-    /// detail and the card stays until dismissed or the action runs; the same card shown again takes the new action.</summary>
-    public void Show(string title, string? detail, ToastAction? action = null) => Add(title, detail, success: false, action);
-
-    /// <summary>Shows a success card: <paramref name="title"/> alone (<c>Undo Commit "Fix login"</c>, "Edit Message"),
-    /// sanitized and capped first. The Mac's success card says "Done" under it; this one has no detail.</summary>
-    public void ShowSuccess(string title) => Add(title, null, success: true);
-
-    private void Add(string title, string? detail, bool success, ToastAction? action = null)
+    /// <summary>
+    /// Reads <see cref="PrefKey.ToastLevel"/> once off the UI thread and follows its changes
+    /// (<see cref="WindowManager.PreferenceChanged"/>, on the write worker): "errors" hides the success cards of every
+    /// window; any other value (the default "all") shows them; a stored "off" was migrated to "errors" by
+    /// <see cref="Preferences"/>. Successes show until the first read ends. Once per process; any thread.
+    /// </summary>
+    internal static void FollowLevel(Preferences preferences)
     {
+        if (Interlocked.Exchange(ref s_followingLevel, 1) != 0)
+            return;
+        WindowManager.PreferenceChanged += key =>
+        {
+            if (key == PrefKey.ToastLevel)
+                ReadLevel(preferences);
+        };
+        _ = Task.Run(() => ReadLevel(preferences));
+    }
+
+    /// <summary>Reads the stored level under <see cref="LevelGate"/>. Off the UI thread; never throws.</summary>
+    private static void ReadLevel(Preferences preferences)
+    {
+        try
+        {
+            lock (LevelGate)
+            {
+                s_errorsOnly = string.Equals(
+                    preferences.Get<string>(PrefKey.ToastLevel), "errors", StringComparison.Ordinal);
+            }
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("ToastHost.ReadLevel (level kept)", error);
+        }
+    }
+
+    /// <summary>Shows a failure card: <paramref name="title"/> ("Image not added", as given), and what happened under
+    /// it (its lines kept). With <paramref name="action"/>, its button shows under the detail and the card stays until
+    /// dismissed or the action runs; the same card shown again takes the new action.</summary>
+    public void Show(string title, string? detail, ToastAction? action = null) =>
+        Add(ToastKind.Failure, title, detail, null, action, null, null);
+
+    /// <summary>
+    /// Shows a card of <paramref name="kind"/>: <paramref name="title"/> as given (a failed operation's raiser names it
+    /// "&lt;title&gt; failed"), <paramref name="detail"/> (a failure's hint) and, for a failure, git's whole
+    /// <paramref name="message"/> (already redacted: its first lines on the card, all of it behind Copy). With
+    /// <paramref name="action"/> it has no timer. <paramref name="owner"/>: whose cards
+    /// <see cref="DismissOwned"/> closes; <paramref name="key"/>: what tells two cards of one owner apart beside their
+    /// texts (a Trust Host card's host).
+    /// </summary>
+    public void Show(
+        ToastKind kind, string title, string? detail, string? message, ToastAction? action = null,
+        object? owner = null, string? key = null) =>
+        Add(kind, title, detail, message, action, owner, key);
+
+    /// <summary>Shows a success card: <paramref name="title"/> alone (<c>Undo Commit "Fix login"</c>, "Edit Message").
+    /// The Mac's success card says "Done" under it; this one has no detail.</summary>
+    public void ShowSuccess(string title) => Add(ToastKind.Success, title, null, null, null, null, null);
+
+    /// <summary>Closes every card of <paramref name="owner"/> (a tab that closed).</summary>
+    public void DismissOwned(object owner)
+    {
+        foreach (Card card in _cards.Where(card => ReferenceEquals(card.Owner, owner)).ToList())
+            Dismiss(card);
+    }
+
+    private void Add(
+        ToastKind kind, string title, string? detail, string? message, ToastAction? action, object? owner, string? key)
+    {
+        // The one place the level filters: a success only, never a card with an action.
+        if (kind == ToastKind.Success && action is null && s_errorsOnly)
+            return;
         title = DisplayText.Sanitize(title, TitleLimit);
-        detail = detail is null ? null : SanitizeLines(detail);
-        if (_cards.Find(card => card.Same(success, title, detail)) is { } shown)
+        // Redacted again here (idempotent, on the raw text before any cap): a raiser that forgot cannot leak a URL's
+        // userinfo onto a card or into Copy.
+        detail = string.IsNullOrWhiteSpace(detail) ? null : SanitizeLines(DisplayText.RedactUrlCredentials(detail));
+        message = kind != ToastKind.Failure || string.IsNullOrWhiteSpace(message)
+            ? null
+            : DisplayText.RedactUrlCredentials(message).Trim();
+        if (_cards.Find(card => card.Same(kind, title, detail, message, owner, key)) is { } shown)
         {
             // The newest action wins: an older one may run a stale retry.
             if (action is not null)
@@ -92,7 +197,11 @@ public sealed partial class ToastHost : StackPanel
             return;
         }
 
-        var card = new Card(this, success, title, detail);
+        // One card per owner and key (a tab's Trust Host card per host): a newer one replaces it.
+        if (key is not null && _cards.Find(card => ReferenceEquals(card.Owner, owner) && card.HasKey(key)) is { } older)
+            Dismiss(older);
+
+        var card = new Card(this, kind, title, detail, message, owner, key);
         if (action is not null)
             card.SetAction(action);
         _cards.Add(card);
@@ -130,6 +239,71 @@ public sealed partial class ToastHost : StackPanel
         string.Join("\n", detail.Split('\n').Take(DetailLines)
             .Select(line => DisplayText.Sanitize(line.TrimEnd('\r'), DetailLimit)));
 
+    /// <summary>A failure's <paramref name="message"/> on the card: its first <see cref="MessageLines"/> lines, each
+    /// sanitized and cut to <see cref="MessageLineLimit"/> text elements; the lines left out counted on one more.</summary>
+    private static string ShownMessage(string message)
+    {
+        string[] lines = message.Split('\n');
+        IEnumerable<string> shown = lines.Take(MessageLines)
+            .Select(line => DisplayText.Sanitize(line.TrimEnd('\r'), MessageLineLimit));
+        int more = lines.Length - MessageLines;
+        if (more > 0)
+        {
+            shown = shown.Append(
+                more == 1 ? "…and 1 more line" : string.Create(CultureInfo.InvariantCulture, $"…and {more} more lines"));
+        }
+
+        return string.Join("\n", shown);
+    }
+
+    /// <summary>What Copy copies (OperationToast.copyText): the title, the detail and the whole message, a blank line
+    /// between them, each line sanitized.</summary>
+    private static string CopyText(string title, string? detail, string message)
+    {
+        string whole = string.Join("\n", message.Split('\n')
+            .Select(line => DisplayText.Sanitize(line.TrimEnd('\r'), CopyLineLimit)));
+        return detail is null ? $"{title}\n\n{whole}" : $"{title}\n\n{detail}\n\n{whole}";
+    }
+
+    /// <summary>
+    /// Puts <paramref name="text"/> on the clipboard on a new STA thread (the clipboard needs one; the UI thread is never
+    /// held by it), flushed so it stays after the thread ends. True when it was copied, false when another app holds the
+    /// clipboard (CLIPBRD_E_CANT_OPEN) or it failed (logged). The task completes on that thread: the caller's await
+    /// returns to its own.
+    /// </summary>
+    private static Task<bool> CopyAsync(string text)
+    {
+        var copied = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var data = new DataPackage();
+                data.SetText(text);
+                Clipboard.SetContent(data);
+                Clipboard.Flush();
+                copied.SetResult(true);
+            }
+            catch (COMException error) when (error.HResult == ClipboardCantOpen)
+            {
+                // Expected (another app holds the clipboard): the card says so, not crash.log.
+                copied.SetResult(false);
+            }
+            catch (Exception error)
+            {
+                CrashLog.Recovered("ToastHost.Copy", error);
+                copied.SetResult(false);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "Histq toast copy",
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return copied.Task;
+    }
+
     private void Dismiss(Card card)
     {
         card.Stop();
@@ -157,21 +331,35 @@ public sealed partial class ToastHost : StackPanel
     /// <summary>One card and its timer.</summary>
     private sealed class Card
     {
+        /// <summary>Segoe Fluent Icons Copy and CheckMark.</summary>
+        private const string CopyGlyph = "";
+
+        private const string CopiedGlyph = "";
+
         private readonly ToastHost _host;
-        private readonly bool _success;
+        private readonly ToastKind _kind;
         private readonly string _title;
         private readonly string? _detail;
+        private readonly string? _message;
+        private readonly string? _key;
         private readonly DispatcherQueueTimer _timer;
         private readonly Button _actionButton;
         private DateTime _started;
         private TimeSpan _left;
 
-        public Card(ToastHost host, bool success, string title, string? detail)
+        /// <summary>The copies started: a later one's end owns the Copy button's glyph.</summary>
+        private int _copies;
+
+        public Card(
+            ToastHost host, ToastKind kind, string title, string? detail, string? message, object? owner, string? key)
         {
             _host = host;
-            _success = success;
+            _kind = kind;
             _title = title;
             _detail = detail;
+            _message = message;
+            Owner = owner;
+            _key = key;
             _left = Full;
             _timer = DispatcherQueue.GetForCurrentThread().CreateTimer();
             _timer.IsRepeating = false;
@@ -182,12 +370,14 @@ public sealed partial class ToastHost : StackPanel
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            // Segoe Fluent Icons Warning, or CompletedSolid for a success.
+            // The Mac's lanes: green for a success, orange for a warning, red for a failure. Segoe Fluent Icons
+            // CompletedSolid for a success, Warning for the others.
+            int lane = kind switch { ToastKind.Success => 2, ToastKind.Warning => 1, _ => 6 };
             grid.Children.Add(new FontIcon
             {
-                Glyph = success ? "\uEC61" : "",
+                Glyph = kind == ToastKind.Success ? "" : "",
                 FontSize = 15,
-                Foreground = TabColors.Brush(success ? TabColors.Lane(SuccessLane) : TabColors.Archive),
+                Foreground = TabColors.Brush(TabColors.Lane(lane)),
                 VerticalAlignment = VerticalAlignment.Top,
             });
 
@@ -210,6 +400,22 @@ public sealed partial class ToastHost : StackPanel
                 IsTextSelectionEnabled = true,
                 Visibility = detail is null ? Visibility.Collapsed : Visibility.Visible,
             });
+            string? shownMessage = message is null ? null : ShownMessage(message);
+            if (shownMessage is not null)
+            {
+                texts.Children.Add(new TextBlock
+                {
+                    Text = shownMessage,
+                    FontSize = 12,
+                    FontFamily = new FontFamily(SettingsRows.MonoFont),
+                    Opacity = 0.6,
+                    TextWrapping = TextWrapping.Wrap,
+                    MaxLines = MessageLines + 1,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    IsTextSelectionEnabled = true,
+                });
+            }
+
             _actionButton = new Button
             {
                 Margin = new Thickness(0, 6, 0, 0),
@@ -221,21 +427,12 @@ public sealed partial class ToastHost : StackPanel
             Grid.SetColumn(texts, 1);
             grid.Children.Add(texts);
 
-            var dismiss = new Button
-            {
-                Padding = new Thickness(4),
-                MinWidth = 0,
-                MinHeight = 0,
-                VerticalAlignment = VerticalAlignment.Top,
-                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
-                BorderThickness = new Thickness(0),
-                Content = new FontIcon { Glyph = "", FontSize = 11 },
-            };
-            AutomationProperties.SetName(dismiss, "Dismiss");
-            ToolTipService.SetToolTip(dismiss, "Dismiss");
-            dismiss.Click += (_, _) => _host.Dismiss(this);
-            Grid.SetColumn(dismiss, 2);
-            grid.Children.Add(dismiss);
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top };
+            if (message is not null)
+                buttons.Children.Add(IconButton(CopyGlyph, "Copy Error", (button, glyph) => _ = CopyAsync(button, glyph)));
+            buttons.Children.Add(IconButton("", "Dismiss", (_, _) => _host.Dismiss(this)));
+            Grid.SetColumn(buttons, 2);
+            grid.Children.Add(buttons);
 
             View = new Border
             {
@@ -248,17 +445,73 @@ public sealed partial class ToastHost : StackPanel
                 Child = grid,
             };
             // One line for UI Automation: its line breaks become spaces.
-            AutomationProperties.SetName(View, detail is null ? title : DisplayText.ForAutomation($"{title}. {detail}"));
+            string spoken = string.Join(". ", new[] { title, detail, shownMessage }.OfType<string>());
+            AutomationProperties.SetName(View, DisplayText.ForAutomation(spoken));
             AutomationProperties.SetLiveSetting(
-                View, success ? AutomationLiveSetting.Polite : AutomationLiveSetting.Assertive);
+                View, kind == ToastKind.Success ? AutomationLiveSetting.Polite : AutomationLiveSetting.Assertive);
         }
 
         public Border View { get; }
+
+        /// <summary>Whose card it is (<see cref="DismissOwned"/>); null for a window's own.</summary>
+        public object? Owner { get; }
 
         /// <summary>Its action, if any (one per card).</summary>
         public ToastAction? Action { get; private set; }
 
         public bool HasAction => Action is not null;
+
+        /// <summary>A small icon button of the card's right column (Copy Error, Dismiss), named and with its tooltip;
+        /// a click runs <paramref name="click"/> with the button and its glyph.</summary>
+        private static Button IconButton(string glyph, string name, Action<Button, FontIcon> click)
+        {
+            var icon = new FontIcon { Glyph = glyph, FontSize = 11 };
+            var button = new Button
+            {
+                Padding = new Thickness(4),
+                MinWidth = 0,
+                MinHeight = 0,
+                VerticalAlignment = VerticalAlignment.Top,
+                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                BorderThickness = new Thickness(0),
+                Content = icon,
+            };
+            AutomationProperties.SetName(button, name);
+            ToolTipService.SetToolTip(button, name);
+            button.Click += (_, _) => click(button, icon);
+            return button;
+        }
+
+        /// <summary>Copy Error: the title, the detail and git's whole message to the clipboard off the UI thread; the
+        /// button shows a check for <see cref="CopiedDuration"/> once it is there, or a busy clipboard's warning card
+        /// shows. UI thread; never throws.</summary>
+        private async Task CopyAsync(Button button, FontIcon glyph)
+        {
+            if (_message is null)
+                return;
+            int copy = ++_copies;
+            try
+            {
+                if (!await ToastHost.CopyAsync(CopyText(_title, _detail, _message)))
+                {
+                    _host.Show(ToastKind.Warning, "Copy Error", "The clipboard is in use by another app. Try again.", null);
+                    return;
+                }
+
+                glyph.Glyph = CopiedGlyph;
+                AutomationProperties.SetName(button, "Copied");
+                await Task.Delay(CopiedDuration);
+                if (copy == _copies)
+                {
+                    glyph.Glyph = CopyGlyph;
+                    AutomationProperties.SetName(button, "Copy Error");
+                }
+            }
+            catch (Exception error)
+            {
+                CrashLog.Recovered("ToastHost.Copy", error);
+            }
+        }
 
         /// <summary>Shows <paramref name="action"/>'s button (its label sanitized), replacing any earlier action; the
         /// card has no timer from now on.</summary>
@@ -272,12 +525,16 @@ public sealed partial class ToastHost : StackPanel
             _timer.Stop();
         }
 
-        public bool Same(bool success, string title, string? detail) =>
-            _success == success && string.Equals(_title, title, StringComparison.Ordinal)
-            && string.Equals(_detail, detail, StringComparison.Ordinal);
+        public bool HasKey(string key) => string.Equals(_key, key, StringComparison.Ordinal);
+
+        public bool Same(ToastKind kind, string title, string? detail, string? message, object? owner, string? key) =>
+            _kind == kind && string.Equals(_title, title, StringComparison.Ordinal)
+            && string.Equals(_detail, detail, StringComparison.Ordinal)
+            && string.Equals(_message, message, StringComparison.Ordinal)
+            && ReferenceEquals(Owner, owner) && string.Equals(_key, key, StringComparison.Ordinal);
 
         /// <summary>Its whole time on screen.</summary>
-        private TimeSpan Full => _success ? SuccessDuration : Duration;
+        private TimeSpan Full => _kind == ToastKind.Success ? SuccessDuration : Duration;
 
         /// <summary>A full time on screen again (its timer waits while <paramref name="held"/>). A card with an action
         /// has no timer.</summary>
@@ -321,7 +578,8 @@ public sealed partial class ToastHost : StackPanel
     }
 }
 
-/// <summary>A warning card's one action (<see cref="ToastHost.Show"/>): its button's <paramref name="Label"/> (raw: the
-/// card sanitizes it) and what a click runs, on the UI thread. <paramref name="Run"/> returns true when it ran (the card
-/// closes), false when it could not run now (the card stays, its button still there).</summary>
+/// <summary>A card's one action (<see cref="ToastHost.Show(string, string?, ToastAction?)"/>): its button's
+/// <paramref name="Label"/> (raw: the card sanitizes it) and what a click runs, on the UI thread. <paramref name="Run"/>
+/// returns true when it ran (the card closes), false when it could not run now (the card stays, its button still
+/// there).</summary>
 public sealed record ToastAction(string Label, Func<bool> Run);

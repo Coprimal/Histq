@@ -272,13 +272,16 @@ public sealed class TabGroupSpans
     // TabArrangement sees them, in order: entries[i] is the tab at index i. An index is where the unit's first tab
     // stands once moved, as TabArrangement.Destinations and Move read it.
 
-    /// <summary>The tab indices of <paramref name="unit"/> (always neighbors); null when it has none.</summary>
+    /// <summary>The tab indices of <paramref name="unit"/> (always neighbors); null when it has none. A box is every tab
+    /// of its repo, as TabArrangement's: the archive's box (the archived tab first) included, ported from
+    /// TabArrangement.swift at 888c259 (the Mac's TabGroupLayout.range at 888c259 still skips the archived tab; keep
+    /// this one in step with TabArrangement.Members).</summary>
     public static (int First, int Last)? RangeOf(TabArrangement.Unit unit, IReadOnlyList<TabArrangement.Entry> entries)
     {
         bool Holds(TabArrangement.Entry entry) => unit switch
         {
             TabArrangement.Unit.Tab tab => entry.Id == tab.Id,
-            TabArrangement.Unit.Box box => string.Equals(entry.Repo, box.Repo, StringComparison.Ordinal) && !entry.Archived,
+            TabArrangement.Unit.Box box => string.Equals(entry.Repo, box.Repo, StringComparison.Ordinal),
             TabArrangement.Unit.Group group => entry.Group == group.Id && !entry.Pinned && !entry.Archived,
             _ => false,
         };
@@ -415,7 +418,8 @@ public sealed class TabGroupSpans
     /// the unit, holds the unit's start + translation - half a gap. Leaving <paramref name="current"/> takes a quarter
     /// tab past its edge and joining another a quarter tab inside it, so it never flickers at an edge. A collapsed group
     /// is never joined. A unit that is its group's only content keeps that group unless it joins another. A group unit,
-    /// a pinned unit and a box tab's own unit keep their group.
+    /// a pinned unit and a box tab's own unit keep their group; a unit of the archive's tabs is in none (it never moves:
+    /// TabArrangement.Destinations is empty for it, ported from TabArrangement.swift at 888c259).
     /// </summary>
     private Guid? Membership(
         TabArrangement.Unit unit, (int First, int Last) range, double translation, Guid? current,
@@ -427,15 +431,14 @@ public sealed class TabGroupSpans
         }
 
         var first = entries[range.First];
-        if (first.Pinned)
+        if (first.Pinned || TabArrangement.ArchiveIds(entries).Contains(first.Id))
         {
             return null;
         }
 
         var own = GroupAt(range.First);
-        if (unit is TabArrangement.Unit.Tab && first.Repo is { } repo && !first.Archived
-            && entries.Any(entry => entry.Id != first.Id && string.Equals(entry.Repo, repo, StringComparison.Ordinal)
-                                    && !entry.Archived))
+        if (unit is TabArrangement.Unit.Tab && first.Repo is { } repo
+            && entries.Any(entry => entry.Id != first.Id && string.Equals(entry.Repo, repo, StringComparison.Ordinal)))
         {
             return own?.Id;
         }

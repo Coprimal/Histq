@@ -18,6 +18,13 @@ internal static class PaletteResources
 
     public static double Double(string key) => (double)Application.Current.Resources[key];
 
+    /// <summary>The running operation's title and spinner in the footer (Palette.runningStatusText, GlassStyle.swift 111
+    /// at 888c259): the links' lifted blue (LinkTextColor), so it stands out from the footer's grey text. Made on first
+    /// use (UI thread).</summary>
+    public static Brush RunningStatusText => s_runningStatusText ??= new SolidColorBrush(Color("LinkTextColor"));
+
+    private static Brush? s_runningStatusText;
+
     /// <summary>A motion resource (an x:String time span such as "00:00:00.250").</summary>
     public static TimeSpan TimeSpan(string key) =>
         System.TimeSpan.Parse((string)Application.Current.Resources[key], CultureInfo.InvariantCulture);

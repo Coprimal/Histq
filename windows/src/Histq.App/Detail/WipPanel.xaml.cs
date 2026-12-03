@@ -27,9 +27,10 @@ namespace Histq.App.Detail;
 /// first, with the Mac's texts ("This cannot be undone."). An untracked file's menu has Ignore entries (its name, all
 /// <c>*.&lt;ext&gt;</c>, its folder) for <c>.gitignore</c> and the same in an "Exclude Locally" submenu for
 /// <c>info/exclude</c>. An unstaged or staged file's or folder's menu has "Stash Changes in &lt;name&gt;" (a stash of
-/// that path only). A row's click opens its diff on its card's side (<see cref="FileTarget.Wip"/>). Patches, Edit File,
-/// file history and blame come with later milestones; the conflicted card's conflict editor too (a click shows the
-/// combined diff).
+/// that path only). An unstaged or staged file's menu has Copy as Patch and Save as Patch… of its change (ported from
+/// WIPPanel.swift patch at 888c259, 342-349; <see cref="Patch"/>). A row's click opens its diff on its card's side
+/// (<see cref="FileTarget.Wip"/>). Edit File, file history and blame come with later milestones; the conflicted card's
+/// conflict editor too (a click shows the combined diff).
 /// </para>
 /// </summary>
 public sealed partial class WipPanel : UserControl
@@ -408,6 +409,7 @@ public sealed partial class WipPanel : UserControl
             items.AddRange(StashEntry(file.Path, actions));
             if (untracked)
                 items.AddRange(IgnoreEntries(file.Path, isFolder: file.Path.EndsWith('/'), actions));
+            items.AddRange(Patch(file, staged: false, actions));
             return items;
         }
 
@@ -445,6 +447,8 @@ public sealed partial class WipPanel : UserControl
         if (row.File is { } edited)
             items.AddRange(EditFile(edited, staged: true, actions));
         items.AddRange(StashEntry(row.Path, actions));
+        if (row.File is { } stagedFile)
+            items.AddRange(Patch(stagedFile, staged: true, actions));
         return items;
     }
 
@@ -468,6 +472,25 @@ public sealed partial class WipPanel : UserControl
             actions.Item("Stash Changes in " + DisplayText.Sanitize(name), () => _ = _session.StashPathAsync(path, name),
                 enabled: !stale && !Busy(new WriteKey(WriteAction.Stash)), toolTip: stale ? GraphMenus.StashesStaleReason : null),
         ];
+    }
+
+    /// <summary>Copy as Patch and Save as Patch… of an unstaged (<paramref name="staged"/> false: an untracked file as a
+    /// new file) or staged file row, after a separator (WIPPanel.swift patch at 888c259); none for a conflicted file (its
+    /// diff does not apply) or a nested repo's folder (<c>inner/</c>).</summary>
+    private List<MenuFlyoutItemBase> Patch(FileChange file, bool staged, TabContextMenu.MenuActions actions)
+    {
+        bool conflicted = _session.ShownStatus?.Conflicted
+            .Any(entry => string.Equals(entry.Path, file.Path, StringComparison.Ordinal)) ?? false;
+        if (conflicted || file.Kind == FileChangeKind.Conflicted || file.Path.EndsWith('/')
+            || GraphMenus.HostOf(this) is not { } host)
+        {
+            return [];
+        }
+
+        PatchFile.FileSource source = staged ? new PatchFile.FileSource.Staged()
+            : file.Kind == FileChangeKind.Untracked ? new PatchFile.FileSource.Untracked()
+            : new PatchFile.FileSource.Unstaged();
+        return GraphMenus.FilePatch(file.Path, file.OriginalPath, source, host, actions);
     }
 
     /// <summary>"Edit File" of a file row, after a separator (RepoMenus.editFile at 52c12c9): opens it in the editor

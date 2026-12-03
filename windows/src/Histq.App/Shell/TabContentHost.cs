@@ -64,6 +64,11 @@ public sealed partial class TabContentHost : Grid
     internal RepoTabSession? SessionOf(Guid id) =>
         _mounted.TryGetValue(id, out Mounted? mounted) && mounted.Element is IRepoMenuHost host ? host.Session : null;
 
+    /// <summary>Tab <paramref name="id"/>'s mounted repo layout as its menus' host (the command bar's Submodules
+    /// submenu); null when its repo layout is not mounted. UI thread.</summary>
+    internal IRepoMenuHost? MenuHostOf(Guid id) =>
+        _mounted.TryGetValue(id, out Mounted? mounted) ? mounted.Element as IRepoMenuHost : null;
+
     /// <summary><see cref="SelectedSession"/> changed (another tab selected, its layout mounted or unmounted), raised
     /// by <see cref="Sync"/>. UI thread.</summary>
     internal event Action<RepoTabSession?>? SelectedSessionChanged;

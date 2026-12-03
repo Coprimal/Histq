@@ -2,6 +2,10 @@ using System.Collections.ObjectModel;
 using Histq.App.Detail;
 using Histq.App.Graph;
 using Histq.App.Repo;
+using Histq.App.Shell;
+using Histq.App.Shell.Dialogs;
+using Histq.App.Shell.Tabs;
+using Histq.App.Sidebar;
 using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.UI;
@@ -10,6 +14,8 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 
 namespace Histq.App.History;
@@ -20,7 +26,8 @@ namespace Histq.App.History;
 /// the commits that changed the file, newest first: the subject and the short SHA, then the date, the author and, when
 /// a rename gave the file another path at that commit, that path. Skeleton rows until the first page; while more are
 /// coming, a skeleton row ends the list. A click on a row raises <see cref="EntryClicked"/> (the layout selects its
-/// commit and opens the file's diff at it, over this view; the diff's close shows it again).
+/// commit and opens the file's diff at it, over this view; the diff's close shows it again). A row's menu (a right
+/// click, Shift+F10, the menu key): Checkout This Version, always confirmed (none for a commit that deleted the file).
 /// <para>
 /// The rows are a virtualized ListView over a list this view owns: the session's pages grow one list, so the view
 /// keeps how many of its entries it shows and appends only the new tail, in batches of <see cref="AppendBatch"/> per
@@ -118,6 +125,7 @@ internal sealed partial class FileHistoryView : Grid
         _list.ChoosingItemContainer += OnChoosingItemContainer;
         _list.ContainerContentChanging += OnContainerContentChanging;
         _list.ItemClick += OnItemClick;
+        _list.ContextRequested += OnContextRequested;
         _more = SkeletonRow(0.55);
         AutomationProperties.SetName(_more, "Loading");
         _list.Footer = _more;
@@ -265,6 +273,80 @@ internal sealed partial class FileHistoryView : Grid
             return;
         _list.SelectedItem = entry;
         EntryClicked?.Invoke(entry);
+    }
+
+    /// <summary>A row's menu: from its container (the keyboard) or from an element inside it (the pointer), at the
+    /// pointer when there is one.</summary>
+    private void OnContextRequested(UIElement sender, ContextRequestedEventArgs e)
+    {
+        for (var at = e.OriginalSource as DependencyObject; at is not null && !ReferenceEquals(at, _list);
+             at = VisualTreeHelper.GetParent(at))
+        {
+            if (at is not ListViewItem container)
+                continue;
+            if (_list.ItemFromContainer(container) is not FileHistoryEntry entry || MenuHost() is not { } host)
+                return;
+            e.Handled = true;
+            if (RefMenus.Build(actions => Entries(entry, host, actions)) is not { } menu)
+                return;
+            if (e.TryGetPosition(container, out Windows.Foundation.Point point))
+                menu.ShowAt(container, new FlyoutShowOptions { Position = point });
+            else
+                menu.ShowAt(container);
+            return;
+        }
+    }
+
+    /// <summary>An entry's menu: Checkout This Version (ported from DiffView.swift's checkout button at 888c259, offered
+    /// there for a commit's file the commit did not delete); none for a commit that deleted the file.</summary>
+    private static List<MenuFlyoutItemBase> Entries(
+        FileHistoryEntry entry, IRepoMenuHost host, TabContextMenu.MenuActions actions) =>
+        entry.Status == 'D'
+            ? []
+            : [actions.Item("Checkout This Version", () => _ = CheckoutVersionAsync(host, entry),
+                enabled: RepoPath.IsSafe(entry.Path))];
+
+    /// <summary>
+    /// Checkout This Version (ported from RepoSession.swift checkoutVersion at 888c259): always asks first, saying what
+    /// the working tree loses (Cancel the default only when the status handed out lists the file), then writes the file
+    /// (its path at that commit) as the entry's commit has it to the index and the working tree.
+    /// </summary>
+    private static async Task CheckoutVersionAsync(IRepoMenuHost host, FileHistoryEntry entry)
+    {
+        try
+        {
+            RepoTabSession session = host.Session;
+            if (host.XamlRoot is not { } root)
+                return;
+            string name = entry.Path[(entry.Path.LastIndexOf('/') + 1)..];
+            bool changed = session.HasLocalChange(entry.Path);
+            (ConfirmChoice? choice, _) = await ConfirmDialog.ChooseAsync(root,
+                new DialogText("Replace ").Code(name).Text(" with its version from ")
+                    .Code(CompareTarget.Short(entry.Commit.Hash)).Text("?"),
+                new DialogText(changed
+                    ? "Its staged and unstaged changes are lost."
+                    : "The file in the working tree and the index becomes this version."),
+                "Checkout This Version", secondary: null, "Cancel", isDestructive: changed, asksAlways: false);
+            if (choice == ConfirmChoice.Primary)
+                await session.CheckoutVersionAsync(entry.Path, entry.Commit.Hash);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Checkout This Version (not run)", error);
+        }
+    }
+
+    /// <summary>The repo layout the view is in, whose session the checkout runs in; null outside one.</summary>
+    private IRepoMenuHost? MenuHost()
+    {
+        for (DependencyObject? parent = VisualTreeHelper.GetParent(this); parent is not null;
+             parent = VisualTreeHelper.GetParent(parent))
+        {
+            if (parent is IRepoMenuHost host)
+                return host;
+        }
+
+        return null;
     }
 
     /// <summary>Each container is made here with its own row element (kept in its Tag; no XAML template) and reused

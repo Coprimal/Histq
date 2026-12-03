@@ -74,6 +74,9 @@ internal sealed partial class CommitDetailPanel : Grid
     /// <summary>The selected row is a stash (its files' menus have Apply This File).</summary>
     private bool _isStash;
 
+    /// <summary>The selected row is a merge commit: its files have no Copy as Patch (a merge has no single patch).</summary>
+    private bool _isMerge;
+
     /// <summary>New for each editability check: an older check's answer is dropped.</summary>
     private int _editCheck;
 
@@ -106,6 +109,9 @@ internal sealed partial class CommitDetailPanel : Grid
         _files.FileClicked += OnFileClicked;
         _files.HistoryRevision = () => _hash;
         _files.StashHash = () => _isStash ? _hash : null;
+        _files.CommitHash = () => _isStash ? null : _hash;
+        // A commit's file as a patch (CommitDetailPanel.swift 83-90 at 888c259): not a stash's, not a merge's.
+        _files.PatchCommit = () => _isStash || _isMerge ? null : _hash;
         _files.TreeModeChanged += tree => TreeModeChanged?.Invoke(tree);
         SizeChanged += (_, e) =>
         {
@@ -228,6 +234,8 @@ internal sealed partial class CommitDetailPanel : Grid
         (string Hash, string? Parent, string? Untracked)? source = Source(item, data.Snapshot);
         _hash = source?.Hash;
         _isStash = item.Kind == GraphItemKind.Stash;
+        _isMerge = item.Kind == GraphItemKind.Commit && data.Snapshot.CommitIndex.TryGetValue(item.Id, out int at)
+            && at < data.Snapshot.Commits.Count && data.Snapshot.Commits[at].Parents.Count > 1;
         SetFilesCardShown(source is not null);
         if (source is not { } read)
         {

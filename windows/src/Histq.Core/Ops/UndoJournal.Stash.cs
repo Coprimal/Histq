@@ -588,7 +588,8 @@ public sealed partial class UndoJournal
     /// <summary>
     /// The paths the stash <paramref name="hash"/> touched (top-level relative): its working tree and
     /// (<paramref name="index"/>) index against its base, and its untracked files. A partial stash holds the whole
-    /// index, so this can include staged files it left as they were.
+    /// index, so this can include staged files it left as they were. A path that is not UTF-8 throws
+    /// <see cref="GitOperationErrorKind.UnreadablePath"/> (the journal then records nothing).
     /// </summary>
     internal static async Task<List<string>> StashTouchedAsync(string hash, bool index, GitOperations ops)
     {
@@ -598,22 +599,24 @@ public sealed partial class UndoJournal
             throw GitError.Other(0, "not a stash commit");
         }
 
-        var lists = new List<string>
+        // Decoded strictly (RepoPath.ListedPaths): the stash apply guard checks these paths for links.
+        var lists = new List<List<string>>
         {
-            (await ops.ExecAsync([.. TreeDiff, $"{hash}^1", hash]).ConfigureAwait(false)).Text,
+            RepoPath.ListedPaths((await ops.ExecAsync([.. TreeDiff, $"{hash}^1", hash]).ConfigureAwait(false)).Stdout),
         };
         if (index)
         {
-            lists.Add((await ops.ExecAsync([.. TreeDiff, $"{hash}^1", $"{hash}^2"]).ConfigureAwait(false)).Text);
+            lists.Add(RepoPath.ListedPaths(
+                (await ops.ExecAsync([.. TreeDiff, $"{hash}^1", $"{hash}^2"]).ConfigureAwait(false)).Stdout));
         }
 
         if (await HasUntrackedAsync(hash, ops).ConfigureAwait(false))
         {
-            lists.Add((await ops.ExecAsync([.. UntrackedTree, $"{hash}^3"]).ConfigureAwait(false)).Text);
+            lists.Add(RepoPath.ListedPaths(
+                (await ops.ExecAsync([.. UntrackedTree, $"{hash}^3"]).ConfigureAwait(false)).Stdout));
         }
 
-        return lists.SelectMany(list => list.Split('\0', StringSplitOptions.RemoveEmptyEntries))
-            .Distinct(StringComparer.Ordinal).ToList();
+        return lists.SelectMany(list => list).Distinct(StringComparer.Ordinal).ToList();
     }
 
     /// <summary>Whether the stash <paramref name="hash"/> (a full object id) holds untracked files (<c>^3</c>).</summary>
@@ -626,13 +629,16 @@ public sealed partial class UndoJournal
     internal static async Task<List<string>> ChangedPathsAsync(GitOperations ops) =>
         (await StatusRecordsAsync(ops).ConfigureAwait(false)).Keys.Where(path => !path.EndsWith('/')).ToList();
 
-    /// <summary>Every <c>status</c> record by its path (top-level relative; a nested repository as <c>dir/</c>).</summary>
+    /// <summary>Every <c>status</c> record by its path (top-level relative; a nested repository as <c>dir/</c>). A
+    /// record that is not UTF-8 throws <see cref="GitOperationErrorKind.UnreadablePath"/>.</summary>
     internal static async Task<Dictionary<string, string>> StatusRecordsAsync(GitOperations ops)
     {
         var output = (await ops.ExecAsync(["status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames"])
-            .ConfigureAwait(false)).Text;
+            .ConfigureAwait(false)).Stdout;
         var records = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var record in output.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        // Decoded strictly (RepoPath.ListedPaths; the fields before the path are ASCII): the paths go to the link
+        // guards of PathStatesAsync.
+        foreach (var record in RepoPath.ListedPaths(output))
         {
             // `1 XY sub mH mI mW hH hI <path>`, `u XY sub m1 m2 m3 mW h1 h2 h3 <path>`, `? <path>`.
             int? fields = record[0] switch

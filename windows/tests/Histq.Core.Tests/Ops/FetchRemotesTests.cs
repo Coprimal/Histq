@@ -2,12 +2,13 @@
 // remote, each through the token gate on its own: a remote on an account's host gets that host's token, a remote on
 // another host runs with the user's own helpers and no token, and one remote that fails does not stop the others. A
 // remote named like a remote group (which `git fetch <remote>` would fetch instead) gets no token, and auto-fetch
-// leaves it out; a group named like no remote changes nothing. Runs in TokenSandbox (fake https transport, no network,
-// no credential store), so not with Git for Windows (TokenSandbox.FakeTransportSkip). A token is never put in a
-// failure message: checks compare first, then report a bool. Ported from FetchRemotesTests.swift at 24127bc; the case
-// pruneMergedBranch comes with pruneRemoteBranchIfDeleted (M6), and remoteTags pushes and deletes its tags with git
-// itself until pushTag and deleteRemoteTag come (M6). The local-remote cases (prune, fetch tag, remote tags) use a
-// plain Sandbox with no credentials, so they run on Windows too; they are not ported from the Mac.
+// leaves it out; a group named like no remote changes nothing. After a merged pull request, a branch the host deleted
+// loses its remote-tracking ref alone (pruneRemoteBranchIfDeleted). Runs in TokenSandbox (fake https transport, no
+// network, no credential store), so not with Git for Windows (TokenSandbox.FakeTransportSkip). A token is never put in
+// a failure message: checks compare first, then report a bool. Ported from FetchRemotesTests.swift at 24127bc
+// (remoteTags at 888c259, with pushTag and deleteRemoteTag; pruneMergedBranch at 888c259). The local-remote cases
+// (prune, fetch tag, remote tags) use a plain Sandbox with no credentials, so they run on Windows too; they are not
+// ported from the Mac.
 namespace Histq.Core.Tests;
 
 public sealed class FetchRemotesTests
@@ -270,9 +271,37 @@ public sealed class FetchRemotesTests
         Assert.False(await box.HasRefAsync("refs/remotes/older/main", repo));
     }
 
+    // After a merge: a branch the host deleted loses its remote-tracking ref alone (with the token); one still there is
+    // kept; an option-like remote is refused.
+    [Fact]
+    public async Task PruneMergedBranch()
+    {
+        using var box = await BoxAsync();
+        var (repo, source) = await MakeRepoAsync(box);
+        foreach (var branch in new[] { "feature", "kept", "stale" })
+        {
+            await box.Sandbox.GitAsync(["branch", branch], source);
+        }
+
+        var ops = box.Operations(false, repo);
+        await ops.FetchAsync("origin", ct: Token);
+        await box.Sandbox.GitAsync(["branch", "-D", "feature", "stale"], source);
+
+        Assert.True(await ops.PruneRemoteBranchIfDeletedAsync("origin", "feature", Token));
+        Assert.False(await box.HasRefAsync("refs/remotes/origin/feature", repo));
+        // Only that branch: another one gone from the remote stays until a prune.
+        Assert.True(await box.HasRefAsync("refs/remotes/origin/stale", repo));
+        Assert.True(box.TransportGot(GitInvocationTests.FakeToken, Host), "ls-remote got no token");
+
+        Assert.False(await ops.PruneRemoteBranchIfDeletedAsync("origin", "kept", Token));
+        Assert.True(await box.HasRefAsync("refs/remotes/origin/kept", repo));
+        // Already gone locally: nothing to delete.
+        Assert.False(await ops.PruneRemoteBranchIfDeletedAsync("origin", "feature", Token));
+        await Assert.ThrowsAsync<GitOperationError>(() => ops.PruneRemoteBranchIfDeletedAsync("-x", "kept", Token));
+    }
+
     // Remote tags: a pushed tag is listed whole (light/x too) at its commit (an annotated one peeled), with the token;
-    // a deleted one is gone. (The Mac case pushes and deletes with pushTag and deleteRemoteTag, which come in M6: git
-    // does it here, straight into the source folder.)
+    // a deleted one is gone.
     [Fact]
     public async Task RemoteTags()
     {
@@ -285,11 +314,12 @@ public sealed class FetchRemotesTests
         Assert.Empty((await ops.RemoteTagsAsync("origin", ct: Token))!);
         Assert.True(box.TransportGot(GitInvocationTests.FakeToken, Host), "ls-remote got no token");
 
-        await box.Sandbox.GitAsync(["push", "-q", source, "refs/tags/v1", "refs/tags/light/x"], repo);
+        await ops.PushTagAsync("v1", "origin", Token);
+        await ops.PushTagAsync("light/x", "origin", Token);
         var listed = await ops.RemoteTagsAsync("origin", ct: Token);
         Assert.Equal(["light/x " + head, "v1 " + head], Entries(listed));
 
-        await box.Sandbox.GitAsync(["push", "-q", source, ":refs/tags/v1"], repo);
+        await ops.DeleteRemoteTagAsync("v1", "origin", Token);
         Assert.Equal(["light/x " + head], Entries(await ops.RemoteTagsAsync("origin", ct: Token)));
         Assert.Equal("light/x", await box.Sandbox.GitAsync(["tag", "--list"], source));
         var error = await Assert.ThrowsAsync<GitOperationError>(() => ops.RemoteTagsAsync("-x", ct: Token));

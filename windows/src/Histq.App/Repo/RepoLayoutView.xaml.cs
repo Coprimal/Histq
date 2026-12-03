@@ -48,6 +48,8 @@ namespace Histq.App.Repo;
 /// cards, writes and commit box; a write's failure is the session's toast, a status change after it reopens or closes
 /// an open WIP file's diff); another worktree's row is
 /// <see cref="WorktreeChangesPanel"/> (its read-only changes); several rows are <see cref="MultipleSelectionPanel"/>; a
+/// sidebar submodule row is <see cref="SubmodulePanel"/> (the graph's selection cleared; a submodule gone from a new list
+/// gives way to the default row); a
 /// Compare (a menu item, the multiple selection's Compare button, the compare's swap) is
 /// <see cref="CompareDetailPanel"/> until the next selection. Each is swapped in in the click's frame with its
 /// placeholder; the other panels' reads are cancelled. The panels other than the commit detail are made the first time
@@ -88,6 +90,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     private CompareDetailPanel? _compareDetail;
     private MultipleSelectionPanel? _multipleDetail;
     private WorktreeChangesPanel? _worktreeDetail;
+    private SubmodulePanel? _submoduleDetail;
     private WipPanel? _wipDetail;
 
     /// <summary>The operation banner over panel 2 (row 0 of column 2): above the graph, a diff or a tool alike.</summary>
@@ -144,7 +147,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     /// <summary>A fetch's unknown host key, until its failure's toast takes it (<see cref="OnWriteFailed"/>). UI
     /// thread.</summary>
-    private (Func<CancellationToken, Task<HostKeyTrust.Host?>> Host, Func<Task> Retry)? _untrustedHost;
+    private (Func<CancellationToken, Task<HostKeyTrust.Host?>> Host, Func<Task> Retry, string Key)? _untrustedHost;
 
     /// <summary>Whether the layout was shown when its visibility last changed.</summary>
     private bool _isShown = true;
@@ -234,7 +237,12 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _session.HostKeyUntrusted += OnHostKeyUntrusted;
         _session.OperationSucceeded += OnOperationSucceeded;
         _session.LeaveKept += OnLeaveKept;
+        _session.SubmodulesChanged += OnSubmodulesChanged;
         _session.AskLeave = AskLeaveAsync;
+        _session.AskSync = AskSyncAsync;
+        _session.AskPushNewBranch = request => !_closed && XamlRoot is { } root
+            ? OperationDialogs.PushNewBranchAsync(root, request.Branch, request.Remotes, request.DefaultRemote)
+            : Task.FromResult<PushNewBranchAnswer?>(null);
         // Before Attach: it shows the operation handed out with the first data.
         _banner = new OperationBanner(_session, FocusPanel2);
         Grid.SetColumn(_banner, 2);
@@ -311,6 +319,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _closed = true;
         _window.Manager.ProfileLibrary.Changed -= OnProfilesChanged;
         _session.Dispose();
+        // Its toasts (a Trust Host card's retry included) go with it.
+        _window.DismissToasts(this);
         _spinnerTimer.Stop();
         _window.Manager.PanelWidthsChanged -= OnPanelWidthsChanged;
         _search.Release();
@@ -318,6 +328,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _compareDetail?.Release();
         _multipleDetail?.Release();
         _worktreeDetail?.Release();
+        _submoduleDetail?.Release();
         _wipDetail?.Release();
         _diff?.Release();
         ReleaseToolView();
@@ -476,6 +487,21 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// <summary>The leave prompt in this tab's window; Cancel once the tab is closed or out of a window.</summary>
     private Task<LeaveAnswer> AskLeaveAsync(string fileName) =>
         !_closed && XamlRoot is { } root ? LeaveDialog.AskAsync(root, fileName) : Task.FromResult(LeaveAnswer.Cancel);
+
+    /// <summary>A sync flow's confirmation (Stash &amp; Pull, Force Push, Checkout &amp; Pull) in this tab's window;
+    /// null (not shown) once the tab is closed or out of a window, or while another dialog is up. "Always do this"
+    /// ticked with the prompt's button queues <see cref="PrefKey.AutoStash"/> "always" on the manager's write worker
+    /// (ModalHost's accept, remember "always", at 888c259).</summary>
+    private async Task<ConfirmChoice?> AskSyncAsync(SyncPrompt prompt)
+    {
+        if (_closed || XamlRoot is not { } root)
+            return null;
+        (ConfirmChoice? choice, bool always) = await ConfirmDialog.ChooseAsync(root, prompt.Title, prompt.Message,
+            prompt.Button, prompt.Secondary, prompt.Cancel, prompt.IsDestructive, prompt.AsksAlways);
+        if (always && choice == ConfirmChoice.Primary && prompt.AsksAlways)
+            _ = _window.Manager.SetPreference(PrefKey.AutoStash, "always");
+        return choice;
+    }
 
     /// <summary>The keyboard focus is on <paramref name="element"/> or inside it (walked up the visual tree, never
     /// through FrameworkElement.Parent).</summary>
@@ -781,6 +807,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             return;
         CloseDiff();
         _session.CloseTool();
+        _sidebar.ClearSubmoduleSelection();
         CompareDetailPanel panel = CompareDetail();
         panel.Show(compare);
         ShowDetail(panel);
@@ -801,6 +828,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             multiple.Cancel();
         if (_worktreeDetail is { } worktree && SetShown(worktree, ReferenceEquals(shown, worktree)) is false)
             worktree.Cancel();
+        if (_submoduleDetail is { } submodule && SetShown(submodule, ReferenceEquals(shown, submodule)) is false)
+            submodule.Cancel();
         if (_wipDetail is { } wip && SetShown(wip, ReferenceEquals(shown, wip)) is false)
             wip.Cancel();
     }
@@ -855,6 +884,15 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         return _worktreeDetail = panel;
     }
 
+    private SubmodulePanel SubmoduleDetail()
+    {
+        if (_submoduleDetail is { } made)
+            return made;
+        var panel = new SubmodulePanel(this) { Visibility = Visibility.Collapsed };
+        DetailPanel.Children.Add(panel);
+        return _submoduleDetail = panel;
+    }
+
     private WipPanel WipDetail()
     {
         if (_wipDetail is { } made)
@@ -868,30 +906,41 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         return _wipDetail = panel;
     }
 
-    /// <summary>A write failed (the session's message, capped and sanitized): one toast in this window; a fetch's
-    /// unknown host key (<see cref="OnHostKeyUntrusted"/>, raised just before) gets its Trust Host… action.</summary>
-    private void OnWriteFailed(string title, string detail)
+    /// <summary>A write failed or warned (<see cref="WriteProblem"/>: its kind, title, hint and git's whole message): one
+    /// toast of that kind in this window, this layout's (closed with the tab, <see cref="Close"/>); a fetch's unknown
+    /// host key (<see cref="OnHostKeyUntrusted"/>, raised just before) gets its Trust Host… action, keyed by its
+    /// host.</summary>
+    private void OnWriteFailed(WriteProblem problem)
     {
-        (Func<CancellationToken, Task<HostKeyTrust.Host?>> Host, Func<Task> Retry)? untrusted = _untrustedHost;
+        (Func<CancellationToken, Task<HostKeyTrust.Host?>> Host, Func<Task> Retry, string Key)? untrusted =
+            _untrustedHost;
         _untrustedHost = null;
         if (_closed)
             return;
         if (untrusted is { } offer)
-            _window.ShowHostKeyToast(title, detail, offer.Host, _session.ScanHostKeyAsync, offer.Retry);
+        {
+            _window.ShowHostKeyToast(problem.Title, problem.Detail, problem.Message, offer.Host,
+                _session.ScanHostKeyAsync, offer.Retry, this, offer.Key);
+        }
         else
-            _window.ShowToast(title, detail);
+        {
+            _window.ShowToast(problem.Kind, problem.Title, problem.Detail, problem.Message, owner: this);
+        }
     }
 
     /// <summary>The session's <see cref="RepoTabSession.HostKeyUntrusted"/>: kept for the failure it comes with (the
     /// next <see cref="OnWriteFailed"/>, in the same call). UI thread.</summary>
-    private void OnHostKeyUntrusted(Func<CancellationToken, Task<HostKeyTrust.Host?>> host, Func<Task> retry) =>
-        _untrustedHost = _closed ? null : (host, retry);
+    private void OnHostKeyUntrusted(
+        Func<CancellationToken, Task<HostKeyTrust.Host?>> host, Func<Task> retry, string key) =>
+        _untrustedHost = _closed ? null : (host, retry, key);
 
-    /// <summary>An operation went through (Undo, Redo, Edit Message): its success toast in this window.</summary>
-    private void OnOperationSucceeded(string title)
+    /// <summary>An operation went through (Undo, Redo, Edit Message, a push or a pull with what it changed as
+    /// <paramref name="detail"/>): its success toast in this window, this layout's (the window's Notifications level may
+    /// hide it).</summary>
+    private void OnOperationSucceeded(string title, string? detail)
     {
         if (!_closed)
-            _window.ShowSuccess(title);
+            _window.ShowToast(ToastKind.Success, title, detail, null, owner: this);
     }
 
     /// <summary>
@@ -1031,8 +1080,54 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         CloseDiff();
         _session.CloseTool();
         _pendingReveal = null;
+        if (row.Kind == SidebarRowKind.Submodule)
+        {
+            ShowSubmodule(row.Key);
+            return;
+        }
+
         if (!Reveal(row.Targets) && _graph.Data?.Snapshot.IsComplete != true)
             _pendingReveal = row.Targets;
+    }
+
+    /// <summary>A submodule row's click (RepoSession.selectSubmodule at 888c259): no graph row stays selected, and its
+    /// panel shows its skeletons in this frame, its detail once read off the UI thread. UI thread.</summary>
+    private void ShowSubmodule(string path)
+    {
+        // Selected by the app, not the user: the graph's deselection keeps the tool closed above, and shows nothing.
+        _defaultSelected = true;
+        _graph.Canvas.SelectByUser(-1);
+        SubmodulePanel panel = SubmoduleDetail();
+        panel.Show(path, _dates);
+        ShowDetail(panel);
+    }
+
+    /// <summary>The submodules were read again: a shown submodule still listed is read again in place; one gone (removed)
+    /// gives way to the default row (the WIP row with changes, else HEAD), as a vanished selection does. UI
+    /// thread.</summary>
+    private void OnSubmodulesChanged()
+    {
+        if (_closed || _submoduleDetail is not { Visibility: Visibility.Visible, ShownPath: { } path } panel)
+            return;
+        if (_session.Submodules is not { } list)
+        {
+            panel.Refresh();
+            return;
+        }
+
+        if (list.Any(each => string.Equals(each.Path, path, StringComparison.Ordinal)))
+        {
+            panel.Refresh();
+            return;
+        }
+
+        ShowDetail(null);
+        _sidebar.ClearSubmoduleSelection();
+        if (_graph.Data is { } data && _graph.SelectedItem is null)
+        {
+            _defaultSelected = false;
+            SelectDefault(data);
+        }
     }
 
     /// <summary>The first of <paramref name="targets"/> that has a row in the graph now; null for none.</summary>
@@ -1178,6 +1273,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     Refs? IRepoMenuHost.Refs => _refs;
 
+    IReadOnlyList<WorktreeInfo> IRepoMenuHost.Worktrees => _graph.Data?.Worktrees ?? [];
+
     RepoViewState IRepoMenuHost.View => _view;
 
     bool IRepoMenuHost.ViewKnown => _viewKnown;
@@ -1266,7 +1363,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         catch (Exception)
         {
             // Expected (another app holds the clipboard): a toast, not a crash.log entry.
-            _window.ShowToast("Copy " + what, "The clipboard is in use by another app. Try again.");
+            _window.ShowToast(ToastKind.Warning, "Copy " + what, "The clipboard is in use by another app. Try again.", null);
         }
     }
 

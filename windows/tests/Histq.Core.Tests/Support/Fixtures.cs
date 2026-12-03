@@ -77,7 +77,8 @@ internal static class Fixtures
 
     /// <summary>
     /// No global or system config, HOME in <paramref name="home"/>, no prompts, signing off (as command-scope config,
-    /// so GitInvocation appends after it). On Windows the system variables a process needs to start (SystemRoot,
+    /// so GitInvocation appends after it), and no identity guessed from the host (<c>user.useConfigOnly</c>), so a repo
+    /// without its own identity fails on every OS, as on the Windows runners. On Windows the system variables a process needs to start (SystemRoot,
     /// ComSpec, TEMP, TMP) and PATH (git and Git Bash's tools) are kept; elsewhere PATH is the fixed system one.
     /// </summary>
     public static Dictionary<string, string> HermeticEnvironment(string home)
@@ -90,11 +91,13 @@ internal static class Fixtures
             ["GIT_CONFIG_NOSYSTEM"] = "1",
             ["GIT_TERMINAL_PROMPT"] = "0",
             ["LC_ALL"] = "C",
-            ["GIT_CONFIG_COUNT"] = "2",
+            ["GIT_CONFIG_COUNT"] = "3",
             ["GIT_CONFIG_KEY_0"] = "commit.gpgSign",
             ["GIT_CONFIG_VALUE_0"] = "false",
             ["GIT_CONFIG_KEY_1"] = "tag.gpgSign",
             ["GIT_CONFIG_VALUE_1"] = "false",
+            ["GIT_CONFIG_KEY_2"] = "user.useConfigOnly",
+            ["GIT_CONFIG_VALUE_2"] = "true",
         };
         if (!OperatingSystem.IsWindows())
         {
@@ -136,6 +139,49 @@ internal static class Fixtures
         process.WaitForExit();
         Assert.Equal(0, process.ExitCode);
     }
+
+    // Submodule fixtures. Git refuses a local or file:// submodule unless `protocol.file.allow` is `always`; the app never
+    // sets it, so only the tests' own git calls (and the operations they build with FileProtocolEnvironment) do.
+
+    /// <summary>The arguments of a test's own <c>git submodule add</c> of the local repo <paramref name="source"/> at
+    /// <paramref name="path"/> (named <paramref name="name"/>, else after the path), with
+    /// <c>-c protocol.file.allow=always</c>.</summary>
+    public static string[] SubmoduleAddArgs(string source, string path, string? name = null) =>
+        ["-c", "protocol.file.allow=always", "submodule", "add", "-q", .. name is null ? [] : new[] { "--name", name },
+         "--", ShellPath(source), path];
+
+    /// <summary>The write environment over <paramref name="base"/> plus <c>protocol.file.allow=always</c>: test only, for
+    /// operations on fixtures whose submodules are local folders (the Mac's <c>fileEnvironment</c>).</summary>
+    public static Dictionary<string, string> FileProtocolEnvironment(IReadOnlyDictionary<string, string> @base)
+    {
+        var env = GitInvocation.Environment(null, @base, GitInvocation.Access.Write);
+        var index = int.Parse(
+            env.GetValueOrDefault("GIT_CONFIG_COUNT", "0"), System.Globalization.CultureInfo.InvariantCulture);
+        env[$"GIT_CONFIG_KEY_{index}"] = "protocol.file.allow";
+        env[$"GIT_CONFIG_VALUE_{index}"] = "always";
+        env["GIT_CONFIG_COUNT"] = (index + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return env;
+    }
+
+    /// <summary>Moves the folder <paramref name="folder"/> to <paramref name="target"/> and puts a folder link to it in
+    /// its place (<see cref="MakeFolderLink"/>: a junction on Windows).</summary>
+    public static void ReplaceWithFolderLink(string folder, string target)
+    {
+        Directory.Move(folder, target);
+        MakeFolderLink(folder, target);
+    }
+
+    /// <summary>Every entry below <paramref name="folder"/> (not through links) with a file's content, sorted: to check
+    /// that nothing there changed.</summary>
+    public static string[] Snapshot(string folder) =>
+        Directory.EnumerateFileSystemEntries(
+                folder, "*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0 })
+            .Select(entry => Path.GetRelativePath(folder, entry)
+                             + (File.Exists(entry) && !File.GetAttributes(entry).HasFlag(FileAttributes.ReparsePoint)
+                                 ? ": " + Convert.ToHexString(File.ReadAllBytes(entry))
+                                 : ""))
+            .Order(StringComparer.Ordinal)
+            .ToArray();
 
     /// <summary>Writes a <c>#!/bin/sh</c> script, executable off Windows.</summary>
     public static void WriteScript(string body, string path)

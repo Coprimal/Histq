@@ -34,6 +34,43 @@ public sealed class DisplayTextTests
     public void RedactsUrlCredentials(string text, string expected) =>
         Assert.Equal(expected, DisplayText.RedactUrlCredentials(text));
 
+    // Security (regression): an 8 KiB stderr tail cut mid-userinfo (its URL's scheme fell off the front) and a
+    // password holding a raw "/" both leak nothing.
+    [Fact]
+    public void RedactsATailCutMidUserinfoAndASlashInAPassword()
+    {
+        string tail = CutTail("ser:s3cr/et@host/path fatal: unable to access\n");
+        string shown = DisplayText.RedactUrlCredentials(tail, cut: true);
+        Assert.DoesNotContain("s3cr/et", shown, StringComparison.Ordinal);
+        Assert.DoesNotContain("pa/ss", shown, StringComparison.Ordinal);
+        Assert.Contains("fatal: unable to access 'https://host/'", shown, StringComparison.Ordinal);
+    }
+
+    // Security: git's error keeps the cut tail redacted, while its kind still comes from the whole raw tail.
+    [Fact]
+    public void GitErrorClassifiesTheRawTailAndKeepsItRedacted()
+    {
+        byte[] tail = System.Text.Encoding.UTF8.GetBytes(CutTail("ser:s3cr/et@host/': Authentication failed\n"));
+        var error = new ChildProcess.Outcome(128, [], [], tail, TimedOut: false).Error([0]);
+        Assert.NotNull(error);
+        Assert.Equal(GitErrorKind.Auth, error.Kind);
+        Assert.DoesNotContain("s3cr/et", error.StderrTail, StringComparison.Ordinal);
+        Assert.DoesNotContain("pa/ss", error.StderrTail, StringComparison.Ordinal);
+    }
+
+    /// <summary>A stderr tail of exactly <see cref="ChildProcess.TailBytes"/> ASCII bytes: <paramref name="head"/>,
+    /// filler lines, then a full line with a URL whose password holds a raw "/".</summary>
+    private static string CutTail(string head)
+    {
+        const string last = "fatal: unable to access 'https://user:pa/ss@host/'\n";
+        var text = new System.Text.StringBuilder(head);
+        while (text.Length + last.Length < ChildProcess.TailBytes)
+            text.Append(text.Length % 64 == 63 ? '\n' : 'x');
+        text.Append(last);
+        Assert.Equal(ChildProcess.TailBytes, text.Length);
+        return text.ToString();
+    }
+
     [Fact]
     public void ReturnsACleanShortTextAsIs()
     {

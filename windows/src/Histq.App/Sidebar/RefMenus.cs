@@ -7,11 +7,19 @@
 // than the checked-out one (GraphMenus.swift 527-562 at 52c12c9, its ref part). A branch other than the checked-out one
 // also gets Merge <it> into <current> (Fast-forward if possible, Fast-forward only, Always create a merge commit),
 // Rebase <current> onto <it>, and on a local branch Merge <current> into <it> and Fast-forward <it> to <current>
-// (RepoMenus.integrate, GraphMenus.swift 706-750 at 52c12c9). The other operation items (pull, push, remote deletes,
-// pull requests) come with their milestones. A remote branch's menu also fetches its remote (the remote's own menu's
-// "Fetch <remote>", GraphMenus.swift 973-976 at 24127bc); the Tags card's menu (tagsView 950-960) filters it and checks
-// the remotes' tags, and a remote-only tag's (remoteOnlyTag 916-928) fetches it from each remote or copies its name
-// (deleting it on a remote comes with M6). The checkout flow every checkout goes through (CheckoutFlow:
+// (RepoMenus.integrate, GraphMenus.swift 706-750 at 52c12c9; run inside another worktree that has <it> checked out,
+// GraphMenus.swift 712-742, 782-792 and 1190-1196 at 888c259). A local branch's "Pull <name>" (each pull mode) and "Push
+// <name>" (RepoMenus.local and pull, GraphMenus.swift 590-603 and 663-677 at 888c259; a branch without an upstream
+// pushes through the first-push form), "Set Upstream" ▸ each remote branch (its upstream checked), "Add Worktree for
+// <name>…" (610-612 at 888c259: the Add Worktree form started from it), the delete of its
+// upstream on the remote and, when both are at the same commit, "Delete <name> and <remote>/<name>…" (one operation),
+// and a remote branch's "Delete <remote>/<name> from <remote>…" (GraphMenus.swift 605-610, 638-651, 699-701 and 882-891
+// at 888c259; each delete confirmed and destructive); a graph badge groups a local branch's deletes in one "Delete"
+// submenu (group, 757-767). Pull requests come with their milestone. A remote branch's menu also fetches its remote (the
+// remote's own menu's "Fetch <remote>", GraphMenus.swift 973-976 at 24127bc); the Tags card's menu (tagsView 950-960)
+// filters it and checks the remotes' tags, and a remote-only tag's (remoteOnlyTag 916-928) fetches it from each remote
+// or copies its name. A tag's "Push <tag> to <remote>" and "Delete <tag> from <remote>…" follow the remotes' tags (tag
+// 892-917, remoteOnlyTag 919-931 and deleteRemoteTag 932-939 at 888c259; 6fd6694). The checkout flow every checkout goes through (CheckoutFlow:
 // RepoMenus.checkout, checkout(_:catchingUpTo:_:), checkoutAskingIfDirty and confirmDetached, GraphMenus.swift
 // 1351-1427 and 1465-1478 at 52c12c9) is here too.
 using Histq.App.Graph;
@@ -40,6 +48,9 @@ internal interface IRepoMenuHost
 
     /// <summary>The refs last read; null before.</summary>
     Refs? Refs { get; }
+
+    /// <summary>The repo's worktrees last read (this tab's own too); empty before.</summary>
+    IReadOnlyList<WorktreeInfo> Worktrees { get; }
 
     /// <summary>The graph's saved view (hidden, soloed, pinned, hide stale).</summary>
     RepoViewState View { get; }
@@ -93,12 +104,20 @@ internal static class RefMenus
 {
     /// <summary>
     /// A branch's or tag's menu items (<paramref name="kind"/> Local, Remote or Tag; <paramref name="name"/> its short
-    /// name, raw): a local branch's "Checkout &lt;name&gt;" (off for the checked-out one), "Rename &lt;name&gt;…" and
-    /// "Delete &lt;name&gt;…" (off for the checked-out one); a remote branch's "Checkout &lt;local name&gt;" and
-    /// "Fetch &lt;remote&gt;"; a tag's "Delete &lt;name&gt;…"; then its visibility, then Copy › Branch Name or Tag Name.
+    /// name, raw): a local branch's "Checkout &lt;name&gt;" (off for the checked-out one), "Pull &lt;name&gt;" and
+    /// "Push &lt;name&gt;" (<see cref="Sync"/>), "Set Upstream" ▸ (<see cref="SetUpstream"/>), "Rename &lt;name&gt;…",
+    /// "Delete &lt;name&gt;…" (off for the checked-out one), with an upstream the refs read "Delete &lt;remote&gt;/&lt;name&gt;
+    /// from &lt;remote&gt;…" and, when both are at the same commit, "Delete &lt;name&gt; and &lt;remote&gt;/&lt;name&gt;…"
+    /// (off for the checked-out one; with <paramref name="grouped"/>, a graph badge, the deletes go in one "Delete"
+    /// submenu when there are several); a remote branch's "Checkout &lt;local name&gt;", "Fetch &lt;remote&gt;" and
+    /// "Delete &lt;remote&gt;/&lt;name&gt; from &lt;remote&gt;…"; a tag's "Push &lt;name&gt; to &lt;remote&gt;" (a
+    /// "Push &lt;name&gt; to" submenu with several remotes) where the remote is not known to have it, "Delete
+    /// &lt;name&gt;…" and "Delete &lt;name&gt; from &lt;remote&gt;…" where the remote is not known to lack it
+    /// (<see cref="PushTag"/>, <see cref="DeleteRemoteTags"/>; never grouped, as on the Mac); then its visibility, then
+    /// Copy › Branch Name or Tag Name.
     /// </summary>
     public static List<MenuFlyoutItemBase> Ref(
-        SidebarRowKind kind, string name, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+        SidebarRowKind kind, string name, IRepoMenuHost host, TabContextMenu.MenuActions actions, bool grouped = false)
     {
         var items = new List<MenuFlyoutItemBase>();
         string shown = DisplayText.Sanitize(name);
@@ -108,8 +127,21 @@ internal static class RefMenus
         {
             case SidebarRowKind.Local:
                 bool isCurrent = string.Equals(current, name, StringComparison.Ordinal);
+                LocalBranch? branch = host.Refs?.LocalBranches
+                    .FirstOrDefault(local => string.Equals(local.Name, name, StringComparison.Ordinal));
+                // Its upstream as a remote branch the refs read: none when it has no upstream or the ref is gone.
+                RemoteBranch? upstream = branch?.Upstream is { } upstreamName
+                    ? host.Refs?.RemoteBranches.FirstOrDefault(
+                        remote => string.Equals(remote.Name, upstreamName, StringComparison.Ordinal))
+                    : null;
                 items.Add(actions.Item($"Checkout {shown}", () => CheckoutFlow.Start(host, "refs/heads/" + name),
                     enabled: !isCurrent));
+                items.Add(new MenuFlyoutSeparator());
+                items.AddRange(Sync(name, isCurrent, upstream, host, actions));
+                items.Add(SetUpstream(name, branch?.Upstream, host, actions));
+                // GraphMenus.swift 610-612 at 888c259.
+                items.Add(actions.Item($"Add Worktree for {shown}…", () => _ = SidebarView.AddWorktreeAsync(
+                    host, new GitOperations.WorktreeSource.Branch(name), name)));
                 items.Add(new MenuFlyoutSeparator());
                 if (current is not null && !isCurrent)
                 {
@@ -118,7 +150,22 @@ internal static class RefMenus
                 }
 
                 items.Add(actions.Item($"Rename {shown}…", () => _ = RenameAsync(host, name)));
-                items.Add(actions.Item($"Delete {shown}…", () => _ = DeleteBranchAsync(host, name), enabled: !isCurrent));
+                var deletes = new List<MenuFlyoutItemBase>
+                {
+                    actions.Item($"Delete {shown}…", () => _ = DeleteBranchAsync(host, name), enabled: !isCurrent),
+                };
+                if (upstream is not null)
+                {
+                    deletes.Add(DeleteRemote(upstream, host, actions));
+                    // Both at the same commit: one click deletes them together.
+                    if (string.Equals(upstream.Commit, branch?.Commit, StringComparison.Ordinal))
+                    {
+                        deletes.Add(actions.Item($"Delete {shown} and {DisplayText.Sanitize(upstream.Name)}…",
+                            () => _ = DeleteBothAsync(host, name, upstream), enabled: !isCurrent));
+                    }
+                }
+
+                items.AddRange(grouped ? Group("Delete", deletes) : deletes);
                 items.AddRange(Visibility("refs/heads/" + name, !isCurrent, true, host, actions));
                 items.Add(Copy(host, actions, ("Branch Name", name)));
                 break;
@@ -136,19 +183,179 @@ internal static class RefMenus
                     items.Add(new MenuFlyoutSeparator());
                     items.Add(actions.Item($"Fetch {DisplayText.Sanitize(fetched)}",
                         () => _ = host.Session.FetchRemoteAsync(fetched)));
+                    items.Add(new MenuFlyoutSeparator());
+                    items.Add(DeleteRemote(remote, host, actions));
                 }
 
                 items.AddRange(Visibility("refs/remotes/" + name, true, true, host, actions));
                 items.Add(Copy(host, actions, ("Branch Name", name)));
                 break;
             case SidebarRowKind.Tag:
+                items.AddRange(PushTag(name, host, actions));
                 items.Add(actions.Item($"Delete {shown}…", () => _ = DeleteTagAsync(host, name)));
+                items.AddRange(DeleteRemoteTags(name, host, actions));
                 items.AddRange(Visibility("refs/tags/" + name, true, false, host, actions));
                 items.Add(Copy(host, actions, ("Tag Name", name)));
                 break;
         }
 
         return items;
+    }
+
+    /// <summary>
+    /// A tag's push to the remotes not known to have it (tag, GraphMenus.swift 892-906 at 888c259, 6fd6694): the repo's
+    /// remotes (<see cref="RepoTabSession.Remotes"/>) whose listing in <see cref="RepoTabSession.RemoteTags"/> lacks the
+    /// tag, or that have none (never listed, failed, pushing elsewhere than they fetch: unknown). One remote: "Push
+    /// &lt;tag&gt; to &lt;remote&gt;"; several: a "Push &lt;tag&gt; to" submenu of the remotes' names; each runs
+    /// <see cref="RepoTabSession.PushTagAsync"/>; then a separator. Nothing without such a remote.
+    /// </summary>
+    private static List<MenuFlyoutItemBase> PushTag(string name, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        RepoTabSession session = host.Session;
+        string shown = DisplayText.Sanitize(name);
+        List<string> remotes = [.. session.Remotes.Where(remote => KnownToHave(session, remote, name) != true)];
+        if (remotes.Count == 0)
+            return [];
+        if (remotes.Count == 1)
+        {
+            string remote = remotes[0];
+            return
+            [
+                actions.Item($"Push {shown} to {DisplayText.Sanitize(remote)}", () => _ = session.PushTagAsync(remote, name)),
+                new MenuFlyoutSeparator(),
+            ];
+        }
+
+        var submenu = new MenuFlyoutSubItem { Text = $"Push {shown} to" };
+        foreach (string remote in remotes)
+            submenu.Items.Add(actions.Item(DisplayText.Sanitize(remote), () => _ = session.PushTagAsync(remote, name)));
+        return [submenu, new MenuFlyoutSeparator()];
+    }
+
+    /// <summary>A tag's "Delete &lt;tag&gt; from &lt;remote&gt;…" for each of the repo's remotes not known to lack it
+    /// (its listing has the tag, or it has none: unknown; tag, GraphMenus.swift 895-896 and 911 at 888c259).</summary>
+    private static List<MenuFlyoutItemBase> DeleteRemoteTags(
+        string name, IRepoMenuHost host, TabContextMenu.MenuActions actions) =>
+        [.. host.Session.Remotes.Where(remote => KnownToHave(host.Session, remote, name) != false)
+            .Select(remote => DeleteRemoteTag(name, remote, host, actions))];
+
+    /// <summary>Whether <paramref name="remote"/>'s last listing has the tag <paramref name="name"/>; null when its
+    /// tags are unknown (no listing kept).</summary>
+    private static bool? KnownToHave(RepoTabSession session, string remote, string name) =>
+        session.RemoteTags.TryGetValue(remote, out IReadOnlyDictionary<string, string>? tags) ? tags.ContainsKey(name) : null;
+
+    /// <summary>"Delete &lt;tag&gt; from &lt;remote&gt;…" (deleteRemoteTag, GraphMenus.swift 932-939 at 888c259):
+    /// confirmed first (<see cref="DeleteRemoteTagAsync"/>).</summary>
+    private static MenuFlyoutItem DeleteRemoteTag(
+        string name, string remote, IRepoMenuHost host, TabContextMenu.MenuActions actions) =>
+        actions.Item($"Delete {DisplayText.Sanitize(name)} from {DisplayText.Sanitize(remote)}…",
+            () => _ = DeleteRemoteTagAsync(host, name, remote));
+
+    /// <summary>A "Pull &lt;name&gt;" submenu's choices (pull at 888c259): the item's title and the mode.</summary>
+    private static readonly (string Title, GitOperations.PullMode Mode)[] PullChoices =
+    [
+        ("Fast-forward if possible", GitOperations.PullMode.FastForward),
+        ("Fast-forward only", GitOperations.PullMode.FastForwardOnly),
+        ("Rebase", GitOperations.PullMode.Rebase),
+    ];
+
+    /// <summary>
+    /// A local branch's Pull and Push (RepoMenus.local and pull, GraphMenus.swift 590-603 and 663-677 at 888c259):
+    /// "Pull &lt;name&gt;" ▸ Fast-forward if possible, Fast-forward only, Rebase: the checked-out branch
+    /// (<paramref name="isCurrent"/>) pulls as the Sync capsule does (<see cref="RepoTabSession.PullAsync"/>), another
+    /// one without a checkout (<see cref="RepoTabSession.PullBranchAsync"/>). Disabled with its reason when it has no
+    /// upstream, or one whose remote-tracking ref is gone ("&lt;name&gt; has no upstream."), and (Windows-only, as the
+    /// Core refuses it before the fetch) when another worktree has it checked out ("&lt;name&gt; is checked out in
+    /// &lt;folder&gt;. Pull it there."). Then "Push &lt;name&gt;" (<see cref="RepoTabSession.PushAsync"/>: to its
+    /// upstream, else through the first-push form), enabled when it has a push target (a remote).
+    /// </summary>
+    private static List<MenuFlyoutItemBase> Sync(
+        string name, bool isCurrent, RemoteBranch? upstream, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        RepoTabSession session = host.Session;
+        string shown = DisplayText.Sanitize(name);
+        WorktreeInfo? holder = isCurrent
+            ? null
+            : host.Worktrees.FirstOrDefault(info =>
+                !info.IsCurrent && string.Equals(info.Worktree.Branch, "refs/heads/" + name, StringComparison.Ordinal));
+        MenuFlyoutItemBase pull;
+        if (upstream is null)
+        {
+            pull = actions.Item($"Pull {shown}", () => { }, enabled: false, toolTip: $"{shown} has no upstream.");
+        }
+        else if (holder is not null)
+        {
+            pull = actions.Item($"Pull {shown}", () => { }, enabled: false,
+                toolTip: $"{shown} is checked out in {DisplayText.Sanitize(holder.Name)}. Pull it there.");
+        }
+        else
+        {
+            var submenu = new MenuFlyoutSubItem { Text = $"Pull {shown}" };
+            foreach ((string choice, GitOperations.PullMode mode) in PullChoices)
+            {
+                submenu.Items.Add(actions.Item(choice, () => _ = isCurrent
+                    ? session.PullAsync(mode)
+                    : session.PullBranchAsync(name, upstream, mode)));
+            }
+
+            pull = submenu;
+        }
+
+        return
+        [
+            pull,
+            actions.Item($"Push {shown}", () => _ = session.PushAsync(name), enabled: session.PushTargetOf(name) is not null),
+        ];
+    }
+
+    /// <summary>
+    /// A local branch's "Set Upstream" ▸ every remote branch the refs read (GraphMenus.swift 605-610 at 888c259), its
+    /// <paramref name="upstream"/> (raw; null: none) checked; a pick sets it
+    /// (<see cref="RepoTabSession.SetUpstreamAsync"/>, titled "Set the upstream of &lt;name&gt; to &lt;remote
+    /// branch&gt;"). Disabled without a remote branch (Windows: an empty submenu would open on nothing).
+    /// </summary>
+    private static MenuFlyoutSubItem SetUpstream(
+        string name, string? upstream, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        var submenu = new MenuFlyoutSubItem { Text = "Set Upstream" };
+        foreach (RemoteBranch remote in host.Refs?.RemoteBranches ?? [])
+        {
+            // The remote branch's name as the refs read it, never a typed one.
+            string target = remote.Name;
+            submenu.Items.Add(actions.Toggle(DisplayText.Sanitize(target),
+                string.Equals(upstream, target, StringComparison.Ordinal),
+                () => _ = host.Session.SetUpstreamAsync(name, target)));
+        }
+
+        submenu.IsEnabled = submenu.Items.Count > 0;
+        return submenu;
+    }
+
+    /// <summary>"Delete &lt;remote&gt;/&lt;name&gt; from &lt;remote&gt;…" of <paramref name="branch"/> (deleteRemote,
+    /// GraphMenus.swift 882-891 at 888c259): a remote branch's own, and a local branch's for its upstream.</summary>
+    private static MenuFlyoutItem DeleteRemote(
+        RemoteBranch branch, IRepoMenuHost host, TabContextMenu.MenuActions actions) =>
+        actions.Item($"Delete {DisplayText.Sanitize(branch.Name)} from {DisplayText.Sanitize(branch.Remote)}…",
+            () => _ = DeleteRemoteAsync(host, branch));
+
+    /// <summary>
+    /// A graph badge's <paramref name="entries"/> in one <paramref name="title"/> submenu when there are several (group,
+    /// GraphMenus.swift 757-767 at 888c259): each item's title loses its leading "&lt;title&gt; " ("Delete main…" →
+    /// "main…"); one entry stays as it is.
+    /// </summary>
+    private static List<MenuFlyoutItemBase> Group(string title, List<MenuFlyoutItemBase> entries)
+    {
+        if (entries.Count <= 1)
+            return entries;
+        var submenu = new MenuFlyoutSubItem { Text = title };
+        foreach (MenuFlyoutItemBase entry in entries)
+        {
+            if (entry is MenuFlyoutItem item && item.Text.StartsWith(title + " ", StringComparison.Ordinal))
+                item.Text = item.Text[(title.Length + 1)..];
+            submenu.Items.Add(entry);
+        }
+
+        return [submenu];
     }
 
     /// <summary>A "Merge X into Y" submenu's choices (mergeChoices at 52c12c9): the item's title and the mode.</summary>
@@ -166,9 +373,13 @@ internal static class RefMenus
     /// diverged); with <paramref name="twoWay"/> (a local branch) the other direction too, "Merge &lt;current&gt; into
     /// &lt;name&gt;" (<paramref name="name"/> checked out first, through <see cref="CheckoutFlow.StartMergeInto"/>) and
     /// "Fast-forward &lt;name&gt; to &lt;current&gt;" (no checkout, not journaled, refused when they diverged); then
-    /// "Rebase &lt;current&gt; onto &lt;name&gt;" (Stash &amp; Rebase asked as <see cref="RebaseAsync"/> says). Not
-    /// ported: Interactive Rebase … onto … (the rebase editor's milestone) and the Mac's merge inside another worktree
-    /// that has <paramref name="name"/> checked out (git refuses the checkout here; its toast says so).
+    /// "Rebase &lt;current&gt; onto &lt;name&gt;" (Stash &amp; Rebase asked as <see cref="RebaseAsync"/> says). When
+    /// another worktree has <paramref name="name"/> checked out (integrate and otherWorktree, GraphMenus.swift 712-742
+    /// and 782-792 at 888c259), the two <paramref name="twoWay"/> entries run inside that worktree instead, titled "…
+    /// (in worktree &lt;folder&gt;)", the fast-forward as a Fast-forward only merge there (journaled: Undo in that
+    /// worktree's tab; <see cref="WindowManager.MergeInWorktreeAsync"/>), with the tooltip "Runs in worktree
+    /// &lt;folder&gt;", or disabled with the Mac's reason (<see cref="MergeInWorktreeUnavailableReason"/>). Not ported:
+    /// Interactive Rebase … onto … (the rebase editor's milestone).
     /// </summary>
     private static List<MenuFlyoutItemBase> Integrate(
         string name, string refName, string current, bool twoWay, IRepoMenuHost host, TabContextMenu.MenuActions actions)
@@ -181,7 +392,22 @@ internal static class RefMenus
             MergeSubmenu($"Merge {shown} into {into}", actions,
                 mode => _ = host.Session.MergeIntoCurrentAsync(refName, name, current, mode)),
         };
-        if (twoWay)
+        if (twoWay && OtherWorktree(name, host) is { } other)
+        {
+            // GraphMenus.swift 716-737 at 888c259: both run inside the worktree that has `name` checked out.
+            string folder = other.Name;
+            string? reason = MergeInWorktreeUnavailableReason(other);
+            string tip = reason ?? $"Runs in worktree {DisplayText.Sanitize(folder)}";
+            items.Add(MergeSubmenu($"Merge {into} into {shown}", actions,
+                mode => _ = host.Manager.MergeInWorktreeAsync(host.Session, other.Path, name, currentRef, mode,
+                    $"Merge {current} into {name} (in worktree {folder})"),
+                enabled: reason is null, toolTip: tip));
+            items.Add(actions.Item($"Fast-forward {shown} to {into}",
+                () => _ = host.Manager.MergeInWorktreeAsync(host.Session, other.Path, name, currentRef,
+                    GitOperations.MergeMode.FastForwardOnly, $"Fast-forward {name} to {current} (in worktree {folder})"),
+                enabled: reason is null, toolTip: tip));
+        }
+        else if (twoWay)
         {
             items.Add(MergeSubmenu($"Merge {into} into {shown}", actions,
                 mode => CheckoutFlow.StartMergeInto(host, name, currentRef, current, mode)));
@@ -195,15 +421,35 @@ internal static class RefMenus
     }
 
     /// <summary>A "Merge X into Y" submenu (<paramref name="title"/>, sanitized), each of <see cref="MergeChoices"/>
-    /// calling <paramref name="merge"/> with its mode.</summary>
+    /// calling <paramref name="merge"/> with its mode; <paramref name="enabled"/> and <paramref name="toolTip"/>
+    /// (sanitized) go on each choice, as on the Mac.</summary>
     private static MenuFlyoutSubItem MergeSubmenu(
-        string title, TabContextMenu.MenuActions actions, Action<GitOperations.MergeMode> merge)
+        string title, TabContextMenu.MenuActions actions, Action<GitOperations.MergeMode> merge, bool enabled = true,
+        string? toolTip = null)
     {
         var submenu = new MenuFlyoutSubItem { Text = title };
         foreach ((string choice, GitOperations.MergeMode mode) in MergeChoices)
-            submenu.Items.Add(actions.Item(choice, () => merge(mode)));
+            submenu.Items.Add(actions.Item(choice, () => merge(mode), enabled: enabled, toolTip: toolTip));
         return submenu;
     }
+
+    /// <summary>The other worktree that has the local branch <paramref name="name"/> checked out (otherWorktree,
+    /// GraphMenus.swift 789-792 at 888c259); null when none, or the list is not read yet.</summary>
+    private static WorktreeInfo? OtherWorktree(string name, IRepoMenuHost host) =>
+        host.Worktrees.FirstOrDefault(info =>
+            !info.IsCurrent && string.Equals(info.Worktree.Branch, "refs/heads/" + name, StringComparison.Ordinal));
+
+    /// <summary>
+    /// Why a merge cannot run inside the worktree <paramref name="info"/>, in the Mac's words (sanitized); null when it
+    /// can (mergeInWorktreeUnavailableReason, GraphMenus.swift 1190-1196 at 888c259; a lock only blocks prune, move and
+    /// remove, a dirty worktree is left to git). Only its prunable mark, as the list read it: the Mac's folder check
+    /// ("The folder of worktree &lt;name&gt; is missing.") is the write's own re-check, off the UI thread, so the menu
+    /// never probes a path of the repo's own list (git marks a worktree whose folder is gone prunable).
+    /// </summary>
+    private static string? MergeInWorktreeUnavailableReason(WorktreeInfo info) =>
+        info.Worktree.IsPrunable
+            ? $"Its worktree {DisplayText.Sanitize(info.Name)} is gone: Prune Worktrees removes its record."
+            : null;
 
     /// <summary>
     /// Rebases the checked-out branch onto <paramref name="upstream"/> (a full ref), titled <paramref name="title"/>
@@ -247,7 +493,7 @@ internal static class RefMenus
     };
 
     /// <summary>
-    /// A graph badge's menu (the Mac's RepoMenus.badge at 52c12c9 keeps its ref part): <see cref="Ref"/>, then for a
+    /// A graph badge's menu (the Mac's RepoMenus.badge at 52c12c9 keeps its ref part): <see cref="Ref"/> (grouped), then for a
     /// branch other than the checked-out one at <paramref name="hash"/> (null: no compare), "Compare with Current
     /// Branch" (<paramref name="compare"/>, as the commit menu's ref submenu has it). The commit's own items stay on the
     /// row's menu.
@@ -256,7 +502,7 @@ internal static class RefMenus
         SidebarRowKind kind, string name, string? hash, IRepoMenuHost host, TabContextMenu.MenuActions actions,
         Action<CompareTarget> compare)
     {
-        List<MenuFlyoutItemBase> items = Ref(kind, name, host, actions);
+        List<MenuFlyoutItemBase> items = Ref(kind, name, host, actions, grouped: true);
         if (kind == SidebarRowKind.Tag || hash is null || host.Refs is not { } refs)
             return items;
         LocalBranch? current = refs.Head is Head.Branch head
@@ -354,6 +600,82 @@ internal static class RefMenus
         }
     }
 
+    /// <summary>Delete &lt;tag&gt; from &lt;remote&gt;… (deleteRemoteTag, GraphMenus.swift 932-939 at 888c259): "Delete
+    /// tag &lt;name&gt; from the remote &lt;remote&gt;?" (destructive, Cancel by default), then the remote delete
+    /// (<see cref="RepoTabSession.DeleteRemoteTagAsync"/>, titled "Delete &lt;tag&gt; from &lt;remote&gt;").</summary>
+    private static async Task DeleteRemoteTagAsync(IRepoMenuHost host, string name, string remote)
+    {
+        try
+        {
+            if (host.XamlRoot is not { } root
+                || !await ConfirmDialog.AskAsync(root,
+                    new DialogText("Delete tag ").Code(name).Text(" from the remote ").Code(remote).Text("?"),
+                    new DialogText("The tag is deleted on ").Code(remote).Text(" for everyone."),
+                    "Delete Remote Tag"))
+            {
+                return;
+            }
+
+            await host.Session.DeleteRemoteTagAsync(remote, name);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Delete Remote Tag (not run)", error);
+        }
+    }
+
+    /// <summary>Delete &lt;remote&gt;/&lt;name&gt; from &lt;remote&gt;… (deleteRemote, GraphMenus.swift 882-891 at
+    /// 888c259): "Delete &lt;name&gt; from the remote &lt;remote&gt;?" (destructive, Cancel by default), then the remote
+    /// delete (<see cref="RepoTabSession.DeleteRemoteBranchAsync"/>, titled "Delete &lt;remote&gt;/&lt;name&gt;").</summary>
+    private static async Task DeleteRemoteAsync(IRepoMenuHost host, RemoteBranch branch)
+    {
+        try
+        {
+            string name = CheckoutFlow.LocalName(branch);
+            if (host.XamlRoot is not { } root
+                || !await ConfirmDialog.AskAsync(root,
+                    new DialogText("Delete ").Code(name).Text(" from the remote ").Code(branch.Remote).Text("?"),
+                    new DialogText("The branch is deleted on ").Code(branch.Remote)
+                        .Text(" for everyone. This cannot be undone from here."),
+                    "Delete Remote Branch"))
+            {
+                return;
+            }
+
+            await host.Session.DeleteRemoteBranchAsync(branch.Remote, name);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Delete Remote Branch (not run)", error);
+        }
+    }
+
+    /// <summary>Delete &lt;name&gt; and &lt;remote&gt;/&lt;name&gt;… (GraphMenus.swift 641-649 at 888c259): "Delete
+    /// &lt;name&gt; and &lt;remote&gt;/&lt;name&gt;?" (destructive, Cancel by default), then the local branch and its
+    /// <paramref name="upstream"/> in one operation (<see cref="RepoTabSession.DeleteBranchAndRemoteAsync"/>).</summary>
+    private static async Task DeleteBothAsync(IRepoMenuHost host, string name, RemoteBranch upstream)
+    {
+        try
+        {
+            string remoteBranch = CheckoutFlow.LocalName(upstream);
+            if (host.XamlRoot is not { } root
+                || !await ConfirmDialog.AskAsync(root,
+                    new DialogText("Delete ").Code(name).Text(" and ").Code(upstream.Name).Text("?"),
+                    new DialogText("The local branch is deleted, then ").Code(remoteBranch).Text(" is deleted on ")
+                        .Code(upstream.Remote).Text(" for everyone. The remote branch cannot be brought back."),
+                    "Delete Both"))
+            {
+                return;
+            }
+
+            await host.Session.DeleteBranchAndRemoteAsync(name, upstream.Remote, remoteBranch);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Delete Both (not run)", error);
+        }
+    }
+
     /// <summary>The Local and Remote cards' menu: Hide Stale Branches (checked while on), then Show All Branches.</summary>
     public static List<MenuFlyoutItemBase> BranchView(IRepoMenuHost host, TabContextMenu.MenuActions actions)
     {
@@ -390,9 +712,9 @@ internal static class RefMenus
     }
 
     /// <summary>
-    /// The menu of a tag only <paramref name="remotes"/> have (remoteOnlyTag at 24127bc; <paramref name="name"/> and the
-    /// remotes raw): "Fetch from &lt;remote&gt;" for each, then Copy › Tag Name. Its Delete from each remote comes with
-    /// M6.
+    /// The menu of a tag only <paramref name="remotes"/> have (remoteOnlyTag, GraphMenus.swift 919-931 at 888c259;
+    /// <paramref name="name"/> and the remotes raw): "Fetch from &lt;remote&gt;" for each, then "Delete &lt;tag&gt; from
+    /// &lt;remote&gt;…" for each (the tag menu's confirm), then Copy › Tag Name.
     /// </summary>
     public static List<MenuFlyoutItemBase> RemoteOnlyTag(
         string name, IReadOnlyList<string> remotes, IRepoMenuHost host, TabContextMenu.MenuActions actions)
@@ -404,6 +726,9 @@ internal static class RefMenus
                 () => _ = host.Session.FetchTagAsync(remote, name)));
         }
 
+        items.Add(new MenuFlyoutSeparator());
+        foreach (string remote in remotes)
+            items.Add(DeleteRemoteTag(name, remote, host, actions));
         items.Add(new MenuFlyoutSeparator());
         items.Add(Copy(host, actions, ("Tag Name", name)));
         return items;

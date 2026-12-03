@@ -3,7 +3,8 @@
 // lane once and is journaled with the Mac kinds (checkout, createBranch, renameBranch, deleteBranch, createTag,
 // deleteTag), so undo and redo cover it. The App calls none of these yet (phase 12 adds the checkout prompt and the
 // branch and tag dialogs); the API is shaped for that prompt: AutostashMode is its Stash & Checkout / Carry Changes
-// answer, or None for a clean worktree.
+// answer, or None for a clean worktree. CheckoutFilesAsync (files of a commit into the index and working tree) is the
+// exception: a plain write in one lane, not journaled, as on the Mac.
 //
 // Safety: every name is checked by ValidateBranchNameAsync or ValidateTagNameAsync before git runs (existing names too:
 // they become `refs/heads/<name>` / `refs/tags/<name>` for the guard and the journal), and every revision goes after
@@ -13,7 +14,10 @@
 // changed against HEAD; a Stash & Checkout also the untracked files `stash push -u` removes, all before the stash push.
 //
 // Ported from GitOperations.swift at 52c12c9 (checkout branch, tracking and commit 204-233, createBranch, renameBranch
-// and deleteBranch 861-890, createTag and deleteTag 1560-1575).
+// and deleteBranch 861-890, createTag and deleteTag 1560-1575), and checkoutFiles from GitOperations.swift at 888c259
+// (239-243, requirePaths 1825-1830); the listing guard for the files a folder path holds (a listed path that is a
+// folder link itself, a real folder holding one, or not UTF-8 refused too) and the refusal of `-` and `@{-N}` are new
+// here (junctions).
 using System.Text;
 
 namespace Histq.Core;
@@ -74,6 +78,46 @@ public sealed partial class GitOperations
         CheckoutJournaledAsync(
             $"Checkout {ShortRevision(revision)}", revision, AutostashMode.Carry, [],
             ops => ops.ExecAsync(["checkout", "--detach", "--end-of-options", revision, "--"]), ct);
+
+    /// <summary>
+    /// Replaces <paramref name="paths"/> (relative to <see cref="Cwd"/>, literal: no pathspec magic) in the index and
+    /// working tree with their content at <paramref name="revision"/> (any revision, e.g. a stash's untracked files at
+    /// <c>&lt;hash&gt;^3</c>). A plain write in one lane, not journaled (the App confirms first when a file has changes).
+    /// Refused with <see cref="GitOperationErrorKind.PathInsideLink"/> when a path, or a file of the revision a folder
+    /// path holds, lies below a link, or when such a file's path is itself a folder link or a real folder holding one
+    /// (the forced checkout replaces it: <see cref="RequireReplacesInsideAsync"/>); with
+    /// <see cref="GitOperationErrorKind.UnreadablePath"/> when a listed path is not UTF-8; with
+    /// <see cref="GitOperationErrorKind.Unsupported"/> for a revision
+    /// <c>-</c> or <c>@{-N}</c> (checkout and ls-tree read a previous branch differently).
+    /// </summary>
+    public Task CheckoutFilesAsync(IReadOnlyList<string> paths, string revision, CancellationToken ct = default)
+    {
+        RequirePaths(paths, Cwd);
+        if (revision == "-" || revision.StartsWith("@{-", StringComparison.Ordinal))
+        {
+            throw new GitOperationError(GitOperationErrorKind.Unsupported, revision);
+        }
+
+        return LaneAsync(async ops =>
+        {
+            // The files the checkout writes: a folder path may hold a link its own path does not show. `checkout` takes a
+            // local branch before a tag or other ref of the same name (a revision does not): the listing reads the tree it
+            // writes. No `--`: ls-tree takes its first argument as the revision and would take a `--` for a path.
+            var listed = revision;
+            if (!revision.StartsWith("refs/", StringComparison.Ordinal)
+                && (await ops.ExecAsync(["show-ref", "--verify", "--quiet", "refs/heads/" + revision], allowedExitCodes: [0, 1])
+                    .ConfigureAwait(false)).ExitCode == 0)
+            {
+                listed = "refs/heads/" + revision;
+            }
+
+            await ops.RequireReplacesInsideAsync(
+                ["--literal-pathspecs", "ls-tree", "-r", "-z", "--full-name", "--end-of-options", listed, .. paths])
+                .ConfigureAwait(false);
+            await ops.ExecAsync(["--literal-pathspecs", "checkout", "--end-of-options", revision, "--", .. paths])
+                .ConfigureAwait(false);
+        }, ct);
+    }
 
     // Branches.
 

@@ -4,8 +4,9 @@
 // TagsFilter (477), listRemoteTags and checkRemoteTags (1830-1886), noteRemoteTags's fetches (1962-1963, 6616) and
 // the remotes' tags dropped with their remote (2495-2501), the fetchTag write (6367); Fetch All and a remote's Fetch from
 // App/Repo/RepoActionBar.swift (fetchAll, fetch(remote:), 198-207) and Write.notUndoable's fetch reason
-// (UndoJournal.NotUndoable.fetch); the host key check from RepoSession.swift at 24127bc (checkHostKey, trustHost,
-// remoteHost, scan and trust: 6960-7030).
+// (UndoJournal.NotUndoable.Fetch.Reason() in Core); the host key check from RepoSession.swift at 24127bc (checkHostKey,
+// trustHost, remoteHost, scan and trust: 6960-7030). The remote-tags generation guard from App/Repo/RepoSession.swift at
+// 6fd6694 (remoteTagsGeneration, checked by autoFetch and listRemoteTags), kept per remote here.
 using System.Diagnostics;
 using Histq.App.Settings;
 using Histq.App.Shell;
@@ -62,9 +63,6 @@ internal sealed partial class RepoTabSession
     /// (GeneralSettings.offeredAutoFetchMinutes at 24127bc); any other stored value is off.</summary>
     internal static readonly IReadOnlyList<int> OfferedAutoFetchMinutes = [3, 5, 10, 30];
 
-    /// <summary>The greyed Undo's tooltip after a fetch went through (UndoJournal.NotUndoable.fetch).</summary>
-    private const string FetchNotUndoable = "A fetch only updates remote branches; there is nothing local to undo.";
-
     /// <summary>Serializes the reads of the interval and the timer's restarts (worker threads only: the UI thread never
     /// takes it, since a read may wait for a preference write).</summary>
     private readonly Lock _autoFetchGate = new();
@@ -93,6 +91,12 @@ internal sealed partial class RepoTabSession
 
     /// <summary>The listings of each remote running now, by remote (UI thread).</summary>
     private readonly Dictionary<string, int> _remoteTagsListing = new(StringComparer.Ordinal);
+
+    /// <summary>Each remote's remote-tags generation (UI thread): bumped when a listing of it starts, when a background
+    /// listing's result for it lands, and when this tab changes or drops its state (a tag pushed or deleted there, the
+    /// remote removed, renamed or repointed, or gone from the names). Never reset nor removed, so a number is never
+    /// reused for a remote.</summary>
+    private readonly Dictionary<string, int> _remoteTagsGeneration = new(StringComparer.Ordinal);
 
     /// <summary>The repo's remotes as last read (<c>git remote</c>, UI thread); null before the first read.</summary>
     private IReadOnlyList<string>? _remoteNames;
@@ -145,16 +149,28 @@ internal sealed partial class RepoTabSession
     /// listings running (<see cref="RemoteTagsLoading"/>) changed. UI thread.</summary>
     internal event Action? RemoteTagsChanged;
 
+    /// <summary><paramref name="remote"/>'s remote-tags generation now (0: never bumped): a listing result lands only
+    /// when it still carries the remote's newest generation, so an older listing never overwrites a newer one (or the
+    /// state after a tag push or delete). Raw name. UI thread.</summary>
+    internal int RemoteTagsGenerationOf(string remote) => _remoteTagsGeneration.GetValueOrDefault(remote);
+
+    /// <summary>A user-triggered listing of one remote ended (<see cref="ListRemoteTagsAsync"/>): the remote (raw), the
+    /// generation the listing took as it started, and whether its result landed (false: a newer listing started, or the
+    /// remote's state was changed or dropped meanwhile, and the result was dropped). Raised after the state changed. UI
+    /// thread.</summary>
+    internal event Action<string, int, bool>? RemoteTagsListed;
+
     /// <summary>
-    /// Fetch All (the repo menu): every remote <c>fetch --all</c> goes through, one after the other, pruning when
-    /// <see cref="PrefKey.PruneOnFetch"/> is on, as a network operation titled "Fetch" (the Mac's). Then the tags of the
+    /// Fetch All (the Sync capsule's Fetch and its Pull ▾ menu): every remote <c>fetch --all</c> goes through, one after
+    /// the other, pruning when <see cref="PrefKey.PruneOnFetch"/> is on, as a network operation titled "Fetch" (the
+    /// Mac's), shown running as <see cref="WriteAction.Fetch"/>. Then the tags of the
     /// remotes that fetched are listed again (noteRemoteTags at 24127bc), so the Tags card's marks are not stale. True
     /// when it went through. UI thread; returns there.
     /// </summary>
     internal async Task<bool> FetchAllAsync()
     {
         RemoteFetchFailure? partial = null;
-        bool done = await RunAsync(FetchOperation("Fetch", new FetchRetry(null, FetchAllAsync)), async (ops, ct) =>
+        bool done = await RunAsync(FetchOperation("Fetch", new FetchRetry(null, FetchAllAsync), busy: true), async (ops, ct) =>
         {
             try
             {
@@ -181,7 +197,8 @@ internal sealed partial class RepoTabSession
     /// </summary>
     internal async Task<bool> FetchRemoteAsync(string remote)
     {
-        bool done = await RunAsync(FetchOperation("Fetch " + remote, new FetchRetry(remote, () => FetchRemoteAsync(remote))),
+        bool done = await RunAsync(
+            FetchOperation("Fetch " + remote, new FetchRetry(remote, () => FetchRemoteAsync(remote)), busy: true),
             (ops, ct) => ops.FetchAsync(remote, _preferences.Get<bool>(PrefKey.PruneOnFetch), ct));
         if (done)
             _ = RelistRemoteTagsAsync([remote], null);
@@ -202,8 +219,8 @@ internal sealed partial class RepoTabSession
     /// does (those Fetch All skips too), with the tab's profile and its account tokens, through the token gate
     /// (<see cref="GitOperations.RemoteTagsAsync"/>; a remote that pushes elsewhere than it fetches is not asked and
     /// stays unknown). <see cref="CheckingRemoteTags"/> from the click (<see cref="RemoteTagsChanged"/> at once) until it
-    /// ends; the remotes whose listing failed show in one failure toast titled "Check remote tags", each with git's
-    /// words. Not a write: no refresh, Undo untouched. Nothing while one runs. UI thread; returns there; never throws.
+    /// ends; the remotes whose listing failed show in one failure toast titled "Check remote tags failed", each with
+    /// git's words. Not a write: no refresh, Undo untouched. Nothing while one runs. UI thread; returns there; never throws.
     /// </summary>
     internal async Task CheckRemoteTagsAsync()
     {
@@ -211,12 +228,13 @@ internal sealed partial class RepoTabSession
             return;
         const string title = "Check remote tags";
         _checkingRemoteTags = true;
+        RunningOperation running = BeginRunning(title);
         RaiseRemoteTagsChanged();
         try
         {
             List<RemoteFetchFailure.Failure> failures = await ListRemoteTagsAsync(null, all: true, skipped: null);
             if (failures.Count > 0 && !_disposed)
-                WriteFailed?.Invoke(title, FailureDetail(new RepoOperation(title), new RemoteFetchFailure(failures)));
+                WriteFailed?.Invoke(Failure(new RepoOperation(title), new RemoteFetchFailure(failures)));
         }
         catch (OperationCanceledException)
         {
@@ -227,7 +245,7 @@ internal sealed partial class RepoTabSession
             {
                 try
                 {
-                    WriteFailed?.Invoke(title, FailureDetail(new RepoOperation(title), error));
+                    WriteFailed?.Invoke(Failure(new RepoOperation(title), error));
                 }
                 catch (Exception toast)
                 {
@@ -238,22 +256,30 @@ internal sealed partial class RepoTabSession
         finally
         {
             _checkingRemoteTags = false;
+            EndRunning(running);
             RaiseRemoteTagsChanged();
         }
     }
 
     /// <summary>A user fetch: a network operation (no profile needed, as on the Mac) with a success toast, after which
-    /// Undo says why a fetch has nothing to undo; <paramref name="retry"/> runs it again once its host is trusted.</summary>
-    private static RepoOperation FetchOperation(string title, FetchRetry retry) =>
-        new(title) { ShowsSuccess = true, IsNetwork = true, NotUndoable = FetchNotUndoable, Retry = retry };
+    /// Undo says why a fetch has nothing to undo; <paramref name="retry"/> runs it again once its host is trusted;
+    /// <paramref name="busy"/> (Fetch All, a remote's Fetch) shows the Sync capsule's Fetch running
+    /// (<see cref="WriteAction.Fetch"/>).</summary>
+    private static RepoOperation FetchOperation(string title, FetchRetry retry, bool busy = false) =>
+        new(title)
+        {
+            ShowsSuccess = true, IsNetwork = true, NotUndoable = UndoJournal.NotUndoable.Fetch.Reason(), Retry = retry,
+            Busy = busy ? [new WriteKey(WriteAction.Fetch)] : [],
+        };
 
     /// <summary>
     /// A user fetch failed because ssh does not know its host's key yet (never a changed key): its host (resolved off the
-    /// UI thread when asked, null when no remote names an ssh host) and its retry, which runs at most once and does
-    /// nothing once the tab closed. Raised just before that failure's <see cref="WriteFailed"/>, in the same call, so a
-    /// listener pairs the two. UI thread.
+    /// UI thread when asked, null when no remote names an ssh host), its retry, which runs at most once and does
+    /// nothing once the tab closed, and a key for its toast known at once: the host ssh named ("host:port"), else the
+    /// remote whose host is resolved ("remote origin"). Raised just before that failure's <see cref="WriteFailed"/>, in
+    /// the same call, so a listener pairs the two. UI thread.
     /// </summary>
-    internal event Action<Func<CancellationToken, Task<HostKeyTrust.Host?>>, Func<Task>>? HostKeyUntrusted;
+    internal event Action<Func<CancellationToken, Task<HostKeyTrust.Host?>>, Func<Task>, string>? HostKeyUntrusted;
 
     /// <summary>
     /// Raises <see cref="HostKeyUntrusted"/> when <paramref name="operation"/> is a user fetch
@@ -269,6 +295,9 @@ internal sealed partial class RepoTabSession
             return;
         string? own = failed ?? retry.Remote;
         string? upstream = UpstreamRemote();
+        string key = named is not null
+            ? named.Name + ":" + named.Port?.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : "remote " + (own ?? upstream);
         bool ran = false;
         HostKeyUntrusted.Invoke(
             ct => named is not null ? Task.FromResult<HostKeyTrust.Host?>(named) : ResolveHostAsync(own, upstream, ct),
@@ -278,7 +307,8 @@ internal sealed partial class RepoTabSession
                     return Task.CompletedTask;
                 ran = true;
                 return retry.Run();
-            });
+            },
+            key);
     }
 
     /// <summary>The remote of the checked-out branch's upstream in the refs handed out; null without one. UI
@@ -499,13 +529,14 @@ internal sealed partial class RepoTabSession
     }
 
     /// <summary>
-    /// One automatic fetch (autoFetch at 24127bc): skipped while an operation of this tab runs; otherwise
+    /// One automatic fetch (autoFetch at 24127bc): skipped while anything of this tab runs (<see cref="_running"/>, the
+    /// Mac's <c>running</c> non-empty: a write, Check Remote Tags, an editor save, another auto-fetch); otherwise
     /// <see cref="BackgroundFetchAsync"/>, then the tags it listed go into <see cref="RemoteTags"/> (those of the
     /// remotes that fetched when others failed). A failure is only logged. UI thread; returns there.
     /// </summary>
     private async Task AutoFetchAsync()
     {
-        if (_runningWrites > 0)
+        if (_running.Count > 0)
         {
 #if HISTQ_QA
             QaAutoFetch.Skipped(_path, "operation running");
@@ -513,34 +544,46 @@ internal sealed partial class RepoTabSession
             return;
         }
 
-#if HISTQ_QA
-        QaAutoFetch.AutoFetchEvent? qaTick = await QaAutoFetch.BeginTickAsync(_path, _runner, _base);
-        string? qaErrorKind = null;
-        bool qaCancelled = false;
-#endif
-        IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>? tags;
+        // Shows as running (the footer's status), so a user write that waits behind it in the write lane does not
+        // wait silently (the Mac's "Auto-fetch").
+        RunningOperation running = BeginRunning("Auto-fetch");
         try
         {
-            tags = await BackgroundFetchAsync();
-        }
-        catch (Exception error)
-        {
-            if (error is not OperationCanceledException)
-                Trace.WriteLine($"Histq: auto-fetch failed: {NetworkFailure(error)}");
 #if HISTQ_QA
-            qaCancelled = error is OperationCanceledException;
-            qaErrorKind = NetworkFailure(error);
+            QaAutoFetch.AutoFetchEvent? qaTick = await QaAutoFetch.BeginTickAsync(_path, _runner, _base);
+            string? qaErrorKind = null;
+            bool qaCancelled = false;
 #endif
-            // The other remotes were fetched.
-            tags = (error as RemoteFetchFailure)?.Tags;
-        }
+            IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>? tags;
+            Dictionary<string, int> generations = new(_remoteTagsGeneration, StringComparer.Ordinal);
+            try
+            {
+                tags = await BackgroundFetchAsync();
+            }
+            catch (Exception error)
+            {
+                if (error is not OperationCanceledException)
+                    Trace.WriteLine($"Histq: auto-fetch failed: {NetworkFailure(error)}");
+#if HISTQ_QA
+                qaCancelled = error is OperationCanceledException;
+                qaErrorKind = NetworkFailure(error);
+#endif
+                // The other remotes were fetched.
+                tags = (error as RemoteFetchFailure)?.Tags;
+            }
 
 #if HISTQ_QA
-        string? qaSkipped = qaCancelled ? "cancelled" : tags is null && qaErrorKind is null ? "git not resolved" : null;
-        await QaAutoFetch.EndTickAsync(qaTick, _path, _runner, _base, qaSkipped, qaErrorKind);
+            string? qaSkipped =
+                qaCancelled ? "cancelled" : tags is null && qaErrorKind is null ? "git not resolved" : null;
+            await QaAutoFetch.EndTickAsync(qaTick, _path, _runner, _base, qaSkipped, qaErrorKind);
 #endif
-        if (tags is not null)
-            MergeRemoteTags(tags);
+            if (tags is not null)
+                MergeRemoteTags(tags, generations);
+        }
+        finally
+        {
+            EndRunning(running);
+        }
     }
 
     /// <summary>
@@ -616,6 +659,7 @@ internal sealed partial class RepoTabSession
     {
         try
         {
+            Dictionary<string, int> generations = new(_remoteTagsGeneration, StringComparer.Ordinal);
             IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>? tags =
                 await Task.Run<IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>?>(async () =>
                 {
@@ -630,7 +674,7 @@ internal sealed partial class RepoTabSession
                         .ConfigureAwait(false);
                 }, CancellationToken.None);
             if (tags is not null)
-                MergeRemoteTags(tags);
+                MergeRemoteTags(tags, generations);
         }
         catch (OperationCanceledException)
         {
@@ -642,9 +686,13 @@ internal sealed partial class RepoTabSession
     }
 
     /// <summary>Each remote of <paramref name="tags"/> takes its new listing in <see cref="RemoteTags"/> (the others
-    /// keep theirs; a remote the last read of the names no longer has is left out), then
-    /// <see cref="RemoteTagsChanged"/>; nothing once the tab closed. UI thread.</summary>
-    private void MergeRemoteTags(IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> tags)
+    /// keep theirs; a remote the last read of the names no longer has is left out, and so is one whose generation moved
+    /// since <paramref name="generations"/> was taken as the background listing started: a newer listing started, or
+    /// this tab changed its state meanwhile), then <see cref="RemoteTagsChanged"/>; nothing once the tab closed. A
+    /// remote that takes its listing bumps its generation, so a listing that started before this one is dropped. UI
+    /// thread.</summary>
+    private void MergeRemoteTags(
+        IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> tags, IReadOnlyDictionary<string, int> generations)
     {
         if (_disposed || tags.Count == 0)
             return;
@@ -652,12 +700,23 @@ internal sealed partial class RepoTabSession
         {
             if (_remoteNames is { } names && !names.Contains(remote, StringComparer.Ordinal))
                 continue;
+            if (RemoteTagsGenerationOf(remote) != generations.GetValueOrDefault(remote))
+                continue;
+            BumpRemoteTagsGeneration(remote);
             _remoteTags[remote] = listed;
             _remoteTagsUnlistable.Remove(remote);
             _remoteTagsFailed.Remove(remote);
         }
 
         RaiseRemoteTagsChanged();
+    }
+
+    /// <summary>Bumps <paramref name="remote"/>'s generation and returns the new one. UI thread.</summary>
+    private int BumpRemoteTagsGeneration(string remote)
+    {
+        int next = RemoteTagsGenerationOf(remote) + 1;
+        _remoteTagsGeneration[remote] = next;
+        return next;
     }
 
     private void RaiseRemoteTagsChanged()
@@ -675,10 +734,11 @@ internal sealed partial class RepoTabSession
     }
 
     /// <summary>
-    /// Reads the repo's remotes (<c>git remote</c>, the read environment) off the UI thread, then keeps them in
-    /// <see cref="RemoteNames"/> and drops the remote-tags state of the remotes that are gone (removed or renamed from a
-    /// terminal). One read at a time; one asked meanwhile runs after it. A failure keeps the last names (logged). UI
-    /// thread; returns there; never throws.
+    /// Reads the repo's remotes (<c>git remote</c>, the read environment) and their fetch URLs (<c>git remote -v</c>,
+    /// <see cref="RemoteUrlOf"/>) off the UI thread, then keeps them in <see cref="RemoteNames"/> and drops the
+    /// remote-tags state of the remotes that are gone (removed or renamed from a terminal). One read at a time; one
+    /// asked meanwhile runs after it. A failure keeps the last names and URLs (logged). UI thread; returns there; never
+    /// throws.
     /// </summary>
     private async Task ReadRemoteNamesAsync()
     {
@@ -694,16 +754,22 @@ internal sealed partial class RepoTabSession
             do
             {
                 _remoteNamesAgain = false;
-                IReadOnlyList<string>? names = await Task.Run(async () =>
+                (IReadOnlyList<string> Names, IReadOnlyDictionary<string, string>? Urls)? read = await Task.Run(async () =>
                 {
                     CancellationToken ct = _cancel.Token;
                     if (_runner is not { } runner)
-                        return null;
+                        return ((IReadOnlyList<string>, IReadOnlyDictionary<string, string>?)?)null;
                     Dictionary<string, string> env = await ReadEnvironmentAsync(_path, ct).ConfigureAwait(false);
-                    return await GitInvocation.RemoteNamesAsync(runner, _path, env, ct).ConfigureAwait(false);
+                    IReadOnlyList<string> names = await GitInvocation.RemoteNamesAsync(runner, _path, env, ct).ConfigureAwait(false);
+                    // The Remote card's menus show and copy them (RemoteUrlOf).
+                    return (names, await ReadRemoteUrlsAsync(runner, env, ct).ConfigureAwait(false));
                 }, CancellationToken.None);
-                if (names is not null)
-                    SetRemoteNames(names);
+                if (read is { } got)
+                {
+                    if (got.Urls is not null && !_disposed)
+                        _remoteUrls = got.Urls;
+                    SetRemoteNames(got.Names);
+                }
             }
             while (_remoteNamesAgain && !_disposed);
         }
@@ -731,6 +797,9 @@ internal sealed partial class RepoTabSession
         var kept = names.ToHashSet(StringComparer.Ordinal);
         foreach (string gone in _remoteTags.Keys.Where(remote => !kept.Contains(remote)).ToList())
             _remoteTags.Remove(gone);
+        // A listing of a gone remote that is still running never lands (a remote added again under its name is new).
+        foreach (string gone in _remoteTagsGeneration.Keys.Where(remote => !kept.Contains(remote)).ToList())
+            BumpRemoteTagsGeneration(gone);
         _remoteTagsUnlistable.IntersectWith(kept);
         _remoteTagsFailed.IntersectWith(kept);
         RaiseRemoteTagsChanged();
@@ -770,7 +839,11 @@ internal sealed partial class RepoTabSession
     /// names are read first (<see cref="SetRemoteNames"/>); a name that is no remote is left out. Each remote shows as
     /// loading (<see cref="RemoteTagsLoading"/>) until its listing ends; then it takes the new listing, or is unknown
     /// when it pushes elsewhere than it fetches (<see cref="RemoteTagsUnlistable"/>) or its listing failed (returned).
-    /// Throws when the remotes cannot be read, or a cancellation once the tab closed. UI thread; returns there.
+    /// The generation guard (remoteTagsGeneration, 6fd6694): each remote's listing takes a new generation as its git
+    /// starts (<see cref="RemoteTagsGenerationOf"/>); its result is dropped, with no state change and no failure, when
+    /// the remote's generation moved meanwhile (a newer listing started, or this tab changed or dropped its state), so
+    /// an older listing never overwrites a newer one. <see cref="RemoteTagsListed"/> after each remote. Throws when the
+    /// remotes cannot be read, or a cancellation once the tab closed. UI thread; returns there.
     /// </summary>
     private async Task<List<RemoteFetchFailure.Failure>> ListRemoteTagsAsync(
         IReadOnlyList<string>? names, bool all, IReadOnlySet<string>? skipped)
@@ -807,6 +880,8 @@ internal sealed partial class RepoTabSession
             {
                 IReadOnlyDictionary<string, string>? tags = null;
                 Exception? failure = null;
+                // This listing of the remote starts now: any listing of it that started before is older.
+                int generation = BumpRemoteTagsGeneration(remote);
                 try
                 {
                     tags = await Task.Run(() => ops.RemoteTagsAsync(remote, ct: ct), CancellationToken.None);
@@ -825,10 +900,13 @@ internal sealed partial class RepoTabSession
                 ended++;
                 if (_disposed)
                     return failures;
-                // Gone meanwhile (a read of the names after the start): its state was dropped.
-                if (_remoteNames is { } known && !known.Contains(remote, StringComparer.Ordinal))
+                // Gone meanwhile (a read of the names after the start): its state was dropped. Or a newer listing
+                // started, or this tab changed or dropped the remote's state meanwhile: the result is older, dropped.
+                if ((_remoteNames is { } known && !known.Contains(remote, StringComparer.Ordinal))
+                    || RemoteTagsGenerationOf(remote) != generation)
                 {
                     RaiseRemoteTagsChanged();
+                    RaiseRemoteTagsListed(remote, generation, landed: false);
                     continue;
                 }
 
@@ -852,6 +930,7 @@ internal sealed partial class RepoTabSession
                 }
 
                 RaiseRemoteTagsChanged();
+                RaiseRemoteTagsListed(remote, generation, landed: true);
             }
         }
         finally
@@ -862,6 +941,20 @@ internal sealed partial class RepoTabSession
         }
 
         return failures;
+    }
+
+    private void RaiseRemoteTagsListed(string remote, int generation, bool landed)
+    {
+        if (_disposed)
+            return;
+        try
+        {
+            RemoteTagsListed?.Invoke(remote, generation, landed);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("RepoTabSession.RemoteTagsListed", error);
+        }
     }
 
     /// <summary>One listing of <paramref name="remote"/> ended (UI thread).</summary>

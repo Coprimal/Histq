@@ -58,6 +58,17 @@ internal enum WriteAction
     /// <summary>A checkout of a branch, a remote branch's tracking branch or a commit: the branch capsule shows it
     /// running (ActionBarAction.checkout at 52c12c9).</summary>
     Checkout,
+
+    /// <summary>A pull of the checked-out branch: the Sync capsule's Pull shows it running (ActionBarAction.pull at
+    /// 888c259).</summary>
+    Pull,
+
+    /// <summary>A push of a branch: the Sync capsule's Push shows it running (ActionBarAction.push at 888c259).</summary>
+    Push,
+
+    /// <summary>Fetch All or a remote's Fetch: the Sync capsule's Fetch shows it running (ActionBarAction.fetch at
+    /// 888c259, RepoActionBar.swift 200-206).</summary>
+    Fetch,
 }
 
 /// <summary>A control whose write runs: a row's action (its root-relative path) or a card's (no path).</summary>
@@ -69,6 +80,16 @@ internal readonly record struct WriteKey(WriteAction Action, string Path = "");
 internal sealed class ProfileMissingError(string name) : Exception(
     $"This workspace tab's profile {name} is not in Settings › Profiles: pick a profile for the tab to commit or reach "
     + "a remote.");
+
+/// <summary>
+/// A failed operation's toast, or a warning's (<see cref="RepoTabSession.WriteFailed"/>; OperationToast.failure and
+/// warning, App/Window/ToastHost.swift 96-125 at 888c259): its <paramref name="Kind"/> (<see cref="ToastKind.Failure"/>
+/// or <see cref="ToastKind.Warning"/>), its <paramref name="Title"/> as shown ("Commit failed", "Pull stopped on
+/// conflicts", "Copy Text"), its <paramref name="Detail"/> (a failure's hint, a warning's text) and, for a failure, git's
+/// whole <paramref name="Message"/> (or Histq's words), its URL userinfo removed (phase 2.1), which the toast shows the
+/// first lines of and copies whole. All raw for display: the toast sanitizes them.
+/// </summary>
+internal sealed record WriteProblem(ToastKind Kind, string Title, string? Detail, string? Message = null);
 
 /// <summary>A file drawn in Staged (<paramref name="ToStaged"/>) or back in Unstaged while write
 /// <paramref name="Write"/> runs, as it was clicked (WIPPanel.Move at fa39b0c).</summary>
@@ -85,10 +106,9 @@ internal sealed record WipMove(FileChange File, bool ToStaged, int Write);
 /// between the watcher's own-change marks (so its own file changes never trigger a
 /// second refresh), then asks for the session's refresh of the status and the refs through <see cref="Request"/>,
 /// held while the tab is hidden (#25), also when it failed (it may have done part of its work). A failure shows as one
-/// toast (<see cref="WriteFailed"/>: the Mac's hint for the known cases, then git's stderr capped at
-/// <see cref="FailureLines"/> lines of <see cref="FailureLineLength"/> characters, the rest counted, #1; a clear sentence
-/// for another git's index.lock, which Histq never deletes, and for a path below a link). The entry points are called on the
-/// UI thread and return whether the write succeeded; while one runs its controls are busy
+/// toast (<see cref="WriteFailed"/>: "&lt;title&gt; failed", the Mac's hint for the known cases, then git's stderr, its
+/// first lines on the card and all of it behind Copy, #1; a clear sentence for another git's index.lock, which Histq
+/// never deletes, and for a path below a link). The entry points are called on the UI thread and return whether the write succeeded; while one runs its controls are busy
 /// (<see cref="IsBusy"/>) and the files it moves are drawn in their new card (<see cref="Moves"/>) from the click's
 /// frame until a refresh that read the result has been handed out. Every message goes through
 /// <see cref="NormalizeMessage"/> before it reaches git. A write still waiting in the lane when the tab closes is
@@ -130,8 +150,8 @@ internal sealed partial class RepoTabSession
     internal event Action? WritesChanged;
 
     /// <summary>A write failed, or went through with a warning (changes kept in a stash, an apply that cannot be undone):
-    /// its title ("Stage", "Commit") and what happened, capped and sanitized; a warning toast. UI thread.</summary>
-    internal event Action<string, string>? WriteFailed;
+    /// its toast's kind, title, detail and git's whole message (<see cref="WriteProblem"/>). UI thread.</summary>
+    internal event Action<WriteProblem>? WriteFailed;
 
     /// <summary>The files drawn in another card than the status lists them, by path. UI thread.</summary>
     internal IReadOnlyDictionary<string, WipMove> Moves => _moves;
@@ -299,10 +319,10 @@ internal sealed partial class RepoTabSession
     /// sanitized line by line.</summary>
     internal static string WriteMessage(Exception error) => CappedLines(WriteText(error));
 
-    /// <summary><see cref="WriteMessage"/> before its cap: the runner's failure toast caps and sanitizes it with its
-    /// hint (<see cref="FailureDetail"/>). Each URL's userinfo is removed here, before the display caps
-    /// (<see cref="DisplayText.RedactUrlCredentials"/>: git's stderr may echo a remote's URL with its password; the
-    /// runner's 8 KiB stderr tail can still start mid-URL, which this does not catch).</summary>
+    /// <summary><see cref="WriteMessage"/> before its cap: the failure toast's whole message (<see cref="Failure"/>; the
+    /// toast shows its first lines and copies it whole). Each URL's userinfo is removed here too
+    /// (<see cref="DisplayText.RedactUrlCredentials"/>: Histq's own words may hold a URL); git's stderr already comes
+    /// redacted from the runner, a tail cut mid-URL included (its first partial line dropped).</summary>
     private static string WriteText(Exception error) =>
         DisplayText.RedactUrlCredentials(error switch
         {
@@ -311,7 +331,8 @@ internal sealed partial class RepoTabSession
                 + "try again. Histq never deletes the lock; if no git is running, remove .git/index.lock yourself.",
             GitError git => string.IsNullOrWhiteSpace(git.StderrTail) ? "git failed." : git.StderrTail,
             GitOperationError or UndoError or GitExecutableError or ProfileMissingError or RemoteFetchFailure
-                or NetworkTokenWithheld or AskPassMissingError => error.Message,
+                or NetworkTokenWithheld or AskPassMissingError or SubmoduleOperationError or SubmoduleUpdateFailure =>
+                error.Message,
             InvalidOperationException => "Histq is still reading this repository. Try again in a moment.",
             _ => UnexpectedWrite(error),
         });

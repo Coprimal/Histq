@@ -3,7 +3,11 @@ using System.ComponentModel;
 using System.Globalization;
 using Histq.App.Graph;
 using Histq.App.Repo;
+using Histq.App.Shell;
+using Histq.App.Shell.Dialogs;
+using Histq.App.Settings;
 using Histq.App.Shell.Tabs;
+using Histq.App.Support;
 using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.UI.Dispatching;
@@ -34,6 +38,9 @@ internal enum SidebarRowKind
     /// <summary>A tag only some remotes have (no local ref): the Tags card lists it dimmed, never selected or hidden,
     /// with a Fetch button.</summary>
     RemoteTag,
+
+    /// <summary>A submodule of the Submodules card (its key: its path from the top of the repository).</summary>
+    Submodule,
 }
 
 /// <summary>
@@ -222,9 +229,10 @@ public sealed partial class SidebarCard : Grid
 /// Tags tabs):
 /// the tab picker, then the shown tab's cards. Branches: Local (the checked-out branch with a check, ahead/behind or
 /// "gone"), Remote (branches under their remote's row), Worktrees (this tab's own with a check; a pencil for uncommitted
-/// changes; the branch, short HEAD or "missing"), in the order and visibility of <see cref="SidebarSections"/>, then
-/// Stashes (collapsed at first); the Submodules card comes with the submodule reader (M6), and until then counts as a
-/// repo without submodules. Tags: the Tags card. Each card is collapsible, counts its rows in its header and has a
+/// changes; the branch, short HEAD or "missing"), Submodules (only in a repo that has some, read after the first rows:
+/// <see cref="RepoTabSession.Submodules"/>), in the order and visibility of <see cref="SidebarSections"/>, then
+/// Stashes (collapsed at first); a repo without submodules has no Submodules card and no gap for it, and counts it as
+/// hidden. Tags: the Tags card. Each card is collapsible, counts its rows in its header and has a
 /// filter (its search button opens the field; Esc closes it); a card with no rows stays collapsed. The cards show
 /// capsule skeleton rows until their data first comes (<see cref="Show"/>: the graph's own data, no read here).
 /// <para>
@@ -239,7 +247,9 @@ public sealed partial class SidebarCard : Grid
 /// stale) or leaves them out again; a pinned branch has a pin, a soloed one a filter glyph; the words "hidden", "pinned",
 /// "soloed" end their UI Automation names. A ref row's right click opens its menu (<see cref="RefMenus.Ref"/>), a stash
 /// row's the graph row's (<see cref="GraphMenus.StashRow"/>: Apply, Pop, Drop…, Copy SHA; StashRow at 52c12c9), the Local
-/// and Remote headers' "…" Hide Stale Branches and Show All Branches. A shown branch or tag (not the checked-out branch)
+/// and Remote headers' "…" Hide Stale Branches and Show All Branches. The Remote header's "…" starts with Add Remote… and
+/// a submenu per remote, and a remote's row has that remote's menu (<see cref="RemoteMenu"/>: Fetch, Rename…, Set URL…,
+/// Push Mirror…, Remove…, Copy URL; GraphMenus.swift 964-999 at 888c259). A shown branch or tag (not the checked-out branch)
 /// has an eye while hovered, which hides it; both eyes sit before the row's ahead/behind (829565f), or at the capsule's
 /// edge in a row without one (a4e2f0f).
 /// </para>
@@ -248,10 +258,23 @@ public sealed partial class SidebarCard : Grid
 /// nested under it as <c>a</c> (the full name in its tooltip and UI Automation name), each level one step in. A click on
 /// a folder collapses or expands it (<see cref="_collapsedFolders"/>), in place. The filter matches full names and keeps
 /// the folders of its matches, all open. A branch or tag row's double-click checks it out (<see cref="CheckoutFlow"/>),
-/// and its menu has the checkout, rename and delete items (<see cref="RefMenus.Ref"/>). Not ported yet: a worktree row's
-/// double-click open, the other operation items of the menus, the Remote and Worktrees cards' other header menus, the
-/// Submodules and PRs cards,
+/// and its menu has the checkout, rename and delete items (<see cref="RefMenus.Ref"/>). The Worktrees card's "…" adds a
+/// worktree or prunes the missing ones, and a worktree row's menu opens it in a tab, removes it (confirmed; Force Remove
+/// for one with changes), copies its path or reveals it (<see cref="WorktreeMenu"/>; GraphMenus.swift 1001-1054 at
+/// 888c259). Not ported yet: a worktree row's double-click open, the other operation items of the menus, the PRs cards,
 /// remotes with no fetched branch, owner avatars, the "Show Sections" button to Settings.
+/// </para>
+/// <para>
+/// The Submodules card (ported from SubmoduleSection and SubmoduleRow, App/Sidebar/SidebarView.swift 553-704 at 888c259,
+/// and RepoMenus.submodule and submodules, App/Graph/GraphMenus.swift 1055-1139): each submodule's row has a box, its
+/// name (a nested one's path, one step in per submodule it is nested in), its state ("Not initialized", "Not checked
+/// out", "New commits", its changes, its branch; else the recorded commit's short hash) and its path, URL (userinfo
+/// removed) and state in its tooltip. A click selects it at once (the repo layout shows its detail); a double-click opens
+/// a checked-out one in a tab, or initializes a top-level one with no checkout; its menu opens, updates or initializes,
+/// syncs its URL, stages its new pointer, sets its URL or branch (the forms), copies its path or URL, reveals it in File
+/// Explorer or removes it (confirmed; Remove Anyway for one with local modifications). A nested one only opens, copies
+/// and reveals. The card's "…" adds a submodule, updates or syncs them all. A failed read shows its message in the
+/// card.
 /// </para>
 /// <para>
 /// The Tags card shows where each tag lives (SidebarView.swift 799-989 at 24127bc, <see cref="TagRemoteStatus"/> of the
@@ -269,6 +292,8 @@ public sealed partial class SidebarView : UserControl
     private const string RemoteGlyph = "";
     private const string TagGlyph = "";
     private const string WorktreeGlyph = "";
+    /// <summary>The Submodules card and each submodule's row: a box (the Mac's shippingbox).</summary>
+    private const string SubmoduleGlyph = "\uE7B8";
     private const string StashGlyph = "";
     private const string SearchGlyph = "";
     internal const string ExpandedGlyph = "";
@@ -297,6 +322,7 @@ public sealed partial class SidebarView : UserControl
     private readonly Card _local;
     private readonly Card _remote;
     private readonly Card _worktrees;
+    private readonly Card _submodules;
     private readonly Card _stashes;
     private readonly Card _tags;
 
@@ -320,6 +346,14 @@ public sealed partial class SidebarView : UserControl
     /// <summary>The graph's selected stash, by hash; null when the graph selects another row.</summary>
     private string? _graphStash;
 
+    /// <summary>The selected submodule row's path; null for none (a graph row or a ref row selected since).</summary>
+    private string? _selectedSubmodule;
+
+    /// <summary>The Submodules card is in the Branches tab's stack (the repo has submodules, or their read failed), and
+    /// the Branches tab says all its sections are hidden.</summary>
+    private bool _submodulesStacked;
+    private bool _allHiddenShown;
+
     /// <summary>The tab's session (from the host, once the first data comes): the Tags card's remote status and
     /// filter.</summary>
     private RepoTabSession? _session;
@@ -341,32 +375,12 @@ public sealed partial class SidebarView : UserControl
         _local = MakeCard(SidebarRowKind.Local, "Local", LocalGlyph, "No local branches", "branches", [0.45, 0.6, 0.35, 0.7, 0.5]);
         _remote = MakeCard(SidebarRowKind.Remote, "Remote", RemoteGlyph, "No remotes", "branches", [0.3, 0.55, 0.4]);
         _worktrees = MakeCard(SidebarRowKind.Worktree, "Worktrees", WorktreeGlyph, "No worktrees", "worktrees", [0.4, 0.55]);
+        _submodules = MakeCard(SidebarRowKind.Submodule, "Submodules", SubmoduleGlyph, "No submodules", "submodules", [0.45, 0.3]);
         _stashes = MakeCard(SidebarRowKind.Stash, "Stashes", StashGlyph, "No stashes", "stashes", [0.5, 0.35]);
         _tags = MakeCard(SidebarRowKind.Tag, "Tags", TagGlyph, "No tags", "tags", [0.3, 0.45, 0.35, 0.5]);
         _stashes.Expanded = false;
 
-        foreach (SidebarSectionId id in sections.Ids(SidebarTab.Branches))
-        {
-            switch (id)
-            {
-                case SidebarSectionId.Local: _branchCards.Add(_local); break;
-                case SidebarSectionId.Remote: _branchCards.Add(_remote); break;
-                case SidebarSectionId.Worktrees: _branchCards.Add(_worktrees); break;
-            }
-        }
-
-        if (_branchCards.Count == 0)
-        {
-            // All the Branches tab's sections are hidden (Submodules counts as none): it says so, Stashes included.
-            BranchesCards.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            BranchesCards.Children.Add(HiddenSectionsCard());
-        }
-        else
-        {
-            _branchCards.Add(_stashes);
-            Stack(BranchesCards, _branchCards);
-        }
-
+        RestackBranches();
         Stack(TagsCards, [_tags]);
         if (!sections.Tabs.Contains(SidebarTab.Tags))
         {
@@ -391,6 +405,9 @@ public sealed partial class SidebarView : UserControl
         {
             _session = session;
             session.RemoteTagsChanged += OnRemoteTagsChanged;
+            session.SubmodulesChanged += OnSubmodulesChanged;
+            if (session.Submodules is not null || session.SubmodulesFailure is not null)
+                OnSubmodulesChanged();
         }
 
         Refs? previous = _refs;
@@ -482,11 +499,27 @@ public sealed partial class SidebarView : UserControl
 
     private static Visibility Shown(bool on) => on ? Visibility.Visible : Visibility.Collapsed;
 
+    /// <summary>The detail column no longer shows the selected submodule (a compare took its place): its row is
+    /// deselected. UI thread.</summary>
+    internal void ClearSubmoduleSelection()
+    {
+        if (_selectedSubmodule is null)
+            return;
+        _selectedSubmodule = null;
+        RestoreSelection(_submodules);
+    }
+
     /// <summary>The graph's selection changed: a stash row is selected while its graph row is. UI thread.</summary>
     internal void ShowGraphSelection(GraphItem? item)
     {
         _graphStash = item is { Kind: GraphItemKind.Stash } stash ? stash.Id : null;
         RestoreSelection(_stashes);
+        // A graph row selected: the submodule's detail gave way (none selected: a submodule row's own click cleared it).
+        if (item is not null && _selectedSubmodule is not null)
+        {
+            _selectedSubmodule = null;
+            RestoreSelection(_submodules);
+        }
     }
 
     // Clicks
@@ -501,7 +534,16 @@ public sealed partial class SidebarView : UserControl
         if (row.Kind is SidebarRowKind.Local or SidebarRowKind.Remote or SidebarRowKind.Tag)
         {
             _selectedRef = row.Key;
-            foreach (Card card in new[] { _local, _remote, _tags })
+            _selectedSubmodule = null;
+            foreach (Card card in new[] { _local, _remote, _tags, _submodules })
+                RestoreSelection(card);
+        }
+        else if (row.Kind == SidebarRowKind.Submodule)
+        {
+            // No branch row stands for it (the Mac's sidebarSelection = nil).
+            _selectedSubmodule = row.Key;
+            _selectedRef = null;
+            foreach (Card card in new[] { _local, _remote, _tags, _submodules })
                 RestoreSelection(card);
         }
 
@@ -973,6 +1015,93 @@ public sealed partial class SidebarView : UserControl
         return rows;
     }
 
+    /// <summary>The session's submodules changed (a read came or failed): the Submodules card's rows, or the read's
+    /// message as its empty row (kept open); the Branches tab restacked when the card comes or goes. UI thread.</summary>
+    private void OnSubmodulesChanged()
+    {
+        if (_session is not { } session)
+            return;
+        if (session.Submodules is { } list)
+        {
+            _submodules.NoneText = "No submodules";
+            _submodules.KeepsOpenWhenEmpty = false;
+            SetRows(_submodules, SubmoduleRows(list));
+        }
+        else if (session.SubmodulesFailure is { } failure)
+        {
+            // Already redacted by the session; one line, capped.
+            _submodules.NoneText = DisplayText.Sanitize(failure.Split('\n')[0], NameMaxLength);
+            _submodules.KeepsOpenWhenEmpty = true;
+            SetRows(_submodules, []);
+        }
+
+        (bool stacked, bool allHidden) = BranchesLayout();
+        if (stacked != _submodulesStacked || allHidden != _allHiddenShown)
+            RestackBranches();
+    }
+
+    /// <summary>The Submodules card's longest failure text and submodule name.</summary>
+    private const int NameMaxLength = 200;
+
+    /// <summary>
+    /// The Submodules card's rows (SubmoduleRow at 888c259), in the list's order: a box, the name (a nested one's path,
+    /// one <see cref="NestedIndent"/> in per submodule it is nested in), its state chips as the detail (else the
+    /// recorded commit's short hash), and its path, URL (userinfo removed) and chips in the tooltip. No graph target: a
+    /// click shows its panel.
+    /// </summary>
+    private static List<SidebarRow> SubmoduleRows(IReadOnlyList<Submodule> list)
+    {
+        var rows = new List<SidebarRow>(list.Count);
+        foreach (Submodule submodule in list)
+        {
+            int depth = list.Count(parent => submodule.Path.StartsWith(parent.Path + "/", StringComparison.Ordinal));
+            string name = DisplayText.Sanitize(depth == 0 ? submodule.Name : submodule.Path);
+            string path = DisplayText.Sanitize(submodule.Path);
+            List<string> chips = SubmoduleChips(submodule);
+            var tooltip = new List<string> { path };
+            if (submodule.Url is { } url)
+                tooltip.Add(DisplayText.Sanitize(DisplayText.RedactUrlCredentials(url)));
+            if (chips.Count > 0)
+                tooltip.Add(string.Join(" · ", chips));
+            string branch = submodule.State is SubmoduleState.CheckedOut { Branch: { } checkedOutBranch } ? checkedOutBranch : "";
+            string recorded = submodule.RecordedCommit[..Math.Min(7, submodule.RecordedCommit.Length)];
+            rows.Add(new SidebarRow(
+                SidebarRowKind.Submodule, submodule.Path, name, string.Join(", ", ["Submodule " + path, .. chips]), [],
+                $"{submodule.Name} {submodule.Path} {branch}")
+            {
+                Detail = chips.Count > 0 ? string.Join(" · ", chips) : DisplayText.Sanitize(recorded),
+                Glyph = SubmoduleGlyph,
+                Indent = Inset(depth * NestedIndent),
+                Tooltip = string.Join("\n", tooltip),
+            });
+        }
+
+        return rows;
+    }
+
+    /// <summary>A submodule's state chips (SubmoduleRow.chips at 888c259), sanitized: not initialized or not checked out,
+    /// new commits when its checkout is off the recorded commit, its uncommitted changes, its branch.</summary>
+    private static List<string> SubmoduleChips(Submodule submodule)
+    {
+        var chips = new List<string>(4);
+        if (submodule.State is SubmoduleState.NotInitialized)
+            chips.Add("Not initialized");
+        else if (submodule.State is SubmoduleState.NotCheckedOut)
+            chips.Add("Not checked out");
+        if (submodule.IsMoved)
+            chips.Add("New commits");
+        if (submodule.ChangeCount > 0)
+        {
+            chips.Add(submodule.ChangeCount == 1
+                ? "1 change"
+                : submodule.ChangeCount.ToString(CultureInfo.InvariantCulture) + " changes");
+        }
+
+        if (submodule.State is SubmoduleState.CheckedOut { Branch: { } branch })
+            chips.Add(DisplayText.Sanitize(branch));
+        return chips;
+    }
+
     private static List<SidebarRow> StashRows(IReadOnlyList<Stash> stashes) =>
         [.. stashes.Select(stash =>
         {
@@ -1157,19 +1286,24 @@ public sealed partial class SidebarView : UserControl
         Button eye = HeaderButton(EyeSlashGlyph, 3);
         eye.Visibility = Visibility.Collapsed;
         Button? more = null;
-        if (kind is SidebarRowKind.Local or SidebarRowKind.Remote or SidebarRowKind.Tag)
+        if (kind is SidebarRowKind.Local or SidebarRowKind.Remote or SidebarRowKind.Tag or SidebarRowKind.Worktree
+            or SidebarRowKind.Submodule)
         {
             more = HeaderButton(MoreGlyph, 4);
             AutomationProperties.SetName(more, kind switch
             {
                 SidebarRowKind.Local => "Local branch actions",
                 SidebarRowKind.Remote => "Remote actions",
+                SidebarRowKind.Worktree => "Worktree actions",
+                SidebarRowKind.Submodule => "Submodule actions",
                 _ => "Tag actions",
             });
             ToolTipService.SetToolTip(more, kind switch
             {
                 SidebarRowKind.Local => "Local branches",
                 SidebarRowKind.Remote => "Remotes",
+                SidebarRowKind.Worktree => "Worktrees",
+                SidebarRowKind.Submodule => "Submodules",
                 _ => "Tags",
             });
         }
@@ -1266,6 +1400,12 @@ public sealed partial class SidebarView : UserControl
         eye.Click += (_, _) => ToggleShowsHidden(card);
         if (more is not null && kind == SidebarRowKind.Tag)
             more.Click += (_, _) => ShowTagsViewMenu(more);
+        else if (more is not null && kind == SidebarRowKind.Remote)
+            more.Click += (_, _) => ShowRemotesMenu(more);
+        else if (more is not null && kind == SidebarRowKind.Worktree)
+            more.Click += (_, _) => ShowWorktreesMenu(more);
+        else if (more is not null && kind == SidebarRowKind.Submodule)
+            more.Click += (_, _) => ShowSubmodulesMenu(more);
         else if (more is not null)
             more.Click += (_, _) => ShowBranchViewMenu(more);
         list.ContextRequested += (_, e) => OnRowContextRequested(card, e);
@@ -1321,6 +1461,59 @@ public sealed partial class SidebarView : UserControl
         };
         AutomationProperties.SetName(card, "Branches");
         return card;
+    }
+
+    /// <summary>
+    /// Stacks the Branches tab's cards in the order of <see cref="SidebarSections"/>, then Stashes; the Submodules card
+    /// only while the repo has submodules (or their read failed), so a repo without any has no row and no extra gap for
+    /// it (90e3ace at 888c259: a collapsed card's row would still take the grid's spacing). With no card left (every
+    /// section hidden, or only Submodules visible in a repo without any) the tab says all its sections are hidden;
+    /// while the submodules of such a tab are not read yet it shows Stashes alone, as the Mac does. Constructor and
+    /// <see cref="OnSubmodulesChanged"/>. UI thread.
+    /// </summary>
+    private void RestackBranches()
+    {
+        IReadOnlyList<SidebarSectionId> ids = _sections.Ids(SidebarTab.Branches);
+        (_submodulesStacked, bool allHidden) = BranchesLayout();
+        _allHiddenShown = allHidden;
+        foreach (Card card in _branchCards)
+            card.Stack = null;
+        _branchCards.Clear();
+        BranchesCards.Children.Clear();
+        BranchesCards.RowDefinitions.Clear();
+        if (allHidden)
+        {
+            BranchesCards.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            BranchesCards.Children.Add(HiddenSectionsCard());
+            return;
+        }
+
+        foreach (SidebarSectionId id in ids)
+        {
+            switch (id)
+            {
+                case SidebarSectionId.Local: _branchCards.Add(_local); break;
+                case SidebarSectionId.Remote: _branchCards.Add(_remote); break;
+                case SidebarSectionId.Worktrees: _branchCards.Add(_worktrees); break;
+                case SidebarSectionId.Submodules when _submodulesStacked: _branchCards.Add(_submodules); break;
+            }
+        }
+
+        _branchCards.Add(_stashes);
+        Stack(BranchesCards, _branchCards);
+    }
+
+    /// <summary>The Branches tab's layout now: the Submodules card is stacked (shown in Settings, and the repo has
+    /// submodules or their read failed), and no card is left (all hidden).</summary>
+    private (bool SubmodulesStacked, bool AllHidden) BranchesLayout()
+    {
+        IReadOnlyList<SidebarSectionId> ids = _sections.Ids(SidebarTab.Branches);
+        IReadOnlyList<Submodule>? submodules = _session?.Submodules;
+        bool submodulesShown = submodules is { Count: > 0 }
+            || (submodules is null && _session?.SubmodulesFailure is not null);
+        bool allHidden = ids.All(id => id == SidebarSectionId.Submodules)
+            && (ids.Count == 0 || submodules is { Count: 0 });
+        return (submodulesShown && ids.Contains(SidebarSectionId.Submodules), allHidden);
     }
 
     /// <summary>Puts <paramref name="cards"/> in <paramref name="stack"/>'s rows, in order.</summary>
@@ -1487,7 +1680,12 @@ public sealed partial class SidebarView : UserControl
     {
         if (card.List.SelectionMode == ListViewSelectionMode.None || card.Rows is null)
             return;
-        string? key = card.Kind == SidebarRowKind.Stash ? _graphStash : _selectedRef;
+        string? key = card.Kind switch
+        {
+            SidebarRowKind.Stash => _graphStash,
+            SidebarRowKind.Submodule => _selectedSubmodule,
+            _ => _selectedRef,
+        };
         // A remote-only tag's row shares the key a deleted local tag had, but is never selected.
         SidebarRow? row = key is null ? null : card.Shown.FirstOrDefault(
             row => row.Kind != SidebarRowKind.RemoteTag && string.Equals(row.Key, key, StringComparison.Ordinal));
@@ -1515,23 +1713,586 @@ public sealed partial class SidebarView : UserControl
         UpdateCard(card);
     }
 
-    /// <summary>The Local and Remote cards' "…": Hide Stale Branches, Show All Branches.</summary>
+    /// <summary>The Local card's "…": Hide Stale Branches, Show All Branches (the Remote card's adds its remotes first:
+    /// <see cref="ShowRemotesMenu"/>).</summary>
     private void ShowBranchViewMenu(Button button)
     {
         if (_host is { } host && RefMenus.Build(actions => RefMenus.BranchView(host, actions)) is { } menu)
             menu.ShowAt(button);
     }
 
+    /// <summary>
+    /// The Remote card's "…" (the Mac's remote card accessory: remotes, then branchView): Add Remote…, a submenu per
+    /// remote (<see cref="RemoteMenu"/>), then Hide Stale Branches and Show All Branches. The remotes are the session's
+    /// (<c>git remote</c>), so a remote with no fetched branch, and no row, is reached here.
+    /// </summary>
+    private void ShowRemotesMenu(Button button)
+    {
+        if (_host is not { } host)
+            return;
+        MenuFlyout? menu = RefMenus.Build(actions =>
+        {
+            var items = new List<MenuFlyoutItemBase> { actions.Item("Add Remote…", () => _ = AddRemoteAsync(host)) };
+            IReadOnlyList<string> remotes = host.Session.Remotes;
+            if (remotes.Count > 0)
+            {
+                items.Add(new MenuFlyoutSeparator());
+                foreach (string remote in remotes)
+                {
+                    var submenu = new MenuFlyoutSubItem { Text = DisplayText.Sanitize(remote) };
+                    foreach (MenuFlyoutItemBase item in RemoteMenu(remote, host, actions))
+                        submenu.Items.Add(item);
+                    items.Add(submenu);
+                }
+            }
+
+            items.Add(new MenuFlyoutSeparator());
+            items.AddRange(RefMenus.BranchView(host, actions));
+            return items;
+        });
+        menu?.ShowAt(button);
+    }
+
+    /// <summary>
+    /// One remote's menu (remote(named:), GraphMenus.swift 975-999 at 888c259; <paramref name="name"/> raw): Fetch
+    /// &lt;name&gt;; Rename &lt;name&gt;… and Set URL… (its URL filled in); Push Mirror to &lt;name&gt;… and Remove
+    /// &lt;name&gt;…, both confirmed; Copy URL (off while its URL is unknown).
+    /// </summary>
+    private static List<MenuFlyoutItemBase> RemoteMenu(string name, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        string shown = DisplayText.Sanitize(name);
+        string? url = host.Session.RemoteUrlOf(name);
+        return
+        [
+            actions.Item($"Fetch {shown}", () => _ = host.Session.FetchRemoteAsync(name)),
+            new MenuFlyoutSeparator(),
+            actions.Item($"Rename {shown}…", () => _ = RenameRemoteAsync(host, name)),
+            actions.Item("Set URL…", () => _ = SetRemoteUrlAsync(host, name, url)),
+            new MenuFlyoutSeparator(),
+            actions.Item($"Push Mirror to {shown}…", () => _ = PushMirrorAsync(host, name, url)),
+            actions.Item($"Remove {shown}…", () => _ = RemoveRemoteAsync(host, name, url)),
+            new MenuFlyoutSeparator(),
+            actions.Item("Copy URL", () => host.Copy(url ?? "", "URL"), enabled: url is not null),
+        ];
+    }
+
+    /// <summary>Add Remote…: the form, then the write.</summary>
+    private static async Task AddRemoteAsync(IRepoMenuHost host)
+    {
+        try
+        {
+            if (host.XamlRoot is { } root
+                && await OperationDialogs.AddRemoteAsync(root, host.Session.RemoteNameProblemAsync) is { } answer)
+            {
+                await host.Session.AddRemoteAsync(answer.Name, answer.Url);
+            }
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Add Remote (not run)", error);
+        }
+    }
+
+    /// <summary>Rename &lt;name&gt;…: the form, then the rename (nothing when the name is unchanged, or is only the
+    /// sanitized form of a name with hidden or special characters).</summary>
+    private static async Task RenameRemoteAsync(IRepoMenuHost host, string name)
+    {
+        try
+        {
+            if (host.XamlRoot is not { } root
+                || await OperationDialogs.RenameRemoteAsync(root, name, host.Session.RemoteNameProblemAsync) is not { } newName
+                || string.Equals(newName, name, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            // Belt and braces (the form leaves such a name empty): never rename to the altered name it shows.
+            string shown = DisplayText.Sanitize(name, OperationDialogs.NameMaxLength);
+            if (!string.Equals(shown, name, StringComparison.Ordinal)
+                && (string.Equals(newName, shown, StringComparison.Ordinal)
+                    || string.Equals(newName, shown.Trim(), StringComparison.Ordinal)))
+            {
+                return;
+            }
+
+            await host.Session.RenameRemoteAsync(name, newName);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Rename Remote (not run)", error);
+        }
+    }
+
+    /// <summary>Set URL…: the form (prefilled with <paramref name="url"/>, raw), then the write.</summary>
+    private static async Task SetRemoteUrlAsync(IRepoMenuHost host, string name, string? url)
+    {
+        try
+        {
+            if (host.XamlRoot is { } root && await OperationDialogs.SetRemoteUrlAsync(root, name, url) is { } newUrl)
+                await host.Session.SetRemoteUrlAsync(name, newUrl);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Set Remote URL (not run)", error);
+        }
+    }
+
+    /// <summary>Push Mirror to &lt;name&gt;…: "Push a mirror to &lt;name&gt;?" (destructive), then the push. The URL
+    /// shown has its userinfo removed.</summary>
+    private static async Task PushMirrorAsync(IRepoMenuHost host, string name, string? url)
+    {
+        try
+        {
+            DialogText message = new DialogText("Every branch and tag of ").Code(name);
+            if (url is not null)
+                message.Text(" (").Code(DisplayText.RedactUrlCredentials(url)).Text(")");
+            message.Text(" is replaced by this repository's: refs that do not exist here are deleted on ").Code(name).Text(".");
+            if (host.XamlRoot is { } root
+                && await ConfirmDialog.AskAsync(root, new DialogText("Push a mirror to ").Code(name).Text("?"), message,
+                    "Push Mirror"))
+            {
+                await host.Session.PushMirrorAsync(name);
+            }
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Push Mirror (not run)", error);
+        }
+    }
+
+    /// <summary>Remove &lt;name&gt;…: "Remove the remote &lt;name&gt;?" (destructive), then the removal. The URL shown
+    /// has its userinfo removed.</summary>
+    private static async Task RemoveRemoteAsync(IRepoMenuHost host, string name, string? url)
+    {
+        try
+        {
+            DialogText message = new DialogText("Its remote-tracking branches are deleted here; the repository at ");
+            if (url is not null)
+                message.Code(DisplayText.RedactUrlCredentials(url));
+            else
+                message.Text("its URL");
+            message.Text(" is not touched.");
+            if (host.XamlRoot is { } root
+                && await ConfirmDialog.AskAsync(root, new DialogText("Remove the remote ").Code(name).Text("?"), message,
+                    "Remove Remote"))
+            {
+                await host.Session.RemoveRemoteAsync(name);
+            }
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Remove Remote (not run)", error);
+        }
+    }
+
+    // Submodules (ported from GraphMenus.swift at 888c259: submodule 1050-1105, submodules 1107-1121,
+    // confirmRemoveSubmodule 1123-1130; the Mac's hint action forceRemoveSubmodule, RepoActionBar.swift 461-466;
+    // SubmoduleRow.open and update, SidebarView.swift 706-718).
+
+    /// <summary>The Submodules card's "…": Add Submodule…, Update All, Sync All (<see cref="SubmodulesMenu"/>).</summary>
+    private void ShowSubmodulesMenu(Button button)
+    {
+        if (_host is { } host && RefMenus.Build(actions => SubmodulesMenu(host, actions)) is { } menu)
+            menu.ShowAt(button);
+    }
+
+    /// <summary>The Submodules card's menu: Add Submodule… (the form), then Update All and Sync All, off with the Mac's
+    /// reason in a repo without submodules.</summary>
+    internal static List<MenuFlyoutItemBase> SubmodulesMenu(IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        RepoTabSession session = host.Session;
+        bool hasSubmodules = session.Submodules is { Count: > 0 };
+        string? none = hasSubmodules ? null : "This repository has no submodules.";
+        return
+        [
+            actions.Item("Add Submodule…", () => _ = AddSubmoduleAsync(host)),
+            new MenuFlyoutSeparator(),
+            actions.Item("Update All", () => _ = session.UpdateSubmodulesAsync([], initialize: false),
+                enabled: hasSubmodules, toolTip: none),
+            actions.Item("Sync All", () => _ = session.SyncSubmodulesAsync([]), enabled: hasSubmodules, toolTip: none),
+        ];
+    }
+
+    /// <summary>
+    /// A submodule row's menu (<paramref name="path"/> as the list has it): Open in New Tab (once checked out),
+    /// Initialize or Update, Sync URL (once initialized), Stage New Pointer (once its checkout moved), Set URL…,
+    /// Set Branch…, Copy › Path and URL, Reveal in File Explorer and Remove… (confirmed). A nested one's pointer and URL
+    /// live in its parent submodule, so it only opens, copies and reveals, the others off with the Mac's tooltip. A path
+    /// the list does not have gets its items disabled.
+    /// </summary>
+    private static List<MenuFlyoutItemBase> SubmoduleMenu(string path, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        RepoTabSession session = host.Session;
+        IReadOnlyList<Submodule> list = session.Submodules ?? [];
+        Submodule? submodule = list.FirstOrDefault(each => string.Equals(each.Path, path, StringComparison.Ordinal));
+        bool isNested = SubmoduleDetail.IsNestedIn(path, list);
+        bool isCheckedOut = submodule?.State is SubmoduleState.CheckedOut;
+        bool isInitialized = submodule is not null && submodule.State is not SubmoduleState.NotInitialized;
+        bool canWrite = submodule is not null && !isNested;
+        string? nested = isNested ? "A nested submodule: act on it from its parent submodule's tab." : null;
+        string verb = isCheckedOut ? "Update" : "Initialize";
+        bool isMoved = submodule?.IsMoved ?? false;
+        string? url = submodule?.Url;
+        var copy = new MenuFlyoutSubItem { Text = "Copy" };
+        copy.Items.Add(actions.Item("Path", () => host.Copy(path, "Path")));
+        copy.Items.Add(actions.Item("URL", () => host.Copy(url ?? "", "URL"), enabled: url is not null,
+            toolTip: url is null ? "No URL in .gitmodules." : null));
+        return
+        [
+            actions.Item("Open in New Tab", () => OpenSubmodule(host, path), enabled: isCheckedOut,
+                toolTip: submodule is not null && !isCheckedOut ? "It has no checkout: initialize it first." : null),
+            new MenuFlyoutSeparator(),
+            actions.Item(verb, () => _ = session.UpdateSubmodulesAsync([path], initialize: !isCheckedOut),
+                enabled: canWrite, toolTip: nested),
+            actions.Item("Sync URL", () => _ = session.SyncSubmodulesAsync([path]), enabled: canWrite && isInitialized,
+                toolTip: nested ?? (canWrite && !isInitialized ? "Not initialized: nothing to sync." : null)),
+            actions.Item("Stage New Pointer", () => _ = session.StageSubmodulePointerAsync(path),
+                enabled: canWrite && isMoved,
+                toolTip: nested ?? (canWrite && isCheckedOut && !isMoved ? "Its checkout is on the recorded commit." : null)),
+            new MenuFlyoutSeparator(),
+            actions.Item("Set URL…", () => _ = SetSubmoduleUrlAsync(host, path), enabled: canWrite, toolTip: nested),
+            actions.Item("Set Branch…", () => _ = SetSubmoduleBranchAsync(host, path), enabled: canWrite, toolTip: nested),
+            new MenuFlyoutSeparator(),
+            copy,
+            actions.Item("Reveal in File Explorer", () => RevealSubmodule(host, path), enabled: submodule is not null),
+            new MenuFlyoutSeparator(),
+            actions.Item("Remove…", () => _ = RemoveSubmoduleAsync(host, path), enabled: canWrite, toolTip: nested),
+        ];
+    }
+
+    /// <summary>A submodule row's double-click: opens a checked-out one in a tab, or initializes (and checks out) a
+    /// top-level one with no checkout; a nested one with no checkout is left alone.</summary>
+    private static void OpenOrInitializeSubmodule(IRepoMenuHost host, string path)
+    {
+        IReadOnlyList<Submodule> list = host.Session.Submodules ?? [];
+        if (list.FirstOrDefault(each => string.Equals(each.Path, path, StringComparison.Ordinal)) is not { } submodule)
+            return;
+        if (submodule.State is SubmoduleState.CheckedOut)
+            OpenSubmodule(host, path);
+        else if (!SubmoduleDetail.IsNestedIn(path, list))
+            _ = host.Session.UpdateSubmodulesAsync([path], initialize: true);
+    }
+
+    /// <summary>Open in New Tab: the submodule's folder as a repo of its own, in a new tab of this tab's window (no
+    /// group: it is another repository).</summary>
+    internal static void OpenSubmodule(IRepoMenuHost host, string path)
+    {
+        if (host.Session.SubmoduleFolder(path) is { } folder && host.Manager.TabOf(host.Session) is { } tab)
+            host.Manager.OpenRepo(tab.Window, folder);
+    }
+
+    /// <summary>Reveal in File Explorer (the Mac's Reveal in Finder): the submodule's folder selected in Explorer.</summary>
+    internal static void RevealSubmodule(IRepoMenuHost host, string path)
+    {
+        if (host.Manager.TabOf(host.Session) is { } tab)
+            ExplorerReveal.ShowInRepo(tab.Window, host.Session.WorktreeRoot, path);
+    }
+
+    /// <summary>Add Submodule… (the card's menu): the form, then the write. Never throws.</summary>
+    internal static async Task AddSubmoduleAsync(IRepoMenuHost host)
+    {
+        try
+        {
+            RepoTabSession session = host.Session;
+            if (host.XamlRoot is { } root
+                && await OperationDialogs.AddSubmoduleAsync(root, session.BranchNameProblemAsync) is { } add)
+            {
+                await session.AddSubmoduleAsync(add.Url, add.Path, add.Branch, add.Recursive);
+            }
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Add Submodule (not run)", error);
+        }
+    }
+
+    /// <summary>Set URL…: the form prefilled with the submodule's URL, then the write. Never throws.</summary>
+    private static async Task SetSubmoduleUrlAsync(IRepoMenuHost host, string path)
+    {
+        try
+        {
+            RepoTabSession session = host.Session;
+            string? url = session.Submodules?.FirstOrDefault(each => string.Equals(each.Path, path, StringComparison.Ordinal))?.Url;
+            if (host.XamlRoot is { } root && await OperationDialogs.SetSubmoduleUrlAsync(root, path, url) is { } newUrl)
+                await session.SetSubmoduleUrlAsync(path, newUrl);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Set Submodule URL (not run)", error);
+        }
+    }
+
+    /// <summary>Set Branch…: the form prefilled with the branch <c>.gitmodules</c> sets (empty: the remote's default),
+    /// then the write. Never throws.</summary>
+    private static async Task SetSubmoduleBranchAsync(IRepoMenuHost host, string path)
+    {
+        try
+        {
+            RepoTabSession session = host.Session;
+            string? branch = session.Submodules
+                ?.FirstOrDefault(each => string.Equals(each.Path, path, StringComparison.Ordinal))?.Branch;
+            if (host.XamlRoot is { } root
+                && await OperationDialogs.SetSubmoduleBranchAsync(root, path, branch, session.BranchNameProblemAsync)
+                    is { } newBranch)
+            {
+                await session.SetSubmoduleBranchAsync(path, newBranch);
+            }
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Set Submodule Branch (not run)", error);
+        }
+    }
+
+    /// <summary>Remove… (confirmRemoveSubmodule): "Remove the submodule &lt;path&gt;?" naming what is lost, then the
+    /// removal; one git refuses for local modifications offers the forced removal, confirmed again, as the Mac's toast
+    /// action does. Never throws.</summary>
+    internal static async Task RemoveSubmoduleAsync(IRepoMenuHost host, string path)
+    {
+        try
+        {
+            DialogText message = new DialogText("Its folder, its clone in ").Code(".git/modules")
+                .Text(" and any commits not pushed from it are deleted, and the removal is staged. This cannot be undone.");
+            if (host.XamlRoot is not { } root
+                || !await ConfirmDialog.AskAsync(root, new DialogText("Remove the submodule ").Code(path).Text("?"),
+                    message, "Remove Submodule"))
+            {
+                return;
+            }
+
+            if (await host.Session.RemoveSubmoduleAsync(path, force: false) == RepoTabSession.RemoveSubmoduleOutcome.HasChanges)
+                await ForceRemoveSubmoduleAsync(host, path);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Remove Submodule (not run)", error);
+        }
+    }
+
+    /// <summary>The forced removal (forceRemoveSubmodule): "Remove the submodule &lt;path&gt; anyway?", then the
+    /// removal with force.</summary>
+    private static async Task ForceRemoveSubmoduleAsync(IRepoMenuHost host, string path)
+    {
+        DialogText message = new DialogText("Its folder with its uncommitted changes and untracked files, its clone in ")
+            .Code(".git/modules")
+            .Text(" and any commits not pushed from it are deleted. This cannot be undone.");
+        if (host.XamlRoot is { } root
+            && await ConfirmDialog.AskAsync(root, new DialogText("Remove the submodule ").Code(path).Text(" anyway?"),
+                message, "Remove Submodule"))
+        {
+            await host.Session.RemoveSubmoduleAsync(path, force: true);
+        }
+    }
+
+    // Worktrees (ported from GraphMenus.swift at 888c259: worktree 1001-1035, worktrees 1037-1047,
+    // removeUnavailableReason 1181-1188, confirmForceRemove 1199-1207; the Mac's hint action forceRemoveWorktree,
+    // RepoActionBar.swift 332-335 and 457-460).
+
+    /// <summary>The Worktrees card's "…": Add Worktree…, Prune Worktrees (<see cref="WorktreesMenu"/>).</summary>
+    private void ShowWorktreesMenu(Button button)
+    {
+        if (_host is { } host && RefMenus.Build(actions => WorktreesMenu(host, actions)) is { } menu)
+            menu.ShowAt(button);
+    }
+
+    /// <summary>The Worktrees card's menu: Add Worktree… (the form, <see cref="AddWorktreeAsync"/>) and Prune Worktrees,
+    /// off with the Mac's reason while no worktree's folder is missing.</summary>
+    private static List<MenuFlyoutItemBase> WorktreesMenu(IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        bool prunable = host.Worktrees.Any(info => info.Worktree.IsPrunable);
+        return
+        [
+            actions.Item("Add Worktree…", () => _ = AddWorktreeAsync(host, null, null)),
+            actions.Item("Prune Worktrees", () => _ = host.Session.PruneWorktreesAsync(), enabled: prunable,
+                toolTip: prunable ? null : "No worktree's folder is missing: nothing to prune."),
+        ];
+    }
+
+    /// <summary>
+    /// A worktree row's menu (<paramref name="path"/> as the worktree list has it): Open in New Tab (off for this tab's
+    /// own and a missing one), Remove &lt;name&gt;… (confirmed; off with the Mac's reason for the main worktree, this
+    /// tab's own, a missing or a locked one), Force Remove &lt;name&gt;… for one with changes (confirmed), the card's
+    /// Prune Worktrees, Copy Path and Reveal in File Explorer (off for a missing folder). A path the list does not have
+    /// keeps only Copy Path enabled.
+    /// </summary>
+    private static List<MenuFlyoutItemBase> WorktreeMenu(string path, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        WorktreeInfo? info = host.Worktrees.FirstOrDefault(each => string.Equals(each.Path, path, StringComparison.Ordinal));
+        string name = DisplayText.Sanitize(info?.Name ?? PathFlavor.Host.LastComponent(path));
+        bool canOpen = info is { IsCurrent: false, Worktree.IsPrunable: false };
+        string? reason = info is null ? null : RemoveUnavailableReason(info);
+        bool missing = info?.Worktree.IsPrunable ?? false;
+        var items = new List<MenuFlyoutItemBase>
+        {
+            actions.Item("Open in New Tab", () => host.Manager.OpenWorktree(host.Session, path), enabled: canOpen),
+            new MenuFlyoutSeparator(),
+            actions.Item($"Remove {name}…", () => _ = RemoveWorktreeAsync(host, path),
+                enabled: info is not null && reason is null, toolTip: reason),
+        };
+        if (info is { IsDirty: true } && reason is null)
+            items.Add(actions.Item($"Force Remove {name}…", () => _ = ForceRemoveWorktreeAsync(host, path)));
+        items.Add(new MenuFlyoutSeparator());
+        // The card's menu without Add Worktree… (the Mac's dropFirst).
+        items.AddRange(WorktreesMenu(host, actions).Skip(1));
+        items.Add(new MenuFlyoutSeparator());
+        items.Add(actions.Item("Copy Path", () => host.Copy(path, "Path")));
+        items.Add(actions.Item("Reveal in File Explorer", () => RevealWorktree(host, path), enabled: !missing,
+            toolTip: missing ? "Its folder is missing." : null));
+        return items;
+    }
+
+    /// <summary>Why a worktree cannot be removed from this tab, in the Mac's words; null when it can.</summary>
+    private static string? RemoveUnavailableReason(WorktreeInfo info)
+    {
+        if (info.Worktree.IsMain)
+            return "The main worktree cannot be removed.";
+        if (info.IsCurrent)
+            return "This tab's own worktree: remove it from another worktree's tab.";
+        if (info.Worktree.IsPrunable)
+            return "Its folder is gone: Prune Worktrees removes its record.";
+        if (info.Worktree.IsLocked)
+            return "It is locked: unlock it with git worktree unlock first.";
+        return null;
+    }
+
+    /// <summary>
+    /// Add Worktree… (the Worktrees card's, and a branch's "Add Worktree for &lt;name&gt;…" with
+    /// <paramref name="source"/> and its <paramref name="label"/>): the form (<see cref="WorktreeDialog"/>, its folder
+    /// picker owned by the tab's window), then the write. Never throws.
+    /// </summary>
+    internal static async Task AddWorktreeAsync(IRepoMenuHost host, GitOperations.WorktreeSource? source, string? label)
+    {
+        try
+        {
+            if (host.XamlRoot is not { } root)
+                return;
+            RepoTabSession session = host.Session;
+            WindowManager manager = host.Manager;
+            var request = new WorktreeDialogRequest(
+                source, label, [.. (host.Refs?.LocalBranches ?? []).Select(branch => branch.Name)], host.Worktrees,
+                session.WorktreeRoot,
+                () => manager.TabOf(session) is { } tab ? manager.PickFolderAsync(tab.Window) : Task.FromResult<string?>(null),
+                session.PrepareAddWorktreeAsync);
+            if (await WorktreeDialog.AskAsync(root, request) is { } add)
+                await session.AddWorktreeAsync(add);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Add Worktree (not run)", error);
+        }
+    }
+
+    /// <summary>Remove &lt;name&gt;…: "Remove the worktree &lt;name&gt;?", then the removal
+    /// (<see cref="WindowManager.RemoveWorktreeAsync"/>); one git refuses for its changes offers the forced removal
+    /// (<see cref="ForceRemoveWorktreeAsync"/>), as the Mac's toast action does.</summary>
+    private static async Task RemoveWorktreeAsync(IRepoMenuHost host, string path)
+    {
+        try
+        {
+            string name = PathFlavor.Host.LastComponent(path);
+            WorktreeInfo? info = host.Worktrees.FirstOrDefault(each => string.Equals(each.Path, path, StringComparison.Ordinal));
+            DialogText message = new DialogText("Its folder ").Code(KeyPaths.Abbreviated(path)).Text(" is deleted.");
+            if (info?.Worktree.Branch is { } branch)
+            {
+                string shortName = branch.StartsWith("refs/heads/", StringComparison.Ordinal) ? branch["refs/heads/".Length..] : branch;
+                message.Text(" The branch ").Code(shortName).Text(" is kept.");
+            }
+
+            message.Text(" Git refuses when it has uncommitted changes or untracked files.");
+            if (host.XamlRoot is not { } root
+                || !await ConfirmDialog.AskAsync(root, new DialogText("Remove the worktree ").Code(name).Text("?"), message,
+                    "Remove Worktree"))
+            {
+                return;
+            }
+
+            if (await host.Manager.RemoveWorktreeAsync(host.Session, path, force: false)
+                == RepoTabSession.RemoveWorktreeOutcome.HasChanges)
+            {
+                await ForceRemoveWorktreeAsync(host, path);
+            }
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Remove Worktree (not run)", error);
+        }
+    }
+
+    /// <summary>Force Remove &lt;name&gt;… (confirmForceRemove): "Force remove the worktree &lt;name&gt;?" with its
+    /// changes counted when the list read them, then the removal with force.</summary>
+    private static async Task ForceRemoveWorktreeAsync(IRepoMenuHost host, string path)
+    {
+        try
+        {
+            string name = PathFlavor.Host.LastComponent(path);
+            WorktreeChanges? changes = host.Worktrees
+                .FirstOrDefault(each => string.Equals(each.Path, path, StringComparison.Ordinal))?.Changes;
+            string? detail = changes is null ? null : ChangesDetail(changes);
+            string what = detail is { Length: > 0 }
+                ? $"Its uncommitted changes ({detail}), its untracked files"
+                : "Its uncommitted changes";
+            DialogText message = new DialogText(what + " and its folder ").Code(KeyPaths.Abbreviated(path))
+                .Text(" are deleted. This cannot be undone.");
+            if (host.XamlRoot is { } root
+                && await ConfirmDialog.AskAsync(root, new DialogText("Force remove the worktree ").Code(name).Text("?"),
+                    message, "Force Remove"))
+            {
+                await host.Manager.RemoveWorktreeAsync(host.Session, path, force: true);
+            }
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Force Remove Worktree (not run)", error);
+        }
+    }
+
+    /// <summary>"2 unstaged · 1 staged" (WorktreeChanges.detail at 888c259).</summary>
+    private static string ChangesDetail(WorktreeChanges changes)
+    {
+        var parts = new List<string>(2);
+        if (changes.Unstaged > 0)
+            parts.Add(changes.Unstaged.ToString(CultureInfo.InvariantCulture) + " unstaged");
+        if (changes.Staged > 0)
+            parts.Add(changes.Staged.ToString(CultureInfo.InvariantCulture) + " staged");
+        return string.Join(" · ", parts);
+    }
+
+    /// <summary>Reveal in File Explorer (the Mac's Reveal in Finder): the worktree's folder selected in Explorer, from
+    /// the tab's window; a toast when it is gone.</summary>
+    private static void RevealWorktree(IRepoMenuHost host, string path)
+    {
+        if (host.Manager.TabOf(host.Session) is { } tab)
+            ExplorerReveal.Show(tab.Window, "Reveal in File Explorer", path, "Its folder is missing.");
+    }
+
     /// <summary>A ref row's menu (a right click, the menu key): its operations, visibility and Copy; a stash row's: the graph stash
-    /// row's, on that row's stash (its hash).</summary>
+    /// row's, on that row's stash (its hash); a remote's row (a group header of the Remote card): <see cref="RemoteMenu"/>.</summary>
     private void OnRowContextRequested(Card card, ContextRequestedEventArgs e)
     {
+        SidebarGroup? group = e.OriginalSource switch
+        {
+            ListViewHeaderItem { Content: SidebarGroup header } => header,
+            FrameworkElement { DataContext: SidebarGroup context } => context,
+            _ => null,
+        };
+        if (group is not null && card.Kind == SidebarRowKind.Remote && _host is { } remoteHost)
+        {
+            e.Handled = true;
+            if (RefMenus.Build(actions => RemoteMenu(group.Remote, remoteHost, actions)) is not { } remoteMenu)
+                return;
+            if (e.TryGetPosition(card.List, out Windows.Foundation.Point at))
+                remoteMenu.ShowAt(card.List, new Microsoft.UI.Xaml.Controls.Primitives.FlyoutShowOptions { Position = at });
+            else
+                remoteMenu.ShowAt(e.OriginalSource as FrameworkElement ?? card.List);
+            return;
+        }
+
         SidebarRow? row = e.OriginalSource is ListViewItem container
             ? card.List.ItemFromContainer(container) as SidebarRow
             : (e.OriginalSource as FrameworkElement)?.DataContext as SidebarRow;
         if (row is null || _host is not { } host
             || row.Kind is not (SidebarRowKind.Local or SidebarRowKind.Remote or SidebarRowKind.Tag or SidebarRowKind.Stash
-                or SidebarRowKind.RemoteTag))
+                or SidebarRowKind.RemoteTag or SidebarRowKind.Worktree or SidebarRowKind.Submodule))
         {
             return;
         }
@@ -1540,6 +2301,8 @@ public sealed partial class SidebarView : UserControl
         MenuFlyout? built = row.Kind switch
         {
             SidebarRowKind.Stash => RefMenus.Build(actions => GraphMenus.StashRow(row.Key, _stashList ?? [], host, actions)),
+            SidebarRowKind.Worktree => RefMenus.Build(actions => WorktreeMenu(row.Key, host, actions)),
+            SidebarRowKind.Submodule => RefMenus.Build(actions => SubmoduleMenu(row.Key, host, actions)),
             SidebarRowKind.RemoteTag => RefMenus.Build(
                 actions => RefMenus.RemoteOnlyTag(ShortName(row.Key), row.RemoteOnly ?? [], host, actions)),
             _ => RefMenus.Build(actions => RefMenus.Ref(row.Kind, ShortName(row.Key), host, actions)),
@@ -1553,8 +2316,9 @@ public sealed partial class SidebarView : UserControl
     }
 
     /// <summary>A branch or tag row's double-click (the sidebar's ref rows at 52c12c9): the click already selected it,
-    /// this checks its ref out (<see cref="CheckoutFlow"/>: a tag as a detached HEAD, confirmed). Not on a row's eye
-    /// button.</summary>
+    /// this checks its ref out (<see cref="CheckoutFlow"/>: a tag as a detached HEAD, confirmed). A submodule row's
+    /// (SubmoduleRow.open at 888c259): opens a checked-out one in a tab, or initializes a top-level one with no checkout.
+    /// Not on a row's eye button.</summary>
     private void OnRowDoubleTapped(Card card, DoubleTappedRoutedEventArgs e)
     {
         ListViewItem? container = null;
@@ -1569,6 +2333,13 @@ public sealed partial class SidebarView : UserControl
         object? item = container is not null
             ? card.List.ItemFromContainer(container)
             : (e.OriginalSource as FrameworkElement)?.DataContext;
+        if (item is SidebarRow { Kind: SidebarRowKind.Submodule } submoduleRow && _host is { } submoduleHost)
+        {
+            e.Handled = true;
+            OpenOrInitializeSubmodule(submoduleHost, submoduleRow.Key);
+            return;
+        }
+
         if (item is not SidebarRow { Kind: SidebarRowKind.Local or SidebarRowKind.Remote or SidebarRowKind.Tag } row
             || _host is not { } host)
         {

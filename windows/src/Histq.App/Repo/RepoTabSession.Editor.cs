@@ -243,7 +243,8 @@ internal sealed partial class RepoTabSession
         catch (Exception)
         {
             // Expected (another app holds the clipboard): a toast, not a crash.log entry.
-            WriteFailed?.Invoke("Copy Text", "The clipboard is in use by another app. Try again.");
+            WriteFailed?.Invoke(
+                new WriteProblem(ToastKind.Warning, "Copy Text", "The clipboard is in use by another app. Try again."));
         }
     }
 
@@ -603,72 +604,85 @@ internal sealed partial class RepoTabSession
         _editorChecks++;
         Editor = editor with { Saving = true };
         EditorChanged?.Invoke();
-
-        byte[]? written = null;
-        EditableText? savedCodec = null;
-        EditorDiskChange? change = null;
-        string? failure = null;
+        RunningOperation running = BeginRunning("Saving " + path[(path.LastIndexOf('/') + 1)..]);
         try
         {
-            // The codec of the bytes written too: the base and its text stay one load (a new view of it reads back).
-            (written, savedCodec) = await Task.Run(() =>
+            byte[]? written = null;
+            EditableText? savedCodec = null;
+            EditorDiskChange? change = null;
+            string? failure = null;
+            try
             {
-                byte[] data = WriteEditedFile(root, path, lf, codec, @base);
-                return (data, EditableText.Decode(data));
-            });
-        }
-        catch (EditableFileRefusal refusal) when (refusal.Kind == EditableFileRefusalKind.Modified)
-        {
-            change = EditorDiskChange.Modified;
-        }
-        catch (EditableFileRefusal refusal) when (refusal.Kind == EditableFileRefusalKind.Deleted)
-        {
-            change = EditorDiskChange.Deleted;
-        }
-        catch (EditableFileRefusal refusal)
-        {
-            failure = SaveMessage(refusal);
-        }
-        catch (OperationCanceledException)
-        {
-            // The tab closed before the write ran: nothing was written.
-        }
-        catch (Exception error)
-        {
-            failure = WriteMessage(error);
-        }
-
-        if (_disposed)
-            return written is not null;
-        try
-        {
-            _editorChecks++;
-            if (Editor is { Content: EditorContent.Text now } current && current.LoadId == loadId)
+                // The codec of the bytes written too: the base and its text stay one load (a new view of it reads
+                // back).
+                (written, savedCodec) = await Task.Run(() =>
+                {
+                    byte[] data = WriteEditedFile(root, path, lf, codec, @base);
+                    return (data, EditableText.Decode(data));
+                });
+            }
+            catch (EditableFileRefusal refusal) when (refusal.Kind == EditableFileRefusalKind.Modified)
             {
-                // Typed during the write: still unsaved (compared again once typing pauses).
-                bool dirty = written is not null ? _editorEdits != edits : current.Dirty;
-                Editor = written is not null
-                    ? current with
-                    {
-                        Saving = false, Dirty = dirty, DiskChange = null,
-                        Content = new EditorContent.Text(written, savedCodec ?? now.Codec),
-                    }
-                    : current with { Saving = false, DiskChange = change ?? current.DiskChange };
-                if (written is not null && dirty)
-                    RestartDirtyCheck();
-                EditorChanged?.Invoke();
+                change = EditorDiskChange.Modified;
+            }
+            catch (EditableFileRefusal refusal) when (refusal.Kind == EditableFileRefusalKind.Deleted)
+            {
+                change = EditorDiskChange.Deleted;
+            }
+            catch (EditableFileRefusal refusal)
+            {
+                failure = SaveMessage(refusal);
+            }
+            catch (OperationCanceledException)
+            {
+                // The tab closed before the write ran: nothing was written.
+            }
+            catch (Exception error)
+            {
+                // Whole (redacted): the toast shows its first lines and copies it all.
+                failure = WriteText(error);
             }
 
-            if (failure is not null)
-                WriteFailed?.Invoke("Save " + DisplayText.Sanitize(path[(path.LastIndexOf('/') + 1)..]), failure);
-        }
-        catch (Exception error)
-        {
-            // A handler that throws must not leave the task faulted unobserved; the editor keeps what it shows.
-            CrashLog.Recovered("RepoTabSession.SaveEditor (end not shown)", error);
-        }
+            if (_disposed)
+                return written is not null;
+            try
+            {
+                _editorChecks++;
+                if (Editor is { Content: EditorContent.Text now } current && current.LoadId == loadId)
+                {
+                    // Typed during the write: still unsaved (compared again once typing pauses).
+                    bool dirty = written is not null ? _editorEdits != edits : current.Dirty;
+                    Editor = written is not null
+                        ? current with
+                        {
+                            Saving = false, Dirty = dirty, DiskChange = null,
+                            Content = new EditorContent.Text(written, savedCodec ?? now.Codec),
+                        }
+                        : current with { Saving = false, DiskChange = change ?? current.DiskChange };
+                    if (written is not null && dirty)
+                        RestartDirtyCheck();
+                    EditorChanged?.Invoke();
+                }
 
-        return written is not null;
+                if (failure is not null)
+                {
+                    WriteFailed?.Invoke(new WriteProblem(ToastKind.Failure,
+                        "Save " + DisplayText.Sanitize(path[(path.LastIndexOf('/') + 1)..]) + " failed", null,
+                        failure));
+                }
+            }
+            catch (Exception error)
+            {
+                // A handler that throws must not leave the task faulted unobserved; the editor keeps what it shows.
+                CrashLog.Recovered("RepoTabSession.SaveEditor (end not shown)", error);
+            }
+
+            return written is not null;
+        }
+        finally
+        {
+            EndRunning(running);
+        }
     }
 
     /// <summary>

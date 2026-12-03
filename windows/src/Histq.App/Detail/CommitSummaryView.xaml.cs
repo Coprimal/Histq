@@ -141,6 +141,7 @@ public sealed partial class CommitSummaryView : UserControl
     private readonly Button _edit;
     private readonly Brush _editBrush;
     private readonly Brush _editingBrush;
+    private readonly Brush _overBrush;
 
     /// <summary>The summary shown (its raw message and SHA are what the buttons copy); null before the first.</summary>
     private CommitSummary? _shown;
@@ -190,6 +191,7 @@ public sealed partial class CommitSummaryView : UserControl
         HashRow.Children.Add(_copyHash);
         _editBrush = PaletteResources.Brush("GraphSecondaryTextBrush");
         _editingBrush = PaletteResources.Brush("BrandAccentBrush");
+        _overBrush = new SolidColorBrush(PaletteResources.Color("Lane1Color"));
         _edit = IconButton("Edit message", EditGlyph);
         _edit.Click += (_, _) => EditTapped();
         Grid.SetColumn(_edit, 2);
@@ -457,9 +459,10 @@ public sealed partial class CommitSummaryView : UserControl
         _editing && !_saving && RepoTabSession.NormalizeMessage(EditSummaryBox.Text).Trim().Length > 0
         && !string.Equals(EditorDraft(), _baseline, StringComparison.Ordinal);
 
-    /// <summary>The fields, Cancel and Update Message follow the editor's state.</summary>
+    /// <summary>The fields, the summary's counter, Cancel and Update Message follow the editor's state.</summary>
     private void ShowEditorState()
     {
+        CommitBox.ShowCounter(EditCounter, EditSummaryBox.Text, _editBrush, _overBrush);
         EditSummaryBox.IsEnabled = !_saving;
         EditDescriptionBox.IsEnabled = !_saving;
         EditCancelButton.IsEnabled = !_saving;

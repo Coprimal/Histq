@@ -66,7 +66,7 @@ internal interface ITabDragHost : ITabsView
 
     void ToggleGroup(Guid id);
 
-    /// <summary>A press on it picks it alone and it never drags (the popped-out archived tab, a pinned cell).</summary>
+    /// <summary>A press on it picks it alone and it never drags (one of the archive's tabs, a pinned cell).</summary>
     bool PressesAlone(Guid id);
 
     /// <summary>The canvas a pressed element's pointer is measured in; null for an element that never drags.</summary>
@@ -99,8 +99,9 @@ internal interface ITabDragHost : ITabsView
 /// a group, a refused move (its toast in this window) or no Histq window there snaps back. A chip released before the threshold collapses or shows its
 /// group, on release (as on the Mac: a click must be told from a drag). A middle click on a tab closes it. The right
 /// button is left alone (the tab's menu, task 10.1). While a press is held the title bar's Passthrough rects stay put.
-/// A press on the popped-out archived tab or a vertical pinned cell picks it alone and never drags
-/// (<see cref="ITabDragHost.PressesAlone"/>).
+/// A press on one of the archive's tabs (<see cref="WindowTabs.IsInArchive"/>) or a vertical pinned cell picks it alone
+/// and never drags (<see cref="ITabDragHost.PressesAlone"/>); no unit drops at or after
+/// <see cref="WindowTabs.NormalEnd"/> (cc771fc, TabStrip.swift at 888c259).
 /// </summary>
 internal sealed class TabDragController
 {
@@ -200,7 +201,7 @@ internal sealed class TabDragController
         if (!properties.IsLeftButtonPressed)
             return;
 
-        // The popped-out archived tab (and a vertical pinned cell) is never in a multi-selection and never drags:
+        // The archive's tabs (and a vertical pinned cell) are never in a multi-selection and never drag:
         // Shift/Ctrl press it plainly.
         if (_host.PressesAlone(id))
         {
@@ -326,7 +327,8 @@ internal sealed class TabDragController
             _ => new TabArrangement.Unit.Tab(press.Id),
         };
         IReadOnlyList<TabArrangement.Entry> entries = model.ArrangementEntries;
-        if (TabGroupSpans.RangeOf(unit, entries) is not { } range)
+        // The archive's tabs and their box never drag (RangeOf covers the archive's box too).
+        if (TabGroupSpans.RangeOf(unit, entries) is not { } range || range.Last >= model.NormalEnd)
             return false;
         Guid? group = layout.Spans.GroupOf(unit, entries);
         press.Drag = new TabDrag(unit, range, range.First, group, group, 0);
@@ -380,7 +382,9 @@ internal sealed class TabDragController
             return;
         }
 
-        if (outside || (drag.Index == drag.Range.First && drag.Group == drag.Origin) || _host.Window is not { } window)
+        // Nothing lands at or after the archive's tabs (DragTarget never aims there; a model changed under the drag).
+        if (outside || (drag.Index == drag.Range.First && drag.Group == drag.Origin) || _host.Window is not { } window
+            || drag.Index + drag.Range.Last - drag.Range.First >= window.Tabs.NormalEnd)
         {
             _host.SnapBack(drag);
             return;

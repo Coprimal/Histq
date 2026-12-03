@@ -10,6 +10,7 @@ using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.UI;
 using Microsoft.UI.Composition.SystemBackdrops;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 #if HISTQ_QA
@@ -17,6 +18,7 @@ using Microsoft.UI.Xaml.Automation;
 #endif
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Windows.Foundation;
 using Windows.Graphics;
 using WinRT.Interop;
@@ -106,6 +108,12 @@ public sealed partial class MainWindow : Window
     /// through.</summary>
     private bool _closeConfirmed;
 
+    // The footer's running status: the session it follows (the selected tab's), the ring's SpinnerDelay timer and the
+    // title's pulse (made once, in AttachRunningStatus).
+    private RepoTabSession? _runningSession;
+    private DispatcherQueueTimer? _runningSpinnerTimer;
+    private Storyboard? _runningPulse;
+
 #if HISTQ_QA
     private GraphCanvas? _qaGraph;
 
@@ -141,6 +149,8 @@ public sealed partial class MainWindow : Window
         Tabs = tabs;
         InitializeComponent();
         Title = "Histq";
+        // Settings › General › Notifications, read off the UI thread (once for every window).
+        ToastHost.FollowLevel(manager.Preferences);
 
         // In the constructor, so the system title bar never shows first. Tall needs ExtendsContentIntoTitleBar first.
         ExtendsContentIntoTitleBar = true;
@@ -188,6 +198,7 @@ public sealed partial class MainWindow : Window
             RootGrid.Background = PaletteResources.Brush("WindowBaseBrush");
 
         VersionText.Text = $"v{Version}";
+        AttachRunningStatus();
 
         if (saved is not null)
             RestoreFrame(saved);
@@ -282,26 +293,41 @@ public sealed partial class MainWindow : Window
         SheetArea.Margin = new Thickness(inset + (left ? VerticalTabs.Width : 0), 0, inset, 0);
     }
 
-    /// <summary>Shows a warning toast at the window's bottom right (a refused tab move, a session not saved).</summary>
+    /// <summary>Shows a failure toast at the window's bottom right (a refused tab move, a session not saved), titled as
+    /// given.</summary>
     internal void ShowToast(string title, string? detail) => Toasts.Show(title, detail);
 
+    /// <summary>Shows a toast of <paramref name="kind"/> (<see cref="ToastHost.Show(ToastKind, string, string?, string?,
+    /// ToastAction?, object?, string?)"/>): a failure's hint as <paramref name="detail"/> and git's whole redacted
+    /// <paramref name="message"/> behind its Copy button; <paramref name="owner"/>'s cards close with
+    /// <see cref="DismissToasts"/>.</summary>
+    internal void ShowToast(
+        ToastKind kind, string title, string? detail, string? message, ToastAction? action = null, object? owner = null) =>
+        Toasts.Show(kind, title, detail, message, action, owner);
+
+    /// <summary>Closes the toasts of <paramref name="owner"/> (a tab's layout that closed). UI thread.</summary>
+    internal void DismissToasts(object owner) => Toasts.DismissOwned(owner);
+
     /// <summary>
-    /// Shows a fetch's failure toast (<paramref name="title"/>, <paramref name="detail"/>) whose unknown host key can be
-    /// trusted: its "Trust Host…" action opens <see cref="TrustHostDialog"/> over this window (the card stays while
-    /// another dialog is up here) with <paramref name="host"/>, <paramref name="scan"/> and
-    /// <see cref="RepoTabSession.TrustHostKeyAsync"/>; once the host is trusted and the dialog closed,
-    /// <paramref name="retry"/> runs (once). UI thread.
+    /// Shows a fetch's failure toast (<paramref name="title"/>, its hint <paramref name="detail"/>, git's
+    /// <paramref name="message"/>) whose unknown host key can be trusted: its "Trust Host…" action opens
+    /// <see cref="TrustHostDialog"/> over this window (the card stays while another dialog is up here) with
+    /// <paramref name="host"/>, <paramref name="scan"/> and <see cref="RepoTabSession.TrustHostKeyAsync"/>; once the host
+    /// is trusted and the dialog closed, <paramref name="retry"/> runs (once). The card is <paramref name="owner"/>'s and
+    /// keyed by <paramref name="hostKey"/>: two tabs failing on one host get a card each, each with its own retry. UI
+    /// thread.
     /// </summary>
     internal void ShowHostKeyToast(
-        string title, string detail, Func<CancellationToken, Task<HostKeyTrust.Host?>> host,
-        Func<HostKeyTrust.Host, CancellationToken, Task<HostKeyTrust.Scan>> scan, Func<Task> retry) =>
-        Toasts.Show(title, detail, new ToastAction("Trust Host…", () =>
+        string title, string? detail, string? message, Func<CancellationToken, Task<HostKeyTrust.Host?>> host,
+        Func<HostKeyTrust.Host, CancellationToken, Task<HostKeyTrust.Scan>> scan, Func<Task> retry, object owner,
+        string hostKey) =>
+        Toasts.Show(ToastKind.Failure, title, detail, message, new ToastAction("Trust Host…", () =>
         {
             if (Content?.XamlRoot is not { } root || DialogGate.IsShowing(root))
                 return false;
             _ = TrustHostAsync(root, host, scan, retry);
             return true;
-        }));
+        }), owner, hostKey);
 
     /// <summary>The Trust Host dialog, then the retry when the host was trusted. Never throws (logged).</summary>
     private static async Task TrustHostAsync(
@@ -332,6 +358,11 @@ public sealed partial class MainWindow : Window
     /// <summary>Tab <paramref name="id"/>'s mounted repo session (<see cref="TabContentHost.SessionOf"/>). UI
     /// thread.</summary>
     internal RepoTabSession? SessionOf(Guid id) => ContentHost.SessionOf(id);
+
+    /// <summary>The selected tab's mounted repo layout as its menus' host (<see cref="TabContentHost.MenuHostOf"/>); null
+    /// for a tab without one. UI thread.</summary>
+    internal Sidebar.IRepoMenuHost? SelectedMenuHost =>
+        Tabs.SelectedTabId is { } id ? ContentHost.MenuHostOf(id) : null;
 
     /// <summary><see cref="SelectedSession"/> changed (<see cref="TabContentHost.SelectedSessionChanged"/>). UI
     /// thread.</summary>
@@ -396,6 +427,114 @@ public sealed partial class MainWindow : Window
         _frame = new RectInt32(sender.Position.X, sender.Position.Y, sender.Size.Width, sender.Size.Height);
         StateChanged?.Invoke(this, EventArgs.Empty);
     }
+
+    /// <summary>
+    /// The footer's running status (RunningStatus, RepoActionBar.swift 249-300 at 888c259): the ring and the title in
+    /// <see cref="PaletteResources.RunningStatusText"/>, the ring fading in (MotionStandardDuration) once SpinnerDelay
+    /// passed, the title pulsing (SkeletonPulse, Loadable.swift at 888c259: opacity 1 to 0.45 over 0.9 s and back, none
+    /// while Windows' animations are off); it follows the selected tab's session from now on, and lets it go when the
+    /// window closes.
+    /// </summary>
+    private void AttachRunningStatus()
+    {
+        Brush brush = PaletteResources.RunningStatusText;
+        RunningStatusText.Foreground = brush;
+        RunningSpinner.Foreground = brush;
+        RunningSpinner.OpacityTransition = new ScalarTransition
+        {
+            Duration = PaletteResources.TimeSpan("MotionStandardDuration"),
+        };
+        _runningSpinnerTimer = DispatcherQueue.CreateTimer();
+        _runningSpinnerTimer.Interval = PaletteResources.TimeSpan("SpinnerDelay");
+        _runningSpinnerTimer.IsRepeating = false;
+        _runningSpinnerTimer.Tick += (_, _) =>
+        {
+            if (RunningStatus.Visibility != Visibility.Visible)
+                return;
+            RunningSpinner.IsActive = true;
+            RunningSpinner.Opacity = 1;
+        };
+
+        var pulse = new DoubleAnimation
+        {
+            From = 1,
+            To = 0.45,
+            Duration = new Duration(TimeSpan.FromSeconds(0.9)),
+            AutoReverse = true,
+            RepeatBehavior = RepeatBehavior.Forever,
+            EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
+        };
+        Storyboard.SetTarget(pulse, RunningStatusText);
+        Storyboard.SetTargetProperty(pulse, "Opacity");
+        _runningPulse = new Storyboard();
+        _runningPulse.Children.Add(pulse);
+
+        ContentHost.SelectedSessionChanged += FollowRunning;
+        Closed += (_, _) =>
+        {
+            ContentHost.SelectedSessionChanged -= FollowRunning;
+            FollowRunning(null);
+        };
+        FollowRunning(ContentHost.SelectedSession);
+    }
+
+    /// <summary>The footer's running status follows <paramref name="session"/> (the selected tab's; null: none). Another
+    /// tab's operation shows at once, its ring after the delay again. UI thread.</summary>
+    private void FollowRunning(RepoTabSession? session)
+    {
+        if (ReferenceEquals(session, _runningSession))
+            return;
+        if (_runningSession is { } old)
+            old.RunningChanged -= UpdateRunningStatus;
+        _runningSession = session;
+        if (session is not null)
+            session.RunningChanged += UpdateRunningStatus;
+        HideRunningStatus();
+        UpdateRunningStatus();
+    }
+
+    /// <summary>
+    /// Shows the followed session's newest running operation (<see cref="RepoTabSession.RunningTitle"/>, sanitized,
+    /// with "…"), in the frame it started (the session adds it before its first await, then raises
+    /// <see cref="RepoTabSession.RunningChanged"/>): the title at once, the ring after SpinnerDelay, the pulse from the
+    /// start. A newer operation while one runs only swaps the title. Hidden when nothing runs. UI thread.
+    /// </summary>
+    private void UpdateRunningStatus()
+    {
+        if (_runningSession?.RunningTitle is not { } title)
+        {
+            HideRunningStatus();
+            return;
+        }
+
+        RunningStatusText.Text = DisplayText.Sanitize(title) + "\u2026";
+        if (RunningStatus.Visibility == Visibility.Visible)
+            return;
+        RunningStatus.Visibility = Visibility.Visible;
+        _runningSpinnerTimer?.Start();
+        if (new Windows.UI.ViewManagement.UISettings().AnimationsEnabled)
+            _runningPulse?.Begin();
+    }
+
+    /// <summary>Nothing runs (or another tab was selected): the status collapses, its ring stops and goes back to
+    /// transparent, the pulse stops. UI thread.</summary>
+    private void HideRunningStatus()
+    {
+        _runningSpinnerTimer?.Stop();
+        _runningPulse?.Stop();
+        RunningSpinner.IsActive = false;
+        RunningSpinner.Opacity = 0;
+        RunningStatusText.Text = string.Empty;
+        RunningStatus.Visibility = Visibility.Collapsed;
+    }
+
+#if HISTQ_QA
+    /// <summary>The footer's running status as shown now: its title (null while collapsed) and whether its ring is
+    /// shown (the SpinnerDelay passed). For the QA probes.</summary>
+    internal (string? Title, bool SpinnerShown) QaRunningStatus =>
+        (RunningStatus.Visibility == Visibility.Visible ? RunningStatusText.Text : null,
+            RunningStatus.Visibility == Visibility.Visible && RunningSpinner.IsActive);
+#endif
 
     /// <summary>The footer's path: the selected tab's folder, sanitized (none for a Welcome tab), its tooltip the same.</summary>
     private void UpdateFooter()

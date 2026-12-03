@@ -15,8 +15,8 @@ namespace Histq.App.Detail;
 
 /// <summary>
 /// The WIP panel's commit box (ported from CommitBox in App/Detail/WIPPanel.swift at fa39b0c; the AI buttons come with
-/// M9): "Commit", the summary with its 72-character counter (in the conflict colour past it), the description, the
-/// Amend switch and the Commit button ("Commit N Files", "Amend Commit"; Ctrl+Enter anywhere in the box). The text is the
+/// M9): "Commit", the summary and the description (each one line tall, growing to 3 and 8 lines, then it scrolls), the
+/// Amend switch, the characters left of the summary's 72 (below 0 in the warning colour) and the Commit button ("Commit N Files", "Amend Commit"; Ctrl+Enter anywhere in the box). The text is the
 /// session's draft (<see cref="RepoTabSession.Draft"/>), kept while another row is selected; both fields go through
 /// <see cref="RepoTabSession.NormalizeMessage"/> (a multi-line box stores <c>\r</c>) before the message is built and
 /// before it is compared.
@@ -30,8 +30,14 @@ namespace Histq.App.Detail;
 /// </summary>
 internal sealed partial class CommitBox : Grid
 {
-    /// <summary>The summary's length a commit message keeps to (CommitBox.summaryLimit).</summary>
+    /// <summary>The summary's length a commit message keeps to (CommitSummaryCounter.limit).</summary>
     internal const int SummaryLimit = 72;
+
+    /// <summary>A summary box 3 lines tall (14 px text, its padding and edge): past it the box scrolls.</summary>
+    internal const double SummaryMaxHeight = 72;
+
+    /// <summary>A description box 8 lines tall: past it the box scrolls.</summary>
+    internal const double DescriptionMaxHeight = 172;
 
     private const string CommitGlyph = "";
 
@@ -65,13 +71,18 @@ internal sealed partial class CommitBox : Grid
         Grid.SetRow(body, 1);
         Children.Add(body);
 
-        var summaryLine = new Grid { ColumnSpacing = 8 };
-        summaryLine.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        summaryLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        _summary = new TextBox { PlaceholderText = "Summary", AcceptsReturn = false };
+        _summary = new TextBox
+        {
+            PlaceholderText = "Summary",
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            MaxHeight = SummaryMaxHeight,
+        };
+        ScrollViewer.SetVerticalScrollBarVisibility(_summary, ScrollBarVisibility.Auto);
         AutomationProperties.SetName(_summary, "Summary");
+        body.Children.Add(_summary);
         _counterBrush = PaletteResources.Brush("GraphSecondaryTextBrush");
-        _overBrush = new SolidColorBrush(PaletteResources.Color("Lane6Color"));
+        _overBrush = new SolidColorBrush(PaletteResources.Color("Lane1Color"));
         _counter = new TextBlock
         {
             FontSize = 12,
@@ -79,17 +90,13 @@ internal sealed partial class CommitBox : Grid
             Foreground = _counterBrush,
         };
         ToolTipService.SetToolTip(_counter, $"Keep the summary within {SummaryLimit} characters");
-        Grid.SetColumn(_counter, 1);
-        summaryLine.Children.Add(_summary);
-        summaryLine.Children.Add(_counter);
-        body.Children.Add(summaryLine);
 
         _description = new TextBox
         {
             PlaceholderText = "Description",
             AcceptsReturn = true,
             TextWrapping = TextWrapping.Wrap,
-            Height = 72,
+            MaxHeight = DescriptionMaxHeight,
         };
         ScrollViewer.SetVerticalScrollBarVisibility(_description, ScrollBarVisibility.Auto);
         AutomationProperties.SetName(_description, "Description");
@@ -99,6 +106,7 @@ internal sealed partial class CommitBox : Grid
         actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         _amend = new ToggleSwitch { OnContent = "Amend", OffContent = "Amend", MinWidth = 0, VerticalAlignment = VerticalAlignment.Center };
         AutomationProperties.SetName(_amend, "Amend");
@@ -118,9 +126,11 @@ internal sealed partial class CommitBox : Grid
             Foreground = new SolidColorBrush(PaletteResources.Color("OnAccentColor")),
         };
         ToolTipService.SetToolTip(_commit, "Commit (Ctrl+Enter)");
-        Grid.SetColumn(_commit, 3);
+        Grid.SetColumn(_counter, 3);
+        Grid.SetColumn(_commit, 4);
         actions.Children.Add(_amend);
         actions.Children.Add(_loading);
+        actions.Children.Add(_counter);
         actions.Children.Add(_commit);
         body.Children.Add(actions);
 
@@ -169,9 +179,7 @@ internal sealed partial class CommitBox : Grid
     {
         bool busy = CommitBusy;
         CommitDraft draft = _session.Draft;
-        int count = new StringInfo(RepoTabSession.NormalizeMessage(_summary.Text)).LengthInTextElements;
-        _counter.Text = count.ToString(CultureInfo.CurrentCulture) + "/" + SummaryLimit.ToString(CultureInfo.CurrentCulture);
-        _counter.Foreground = count > SummaryLimit ? _overBrush : _counterBrush;
+        ShowCounter(_counter, _summary.Text, _counterBrush, _overBrush);
         _commitText.Text = draft.Amend ? "Amend Commit" : _staged == 1 ? "Commit 1 File" : $"Commit {_staged} Files";
         _commitRing.IsActive = busy;
         _commitRing.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
@@ -179,6 +187,15 @@ internal sealed partial class CommitBox : Grid
         _amend.IsEnabled = !busy;
         _loading.IsActive = _loadingMessage;
         _loading.Visibility = _loadingMessage ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>The characters left of the summary's <see cref="SummaryLimit"/>, below 0 in <paramref name="over"/>
+    /// (also the Edit Message editor's counter).</summary>
+    internal static void ShowCounter(TextBlock counter, string summary, Brush normal, Brush over)
+    {
+        int left = SummaryLimit - new StringInfo(RepoTabSession.NormalizeMessage(summary)).LengthInTextElements;
+        counter.Text = left.ToString(CultureInfo.CurrentCulture);
+        counter.Foreground = left < 0 ? over : normal;
     }
 
     private bool CommitBusy => _session.IsBusy(new WriteKey(WriteAction.Commit));

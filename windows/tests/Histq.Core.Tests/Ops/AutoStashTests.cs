@@ -1,13 +1,16 @@
 // Safety tests for auto-stash, each on a private copy of the `graph` fixture (which already holds two stashes): a Stash &
 // Checkout whose re-apply conflicts keeps the stash, names it and stays undoable; one on a clean tree never pops an older
 // stash; a failed one (refused before the stash push, or failing in git after it) puts the dirty tree back and leaves
-// the stashes as they were; the plain-apply fallback and an untracked-file collision keep the stash. Stash & Rebase goes
-// through with the staged, unstaged and untracked changes back, or changes nothing when a commit does not replay
+// the stashes as they were; a pull whose re-apply conflicts names the kept stash, and one that stops on a conflict
+// reports that git holds the changes (abort puts them back, a continue or commit whose re-apply conflicts and a hard
+// reset name the kept stash); the plain-apply fallback and an untracked-file collision keep the stash. Stash & Rebase
+// goes through with the staged, unstaged and untracked changes back, or changes nothing when a commit does not replay
 // cleanly, when the changes do not apply to the rebased branch, or when the branch tracks an untracked file. Security: a
 // Stash & Checkout with an untracked junction is refused before `stash push -u` (Windows only), Stash & Rebase (no
 // `-u`) is not refused by an unrelated untracked junction (Windows only), and is refused when a changed tracked file
-// lies below a folder swapped for a link.
-// Ported from AutoStashTests.swift at 52c12c9 (a, b, c, e, f, g, h, i, j); its pull cases (d) come with pull in M6.
+// lies below a folder swapped for a link, as is a pull with git's auto-stash.
+// Ported from AutoStashTests.swift at 52c12c9 (a, b, c, e, f, g, h, i, j) and at 888c259 (the pull cases (d): 134,
+// 151, 179, 212).
 namespace Histq.Core.Tests;
 
 public sealed class AutoStashTests
@@ -140,6 +143,95 @@ public sealed class AutoStashTests
         Assert.Equal(before, await fx.StateAsync());
         Assert.Equal(contents, paths.Select(path => File.ReadAllBytes(fx.PathOf(path))));
         Assert.Equal(older, await fx.StashesAsync());
+    }
+
+    // Pull with git's own auto-stash (the fixture's feature is one commit behind origin/feature, which changes the line
+    // `print("feature")` of src/feature.swift).
+
+    // (d) A fast-forward pull whose re-apply conflicts names the stash git kept.
+    [Fact]
+    public async Task PullConflictKeepsStash()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        await fx.GitAsync("switch", "-q", "feature");
+        var older = await fx.StashesAsync();
+        await fx.WriteAsync("src/feature.swift", LocalFeature(await fx.ReadAsync("src/feature.swift")));
+
+        var hash = await Repo.KeptAsync(() => fx.Ops.PullAsync(GitOperations.PullMode.FastForward, autostash: true, Token));
+        Assert.Equal(older.Prepend(hash), await fx.StashesAsync());
+        Assert.Equal(await fx.GitAsync("rev-parse", "origin/feature"), await fx.GitAsync("rev-parse", "HEAD"));
+        Assert.Contains("print(\"local\")", await fx.GitAsync("show", $"{hash}:src/feature.swift"), StringComparison.Ordinal);
+    }
+
+    // (d) A pull that stops on a conflict reports that git holds the changes, and abort puts them back.
+    [Theory]
+    [InlineData(GitOperations.PullMode.FastForward)]
+    [InlineData(GitOperations.PullMode.Rebase)]
+    public async Task StoppedPullHoldsAutostash(GitOperations.PullMode mode)
+    {
+        using var fx = await Repo.CreateAsync();
+        await LocalFeatureCommitAsync(fx);
+        var local = await fx.GitAsync("rev-parse", "HEAD");
+        var older = await fx.StashesAsync();
+        var readme = await fx.ReadAsync("README.md") + "local edit\n";
+        await fx.WriteAsync("README.md", readme);
+
+        Assert.Equal(GitOperations.PullOutcome.AutostashPending, await fx.Ops.PullAsync(mode, autostash: true, Token));
+        Assert.Equal(older, await fx.StashesAsync());
+        Assert.NotEqual(readme, await fx.ReadAsync("README.md"));
+        Assert.NotEmpty(await fx.UnmergedAsync());
+
+        await fx.Ops.AbortOperationAsync(Operation(mode), Token);
+        Assert.Equal(readme, await fx.ReadAsync("README.md"));
+        Assert.Equal(local, await fx.GitAsync("rev-parse", "HEAD"));
+        Assert.Equal(older, await fx.StashesAsync());
+    }
+
+    // (d) Finishing a stopped pull (continue, or a commit) whose held changes conflict on re-apply names the stash git
+    // kept; the resolution also stages a README.md edit that conflicts with the held local one.
+    [Theory]
+    [InlineData(GitOperations.PullMode.FastForward, false)]
+    [InlineData(GitOperations.PullMode.Rebase, false)]
+    [InlineData(GitOperations.PullMode.FastForward, true)]
+    public async Task FinishedPullKeepsStash(GitOperations.PullMode mode, bool commit)
+    {
+        using var fx = await Repo.CreateAsync();
+        var feature = await LocalFeatureCommitAsync(fx);
+        var older = await fx.StashesAsync();
+        var readme = await fx.ReadAsync("README.md");
+        await fx.WriteAsync("README.md", readme + "local edit\n");
+
+        Assert.Equal(GitOperations.PullOutcome.AutostashPending, await fx.Ops.PullAsync(mode, autostash: true, Token));
+        await fx.WriteAsync("src/feature.swift", feature);
+        await fx.WriteAsync("README.md", readme + "other edit\n");
+        await fx.GitAsync("add", "src/feature.swift", "README.md");
+
+        var hash = await Repo.KeptAsync(() => commit
+            ? fx.Ops.CommitAsync("Merge origin/feature", ct: Token)
+            : fx.Ops.ContinueOperationAsync(Operation(mode), Token));
+        Assert.Equal(older.Prepend(hash), await fx.StashesAsync());
+        Assert.Contains("local edit", await fx.GitAsync("show", $"{hash}:README.md"), StringComparison.Ordinal);
+        Assert.Contains("other edit", await fx.GitAsync("show", "HEAD:README.md"), StringComparison.Ordinal);
+    }
+
+    // (d) A hard reset that ends a stopped pull names the stash git saved its held changes in.
+    [Fact]
+    public async Task ResetStoppedPullKeepsStash()
+    {
+        using var fx = await Repo.CreateAsync();
+        await LocalFeatureCommitAsync(fx);
+        var older = await fx.StashesAsync();
+        var readme = await fx.ReadAsync("README.md");
+        await fx.WriteAsync("README.md", readme + "local edit\n");
+
+        Assert.Equal(
+            GitOperations.PullOutcome.AutostashPending,
+            await fx.Ops.PullAsync(GitOperations.PullMode.FastForward, autostash: true, Token));
+        var hash = await Repo.KeptAsync(() => fx.Ops.ResetAsync("HEAD", GitOperations.ResetMode.Hard, Token));
+        Assert.Equal(older.Prepend(hash), await fx.StashesAsync());
+        Assert.Contains("local edit", await fx.GitAsync("show", $"{hash}:README.md"), StringComparison.Ordinal);
+        Assert.Equal(readme, await fx.ReadAsync("README.md"));
     }
 
     // (e) When `apply --index` refuses, the plain-apply fallback runs and the stash is still kept (only its ^2 holds the
@@ -367,6 +459,64 @@ public sealed class AutoStashTests
         Assert.Equal(older, await fx.StashesAsync());
         Assert.Equal(RepoPath.EntryKind.Link, RepoPath.Lstat(fx.PathOf("d")));
     }
+
+    // A pull with git's auto-stash is refused before the merge or rebase when a changed tracked file lies below a folder
+    // swapped for a link (git would stash it and put it back through the link); the fetched commit leaves `d` alone, so
+    // only the changed-files listing names it. The outside file, HEAD, the stashes and the link stay. A junction on
+    // Windows, a folder symlink elsewhere (where git sees the tracked file as deleted and the guard refuses just the
+    // same).
+    [Theory]
+    [InlineData(GitOperations.PullMode.FastForward)]
+    [InlineData(GitOperations.PullMode.Rebase)]
+    public async Task AutostashPullRefusesAChangedFileBelowALink(GitOperations.PullMode mode)
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        // feature and origin/feature both have d/x; origin/feature is one commit (other.txt) ahead.
+        await fx.GitAsync("switch", "-q", "feature");
+        await fx.GitAsync("reset", "-q", "--hard", "origin/feature");
+        foreach (var path in new[] { "d/x", "other.txt" })
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(fx.PathOf(path))!);
+            await fx.WriteAsync(path, "TRACKED\n");
+            await fx.GitAsync("add", "--", path);
+            await fx.GitAsync("commit", "-q", "-m", $"Add {path}", "--", path);
+            await fx.GitAsync("push", "-q", "origin", "feature");
+        }
+
+        await fx.GitAsync("reset", "-q", "--hard", "HEAD~1");
+        var x = await LinkOutsideAsync(fx, "d", "x");
+        var head = await fx.GitAsync("rev-parse", "HEAD");
+        var older = await fx.StashesAsync();
+
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.PathInsideLink, "d/x"),
+            await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.PullAsync(mode, autostash: true, Token)));
+        Assert.Equal("OUTSIDE\n", await File.ReadAllTextAsync(x, Token));
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD"));
+        Assert.Equal(older, await fx.StashesAsync());
+        Assert.Equal(RepoPath.EntryKind.Link, RepoPath.Lstat(fx.PathOf("d")));
+        Assert.False(File.Exists(fx.PathOf("other.txt")));
+    }
+
+    /// <summary><paramref name="feature"/> (src/feature.swift) with the line origin/feature changes edited.</summary>
+    private static string LocalFeature(string feature) =>
+        feature.Replace("print(\"feature\")", "print(\"local\")", StringComparison.Ordinal);
+
+    /// <summary>From a clean tree: on feature, a local commit that conflicts with origin/feature's (so a pull stops on
+    /// it); returns src/feature.swift as it was before.</summary>
+    private static async Task<string> LocalFeatureCommitAsync(Repo fx)
+    {
+        await fx.CleanAsync();
+        await fx.GitAsync("switch", "-q", "feature");
+        var feature = await fx.ReadAsync("src/feature.swift");
+        await fx.WriteAsync("src/feature.swift", LocalFeature(feature));
+        await fx.GitAsync("commit", "-q", "-am", "Local feature change");
+        return feature;
+    }
+
+    private static RepoState.Operation Operation(GitOperations.PullMode mode) =>
+        mode == GitOperations.PullMode.Rebase ? RepoState.Operation.Rebase : RepoState.Operation.Merge;
 
     /// <summary>From a clean tree: <c>topic</c> (from main) adds topic.txt, then main gets <paramref name="main"/> (path,
     /// content) as one commit; ends on topic.</summary>

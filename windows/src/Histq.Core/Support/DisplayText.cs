@@ -81,13 +81,25 @@ public static partial class DisplayText
     /// <paramref name="text"/> with the userinfo of every URL removed (<c>scheme://user:pass@host</c> and
     /// <c>scheme://user@host</c> become <c>scheme://host</c>), so a token or password git echoes in a remote's URL never
     /// reaches the UI. Any scheme (https, ssh, git, ftp, ...); the userinfo runs from <c>://</c> to the last <c>@</c>
-    /// before a <c>/</c> or whitespace, so a password holding an <c>@</c> goes whole. The scp form
-    /// (<c>git@host:path</c>) has no secret and stays. Run it on the raw text, before any cap.
+    /// before whitespace, so a password holding an <c>@</c> or a raw <c>/</c> goes whole (a URL with no userinfo but an
+    /// <c>@</c> in its path loses the text up to it: shown text errs on the safe side). An empty authority
+    /// (<c>file:///a@b</c>) and the scp form (<c>git@host:path</c>) have no secret and stay. With
+    /// <paramref name="cut"/> (a tail whose front was cut off, so a URL's userinfo may start it without its
+    /// <c>://</c>), the first line, up to and with its first line break, is dropped: all of the text when it has none.
+    /// Run it on the raw text, before any cap; running it again without <paramref name="cut"/> changes nothing.
     /// </summary>
-    public static string RedactUrlCredentials(string? text) =>
-        string.IsNullOrEmpty(text) || !text.Contains("://", StringComparison.Ordinal)
-            ? text ?? string.Empty
-            : UrlUserInfoPattern().Replace(text, "://");
+    public static string RedactUrlCredentials(string? text, bool cut = false)
+    {
+        if (string.IsNullOrEmpty(text))
+            return string.Empty;
+        if (cut)
+        {
+            int lineBreak = text.AsSpan().IndexOfAny('\n', '\r');
+            text = lineBreak < 0 ? string.Empty : text[(lineBreak + 1)..];
+        }
+
+        return text.Contains("://", StringComparison.Ordinal) ? UrlUserInfoPattern().Replace(text, "://") : text;
+    }
 
     /// <summary>
     /// A name or value handed to UI Automation (a graph row's, a diff line's): <see cref="Sanitize"/> at
@@ -127,7 +139,7 @@ public static partial class DisplayText
     private static int NextElementLength(string text, int index) =>
         StringInfo.GetNextTextElementLength(text.AsSpan(index, Math.Min(text.Length - index, MaxElementLength + 1)));
 
-    [GeneratedRegex(@"://[^/\s]*@", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"://(?!/)\S*@", RegexOptions.CultureInvariant)]
     private static partial Regex UrlUserInfoPattern();
 
     private static bool IsBidi(char character) =>

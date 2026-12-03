@@ -21,6 +21,8 @@ public static class Program
     private static void Main(string[] args)
     {
         WinRT.ComWrappersSupport.InitializeComWrappers();
+        // Before the first git starts: its processes inherit the mode, so a stopped clone shows no system error box.
+        Histq.Platform.SystemServices.ErrorDialogs.SuppressCriticalErrorBoxes();
 
 #if HISTQ_QA
         IReadOnlyList<string> stateArguments = args;

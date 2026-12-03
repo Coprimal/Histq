@@ -249,4 +249,39 @@ public sealed class VerticalTabLayoutTests
         Assert.Equal(layout.Rails[Docs].End - Row - Gap, target.Rails[Docs].End);
         Assert.True(target.Rows[9] > target.Rows[11]);
     }
+
+    [Fact]
+    public void ArchiveTabsTakeNoListRoomAndTheOtherRowsStay()
+    {
+        // The archive's tabs (ported from VerticalTabsPanel.swift at 888c259): the popped-out archived web tab, then
+        // its repo's other two tabs, last; a box over them is passed in too, and still has no head in the list.
+        WindowTabs.Tab[] normal =
+        [
+            new("/r/docs", Pinned: true),
+            new("/r/t1"),
+            new("/r/histq", RepoKey: "/r/histq/.git"),
+            new("/r/histq-w3", RepoKey: "/r/histq/.git"),
+            new("/r/t2"),
+        ];
+        WindowTabs.Tab[] tabs =
+        [
+            .. normal,
+            new("/r/web", RepoKey: "/r/web/.git", Archived: true),
+            new("/r/web-w2", RepoKey: "/r/web/.git"),
+            new("/r/web-w3", RepoKey: "/r/web/.git"),
+        ];
+        WindowTabs.Tab[] lone = [.. normal, new("/r/web", Archived: true)];
+        var histq = new WorktreeBox("/r/histq/.git", 2, 3);
+
+        var layout = VerticalTabLayout.Compute(tabs, [], [histq, new WorktreeBox("/r/web/.git", 5, 7)], Metrics);
+        var alone = VerticalTabLayout.Compute(lone, [], [histq], Metrics);
+
+        Assert.Equal([1, 2, 3, 4], layout.Rows.Keys.Order());
+        Assert.False(layout.Heads.ContainsKey("/r/web/.git"));
+        Assert.False(layout.Boxes.ContainsKey("/r/web/.git"));
+        Assert.Equal(alone.Rows, layout.Rows);
+        Assert.Equal(alone.Heads, layout.Heads);
+        Assert.Equal(alone.Boxes, layout.Boxes);
+        Assert.Equal(alone.Height, layout.Height);
+    }
 }

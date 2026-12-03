@@ -16,10 +16,11 @@ namespace Histq.App.Shell.Tabs;
 /// <summary>
 /// The right-click menus of a tab (a strip tab, a vertical row or pinned cell) and of a worktree head (design header-and-tab-row.md §3.11, ported from TabMenu,
 /// App/Window/TabStrip.swift:820-1000). A tab's: Close Tab, Close Tabs (a multi-selection), Close Other Tabs, Close Tabs
-/// to the Right (Close Tabs Below in the vertical tabs, whose keyboard menu opens to the trailing side), each off when it has no tab to close (they never close the popped-out archived tab); the group items,
+/// to the Right (Close Tabs Below in the vertical tabs, whose keyboard menu opens to the trailing side), each off when it has no tab to close (they never close the archive's tabs); the group items,
 /// plural on a multi-selection, which they act on whole when the tab is in it; Copy Path, Show in Explorer, Set Alias…,
 /// Set Icon…, Icon Color ›, Pin Tab / Unpin Tab (Pin / Unpin Worktree Tabs on a boxed tab) and Archive This Tab
-/// (Unarchive Tab on the popped-out archived tab), off for a Welcome tab, then Move Tab to Window › (each other
+/// (Unarchive Tab on the popped-out archived tab; Pin and Close Tabs to the Right off on the archive's tabs, cc771fc's
+/// TabMenu at 888c259), off for a Welcome tab, then Move Tab to Window › (each other
 /// window, off with its refusal as tooltip). Every item but Close Tabs and the group items acts on the right-clicked tab
 /// alone, then Profile › (<see cref="ProfilePicker.Entries"/>, for a repo tab whose folder is there). A
 /// worktree head's (a Windows addition, §3.5): Pin / Unpin Worktree Tabs, Move Worktree Tabs to New Group, Close
@@ -99,8 +100,9 @@ internal static class TabContextMenu
         bool revealable = isRepo && !tab.IsMissing && !tab.IsChecking;
         bool boxed = model.WorktreeBoxes.Any(box => box.Contains(index));
         string pinTitle = (tab.Pinned ? "Unpin " : "Pin ") + (boxed ? "Worktree Tabs" : "Tab");
-        // The normal tabs: the popped-out archived tab, last, is never closed with others.
-        int normalCount = tabs.Count - (model.ArchivedOut is null ? 0 : 1);
+        // The normal tabs: the archive's tabs, last, are never closed with others.
+        int normalCount = model.NormalEnd;
+        bool inArchive = index >= normalCount;
         // A right click in a multi-selection acts on all of it; outside it, on this tab alone (the selection stays).
         // A copy: closing and grouping end the live multi-selection.
         IReadOnlySet<Guid> targets = model.MultiSelection.Contains(id)
@@ -119,11 +121,12 @@ internal static class TabContextMenu
                 if (m.Tabs.Any(tab => tab.Id == id))
                     m.CloseOtherTabs(id);
             }),
-            enabled: normalCount - (tab.Archived ? 0 : 1) > 0));
+            // Every tab but this one and the popped-out archived tab.
+            enabled: tabs.Count - 1 - (model.ArchivedOut is not null && !tab.Archived ? 1 : 0) > 0));
         // The vertical tabs' menu says Below (TabMenu.entries(vertical:), TabStrip.swift:849).
         menu.Items.Add(actions.Item(strip.Vertical ? "Close Tabs Below" : "Close Tabs to the Right",
             () => _ = window.Manager.TryCloseTabsAsync(window, AfterOf(window.Tabs, id), m => m.CloseTabsAfter(id)),
-            enabled: !tab.Archived && index < normalCount - 1));
+            enabled: index < normalCount - 1));
         menu.Items.Add(new MenuFlyoutSeparator());
         foreach (MenuFlyoutItemBase entry in GroupEntries(actions, strip, window, model, targets))
             menu.Items.Add(entry);
@@ -144,8 +147,10 @@ internal static class TabContextMenu
             ? IconColors(actions, window, id, tab.IconColor)
             : actions.Item("Icon Color", () => { }, enabled: false, toolTip: "A new tab has no repository to mark."));
         menu.Items.Add(actions.Item(pinTitle, () => window.Apply(m => m.SetPinned(!tab.Pinned, id)),
-            enabled: isRepo && !tab.Archived,
-            toolTip: tab.Archived ? "Unarchive the tab to pin it." : isRepo ? null : "A new tab has no repository to pin."));
+            enabled: isRepo && !inArchive,
+            toolTip: tab.Archived ? "Unarchive the tab to pin it."
+                : inArchive ? "Unarchive its worktree's archived tab to pin it."
+                : isRepo ? null : "A new tab has no repository to pin."));
         menu.Items.Add(tab.Archived
             ? actions.Item("Unarchive Tab", () => window.Apply(m => m.UnarchiveTab(id)))
             : actions.Item("Archive This Tab",
@@ -198,8 +203,8 @@ internal static class TabContextMenu
     /// <summary>
     /// Add Tab(s) to New Group, Add Tab(s) to Group › (each other group: its color dot and its name, else its first two
     /// tabs' titles and "+N" for more) and Remove from Group (when one of the tabs is grouped), for the tabs
-    /// <paramref name="ids"/>; the model brings each worktree tab's whole box. All off when a tab is pinned or is the
-    /// popped-out archived tab, which are never grouped. A new group's flyout opens (<see cref="GroupFlyout"/>).
+    /// <paramref name="ids"/>; the model brings each worktree tab's whole box. All off when a tab is pinned or is one of
+    /// the archive's tabs, which are never grouped. A new group's flyout opens (<see cref="GroupFlyout"/>).
     /// </summary>
     private static List<MenuFlyoutItemBase> GroupEntries(MenuActions actions, ITabsView strip, MainWindow window,
         WindowTabs model, IReadOnlySet<Guid> ids)
@@ -207,7 +212,9 @@ internal static class TabContextMenu
         List<WindowTabs.Tab> tabs = model.Tabs.Where(tab => ids.Contains(tab.Id)).ToList();
         string noun = ids.Count > 1 ? "Tabs" : "Tab";
         string? blocked = tabs.Exists(tab => tab.Pinned) ? "Unpin the tab to group it."
-            : tabs.Exists(tab => tab.Archived) ? "Unarchive the tab to group it." : null;
+            : tabs.Exists(tab => tab.Archived) ? "Unarchive the tab to group it."
+            : tabs.Exists(tab => model.IsInArchive(tab.Id)) ? "Unarchive its worktree's archived tab to group it."
+            : null;
         bool grouped = tabs.Exists(tab => tab.GroupId is not null);
         // A group every tab is already in is left out: adding to it would do nothing.
         List<TabGroup> others = model.ManualGroups.Where(group => !tabs.TrueForAll(tab => tab.GroupId == group.Id)).ToList();
@@ -334,9 +341,10 @@ internal static class TabContextMenu
         [.. model.Tabs.Where(tab => tab.Id != id && tab.Id != model.ArchivedOut?.Id).Select(tab => tab.Id)];
 
     /// <summary>The tabs Close Tabs to the Right closes (<see cref="WindowTabs.CloseTabsAfter"/>): the tabs after
-    /// <paramref name="id"/> but the popped-out archived tab; none when <paramref name="id"/> is gone.</summary>
+    /// <paramref name="id"/> before the archive's tabs (<see cref="WindowTabs.NormalEnd"/>); none when
+    /// <paramref name="id"/> is gone.</summary>
     private static List<Guid> AfterOf(WindowTabs model, Guid id) =>
-        [.. model.Tabs.SkipWhile(tab => tab.Id != id).Skip(1).Where(tab => !tab.Archived).Select(tab => tab.Id)];
+        [.. model.Tabs.Take(model.NormalEnd).SkipWhile(tab => tab.Id != id).Skip(1).Select(tab => tab.Id)];
 
     /// <summary>Copy Path: the tab's folder as stored (as the footer shows it); a busy clipboard shows a toast.</summary>
     private static void CopyPath(MainWindow window, string path)
@@ -351,7 +359,7 @@ internal static class TabContextMenu
         catch (Exception)
         {
             // Expected (another app holds the clipboard): a toast, not a crash.log entry.
-            window.ShowToast("Copy Path", "The clipboard is in use by another app. Try again.");
+            window.ShowToast(ToastKind.Warning, "Copy Path", "The clipboard is in use by another app. Try again.", null);
         }
     }
 
