@@ -15,9 +15,24 @@ final class ShortcutStore {
     /// Run after every change, for what SwiftUI doesn't observe (the main menu's key equivalents).
     @ObservationIgnored private var observers: [@MainActor () -> Void] = []
 
+    /// Drops the stored keys the Settings page would refuse (a hand-edited plist binding ⌘C or a bare menu key, any
+    /// In Context override); a command left with none of its own falls back to its defaults. Malformed entries never get past
+    /// `ShortcutBindings`. Written back with the next change.
     private init() {
         let stored = Preferences.defaults.dictionary(forKey: PrefKey.keyboardShortcuts.rawValue) as? [String: [String]]
-        bindings = ShortcutBindings(overrides: stored ?? [:])
+        var bindings = ShortcutBindings(overrides: stored ?? [:])
+        for command in ShortcutCommand.allCases where bindings.isOverridden(command) {
+            // In Context keys never change, not even to none.
+            if command.scope == .context {
+                bindings.reset(command)
+                continue
+            }
+            let combos = bindings.combos(command)
+            let kept = combos.filter { bindings.refusal(for: $0, command: command) == nil }
+            guard kept.count != combos.count else { continue }
+            if kept.isEmpty { bindings.reset(command) } else { bindings.set(kept, for: command) }
+        }
+        self.bindings = bindings
     }
 
     /// The command's keys: the first is the one shown, the rest are hidden alternates.
@@ -35,7 +50,8 @@ final class ShortcutStore {
         display(id).map { "\(title) (\($0))" } ?? title
     }
 
-    /// The first key as a SwiftUI shortcut; nil when unbound or an F-key (SwiftUI has no key equivalent for those).
+    /// The first key as a SwiftUI shortcut; nil when unbound. An F-key is AppKit's function-key character, as
+    /// SwiftUI's own arrows and Home are.
     func swiftUI(_ id: ShortcutCommand) -> KeyboardShortcut? {
         guard let combo = combos(id).first else { return nil }
         let key: KeyEquivalent
@@ -50,7 +66,8 @@ final class ShortcutStore {
         case "escape": key = .escape
         case "space": key = .space
         default:
-            guard combo.key.count == 1, let character = combo.key.first else { return nil }
+            let character = combo.isFunctionKey ? combo.menuKeyEquivalent.first : combo.key.first
+            guard combo.key.count == 1 || combo.isFunctionKey, let character else { return nil }
             key = KeyEquivalent(character)
         }
         var modifiers: EventModifiers = []
@@ -119,7 +136,8 @@ final class ShortcutStore {
         }
     }
 
-    private static func modifiers(_ flags: NSEvent.ModifierFlags) -> KeyModifiers {
+    /// The registry's modifiers of an event's flags (⌘⇧⌥⌃ only).
+    static func modifiers(_ flags: NSEvent.ModifierFlags) -> KeyModifiers {
         let flags = flags.intersection(.deviceIndependentFlagsMask)
         var modifiers: KeyModifiers = []
         if flags.contains(.command) { modifiers.insert(.command) }

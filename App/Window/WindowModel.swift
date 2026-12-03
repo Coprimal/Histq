@@ -175,6 +175,9 @@ final class WindowModel {
     private(set) var settingsToken = 0
     /// Changes with each ⌘F while Settings shows (`findInSettings`): its header's search opens and takes the focus.
     private(set) var settingsSearchToken = 0
+    /// A key cap of Settings › Keyboard Shortcuts records (`ShortcutsSettings`): Escape cancels it, never closes
+    /// Settings.
+    @ObservationIgnored var isRecordingShortcut = false
     /// The Settings row to scroll to and flash once its page shows it: a search result's, or the AI chat's Show / Open
     /// in Settings (`revealSetting`).
     let settingsReveal = SettingsSearchReveal()

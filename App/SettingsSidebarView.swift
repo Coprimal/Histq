@@ -74,7 +74,7 @@ struct SettingsModal: View {
 /// A sidebar section. Adding one: a case (its raw value is the `-HistqSelect settings:<section>` value), its row in
 /// `label`, its page in `SettingsSidebarView.content`, its rows in `SettingsSearchItem.all`.
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case general, appearance, profiles, ssh, integrations, ai, terminal
+    case general, appearance, profiles, ssh, integrations, ai, terminal, shortcuts
 
     var id: Self { self }
 
@@ -87,6 +87,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .integrations: ("Integrations", "link")
         case .ai: ("AI", "sparkles")
         case .terminal: ("Terminal", "terminal")
+        case .shortcuts: ("Keyboard Shortcuts", "keyboard")
         }
     }
 }
@@ -274,6 +275,7 @@ struct SettingsSidebarView: View {
             IntegrationsSettings(profileID: $profileID, onShowProfiles: { model.selectSettings(.profiles) })
         case .ai: AISettings()
         case .terminal: TerminalSettings()
+        case .shortcuts: ShortcutsSettings()
         }
     }
 }

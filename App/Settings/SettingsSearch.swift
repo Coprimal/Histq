@@ -278,7 +278,15 @@ struct SettingsSearchItem: Identifiable {
               keywords: ["drawer", "shell", "new tab"]),
         .init(section: .terminal, group: "Shell", title: "Shell",
               keywords: ["zsh", "bash", "fish", "login shell", "custom shell", "path"]),
-    ]
+    ] + shortcutItems
+
+    /// Keyboard Shortcuts: a row per command of the registry, in its group.
+    private static var shortcutItems: [SettingsSearchItem] {
+        ShortcutCommand.allCases.map {
+            .init(section: .shortcuts, group: $0.group.title, title: $0.title,
+                  keywords: ["shortcut", "key", "keyboard"])
+        }
+    }
 
     private static var providerNames: [String] { AIProvider.allCases.map(\.displayName) }
 

@@ -2,6 +2,7 @@
 // tabs, panel 0, left of the page), then the selected page, then the footer (`WindowFooter`), over the window glass.
 // Settings is a modal over it (`ModalHost`).
 import AppKit
+import HistqCore
 import SwiftUI
 
 /// A page of the window, left to right in the slide order: the selected tab.
@@ -224,7 +225,9 @@ private struct TabContent: View {
 
 /// The row under the page, on the window glass: Sidebar, the selected repo's folder and its running operation (any
 /// write, GitHub action or patch export, from the click's frame on: `RunningStatus`) at the leading edge, Histq's
-/// version, the Activity log (`ActivityLogModal`) and Detail at the trailing edge. A fixed height, so a status coming and going never moves the page.
+/// version, Keyboard Shortcuts (Settings › Keyboard Shortcuts, also without a repo tab), the Activity log
+/// (`ActivityLogModal`) and Detail at the trailing edge. A fixed height, so a status coming and going never moves the
+/// page.
 struct WindowFooter: View {
     let model: WindowModel
     static let height: CGFloat = 30
@@ -243,7 +246,7 @@ struct WindowFooter: View {
         let session = model.actionSession
         let preset = LayoutPreset.resolved(storedPreset)
         HStack(spacing: 12) {
-            toggle("Sidebar", systemImage: "sidebar.left", shown: $sidebarShown)
+            toggle("Sidebar", systemImage: "sidebar.left", command: .toggleSidebar, shown: $sidebarShown)
                 .disabled(session == nil || preset == .focus)
             if let session {
                 // The repo's folder, shortened in the middle before the running status gives way.
@@ -262,6 +265,14 @@ struct WindowFooter: View {
                 .font(Self.textFont.monospaced())
                 .foregroundStyle(.secondary)
             Button {
+                model.selectSettings(.shortcuts)
+            } label: {
+                Label("Keyboard Shortcuts", systemImage: "keyboard").labelStyle(.iconOnly).font(Self.iconFont)
+            }
+            .buttonStyle(RowIconButtonStyle())
+            .foregroundStyle(.secondary)
+            .help(ShortcutStore.shared.help("Keyboard Shortcuts", .keyboardShortcuts))
+            Button {
                 if let id = model.selectedTabID { model.presentModal(.activityLog(tabID: id)) }
             } label: {
                 Label("Activity Log", systemImage: "list.bullet.rectangle").labelStyle(.iconOnly).font(Self.iconFont)
@@ -278,20 +289,21 @@ struct WindowFooter: View {
                 if let id = model.selectedTabID { model.presentModal(.activityLog(tabID: id)) }
             }
             #endif
-            toggle("Detail", systemImage: "sidebar.right", shown: $detailShown)
+            toggle("Detail", systemImage: "sidebar.right", command: .toggleDetail, shown: $detailShown)
                 .disabled(session.map { RepoLayoutView.hidesDetail(session: $0, preset: preset) } ?? true)
         }
         .padding(.horizontal, PageSheetMetrics.cornerRadius)
         .frame(height: Self.height)
     }
 
-    private func toggle(_ name: String, systemImage: String, shown: Binding<Bool>) -> some View {
+    private func toggle(_ name: String, systemImage: String, command: ShortcutCommand,
+                        shown: Binding<Bool>) -> some View {
         let help = (shown.wrappedValue ? "Hide " : "Show ") + name
         return Button { shown.wrappedValue.toggle() } label: {
             Label(help, systemImage: systemImage).labelStyle(.iconOnly).font(Self.iconFont)
         }
         .buttonStyle(RowIconButtonStyle())
         .foregroundStyle(.secondary)
-        .help(help)
+        .help(ShortcutStore.shared.help(help, command))
     }
 }

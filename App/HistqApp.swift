@@ -1220,6 +1220,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         show(entry)
     }
 
+    /// Help › Keyboard Shortcuts (⌘/): Settings › Keyboard Shortcuts in the key window, as `showSettings` opens it.
+    @objc func showKeyboardShortcuts(_ sender: Any?) {
+        guard !isOnboarding(for: #selector(showKeyboardShortcuts(_:))) else { return }
+        let entry = target() ?? newWindow()
+        entry.model.selectSettings(.shortcuts)
+        show(entry)
+    }
+
     /// Help › Show Onboarding…: starts it at the welcome card on the target window (a new one when none is open). A
     /// window that runs it already only comes forward, on its current step: never a second one. Not refused while it
     /// runs, as it never doubles.
@@ -1698,16 +1706,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     /// The main-menu actions a window's onboarding refuses, its cards and its tour alike: every window-scoped one
     /// (tabs, the tab switches, Open…, Clone…, Apply Patch…, the palette, new window, the workspace items, Settings…,
-    /// Find, Show Terminal, Move Tabs, the Sidebar and Detail toggles, the layout presets, Reset Layout, the code font
-    /// zoom, the Repository menu), in `validateMenuItem` and in each action (a key equivalent the menu missed). Quit,
-    /// Hide, About, Check for Updates, the Edit text commands, Close Window (which ends the onboarding), Minimize and
-    /// Zoom stay live. Customize Toolbar is off through the toolbar (`HeaderToolbar`), Undo / Redo through the graph
-    /// table that answers them (`GraphTableView`, via `isOnboarding(in:)`).
+    /// Keyboard Shortcuts, Find, Show Terminal, Move Tabs, the Sidebar and Detail toggles, the layout presets, Reset
+    /// Layout, the code font zoom, the Repository menu), in `validateMenuItem` and in each action (a key equivalent the
+    /// menu missed). Quit, Hide, About, Check for Updates, the Edit text commands, Close Window (which ends the
+    /// onboarding), Minimize and Zoom stay live. Customize Toolbar is off through the toolbar (`HeaderToolbar`), Undo /
+    /// Redo through the graph table that answers them (`GraphTableView`, via `isOnboarding(in:)`).
     private static let refusedWhileOnboarding: Set<Selector> = [
         #selector(newWindowAction(_:)), #selector(newTab(_:)), #selector(openDocument(_:)),
         #selector(cloneRepository(_:)), #selector(applyPatch(_:)), #selector(applyClipboardPatch(_:)),
         #selector(closeTab(_:)), #selector(reopenClosedTab(_:)), #selector(toggleCommandPalette(_:)),
-        #selector(showSettings), #selector(toggleTerminal(_:)), #selector(toggleTabPosition(_:)),
+        #selector(showSettings), #selector(showKeyboardShortcuts(_:)), #selector(toggleTerminal(_:)),
+        #selector(toggleTabPosition(_:)),
         #selector(chooseLayout(_:)), #selector(resetLayout(_:)), #selector(newWorkspace(_:)),
         #selector(openWorkspaceDocument(_:)), #selector(openRecentWorkspace(_:)), #selector(clearRecentWorkspaces(_:)),
         #selector(saveWorkspaceAs(_:)), #selector(closeWorkspace(_:)), #selector(findCommits(_:)),
@@ -1883,8 +1892,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     /// App menu (About, Check for Updates, Settings, Hide, Quit), File, Edit, View (the terminal, the panel toggles,
     /// the tab position, the layout presets, zoom), Repository (the toolbar's actions, File History…, Open in
-    /// Terminal, Show in Finder), Window and Help (Show Onboarding…; macOS adds its search field) menus: without Edit,
-    /// text fields lose copy and paste.
+    /// Terminal, Show in Finder), Window and Help (Keyboard Shortcuts, Show Onboarding…; macOS adds its search field)
+    /// menus: without Edit, text fields lose copy and paste.
     /// Rebindable items carry their `ShortcutCommand` id as identifier and no key here: `applyShortcuts()` keys them
     /// from the registry. The macOS and text editing items (Hide, Quit, Undo/Redo, Cut…, Minimize) keep literal keys.
     private func makeMainMenu() -> NSMenu {
@@ -2031,6 +2040,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         NSApp.windowsMenu = windowMenu
         let helpMenu = NSMenu(title: "Help")
+        helpMenu.addItem(withTitle: ShortcutCommand.keyboardShortcuts.title,
+                         action: #selector(showKeyboardShortcuts(_:)), keyEquivalent: "")
+            .keyed(.keyboardShortcuts, target: self)
         helpMenu.addItem(withTitle: "Show Onboarding…", action: #selector(showOnboarding(_:)), keyEquivalent: "")
             .keyed(.showOnboarding, target: self)
         NSApp.helpMenu = helpMenu

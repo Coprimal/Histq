@@ -504,7 +504,8 @@ private struct SettingsLayer: View {
         // The window's toasts while it is open (Settings › AI › Save's too), over the card, not under the scrim.
         .overlay(alignment: .bottomTrailing) { ToastHost(model: model, overSettings: true) }
         .modifier(RestoresFocus(model: model))
-        .onExitCommand { model.closeSettings() }
+        // Not while a key cap records: its Escape cancels the recording (`ShortcutsSettings`).
+        .onExitCommand { if !model.isRecordingShortcut { model.closeSettings() } }
         // Behind a modal it opened, like the window content behind any modal.
         .modifier(ModalBackdrop(isActive: isCovered))
     }
