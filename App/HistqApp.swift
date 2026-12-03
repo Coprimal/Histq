@@ -98,6 +98,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // Histq is dark mode only, whatever the system's appearance.
         NSApp.appearance = NSAppearance(named: .darkAqua)
         NSApp.mainMenu = makeMainMenu()
+        applyShortcuts()
+        ShortcutStore.shared.observe { [weak self] in self?.applyShortcuts() }
         // General › Tab position moves the tabs into panel 0, and Columns adds a 4th column, which the minimum width
         // counts. Posted for every key, possibly off the main thread; only a change of the position or preset
         // re-clamps.
@@ -1741,13 +1743,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     /// App menu (About, Check for Updates, Settings, Hide, Quit), File, Edit, View (the terminal, the tab position, the layout presets), Window and
     /// Help (Show Onboarding…; macOS adds its search field) menus: without Edit, text fields lose copy and paste.
+    /// Rebindable items carry their `ShortcutCommand` id as identifier and no key here: `applyShortcuts()` keys them
+    /// from the registry. The macOS and text editing items (Hide, Quit, Undo/Redo, Cut…, Minimize) keep literal keys.
     private func makeMainMenu() -> NSMenu {
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About Histq", action: #selector(showAbout), keyEquivalent: "").target = self
         appMenu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
-            .target = self
+            .keyed(.checkForUpdates, target: self)
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
+        appMenu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: "")
+            .keyed(.settings, target: self)
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide Histq", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)),
@@ -1755,44 +1760,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Histq", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let fileMenu = NSMenu(title: "File")
-        fileMenu.addItem(withTitle: "New Window", action: #selector(newWindowAction(_:)), keyEquivalent: "N").target = self
-        fileMenu.addItem(withTitle: "New Tab", action: #selector(newTab(_:)), keyEquivalent: "t").target = self
-        // ⌘N opens a new tab too: hidden, so the menu shows only ⌘T.
-        let newTabItem = fileMenu.addItem(withTitle: "New Tab", action: #selector(newTab(_:)), keyEquivalent: "n")
-        newTabItem.target = self
-        newTabItem.isHidden = true
-        newTabItem.allowsKeyEquivalentWhenHidden = true
-        fileMenu.addItem(withTitle: "Open…", action: #selector(openDocument(_:)), keyEquivalent: "o").target = self
-        fileMenu.addItem(withTitle: "Clone…", action: #selector(cloneRepository(_:)), keyEquivalent: "").target = self
-        fileMenu.addItem(withTitle: "Apply Patch…", action: #selector(applyPatch(_:)), keyEquivalent: "").target = self
+        fileMenu.addItem(withTitle: "New Window", action: #selector(newWindowAction(_:)), keyEquivalent: "")
+            .keyed(.newWindow, target: self)
+        fileMenu.addItem(withTitle: "New Tab", action: #selector(newTab(_:)), keyEquivalent: "")
+            .keyed(.newTab, target: self)
+        fileMenu.addItem(withTitle: "Open…", action: #selector(openDocument(_:)), keyEquivalent: "")
+            .keyed(.open, target: self)
+        fileMenu.addItem(withTitle: "Clone…", action: #selector(cloneRepository(_:)), keyEquivalent: "")
+            .keyed(.clone, target: self)
+        fileMenu.addItem(withTitle: "Apply Patch…", action: #selector(applyPatch(_:)), keyEquivalent: "")
+            .keyed(.applyPatch, target: self)
         fileMenu.addItem(withTitle: "Apply Patch from Clipboard", action: #selector(applyClipboardPatch(_:)),
-                         keyEquivalent: "").target = self
-        fileMenu.addItem(withTitle: "Command Palette…", action: #selector(toggleCommandPalette(_:)), keyEquivalent: "k")
-            .target = self
-        // ⌘P opens the palette too: hidden, so the menu shows only ⌘K.
-        let paletteItem = fileMenu.addItem(withTitle: "Command Palette…", action: #selector(toggleCommandPalette(_:)),
-                                           keyEquivalent: "p")
-        paletteItem.target = self
-        paletteItem.isHidden = true
-        paletteItem.allowsKeyEquivalentWhenHidden = true
+                         keyEquivalent: "").keyed(.applyClipboardPatch, target: self)
+        fileMenu.addItem(withTitle: "Command Palette…", action: #selector(toggleCommandPalette(_:)), keyEquivalent: "")
+            .keyed(.commandPalette, target: self)
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "New Workspace", action: #selector(newWorkspace(_:)), keyEquivalent: "")
-            .target = self
+            .keyed(.newWorkspace, target: self)
         fileMenu.addItem(withTitle: "Open Workspace…", action: #selector(openWorkspaceDocument(_:)), keyEquivalent: "")
-            .target = self
+            .keyed(.openWorkspace, target: self)
         recentWorkspacesMenu.delegate = self
         fileMenu.addItem(withTitle: "Recent Workspaces", action: nil, keyEquivalent: "").submenu = recentWorkspacesMenu
         fileMenu.addItem(withTitle: "Save Workspace As…", action: #selector(saveWorkspaceAs(_:)), keyEquivalent: "")
-            .target = self
+            .keyed(.saveWorkspaceAs, target: self)
         fileMenu.addItem(withTitle: "Close Workspace", action: #selector(closeWorkspace(_:)), keyEquivalent: "")
-            .target = self
+            .keyed(.closeWorkspace, target: self)
         fileMenu.addItem(.separator())
-        fileMenu.addItem(withTitle: "Save", action: #selector(saveEditedFile(_:)), keyEquivalent: "s").target = self
+        fileMenu.addItem(withTitle: "Save", action: #selector(saveEditedFile(_:)), keyEquivalent: "")
+            .keyed(.save, target: self)
         fileMenu.addItem(.separator())
-        fileMenu.addItem(withTitle: "Close Tab", action: #selector(closeTab(_:)), keyEquivalent: "w").target = self
-        fileMenu.addItem(withTitle: "Reopen Closed Tab", action: #selector(reopenClosedTab(_:)), keyEquivalent: "T")
-            .target = self
-        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "W")
+        fileMenu.addItem(withTitle: "Close Tab", action: #selector(closeTab(_:)), keyEquivalent: "")
+            .keyed(.closeTab, target: self)
+        fileMenu.addItem(withTitle: "Reopen Closed Tab", action: #selector(reopenClosedTab(_:)), keyEquivalent: "")
+            .keyed(.reopenClosedTab, target: self)
+        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "")
+            .keyed(.closeWindow, target: nil)
         let editMenu = NSMenu(title: "Edit")
         // Nil-targeted: the responder chain (text views, the window's undo manager, the graph) answers `undo:`/`redo:`.
         // AppKit declares no Swift method for them, so the graph table's own `undo(_:)`/`redo(_:)` name the selectors.
@@ -1805,26 +1807,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenu.addItem(.separator())
         // Targeted, not nil: `findCommits` hands ⌘F to a focused view with a find bar itself (see there).
-        let findItem = editMenu.addItem(withTitle: "Find…", action: #selector(findCommits(_:)), keyEquivalent: "f")
+        let findItem = editMenu.addItem(withTitle: "Find…", action: #selector(findCommits(_:)), keyEquivalent: "")
         findItem.tag = Int(NSFindPanelAction.showFindPanel.rawValue)
-        findItem.target = self
+        findItem.keyed(.find, target: self)
         let viewMenu = NSMenu(title: "View")
-        let terminalItem = viewMenu.addItem(withTitle: "Show Terminal", action: #selector(toggleTerminal(_:)),
-                                            keyEquivalent: "`")
-        terminalItem.keyEquivalentModifierMask = [.control]
-        terminalItem.target = self
+        viewMenu.addItem(withTitle: "Show Terminal", action: #selector(toggleTerminal(_:)), keyEquivalent: "")
+            .keyed(.toggleTerminal, target: self)
         viewMenu.addItem(withTitle: "Move Tabs to the Left", action: #selector(toggleTabPosition(_:)), keyEquivalent: "")
-            .target = self
+            .keyed(.toggleTabPosition, target: self)
         viewMenu.addItem(.separator())
-        // ⌥⌘F: ⌃⌘F is AppKit's Enter Full Screen.
-        for preset in [LayoutPreset.classic, .stacked, .columns, .focus] {
+        let layouts: [(LayoutPreset, ShortcutCommand)] = [
+            (.classic, .layoutClassic), (.stacked, .layoutStacked), (.columns, .layoutColumns), (.focus, .layoutFocus),
+        ]
+        for (preset, command) in layouts {
             let item = viewMenu.addItem(withTitle: preset.rawValue.capitalized, action: #selector(chooseLayout(_:)),
-                                        keyEquivalent: preset == .focus ? "f" : "")
-            item.keyEquivalentModifierMask = [.command, .option]
+                                        keyEquivalent: "")
             item.representedObject = preset.rawValue
-            item.target = self
+            item.keyed(command, target: self)
         }
-        viewMenu.addItem(withTitle: "Reset Layout", action: #selector(resetLayout(_:)), keyEquivalent: "").target = self
+        viewMenu.addItem(withTitle: "Reset Layout", action: #selector(resetLayout(_:)), keyEquivalent: "")
+            .keyed(.resetLayout, target: self)
         viewMenu.addItem(.separator())
         // Target nil: AppKit enables it only when the key window has a customizable toolbar.
         viewMenu.addItem(withTitle: "Customize Toolbar…",
@@ -1835,7 +1837,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         NSApp.windowsMenu = windowMenu
         let helpMenu = NSMenu(title: "Help")
         helpMenu.addItem(withTitle: "Show Onboarding…", action: #selector(showOnboarding(_:)), keyEquivalent: "")
-            .target = self
+            .keyed(.showOnboarding, target: self)
         NSApp.helpMenu = helpMenu
         let mainMenu = NSMenu()
         for submenu in [appMenu, fileMenu, editMenu, viewMenu, windowMenu, helpMenu] {
@@ -1844,6 +1846,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             mainMenu.addItem(item)
         }
         return mainMenu
+    }
+
+    /// The identifier suffix of the hidden alternates `applyShortcuts()` generates ("newTab.alt").
+    private static let alternateSuffix = ".alt"
+
+    /// Keys every main-menu item tagged with a `ShortcutCommand` id from `ShortcutStore`: its first combo on the item
+    /// (none when unbound), each further one on a hidden copy right after it (same action, target, tag and
+    /// represented object, so `validateMenuItem` treats it alike). Drops the copies of the last run first. At launch
+    /// and after every change of the keys.
+    private func applyShortcuts() {
+        guard let menu = NSApp.mainMenu else { return }
+        applyShortcuts(in: menu)
+    }
+
+    private func applyShortcuts(in menu: NSMenu) {
+        for item in menu.items where Self.isAlternate(item) {
+            menu.removeItem(item)
+        }
+        let store = ShortcutStore.shared
+        for item in menu.items {
+            if let submenu = item.submenu { applyShortcuts(in: submenu) }
+            guard let raw = item.identifier?.rawValue, let command = ShortcutCommand(rawValue: raw) else { continue }
+            store.apply(command, to: item)
+            var index = menu.index(of: item)
+            for combo in store.combos(command).dropFirst() {
+                let alternate = NSMenuItem(title: item.title, action: item.action, keyEquivalent: "")
+                alternate.identifier = NSUserInterfaceItemIdentifier(raw + Self.alternateSuffix)
+                alternate.target = item.target
+                alternate.tag = item.tag
+                alternate.representedObject = item.representedObject
+                alternate.keyEquivalent = combo.menuKeyEquivalent
+                alternate.keyEquivalentModifierMask = ShortcutStore.flags(combo.menuModifiers)
+                alternate.isHidden = true
+                alternate.allowsKeyEquivalentWhenHidden = true
+                index += 1
+                menu.insertItem(alternate, at: index)
+            }
+        }
+    }
+
+    private static func isAlternate(_ item: NSMenuItem) -> Bool {
+        guard let raw = item.identifier?.rawValue, raw.hasSuffix(alternateSuffix) else { return false }
+        return ShortcutCommand(rawValue: String(raw.dropLast(alternateSuffix.count))) != nil
+    }
+}
+
+private extension NSMenuItem {
+    /// Tags the item with the command whose keys `applyShortcuts()` gives it, and sets its target.
+    func keyed(_ command: ShortcutCommand, target: AnyObject?) {
+        identifier = NSUserInterfaceItemIdentifier(command.rawValue)
+        self.target = target
     }
 }
 

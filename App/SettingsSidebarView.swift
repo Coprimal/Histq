@@ -60,7 +60,9 @@ struct SettingsModal: View {
     /// Plain text on the container under the cards, like the header: the palette changes the switches and the short
     /// choices too. As tall as a `ModalCard`'s footer of buttons.
     private var footer: some View {
-        Text("💡 Tip: press ⌘K to open the command palette and change some settings quickly: switches and short choices.")
+        let open = ShortcutStore.shared.display(.commandPalette).map { "press \($0) to open the command palette" }
+            ?? "open the command palette from the toolbar's search button"
+        return Text("💡 Tip: \(open) and change some settings quickly: switches and short choices.")
             .font(.settingsCaption)
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, minHeight: ModalFooterMetrics.buttonHeight, alignment: .leading)

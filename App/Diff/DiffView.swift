@@ -496,7 +496,8 @@ struct DiffControlsCard: View {
         let finds = session.diffSearch.isOpen
         return HStack(spacing: Self.groupSpacing) {
             HStack(spacing: Self.buttonSpacing) {
-                Self.iconButton("magnifyingglass", help: finds ? "Close Find in File" : "Find in File (⌘F)",
+                Self.iconButton("magnifyingglass", help: finds ? "Close Find in File"
+                                    : ShortcutStore.shared.help("Find in File", .find),
                                 isOn: finds) {
                     if finds { session.diffSearch.close() } else { session.diffSearch.open() }
                 }

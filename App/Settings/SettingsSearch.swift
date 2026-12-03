@@ -311,7 +311,7 @@ struct SettingsSearchField: View {
             // Only the button while closed; inside the field, the icon is a label.
             .allowsHitTesting(!isOpen)
             .frame(width: Self.height, height: Self.height)
-            .help("Search Settings (⌘F)")
+            .help(ShortcutStore.shared.help("Search Settings", .find))
             .accessibilityLabel("Search settings")
             .accessibilityHidden(isOpen)
             if isOpen {

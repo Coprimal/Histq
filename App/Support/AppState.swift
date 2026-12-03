@@ -287,6 +287,9 @@ enum PrefKey: String, CaseIterable {
     /// silently when `OnboardingGate` says `.markDone`): true stops it from showing by itself (a manual start still
     /// opens it).
     case onboardingDone
+    /// The user's keyboard shortcut overrides, command id → stored combos (`ShortcutBindings.plist`); a missing id
+    /// keeps its default keys, an empty list clears them. Read and written by `ShortcutStore` only.
+    case keyboardShortcuts
 
     /// The value a key has until the user sets it.
     var defaultValue: Any {
@@ -355,6 +358,7 @@ enum PrefKey: String, CaseIterable {
         case .toastLevel: "all"
         case .hiddenRefs: [String: [String]]()
         case .onboardingDone: false
+        case .keyboardShortcuts: [String: [String]]()
         }
     }
 }

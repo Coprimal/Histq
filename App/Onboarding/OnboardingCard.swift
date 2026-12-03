@@ -180,13 +180,14 @@ struct OnboardingCard: View {
     private var finishBody: some View {
         VStack(alignment: .leading, spacing: 16) {
             Label {
-                Text("You can change all of this later in Settings (⌘,).")
+                Text(ShortcutStore.shared.help("You can change all of this later in Settings", .settings) + ".")
             } icon: {
                 IconImage("gearshape").foregroundStyle(.secondary)
             }
             Label {
-                Text("Press ⌘K for the command palette: switch layout, row height, lane colors, avatars and more in a "
-                    + "few keys.")
+                Text((ShortcutStore.shared.display(.commandPalette).map { "Press \($0) for the command palette" }
+                    ?? "Open the command palette from the toolbar's search button")
+                    + ": switch layout, row height, lane colors, avatars and more in a few keys.")
                     .fixedSize(horizontal: false, vertical: true)
             } icon: {
                 IconImage("command").foregroundStyle(.secondary)

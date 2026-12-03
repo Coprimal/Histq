@@ -174,7 +174,6 @@ final class HeaderToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
         configureButton(searchItem, label: "Search", systemImage: "command")
         for item in [undoItem, redoItem, aiChatItem, terminalItem] { item.isEnabled = false }
         searchItem.label = "Command Palette"
-        searchItem.toolTip = "Command Palette (⌘K)"
         searchItem.action = #selector(togglePalette(_:))
 
         for (item, action) in actionItems {
@@ -453,7 +452,7 @@ final class HeaderToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
     /// window's workspace (name, path, read-only and write state), the selected tab's repo, its session's refs,
     /// running operations, status, stashes, remotes, profile, undo status, operation in progress and terminal drawer,
     /// the profile store, the page, the Settings modal, whether the onboarding runs, the spotlight's target, whether
-    /// Sparkle has an update and whether AI features show (`AISetup.showFeatures`) are read, so other tabs and the content's own state never wake the toolbar.
+    /// Sparkle has an update, whether AI features show (`AISetup.showFeatures`) and the keyboard shortcuts are read, so other tabs and the content's own state never wake the toolbar.
     private func observe() {
         withObservationTracking {
             apply()
@@ -553,7 +552,9 @@ final class HeaderToolbar: NSObject, NSToolbarDelegate, NSMenuDelegate {
         set(terminalItem, enabled: session != nil)
         // A pending drawer: the button starts its shell, so it does not offer to hide it.
         let hidesTerminal = isTerminalOpen && session?.isTerminalPending == false
-        set(terminalItem, toolTip: hidesTerminal ? "Hide Terminal (⌃`)" : "Show Terminal (⌃`)")
+        set(terminalItem, toolTip: ShortcutStore.shared.help(hidesTerminal ? "Hide Terminal" : "Show Terminal",
+                                                             .toggleTerminal))
+        set(searchItem, toolTip: ShortcutStore.shared.help("Command Palette", .commandPalette))
         set(terminalItem, systemImage: isTerminalOpen ? "terminal.fill" : "terminal", label: "Terminal")
 
         let isSettings = model.isSettingsOpen

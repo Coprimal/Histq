@@ -358,7 +358,9 @@ struct TerminalDrawer: View {
                     }
                     .buttonStyle(RowIconButtonStyle())
                     .help(terminal == nil
-                        ? "Hide the terminal" : "Hide the terminal (⌃`); it keeps running until the tab closes")
+                        ? "Hide the terminal"
+                        : ShortcutStore.shared.help("Hide the terminal", .toggleTerminal)
+                            + "; it keeps running until the tab closes")
                     .accessibilityLabel("Hide the terminal")
                 }
             }
@@ -379,7 +381,7 @@ struct TerminalDrawer: View {
                 session.openTerminal()
             }
             .buttonStyle(RowTextButtonStyle(prominent: true))
-            .help("Start the shell in this repository (⌃`)")
+            .help(ShortcutStore.shared.help("Start the shell in this repository", .toggleTerminal))
         }
         .padding(.horizontal, 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -288,7 +288,7 @@ private struct FileEditorControlsCard: View {
         .fixedSize()
         .disabled(!canSave)
         .help(editor?.diskChange == .deleted ? "The file was deleted on disk: copy the text to keep it"
-            : "Save the file (⌘S); it is not staged")
+            : ShortcutStore.shared.help("Save the file", .save) + "; it is not staged")
         .accessibilityLabel("Save")
     }
 

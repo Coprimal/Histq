@@ -125,7 +125,7 @@ struct AppearanceSettings: View {
                 } label: {
                     Text("Layout")
                     SettingsHint("Stacked: a file opens under the graph. Columns: a file opens in a 4th column. "
-                        + "Focus (⌥⌘F): the sidebar and detail panel hide.")
+                        + ShortcutStore.shared.help("Focus", .layoutFocus) + ": the sidebar and detail panel hide.")
                 }
                 .settingsSearchAnchor("Layout")
                 SettingsDivider()

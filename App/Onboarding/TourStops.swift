@@ -150,16 +150,23 @@ enum TourStops {
             + "discard, and Redo puts it back. ⌘Z does the same in the graph.",
         icons: ["arrow.uturn.backward", "arrow.uturn.forward"])
 
-    private static let terminal = TourStop(
-        target: .terminal, title: "Terminal",
-        message: "Opens a terminal under the graph, in the repository's folder, with your own shell (⌃`).",
-        icons: ["terminal"])
+    // Computed, so they show the current keys.
+    private static var terminal: TourStop {
+        TourStop(
+            target: .terminal, title: "Terminal",
+            message: ShortcutStore.shared.help("Opens a terminal under the graph, in the repository's folder, with "
+                + "your own shell", .toggleTerminal) + ".",
+            icons: ["terminal"])
+    }
 
-    private static let search = TourStop(
-        target: .search, title: "Command Palette",
-        message: "Search opens the command palette (⌘K): type to find a command, a branch, a tab or a setting. "
-            + "Many settings change right there, without opening Settings.",
-        icons: ["command"])
+    private static var search: TourStop {
+        TourStop(
+            target: .search, title: "Command Palette",
+            message: ShortcutStore.shared.help("Search opens the command palette", .commandPalette)
+                + ": type to find a command, a branch, a tab or a setting. "
+                + "Many settings change right there, without opening Settings.",
+            icons: ["command"])
+    }
 
     // MARK: Tabs and sidebar
 
@@ -236,7 +243,9 @@ enum TourStops {
     private static func commitBox(showsAI: Bool) -> TourStop {
         TourStop(
             target: .commitBox, title: "Commit",
-            message: "Write a summary, then Commit or ⌘↩. Amend changes the last commit instead."
+            message: "Write a summary, then Commit"
+                + (ShortcutStore.shared.display(.commit).map { " or \($0)" } ?? "")
+                + ". Amend changes the last commit instead."
                 + (showsAI ? " Generate Message drafts one from the staged changes with your AI provider." : ""),
             icons: showsAI ? ["sparkles"] : [],
             prepare: { $0.selectGraph([.wip]) })

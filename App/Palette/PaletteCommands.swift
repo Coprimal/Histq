@@ -195,7 +195,8 @@ enum PaletteCommands {
                 model?.selectTab(id: tab.id)
             }
         }
-        snapshot.add("New Tab", detail: "⌘T", section: .tabs, systemImage: "plus") { [weak model] in
+        snapshot.add("New Tab", detail: ShortcutStore.shared.display(.newTab) ?? "File › New Tab", section: .tabs,
+                     systemImage: "plus") { [weak model] in
             model?.openTab(nil)
         }
         // The current tab alone, even in a multi-selection; a refused row shows why and never runs, a late refusal
@@ -217,7 +218,8 @@ enum PaletteCommands {
     /// Open Repository…, File's workspace commands (Close Workspace only in a workspace window) and the recent
     /// workspaces, the Settings pages, the tab position, the layout presets, Reset Layout and Show Onboarding….
     private static func app(_ model: WindowModel, into snapshot: inout PaletteSnapshot) {
-        snapshot.add("Open Repository…", detail: "⌘O", section: .app, systemImage: "folder.badge.plus") {
+        snapshot.add("Open Repository…", detail: ShortcutStore.shared.display(.open) ?? "File › Open…", section: .app,
+                     systemImage: "folder.badge.plus") {
             NSApp.sendAction(#selector(AppDelegate.openDocument(_:)), to: nil, from: nil)
         }
         var workspaceRows = [
@@ -258,10 +260,12 @@ enum PaletteCommands {
         }
         // The View menu's layout presets: Focus again leaves Focus.
         let preset = LayoutPreset.current
-        for (row, image) in [(LayoutPreset.classic, "rectangle.split.3x1"), (.stacked, "rectangle.split.1x2"),
-                             (.columns, "rectangle.rightthird.inset.filled"), (.focus, "rectangle")] {
+        for (row, image, command) in [(LayoutPreset.classic, "rectangle.split.3x1", ShortcutCommand.layoutClassic),
+                                      (.stacked, "rectangle.split.1x2", .layoutStacked),
+                                      (.columns, "rectangle.rightthird.inset.filled", .layoutColumns),
+                                      (.focus, "rectangle", .layoutFocus)] {
             let title = row == .focus && preset == .focus ? "Leave Focus Layout" : "\(row.rawValue.capitalized) Layout"
-            let detail = row == .focus ? "View › Layout ⌥⌘F" : "View › Layout"
+            let detail = "View › Layout" + (ShortcutStore.shared.display(command).map { " \($0)" } ?? "")
             snapshot.add(title, detail: preset == row ? detail + " (current)" : detail, section: .app,
                          systemImage: image) {
                 LayoutPreset.choose(row)

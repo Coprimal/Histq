@@ -1,5 +1,5 @@
 // The working tree in the detail panel, each part in its own card: the conflicted files (open the conflict editor,
-// stage), the unstaged files (stage, discard), the staged files (unstage), and the commit box (summary with a 72-character counter, description, Amend, Commit / ⌘↩, and the AI buttons Explain and Generate Message).
+// stage), the unstaged files (stage, discard), the staged files (unstage), and the commit box (summary with a 72-character counter, description, Amend, Commit with its registry key (⌘↩ by default), and the AI buttons Explain and Generate Message).
 // Every write goes through `RepoSession.perform` (write environment, off the main actor); the control that started
 // it shows a spinner at once, and an error shows in its card.
 import HistqCore
@@ -730,6 +730,11 @@ private struct CommitBox: View {
 
     @FocusState private var summaryFocused: Bool
     @FocusState private var descriptionFocused: Bool
+    @Environment(WindowModel.self) private var model
+    private let shortcuts = ShortcutStore.shared
+
+    /// The commit box's keys are window-wide: off while a modal, Settings or the palette covers the page.
+    private var keysOff: Bool { model.isShowingModal }
 
     var body: some View {
         @Bindable var session = session
@@ -756,9 +761,9 @@ private struct CommitBox: View {
                         }
                     }
                     .buttonStyle(RowTextButtonStyle(formRow: true, prominent: true))
-                    .keyboardShortcut(.return, modifiers: .command)
+                    .keyboardShortcut(keysOff ? nil : shortcuts.swiftUI(.commit))
                     .disabled(!canCommit)
-                    .help("Commit (⌘↩)")
+                    .help(shortcuts.help("Commit", .commit))
                 }
                 ErrorText(message: error)
             }
