@@ -11,12 +11,16 @@
 // elsewhere: the guard refuses both);
 // a `.gitmodules` URL git could run or read as an option never reaches git on init or sync (a `git://` or `http://` one
 // does, as on the Mac), a config URL git could run never reaches a clone or fetch, and sync runs no git without a
-// `.gitmodules` file or for a folder above a submodule.
+// `.gitmodules` file or for a folder above a submodule. On Windows (a user decision, not on the Mac) a host form (UNC,
+// `\\?\`, `\\.\`, `file://host`, mixed separators) never reaches git from `.gitmodules` nor from the config (a `./sub`
+// resolved against a UNC origin), and a drive form (`C:/x`, `file:///C:/x`) never from `.gitmodules`, while a relative
+// URL resolved to a drive path in the config still does; the rule itself is checked on every OS.
 // Ported from SubmoduleTests.swift at 888c259 (23-623). Windows deviations: `:(glob)*` is no valid path there, a drive
 // path or a `\` before the colon is no valid typed URL; local URLs are written with `/` (Fixtures.ShellPath) and a
 // synced relative URL is a drive path; the https submodule of the clone case and the token update case need the fake
 // transport (TokenSandbox.FakeTransportSkip) and do not run there; a guard refusal stops an update with
-// GitOperationError instead of a SubmoduleUpdateFailure entry.
+// GitOperationError instead of a SubmoduleUpdateFailure entry; the clone case's drive-path and `file:///C:/` submodules
+// are refused by Histq before `init` there, not by git.
 namespace Histq.Core.Tests;
 
 public sealed class SubmoduleTests
@@ -280,6 +284,72 @@ public sealed class SubmoduleTests
         }
     }
 
+    // The Windows rule for a stored URL (a user decision, not on the Mac), checked here on every OS: a leading `file:`
+    // (any case) dropped after leading spaces are trimmed, a drive form (a letter and `:`, after at most three
+    // separators) is refused only from `.gitmodules`, a host form (`\??\` with either separator, or two separators of
+    // either kind otherwise) at the config check too; relative,
+    // https, ssh and scp-like URLs and POSIX paths are neither.
+    [Fact]
+    public void WindowsLocalUrlFormsAreToldApartByRule()
+    {
+        const GitOperations.WindowsLocalUrlForm drive = GitOperations.WindowsLocalUrlForm.Drive;
+        const GitOperations.WindowsLocalUrlForm host = GitOperations.WindowsLocalUrlForm.Host;
+        const GitOperations.WindowsLocalUrlForm other = GitOperations.WindowsLocalUrlForm.Other;
+        (string Url, GitOperations.WindowsLocalUrlForm Form)[] urls =
+        [
+            (@"C:\x", drive),
+            ("C:/x", drive),
+            ("C:x", drive),
+            ("z:", drive),
+            ("/C:/x", drive),
+            (@"\C:\x", drive),
+            ("//C:/x", drive),
+            ("file:/C:/x", drive),
+            ("file:///C:/x", drive),
+            (@"FILE:C:\x", drive),
+            ("h:x", drive),
+            (@"\\host\share", host),
+            ("//host/share", host),
+            (@"\/host/share", host),
+            (@"/\host\share", host),
+            (@"\\?\C:\x", host),
+            (@"\\.\pipe\x", host),
+            ("////C:/x", host),
+            ("file://host/share", host),
+            ("File://host/share", host),
+            ("file:////host/share", host),
+            (@"file:///\\host\share", host),
+            (@"file:\\host\share", host),
+            ("file:///tmp/x", host), // by rule: two separators, no drive
+            (@"\??\UNC\host\share\x", host),
+            ("/??/UNC/host/share", host),
+            (@"\??/unc\host\s", host),
+            (@"file:\??\UNC\host\s", host),
+            (@"\??\C:\x", host),
+            (@" \\host\share", host),
+            (@"  C:\x", drive),
+            ("file://%5C%5Chost/x", host),
+            ("file:///%5C%5Chost", host),
+            ("./sub", other),
+            ("../x", other),
+            ("https://h/x", other),
+            ("ssh://git@h/x", other),
+            ("git@h:x", other),
+            ("/tmp/x", other),
+            (@"\x", other),
+            ("file:/tmp/x", other),
+            ("1:x", other),
+            ("\u00e9:x", other),
+            ("", other),
+        ];
+        foreach (var (url, form) in urls)
+        {
+            Assert.True(GitOperations.WindowsLocalUrl(url) == form, $"URL \"{url}\" is {GitOperations.WindowsLocalUrl(url)}");
+            Assert.Equal(form != other, GitOperations.IsRefusedWindowsLocalUrl(url, gitmodules: true));
+            Assert.Equal(form == host, GitOperations.IsRefusedWindowsLocalUrl(url, gitmodules: false));
+        }
+    }
+
     // Swift 213.
     [Fact]
     public async Task RemoveDeletesASubmoduleCompletely()
@@ -401,9 +471,9 @@ public sealed class SubmoduleTests
     }
 
     // Swift 334. The production environment (no `protocol.file.allow`): a submodule by a relative URL to a local folder,
-    // by its local path (a drive path on Windows) and by file:// is initialized and then refused by git, as on the Mac;
-    // an ext:: one is refused by Histq before `init` (not in the Mac suite), git never run for it. Each is a failure of
-    // its path. The https submodule over the fake transport (cloned with the token) is left out on Windows
+    // by its local path and by file:// is initialized and then refused by git, as on the Mac; an ext:: one is refused by
+    // Histq before `init` (not in the Mac suite), git never run for it, and so are, on Windows, the local path and the
+    // file:// one (a drive path there: `C:/…`, `file:///C:/…`). Each is a failure of its path. The https submodule over the fake transport (cloned with the token) is left out on Windows
     // (TokenSandbox.FakeTransportSkip); the refusal rows run everywhere.
     [Fact]
     public async Task CloneSubmodulesKeepsGitsRefusalOfFileSubmodules()
@@ -447,18 +517,22 @@ public sealed class SubmoduleTests
             Token));
         Assert.Equal(
             ["byext", "byfile", "bypath", "relative"], failure.Failures.Select(entry => entry.Path).Order(StringComparer.Ordinal));
-        foreach (var path in new[] { "relative", "bypath", "byfile" })
+        string[] byHistq = OperatingSystem.IsWindows() ? ["byext", "bypath", "byfile"] : ["byext"];
+        foreach (var path in new[] { "relative", "bypath", "byfile" }.Except(byHistq))
         {
             Assert.Contains(
                 "transport 'file' not allowed", failure.Failures.Single(entry => entry.Path == path).Message,
                 StringComparison.Ordinal);
         }
 
-        var ext = entries.Single(entry => entry.Path == "byext").Url;
-        Assert.Equal(
-            new SubmoduleOperationError(SubmoduleOperationErrorKind.InvalidURL, DisplayText.Sanitize(ext)).Message,
-            failure.Failures.Single(entry => entry.Path == "byext").Message);
-        Assert.Equal(1, (await LookupAsync(sandbox, clone, "config", "--get", "submodule.byext.url")).ExitCode);
+        foreach (var path in byHistq)
+        {
+            var url = entries.Single(entry => entry.Path == path).Url;
+            Assert.Equal(
+                new SubmoduleOperationError(SubmoduleOperationErrorKind.InvalidURL, DisplayText.Sanitize(url)).Message,
+                failure.Failures.Single(entry => entry.Path == path).Message);
+            Assert.Equal(1, (await LookupAsync(sandbox, clone, "config", "--get", $"submodule.{path}.url")).ExitCode);
+        }
 
         foreach (var path in new[] { "relative", "bypath", "byfile", "byext" })
         {
@@ -1068,6 +1142,128 @@ public sealed class SubmoduleTests
         await ops.SyncSubmodulesAsync(["libs/sub"], Token);
         Assert.Equal(http, await sandbox.GitAsync(["config", "submodule.libs/sub.url"], repo));
         Assert.Equal(http, await sandbox.GitAsync(["config", "remote.origin.url"], sub));
+    }
+
+    // Windows `.gitmodules` URLs (security, a user decision, not on the Mac): every host and drive form below, mixed
+    // separators included, is a failure of its path on an update with init, with Histq's words, before `init` copies it
+    // into the config (no URL there, no modules folder, no clone), while `good` (`../lib`, which git resolves to a drive
+    // path in the config) is cloned; a sync of `good` whose `.gitmodules` URL became one is refused before git copies
+    // it (the config and the remote keep theirs), and the relative, https and scp-like URLs are synced. Hosts are
+    // `.invalid`, so nothing reaches a server if a check fails.
+    [Fact]
+    public async Task WindowsHostAndDriveUrlsInGitmodulesNeverReachGit()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Windows refuses a drive or host form (the rule runs everywhere).");
+        using var sandbox = await Sandbox.CreateAsync();
+        var lib = await sandbox.MakeRepoAsync("lib");
+        var head = await HeadAsync(sandbox, lib);
+        var parent = await sandbox.MakeRepoAsync("parent");
+        string[] refusedUrls =
+        [
+            @"\\host.invalid\share\x",
+            "//host.invalid/share/x",
+            @"\/host.invalid/share/x",
+            @"/\host.invalid\share\x",
+            "file://host.invalid/share/x",
+            "FILE://host.invalid/share/x",
+            "file:////host.invalid/share/x",
+            @"file:///\\host.invalid\share\x",
+            @"\\?\C:\x",
+            @"\\.\pipe\x",
+            @"\??\UNC\host.invalid\share\x",
+            @"C:\x",
+            "C:/x",
+            "C:x",
+            "/C:/x",
+            "file:/C:/x",
+            "file:///C:/x",
+        ];
+        var entries = refusedUrls.Select((url, index) => (Path: $"w{index:D2}", Url: url))
+            .Prepend((Path: "good", Url: "../lib"))
+            .ToArray();
+        foreach (var (path, url) in entries)
+        {
+            await sandbox.GitAsync(["config", "-f", ".gitmodules", $"submodule.{path}.path", path], parent);
+            await sandbox.GitAsync(["config", "-f", ".gitmodules", $"submodule.{path}.url", url], parent);
+            await sandbox.GitAsync(["update-index", "--add", "--cacheinfo", $"160000,{head},{path}"], parent);
+        }
+
+        await sandbox.GitAsync(["add", ".gitmodules"], parent);
+        await sandbox.GitAsync(["commit", "-q", "-m", "add submodules"], parent);
+        var ops = FileOps(sandbox, parent);
+        static string Refused(string url) =>
+            new SubmoduleOperationError(SubmoduleOperationErrorKind.InvalidURL, DisplayText.Sanitize(url)).Message;
+
+        var failure = await Assert.ThrowsAsync<SubmoduleUpdateFailure>(
+            () => ops.UpdateSubmodulesAsync([], initialize: true, recursive: false, Token));
+        Assert.Equal(
+            entries.Skip(1).Select(entry => new SubmoduleUpdateFailure.Failure(entry.Path, Refused(entry.Url))),
+            failure.Failures.OrderBy(entry => entry.Path, StringComparer.Ordinal));
+        foreach (var (path, _) in entries.Skip(1))
+        {
+            Assert.Equal(1, (await LookupAsync(sandbox, parent, "config", "--get", $"submodule.{path}.url")).ExitCode);
+            Assert.False(Path.Exists(Path.Combine(parent, ".git", "modules", path)), path);
+            Assert.False(Path.Exists(Path.Combine(parent, path, ".git")), path);
+        }
+
+        var good = Path.Combine(parent, "good");
+        Assert.Equal(head, await HeadAsync(sandbox, good));
+
+        // Sync of `good`: each refused URL never reaches its config or remote.
+        var configUrl = await sandbox.GitAsync(["config", "submodule.good.url"], parent);
+        var remoteUrl = await sandbox.GitAsync(["config", "remote.origin.url"], good);
+        foreach (var url in refusedUrls)
+        {
+            await sandbox.GitAsync(["config", "-f", ".gitmodules", "submodule.good.url", url], parent);
+            Assert.Equal(
+                new SubmoduleOperationError(SubmoduleOperationErrorKind.InvalidURL, DisplayText.Sanitize(url)),
+                await Assert.ThrowsAsync<SubmoduleOperationError>(() => ops.SyncSubmodulesAsync(["good"], Token)));
+            Assert.Equal(configUrl, await sandbox.GitAsync(["config", "submodule.good.url"], parent));
+            Assert.Equal(remoteUrl, await sandbox.GitAsync(["config", "remote.origin.url"], good));
+        }
+
+        // Relative, https and scp-like URLs pass and are synced.
+        foreach (var url in new[] { "./sub", "../x", "https://example.invalid/x", "git@example.invalid:x" })
+        {
+            await sandbox.GitAsync(["config", "-f", ".gitmodules", "submodule.good.url", url], parent);
+            await ops.SyncSubmodulesAsync(["good"], Token);
+            Assert.NotEqual(configUrl, await sandbox.GitAsync(["config", "submodule.good.url"], parent));
+        }
+
+        Assert.Equal("git@example.invalid:x", await sandbox.GitAsync(["config", "remote.origin.url"], good));
+    }
+
+    // Windows config URLs (security, not on the Mac): a `./sub` `.gitmodules` URL passes, but `init` resolves it against
+    // the superproject's UNC `origin` into a host form in the config, so the update is refused at the config URL check
+    // right before the clone: a failure of the path in Histq's words, `submodule update` never started.
+    [Fact]
+    public async Task WindowsRelativeUrlOfAUncOriginIsRefusedBeforeTheClone()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Windows refuses a host form (the rule runs everywhere).");
+        using var sandbox = await Sandbox.CreateAsync();
+        var lib = await sandbox.MakeRepoAsync("lib");
+        var head = await HeadAsync(sandbox, lib);
+        var parent = await sandbox.MakeRepoAsync("parent");
+        await sandbox.GitAsync(["remote", "add", "origin", "//host.invalid/share/repo"], parent);
+        await sandbox.GitAsync(["config", "-f", ".gitmodules", "submodule.sub.path", "sub"], parent);
+        await sandbox.GitAsync(["config", "-f", ".gitmodules", "submodule.sub.url", "./sub"], parent);
+        await sandbox.GitAsync(["update-index", "--add", "--cacheinfo", $"160000,{head},sub"], parent);
+        await sandbox.GitAsync(["add", ".gitmodules"], parent);
+        await sandbox.GitAsync(["commit", "-q", "-m", "add sub"], parent);
+        var started = new List<string[]>();
+        var ops = new GitOperations(Recording(sandbox, started), parent, Fixtures.FileProtocolEnvironment(sandbox.Base));
+
+        var failure = await Assert.ThrowsAsync<SubmoduleUpdateFailure>(
+            () => ops.UpdateSubmodulesAsync(["sub"], initialize: true, recursive: false, Token));
+        var resolved = await sandbox.GitAsync(["config", "submodule.sub.url"], parent);
+        Assert.Equal(GitOperations.WindowsLocalUrlForm.Host, GitOperations.WindowsLocalUrl(resolved));
+        Assert.Equal(
+            [new SubmoduleUpdateFailure.Failure(
+                "sub", new SubmoduleOperationError(SubmoduleOperationErrorKind.InvalidURL, DisplayText.Sanitize(resolved)).Message)],
+            failure.Failures);
+        Assert.Contains(started, args => args.Contains("init"));
+        Assert.DoesNotContain(started, args => args.Contains("update"));
+        Assert.False(Path.Exists(Path.Combine(parent, ".git", "modules", "sub")));
     }
 
     // Sync reads only the worktree's `.gitmodules` file. A folder above a submodule (git's pathspec would sync the

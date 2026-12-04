@@ -40,6 +40,23 @@ public static class RepoGroupKey
     public static string? OfUserFolder(string folder) =>
         Of(folder, PathFlavor.Host, Directory.Exists, ReadSmallFile, allowUncOrDeviceFolder: true);
 
+    /// <summary><see cref="Of(string)"/> and <see cref="IsLinkedWorktree(string)"/> from one walk of the folder, so the
+    /// two always agree (no key: not linked).</summary>
+    public static (string? Key, bool Linked) KeyAndLink(string folder)
+    {
+        var key = Read(folder, PathFlavor.Host, Directory.Exists, ReadSmallFile, out var linked, false,
+            WorkspaceDisk.Host.LinkTarget, WorkspaceDisk.HostIsLocalRoot);
+        return key is null ? (null, false) : (WorkspaceDisk.OnDiskCase(key), linked);
+    }
+
+    /// <summary><see cref="OfUserFolder"/> and <see cref="IsLinkedWorktreeOfUserFolder"/> from one walk of the folder,
+    /// so the two always agree (no key: not linked).</summary>
+    public static (string? Key, bool Linked) KeyAndLinkOfUserFolder(string folder)
+    {
+        var key = Read(folder, PathFlavor.Host, Directory.Exists, ReadSmallFile, out var linked, true, null, null);
+        return (key, key is not null && linked);
+    }
+
     /// <summary><see cref="Of(string)"/> with the path rules of <paramref name="flavor"/> and the given probes, so tests
     /// check the UNC guard on any host. <paramref name="readFile"/> gives a file's text, or null when it cannot be read.
     /// <paramref name="allowUncOrDeviceFolder"/> lifts the refusal of a UNC or device <paramref name="folder"/> only
@@ -48,8 +65,39 @@ public static class RepoGroupKey
     /// key as written); a drive root <paramref name="isLocalRoot"/> refuses (a mapped network drive) gives no key.</summary>
     internal static string? Of(
         string folder, PathFlavor flavor, Func<string, bool> directoryExists, Func<string, string?> readFile,
-        bool allowUncOrDeviceFolder = false, Func<string, string?>? linkTarget = null, Func<string, bool>? isLocalRoot = null)
+        bool allowUncOrDeviceFolder = false, Func<string, string?>? linkTarget = null, Func<string, bool>? isLocalRoot = null) =>
+        Read(folder, flavor, directoryExists, readFile, out _, allowUncOrDeviceFolder, linkTarget, isLocalRoot);
+
+    /// <summary>
+    /// Whether the folder is a linked worktree (<c>git worktree add</c>), not its repository's main one: its <c>.git</c>
+    /// is a <c>gitdir:</c> file whose dir has a <c>commondir</c> (TabGroups.swift isLinkedWorktree at b290725). A
+    /// submodule's <c>.git</c> file points into <c>modules/</c>, a dir with none. Read as <see cref="Of(string)"/> reads
+    /// the key, with its refusals: false wherever it gives no key.
+    /// </summary>
+    public static bool IsLinkedWorktree(string folder) =>
+        IsLinkedWorktree(folder, PathFlavor.Host, Directory.Exists, ReadSmallFile, linkTarget: WorkspaceDisk.Host.LinkTarget,
+            isLocalRoot: WorkspaceDisk.HostIsLocalRoot);
+
+    /// <summary><see cref="IsLinkedWorktree(string)"/> for a folder the user gave this machine, read as
+    /// <see cref="OfUserFolder"/> reads its key (a UNC or device folder is read too).</summary>
+    public static bool IsLinkedWorktreeOfUserFolder(string folder) =>
+        IsLinkedWorktree(folder, PathFlavor.Host, Directory.Exists, ReadSmallFile, allowUncOrDeviceFolder: true);
+
+    /// <summary><see cref="IsLinkedWorktree(string)"/> with the path rules and probes the internal <c>Of</c> takes, so
+    /// tests check the refusals on any host.</summary>
+    internal static bool IsLinkedWorktree(
+        string folder, PathFlavor flavor, Func<string, bool> directoryExists, Func<string, string?> readFile,
+        bool allowUncOrDeviceFolder = false, Func<string, string?>? linkTarget = null, Func<string, bool>? isLocalRoot = null) =>
+        Read(folder, flavor, directoryExists, readFile, out var linked, allowUncOrDeviceFolder, linkTarget, isLocalRoot)
+            is not null && linked;
+
+    /// <summary>The key the internal <c>Of</c> gives, and whether it came through a linked worktree's <c>.git</c> file
+    /// (<paramref name="linked"/>; false with no key).</summary>
+    private static string? Read(
+        string folder, PathFlavor flavor, Func<string, bool> directoryExists, Func<string, string?> readFile,
+        out bool linked, bool allowUncOrDeviceFolder, Func<string, string?>? linkTarget, Func<string, bool>? isLocalRoot)
     {
+        linked = false;
         if (!allowUncOrDeviceFolder && flavor.IsUncOrDevice(folder))
         {
             return null;
@@ -65,7 +113,14 @@ public static class RepoGroupKey
             return null;
         }
 
-        return directoryExists(dotGit) ? localGit : FollowGitFile(folder, flavor, readFile, Local);
+        if (directoryExists(dotGit))
+        {
+            return localGit;
+        }
+
+        var key = FollowGitFile(folder, flavor, readFile, Local, out var throughCommonDir);
+        linked = key is not null && throughCommonDir;
+        return key;
     }
 
     /// <summary>
@@ -77,8 +132,16 @@ public static class RepoGroupKey
     /// <see cref="SavedSession.IsRepository(string)"/>.
     /// </summary>
     internal static string? FollowGitFile(
-        string folder, PathFlavor flavor, Func<string, string?> readFile, Func<string, string?> local)
+        string folder, PathFlavor flavor, Func<string, string?> readFile, Func<string, string?> local) =>
+        FollowGitFile(folder, flavor, readFile, local, out _);
+
+    /// <summary>The 4-argument <c>FollowGitFile</c>; <paramref name="throughCommonDir"/> says the git dir had a
+    /// <c>commondir</c> that was read (a linked worktree's).</summary>
+    private static string? FollowGitFile(
+        string folder, PathFlavor flavor, Func<string, string?> readFile, Func<string, string?> local,
+        out bool throughCommonDir)
     {
+        throughCommonDir = false;
         const string prefix = "gitdir:";
         var line = readFile(flavor.Resolve(folder, ".git"))?.Split('\n', '\r').FirstOrDefault(part => part.Length > 0);
         if (line is null || !line.StartsWith(prefix, StringComparison.Ordinal))
@@ -105,6 +168,7 @@ public static class RepoGroupKey
         }
 
         var commonPath = common.Trim();
+        throughCommonDir = true;
         return flavor.IsUncOrDevice(commonPath) ? null : local(flavor.Resolve(gitDir, commonPath));
     }
 

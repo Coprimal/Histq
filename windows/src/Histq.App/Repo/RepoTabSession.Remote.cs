@@ -260,6 +260,8 @@ internal sealed partial class RepoTabSession
         });
         if (_disposed)
             return false;
+        if (choice is not null)
+            LogAsked(operation, offer.Error);
         switch (choice)
         {
             case null:
@@ -274,6 +276,12 @@ internal sealed partial class RepoTabSession
                 return false;
         }
     }
+
+    /// <summary>A failure that turned into a question (RepoSession.swift 6689-6691 at d4011a0): "&lt;title&gt;
+    /// failed", "Histq asked how to go on.", with the failure's whole message, straight into the Activity log (no
+    /// toast: the question was its answer). UI thread.</summary>
+    private void LogAsked(RepoOperation operation, Exception error) =>
+        LogActivity(ToastKind.Failure, operation.Title + " failed", "Histq asked how to go on.", WriteText(error));
 
     private static DialogText ForcePushTitle(string branch, string destination) =>
         new DialogText("Force push ").Code(branch).Text(" to ").Code(destination).Text("?");
@@ -455,6 +463,7 @@ internal sealed partial class RepoTabSession
             return;
         }
 
+        LogAsked(operation, error);
         if (choice != ConfirmChoice.Primary || CheckingOut is not null)
             return;
         // A moved or edited submodule is not a change the checkout carries.

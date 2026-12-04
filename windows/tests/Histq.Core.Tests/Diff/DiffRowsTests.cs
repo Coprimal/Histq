@@ -198,6 +198,50 @@ public sealed class DiffRowsTests
         Assert.All(wide.Pieces, piece => Assert.True(piece.Text.Length <= DiffRowPaint.SegmentColumns));
     }
 
+    [Fact]
+    public void LongLineCutsBeforeTheTextElementHoldingTheCap()
+    {
+        Assert.Equal(LongLine.Mark.Length, LongLine.MeasureStandIn.Length);
+
+        // Exactly the cap: drawn whole, no mark.
+        var exact = new string('x', LongLine.Cap);
+        Assert.Null(LongLine.Visible(exact));
+        var whole = DiffRowPaint.Make(exact, [], null);
+        Assert.False(whole.IsCut);
+        Assert.Equal(LongLine.Cap, whole.DisplayText.Length);
+        Assert.Equal(LongLine.Cap, whole.Columns);
+
+        // One unit more: cut at the cap, the mark's columns added for the sideways scroll.
+        var over = DiffRowPaint.Make(new string('x', LongLine.Cap + 1), [], null);
+        Assert.True(over.IsCut);
+        Assert.Equal(LongLine.Cap, over.DisplayText.Length);
+        Assert.Equal(LongLine.Cap + LongLine.Mark.Length, over.Columns);
+        Assert.Equal(LongLine.Cap, over.TextColumns);
+        Assert.Equal(new string('x', LongLine.Cap) + LongLine.MeasureStandIn, over.MeasuredText);
+
+        // 'e' + U+0301 straddling the cap: the whole sequence goes.
+        var combining = new string('x', LongLine.Cap - 1) + "e\u0301" + new string('y', 50);
+        Assert.Equal(new string('x', LongLine.Cap - 1), LongLine.Visible(combining));
+        var accent = DiffRowPaint.Make(combining, [], null);
+        Assert.True(accent.IsCut);
+        Assert.Equal(LongLine.Cap - 1, accent.DisplayText.Length);
+
+        // A surrogate pair straddling the cap stays whole (not drawn: the rest is ASCII, drawn monospaced).
+        var pair = new string('x', LongLine.Cap - 1) + "\U0001F600" + "tail";
+        Assert.Equal(LongLine.Cap - 1, LongLine.VisibleLength(pair));
+        var emoji = DiffRowPaint.Make(pair, [], null);
+        Assert.True(emoji.IsCut);
+        Assert.True(emoji.IsMonospace);
+        Assert.Equal(LongLine.Cap - 1, emoji.DisplayText.Length);
+        Assert.Equal(LongLine.Cap - 1 + LongLine.Mark.Length, emoji.Columns);
+
+        // A combining run past the cap with no ASCII near it is cut between two scalars, never in a pair.
+        var marks = new string('x', 100) + string.Concat(Enumerable.Repeat("\U0001D165", LongLine.Cap));
+        var cut = LongLine.VisibleLength(marks);
+        Assert.True(cut <= LongLine.Cap);
+        Assert.False(char.IsHighSurrogate(marks[cut - 1]));
+    }
+
     // An untracked file's section (DiffSection.Untracked): its lines added and numbered from 1, a last line without a
     // final newline marked, a CRLF line keeping its CR in the line's bytes, an empty file with no hunk.
     [Theory]

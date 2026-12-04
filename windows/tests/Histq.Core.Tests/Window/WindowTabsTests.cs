@@ -119,10 +119,15 @@ public sealed class WindowTabsTests
     }
 
     /// <summary>The repo keys each tab of <paramref name="model"/> asks for (<see cref="WindowTabs.RepoKeysNeeded"/>),
-    /// applied at once: a <c>/w/</c> folder is a worktree of the repo "W", any other folder its own repo.</summary>
+    /// applied at once: a <c>/w/</c> folder is a worktree of the repo "W" (a linked one but for <c>/w/main</c>), any other
+    /// folder its own repo.</summary>
     private static void ReadKeysAtOnce(WindowTabs model) =>
         model.RepoKeysNeeded = targets => model.ApplyRepoKeys(targets.Select(target =>
-            (target.Id, target.Path, (string?)(target.Path.StartsWith("/w/", StringComparison.Ordinal) ? "W" : target.Path))));
+        {
+            var worktree = target.Path.StartsWith("/w/", StringComparison.Ordinal);
+            return (target.Id, target.Path, (string?)(worktree ? "W" : target.Path),
+                worktree && !string.Equals(target.Path, "/w/main", StringComparison.Ordinal));
+        }));
 
     /// <summary>/r/a, /r/b, the popped-out archived /w/x1 and /w/x2 of its repo, with /r/y in the archive.</summary>
     private static WindowTabs WithArchiveBox()
@@ -595,6 +600,121 @@ public sealed class WindowTabsTests
         Assert.Equal((new string('a', 64) + ".png", (string?)null), (saved.Icon, saved.Emoji));
     }
 
+    // Ported from WindowModel.swift at b290725: a repo's tabs share one icon.
+    [Fact]
+    public void IconSettersApplyToEveryTabOfTheRepo()
+    {
+        var model = new WindowTabs(PathFlavor.Posix, _ => true);
+        ReadKeysAtOnce(model);
+        foreach (var path in new[] { "/r/a", "/w/s", "/w/x1", "/w/x2", "/w/main" })
+        {
+            model.OpenTab(path);
+        }
+
+        // /w/s stowed in the archive, /w/x1 popped out with the other open tabs of its repo.
+        model.ArchiveTab(Id(model, "/w/s"));
+        model.ArchiveTab(Id(model, "/w/x1"));
+        model.OpenArchived(0);
+        Assert.Equal(["/w/x1", "/w/x2", "/w/main"], model.ArchiveTabs.Select(tab => tab.Path));
+        Assert.Equal(["/w/s"], model.ArchivedTabs.Select(entry => entry.Path));
+
+        model.SetEmoji("🔥", Id(model, "/w/x2"));
+        model.SetIconColor(3, Id(model, "/w/main"));
+
+        foreach (var path in new[] { "/w/x1", "/w/x2", "/w/main" })
+        {
+            var tab = model.Tabs.Single(each => each.Path == path);
+            Assert.Equal(("🔥", (int?)3), (tab.Emoji, tab.IconColor));
+        }
+
+        var other = model.Tabs.Single(tab => tab.Path == "/r/a");
+        Assert.Equal(((string?)null, (int?)null), (other.Emoji, other.IconColor));
+        var stowed = Assert.Single(model.ArchivedTabs);
+        Assert.Equal(((string?)null, (int?)null), (stowed.Mark, stowed.IconColor));
+
+        // A tab whose repo is not read yet: just that tab.
+        var unread = Open("/w/a", "/w/b");
+        unread.SetEmoji("🙂", Id(unread, "/w/a"));
+        Assert.Equal(["🙂", null], unread.Tabs.Select(tab => tab.Emoji));
+    }
+
+    [Fact]
+    public void RepoKeysGiveATabWithoutIconItsPeersAndTheLinkedFlag()
+    {
+        var model = Open("/w/x1", "/w/main", "/w/x2", "/w/x3", "/r/a");
+        model.SetEmoji("🔥", Id(model, "/w/main"));
+        model.SetIconColor(5, Id(model, "/w/x2"));
+        model.SetEmoji("🙂", Id(model, "/w/x3"));
+        model.SetIconColor(2, Id(model, "/r/a"));
+
+        // The worktree first, its main checkout after: the peer is found whatever their order.
+        model.ApplyRepoKeys([
+            (Id(model, "/w/x1"), "/w/x1", "W", true),
+            (Id(model, "/w/main"), "/w/main", "W", false),
+            (Id(model, "/w/x2"), "/w/x2", "W", true),
+            (Id(model, "/w/x3"), "/w/x3", "W", true),
+            (Id(model, "/r/a"), "/r/a", "/r/a", false),
+        ]);
+
+        WindowTabs.Tab At(string path) => model.Tabs.Single(tab => tab.Path == path);
+        Assert.Equal(("🔥", (int?)null, true), (At("/w/x1").Emoji, At("/w/x1").IconColor, At("/w/x1").IsLinkedWorktree));
+        Assert.Equal(("🔥", (int?)null, false), (At("/w/main").Emoji, At("/w/main").IconColor, At("/w/main").IsLinkedWorktree));
+        // A tab with its own color keeps it.
+        Assert.Equal(((string?)null, (int?)5, true), (At("/w/x2").Emoji, At("/w/x2").IconColor, At("/w/x2").IsLinkedWorktree));
+        // A tab with its own emoji keeps it.
+        Assert.Equal(("🙂", (int?)null), (At("/w/x3").Emoji, At("/w/x3").IconColor));
+        Assert.Equal(((string?)null, (int?)2), (At("/r/a").Emoji, At("/r/a").IconColor));
+
+        // A tab pointed elsewhere meanwhile keeps what it has.
+        model.ApplyRepoKeys([(Id(model, "/w/main"), "/elsewhere", "W", true)]);
+        Assert.False(At("/w/main").IsLinkedWorktree);
+
+        // Locate points the tab at another folder: its flag goes with its key until they are read again.
+        var x1 = Id(model, "/w/x1");
+        Assert.True(model.Locate(x1, "/r/moved"));
+        var located = model.Tabs.Single(tab => tab.Id == x1);
+        Assert.Equal(((string?)null, false), (located.RepoKey, located.IsLinkedWorktree));
+    }
+
+    [Fact]
+    public void AReopenedLinkedWorktreeTabIsReadForItsFlag()
+    {
+        var model = new WindowTabs(PathFlavor.Posix, _ => true);
+        ReadKeysAtOnce(model);
+        model.OpenTab("/w/main");
+        model.OpenTab("/w/x1");
+        model.OpenTab("/r/a");
+        Assert.True(model.Tabs.Single(tab => tab.Path == "/w/x1").IsLinkedWorktree);
+
+        model.CloseTab(Id(model, "/w/x1"));
+        model.ReopenClosedTab();
+
+        var reopened = model.Tabs.Single(tab => tab.Path == "/w/x1");
+        Assert.Equal(("W", true), (reopened.RepoKey, reopened.IsLinkedWorktree));
+    }
+
+    [Fact]
+    public void ATabOpenedFromItsRepoTakesItsIconAndIsReadForItsFlag()
+    {
+        var model = new WindowTabs(PathFlavor.Posix, _ => true);
+        var requested = new List<string>();
+        model.RepoKeysNeeded = targets =>
+        {
+            requested.AddRange(targets.Select(target => target.Path));
+            model.ApplyRepoKeys(targets.Select(target => (target.Id, target.Path, (string?)"W", target.Path != "/w/main")));
+        };
+        model.OpenTab("/w/main");
+        model.SetEmoji("🔥", Id(model, "/w/main"));
+        model.SetIconColor(1, Id(model, "/w/main"));
+        requested.Clear();
+
+        model.OpenTab("/w/x1", Id(model, "/w/main"));
+
+        var opened = model.Tabs.Single(tab => tab.Path == "/w/x1");
+        Assert.Equal(("🔥", (int?)1, true), (opened.Emoji, opened.IconColor, opened.IsLinkedWorktree));
+        Assert.Equal(["/w/x1"], requested);
+    }
+
     [Theory]
     [InlineData("a😀b🔥", "🔥")]
     [InlineData("  🙂  ", "🙂")]
@@ -627,12 +747,32 @@ public sealed class WindowTabsTests
             var relative = Path.Combine(root, "relative");
             Directory.CreateDirectory(relative);
             File.WriteAllText(Path.Combine(relative, ".git"), "gitdir: ../main/.git/worktrees/feature\n");
+            // A submodule's .git file points into modules/, a git dir with no commondir.
+            Directory.CreateDirectory(Path.Combine(common, "modules", "sub"));
+            var submodule = Path.Combine(main, "sub");
+            Directory.CreateDirectory(submodule);
+            File.WriteAllText(Path.Combine(submodule, ".git"), "gitdir: ../.git/modules/sub\n");
 
             var expected = PathFlavor.Host.Standardized(common);
             Assert.Equal(expected, RepoGroupKey.Of(main));
             Assert.Equal(expected, RepoGroupKey.Of(linked));
             Assert.Equal(expected, RepoGroupKey.Of(relative));
             Assert.Null(RepoGroupKey.Of(Path.Combine(root, "none")));
+            Assert.NotNull(RepoGroupKey.Of(submodule));
+
+            // Ported from TabGroups.swift at b290725: only a linked worktree is flagged.
+            Assert.True(RepoGroupKey.IsLinkedWorktree(linked));
+            Assert.True(RepoGroupKey.IsLinkedWorktree(relative));
+            Assert.True(RepoGroupKey.IsLinkedWorktreeOfUserFolder(linked));
+            Assert.False(RepoGroupKey.IsLinkedWorktree(main));
+            Assert.False(RepoGroupKey.IsLinkedWorktree(submodule));
+            Assert.False(RepoGroupKey.IsLinkedWorktreeOfUserFolder(submodule));
+            Assert.False(RepoGroupKey.IsLinkedWorktree(Path.Combine(root, "none")));
+            // The key and the flag from one walk agree with the calls that read each.
+            Assert.Equal((expected, true), RepoGroupKey.KeyAndLink(linked));
+            Assert.Equal((RepoGroupKey.Of(submodule), false), RepoGroupKey.KeyAndLink(submodule));
+            Assert.Equal((RepoGroupKey.OfUserFolder(relative), true), RepoGroupKey.KeyAndLinkOfUserFolder(relative));
+            Assert.Equal(((string?)null, false), RepoGroupKey.KeyAndLink(Path.Combine(root, "none")));
         }
         finally
         {
@@ -647,6 +787,52 @@ public sealed class WindowTabsTests
         var key = RepoGroupKey.Of(copy.Repo("graph"));
         Assert.NotNull(key);
         Assert.Equal(key, RepoGroupKey.Of(copy.Repo("graph-wt")));
+        Assert.True(RepoGroupKey.IsLinkedWorktree(copy.Repo("graph-wt")));
+        Assert.False(RepoGroupKey.IsLinkedWorktree(copy.Repo("graph")));
+    }
+
+    // Security (any host, Windows rules): the linked worktree flag is read as the key is, with its UNC and device
+    // refusals; a refused path is never flagged.
+    [Theory]
+    [InlineData(@"\\server\share\repo", null, null)]
+    [InlineData(@"\\?\C:\repo", null, null)]
+    [InlineData(@"C:\x\w", @"\\server\share\main\.git\worktrees\w", null)]
+    [InlineData(@"C:\x\w", @"\\.\pipe\x", null)]
+    [InlineData(@"C:\x\w", "C:/x/main/.git/worktrees/w", @"\\server\share\main\.git")]
+    [InlineData(@"C:\x\w", "C:/x/main/.git/worktrees/w", "//server/share/main/.git")]
+    public void LinkedWorktreeFlagKeepsTheKeysRefusals(string folder, string? gitdir, string? common)
+    {
+        var probed = new List<string>();
+        var linked = RepoGroupKey.IsLinkedWorktree(folder, PathFlavor.Windows, Record(probed, false), path =>
+        {
+            probed.Add(path);
+            return path switch
+            {
+                _ when path == folder + @"\.git" && gitdir is not null => $"gitdir: {gitdir}\n",
+                @"C:\x\main\.git\worktrees\w\commondir" when common is not null => common + "\n",
+                _ => null,
+            };
+        });
+
+        Assert.False(linked);
+        Assert.DoesNotContain(probed, path => PathFlavor.Windows.IsUncOrDevice(path));
+    }
+
+    [Fact]
+    public void LinkedWorktreeFlagOnWindowsRules()
+    {
+        string? Read(string path) => path switch
+        {
+            @"C:\x\w\.git" => "gitdir: C:/x/main/.git/worktrees/w\r\n",
+            @"C:\x\main\.git\worktrees\w\commondir" => "../..\n",
+            @"C:\x\main\sub\.git" => "gitdir: ../.git/modules/sub\n",
+            _ => null,
+        };
+
+        Assert.True(RepoGroupKey.IsLinkedWorktree(@"C:\x\w", PathFlavor.Windows, _ => false, Read));
+        Assert.False(RepoGroupKey.IsLinkedWorktree(@"C:\x\main\sub", PathFlavor.Windows, _ => false, Read));
+        Assert.False(RepoGroupKey.IsLinkedWorktree(
+            @"C:\x\main", PathFlavor.Windows, path => path == @"C:\x\main\.git", Read));
     }
 
     [Fact]

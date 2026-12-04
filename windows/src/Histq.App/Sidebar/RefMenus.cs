@@ -6,7 +6,8 @@
 // Branches and Show All Branches; a graph badge's menu is its ref's, with Compare with Current Branch on a branch other
 // than the checked-out one (GraphMenus.swift 527-562 at 52c12c9, its ref part). A branch other than the checked-out one
 // also gets Merge <it> into <current> (Fast-forward if possible, Fast-forward only, Always create a merge commit),
-// Rebase <current> onto <it>, and on a local branch Merge <current> into <it> and Fast-forward <it> to <current>
+// Rebase <current> onto <it>, Interactive Rebase <current> onto <it>… (the rebase sheet; GraphMenus.swift 747 at
+// d4011a0), and on a local branch Merge <current> into <it> and Fast-forward <it> to <current>
 // (RepoMenus.integrate, GraphMenus.swift 706-750 at 52c12c9; run inside another worktree that has <it> checked out,
 // GraphMenus.swift 712-742, 782-792 and 1190-1196 at 888c259). A local branch's "Pull <name>" (each pull mode) and "Push
 // <name>" (RepoMenus.local and pull, GraphMenus.swift 590-603 and 663-677 at 888c259; a branch without an upstream
@@ -23,6 +24,7 @@
 // RepoMenus.checkout, checkout(_:catchingUpTo:_:), checkoutAskingIfDirty and confirmDetached, GraphMenus.swift
 // 1351-1427 and 1465-1478 at 52c12c9) is here too.
 using Histq.App.Graph;
+using Histq.App.Rebase;
 using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
@@ -145,7 +147,7 @@ internal static class RefMenus
                 items.Add(new MenuFlyoutSeparator());
                 if (current is not null && !isCurrent)
                 {
-                    items.AddRange(Integrate(name, "refs/heads/" + name, current, twoWay: true, host, actions));
+                    items.AddRange(Integrate(name, "refs/heads/" + name, branch?.Commit, current, twoWay: true, host, actions));
                     items.Add(new MenuFlyoutSeparator());
                 }
 
@@ -175,7 +177,7 @@ internal static class RefMenus
                 string local = remote is null ? shown : DisplayText.Sanitize(CheckoutFlow.LocalName(remote));
                 items.Add(actions.Item($"Checkout {local}", () => CheckoutFlow.Start(host, "refs/remotes/" + name)));
                 if (current is not null)
-                    items.AddRange(Integrate(name, "refs/remotes/" + name, current, twoWay: false, host, actions));
+                    items.AddRange(Integrate(name, "refs/remotes/" + name, remote?.Commit, current, twoWay: false, host, actions));
                 // Its remote as the refs read it (a remote's name may hold a slash: never split from the branch's).
                 if (remote is not null)
                 {
@@ -378,11 +380,14 @@ internal static class RefMenus
     /// and 782-792 at 888c259), the two <paramref name="twoWay"/> entries run inside that worktree instead, titled "…
     /// (in worktree &lt;folder&gt;)", the fast-forward as a Fast-forward only merge there (journaled: Undo in that
     /// worktree's tab; <see cref="WindowManager.MergeInWorktreeAsync"/>), with the tooltip "Runs in worktree
-    /// &lt;folder&gt;", or disabled with the Mac's reason (<see cref="MergeInWorktreeUnavailableReason"/>). Not ported:
-    /// Interactive Rebase … onto … (the rebase editor's milestone).
+    /// &lt;folder&gt;", or disabled with the Mac's reason (<see cref="MergeInWorktreeUnavailableReason"/>). Then
+    /// "Interactive Rebase &lt;current&gt; onto &lt;name&gt;…" (GraphMenus.swift 713 and 747 at d4011a0): the rebase
+    /// sheet of the current branch's commits that <paramref name="commit"/> (the branch's tip, a full id) lacks, off
+    /// without a commit or while an operation is in progress.
     /// </summary>
     private static List<MenuFlyoutItemBase> Integrate(
-        string name, string refName, string current, bool twoWay, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+        string name, string refName, string? commit, string current, bool twoWay, IRepoMenuHost host,
+        TabContextMenu.MenuActions actions)
     {
         string shown = DisplayText.Sanitize(name);
         string into = DisplayText.Sanitize(current);
@@ -417,6 +422,12 @@ internal static class RefMenus
 
         items.Add(actions.Item($"Rebase {into} onto {shown}",
             () => _ = RebaseAsync(host, refName, $"Rebase {current} onto {name}")));
+        string? rebaseReason = commit is null || !GitOperations.IsObjectID(commit)
+            ? $"{name} has no commit."
+            : host.Session.RebaseOntoUnavailableReason();
+        items.Add(actions.Item($"Interactive Rebase {into} onto {shown}…",
+            () => _ = InteractiveRebaseView.OpenAsync(host.XamlRoot, host.Session, new RebaseRequest.Onto(commit!, name)),
+            enabled: rebaseReason is null, toolTip: rebaseReason is null ? null : DisplayText.Sanitize(rebaseReason)));
         return items;
     }
 

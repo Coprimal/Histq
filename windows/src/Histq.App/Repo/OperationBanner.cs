@@ -1,7 +1,8 @@
 // Ported from App/Repo/OperationBanner.swift at 52c12c9 (the card, its texts and tones) and RepoSession.swift at
 // 52c12c9 (5279 the Abort confirmation, 5291 the Skip confirmation); the git am parts from OperationBanner.swift at
-// 888c259 (Skip in a patch apply and its help 46-50, the title 87, the noun 98, the icon 109) and RepoSession.swift at
-// 888c259 (skipOperation's "Skip this patch?" 5528-5540).
+// 888c259 (Skip in a patch apply and its help 46-50, the noun 98, the icon 109) and RepoSession.swift at 888c259
+// (skipOperation's "Skip this patch?" 5528-5540); the title of every operation from OperationBanner.swift at d4011a0
+// (55-57, title(_ state:) 79-90) with RepoState's labels (RepoState.swift 1-183 at d4011a0).
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
 using Histq.App.Theme;
@@ -24,11 +25,12 @@ namespace Histq.App.Repo;
 /// the WIP change. A running step shows a small spinner on its button, and every button waits until it ends. Collapsed
 /// while nothing is in progress.
 /// <para>
-/// The Mac's title names both sides from RepoState's labels ("Merging feature into main"); those come with the
-/// conflict editor (M7), so the title is the Mac's leading verb alone ("Merging", "Rebasing", ...). A patch apply's
-/// is "Applying patch 2/3 onto main": the counters read off the UI thread from git am's own files
-/// (<see cref="RepoTabSession.ReadAmProgressAsync"/>, again each time the banner shows a change), the branch from the
-/// refs handed out; without the Mac's patch subject (patch content).
+/// The title names both sides from the operation state's labels (<see cref="RepoState.Snapshot.Labels"/>, pane A and
+/// pane B of the conflict editor; sanitized and capped): "Merging feature into main", "Rebasing onto main: replaying
+/// 1a2b3c4 Fix it", "Cherry-picking 1a2b3c4 Fix it onto main", "Reverting 1a2b3c4 Fix it on main", "Applying patch
+/// 2/3: Fix it onto main". A patch apply whose label has no counters (git am's files not read with the state) gets
+/// them from <see cref="RepoTabSession.ReadAmProgressAsync"/> (read off the UI thread again each time the banner shows a
+/// change). A rebase stopped at an edit row (no conflicts) shows Continue enabled, Abort and Skip.
 /// </para>
 /// </summary>
 internal sealed partial class OperationBanner : Grid
@@ -165,13 +167,13 @@ internal sealed partial class OperationBanner : Grid
         _detail.Foreground = conflicts == 0 ? _secondary : toneBrush;
         if (operation == RepoState.Operation.Am)
         {
-            ShowTitle(AmTitle(_amProgress, HeadLabel()));
+            ShowTitle(Title(state, _amProgress));
             _ = ReadAmProgressAsync();
         }
         else
         {
             _amProgress = null;
-            ShowTitle(Title(operation));
+            ShowTitle(Title(state, null));
         }
 
         bool am = operation == RepoState.Operation.Am;
@@ -204,14 +206,14 @@ internal sealed partial class OperationBanner : Grid
         try
         {
             RepoTabSession.AmProgress? progress = await _session.ReadAmProgressAsync();
-            if (turn != _amTurn || _session.OperationState is not { Operation: RepoState.Operation.Am }
+            if (turn != _amTurn || _session.OperationState is not { Operation: RepoState.Operation.Am } state
                 || progress == _amProgress)
             {
                 return;
             }
 
             _amProgress = progress;
-            ShowTitle(AmTitle(progress, HeadLabel()));
+            ShowTitle(Title(state, progress));
         }
         catch (Exception error)
         {
@@ -219,23 +221,45 @@ internal sealed partial class OperationBanner : Grid
         }
     }
 
-    /// <summary>The checked-out branch as the refs handed out name it, else a detached HEAD's short hash, else "HEAD"
-    /// (RepoState.headLabel at 888c259), sanitized.</summary>
-    private string HeadLabel() => DisplayText.Sanitize(_session.ShownRefs?.Head switch
+    /// <summary>The most text elements of a label in the title (a branch, a commit's short hash and subject, a
+    /// patch's counters and subject); the title line trims what is left over.</summary>
+    private const int LabelLength = 120;
+
+    /// <summary>
+    /// The title of <paramref name="state"/> (OperationBanner.title at d4011a0), each label sanitized: "Merging
+    /// &lt;b&gt; into &lt;a&gt;", "Rebasing onto &lt;a&gt;: replaying &lt;b&gt;", "Cherry-picking &lt;b&gt; onto
+    /// &lt;a&gt;", "Reverting &lt;b without "Revert "&gt; on &lt;a&gt;", "Applying &lt;b with "Patch" lower-cased&gt; onto
+    /// &lt;a&gt;" (a patch label without counters takes <paramref name="progress"/>'s: "Applying patch 2/3 onto main").
+    /// </summary>
+    internal static string Title(RepoState.Snapshot state, RepoTabSession.AmProgress? progress)
     {
-        Head.Branch branch => branch.Name,
-        Head.Unborn unborn => unborn.Name,
-        Head.Detached { Commit: { } commit } => commit[..Math.Min(7, commit.Length)],
-        _ => "HEAD",
-    }, BranchLength);
+        string a = DisplayText.Sanitize(state.Labels.A, LabelLength);
+        string b = state.Labels.B;
+        return state.Operation switch
+        {
+            RepoState.Operation.Merge => $"Merging {DisplayText.Sanitize(b, LabelLength)} into {a}",
+            RepoState.Operation.Rebase => $"Rebasing onto {a}: replaying {DisplayText.Sanitize(b, LabelLength)}",
+            RepoState.Operation.CherryPick => $"Cherry-picking {DisplayText.Sanitize(b, LabelLength)} onto {a}",
+            RepoState.Operation.Revert => $"Reverting {DisplayText.Sanitize(
+                b.StartsWith("Revert ", StringComparison.Ordinal) ? b["Revert ".Length..] : b, LabelLength)} on {a}",
+            RepoState.Operation.Am => $"Applying {AmLabel(b, progress)} onto {a}",
+            _ => "",
+        };
+    }
 
-    /// <summary>The most text elements of the branch in the title.</summary>
-    private const int BranchLength = 100;
-
-    /// <summary>"Applying patch 2/3 onto main" (OperationBanner.title at 888c259, the Mac's "Patch N/M" label
-    /// lower-cased, without its subject); "Applying patch onto main" without the counters.</summary>
-    internal static string AmTitle(RepoTabSession.AmProgress? progress, string head) =>
-        progress is { } at ? $"Applying patch {at.Next}/{at.Last} onto {head}" : $"Applying patch onto {head}";
+    /// <summary>A patch's label as the title says it: "Patch 2/3: Fix it" → "patch 2/3: Fix it" (sanitized); a bare
+    /// "Patch" (its counters not read) takes <paramref name="progress"/>'s counters.</summary>
+    private static string AmLabel(string label, RepoTabSession.AmProgress? progress)
+    {
+        if (!label.StartsWith("Patch", StringComparison.Ordinal))
+            return DisplayText.Sanitize(label, LabelLength);
+        string rest = label["Patch".Length..];
+        if (rest.Length == 0 && progress is { } at)
+            rest = $" {at.Next}/{at.Last}";
+        else if (rest.StartsWith(':') && progress is { } counted)
+            rest = $" {counted.Next}/{counted.Last}" + rest;
+        return DisplayText.Sanitize("patch" + rest, LabelLength);
+    }
 
     /// <summary>Screen readers read the banner that just showed (its title's live region changed).</summary>
     private void Announce()
@@ -342,17 +366,6 @@ internal sealed partial class OperationBanner : Grid
             CrashLog.Recovered("Operation banner Skip (not run)", error);
         }
     }
-
-    /// <summary>The Mac title's leading verb (OperationBanner.title at 52c12c9, without RepoState's labels).</summary>
-    private static string Title(RepoState.Operation operation) => operation switch
-    {
-        RepoState.Operation.Merge => "Merging",
-        RepoState.Operation.Rebase => "Rebasing",
-        RepoState.Operation.CherryPick => "Cherry-picking",
-        RepoState.Operation.Revert => "Reverting",
-        RepoState.Operation.Am => "Applying patch",
-        _ => "",
-    };
 
     /// <summary>The operation in Abort's tooltip (OperationBanner.noun at 52c12c9).</summary>
     private static string Noun(RepoState.Operation operation) => operation switch

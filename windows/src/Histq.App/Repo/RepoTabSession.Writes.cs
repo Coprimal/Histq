@@ -69,6 +69,22 @@ internal enum WriteAction
     /// <summary>Fetch All or a remote's Fetch: the Sync capsule's Fetch shows it running (ActionBarAction.fetch at
     /// 888c259, RepoActionBar.swift 200-206).</summary>
     Fetch,
+
+    /// <summary>A conflicted file resolved from the conflict editor (the conflicted path): Save Output, a chooser's
+    /// Take A or B, Keep File or Delete File (Write.resolveConflict at d4011a0).</summary>
+    Resolve,
+
+    /// <summary>The conflict editor's Create Conflict Chunks (the conflicted path; Write.writeConflictChunks at
+    /// d4011a0).</summary>
+    ConflictChunks,
+
+    /// <summary>Open in external merge tool (the conflicted path; Write.mergeTool at d4011a0).</summary>
+    MergeTool,
+
+    /// <summary>The rebase sheet's Start (no path; Write.interactiveRebase at d4011a0, titled as the todo: "Interactive
+    /// rebase", "Squash 3 commits"). It writes commits, so it needs the tab's profile (needsProfile,
+    /// RepoSession.swift 862-867 at d4011a0; <see cref="RepoTabSession.StartRebaseAsync"/>).</summary>
+    InteractiveRebase,
 }
 
 /// <summary>A control whose write runs: a row's action (its root-relative path) or a card's (no path).</summary>
@@ -331,7 +347,8 @@ internal sealed partial class RepoTabSession
                 + "try again. Histq never deletes the lock; if no git is running, remove .git/index.lock yourself.",
             GitError git => string.IsNullOrWhiteSpace(git.StderrTail) ? "git failed." : git.StderrTail,
             GitOperationError or UndoError or GitExecutableError or ProfileMissingError or RemoteFetchFailure
-                or NetworkTokenWithheld or AskPassMissingError or SubmoduleOperationError or SubmoduleUpdateFailure =>
+                or NetworkTokenWithheld or AskPassMissingError or SubmoduleOperationError or SubmoduleUpdateFailure
+                or RebaseTodoError =>
                 error.Message,
             InvalidOperationException => "Histq is still reading this repository. Try again in a moment.",
             _ => UnexpectedWrite(error),

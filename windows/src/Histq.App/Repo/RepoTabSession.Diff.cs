@@ -11,7 +11,13 @@ namespace Histq.App.Repo;
 /// <param name="Wip">A working tree file's side, its WIP card's: <see cref="DiffSide.Unstaged"/> (the working tree
 /// against the index), <see cref="DiffSide.Staged"/> (the index against HEAD) or <see cref="DiffSide.Untracked"/> (the
 /// file read from disk); null for a commit's, a stash's or a compare's file.</param>
-internal sealed record FileTarget(string Commit, FileChange File, CompareTarget? Compare = null, DiffSide? Wip = null);
+internal sealed record FileTarget(string Commit, FileChange File, CompareTarget? Compare = null, DiffSide? Wip = null)
+{
+    /// <summary>A working tree file with unmerged index entries (FileTarget.isConflict at d4011a0): it opens the
+    /// conflict editor, not a diff. A conflicted submodule keeps its diff (its stages are commits, not file
+    /// contents).</summary>
+    public bool IsConflict => Wip is not null && File.Kind == FileChangeKind.Conflicted && !File.IsSubmodule;
+}
 
 /// <summary>
 /// A compare (RepoSession.Selection.compare): <paramref name="Base"/> against <paramref name="Head"/>, or against the
@@ -111,12 +117,28 @@ internal sealed partial class RepoTabSession
     internal string WorktreeRoot => _directories?.Worktree ?? _path;
 
     /// <summary>Records <paramref name="target"/> as the open file (null: none) and tells <see cref="FileSelected"/>,
-    /// whose handler shows its diff's placeholder in the same call. Leaving the editor's unsaved text asks first: the
-    /// switch then waits for Save or Don't Save and is dropped by Cancel (<see cref="LeaveKept"/>). UI thread.</summary>
+    /// whose handler shows its diff's placeholder (a conflicted file's: the conflict editor's) in the same call.
+    /// Leaving the editor's unsaved text, or the conflict editor's unsaved ticks and edits, asks first: the switch then
+    /// waits for Save or Don't Save and is dropped by Cancel (<see cref="LeaveKept"/>). The open conflict's row again
+    /// keeps its ticks and edits. UI thread.</summary>
     internal void SelectFile(FileTarget? target)
     {
-        // The editor belongs to its path in the working tree: any other file (or none) drops it.
-        if (Editor is not null && (target is null || !IsEditedFile(target)))
+        // The open conflict's row again keeps its ticks (a load again would drop them).
+        if (target is { IsConflict: true } && IsConflictDirty && Equals(target, OpenFile))
+            return;
+
+        // Leaving the open conflict's unsaved ticks or edits (another file, none: the close button, Esc, a graph row)
+        // asks first: the switch waits for Save or Don't Save, Cancel drops it (LeaveKept).
+        if (OpenFile is { IsConflict: true } && !Equals(target, OpenFile))
+            FlushConflictEdits?.Invoke();
+        if (IsConflictDirty && !Equals(target, OpenFile))
+        {
+            LeaveConflictThen(() => SelectFile(target));
+            return;
+        }
+
+        // The editor belongs to its path in the working tree: any other file (its conflict too, or none) drops it.
+        if (Editor is not null && (target is null || target.IsConflict || !IsEditedFile(target)))
         {
             if (LeaveAsks)
             {
@@ -128,6 +150,7 @@ internal sealed partial class RepoTabSession
         }
 
         OpenFile = target;
+        FollowConflictSelect(target);
         FileSelected?.Invoke(target);
     }
 

@@ -2,19 +2,18 @@
 // and message) and, for every path it touched, the stage-0 index entry and the worktree file before and after it (as
 // blobs). Undo and redo move those paths one by one and store or drop the stash; `before`/`after` are HEAD-less
 // placeholders the step never reads. A resolve entry (a conflicted file resolved while an operation is stopped) lives in
-// its own lists, tied to that operation; it decodes and validates here, and stepping it comes with the conflict editor
-// (M7).
+// its own lists, tied to that operation, and steps only while that operation is still at the same stop.
 //
 // Ported from UndoJournal.swift at 52c12c9: StashRef, PathState, StashedPath, Entry's stash fields, OperationKey,
 // Resolves and State.resolves (111-277); beginStashSave, finishStashSave, beginStashApply, finishStashApply,
 // recordStash, beginResolve, finishResolve (417-550); step's resolve branch (555-566) and stashes (577-580); stepStash
-// (630-678); stepResolve (680-731) only as its refusal until M7; load(ops)'s resolves filter (733-747); operationKey
-// (773-793); changedPaths, statusRecords, pathStates, stashTouched (916-1004); requireObjects(commit:blobs:)
-// (1078-1085); the stash part of validate() (1234-1251). Windows additions: every recorded path follows the Windows
-// rules on every host (RepoPath.IsSafe); a path below a link is never read or written (left out when recording,
-// refused when stepping, as the discard does); before a step writes a file it checks the stash's own listing
-// (`stash^1 stash` plus its `^3` untracked files) for links; and a recorded symlink goes through the same target and
-// rights checks as a discard's.
+// (630-678); load(ops)'s resolves filter (733-747); operationKey (773-793); changedPaths, statusRecords, pathStates,
+// stashTouched (916-1004); requireObjects(commit:blobs:) (1078-1085); the stash part of validate() (1234-1251). Ported
+// from UndoJournal.swift at d4011a0: stepResolve (680-727) and fileState (978-990). Windows additions: every recorded
+// path follows the Windows rules on every host (RepoPath.IsSafe); a path below a link is never read or written (left
+// out when recording, refused when stepping, as the discard does); before a step writes a file it checks the stash's
+// own listing (`stash^1 stash` plus its `^3` untracked files), or for a resolve the index's listing of its path, for
+// links; and a recorded symlink goes through the same target and rights checks as a discard's.
 using System.Globalization;
 using System.Text;
 using System.Text.Json.Serialization;
@@ -307,7 +306,7 @@ public sealed partial class UndoJournal
         }
     }
 
-    // Recording resolves (inside the operation's write lane; used by the conflict editor, M7).
+    // Recording resolves (inside the operation's write lane; GitOperations.ResolveAsync).
 
     /// <summary>
     /// The operation in progress and the conflicted <paramref name="path"/> (relative to <c>cwdOps.Cwd</c>) from the
@@ -387,29 +386,132 @@ public sealed partial class UndoJournal
     // Undo and redo (inside the write lane).
 
     /// <summary>
-    /// The refusal of a step while an operation is in progress: <see cref="UndoErrorKind.OperationInProgress"/> without
-    /// resolve entries of that operation, nothing to undo or redo when its list is empty, and otherwise (once the entry
-    /// validates) <see cref="UndoErrorKind.ResolveNotSupported"/>: stepping a resolved conflict comes with the conflict
-    /// editor (M7).
+    /// Undo and redo of a resolved file (<paramref name="ops"/> at the worktree's top level), moving the entry between
+    /// the lists of <paramref name="resolves"/>. Checks everything first, so a refusal changes nothing: the path is not
+    /// below a link, by name and in the index's listing (<see cref="UndoErrorKind.UnsafePath"/>). Undo runs only while
+    /// the index entry and the file are still the resolved ones, and puts the conflict back from git's resolve-undo
+    /// record (<c>checkout -m</c>: the three stages and the markers; <c>git add</c> writes the record, the commit ends
+    /// it), refusing with <see cref="UndoErrorKind.ConflictGone"/> when git has none or cannot use it. Redo runs only
+    /// while the path is still unmerged and the file is the one undo left (so no edit is overwritten), then writes the
+    /// resolved file back and stages it.
     /// </summary>
-    private static UndoError ResolveRefusal(Direction direction, Resolves? resolves)
+    private static async Task<Entry> StepResolveAsync(Direction direction, Resolves resolves, GitOperations ops)
     {
-        if (resolves is null)
-        {
-            return new UndoError(UndoErrorKind.OperationInProgress);
-        }
-
         var list = direction == Direction.Undo ? resolves.Undo : resolves.Redo;
         if (list.Count == 0)
         {
-            return new UndoError(direction == Direction.Undo ? UndoErrorKind.NothingToUndo : UndoErrorKind.NothingToRedo);
+            throw new UndoError(direction == Direction.Undo ? UndoErrorKind.NothingToUndo : UndoErrorKind.NothingToRedo);
         }
 
         var entry = list[^1];
         Validate(entry);
-        return entry.Kind == Kind.Resolve && entry.Paths is { Count: 1 }
-            ? new UndoError(UndoErrorKind.ResolveNotSupported)
-            : new UndoError(UndoErrorKind.UnreadableJournal);
+        if (entry.Kind != Kind.Resolve || entry.Paths is not [var path])
+        {
+            throw new UndoError(UndoErrorKind.UnreadableJournal);
+        }
+
+        // Before git or a hash reads the file: a folder swapped for a junction since is refused.
+        RequirePathsInside([path], ops.Cwd);
+        try
+        {
+            await ops.RequireWritesInsideAsync(["--literal-pathspecs", "ls-files", "-z", "--full-name", "--", path.Path])
+                .ConfigureAwait(false);
+        }
+        catch (GitOperationError error)
+            when (error.Kind is GitOperationErrorKind.PathInsideLink or GitOperationErrorKind.UnreadablePath)
+        {
+            throw UndoError.UnsafePath(error.Value);
+        }
+
+        async Task<bool> UnmergedAsync() =>
+            (await ops.ExecAsync(["--literal-pathspecs", "ls-files", "-u", "-z", "--", path.Path]).ConfigureAwait(false))
+            .Stdout.Length > 0;
+        if (direction == Direction.Undo)
+        {
+            var current = await PathStatesAsync([path.Path], write: false, ops).ConfigureAwait(false);
+            if (!current.TryGetValue(path.Path, out var now) || now != path.After)
+            {
+                throw new UndoError(UndoErrorKind.RepositoryChanged);
+            }
+
+            var record = await ops.ExecAsync(["--literal-pathspecs", "ls-files", "--resolve-undo", "-z", "--", path.Path])
+                .ConfigureAwait(false);
+            if (record.Stdout.Length == 0)
+            {
+                throw new UndoError(UndoErrorKind.ConflictGone);
+            }
+
+            try
+            {
+                await ops.ExecAsync(["--literal-pathspecs", "checkout", "-m", "--", path.Path]).ConfigureAwait(false);
+            }
+            catch (GitError)
+            {
+                throw new UndoError(UndoErrorKind.ConflictGone);
+            }
+
+            // An older git may exit 0 without bringing the stages back.
+            if (!await UnmergedAsync().ConfigureAwait(false))
+            {
+                throw new UndoError(UndoErrorKind.ConflictGone);
+            }
+
+            var conflicted = new PathState(File: await FileStateAsync(path.Path, ops).ConfigureAwait(false));
+            entry = new Entry(entry.Id, entry.Kind, entry.Title, entry.Date, entry.Mode, entry.Before, entry.After,
+                paths: [new StashedPath(path.Path, conflicted, path.After)]);
+            resolves.Undo.RemoveAt(resolves.Undo.Count - 1);
+            resolves.Redo.Add(entry);
+            return entry;
+        }
+
+        if (!await UnmergedAsync().ConfigureAwait(false)
+            || await FileStateAsync(path.Path, ops).ConfigureAwait(false) != path.Before.File)
+        {
+            throw new UndoError(UndoErrorKind.RepositoryChanged);
+        }
+
+        var blobs = new[] { path.After.Index?.Blob, path.After.File?.Blob }.OfType<string>().ToList();
+        if (blobs.Count > 0)
+        {
+            var input = Encoding.UTF8.GetBytes(string.Concat(blobs.Select(blob => blob + "\n")));
+            var output = (await ops.ExecAsync(["cat-file", "--batch-check"], input).ConfigureAwait(false)).Text;
+            if (output.Split('\n').Any(line => line.EndsWith(" missing", StringComparison.Ordinal)))
+            {
+                throw new UndoError(UndoErrorKind.ObjectsMissing);
+            }
+        }
+
+        if (path.After.File is { } resolved)
+        {
+            await CheckSymlinksAsync([AsUntracked(path.Path, resolved)], ops).ConfigureAwait(false);
+        }
+
+        var full = RepoPath.CheckedFolders(ops.Cwd, path.Path, create: path.After.File is not null);
+        RemoveLeaf(full);
+        if (path.After.File is { } file)
+        {
+            await WriteFileAsync(AsUntracked(path.Path, file), full, ops).ConfigureAwait(false);
+        }
+
+        await ops.ExecAsync(["--literal-pathspecs", "add", "-A", "--", path.Path]).ConfigureAwait(false);
+        resolves.Redo.RemoveAt(resolves.Redo.Count - 1);
+        resolves.Undo.Add(entry);
+        return entry;
+    }
+
+    /// <summary>The worktree file at <paramref name="path"/> (top-level relative) as <see cref="PathStatesAsync"/>
+    /// records it, its blob not stored; null when absent (or a folder). Also for an unmerged path, which
+    /// <see cref="PathStatesAsync"/> leaves out.</summary>
+    private static async Task<PathState.FileState?> FileStateAsync(string path, GitOperations ops)
+    {
+        if (FileKindOf(ops.Cwd, path) is not { } kind)
+        {
+            return null;
+        }
+
+        var directory = kind == FileKind.Symlink && IsDirectoryLink(RepoPath.CheckedFolders(ops.Cwd, path, create: false));
+        var blobs = await HashesAsync([(path, kind)], write: false, ops).ConfigureAwait(false);
+        return new PathState.FileState(blobs[0], kind, directory ? true : null);
     }
 
     /// <summary>

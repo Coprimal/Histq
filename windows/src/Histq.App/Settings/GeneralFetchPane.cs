@@ -1,9 +1,10 @@
 // Settings › General, its fetch rows (task 8.1), ported from App/Settings/GeneralSettings.swift at 24127bc: "Fetch
 // automatically" (the interval, offeredAutoFetchMinutes) and "Prune on fetch" in the "Pull and fetch" group; and the
-// "Notifications" group's "Operation toasts" (All / Errors only, GeneralSettings.swift 17 and 83 at 888c259). Each
-// change is saved at once (WindowManager.SetPreference), every open tab follows the interval and every window's toasts
-// the level. The other General rows (default profile, pull, auto-stash, submodules, merge tool, git, onboarding) come
-// with M6 and M11.
+// "Notifications" group's "Operation toasts" (All / Errors only, GeneralSettings.swift 17 and 83 at 888c259); the "Merge
+// tool" group's "External merge tool" (GeneralSettings.swift 93-104 at d4011a0, task 4.4 of M7). Each change is saved
+// at once (WindowManager.SetPreference), every open tab follows the interval and every window's toasts the level; the
+// conflict editor reads the merge tool when it runs it. The other General rows (default profile, pull, auto-stash,
+// submodules, git, onboarding) come with M6 and M11.
 using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.Core;
@@ -19,7 +20,7 @@ internal static partial class SettingsPanes
 }
 
 /// <summary>
-/// Settings › General's fetch and notification rows. The three preferences are read off the UI thread (a read may wait
+/// Settings › General's fetch, notification and merge tool rows. The four preferences are read off the UI thread (a read may wait
 /// for a preference write): skeleton cards show until they are, then the groups with their controls set, and only then
 /// are the controls followed, so showing a value never writes it back. A stored interval that is not offered (a
 /// hand-written one, which auto-fetch reads as off) selects nothing, as on the Mac, and is left as it is. The toast
@@ -42,6 +43,9 @@ internal sealed class GeneralFetchPane : StackPanel
     private readonly ComboBox _interval = new() { MinWidth = 120 };
     private readonly ToggleSwitch _prune = SettingsRows.Switch("Prune on fetch");
     private readonly ComboBox _toastLevel = new() { MinWidth = 120 };
+    private readonly Border _mergeToolSkeleton = SettingsRows.SkeletonCard(1);
+    private readonly StackPanel _mergeToolGroup;
+    private readonly TextBox _mergeTool = new() { PlaceholderText = "git's merge.tool", MinWidth = 180, MaxWidth = 220 };
 
     internal GeneralFetchPane(WindowManager manager)
     {
@@ -69,14 +73,23 @@ internal sealed class GeneralFetchPane : StackPanel
             + "with its details. Errors only hides the successes.", _toastLevel));
         _notifications.Visibility = Visibility.Collapsed;
 
+        AutomationProperties.SetName(_mergeTool, "External merge tool");
+        _mergeToolGroup = SettingsRows.Group("Merge tool", null, out StackPanel mergeToolRows);
+        mergeToolRows.Children.Add(SettingsRows.Row("External merge tool",
+            "A git mergetool name (vscode, kdiff3, meld…) for \"Open in external merge tool\". Empty: the tool your git "
+            + "config names.", _mergeTool));
+        _mergeToolGroup.Visibility = Visibility.Collapsed;
+
         Children.Add(_skeleton);
         Children.Add(_group);
         Children.Add(_notificationsSkeleton);
         Children.Add(_notifications);
+        Children.Add(_mergeToolSkeleton);
+        Children.Add(_mergeToolGroup);
         _ = LoadAsync();
     }
 
-    /// <summary>Reads the three preferences off the UI thread, shows them, then follows the controls. Never
+    /// <summary>Reads the four preferences off the UI thread, shows them, then follows the controls. Never
     /// throws.</summary>
     private async Task LoadAsync()
     {
@@ -84,17 +97,18 @@ internal sealed class GeneralFetchPane : StackPanel
         int minutes;
         bool prune;
         string? level;
+        string? tool;
         try
         {
-            (minutes, prune, level) = await Task.Run(() =>
+            (minutes, prune, level, tool) = await Task.Run(() =>
                 (preferences.Get<int>(PrefKey.AutoFetchMinutes), preferences.Get<bool>(PrefKey.PruneOnFetch),
-                    preferences.Get<string>(PrefKey.ToastLevel)));
+                    preferences.Get<string>(PrefKey.ToastLevel), preferences.Get<string>(PrefKey.MergeTool)));
         }
         catch (Exception error)
         {
             CrashLog.Recovered("GeneralFetchPane (defaults shown)", error);
-            (minutes, prune, level) = ((int)PrefKey.AutoFetchMinutes.Default, (bool)PrefKey.PruneOnFetch.Default,
-                (string)PrefKey.ToastLevel.Default);
+            (minutes, prune, level, tool) = ((int)PrefKey.AutoFetchMinutes.Default, (bool)PrefKey.PruneOnFetch.Default,
+                (string)PrefKey.ToastLevel.Default, (string)PrefKey.MergeTool.Default);
         }
 
         int index = -1;
@@ -115,6 +129,12 @@ internal sealed class GeneralFetchPane : StackPanel
         _toastLevel.SelectionChanged += OnToastLevelChanged;
         _notificationsSkeleton.Visibility = Visibility.Collapsed;
         _notifications.Visibility = Visibility.Visible;
+
+        // Saved as typed (a name the conflict editor finds not to be a tool name is refused when it runs it).
+        _mergeTool.Text = tool ?? "";
+        _mergeTool.TextChanged += (_, _) => _ = _manager.SetPreference(PrefKey.MergeTool, _mergeTool.Text);
+        _mergeToolSkeleton.Visibility = Visibility.Collapsed;
+        _mergeToolGroup.Visibility = Visibility.Visible;
     }
 
     /// <summary>A level picked: saved, and every window's toasts follow it (ToastHost.FollowLevel).</summary>

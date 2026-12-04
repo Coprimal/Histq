@@ -6,11 +6,13 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Histq.App.Conflict;
 using Histq.App.Detail;
 using Histq.App.Diff;
 using Histq.App.Editor;
 using Histq.App.Graph;
 using Histq.App.History;
+using Histq.App.Rebase;
 using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
@@ -2060,6 +2062,81 @@ namespace Histq.App
     /// the read-back check's notice) writes <c>refused</c> (its kind) and <c>message</c>, runs no step and is
     /// <c>ok</c>: a refusal is an outcome the gate reads. Every wait is bounded; a timeout or an unknown step fails the
     /// run.</item>
+    /// <item><c>-HistqConflictRun &lt;path&gt;:&lt;step&gt;[;&lt;step&gt;…]</c> (the Mac's "conflict tick" timing, from a
+    /// tick to the output view's update; the write steps below write the file and the index, so run them only in a fresh
+    /// fixture copy): once the log is complete, the WIP row is
+    /// selected as a click selects it, then the conflicted working tree file <c>&lt;path&gt;</c> (root-relative; split at
+    /// the first colon) opens in the conflict editor as a click on its WIP row opens it
+    /// (<see cref="RepoTabSession.SelectConflict"/>); once its cards show, the steps run in order (blank ones skipped;
+    /// every step is checked before the first runs, an unknown one fails the run): <c>tick@&lt;n&gt;[:a|b]</c> and
+    /// <c>untick@&lt;n&gt;[:a|b]</c> (side A when not given: conflict <c>n</c>'s (0-based) tick box on that side, as
+    /// its click ticks it, <see cref="ConflictTickRequest"/> with line -1), <c>tick-all[:a|b]</c> (one side's header
+    /// box, as on the Mac: every conflict line of side A when not given; the other side is a second step),
+    /// <c>edit@&lt;region&gt;:&lt;text&gt;</c> (region <c>region</c>'s (0-based, into <see cref="ThreeWayMerge.Regions"/>,
+    /// not a conflict index) edit box applied with <c>&lt;text&gt;</c> as its text, through the box's own Apply path,
+    /// <see cref="ConflictOutputView.QaTimeEdit"/>; the text runs to the step's end, <c>\n</c> a line break, <c>\\</c> a
+    /// backslash, no <c>;</c>; timed as <c>editMs</c>, never a tick) and <c>state</c> (no change). Each step's text
+    /// check is read in its call, then 10 frames pass before the next. <c>Probes\conflict-run.json</c>: <c>spec</c>,
+    /// <c>path</c>, <c>placeholderAtSelect</c> (the editor showed its placeholder when the select's call returned,
+    /// before any CompositionTarget.Rendering), <c>placeholderFrame</c> (1 then; else the 1-based Rendering frame after
+    /// the select in which the editor first showed its placeholder or its cards), <c>loadMs</c> (the select's call to
+    /// the first Rendering frame with the cards shown), <c>regions</c> (the conflicts,
+    /// <see cref="ThreeWayMerge.ConflictCount"/>), <c>loadMismatch</c> (Output's rows against the session's merge once
+    /// loaded, <see cref="ConflictOutputView.QaMismatch"/>: each row's own line, terminator included, against
+    /// <see cref="ThreeWayMerge.OutputLines"/>), <c>output</c> (<c>rows</c>: Output is drawn rows; check-conflict grades
+    /// outputScroll of a run that writes it), <c>outputScroll</c> (Output's scroll link after the load's jump, read each
+    /// frame until aligned, at most 120: <c>found</c> (Output shows rows), <c>settled</c> (always: a move applies in its
+    /// call), <c>offsetAfterLoad</c>, <c>scrollableHeight</c>, <c>pitch</c>, <c>topLine</c>, <c>paneATopLine</c>,
+    /// <c>expectedTopLine</c> (pane A's top line mapped into Output, clamped), <c>jumpTopLine</c> (the load's jump line
+    /// in Output, clamped) and <c>aligned</c> (found, settled, and Output's top line within half a line of either)),
+    /// <c>longRowMs</c> (<c>a</c>, <c>b</c>, <c>output</c>: one cold draw of each pane's and Output's longest row,
+    /// <see cref="ConflictLinePane.QaTimeRowDraw"/>, <see cref="ConflictOutputView.QaTimeRowDraw"/>),
+    /// <c>longRowLength</c> (<c>a</c>, <c>b</c>, <c>output</c>: that line's UTF-16 units, its line break left out) and
+    /// <c>longRowCut</c> (drawn cut with the LongLine mark), then <c>steps</c>, each with <c>step</c>, <c>ok</c>,
+    /// <c>error</c>, <c>mismatch</c> (as loadMismatch, read right after the step), a tick's <c>tickMs</c>
+    /// (<see cref="ConflictOutputView.QaTimeTick"/>: from the tick's call (Output's open edit box applied, the model's
+    /// tick) to Output's rows rebuilt and its canvas invalidated; the panes' redraw after it and the next frame's draw
+    /// are not timed) or an edit's <c>editMs</c> and <c>region</c>, <c>patch</c> (regions, lines; none: nothing changed,
+    /// which fails a tick step), <c>lines</c> (the Output lines whose rows were put in) and <c>settleMs</c> (the step's
+    /// call to the second frame after it: the text check and the next layout and render included);
+    /// <c>ticks</c>, <c>medianTickMs</c>, <c>maxTickMs</c> (edit steps never count) and <c>mismatch</c> (the load's and
+    /// the steps' mismatches counted). <c>ok</c> is true when every step is. A conflict or region index past the last
+    /// fails its step, as does an edit on a file that is not UTF-8, on a region too large for an edit box, or with the
+    /// text the region already has; a read that fails, a file that is not a text conflict (unless every step works on
+    /// a chooser: state and the write steps), or a timeout fails the run. Checked by <c>qa-data.sh check-conflict</c>.
+    /// The write steps (task 4.5 of M7), each through the editor's own path: <c>save</c> (the header's Save, Output's
+    /// open box applied first, the save prompt answered Save Output when conflicts are left), <c>chunks</c> (the save
+    /// prompt's Create Conflict Chunks), <c>take:a|b</c> (a binary or too large conflict's Take A or B), <c>keep</c>
+    /// (Keep File of a file deleted on one side), <c>delete</c> (its Delete File), <c>mergetool[:&lt;tool&gt;]</c>
+    /// (Open in external merge tool; with a tool, <see cref="PrefKey.MergeTool"/> is set to it for the step and put back
+    /// after) and <c>leave[:save|dont|cancel]</c> (the close button, the leave prompt answered as given, Cancel when not
+    /// given). A write step's entry has <c>write</c> (true), <c>done</c> (the session's write went through),
+    /// <c>dirty</c> (unsaved ticks or edits before it), <c>prompted</c> (the save prompt for save, the leave prompt for
+    /// leave), <c>answer</c>, <c>tool</c>, <c>stagesBefore</c> and <c>stagesAfter</c> (<c>ls-files -u</c> of the path:
+    /// <c>&lt;stage&gt;:&lt;blob&gt;</c>), <c>unmerged</c> (stages left after it), <c>indexBlob</c> (the path's stage-0
+    /// blob after it; none when the index has no entry), <c>expectedBlob</c> (the blob of the bytes the step writes,
+    /// <c>hash-object --no-filters</c>, or the stage it takes: 2 for take:a, 3 for take:b and mergetool, the side that
+    /// has the file for keep), <c>indexMatches</c>, <c>worktreeMatches</c> (chunks: the file's bytes equal the
+    /// labelled-marker output), <c>fileExists</c>, <c>editorStillOpen</c> and <c>shownFile</c> (leave), and <c>ok</c>:
+    /// save, take, keep and mergetool resolved with indexMatches; chunks still unmerged on the same stages with
+    /// worktreeMatches; delete resolved with no index entry and no file; leave prompted exactly when dirty, the editor
+    /// closed unless Cancel kept it, and resolved with indexMatches for save, still unmerged otherwise. The run also has
+    /// <c>chooser</c> (a chooser's kind: binary, modify-delete, too-large, too-large-deleted; none for a text conflict),
+    /// <c>wipSelected</c> (the WIP panel's Conflicted card's selected row once the editor opened) and each step's
+    /// <c>shows</c> (cards, chooser:&lt;kind&gt;, placeholder, notice or closed). Checked by <c>qa-data.sh
+    /// check-conflict-writes</c>.</item>
+    /// <item><c>-HistqLongLineRun &lt;path&gt;</c> (reads only): once the log is complete, HEAD's change to
+    /// <c>&lt;path&gt;</c> opens as <c>-HistqOpenFile HEAD:&lt;path&gt;</c> opens it; once its lines show, one cold
+    /// draw of its longest line's row is timed in the diff table, in the mode shown (a Split pair's two halves),
+    /// wrapped or not as shown; then the file's blame opens as its menu item opens it
+    /// (<see cref="RepoTabSession.SelectTool"/>, which closes the diff) and, once its rows are all made and drawn, one
+    /// cold draw of its longest line's row (gutter and text) is timed. Each draw: a new renderer made before the clock
+    /// starts (no cached layout), the row at the top-left into an offscreen target at the canvas's DPI, its own row
+    /// height, the clock stopped once the drawing session is closed. <c>Probes\long-line.json</c>: <c>spec</c>,
+    /// <c>path</c>, <c>diffRowMs</c>, <c>diffRowLength</c> (UTF-16 units), <c>diffRowCut</c> (drawn cut with the
+    /// LongLine mark), <c>diffMode</c>, <c>diffWraps</c>, <c>blameRowMs</c>, <c>blameRowLength</c> and
+    /// <c>blameRowCut</c>. Checked with a long-conflict run's <c>longRowMs.a</c> by <c>qa-data.sh
+    /// check-longline</c>.</item>
     /// <item><c>-HistqOpRun &lt;step&gt;[;&lt;step&gt;…]</c> (a write, QA only: run it alone in a fresh copy of a write
     /// fixture such as fx-wip or fx-stash; the Mac's <c>-HistqUndo</c> / <c>-HistqRedo</c>, runLaunchHistory at
     /// 52c12c9, as steps): once the log is complete and no write runs, the steps run in order on the shown tab (blank
@@ -2092,9 +2169,10 @@ namespace Histq.App
     /// the operation in progress), <c>continue</c>, <c>abort</c>, <c>skip</c> (the banner's steps without their
     /// confirms, on the operation in progress once the tab shows git's operation and conflicted paths; false without
     /// a call when none is in progress, and a continue with conflicted paths left is false with <c>message</c>
-    /// "conflicted: ..." as the banner's Continue is off), <c>resolve &lt;path&gt; &lt;ours|theirs&gt;</c> (QA only,
-    /// no App path: <c>checkout --ours|--theirs</c> and <c>add</c> of the path as plain git calls in the write lane,
-    /// then the tab's state awaited, so a stop can be continued), <c>undo</c>, <c>redo</c> (as the History capsule,
+    /// "conflicted: ..." as the banner's Continue is off), <c>resolve &lt;path&gt; &lt;ours|theirs&gt;</c> (the
+    /// side's stage, 2 or 3, read through <see cref="ConflictSource"/> and resolved by
+    /// <see cref="GitOperations.ResolveAsync"/> on the tab's operations, journaled while an operation is stopped, then
+    /// the tab's state awaited, so a stop can be continued), <c>undo</c>, <c>redo</c> (as the History capsule,
     /// without a window: no dialog
     /// check; the tooltip is read first, and one that is off is waited for up to 10 s, then the step is false) and
     /// <c>state</c> (git read in the write lane: <c>head</c> (<c>rev-parse --verify HEAD</c>, none when unborn),
@@ -2104,8 +2182,14 @@ namespace Histq.App
     /// --exclude-standard</c>, sorted, with <c>hash</c> from <c>hash-object --no-filters --stdin-paths</c>, the raw bytes; "missing"
     /// for a tracked file not on disk, "directory" for a gitlink), <c>refs</c> (<c>ref</c>, <c>object</c> and
     /// <c>upstream</c>, none without one, of <c>for-each-ref refs/heads refs/tags refs/stash</c>), <c>stashes</c> (<c>stash list --format=%H</c>, newest
-    /// first), <c>operation</c> (Merge, Rebase, Cherry-pick, Revert, Patch Apply; none when none) and
-    /// <c>conflicted</c> (<see cref="RepoState.ReadAsync"/>)). The fetch steps (the tab has no profile and no fetch
+    /// first), <c>operation</c> (Merge, Rebase, Cherry-pick, Revert, Patch Apply; none when none),
+    /// <c>conflicted</c> (<see cref="RepoState.ReadAsync"/>), <c>unmerged</c> (<c>ls-files -u -z</c>: each
+    /// stage's <c>mode</c>, <c>blob</c>, <c>stage</c> and <c>path</c>, in index order), <c>dirty</c> (<c>status
+    /// --porcelain</c> lists a change), then, once the graph shows that HEAD and its WIP row exactly when dirty (up to
+    /// 10 s), the graph's <c>selected</c> row (<c>wip</c>, a commit's full id, <c>stash &lt;id&gt;</c>,
+    /// <c>worktree</c>, <c>multiple</c> or <c>none</c>), <c>wipRow</c> (the WIP row shows) and <c>selectionSettled</c>,
+    /// which <c>qa-data.sh check-oprun</c> checks against the Mac's dropVanishedSelection).
+    /// The fetch steps (the tab has no profile and no fetch
     /// call yet, so each runs on its own <see cref="GitOperations"/> on the tab's runner and folder, with the write
     /// environment over the tab's base, no undo journal, no credentials and a 45 s network limit; Core takes the write
     /// lane): <c>fetch-all [prune]</c> (<see cref="GitOperations.FetchAllAsync"/>), <c>fetch &lt;remote&gt;
@@ -2193,6 +2277,22 @@ namespace Histq.App
     /// submodule path is relative to the top folder with <c>/</c>; the path of an update, sync or remove is the rest of
     /// the step (it may hold spaces), the URL of an add or url step the rest after the path (so that path holds no
     /// space), e.g. <c>submodule-add libs/sub ssh://thi@localhost/C:/HistqQA/sub.git</c>.
+    /// The conflict tool steps (no session call exists for them until the rebase editor and the conflict editor, so
+    /// they run on the tab's operations like the pull steps, with <c>refsBefore</c> and <c>refsAfter</c>; then the
+    /// status is read again and the step waits until the tab shows git's operation state, as a resolve does; a refusal
+    /// or a git failure is "false" with <c>message</c> and <c>errors</c>): <c>rebase-i &lt;commit&gt;
+    /// [order=&lt;i,j,…&gt;] &lt;action,action,…&gt;</c> (<see cref="GitOperations.InteractiveRebaseAsync"/>,
+    /// journaled as a rebase: Interactive Rebase from Here on the commit, whose rows are the commit and every commit
+    /// after it on the first-parent line, oldest first; <c>order=</c>, the optional second word, lists the rows'
+    /// 0-based positions (oldest first) in their new order; then one action per row in that order: <c>pick</c>,
+    /// <c>reword=&lt;subject&gt;</c> (the new message, <c>_</c> for spaces, no comma), <c>squash</c>, <c>fixup</c>,
+    /// <c>drop</c>, <c>edit</c>; a group with squash rows takes <see cref="RebaseTodo.DefaultSquashMessage"/>, as there
+    /// is no message input; <c>outcome</c> Done or AutostashPending, the latter "false" as a pull's; a conflict without
+    /// a pending auto-stash is "false" with <c>message</c>; the rebase folder, <see cref="StatePaths.RebaseFolder"/> of
+    /// the state folder, is recreated empty only when no operation is in progress), e.g. <c>rebase-i HEAD~2
+    /// pick,squash,reword=qa_reword</c>, <c>rebase-i HEAD~1 order=1,0 pick,pick</c>; <c>merge-tool &lt;path&gt;
+    /// [&lt;tool&gt;]</c> (<see cref="GitOperations.RunMergeToolAsync"/>: git's mergetool on one conflicted path, the
+    /// tool from git's config without a name; not journaled).
     /// The step's text in the JSON (<c>spec</c>, <c>step</c>, <c>after</c>, <c>error</c>) has its URL credentials
     /// removed. After each write step the run waits until the write and
     /// its end's journal read are done, no stash write's refresh is pending, no checkout shows as running and no banner
@@ -2275,9 +2375,58 @@ namespace Histq.App
     /// every step's result is "ok". <c>qa-data.sh check-oprun</c> checks each op's undo and redo from it,
     /// <c>check-hints</c> the fetch steps' failure kinds, hints and trust offers. Every write and
     /// wait is bounded (2 minutes); a timeout fails the run with the steps done so far.</item>
+    /// <item><c>-HistqRebaseRun &lt;base&gt;:[order=&lt;i,j,…&gt;;]&lt;action&gt;,&lt;action&gt;,…</c> (a write, QA only: run
+    /// it alone in a fresh copy of a write fixture such as fx-ops; no space in it, so PowerShell 5 passes it as one
+    /// argument): once the log is complete and the tab's profile is bound, the commit <c>&lt;base&gt;</c> names (a
+    /// revision: <c>HEAD~3</c>, a branch, a full or short hash) is selected in the graph as a click selects it, and its
+    /// "Interactive Rebase from Here…" item is clicked through the item's own call (<see cref="GraphMenus.OpenRebaseFromHere"/>,
+    /// after the menu's <see cref="RepoTabSession.RebaseUnavailableReason"/>, which fails the run when it is off); once the
+    /// sheet's rows show, they are arranged as a user does in the sheet (<see cref="InteractiveRebaseView"/>'s own row
+    /// paths): <c>order=</c> (optional, then <c>;</c>) lists the rows' 0-based positions (oldest first) in their new order
+    /// (each moved as Alt+Up / Alt+Down moves it), then one action per row in that order, comma-separated, as the op-run
+    /// rebase-i step's words: <c>pick</c>, <c>reword=&lt;message&gt;</c> (typed into the row's editor; <c>_</c> for
+    /// spaces, no comma or semicolon), <c>squash</c>, <c>fixup</c>, <c>drop</c>, <c>edit</c> (a squash row keeps git's
+    /// combined message, as the sheet has no editor for it); then Start as its button starts it, the sheet closing.
+    /// The message travels to git only in the rebase folder's files (Core's <c>exec … commit --amend --only -F</c>),
+    /// never in an argument. After the write: Undo, then Redo, each as the command bar's (<see cref="RepoTabSession.UndoAsync"/>,
+    /// <see cref="RepoTabSession.RedoAsync"/>), each awaited until the tab is idle. E.g. on a fresh fx-ops copy (main's
+    /// first parents: "Change conflict.txt on main", "Change pick.txt on main", "Change revert.txt to v2" and "… v3" on
+    /// the root commit; app.txt changed in the working tree, so git's auto-stash runs):
+    /// <c>HEAD~3:order=1,0,2,3;reword=QA_reworded,pick,pick,squash</c> (reorder, reword, squash) gives the subjects "QA
+    /// reworded", "Change conflict.txt on main", "Change revert.txt to v2". <c>Probes\rebase-run.json</c>: <c>spec</c>,
+    /// <c>base</c> (the commit's full id), <c>upstream</c> (its parent; none for a root), <c>skeletonAtOpen</c> (the sheet
+    /// showed its skeleton rows when the click's call returned), <c>skeletonFrame</c> (the 1-based
+    /// CompositionTarget.Rendering frame after the click whose sheet has its skeleton in the visual tree) and
+    /// <c>sheetSkeletonMs</c> (the click's call to that frame), <c>listMs</c> (the click to the rows shown),
+    /// <c>rows</c> (the sheet's rows as read: <c>commit</c>, <c>subject</c>, sanitized), <c>arranged</c> (the rows as
+    /// started: <c>commit</c>, <c>action</c>, <c>subject</c>), <c>expectedSubjects</c> (oldest first: each kept row's
+    /// subject, a reword's new first line; squash, fixup and drop rows none), <c>problem</c> (why Start was off; the run
+    /// fails then), <c>done</c> and <c>outcome</c> (the write: Done or AutostashPending), <c>startToRefreshMs</c> (Start's
+    /// call to the first Rendering frame after the refresh read after the write was handed out: the graph's rows and
+    /// the banner change in that drain), <c>bannerShown</c> and <c>bannerTitle</c> (then), <c>operation</c> (git's
+    /// operation in progress once idle; none when the rebase completed), <c>subjects</c> (<c>git log --reverse
+    /// --format=%s &lt;upstream&gt;..HEAD</c>, sanitized), <c>journalTitle</c> (what Undo then names, sanitized),
+    /// <c>undoDone</c>, <c>undoRestored</c> (the state after Undo equals the state before the rebase: HEAD, its branch,
+    /// the index tree, the worktree files' hashes, the branch and tag refs and the stashes, as the op-run's
+    /// <c>state</c>), <c>redoDone</c>, <c>redoRestored</c> (the state after Redo equals the state after the rebase),
+    /// <c>rebaseFolderLeft</c> (the tab's rebase folder still exists 5 s after the redo), <c>toasts</c> (the failure and
+    /// warning toasts raised meanwhile) and <c>ok</c> (done, outcome Done, no operation, the subjects as expected, the
+    /// journal title "Interactive rebase", undo and redo restored, the folder gone, the skeleton at the click). Checked
+    /// by <c>qa-data.sh check-rebase</c>. Every wait is bounded (2 minutes); a timeout fails the run.</item>
+    /// <item><c>-HistqOpenActivityLog YES</c> (MainView.swift 281-288 at d4011a0): after the other probes (an op run's
+    /// steps, so its outcomes are logged), the footer's Activity log opens on the selected tab as its button opens it
+    /// (<see cref="MainWindow.OpenActivityLog"/>) and, once every row is built, <c>Probes\activity-log.json</c> gets
+    /// <c>modalShown</c> (the dialog opened), <c>rowsAtOpen</c> (the rows built in the click's call),
+    /// <c>sessionEntries</c> (the session's log length), <c>entries</c> (the rows' outcomes, newest first:
+    /// <c>title</c>, <c>outcome</c> success, warning or failure, <c>detail</c> and a failure's <c>message</c>, as the
+    /// session stored them, only sanitized, so the grader sees what its redaction kept) and <c>ok</c> (shown, every
+    /// outcome listed). Alone it opens the log and leaves it up (no file unless another probe runs); with a probe it
+    /// closes it before the quit. E.g. <c>-HistqOpRun "branch-create qa-activity;checkout
+    /// https://qa:qa-secret@example.invalid/x" -HistqOpenActivityLog YES</c> on a fresh fx-ops copy, checked by
+    /// <c>qa-data.sh check-activity</c>.</item>
     /// </list>
     /// The probes run in that order (load, rows, scroll, open file, diff scroll, watch, stage file, stage line, tool
-    /// walk, editor run, op run) once the
+    /// walk, editor run, conflict run, long-line run, op run, rebase run, activity log) once the
     /// log is complete, after the author filter and the line focus (which write their error to their own file and stop
     /// the run when they fail); each writes its file (with
     /// <c>ok</c> and <c>error</c>; scroll.json only <c>error</c> on failure). With any probe the process then quits as
@@ -2303,6 +2452,10 @@ namespace Histq.App
         private const string ToolWalkFlag = "-HistqToolWalk";
         private const string EditorRunFlag = "-HistqEditorRun";
         private const string OpRunFlag = "-HistqOpRun";
+        private const string ConflictRunFlag = "-HistqConflictRun";
+        private const string LongLineRunFlag = "-HistqLongLineRun";
+        private const string RebaseRunFlag = "-HistqRebaseRun";
+        private const string ActivityLogFlag = "-HistqOpenActivityLog";
         private const string SshKeyFlag = "-HistqSshKey";
         private const string OpCommitMessage = "QA commit";
         private const string OpAmendMessage = "QA amend";
@@ -2356,6 +2509,18 @@ namespace Histq.App
         /// <summary><c>-HistqOpRun</c>'s steps; null without it.</summary>
         private string? _opRun;
 
+        /// <summary><c>-HistqConflictRun</c>'s <c>&lt;path&gt;:&lt;steps&gt;</c>; null without it.</summary>
+        private string? _conflictRun;
+
+        /// <summary><c>-HistqLongLineRun</c>'s root-relative path; null without it.</summary>
+        private string? _longLineRun;
+
+        /// <summary><c>-HistqRebaseRun</c>'s <c>&lt;base&gt;:&lt;actions&gt;</c>; null without it.</summary>
+        private string? _rebaseRun;
+
+        /// <summary><c>-HistqOpenActivityLog YES</c>: the Activity log opens after the other probes.</summary>
+        private bool _openActivityLog;
+
         /// <summary><c>-HistqSshKey</c>'s key path (the op-run fetch steps' QA profile); null without it.</summary>
         private string? _sshKey;
 
@@ -2368,6 +2533,10 @@ namespace Histq.App
         private readonly HashSet<string> _pending = new(StringComparer.Ordinal);
         private readonly TaskCompletionSource<LoadResult> _loaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private string _folder = string.Empty;
+
+        /// <summary>The app's state folders (an op-run rebase-i step's rebase folder); set by
+        /// <see cref="Start"/>.</summary>
+        private StatePaths? _paths;
         private int _finished;
 
         private QaRepoProbes(
@@ -2379,7 +2548,7 @@ namespace Histq.App
 
         private bool Exits => _load || _rows is not null || _scrollSeconds is not null || _diffScrollSeconds is not null || _watch
             || _stageFile is not null || _stageLine is not null || _toolWalk is not null || _editorRun is not null
-            || _opRun is not null;
+            || _opRun is not null || _conflictRun is not null || _longLineRun is not null || _rebaseRun is not null;
 
         /// <summary>The flags of <paramref name="arguments"/>; null without any. A row count that is not a positive
         /// number reads as 50; a pacing other than draw or rendering fails the scroll probe.</summary>
@@ -2411,10 +2580,14 @@ namespace Histq.App
                 _toolWalk = QaFlags.NonEmpty(flags.String(ToolWalkFlag)),
                 _editorRun = QaFlags.NonEmpty(flags.String(EditorRunFlag)),
                 _opRun = QaFlags.NonEmpty(flags.String(OpRunFlag)),
+                _conflictRun = QaFlags.NonEmpty(flags.String(ConflictRunFlag)),
+                _longLineRun = QaFlags.NonEmpty(flags.String(LongLineRunFlag)),
+                _rebaseRun = QaFlags.NonEmpty(flags.String(RebaseRunFlag)),
+                _openActivityLog = Yes(flags.String(ActivityLogFlag)),
                 _sshKey = QaFlags.NonEmpty(flags.String(SshKeyFlag)),
             };
             return find is null && !probes._showHidden && !probes.Exits && probes._openFile is null
-                && probes._authorFilter is null && probes._focusLine is null
+                && probes._authorFilter is null && probes._focusLine is null && !probes._openActivityLog
                 ? null
                 : probes;
         }
@@ -2424,6 +2597,7 @@ namespace Histq.App
         public void Start(WindowManager windows, Task ready, StatePaths paths)
         {
             _folder = Path.Combine(paths.Root, "Probes");
+            _paths = paths;
             if (_load)
                 _pending.Add("load.json");
             if (_rows is not null)
@@ -2442,8 +2616,16 @@ namespace Histq.App
                 _pending.Add("tool-walk.json");
             if (_editorRun is not null)
                 _pending.Add("editor-run.json");
+            if (_conflictRun is not null)
+                _pending.Add("conflict-run.json");
+            if (_longLineRun is not null)
+                _pending.Add("long-line.json");
             if (_opRun is not null)
                 _pending.Add("op-run.json");
+            if (_rebaseRun is not null)
+                _pending.Add("rebase-run.json");
+            if (_openActivityLog && Exits)
+                _pending.Add("activity-log.json");
             if (Exits)
             {
                 _ = Task.Delay(Watchdog).ContinueWith(
@@ -2524,8 +2706,8 @@ namespace Histq.App
                     await ShadeProbeAsync("author-filter.json", () => AuthorFilterAsync(layout, email));
                 if (_focusLine is { } line)
                     await ShadeProbeAsync("focus-line.json", () => FocusLineAsync(layout, line));
-                // -HistqOpenFile alone (no probe) still opens its file, then the app stays up.
-                if (!Exits && _openFile is null)
+                // -HistqOpenFile alone (no probe) still opens its file, then the app stays up; so does the Activity log.
+                if (!Exits && _openFile is null && !_openActivityLog)
                     return;
                 if (_load)
                 {
@@ -2588,8 +2770,20 @@ namespace Histq.App
                     await ToolWalkAsync(layout, toolWalk);
                 if (_editorRun is { } editorRun)
                     await EditorRunAsync(layout, editorRun);
+                if (_conflictRun is { } conflictRun)
+                    await ConflictRunAsync(windows, layout, conflictRun);
+                if (_longLineRun is { } longLineRun)
+                    await LongLineRunAsync(layout, longLineRun);
                 if (_opRun is { } opRun)
                     await OpRunAsync(layout, opRun);
+                if (_rebaseRun is { } rebaseRun)
+                    await RebaseRunAsync(layout, rebaseRun);
+                if (_openActivityLog)
+                {
+                    ActivityLogResult activity = await ActivityLogRunAsync(windows, layout);
+                    if (Exits)
+                        Write("activity-log.json", activity);
+                }
             }
             catch (Exception error)
             {
@@ -3734,6 +3928,842 @@ namespace Histq.App
             }
         }
 
+        /// <summary><c>-HistqConflictRun</c>: the file's conflict editor opened as its WIP row's click opens it, then
+        /// its steps, written to conflict-run.json with the steps done so far and the error when one fails (then thrown
+        /// on).</summary>
+        private async Task ConflictRunAsync(WindowManager windows, RepoLayoutView layout, string spec)
+        {
+            var result = new ConflictRunResult { Spec = spec };
+            try
+            {
+                int colon = spec.IndexOf(':', StringComparison.Ordinal);
+                if (colon <= 0)
+                    throw new ArgumentException($"{ConflictRunFlag} must be <path>:<steps>, not '{spec}'");
+                string path = spec[..colon];
+                result.Path = path;
+                List<ConflictStepSpec> steps = ParseConflictRun(spec[(colon + 1)..]);
+                RepoTabSession session = layout.QaSession;
+                if (!layout.QaGraph.Select(new GraphItem(GraphItemKind.Wip, "wip")))
+                    throw new InvalidOperationException($"{ConflictRunFlag}: the graph has no WIP row (no conflict in progress)");
+                await QaTabProbes.FramesAsync(QuietFrames);
+
+                // A chooser (binary, too large, modify/delete) opens only for a run of state and write steps.
+                bool needsText = steps.Any(step => step.Kind is ConflictStepKind.Tick or ConflictStepKind.Untick
+                    or ConflictStepKind.TickAll or ConflictStepKind.Edit);
+                ConflictEditorView editor = await OpenConflictAsync(layout, path, result, allowChooser: !needsText);
+                await QaTabProbes.FramesAsync(QuietFrames);
+                ConflictDocument document = editor.Document!;
+                result.Chooser = ChooserKind(document.Source.Content);
+                result.WipSelected = layout.QaWip?.QaConflictedSelectedPath;
+                if (document.Merge is not null)
+                {
+                    ThreeWayMerge loaded = CurrentMerge(layout, editor, "the load");
+                    result.Regions = loaded.ConflictCount;
+                    result.LoadMismatch = editor.Output.QaMismatch(loaded);
+                    result.OutputScroll = await OutputScrollAsync(editor, loaded);
+
+                    // One cold draw of each pane's longest row and Output's (the long-conflict gate reads side A's).
+                    result.LongRowMs = new ConflictPaneTimes
+                    {
+                        A = DrawMs(editor.PaneA.QaTimeRowDraw()),
+                        B = DrawMs(editor.PaneB.QaTimeRowDraw()),
+                        Output = DrawMs(editor.Output.QaTimeRowDraw()),
+                    };
+                    (int Length, bool Cut)? outputRow = editor.Output.QaLongestRow();
+                    result.LongRowLength = new ConflictPaneLengths
+                    {
+                        A = LongestLength(document.ARows, loaded.ALines),
+                        B = LongestLength(document.BRows, loaded.BLines),
+                        Output = outputRow?.Length,
+                    };
+                    result.LongRowCut = new ConflictPaneCuts
+                    {
+                        A = LongestCut(document.ARows),
+                        B = LongestCut(document.BRows),
+                        Output = outputRow?.Cut,
+                    };
+                }
+                else
+                {
+                    // No Output rows: check-conflict-writes grades this run, never the tick gate's scroll check.
+                    result.Output = null;
+                }
+
+                // The draws' garbage settles before the first timed step.
+                await QaTabProbes.FramesAsync(QuietFrames);
+                foreach (ConflictStepSpec step in steps)
+                {
+                    var entry = new ConflictStep { Step = step.Text };
+                    result.Steps.Add(entry);
+                    if (IsConflictWrite(step.Kind))
+                    {
+                        await ConflictWriteStepAsync(windows, layout, editor, step, entry);
+                        entry.Shows = ConflictShows(layout, editor);
+                        await QaTabProbes.FramesAsync(QuietFrames);
+                        continue;
+                    }
+
+                    if (step.Kind == ConflictStepKind.State
+                        && (!ReferenceEquals(layout.QaConflictEditor, editor) || editor.Document is not { Merge: not null }))
+                    {
+                        // A chooser, or the editor closed by an earlier write: what shows is the state.
+                        entry.Shows = ConflictShows(layout, editor);
+                        entry.Ok = true;
+                        await QaTabProbes.FramesAsync(QuietFrames);
+                        continue;
+                    }
+
+                    ThreeWayMerge merge = CurrentMerge(layout, editor, step.Text);
+                    using var settle = new SettleClock();
+                    switch (step.Kind)
+                    {
+                        case ConflictStepKind.State:
+                            entry.Shows = ConflictShows(layout, editor);
+                            entry.Ok = true;
+                            break;
+                        case ConflictStepKind.Edit:
+                            Edit(layout, editor, merge, step, entry);
+                            break;
+                        default:
+                            Tick(editor, session, merge, step, entry);
+                            break;
+                    }
+
+                    // Read at once (a tick or an edit rebuilds the rows in its call), then frames before the next clock.
+                    entry.Mismatch = editor.Output.QaMismatch(CurrentMerge(layout, editor, step.Text));
+                    await QaTabProbes.FramesAsync(QuietFrames);
+                    if (entry.TickMs is not null || entry.EditMs is not null)
+                        entry.SettleMs = settle.Ms;
+                }
+
+                List<double> ticks = [.. result.Steps.Where(s => s.TickMs is not null).Select(s => s.TickMs!.Value).Order()];
+                result.Ticks = ticks.Count;
+                if (ticks.Count > 0)
+                {
+                    int middle = ticks.Count / 2;
+                    result.MedianTickMs = ticks.Count % 2 == 1
+                        ? ticks[middle]
+                        : Math.Round((ticks[middle - 1] + ticks[middle]) / 2, 2);
+                    result.MaxTickMs = ticks[^1];
+                }
+
+                result.Mismatch = result.LoadMismatch.GetValueOrDefault() + result.Steps.Sum(s => s.Mismatch ?? 0);
+                result.Ok = result.Steps.All(s => s.Ok);
+            }
+            catch (Exception error)
+            {
+                result.Error = error.Message;
+                Write("conflict-run.json", result);
+                throw;
+            }
+
+            Write("conflict-run.json", result);
+
+            static double? DrawMs(double ms) => ms < 0 ? null : Math.Round(ms, 2);
+
+            static int? LongestLength(ConflictPaneRows? rows, IReadOnlyList<string> lines) =>
+                rows is { LongestRow: >= 0 and var row } && row < lines.Count ? lines[row].TrimEnd('\n').TrimEnd('\r').Length : null;
+
+            static bool? LongestCut(ConflictPaneRows? rows) =>
+                rows is { LongestRow: >= 0 and var row } ? rows.Paints[row].IsCut : null;
+        }
+
+        /// <summary>
+        /// The conflict editor of <paramref name="path"/> opened as its WIP row's click opens it
+        /// (<see cref="RepoTabSession.SelectConflict"/>), timed from the select's call: the placeholder when the call
+        /// returned, else the first CompositionTarget.Rendering frame (distinct <see cref="RenderingEventArgs.RenderingTime"/>s,
+        /// the first after the call being 1) that shows the placeholder or the cards; the load to the first frame that
+        /// shows the cards (or, with <paramref name="allowChooser"/>, a chooser card). Throws when the editor does not
+        /// open, the read fails, the file is not a text conflict (without <paramref name="allowChooser"/>), or nothing
+        /// shows within the load limit.
+        /// </summary>
+        private static async Task<ConflictEditorView> OpenConflictAsync(
+            RepoLayoutView layout, string path, ConflictRunResult result, bool allowChooser)
+        {
+            RepoTabSession session = layout.QaSession;
+            var clock = new Stopwatch();
+            TimeSpan? previous = null;
+            int frames = 0;
+            ConflictEditorView? editor = null;
+
+            void OnRendering(object? sender, object e)
+            {
+                if (e is not RenderingEventArgs args || args.RenderingTime == previous)
+                    return;
+                previous = args.RenderingTime;
+                frames++;
+                if (editor is null)
+                    return;
+                bool content = editor.QaShowsContent;
+                if (result.PlaceholderFrame is null && (editor.IsLoading || content))
+                    result.PlaceholderFrame = frames;
+                if (result.LoadMs is null && content)
+                    result.LoadMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            }
+
+            // Hooked before the select: no frame runs during its call, so frame 1 is the first one after it.
+            CompositionTarget.Rendering += OnRendering;
+            try
+            {
+                clock.Start();
+                session.SelectConflict(path);
+                // Made and shown in the select's own call (the layout's FileSelected handler).
+                editor = layout.QaConflictEditor
+                    ?? throw new InvalidOperationException($"{ConflictRunFlag}: the conflict editor of '{path}' did not open");
+                result.PlaceholderAtSelect = editor.IsLoading && session.Conflict is ConflictState.Loading;
+                if (result.PlaceholderAtSelect)
+                    result.PlaceholderFrame = 1;
+                while (result.LoadMs is null)
+                {
+                    switch (session.Conflict)
+                    {
+                        case ConflictState.Failed failed:
+                            throw new InvalidOperationException(
+                                $"{ConflictRunFlag}: the stages of '{path}' were not read: {DisplayText.Sanitize(failed.Message, 500)}");
+                        case ConflictState.Loaded { Document.Merge: null } when !allowChooser:
+                            throw new InvalidOperationException($"{ConflictRunFlag}: '{path}' is not a text conflict");
+                        case null:
+                            throw new InvalidOperationException($"{ConflictRunFlag}: the conflict of '{path}' was dropped");
+                    }
+
+                    if (!ReferenceEquals(layout.QaConflictEditor, editor))
+                        throw new InvalidOperationException($"{ConflictRunFlag}: the conflict editor of '{path}' closed");
+                    if (clock.Elapsed > LoadLimit)
+                        throw new TimeoutException(
+                            $"{ConflictRunFlag}: the conflict of '{path}' did not show within {LoadLimit.TotalMinutes} minutes");
+                    await Task.Delay(5);
+                }
+            }
+            finally
+            {
+                CompositionTarget.Rendering -= OnRendering;
+            }
+
+            return editor;
+        }
+
+        /// <summary>The session's merge, still the one the editor shows; throws when the editor or its load is gone
+        /// before <paramref name="what"/>.</summary>
+        private static ThreeWayMerge CurrentMerge(RepoLayoutView layout, ConflictEditorView editor, string what) =>
+            ReferenceEquals(layout.QaConflictEditor, editor) && editor.Document is { Merge: { } merge } document
+            && layout.QaSession.Conflict is ConflictState.Loaded { Document: var loaded } && ReferenceEquals(loaded, document)
+                ? merge
+                : throw new InvalidOperationException($"{ConflictRunFlag}: the conflict editor's load was dropped before '{what}'");
+
+        /// <summary>One tick step through the editor's own tick path (<see cref="ConflictEditorView.QaTick"/>), timed by
+        /// Output; a conflict index past the last, a refused tick or one that changed nothing fails the step.</summary>
+        private static void Tick(
+            ConflictEditorView editor, RepoTabSession session, ThreeWayMerge merge, ConflictStepSpec step, ConflictStep entry)
+        {
+            if (step.Kind != ConflictStepKind.TickAll && step.Conflict >= merge.ConflictCount)
+            {
+                entry.Error = $"no conflict {step.Conflict}: the file has {merge.ConflictCount}";
+                return;
+            }
+
+            Func<bool> tick = step.Kind == ConflictStepKind.TickAll
+                ? () => session.SetConflictTickedAll(true, step.Side)
+                : () => session.SetConflictTicked(
+                    new ConflictTickRequest(step.Side, step.Kind == ConflictStepKind.Tick, step.Conflict, -1));
+            if (editor.QaTick(tick) is not { } timed)
+            {
+                entry.Error = "the editor no longer shows the session's load";
+                return;
+            }
+
+            entry.TickMs = Math.Round(timed.Ms, 2);
+            entry.Patch = timed.Path;
+            entry.Lines = timed.Lines;
+            if (!timed.Changed)
+                entry.Error = "the session refused the tick";
+            else if (timed.Path == "none")
+                entry.Error = "the tick changed nothing in Output";
+            else
+                entry.Ok = true;
+        }
+
+        /// <summary>One region edit step through Output's box Apply path (<see cref="ConflictEditorView.QaEdit"/>),
+        /// timed as <c>editMs</c> (never a tick); ok when it applied and region <c>n</c> is then an edited region of the
+        /// session's merge. A region index past the last, a file that is not UTF-8, a region too large for a box or a
+        /// text it already has fails the step.</summary>
+        private static void Edit(
+            RepoLayoutView layout, ConflictEditorView editor, ThreeWayMerge merge, ConflictStepSpec step, ConflictStep entry)
+        {
+            entry.Region = step.Conflict;
+            if (step.Conflict >= merge.Regions.Count)
+            {
+                entry.Error = $"no region {step.Conflict}: the file has {merge.Regions.Count}";
+                return;
+            }
+
+            if (editor.QaEdit(step.Conflict, step.EditText ?? "") is not { } timed)
+            {
+                entry.Error = "the editor no longer shows the session's load";
+                return;
+            }
+
+            if (timed.Error is not null)
+            {
+                entry.Error = timed.Error;
+                return;
+            }
+
+            entry.EditMs = Math.Round(timed.Ms, 2);
+            entry.Patch = timed.Path;
+            entry.Lines = timed.Lines;
+            ThreeWayMerge after = CurrentMerge(layout, editor, step.Text);
+            if (ReferenceEquals(after, merge) || !after.Regions[step.Conflict].IsManual)
+                entry.Error = $"the session's merge did not take the edit of region {step.Conflict}";
+            else
+                entry.Ok = true;
+        }
+
+        /// <summary>The conflict run's steps that write the file or the index (and leave, which may).</summary>
+        private static bool IsConflictWrite(ConflictStepKind kind) =>
+            kind is ConflictStepKind.Save or ConflictStepKind.Chunks or ConflictStepKind.Take or ConflictStepKind.Keep
+                or ConflictStepKind.Delete or ConflictStepKind.MergeTool or ConflictStepKind.Leave;
+
+        /// <summary>A chooser's kind for conflict-run.json (<c>chooser</c>); null for a text conflict.</summary>
+        private static string? ChooserKind(ConflictContent content) => content switch
+        {
+            ConflictContent.Binary => "binary",
+            ConflictContent.ModifyDelete => "modify-delete",
+            ConflictContent.TooLarge { Stages: var stages } when stages.Contains(2) && stages.Contains(3) => "too-large",
+            ConflictContent.TooLarge => "too-large-deleted",
+            _ => null,
+        };
+
+        /// <summary>What the editor shows now (a step's <c>shows</c>): closed once another file, the graph or a tool
+        /// took its place.</summary>
+        private static string ConflictShows(RepoLayoutView layout, ConflictEditorView editor)
+        {
+            if (!ReferenceEquals(layout.QaConflictEditor, editor))
+                return "closed";
+            string shows = editor.QaShows;
+            return shows == "chooser" && editor.Document is { } document
+                ? "chooser:" + ChooserKind(document.Source.Content)
+                : shows;
+        }
+
+        /// <summary>
+        /// One write step of the conflict run (see the flag's doc): the path's unmerged stages read, the write started
+        /// through the editor's own path (a prompt answered by its queued answer) and awaited (at most
+        /// <see cref="StepLimit"/>), then the index and the file read back and graded into <c>ok</c>. A step the open
+        /// conflict does not offer (take on a text conflict, keep on a binary one) fails with its reason. Git runs off
+        /// the UI thread with the session's runner and base environment.
+        /// </summary>
+        private static async Task ConflictWriteStepAsync(
+            WindowManager windows, RepoLayoutView layout, ConflictEditorView editor, ConflictStepSpec step, ConflictStep entry)
+        {
+            RepoTabSession session = layout.QaSession;
+            entry.Write = true;
+            if (session.QaGit is not ({ } runner, { } environment))
+                throw new InvalidOperationException("the session has no git runner");
+            if (!ReferenceEquals(layout.QaConflictEditor, editor)
+                || session.Conflict is not ConflictState.Loaded { Document: var document }
+                || !ReferenceEquals(editor.Document, document))
+            {
+                entry.Error = $"the conflict editor no longer shows a load before '{step.Text}'";
+                return;
+            }
+
+            string root = session.WorktreeRoot;
+            string path = document.Target.File.Path;
+            Dictionary<int, string> before = await Task.Run(() => UnmergedStagesAsync(runner, environment, root, path));
+            entry.StagesBefore = StageList(before);
+            entry.Dirty = session.IsConflictDirty;
+            ConflictContent content = document.Source.Content;
+            byte[]? expected = null;
+            int expectedStage = 0;
+            byte[]? expectedFile = null;
+            int saveAsked = ConflictDialogs.QaSaveAsked;
+            int leaveAsked = ConflictDialogs.QaLeaveAsked;
+            string? previousTool = null;
+            Task<bool>? write = null;
+            switch (step.Kind)
+            {
+                case ConflictStepKind.Save when document.Merge is not null:
+                    // The header's Save: Output's open box applied, then the bytes it writes.
+                    editor.QaFlushEdits();
+                    expected = document.Merge!.OutputData;
+                    ConflictDialogs.QaNextSave = ConflictSaveAnswer.SaveOutput;
+                    write = session.SaveConflictAsync();
+                    break;
+                case ConflictStepKind.Chunks when document.Merge is not null:
+                    editor.QaFlushEdits();
+                    expectedFile = document.Merge!.OutputDataWithConflictMarkers(
+                        new ConflictLabels("HEAD", document.Source.Labels.B));
+                    write = session.SaveConflictChunksAsync();
+                    break;
+                case ConflictStepKind.Take:
+                    expectedStage = step.Side == ThreeWayMerge.Side.A ? 2 : 3;
+                    write = content switch
+                    {
+                        ConflictContent.Binary binary =>
+                            session.KeepConflictAsync(expectedStage == 2 ? binary.A : binary.B, "Saving…"),
+                        ConflictContent.TooLarge { Stages: var stages } when stages.Contains(2) && stages.Contains(3) =>
+                            session.KeepConflictStageAsync(expectedStage, "Saving…"),
+                        _ => null,
+                    };
+                    break;
+                case ConflictStepKind.Keep:
+                    switch (content)
+                    {
+                        case ConflictContent.ModifyDelete { A: var a, B: var b } when (a ?? b) is { } kept:
+                            expectedStage = a is not null ? 2 : 3;
+                            write = session.KeepConflictAsync(kept, "Keeping…");
+                            break;
+                        case ConflictContent.TooLarge { Stages: var stages } when stages.Contains(2) != stages.Contains(3):
+                            expectedStage = stages.Contains(2) ? 2 : 3;
+                            write = session.KeepConflictStageAsync(expectedStage, "Keeping…");
+                            break;
+                    }
+
+                    break;
+                case ConflictStepKind.Delete
+                    when content is ConflictContent.ModifyDelete
+                        || (content is ConflictContent.TooLarge { Stages: var left } && left.Contains(2) != left.Contains(3)):
+                    write = session.DeleteConflictFileAsync();
+                    break;
+                case ConflictStepKind.MergeTool:
+                    // The qa tool of fx-conflicts stages side B (theirs).
+                    expectedStage = 3;
+                    if (step.Arg is { } tool)
+                    {
+                        previousTool = await Task.Run(() => windows.Preferences.Get<string>(PrefKey.MergeTool)) ?? "";
+                        await windows.SetPreference(PrefKey.MergeTool, tool);
+                        entry.Tool = tool;
+                    }
+
+                    write = session.OpenMergeToolAsync();
+                    break;
+                case ConflictStepKind.Leave:
+                {
+                    LeaveAnswer answer = step.Arg switch
+                    {
+                        "save" => LeaveAnswer.Save,
+                        "dont" => LeaveAnswer.DontSave,
+                        _ => LeaveAnswer.Cancel,
+                    };
+                    entry.Answer = step.Arg;
+                    editor.QaFlushEdits();
+                    entry.Dirty = session.IsConflictDirty;
+                    if (answer == LeaveAnswer.Save && document.Merge is { } merge)
+                    {
+                        expected = merge.OutputData;
+                        ConflictDialogs.QaNextSave = ConflictSaveAnswer.SaveOutput;
+                    }
+
+                    ConflictDialogs.QaNextLeave = answer;
+                    // The close button's click: the layout's close, which asks first when there are unsaved choices.
+                    editor.QaClose();
+                    write = WaitLeaveAsync(session);
+                    break;
+                }
+            }
+
+            if (write is null)
+            {
+                entry.Error = $"'{step.Text}' is not a choice of this conflict ({ChooserKind(content) ?? "text"})";
+                return;
+            }
+
+            try
+            {
+                if (await Task.WhenAny(write, Task.Delay(StepLimit)) != write)
+                    throw new TimeoutException($"{ConflictRunFlag}: '{step.Text}' did not end within {StepLimit.TotalMinutes} minutes");
+                entry.Done = await write;
+            }
+            finally
+            {
+                ConflictDialogs.QaNextSave = null;
+                ConflictDialogs.QaNextLeave = null;
+                if (previousTool is not null)
+                    await windows.SetPreference(PrefKey.MergeTool, previousTool);
+            }
+
+            entry.Prompted = step.Kind == ConflictStepKind.Leave
+                ? ConflictDialogs.QaLeaveAsked > leaveAsked
+                : step.Kind == ConflictStepKind.Save ? ConflictDialogs.QaSaveAsked > saveAsked : null;
+            if (step.Kind == ConflictStepKind.Leave)
+            {
+                entry.EditorStillOpen = layout.QaConflictEditor is not null;
+                entry.ShownFile = session.OpenFile?.File.Path;
+            }
+
+            // Chunks reads the file's stages again: the next step works on that load.
+            if (step.Kind == ConflictStepKind.Chunks)
+            {
+                var clock = Stopwatch.StartNew();
+                while (session.Conflict is ConflictState.Loading && clock.Elapsed < LoadLimit)
+                    await Task.Delay(5);
+            }
+
+            (Dictionary<int, string> after, string? blob, string? expectedBlob) = await Task.Run(async () =>
+            {
+                Dictionary<int, string> stages = await UnmergedStagesAsync(runner, environment, root, path).ConfigureAwait(false);
+                string? indexBlob = await IndexBlobAsync(runner, environment, root, path).ConfigureAwait(false);
+                string? wanted = expected is not null
+                    ? await HashAsync(runner, environment, root, expected).ConfigureAwait(false)
+                    : expectedStage != 0 ? before.GetValueOrDefault(expectedStage) : null;
+                return (stages, indexBlob, wanted);
+            });
+            entry.StagesAfter = StageList(after);
+            entry.Unmerged = after.Count > 0;
+            entry.IndexBlob = blob;
+            entry.ExpectedBlob = expectedBlob;
+            if (expectedBlob is not null)
+                entry.IndexMatches = blob is not null && string.Equals(blob, expectedBlob, StringComparison.Ordinal);
+            // Read back without following a link or a junction on the way (the fixture's path is git's).
+            string full = RepoPath.SafeFileForRead(root, path);
+            entry.FileExists = File.Exists(full);
+            if (expectedFile is not null)
+                entry.WorktreeMatches = entry.FileExists == true && File.ReadAllBytes(full).AsSpan().SequenceEqual(expectedFile);
+
+            bool done = entry.Done == true;
+            bool resolved = entry.Unmerged == false;
+            (bool ok, string why) = step.Kind switch
+            {
+                ConflictStepKind.Chunks => (done && entry.Unmerged == true && entry.WorktreeMatches == true
+                    && entry.StagesAfter.SequenceEqual(entry.StagesBefore),
+                    "chunks must leave the same stages unmerged and the labelled-marker output on disk"),
+                ConflictStepKind.Delete => (done && resolved && blob is null && entry.FileExists == false,
+                    "delete must leave no index entry and no file"),
+                ConflictStepKind.Leave => LeaveOk(entry, step.Arg),
+                _ => (done && resolved && entry.IndexMatches == true,
+                    "the path must be resolved with the expected blob staged"),
+            };
+            entry.Ok = ok;
+            if (!ok)
+                entry.Error ??= why;
+
+            static (bool, string) LeaveOk(ConflictStep entry, string? answer)
+            {
+                bool dirty = entry.Dirty == true;
+                bool closed = entry.EditorStillOpen == false;
+                bool expectClosed = !dirty || answer != "cancel";
+                bool written = answer == "save" && dirty;
+                bool ok = entry.Done == true && entry.Prompted == dirty && closed == expectClosed
+                    && (written ? entry.Unmerged == false && entry.IndexMatches == true : entry.Unmerged == true);
+                return (ok, "leave must ask exactly when there are unsaved choices, close unless Cancel kept it, and "
+                    + "write only for Save");
+            }
+        }
+
+        /// <summary>The leave the close started (<see cref="RepoTabSession.PendingLeave"/>; none without unsaved
+        /// choices): true once it ends.</summary>
+        private static async Task<bool> WaitLeaveAsync(RepoTabSession session)
+        {
+            await session.PendingLeave;
+            return true;
+        }
+
+        /// <summary>The unmerged stages of <paramref name="path"/> (<c>ls-files -u</c>): stage to blob.</summary>
+        private static async Task<Dictionary<int, string>> UnmergedStagesAsync(
+            GitRunner runner, IReadOnlyDictionary<string, string> env, string root, string path)
+        {
+            var stages = new Dictionary<int, string>();
+            GitResult listed = await runner.RunAsync(
+                ["--literal-pathspecs", "ls-files", "-u", "-z", "--", path], root, env, timeout: StepLimit).ConfigureAwait(false);
+            foreach ((string mode, string blob, string stage) in IndexRecords(listed.Text))
+            {
+                _ = mode;
+                if (int.TryParse(stage, System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out int number))
+                {
+                    stages[number] = blob;
+                }
+            }
+
+            return stages;
+        }
+
+        /// <summary>The stage-0 blob the index has for <paramref name="path"/>; null when it has none.</summary>
+        private static async Task<string?> IndexBlobAsync(
+            GitRunner runner, IReadOnlyDictionary<string, string> env, string root, string path)
+        {
+            GitResult listed = await runner.RunAsync(
+                ["--literal-pathspecs", "ls-files", "-s", "-z", "--", path], root, env, timeout: StepLimit).ConfigureAwait(false);
+            return IndexRecords(listed.Text).Where(record => record.Stage == "0").Select(record => record.Blob).FirstOrDefault();
+        }
+
+        /// <summary>The blob id of <paramref name="bytes"/> as written (<c>hash-object --no-filters --stdin</c>).</summary>
+        private static async Task<string> HashAsync(
+            GitRunner runner, IReadOnlyDictionary<string, string> env, string root, byte[] bytes) =>
+            (await runner.RunAsync(["hash-object", "--no-filters", "--stdin"], root, env, bytes, timeout: StepLimit)
+                .ConfigureAwait(false)).Text.Trim();
+
+        /// <summary><c>ls-files -s -z</c> / <c>-u -z</c> records: "&lt;mode&gt; &lt;blob&gt; &lt;stage&gt;\t&lt;path&gt;".</summary>
+        private static IEnumerable<(string Mode, string Blob, string Stage)> IndexRecords(string text)
+        {
+            foreach (string entry in text.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int tab = entry.IndexOf('\t', StringComparison.Ordinal);
+                string[] fields = tab < 0 ? [] : entry[..tab].Split(' ');
+                if (fields.Length != 3)
+                    throw new InvalidOperationException($"{ConflictRunFlag}: ls-files gave an unreadable record");
+                yield return (fields[0], fields[1], fields[2]);
+            }
+        }
+
+        private static List<string> StageList(Dictionary<int, string> stages) =>
+            [.. stages.OrderBy(stage => stage.Key).Select(stage => $"{stage.Key}:{stage.Value}")];
+
+        /// <summary>The frames the conflict run waits for Output's scroll link after the load.</summary>
+        private const int ScrollFrames = 120;
+
+        /// <summary>Output's top line this close (in lines) to pane A's mapped one is aligned.</summary>
+        private const double AlignTolerance = 0.5;
+
+        /// <summary>
+        /// Output's scroll link once the load's jump has run (<see cref="ConflictEditorView"/> jumps every pane to the
+        /// current conflict after the load, at a low priority): read each frame until aligned, at most
+        /// <see cref="ScrollFrames"/> frames, the last reading kept. Each reading takes Output's offset directly (never
+        /// <see cref="ConflictOutputView.TopLine"/>) and compares Output's top line with pane A's mapped into Output
+        /// (<see cref="ThreeWayMerge.MapLine"/>, the line ScrollSync puts it on), clamped to Output's last top line; the
+        /// load's jump line (the current conflict's start in Output less <see cref="ScrollSync.JumpContext"/>, clamped)
+        /// is aligned too (conflicts closer together than that map pane A's top elsewhere).
+        /// </summary>
+        private static async Task<ConflictOutputScroll> OutputScrollAsync(ConflictEditorView editor, ThreeWayMerge merge)
+        {
+            ConflictOutputScroll reading = ReadOutputScroll(editor, merge);
+            for (int frame = 0; frame < ScrollFrames && !reading.Aligned; frame++)
+            {
+                await QaTabProbes.FramesAsync(1);
+                reading = ReadOutputScroll(editor, merge);
+            }
+
+            return reading;
+        }
+
+        /// <summary>One reading of <see cref="OutputScrollAsync"/>.</summary>
+        private static ConflictOutputScroll ReadOutputScroll(ConflictEditorView editor, ThreeWayMerge merge)
+        {
+            (bool found, double offset, double scrollable, double pitch, bool settled) = editor.Output.QaScroll();
+            double paneA = Math.Max(0, editor.PaneA.TopLine);
+            int line = (int)Math.Floor(paneA);
+            double expected = merge.MapLine(line, ThreeWayMerge.Pane.A, ThreeWayMerge.Pane.Output) + (paneA - line);
+            int current = editor.Document?.Current ?? -1;
+            double jump = current >= 0 && current < merge.ConflictCount
+                ? Math.Max(0, merge.ConflictStart(current, ThreeWayMerge.Pane.Output) - ScrollSync.JumpContext)
+                : expected;
+            double top = pitch > 0 ? offset / pitch : double.NaN;
+            if (found && pitch > 0)
+            {
+                double last = Math.Max(0, scrollable / pitch);
+                expected = Math.Clamp(expected, 0, last);
+                jump = Math.Clamp(jump, 0, last);
+            }
+
+            return new ConflictOutputScroll
+            {
+                Found = found,
+                Settled = settled,
+                OffsetAfterLoad = Math.Round(offset, 2),
+                ScrollableHeight = Math.Round(scrollable, 2),
+                Pitch = Math.Round(pitch, 3),
+                TopLine = double.IsFinite(top) ? Math.Round(top, 3) : null,
+                PaneATopLine = Math.Round(paneA, 3),
+                ExpectedTopLine = Math.Round(expected, 3),
+                JumpTopLine = Math.Round(jump, 3),
+                Aligned = found && settled && double.IsFinite(top)
+                    && (Math.Abs(top - expected) < AlignTolerance || Math.Abs(top - jump) < AlignTolerance),
+            };
+        }
+
+        /// <summary>The time from its making (just before a step's tick) to the second frame after it: the tick, the
+        /// step's text read (<c>mismatch</c>), and the layout and render pass of the frame after the tick.</summary>
+        private sealed class SettleClock : IDisposable
+        {
+            private readonly long _started = Stopwatch.GetTimestamp();
+            private TimeSpan? _previous;
+            private int _frames;
+
+            public SettleClock() => CompositionTarget.Rendering += OnRendering;
+
+            /// <summary>The milliseconds to the second frame; null when it has not come.</summary>
+            public double? Ms { get; private set; }
+
+            public void Dispose() => CompositionTarget.Rendering -= OnRendering;
+
+            private void OnRendering(object? sender, object e)
+            {
+                if (e is not RenderingEventArgs args || args.RenderingTime == _previous)
+                    return;
+                _previous = args.RenderingTime;
+                if (++_frames == 2)
+                    Ms = Math.Round(Stopwatch.GetElapsedTime(_started).TotalMilliseconds, 2);
+            }
+        }
+
+        /// <summary><c>-HistqConflictRun</c>'s steps, blank ones skipped; throws on an unknown one. An <c>edit@</c>
+        /// step is read before the side suffix: its text runs from the colon after the region index to the step's end
+        /// (<c>\n</c> a line break, <c>\\</c> a backslash).</summary>
+        private static List<ConflictStepSpec> ParseConflictRun(string steps)
+        {
+            var parsed = new List<ConflictStepSpec>();
+            foreach (string part in steps.Split(';'))
+            {
+                string text = part.Trim();
+                if (text.Length == 0)
+                    continue;
+                if (text.StartsWith("edit@", StringComparison.Ordinal))
+                {
+                    int split = text.IndexOf(':', "edit@".Length);
+                    if (split < 0 || Index(text["edit@".Length..split]) is not { } region)
+                        throw new ArgumentException($"{ConflictRunFlag}: '{text}' must be edit@<region>:<text>");
+                    parsed.Add(new ConflictStepSpec(
+                        text, ConflictStepKind.Edit, ThreeWayMerge.Side.A, region, Unescape(text[(split + 1)..])));
+                    continue;
+                }
+
+                // Steps whose colon is followed by an argument, not a side.
+                if (text == "mergetool" || text.StartsWith("mergetool:", StringComparison.Ordinal))
+                {
+                    string? tool = text.Length > "mergetool".Length ? text["mergetool:".Length..] : null;
+                    if (tool is { Length: 0 })
+                        throw new ArgumentException($"{ConflictRunFlag}: '{text}' must be mergetool[:<tool>]");
+                    parsed.Add(new ConflictStepSpec(text, ConflictStepKind.MergeTool, ThreeWayMerge.Side.B, -1, Arg: tool));
+                    continue;
+                }
+
+                if (text == "leave" || text.StartsWith("leave:", StringComparison.Ordinal))
+                {
+                    string answer = text.Length > "leave".Length ? text["leave:".Length..] : "cancel";
+                    if (answer is not ("save" or "dont" or "cancel"))
+                        throw new ArgumentException($"{ConflictRunFlag}: '{text}' must be leave[:save|dont|cancel]");
+                    parsed.Add(new ConflictStepSpec(text, ConflictStepKind.Leave, ThreeWayMerge.Side.A, -1, Arg: answer));
+                    continue;
+                }
+
+                string head = text;
+                ThreeWayMerge.Side side = ThreeWayMerge.Side.A;
+                int colon = text.LastIndexOf(':');
+                if (colon > 0 && text[(colon + 1)..] is "a" or "b")
+                {
+                    side = text[(colon + 1)..] == "a" ? ThreeWayMerge.Side.A : ThreeWayMerge.Side.B;
+                    head = text[..colon];
+                }
+
+                ConflictStepSpec? step = head switch
+                {
+                    "state" when head == text => new ConflictStepSpec(text, ConflictStepKind.State, side, -1),
+                    "save" when head == text => new ConflictStepSpec(text, ConflictStepKind.Save, side, -1),
+                    "chunks" when head == text => new ConflictStepSpec(text, ConflictStepKind.Chunks, side, -1),
+                    "keep" when head == text => new ConflictStepSpec(text, ConflictStepKind.Keep, side, -1),
+                    "delete" when head == text => new ConflictStepSpec(text, ConflictStepKind.Delete, side, -1),
+                    "take" when head != text => new ConflictStepSpec(text, ConflictStepKind.Take, side, -1),
+                    "tick-all" => new ConflictStepSpec(text, ConflictStepKind.TickAll, side, -1),
+                    _ when head.StartsWith("tick@", StringComparison.Ordinal)
+                        && Index(head["tick@".Length..]) is { } n => new ConflictStepSpec(text, ConflictStepKind.Tick, side, n),
+                    _ when head.StartsWith("untick@", StringComparison.Ordinal)
+                        && Index(head["untick@".Length..]) is { } n => new ConflictStepSpec(text, ConflictStepKind.Untick, side, n),
+                    _ => null,
+                };
+                parsed.Add(step ?? throw new ArgumentException(
+                    $"{ConflictRunFlag}: '{text}' must be tick@<n>[:a|b], untick@<n>[:a|b], tick-all[:a|b], "
+                    + "edit@<region>:<text>, state, save, chunks, take:a|b, keep, delete, mergetool[:<tool>] or "
+                    + "leave[:save|dont|cancel]"));
+            }
+
+            return parsed;
+
+            static int? Index(string value) =>
+                int.TryParse(value, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out int n)
+                    ? n
+                    : null;
+
+            static string Unescape(string value)
+            {
+                var text = new StringBuilder(value.Length);
+                for (int i = 0; i < value.Length; i++)
+                {
+                    if (value[i] == '\\' && i + 1 < value.Length && value[i + 1] is 'n' or '\\')
+                    {
+                        text.Append(value[i + 1] == 'n' ? '\n' : '\\');
+                        i++;
+                    }
+                    else
+                    {
+                        text.Append(value[i]);
+                    }
+                }
+
+                return text.ToString();
+            }
+        }
+
+        /// <summary><c>-HistqLongLineRun</c>: one cold draw of the file's longest row in HEAD's diff, then in its blame,
+        /// written to long-line.json with what was measured so far and the error when one fails (then thrown on).</summary>
+        private async Task LongLineRunAsync(RepoLayoutView layout, string path)
+        {
+            var result = new LongLineResult { Spec = path, Path = path };
+            RepoTabSession session = layout.QaSession;
+            try
+            {
+                DiffView diff = await OpenFileAsync(layout, "HEAD:" + path);
+                if (!diff.QaHasLines)
+                    throw new InvalidOperationException($"{LongLineRunFlag}: HEAD's diff of '{path}' has no lines ({diff.QaNotice})");
+                await QaTabProbes.FramesAsync(QuietFrames);
+                var row = diff.Lines.QaTimeLongestRowDraw()
+                    ?? throw new InvalidOperationException($"{LongLineRunFlag}: HEAD's diff of '{path}' has no line row");
+                result.DiffRowMs = Math.Round(row.Ms, 2);
+                result.DiffRowLength = row.Length;
+                result.DiffRowCut = row.Cut;
+                result.DiffMode = row.Mode;
+                result.DiffWraps = row.Wraps;
+
+                // The blame, as its menu item opens it (the select closes the diff first).
+                var tool = new RepoTool.Blame(path, null);
+                session.SelectTool(tool);
+                var clock = Stopwatch.StartNew();
+                BlameView? view = null;
+                while (true)
+                {
+                    view ??= layout.QaToolView as BlameView;
+                    switch (session.ToolState)
+                    {
+                        case ToolContent.Failed failed:
+                            throw new InvalidOperationException(
+                                $"{LongLineRunFlag}: the blame failed: {DisplayText.Sanitize(failed.Message, 500)}");
+                        case ToolContent.Refused refused:
+                            throw new InvalidOperationException($"{LongLineRunFlag}: the blame was refused: {refused.Kind}");
+                    }
+
+                    if (!Equals(session.OpenTool, tool))
+                        throw new InvalidOperationException($"{LongLineRunFlag}: the blame of '{path}' closed");
+                    if (session.ToolState is ToolContent.Blame { Done: true } && view is not null
+                        && ReferenceEquals(layout.QaToolView, view) && view.QaCanvas.QaRowsDrawn)
+                    {
+                        break;
+                    }
+
+                    if (clock.Elapsed > LoadLimit)
+                        throw new TimeoutException(
+                            $"{LongLineRunFlag}: the blame of '{path}' did not show within {LoadLimit.TotalMinutes} minutes");
+                    await Task.Delay(20);
+                }
+
+                await QaTabProbes.FramesAsync(QuietFrames);
+                var blame = view.QaCanvas.QaTimeLongestRowDraw()
+                    ?? throw new InvalidOperationException($"{LongLineRunFlag}: the blame of '{path}' has no row");
+                result.BlameRowMs = Math.Round(blame.Ms, 2);
+                result.BlameRowLength = blame.Length;
+                result.BlameRowCut = blame.Cut;
+                session.CloseTool();
+                result.Ok = true;
+            }
+            catch (Exception error)
+            {
+                result.Error = error.Message;
+                Write("long-line.json", result);
+                throw;
+            }
+
+            Write("long-line.json", result);
+        }
+
         /// <summary>The kinds of <c>-HistqOpRun</c>'s steps.</summary>
         private static readonly string[] OpKinds =
         [
@@ -3745,7 +4775,7 @@ namespace Histq.App
             "push-tag", "delete-remote-tag", "delete-remote-branch", "delete-both", "push-mirror", "rename-remote-branch",
             "worktree-add", "worktree-remove", "worktree-prune", "checkout-file", "apply-patch", "am", "submodule-list",
             "submodule-update", "submodule-sync", "submodule-add", "submodule-remove", "submodule-url",
-            "submodule-branch",
+            "submodule-branch", "rebase-i", "merge-tool",
         ];
 
         /// <summary>The <c>-HistqOpRun</c> steps that run on their own <see cref="GitOperations"/>
@@ -3759,8 +4789,12 @@ namespace Histq.App
             "pull", "pull-branch", "fetch-refspec", "prune-if-deleted", "remote-add", "remote-rename", "remote-url",
             "remote-remove", "set-upstream", "rename-remote-branch", "worktree-add", "worktree-remove", "worktree-prune",
             "checkout-file", "apply-patch", "am", "submodule-list", "submodule-update", "submodule-sync",
-            "submodule-add", "submodule-remove", "submodule-url", "submodule-branch",
+            "submodule-add", "submodule-remove", "submodule-url", "submodule-branch", "rebase-i", "merge-tool",
         ];
+
+        /// <summary>The core steps that end with the tab showing git's operation state (the status read again
+        /// first, as a resolve step does).</summary>
+        private static readonly string[] ConflictToolKinds = ["rebase-i", "merge-tool"];
 
         /// <summary>The core steps that write submodules (their JSON records the submodules, <c>.gitmodules</c> and the
         /// repo's <c>submodule.*</c> config before and after); declared before <see cref="TreeKinds"/>, which spreads
@@ -3884,6 +4918,8 @@ namespace Histq.App
             "submodule-add" or "submodule-url" => args.Length >= 2,
             "submodule-remove" => args.Length >= 1 && (args[0] != "force" || args.Length >= 2),
             "submodule-branch" => args.Length == 2,
+            "rebase-i" => OpRebaseArgs(args) is not null,
+            "merge-tool" => args.Length is 1 or 2,
             _ => args.Length == 0,
         };
 
@@ -3893,6 +4929,52 @@ namespace Histq.App
         {
             int at = text.IndexOf('@', StringComparison.Ordinal);
             return at > "new:".Length && at < text.Length - 1 ? (text["new:".Length..at], text[(at + 1)..]) : null;
+        }
+
+        /// <summary>A rebase-i step's <c>&lt;commit&gt; [order=&lt;i,j,…&gt;] &lt;action,action,…&gt;</c> after its
+        /// commit: the order (0-based positions of the rows, oldest first; null when not given) and the actions, one
+        /// per row in the todo's order, each with a reword's new subject (<c>_</c> for spaces); null when malformed.
+        /// The counts are checked when the step runs (<see cref="OpInteractiveRebaseAsync"/>).</summary>
+        private static (int[]? Order, (RebaseTodo.Action Action, string? Subject)[] Actions)? OpRebaseArgs(
+            string[] args)
+        {
+            int[]? order = null;
+            if (args.Length == 3 && args[1].StartsWith("order=", StringComparison.Ordinal))
+            {
+                string[] positions = args[1]["order=".Length..].Split(',');
+                order = new int[positions.Length];
+                for (int i = 0; i < positions.Length; i++)
+                {
+                    if (!int.TryParse(positions[i], System.Globalization.NumberStyles.None,
+                            System.Globalization.CultureInfo.InvariantCulture, out order[i]))
+                        return null;
+                }
+            }
+            else if (args.Length != 2)
+            {
+                return null;
+            }
+
+            List<(RebaseTodo.Action, string?)> actions = [];
+            foreach (string word in args[^1].Split(','))
+            {
+                (RebaseTodo.Action, string?)? action = word switch
+                {
+                    "pick" => (RebaseTodo.Action.Pick, null),
+                    "squash" => (RebaseTodo.Action.Squash, null),
+                    "fixup" => (RebaseTodo.Action.Fixup, null),
+                    "drop" => (RebaseTodo.Action.Drop, null),
+                    "edit" => (RebaseTodo.Action.Edit, null),
+                    _ when word.StartsWith("reword=", StringComparison.Ordinal) && word.Length > "reword=".Length =>
+                        (RebaseTodo.Action.Reword, word["reword=".Length..].Replace('_', ' ')),
+                    _ => null,
+                };
+                if (action is not { } known)
+                    return null;
+                actions.Add(known);
+            }
+
+            return (order, [.. actions]);
         }
 
         /// <summary>A pull step's mode by its stored preference name; null for another word.</summary>
@@ -3913,9 +4995,298 @@ namespace Histq.App
                 : null;
 
         /// <summary>A failure's or a warning's toast as one text for the probes' JSON: "&lt;title&gt;: &lt;detail&gt;",
-        /// then git's whole message (redacted) on the next lines.</summary>
-        private static string ToastText(WriteProblem problem) =>
-            problem.Title + ": " + string.Join("\n", new[] { problem.Detail, problem.Message }.OfType<string>());
+        /// then git's whole message on the next lines, all of it redacted (a title can hold a URL).</summary>
+        private static string ToastText(WriteProblem problem) => DisplayText.RedactUrlCredentials(
+            problem.Title + ": " + string.Join("\n", new[] { problem.Detail, problem.Message }.OfType<string>()));
+
+        /// <summary><c>-HistqOpenActivityLog YES</c>: the selected tab's Activity log opened as the footer's button opens
+        /// it, read once every row is built; closed again when the run exits. Throws when it does not open or its rows
+        /// do not come within <see cref="StepLimit"/>.</summary>
+        private async Task<ActivityLogResult> ActivityLogRunAsync(WindowManager windows, RepoLayoutView layout)
+        {
+            var result = new ActivityLogResult();
+            MainWindow window = windows.Windows[0];
+            RepoTabSession session = layout.QaSession;
+            ActivityLogDialog? opened = null;
+            void OnOpened(ActivityLogDialog dialog) => opened ??= dialog;
+            ActivityLogDialog.QaOpened += OnOpened;
+            try
+            {
+                await QaTabProbes.FramesAsync(QuietFrames);
+                if (!ReferenceEquals(window.SelectedSession, session))
+                    throw new InvalidOperationException($"{ActivityLogFlag}: the probed tab is not the selected one");
+                window.OpenActivityLog();
+                ActivityLogDialog log = opened
+                    ?? throw new InvalidOperationException($"{ActivityLogFlag}: the Activity log did not open (another dialog is up?)");
+                result.RowsAtOpen = log.QaRowCount;
+                if (await Task.WhenAny(log.QaShown, Task.Delay(StepLimit)) != log.QaShown)
+                    throw new TimeoutException($"{ActivityLogFlag}: the Activity log did not show within {StepLimit.TotalMinutes} minutes");
+                if (await Task.WhenAny(log.QaBuilt, Task.Delay(StepLimit)) != log.QaBuilt)
+                    throw new TimeoutException($"{ActivityLogFlag}: its rows were not built within {StepLimit.TotalMinutes} minutes");
+                await QaTabProbes.FramesAsync(1);
+                result.ModalShown = true;
+                result.SessionEntries = session.Activity.Count;
+                // As stored, only sanitized: the grader checks what the session's redaction kept.
+                result.Entries = [.. log.QaEntries.Select(entry => new ActivityLogRow
+                {
+                    Title = DisplayText.Sanitize(entry.Title, 500),
+                    Outcome = entry.Kind switch
+                    {
+                        ToastKind.Success => "success",
+                        ToastKind.Warning => "warning",
+                        _ => "failure",
+                    },
+                    Detail = entry.Detail is { } detail ? DisplayText.Sanitize(detail, 2000) : null,
+                    Message = entry.Message is { } message ? DisplayText.Sanitize(message, 2000) : null,
+                })];
+                result.Ok = result.Entries.Count == result.SessionEntries && log.QaRowCount == result.SessionEntries;
+                if (Exits)
+                    log.QaClose();
+            }
+            catch (Exception error)
+            {
+                result.Error = DisplayText.RedactUrlCredentials(error.Message);
+                if (Exits)
+                    Write("activity-log.json", result);
+                throw;
+            }
+            finally
+            {
+                ActivityLogDialog.QaOpened -= OnOpened;
+            }
+
+            return result;
+        }
+
+        /// <summary><c>-HistqRebaseRun</c>: the rebase sheet opened from the graph menu's item on the base commit, its
+        /// rows arranged and started as a user does, then Undo and Redo, written to rebase-run.json with what was read
+        /// so far and the error when it fails (then thrown on).</summary>
+        private async Task RebaseRunAsync(RepoLayoutView layout, string spec)
+        {
+            var result = new RebaseRunResult { Spec = spec };
+            RepoTabSession session = layout.QaSession;
+            InteractiveRebaseView? opened = null;
+            void OnOpened(InteractiveRebaseView view) => opened ??= view;
+            void OnFailed(WriteProblem problem) => result.Toasts.Add(ToastText(problem));
+            InteractiveRebaseView.QaOpened += OnOpened;
+            session.WriteFailed += OnFailed;
+            try
+            {
+                (string revision, int[]? order, (RebaseTodo.Action Action, string? Subject)[] actions) = ParseRebaseRun(spec);
+                if (session.QaGit is not ({ } runner, { } environment))
+                    throw new InvalidOperationException("the session has no git runner");
+                string root = session.WorktreeRoot;
+                await QaTabProbes.FramesAsync(QuietFrames);
+                if (await Task.WhenAny(session.ProfileResolved, Task.Delay(StepLimit)) != session.ProfileResolved)
+                {
+                    throw new TimeoutException(
+                        $"{RebaseRunFlag}: the tab's profile was not bound {StepLimit.TotalMinutes} minutes after the start");
+                }
+
+                await OpIdleAsync(session, "the start");
+                (string hash, string? upstream) = await Task.Run(() => RebaseBaseAsync(runner, environment, root, revision));
+                result.Base = hash;
+                result.Upstream = upstream;
+                GraphView graph = layout.QaGraph;
+                if (!graph.Select(new GraphItem(GraphItemKind.Commit, hash)))
+                    throw new InvalidOperationException($"{RebaseRunFlag}: the commit {hash} has no row in the graph");
+                await QaTabProbes.FramesAsync(QuietFrames);
+                GraphData data = graph.Data ?? throw new InvalidOperationException("the graph has no data");
+                if (session.RebaseUnavailableReason(hash, data) is { } reason)
+                    throw new InvalidOperationException($"{RebaseRunFlag}: Interactive Rebase from Here is off: {reason}");
+                OpState before = await Task.Run(() => ReadOpStateAsync(runner, environment, root));
+
+                // The menu item's click: the sheet opens in its call, its skeleton up.
+                var clock = Stopwatch.StartNew();
+                GraphMenus.OpenRebaseFromHere(layout, hash);
+                InteractiveRebaseView view = opened
+                    ?? throw new InvalidOperationException($"{RebaseRunFlag}: the rebase sheet did not open (another dialog is up?)");
+                result.SkeletonAtOpen = view.QaShowsSkeleton;
+                for (int frame = 1; frame <= 300; frame++)
+                {
+                    await QaTabProbes.FramesAsync(1);
+                    if (view.QaSkeleton.IsLoaded || !view.QaShowsSkeleton)
+                    {
+                        result.SkeletonFrame = frame;
+                        result.SheetSkeletonMs = Math.Round(clock.Elapsed.TotalMilliseconds, 2);
+                        break;
+                    }
+                }
+
+                if (await Task.WhenAny(view.QaLoaded, Task.Delay(StepLimit)) != view.QaLoaded)
+                    throw new TimeoutException($"{RebaseRunFlag}: the sheet's rows did not show within {StepLimit.TotalMinutes} minutes");
+                result.ListMs = Math.Round(clock.Elapsed.TotalMilliseconds, 2);
+                if (view.QaLoadError is { } loadError)
+                    throw new InvalidOperationException($"{RebaseRunFlag}: the sheet could not read the commits: {loadError}");
+                IReadOnlyList<RebaseTodo.Item> rows = view.QaRows;
+                result.Rows = [.. rows.Select(row => new RebaseRunRow
+                {
+                    Commit = row.Commit, Subject = DisplayText.Sanitize(row.Subject, 200),
+                })];
+                await QaTabProbes.FramesAsync(QuietFrames);
+
+                // Arranged as a user does: the rows moved one by one, then each row's action (and a reword's message).
+                if (order is not null)
+                {
+                    if (!order.Order().SequenceEqual(Enumerable.Range(0, rows.Count)))
+                        throw new ArgumentException($"{RebaseRunFlag}: order= must list each position 0 to {rows.Count - 1} once");
+                    for (int i = 0; i < order.Length; i++)
+                    {
+                        string wanted = rows[order[i]].Commit;
+                        int at = view.QaRows.ToList().FindIndex(row => string.Equals(row.Commit, wanted, StringComparison.Ordinal));
+                        view.QaMove(at, i);
+                    }
+                }
+
+                if (actions.Length != rows.Count)
+                    throw new ArgumentException($"{RebaseRunFlag}: {actions.Length} actions for {rows.Count} rows");
+                for (int i = 0; i < actions.Length; i++)
+                {
+                    view.QaSetAction(i, actions[i].Action);
+                    if (actions[i].Action == RebaseTodo.Action.Reword && actions[i].Subject is { } message)
+                        view.QaSetMessage(i, message);
+                }
+
+                await QaTabProbes.FramesAsync(QuietFrames);
+                IReadOnlyList<RebaseTodo.Item> arranged = view.QaRows;
+                result.Arranged = [.. arranged.Select(row => new RebaseRunRow
+                {
+                    Commit = row.Commit, Action = row.Action.ToString(), Subject = DisplayText.Sanitize(row.Subject, 200),
+                })];
+                result.ExpectedSubjects = [.. arranged.Select(row => row.Action switch
+                {
+                    RebaseTodo.Action.Pick or RebaseTodo.Action.Edit => row.Subject,
+                    RebaseTodo.Action.Reword => (row.NewMessage ?? "").Split('\n')[0].Trim(),
+                    _ => null,
+                }).OfType<string>().Select(subject => DisplayText.Sanitize(subject, 200))];
+                result.Problem = view.QaProblem;
+                if (result.Problem is not null)
+                    throw new InvalidOperationException($"{RebaseRunFlag}: Start is off: {result.Problem}");
+
+                // Start as its button starts it; timed to the first frame after the refresh read after the write.
+                var start = Stopwatch.StartNew();
+                Task<OperationResult<GitOperations.RebaseOutcome>> run = view.QaStart()
+                    ?? throw new InvalidOperationException($"{RebaseRunFlag}: Start did not start");
+                if (await Task.WhenAny(run, Task.Delay(StepLimit)) != run)
+                    throw new TimeoutException($"{RebaseRunFlag}: the rebase did not end within {StepLimit.TotalMinutes} minutes");
+                OperationResult<GitOperations.RebaseOutcome> written = await run;
+                result.Done = written.Done;
+                result.Outcome = written.Done ? written.Value.ToString() : null;
+                await session.QaShownAfterAsync(written.Refresh);
+                await QaTabProbes.FramesAsync(1);
+                result.StartToRefreshMs = Math.Round(start.Elapsed.TotalMilliseconds, 2);
+                result.BannerShown = layout.QaBanner.QaShown;
+                result.BannerTitle = result.BannerShown ? layout.QaBanner.QaTitle : null;
+                await OpIdleAsync(session, "the rebase");
+                OpState after = await Task.Run(() => ReadOpStateAsync(runner, environment, root));
+                result.Operation = after.Operation;
+                result.Subjects = await Task.Run(() => RebaseSubjectsAsync(runner, environment, root, upstream));
+                result.JournalTitle = session.History.Undo is { } title ? DisplayText.Sanitize(title, 200) : null;
+
+                // Undo and Redo as the command bar runs them (no window root: the probe shows no dialog).
+                result.UndoDone = await session.UndoAsync(null);
+                await OpIdleAsync(session, "the undo");
+                OpState undone = await Task.Run(() => ReadOpStateAsync(runner, environment, root));
+                result.UndoRestored = SameRebaseState(before, undone);
+                result.RedoDone = await session.RedoAsync(null);
+                await OpIdleAsync(session, "the redo");
+                OpState redone = await Task.Run(() => ReadOpStateAsync(runner, environment, root));
+                result.RedoRestored = SameRebaseState(after, redone);
+
+                string folder = _paths!.RebaseFolder(root);
+                var wait = Stopwatch.StartNew();
+                while (Directory.Exists(folder) && wait.Elapsed < TimeSpan.FromSeconds(5))
+                    await Task.Delay(100);
+                result.RebaseFolderLeft = Directory.Exists(folder);
+                result.Ok = result.Done && result.Outcome == nameof(GitOperations.RebaseOutcome.Done)
+                    && result.Operation is null && result.Subjects.SequenceEqual(result.ExpectedSubjects, StringComparer.Ordinal)
+                    && result.JournalTitle == "Interactive rebase" && result.UndoDone && result.UndoRestored
+                    && result.RedoDone && result.RedoRestored && !result.RebaseFolderLeft && result.SkeletonAtOpen;
+            }
+            catch (Exception error)
+            {
+                result.Error = DisplayText.RedactUrlCredentials(error.Message);
+                Write("rebase-run.json", result);
+                throw;
+            }
+            finally
+            {
+                InteractiveRebaseView.QaOpened -= OnOpened;
+                session.WriteFailed -= OnFailed;
+            }
+
+            Write("rebase-run.json", result);
+        }
+
+        /// <summary><c>-HistqRebaseRun</c>'s <c>&lt;base&gt;:[order=&lt;i,j,…&gt;;]&lt;actions&gt;</c>: the base revision,
+        /// the order (null when not given) and the actions as the op-run rebase-i step reads them
+        /// (<see cref="OpRebaseArgs"/>); throws on a malformed spec.</summary>
+        private static (string Base, int[]? Order, (RebaseTodo.Action Action, string? Subject)[] Actions) ParseRebaseRun(
+            string spec)
+        {
+            int colon = spec.IndexOf(':', StringComparison.Ordinal);
+            string[] parts = colon > 0 ? spec[(colon + 1)..].Split(';') : [];
+            string[]? args = parts switch
+            {
+                [var only] when only.Length > 0 => [spec[..colon], only],
+                [var first, var second] when first.StartsWith("order=", StringComparison.Ordinal) && second.Length > 0 =>
+                    [spec[..colon], first, second],
+                _ => null,
+            };
+            return args is not null && OpRebaseArgs(args) is { } parsed
+                ? (args[0], parsed.Order, parsed.Actions)
+                : throw new ArgumentException(
+                    $"{RebaseRunFlag} must be <base>:[order=<i,j,...>;]<pick|reword=<message>|squash|fixup|drop|edit,...>, "
+                    + $"not '{spec}'");
+        }
+
+        /// <summary>The full id of the commit <paramref name="revision"/> names and its first parent (null for a root
+        /// commit), with the tab's base environment. Off the UI thread.</summary>
+        private static async Task<(string Commit, string? Upstream)> RebaseBaseAsync(
+            GitRunner runner, IReadOnlyDictionary<string, string> env, string root, string revision)
+        {
+            GitResult resolved = await runner.RunAsync(
+                ["rev-parse", "-q", "--verify", "--end-of-options", revision + "^{commit}"], root, env, null,
+                timeout: WatchLimit, allowedExitCodes: [0, 1]).ConfigureAwait(false);
+            string commit = resolved.Text.Trim();
+            if (resolved.ExitCode != 0 || !GitOperations.IsObjectID(commit))
+                throw new ArgumentException($"{RebaseRunFlag}: {revision} names no commit");
+            GitResult parents = await runner.RunAsync(
+                ["rev-list", "--parents", "-n", "1", "--end-of-options", commit], root, env, null, timeout: WatchLimit)
+                .ConfigureAwait(false);
+            string? upstream = parents.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Skip(1).FirstOrDefault();
+            return (commit, upstream);
+        }
+
+        /// <summary>The subjects of <c>&lt;upstream&gt;..HEAD</c> (every commit of HEAD for none), oldest first,
+        /// sanitized. Off the UI thread.</summary>
+        private static async Task<List<string>> RebaseSubjectsAsync(
+            GitRunner runner, IReadOnlyDictionary<string, string> env, string root, string? upstream)
+        {
+            GitResult log = await runner.RunAsync(
+                ["log", "-z", "--reverse", "--no-show-signature", "--format=%s", "--end-of-options",
+                 upstream is null ? "HEAD" : upstream + "..HEAD"], root, env, null, timeout: WatchLimit)
+                .ConfigureAwait(false);
+            return [.. log.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries)
+                .Select(subject => DisplayText.Sanitize(subject.Trim('\n'), 200))];
+        }
+
+        /// <summary>The parts of two op-run states an undo or a redo of a rebase puts back: HEAD and its branch, the
+        /// index tree, the worktree files' hashes, the branch and tag refs (with their upstreams) and the stashes.</summary>
+        private static bool SameRebaseState(OpState a, OpState b)
+        {
+            static string Key(OpState state) => JsonSerializer.Serialize(new
+            {
+                state.Head,
+                state.HeadRef,
+                state.IndexTree,
+                Worktree = state.Worktree.Select(file => $"{file.Path}:{file.Hash}"),
+                Refs = state.Refs.Select(item => $"{item.Ref}:{item.Object}:{item.Upstream}"),
+                state.Stashes,
+                state.Operation,
+            });
+            return string.Equals(Key(a), Key(b), StringComparison.Ordinal);
+        }
 
         /// <summary><c>-HistqOpRun</c>: the steps in order (<see cref="RunOpStepAsync"/>, <see cref="ReadOpStateAsync"/>),
         /// each write awaited until the tab is idle again, written to op-run.json with the steps done so far and the error
@@ -3972,6 +5343,7 @@ namespace Histq.App
                     {
                         current.After = after;
                         current.State = await Task.Run(() => ReadOpStateAsync(runner, environment, root));
+                        await RecordSelectionAsync(layout, current.State);
                         current.Result = "ok";
                     }
                     else if (FetchKinds.Contains(step.Kind, StringComparer.Ordinal))
@@ -3990,7 +5362,9 @@ namespace Histq.App
                     else if (CoreKinds.Contains(step.Kind, StringComparer.Ordinal))
                     {
                         OpStep record = current;
-                        Task<bool> core = Task.Run(() => RunCoreStepAsync(session, step, record, (runner, environment, root)));
+                        string rebaseFolder = _paths!.RebaseFolder(root);
+                        Task<bool> core = Task.Run(
+                            () => RunCoreStepAsync(session, step, record, (runner, environment, root), rebaseFolder));
                         if (await Task.WhenAny(core, Task.Delay(StepLimit)) != core)
                         {
                             throw new TimeoutException(
@@ -3998,6 +5372,12 @@ namespace Histq.App
                         }
 
                         current.Result = await core ? "ok" : "false";
+                        if (ConflictToolKinds.Contains(step.Kind, StringComparer.Ordinal))
+                        {
+                            session.RefreshStatus();
+                            await OpOperationShownAsync(session, (runner, environment, root), $"'{step.Text}'");
+                        }
+
                         await OpIdleAsync(session, $"'{step.Text}'");
                         after = DisplayText.RedactUrlCredentials(step.Text);
                     }
@@ -4074,8 +5454,10 @@ namespace Histq.App
                         + "worktree-remove [force] <path>, worktree-prune, checkout-file <rev> <path>, "
                         + "apply-patch <file>, am <file>, submodule-list, submodule-update [init] [<path>], "
                         + "submodule-sync [<path>], "
-                        + "submodule-add <path> <url>, submodule-remove [force] <path>, submodule-url <path> <url> "
-                        + "or submodule-branch <path> <branch>");
+                        + "submodule-add <path> <url>, submodule-remove [force] <path>, submodule-url <path> <url>, "
+                        + "submodule-branch <path> <branch>, "
+                        + "rebase-i <commit> [order=<i,j,...>] <pick|reword=<subject>|squash|fixup|drop|edit,...> "
+                        + "or merge-tool <path> [<tool>]");
                 }
 
                 steps.Add(new OpStepSpec(text, kind, path, args));
@@ -4339,29 +5721,32 @@ namespace Histq.App
         }
 
         /// <summary>
-        /// A resolve step (QA only, no App path: the conflict editor comes in M7): the conflicted file's side as git
-        /// names it (<c>checkout --ours|--theirs</c>; in a rebase "ours" is the branch being rebased onto), then
-        /// <c>add</c>, both in the write lane as plain git calls (no link check: fixtures only), then the status is read
-        /// again and the step waits until the session shows git's operation state. A git refusal is false with
-        /// <c>message</c>.
+        /// A resolve step, as the conflict editor's take-a-side resolve: the conflicted file's side as git names it,
+        /// read through <see cref="ConflictSource.StageAsync"/> (<c>ours</c> stage 2, <c>theirs</c> stage 3; in a rebase
+        /// "ours" is the branch being rebased onto), then <see cref="GitOperations.ResolveAsync"/> on the tab's own
+        /// operations (<see cref="RepoTabSession.QaOperationsAsync"/>; no session call exists for it yet) off the UI
+        /// thread, so it is journaled and an undo or redo after it steps it; then the status is read again and the step
+        /// waits until the session shows git's operation state. A refusal (git, a path below a link, a write) is false
+        /// with <c>message</c>.
         /// </summary>
         private static async Task<bool> OpResolveAsync(
             RepoTabSession session, OpStepSpec step,
             (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, OpStep record)
         {
             string path = step.Args[0];
-            string side = "--" + step.Args[1];
-            string? refused = await git.Runner.MutateAsync<string?>(async ct =>
+            int stage = step.Args[1] == "ours" ? 2 : 3;
+            string? refused = await Task.Run(async () =>
             {
                 try
                 {
-                    await git.Runner.RunAsync(["--literal-pathspecs", "checkout", side, "--", path], git.Root, git.Env,
-                        null, timeout: WatchLimit, ct: ct).ConfigureAwait(false);
-                    await git.Runner.RunAsync(["--literal-pathspecs", "add", "--", path], git.Root, git.Env, null,
-                        timeout: WatchLimit, ct: ct).ConfigureAwait(false);
+                    byte[] content = await ConflictSource.StageAsync(stage, path, git.Runner, git.Root, git.Env)
+                        .ConfigureAwait(false);
+                    GitOperations operations = await session.QaOperationsAsync().ConfigureAwait(false);
+                    await operations.ResolveAsync(path, content).ConfigureAwait(false);
                     return null;
                 }
-                catch (GitError error)
+                catch (Exception error) when (error is GitError or GitOperationError or UndoError or IOException
+                                                  or UnauthorizedAccessException)
                 {
                     return error.Message;
                 }
@@ -4480,6 +5865,51 @@ namespace Histq.App
             return session.Availability(redo, null);
         }
 
+        /// <summary>The longest an op-run state waits for the graph to show git's HEAD before it reads the
+        /// selection.</summary>
+        private static readonly TimeSpan SelectionLimit = TimeSpan.FromSeconds(10);
+
+        /// <summary>
+        /// An op-run state's selection (phase 6.3, dropVanishedSelection): once the graph shows complete data with git's
+        /// HEAD (<paramref name="state"/>'s), the WIP row exactly when git's status has changes (a stash save, a discard
+        /// or a reset that cleans the tree without moving HEAD), and no vanished selection waits for its row (bounded by
+        /// <see cref="SelectionLimit"/>; <c>selectionSettled</c> says which), two frames later, the selected row as
+        /// <see cref="OpState.Selected"/> says it and whether the WIP row shows. UI thread.
+        /// </summary>
+        private static async Task RecordSelectionAsync(RepoLayoutView layout, OpState state)
+        {
+            GraphView graph = layout.QaGraph;
+            var clock = Stopwatch.StartNew();
+            bool settled = false;
+            while (clock.Elapsed < SelectionLimit)
+            {
+                if (graph.Data is { Snapshot.IsComplete: true } data && !layout.QaSelectionPending
+                    && string.Equals(data.Snapshot.Status?.Branch.Commit ?? data.Refs?.Head.Commit, state.Head,
+                        StringComparison.Ordinal)
+                    && (graph.RowOf(new GraphItem(GraphItemKind.Wip, "wip")) >= 0) == state.Dirty)
+                {
+                    settled = true;
+                    break;
+                }
+
+                await Task.Delay(50);
+            }
+
+            await QaTabProbes.FramesAsync(2);
+            state.SelectionSettled = settled;
+            state.WipRow = graph.RowOf(new GraphItem(GraphItemKind.Wip, "wip")) >= 0;
+            state.Selected = graph.SelectedItems.Count > 1
+                ? "multiple"
+                : graph.SelectedItem switch
+                {
+                    null => "none",
+                    { Kind: GraphItemKind.Wip } => "wip",
+                    { Kind: GraphItemKind.Commit } item => item.Id,
+                    { Kind: GraphItemKind.Stash } item => "stash " + item.Id,
+                    _ => "worktree",
+                };
+        }
+
         /// <summary>Waits until no write of the tab runs (its end's journal read included), no stash write's refresh
         /// is pending, no checkout shows as running (<see cref="RepoTabSession.CheckingOut"/>: until its refs are
         /// handed out) and no banner step runs (<see cref="RepoTabSession.RunningOperationStep"/>: until data read after
@@ -4523,8 +5953,8 @@ namespace Histq.App
         }
 
         /// <summary><c>-HistqOpRun</c>'s <c>state</c>: HEAD, the index as a tree, the worktree's file hashes, the refs,
-        /// the stash list, the operation in progress and the conflicted paths, read in the write lane (no write of the
-        /// tab between them). Off the UI thread.</summary>
+        /// the stash list, the operation in progress, the conflicted paths and the unmerged stages, read in the write
+        /// lane (no write of the tab between them). Off the UI thread.</summary>
         private static Task<OpState> ReadOpStateAsync(GitRunner runner, IReadOnlyDictionary<string, string> env, string root) =>
             runner.MutateAsync(async _ =>
             {
@@ -4538,6 +5968,12 @@ namespace Histq.App
                 state.Head = head.ExitCode == 0 ? head.Text.Trim() : null;
                 GitResult headRef = await Git(["symbolic-ref", "-q", "HEAD"], allowed: [0, 1]).ConfigureAwait(false);
                 state.HeadRef = headRef.ExitCode == 0 ? headRef.Text.Trim() : null;
+                // The working tree has changes (the WIP row's rule), as git's own status says it, with StatusReader's
+                // flags (every untracked file, a submodule's inner changes left out).
+                GitResult status = await Git(
+                    ["--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all",
+                     "--ignore-submodules=dirty"]).ConfigureAwait(false);
+                state.Dirty = status.Text.Length > 0;
                 // write-tree refuses an index with conflicts (a pop that stopped on them).
                 GitResult tree = await Git(["write-tree"], allowed: [0, 1, 128]).ConfigureAwait(false);
                 if (tree.ExitCode == 0)
@@ -4594,6 +6030,23 @@ namespace Histq.App
                     ? RepoTabSession.OperationName(operation.Operation)
                     : null;
                 state.Conflicted = [.. operation.ConflictedPaths];
+                // "<mode> <blob> <stage>\t<path>", one record per stage.
+                foreach (string entry in (await Git(["ls-files", "-u", "-z"]).ConfigureAwait(false)).Text
+                    .Split('\0', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    int tab = entry.IndexOf('\t', StringComparison.Ordinal);
+                    string[] fields = tab < 0 ? [] : entry[..tab].Split(' ');
+                    if (fields.Length != 3)
+                        throw new InvalidOperationException($"{OpRunFlag}: ls-files -u gave an unreadable record");
+                    state.Unmerged.Add(new OpStage
+                    {
+                        Mode = fields[0],
+                        Blob = fields[1],
+                        Stage = int.Parse(fields[2], System.Globalization.CultureInfo.InvariantCulture),
+                        Path = entry[(tab + 1)..],
+                    });
+                }
+
                 return state;
             });
 
@@ -4671,7 +6124,8 @@ namespace Histq.App
         }
 
         /// <summary>
-        /// A core step (<see cref="CoreKinds"/>: pull, remote, worktree, checkout-file, patch and submodule steps) on
+        /// A core step (<see cref="CoreKinds"/>: pull, remote, worktree, checkout-file, patch, submodule and conflict
+        /// tool steps) on
         /// the tab's own operations with its profile, account tokens and undo journal
         /// (<see cref="RepoTabSession.QaOperationsAsync"/>; no session call exists for these yet), Core taking
         /// the write lane. A pull-branch step pulls the branch from its upstream as the branch menu's Pull does: the
@@ -4686,12 +6140,15 @@ namespace Histq.App
         /// write step (<see cref="SubmoduleWriteKinds"/>, update recursive and add recursive with no branch, as the
         /// app's menus and Add dialog do) also records the submodules, <c>.gitmodules</c> and the repo's
         /// <c>submodule.*</c> config before and after, an update's skipped and failed submodules, and a remove whether
-        /// the submodule's folder and its git folder exist before and after. Any other exception fails the run. Off the
+        /// the submodule's folder and its git folder exist before and after. A rebase-i step
+        /// (<see cref="OpInteractiveRebaseAsync"/>, in <paramref name="rebaseFolder"/>) records its outcome (false for
+        /// AutostashPending), a merge-tool step runs git's mergetool on its path; their typed failures (a
+        /// <see cref="RebaseTodoError"/> too) are also their <c>message</c>. Any other exception fails the run. Off the
         /// UI thread.
         /// </summary>
         private static async Task<bool> RunCoreStepAsync(
             RepoTabSession session, OpStepSpec step, OpStep record,
-            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git)
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, string rebaseFolder)
         {
             string[] a = step.Args;
             if (step.Kind == "submodule-list")
@@ -4846,16 +6303,27 @@ namespace Histq.App
                     case "submodule-branch":
                         await operations.SetSubmoduleBranchAsync(a[0], a[1]).ConfigureAwait(false);
                         break;
+                    case "rebase-i":
+                        GitOperations.RebaseOutcome rebased = await OpInteractiveRebaseAsync(
+                            operations, step, git, rebaseFolder).ConfigureAwait(false);
+                        record.Outcome = rebased.ToString();
+                        done = rebased == GitOperations.RebaseOutcome.Done;
+                        break;
+                    case "merge-tool":
+                        await operations.RunMergeToolAsync(a[0], a.Length == 2 ? a[1] : null).ConfigureAwait(false);
+                        break;
                     default:
                         throw new ArgumentException($"{OpRunFlag}: unknown core step '{step.Text}'");
                 }
             }
             catch (Exception error) when (error is GitError or GitOperationError or NetworkTokenWithheld
                                               or PatchFile.InputError or UndoError or SubmoduleOperationError
-                                              or SubmoduleUpdateFailure)
+                                              or SubmoduleUpdateFailure or RebaseTodoError)
             {
                 done = false;
                 record.Errors = FetchErrors(error);
+                if (ConflictToolKinds.Contains(step.Kind, StringComparer.Ordinal))
+                    record.Message = error.Message;
                 if (error is SubmoduleUpdateFailure failure)
                 {
                     record.SubmoduleFailures =
@@ -4902,6 +6370,72 @@ namespace Histq.App
             if (step.Kind == "checkout-file")
                 await ReadCheckedOutFileAsync(git, a[0], OpRestAfterFirst(step), record).ConfigureAwait(false);
             return done;
+        }
+
+        /// <summary>
+        /// A rebase-i step, as "Interactive Rebase from Here" on the commit (<see cref="OpCommitOfAsync"/>) with the
+        /// todo edited as the step says (<see cref="OpRebaseArgs"/>): the rows are the commit and every commit after it
+        /// on the first-parent line, oldest first (<see cref="RebaseTodo.FromCommitAsync"/>), put in the order given,
+        /// then the i-th action set on the i-th row; a reword's subject is its new message, and a group with squash
+        /// rows gets <see cref="RebaseTodo.DefaultSquashMessage"/> of its kept row's message and the squash rows'
+        /// (fixups left out), as Squash N Commits does. A count that does not fit the rows fails the run. The rebase
+        /// folder is recreated empty only when no operation is in progress (else
+        /// <see cref="GitOperations.InteractiveRebaseAsync"/> refuses it and a stopped rebase still needs its message
+        /// files), as the Mac's RepoSession does (6514-6523).
+        /// </summary>
+        private static async Task<GitOperations.RebaseOutcome> OpInteractiveRebaseAsync(
+            GitOperations operations, OpStepSpec step,
+            (GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root) git, string folder)
+        {
+            (int[]? order, (RebaseTodo.Action Action, string? Subject)[] actions) = OpRebaseArgs(step.Args)!.Value;
+            string commit = await OpCommitOfAsync(git, step.Args[0], step).ConfigureAwait(false);
+            RebaseTodo todo = await RebaseTodo.FromCommitAsync(commit, git.Runner, git.Root, git.Env)
+                .ConfigureAwait(false);
+            List<RebaseTodo.Item> rows = [.. todo.Items];
+            if (order is not null)
+            {
+                if (!order.Order().SequenceEqual(Enumerable.Range(0, rows.Count)))
+                {
+                    throw new ArgumentException(
+                        $"{OpRunFlag}: '{step.Text}': order= must list each position 0 to {rows.Count - 1} once");
+                }
+
+                rows = [.. order.Select(position => rows[position])];
+            }
+
+            if (actions.Length != rows.Count)
+            {
+                throw new ArgumentException(
+                    $"{OpRunFlag}: '{step.Text}': {actions.Length} actions for {rows.Count} rows");
+            }
+
+            int kept = -1;
+            List<string> folded = [];
+            for (int i = 0; i < rows.Count; i++)
+            {
+                (RebaseTodo.Action action, string? subject) = actions[i];
+                rows[i] = rows[i] with { Action = action, NewMessage = subject };
+                if (action is RebaseTodo.Action.Pick or RebaseTodo.Action.Reword or RebaseTodo.Action.Edit)
+                {
+                    kept = i;
+                    folded = [subject ?? rows[i].Message];
+                }
+                else if (action == RebaseTodo.Action.Squash && kept >= 0)
+                {
+                    folded.Add(rows[i].Message);
+                    rows[kept] = rows[kept] with { NewMessage = RebaseTodo.DefaultSquashMessage(folded) };
+                }
+            }
+
+            todo.Items = rows;
+            if (!(await RepoState.ReadAsync(git.Runner, git.Root, git.Env).ConfigureAwait(false)).IsOperationInProgress)
+            {
+                if (Directory.Exists(folder))
+                    Directory.Delete(folder, recursive: true);
+                Directory.CreateDirectory(folder);
+            }
+
+            return await operations.InteractiveRebaseAsync(todo, folder).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -5538,6 +7072,9 @@ namespace Histq.App
                 case SubmoduleOperationError submodule:
                     described.Kind = submodule.Kind.ToString();
                     break;
+                case RebaseTodoError todo:
+                    described.Kind = todo.Kind.ToString();
+                    break;
                 case GitInvocation.BackgroundFetchError background:
                     described.Message = DisplayText.Sanitize(
                         DisplayText.RedactUrlCredentials($"{error.Message} ({string.Join(", ", background.Keys)})"), 500);
@@ -5714,6 +7251,217 @@ namespace Histq.App
             public string? Tool { get; set; }
         }
 
+        private enum ConflictStepKind
+        {
+            Tick,
+            Untick,
+            TickAll,
+            State,
+            Edit,
+            Save,
+            Chunks,
+            Take,
+            Keep,
+            Delete,
+            MergeTool,
+            Leave,
+        }
+
+        /// <summary>One <c>-HistqConflictRun</c> step: its text, its kind, the side (A when not given; take's side), a
+        /// tick's conflict index or an edit's region index (-1 for the others), an edit's box text, and mergetool's tool
+        /// or leave's answer.</summary>
+        private sealed record ConflictStepSpec(
+            string Text, ConflictStepKind Kind, ThreeWayMerge.Side Side, int Conflict, string? EditText = null,
+            string? Arg = null);
+
+        /// <summary>rebase-run.json (<see cref="RebaseRunAsync"/>).</summary>
+        private sealed class RebaseRunResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public string? Spec { get; set; }
+            public string? Base { get; set; }
+            public string? Upstream { get; set; }
+            public bool SkeletonAtOpen { get; set; }
+            public int? SkeletonFrame { get; set; }
+            public double? SheetSkeletonMs { get; set; }
+            public double? ListMs { get; set; }
+            public List<RebaseRunRow> Rows { get; set; } = [];
+            public List<RebaseRunRow> Arranged { get; set; } = [];
+            public List<string> ExpectedSubjects { get; set; } = [];
+            public string? Problem { get; set; }
+            public bool Done { get; set; }
+            public string? Outcome { get; set; }
+            public double? StartToRefreshMs { get; set; }
+            public bool BannerShown { get; set; }
+            public string? BannerTitle { get; set; }
+            public string? Operation { get; set; }
+            public List<string> Subjects { get; set; } = [];
+            public string? JournalTitle { get; set; }
+            public bool UndoDone { get; set; }
+            public bool UndoRestored { get; set; }
+            public bool RedoDone { get; set; }
+            public bool RedoRestored { get; set; }
+            public bool RebaseFolderLeft { get; set; }
+            public List<string> Toasts { get; set; } = [];
+        }
+
+        /// <summary>activity-log.json (<c>-HistqOpenActivityLog</c>).</summary>
+        private sealed class ActivityLogResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public bool ModalShown { get; set; }
+            public int? RowsAtOpen { get; set; }
+            public int? SessionEntries { get; set; }
+            public List<ActivityLogRow> Entries { get; set; } = [];
+        }
+
+        /// <summary>An Activity log row in activity-log.json: its title, outcome (success, warning, failure), detail and
+        /// a failure's message, as stored (redacted), sanitized.</summary>
+        private sealed class ActivityLogRow
+        {
+            public string? Title { get; set; }
+            public string? Outcome { get; set; }
+            public string? Detail { get; set; }
+            public string? Message { get; set; }
+        }
+
+        /// <summary>A rebase sheet's row in rebase-run.json: its commit, its action (as started; none as read) and its
+        /// subject (sanitized).</summary>
+        private sealed class RebaseRunRow
+        {
+            public string? Commit { get; set; }
+            public string? Action { get; set; }
+            public string? Subject { get; set; }
+        }
+
+        private sealed class ConflictRunResult
+        {
+            public bool Ok { get; set; }
+            public string? Spec { get; set; }
+            public string? Path { get; set; }
+            public bool PlaceholderAtSelect { get; set; }
+            public int? PlaceholderFrame { get; set; }
+            public double? LoadMs { get; set; }
+            public int? Regions { get; set; }
+            public int? LoadMismatch { get; set; }
+
+            /// <summary>What Output is: <c>rows</c> (the Win2D rows of fallback C); none for a chooser. check-conflict
+            /// grades <c>outputScroll</c> of a run that writes it.</summary>
+            public string? Output { get; set; } = "rows";
+
+            /// <summary>The chooser's kind (binary, modify-delete, too-large, too-large-deleted); none for a text
+            /// conflict.</summary>
+            public string? Chooser { get; set; }
+
+            /// <summary>The WIP panel's Conflicted card's selected row once the editor opened.</summary>
+            public string? WipSelected { get; set; }
+            public ConflictOutputScroll? OutputScroll { get; set; }
+            public ConflictPaneTimes? LongRowMs { get; set; }
+            public ConflictPaneLengths? LongRowLength { get; set; }
+            public ConflictPaneCuts? LongRowCut { get; set; }
+            public List<ConflictStep> Steps { get; set; } = [];
+            public int Ticks { get; set; }
+            public double? MedianTickMs { get; set; }
+            public double? MaxTickMs { get; set; }
+            public int? Mismatch { get; set; }
+            public string? Error { get; set; }
+        }
+
+        private sealed class ConflictPaneTimes
+        {
+            public double? A { get; set; }
+            public double? B { get; set; }
+
+            /// <summary>Output's longest row, drawn as Output draws it (written as null without rows).</summary>
+            [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+            public double? Output { get; set; }
+        }
+
+        private sealed class ConflictPaneLengths
+        {
+            public int? A { get; set; }
+            public int? B { get; set; }
+            public int? Output { get; set; }
+        }
+
+        private sealed class ConflictPaneCuts
+        {
+            public bool? A { get; set; }
+            public bool? B { get; set; }
+            public bool? Output { get; set; }
+        }
+
+        private sealed class ConflictStep
+        {
+            public string? Step { get; set; }
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public double? TickMs { get; set; }
+
+            /// <summary>An <c>edit@</c> step's time (never a tick: not in <c>ticks</c> or <c>medianTickMs</c>) and its
+            /// region.</summary>
+            public double? EditMs { get; set; }
+            public int? Region { get; set; }
+            public string? Patch { get; set; }
+            public int? Lines { get; set; }
+            public double? SettleMs { get; set; }
+            public int? Mismatch { get; set; }
+
+            /// <summary>What shows after the step: cards, chooser:&lt;kind&gt;, placeholder, notice or closed.</summary>
+            public string? Shows { get; set; }
+
+            // A write step's record (ConflictWriteStepAsync).
+            public bool? Write { get; set; }
+            public bool? Done { get; set; }
+            public bool? Dirty { get; set; }
+            public bool? Prompted { get; set; }
+            public string? Answer { get; set; }
+            public string? Tool { get; set; }
+            public List<string>? StagesBefore { get; set; }
+            public List<string>? StagesAfter { get; set; }
+            public bool? Unmerged { get; set; }
+            public string? IndexBlob { get; set; }
+            public string? ExpectedBlob { get; set; }
+            public bool? IndexMatches { get; set; }
+            public bool? WorktreeMatches { get; set; }
+            public bool? FileExists { get; set; }
+            public bool? EditorStillOpen { get; set; }
+            public string? ShownFile { get; set; }
+        }
+
+        /// <summary>conflict-run.json's <c>outputScroll</c> (<see cref="OutputScrollAsync"/>).</summary>
+        private sealed class ConflictOutputScroll
+        {
+            public bool Found { get; set; }
+            public bool Settled { get; set; }
+            public double OffsetAfterLoad { get; set; }
+            public double ScrollableHeight { get; set; }
+            public double Pitch { get; set; }
+            public double? TopLine { get; set; }
+            public double PaneATopLine { get; set; }
+            public double ExpectedTopLine { get; set; }
+            public double JumpTopLine { get; set; }
+            public bool Aligned { get; set; }
+        }
+
+        private sealed class LongLineResult
+        {
+            public bool Ok { get; set; }
+            public string? Spec { get; set; }
+            public string? Path { get; set; }
+            public double? DiffRowMs { get; set; }
+            public int? DiffRowLength { get; set; }
+            public bool? DiffRowCut { get; set; }
+            public string? DiffMode { get; set; }
+            public bool? DiffWraps { get; set; }
+            public double? BlameRowMs { get; set; }
+            public int? BlameRowLength { get; set; }
+            public bool? BlameRowCut { get; set; }
+            public string? Error { get; set; }
+        }
+
         private sealed class OpRunResult
         {
             public bool Ok { get; set; }
@@ -5745,8 +7493,8 @@ namespace Histq.App
             public bool? TrustOffered { get; set; }
             public string? TrustHost { get; set; }
 
-            /// <summary>A pull step's outcome: a pull's Done or AutostashPending, a prune's "pruned" or "kept", an
-            /// apply-patch's Applied, Merged or Conflicts; none otherwise.</summary>
+            /// <summary>A pull step's outcome: a pull's or a rebase-i's Done or AutostashPending, a prune's "pruned" or
+            /// "kept", an apply-patch's Applied, Merged or Conflicts; none otherwise.</summary>
             public string? Outcome { get; set; }
 
             /// <summary>A worktree-add step's source as resolved: <c>branch:&lt;x&gt;</c>, <c>commit:&lt;id&gt;</c> or
@@ -5995,9 +7743,38 @@ namespace Histq.App
             /// none.</summary>
             public string? Operation { get; set; }
 
+            /// <summary>git's <c>status --porcelain</c> lists a change (the worktree has a WIP row's changes).</summary>
+            public bool Dirty { get; set; }
+
+            /// <summary>An op-run state's graph selection (<see cref="RecordSelectionAsync"/>): <c>wip</c>, a commit's full
+            /// id, <c>stash &lt;id&gt;</c>, <c>worktree</c>, <c>multiple</c> or <c>none</c>; null outside an op-run
+            /// state.</summary>
+            public string? Selected { get; set; }
+
+            /// <summary>An op-run state's graph shows the WIP row (the worktree has changes); null outside an op-run
+            /// state.</summary>
+            public bool? WipRow { get; set; }
+
+            /// <summary>An op-run state's graph had caught up with git (its data complete, with git's HEAD, the WIP row
+            /// shown exactly when <see cref="Dirty"/>, no vanished selection waiting) before the selection was read; false
+            /// when <see cref="SelectionLimit"/> passed first.</summary>
+            public bool? SelectionSettled { get; set; }
+
             /// <summary>The conflicted paths, top-level relative, in index order (also after a conflicting stash pop,
             /// with no operation).</summary>
             public List<string> Conflicted { get; set; } = [];
+
+            /// <summary>The unmerged index entries (<c>ls-files -u</c>), one per stage, in index order.</summary>
+            public List<OpStage> Unmerged { get; set; } = [];
+        }
+
+        /// <summary>One unmerged index entry: its mode, blob, stage (1 base, 2 ours, 3 theirs) and path.</summary>
+        private sealed class OpStage
+        {
+            public string? Mode { get; set; }
+            public string? Blob { get; set; }
+            public int Stage { get; set; }
+            public string? Path { get; set; }
         }
 
         private sealed class OpFile
@@ -11786,7 +13563,7 @@ namespace Histq.App
     /// <see cref="RepoTabSession.RedoAsync"/>): HEAD back at the reset commit, then at the applied one again.</item>
     /// <item><c>conflict</c>: Copy as Patch of the <c>conflict</c> branch's tip, Apply Patch from Clipboard's read
     /// (<see cref="RepoTabSession.ReadClipboardPatchAsync"/>), Apply as Commits: it stops, the am is in progress and the
-    /// banner shows "Applying patch 1/1 onto &lt;branch&gt;" with Skip (its text recorded).</item>
+    /// banner shows "Applying patch 1/1: &lt;subject&gt; onto &lt;branch&gt;" with Skip (its text recorded).</item>
     /// <item><c>abort</c>: the banner's Abort once confirmed (<see cref="RepoTabSession.AbortOperationAsync"/>): HEAD back,
     /// no operation in progress, the banner gone.</item>
     /// </list>
@@ -12331,7 +14108,9 @@ namespace Histq.App
                         && conflict.Toasts.Count == 1 && conflict.Toasts[0].Kind == nameof(ToastKind.Failure)
                         && conflict.Toasts[0].Title == "Apply patch stopped on conflicts");
                     Check(conflict, "am", conflict.Operation == nameof(RepoState.Operation.Am) && conflict.ConflictedFiles > 0);
-                    Check(conflict, "banner", pre?.Branch is { } branch && conflict.BannerText == $"Applying patch 1/1 onto {branch}"
+                    Check(conflict, "banner", pre?.Branch is { } branch && conflict.BannerText is { } bannerText
+                        && bannerText.StartsWith("Applying patch 1/1", StringComparison.Ordinal)
+                        && bannerText.EndsWith($" onto {branch}", StringComparison.Ordinal)
                         && conflict.BannerSkip == true);
                     Check(conflict, "headKept", conflict.HeadAfter == conflict.HeadBefore);
                     CheckClickFrame(conflict);
@@ -12786,6 +14565,9 @@ namespace Histq.App.Repo
         /// <summary>The graph (<see cref="QaRowClickProbe"/>).</summary>
         internal GraphView QaGraph => _graph;
 
+        /// <summary>A vanished selection still waits for its target's row (<see cref="ReplaceVanished"/>).</summary>
+        internal bool QaSelectionPending => _vanished is not null;
+
         /// <summary>The detail's info card (<see cref="QaRowClickProbe"/>).</summary>
         internal CommitSummaryView QaSummary => _detail.Summary;
 
@@ -12817,6 +14599,10 @@ namespace Histq.App.Repo
 
         /// <summary>A diff shows in the graph's place.</summary>
         internal bool QaDiffOpen => IsDiffOpen;
+
+        /// <summary>The conflict editor while it shows in the graph's place; null otherwise (<see cref="QaRepoProbes"/>'
+        /// conflict run).</summary>
+        internal ConflictEditorView? QaConflictEditor => IsConflictOpen ? _conflictEditor : null;
 
         /// <summary>The WIP row's panel (made at the first WIP selection; <see cref="QaRepoProbes"/>' stage file).</summary>
         internal WipPanel? QaWip => _wipDetail;
@@ -12862,6 +14648,10 @@ namespace Histq.App.Repo
         /// set up.</summary>
         internal (GitRunner? Runner, IReadOnlyDictionary<string, string>? Environment) QaGit => (_runner, _base);
 
+        /// <summary>Ends once data read after the refresh <paramref name="refresh"/> was handed out (or its pass's end),
+        /// as a write's own toasts wait for it (<see cref="ShownAfterAsync"/>; the rebase run's refresh timing).</summary>
+        internal Task QaShownAfterAsync(int refresh) => ShownAfterAsync(refresh);
+
         /// <summary>The operations an op-run pull step runs on (<see cref="QaRepoProbes"/>): the tab's own
         /// (<see cref="OperationsWithProfile"/>, with its undo journal) with the account tokens of the profile they were
         /// made with (<see cref="NetworkOperationsAsync"/>), as a network write gets them; every such step fetches. Off
@@ -12888,6 +14678,9 @@ namespace Histq.App.Detail
     /// <summary>What the stage file probe reads and drives of the WIP panel (<see cref="QaRepoProbes"/>).</summary>
     public sealed partial class WipPanel
     {
+        /// <summary>The Conflicted card's selected row's path (the open conflicted file's); null for none.</summary>
+        internal string? QaConflictedSelectedPath => _conflicted.List.QaSelectedPath;
+
         /// <summary>The Unstaged card as drawn lists <paramref name="path"/>.</summary>
         internal bool QaUnstagedLists(string path) =>
             _unstagedFiles.Any(file => string.Equals(file.Path, path, StringComparison.Ordinal));
@@ -13117,6 +14910,9 @@ namespace Histq.App.Detail
 
         /// <summary>The list shows <paramref name="row"/> selected.</summary>
         internal bool QaShowsSelected(FileListRow row) => ReferenceEquals(_list.SelectedItem, row);
+
+        /// <summary>The selected row's path as the list shows it; null for none.</summary>
+        internal string? QaSelectedPath => (_list.SelectedItem as FileListRow)?.Path;
     }
 }
 
@@ -13182,6 +14978,79 @@ namespace Histq.App.Diff
         /// <summary>The text of <paramref name="row"/>'s line (a Split pair's new side), raw; null for none.</summary>
         internal string? QaRowText(int row) =>
             row >= 0 && row < _rows.Count ? (_rows[row].Single ?? _rows[row].New)?.Text : null;
+
+        /// <summary>
+        /// The long-line run's diff draw (<see cref="QaRepoProbes"/>): the time (ms) of one draw of the row holding the
+        /// longest line (raw text) as <see cref="OnDraw"/> draws it in the mode shown (a Split pair's two halves and
+        /// its separator), wrapped as shown, at the top-left (no sideways scroll) and its laid-out height, into an
+        /// offscreen target at the canvas's DPI: a new renderer (made before the clock starts, so no layout is cached)
+        /// draws it, and the clock stops once the drawing session is closed (Win2D sends the work then). With that
+        /// line's length (UTF-16 units), whether it is drawn cut with the LongLine mark, the mode and the wrap. Null
+        /// without a line row. UI thread.
+        /// </summary>
+        internal (double Ms, int Length, bool Cut, string Mode, bool Wraps)? QaTimeLongestRowDraw()
+        {
+            if (_section is not { } section)
+                return null;
+            int best = -1;
+            DiffRow? longest = null;
+            for (int r = 0; r < _rows.Count; r++)
+            {
+                DiffTableRow row = _rows[r];
+                foreach (DiffRow? line in (ReadOnlySpan<DiffRow?>)[row.Single, row.Old, row.New])
+                {
+                    if (line is { IsLine: true } && (longest is null || line.Text.Length > longest.Text.Length))
+                    {
+                        longest = line;
+                        best = r;
+                    }
+                }
+            }
+
+            if (longest is null)
+                return null;
+            DiffTableRow chosen = _rows[best];
+            float width = (float)Math.Max(ViewportWidth, 800);
+            float dpi = (float)(96 * (XamlRoot?.RasterizationScale ?? 1));
+            using var renderer = new DiffLineRenderer(_fontSize);
+            DiffMetrics m = renderer.Metrics;
+            float height = (float)Math.Max(_layout.HeightOf(best), m.LineHeight);
+            float numberWidth = (float)m.NumberWidth(section.LargestLine);
+            float signWidth = (float)m.SignWidth;
+            float half = MathF.Floor(width / 2);
+            float wrapWidth = _layoutColumns > 0 ? (float)m.WrapWidth(_layoutColumns) : 0;
+            var unified = new DiffCell(
+                0, width, 0, numberWidth, 2 * numberWidth, 2 * numberWidth + signWidth, wrapWidth, false);
+            var left = new DiffCell(0, half, 0, float.NaN, numberWidth, numberWidth + signWidth, wrapWidth, true);
+            var right = new DiffCell(
+                half, width, half, float.NaN, half + numberWidth, half + numberWidth + signWidth, wrapWidth, true);
+            using var target = new Microsoft.Graphics.Canvas.CanvasRenderTarget(
+                Microsoft.Graphics.Canvas.CanvasDevice.GetSharedDevice(), width, height, dpi);
+            long started = Stopwatch.GetTimestamp();
+            using (Microsoft.Graphics.Canvas.CanvasDrawingSession ds = target.CreateDrawingSession())
+            {
+                ds.Clear(Microsoft.UI.Colors.Transparent);
+                if (chosen.Single is { } single)
+                {
+                    renderer.DrawLine(
+                        ds, DiffLineRenderer.Key(best, 0), single, single.OldNumber, single.NewNumber, unified, 0, height,
+                        default);
+                }
+                else
+                {
+                    if (chosen.Old is { } old)
+                        renderer.DrawLine(ds, DiffLineRenderer.Key(best, 1), old, old.OldNumber, null, left, 0, height, default);
+                    if (chosen.New is { } added)
+                        renderer.DrawLine(
+                            ds, DiffLineRenderer.Key(best, 2), added, added.NewNumber, null, right, 0, height, default);
+                    if (_mode == DiffMode.Split)
+                        renderer.DrawSeparator(ds, half, 0, height);
+                }
+            }
+
+            double ms = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            return (ms, longest.Text.Length, longest.Paint.IsCut, _mode.ToString(), _wraps);
+        }
     }
 }
 
@@ -13203,6 +15072,229 @@ namespace Histq.App.History
         internal bool QaDrawsRows => _list.Visibility == Visibility.Visible && _entries is { Count: > 0 }
             && _list.ContainerFromIndex(0)
                 is Microsoft.UI.Xaml.Controls.ListViewItem { ActualHeight: > 0, Content: ReflogRowView };
+    }
+
+    /// <summary>The blame's table (<see cref="QaRepoProbes"/>' long-line run).</summary>
+    internal sealed partial class BlameView
+    {
+        internal BlameCanvas QaCanvas => _canvas;
+    }
+
+    /// <summary>What the long-line run reads and times of a blame's table (<see cref="QaRepoProbes"/>).</summary>
+    internal sealed partial class BlameCanvas
+    {
+        /// <summary>Every row of the map is made and the first text rows were drawn.</summary>
+        internal bool QaRowsDrawn => _firstRowsDrawn && _rows is { Count: > 0 } rows && rows.Built >= rows.Count;
+
+        /// <summary>
+        /// The time (ms) of one draw of the row of the longest line (of the rows made) as <see cref="DrawRows"/> draws
+        /// it: its gutter's texts when its commit's are known (as a run's first line) and its number and text, wrapped
+        /// as shown, at the top-left (no sideways scroll) and its laid-out height, into an offscreen target at the
+        /// canvas's DPI; a new renderer (made before the clock starts, so no layout is cached) draws the text, and the
+        /// clock stops once the drawing session is closed. With that line's length (UTF-16 units) and whether it is
+        /// drawn cut with the LongLine mark. Null without a row. UI thread.
+        /// </summary>
+        internal (double Ms, int Length, bool Cut)? QaTimeLongestRowDraw()
+        {
+            if (_map is not { } map || _rows is not { } rows)
+                return null;
+            int count = Math.Min(Math.Min(rows.Built, rows.Count), map.Text.Count);
+            int best = -1;
+            for (int r = 0; r < count; r++)
+            {
+                if (best < 0 || map.Text[r].Length > map.Text[best].Length)
+                    best = r;
+            }
+
+            if (best < 0)
+                return null;
+            float width = (float)Math.Max(ViewportWidth, 800);
+            float dpi = (float)(96 * (XamlRoot?.RasterizationScale ?? 1));
+            using var renderer = new DiffLineRenderer(_fontSize);
+            DiffMetrics m = renderer.Metrics;
+            float lineHeight = (float)m.LineHeight;
+            float height = (float)Math.Max(_layout.HeightOf(best), lineHeight);
+            float gutter = GutterWidth;
+            float numberWidth = (float)m.NumberWidth(map.Text.Count);
+            float wrapWidth = _layoutColumns > 0 ? (float)m.WrapWidth(_layoutColumns) : 0;
+            var cell = new DiffCell(
+                0, width, gutter, float.NaN, gutter + numberWidth, gutter + numberWidth + Gap, wrapWidth, false);
+            int owner = best < map.Owners.Count ? map.Owners[best] : -1;
+            using var target = new Microsoft.Graphics.Canvas.CanvasRenderTarget(
+                Microsoft.Graphics.Canvas.CanvasDevice.GetSharedDevice(), width, height, dpi);
+            long started = Stopwatch.GetTimestamp();
+            using (Microsoft.Graphics.Canvas.CanvasDrawingSession ds = target.CreateDrawingSession())
+            {
+                ds.Clear(Microsoft.UI.Colors.Transparent);
+                if (owner >= 0 && owner < _commits.Count)
+                    DrawGutter(ds, _commits[owner], 0, 0, lineHeight, DiffPalette.Current);
+                renderer.DrawText(
+                    ds, DiffLineRenderer.Key(best, 0), rows.Paints[best], rows.Tokens[best], rows.Numbers[best], cell, 0,
+                    height);
+            }
+
+            double ms = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            return (ms, map.Text[best].Length, rows.Paints[best].IsCut);
+        }
+    }
+}
+
+namespace Histq.App.Conflict
+{
+    using Microsoft.Graphics.Canvas;
+
+    /// <summary>What the conflict run reads and drives of the conflict editor (<see cref="QaRepoProbes"/>).</summary>
+    internal sealed partial class ConflictEditorView
+    {
+        /// <summary>The cards (A | B over Output) or a chooser card show a load, not the placeholder.</summary>
+        internal bool QaShowsContent =>
+            (_content.Visibility == Visibility.Visible || _chooser.Visibility == Visibility.Visible)
+            && _document is not null && !IsLoading;
+
+        /// <summary>What shows: placeholder, cards, chooser, notice or none.</summary>
+        internal string QaShows =>
+            IsLoading ? "placeholder"
+            : _content.Visibility == Visibility.Visible ? "cards"
+            : _chooser.Visibility == Visibility.Visible ? "chooser"
+            : _notice.Visibility == Visibility.Visible ? "notice"
+            : "none";
+
+        /// <summary>Output's open edit box applied, as the header's Save applies it first.</summary>
+        internal void QaFlushEdits() => _output.FlushEdits();
+
+        /// <summary>The close button's click (the layout's close: asks first when there are unsaved choices).</summary>
+        internal void QaClose() => CloseRequested?.Invoke();
+
+        /// <summary>
+        /// A tick through the editor's own path (<see cref="OnTickRequested"/>, <see cref="OnTickAllClicked"/>):
+        /// Output's open edit box applied, <paramref name="tick"/> (the session's tick of its merge, in place), Output's
+        /// rows updated (<see cref="ShowMerge"/>'s first half), all inside <see cref="ConflictOutputView.QaTimeTick"/>'s
+        /// clock; then the panes and the tick-all boxes shown, outside it. <c>Changed</c>: the session took the tick.
+        /// Null when the editor no longer shows the session's load. UI thread.
+        /// </summary>
+        internal (double Ms, string Path, int Lines, bool Changed)? QaTick(Func<bool> tick)
+        {
+            ArgumentNullException.ThrowIfNull(tick);
+            if (!IsCurrent(out ConflictDocument? document))
+                return null;
+            bool changed = false;
+            (double ms, string path, int lines) = _output.QaTimeTick(() =>
+            {
+                _output.FlushEdits();
+                changed = tick();
+                return document.Merge!;
+            });
+            if (changed)
+                ShowPanes(document);
+            else if (document.Merge is { } merge)
+                ShowTickAll(merge);
+            return (ms, path, lines, changed);
+        }
+
+        /// <summary>A region edit through Output's own Apply path (<see cref="ConflictOutputView.QaTimeEdit"/>): the
+        /// session takes the edited merge and the panes show it (<see cref="OnOutputMergeChanged"/>) inside the clock.
+        /// Null when the editor no longer shows the session's load. UI thread.</summary>
+        internal (double Ms, string Path, int Lines, string? Error)? QaEdit(int region, string boxText) =>
+            IsCurrent(out _) ? _output.QaTimeEdit(region, boxText) : null;
+    }
+
+    /// <summary>What the conflict run reads and times in Output (<see cref="QaRepoProbes"/>).</summary>
+    internal sealed partial class ConflictOutputView
+    {
+        /// <summary>A tick timed for the probe (<c>tickMs</c>): <paramref name="tick"/> makes the new merge (the
+        /// model's tick), then <see cref="Show"/> rebuilds the rows it changed and invalidates the canvas; the clock
+        /// stops when it returns (the draw of the next frame is not in it). <c>Path</c>: <c>regions</c> (bounded by
+        /// the changed regions), <c>lines</c> (every line compared), <c>none</c> (nothing changed); <c>Lines</c>: the
+        /// Output lines whose rows were put in (after the trim). UI thread.</summary>
+        internal (double Ms, string Path, int Lines) QaTimeTick(Func<ThreeWayMerge> tick)
+        {
+            ArgumentNullException.ThrowIfNull(tick);
+            _qaPath = "none";
+            _qaLines = 0;
+            long started = Stopwatch.GetTimestamp();
+            Show(tick());
+            return (Stopwatch.GetElapsedTime(started).TotalMilliseconds, _qaPath, _qaLines);
+        }
+
+        /// <summary>
+        /// A region edit timed for the probe (<c>editMs</c>, never a tick): an open box closed unapplied, then
+        /// <paramref name="boxText"/> applied to region <paramref name="region"/> as its box's Apply applies it
+        /// (<see cref="ApplyBoxText"/>: the text mapped, <see cref="ThreeWayMerge.SetManualText"/> on a copy, the rows
+        /// rebuilt, <see cref="MergeChanged"/> raised and handled); the clock stops when it returns. <c>Error</c>: why
+        /// nothing was applied (not editable, no such region, too large for a box, the text it already has); null when
+        /// applied. UI thread.
+        /// </summary>
+        internal (double Ms, string Path, int Lines, string? Error) QaTimeEdit(int region, string boxText)
+        {
+            ArgumentNullException.ThrowIfNull(boxText);
+            _qaPath = "none";
+            _qaLines = 0;
+            CloseEdit(apply: false);
+            string? error = !_editable
+                ? "Output is not editable (the file is not UTF-8)"
+                : _shown is not { } shown || region < 0 || region >= shown.Regions.Count
+                    ? $"no region {region}: Output has {_shown?.Regions.Count ?? 0}"
+                    : !RegionEdit.CanOpen(shown, region)
+                        ? $"region {region} is too large for an edit box"
+                        : null;
+            if (error is not null)
+                return (double.NaN, _qaPath, _qaLines, error);
+            long started = Stopwatch.GetTimestamp();
+            bool applied = ApplyBoxText(RegionEdit.Open(_shown!, region), boxText);
+            double ms = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            return (ms, _qaPath, _qaLines, applied ? null : $"the edit changed nothing (region {region} already has that text)");
+        }
+
+        /// <summary>Whether Output's rows differ from <paramref name="merge"/>'s Output (the probe's
+        /// <c>mismatch</c>): 0 when each row's own line, terminator included, is the merge's line, in order; else
+        /// 1.</summary>
+        internal int QaMismatch(ThreeWayMerge merge)
+        {
+            ArgumentNullException.ThrowIfNull(merge);
+            return _rows is { } rows && rows.Matches(merge.OutputLines) ? 0 : 1;
+        }
+
+        /// <summary>Output's scroll for the probe's <c>outputScroll</c>: whether it shows rows (and draws), its offset,
+        /// its scroll range, the row pitch and settled (always: a move applies in its call).</summary>
+        internal (bool Found, double Offset, double ScrollableHeight, double Pitch, bool Settled) QaScroll() =>
+            (_rows is not null && _attached, _offset, MaxOffset, LineHeight, true);
+
+        /// <summary>The longest row's line length (UTF-16 units, its line break left out) and whether it draws cut;
+        /// null without rows.</summary>
+        internal (int Length, bool Cut)? QaLongestRow()
+        {
+            if (_rows is not { } rows || rows.LongestRow() is not (>= 0 and var row))
+                return null;
+            ConflictOutputRow line = rows[row];
+            return (line.Source.Length - RegionEdit.TerminatorLength(line.Source), line.Paint.IsCut);
+        }
+
+        /// <summary>
+        /// QA probe: the time (ms) of one draw of the longest row (<see cref="ConflictOutputRows.LongestRow"/>) as
+        /// Output draws it at the top-left, into an offscreen target at the canvas's DPI: a new renderer (made before
+        /// the clock starts, so no layout is cached) draws its band, number and text, and the clock stops once the
+        /// drawing session is closed (Win2D sends the work then). -1 without rows. UI thread.
+        /// </summary>
+        internal double QaTimeRowDraw()
+        {
+            if (_rows is not { } rows || _shown is not { } merge || rows.LongestRow() is not (>= 0 and var row))
+                return -1;
+            float width = (float)Math.Max(ViewportWidth, 800);
+            float dpi = (float)(96 * (XamlRoot?.RasterizationScale ?? 1));
+            int region = merge.RegionContaining(row, ThreeWayMerge.Pane.Output) ?? 0;
+            int fromA = FromA(merge, merge.Regions[region]);
+            using var renderer = new DiffLineRenderer(_fontSize);
+            using var target = new CanvasRenderTarget(
+                CanvasDevice.GetSharedDevice(), width, (float)renderer.Metrics.LineHeight, dpi);
+            long started = Stopwatch.GetTimestamp();
+            using (CanvasDrawingSession ds = target.CreateDrawingSession())
+            {
+                ds.Clear(Microsoft.UI.Colors.Transparent);
+                DrawRow(ds, renderer, rows, merge, row, region, fromA, 0, width, 0);
+            }
+
+            return Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        }
     }
 }
 

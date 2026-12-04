@@ -16,6 +16,18 @@ using Histq.Core;
 namespace Histq.App.Repo;
 
 /// <summary>
+/// One side of a submodule's pointer change in a diff (SubmodulePointer, App/Detail/SubmodulePanel.swift 302-318 at
+/// d4011a0): its <paramref name="Side"/> (<see cref="DiffSide.Commit"/> for a commit's, a stash's or a compare's,
+/// <see cref="DiffSide.Unstaged"/> the index to the checkout, <see cref="DiffSide.Staged"/> HEAD to the index), the commit
+/// it moved <paramref name="From"/> (null: added on this side) and <paramref name="To"/> (null: removed), whether the
+/// submodule is checked out (its commits can be read and it opens in a tab), the commits between read in the checkout
+/// (<paramref name="Change"/>; null without one, for a removed one or no move) and the checkout's
+/// <paramref name="Uncommitted"/> files (the unstaged side only). Raw: sanitize to show.
+/// </summary>
+internal sealed record SubmodulePointer(
+    DiffSide Side, string? From, string? To, bool IsCheckedOut, SubmoduleChange? Change, int Uncommitted);
+
+/// <summary>
 /// A submodule's detail (SubmoduleDetail at 888c259), read off the UI thread: the submodule as listed, and in its checkout
 /// the recorded and checked-out commits and the commits between them. All raw: sanitize to show.
 /// </summary>
@@ -214,6 +226,133 @@ internal sealed partial class RepoTabSession
                 found.FirstOrDefault(commit => string.Equals(commit.Sha, head, StringComparison.Ordinal)), change);
         }, CancellationToken.None);
     }
+
+    /// <summary>
+    /// The pointer change of the submodule a diff target names (readSubmodulePointers, App/Repo/RepoSession.swift
+    /// 4558-4614 at d4011a0), off the UI thread: a commit's or a stash's against its first parent (<c>diff-tree --raw</c>);
+    /// a compare's between its two commits, or from its base to the working tree (the base's gitlink, <c>ls-tree</c>, to
+    /// the checkout's HEAD); a WIP target's unstaged side (the index's gitlink to the checkout's HEAD, with the checkout's
+    /// uncommitted files; one on the recorded commit has no pointer change: <c>From</c> equals <c>To</c>) or staged side
+    /// (HEAD's gitlink to the index's, <c>diff-index --cached --raw</c>). In the submodule's checkout the commits between
+    /// (<see cref="SubmoduleReader.ChangeAsync"/>, only for a real folder: <see cref="SubmoduleFolder"/> and the reader's
+    /// own link checks). Null when git records no gitlink change there. Windows deviation: the Mac reads both WIP sides
+    /// for one card each; a Windows WIP target is one side. Throws what the reader throws, and
+    /// <see cref="OperationCanceledException"/>. The submodule list is read afresh each time (as the Mac's WIP case
+    /// does, RepoSession.swift 4580 at d4011a0), never the one handed out, which may lag a moved checkout. Any thread to
+    /// call; the read runs off the UI thread.
+    /// </summary>
+    internal Task<SubmodulePointer?> ReadSubmodulePointerAsync(FileTarget target, CancellationToken ct)
+    {
+        return Task.Run(async () =>
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _cancel.Token);
+            CancellationToken token = linked.Token;
+            GitRunner runner = _runner ?? throw new InvalidOperationException("git is not resolved yet");
+            IReadOnlyDictionary<string, string> @base = _base ?? throw new InvalidOperationException("git is not resolved yet");
+            string root = WorktreeRoot;
+            Dictionary<string, string> env = await ReadEnvironmentAsync(root, token).ConfigureAwait(false);
+            string path = target.File.Path;
+            IReadOnlyList<Submodule> list = await ListSubmodulesAsync(token).ConfigureAwait(false);
+            Submodule? submodule = list.FirstOrDefault(each => string.Equals(each.Path, path, StringComparison.Ordinal));
+            string? head = submodule?.State is SubmoduleState.CheckedOut checkedOut ? checkedOut.Head : null;
+
+            // ls-tree takes no "--": after its tree every word is a path, so "--" would list a file named so too.
+            async Task<string> RawAsync(IReadOnlyList<string> args, IReadOnlyCollection<int>? allowed = null,
+                bool separator = true)
+            {
+                string[] full = separator ? ["--literal-pathspecs", .. args, "--", path] : ["--literal-pathspecs", .. args, path];
+                return (await runner.RunAsync(full, root, env, allowedExitCodes: allowed ?? [0], ct: token)
+                    .ConfigureAwait(false)).Text;
+            }
+
+            (DiffSide Side, string? From, string? To, int Uncommitted)? side = null;
+            if (target.Wip is DiffSide.Unstaged)
+            {
+                if (submodule is not null && head is not null)
+                    side = (DiffSide.Unstaged, submodule.RecordedCommit, head, submodule.ChangeCount);
+            }
+            else if (target.Wip is DiffSide.Staged)
+            {
+                // An unborn HEAD (exit 128) has nothing staged against it to read.
+                string raw = await RawAsync(
+                    ["diff-index", "--cached", "-z", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=dirty",
+                     "--end-of-options", "HEAD"], [0, 128]).ConfigureAwait(false);
+                if (Gitlinks(raw) is { } link)
+                    side = (DiffSide.Staged, link.From, link.To, 0);
+            }
+            else if (target.Wip is null && target.Compare is { } compare)
+            {
+                if (compare.Head is { } compared)
+                {
+                    string raw = await RawAsync(
+                        ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", "--end-of-options", compare.Base,
+                         compared]).ConfigureAwait(false);
+                    if (Gitlinks(raw) is { } link)
+                        side = (DiffSide.Commit, link.From, link.To, 0);
+                }
+                else
+                {
+                    // Against the working tree: the base's gitlink to the checkout's HEAD (else the index's gitlink).
+                    string tree = await RawAsync(["ls-tree", "-z", "--end-of-options", compare.Base], separator: false)
+                        .ConfigureAwait(false);
+                    string? from = TreeGitlink(tree);
+                    string? to = head ?? submodule?.RecordedCommit;
+                    if (from is not null || to is not null)
+                        side = (DiffSide.Commit, from, to, 0);
+                }
+            }
+            else if (target.Wip is null)
+            {
+                string raw = await RawAsync(
+                    ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", "--root", "--diff-merges=first-parent",
+                     "--no-commit-id", "--end-of-options", target.Commit]).ConfigureAwait(false);
+                if (Gitlinks(raw) is { } link)
+                    side = (DiffSide.Commit, link.From, link.To, 0);
+            }
+
+            if (side is not { } found)
+                return null;
+            string? folder = head is not null ? SubmoduleFolder(path) : null;
+            SubmoduleChange? change = folder is not null && found.To is { } movedTo
+                && !string.Equals(found.From, movedTo, StringComparison.Ordinal)
+                ? await SubmoduleReader.ChangeAsync(runner, folder, @base, found.From, movedTo, token).ConfigureAwait(false)
+                : null;
+            return new SubmodulePointer(found.Side, found.From, found.To, folder is not null, change, found.Uncommitted);
+        }, CancellationToken.None);
+    }
+
+    /// <summary>The commits the first <c>--raw -z</c> record's gitlink points to before and after (null on a side with no
+    /// gitlink: added, removed, or a type change); null when that record is no gitlink (RawDiffRecord.gitlinks at
+    /// d4011a0). An all-zero id (the missing side) reads as none.</summary>
+    internal static (string? From, string? To)? Gitlinks(string raw)
+    {
+        int end = raw.IndexOf('\0', StringComparison.Ordinal);
+        string first = end < 0 ? raw : raw[..end];
+        string[] fields = first.Split(' ');
+        if (fields.Length < 5 || !fields[0].StartsWith(':'))
+            return null;
+        bool oldLink = fields[0] == ":" + GitlinkMode;
+        bool newLink = fields[1] == GitlinkMode;
+        if (!oldLink && !newLink)
+            return null;
+        return (oldLink ? ObjectId(fields[2]) : null, newLink ? ObjectId(fields[3]) : null);
+    }
+
+    /// <summary>The commit of the first <c>ls-tree -z</c> record when it is a gitlink; null otherwise.</summary>
+    private static string? TreeGitlink(string tree)
+    {
+        int end = tree.IndexOf('\0', StringComparison.Ordinal);
+        string first = end < 0 ? tree : tree[..end];
+        int tab = first.IndexOf('\t', StringComparison.Ordinal);
+        string[] fields = (tab < 0 ? first : first[..tab]).Split(' ');
+        return fields.Length == 3 && fields[0] == GitlinkMode && fields[1] == "commit" ? ObjectId(fields[2]) : null;
+    }
+
+    private const string GitlinkMode = "160000";
+
+    /// <summary><paramref name="id"/> when it is a full object id that is not all zeros; null otherwise.</summary>
+    private static string? ObjectId(string id) =>
+        GitOperations.IsObjectID(id) && id.Any(c => c != '0') ? id : null;
 
     /// <summary>A failed submodule read's or write's words for display: git's own (its URL userinfo removed), else
     /// Histq's; raw for the rest (sanitize to show).</summary>

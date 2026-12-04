@@ -17,7 +17,8 @@
 // The M6 push gate: G1 (PublicPushKeepsTokenFromHook) a PushAsync the gate gives no token keeps it from the repo's
 // pre-push hook, and a stale lease is refused; G2 (WindowsGitTempProbeTests.WrapperHandlesSpacesAndHooksPath) probe (c)
 // with spaces in the temp folder and the repo's path, and the hook in a repo-set core.hooksPath folder. The M6 clone:
-// CloneLocalPathWithSpaces, a clone of a local bare repo into a folder whose path holds a space.
+// CloneLocalPathWithSpaces, a clone of a local bare repo into a folder whose path holds a space. The M7 interactive
+// rebase gate: InteractiveRebaseThroughSequenceEditor, the sequence editor and exec lines through Git for Windows' sh.
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
@@ -675,6 +676,29 @@ public sealed class WindowsGitProbeTests
 
         Assert.Equal(head, await copy.GitAsync(["rev-parse", "HEAD"], destination, ct: Token));
         Assert.Empty(Directory.EnumerateFileSystemEntries(empty));
+    }
+
+    // M7 gate: InteractiveRebaseAsync through Git for Windows' sh, with the rebase folders in a %TEMP% folder whose name
+    // holds a space and an apostrophe: the sequence editor (`cp '<todo>'`), the exec lines (`'C:/.../git.exe' commit
+    // --amend --only -F '<message>'`) and `-c core.editor=true` (no editor runs, GIT_EDITOR unset) give reorder + squash +
+    // reword as written, and an `edit` stop leaves done + todo rows equal to the written todo until continue
+    // (RebaseTodoTests.AssertSequenceEditorScenarioAsync, which RebaseTodoTests.SequenceEditorScenario also runs off
+    // Windows).
+    [Fact]
+    public async Task InteractiveRebaseThroughSequenceEditor()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var fx = await RebaseTodoTests.Repo.CreateAsync();
+        var root = Fixtures.MakeTempDirectory("Histq it's probe");
+        try
+        {
+            Output($"git: {Fixtures.ShellPath(fx.Copy.Runner.Executable)}, rebase folders: {Fixtures.ShellPath(root)}");
+            await RebaseTodoTests.AssertSequenceEditorScenarioAsync(fx, root);
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(root);
+        }
     }
 
     /// <summary>The last command-scope value of <paramref name="key"/> in <paramref name="env"/> (the one git uses).</summary>

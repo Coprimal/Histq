@@ -32,8 +32,7 @@ internal sealed record UndoStatus
 
     public string? Redo { get; init; }
 
-    /// <summary>What Undo and Redo would step while an operation is stopped: its resolved files (refused until the
-    /// conflict editor, M7).</summary>
+    /// <summary>What Undo and Redo would step while an operation is stopped: its resolved files.</summary>
     public string? ResolveUndo { get; init; }
 
     public string? ResolveRedo { get; init; }
@@ -187,8 +186,8 @@ internal sealed partial class RepoTabSession
     /// <summary>
     /// Whether Undo (<paramref name="redo"/> false) or Redo can run now, and its tooltip (historyAvailability at
     /// 52c12c9): off while a write of this tab runs, while a dialog is up in <paramref name="root"/>'s window (null: no
-    /// window, a QA probe), while an operation is in progress (its resolved files are stepped only by the conflict
-    /// editor, M7) or when the journal cannot be read. UI thread.
+    /// window, a QA probe), while an operation is in progress unless the next step is a file resolved during it, or when
+    /// the journal cannot be read. UI thread.
     /// </summary>
     internal HistoryAvailability Availability(bool redo, XamlRoot? root)
     {
@@ -201,11 +200,10 @@ internal sealed partial class RepoTabSession
         UndoStatus status = _undoStatus;
         if (status.OperationInProgress)
         {
-            // The Mac steps a resolved file here; Windows refuses it until the conflict editor (UndoJournal.StepAsync).
-            UndoErrorKind refusal = (redo ? status.ResolveRedo : status.ResolveUndo) is null
-                ? UndoErrorKind.OperationInProgress
-                : UndoErrorKind.ResolveNotSupported;
-            return new(false, new UndoError(refusal).Message);
+            // Only a file resolved during this operation can be taken back (UndoJournal.StepAsync checks it is the same).
+            return NextTitle(redo) is { } resolve
+                ? new(true, verb + " " + DisplayText.Sanitize(resolve))
+                : new(false, new UndoError(UndoErrorKind.OperationInProgress).Message);
         }
 
         if (status.Unavailable is { } kind)
@@ -226,9 +224,15 @@ internal sealed partial class RepoTabSession
     /// <summary>Replays the last undone entry; as <see cref="UndoAsync"/>.</summary>
     internal Task<bool> RedoAsync(XamlRoot? root) => StepAsync(redo: true, root);
 
+    /// <summary>The title of what Undo (<paramref name="redo"/> false) or Redo steps next: while an operation is in
+    /// progress, a file resolved during it, else the main history's entry. UI thread.</summary>
+    private string? NextTitle(bool redo) => _undoStatus.OperationInProgress
+        ? redo ? _undoStatus.ResolveRedo : _undoStatus.ResolveUndo
+        : redo ? _undoStatus.Redo : _undoStatus.Undo;
+
     private async Task<bool> StepAsync(bool redo, XamlRoot? root)
     {
-        if (_disposed || !Availability(redo, root).IsEnabled || (redo ? _undoStatus.Redo : _undoStatus.Undo) is not { } title)
+        if (_disposed || !Availability(redo, root).IsEnabled || NextTitle(redo) is not { } title)
             return false;
         var operation = new RepoOperation((redo ? "Redo " : "Undo ") + title)
         {
@@ -1131,7 +1135,21 @@ internal sealed partial class RepoTabSession
     // ApplyPatchModal.swift 121-149 and GraphMenus.swift 1146 at 888c259). The Apply Patch dialog
     // (Shell/Dialogs/ApplyPatchDialog.cs) asks them; a series that stops on conflicts is its failure toast ("… stopped on
     // conflicts", the Mac's OperationToast.failure) and the operation banner takes over once its refresh is handed out.
-    // Windows: the conflicted file is not selected after a conflicting apply (the conflict editor comes with M7).
+    // An apply to the working tree that leaves conflicts opens the first conflicted file in the conflict editor
+    // (RepoSession.swift 6630 at d4011a0), unless the user selected something meanwhile.
+
+    /// <summary>A graph row, a compare, a tool or a file was selected (counted for "a selection made meanwhile wins"):
+    /// the layout tells each one. UI thread.</summary>
+    private int _selectionTurns;
+
+    /// <summary>An apply to the working tree left conflicts and nothing was selected since it started: the WIP row
+    /// should be selected and the first conflicted file opened (raw path; <see cref="SelectConflict"/>). Raised once the
+    /// refresh that read the apply's result was handed out. UI thread.</summary>
+    internal event Action<string>? PatchConflictsLeft;
+
+    /// <summary>A user selection happened (the graph's row, a compare, a tool, a file): a pending open of the first
+    /// conflict after a patch apply gives way to it. UI thread.</summary>
+    internal void NoteSelection() => _selectionTurns++;
 
     /// <summary>The title of an apply to the working tree (the Mac's run title).</summary>
     internal const string ApplyPatchTitle = "Apply Patch";
@@ -1164,6 +1182,8 @@ internal sealed partial class RepoTabSession
     /// </summary>
     internal async Task<bool> ApplyPatchToWorkingTreeAsync(byte[] patch)
     {
+        int turn = _selectionTurns;
+        FileTarget? open = OpenFile;
         OperationResult<GitOperations.PatchApplyOutcome> result = await RunAsync(
             new RepoOperation(ApplyPatchTitle),
             (ops, ct) => ops.ApplyPatchToWorkingTreeAsync(patch, ct),
@@ -1175,7 +1195,31 @@ internal sealed partial class RepoTabSession
                 : "Applied to the working tree (unstaged). Discard the changes to take it back.");
         }
 
+        if (result.Done && !_disposed && result.Value == GitOperations.PatchApplyOutcome.Conflicts)
+            _ = OpenFirstConflictAsync(result.Refresh, turn, open);
         return result.Done;
+    }
+
+    /// <summary>After an apply that left conflicts: once the refresh that read its result is handed out, the first
+    /// conflicted path of that status (<see cref="PatchConflictsLeft"/>) when no selection was made since
+    /// <paramref name="turn"/> and the open file is still <paramref name="open"/>. Never throws. UI thread.</summary>
+    private async Task OpenFirstConflictAsync(int refresh, int turn, FileTarget? open)
+    {
+        try
+        {
+            await ShownAfterAsync(refresh);
+            if (_disposed || _selectionTurns != turn || !Equals(OpenFile, open)
+                || ShownStatus?.Conflicted is not [var first, ..])
+            {
+                return;
+            }
+
+            PatchConflictsLeft?.Invoke(first.Path);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("RepoTabSession apply patch (first conflict not opened)", error);
+        }
     }
 
     /// <summary>
@@ -1438,14 +1482,16 @@ internal sealed partial class RepoTabSession
         }
     }
 
-    /// <summary>Takes <paramref name="read"/> as <see cref="OperationState"/> when its operation or its conflicted
-    /// paths differ (the snapshot's record equality compares the list by reference); true when it changed. UI
+    /// <summary>Takes <paramref name="read"/> as <see cref="OperationState"/> when its operation, its conflicted paths
+    /// or its labels differ (the snapshot's record equality compares the list by reference); true when it changed. A
+    /// read without a rebase in progress removes the tab's rebase folder (RepoSession.swift 2504 at d4011a0). UI
     /// thread.</summary>
     private bool SetOperationState(RepoState.Snapshot read)
     {
         if (SameOperation(read, OperationState))
             return false;
         OperationState = read;
+        RemoveRebaseFilesIfDone();
         return true;
     }
 

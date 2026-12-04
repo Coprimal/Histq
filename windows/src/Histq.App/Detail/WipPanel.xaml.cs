@@ -29,8 +29,8 @@ namespace Histq.App.Detail;
 /// <c>info/exclude</c>. An unstaged or staged file's or folder's menu has "Stash Changes in &lt;name&gt;" (a stash of
 /// that path only). An unstaged or staged file's menu has Copy as Patch and Save as Patch… of its change (ported from
 /// WIPPanel.swift patch at 888c259, 342-349; <see cref="Patch"/>). A row's click opens its diff on its card's side
-/// (<see cref="FileTarget.Wip"/>). Edit File, file history and blame come with later milestones; the conflicted card's
-/// conflict editor too (a click shows the combined diff).
+/// (<see cref="FileTarget.Wip"/>); a conflicted row's click opens the conflict editor (<see cref="FileTarget.IsConflict"/>).
+/// File history and blame come with later milestones.
 /// </para>
 /// </summary>
 public sealed partial class WipPanel : UserControl
@@ -339,7 +339,9 @@ public sealed partial class WipPanel : UserControl
     private string? OpenPath(bool staged) =>
         _session.OpenFile is { Wip: { } side } open && (side == DiffSide.Staged) == staged ? open.File.Path : null;
 
-    /// <summary>A row's diff target: its card's side (an untracked file's lines from disk).</summary>
+    /// <summary>A row's diff target: its card's side (an untracked file's lines from disk); a conflicted row's
+    /// (<see cref="FileChangeKind.Conflicted"/> on the unstaged side) is <see cref="FileTarget.IsConflict"/>, which opens
+    /// the conflict editor.</summary>
     private static FileTarget Target(FileChange file, bool staged) => new(
         "", file, null,
         staged ? DiffSide.Staged : file.Kind == FileChangeKind.Untracked ? DiffSide.Untracked : DiffSide.Unstaged);

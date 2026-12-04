@@ -10,11 +10,13 @@
 // undo and redo of a save (from a subfolder too), a partial save, a drop, an apply (keeping a staged hunk; a rename)
 // and a pop each come back to the same HEAD, index and files; a conflicting apply or pop keeps the stash, and an empty
 // push or an apply into a renamed file records nothing; a tampered stash entry (a short hash, `..`, a drive, an
-// alternate data stream, `.git`) or a stashed folder swapped for a link is refused; a resolve entry decodes but refuses
-// to step until the conflict editor (M7). History operations: every journaled checkout (clean, carried, auto-stashed,
-// tracking, detached), branch create/rename/delete, tag create (lightweight, annotated) and delete, merge, rebase,
-// cherry-pick, revert and reset (soft, mixed, hard) undoes and redoes to equal HEAD, refs, index and files; a tampered
-// upstream remote or tag is refused; a commit made outside Histq, or a stale stage over a checkout, makes undo refuse
+// alternate data stream, `.git`) or a stashed folder swapped for a link is refused. Resolves (M7): undo of a resolved
+// file brings back its three stages and markers and redo resolves it again, undo refuses once the file was edited, the
+// merge's own undo outlives the resolves, and undo or redo refuse once the file's folder was swapped for a link.
+// History operations: every journaled checkout (clean, carried, auto-stashed, tracking, detached), branch
+// create/rename/delete, tag create (lightweight, annotated) and delete, merge, rebase, cherry-pick, revert and reset
+// (soft, mixed, hard) undoes and redoes to equal HEAD, refs, index and files; a tampered upstream remote or tag is
+// refused; a commit made outside Histq, or a stale stage over a checkout, makes undo refuse
 // with RepositoryChanged; a stopped merge is pending until its continue records one entry, also across a stash drop,
 // apply or pop, and its abort forgets the pending entry; a stash push that ends a stopped merge (a pull's holding
 // its auto-stash too) records nothing; an auto-stash records no stash entry. Apply as commits (am): a 2-patch series
@@ -22,8 +24,8 @@
 // entry, its abort forgets it, and a skip into the next conflicting patch drops the skipped patch's resolves; its
 // continue or skip is refused when a remaining patch writes below a link, or when the session holds apply options.
 // Ported from UndoJournalTests.swift at fa39b0c (95-235 and 340-424), at 52c12c9 (239, 252, 267, 282, 296, 310, 426,
-// 477, 495, 523, 550, 568, 646, 666, 708, 745, 776, 795, 811, 846, 859) and at 888c259 (596), and PatchFileTests.swift
-// at 888c259 (214).
+// 477, 495, 523, 550, 568, 646, 666, 708, 745, 776, 795, 811, 846), at 888c259 (596) and at d4011a0 (859, 879, 892),
+// and PatchFileTests.swift at 888c259 (214).
 using System.Text;
 using System.Text.Json.Nodes;
 
@@ -1480,33 +1482,118 @@ public sealed class UndoJournalTests
         File.ReadAllText(await fx.GitAsync("rev-parse", "--path-format=absolute", "--git-path", "rebase-apply/" + name))
             .Trim();
 
-    // A resolved conflict is recorded in its operation's own lists and decodes, but stepping it is refused until the
-    // conflict editor (M7); the history stays (Swift 859 re-scoped: its undo and redo come in M7).
+    // A conflict resolved through GitOperations is recorded in its operation's own lists (the main lists untouched);
+    // undo brings its three stages and the markers back and redo resolves it again, the merge still stopped
+    // (Swift 859).
     [Fact]
-    public async Task ResolveEntryDecodesButRefusesToStep()
+    public async Task ResolveEntryUndoesAndRedoes()
     {
         using var fx = await Repo.CreateAsync(fixture: "conflict");
-        var start = await fx.Journal.BeginResolveAsync("long.txt", fx.Ops);
-        Assert.NotNull(start);
-        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "long.txt"), "resolved\n", Token);
-        await fx.GitAsync("add", "--", "long.txt");
-        await fx.Journal.FinishResolveAsync(start, "Resolve long.txt", fx.Ops);
+        var file = Path.Combine(fx.Folder, "long.txt");
+        await fx.Ops.ResolveAsync("long.txt", "resolved\n"u8.ToArray(), Token);
+        Assert.Equal("M  long.txt", await fx.GitAsync("status", "--porcelain", "--", "long.txt"));
 
-        var state = fx.Journal.Load();
+        var state = await fx.Journal.LoadAsync(fx.Ops);
         Assert.Null(state.NextUndo);
-        var entry = state.NextResolveUndo;
-        Assert.Equal(UndoJournal.Kind.Resolve, entry?.Kind);
-        Assert.Equal(entry?.Id, (await fx.Journal.LoadAsync(fx.Ops)).NextResolveUndo?.Id);
-        var journal = File.ReadAllBytes(fx.Journal.File);
-        var before = await fx.StateAsync();
+        Assert.Equal(UndoJournal.Kind.Resolve, state.NextResolveUndo?.Kind);
+        Assert.Equal("Resolve long.txt", state.NextResolveUndo?.Title);
+
+        Assert.Equal(UndoJournal.Kind.Resolve, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal("UU long.txt", await fx.GitAsync("status", "--porcelain", "--", "long.txt"));
+        Assert.Equal(3, (await fx.GitAsync("ls-files", "-u", "--", "long.txt")).Split('\n').Length);
+        Assert.Contains("<<<<<<< ", await File.ReadAllTextAsync(file, Token), StringComparison.Ordinal);
+        Assert.NotNull((await fx.Journal.LoadAsync(fx.Ops)).NextResolveRedo);
+
+        Assert.Equal(UndoJournal.Kind.Resolve, (await fx.Ops.RedoAsync(Token)).Kind);
+        Assert.Equal("M  long.txt", await fx.GitAsync("status", "--porcelain", "--", "long.txt"));
+        Assert.Equal("resolved\n"u8.ToArray(), fx.Bytes("long.txt"));
+        Assert.True(File.Exists(await fx.GitAsync("rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD")));
+    }
+
+    // Undo of a resolved file refuses and changes nothing once the file was edited (Swift 879).
+    [Fact]
+    public async Task UndoResolveRefusesAfterEdit()
+    {
+        using var fx = await Repo.CreateAsync(fixture: "conflict");
+        await fx.Ops.ResolveAsync("long.txt", "resolved\n"u8.ToArray(), Token);
+        await File.WriteAllTextAsync(Path.Combine(fx.Folder, "long.txt"), "edited\n", Token);
+        var edited = await fx.StateAsync();
 
         Assert.Equal(
-            new UndoError(UndoErrorKind.ResolveNotSupported),
+            new UndoError(UndoErrorKind.RepositoryChanged),
             await Assert.ThrowsAsync<UndoError>(() => fx.Ops.UndoAsync(Token)));
+        Assert.Equal(edited, await fx.StateAsync());
+        Assert.Equal("edited\n"u8.ToArray(), fx.Bytes("long.txt"));
+    }
+
+    // Resolves undone and redone during a merge Histq started keep the merge's own undo: continue, then undo it whole
+    // (Swift 892).
+    [Fact]
+    public async Task ResolveUndoKeepsMergeUndo()
+    {
+        using var fx = await Repo.CreateAsync(fixture: "conflict");
+        // The fixture's merge started outside Histq (no pending entry): start it again through the journal.
+        await fx.GitAsync("merge", "--abort");
+        var main = await fx.GitAsync("rev-parse", "HEAD");
+        await Assert.ThrowsAsync<GitError>(() => fx.Ops.MergeAsync("feature", ct: Token));
+
+        await fx.Ops.ResolveAsync("long.txt", "first\n"u8.ToArray(), Token);
+        Assert.Equal(UndoJournal.Kind.Resolve, (await fx.Ops.UndoAsync(Token)).Kind);
+        await fx.Ops.ResolveAsync("long.txt", "second\n"u8.ToArray(), Token);
+        await fx.Ops.ResolveAsync("add.txt", "add\n"u8.ToArray(), Token);
+        await fx.Ops.ResolveAsync("gone.txt", null, Token);
+        await fx.Ops.ContinueOperationAsync(RepoState.Operation.Merge, Token);
+        Assert.Equal(main, await fx.GitAsync("rev-parse", "HEAD^1"));
+
+        Assert.Equal(UndoJournal.Kind.Merge, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal(main, await fx.GitAsync("rev-parse", "HEAD"));
+        Assert.Empty(await fx.GitAsync("status", "--porcelain"));
+    }
+
+    // Undo and redo of a resolve refuse once the resolved file's folder was swapped for a link to an outside folder (a
+    // junction on Windows, a folder symlink elsewhere): writing the conflict or the resolution back would go through it
+    // (security). Refused before anything moves; the outside file, the link and the journal stay.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ResolveStepRefusesAFolderSwappedForALink(bool redo)
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        var folder = Path.Combine(fx.Folder, "d");
+        Directory.CreateDirectory(folder);
+        await File.WriteAllTextAsync(Path.Combine(folder, "x"), "base\n", Token);
+        await fx.GitAsync("add", "--", "d/x");
+        await fx.GitAsync("commit", "-q", "-m", "Add d/x", "--", "d/x");
+        await fx.GitAsync("switch", "-q", "-c", "other");
+        await File.WriteAllTextAsync(Path.Combine(folder, "x"), "other\n", Token);
+        await fx.GitAsync("commit", "-qam", "Other");
+        await fx.GitAsync("switch", "-q", "main");
+        await File.WriteAllTextAsync(Path.Combine(folder, "x"), "main\n", Token);
+        await fx.GitAsync("commit", "-qam", "Main");
+        await Assert.ThrowsAsync<GitError>(() => fx.Ops.MergeAsync("other", ct: Token));
+        await fx.Ops.ResolveAsync("d/x", "resolved\n"u8.ToArray(), Token);
+        Assert.NotNull((await fx.Journal.LoadAsync(fx.Ops)).NextResolveUndo);
+        if (redo)
+        {
+            await fx.Ops.UndoAsync(Token);
+            Assert.NotNull((await fx.Journal.LoadAsync(fx.Ops)).NextResolveRedo);
+        }
+
+        Directory.Delete(folder, recursive: true);
+        var outside = Path.Combine(fx.Copy.Folder, "outside-d");
+        Directory.CreateDirectory(outside);
+        var file = Path.Combine(outside, "x");
+        await File.WriteAllTextAsync(file, "OUTSIDE\n", Token);
+        Fixtures.MakeFolderLink(folder, outside);
+        var journal = File.ReadAllBytes(fx.Journal.File);
+
         Assert.Equal(
-            new UndoError(UndoErrorKind.NothingToRedo),
-            await Assert.ThrowsAsync<UndoError>(() => fx.Ops.RedoAsync(Token)));
-        Assert.Equal(before, await fx.StateAsync());
+            UndoError.UnsafePath("d/x"),
+            await Assert.ThrowsAsync<UndoError>(() => redo ? fx.Ops.RedoAsync(Token) : fx.Ops.UndoAsync(Token)));
+        Assert.Equal("OUTSIDE\n", await File.ReadAllTextAsync(file, Token));
+        Assert.Equal(["x"], Directory.GetFileSystemEntries(outside).Select(Path.GetFileName));
+        Assert.Equal(RepoPath.EntryKind.Link, RepoPath.Lstat(folder));
         Assert.Equal(journal, File.ReadAllBytes(fx.Journal.File));
     }
 }

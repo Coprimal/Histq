@@ -162,6 +162,32 @@ public static partial class GitInvocation
     ];
 
     /// <summary>
+    /// The variables only a <c>git mergetool</c> run adds to the write environment (<see cref="MergeToolVariables"/>):
+    /// git's <c>mergetool--lib</c> looks for a Windows merge tool below them. No other environment has them.
+    /// </summary>
+    internal static readonly string[] MergeToolInheritedKeys = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"];
+
+    /// <summary>
+    /// The <see cref="MergeToolInheritedKeys"/> set in <paramref name="inherited"/> (this process's environment by
+    /// default; names matched case-insensitively, as Windows does): what a merge-tool run adds to the write
+    /// environment, nothing else.
+    /// </summary>
+    internal static Dictionary<string, string> MergeToolVariables(IReadOnlyDictionary<string, string>? inherited = null)
+    {
+        inherited ??= ProcessEnvironment();
+        var env = new Dictionary<string, string>(GitRunner.EnvironmentKeyComparer);
+        foreach (var key in MergeToolInheritedKeys)
+        {
+            if (LookupIgnoringCase(inherited, key) is { } value)
+            {
+                env[key] = value;
+            }
+        }
+
+        return env;
+    }
+
+    /// <summary>
     /// The base every invocation starts from: PATH, HOME and the few inherited variables processes need. Off Windows
     /// (as on the Mac) PATH is <paramref name="path"/>, by default the fixed <see cref="GitExecutable.FixedPath"/>, and
     /// HOME is <paramref name="home"/>, by default the user's home folder. On Windows see

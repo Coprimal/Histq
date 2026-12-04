@@ -127,6 +127,11 @@ internal sealed record CommitSummary(
 /// closes the editor, a failure keeps its text (the session's toast says why). Cancel or Esc closes it; another commit
 /// shown closes it too.
 /// </para>
+/// <para>
+/// On an older commit <see cref="SetRewordCandidate"/> names (CommitDetailPanel.swift 655 and 674 at d4011a0), Edit
+/// Message shows too and raises <see cref="RewordRequested"/>: the detail panel opens the rebase sheet with that row on
+/// reword (or says why it cannot). HEAD's message still edits in place.
+/// </para>
 /// </summary>
 public sealed partial class CommitSummaryView : UserControl
 {
@@ -153,6 +158,9 @@ public sealed partial class CommitSummaryView : UserControl
 
     /// <summary>The commit whose message can be edited now (HEAD on a branch, no operation in progress); null for none.</summary>
     private string? _editableHash;
+
+    /// <summary>An older commit whose Edit Message opens the rebase sheet on reword; null for none.</summary>
+    private string? _rewordHash;
 
     /// <summary>The editor is open, on <see cref="_editingHash"/>; <see cref="_saving"/> while its write runs.</summary>
     private bool _editing;
@@ -199,7 +207,7 @@ public sealed partial class CommitSummaryView : UserControl
         // A selectable text block may take the double tap for itself: the handler hears handled ones too.
         MessagePanel.AddHandler(DoubleTappedEvent, new DoubleTappedEventHandler((_, _) =>
         {
-            if (!_editing && !_saving && CanEdit)
+            if (!_editing && !_saving && (CanEdit || CanReword))
                 EditTapped();
         }), handledEventsToo: true);
         EditSummaryBox.TextChanged += (_, _) => ShowEditorState();
@@ -217,6 +225,9 @@ public sealed partial class CommitSummaryView : UserControl
 
     /// <summary>A parent's link was clicked: its full SHA.</summary>
     internal event Action<string>? ParentClicked;
+
+    /// <summary>Edit Message on an older commit (<see cref="SetRewordCandidate"/>): its full SHA.</summary>
+    internal event Action<string>? RewordRequested;
 
     /// <summary>A copy button was clicked: the raw text, and what it is ("Message", "SHA").</summary>
     internal event Action<string, string>? CopyRequested;
@@ -310,6 +321,15 @@ public sealed partial class CommitSummaryView : UserControl
     /// <summary>The commit whose message <see cref="SetHeadEditable"/> last allowed editing; null for none.</summary>
     internal string? EditableHash => _editableHash;
 
+    /// <summary>The older commit (one parent, not HEAD, a branch checked out, no operation in progress; null for none)
+    /// whose Edit Message asks for the rebase sheet on reword (<see cref="RewordRequested"/>): it shows only while that
+    /// commit is shown. UI thread.</summary>
+    internal void SetRewordCandidate(string? hash)
+    {
+        _rewordHash = hash;
+        ShowEditButton();
+    }
+
     private void Fill(CommitSummary summary)
     {
         _spinnerTimer.Stop();
@@ -363,15 +383,20 @@ public sealed partial class CommitSummaryView : UserControl
         _shown is { Kind: "COMMIT", RawHash: { } hash, RawSubject: not null, RawBody: not null }
         && string.Equals(hash, _editableHash, StringComparison.Ordinal);
 
+    /// <summary>The shown row is the older commit whose message the rebase sheet may reword.</summary>
+    private bool CanReword =>
+        _shown is { Kind: "COMMIT", RawHash: { } hash } && string.Equals(hash, _rewordHash, StringComparison.Ordinal);
+
     private void ShowEditButton()
     {
-        _edit.Visibility = Shown(CanEdit);
+        _edit.Visibility = Shown(CanEdit || CanReword);
         if (_edit.Content is FontIcon icon)
             icon.Foreground = _editing ? _editingBrush : _editBrush;
     }
 
     /// <summary>Edit Message, or a double click on the message: an open editor closes; else the editor opens in this
-    /// call, filled from the shown commit's raw subject and body (no read).</summary>
+    /// call, filled from the shown commit's raw subject and body (no read); on an older commit,
+    /// <see cref="RewordRequested"/> (the rebase sheet opens in this call).</summary>
     private void EditTapped()
     {
         if (_saving)
@@ -379,6 +404,12 @@ public sealed partial class CommitSummaryView : UserControl
         if (_editing)
         {
             CloseEditor();
+            return;
+        }
+
+        if (!CanEdit && CanReword && _shown is { RawHash: { } older })
+        {
+            RewordRequested?.Invoke(older);
             return;
         }
 

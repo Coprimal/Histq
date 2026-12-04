@@ -1,4 +1,5 @@
 using Histq.App.Graph;
+using Histq.App.Rebase;
 using Histq.App.Repo;
 using Histq.Core;
 using Microsoft.UI.Xaml;
@@ -9,8 +10,7 @@ namespace Histq.App.Detail;
 
 /// <summary>
 /// The detail panel of a commit or a stash (ported from CommitDetailPanel and CommitFilesCard in
-/// App/Detail/CommitDetailPanel.swift at fa39b0c; the AI button comes with M10, the reword of an older commit with the
-/// interactive rebase), in two cards: the info card (<see cref="Summary"/>: the message with HEAD's inline message
+/// App/Detail/CommitDetailPanel.swift at fa39b0c; the AI button comes with M10), in two cards: the info card (<see cref="Summary"/>: the message with HEAD's inline message
 /// editor, the people, the SHA with Copy SHA, the parents, Copy Message), as tall as its content up to 40% of the panel (its message then scrolls inside), and the Files card filling
 /// the rest: "Files", the count, the search button (a field over the rows; every word of it in a path) and the paths /
 /// tree switch (the fileListMode preference), over the commit's changed files (<see cref="FilesCard"/>). The WIP row is
@@ -34,6 +34,13 @@ namespace Histq.App.Detail;
 /// on every other row. <see cref="UpdateEditable"/> checks again with each load. Its save is the session's
 /// <see cref="RepoTabSession.EditHeadMessageAsync"/> on that commit (the write lane, the own-change marks, the refresh, a
 /// failure's toast); a success raises <see cref="HeadMessageEdited"/> so the selection can follow the new HEAD.
+/// </para>
+/// <para>
+/// An older commit's message (CommitDetailPanel.swift 655 isRewordCandidate and 674 editTapped at d4011a0): Edit Message
+/// also shows on a commit with one parent that is not HEAD, while a branch is checked out and no operation is in
+/// progress (the operation state handed out: a cheap check); whether it is on the current branch's first-parent line is
+/// read only on click (<see cref="RepoTabSession.RebaseUnavailableReason"/>): the rebase sheet with that commit's row on
+/// reword, or a warning toast saying why it cannot.
 /// </para>
 /// </summary>
 internal sealed partial class CommitDetailPanel : Grid
@@ -80,6 +87,9 @@ internal sealed partial class CommitDetailPanel : Grid
     /// <summary>New for each editability check: an older check's answer is dropped.</summary>
     private int _editCheck;
 
+    /// <summary>The data the shown row came from (its log answers an older commit's Edit Message); null before.</summary>
+    private GraphData? _data;
+
     /// <param name="session">The tab's session: it reads the files and records the open file.</param>
     /// <param name="tree">The rows show as a tree (fileListMode), else as paths.</param>
     public CommitDetailPanel(RepoTabSession session, bool tree)
@@ -102,6 +112,7 @@ internal sealed partial class CommitDetailPanel : Grid
         Children.Add(_filesCard);
 
         Summary.SaveMessage = SaveMessageAsync;
+        Summary.RewordRequested += RewordOlder;
         Summary.CopyRequested += (text, what) => CopyRequested?.Invoke(text, what);
         Summary.ParentClicked += hash => ParentClicked?.Invoke(hash);
         _files.CopyRequested += (text, what) => CopyRequested?.Invoke(text, what);
@@ -157,6 +168,8 @@ internal sealed partial class CommitDetailPanel : Grid
     internal void UpdateEditable(GraphItem item, GraphData data)
     {
         int check = ++_editCheck;
+        _data = data;
+        Summary.SetRewordCandidate(IsRewordCandidate(item, data) ? item.Id : null);
         if (item.Kind != GraphItemKind.Commit || data.Refs is not { Head: Head.Branch { Commit: { } head } } refs
             || !string.Equals(head, item.Id, StringComparison.Ordinal))
         {
@@ -192,6 +205,30 @@ internal sealed partial class CommitDetailPanel : Grid
 
         if (check == _editCheck)
             Summary.SetHeadEditable(busy ? null : head, pushed);
+    }
+
+    /// <summary>A cheap check for an older commit the rebase sheet may reword (isRewordCandidate at d4011a0): a commit
+    /// with one parent, not HEAD, on a checked-out branch, no operation in progress.</summary>
+    private bool IsRewordCandidate(GraphItem item, GraphData data) =>
+        item.Kind == GraphItemKind.Commit
+        && data.Snapshot.CommitIndex.TryGetValue(item.Id, out int at) && at < data.Snapshot.Commits.Count
+        && data.Snapshot.Commits[at] is { Parents.Count: 1 } commit
+        && string.Equals(commit.Hash, item.Id, StringComparison.Ordinal)
+        && (data.Refs ?? _session.ShownRefs)?.Head is Head.Branch { Commit: { } head }
+        && !string.Equals(head, item.Id, StringComparison.Ordinal)
+        && _session.OperationState is not { IsOperationInProgress: true };
+
+    /// <summary>Edit Message on an older commit (editTapped at d4011a0): the rebase sheet at once with its row on
+    /// reword, or a warning toast with why it cannot (not on the current branch's first-parent line, a merge between it
+    /// and HEAD, an operation in progress).</summary>
+    private void RewordOlder(string hash)
+    {
+        if (_data is not { } data)
+            return;
+        if (_session.RebaseUnavailableReason(hash, data) is { } reason)
+            _session.WarnEditMessage(reason);
+        else
+            _ = InteractiveRebaseView.OpenAsync(XamlRoot, _session, new RebaseRequest.FromCommit(hash, Reword: hash));
     }
 
     /// <summary>The editor's Update Message: HEAD's message rewritten if HEAD is still <paramref name="hash"/>.</summary>

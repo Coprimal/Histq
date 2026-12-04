@@ -1,3 +1,4 @@
+using Histq.App.Conflict;
 using Histq.App.Detail;
 using Histq.App.Diff;
 using Histq.App.Graph;
@@ -102,6 +103,9 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// <summary>The open file's diff; null until the first file is opened.</summary>
     private DiffView? _diff;
 
+    /// <summary>The open conflicted file's editor (in the diff's place); null until the first conflict is opened.</summary>
+    private ConflictEditorView? _conflictEditor;
+
     /// <summary>The open tool's card in the graph's place (under an open diff); null until the first tool opens.</summary>
     private Border? _toolCard;
 
@@ -133,6 +137,10 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// <summary>The first data's default selection (the WIP row when the worktree has changes, else HEAD) was made, or
     /// is no longer wanted (a row was selected first).</summary>
     private bool _defaultSelected;
+
+    /// <summary>The selected row new data dropped, while the row its selection moves to has not come yet (a status read
+    /// ahead of the log that has the new HEAD); null once moved, or another selection was made.</summary>
+    private GraphItem? _vanished;
 
     /// <summary>The widths the columns have now (fitted); the start of a drag.</summary>
     private PanelWidths _shown;
@@ -174,6 +182,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _dates = new GraphDateFormatter(_window.Manager.GraphLook.DateFormat);
         _detailCard = DetailPanel.Children.OfType<Border>().First();
         _graph.SelectionChanged += OnSelectionChanged;
+        _graph.ReplaceVanished = ReplaceVanished;
         _sidebar = new SidebarView(_window.Manager.SidebarSections);
         SidebarPanel.Children.Add(_sidebar);
         _sidebar.RowInvoked += OnSidebarRowInvoked;
@@ -239,6 +248,14 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _session.LeaveKept += OnLeaveKept;
         _session.SubmodulesChanged += OnSubmodulesChanged;
         _session.AskLeave = AskLeaveAsync;
+        _session.AskConflictLeave = name => !_closed && XamlRoot is { } root
+            ? ConflictDialogs.AskLeaveAsync(root, name)
+            : Task.FromResult(LeaveAnswer.Cancel);
+        _session.FlushConflictEdits = () => _conflictEditor?.FlushEdits();
+        _session.AskConflictSave = () => !_closed && XamlRoot is { } root
+            ? ConflictDialogs.AskSaveAsync(root)
+            : Task.FromResult(ConflictSaveAnswer.Cancel);
+        _session.PatchConflictsLeft += OnPatchConflictsLeft;
         _session.AskSync = AskSyncAsync;
         _session.AskPushNewBranch = request => !_closed && XamlRoot is { } root
             ? OperationDialogs.PushNewBranchAsync(root, request.Branch, request.Remotes, request.DefaultRemote)
@@ -304,6 +321,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     {
         if (_diff is { Visibility: Visibility.Visible } diff)
             diff.Lines.Focus(FocusState.Programmatic);
+        else if (_conflictEditor is { Visibility: Visibility.Visible } conflict)
+            conflict.FocusContent();
         else if (_toolCard is { Visibility: Visibility.Visible } card)
             card.Focus(FocusState.Programmatic);
         else
@@ -331,6 +350,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _submoduleDetail?.Release();
         _wipDetail?.Release();
         _diff?.Release();
+        _conflictEditor?.Release();
         ReleaseToolView();
         _graph.Release();
     }
@@ -367,7 +387,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             return;
         }
 
-        if (GraphFailure.Visibility == Visibility.Visible || IsToolOpen)
+        // The conflict editor has no find yet: the graph's search stays closed behind it.
+        if (GraphFailure.Visibility == Visibility.Visible || IsToolOpen || IsConflictOpen)
             return;
         _search.Open();
         args.Handled = true;
@@ -386,6 +407,11 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
                 _diff.CloseFind();
             else
                 CloseDiff(focusGraph: true);
+            e.Handled = true;
+        }
+        else if (IsConflictOpen)
+        {
+            CloseDiff(focusGraph: true);
             e.Handled = true;
         }
         else if (IsToolOpen)
@@ -409,14 +435,21 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// <summary>A file's diff shows in the graph's place.</summary>
     private bool IsDiffOpen => _diff is { Visibility: Visibility.Visible };
 
+    /// <summary>A conflicted file's editor shows in the graph's place.</summary>
+    private bool IsConflictOpen => _conflictEditor is { Visibility: Visibility.Visible };
+
+    /// <summary>An open file (its diff, or a conflicted file's editor) shows in the graph's place.</summary>
+    private bool IsFileOpen => IsDiffOpen || IsConflictOpen;
+
     /// <summary>
     /// A files card's click opened <paramref name="target"/> (null: the file was closed): in this frame the graph's card
     /// collapses (never released: it keeps its rows, selection and scroll) and the diff shows the file's header and its
-    /// lines' skeleton, the lines once read off the UI thread; the lines take the focus. Closed, the graph shows again
-    /// and the diff's read is cancelled; the graph takes the focus when the focus was inside the diff or Back or Esc
-    /// closed it. Either
-    /// way the detail panels' files cards draw the open file's row selected, or none (the Mac binds the row to the
-    /// session's open file).
+    /// lines' skeleton, the lines once read off the UI thread; the lines take the focus. A conflicted WIP file
+    /// (<see cref="FileTarget.IsConflict"/>) shows the conflict editor instead (RepoLayoutView.swift's panel2 at
+    /// d4011a0), its cards' skeletons in this frame, its panes once the session read the stages; the diff and the
+    /// editor give way to each other. Closed, the graph shows again and the diff's read is cancelled; the graph takes
+    /// the focus when the focus was inside the diff or Back or Esc closed it. Either way the detail panels' files cards
+    /// draw the open file's row selected, or none (the Mac binds the row to the session's open file).
     /// </summary>
     private void OnFileSelected(FileTarget? target)
     {
@@ -427,12 +460,14 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         {
             bool focusGraph = _focusGraphOnClose;
             _focusGraphOnClose = false;
-            if (_diff is not { } open)
+            FrameworkElement? open = IsDiffOpen ? _diff : IsConflictOpen ? _conflictEditor : null;
+            if (open is null)
                 return;
             focusGraph |= HasFocusInside(open);
             if (SetShown(open, false) is not false)
                 return;
-            open.Cancel();
+            _diff?.Cancel();
+            _conflictEditor?.Cancel();
             // An open tool shows again under the diff, else the graph.
             if (_toolCard is { } tool && _hostedTool is not null)
             {
@@ -448,7 +483,30 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             return;
         }
 
+        if (target.IsConflict)
+        {
+            ConflictEditorView editor = ConflictPanel();
+            if (_diff is { } shownDiff && SetShown(shownDiff, false) is false)
+                shownDiff.Cancel();
+            editor.Open(target);
+            SetShown(_graphCard, false);
+            if (_toolCard is { } card)
+                SetShown(card, false);
+            SetShown(editor, true);
+            if (_keepFocusOnOpen)
+                return;
+            // Laid out on this turn, focused on the next.
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_closed && IsConflictOpen)
+                    editor.FocusContent();
+            });
+            return;
+        }
+
         DiffView diff = DiffPanel();
+        if (_conflictEditor is { } shownEditor && SetShown(shownEditor, false) is false)
+            shownEditor.Cancel();
         diff.Open(target);
         SetShown(_graphCard, false);
         if (_toolCard is { } toolCard)
@@ -482,6 +540,23 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             _focusGraphOnClose = false;
         if (!_closed)
             ShowOpenFileRows();
+    }
+
+    /// <summary>
+    /// An apply to the working tree left conflicts and nothing was selected since (RepoSession.swift 6630 at d4011a0):
+    /// the WIP row is selected as a click selects it, then the first conflicted file <paramref name="path"/> opens in the
+    /// conflict editor (its placeholder in this frame). No WIP row, or unsaved text or choices open (leaving would
+    /// ask): nothing is selected.
+    /// </summary>
+    private void OnPatchConflictsLeft(string path)
+    {
+        if (_closed || _session.LeaveAsks || _session.IsConflictDirty
+            || !_graph.Select(new GraphItem(GraphItemKind.Wip, "wip")))
+        {
+            return;
+        }
+
+        _session.SelectConflict(path);
     }
 
     /// <summary>The leave prompt in this tab's window; Cancel once the tab is closed or out of a window.</summary>
@@ -524,7 +599,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// the editor's text is unsaved).</summary>
     private void CloseDiff(bool focusGraph = false)
     {
-        if (!IsDiffOpen)
+        if (!IsFileOpen)
             return;
         // Taken (and cleared) by the close; a close that waits for the leave prompt keeps it until then, or until its
         // Cancel (OnLeaveKept). With a prompt already up this close is dropped, so the pending way out's wish stays.
@@ -553,6 +628,18 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         return _diff = diff;
     }
 
+    private ConflictEditorView ConflictPanel()
+    {
+        if (_conflictEditor is { } made)
+            return made;
+        var editor = new ConflictEditorView(_session, _window.Manager) { Visibility = Visibility.Collapsed };
+        Grid.SetColumn(editor, 2);
+        Grid.SetRow(editor, 1);
+        editor.CloseRequested += () => CloseDiff(focusGraph: true);
+        PanelsGrid.Children.Add(editor);
+        return _conflictEditor = editor;
+    }
+
     // Tools
 
     /// <summary>A tool (a file's history, its blame, the reflog) shows in the graph's place.</summary>
@@ -577,7 +664,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             _hostedTool = null;
             ReleaseToolView();
             card.Child = null;
-            if (SetShown(card, false) is not false || IsDiffOpen)
+            if (SetShown(card, false) is not false || IsFileOpen)
                 return;
             SetShown(_graphCard, true);
             if (focusGraph)
@@ -586,6 +673,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         }
 
         Border host = ToolCard();
+        _session.NoteSelection();
         if (Equals(tool, _hostedTool))
         {
             // A notice in place of the focused lines or rows collapses them: the keyboard goes back to the card.
@@ -599,7 +687,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _hostedTool = tool;
         ReleaseToolView();
         host.Child = ToolView(tool);
-        if (IsDiffOpen)
+        if (IsFileOpen)
             return;
         SetShown(_graphCard, false);
         SetShown(host, true);
@@ -761,11 +849,14 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     {
         if (_closed)
             return;
+        _session.NoteSelection();
         CloseDiff();
         if (!_keepsTool)
             _session.CloseTool();
         _pendingReveal = null;
         _defaultSelected = true;
+        if (item is not null)
+            _vanished = null;
         _sidebar.ShowGraphSelection(item);
         if (item is not { } selected || _graph.Data is not { } data)
         {
@@ -805,6 +896,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     {
         if (_closed || _graph.Data is null)
             return;
+        _session.NoteSelection();
+        _vanished = null;
         CloseDiff();
         _session.CloseTool();
         _sidebar.ClearSubmoduleSelection();
@@ -954,7 +1047,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// </summary>
     private void FollowOpenWipFile(WipPanel wip, WorkingStatus? before, WorkingStatus? after)
     {
-        if (_session.OpenFile is not { Wip: not null } open || !IsDiffOpen
+        if (_session.OpenFile is not { Wip: not null } open || !IsFileOpen
             || SameEntry(EntryOf(before, open.File), EntryOf(after, open.File)))
         {
             return;
@@ -965,15 +1058,33 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             retarget = _session.WipFileTarget(open.File.Path);
         if (retarget is not { } next)
         {
-            CloseDiff();
+            if (open.IsConflict)
+                _session.CloseResolvedConflict();
+            else
+                CloseDiff();
+            return;
+        }
+
+        // Resolved (its Save, the merge tool, a git add in a terminal): the conflict editor closes without asking (the
+        // Mac's status branch).
+        if (open.IsConflict && !next.IsConflict)
+        {
+            _session.CloseResolvedConflict();
             return;
         }
 
         if (next == open)
         {
+            // Still conflicted: the editor reads its stages again unless it has ticks or edits.
+            if (open.IsConflict)
+            {
+                _session.ReloadConflict();
+                return;
+            }
+
             // The same side, its entry changed (a file with both staged and unstaged changes, a line just staged): read
             // again quietly, at the same scroll.
-            _diff!.Reload();
+            _diff?.Reload();
             return;
         }
 
@@ -1065,6 +1176,57 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _defaultSelected = true;
     }
 
+    /// <summary>
+    /// New data dropped the selected row (the graph's <see cref="GraphView.ReplaceVanished"/>; dropVanishedSelection,
+    /// App/Repo/RepoSession.swift 2344-2390 at d4011a0): the selection moves on instead of leaving a skeleton detail. The
+    /// WIP row once the tree is clean (a commit, a stash, a discard), a stash once dropped or popped, a commit not in the
+    /// new complete log (an amend, a reset) go to HEAD's commit; another worktree's row once clean or gone goes to this
+    /// worktree's WIP row when it has changes, else to HEAD. A commit is only checked once the new log is complete (the
+    /// graph's first page may not have its row yet). When the target's row is not in this data yet (the status read
+    /// ahead of the log with the new HEAD), it is selected once a later load has it (<see cref="SelectAfterVanished"/>),
+    /// unless another row is selected first. An unborn HEAD leaves nothing selected (the Mac's overview cards are not
+    /// ported). UI thread.
+    /// </summary>
+    private GraphItem? ReplaceVanished(GraphItem gone, GraphData data)
+    {
+        if (_closed || (gone.Kind == GraphItemKind.Commit && !data.Snapshot.IsComplete))
+            return null;
+        _vanished = gone;
+        return VanishedTarget(data);
+    }
+
+    /// <summary>Where a vanished selection (<see cref="_vanished"/>) moves in <paramref name="data"/>: this worktree's
+    /// WIP row for another worktree's row while this one has changes (movesToWIP), else HEAD's commit; null for an
+    /// unborn HEAD (the pending move is dropped then).</summary>
+    private GraphItem? VanishedTarget(GraphData data)
+    {
+        if (_vanished is not { } gone)
+            return null;
+        WorkingStatus? status = data.Snapshot.Status;
+        if (gone.Kind == GraphItemKind.Worktree && status?.Entries.Count > 0)
+            return new GraphItem(GraphItemKind.Wip, "wip");
+        if ((status?.Branch.Commit ?? data.Refs?.Head.Commit) is { } head)
+            return new GraphItem(GraphItemKind.Commit, head);
+        _vanished = null;
+        return null;
+    }
+
+    /// <summary>A vanished selection whose target had no row (<see cref="ReplaceVanished"/>): selected as a click does
+    /// (never scrolled to) once this data has its row, while nothing else is selected.</summary>
+    private void SelectAfterVanished(GraphData data)
+    {
+        if (_vanished is null)
+            return;
+        if (_graph.SelectedItem is not null)
+        {
+            _vanished = null;
+            return;
+        }
+
+        if (VanishedTarget(data) is { } target && _graph.RowOf(target) is >= 0 and var row)
+            _graph.Canvas.SelectByUser(row);
+    }
+
     /// <summary>A parent's link: its commit's row is selected and revealed, as a click on it does.</summary>
     private void OnParentClicked(string hash) =>
         _graph.Select(new GraphItem(GraphItemKind.Commit, hash), _search.IsOpen ? _search.ActualHeight : 0);
@@ -1096,6 +1258,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     {
         // Selected by the app, not the user: the graph's deselection keeps the tool closed above, and shows nothing.
         _defaultSelected = true;
+        _vanished = null;
         _graph.Canvas.SelectByUser(-1);
         SubmodulePanel panel = SubmoduleDetail();
         panel.Show(path, _dates);
@@ -1175,6 +1338,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         if (_pendingReveal is { } pending && (Reveal(pending) || data.Snapshot.IsComplete))
             _pendingReveal = null;
         SelectDefault(data);
+        SelectAfterVanished(data);
         // A WIP row's summary holds its counts: it follows the new data (other rows' do not change); another worktree's
         // changes are read again when its entry changed.
         if (_graph.SelectedItem is { Kind: GraphItemKind.Wip or GraphItemKind.Worktree } selected

@@ -1893,14 +1893,15 @@ public sealed partial class TabStrip : Panel, ITabDragHost
     internal static TabGlyph GlyphOf(WindowTabs.Tab tab) =>
         tab.IsMissing ? TabGlyph.Missing : tab.Path is null ? TabGlyph.Welcome : TabGlyph.Book;
 
-    /// <summary>A tab's icon: its emoji, glyph and color, and its profile's dot (<see cref="ProfileOf"/>).</summary>
+    /// <summary>A tab's icon: its emoji, glyph and color, its profile's dot (<see cref="ProfileOf"/>) and a linked
+    /// worktree's mark. The strip, the archive, the vertical panel and its pinned grid all build it here.</summary>
     internal static TabIconState IconState(
         WindowTabs.Tab tab, bool isSelected, MainWindow? window, string defaultEmoji, int defaultColor)
     {
         Profile? profile = ProfileOf(tab, window);
         return new TabIconState(tab.Emoji, GlyphOf(tab), tab.IconColor, isSelected,
             profile is null ? null : ProfileColor(profile.Color), profile is null ? null : DisplayText.Sanitize(profile.Name),
-            defaultEmoji, defaultColor);
+            defaultEmoji, defaultColor, tab.IsLinkedWorktree);
     }
 
     /// <summary>

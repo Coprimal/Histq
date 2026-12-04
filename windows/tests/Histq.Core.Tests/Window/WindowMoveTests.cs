@@ -76,9 +76,9 @@ public sealed class WindowMoveTests
     public void AdoptPutsTheTabLastSelectedInItsBoxWithTheBoxPin()
     {
         var source = Open("/r/x-w2", "/r/s");
-        source.ApplyRepoKeys([(Id(source, "/r/x-w2"), "/r/x-w2", "/r/x/.git")]);
+        source.ApplyRepoKeys([(Id(source, "/r/x-w2"), "/r/x-w2", "/r/x/.git", true)]);
         var destination = Open("/r/x", "/r/y");
-        destination.ApplyRepoKeys([(Id(destination, "/r/x"), "/r/x", "/r/x/.git")]);
+        destination.ApplyRepoKeys([(Id(destination, "/r/x"), "/r/x", "/r/x/.git", false)]);
         destination.SetPinned(true, Id(destination, "/r/x"));
 
         destination.Adopt(source.DetachTab(Id(source, "/r/x-w2"))!);

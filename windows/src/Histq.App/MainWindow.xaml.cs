@@ -199,6 +199,7 @@ public sealed partial class MainWindow : Window
 
         VersionText.Text = $"v{Version}";
         AttachRunningStatus();
+        AttachActivityLog();
 
         if (saved is not null)
             RestoreFrame(saved);
@@ -476,6 +477,25 @@ public sealed partial class MainWindow : Window
             FollowRunning(null);
         };
         FollowRunning(ContentHost.SelectedSession);
+    }
+
+    /// <summary>The footer's Activity log button (MainView.swift 276-289 at d4011a0): on while a repo tab is selected; a
+    /// click opens that tab's log (<see cref="OpenActivityLog"/>).</summary>
+    private void AttachActivityLog()
+    {
+        void Follow(RepoTabSession? session) => ActivityLogButton.IsEnabled = session is not null;
+        ActivityLogButton.Click += (_, _) => OpenActivityLog();
+        ContentHost.SelectedSessionChanged += Follow;
+        Closed += (_, _) => ContentHost.SelectedSessionChanged -= Follow;
+        Follow(ContentHost.SelectedSession);
+    }
+
+    /// <summary>Opens the selected repo tab's Activity log (<see cref="ActivityLogDialog"/>), its times in the dateFormat
+    /// preference; nothing without a repo tab selected or while another dialog is up. UI thread.</summary>
+    internal void OpenActivityLog()
+    {
+        if (ContentHost.SelectedSession is { } session)
+            _ = ActivityLogDialog.OpenAsync(Content?.XamlRoot, session, Manager.GraphLook.DateFormat);
     }
 
     /// <summary>The footer's running status follows <paramref name="session"/> (the selected tab's; null: none). Another

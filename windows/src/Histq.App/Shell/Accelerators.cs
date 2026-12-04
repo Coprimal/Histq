@@ -1,3 +1,4 @@
+using Histq.App.Conflict;
 using Histq.App.Editor;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
@@ -201,13 +202,14 @@ internal static class Accelerators
     }
 
     /// <summary>The keyboard focus is in a text control that has its own undo (a TextBox, also inside an AutoSuggestBox
-    /// or a NumberBox, a RichEditBox, a PasswordBox) or in the file editor: walked up the visual tree.</summary>
+    /// or a NumberBox, a RichEditBox, a PasswordBox), in the file editor or in the conflict Output (its own undo of
+    /// ticks and region edits): walked up the visual tree.</summary>
     private static bool HasTextFocus(XamlRoot root)
     {
         for (var node = FocusManager.GetFocusedElement(root) as DependencyObject; node is not null;
              node = VisualTreeHelper.GetParent(node))
         {
-            if (node is TextBox or RichEditBox or PasswordBox or FileEditorView)
+            if (node is TextBox or RichEditBox or PasswordBox or FileEditorView or ConflictOutputView)
                 return true;
         }
 

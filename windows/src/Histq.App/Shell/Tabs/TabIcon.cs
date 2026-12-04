@@ -25,6 +25,8 @@ internal enum TabGlyph
 /// <param name="ProfileColor">The profile's color (the dot); null without a profile.</param>
 /// <param name="DefaultEmoji">Settings › Appearance's default tab icon (an emoji or an image reference; "" for none).</param>
 /// <param name="DefaultColor">Settings › Appearance's default book color; -1 for none.</param>
+/// <param name="LinkedWorktree">A linked worktree's tab (<see cref="WindowTabs.Tab.IsLinkedWorktree"/>): the worktree
+/// mark on the icon's lower-left corner.</param>
 internal readonly record struct TabIconState(
     string? Emoji,
     TabGlyph Glyph,
@@ -33,7 +35,8 @@ internal readonly record struct TabIconState(
     Color? ProfileColor,
     string? ProfileName,
     string DefaultEmoji,
-    int DefaultColor);
+    int DefaultColor,
+    bool LinkedWorktree = false);
 
 /// <summary>
 /// The tab row's colors by index (TabGroupColors and TabIcon.tint, App/Window/TabStrip.swift): the 8 lane colors, a
@@ -101,7 +104,9 @@ internal static class TabColors
 /// (<c>icon:&lt;sha&gt;</c>, <see cref="CustomIconImages"/>) is fitted in the emoji's square, never cropped; the slot
 /// stays empty while it loads, and an image found missing counts as no icon. An emoji read from a session or workspace
 /// file is shown only as <see cref="TabEmoji.Normalized"/> keeps it (its last emoji), and not when that is longer than
-/// <see cref="DisplayText.MaxElementLength"/>. The profile's color dot sits on its lower-right corner in a white ring.
+/// <see cref="DisplayText.MaxElementLength"/>. The profile's color dot sits on its lower-right corner in a white ring. A
+/// linked worktree's tab (not its repo's main worktree) wears the worktree mark bare on its lower-left corner, in the
+/// title's color (b290725; Windows deviation: the Mac cuts the mark's corner out of the icon, WinUI draws it on top).
 /// UI Automation reads it as an Image named by its emoji, or "Custom icon"; a glyph is not read (the tab's name says
 /// it all).
 /// </summary>
@@ -112,10 +117,16 @@ internal sealed partial class TabIcon : Grid
     private const string MissingGlyph = "";
     private const string WelcomeGlyph = "";
 
+    /// <summary>The linked worktree's mark: Segoe Fluent Icons U+E8B7, the graph's worktree badge glyph
+    /// (RefBadgeRenderer.WorktreeGlyph), at the Mac's 7.5 pt mark size rounded to 8.</summary>
+    private const string WorktreeGlyph = "\uE8B7";
+    private const double WorktreeMarkSize = 8;
+
     private readonly TextBlock _emoji;
     private readonly Image _image;
     private readonly FontIcon _glyph;
     private readonly Ellipse _dot;
+    private readonly FontIcon _worktree;
     private TabIconState? _shown;
 
     public TabIcon()
@@ -154,8 +165,8 @@ internal sealed partial class TabIcon : Grid
             IsHitTestVisible = false,
         };
 
-        // Only the dot takes the pointer: its tooltip names the profile. Its center stands ProfileDotInset inside the
-        // icon's lower-right corner.
+        // The dot and the linked worktree mark take the pointer, for their tooltips (this one names the profile). Its
+        // center stands ProfileDotInset inside the icon's lower-right corner.
         double ring = PaletteResources.Double("ProfileDotRing");
         double dot = PaletteResources.Double("ProfileDotSize") + 2 * ring;
         double shift = dot / 2 - PaletteResources.Double("ProfileDotInset");
@@ -171,9 +182,26 @@ internal sealed partial class TabIcon : Grid
             Visibility = Visibility.Collapsed,
         };
 
+        // Its center stands ProfileDotInset inside the icon's lower-left corner, as the dot's in the lower-right; its
+        // tooltip says what it is. Not read by UI Automation (the tab icon's peer has no children).
+        double markShift = WorktreeMarkSize / 2 - PaletteResources.Double("ProfileDotInset");
+        _worktree = new FontIcon
+        {
+            Glyph = WorktreeGlyph,
+            FontSize = WorktreeMarkSize,
+            Width = WorktreeMarkSize,
+            Height = WorktreeMarkSize,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(-markShift, 0, 0, -markShift),
+            Visibility = Visibility.Collapsed,
+        };
+        ToolTipService.SetToolTip(_worktree, "Linked worktree");
+
         Children.Add(_emoji);
         Children.Add(_image);
         Children.Add(_glyph);
+        Children.Add(_worktree);
         Children.Add(_dot);
     }
 
@@ -236,6 +264,16 @@ internal sealed partial class TabIcon : Grid
             _glyph.Foreground = color is { } lane
                 ? TabColors.Brush(TabColors.Lane(lane))
                 : PaletteResources.Brush(state.Selected ? "TabTitleSelectedBrush" : "TabTitleBrush");
+        }
+
+        if (state.LinkedWorktree)
+        {
+            _worktree.Foreground = PaletteResources.Brush(state.Selected ? "TabTitleSelectedBrush" : "TabTitleBrush");
+            _worktree.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _worktree.Visibility = Visibility.Collapsed;
         }
 
         if (state.ProfileColor is { } profile)

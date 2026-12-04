@@ -98,7 +98,8 @@ internal sealed class BlameRows
 /// of lines from one commit: its short SHA, message, author and date, all sanitized; "Not Committed Yet" on a tinted band
 /// for a working tree's new lines; empty until git's groups reach it), its number, then its text in syntax colours drawn
 /// by <see cref="DiffLineRenderer"/>. Unwrapped, a long line scrolls the rows sideways; wrapped (<see cref="Wraps"/>),
-/// each line is as tall as its text at the card's width.
+/// each line is as tall as its text at the card's width. A line over <see cref="LongLine.Cap"/> units draws cut, then
+/// the dim <see cref="LongLine.Mark"/> (BlameView.swift 231 at d4011a0), measured with it.
 /// <para>
 /// The lines show as soon as the first rows are made (<see cref="BlameRows"/>, off the UI thread, once per map); until
 /// then skeleton rows. git's groups fill the gutters in place: a batch adds its new commits' texts and redraws, it
@@ -451,8 +452,8 @@ internal sealed partial class BlameCanvas : UserControl
         {
             int built = rows.Built;
             _layout = new DiffLayout(count, r => r < built
-                ? m.WrappedHeight(DiffWrap.AsciiLines(rows.Paints[r].DisplayText, columns)
-                    ?? renderer.MeasureLines(rows.Paints[r].DisplayText, columns))
+                ? m.WrappedHeight(DiffWrap.AsciiLines(rows.Paints[r].MeasuredText, columns)
+                    ?? renderer.MeasureLines(rows.Paints[r].MeasuredText, columns))
                 : line);
         }
         else

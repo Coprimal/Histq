@@ -145,7 +145,7 @@ public sealed class DiffLayout
         }
 
         int Lines(DiffRow? row) =>
-            row is null ? 1 : DiffWrap.AsciiLines(row.Paint.DisplayText, columns) ?? Math.Max(1, measureLines(row.Paint.DisplayText, columns));
+            row is null ? 1 : DiffWrap.AsciiLines(row.Paint.MeasuredText, columns) ?? Math.Max(1, measureLines(row.Paint.MeasuredText, columns));
 
         return new DiffLayout(rows.Count, index =>
         {

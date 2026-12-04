@@ -258,7 +258,7 @@ public sealed partial class ToastHost : StackPanel
 
     /// <summary>What Copy copies (OperationToast.copyText): the title, the detail and the whole message, a blank line
     /// between them, each line sanitized.</summary>
-    private static string CopyText(string title, string? detail, string message)
+    internal static string CopyText(string title, string? detail, string message)
     {
         string whole = string.Join("\n", message.Split('\n')
             .Select(line => DisplayText.Sanitize(line.TrimEnd('\r'), CopyLineLimit)));
@@ -271,7 +271,7 @@ public sealed partial class ToastHost : StackPanel
     /// clipboard (CLIPBRD_E_CANT_OPEN) or it failed (logged). The task completes on that thread: the caller's await
     /// returns to its own.
     /// </summary>
-    private static Task<bool> CopyAsync(string text)
+    internal static Task<bool> CopyAsync(string text)
     {
         var copied = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>

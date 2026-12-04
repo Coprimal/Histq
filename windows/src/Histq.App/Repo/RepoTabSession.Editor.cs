@@ -147,8 +147,10 @@ internal sealed partial class RepoTabSession
     /// </summary>
     internal void OpenEditorFor(string path)
     {
-        // Another file's editor drops this one: its unsaved text is asked about first.
-        if (LeaveAsks && !string.Equals(Editor!.Path, path, StringComparison.Ordinal))
+        // Another file's editor drops this one: its unsaved text is asked about first (as the open conflict's unsaved
+        // choices are, text typed in its Output box among them).
+        FlushConflictEdits?.Invoke();
+        if (LeaveAsks && !string.Equals(Editor?.Path, path, StringComparison.Ordinal))
         {
             LeaveThen(() => OpenEditorFor(path));
             return;
@@ -278,20 +280,26 @@ internal sealed partial class RepoTabSession
     internal bool LeavePending => _leaving;
 
     /// <summary>Leaving the edited file asks first (asksBeforeLeavingConflict): its text is unsaved, or being
-    /// saved.</summary>
-    internal bool LeaveAsks => Editor is { Dirty: true } or { Saving: true };
+    /// saved; or the conflict editor's ticks and edits are unsaved (<see cref="IsConflictDirty"/>, also while a write
+    /// of them runs), as the Mac's hasUnsavedEdits (isConflictDirty || isEditorDirty) for closing a tab, a window or a
+    /// workspace. <see cref="ConfirmLeaveEditorAsync"/> asks about whichever it is.</summary>
+    internal bool LeaveAsks => Editor is { Dirty: true } or { Saving: true } || IsConflictDirty;
 
     /// <summary>
     /// The leave guard (asksBeforeLeavingConflict, leaveConflictSaving, leaveConflictDiscarding at 52c12c9): true to go
     /// on. No editor, or no unsaved text, goes on at once. Else the prompt asks: Save writes the text and goes on only
     /// once written (refused, the disk notice shows on the Edit tab; failed, a toast; either way it stays); Don't Save
     /// drops the editor and goes on; Cancel stays. A save running, or a prompt already up, stays without asking. The
-    /// caller's way out must check again for text typed during the save. UI thread; returns there.
+    /// caller's way out must check again for text typed during the save. Unsaved conflict choices ask the conflict
+    /// editor's leave prompt instead (<see cref="ConfirmLeaveConflictAsync"/>). UI thread; returns there.
     /// </summary>
     internal async Task<bool> ConfirmLeaveEditorAsync()
     {
         if (Editor is { Saving: true } || _leaving)
             return false;
+        FlushConflictEdits?.Invoke();
+        if (IsConflictDirty)
+            return await ConfirmLeaveConflictAsync();
         if (Editor is not { Dirty: true } editor)
             return true;
         _leaving = true;

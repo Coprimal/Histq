@@ -785,10 +785,21 @@ internal sealed partial class WindowManager
     internal bool AsksBeforeClosing(MainWindow window) => Asking(window, null).Count > 0;
 
     /// <summary>The tabs of <paramref name="window"/> among <paramref name="ids"/> (null: all), in tab order, whose
-    /// mounted repo layout has unsaved editor text or a save running.</summary>
-    private static List<Guid> Asking(MainWindow window, IReadOnlyCollection<Guid>? ids) =>
-        [.. window.Tabs.Tabs.Select(tab => tab.Id)
-            .Where(id => (ids is null || ids.Contains(id)) && window.SessionOf(id) is { LeaveAsks: true })];
+    /// mounted repo layout has unsaved editor text or a save running, or unsaved conflict choices (text typed in the
+    /// conflict editor's open Output box applied first, <see cref="FlushConflictEdits"/>).</summary>
+    private static List<Guid> Asking(MainWindow window, IReadOnlyCollection<Guid>? ids)
+    {
+        List<Guid> candidates = [.. window.Tabs.Tabs.Select(tab => tab.Id).Where(id => ids is null || ids.Contains(id))];
+        foreach (Guid id in candidates)
+            FlushConflictEdits(window, id);
+        return [.. candidates.Where(id => window.SessionOf(id) is { LeaveAsks: true })];
+    }
+
+    /// <summary>The conflict editor's open Output box of tab <paramref name="id"/>'s mounted layout applied to its merge
+    /// (in memory only), so a close counts its typed text as unsaved choices. Never in <c>LeaveAsks</c> itself: the tab
+    /// host reads that on every sync. UI thread.</summary>
+    private static void FlushConflictEdits(MainWindow window, Guid id) =>
+        window.SessionOf(id)?.FlushConflictEdits?.Invoke();
 
     /// <summary>While a tab of <paramref name="ids"/> (null: the whole window) has unsaved editor text, the first one
     /// asks (its tab selected, so its prompt names its file); the set is read again after each answer, since the window
@@ -887,8 +898,13 @@ internal sealed partial class WindowManager
 
     /// <summary>The popped-out archived tab has unsaved editor text: popping another out asks first (a flyout row then
     /// acts once it has closed). UI thread.</summary>
-    internal bool ArchivedOutAsks(MainWindow window) =>
-        window.Tabs.ArchivedOut is { } shown && window.SessionOf(shown.Id) is { LeaveAsks: true };
+    internal bool ArchivedOutAsks(MainWindow window)
+    {
+        if (window.Tabs.ArchivedOut is not { } shown)
+            return false;
+        FlushConflictEdits(window, shown.Id);
+        return window.SessionOf(shown.Id) is { LeaveAsks: true };
+    }
 
     // Worktrees (ported from WindowModel.swift at 888c259: wire's openInTab and asksBeforeRemovingWorktree, 595-615;
     // closeRemovedWorktreeTabs, 1136-1156).
@@ -1620,17 +1636,21 @@ internal sealed partial class WindowManager
         }
     }
 
-    /// <summary>Reads the repo keys off the UI thread and hands them to the window's tabs, unless it closed meanwhile.
-    /// A workspace window's folders are read as received ones (<see cref="RepoGroupKey.Of(string)"/>, nothing under a
-    /// UNC or device path), an Untitled window's as the user's own.</summary>
+    /// <summary>Reads the repo keys and linked worktree flags off the UI thread and hands them to the window's tabs,
+    /// unless it closed meanwhile. A workspace window's folders are read as received ones
+    /// (<see cref="RepoGroupKey.KeyAndLink"/>: nothing under a UNC or device path), an Untitled window's as the user's
+    /// own.</summary>
     private async Task ReadRepoKeysAsync(MainWindow window, IReadOnlyList<(Guid Id, string Path)> requests)
     {
         bool own = window.Workspace is null;
-        List<(Guid Id, string Path, string? Key)> keys;
+        List<(Guid Id, string Path, string? Key, bool Linked)> keys;
         try
         {
-            keys = await Task.Run(() =>
-                requests.Select(request => (request.Id, request.Path, RepoKey(request.Path, own))).ToList());
+            keys = await Task.Run(() => requests.Select(request =>
+            {
+                (string? key, bool linked) = RepoKey(request.Path, own);
+                return (request.Id, request.Path, key, linked);
+            }).ToList());
         }
         catch (Exception error)
         {
@@ -1712,8 +1732,14 @@ internal sealed partial class WindowManager
     /// spellings of one repository share a key; the standardized path when that cannot be read (a volume mounted only
     /// as a folder). <paramref name="own"/>: one of the user's own folders, read under a UNC path too. A received folder's
     /// key is the real path <see cref="RepoGroupKey.Of(string)"/> walked without following a link, never opened here
-    /// (opening follows links, which could reach a share).
+    /// (opening follows links, which could reach a share). With it, whether the folder is a linked worktree, read in the
+    /// same walk (<see cref="RepoGroupKey.KeyAndLink"/>, <see cref="RepoGroupKey.KeyAndLinkOfUserFolder"/>).
     /// </summary>
-    private static string? RepoKey(string folder, bool own) =>
-        own ? RepoGroupKey.OfUserFolder(folder) is { } key ? FinalPath.Of(key) ?? key : null : RepoGroupKey.Of(folder);
+    private static (string? Key, bool Linked) RepoKey(string folder, bool own)
+    {
+        if (!own)
+            return RepoGroupKey.KeyAndLink(folder);
+        (string? key, bool linked) = RepoGroupKey.KeyAndLinkOfUserFolder(folder);
+        return (key is null ? null : FinalPath.Of(key) ?? key, linked);
+    }
 }

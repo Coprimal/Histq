@@ -18,7 +18,7 @@
 //
 // Ported from UndoJournal.swift at fa39b0c: the core M3 needs (commit, amend, stage, unstage, discard; index, carry and
 // discard modes; pending operations). The stash entries and the per-path states they record (M4) live in
-// UndoJournal.Stash.cs; resolve entries decode and validate there, and stepping them waits for the conflict editor (M7).
+// UndoJournal.Stash.cs, with the resolve entries and their step (M7).
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -54,8 +54,9 @@ public enum UndoErrorKind
     /// Mode or administrator rights).</summary>
     SymlinkNotAllowed,
 
-    /// <summary>The next step is a resolved conflict's, which only the conflict editor (M7) undoes and redoes.</summary>
-    ResolveNotSupported,
+    /// <summary>Git cannot bring a resolved file's conflict back (<c>checkout -m</c>): it has no record of it, or a side
+    /// deleted it.</summary>
+    ConflictGone,
 }
 
 /// <summary>Why an undo, a redo or a guarded file write was refused. Equal when the kind and path are equal.</summary>
@@ -97,7 +98,8 @@ public sealed class UndoError : Exception, IEquatable<UndoError>
         UndoErrorKind.UnsafePath => $"\"{path}\" would be written outside the repository.",
         UndoErrorKind.SymlinkNotAllowed =>
             $"Windows did not let Histq create the symbolic link \"{path}\" (it needs Developer Mode or administrator rights), so this operation cannot be undone.",
-        UndoErrorKind.ResolveNotSupported => "Undo of a resolved conflict comes with the conflict editor.",
+        UndoErrorKind.ConflictGone =>
+            "Git cannot bring back this file's conflict (it has no record of it, or one side deleted the file), so its resolution cannot be undone.",
         _ => "The undo history of this repository cannot be read.",
     };
 }
@@ -123,7 +125,7 @@ public static class NotUndoableReasons
 
 public sealed partial class UndoJournal
 {
-    /// <summary>The operations the journal records (resolve entries are read, never stepped, until M7).</summary>
+    /// <summary>The operations the journal records.</summary>
     [JsonConverter(typeof(SwiftRawEnumConverter<Kind>))]
     public enum Kind
     {
@@ -699,14 +701,22 @@ public sealed partial class UndoJournal
     internal async Task<Entry> StepAsync(Direction direction, GitOperations ops)
     {
         var state = Load();
-        // While an operation is in progress only its resolve entries step (refused until M7); another one's are left.
-        if (await OperationKeyAsync(ops).ConfigureAwait(false) is { } key)
+        // While an operation is in progress only its resolve entries step; another operation's are forgotten (with
+        // this step's save).
+        var key = await OperationKeyAsync(ops).ConfigureAwait(false);
+        if (state.Resolves?.Operation != key)
         {
-            throw ResolveRefusal(direction, state.Resolves?.Operation == key ? state.Resolves : null);
+            state.Resolves = null;
         }
 
-        // The operation they belonged to moved on: forgotten with this step's save.
-        state.Resolves = null;
+        if (key is not null)
+        {
+            var resolves = state.Resolves ?? throw new UndoError(UndoErrorKind.OperationInProgress);
+            var stepped = await StepResolveAsync(direction, resolves, (await TopLevelAsync(ops).ConfigureAwait(false)).Ops)
+                .ConfigureAwait(false);
+            Save(state);
+            return stepped;
+        }
 
         // Saved only with the step: a refusal leaves the skipped entries in the file.
         await DropStaleAsync(direction, state, ops).ConfigureAwait(false);
@@ -716,8 +726,8 @@ public sealed partial class UndoJournal
         await ValidateNamesAsync(entry, ops).ConfigureAwait(false);
         if (entry.Kind == Kind.Resolve)
         {
-            // Recorded in their own lists; one found here is not stepped either until the conflict editor (M7).
-            throw new UndoError(UndoErrorKind.ResolveNotSupported);
+            // Recorded only in their own lists: one found here is not a journal Histq wrote.
+            throw new UndoError(UndoErrorKind.UnreadableJournal);
         }
 
         if (IsStashKind(entry.Kind))

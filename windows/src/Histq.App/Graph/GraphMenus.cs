@@ -9,7 +9,9 @@
 // Here" (Soft…, Mixed…, Hard…) after the compares, with "Cherry-pick Commit" (off on HEAD's commit) and "Revert Commit"
 // between them ("Cherry-pick Merge…" and "Revert Merge…" on a merge, which ask for its mainline parent: the Mac always
 // takes parent 1) (RepoMenus.commit, GraphMenus.swift 340-366 at 52c12c9; each through CheckoutFlow or a form of
-// OperationDialogs, then the session's write). The other operations come with their milestones; Copy › Link on <remote>
+// OperationDialogs, then the session's write); after them "Squash N Commits…" (the clicked row of a multi-selection) and
+// "Interactive Rebase from Here…", each off with the Mac's reason, open the rebase sheet (GraphMenus.swift 370-379 at
+// d4011a0; InteractiveRebaseView). The other operations come with their milestones; Copy › Link on <remote>
 // with the hosting integrations (M8). Patches (ported from GraphMenus.swift at 888c259: wipPatch 214-245, filePatch
 // 246-259, the commit menu's Copy as Patch / Save as Patch… 400-415, patchSelection 451-467): the commit menu's "Copy as
 // Patch" and "Save as Patch…" ("Copy N Commits as Patch" on the clicked row of a multi-selection), off with the reason
@@ -24,6 +26,7 @@
 // sidebar's Stashes card (RepoMenus.stash at 52c12c9): Apply Stash, Pop Stash, Drop Stash… (confirmed), Copy SHA, each
 // on that row's stash by its hash; a stash file's Apply This File (RepoMenus.stashFile at 52c12c9). A reflog row's menu
 // (RepoMenus.reflog at 52c12c9): Checkout This Commit (Detached)… (confirmed), Create Branch Here…, Copy SHA.
+using Histq.App.Rebase;
 using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
@@ -449,6 +452,21 @@ internal static class GraphMenus
         items.Add(reset);
         items.Add(new MenuFlyoutSeparator());
 
+        // The clicked row in a multi-selection: squash the selection; the rebase sheet shows the Core's own refusal when
+        // the loaded log missed something (GraphMenus.swift 370-379 at d4011a0).
+        (IReadOnlyList<string> squash, string? squashReason) = host.Session.SquashSelection(selection, data);
+        if (squash.Count >= 2 && squash.Contains(hash, StringComparer.Ordinal))
+        {
+            string count = squash.Count.ToString(System.Globalization.CultureInfo.CurrentCulture);
+            items.Add(actions.Item($"Squash {count} Commits…", () => OpenSquash(host, squash),
+                enabled: squashReason is null, toolTip: squashReason));
+        }
+
+        string? rebaseReason = host.Session.RebaseUnavailableReason(hash, data);
+        items.Add(actions.Item("Interactive Rebase from Here…", () => OpenRebaseFromHere(host, hash),
+            enabled: rebaseReason is null, toolTip: rebaseReason));
+        items.Add(new MenuFlyoutSeparator());
+
         // The clicked row in a multi-selection of commits: export them all, as one series (the Mac's 400-415).
         (IReadOnlyList<string> selected, string? selectionReason) = PatchSelection(selection, snapshot);
         bool several = selected.Count >= 2 && selected.Contains(hash, StringComparer.Ordinal);
@@ -503,6 +521,16 @@ internal static class GraphMenus
 
         return items;
     }
+
+    /// <summary>"Interactive Rebase from Here…" on <paramref name="hash"/>: the rebase sheet at once, its todo read off
+    /// the UI thread (RepoSession.openInteractiveRebase(from:) at d4011a0). Also the QA rebase run's path.</summary>
+    internal static void OpenRebaseFromHere(IRepoMenuHost host, string hash) =>
+        _ = InteractiveRebaseView.OpenAsync(host.XamlRoot, host.Session, new RebaseRequest.FromCommit(hash));
+
+    /// <summary>"Squash N Commits…" on <paramref name="commits"/> (graph order): the squash sheet at once
+    /// (RepoSession.openSquash at d4011a0).</summary>
+    private static void OpenSquash(IRepoMenuHost host, IReadOnlyList<string> commits) =>
+        _ = InteractiveRebaseView.OpenAsync(host.XamlRoot, host.Session, new RebaseRequest.Squash(commits));
 
     /// <summary>Create Here › Branch…: the Create Branch form for commit <paramref name="hash"/> (shown as
     /// <paramref name="label"/>), then the branch (checked out when the form says so).</summary>

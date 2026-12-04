@@ -8,6 +8,8 @@
 // New here: each row's paint record (DiffRowPaint), made with the rows: the text with its control and bidi formatting
 // characters replaced one for one (display only, so token and emphasis offsets still hold), and for a line of printable
 // ASCII and tabs the coloured pieces a monospaced font draws at column x, so a draw needs no text layout object.
+// A long line draws only its first LongLine.Cap units, then a dim mark (LongLine, DiffLineTable.swift 2531-2550 at
+// d4011a0).
 using System.Globalization;
 
 namespace Histq.Core;
@@ -92,7 +94,7 @@ public readonly record struct DiffPaintPiece(int Column, string Text, TokenKind 
 
 /// <summary>
 /// How a row's text is drawn: <see cref="DisplayText"/> (the text with each control or bidi formatting character but a
-/// tab replaced by U+FFFD, one for one, and cut at <see cref="DiffRowPaint.MaxDisplayLength"/>), and for a line of
+/// tab replaced by U+FFFD, one for one, and cut by <see cref="LongLine"/>), and for a line of
 /// printable ASCII and tabs (<see cref="IsMonospace"/>) its pieces by colour, tabs expanded to the next stop of
 /// <see cref="DiffRowPaint.TabWidth"/> columns, cut every <see cref="SegmentColumns"/> columns so a draw skips the
 /// pieces outside the viewport; and the changed part's columns. A line with other characters is drawn from
@@ -106,14 +108,17 @@ public sealed class DiffRowPaint
     /// <summary>A piece never spans more columns: a long line draws only the pieces on screen.</summary>
     public const int SegmentColumns = 128;
 
-    /// <summary>The longest text drawn, in UTF-16 units: a hostile minified line stays cheap to lay out.</summary>
-    public const int MaxDisplayLength = 20_000;
+    /// <summary>The longest text drawn, in UTF-16 units: a hostile minified line stays cheap to lay out
+    /// (<see cref="LongLine.Cap"/>).</summary>
+    public const int MaxDisplayLength = LongLine.Cap;
 
     private static readonly DiffPaintPiece[] NoPieces = [];
 
-    private DiffRowPaint(string display, bool monospace, int columns, DiffPaintPiece[] pieces, DiffTextRange? emphasis)
+    private DiffRowPaint(
+        string display, bool cut, bool monospace, int columns, DiffPaintPiece[] pieces, DiffTextRange? emphasis)
     {
         DisplayText = display;
+        IsCut = cut;
         IsMonospace = monospace;
         Columns = columns;
         Pieces = pieces;
@@ -121,13 +126,25 @@ public sealed class DiffRowPaint
     }
 
     /// <summary>The text to draw: control and bidi formatting characters (but tabs) replaced by U+FFFD one for one, cut
-    /// at <see cref="MaxDisplayLength"/>.</summary>
+    /// by <see cref="LongLine"/>. Only for drawing: copy, search and the editor use the row's whole text.</summary>
     public string DisplayText { get; }
+
+    /// <summary>The line was cut (<see cref="LongLine"/>): <see cref="LongLine.Mark"/> draws after
+    /// <see cref="DisplayText"/>, from column <see cref="TextColumns"/>.</summary>
+    public bool IsCut { get; }
+
+    /// <summary>The columns of <see cref="DisplayText"/> alone (<see cref="Columns"/> without the mark).</summary>
+    public int TextColumns => IsCut ? Columns - LongLine.Mark.Length : Columns;
+
+    /// <summary><see cref="DisplayText"/> as wide as the row draws, for measuring a wrapped row: with one ASCII column
+    /// per mark character when cut (LongLine.measured).</summary>
+    public string MeasuredText => IsCut ? DisplayText + LongLine.MeasureStandIn : DisplayText;
 
     /// <summary>Every character is printable ASCII or a tab: the pieces draw it in a monospaced font.</summary>
     public bool IsMonospace { get; }
 
-    /// <summary>The text's width in columns (tabs expanded) when monospaced; its length otherwise.</summary>
+    /// <summary>The text's width in columns (tabs expanded) when monospaced, its length otherwise; plus the mark's
+    /// length when cut (<see cref="IsCut"/>), so the row scrolls to the mark's end.</summary>
     public int Columns { get; }
 
     /// <summary>The coloured pieces (monospaced only), by segment, then by kind.</summary>
@@ -141,9 +158,11 @@ public sealed class DiffRowPaint
     public static DiffRowPaint Make(string text, IReadOnlyList<SyntaxToken> tokens, DiffTextRange? emphasis)
     {
         var display = Display(text);
+        var cut = display.Length < text.Length;
+        var markColumns = cut ? LongLine.Mark.Length : 0;
         if (!IsPrintableAscii(display))
         {
-            return new DiffRowPaint(display, false, display.Length, NoPieces, null);
+            return new DiffRowPaint(display, cut, false, display.Length + markColumns, NoPieces, null);
         }
 
         // Each unit's column, and the expanded line with each column's kind (null: blank).
@@ -228,21 +247,18 @@ public sealed class DiffRowPaint
             marked = new DiffTextRange(columnOf[range.Start], columnOf[range.End] - columnOf[range.Start]);
         }
 
-        return new DiffRowPaint(display, true, columns, [.. pieces], marked);
+        return new DiffRowPaint(display, cut, true, columns + markColumns, [.. pieces], marked);
     }
 
     /// <summary>
-    /// <paramref name="text"/> cut at <see cref="MaxDisplayLength"/> (never half a surrogate pair) with each control
-    /// character but a tab, each bidi formatting character and each line or paragraph separator replaced by U+FFFD, one
-    /// unit for one, so a hostile line can neither reorder what shows nor shift the token offsets.
+    /// <paramref name="text"/> cut by <see cref="LongLine"/> (before the text element holding unit
+    /// <see cref="LongLine.Cap"/>) with each control character but a tab, each bidi formatting character and each line
+    /// or paragraph separator replaced by U+FFFD, one unit for one, so a hostile line can neither reorder what shows nor
+    /// shift the token offsets.
     /// </summary>
     public static string Display(string text)
     {
-        var length = text.Length;
-        if (length > MaxDisplayLength)
-        {
-            length = char.IsHighSurrogate(text[MaxDisplayLength - 1]) ? MaxDisplayLength - 1 : MaxDisplayLength;
-        }
+        var length = LongLine.VisibleLength(text);
 
         char[]? output = null;
         for (var index = 0; index < length; index++)
@@ -275,6 +291,75 @@ public sealed class DiffRowPaint
         }
 
         return true;
+    }
+}
+
+/// <summary>
+/// A line longer than <see cref="Cap"/> UTF-16 units draws only its first part, then a dim <see cref="Mark"/> (in the
+/// line numbers' colour): laying out a 1 MB line costs too much per draw (LongLine in App/Diff/DiffLineTable.swift
+/// 2531-2550 at d4011a0). The row keeps the whole line, so copy, selection, search and the editor get it all.
+/// </summary>
+public static class LongLine
+{
+    /// <summary>The longest text drawn, in UTF-16 units.</summary>
+    public const int Cap = 10_000;
+
+    /// <summary>Drawn after a cut line.</summary>
+    public const string Mark = " … line truncated";
+
+    /// <summary>One ASCII column per <see cref="Mark"/> character, to measure a cut row as it draws.</summary>
+    public const string MeasureStandIn = "xxxxxxxxxxxxxxxxx";
+
+    /// <summary>How far before the cap <see cref="VisibleLength"/> looks for a text element's start.</summary>
+    private const int Window = 1_024;
+
+    /// <summary><paramref name="text"/> is longer than <see cref="Cap"/>: it draws cut, with the mark.</summary>
+    public static bool IsCut(string text) => text.Length > Cap;
+
+    /// <summary>The part of <paramref name="text"/> that draws; null when it all does.</summary>
+    public static string? Visible(string text) => IsCut(text) ? text[..VisibleLength(text)] : null;
+
+    /// <summary>
+    /// How many of <paramref name="text"/>'s units draw: all of a line up to <see cref="Cap"/>, else those before the
+    /// text element (<see cref="StringInfo"/>) holding unit <see cref="Cap"/>, so a cut never splits a surrogate pair
+    /// or a combining sequence. Only the text near the cap is read: the walk starts at the closest printable ASCII unit
+    /// at or before the cap (a text element starts there, unless a rare prepended concatenation mark comes before it),
+    /// at most <see cref="Window"/> units back; with no ASCII that close (a hostile run of combining marks, a flag or a
+    /// joined emoji sequence) the walk starts at the window's start, so the cut still lands between two scalars.
+    /// </summary>
+    public static int VisibleLength(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        if (text.Length <= Cap)
+        {
+            return text.Length;
+        }
+
+        var floor = Cap - Window;
+        var start = Cap;
+        while (start > floor && text[start] is < ' ' or > '~')
+        {
+            start--;
+        }
+
+        if (char.IsLowSurrogate(text[start]))
+        {
+            start--;
+        }
+
+        // The element's end is decided by the units up to the scalar at the cap: read no further.
+        var span = text.AsSpan(0, Math.Min(text.Length, Cap + 2));
+        var at = start;
+        while (true)
+        {
+            var length = StringInfo.GetNextTextElementLength(span[at..]);
+            if (length <= 0 || at + length > Cap)
+            {
+                return at;
+            }
+
+            at += length;
+        }
     }
 }
 

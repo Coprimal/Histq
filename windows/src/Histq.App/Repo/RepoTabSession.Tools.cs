@@ -87,6 +87,8 @@ internal sealed partial class RepoTabSession
     /// Save. UI thread; only after the first rows (git is resolved then, else the tool fails).</summary>
     internal void SelectTool(RepoTool tool)
     {
+        // Text typed in the conflict editor's open Output box counts as an unsaved choice.
+        FlushConflictEdits?.Invoke();
         if (LeaveAsks)
         {
             LeaveThen(() => SelectTool(tool));

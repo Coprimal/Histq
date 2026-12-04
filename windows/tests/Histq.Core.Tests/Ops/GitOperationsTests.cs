@@ -30,7 +30,11 @@
 // revision (`-`, `@{-N}`) is refused, and a path below a folder link (or a folder path holding one), a file whose path
 // is itself a folder link, or a real folder holding one, are refused with the outside file untouched, while on Windows
 // a true symlink there runs (git removes the link, the outside folder stays), and a revision path that is not UTF-8 is
-// refused as UnreadablePath.
+// refused as UnreadablePath. Conflict writes (M7): a resolve or "Create Conflict Chunks" of a path below a folder link
+// is refused with the outside folder untouched. Merge tool (M7): a fake tool in the repo's config (`mergetool.qa.cmd`)
+// resolves and stages a conflicted file with theirs, git leaving `<path>.orig`; a tool name that is not a plain name is
+// refused before git runs; a path below a folder link is refused; only ProgramFiles, ProgramFiles(x86) and ProgramW6432
+// are added to the write environment, and (Windows) ProgramFiles reaches the tool.
 // Ported from GitOperationsTests.swift at fa39b0c (87 re-scoped to the M3 operations, 113, 289-400), at 52c12c9
 // (38, 66, 160, 206, 248; the conflict labels come with the conflict editor in M7) and at 888c259 (131, 179).
 using System.Text;
@@ -720,6 +724,140 @@ public sealed class GitOperationsTests
         Assert.Empty(after.ConflictedPaths);
         Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD"));
         Assert.Empty(await fx.GitAsync("status", "--porcelain"));
+    }
+
+    // Conflict writes (security, M7): a resolve or "Create Conflict Chunks" of a path below a folder link (a junction
+    // on Windows, a folder symlink elsewhere) is refused before anything is written, during the fixture's stopped
+    // merge; nothing lands in the outside folder (no temp file either), and the link, HEAD, the status and the merge
+    // stay.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConflictWritesRefuseAPathBelowALink(bool chunks)
+    {
+        using var fx = await Repo.CreateAsync("conflict");
+        var keep = await LinkOutsideAsync(fx, "junc", "keep.txt");
+        var outside = Fixtures.Snapshot(Path.GetDirectoryName(keep)!);
+
+        await AssertRefusedAsync(fx, "junc/keep.txt", keep, () => chunks
+            ? fx.Ops.WriteConflictChunksAsync("junc/keep.txt", "<<<<<<< ours\n"u8.ToArray(), Token)
+            : fx.Ops.ResolveAsync("junc/keep.txt", "resolved\n"u8.ToArray(), Token));
+        Assert.Equal(outside, Fixtures.Snapshot(Path.GetDirectoryName(keep)!));
+        Assert.Equal(RepoState.Operation.Merge, (await fx.StateAsync()).Operation);
+    }
+
+    // Merge tool (M7): the fake `qa` tool of the repo's config copies theirs over the conflicted add.txt; with
+    // `trustExitCode` git takes its exit 0 as resolved and stages the file, and leaves `add.txt.orig` (the backup git
+    // keeps while `mergetool.keepBackup` is unset, as on the Mac). The merge stays in progress for the other files.
+    [Fact]
+    public async Task MergeToolResolvesAndStagesWithTheConfiguredTool()
+    {
+        using var fx = await Repo.CreateAsync("conflict");
+        await ConfigureQaToolAsync(fx, "");
+        var theirs = await fx.GitAsync("show", ":3:add.txt");
+        var conflicted = await File.ReadAllTextAsync(fx.PathOf("add.txt"), Token);
+
+        await fx.Ops.RunMergeToolAsync("add.txt", "qa", Token);
+        Assert.Equal(theirs + "\n", await File.ReadAllTextAsync(fx.PathOf("add.txt"), Token));
+        var staged = Assert.Single(await fx.LinesAsync("ls-files", "-s", "--", "add.txt"));
+        Assert.EndsWith(" 0\tadd.txt", staged, StringComparison.Ordinal);
+        Assert.Equal(conflicted, await File.ReadAllTextAsync(fx.PathOf("add.txt.orig"), Token));
+        var state = await fx.StateAsync();
+        Assert.Equal(RepoState.Operation.Merge, state.Operation);
+        Assert.Equal(["gone.txt", "long.txt"], state.ConflictedPaths.Order(StringComparer.Ordinal));
+    }
+
+    // Merge tool names (security, M7): only a plain name (ASCII letters, digits, `._-`, starting with a letter or
+    // digit) reaches git as `--tool=<name>`; `-x` (an option), `a b` and the others are refused before git runs (a
+    // runner whose git cannot start would fail otherwise), the file and its stages untouched.
+    [Fact]
+    public async Task MergeToolRefusesANameThatIsNotAPlainName()
+    {
+        foreach (var name in new[] { "qa", "vimdiff", "qa-tool", "my.tool_2", "a.b_c", "1x" })
+        {
+            Assert.True(GitOperations.IsMergeToolName(name), name);
+        }
+
+        string[] refused = ["-x", "a b", ".x", "_x", "x;y", "x/y", "x=y", "\u00e9", "x\n", " qa"];
+        foreach (var name in refused)
+        {
+            Assert.False(GitOperations.IsMergeToolName(name), name);
+        }
+
+        using var fx = await Repo.CreateAsync("conflict");
+        var stages = await fx.GitAsync("ls-files", "-s", "--", "add.txt");
+        var noGit = new GitOperations(
+            new GitRunner(Path.Combine(fx.Copy.Folder, "nonexistent", "git")), fx.Folder, fx.Ops.Env);
+        foreach (var name in refused)
+        {
+            var error = await Assert.ThrowsAsync<GitOperationError>(() => noGit.RunMergeToolAsync("add.txt", name, Token));
+            Assert.Equal(GitOperationErrorKind.Unsupported, error.Kind);
+        }
+
+        Assert.Equal(stages, await fx.GitAsync("ls-files", "-s", "--", "add.txt"));
+    }
+
+    // Merge tool (security, M7): a path below a folder link (a junction on Windows) is refused before git runs, the qa
+    // tool configured; nothing lands in the outside folder.
+    [Fact]
+    public async Task MergeToolRefusesAPathBelowALink()
+    {
+        using var fx = await Repo.CreateAsync("conflict");
+        await ConfigureQaToolAsync(fx, "");
+        var keep = await LinkOutsideAsync(fx, "junc", "keep.txt");
+        var outside = Fixtures.Snapshot(Path.GetDirectoryName(keep)!);
+
+        await AssertRefusedAsync(fx, "junc/keep.txt", keep, () => fx.Ops.RunMergeToolAsync("junc/keep.txt", "qa", Token));
+        Assert.Equal(outside, Fixtures.Snapshot(Path.GetDirectoryName(keep)!));
+    }
+
+    // The merge-tool environment (M7): of the app's environment, only ProgramFiles, ProgramFiles(x86) and ProgramW6432
+    // (names in any case) are added, and the Windows base environment of every other git call has none of them.
+    [Fact]
+    public void MergeToolAddsOnlyTheProgramFolders()
+    {
+        var inherited = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["PROGRAMFILES"] = @"C:\Program Files",
+            ["ProgramFiles(x86)"] = @"C:\Program Files (x86)",
+            ["PATH"] = @"C:\Windows",
+            ["ProgramData"] = @"C:\ProgramData",
+            ["CommonProgramFiles"] = @"C:\Program Files\Common Files",
+        };
+
+        var added = GitInvocation.MergeToolVariables(inherited);
+        Assert.Equal(
+            ["ProgramFiles", "ProgramFiles(x86)"], added.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(@"C:\Program Files", added["ProgramFiles"]);
+        var @base = GitInvocation.WindowsBaseEnvironment(null, null, inherited, null);
+        Assert.DoesNotContain(@base.Keys, key => GitInvocation.MergeToolInheritedKeys.Contains(key, StringComparer.OrdinalIgnoreCase));
+    }
+
+    // Merge tool (Windows, M7): git's mergetool--lib finds Windows tools below ProgramFiles, so the run's environment
+    // has it (the test's hermetic base has none): the qa tool records its environment.
+    [Fact]
+    public async Task MergeToolGetsProgramFiles()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Windows sets ProgramFiles.");
+        var programFiles = Environment.GetEnvironmentVariable("ProgramFiles");
+        Assert.False(string.IsNullOrEmpty(programFiles));
+        using var fx = await Repo.CreateAsync("conflict");
+        Assert.DoesNotContain(fx.Ops.Env.Keys, key => string.Equals(key, "ProgramFiles", StringComparison.OrdinalIgnoreCase));
+        var record = Path.Combine(fx.Copy.Folder, "tool-env.txt");
+        await ConfigureQaToolAsync(fx, $"env > {GitInvocation.ShellQuoted(Fixtures.ShellPath(record))} && ");
+
+        await fx.Ops.RunMergeToolAsync("add.txt", "qa", Token);
+        var lines = await File.ReadAllLinesAsync(record, Token);
+        Assert.Contains($"ProgramFiles={programFiles}", lines, StringComparer.OrdinalIgnoreCase);
+        Assert.EndsWith(" 0\tadd.txt", await fx.GitAsync("ls-files", "-s", "--", "add.txt"), StringComparison.Ordinal);
+    }
+
+    /// <summary>Configures the fake merge tool <c>qa</c> in the repo: <paramref name="before"/> (shell commands ending
+    /// in <c>&amp;&amp; </c>, or empty) then a copy of theirs over the file, its exit code trusted.</summary>
+    private static async Task ConfigureQaToolAsync(Repo fx, string before)
+    {
+        await fx.GitAsync("config", "mergetool.qa.cmd", before + "cp \"$REMOTE\" \"$MERGED\"");
+        await fx.GitAsync("config", "mergetool.qa.trustExitCode", "true");
     }
 
     // Reverting a merge with -m 1 undoes the merged branch's changes on top of HEAD; a parent below 1 is refused before

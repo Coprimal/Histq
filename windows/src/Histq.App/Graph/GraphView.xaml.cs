@@ -259,6 +259,11 @@ public sealed partial class GraphView : UserControl
     /// <summary>The selected row's item (of several, the last one pressed); null for none.</summary>
     internal GraphItem? SelectedItem => _selected;
 
+    /// <summary>The row a plain selection moves to when new data drops the selected row (the repo layout's port of
+    /// dropVanishedSelection): given the item gone and the data shown, the item to select instead (used when it has a
+    /// row), or null to leave nothing selected. Unset: nothing is selected.</summary>
+    internal Func<GraphItem, GraphData, GraphItem?>? ReplaceVanished { get; set; }
+
     /// <summary>The selected rows' items in graph order (another worktree's row left out among several): one or none
     /// for a plain selection.</summary>
     internal IReadOnlyList<GraphItem> SelectedItems =>
@@ -569,7 +574,7 @@ public sealed partial class GraphView : UserControl
             }
         }
 
-        bool changed = _items.Count > 0 ? KeepItems(source) : KeepSelected(source);
+        bool changed = _items.Count > 0 ? KeepItems(source) : KeepSelected(source, data);
         Rows.SetAnchor(anchorItem is { } anchored ? source.RowOf(anchored) : -1);
         UpdateLitBranches();
         ApplyLayout();
@@ -578,10 +583,19 @@ public sealed partial class GraphView : UserControl
             SelectionChanged?.Invoke(_selected);
     }
 
-    /// <summary>The selected item where its row is now in <paramref name="source"/>; none when it is gone (true).</summary>
-    private bool KeepSelected(SnapshotSource source)
+    /// <summary>The selected item where its row is now in <paramref name="source"/>; when it is gone (true), the item
+    /// <see cref="ReplaceVanished"/> gives for <paramref name="data"/> if it has a row, else none.</summary>
+    private bool KeepSelected(SnapshotSource source, GraphData data)
     {
         long selected = _selected is { } wanted ? source.RowOf(wanted) : -1;
+        if (selected < 0 && _selected is { } gone && ReplaceVanished?.Invoke(gone, data) is { } next
+            && source.RowOf(next) is >= 0 and var row)
+        {
+            _selected = next;
+            Rows.Select(row);
+            return true;
+        }
+
         bool lost = selected < 0 && _selected is not null;
         if (selected < 0)
             _selected = null;

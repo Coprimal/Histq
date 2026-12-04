@@ -564,8 +564,13 @@ internal sealed partial class SubmodulePanel : Grid
     };
 
     /// <summary>A commit between the two pointers (SubmoduleCommitRow at 888c259): a plus when the checkout has it, a
-    /// minus when only the recorded commit has it, its short sha, subject, refs and date; every text sanitized.</summary>
-    private static Grid CommitRow(SubmoduleChange.Commit commit, GraphDateFormatter? dates)
+    /// minus when only the recorded commit has it, its short sha, subject, refs and date; every text sanitized. The
+    /// mark's help is <paramref name="newHelp"/> or <paramref name="oldHelp"/> (the diff's change card names the new and
+    /// old pointers instead).</summary>
+    internal static Grid CommitRow(
+        SubmoduleChange.Commit commit, GraphDateFormatter? dates,
+        string newHelp = "In the checkout, not in the recorded commit",
+        string oldHelp = "In the recorded commit, not in the checkout")
     {
         var row = new Grid { Height = FileListView.RowHeight, Padding = new Thickness(6, 0, 6, 0), ColumnSpacing = 8 };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -581,7 +586,7 @@ internal sealed partial class SubmodulePanel : Grid
         };
         if (commit.IsNew)
             mark.Foreground = PaletteResources.Brush("BrandAccentBrush");
-        string side = commit.IsNew ? "In the checkout, not in the recorded commit" : "In the recorded commit, not in the checkout";
+        string side = commit.IsNew ? newHelp : oldHelp;
         ToolTipService.SetToolTip(mark, side);
         row.Children.Add(mark);
         var sha = new TextBlock

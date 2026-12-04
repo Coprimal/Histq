@@ -72,7 +72,8 @@ public sealed class WindowTabs
     /// <param name="IsMissing">The folder is gone or no longer a repository: the tab shows "Repo not found".</param>
     /// <param name="RepoKey">The repository's common dir (<see cref="RepoGroupKey"/>), shared by its worktrees' tabs;
     /// null until read or for a Welcome tab. Tabs with the same key sit side by side, in a worktree box.</param>
-    /// <param name="Emoji">The tab's emoji, or an uploaded image's reference (<see cref="CustomIcon.Ref"/>); null for none.</param>
+    /// <param name="Emoji">The tab's emoji, or an uploaded image's reference (<see cref="CustomIcon.Ref"/>); null for none.
+    /// The same on every tab of a repo (<see cref="SetEmoji"/>).</param>
     /// <param name="Pinned">In the pinned area at the far left; a worktree box is pinned whole, and in no manual group.</param>
     /// <param name="IconColor">The book icon's color, an index into the graph lane palette; null for the default.</param>
     /// <param name="Archived">The archived tab popped out beside the archive button: at most one, never pinned and in no
@@ -91,6 +92,12 @@ public sealed class WindowTabs
         SavedProfile? Profile = null, bool IsChecking = false)
     {
         public Guid Id { get; init; } = Guid.NewGuid();
+
+        /// <summary>The folder is a linked worktree, not its repo's main one
+        /// (<see cref="RepoGroupKey.IsLinkedWorktree(string)"/>): its icon wears the worktree mark. Read with
+        /// <see cref="RepoKey"/> (<see cref="ApplyRepoKeys"/>), never saved. Ported from WindowModel.swift at
+        /// b290725.</summary>
+        public bool IsLinkedWorktree { get; init; }
 
         /// <summary>The alias, else the repo folder's name, or "New Tab" for a Welcome tab.</summary>
         public string Title => Alias ?? (Path is null ? "New Tab" : PathFlavor.Host.LastComponent(Path));
@@ -136,8 +143,9 @@ public sealed class WindowTabs
     public Guid? SelectedTabId => selectedTabId;
 
     /// <summary>
-    /// Called with the repo tabs whose <see cref="Tab.RepoKey"/> must be read (<see cref="RepoGroupKey"/>), last in the
-    /// call that needs them; the app reads them off the UI thread and hands them to <see cref="ApplyRepoKeys"/>.
+    /// Called with the repo tabs whose <see cref="Tab.RepoKey"/> and <see cref="Tab.IsLinkedWorktree"/> must be read
+    /// (<see cref="RepoGroupKey"/>), last in the call that needs them; the app reads them off the UI thread and hands them
+    /// to <see cref="ApplyRepoKeys"/>.
     /// </summary>
     public Action<IReadOnlyList<(Guid Id, string Path)>>? RepoKeysNeeded { get; set; }
 
@@ -226,13 +234,16 @@ public sealed class WindowTabs
         else if (IndexOf(opener) is { } at)
         {
             var tab = new Tab(path, RepoKey: tabs[at].RepoKey, GroupId: tabs[at].GroupId);
+            // The repo's icon at once (SetEmoji); read again for its linked worktree mark.
+            if (tab.RepoKey is not null)
+            {
+                tab = tab with { Emoji = tabs[at].Emoji, IconColor = tabs[at].IconColor };
+            }
+
             tabs.Insert(Math.Min(BoxEnd(at) + 1, NormalEnd), tab);
             Normalize();
             Select(tab.Id);
-            if (tab.RepoKey is null)
-            {
-                RequestRepoKeys([tab.Id]);
-            }
+            RequestRepoKeys([tab.Id]);
         }
         else
         {
@@ -262,16 +273,35 @@ public sealed class WindowTabs
     /// <summary>The profile the app's session of the tab uses, kept for <see cref="SavedTabs"/>.</summary>
     public void SetProfile(Guid id, SavedProfile? profile) => Update(id, tab => tab with { Profile = profile });
 
-    /// <summary>Sets the repo keys read for <see cref="RepoKeysNeeded"/> and puts the tabs in order. A tab closed or
-    /// pointed elsewhere meanwhile keeps what it has. Ported from WindowModel.swift at 888c259.</summary>
-    public void ApplyRepoKeys(IEnumerable<(Guid Id, string Path, string? Key)> keys)
+    /// <summary>Sets the repo keys and linked worktree flags read for <see cref="RepoKeysNeeded"/> and puts the tabs in
+    /// order. A tab closed or pointed elsewhere meanwhile keeps what it has. A tab given a key with neither an icon nor an
+    /// icon color takes those of another tab of its repo, so a repo's tabs keep one icon (<see cref="SetEmoji"/>).
+    /// Ported from WindowModel.swift at 888c259 and b290725.</summary>
+    public void ApplyRepoKeys(IEnumerable<(Guid Id, string Path, string? Key, bool Linked)> keys)
     {
-        foreach (var (id, path, key) in keys)
+        List<Guid> applied = [];
+        foreach (var (id, path, key, linked) in keys)
         {
-            if (IndexOf(id) is { } index && string.Equals(tabs[index].Path, path, StringComparison.Ordinal)
-                && !string.Equals(tabs[index].RepoKey, key, StringComparison.Ordinal))
+            if (IndexOf(id) is { } index && string.Equals(tabs[index].Path, path, StringComparison.Ordinal))
             {
-                tabs[index] = tabs[index] with { RepoKey = key };
+                if (!string.Equals(tabs[index].RepoKey, key, StringComparison.Ordinal)
+                    || tabs[index].IsLinkedWorktree != linked)
+                {
+                    tabs[index] = tabs[index] with { RepoKey = key, IsLinkedWorktree = linked };
+                }
+
+                applied.Add(id);
+            }
+        }
+
+        // Once every key is set, so a tab finds its peer whatever their order.
+        foreach (var id in applied)
+        {
+            if (IndexOf(id) is { } index && tabs[index] is { RepoKey: { } key, Emoji: null, IconColor: null }
+                && tabs.Find(tab => string.Equals(tab.RepoKey, key, StringComparison.Ordinal)
+                    && (tab.Emoji is not null || tab.IconColor is not null)) is { } peer)
+            {
+                tabs[index] = tabs[index] with { Emoji = peer.Emoji, IconColor = peer.IconColor };
             }
         }
 
@@ -361,7 +391,7 @@ public sealed class WindowTabs
         var reopened = InsertClosed(closed, path);
         Normalize();
         Select(reopened.Id);
-        if (!reopened.IsMissing && reopened.RepoKey is null)
+        if (!reopened.IsMissing)
         {
             RequestRepoKeys([reopened.Id]);
         }
@@ -579,7 +609,10 @@ public sealed class WindowTabs
             return false;
         }
 
-        tabs[index] = tabs[index] with { Path = path, IsMissing = false, RepoKey = null, IsChecking = false };
+        tabs[index] = tabs[index] with
+        {
+            Path = path, IsMissing = false, RepoKey = null, IsLinkedWorktree = false, IsChecking = false,
+        };
         RequestRepoKeys([id]);
         return true;
     }
@@ -608,15 +641,42 @@ public sealed class WindowTabs
     }
 
     /// <summary>Set Icon: an uploaded image's reference as is, else its last emoji only (<see cref="TabEmoji.Normalized"/>);
-    /// null, or text with no emoji, removes it.</summary>
-    public void SetEmoji(string? emoji, Guid id) =>
-        Update(id, tab => tab with
+    /// null, or text with no emoji, removes it. Every tab of its repo (<see cref="RepoTabIndices"/>) takes it too.
+    /// Ported from WindowModel.swift at b290725.</summary>
+    public void SetEmoji(string? emoji, Guid id)
+    {
+        var value = CustomIcon.IsRef(emoji) ? emoji : emoji is null ? null : TabEmoji.Normalized(emoji);
+        foreach (var index in RepoTabIndices(id))
         {
-            Emoji = CustomIcon.IsRef(emoji) ? emoji : emoji is null ? null : TabEmoji.Normalized(emoji),
-        });
+            tabs[index] = tabs[index] with { Emoji = value };
+        }
+    }
 
-    /// <summary>Icon Color: an index into the graph lane palette; null for the default.</summary>
-    public void SetIconColor(int? color, Guid id) => Update(id, tab => tab with { IconColor = color });
+    /// <summary>Icon Color: an index into the graph lane palette; null for the default. Every tab of its repo takes it
+    /// too.</summary>
+    public void SetIconColor(int? color, Guid id)
+    {
+        foreach (var index in RepoTabIndices(id))
+        {
+            tabs[index] = tabs[index] with { IconColor = color };
+        }
+    }
+
+    /// <summary>The indices of the tab <paramref name="id"/> and the other tabs of its repo (<see cref="Tab.RepoKey"/>),
+    /// the popped-out archived tab's box included (not the archive's stowed entries); just the tab's while its repo is
+    /// unread.</summary>
+    private List<int> RepoTabIndices(Guid id)
+    {
+        if (IndexOf(id) is not { } at)
+        {
+            return [];
+        }
+
+        var key = tabs[at].RepoKey;
+        return Enumerable.Range(0, tabs.Count)
+            .Where(index => key is null ? index == at : string.Equals(tabs[index].RepoKey, key, StringComparison.Ordinal))
+            .ToList();
+    }
 
     /// <summary>Pin Tab / Unpin Tab: the tab with its whole worktree box; they leave their manual group. Pinned tabs go
     /// to the end of the pinned area, unpinned ones to the start of the others. The selection stays.</summary>
@@ -1691,8 +1751,7 @@ public sealed class WindowTabs
 
         Normalize();
         Select(tabs.Find(tab => reopened.Contains(tab.Id))?.Id);
-        RequestRepoKeys(tabs.Where(tab => reopened.Contains(tab.Id) && !tab.IsMissing && tab.RepoKey is null)
-            .Select(tab => tab.Id));
+        RequestRepoKeys(tabs.Where(tab => reopened.Contains(tab.Id) && !tab.IsMissing).Select(tab => tab.Id));
         RequestFolderChecks(reopened);
     }
 

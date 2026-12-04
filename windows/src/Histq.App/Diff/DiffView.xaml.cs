@@ -58,6 +58,10 @@ namespace Histq.App.Diff;
 /// decode (HEIC, past its size caps) says it has no preview.
 /// </para>
 /// <para>
+/// A submodule (a gitlink file) shows its pointer change in the lines' place (<see cref="SubmoduleChangeCard"/>,
+/// DiffView.swift 183-186 and 648-650 at d4011a0): its skeleton at once, the pointer read off the UI thread.
+/// </para>
+/// <para>
 /// The lines' hunk buttons and line menu (<see cref="DiffTableCanvas.ApplyRequested"/>; RepoSession.apply at fa39b0c)
 /// stage, unstage or discard a working tree file's lines, or revert a commit's lines into the working tree, through the
 /// session (<see cref="RepoTabSession.ApplyLinesAsync"/>). Discard and Revert ask first with the Mac's texts. While the
@@ -123,6 +127,9 @@ public sealed partial class DiffView : UserControl
     /// <summary>The editor's text, its file and the session's load it holds (<see cref="FileEditor.LoadId"/>); null for
     /// none.</summary>
     private FileEditorView? _editor;
+
+    /// <summary>A submodule's pointer change card, made the first time one shows (in the lines' place).</summary>
+    private SubmoduleChangeCard? _submodule;
     private string? _editorPath;
     private int _editorLoadId;
 
@@ -364,6 +371,7 @@ public sealed partial class DiffView : UserControl
         EndLineWriteBusy();
         Table.Show(null, _mode, _wraps);
         HideImages();
+        HideSubmodule();
     }
 
     /// <summary>A diff (or its notice) shows, or none does: the lines' buttons come back, unless a line write still runs.</summary>
@@ -384,6 +392,30 @@ public sealed partial class DiffView : UserControl
         Images.Release();
     }
 
+    /// <summary>The submodule's pointer change card in the lines' place, made the first time (its skeleton at once
+    /// unless <paramref name="quiet"/>, its read off the UI thread).</summary>
+    private void ShowSubmodule(FileTarget target, bool quiet)
+    {
+        if (_submodule is null)
+        {
+            _submodule = new SubmoduleChangeCard(_session, _manager);
+            if (Table.Parent is Panel lines)
+                lines.Children.Add(_submodule);
+        }
+
+        _submodule.Visibility = Visibility.Visible;
+        _submodule.Show(target, quiet);
+    }
+
+    /// <summary>The submodule card goes (its read dropped): another file, a notice or nothing shows.</summary>
+    private void HideSubmodule()
+    {
+        if (_submodule is not { } card)
+            return;
+        card.Cancel();
+        card.Visibility = Visibility.Collapsed;
+    }
+
     /// <summary>The skeleton now and the read of <paramref name="target"/>'s diff off the UI thread;
     /// <paramref name="quiet"/> (a read again after a write) keeps what shows until the new diff replaces it at the same
     /// scroll.</summary>
@@ -399,6 +431,7 @@ public sealed partial class DiffView : UserControl
             _detail = null;
             Table.Show(null, _mode, _wraps);
             HideImages();
+            HideSubmodule();
             PlaceholderNow();
         }
 
@@ -453,6 +486,8 @@ public sealed partial class DiffView : UserControl
         _detail = detail;
         EndLineWriteBusy();
         HidePlaceholder();
+        if (detail.Content != FileDiffContent.Submodule)
+            HideSubmodule();
         switch (detail.Content)
         {
             case FileDiffContent.Sections:
@@ -490,8 +525,12 @@ public sealed partial class DiffView : UserControl
             case FileDiffContent.SizeUnknown:
                 ShowNotice(NoticeGlyph, "Histq couldn't tell this file's size, so it does not show its diff.");
                 break;
-            case FileDiffContent.Submodule:
-                ShowNotice(NoticeGlyph, "This is a submodule: its pointer change is not shown here yet.");
+            case FileDiffContent.Submodule when _target is { } target:
+                CountsPanel.Visibility = Visibility.Collapsed;
+                NoticePanel.Visibility = Visibility.Collapsed;
+                Table.Show(null, _mode, _wraps);
+                HideImages();
+                ShowSubmodule(target, quiet: keepScroll);
                 break;
             default:
                 ShowNotice(NoticeGlyph, detail.IgnoresWhitespace
@@ -510,6 +549,7 @@ public sealed partial class DiffView : UserControl
     {
         EndLineWriteBusy();
         HidePlaceholder();
+        HideSubmodule();
         Table.Show(null, _mode, _wraps);
         HideImages();
         CountsPanel.Visibility = Visibility.Collapsed;

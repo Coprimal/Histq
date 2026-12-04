@@ -10,6 +10,13 @@ using Microsoft.UI.Dispatching;
 
 namespace Histq.App.Repo;
 
+/// <summary>One line of the footer's Activity log (ActivityEntry, App/Repo/RepoSession.swift 542-552 at d4011a0): an
+/// operation's outcome as its toast said it, stamped when it was raised: its <paramref name="Kind"/>, its
+/// <paramref name="Title"/>, its <paramref name="Detail"/> (a failure's hint, a warning's text, a success's what changed)
+/// and a failure's whole <paramref name="Message"/> (git's output). Plain values, redacted
+/// (<see cref="DisplayText.RedactUrlCredentials"/>), not sanitized: the log sanitizes what it shows.</summary>
+internal sealed record ActivityEntry(DateTimeOffset Date, ToastKind Kind, string Title, string? Detail, string? Message);
+
 /// <summary>
 /// A repo tab's log and graph rows (ported from RepoSession's load pipeline in App/Repo/RepoSession.swift at 6fa6d40:
 /// loadLog, loadWorktrees, readWorktrees, refreshWorktrees). Off the UI thread it resolves git
@@ -204,6 +211,60 @@ internal sealed partial class RepoTabSession : IDisposable
         _fadeWorktrees = fadeWorktrees;
         _ownStateDir = ownStateDir;
         _dispatcher = dispatcher;
+        // Subscribed first, so logged before any toast handler runs (and before the Notifications level filters it).
+        WriteFailed += problem => LogActivity(problem.Kind, problem.Title, problem.Detail, problem.Message);
+        OperationSucceeded += (title, detail) => LogActivity(ToastKind.Success, title, detail, null);
+    }
+
+    /// <summary>The most outcomes <see cref="Activity"/> keeps (RepoSession.activityLimit at d4011a0).</summary>
+    internal const int ActivityLimit = 500;
+
+    /// <summary>The longest failure message an <see cref="ActivityEntry"/> keeps, in text elements (git's stderr can be
+    /// long; the log keeps <see cref="ActivityLimit"/> of them).</summary>
+    private const int ActivityMessageLength = 20_000;
+
+    private readonly List<ActivityEntry> _activity = [];
+
+    /// <summary>The outcomes of this tab's operations, newest first (the footer's Activity log, ported from
+    /// RepoSession.activity at d4011a0): every failure, warning and success toast its writes raised
+    /// (<see cref="WriteFailed"/>, <see cref="OperationSucceeded"/>), whatever the Notifications level shows. In memory
+    /// for the session's life, at most <see cref="ActivityLimit"/>. UI thread.</summary>
+    internal IReadOnlyList<ActivityEntry> Activity => _activity;
+
+    /// <summary>An outcome was put on top of <see cref="Activity"/>. UI thread.</summary>
+    internal event Action<ActivityEntry>? ActivityLogged;
+
+    /// <summary>The titles of the operations still running, oldest first (the Activity log's running rows), each
+    /// redacted (<see cref="DisplayText.RedactUrlCredentials"/>: a checkout's target can hold a URL); raw otherwise
+    /// (sanitize to show). UI thread.</summary>
+    internal IReadOnlyList<string> RunningTitles =>
+        [.. _running.Select(operation => DisplayText.RedactUrlCredentials(operation.Title))];
+
+    /// <summary>
+    /// Adds an outcome on top of <see cref="Activity"/>, dropping the oldest past <see cref="ActivityLimit"/>
+    /// (logActivity at d4011a0). Stored redacted (<see cref="DisplayText.RedactUrlCredentials"/> on the raw text, the
+    /// toast's own path, so no URL's userinfo is kept), the message only for a failure, as the toast keeps it. Raw
+    /// otherwise: the Activity log sanitizes what it shows. UI thread.
+    /// </summary>
+    private void LogActivity(ToastKind kind, string title, string? detail, string? message)
+    {
+        string? kept = kind != ToastKind.Failure || string.IsNullOrWhiteSpace(message)
+            ? null
+            : DisplayText.Capped(DisplayText.RedactUrlCredentials(message).Trim(), ActivityMessageLength);
+        var entry = new ActivityEntry(
+            DateTimeOffset.Now, kind, DisplayText.RedactUrlCredentials(title),
+            string.IsNullOrWhiteSpace(detail) ? null : DisplayText.RedactUrlCredentials(detail), kept);
+        _activity.Insert(0, entry);
+        if (_activity.Count > ActivityLimit)
+            _activity.RemoveRange(ActivityLimit, _activity.Count - ActivityLimit);
+        try
+        {
+            ActivityLogged?.Invoke(entry);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("RepoTabSession.ActivityLogged", error);
+        }
     }
 
     /// <summary>
@@ -740,9 +801,9 @@ internal sealed partial class RepoTabSession : IDisposable
         }
     }
 
-    /// <summary>Keeps <paramref name="read"/> for the UI thread when its operation or its conflicted paths differ from
-    /// the last read (the snapshot's record equality compares the list by reference, so never that): it goes out with
-    /// the next data posted, or when the pass ends. Null (not read) changes nothing. The pump's.</summary>
+    /// <summary>Keeps <paramref name="read"/> for the UI thread when its operation, its conflicted paths or its labels
+    /// differ from the last read (the snapshot's record equality compares the list by reference, so never that): it
+    /// goes out with the next data posted, or when the pass ends. Null (not read) changes nothing. The pump's.</summary>
     private void StageOperation(RepoState.Snapshot? read)
     {
         if (read is null || SameOperation(read, _operationRead))
@@ -751,11 +812,13 @@ internal sealed partial class RepoTabSession : IDisposable
         _stagedOperation = read;
     }
 
-    /// <summary>The same operation with the same conflicted paths, in the same order.</summary>
+    /// <summary>The same operation with the same conflicted paths, in the same order, and the same labels (the banner's
+    /// title names them: a rebase that goes on to its next stop replays another commit).</summary>
     internal static bool SameOperation(RepoState.Snapshot? a, RepoState.Snapshot? b) =>
         a is null || b is null
             ? a is null && b is null
-            : a.Operation == b.Operation && a.ConflictedPaths.SequenceEqual(b.ConflictedPaths, StringComparer.Ordinal);
+            : a.Operation == b.Operation && a.ConflictedPaths.SequenceEqual(b.ConflictedPaths, StringComparer.Ordinal)
+              && a.Labels == b.Labels;
 
     /// <summary>The refs and HEAD (<see cref="RefReader"/>) with the read environment; null when they could not be
     /// read (the graph keeps the last badges). Throws only a cancellation.</summary>

@@ -7,7 +7,9 @@
 // Safety: a typed URL (add, set URL) and paths are checked first (ValidateSubmoduleUrl, ValidateSubmodulePath) and
 // always come after `--`, with `--literal-pathspecs`. A URL the repo provides is refused only for what git could run or
 // read as an option (RequireStoredUrl); a local path, `file://`, `http://` and `git://` stay git's own protocol policy
-// (`GIT_PROTOCOL_FROM_USER=0`: no file transport unless the user's config allows it), as on the Mac. That is checked
+// (`GIT_PROTOCOL_FROM_USER=0`: no file transport unless the user's config allows it), as on the Mac, except on Windows,
+// where a host form (UNC, `\\?\`, `\\.\`, `file://host`) is refused everywhere and a drive form (`C:/x`,
+// `file:///C:/x`) in `.gitmodules` (WindowsLocalUrl). That is checked
 // for the `.gitmodules` URLs, read strictly (every value of a name), of this level's submodules an update with init
 // initializes (before `init`, at each level, only for one not initialized yet: an initialized one keeps its config URL)
 // or a sync touches (not the nested levels its `--recursive` copies; no `.gitmodules` file: no git); and right before
@@ -42,8 +44,9 @@
 // path (auto-update still records it as a failure and throws only cancellation); an update with init and sync also
 // check the `.gitmodules` URLs, and an update or auto-update the config URL it clones from or the remote URLs it
 // fetches from, each with RequireStoredUrl alone (the Mac checks only a typed URL: add, set URL), an update recording a
-// refused one as a failure of its path; sync refuses a path that is not a `.gitmodules` submodule path and does nothing
-// without a `.gitmodules` file; ValidateSubmodulePath also applies RepoPath.IsSafe (on Windows no `\`, colon, reserved
+// refused one as a failure of its path; on Windows RequireStoredUrl also refuses a host form and, in `.gitmodules`, a
+// drive form (a user decision, not on the Mac); sync refuses a path that is not a `.gitmodules` submodule path and
+// does nothing without a `.gitmodules` file; ValidateSubmodulePath also applies RepoPath.IsSafe (on Windows no `\`, colon, reserved
 // device name or NTFS-forbidden character); ValidateSubmoduleUrl (typed URLs only) also refuses an https or ssh
 // authority or host that starts with `-`, and, on Windows, a drive path (`C:/x`, `C:x`) and a `\` before the colon,
 // which the Mac's scp-like rule would let through, and any `\` in an https or ssh URL; ModulesFolder takes a
@@ -239,7 +242,8 @@ public sealed partial class GitOperations
     /// others are still updated; with <paramref name="initialize"/> a <c>.gitmodules</c> URL of a submodule not yet
     /// initialized that git could run or read as an option (<see cref="RequireStoredUrl"/>) is one, git not run for it,
     /// and so is such a config URL a clone or fetch would use; a local path, <c>file://</c>, <c>http://</c> or
-    /// <c>git://</c> URL is left to git's protocol policy), <see cref="SubmoduleOperationError"/> for a path that fails
+    /// <c>git://</c> URL is left to git's protocol policy, except on Windows a host form anywhere and a drive form in
+    /// <c>.gitmodules</c>), <see cref="SubmoduleOperationError"/> for a path that fails
     /// <see cref="ValidateSubmodulePath"/>, and <see cref="GitOperationError"/> (<see cref="GitOperationErrorKind.PathInsideLink"/>)
     /// when a submodule's folder is below a link, is one or holds one: the update stops there.
     /// </summary>
@@ -285,8 +289,8 @@ public sealed partial class GitOperations
     /// below a link, is one or holds one is refused first (<see cref="GitOperationErrorKind.PathInsideLink"/>), then a
     /// <c>.gitmodules</c> URL of one of them that git could run or read as an option (<see cref="RequireStoredUrl"/>:
     /// <see cref="SubmoduleOperationErrorKind.InvalidURL"/>; a local path, <c>file://</c>, <c>http://</c> or <c>git://</c>
-    /// URL is copied, as on the Mac). A given path that is not exactly the path of a
-    /// <c>.gitmodules</c> entry (a folder above one included) is refused
+    /// URL is copied, as on the Mac, except on Windows a host or drive form). A given path that is not exactly the
+    /// path of a <c>.gitmodules</c> entry (a folder above one included) is refused
     /// (<see cref="SubmoduleOperationErrorKind.NotASubmodule"/>). Without a <c>.gitmodules</c> file in the worktree (a
     /// link is none) it does nothing and runs no git.
     /// </summary>
@@ -1016,7 +1020,7 @@ public sealed partial class GitOperations
                 continue;
             }
 
-            RequireStoredUrl(url);
+            RequireStoredUrl(url, gitmodules: true);
         }
     }
 
@@ -1043,20 +1047,27 @@ public sealed partial class GitOperations
                 record = record[(newline + 1)..];
             }
 
-            RequireStoredUrl(GitInvocation.DecodeUTF8(record)
-                ?? throw new SubmoduleOperationError(SubmoduleOperationErrorKind.InvalidURL, RepoPath.Escaped(record)));
+            RequireStoredUrl(
+                GitInvocation.DecodeUTF8(record)
+                ?? throw new SubmoduleOperationError(SubmoduleOperationErrorKind.InvalidURL, RepoPath.Escaped(record)),
+                gitmodules: false);
         }
     }
 
     /// <summary>
-    /// A URL the repo provides (a <c>.gitmodules</c> URL, a config's <c>submodule.&lt;name&gt;.url</c>, which <c>init</c>
-    /// resolves against this repo's remote, or a submodule's remote): refused (<see cref="SubmoduleOperationErrorKind.InvalidURL"/>, the value
-    /// <see cref="DisplayText.Sanitize"/>d) only when git could run it or read it as an option: a leading <c>-</c>, a
-    /// control character, <c>&lt;transport&gt;::</c>, or a <c>scheme://</c> or scp-like authority or host that starts
-    /// with <c>-</c>. A local path (a Windows drive path too), <c>file://</c>, <c>http://</c> and <c>git://</c> are left
-    /// to git's protocol policy (git refuses a submodule's file transport unless the user's config allows it).
+    /// A URL the repo provides (<paramref name="gitmodules"/>: a <c>.gitmodules</c> value; else a URL git already
+    /// resolved into a config: a <c>submodule.&lt;name&gt;.url</c>, which <c>init</c> resolves against this repo's
+    /// remote, or a submodule's remote): refused (<see cref="SubmoduleOperationErrorKind.InvalidURL"/>, the value
+    /// <see cref="DisplayText.Sanitize"/>d) when git could run it or read it as an option: a leading <c>-</c>, a control
+    /// character, <c>&lt;transport&gt;::</c>, or a <c>scheme://</c> or scp-like authority or host that starts with
+    /// <c>-</c>. On Windows also, by <see cref="WindowsLocalUrl"/>, a host form (UNC, <c>\\?\</c>, <c>\\.\</c>,
+    /// <c>\??\</c>, <c>file://host/share</c>, also after leading spaces: git would open it on another machine) at both checks, and a drive form (<c>C:/x</c>,
+    /// <c>file:///C:/x</c>) at the <c>.gitmodules</c> one only: git writes a relative URL of a local superproject into
+    /// the config as a drive path, which still goes to git's protocol policy. Any other local path, <c>file://</c>,
+    /// <c>http://</c> and <c>git://</c> are left to that policy, as on the Mac (git refuses a submodule's file
+    /// transport unless the user's config allows it).
     /// </summary>
-    private static void RequireStoredUrl(string url)
+    private static void RequireStoredUrl(string url, bool gitmodules)
     {
         var scheme = url.IndexOf("://", StringComparison.Ordinal);
         var colon = url.IndexOf(':', StringComparison.Ordinal);
@@ -1065,11 +1076,69 @@ public sealed partial class GitOperations
             : colon > 0 && !url[..colon].Contains('/', StringComparison.Ordinal) ? url[..colon]
             : "";
         if (url.StartsWith('-') || HasControlCharacter(url) || TransportPrefix().IsMatch(url)
-            || authority.StartsWith('-') || authority.Split('@')[^1].TrimStart('[').StartsWith('-'))
+            || authority.StartsWith('-') || authority.Split('@')[^1].TrimStart('[').StartsWith('-')
+            || (OperatingSystem.IsWindows() && IsRefusedWindowsLocalUrl(url, gitmodules)))
         {
             throw new SubmoduleOperationError(SubmoduleOperationErrorKind.InvalidURL, DisplayText.Sanitize(url));
         }
     }
+
+    /// <summary>The Windows path forms of a stored URL (<see cref="WindowsLocalUrl"/>).</summary>
+    internal enum WindowsLocalUrlForm
+    {
+        /// <summary>Neither: a relative <c>./</c> or <c>../</c> URL, https, ssh, scp-like, a POSIX path.</summary>
+        Other,
+
+        /// <summary>A drive path: <c>C:\x</c>, <c>C:/x</c>, <c>C:x</c>, <c>/C:/x</c>, <c>file:///C:/x</c>.</summary>
+        Drive,
+
+        /// <summary>A path on another machine or a device: <c>\\host\share</c>, <c>//host/share</c>, <c>\\?\</c>,
+        /// <c>\\.\</c>, <c>\??\UNC\host\share</c>, <c>file://host/share</c>, <c>file:////host/share</c>.</summary>
+        Host,
+    }
+
+    /// <summary>
+    /// The Windows path form of <paramref name="url"/>, by rule, not by list (pure string work, so it runs on any OS):
+    /// leading spaces and tabs are trimmed (so they hide no form), a leading <c>file:</c> (any case, those 5 characters
+    /// only) is dropped, then the rest is a <see cref="WindowsLocalUrlForm.Host"/> when it starts with one separator
+    /// (<c>\</c> or <c>/</c>), <c>??</c> and a separator (the NT object namespace <c>\??\</c>, which Win32 passes
+    /// through, so <c>\??\UNC\host\share</c> reaches another machine; <c>\??\C:\x</c> too, the safe side); else a
+    /// <see cref="WindowsLocalUrlForm.Drive"/> when it starts with an ASCII letter and <c>:</c>, or with one to three
+    /// separators then those; otherwise a <see cref="WindowsLocalUrlForm.Host"/> when it starts with two separators of
+    /// either kind (<c>\\</c>, <c>//</c>, <c>\/</c>, <c>/\</c>).
+    /// </summary>
+    internal static WindowsLocalUrlForm WindowsLocalUrl(string url)
+    {
+        var trimmed = url.TrimStart(' ', '\t');
+        var rest = trimmed.StartsWith("file:", StringComparison.OrdinalIgnoreCase) ? trimmed[5..] : trimmed;
+        if (rest.Length >= 4 && rest[0] is '\\' or '/' && rest[1] == '?' && rest[2] == '?' && rest[3] is '\\' or '/')
+        {
+            return WindowsLocalUrlForm.Host;
+        }
+
+        var separators = 0;
+        while (separators < rest.Length && rest[separators] is '\\' or '/')
+        {
+            separators++;
+        }
+
+        if (separators <= 3 && rest.Length > separators + 1 && char.IsAsciiLetter(rest[separators])
+            && rest[separators + 1] == ':')
+        {
+            return WindowsLocalUrlForm.Drive;
+        }
+
+        return separators >= 2 ? WindowsLocalUrlForm.Host : WindowsLocalUrlForm.Other;
+    }
+
+    /// <summary>Whether <see cref="RequireStoredUrl"/> refuses <paramref name="url"/> on Windows for its form: a host
+    /// form at both checks, a drive form at the <paramref name="gitmodules"/> one only.</summary>
+    internal static bool IsRefusedWindowsLocalUrl(string url, bool gitmodules) => WindowsLocalUrl(url) switch
+    {
+        WindowsLocalUrlForm.Host => true,
+        WindowsLocalUrlForm.Drive => gitmodules,
+        _ => false,
+    };
 
     /// <summary>The <c>.gitmodules</c> names by path (a path given twice is left out).</summary>
     private async Task<Dictionary<string, string>> SubmoduleNamesAsync()

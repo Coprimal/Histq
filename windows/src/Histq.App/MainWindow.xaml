@@ -52,8 +52,8 @@
         </Grid>
 
         <!-- Footer (MainView.swift WindowFooter), 30 epx under the sheet, on the window glass: Sidebar, the selected
-             repo's folder and its running operation, then the version and Detail. The toggles are off until a repo
-             layout has panels (phase 13). -->
+             repo's folder and its running operation, then the version, the Activity log and Detail. The toggles are off
+             until a repo layout has panels (phase 13); the Activity log button is off without a repo tab selected. -->
         <Grid
             x:Name="Footer"
             Grid.Row="2"
@@ -63,6 +63,7 @@
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
@@ -121,9 +122,22 @@
                 FontFamily="Cascadia Mono, Consolas"
                 FontSize="12"
                 Opacity="0.6" />
+            <!-- The selected tab's Activity log (MainView.swift 276-289 at d4011a0), right of the version. -->
+            <Button
+                x:Name="ActivityLogButton"
+                Grid.Column="3"
+                Padding="6,2,6,2"
+                VerticalAlignment="Center"
+                AutomationProperties.Name="Activity Log"
+                Background="Transparent"
+                BorderThickness="0"
+                IsEnabled="False"
+                ToolTipService.ToolTip="Activity Log">
+                <FontIcon FontSize="15" Glyph="&#xE8FD;" />
+            </Button>
             <Button
                 x:Name="DetailToggle"
-                Grid.Column="3"
+                Grid.Column="4"
                 Padding="6,2,6,2"
                 VerticalAlignment="Center"
                 AutomationProperties.Name="Hide Detail"

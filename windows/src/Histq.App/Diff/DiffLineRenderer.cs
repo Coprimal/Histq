@@ -106,6 +106,10 @@ internal readonly record struct DiffCell(
 /// matches off the UI thread), a layout's from its character regions, made once per row and search result and kept with
 /// the layout. A move to another match only compares indices.
 /// </para>
+/// <para>
+/// A cut line (<see cref="DiffRowPaint.IsCut"/>, <see cref="LongLine"/>) draws its visible part, then the dim
+/// <see cref="LongLine.Mark"/> in the line numbers' colour (DiffLineTable.swift 2567-2571 at d4011a0).
+/// </para>
 /// </summary>
 internal sealed class DiffLineRenderer : IDisposable
 {
@@ -382,6 +386,24 @@ internal sealed class DiffLineRenderer : IDisposable
                 ds.DrawText(piece.Text, new Rect(x, top, width + cw, lineHeight), colors[(int)piece.Kind], _text);
             }
         }
+
+        if (paint.IsCut)
+        {
+            float x = cell.TextX + paint.TextColumns * cw;
+            float width = LongLine.Mark.Length * cw;
+            if (x < right && x + width > cell.Left)
+            {
+                if (cell.Clip)
+                {
+                    ds.DrawText(LongLine.Mark, new Rect(x, top, Math.Min(width + cw, right - x), lineHeight),
+                        palette.LineNumber, _clipText);
+                }
+                else
+                {
+                    ds.DrawText(LongLine.Mark, new Rect(x, top, width + cw, lineHeight), palette.LineNumber, _text);
+                }
+            }
+        }
     }
 
     /// <summary>A line drawn from its text layout (wrapped, or not printable ASCII): its changed part's mark from the
@@ -466,7 +488,8 @@ internal sealed class DiffLineRenderer : IDisposable
     }
 
     /// <summary>The row's layout, made on its first draw: its display text in the cell's format and size (cut at a
-    /// Split half's edge), its tokens coloured, and its changed part's regions.</summary>
+    /// Split half's edge), its tokens coloured, and its changed part's regions; a cut line's mark after its text in the
+    /// line numbers' colour (tokens, the changed part and matches stop at the text's end).</summary>
     private CachedLayout LayoutFor(
         CanvasDrawingSession ds, long key, DiffRowPaint paint, IReadOnlyList<SyntaxToken> tokens, DiffTextRange? changed,
         in DiffCell cell, float height)
@@ -481,9 +504,19 @@ internal sealed class DiffLineRenderer : IDisposable
                 ? Math.Max(1, cell.Right - cell.TextX)
                 : (float)((paint.Columns + 2) * Metrics.CharWidth * 2);
         float layoutHeight = wraps ? Math.Max(1, height - (float)Metrics.WrapPadding) : (float)Metrics.LineHeight;
-        var layout = new CanvasTextLayout(ds, text, wraps ? _wrap : _text, width, layoutHeight);
+        var layout = new CanvasTextLayout(
+            ds, paint.IsCut ? text + LongLine.Mark : text, wraps ? _wrap : _text, width, layoutHeight);
         if (cell.Clip)
             layout.Options = CanvasDrawTextOptions.Clip;
+        if (paint.IsCut)
+        {
+            // A row measured without the mark (the diff table's wrap heights) hides a mark that wraps past its height
+            // rather than draw over the next row.
+            bool overflows = wraps && layout.LineCount * Metrics.WrapLineHeight > layoutHeight + 0.5;
+            layout.SetColor(
+                text.Length, LongLine.Mark.Length, overflows ? Color.FromArgb(0, 0, 0, 0) : DiffPalette.Current.LineNumber);
+        }
+
         Color[] colors = DiffPalette.Current.Tokens;
         foreach (SyntaxToken token in tokens)
         {

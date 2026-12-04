@@ -64,6 +64,14 @@ public sealed record StatePaths(string Root, string DataRoot, bool IsStateDirMod
         return path;
     }
 
+    /// <summary>
+    /// <c>Root\rebase\&lt;stateKey&gt;</c>, the folder of the interactive rebase files (todo and messages) of the
+    /// worktree at <paramref name="worktree"/> (<see cref="RepoKeys.StateKey"/>, which reads the disk), never in
+    /// <c>.git</c>. Not created: the app recreates it for each rebase started with no operation in progress and removes
+    /// it once no rebase is in progress. Ported from RepoSession.swift at d4011a0 (rebaseFolder 1382-1384, 7181).
+    /// </summary>
+    public string RebaseFolder(string worktree) => Path.Combine(Root, "rebase", RepoKeys.StateKey(worktree));
+
     /// <summary>Creates the root folder; called once at launch.</summary>
     public void Prepare() => TryCreate(Root);
 
