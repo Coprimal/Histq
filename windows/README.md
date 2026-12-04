@@ -66,7 +66,20 @@ For the VM's tab QA, `fixture-bridge export-workspace <out>` writes a `.histqws`
 
 - `test` (windows-latest, x64) and `test-arm64` (windows-11-arm): `dotnet test` of `tests/Histq.Core.Tests`, with the runner's Git for Windows. Each job sets `core.autocrlf false` before checkout, so the scripts keep LF line endings under Git Bash.
 
-The App builds only on CI (the WinUI XAML compiler does not run on macOS); the package job arrives with the App in phase 2.
+The App does not build on macOS (the WinUI XAML compiler, `makepri.exe` and `mt.exe` are Windows-only exes). It builds on CI, or in the QA VM:
+
+## Build in the QA VM (WinVM2)
+
+`scripts/vm-build.sh` (on the Mac) mirrors this checkout's `windows/` and `scripts/make-fixtures.sh` (tracked and untracked, not ignored) to `~/Downloads/HistqBuild-src`, the VM's `Z:\Downloads\HistqBuild-src`, then runs `scripts/vm-build.ps1` in the VMPal VM `WinVM2` (formerly "Windows VM 2"): `robocopy /MIR` onto `C:\Build\Histq\src` (timestamps kept, so MSBuild stays incremental), the CI package job's publish per architecture, with a subset of its folder checks (required files, PE architecture, a `.pri`; no manifest check, no `-p:Version`), into `C:\Build\Histq\out\<arch>\app` with `vm-install.ps1` beside it, and with `-Test` the CI test jobs' `dotnet test` (natively, arm64; `core.autocrlf false` for that process only). NuGet packages live in `C:\Build\Histq\nuget`. The VM has the .NET SDK CI pins (10.0.402, arm64, machine-wide).
+
+```sh
+windows/scripts/vm-build.sh                                   # Debug, arm64
+windows/scripts/vm-build.sh -Arch both -Test                  # both apps (x64 cross-published), then the tests
+windows/scripts/vm-build.sh -Configuration Release -Arch x64  # Release adds -p:HistqQa=true, as CI does
+windows/scripts/vm-build.sh -NoApp -Test                      # tests only
+```
+
+Install a build for QA with `vm-install.ps1 -Folder C:\Build\Histq\out\<arch>` (it stops every running Histq first). The x64 app runs in the ARM64 VM through Prism; CI's `test` job stays the only run on x64 hardware. When a milestone is done, delete `C:\Build\Histq\src\windows\**\bin|obj` and `C:\Build\Histq\out` (keep `nuget`).
 
 ## QA
 
@@ -109,7 +122,7 @@ VM sshd setup (Windows VM 2, done once in M5 phase 1): the `OpenSSH.Server` capa
 
 Submodules in the VM come from an ssh URL, `ssh://<user>@localhost/C:/HistqQA/…/sub.git`: the check adds the submodule with raw git (`-c core.sshCommand=…` with its `histq-qa-*` key) and the app updates and clones it over ssh with the profile's key. Git refuses file-transport submodules by default, and the app never sets `protocol.file.allow` (`git grep -n "protocol.file.allow" windows/src` prints nothing); only the Core tests (with `-c` or the `GIT_CONFIG_*` environment, for their own git calls) and the exit-m7 runner's click-submodule prep (a one-off `-c protocol.file.allow=always` on each of its three single commands, the submodule add and the two pulls in the submodule, raw git that builds the fixture) set `protocol.file.allow=always`.
 
-The VM (Windows VM 2) runs only CI artifacts: `gh run download <run> -n Histq-win-arm64`, add `scripts/vm-install.ps1`, zip the folder, copy it into the VM's `Downloads` (`VMPalMachine --cli cp`), then `Expand-Archive` and `vm-install.ps1 -Folder <folder> -AppArgs '-HistqStateDir','C:\HistqQA\state\<check>',… -Wait` (`-Launch` alone starts it without arguments). Never build, clone or install toolchains in the VM. Keep fixtures and states in `C:\HistqQA`, unzip a fresh fixture before each check, and look for `<stateDir>\Logs\crash.log` after each run (a recovered or fatal exception is written there in every build).
+The VM (Windows VM 2) runs builds from `scripts/vm-build.sh` (above) or CI artifacts: `gh run download <run> -n Histq-win-arm64`, add `scripts/vm-install.ps1`, zip the folder, copy it into the VM's `Downloads` (`VMPalMachine --cli cp`), then `Expand-Archive` and `vm-install.ps1 -Folder <folder> -AppArgs '-HistqStateDir','C:\HistqQA\state\<check>',… -Wait` (`-Launch` alone starts it without arguments). Never clone in the VM or build anywhere but `C:\Build\Histq`. Keep fixtures and states in `C:\HistqQA`, unzip a fresh fixture before each check, and look for `<stateDir>\Logs\crash.log` after each run (a recovered or fatal exception is written there in every build).
 
 ## Build cache
 
