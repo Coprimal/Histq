@@ -10,6 +10,9 @@
 // Not emulated: Swift searches for `/`, `:` and `@` by Character, so one followed by a combining mark is no delimiter
 // on the Mac, where this searches UTF-16 chars as git and curl do (`https://evil.example/́@github.com/o/r` is
 // github.com on the Mac, evil.example here: the host git connects to).
+// Windows-only refusals (roadmap M6 follow-up, not in RemoteURL.swift at 76522de): a one-letter drive (`C:\x`,
+// `C:/x`) is a local path, as git reads it on Windows, not scp host `c`; and an authority (userinfo, host and port)
+// holding any non-ASCII char gives nothing, so a combining mark can never bend it.
 using System.Buffers;
 using System.Text;
 
@@ -68,7 +71,8 @@ public sealed record RemoteUrl
         else
         {
             var colon = url.IndexOf(':', StringComparison.Ordinal);
-            if (url.Contains("://", StringComparison.Ordinal) || colon < 0 || url[..colon].Contains('/', StringComparison.Ordinal))
+            if (url.Contains("://", StringComparison.Ordinal) || colon < 0 || url[..colon].Contains('/', StringComparison.Ordinal)
+                || IsDriveLetter(url, colon))
             {
                 return null;
             }
@@ -79,6 +83,11 @@ public sealed record RemoteUrl
             {
                 path = path[1..];
             }
+        }
+
+        if (!authority.All(char.IsAscii))
+        {
+            return null;
         }
 
         string? userinfo = null;
@@ -131,6 +140,12 @@ public sealed record RemoteUrl
         && HasUsername == other.HasUsername && HasPassword == other.HasPassword;
 
     public override int GetHashCode() => HashCode.Combine(Host, Segments.Count, HasUsername, HasPassword);
+
+    /// <summary>
+    /// True when the scp-like colon at <paramref name="colon"/> ends a one-letter drive (<c>C:\x</c>, <c>C:/x</c>,
+    /// <c>C:x</c>): git on Windows reads that as a local path, never as ssh host <c>c</c>.
+    /// </summary>
+    internal static bool IsDriveLetter(string url, int colon) => colon == 1 && char.IsAsciiLetter(url[0]);
 
     /// <summary>ASCII letters lower-cased, every other char kept.</summary>
     private static string AsciiLower(string text) =>

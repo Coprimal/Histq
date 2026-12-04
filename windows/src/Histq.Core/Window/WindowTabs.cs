@@ -414,6 +414,24 @@ public sealed class WindowTabs
         }
     }
 
+    /// <summary>
+    /// The repo tab <paramref name="id"/>'s folder is gone while it is open (a worktree removed outside this tab: a
+    /// terminal, another window, an agent; a deleted repo): it shows "Repo not found" (Locate, Remove), as a restored
+    /// tab whose folder is gone does, out of its worktree box. What it saves (alias, marks, profile) stays, for Locate,
+    /// opening the folder again and the next launch; the app closes its session when its layout unmounts. No I/O.
+    /// Ported from WindowModel.showFolderGone, WindowModel.swift at 76522de.
+    /// </summary>
+    public void ShowFolderGone(Guid id)
+    {
+        if (IndexOf(id) is not { } index || tabs[index] is not { Path: not null, IsMissing: false })
+        {
+            return;
+        }
+
+        tabs[index] = tabs[index] with { IsMissing = true, RepoKey = null, IsLinkedWorktree = false };
+        Normalize();
+    }
+
     // Archive.
 
     /// <summary>Archive This Tab: the repo tab goes to the archive's front, and its neighbor is selected as when it

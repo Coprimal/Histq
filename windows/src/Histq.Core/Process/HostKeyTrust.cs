@@ -183,9 +183,9 @@ public sealed partial class HostKeyTrust(IReadOnlyDictionary<string, string> env
             return null;
         }
 
-        // scp-like: a colon before any slash; `./a:b` and `/a:b` are paths.
+        // scp-like: a colon before any slash; `./a:b`, `/a:b` and a one-letter drive (`C:\x`, `C:/x`) are paths.
         var colon = url.IndexOf(':', StringComparison.Ordinal);
-        if (colon < 0 || url.AsSpan(0, colon).Contains('/'))
+        if (colon < 0 || url.AsSpan(0, colon).Contains('/') || RemoteUrl.IsDriveLetter(url, colon))
         {
             return null;
         }

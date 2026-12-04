@@ -8,11 +8,12 @@ using Microsoft.UI.Xaml.Media;
 namespace Histq.App.Welcome;
 
 /// <summary>
-/// The page of a tab whose repo folder is gone (ported from RepoNotFoundView, App/Window/RepoNotFoundView.swift at
-/// 6fa6d40): one card, at most 560 epx wide and centered, that names the folder, with Locate (pick where it went, then it
-/// opens in this tab: <see cref="Shell.WindowManager.LocateRepo"/>) and Remove (closes the tab, and the window with its
-/// last tab). Unlike the Mac's, the picker cannot start at the nearest folder that still exists (the system folder
-/// picker takes no start folder), and nothing is probed here. Built in code: no XAML.
+/// The page of a tab whose repo folder is gone, at a session restore or removed while open (ported from
+/// RepoNotFoundView, App/Window/RepoNotFoundView.swift at 6fa6d40; the open tab's case at 76522de): one card, at most
+/// 560 epx wide and centered, that names the folder, with Locate (pick where it went, then it opens in this tab:
+/// <see cref="Shell.WindowManager.LocateRepo"/>) and Remove (closes the tab, and the window with its last tab). Unlike
+/// the Mac's, the picker cannot start at the nearest folder that still exists (the system folder picker takes no start
+/// folder), and nothing is probed here. Built in code: no XAML.
 /// </summary>
 internal sealed partial class RepoNotFoundView : UserControl
 {

@@ -4,8 +4,9 @@
 // ignored. Security: a git dir or common dir on a network share or device path (the repo's `.git` or `commondir` file
 // names it) is refused before any file system call. Regression: a write Histq brackets as its own change gives no
 // watcher refresh (the caller's own refresh is the only one), while a later outside change still does; a Start that
-// fails on a later root leaves no watcher running. Security and regression for the state keys: a UNC or device path
-// is never probed, and case variants of one folder give one key on Windows. Ported from RepoWatcher.swift at 6fa6d40.
+// fails on a later root leaves no watcher running; a worktree folder that is gone (removed, or renamed) gives one gone
+// callback, then nothing (at 76522de). Security and regression for the state keys: a UNC or device path is never
+// probed, and case variants of one folder give one key on Windows. Ported from RepoWatcher.swift at 6fa6d40.
 using System.Collections.Concurrent;
 
 namespace Histq.Core.Tests;
@@ -182,6 +183,77 @@ public sealed class RepoWatcherTests
         events.Clear();
         await File.WriteAllTextAsync(Path.Combine(repo, "watched.txt"), "x\n", Token);
         Assert.Equal(["watched.txt"], (await OneAsync(events)).Paths);
+    }
+
+    // A linked worktree removed outside its tab gives one gone callback after the debounce and no refresh;
+    // nothing is reported after it, a later change in the still-watched common dir included (bug regression: the tab
+    // shows "Repo not found" once). Ported from RepoWatcher.swift at 76522de.
+    [Fact]
+    public async Task GoneWorktreeFiresOnce()
+    {
+        using var sandbox = await Sandbox.CreateAsync();
+        var repo = await sandbox.MakeRepoAsync("repo");
+        var linked = Path.Combine(sandbox.Root, "linked");
+        await sandbox.GitAsync(["worktree", "add", "-q", "-b", "linked", linked], repo);
+        var env = await GitInvocation.ReadEnvironmentAsync(null, sandbox.Base, sandbox.Runner, linked, ct: Token);
+        var directories = await RepoDirectories.ResolveAsync(sandbox.Runner, linked, env, Token);
+        var events = new ConcurrentQueue<(RefreshScope Scope, IReadOnlyList<string>? Paths)>();
+        var gone = 0;
+        using var watcher = new RepoWatcher();
+        watcher.Start(
+            directories, (scope, paths) => events.Enqueue((scope, paths)), () => Interlocked.Increment(ref gone));
+        await Task.Delay(Settle, Token);
+        events.Clear();
+
+        // Removed from the main worktree: its folder and its git dir go (the git dir's HEAD is in the watched common
+        // dir).
+        await sandbox.GitAsync(["worktree", "remove", "--force", linked], repo);
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (Volatile.Read(ref gone) == 0 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(50, Token);
+        }
+
+        await Task.Delay(Settle, Token);
+        Assert.Equal(1, Volatile.Read(ref gone));
+        Assert.Empty(events);
+
+        // The common dir is still watched: a ref moved there reports nothing more.
+        var main = Path.Combine(repo, ".git", "refs", "heads", "main");
+        await File.WriteAllTextAsync(main, await File.ReadAllTextAsync(main, Token), Token);
+        await Task.Delay(Settle, Token);
+        Assert.Equal(1, Volatile.Read(ref gone));
+        Assert.Empty(events);
+    }
+
+    // A plain repo's folder renamed while watched (its own watcher sees nothing of it) gives one gone callback and no
+    // refresh, through the watcher on its name in its parent (bug regression). Ported from RepoWatcher.swift at
+    // 76522de.
+    [Fact]
+    public async Task RenamedRepoIsGone()
+    {
+        using var sandbox = await Sandbox.CreateAsync();
+        var repo = await sandbox.MakeRepoAsync("repo");
+        var env = await GitInvocation.ReadEnvironmentAsync(null, sandbox.Base, sandbox.Runner, repo, ct: Token);
+        var directories = await RepoDirectories.ResolveAsync(sandbox.Runner, repo, env, Token);
+        var events = new ConcurrentQueue<(RefreshScope Scope, IReadOnlyList<string>? Paths)>();
+        var gone = 0;
+        using var watcher = new RepoWatcher();
+        watcher.Start(
+            directories, (scope, paths) => events.Enqueue((scope, paths)), () => Interlocked.Increment(ref gone));
+        await Task.Delay(Settle, Token);
+        events.Clear();
+
+        Directory.Move(repo, Path.Combine(sandbox.Root, "renamed"));
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (Volatile.Read(ref gone) == 0 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(50, Token);
+        }
+
+        await Task.Delay(Settle, Token);
+        Assert.Equal(1, Volatile.Read(ref gone));
+        Assert.Empty(events);
     }
 
     // A UNC or device path keys as its standardized form and is never probed (security #5); a local path keys as its

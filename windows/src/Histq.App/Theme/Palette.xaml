@@ -231,10 +231,12 @@
     <!-- A pinned tab: its icon alone. The popped-out archived tab: one fixed width. -->
     <x:Double x:Key="PinnedTabWidth">44</x:Double>
     <x:Double x:Key="ArchivedTabWidth">160</x:Double>
-    <!-- Inside a tab: 6 from its sides, the 16 epx icon slot, 4, the title (13), the 16 epx close slot (glyph 10). -->
+    <!-- Inside a tab: 6 from its sides, the 16 epx icon slot, 4, the title (13), the 16 epx close slot (glyph 10). A
+         titled tab's icon stands 4 more in, clear of the tab's round left end (TabStrip.swift at 76522de). -->
     <x:Double x:Key="TabPadding">6</x:Double>
     <x:Double x:Key="TabSlot">16</x:Double>
     <x:Double x:Key="TabSlotSpacing">4</x:Double>
+    <x:Double x:Key="TabIconLeadingInset">4</x:Double>
     <x:Double x:Key="TabTitleFontSize">13</x:Double>
     <x:Double x:Key="TabCloseGlyphSize">10</x:Double>
     <!-- A tab's emoji or glyph is drawn at this share of its slot. The profile dot (6) with its 1 epx ring, its center

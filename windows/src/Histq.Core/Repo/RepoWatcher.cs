@@ -4,7 +4,8 @@
 // refreshes once after its write, so the changes the write made never trigger a second refresh, those delivered late
 // included (told apart by their change time, as the Mac's pendingChange/changeTime/exactTimes do). Ported from
 // RepoWatcher.swift at 6fa6d40 (change times at fa39b0c), with FileSystemWatcher in place of FSEvents (a watcher error,
-// such as its buffer overflowing, stands for FSEvents' "must scan subdirs").
+// such as its buffer overflowing, stands for FSEvents' "must scan subdirs"). The one-shot onGone (the worktree's folder
+// gone) ported from RepoWatcher.swift at 76522de.
 namespace Histq.Core;
 
 /// <summary>What a refresh reloads. <see cref="Refs"/> also reloads the log when a ref moved.</summary>
@@ -95,10 +96,11 @@ public sealed record RepoDirectories
 
 /// <summary>
 /// File system watchers on a repo's worktree and git dirs. Changes are classified (<see cref="ScopeOf"/>) and
-/// debounced; the callback gets each coalesced scope and the worktree paths behind its <see cref="RefreshScope.Status"/>
-/// on a thread-pool thread (callers marshal to their UI thread). Reads by Histq write nothing in these folders (no
-/// optional locks, no index refresh), so a refresh never triggers another one. Dispose it when the repo closes: at
-/// most one callback already in flight may still run after it returns, none starts later.
+/// debounced; the callback gets each coalesced scope and the worktree paths behind its
+/// <see cref="RefreshScope.Status"/> on a thread-pool thread (callers marshal to their UI thread), or the one-shot gone
+/// callback once the worktree's folder is gone. Reads by Histq write nothing in these folders (no optional locks, no
+/// index refresh), so a refresh never triggers another one. Dispose it when the repo closes: at most one callback
+/// already in flight may still run after it returns, none starts later.
 /// </summary>
 /// <param name="ownStateDir">Histq's own state folder (its logs), whose changes never count: a repo that contains it
 /// (a dotfiles repo in the home folder, a QA run on the Histq checkout) must not refresh on them.</param>
@@ -125,6 +127,7 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
     private Timer? _debounce;
     private RepoDirectories? _directories;
     private Action<RefreshScope, IReadOnlyList<string>?>? _onChange;
+    private Action? _onGone;
     private RefreshScope _pending;
 
     /// <summary>
@@ -162,9 +165,12 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
     /// Starts watching <paramref name="directories"/> (once; later calls are ignored): one watcher, with its
     /// subfolders, per folder not already inside another (the git dir usually is in the worktree).
     /// <paramref name="onChange"/> gets each coalesced scope and the worktree paths behind its status (null when not
-    /// only worktree paths, or too many); it must not throw. Throws when a folder cannot be watched.
+    /// only worktree paths, or too many); it must not throw. <paramref name="onGone"/> runs instead, once, when the
+    /// worktree's folder is gone (a worktree removed outside this tab, a deleted repo); nothing is reported after it,
+    /// and it must not throw either. Throws when a folder cannot be watched.
     /// </summary>
-    public void Start(RepoDirectories directories, Action<RefreshScope, IReadOnlyList<string>?> onChange)
+    public void Start(
+        RepoDirectories directories, Action<RefreshScope, IReadOnlyList<string>?> onChange, Action? onGone = null)
     {
         var roots = new List<string>();
         foreach (var path in new[] { directories.Worktree, directories.GitDir, directories.CommonDir })
@@ -188,11 +194,13 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
 
             _directories = directories;
             _onChange = onChange;
+            _onGone = onGone;
             _exactTimes = roots.All(HasExactTimes);
             _debounce = new Timer(_ => Fire());
             try
             {
                 StartWatchers(roots);
+                WatchRoot(directories.Worktree);
                 return;
             }
             catch (Exception caught)
@@ -205,6 +213,7 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
                 _debounce = null;
                 _directories = null;
                 _onChange = null;
+                _onGone = null;
                 _pending = RefreshScope.None;
             }
         }
@@ -256,6 +265,39 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
     }
 
     /// <summary>
+    /// One more watcher, best effort, on the worktree folder's name in its parent: a watcher on a folder sees nothing
+    /// when that folder itself is renamed or deleted, so without it a repo renamed while open would never read as gone
+    /// (FSEvents' WatchRoot, RepoWatcher.swift at 76522de). Kept in <see cref="_watchers"/>. Under <see cref="_lock"/>.
+    /// </summary>
+    private void WatchRoot(string worktree)
+    {
+        if (Path.GetDirectoryName(worktree) is not { Length: > 0 } parent)
+        {
+            return;
+        }
+
+        FileSystemWatcher? watcher = null;
+        try
+        {
+            watcher = new FileSystemWatcher(parent, Path.GetFileName(worktree))
+            {
+                IncludeSubdirectories = false,
+                NotifyFilter = NotifyFilters.DirectoryName,
+            };
+            watcher.Renamed += (_, _) => Received(null);
+            watcher.Deleted += (_, _) => Received(null);
+            watcher.EnableRaisingEvents = true;
+            _watchers.Add(watcher);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
+            or PlatformNotSupportedException)
+        {
+            // Not raising events yet: no handler can be in flight.
+            watcher?.Dispose();
+        }
+    }
+
+    /// <summary>
     /// Marks the start of a write by Histq in the repo (a stage, a commit, a discard). Until the matching
     /// <see cref="EndOwnChange"/> no change counts; at the end the pending refresh is dropped, and a change delivered
     /// within <see cref="OwnChangeGrace"/> after it counts only when it was made after the end. The caller refreshes
@@ -298,6 +340,7 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
         {
             _stopped = true;
             _onChange = null;
+            _onGone = null;
             watchers = [.. _watchers];
             _watchers.Clear();
             debounce = _debounce;
@@ -428,15 +471,21 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
         }
     }
 
-    /// <summary>On a timer thread: hands the coalesced scope on once the changes have been quiet for the interval.</summary>
+    /// <summary>
+    /// On a timer thread: hands the coalesced scope on once the changes have been quiet for the interval, or the gone
+    /// callback, once, when the worktree's folder is gone (checked after the debounce, so a folder removed and made
+    /// again at once does not count). Ported from RepoWatcher.swift at 76522de.
+    /// </summary>
     private void Fire()
     {
         Action<RefreshScope, IReadOnlyList<string>?>? onChange;
         RefreshScope scope;
         List<string>? paths;
+        string worktree;
         lock (_lock)
         {
-            if (_stopped || _pending == RefreshScope.None || _onChange is null || _debounce is null)
+            if (_stopped || _pending == RefreshScope.None || _onChange is null || _debounce is null
+                || _directories is null)
             {
                 return;
             }
@@ -449,11 +498,48 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
                 return;
             }
 
-            scope = _pending;
-            paths = _pendingPaths?.Order(StringComparer.Ordinal).ToList();
-            onChange = _onChange;
-            _pending = RefreshScope.None;
-            _pendingPaths = new HashSet<string>(StringComparer.Ordinal);
+            worktree = _directories.Worktree;
+        }
+
+        // Outside the lock (a file system call). Gone also when it cannot be read at all: a folder being deleted while
+        // a watcher holds it open reads as denied on Windows until the watcher lets go.
+        var gone = !Directory.Exists(worktree);
+        Action? onGone = null;
+        lock (_lock)
+        {
+            // Stopped, or another tick fired, meanwhile.
+            if (_stopped || _pending == RefreshScope.None || _onChange is null)
+            {
+                return;
+            }
+
+            if (gone)
+            {
+                // Nothing is reported after it: the watchers stay until Dispose, but every later change is dropped.
+                onGone = _onGone;
+                _stopped = true;
+                _onChange = null;
+                _onGone = null;
+                _pending = RefreshScope.None;
+                _pendingPaths = null;
+                onChange = null;
+                scope = RefreshScope.None;
+                paths = null;
+            }
+            else
+            {
+                scope = _pending;
+                paths = _pendingPaths?.Order(StringComparer.Ordinal).ToList();
+                onChange = _onChange;
+                _pending = RefreshScope.None;
+                _pendingPaths = new HashSet<string>(StringComparer.Ordinal);
+            }
+        }
+
+        if (onChange is null)
+        {
+            onGone?.Invoke();
+            return;
         }
 
         onChange(scope, paths);

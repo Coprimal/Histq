@@ -242,6 +242,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _session.ToolChanged += OnToolChanged;
         _session.Loaded += OnLoaded;
         _session.Failed += OnFailed;
+        _session.FolderGone += () => _window.Manager.ShowFolderGone(_session);
         _session.WriteFailed += OnWriteFailed;
         _session.HostKeyUntrusted += OnHostKeyUntrusted;
         _session.OperationSucceeded += OnOperationSucceeded;

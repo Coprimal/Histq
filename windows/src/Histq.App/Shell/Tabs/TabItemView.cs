@@ -23,11 +23,12 @@ internal sealed record TabItemState(
 
 /// <summary>
 /// One tab of the row (design header-and-tab-row.md §3.1-3.3, ported from TabItem, App/Window/TabStrip.swift): its icon
-/// in the 16 epx slot, the title centered (the close slot balances the icon's) and cut with "…", and the close button,
-/// shown only while hovered. A pinned tab shows its icon alone, with no close button. Unselected, a capsule fill shows
-/// on hover (white 0.06) or in the multi-selection (0.08), stopping 4.5 epx above the row's bottom; the selected tab
-/// has none: the sheet's joined shape (MainWindow's SheetPath) is its fill. Its presses (a left press selects it at once,
-/// click-first rule; Shift/Ctrl multi-select; drag; middle-click close) go through the strip's
+/// in the 16 epx slot, 4 epx in from the tab's padding, the title centered between the icon's slot and the close slot
+/// and cut with "…", and the close button, shown only while hovered. A pinned tab shows its icon alone, with no close
+/// button. Unselected, a capsule fill shows on hover (white 0.06) or in the multi-selection (0.08), stopping 4.5 epx
+/// above the row's bottom, and the content is centered on it in every state (ported from TabStrip.swift at 76522de);
+/// the selected tab has none: the sheet's joined shape (MainWindow's SheetPath) is its fill. Its presses (a left press
+/// selects it at once, click-first rule; Shift/Ctrl multi-select; drag; middle-click close) go through the strip's
 /// <see cref="TabDragController"/>; the strip places it and draws every outline around it. Its right-click menu is
 /// <see cref="TabContextMenu"/>.
 /// </summary>
@@ -41,6 +42,9 @@ internal sealed partial class TabItemView : Grid
     private readonly TabIcon _icon;
     private readonly TextBlock _title;
     private readonly Button _close;
+    private readonly double _padding;
+    private readonly double _iconInset;
+    private readonly double _bottomInset;
     private TabItemState? _state;
     private bool _hovered;
 
@@ -52,6 +56,9 @@ internal sealed partial class TabItemView : Grid
         double bottomInset = PaletteResources.Double("TabRowBottomInset");
         double slot = PaletteResources.Double("TabSlot");
         double padding = PaletteResources.Double("TabPadding");
+        _padding = padding;
+        _iconInset = PaletteResources.Double("TabIconLeadingInset");
+        _bottomInset = bottomInset;
         Height = height;
 
         // A background, even transparent, makes the whole tab hit-testable, not only its text.
@@ -104,7 +111,9 @@ internal sealed partial class TabItemView : Grid
 
         _row = new Grid
         {
-            Padding = new Thickness(padding, 0, padding, 0),
+            // Centered on the hover capsule and the worktree box (both end bottomInset above the tab's bottom), in
+            // every state, so selecting a tab does not move its label (ported from TabStrip.swift at 76522de).
+            Padding = new Thickness(padding, 0, padding, bottomInset),
             ColumnSpacing = PaletteResources.Double("TabSlotSpacing"),
         };
         _row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(slot) });
@@ -146,6 +155,8 @@ internal sealed partial class TabItemView : Grid
         _title.Visibility = state.Pinned ? Visibility.Collapsed : Visibility.Visible;
         SetColumnSpan(_icon, state.Pinned ? 3 : 1);
         _icon.HorizontalAlignment = state.Pinned ? HorizontalAlignment.Center : HorizontalAlignment.Left;
+        // A titled tab's icon clears the tab's round left end, selected or not (ported from TabStrip.swift at 76522de).
+        _row.Padding = new Thickness(_padding + (state.Pinned ? 0 : _iconInset), 0, _padding, _bottomInset);
         AutomationProperties.SetName(this, state.Name);
         AutomationProperties.SetName(_close, $"Close {state.Title}");
         ToolTipService.SetToolTip(this, state.ToolTip);

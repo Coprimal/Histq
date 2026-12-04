@@ -3,8 +3,9 @@
 // tab; only one archived tab is ever popped out; reopening a closed group keeps its id, name and color and selects its
 // first tab. RepoGroupKey puts a repo's main checkout and its worktrees under one key from small files (no git), and
 // reads nothing under a UNC or device path. A missing tab, or a received one whose folder check has not returned, never
-// leaves its window. The tab mark setters and TabEmoji's last-emoji rule as on the Mac. The Mac has no tests of
-// WindowModel at 6fa6d40; these follow its documented behaviour.
+// leaves its window; an open tab whose folder goes shows "Repo not found" and keeps its state. The tab mark setters and
+// TabEmoji's last-emoji rule as on the Mac. The Mac has no tests of WindowModel at 6fa6d40; these follow its documented
+// behaviour.
 namespace Histq.Core.Tests;
 
 public sealed class WindowTabsTests
@@ -335,6 +336,33 @@ public sealed class WindowTabsTests
         model.ApplyFolderChecks([(id, path, false)]);
 
         Assert.True(model.Tabs[1].IsMissing);
+    }
+
+    // An open tab whose folder went shows "Repo not found" out of its worktree box, keeps what it saves, and opening
+    // its folder again finds it. Ported from WindowModel.showFolderGone, WindowModel.swift at 76522de.
+    [Fact]
+    public void FolderGoneWhileOpenShowsMissingAndKeepsItsState()
+    {
+        var model = new WindowTabs(PathFlavor.Posix, _ => true);
+        ReadKeysAtOnce(model);
+        model.OpenTab("/w/main");
+        model.OpenTab("/w/x1");
+        var id = Id(model, "/w/x1");
+        model.SetAlias("feature", id);
+
+        model.ShowFolderGone(id);
+
+        var gone = model.Tabs.Single(tab => tab.Id == id);
+        Assert.Equal(
+            (true, (string?)null, false, "feature"), (gone.IsMissing, gone.RepoKey, gone.IsLinkedWorktree, gone.Alias));
+        Assert.Contains(model.SavedTabs, saved => saved is { Path: "/w/x1", Alias: "feature" });
+        model.ShowFolderGone(id);
+        Assert.Equal(gone, model.Tabs.Single(tab => tab.Id == id));
+
+        model.OpenTab("/w/x1");
+
+        var found = model.Tabs.Single(tab => tab.Id == id);
+        Assert.Equal((false, "W", true), (found.IsMissing, found.RepoKey, found.IsLinkedWorktree));
     }
 
     [Fact]

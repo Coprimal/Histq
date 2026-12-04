@@ -79,6 +79,13 @@ public sealed class HostKeyTrustTests
         Assert.Equal(new HostKeyTrust.Host("example.org"), HostKeyTrust.HostFromRemoteUrl("git@example.org:team/repo.git"));
     }
 
+    // A one-letter drive is a local path on Windows, never scp host `c` (roadmap M6 follow-up).
+    [Theory]
+    [InlineData("C:\\x")]
+    [InlineData("C:/x")]
+    [InlineData("c:/Users/me/repo.git")]
+    public void HostFromDriveLetterPathIsNull(string url) => Assert.Null(HostKeyTrust.HostFromRemoteUrl(url));
+
     // Scan passes the Mac's arguments and keeps only the host's allowed key lines, CRLF output included, with the
     // fingerprints ssh-keygen prints. A shell script stands in for ssh-keyscan, which Windows cannot run.
     [Fact]

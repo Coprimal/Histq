@@ -45,6 +45,19 @@ public sealed class RemoteURLTests
         { "file:///tmp/o/r", null, null, false, false },
         { "/srv/repo:x", null, null, false, false },
         { "../repo", null, null, false, false },
+        // A one-letter drive is a local path on Windows, never scp host `c` (roadmap M6 follow-up).
+        { "C:\\x", null, null, false, false },
+        { "C:/x", null, null, false, false },
+        { "c:/Users/me/repo.git", null, null, false, false },
+        // Any non-ASCII char in the authority (userinfo, host or port), as a combining mark that the Mac's Character
+        // split would join to a delimiter, gives nothing (roadmap M6 follow-up).
+        { "git\u0301@github.com:o/r", null, null, false, false },
+        { "https://u\u0301@github.com/o/r", null, null, false, false },
+        { "https://evil.example\u0301@github.com/o/r", null, null, false, false },
+        { "ssh://git@github.com:22\u0301/o/r", null, null, false, false },
+        { "git@github.com\u0301:o/r", null, null, false, false },
+        // A mark after the `/` that ends the authority is in the path here: the host is the one git reaches.
+        { "https://evil.example/\u0301@github.com/o/r", "evil.example", ["\u0301@github.com", "o", "r"], false, false },
     };
 
     // Remote URLs give their host and decoded path segments; bent hosts and paths give nothing.

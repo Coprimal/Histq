@@ -9,8 +9,9 @@ namespace Histq.App.Shell;
 
 /// <summary>
 /// The selected tab's area in the sheet (ported from TabContent, App/MainView.swift at 6fa6d40): the layout of a repo
-/// tab (<see cref="RepoLayoutView"/>), "Repo not found" for a repo that is gone (<see cref="RepoNotFoundView"/>), or the
-/// Welcome page of a new tab. The layouts of the repo tabs shown last (<see cref="WindowTabs.RecentlyShown"/>, at most
+/// tab (<see cref="RepoLayoutView"/>), "Repo not found" for a repo that is gone (<see cref="RepoNotFoundView"/>:
+/// restored so, or gone while open, when its layout unmounts and so disposes its session), or the Welcome page of a new
+/// tab. The layouts of the repo tabs shown last (<see cref="WindowTabs.RecentlyShown"/>, at most
 /// <see cref="WindowTabs.KeptLayouts"/>), and every one with unsaved editor text, stay mounted, Collapsed and not
 /// hit-testable while another tab shows, so a switch back shows the tab as it was without building it again (its log is
 /// not read again). "Repo not found" and

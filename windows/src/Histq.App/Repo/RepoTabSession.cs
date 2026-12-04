@@ -134,6 +134,12 @@ internal sealed partial class RepoTabSession : IDisposable
     private string? _failure;
     private bool _drainQueued;
 
+    /// <summary>The folder is gone: <see cref="FolderGone"/> waits for the UI thread (under _gate).</summary>
+    private bool _gone;
+
+    /// <summary><see cref="FolderGone"/> was raised (UI thread): at most once.</summary>
+    private bool _goneRaised;
+
     /// <summary>The operation in progress and the conflicted paths waiting for the UI thread, when they changed (under
     /// _gate; null: no news).</summary>
     private RepoState.Snapshot? _pendingOperation;
@@ -280,7 +286,8 @@ internal sealed partial class RepoTabSession : IDisposable
                 return;
             _dispatcher = dispatcher;
             queue = !_drainQueued
-                && (_pending is not null || _failure is not null || _pendingView is not null || _pendingOperation is not null);
+                && (_pending is not null || _failure is not null || _pendingView is not null
+                    || _pendingOperation is not null || _gone);
             if (queue)
                 _drainQueued = true;
         }
@@ -302,6 +309,12 @@ internal sealed partial class RepoTabSession : IDisposable
 
     /// <summary>The first load failed: the message to show (sanitized). UI thread.</summary>
     public event Action<string>? Failed;
+
+    /// <summary>The repo's folder is gone (a worktree removed outside this tab, a deleted repo): seen by the watcher,
+    /// or by the first pass of a tab first shown after. Raised once, last in its drain: the tab then shows "Repo not
+    /// found" and this session is disposed. UI thread. Ported from RepoSession.folderGone, RepoSession.swift at
+    /// 76522de.</summary>
+    internal event Action? FolderGone;
 
     /// <summary>The folder's own saved view, read before the first load when none was given (raised before the first
     /// <see cref="Loaded"/>); not raised when <see cref="SetView"/> came first. UI thread.</summary>
@@ -490,6 +503,14 @@ internal sealed partial class RepoTabSession : IDisposable
     /// then the worktrees; a change in the other worktrees with changes reloads the log once more.</summary>
     private async Task PassAsync(bool load, bool worktrees, bool check, bool status, CancellationToken ct)
     {
+        // Set up once: a folder already gone (a tab first shown after it went) runs no git. Ported from
+        // RepoSession.swift at 76522de.
+        if (_loader is null && !Directory.Exists(_path))
+        {
+            PostFolderGone();
+            return;
+        }
+
         await PrepareAsync(ct).ConfigureAwait(false);
         ReadView();
         if (_complete is null)
@@ -743,7 +764,7 @@ internal sealed partial class RepoTabSession : IDisposable
             }
 
             var watcher = new RepoWatcher(_ownStateDir);
-            watcher.Start(directories, OnWatcherChange);
+            watcher.Start(directories, OnWatcherChange, PostFolderGone);
             lock (_gate)
             {
                 if (!_cancel.IsCancellationRequested)
@@ -1028,6 +1049,21 @@ internal sealed partial class RepoTabSession : IDisposable
         Enqueue();
     }
 
+    /// <summary>The folder is gone (the watcher's pool thread, or a pass): <see cref="FolderGone"/> is raised on the UI
+    /// thread, even while the tab is hidden. Any thread.</summary>
+    private void PostFolderGone()
+    {
+        lock (_gate)
+        {
+            _gone = true;
+            if (_drainQueued)
+                return;
+            _drainQueued = true;
+        }
+
+        Enqueue();
+    }
+
     private void PostFailure(string message)
     {
         lock (_gate)
@@ -1073,10 +1109,13 @@ internal sealed partial class RepoTabSession : IDisposable
         RepoViewState? view;
         RepoState.Snapshot? operation;
         int done, dataSerial;
+        bool gone;
         lock (_gate)
         {
             (data, failure, view, done, dataSerial) = (_pending, _failure, _pendingView, _doneSerial, _pendingSerial);
             operation = _pendingOperation;
+            gone = _gone;
+            _gone = false;
             _pending = null;
             _failure = null;
             _pendingView = null;
@@ -1133,6 +1172,19 @@ internal sealed partial class RepoTabSession : IDisposable
         catch (Exception error)
         {
             CrashLog.Recovered("RepoTabSession.Drain (operation state)", error);
+        }
+
+        // Last: its handler unmounts the tab's layout, which disposes this session.
+        if (!gone || _goneRaised || _disposed)
+            return;
+        _goneRaised = true;
+        try
+        {
+            FolderGone?.Invoke();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("RepoTabSession.Drain (folder gone)", error);
         }
     }
 

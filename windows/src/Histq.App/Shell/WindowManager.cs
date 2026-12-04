@@ -1022,6 +1022,18 @@ internal sealed partial class WindowManager
         }
     }
 
+    /// <summary>
+    /// The folder of <paramref name="session"/>'s tab is gone while it is open
+    /// (<see cref="RepoTabSession.FolderGone"/>: a worktree removed outside this tab, a deleted repo): the tab shows
+    /// "Repo not found" at once (<see cref="WindowTabs.ShowFolderGone"/>), and the sync unmounts its layout, which
+    /// disposes the session. Nothing when its tab is gone. UI thread. Ported from WindowModel.swift at 76522de.
+    /// </summary>
+    internal void ShowFolderGone(RepoTabSession session)
+    {
+        if (TabOf(session) is { } found)
+            found.Window.Apply(model => model.ShowFolderGone(found.Id));
+    }
+
     /// <summary>Each tab of the worktree <paramref name="path"/> with unsaved editor text, window by window, shows and
     /// asks (<see cref="AskThenAsync"/>). True when none cancelled (a window closed meanwhile counts as answered). A
     /// window with no tab that asks, or no tab whose folder has the worktree's name, is passed over with no I/O, in the
