@@ -63,6 +63,7 @@ final class RepoWatcher: @unchecked Sendable {
     // Every mutable property is only touched on `queue`.
     private let queue = DispatchQueue(label: "com.math2it.histq.watcher", qos: .utility)
     private var onChange: (@MainActor @Sendable (RefreshScope, UInt64, [String]?) -> Void)?
+    private var onGone: (@MainActor @Sendable () -> Void)?
     private var stream: FSEventStreamRef?
     private var directories: RepoDirectories?
     private var pending: RefreshScope = []
@@ -84,15 +85,18 @@ final class RepoWatcher: @unchecked Sendable {
 
     /// Starts watching `directories` (once; later calls are ignored). `onChange` gets each coalesced scope, the time
     /// of its last change, in ns since 1970 (`.max` when unknown), and the worktree paths behind its `status` (nil
-    /// when not only worktree paths, or too many).
+    /// when not only worktree paths, or too many). `onGone` runs instead, once, when the worktree's folder is gone
+    /// (a worktree removed outside this tab, a deleted repo); nothing is reported after it.
     func start(
         _ directories: RepoDirectories,
-        onChange: @escaping @MainActor @Sendable (RefreshScope, UInt64, [String]?) -> Void
+        onChange: @escaping @MainActor @Sendable (RefreshScope, UInt64, [String]?) -> Void,
+        onGone: @escaping @MainActor @Sendable () -> Void
     ) {
         queue.async { [self] in
             guard !stopped, stream == nil else { return }
             self.directories = directories
             self.onChange = onChange
+            self.onGone = onGone
             // One stream for every root not already inside another (the git dir usually is in the worktree).
             let candidates = [directories.worktree, directories.gitDir, directories.commonDir].map(\.path)
             var roots: [String] = []
@@ -123,6 +127,7 @@ final class RepoWatcher: @unchecked Sendable {
         queue.async { [self] in
             stopped = true
             onChange = nil
+            onGone = nil
             debounce?.cancel()
             debounce = nil
             guard let stream else { return }
@@ -182,9 +187,19 @@ final class RepoWatcher: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + Self.debounceInterval, execute: work)
     }
 
-    /// On `queue`: hands the coalesced scope to the main actor.
+    /// On `queue`: hands the coalesced scope to the main actor, or `onGone` when the worktree's folder is gone (checked
+    /// after the debounce, so a folder removed and made again at once does not count).
     private func fire() {
         guard !stopped, !pending.isEmpty, let onChange else { return }
+        if let directories, access(directories.worktree.path, F_OK) != 0, errno == ENOENT {
+            let onGone = onGone
+            stopped = true
+            self.onChange = nil
+            self.onGone = nil
+            debounce = nil
+            Task { @MainActor in onGone?() }
+            return
+        }
         let scope = pending
         let changed = pendingChange
         let paths = pendingPaths.map { $0.sorted() }

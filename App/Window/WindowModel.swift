@@ -16,8 +16,8 @@ final class WindowModel {
         /// The repo's folder; nil for a Welcome tab. Its profile lives in its `RepoSession` (`profileID`), which runs
         /// the git commands that use it.
         var repoURL: URL?
-        /// A restored repo whose folder is gone or no longer a git repository: the tab shows "Repo not found" (Locate,
-        /// Remove) and gets no session.
+        /// A restored repo whose folder is gone or no longer a git repository, or an open one whose folder went
+        /// (`showFolderGone`): the tab shows "Repo not found" (Locate, Remove) and gets no session.
         var isMissing = false
         /// The repository's git common dir (`RepoGroupKey`), shared by its worktrees' tabs; nil until read (off the main
         /// thread) or for a Welcome tab. Tabs with the same key are kept side by side, in a worktree box.
@@ -644,6 +644,7 @@ final class WindowModel {
             self?.showToast(toast, from: id)
         }
         session.worktreeRemoved = { [weak self] path in self?.closeRemovedWorktreeTabs(path) }
+        session.folderGone = { [weak self] in self?.showFolderGone(id) }
         // A merge run in another worktree from this tab: that worktree's tab here rereads its refs (its Undo).
         session.refreshWorktreeTab = { [weak self] path in
             let key = ProfileStore.repoKey(URL(filePath: path))
@@ -1194,6 +1195,20 @@ final class WindowModel {
             return group.tabs.contains { $0.path != nil } ? group : nil
         }
         if kept != closedGroups { closedGroups = kept }
+    }
+
+    /// The tab's folder is gone while it is open (a worktree removed outside this tab: a terminal, another window, an
+    /// agent; a deleted repo): the tab shows "Repo not found" (Locate, Remove), as a restored tab whose folder is gone
+    /// does, out of its worktree box. Its session closes; what it saves (profile, alias) is kept for Locate and the
+    /// next launch.
+    private func showFolderGone(_ id: Tab.ID) {
+        guard let index = tabs.firstIndex(where: { $0.id == id }), !tabs[index].isMissing else { return }
+        restored[id] = saved(tabs[index])
+        sessions.removeValue(forKey: id)?.close()
+        tabs[index].isMissing = true
+        tabs[index].repoKey = nil
+        tabs[index].isLinkedWorktree = false
+        normalize()
     }
 
     /// A worktree folder's path as a removal compares it, the same before and after the folder is gone: its parent's

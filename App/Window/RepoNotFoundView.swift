@@ -1,5 +1,5 @@
-// The page of a restored tab whose repo folder is gone (session restore, 8.4): one card that names the folder, with
-// Locate (pick where it went, then it opens in this tab) and Remove (close the tab).
+// The page of a tab whose repo folder is gone (session restore, 8.4, or removed while open): one card that names the
+// folder, with Locate (pick where it went, then it opens in this tab) and Remove (close the tab).
 import AppKit
 import SwiftUI
 

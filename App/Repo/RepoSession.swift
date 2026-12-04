@@ -1039,6 +1039,9 @@ final class RepoSession: Identifiable {
     /// Closes the tabs of a worktree this tab just removed (its folder is gone). Set by `WindowModel` when it makes the
     /// session.
     @ObservationIgnored var worktreeRemoved: @MainActor (String) -> Void = { _ in }
+    /// This tab's folder is gone (a worktree removed outside this tab, a deleted repo): seen by the watcher, or by the
+    /// setup of a tab first shown after. Set by `WindowModel` when it makes the session: the tab shows "Repo not found".
+    @ObservationIgnored var folderGone: @MainActor () -> Void = {}
     /// Rereads the refs of this window's tab on another worktree (by its path) after a write ran there
     /// (`Write.mergeInWorktree`), so its Undo reads the entry the write journaled. Set by `WindowModel` when it makes
     /// the session.
@@ -7166,13 +7169,15 @@ final class RepoSession: Identifiable {
                 [weak self] scope, changed, paths in
                 self?.refresh(scope: scope, changed: changed, paths: paths)
             }
+            let onGone: @MainActor @Sendable () -> Void = { [weak self] in self?.folderGone() }
             setUpTask = Task.detached(priority: .userInitiated) {
+                guard FileManager.default.fileExists(atPath: cwd.path) else { throw FolderGoneError() }
                 let toolchain = try await GitToolchain.resolve()
                 let runner = GitRunner(executable: toolchain.executable.url)
                 let env = try await GitInvocation.readEnvironment(
                     profile: nil, base: toolchain.readBase, runner: runner, cwd: cwd)
                 let directories = try await RepoDirectories.resolve(runner: runner, cwd: cwd, env: env)
-                watcher.start(directories, onChange: onChange)
+                watcher.start(directories, onChange: onChange, onGone: onGone)
                 let key = RepoSession.stateKey(cwd)
                 return Backend(
                     runner: runner, base: toolchain.readBase, directories: directories,
@@ -7207,6 +7212,7 @@ final class RepoSession: Identifiable {
         } catch {
             // A failed setup (no git, not a repo) is retried by the next load.
             if !Self.isCancellation(error), self.setUpTask == setUpTask { self.setUpTask = nil }
+            if error is FolderGoneError { folderGone() }
             throw error
         }
     }
@@ -7218,6 +7224,11 @@ final class RepoSession: Identifiable {
     }
 
     // MARK: Errors
+
+    /// The setup found the tab's folder gone (`folderGone`).
+    private struct FolderGoneError: LocalizedError {
+        var errorDescription: String? { "The repository folder is gone." }
+    }
 
     private static func isCancellation(_ error: Error) -> Bool {
         error is CancellationError || Task.isCancelled
