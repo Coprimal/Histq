@@ -30,6 +30,8 @@ enum TabStripMetrics {
     /// The square a tab's emoji or book fills (`TabIcon`): the same as `slot`, so the icon takes the slot before the
     /// name and the name stays centered.
     static let icon: CGFloat = 16
+    /// Extra room before a named tab's icon, past the tab's 6 pt padding, so the icon clears its round left end.
+    static let iconLeadingInset: CGFloat = 4
     /// A pinned tab: its icon alone. At least 2 × `tabRadius`, so the selected tab's top arcs (`TabSheetShape`) fit.
     static let pinnedTabWidth: CGFloat = 44
     /// The profile color dot on a tab's icon's lower-right corner, and the white ring around it (outside the color).
@@ -1161,6 +1163,9 @@ struct TabItem: View {
     var body: some View {
         label
             .padding(.horizontal, 6)
+            // Centered on the hover fill and the worktree box (both end `boxBottomInset` above the tab's bottom), in
+            // every state, so selecting a tab does not move its label.
+            .padding(.bottom, TabStripMetrics.boxBottomInset)
             .frame(maxHeight: .infinity)
             .background {
                 if selected {
@@ -1218,6 +1223,8 @@ struct TabItem: View {
     private var titled: some View {
         HStack(spacing: 4) {
             icon.frame(width: TabStripMetrics.slot, height: TabStripMetrics.slot)
+                // Clear of the tab's round left end (`tabRadius`), selected or not.
+                .padding(.leading, TabStripMetrics.iconLeadingInset)
             Text(title)
                 .font(.callout)
                 .lineLimit(1)
