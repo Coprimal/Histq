@@ -24,10 +24,10 @@ namespace Histq.App.Settings;
 internal sealed record SettingsPane(string Id, string Title, string Glyph, Func<SettingsWindow, UIElement?> Create);
 
 /// <summary>
-/// The panes, in the Mac's order (general, appearance, profiles, ssh, integrations, ai, terminal); only General,
-/// Profiles and SSH for now; M11 adds the others at their places (a row in <see cref="All"/> and its hook declared
-/// here). A declared pane's file builds it by implementing its hook (one implementation per hook) in this partial
-/// class, so filling General, Profiles or SSH never touches the shell:
+/// The panes, in the Mac's order (general, appearance, profiles, ssh, integrations, ai, terminal); General, Profiles,
+/// SSH and Integrations (M8) for now; M11 adds the others at their places (a row in <see cref="All"/> and its hook
+/// declared here). A declared pane's file builds it by implementing its hook (one implementation per hook) in this
+/// partial class, so filling General, Profiles, SSH or Integrations never touches the shell:
 /// <code>
 /// internal static partial class SettingsPanes
 /// {
@@ -58,6 +58,12 @@ internal static partial class SettingsPanes
             CreateSsh(window, ref pane);
             return pane;
         }),
+        new("integrations", "Integrations", "", window =>
+        {
+            UIElement? pane = null;
+            CreateIntegrations(window, ref pane);
+            return pane;
+        }),
     ];
 
     /// <summary>The pane with <paramref name="id"/> (ordinal, ignoring case); null when there is none.</summary>
@@ -69,6 +75,8 @@ internal static partial class SettingsPanes
     static partial void CreateProfiles(SettingsWindow window, ref UIElement? pane);
 
     static partial void CreateSsh(SettingsWindow window, ref UIElement? pane);
+
+    static partial void CreateIntegrations(SettingsWindow window, ref UIElement? pane);
 }
 
 /// <summary>
@@ -150,7 +158,7 @@ internal sealed class SettingsWindow : Window
     /// <summary>The id of the pane shown.</summary>
     internal string SelectedPane { get; private set; } = SettingsPanes.All[0].Id;
 
-    /// <summary>The profile the Profiles and SSH panes (and M8's Integrations) edit, shared so all show the same one
+    /// <summary>The profile the Profiles, SSH and Integrations panes edit, shared so all show the same one
     /// (the Mac's <c>profileID</c> state of SettingsSidebarView); null for none picked yet.</summary>
     internal Guid? ProfileId
     {

@@ -72,11 +72,15 @@ public static partial class HostingHttp
     private static readonly HashSet<int> RedirectStatuses = [301, 302, 303, 307, 308];
 
     /// <summary>
-    /// The hosting clients' default client. Its handler follows no redirect (<see cref="LoadAsync"/> does, on the same
-    /// origin only), keeps no cookie, and has no response cache (HttpClient has none), so a reload right after a write
-    /// is fresh. Like URLSession, it accepts gzip, deflate and brotli bodies.
+    /// The hosting clients' default client: every client, sign-in flow and refresher made without a client of its own
+    /// reads it when it is made. Its handler follows no redirect (<see cref="LoadAsync"/> does, on the same origin
+    /// only), keeps no cookie, and has no response cache (HttpClient has none), so a reload right after a write is
+    /// fresh. Like URLSession, it accepts gzip, deflate and brotli bodies. Test seam: QA builds replace it once at
+    /// launch, before any request (the app's hosting stub flags give a client whose handler answers in process), as
+    /// <see cref="RequestObserver"/> is set; shipped builds never set it. A replacement's handler must not follow
+    /// redirects either.
     /// </summary>
-    public static HttpClient Client { get; } = new(new SocketsHttpHandler
+    public static HttpClient Client { get; set; } = new(new SocketsHttpHandler
     {
         AllowAutoRedirect = false,
         UseCookies = false,

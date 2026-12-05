@@ -116,7 +116,7 @@
 #           "Create branch qa-activity"
 #       Checks: ok, no error, modalShown; the entries' titles are exactly <title>... in that order; every failure entry
 #       has a detail or a message; no entry's title, detail or message holds a URL's userinfo (scheme://user[:pass]@),
-#       a token's text (ghp_, gho_, ghu_, ghs_, ghr_, github_pat_, glpat-, x-access-token) or any --secret <text>.
+#       a token's text (the leak grep's patterns, see leak-grep) or any --secret <text>.
 #       Prints INFO lines (rowsAtOpen, the entries) and PASS or FAIL per check; exits 1 on any FAIL or a missing file,
 #       2 on bad arguments.
 #   windows/scripts/qa-data.sh check-conflict <conflict-run.json> <limitMs>
@@ -314,6 +314,36 @@
 #       credential gone afterwards (no cleanup Win32 error); and no "histq-qa-canary" text anywhere in the file. A
 #       missing field is a FAIL. Prints PASS or FAIL per check (INFO: the failed step, error, kinds, the ssh key flag);
 #       FAIL when nothing was checked or the file is not a JSON object; exits 1 on any FAIL, 2 on bad arguments.
+#   windows/scripts/qa-data.sh check-signin <signin.json>
+#       Grades a -HistqSignInRun github output (Probes/signin.json; M8 phase 6: Settings > Integrations > Add Account >
+#       GitHub on the stub, then Disconnect, with a fresh random profile id). Checks: not refused (a hosting stub flag
+#       and -HistqStateDir on); ok and exit 0; the probe's id not the persistent profile's; none of its targets before;
+#       userCodeShown, openRecorded, signedIn, tokenReadable, tokenIsStubToken, ownTargetListed and paneTokenStored
+#       true; disconnectError false; its own targets gone (ownTargetsAfter 0, ownTokenAfter and ownOAuthAfter false);
+#       the persistent target untouched (persistentPresentBefore and persistentPresentAfter recorded, present after when
+#       present before, persistentUnchanged true); cleanupDeleted 0 and no cleanupWin32Error (left out when null); the
+#       stub answered (requests.answered > 0) and requests.nonStub, bypassed, refused and foreignToken 0; browserLaunched,
+#       avatarRequests and webViewRequests 0; no leak-grep pattern anywhere in the file. A missing field is a FAIL.
+#       Prints PASS or FAIL per check (values only as booleans, numbers or a type name) and INFO lines (steps with their
+#       ms, request counts, routes, recorded links by host; free text withheld when the file holds a leak); FAIL when
+#       the file is not a JSON object; exits 1 on any FAIL, 2 on bad arguments.
+#   windows/scripts/qa-data.sh leak-grep <file|dir>...
+#       Scans the files (a folder: every file under it) for token text: ghp_, gho_, ghu_, ghs_, ghr_ tokens,
+#       github_pat_, glpat-, x-access-token, a Bearer token (not "Bearer [redacted]"), refresh_token and the GitHub
+#       stub's fake token histq_stub_fake_token (UTF-8, and UTF-16 when the file has a BOM or NUL bytes). The same
+#       patterns serve check-activity and check-signin. Prints "LEAK <file>: <pattern name>" per hit, never the matched
+#       text; exits 1 on any hit, an unreadable file or no file scanned, 2 on bad arguments or a missing path.
+#   windows/scripts/qa-data.sh persist-profile
+#       Prints (changes nothing itself) the PowerShell 5 script (ASCII) that seeds the M8 persistent sign-in profile in
+#       C:\HistqQA\persist\m8-github: its own state folder (state\profiles.json: one default profile with the fixed id
+#       QaFlags.PersistentProfileIdText, read from windows/src/Histq.App/Debug/QaFlags.cs (fails when not found), signing
+#       none, ssh agent, identity "Histq QA M8" <qa-m8@histq.invalid>, and the demo repo bound to it in repoProfiles;
+#       state\preferences.json with auto-fetch off; both by [IO.File]::WriteAllText, no BOM) and the repo fixture demo
+#       (git init, user.name/user.email in its own config, origin https://github.com/Coprimal/histq-deep-demo.git; no
+#       clone, no fetch). It throws when the folder exists; -Force removes it and seeds again. It never touches
+#       Credential Manager. Its header comments hold the copy and run lines, the reseed, the launch on it (vm-install.ps1
+#       -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs) and the teardown (cmdkey.exe /delete of the profile's
+#       Histq/github.<id>.github.com target and its #oauth record, the folder removed, cmdkey /list checked).
 #   windows/scripts/qa-data.sh check-toasts <toasts.json>
 #       Grades a -HistqToastProbe <name> output (Probes/toasts.json; run the app alone with the flag on a repo tab, e.g.
 #       -HistqOpen on a fresh fx-ops copy; nothing is written to the repo). -HistqStateDir <dir> is required: the probe
@@ -520,7 +550,8 @@ usage() {
     "| check-fetch <op-run.json> [--remote <name>] [--pruned <branch>] [--tag <tag>] [--expect-error <step>=<Type>]..." \
     "| check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>] [--rescheduled <prefValue>] [--stopped]" \
     "| check-hints <op-run.json> [--expect <step>=<kind>[,trust]]... | check-trust <trust-host.json> [--trusted|--refused <kind>]" \
-    "| check-push <push.json> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
+    "| check-push <push.json> | check-signin <signin.json> | leak-grep <file|dir>... | persist-profile" \
+    "| check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -542,6 +573,22 @@ log_args=(
   --date-order
   '--format=%H%x1f%P%x1f%at%x1f%ct%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%s%x1f%b'
 )
+
+# The leak grep's patterns, one "<name> <Python regex>" per line (a name holds no space), handed to the checkers as
+# QA_LEAK_PATTERNS (check-activity, check-signin, leak-grep). A hit is reported by its name only, never its text.
+# Bearer needs a token character after it, so the redactor's "Bearer [redacted]" is no hit; refresh_token is matched
+# bare (no probe file or log has a reason to name it); histq_stub_fake_token is the GitHub stub's token (GitHubStub.Token).
+leak_patterns='ghp_ (?i)ghp_[A-Za-z0-9]{8,}
+gho_ (?i)gho_[A-Za-z0-9]{8,}
+ghu_ (?i)ghu_[A-Za-z0-9]{8,}
+ghs_ (?i)ghs_[A-Za-z0-9]{8,}
+ghr_ (?i)ghr_[A-Za-z0-9]{8,}
+github_pat_ (?i)github_pat_
+glpat- (?i)glpat-
+x-access-token (?i)x-access-token
+Bearer \bBearer\s+[A-Za-z0-9._~+/=-]
+refresh_token (?i)refresh_token
+histq_stub_fake_token histq_stub_fake_token'
 
 is_count() { case "$1" in '' | *[!0-9]*) return 1 ;; esac; [ "$1" -gt 0 ]; }
 # has_word <word> <space-separated list>
@@ -1149,8 +1196,9 @@ check_activity() {
   done
   [ ${#titles[@]} -ge 1 ] || usage
   [ -f "$file" ] || die "no such file: $file"
-  python3 -I - "$file" ${#secrets[@]} ${secrets[@]+"${secrets[@]}"} "${titles[@]}" <<'PY'
+  QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$file" ${#secrets[@]} ${secrets[@]+"${secrets[@]}"} "${titles[@]}" <<'PY'
 import json
+import os
 import re
 import sys
 
@@ -1187,7 +1235,8 @@ failures = [entry for entry in entries if entry.get("outcome") == "failure"]
 check(all(entry.get("detail") or entry.get("message") for entry in failures),
       f"every failure has its detail or message: {len(failures)} failure(s)")
 userinfo = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@]+@")
-tokens = re.compile(r"gh[pousr]_[A-Za-z0-9]{8,}|github_pat_|glpat-|x-access-token", re.IGNORECASE)
+tokens = [(name, re.compile(rx)) for name, rx in
+          (line.split(" ", 1) for line in os.environ["QA_LEAK_PATTERNS"].splitlines() if line)]
 leaks = []
 for entry in entries:
     for field in ("title", "detail", "message"):
@@ -1196,8 +1245,9 @@ for entry in entries:
             continue
         if userinfo.search(text):
             leaks.append(f"{field} holds a URL's userinfo")
-        if tokens.search(text):
-            leaks.append(f"{field} holds a token's text")
+        names = [name for name, rx in tokens if rx.search(text)]
+        if names:
+            leaks.append(f"{field} holds a token's text ({', '.join(names)})")
         if any(secret in text for secret in secrets):
             leaks.append(f"{field} holds a --secret")
 check(not leaks, "no credential or token text in the log" + (": " + "; ".join(sorted(set(leaks))) if leaks else ""))
@@ -2613,6 +2663,266 @@ if checked == 0:
 print("check-push: FAIL" if failed else "check-push: PASS")
 sys.exit(1 if failed else 0)
 PY
+}
+
+# The Python both leak checkers below share (QA_LEAK_PATTERNS from leak_patterns): leak_names(text) and
+# decode(bytes), the text of a file in UTF-8, plus its UTF-16 reading when it has a UTF-16 BOM or NUL bytes.
+leak_py='
+import codecs
+import os
+import re
+
+LEAKS = [(name, re.compile(rx)) for name, rx in
+         (line.split(" ", 1) for line in os.environ["QA_LEAK_PATTERNS"].splitlines() if line)]
+
+
+def leak_names(text):
+    return sorted({name for name, rx in LEAKS if rx.search(text)})
+
+
+def decode(data):
+    if data.startswith(codecs.BOM_UTF16_LE) or data.startswith(codecs.BOM_UTF16_BE):
+        return data.decode("utf-16", errors="replace")
+    text = data.decode("utf-8-sig", errors="replace")
+    if b"\x00" in data:
+        text += "\n" + data.decode("utf-16-le", errors="replace") + "\n" + data[1:].decode("utf-16-le", errors="replace")
+    return text
+'
+
+# leak-grep <file|dir>...: the leak patterns in every file (a folder: every file under it); LEAK <file>: <name> per
+# hit, never the text; exits 1 on a hit, an unreadable file or no file scanned, 2 on bad arguments or a missing path.
+leak_grep() {
+  [ $# -ge 1 ] || usage
+  local path
+  for path in "$@"; do
+    [ -e "$path" ] || { echo "qa-data: no such file or folder: $path" >&2; exit 2; }
+  done
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$@"
+import sys
+
+
+def v(value):
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+files = []
+for arg in sys.argv[1:]:
+    if os.path.isdir(arg):
+        for root, dirs, names in os.walk(arg):
+            dirs.sort()
+            files.extend(os.path.join(root, name) for name in sorted(names))
+    else:
+        files.append(arg)
+hits = scanned = 0
+for path in files:
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as error:
+        print(f"FAIL  {v(path)}: not read ({type(error).__name__})")
+        hits += 1
+        continue
+    scanned += 1
+    for name in leak_names(decode(data)):
+        print(f"LEAK  {v(path)}: {name}")
+        hits += 1
+if scanned == 0:
+    print("FAIL  no file scanned")
+    hits += 1
+print(f"leak-grep: {'FAIL' if hits else 'clean'}, {scanned} file(s) scanned")
+sys.exit(1 if hits else 0)
+PY
+}
+
+check_signin() {
+  [ $# -eq 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$1"
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, "rb") as f:
+    raw = decode(f.read())
+try:
+    probe = json.loads(raw)
+except ValueError as error:
+    probe = error
+leaks = leak_names(raw)
+failed = False
+MISSING = object()
+
+
+def v(value):
+    """A VM value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def show(value):
+    """A value as graded: a boolean, a number or null as JSON, "missing", else only its type (never free text)."""
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return type(value).__name__
+
+
+def grade(passed, label, /, **fields):
+    global failed
+    detail = "  ".join(f"{key} {show(value)}" for key, value in fields.items())
+    print(f"{'PASS' if passed else 'FAIL'}  {label}" + (f": {detail}" if detail else ""))
+    failed |= not passed
+
+
+def count(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(path)} is a JSON object: {type(probe).__name__}")
+    grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
+    print("check-signin: FAIL")
+    sys.exit(1)
+
+get = lambda key, obj=probe: obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+requests = get("requests")
+word = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
+
+# INFO first; free text (the error, routes, links, login) only when the file holds no leak.
+print(f"INFO  kind: {v(get('kind')) if word.match(str(get('kind'))) else show(get('kind'))}  "
+      f"failedStep: {v(get('failedStep')) if word.match(str(get('failedStep'))) else show(get('failedStep'))}  "
+      f"tokenLength: {show(get('tokenLength'))}")
+steps = get("steps") if isinstance(get("steps"), list) else []
+print("INFO  steps: " + (", ".join(
+    f"{v(step.get('id')) if word.match(str(step.get('id'))) else '?'} {show(step.get('ms'))} ms"
+    for step in steps if isinstance(step, dict)) or "none"))
+print("INFO  requests: " + "  ".join(f"{key} {show(get(key, requests))}" for key in
+                                     ("answered", "notFound", "refused", "bypassed", "nonStub", "observed", "foreignToken")))
+if leaks:
+    print("INFO  error, routes, recorded links and login withheld: the file holds a leak-grep pattern")
+else:
+    if get("error") not in (MISSING, None):
+        print(f"INFO  error: {v(get('error'))}")
+    routes = get("routes", requests)
+    for route, n in sorted(routes.items()) if isinstance(routes, dict) else []:
+        print(f"INFO  route {v(route)}: {show(n)}")
+    recorded = get("browserRecorded") if isinstance(get("browserRecorded"), list) else []
+    hosts = [re.sub(r"^([a-z]+://[^/?#]*).*$", r"\1", str(url), flags=re.S) for url in recorded]
+    print(f"INFO  browserRecorded: {len(recorded)}" + (f" ({', '.join(v(h) for h in hosts)})" if hosts else ""))
+    print(f"INFO  accountLogin: {v(get('accountLogin')) if word.match(str(get('accountLogin'))) else show(get('accountLogin'))}")
+
+grade(get("refused") is False, "not refused (a hosting stub flag and -HistqStateDir on)", refused=get("refused"))
+grade(get("ok") is True and count(get("exit")) and get("exit") == 0, "ok, exit 0", ok=get("ok"), exit=get("exit"))
+grade(get("probeIdIsPersistent") is False, "the probe seeded its own random profile id, not the persistent one",
+      probeIdIsPersistent=get("probeIdIsPersistent"))
+grade(count(get("ownTargetsBefore")) and get("ownTargetsBefore") == 0, "none of the probe id's targets before",
+      ownTargetsBefore=get("ownTargetsBefore"))
+for key, label in (("userCodeShown", "the device code shown"),
+                   ("openRecorded", "Open github.com/login/device recorded by BrowserLaunch"),
+                   ("signedIn", "signed in: the dialog closed, the account on the profile"),
+                   ("tokenReadable", "the token reads back through HostingTokens"),
+                   ("tokenIsStubToken", "the token is the stub's"),
+                   ("ownTargetListed", "the probe's github.com target listed"),
+                   ("paneTokenStored", "the pane's token row says Stored")):
+    grade(get(key) is True, label, **{key: get(key)})
+grade(get("disconnectError") is False, "Disconnect showed no error", disconnectError=get("disconnectError"))
+grade(count(get("ownTargetsAfter")) and get("ownTargetsAfter") == 0 and get("ownTokenAfter") is False
+      and get("ownOAuthAfter") is False, "the probe's own targets gone from Credential Manager",
+      ownTargetsAfter=get("ownTargetsAfter"), ownTokenAfter=get("ownTokenAfter"), ownOAuthAfter=get("ownOAuthAfter"))
+before, after = get("persistentPresentBefore"), get("persistentPresentAfter")
+grade(isinstance(before, bool) and isinstance(after, bool) and (not before or after)
+      and get("persistentUnchanged") is True, "the persistent profile's target untouched",
+      persistentPresentBefore=before, persistentPresentAfter=after, persistentUnchanged=get("persistentUnchanged"))
+# cleanupWin32Error is null on a clean exit, and null fields are left out of the file.
+grade(count(get("cleanupDeleted")) and get("cleanupDeleted") == 0 and get("cleanupWin32Error") in (MISSING, None),
+      "the final DeleteProfile found nothing left",
+      cleanupDeleted=get("cleanupDeleted"), cleanupWin32Error=None if get("cleanupWin32Error") is MISSING
+      else get("cleanupWin32Error"))
+grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
+      "the stub answered", answered=get("answered", requests))
+zero = ("nonStub", "bypassed", "refused", "foreignToken")
+grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
+      "no request outside the stub, bypassed, refused or with a foreign token",
+      **{key: get(key, requests) for key in zero})
+grade(count(get("browserLaunched")) and get("browserLaunched") == 0, "no browser launched",
+      browserLaunched=get("browserLaunched"))
+grade(all(count(get(key)) and get(key) == 0 for key in ("avatarRequests", "webViewRequests")),
+      "no avatar or WebView2 request", avatarRequests=get("avatarRequests"), webViewRequests=get("webViewRequests"))
+grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
+print("check-signin: FAIL" if failed else "check-signin: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+# persist-profile: the M8 persistent sign-in profile's seed (README "Persistent sign-in"), a PowerShell 5 script whose
+# header comments hold the reseed, launch and teardown lines. The profile id is QaFlags.PersistentProfileIdText, read
+# from the C# source so the two never drift; the Credential Manager target is CredentialStore's
+# Histq/<kind>.<PROFILEID>.<host> with HostingTokens.RawKind's "github" and the id upper case.
+persist_profile() {
+  [ $# -eq 0 ] || usage
+  local source="$repo_root/windows/src/Histq.App/Debug/QaFlags.cs" id target
+  [ -f "$source" ] || die "no $source: the persistent profile id is read from QaFlags.PersistentProfileIdText"
+  id="$(sed -n 's/.*const string PersistentProfileIdText = "\([^"]*\)";.*/\1/p' "$source")"
+  [[ "$id" =~ ^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$ ]] ||
+    die "QaFlags.PersistentProfileIdText not found once as an upper-case GUID in $source"
+  target="Histq/github.$id.github.com"
+  local exec='"$VMPAL" --cli exec "WinVM2" --timeout'
+  cat <<'HEAD'
+# Generated by windows/scripts/qa-data.sh persist-profile: the M8 persistent sign-in profile (plan
+# 2026-12-04-windows-m8-hosting-prs, README "Persistent sign-in"), seeded in C:\HistqQA\persist\m8-github: its own state
+# folder and the demo repo bound to it. It never touches Credential Manager. Copy and run (ASCII, no BOM):
+#   windows/scripts/qa-data.sh persist-profile > ~/Downloads/HistqQA-data/m8-persist.ps1 &&
+#     "$VMPAL" --cli cp ~/Downloads/HistqQA-data/m8-persist.ps1 'WinVM2:C:\HistqQA\data'
+#   "$VMPAL" --cli exec "WinVM2" --timeout 2m -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\HistqQA\data\m8-persist.ps1
+# It throws when C:\HistqQA\persist\m8-github exists. Reseed (close Histq first) with -Force: the folder is removed and
+# seeded again, the token stays in Credential Manager under the same target, and the new profiles.json has no account
+# (sign in again, which overwrites that target, or run the teardown first):
+#   "$VMPAL" --cli exec "WinVM2" --timeout 2m -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\HistqQA\data\m8-persist.ps1 -Force
+# Launch on it (vm-build's output; -AppArgs needs -Wait; a value with spaces goes as '"a b"'):
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\persist\m8-github\state','-HistqOpen','C:\HistqQA\persist\m8-github\demo'
+# Teardown (README "Token left in the VM on a stop"; the #oauth record exists only after an OAuth sign-in with a
+# refresh token, so its delete may answer "Element not found"), then check that no Histq/ target is left:
+HEAD
+  printf '#   %s 1m -- cmdkey.exe /delete:%s\n' "$exec" "$target"
+  printf '#   %s 1m -- cmdkey.exe /delete:%s#oauth\n' "$exec" "$target"
+  printf '#   %s 1m -- powershell.exe -NoProfile -Command Remove-Item -Recurse -Force C:\\HistqQA\\persist\\m8-github\n' "$exec"
+  printf '#   %s 1m -- powershell.exe -NoProfile -Command Remove-Item -Force C:\\HistqQA\\data\\m8-persist.ps1 -ErrorAction SilentlyContinue\n' "$exec"
+  printf '#   %s 1m -- powershell.exe -NoProfile -Command "cmdkey.exe /list | Select-String Histq/; '"'"'listed'"'"'"\n' "$exec"
+  cat <<'HEAD'
+#   (expect only "listed"; then tell the user to revoke the Histq grant at github.com/settings/applications: a local
+#   delete does not revoke it)
+param([switch]$Force)
+$ErrorActionPreference = 'Stop'
+$g = 'C:\Program Files\Git\cmd\git.exe'
+$p = 'C:\HistqQA\persist\m8-github'
+HEAD
+  printf '$id = %s\n' "$(ps_quote "$id")"
+  cat <<'BODY'
+$demo = "$p\demo"
+if (-not (Test-Path $g)) { throw "no git at $g" }
+if (Test-Path $p) {
+  if (-not $Force) { throw ($p + ' already exists: run with -Force to reseed (Credential Manager is never touched)') }
+  Remove-Item -Recurse -Force $p
+}
+New-Item -ItemType Directory -Force "$p\state", $demo | Out-Null
+# The repo key is RepoKeys.RepoKey's form: the real path, backslashes, upper-case drive letter, no trailing separator.
+# The profile is also the default one, so a key that misses still opens the repo on it.
+$key = $demo.Replace('\', '\\')
+[IO.File]::WriteAllText("$p\state\profiles.json", '{"profiles":[{"id":"' + $id + '","name":"QA M8 GitHub","color":"#3A8EE5","identity":{"name":"Histq QA M8","email":"qa-m8@histq.invalid"},"signing":{"none":{}},"signByDefault":false,"ssh":{"agent":{}}}],"repoProfiles":{"' + $key + '":"' + $id + '"},"defaultProfileID":"' + $id + '"}')
+[IO.File]::WriteAllText("$p\state\preferences.json", '{"autoFetchMinutes":0}')
+& $g init -q -b main $demo
+if ($LASTEXITCODE) { throw "git init failed ($LASTEXITCODE)" }
+& $g -C $demo config user.name 'Histq QA M8'
+if ($LASTEXITCODE) { throw "git config user.name failed ($LASTEXITCODE)" }
+& $g -C $demo config user.email 'qa-m8@histq.invalid'
+if ($LASTEXITCODE) { throw "git config user.email failed ($LASTEXITCODE)" }
+# Only the remote URL: no clone, no fetch (the PR pages need nothing else).
+& $g -C $demo remote add origin 'https://github.com/Coprimal/histq-deep-demo.git'
+if ($LASTEXITCODE) { throw "git remote add failed ($LASTEXITCODE)" }
+'seeded ' + $p + ': profile ' + $id + ', origin ' + (& $g -C $demo remote get-url origin)
+BODY
 }
 
 check_toasts() {
@@ -5681,6 +5991,9 @@ case "$command" in
   check-hints) check_hints "$@" ;;
   check-trust) check_trust "$@" ;;
   check-push) check_push "$@" ;;
+  check-signin) check_signin "$@" ;;
+  leak-grep) leak_grep "$@" ;;
+  persist-profile) persist_profile "$@" ;;
   check-toasts) check_toasts "$@" ;;
   check-html) check_html "$@" ;;
   check-rows) check_rows "$@" ;;

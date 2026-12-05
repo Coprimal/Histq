@@ -453,11 +453,10 @@ internal sealed partial class RepoTabSession
         + "that a credential helper knows this host.";
 
     /// <summary>Added to <see cref="AuthHint"/> for an https remote on a host the tab's profile has no account for
-    /// (noAccountText, RepoActionBar.swift 422-425 at 24127bc). The Mac points at Settings › Integrations, where an
-    /// account is added; here the accounts are only listed, in Settings › Profiles.</summary>
+    /// (noAccountText, RepoActionBar.swift 423-425 at 76522de): Settings › Integrations is where an account is
+    /// added. Text only, as on the Mac.</summary>
     private static string NoAccountHint(string host) =>
-        $"{Shown(host)} has no account in this tab's profile (Settings › Profiles lists its accounts): use SSH, or a "
-        + "credential helper of your own.";
+        $"{Shown(host)} has no account in this tab's profile: add one in Settings › Integrations, or use SSH.";
 
     /// <summary>Why the token gate kept the account token back (RepoActionBar.swift 366-382 at 24127bc).</summary>
     private static string WithheldHint(NetworkTokenWithheld.WithheldReason reason) => reason switch

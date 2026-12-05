@@ -12,11 +12,14 @@
 //   there right before writing each, so a Disconnect during a refresh fails the save (nothing is handed out), but one
 //   between that check and the write can leave the renewed item behind.
 // - The DEBUG `-HistqExpireHostingTokens` flag and the `hosting refresh` timing lines are not ported.
+// - SaveAsync and DeleteAsync (the Mac's save and delete, for Settings › Integrations) take the store too; DeleteAsync
+//   tries the token (with its `#n` parts) and the `#oauth` record each on its own, as the Mac tries both items.
 // Tokens, refresh tokens and secrets are never logged: a failure says the host and the Win32 code, the HTTP status, the
 // refresher's case or the error's type only.
 using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using Histq.Core;
 using Histq.Platform.SystemServices;
 
@@ -90,6 +93,76 @@ internal static class HostingTokens
             return credentials;
         });
     }
+
+    /// <summary>
+    /// Saves a connection's <paramref name="token"/> for <paramref name="account"/> of profile
+    /// <paramref name="profileId"/>; with a <paramref name="refreshToken"/> or an <paramref name="expiresIn"/> (seconds,
+    /// an OAuth sign-in) also its <c>#oauth</c> record, else deletes an earlier sign-in's record first, so the refresher
+    /// can neither hand out nor renew the old pair. The record goes before the token, so a failed save never leaves the
+    /// new token next to the earlier sign-in's record. The refresher forgets the account before (a renewal in flight
+    /// saves nothing over the new items) and after. Off the UI thread. Throws <see cref="ArgumentException"/> (the host
+    /// is not valid), <see cref="Win32Exception"/> or <see cref="CredentialTooLargeException"/>.
+    /// </summary>
+    public static Task SaveAsync(
+        HostingAccount account, Guid profileId, ICredentialStore store, string token, string? refreshToken = null,
+        int? expiresIn = null) => Task.Run(() =>
+    {
+        var target = Target(account, profileId);
+        Refresher.Forget(target.Name);
+        try
+        {
+            if (refreshToken is not null || expiresIn is not null)
+            {
+                var expiresAt = expiresIn is { } seconds ? DateTimeOffset.UtcNow.AddSeconds(seconds) : (DateTimeOffset?)null;
+                store.WriteOAuth(target, new OAuthRecord(refreshToken, expiresAt));
+            }
+            else
+            {
+                store.DeleteOAuth(target);
+            }
+
+            store.Write(target, token);
+        }
+        finally
+        {
+            Refresher.Forget(target.Name);
+        }
+    });
+
+    /// <summary>
+    /// Deletes the token of <paramref name="account"/> of profile <paramref name="profileId"/> (with its <c>#n</c>
+    /// parts) and its <c>#oauth</c> record, both tried, and the refresher forgets it, first (git stops getting the
+    /// token even if a delete fails) and again after. Only this account's records: the profile's other hosts keep
+    /// theirs. Off the UI thread. Throws <see cref="ArgumentException"/> (the host is not valid: no record can have
+    /// it) or the first delete's <see cref="Win32Exception"/>.
+    /// </summary>
+    public static Task DeleteAsync(HostingAccount account, Guid profileId, ICredentialStore store) => Task.Run(() =>
+    {
+        var target = Target(account, profileId);
+        Refresher.Forget(target.Name);
+        Exception? failure = null;
+        try
+        {
+            store.Delete(target);
+        }
+        catch (Exception error)
+        {
+            failure = error;
+        }
+
+        try
+        {
+            store.DeleteOAuth(target);
+        }
+        catch (Exception error)
+        {
+            failure ??= error;
+        }
+
+        Refresher.Forget(target.Name);
+        if (failure is not null)
+            ExceptionDispatchInfo.Throw(failure);
+    });
 
     /// <summary>
     /// The username git sends with the token: the account's <c>gitUsername</c>, else <c>x-access-token</c> for GitHub,

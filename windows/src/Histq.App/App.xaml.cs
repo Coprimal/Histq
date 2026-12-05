@@ -42,6 +42,8 @@ public partial class App : Application
 #if HISTQ_QA
         QaTimeline.Mark("onLaunched");
         QaTimeline.WatchFirstFrame();
+        // -HistqGitHubStub YES: every hosting request is answered in process, from before the first window opens.
+        GitHubStub.InstallIfEnabled();
 #endif
         // Program started the reads before XAML; by now they have (nearly always) finished, and no window exists yet.
         // Awaited, never waited on: a slow disk holds back the first window, not the UI thread. The awaits resume on the

@@ -6,7 +6,9 @@
 // App/Repo/RepoActionBar.swift (fetchAll, fetch(remote:), 198-207) and Write.notUndoable's fetch reason
 // (UndoJournal.NotUndoable.Fetch.Reason() in Core); the host key check from RepoSession.swift at 24127bc (checkHostKey,
 // trustHost, remoteHost, scan and trust: 6960-7030). The remote-tags generation guard from App/Repo/RepoSession.swift at
-// 6fd6694 (remoteTagsGeneration, checked by autoFetch and listRemoteTags), kept per remote here.
+// 6fd6694 (remoteTagsGeneration, checked by autoFetch and listRemoteTags), kept per remote here. The code host's lists
+// read again after an auto-fetch (1839) and a user Fetch All, Fetch or Pull (6607) from RepoSession.swift at 76522de,
+// and the remotes handed to the code host's store with each read of them (RepoTabSession.Hosting.cs).
 using System.Diagnostics;
 using Histq.App.Settings;
 using Histq.App.Shell;
@@ -184,7 +186,10 @@ internal sealed partial class RepoTabSession
             }
         });
         if (done)
+        {
             _ = RelistRemoteTagsAsync(null, null);
+            RefreshHostingAfterFetch();
+        }
         else if (partial is not null)
             _ = RelistRemoteTagsAsync(null, partial.Failures.Select(failure => failure.Remote).ToHashSet(StringComparer.Ordinal));
         return done;
@@ -201,7 +206,11 @@ internal sealed partial class RepoTabSession
             FetchOperation("Fetch " + remote, new FetchRetry(remote, () => FetchRemoteAsync(remote)), busy: true),
             (ops, ct) => ops.FetchAsync(remote, _preferences.Get<bool>(PrefKey.PruneOnFetch), ct));
         if (done)
+        {
             _ = RelistRemoteTagsAsync([remote], null);
+            RefreshHostingAfterFetch();
+        }
+
         return done;
     }
 
@@ -578,7 +587,11 @@ internal sealed partial class RepoTabSession
             await QaAutoFetch.EndTickAsync(qaTick, _path, _runner, _base, qaSkipped, qaErrorKind);
 #endif
             if (tags is not null)
+            {
                 MergeRemoteTags(tags, generations);
+                // A pull request opened meanwhile gets its graph chip (RepoSession.swift 1839 at 76522de).
+                RefreshHostingAfterFetch();
+            }
         }
         finally
         {
@@ -769,6 +782,8 @@ internal sealed partial class RepoTabSession
                     if (got.Urls is not null && !_disposed)
                         _remoteUrls = got.Urls;
                     SetRemoteNames(got.Names);
+                    // Also when only a URL changed (SetRemoteNames then changes nothing).
+                    UpdateHosting();
                 }
             }
             while (_remoteNamesAgain && !_disposed);

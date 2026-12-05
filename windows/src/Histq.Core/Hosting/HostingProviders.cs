@@ -4,7 +4,8 @@
 // Ported from GitHubStore.swift at 76522de (`client(for:profileID:token:)`, `remote(in:profile:)`'s account pick and
 // `accountHost(forRemoteURL:)`), which lives in the Mac app; the Windows App calls this. Differences from the Swift:
 // - The Mac app reads the token, then builds the client; here the caller's token provider is asked once
-//   (`rejected: null`) for GitHub, whose client keeps that token as on the Mac.
+//   (`rejected: null`) for GitHub, whose client keeps that token as on the Mac, and only once the account's host is
+//   a plain host (the client checks the rest of it).
 // - Only the GitHub client exists yet. The Bitbucket Cloud and Azure DevOps host checks are in place; GitLab,
 //   Bitbucket Cloud, Bitbucket Data Center and Azure DevOps give null until their clients land (phases 11, 13 and 15:
 //   each passes the token provider itself, so a renewed token is used at once).
@@ -38,6 +39,9 @@ public static class HostingProviders
         switch (account.Kind)
         {
             case HostingKind.GitHub:
+                // The host is checked before the token is asked for, as Bitbucket Cloud's and Azure DevOps's are.
+                if (HostingHttp.ValidatedHost(account.Host) is null)
+                    throw HostingError.InvalidHost(account.Host);
                 var token = await tokenProvider(null, ct).ConfigureAwait(false);
                 return new GitHubClient(account.Host, token, client, cacheKey);
             case HostingKind.BitbucketCloud:

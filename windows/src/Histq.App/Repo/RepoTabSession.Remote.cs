@@ -374,6 +374,7 @@ internal sealed partial class RepoTabSession
         });
         if (!result.Done || kept)
             return false;
+        RefreshHostingAfterFetch();
         if (result.Value == GitOperations.PullOutcome.AutostashPending)
         {
             _ = PullStoppedAsync(PullTitle, result.Refresh);

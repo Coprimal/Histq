@@ -370,15 +370,18 @@ internal sealed partial class RepoTabSession : IDisposable
     }
 
     /// <summary>The tab is shown (true) or hidden: while hidden, the watcher's refreshes are held, as on the Mac, and
-    /// run once <see cref="RefreshOnShow"/> comes. UI thread.</summary>
+    /// run once <see cref="RefreshOnShow"/> comes; the code host's lists follow it too (RepoTabSession.Hosting.cs). UI
+    /// thread.</summary>
     public void SetShown(bool shown)
     {
         lock (_gate)
             _hidden = !shown;
+        HostingShownChanged(shown);
     }
 
-    /// <summary>Stops the reads (their git processes are killed) and the auto-fetch timer, and raises nothing more. UI
-    /// thread; the tab closed, or its layout was unmounted (keep-alive) or its window closed.</summary>
+    /// <summary>Stops the reads (their git processes are killed), the auto-fetch timer and the code host's store, and
+    /// raises nothing more. UI thread; the tab closed, or its layout was unmounted (keep-alive) or its window
+    /// closed.</summary>
     public void Dispose()
     {
         if (_disposed)
@@ -396,6 +399,7 @@ internal sealed partial class RepoTabSession : IDisposable
         }
 
         StopAutoFetch();
+        StopHosting();
         watcher?.Dispose();
     }
 
@@ -1489,7 +1493,8 @@ internal sealed partial class RepoTabSession : IDisposable
 
     /// <summary>Makes choice <paramref name="request"/> (unless a newer one is in already) what the writes use, read
     /// from <paramref name="store"/> (null: not read), and drops the kept operations. Memory only, under _gate, never in
-    /// the write lane: a write that starts after it reads the new state. Any thread.</summary>
+    /// the write lane: a write that starts after it reads the new state; the code host's store takes it on the UI
+    /// thread (<see cref="QueueHostingUpdate"/>). Any thread.</summary>
     private void SwapProfile(int request, Guid? id, ProfileStore? store, IReadOnlyList<Profile>? workspace)
     {
         Profile? profile = null;
@@ -1518,6 +1523,8 @@ internal sealed partial class RepoTabSession : IDisposable
             _profileGeneration++;
             _operations = null;
         }
+
+        QueueHostingUpdate();
     }
 
     /// <summary>The workspace file's name for profile <paramref name="id"/>, trimmed, else the id (upper case, as the

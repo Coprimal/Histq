@@ -91,8 +91,14 @@ namespace Histq.App
     /// <item><c>-HistqHtmlRun auto|interactive</c> (with <c>-HistqStateDir</c>, alone): the locked-down WebView2 page on
     /// canned pages in a window of its own (M8 hard gate 1; <c>-HistqHtmlNoBrowserArgs</c> starts WebView2 without
     /// its browser arguments), see <see cref="QaHtmlRun"/>.</item>
+    /// <item><c>-HistqGitHubStub YES</c>: every hosting request is answered in process by the GitHub stub (installed by
+    /// <see cref="App"/> before any window opens; zero requests leave the process), see <see cref="GitHubStub"/>, with
+    /// <c>-HistqGitHubStubDelay "&lt;ms&gt;[,&lt;path part&gt;=&lt;ms&gt;...]"</c> and the Mac's other stub flags.</item>
+    /// <item><c>-HistqSignInRun github</c> (with <c>-HistqGitHubStub YES</c> and <c>-HistqStateDir</c>, alone):
+    /// Settings › Integrations › Add Account › GitHub on the stub, then Disconnect; refused without a hosting stub
+    /// flag; see <see cref="QaSignInRun"/>.</item>
     /// <item><c>-HistqOpenSettings &lt;pane&gt;</c>: once the launch's windows are restored, the Settings window opens at
-    /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>; unknown: the pane shown last), as Settings… does
+    /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>, <c>integrations</c>; unknown: the pane shown last), as Settings… does
     /// (<see cref="WindowManager.OpenSettings"/>), for the VM checks.</item>
     /// <item><c>-HistqAutoFetchSeconds &lt;n&gt;</c>: the auto-fetch timer's period in seconds while an offered interval
     /// is set, and <c>Probes\autofetch.json</c>, see <see cref="QaAutoFetch"/> (read by the tabs, not here).</item>
@@ -122,6 +128,15 @@ namespace Histq.App
             WriteIndented = true,
             DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         };
+
+        /// <summary>The persistent sign-in profile's fixed id (M8: <c>C:\HistqQA\persist\m8-github</c>, seeded by
+        /// <c>windows/scripts/qa-data.sh persist-profile</c>, which prints the same id; its token lives in Credential
+        /// Manager under <c>Histq/github.&lt;this id&gt;.github.com</c>). No stub run ever uses it
+        /// (<see cref="QaSignInRun"/>).</summary>
+        internal const string PersistentProfileIdText = "5C0E7A92-3F41-4B8D-9A6E-21D7B4F08C35";
+
+        /// <summary><see cref="PersistentProfileIdText"/> as a GUID.</summary>
+        internal static readonly Guid PersistentProfileId = new(PersistentProfileIdText);
 
         private readonly WorkspaceProbe _result = new();
         private readonly Lock _writeLock = new();
@@ -177,6 +192,9 @@ namespace Histq.App
         /// <summary>The WebView2 page run (<see cref="QaHtmlRun"/>); null without its flag.</summary>
         private readonly QaHtmlRun? _htmlRun;
 
+        /// <summary>The stub sign-in run (<see cref="QaSignInRun"/>); null without its flag.</summary>
+        private readonly QaSignInRun? _signInRun;
+
         /// <summary>The Settings pane to open at launch; null without the flag.</summary>
         private readonly string? _openSettings;
 
@@ -186,9 +204,10 @@ namespace Histq.App
             QaCredentialProbe? credentialProbe, QaTrustHostProbe? trustHostProbe, QaPushProbe? pushProbe,
             QaToastProbe? toastProbe, QaCloneProbe? cloneProbe, QaSyncProbe? syncProbe, QaWorktreeProbe? worktreeProbe,
             QaSubmoduleProbe? submoduleProbe, QaCloneDialogProbe? cloneDialogProbe, QaPatchProbe? patchProbe,
-            QaHtmlRun? htmlRun, string? openSettings)
+            QaHtmlRun? htmlRun, QaSignInRun? signInRun, string? openSettings)
         {
             _htmlRun = htmlRun;
+            _signInRun = signInRun;
             _patchProbe = patchProbe;
             _submoduleProbe = submoduleProbe;
             _cloneDialogProbe = cloneDialogProbe;
@@ -236,7 +255,7 @@ namespace Histq.App
                 QaTrustHostProbe.Read(arguments), QaPushProbe.Read(arguments), QaToastProbe.Read(arguments),
                 QaCloneProbe.Read(arguments), QaSyncProbe.Read(arguments), QaWorktreeProbe.Read(arguments),
                 QaSubmoduleProbe.Read(arguments), QaCloneDialogProbe.Read(arguments), QaPatchProbe.Read(arguments),
-                QaHtmlRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)));
+                QaHtmlRun.Read(arguments), QaSignInRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)));
         }
 
         /// <summary>
@@ -258,6 +277,7 @@ namespace Histq.App
             _cloneDialogProbe?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _patchProbe?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _htmlRun?.Start(Task.WhenAll(restored, launched, workspaceRun), paths);
+            _signInRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);
@@ -14282,6 +14302,557 @@ namespace Histq.App
         }
     }
 
+    /// <summary>
+    /// <c>-HistqSignInRun github</c> (QA builds only; with <c>-HistqGitHubStub YES</c> and <c>-HistqStateDir</c>, alone):
+    /// Settings › Integrations › Add Account › GitHub on the stub, through the pane's and the dialog's own code paths,
+    /// then Disconnect, written to <c>&lt;stateDir&gt;\Probes\signin.json</c>; the process then quits as File › Exit
+    /// saves and exits (0 when every check passes, 1 otherwise or when a step threw, 2 for a bad kind or a refusal, 3
+    /// when not done in 3 minutes). <c>qa-data.sh check-signin</c> on the file is the verdict.
+    /// <para>
+    /// It refuses (<c>refused</c> true, its reason, zero requests, exit 2) before anything else unless a hosting stub
+    /// flag is on (<see cref="GitHubStub.IsEnabled"/>; the later hosts' stub flags join it), so it never starts a real
+    /// device flow, and unless <c>-HistqStateDir</c> (or <c>HISTQ_DATA_ROOT</c>) is given: it writes profiles.json.
+    /// </para>
+    /// Steps (each in <c>steps</c> with its ms since the run began, after the launch's windows settled):
+    /// <list type="number">
+    /// <item><c>window</c>: the front window's content has its XamlRoot (a fresh state folder opens on the Welcome tab
+    /// alone).</item>
+    /// <item><c>seed</c>: a profile with a fresh random id (never <see cref="QaFlags.PersistentProfileId"/>) is added
+    /// through the profile library; its own Credential Manager targets (<c>Histq/&lt;kind&gt;.&lt;probe id&gt;.*</c>) and
+    /// the persistent profile's github.com target are read first (the latter only to compare it afterwards, in
+    /// memory).</item>
+    /// <item><c>settings</c>: Settings opens at Integrations (<see cref="Shell.WindowManager.OpenSettings"/>) on the probe's
+    /// profile, its window's XamlRoot ready and the pane built showing that profile.</item>
+    /// <item><c>dialogOpened</c>: Add Account › GitHub as its menu item picks it; the dialog opened.</item>
+    /// <item><c>codeShown</c>: Sign In (its button's automation invoke): the stub's device code shows
+    /// (<c>userCodeShown</c>, a boolean; never the code or a token).</item>
+    /// <item><c>open</c>: "Open github.com/login/device" (its button's invoke): BrowserLaunch records the URL
+    /// (<c>openRecorded</c>) and launches nothing.</item>
+    /// <item><c>signedIn</c>: the dialog closed on its own and the profile has the github.com account
+    /// (<c>accountLogin</c>); the token reads through HostingTokens (<c>tokenReadable</c>, <c>tokenLength</c>,
+    /// <c>tokenIsStubToken</c>) and its target is listed (<c>ownTargetListed</c>).</item>
+    /// <item><c>paneChecked</c>: the pane's token row says Stored once its GET /user check answered
+    /// (<c>paneTokenStored</c>).</item>
+    /// <item><c>disconnected</c>: Disconnect through the pane's code path after its confirmation (the confirmation dialog
+    /// itself is not shown); the account left the profile.</item>
+    /// </list>
+    /// Then: <c>ownTargetsAfter</c> (the probe id's targets listed: 0), <c>ownTokenAfter</c> and <c>ownOAuthAfter</c>
+    /// (its github.com target and <c>#oauth</c> record read: false), <c>persistentPresentBefore</c>,
+    /// <c>persistentPresentAfter</c> and <c>persistentUnchanged</c> (its secret and <c>#oauth</c> presence the same,
+    /// compared in memory), the request counts (<c>requests</c>: answered by the stub, its 404s, refused, bypassed,
+    /// non-stub, foreign tokens, the routes answered; <c>avatarRequests</c> and <c>webViewRequests</c> 0: no such path
+    /// runs in this flow yet), BrowserLaunch's records and launches, and <c>cleanupDeleted</c> (a final
+    /// DeleteProfile of the probe id on every exit path, 0 when Disconnect left nothing). Never a token, a device code or
+    /// a secret: lengths, booleans, counts, routes and timings only.
+    /// </summary>
+    internal sealed class QaSignInRun
+    {
+        private const string Flag = "-HistqSignInRun";
+        private const string AccountHost = "github.com";
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(3);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan StepLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(50);
+        private static readonly TimeSpan OpenLimit = TimeSpan.FromSeconds(2);
+
+        private readonly string? _kind;
+        private readonly string? _flagError;
+        private readonly SignInResult _result = new();
+        private readonly object _resultGate = new();
+        private readonly Stopwatch _clock = new();
+        private string _file = string.Empty;
+        private string _step = "load";
+        private bool _stateDirMode;
+        private int _finished;
+        private int _cleaned;
+
+        /// <summary>The probe's own profile id once seeded, and the store its targets live in (any thread).</summary>
+        private volatile ICredentialStore? _credentials;
+        private Guid? _probeId;
+
+        private QaSignInRun(string? kind, string? flagError)
+        {
+            _kind = kind;
+            _flagError = flagError;
+        }
+
+        /// <summary>The run of <paramref name="arguments"/>; null without the flag.</summary>
+        public static QaSignInRun? Read(IReadOnlyList<string> arguments)
+        {
+            if (!arguments.Contains(Flag, StringComparer.Ordinal))
+                return null;
+            string? kind = new LaunchFlags(arguments).String(Flag);
+            return kind == "github"
+                ? new QaSignInRun(kind, null)
+                : new QaSignInRun(null, $"the kind must be github (the only host with a stub yet), not '{DisplayText.Sanitize(kind, 64)}'");
+        }
+
+        /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "signin.json");
+            _stateDirMode = paths.IsStateDirMode;
+            _result.Kind = _kind ?? string.Empty;
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3),
+                TaskScheduler.Default);
+            Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1);
+            _ = RunAsync(windows, ready);
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready)
+        {
+            if (_flagError is not null)
+            {
+                await Task.Run(() => Finish(_flagError, 2));
+                return;
+            }
+
+            // Before anything else, so a refused run makes no request and starts no device flow.
+            string? refusal = !GitHubStub.IsEnabled
+                ? $"refused: a hosting stub flag ({GitHubStub.Flag} YES) is required; without it the sign-in would reach the real host"
+                : !_stateDirMode
+                    ? $"refused: {StatePaths.StateDirFlag} <dir> is required: the run writes profiles.json, which must not be the real state folder's"
+                    : null;
+            if (refusal is not null)
+            {
+                lock (_resultGate)
+                    _result.Refused = true;
+                await Task.Run(() => Finish(refusal, 2));
+                return;
+            }
+
+            string? failure = null;
+            try
+            {
+                // Resumes on the UI thread (its SynchronizationContext), as every await below.
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                _clock.Start();
+                await ProbeAsync(windows);
+            }
+            catch (Exception error)
+            {
+                failure = $"{_step}: {error.GetType().Name}: {error.Message}";
+                lock (_resultGate)
+                    _result.FailedStep = _step;
+            }
+
+            await Task.Run(Cleanup);
+            RecordCounts();
+            if (failure is null && FailedChecks() is { Count: > 0 } failed)
+                failure = "checks failed: " + string.Join(", ", failed);
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1));
+        }
+
+        private async Task ProbeAsync(WindowManager windows)
+        {
+            if (windows.Windows.Count == 0)
+                throw new InvalidOperationException("no window is open");
+            MainWindow window = windows.Windows[0];
+
+            _step = "window";
+            await WaitAsync(() => window.Content?.XamlRoot is not null, SettleLimit, "the window's content has no XamlRoot");
+            Step("window");
+
+            _step = "seed";
+            Settings.ProfileLibrary library = windows.ProfileLibrary;
+            if (await library.LoadedAsync() is null)
+                throw new InvalidOperationException("the profiles were not read");
+            ICredentialStore credentials = library.Credentials;
+            Guid id;
+            do
+            {
+                id = Guid.NewGuid();
+            }
+            while (id == QaFlags.PersistentProfileId);
+            (bool Present, byte[]? Digest, bool OAuth) before = await Task.Run(() => Persistent(credentials));
+            int ownBefore = await Task.Run(() => OwnTargets(credentials, id));
+            // The id first: Cleanup (any thread) reads the volatile store, then the id.
+            _probeId = id;
+            _credentials = credentials;
+            lock (_resultGate)
+            {
+                _result.ProbeIdIsPersistent = id == QaFlags.PersistentProfileId;
+                _result.PersistentPresentBefore = before.Present;
+                _result.OwnTargetsBefore = ownBefore;
+            }
+
+            var profile = new Profile(
+                "Sign-in probe", Settings.ProfileColors.Hexes[0], new ProfileIdentity("Histq QA", "qa@histq.invalid"), id: id);
+            _ = library.UpdateAsync(latest => latest.Upsert(profile));
+            if (library.Store?.ProfileById(id) is null)
+                throw new InvalidOperationException("the probe's profile was not added");
+            Step("seed");
+
+            _step = "settings";
+            Settings.IntegrationsPane? pane = null;
+            Action<Settings.IntegrationsPane> created = made => pane = made;
+            Settings.IntegrationsPane.QaCreated += created;
+            Settings.SettingsWindow settings;
+            try
+            {
+                windows.OpenSettings("integrations");
+                settings = windows.QaSettings ?? throw new InvalidOperationException("the Settings window did not open");
+                settings.ProfileId = id;
+                await WaitAsync(
+                    () => settings.Content?.XamlRoot is not null && pane?.QaShownId == id, StepLimit,
+                    "the Integrations pane did not show the probe's profile");
+            }
+            finally
+            {
+                Settings.IntegrationsPane.QaCreated -= created;
+            }
+
+            Settings.IntegrationsPane integrations = pane ?? throw new InvalidOperationException("the pane was not built");
+            Step("settings");
+
+            _step = "add";
+            Settings.HostingAddKind kind = Settings.HostingAddKind.All.First(
+                each => each.Kind == HostingKind.GitHub && each.Host == AccountHost);
+            if (!kind.CanSignIn)
+                throw new InvalidOperationException("this build has no GitHub client id: Sign in with GitHub is not offered");
+            XamlRoot root = settings.Content!.XamlRoot!;
+            await WaitAsync(() => !Shell.Dialogs.DialogGate.IsShowing(root), SettleLimit, "another dialog is up in Settings");
+            Settings.SignInDialog? dialog = null;
+            bool opened = false;
+            Action<Settings.SignInDialog> made = shown =>
+            {
+                dialog = shown;
+                shown.Opened += (_, _) => opened = true;
+            };
+            Settings.SignInDialog.QaOpened += made;
+            try
+            {
+                // The Add Account menu item's own handler (its _shownId is the probe's profile, checked here).
+                if (integrations.QaShownId != id)
+                    throw new InvalidOperationException("the pane shows another profile");
+                integrations.QaAdd(kind);
+                await WaitAsync(() => opened, StepLimit, "the Add Account dialog did not open");
+            }
+            finally
+            {
+                Settings.SignInDialog.QaOpened -= made;
+            }
+
+            Settings.SignInDialog signIn = dialog ?? throw new InvalidOperationException("the dialog was not made");
+            Step("dialogOpened");
+
+            _step = "signIn";
+            if (!signIn.QaSignInEnabled)
+                throw new InvalidOperationException("Sign In is not enabled");
+            signIn.QaSignIn();
+            await WaitAsync(() => signIn.QaUserCodeShown || signIn.QaClosed || signIn.QaErrorText is not null, StepLimit,
+                "no device code showed");
+            if (signIn.QaErrorText is { } signInError)
+                throw new InvalidOperationException($"the dialog failed: {signInError}");
+            lock (_resultGate)
+                _result.UserCodeShown = signIn.QaUserCodeShown;
+            Step("codeShown");
+
+            _step = "open";
+            int recordedBefore = Support.BrowserLaunch.Recorded.Count;
+            bool recorded = false;
+            if (signIn.QaUserCodeShown)
+            {
+                signIn.QaOpen();
+                try
+                {
+                    // The Click may be raised on a later turn: a bounded wait for its record.
+                    await WaitAsync(
+                        () => Support.BrowserLaunch.Recorded.Skip(recordedBefore)
+                            .Contains(GitHubStub.VerificationUri, StringComparer.Ordinal),
+                        OpenLimit, "the verification page was not recorded");
+                    recorded = true;
+                }
+                catch (TimeoutException)
+                {
+                }
+            }
+
+            lock (_resultGate)
+                _result.OpenRecorded = recorded;
+
+            Step("open");
+
+            _step = "signedIn";
+            await WaitAsync(
+                () => signIn.QaClosed || signIn.QaErrorText is not null, StepLimit, "the dialog did not finish the sign-in");
+            if (signIn.QaErrorText is { } finishError)
+                throw new InvalidOperationException($"the dialog failed: {finishError}");
+            await WaitAsync(
+                () => library.Store?.ProfileById(id)?.AccountForHost(AccountHost) is not null, StepLimit,
+                "the profile has no github.com account");
+            HostingAccount account = library.Store!.ProfileById(id)!.AccountForHost(AccountHost)!;
+            (bool Readable, int? Length, bool IsStub) token = await Task.Run(async () =>
+            {
+                string? read = await Support.HostingTokens.AccessTokenAsync(account, id, credentials).ConfigureAwait(false);
+                return (read is not null, read?.Length, string.Equals(read, GitHubStub.Token, StringComparison.Ordinal));
+            });
+            int ownListed = await Task.Run(() => OwnTargets(credentials, id));
+            lock (_resultGate)
+            {
+                _result.SignedIn = true;
+                _result.AccountLogin = DisplayText.Sanitize(account.Login, 64);
+                _result.TokenReadable = token.Readable;
+                _result.TokenLength = token.Length;
+                _result.TokenIsStubToken = token.IsStub;
+                _result.OwnTargetListed = ownListed > 0;
+            }
+
+            Step("signedIn");
+
+            _step = "paneChecked";
+            // The dialog's own GET /user, then the pane's check of the saved token.
+            try
+            {
+                await WaitAsync(
+                    () => integrations.QaTokenState(AccountHost) == Settings.TokenState.Stored
+                        && GitHubStub.Ledger.Count("GET api.github.com/user") >= 2,
+                    StepLimit, "the pane did not check the token");
+                lock (_resultGate)
+                    _result.PaneTokenStored = true;
+            }
+            catch (TimeoutException)
+            {
+                lock (_resultGate)
+                    _result.PaneTokenStored = false;
+            }
+
+            Step("paneChecked");
+
+            _step = "disconnect";
+            await integrations.QaDisconnectAsync(id, account);
+            await WaitAsync(
+                () => library.Store?.ProfileById(id)?.AccountForHost(AccountHost) is null, StepLimit,
+                "the account is still in the profile");
+            lock (_resultGate)
+                _result.DisconnectError = integrations.QaErrorShown;
+            Step("disconnected");
+
+            _step = "after";
+            (int Own, bool Token, bool OAuth, (bool Present, byte[]? Digest, bool OAuth) Persistent) after = await Task.Run(() =>
+            {
+                var target = new CredentialTarget(Support.HostingTokens.RawKind(HostingKind.GitHub), id, AccountHost);
+                return (OwnTargets(credentials, id), credentials.Read(target) is not null, credentials.ReadOAuth(target) is not null,
+                    Persistent(credentials));
+            });
+            lock (_resultGate)
+            {
+                _result.OwnTargetsAfter = after.Own;
+                _result.OwnTokenAfter = after.Token;
+                _result.OwnOAuthAfter = after.OAuth;
+                _result.PersistentPresentAfter = after.Persistent.Present;
+                _result.PersistentUnchanged = before.Present == after.Persistent.Present && before.OAuth == after.Persistent.OAuth
+                    && (before.Digest is null ? after.Persistent.Digest is null
+                        : after.Persistent.Digest is not null && CryptographicOperations.FixedTimeEquals(before.Digest, after.Persistent.Digest));
+            }
+        }
+
+        /// <summary>The persistent profile's github.com target: whether it is there, its secret's SHA-256 (kept in
+        /// memory only, never written) and whether it has an <c>#oauth</c> record. Worker thread.</summary>
+        private static (bool Present, byte[]? Digest, bool OAuth) Persistent(ICredentialStore credentials)
+        {
+            var target = new CredentialTarget(
+                Support.HostingTokens.RawKind(HostingKind.GitHub), QaFlags.PersistentProfileId, AccountHost);
+            string? secret = credentials.Read(target);
+            return (secret is not null, secret is null ? null : SHA256.HashData(Encoding.UTF8.GetBytes(secret)),
+                credentials.ReadOAuth(target) is not null);
+        }
+
+        /// <summary>How many targets (any kind and host) the profile <paramref name="id"/> has. Worker thread.</summary>
+        private static int OwnTargets(ICredentialStore credentials, Guid id) =>
+            credentials.List().Count(target => target.ProfileId == id);
+
+        /// <summary>Deletes every record of the probe's profile (once, any thread, every exit path): Credential Manager
+        /// is per Windows user, so nothing of a stub run may stay. The count is recorded (0 when Disconnect left
+        /// nothing).</summary>
+        private void Cleanup()
+        {
+            if (_credentials is not { } credentials || _probeId is not { } id || Interlocked.Exchange(ref _cleaned, 1) == 1)
+                return;
+            try
+            {
+                int deleted = credentials.DeleteProfile(id);
+                lock (_resultGate)
+                    _result.CleanupDeleted = deleted;
+            }
+            catch (System.ComponentModel.Win32Exception error)
+            {
+                lock (_resultGate)
+                    _result.CleanupWin32Error = error.NativeErrorCode;
+            }
+        }
+
+        /// <summary>Waits until <paramref name="done"/> (read on the UI thread), polling; throws
+        /// <see cref="TimeoutException"/> with <paramref name="what"/> after <paramref name="limit"/>.</summary>
+        private static async Task WaitAsync(Func<bool> done, TimeSpan limit, string what)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!done())
+            {
+                if (clock.Elapsed >= limit)
+                    throw new TimeoutException($"{what} within {limit.TotalSeconds} s");
+                await Task.Delay(Poll);
+            }
+        }
+
+        private void Step(string id)
+        {
+            lock (_resultGate)
+                _result.Steps.Add(new SignInStep { Id = id, Ms = Math.Round(_clock.Elapsed.TotalMilliseconds, 1) });
+        }
+
+        private List<string> FailedChecks()
+        {
+            lock (_resultGate)
+            {
+                var failed = new List<string>();
+                void Need(bool ok, string name)
+                {
+                    if (!ok)
+                        failed.Add(name);
+                }
+
+                Need(_result.ProbeIdIsPersistent == false, "probeIdIsPersistent");
+                Need(_result.OwnTargetsBefore == 0, "ownTargetsBefore");
+                Need(_result.UserCodeShown == true, "userCodeShown");
+                Need(_result.OpenRecorded == true, "openRecorded");
+                Need(_result.SignedIn == true, "signedIn");
+                Need(_result.TokenReadable == true, "tokenReadable");
+                Need(_result.TokenIsStubToken == true, "tokenIsStubToken");
+                Need(_result.OwnTargetListed == true, "ownTargetListed");
+                Need(_result.PaneTokenStored == true, "paneTokenStored");
+                Need(_result.DisconnectError == false, "disconnectError");
+                Need(_result.OwnTargetsAfter == 0, "ownTargetsAfter");
+                Need(_result.OwnTokenAfter == false, "ownTokenAfter");
+                Need(_result.OwnOAuthAfter == false, "ownOAuthAfter");
+                Need(_result.PersistentPresentBefore != true || _result.PersistentPresentAfter == true, "persistentPresentAfter");
+                Need(_result.PersistentUnchanged == true, "persistentUnchanged");
+                Need(_result.CleanupDeleted == 0, "cleanupDeleted");
+                Need(_result.CleanupWin32Error is null, "cleanupWin32Error");
+                Need(_result.Requests.Answered > 0, "requestsAnswered");
+                Need(_result.Requests.NonStub == 0, "nonStubRequests");
+                Need(_result.Requests.ForeignToken == 0, "foreignTokenRequests");
+                Need(_result.AvatarRequests == 0 && _result.WebViewRequests == 0, "avatarOrWebViewRequests");
+                Need(_result.BrowserLaunched == 0, "browserLaunched");
+                return failed;
+            }
+        }
+
+        /// <summary>The request counts and the browser's records as they are now.</summary>
+        private void RecordCounts()
+        {
+            lock (_resultGate)
+            {
+                _result.Requests = new SignInRequests
+                {
+                    Answered = GitHubStub.Ledger.Answered,
+                    NotFound = GitHubStub.Ledger.NotFound,
+                    Refused = GitHubStub.Ledger.Refused,
+                    Bypassed = GitHubStub.Ledger.Bypassed,
+                    NonStub = GitHubStub.Ledger.NonStub,
+                    Observed = GitHubStub.Ledger.Observed,
+                    ForeignToken = GitHubStub.Ledger.ForeignToken,
+                    Routes = new SortedDictionary<string, int>(
+                        GitHubStub.Ledger.AnsweredRoutes.ToDictionary(), StringComparer.Ordinal),
+                };
+                _result.AvatarRequests = 0;
+                _result.WebViewRequests = 0;
+                _result.BrowserRecorded = [.. Support.BrowserLaunch.Recorded.Select(url => DisplayText.Sanitize(url, 200))];
+                _result.BrowserLaunched = Support.BrowserLaunch.Launched;
+            }
+        }
+
+        /// <summary>Writes signin.json (the counts as they are, the probe's targets deleted first), then exits with
+        /// <paramref name="code"/>; once. Any thread.</summary>
+        private void Finish(string? error, int code)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            Cleanup();
+            try
+            {
+                RecordCounts();
+                lock (_resultGate)
+                {
+                    // Never a token: the error is redacted, and the stub's fake token is cut out too.
+                    _result.Error = error is null
+                        ? null
+                        : DisplayText.Sanitize(DisplayText.RedactSecrets(error), 500)
+                            .Replace(GitHubStub.Token, "<token>", StringComparison.Ordinal);
+                    _result.Ok = error is null;
+                    _result.Exit = code;
+                    Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                    File.WriteAllText(_file, JsonSerializer.Serialize(_result, QaFlags.JsonOptions));
+                }
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.GetType().Name}");
+            }
+
+            Environment.Exit(code);
+        }
+
+        /// <summary>signin.json: booleans, lengths, counts, routes and timings; never a token, a code or a secret.</summary>
+        private sealed class SignInResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public int Exit { get; set; }
+            public string Kind { get; set; } = string.Empty;
+            public bool Refused { get; set; }
+            public string? FailedStep { get; set; }
+            public bool? ProbeIdIsPersistent { get; set; }
+            public int? OwnTargetsBefore { get; set; }
+            public bool? PersistentPresentBefore { get; set; }
+            public bool? UserCodeShown { get; set; }
+            public bool? OpenRecorded { get; set; }
+            public bool? SignedIn { get; set; }
+            public string? AccountLogin { get; set; }
+            public bool? TokenReadable { get; set; }
+            public int? TokenLength { get; set; }
+            public bool? TokenIsStubToken { get; set; }
+            public bool? OwnTargetListed { get; set; }
+            public bool? PaneTokenStored { get; set; }
+            public bool? DisconnectError { get; set; }
+            public int? OwnTargetsAfter { get; set; }
+            public bool? OwnTokenAfter { get; set; }
+            public bool? OwnOAuthAfter { get; set; }
+            public bool? PersistentPresentAfter { get; set; }
+            public bool? PersistentUnchanged { get; set; }
+            public int? CleanupDeleted { get; set; }
+            public int? CleanupWin32Error { get; set; }
+            public SignInRequests Requests { get; set; } = new();
+            public int AvatarRequests { get; set; }
+            public int WebViewRequests { get; set; }
+            public List<string> BrowserRecorded { get; set; } = [];
+            public int BrowserLaunched { get; set; }
+            public List<SignInStep> Steps { get; set; } = [];
+        }
+
+        private sealed class SignInRequests
+        {
+            public int Answered { get; set; }
+            public int NotFound { get; set; }
+            public int Refused { get; set; }
+            public int Bypassed { get; set; }
+            public int NonStub { get; set; }
+            public int Observed { get; set; }
+            public int ForeignToken { get; set; }
+            public SortedDictionary<string, int> Routes { get; set; } = new(StringComparer.Ordinal);
+        }
+
+        private sealed class SignInStep
+        {
+            public string Id { get; set; } = string.Empty;
+            public double Ms { get; set; }
+        }
+    }
+
     /// <summary>A tab's content as the click probe reads it (<see cref="TabContentHost.QaState"/>).</summary>
     /// <param name="Kind">"repo", "missing", "welcome", or "none" when nothing is mounted for the tab.</param>
     /// <param name="Visible">The content is Visible (the selected tab's).</param>
@@ -15384,6 +15955,67 @@ namespace Histq.App.Shell.Dialogs
 
         /// <summary>Cancel, as the button presses it while the clone runs.</summary>
         internal void QaStop() => Stop();
+    }
+}
+namespace Histq.App.Shell
+{
+    /// <summary>The Settings window <see cref="QaSignInRun"/> drives.</summary>
+    internal sealed partial class WindowManager
+    {
+        /// <summary>The Settings window while it is open (<see cref="OpenSettings"/>); null otherwise. UI thread.</summary>
+        internal Histq.App.Settings.SettingsWindow? QaSettings => _settings;
+    }
+}
+
+namespace Histq.App.Settings
+{
+    /// <summary>What <see cref="QaSignInRun"/> drives in Settings › Integrations, through the pane's own code
+    /// paths.</summary>
+    internal sealed partial class IntegrationsPane
+    {
+        /// <summary>A pane was built (UI thread): the run takes it.</summary>
+        internal static Action<IntegrationsPane>? QaCreated;
+
+        /// <summary>The profile the pane shows (Add Account adds to it); null for none.</summary>
+        internal Guid? QaShownId => _shownId;
+
+        /// <summary>Add Account › <paramref name="kind"/>, as its menu item picks it.</summary>
+        internal void QaAdd(HostingAddKind kind) => Add(kind);
+
+        /// <summary>Disconnect, as its button runs it once the user confirmed (the confirmation itself is not
+        /// shown).</summary>
+        internal Task QaDisconnectAsync(Guid profileId, HostingAccount account) => DisconnectAsync(profileId, account);
+
+        /// <summary>The token line of the account on <paramref name="host"/>.</summary>
+        internal TokenState QaTokenState(string host) => _tokens.GetValueOrDefault(host, TokenState.Loading);
+
+        /// <summary>The accounts group shows an error line (a Disconnect that failed).</summary>
+        internal bool QaErrorShown => _error.Visibility == Visibility.Visible;
+    }
+
+    /// <summary>What <see cref="QaSignInRun"/> reads and presses in Add Account.</summary>
+    internal sealed partial class SignInDialog
+    {
+        /// <summary>An Add Account dialog, as it is made (before it shows). UI thread.</summary>
+        internal static Action<SignInDialog>? QaOpened;
+
+        /// <summary>Sign In shows and can be pressed.</summary>
+        internal bool QaSignInEnabled => _signIn.IsEnabled && _signInRow.Visibility == Visibility.Visible;
+
+        /// <summary>Sign In, through its button's automation invoke (the same Click).</summary>
+        internal void QaSignIn() => new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(_signIn).Invoke();
+
+        /// <summary>The device code shows (never read out here).</summary>
+        internal bool QaUserCodeShown => _userCodeText.Length > 0 && _codeGroup.Visibility == Visibility.Visible;
+
+        /// <summary>"Open github.com/login/device", through its button's automation invoke.</summary>
+        internal void QaOpen() => new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(_open).Invoke();
+
+        /// <summary>The dialog closed (a finished connection closes it).</summary>
+        internal bool QaClosed => _closed;
+
+        /// <summary>The dialog's error line (Histq's redacted wording), or null while none shows.</summary>
+        internal string? QaErrorText => _error.Visibility == Visibility.Visible ? _error.Text : null;
     }
 }
 #endif

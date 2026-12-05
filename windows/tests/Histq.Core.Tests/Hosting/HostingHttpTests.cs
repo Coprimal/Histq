@@ -515,4 +515,37 @@ public sealed class HostingHttpObserverTests
         Assert.Equal([200, 200], answers.Select(answer => answer.StatusCode));
         Assert.Equal(answers[0].Body, answers[1].Body);
     }
+
+    // The QA seam: a client, sign-in flow made without a client of its own after HostingHttp.Client was replaced
+    // sends through the replacement (the app's stub flags answer in process), and the default comes back after.
+    [Fact]
+    public async Task AReplacedSharedClientCarriesTheRequestsOfClientsMadeWithoutOne()
+    {
+        using var stub = new StubHandler(request => request.Path switch
+        {
+            "/user" => StubReply.Json("""{"id": 1, "login": "octo"}"""),
+            "/login/device/code" => StubReply.Json("""
+                {"device_code": "dev", "user_code": "U", "verification_uri": "https://github.com/login/device",
+                 "expires_in": 900, "interval": 5}
+                """),
+            _ => null,
+        });
+        var original = HostingHttp.Client;
+        HostingHttp.Client = stub.Client;
+        try
+        {
+            var user = await new GitHubClient("github.com", "fake-token").CurrentUserAsync(TestContext.Current.CancellationToken);
+            var code = await new DeviceFlow("Iv1.test").StartAsync(TestContext.Current.CancellationToken);
+            Assert.Equal("octo", user.Login);
+            Assert.Equal("U", code.UserCode);
+        }
+        finally
+        {
+            HostingHttp.Client = original;
+        }
+
+        Assert.Same(original, HostingHttp.Client);
+        Assert.Equal(["/user", "/login/device/code"], stub.Requests.Select(request => request.Path));
+        Assert.Empty(stub.Unmatched);
+    }
 }

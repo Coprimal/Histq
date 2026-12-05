@@ -114,6 +114,27 @@ public sealed class DeviceFlowTests
         Assert.Equal(expiresIn == 12 ? 3 : 1, stub.Requests.Count);
     }
 
+    // A host's interval, slow_down interval and expires_in are clamped: no wait over MaxPollInterval, no polling past
+    // MaxExpiresIn (Windows row: the Mac takes them as sent).
+    [Fact]
+    public async Task TheHostsIntervalAndExpiresInAreClamped()
+    {
+        var polls = 0;
+        using var stub = new StubHandler(_ => Interlocked.Increment(ref polls) == 1
+            ? StubReply.Json("""{"error": "slow_down", "interval": 2000000000}""")
+            : StubReply.Json("""{"error": "authorization_pending"}"""));
+        var sleeps = new Sleeps();
+        var flow = new DeviceFlow("Iv1.test", client: stub.Client, sleep: sleeps.Sleep);
+        var code = new DeviceFlow.DeviceCode("dev", "U", "https://github.com/login/device", int.MaxValue, 60 * 86400);
+
+        var error = await Assert.ThrowsAsync<DeviceFlowError>(() => flow.WaitForTokenAsync(code, Ct));
+
+        Assert.Equal(DeviceFlowErrorKind.Expired, error.Kind);
+        int count = DeviceFlow.MaxExpiresIn / DeviceFlow.MaxPollInterval;
+        Assert.Equal(Enumerable.Repeat(TimeSpan.FromSeconds(DeviceFlow.MaxPollInterval), count), sleeps.Waits);
+        Assert.Equal(count, stub.Requests.Count);
+    }
+
     public static TheoryData<string, string?, int?> GitLabTokens => new()
     {
         { """, "refresh_token": "glrt-refresh01", "expires_in": 7200""", "glrt-refresh01", 7200 },

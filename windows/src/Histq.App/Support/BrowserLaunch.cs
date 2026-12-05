@@ -3,9 +3,9 @@
 // dropped. NSWorkspace.open on the Mac, Windows.System.Launcher here (the URI goes to the http(s) handler as a URI,
 // never through a command line).
 //
-// Windows-only QA rule (the VM has internet): with RecordOnly on (QA builds; set by the -HistqHtmlRun probe today,
-// later hosting stub flags must set it too) the URL is kept in Recorded for the probe JSON and no browser starts. Only
-// links the user clicked come here, so the record holds nothing else.
+// Windows-only QA rule (the VM has internet): with RecordOnly on (QA builds; set by the -HistqHtmlRun probe and by
+// -HistqGitHubStub YES; the later hosts' stub flags must set it too) the URL is kept in Recorded for the probe JSON and
+// no browser starts. Only links the user clicked come here, so the record holds nothing else.
 using Histq.Core;
 using Windows.System;
 
@@ -50,9 +50,9 @@ internal static class BrowserLaunch
     private static readonly object s_recordedLock = new();
     private static readonly List<string> s_recorded = [];
 
-    /// <summary>QA builds: set by the <c>-HistqHtmlRun</c> probe today (later hosting stub flags must set it too);
-    /// links are recorded (<see cref="Recorded"/>) and no browser starts. Off by default, so a Debug build used by hand
-    /// still opens links.</summary>
+    /// <summary>QA builds: set by the <c>-HistqHtmlRun</c> probe and by <c>-HistqGitHubStub YES</c> (the later hosts'
+    /// stub flags must set it too); links are recorded (<see cref="Recorded"/>) and no browser starts. Off by default,
+    /// so a Debug build used by hand still opens links.</summary>
     public static bool RecordOnly { get; set; }
 
     private static int s_launched;

@@ -14,6 +14,9 @@
 // - DeviceCode's `device_code` is `Code` (C# forbids a member named as its type), and its ToString leaves it out.
 // - DeviceFlowError's host texts (code, description) go through DisplayText.RedactSecrets, as HostingError's do.
 // - GitLabClient.basePathSegments (not ported yet) is BasePathSegments here.
+// - The host's `interval` (also after `slow_down`) is kept within 1..MaxPollInterval seconds and its `expires_in` at
+//   most MaxExpiresIn seconds, so a host cannot make a flow sleep for days (Task.Delay throws past ~49 days) or poll
+//   forever; the Mac takes both as sent.
 using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Headers;
@@ -103,6 +106,14 @@ public sealed class DeviceFlowError : Exception, IEquatable<DeviceFlowError>
 public sealed class DeviceFlow
 {
     private const string DeviceGrant = "urn:ietf:params:oauth:grant-type:device_code";
+
+    /// <summary>The longest wait between polls, in seconds, whatever the host's <c>interval</c> or <c>slow_down</c>
+    /// says.</summary>
+    internal const int MaxPollInterval = 60;
+
+    /// <summary>The longest a flow polls, in seconds, whatever the host's <c>expires_in</c> says (GitHub's codes last
+    /// 900 s).</summary>
+    internal const int MaxExpiresIn = 1800;
 
     private readonly string _webBase;
     private readonly HttpClient _client;
@@ -209,7 +220,9 @@ public sealed class DeviceFlow
     }
 
     /// <summary>
-    /// Polls until the user approves and returns the tokens. Throws <see cref="DeviceFlowError"/>
+    /// Polls until the user approves and returns the tokens, waiting the code's interval (1 to
+    /// <see cref="MaxPollInterval"/> s) between polls for at most its <c>expires_in</c> (up to
+    /// <see cref="MaxExpiresIn"/> s). Throws <see cref="DeviceFlowError"/>
     /// (<see cref="DeviceFlowErrorKind.Expired"/>, <see cref="DeviceFlowErrorKind.AccessDenied"/> or
     /// <see cref="DeviceFlowErrorKind.Failed"/>), a <see cref="HostingError"/> for an HTTP failure or an unusable token,
     /// or <see cref="OperationCanceledException"/>.
@@ -218,11 +231,12 @@ public sealed class DeviceFlow
     {
         ArgumentNullException.ThrowIfNull(code);
         string[] path = Kind == HostingKind.GitHub ? ["login", "oauth", "access_token"] : ["oauth", "token"];
-        long interval = Math.Max(code.Interval, 1);
+        long interval = Math.Clamp(code.Interval, 1, MaxPollInterval);
+        long expiresIn = Math.Min(code.ExpiresIn, MaxExpiresIn);
         long waited = 0;
         while (true)
         {
-            if (waited >= code.ExpiresIn)
+            if (waited >= expiresIn)
                 throw DeviceFlowError.Expired();
             await _sleep(TimeSpan.FromSeconds(interval), cancellationToken).ConfigureAwait(false);
             waited += interval;
@@ -243,7 +257,7 @@ public sealed class DeviceFlow
                     continue;
                 case "slow_down":
                     // Every later poll waits 5 s longer; GitHub may also say the new interval itself.
-                    interval = Math.Max(interval + 5, answer.Interval ?? 0);
+                    interval = Math.Min(Math.Max(interval + 5, answer.Interval ?? 0), MaxPollInterval);
                     break;
                 case "expired_token":
                     throw DeviceFlowError.Expired();

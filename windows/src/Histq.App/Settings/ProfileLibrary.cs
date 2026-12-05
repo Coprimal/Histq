@@ -298,11 +298,15 @@ internal sealed class ProfileLibrary
     }
 
     /// <summary>Deletes every credential of profile <paramref name="id"/> (worker thread); a failure is only logged, by
-    /// its Win32 code.</summary>
+    /// its Win32 code. The OAuth refresher forgets each of its account targets before (a renewal in flight saves
+    /// nothing over the delete) and after, as HostingTokens.DeleteAsync does.</summary>
     private void DeleteCredentials(Guid id)
     {
+        List<string> targets = [];
         try
         {
+            targets = [.. Credentials.List().Where(target => target.ProfileId == id).Select(target => target.Name)];
+            targets.ForEach(Support.HostingTokens.Refresher.Forget);
             Credentials.DeleteProfile(id);
         }
         catch (Win32Exception failure)
@@ -312,6 +316,10 @@ internal sealed class ProfileLibrary
         catch (Exception failure)
         {
             Trace.WriteLine($"Histq: a deleted profile's credentials not deleted: {failure.GetType().Name}");
+        }
+        finally
+        {
+            targets.ForEach(Support.HostingTokens.Refresher.Forget);
         }
     }
 
