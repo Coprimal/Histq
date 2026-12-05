@@ -3,7 +3,7 @@
 // the issue and pull request extras (GraphQL), and the reactions on the item itself (GraphQL).
 // Ported from GitHubClient.swift at 76522de. Differences from the Swift struct:
 // - MarkdownHTML.escape is not ported yet (phase 7): the history entries use `Escaped` here, the same five
-//   replacements per character.
+//   replacements, but per UTF-16 char rather than per Character (see `Escaped`).
 // - The Swift `async let` side reads (the projects beside the extras, the project count beside the titles) start at
 //   once as tasks; one still running when its method ends is cancelled and awaited first, as Swift does at scope exit.
 // - A `try?` GraphQL read skips only a HostingError, but for the projects' reads, which never fail (they also skip a
@@ -306,26 +306,31 @@ public sealed partial class GitHubClient
         return text[..index];
     }
 
-    /// <summary>The Swift <c>MarkdownHTML.escape</c>: text for an HTML text node or a quoted attribute value, each
-    /// character that is exactly <c>&amp;</c>, <c>&lt;</c>, <c>&gt;</c>, <c>"</c> or <c>'</c> replaced.</summary>
+    /// <summary>
+    /// Text for an HTML text node or a quoted attribute value: each UTF-16 char that is <c>&amp;</c>, <c>&lt;</c>,
+    /// <c>&gt;</c>, <c>"</c> or <c>'</c> replaced, every other char kept. Ported from the Swift
+    /// <c>MarkdownHTML.escape</c>, but deliberately per char, unlike Swift's per-<c>Character</c> loop: a grapheme can
+    /// hide a markup char (a Prepend char before <c>&lt;</c>, a combining mark after <c>"</c>), which a per-grapheme
+    /// match would leave live.
+    /// </summary>
     private static string Escaped(string text)
     {
         var result = new StringBuilder(text.Length);
-        var index = 0;
-        while (index < text.Length)
+        foreach (var character in text)
         {
-            var length = StringInfo.GetNextTextElementLength(text, index);
-            var element = text.AsSpan(index, length);
-            result.Append(element switch
+            var replacement = character switch
             {
-                "&" => "&amp;",
-                "<" => "&lt;",
-                ">" => "&gt;",
-                "\"" => "&quot;",
-                "'" => "&#39;",
-                _ => element,
-            });
-            index += length;
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '>' => "&gt;",
+                '"' => "&quot;",
+                '\'' => "&#39;",
+                _ => null,
+            };
+            if (replacement is null)
+                result.Append(character);
+            else
+                result.Append(replacement);
         }
 
         return result.ToString();

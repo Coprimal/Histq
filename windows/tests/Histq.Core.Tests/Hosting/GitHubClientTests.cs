@@ -812,6 +812,37 @@ public sealed partial class GitHubClientTests
         Assert.Equal(events.Count, events.Select(entry => entry.Id).Distinct().Count());
     }
 
+    public static TheoryData<string, string> MarkupInsideAGrapheme => new()
+    {
+        // A Prepend char (U+0600) joins the '<' after it into one grapheme.
+        { "\u0600<img src=x>", "\u0600&lt;img src=x&gt;" },
+        // A combining mark (U+0301) joins the quote or the '<' before it.
+        { "\"\u0301", "&quot;\u0301" },
+        { "<\u0301", "&lt;\u0301" },
+        // An emoji ZWJ sequence next to a '&', which the ZWJ after it joins into one grapheme.
+        { "\U0001F469\u200D\U0001F4BB&\u200D\U0001F469", "\U0001F469\u200D\U0001F4BB&amp;\u200D\U0001F469" },
+    };
+
+    // A markup char sharing a grapheme with its neighbour is still escaped, every other char kept: the escape works per
+    // UTF-16 char, unlike the Swift per-Character one.
+    [Theory]
+    [MemberData(nameof(MarkupInsideAGrapheme))]
+    public async Task AMarkupCharInsideAGraphemeIsEscaped(string name, string escaped)
+    {
+        var label = JsonValue.Create(name).ToJsonString();
+        var body = $$$"""
+            [{"id": 3, "event": "labeled", "actor": {"id": 7, "login": "octo"}, "created_at": "2026-11-03T10:00:00Z",
+              "label": {"name": {{{label}}}}}]
+            """;
+        using var stub = new StubHandler(_ => StubReply.Json(body));
+
+        var events = await Client(stub).TimelineEventsAsync(new HostedItem.PullRequest(7), Repo, Ct);
+
+        var entry = Assert.Single(events);
+        Assert.Equal($"added the {name} label", entry.Text);
+        Assert.Equal($"<p>added the {escaped} label</p>", entry.TextHTML);
+    }
+
     // Merge box: update and head branch
 
     // Update branch: PUT with expected_head_sha, 202 is done; a 422 naming the sha is headChanged, another 422 stays
