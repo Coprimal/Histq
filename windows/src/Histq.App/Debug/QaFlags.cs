@@ -88,6 +88,9 @@ namespace Histq.App
     /// Save as Patch of two commits, the branch reset back by raw git, the saved series applied as commits, undone and
     /// redone, a conflicting mailbox's am banner and Abort, with the footer's click timing, see
     /// <see cref="QaPatchProbe"/>.</item>
+    /// <item><c>-HistqHtmlRun auto|interactive</c> (with <c>-HistqStateDir</c>, alone): the locked-down WebView2 page on
+    /// canned pages in a window of its own (M8 hard gate 1; <c>-HistqHtmlNoBrowserArgs</c> starts WebView2 without
+    /// its browser arguments), see <see cref="QaHtmlRun"/>.</item>
     /// <item><c>-HistqOpenSettings &lt;pane&gt;</c>: once the launch's windows are restored, the Settings window opens at
     /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>; unknown: the pane shown last), as Settings… does
     /// (<see cref="WindowManager.OpenSettings"/>), for the VM checks.</item>
@@ -171,6 +174,9 @@ namespace Histq.App
         /// <summary>The patch probe (<see cref="QaPatchProbe"/>); null without its flag.</summary>
         private readonly QaPatchProbe? _patchProbe;
 
+        /// <summary>The WebView2 page run (<see cref="QaHtmlRun"/>); null without its flag.</summary>
+        private readonly QaHtmlRun? _htmlRun;
+
         /// <summary>The Settings pane to open at launch; null without the flag.</summary>
         private readonly string? _openSettings;
 
@@ -180,8 +186,9 @@ namespace Histq.App
             QaCredentialProbe? credentialProbe, QaTrustHostProbe? trustHostProbe, QaPushProbe? pushProbe,
             QaToastProbe? toastProbe, QaCloneProbe? cloneProbe, QaSyncProbe? syncProbe, QaWorktreeProbe? worktreeProbe,
             QaSubmoduleProbe? submoduleProbe, QaCloneDialogProbe? cloneDialogProbe, QaPatchProbe? patchProbe,
-            string? openSettings)
+            QaHtmlRun? htmlRun, string? openSettings)
         {
+            _htmlRun = htmlRun;
             _patchProbe = patchProbe;
             _submoduleProbe = submoduleProbe;
             _cloneDialogProbe = cloneDialogProbe;
@@ -229,7 +236,7 @@ namespace Histq.App
                 QaTrustHostProbe.Read(arguments), QaPushProbe.Read(arguments), QaToastProbe.Read(arguments),
                 QaCloneProbe.Read(arguments), QaSyncProbe.Read(arguments), QaWorktreeProbe.Read(arguments),
                 QaSubmoduleProbe.Read(arguments), QaCloneDialogProbe.Read(arguments), QaPatchProbe.Read(arguments),
-                NonEmpty(flags.String(OpenSettingsFlag)));
+                QaHtmlRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)));
         }
 
         /// <summary>
@@ -250,6 +257,7 @@ namespace Histq.App
             _submoduleProbe?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _cloneDialogProbe?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _patchProbe?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _htmlRun?.Start(Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);

@@ -331,6 +331,47 @@
 #       closed, the tab gone. And no seeded password text anywhere in the file. A missing field is a FAIL. Prints PASS
 #       or FAIL per check (INFO: timings, kinds, titles, the error); FAIL when nothing was checked or the file is not a
 #       JSON object; exits 1 on any FAIL, 2 on bad arguments.
+#   windows/scripts/qa-data.sh check-html <html-run.json> [--interactive]
+#       Grades a -HistqHtmlRun auto|interactive output (Probes/html-run.json; run the app alone with -HistqStateDir
+#       <dir> and -HistqWindowSize W,H, and -HistqHtmlNoBrowserArgs for the variant without the WebView2 browser
+#       arguments; M8 hard gate 1, the locked-down WebView2 page on canned pages). The run must
+#       have ended ok (ok and finished true). One line per gate: (a) the hostile page ran no page script
+#       (pageScriptRuns 0, checked by a host script that answered: hostScriptOk), no connection reached the probe's
+#       loopback listener that every load of the hostile page names (loopbackConnections 0, a loopbackPort recorded;
+#       outboundRequests is that count), its <base href> to another host was ignored (baseUriKept: the base URL and a
+#       relative link still on the page's origin), and the logger alive: every page load served its document
+#       (documentsServed >= 1) and the hostile page had a top-level navigation cancelled (navigationsCancelled >= 1,
+#       the meta refresh; frame cancels are counted apart, frameNavigationsCancelled, INFO only); the run recorded links
+#       only (recordOnly, launched 0) and only after a real click: the file's mode decides, no recorded URL in an auto
+#       run, exactly the QA link in an interactive one; (b) the 2.5 MB page (htmlBytes > 2 MiB) loaded and measured:
+#       no measure error, height > 0, load-to-measured ms recorded, every expected slot measured;
+#       (c) after the outer ScrollViewer moved exactly 1000 DIPs, every overlay within 1 epx of its slot and a slot's
+#       paint in the captured PNG within 1 epx of its overlay (paintOffsetEpx: physical px over the capture's px per
+#       DIP), and when the probe recorded it the same slot's paint on screen (a Windows.Graphics.Capture frame of the
+#       probe window, overlays hidden) within 1 epx of its overlay, a capture error failing; when recorded
+#       (scroll.reanchor), the 2.5 MB page at exactly 50,000 DIPs after its height-bounded WebView2 re-anchored
+#       (reAnchors >= 1): a slot's overlay within 1 epx of its slot and its paint on screen within 1 epx of its
+#       overlay, a capture error failing;
+#       (d) a parked page (2 parked) revisited in <= 80 ms; (f) on screen (the window capture; a capture error
+#       fails, shown), the 2.5 MB page at its end: its last band painted #ff00ff at all 25 samples, the slot right
+#       before it painted within 1 epx of its overlay and that overlay within 1 epx of its slot (CapturePreviewAsync's
+#       clipped preview is INFO only), and the diag paint sweep (the big page over outer offsets 0 to its end): at
+#       least one row, no sweep error, every row painted with its slot within 1 epx and no row error; with
+#       --interactive (the file's mode interactive) also (e) a real wheel over the page moved the outer ScrollViewer
+#       through the view's forwarding (wheel ok, offset changed, wheelForwarded >= 1), a real click recorded the QA
+#       link exactly once, and a second
+#       real wheel over the 2.5 MB page at 50,000 DIPs did the same (wheel2: result ok, offset changed,
+#       wheelForwarded >= 1). Every on-screen paint offset graded is the settled one (the probe polls until three
+#       frames in a row over at least 300 ms agree within 0.5 px, at most 5 s); where the probe recorded "settled" it
+#       must be true, and the first painted frame's offset (firstOffsetEpx) is INFO only. INFO lines: scale, DPI,
+#       devicePixelRatio, the WebView2 browser arguments, the big page's maxViewDip, shiftMethod and reAnchors, the
+#       first painted frames' offsets, each reading's anchorTop and docShift, per-page timings and counts, errors, the
+#       hostile page's loopback connections (ms and request line), and the rest of the "diag" block (not graded:
+#       maxTextureHint, a short page below 20,000 and 190,000 DIP spacers, host-script scrolling, and diag.leak: one
+#       page per hostile element kind and a control, each with its own loopback listener, its connections and request
+#       lines); never page text, recorded URLs only by count and scheme, request lines only of the probe's own
+#       loopback paths.
+#       A missing field is a FAIL; exits 1 on any FAIL, 2 on bad arguments.
 #   windows/scripts/qa-data.sh check-rows <fixture> <rows.json>
 #       Compares the app's -HistqRowsProbe output with git log of the same fixture on the Mac (LogReader's arguments,
 #       date order): the first rows.json count of commits (50 by default), hash and parents in order, refs as an
@@ -479,7 +520,7 @@ usage() {
     "| check-fetch <op-run.json> [--remote <name>] [--pruned <branch>] [--tag <tag>] [--expect-error <step>=<Type>]..." \
     "| check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>] [--rescheduled <prefValue>] [--stopped]" \
     "| check-hints <op-run.json> [--expect <step>=<kind>[,trust]]... | check-trust <trust-host.json> [--trusted|--refused <kind>]" \
-    "| check-push <push.json> | check-toasts <toasts.json>" \
+    "| check-push <push.json> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -2715,6 +2756,316 @@ if checked == 0:
     print("FAIL  nothing checked")
     failed = True
 print("check-toasts: FAIL" if failed else "check-toasts: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_html() {
+  [ $# -ge 1 ] && [ $# -le 2 ] || usage
+  [ $# -eq 1 ] || [ "$2" = "--interactive" ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  python3 -I - "$1" "${2:-}" <<'PY'
+import json
+import re
+import sys
+
+path = sys.argv[1]
+interactive = sys.argv[2] == "--interactive"
+QA_LINK = "https://example.com/qa-link"
+try:
+    with open(path, encoding="utf-8-sig") as f:
+        probe = json.load(f)
+except (OSError, ValueError) as error:
+    probe = str(error)
+failed = False
+
+
+def v(value, limit=300):
+    """A VM value as printed: control characters blanked, at most <limit> characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def integer_is(value, expected):
+    return isinstance(value, int) and not isinstance(value, bool) and value == expected
+
+
+def at_most(value, limit):
+    return number(value) and value <= limit
+
+
+def obj(value):
+    return value if isinstance(value, dict) else {}
+
+
+def grade(gate, ok, label, value):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  ({gate}) {label}: {v(json.dumps(value), 700)}")
+    failed |= not ok
+
+
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(path)} is a JSON object: {v(json.dumps(probe if isinstance(probe, str) else type(probe).__name__))}")
+    print("check-html: FAIL")
+    sys.exit(1)
+
+print(f"INFO  mode: {v(probe.get('mode'))}, build: {v(probe.get('buildConfig'))}, "
+      f"WebView2 runtime: {v(probe.get('webViewRuntimeVersion'))}")
+print(f"INFO  rasterizationScale: {v(probe.get('rasterizationScale'))}, dpi: {v(probe.get('dpi'))}, "
+      f"devicePixelRatio: {v(probe.get('devicePixelRatio'))}, client: {v(probe.get('clientSize'))}, "
+      f"warmReadyMs: {v(probe.get('warmReadyMs'))}, tookOverWarmView: {v(probe.get('tookOverWarmView'))}")
+print(f"INFO  WebView2 browser arguments: {v(json.dumps(probe.get('browserArguments')))}")
+print(f"INFO  big page WebView2: maxViewDip {v(probe.get('maxViewDip'))}, shiftMethod {v(probe.get('shiftMethod'))}, "
+      f"reAnchors {v(probe.get('reAnchors'))}")
+errors = probe.get("errors") if isinstance(probe.get("errors"), list) else []
+print(f"INFO  ok: {v(probe.get('ok'))}, finished: {v(probe.get('finished'))}, lastStep: {v(probe.get('lastStep'))}, "
+      f"errors: {len(errors)}")
+for error in errors:
+    print(f"INFO  error: {v(error)}")
+
+pages = [page for page in probe.get("pages", []) if isinstance(page, dict)] \
+    if isinstance(probe.get("pages"), list) else []
+for page in pages:
+    counters = obj(page.get("counters"))
+    print(f"INFO  page {v(page.get('key'))}: bytes {v(page.get('htmlBytes'))}, loadToMeasuredMs "
+          f"{v(page.get('loadToMeasuredMs'))}, showMs {v(page.get('showMs'))}, height {v(page.get('contentHeight'))}, "
+          f"slots {v(page.get('slotCount'))}/{v(page.get('expectedSlots'))}, overlays {v(page.get('overlaysPlaced'))}, "
+          f"tookOverWarm {v(page.get('tookOverWarm'))}, served {v(counters.get('documentsServed'))}, "
+          f"denied {v(counters.get('requestsDenied'))}, measureError {v(page.get('measureError'))}")
+width = obj(probe.get("widthChange"))
+print(f"INFO  width change: {v(width.get('fromWidth'))} -> {v(width.get('shrunkWidth'))} in "
+      f"{v(width.get('shrinkMs'))} ms (height {v(width.get('heightBefore'))} -> {v(width.get('shrunkHeight'))}), back "
+      f"{v(width.get('backWidth'))} in {v(width.get('backMs'))} ms (height {v(width.get('backHeight'))})")
+
+# The run itself: ended (not a checkpoint) with no error.
+grade("run", probe.get("ok") is True and probe.get("finished") is True, "ok and finished",
+      {"ok": probe.get("ok"), "finished": probe.get("finished"), "errors": len(errors)})
+
+# (a) The locked-down page: no page script, no connection to the probe's loopback listener (every load the hostile
+# page names goes there), its <base href> ignored, links recorded only and only after a real click (the file's mode:
+# none in an auto run, the QA link once in an interactive one); the logger alive (every load served its document, the
+# hostile page's meta refresh cancelled as a top-level navigation, the host's own script answered).
+hostile = obj(probe.get("hostile"))
+hostile_counters = obj(hostile.get("counters"))
+mode = probe.get("mode")
+urls = probe.get("recordedUrls")
+url_list = [u for u in urls if isinstance(u, str)] if isinstance(urls, list) else None
+schemes = sorted({u.split(":", 1)[0].lower() for u in url_list}) if url_list is not None else None
+expected_urls = [QA_LINK] if mode == "interactive" else []
+served = [obj(page.get("counters")).get("documentsServed") for page in pages]
+cancelled = hostile_counters.get("navigationsCancelled")
+port = hostile.get("loopbackPort")
+a_ok = (integer_is(hostile.get("pageScriptRuns"), 0)
+        and hostile.get("hostScriptOk") is True
+        and integer_is(hostile.get("loopbackConnections"), 0)
+        and isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+        and integer_is(hostile.get("outboundRequests"), 0)
+        and hostile.get("baseUriKept") is True
+        and len(served) >= 4 and all(number(s) and s >= 1 for s in served)
+        and number(cancelled) and cancelled >= 1
+        and probe.get("recordOnly") is True
+        and integer_is(probe.get("launched"), 0)
+        and mode in ("auto", "interactive")
+        and urls == expected_urls)
+grade("a", a_ok, "no page script, no connection to the loopback listener, base URL kept, logger alive (the refresh "
+      "cancelled), links recorded only and only after a real click",
+      {"pageScriptRuns": hostile.get("pageScriptRuns"), "hostScriptOk": hostile.get("hostScriptOk"),
+       "loopbackConnections": hostile.get("loopbackConnections"), "loopbackPort": port,
+       "outboundRequests": hostile.get("outboundRequests"), "baseUriKept": hostile.get("baseUriKept"),
+       "documentsServedPerLoad": served,
+       "requestsSeen": hostile_counters.get("requestsSeen"), "requestsDenied": hostile_counters.get("requestsDenied"),
+       "navigationsStarted": hostile_counters.get("navigationsStarted"), "navigationsCancelled": cancelled,
+       "newWindowsCancelled": hostile_counters.get("newWindowsCancelled"),
+       "recordOnly": probe.get("recordOnly"), "launched": probe.get("launched"), "mode": mode,
+       "recordedUrls": len(url_list) if url_list is not None else None, "recordedSchemes": schemes,
+       "recordedAsExpected": urls == expected_urls,
+       "expected": "the QA link once" if mode == "interactive" else "none"})
+print(f"INFO  (a) frame navigations cancelled (not graded): {v(hostile_counters.get('frameNavigationsCancelled'))}")
+loopback_requests = hostile.get("loopbackRequests") if isinstance(hostile.get("loopbackRequests"), list) else []
+for hit in [h for h in loopback_requests if isinstance(h, dict)]:
+    print(f"INFO  (a) loopback connection at {v(hit.get('ms'))} ms: {v(hit.get('firstBytes'), 200)}")
+
+# (b) The 2.5 MB page loaded and measured.
+big = next((page for page in pages if page.get("key") == "big"), {})
+b_ok = (number(big.get("htmlBytes")) and big.get("htmlBytes") > 2 * 1024 * 1024
+        and not big.get("measureError") and number(big.get("contentHeight")) and big.get("contentHeight") > 0
+        and number(big.get("loadToMeasuredMs")) and big.get("loadToMeasuredMs") > 0
+        and number(big.get("slotCount")) and big.get("slotCount") == big.get("expectedSlots"))
+grade("b", b_ok, "the 2.5 MB page loaded and measured",
+      {"htmlBytes": big.get("htmlBytes"), "loadToMeasuredMs": big.get("loadToMeasuredMs"),
+       "contentHeight": big.get("contentHeight"), "slotCount": big.get("slotCount"),
+       "expectedSlots": big.get("expectedSlots"), "measureError": big.get("measureError")})
+
+# (c) Overlays on their slots after a 1000 DIP scroll, and a slot's paint under its overlay (epx: the capture's
+# physical px over its px per DIP).
+scroll = obj(probe.get("scroll"))
+paint = obj(scroll.get("paint"))
+scroll_window = obj(scroll.get("window"))
+# The on-screen measure (window capture) counts whenever the probe recorded one: an error there is a FAIL.
+has_window = "window" in scroll or "windowCaptureError" in scroll or "windowPaintOffsetEpx" in scroll
+# The reading after a re-anchor (the 2.5 MB page at 50,000 DIPs) counts whenever the probe recorded one.
+has_reanchor = "reanchor" in scroll
+reanchor = obj(scroll.get("reanchor"))
+reanchor_ok = (number(reanchor.get("offset")) and abs(reanchor.get("offset") - 50000) <= 0.01
+               and number(reanchor.get("reAnchors")) and reanchor.get("reAnchors") >= 1
+               and not reanchor.get("captureError") and at_most(reanchor.get("overlayOffset"), 1)
+               and at_most(reanchor.get("paintOffsetEpx"), 1) and reanchor.get("settled") is not False)
+c_ok = (number(scroll.get("offset")) and abs(scroll.get("offset") - 1000) <= 0.01
+        and number(scroll.get("placements")) and scroll.get("placements") > 0
+        and at_most(scroll.get("maxOverlayOffset"), 1)
+        and number(scroll.get("paintOffsetPx")) and at_most(scroll.get("paintOffsetEpx"), 1)
+        and (not has_window or (not scroll.get("windowCaptureError")
+                                and at_most(scroll.get("windowPaintOffsetEpx"), 1)
+                                and scroll.get("windowSettled") is not False))
+        and (not has_reanchor or reanchor_ok))
+grade("c", c_ok, "overlay and paint (preview and on screen) within 1 epx after a 1000 DIP scroll, and after a "
+      "re-anchor at 50,000 DIPs when recorded",
+      {"offset": scroll.get("offset"), "placements": scroll.get("placements"),
+       "maxOverlayOffset": scroll.get("maxOverlayOffset"), "paintSlot": scroll.get("paintSlot"),
+       "paintOffsetPx": scroll.get("paintOffsetPx"), "paintOffsetEpx": scroll.get("paintOffsetEpx"),
+       "windowPaintOffsetPx": scroll.get("windowPaintOffsetPx"),
+       "windowPaintOffsetEpx": scroll.get("windowPaintOffsetEpx") if has_window else "not recorded",
+       "windowPaintWaitMs": scroll.get("windowPaintWaitMs"), "windowSettled": scroll.get("windowSettled"),
+       "windowSettleMs": scroll.get("windowSettleMs"), "previewPaintWaitMs": paint.get("paintWaitMs"),
+       "windowCaptureError": scroll.get("windowCaptureError"), "clientOffset": scroll_window.get("clientOffset"),
+       "captureOrigin": scroll_window.get("origin"),
+       "captureScaleX": paint.get("captureScaleX"), "rasterizationScale": probe.get("rasterizationScale"),
+       "dpi": probe.get("dpi"), "captureError": paint.get("captureError"),
+       "reanchor": {"offset": reanchor.get("offset"), "reAnchors": reanchor.get("reAnchors"),
+                    "shiftMethod": reanchor.get("shiftMethod"), "anchorTop": reanchor.get("anchorTop"),
+                    "anchorWaitMs": reanchor.get("anchorWaitMs"), "anchorError": reanchor.get("anchorError"),
+                    "lastReAnchorMs": reanchor.get("lastReAnchorMs"), "slot": reanchor.get("slot"),
+                    "docShift": reanchor.get("docShift"),
+                    "overlayOffset": reanchor.get("overlayOffset"), "paintOffsetPx": reanchor.get("paintOffsetPx"),
+                    "paintOffsetEpx": reanchor.get("paintOffsetEpx"), "paintWaitMs": reanchor.get("paintWaitMs"),
+                    "settled": reanchor.get("settled"), "settleMs": reanchor.get("settleMs"),
+                    "captureError": reanchor.get("captureError")} if has_reanchor else "not recorded"})
+
+# (d) A parked revisit.
+revisit = obj(probe.get("revisit"))
+d_ok = (revisit.get("swapped") is True and integer_is(revisit.get("parkedBefore"), 2)
+        and number(revisit.get("revisitMs")) and revisit.get("revisitMs") <= 80)
+# The first painted frame of each on-screen reading: before it settled, never graded.
+print(f"INFO  (c) first painted frame (not graded): 1000 DIP {v(scroll.get('windowFirstOffsetEpx'))} epx, "
+      f"re-anchor {v(reanchor.get('firstOffsetEpx'))} epx (settled {v(reanchor.get('paintOffsetEpx'))} epx after "
+      f"{v(reanchor.get('settleMs'))} ms)")
+grade("d", d_ok, "parked revisit within 80 ms",
+      {"swapped": revisit.get("swapped"), "parkedBefore": revisit.get("parkedBefore"),
+       "revisitMs": revisit.get("revisitMs")})
+
+# (e) A real wheel and a real click (interactive only).
+if interactive:
+    inter = obj(probe.get("interactive"))
+    qa_links = url_list.count(QA_LINK) if url_list is not None else None
+    wheel2 = obj(probe.get("wheel2"))
+    e_ok = (mode == "interactive"
+            and probe.get("wheel") == "ok" and number(inter.get("offsetBefore")) and number(inter.get("offsetAfter"))
+            and inter.get("offsetAfter") != inter.get("offsetBefore")
+            and number(inter.get("wheelForwarded")) and inter.get("wheelForwarded") >= 1
+            and probe.get("linkClick") == "ok" and integer_is(inter.get("qaLinkRecorded"), 1) and qa_links == 1
+            and wheel2.get("result") == "ok" and number(wheel2.get("offsetBefore"))
+            and number(wheel2.get("offsetAfter")) and wheel2.get("offsetAfter") != wheel2.get("offsetBefore")
+            and number(wheel2.get("wheelForwarded")) and wheel2.get("wheelForwarded") >= 1)
+    grade("e", e_ok, "a real wheel scrolled the outer ScrollViewer, a real click recorded the QA link once, and a "
+          "second real wheel did so on the 2.5 MB page at 50,000 DIPs",
+          {"mode": mode, "wheel": probe.get("wheel"), "offsetBefore": inter.get("offsetBefore"),
+           "offsetAfter": inter.get("offsetAfter"), "wheelForwarded": inter.get("wheelForwarded"),
+           "linkClick": probe.get("linkClick"), "qaLinkRecorded": inter.get("qaLinkRecorded"),
+           "qaLinksInRecordedUrls": qa_links, "linksHandedOff": inter.get("linksHandedOff"),
+           "screenBox": inter.get("screenBox"),
+           "wheel2": {"result": wheel2.get("result"), "offsetBefore": wheel2.get("offsetBefore"),
+                      "offsetAfter": wheel2.get("offsetAfter"), "wheelForwarded": wheel2.get("wheelForwarded"),
+                      "reAnchors": wheel2.get("reAnchors"), "anchorTop": wheel2.get("anchorTop"),
+                      "anchorWaitMs": wheel2.get("anchorWaitMs"), "screenBox": wheel2.get("screenBox")}
+           if "wheel2" in probe else "not recorded"})
+else:
+    print(f"INFO  (e) not graded without --interactive (wheel: {v(probe.get('wheel'))}, "
+          f"linkClick: {v(probe.get('linkClick'))}, wheel2: {v(obj(probe.get('wheel2')).get('result'))})")
+
+# (f) The 2.5 MB page at its end.
+# Graded on the window capture (what is on screen); the page's own preview is info only.
+end = obj(probe.get("end"))
+end_window = obj(end.get("window"))
+# The diag paint sweep: the big page painted, its slot within 1 epx, at every outer offset swept.
+diag = obj(probe.get("diag"))
+sweep = [r for r in diag.get("sweep", []) if isinstance(r, dict)] if isinstance(diag.get("sweep"), list) else []
+sweep_ok = (isinstance(diag.get("sweep"), list) and len(sweep) >= 1 and len(sweep) == len(diag.get("sweep"))
+            and not diag.get("sweepError")
+            and all(r.get("painted") is True and at_most(r.get("slotPaintOffsetEpx"), 1) and not r.get("error")
+                    and r.get("settled") is not False for r in sweep))
+f_ok = (not end.get("captureError") and "window" in end
+        and end.get("lastBlockPainted") is True and at_most(end.get("lastSlotPaintOffsetEpx"), 1)
+        and at_most(end.get("lastOverlayOffset"), 1)
+        and number(end.get("offset")) and number(end.get("scrollableHeight")) and end.get("scrollableHeight") > 0
+        and abs(end.get("offset") - end.get("scrollableHeight")) <= 0.5
+        and end.get("settled") is not False
+        and sweep_ok)
+grade("f", f_ok, "on screen, the 2.5 MB page's last band painted at its end and the last slot within 1 epx, and "
+      "every diag sweep offset painted with its slot within 1 epx",
+      {"captureError": end.get("captureError"), "lastBlockPainted": end.get("lastBlockPainted"),
+       "sampledColor": end.get("sampledColor"), "bandMagentaSamples": end_window.get("bandMagentaSamples"),
+       "bandSamples": end_window.get("bandSamples"), "lastSlot": end.get("lastSlot"),
+       "lastSlotGapToBand": end.get("lastSlotGapToBand"), "lastSlotPaintOffsetPx": end.get("lastSlotPaintOffsetPx"),
+       "lastSlotPaintOffsetEpx": end.get("lastSlotPaintOffsetEpx"), "lastOverlayOffset": end.get("lastOverlayOffset"),
+       "paintWaitMs": end.get("paintWaitMs"), "viewportCenterColor": end_window.get("viewportCenterColor"),
+       "offset": end.get("offset"), "scrollableHeight": end.get("scrollableHeight"),
+       "captureSize": end_window.get("captureSize"), "clientOffset": end_window.get("clientOffset"),
+       "captureOrigin": end_window.get("origin"), "anchorTop": end.get("anchorTop"),
+       "docShift": end.get("docShift"), "anchorWaitMs": end.get("anchorWaitMs"),
+       "settled": end.get("settled"), "settleMs": end.get("settleMs"),
+       "sweep": {"rows": len(sweep), "sweepError": diag.get("sweepError"),
+                 "painted": sum(1 for r in sweep if r.get("painted") is True),
+                 "within1Epx": sum(1 for r in sweep if at_most(r.get("slotPaintOffsetEpx"), 1)),
+                 "notSettled": sum(1 for r in sweep if r.get("settled") is False),
+                 "rowErrors": sum(1 for r in sweep if r.get("error"))}})
+print(f"INFO  (f) first painted frame (not graded): last slot {v(end.get('firstOffsetEpx'))} epx (settled "
+      f"{v(end.get('lastSlotPaintOffsetEpx'))} epx after {v(end.get('settleMs'))} ms)")
+print(f"INFO  (f) preview (not graded): size {v(end.get('previewPngSize'))}, band {v(end.get('previewBandColor'))}, "
+      f"error {v(end.get('previewError'))}")
+
+# The diagnostics after (f): the sweep rows (graded with (f) above) and the rest, printed only.
+if not diag:
+    print("INFO  diag: not recorded")
+else:
+    if diag.get("sweepError"):
+        print(f"INFO  diag sweep: {v(diag.get('sweepError'))}")
+    for row in [r for r in diag.get("sweep", []) if isinstance(r, dict)] if isinstance(diag.get("sweep"), list) else []:
+        wanted = "end" if row.get("end") is True else row.get("wanted")
+        print(f"INFO  diag sweep {v(wanted)}: offset {v(row.get('offset'))}, anchorTop {v(row.get('anchorTop'))}, "
+              f"docShift {v(row.get('docShift'))}, anchorWaitMs {v(row.get('anchorWaitMs'))}, slot {v(row.get('slot'))}, "
+              f"painted {v(row.get('painted'))}, paintWaitMs {v(row.get('paintWaitMs'))}, "
+              f"firstOffsetEpx {v(row.get('firstOffsetEpx'))} (not graded), settled {v(row.get('settled'))} after "
+              f"{v(row.get('settleMs'))} ms, "
+              f"slotPaintOffsetEpx {v(row.get('slotPaintOffsetEpx'))}, centre {v(row.get('viewportCenterColor'))}"
+              + (f", error {v(row.get('error'))}" if row.get("error") else ""))
+    print(f"INFO  diag maxTextureHint (physical px): {v(diag.get('maxTextureHint'))}")
+    leak_rows = [r for r in diag.get("leak", []) if isinstance(r, dict)] if isinstance(diag.get("leak"), list) else []
+    if not leak_rows:
+        print("INFO  diag leak: not recorded")
+    for row in leak_rows:
+        lines = row.get("requestLines") if isinstance(row.get("requestLines"), list) else []
+        print(f"INFO  diag leak {v(row.get('kind'))}: connections {v(row.get('connections'))}, port {v(row.get('port'))}, "
+              f"request lines {v(json.dumps([v(line, 200) for line in lines]), 700)}"
+              + (f", error {v(row.get('error'))}" if row.get("error") else ""))
+    for row in [r for r in diag.get("far", []) if isinstance(r, dict)] if isinstance(diag.get("far"), list) else []:
+        print(f"INFO  diag far view below a {v(row.get('spacer'))} DIP spacer: layerTop {v(row.get('layerTop'))}, "
+              f"offset {v(row.get('offset'))}, slot {v(row.get('slot'))}, farPainted {v(row.get('farPainted'))}, "
+              f"farPaintOffsetEpx {v(row.get('farPaintOffsetEpx'))}, paintWaitMs {v(row.get('paintWaitMs'))}, "
+              f"centre {v(row.get('viewportCenterColor'))}"
+              + (f", error {v(row.get('error'))}" if row.get("error") else ""))
+    host = obj(diag.get("hostScroll"))
+    print(f"INFO  diag host scroll (prlike, overflow hidden): window.scrollTo(0, 5000) -> scrollY "
+          f"{v(host.get('scrollToY'))}, slot moved {v(host.get('scrollToMoved'))}; scrollingElement.scrollTop = 5000 -> "
+          f"{v(host.get('scrollTopY'))}, slot moved {v(host.get('scrollTopMoved'))}; reset {v(host.get('resetY'))} "
+          f"(wanted {v(host.get('wantedY'))}: anchorTop {v(host.get('anchorTop'))}, "
+          f"shiftMethod {v(host.get('shiftMethod'))})"
+          + (f", error {v(host.get('error'))}" if host.get("error") else ""))
+
+print("check-html: FAIL" if failed else "check-html: PASS")
 sys.exit(1 if failed else 0)
 PY
 }
@@ -5331,6 +5682,7 @@ case "$command" in
   check-trust) check_trust "$@" ;;
   check-push) check_push "$@" ;;
   check-toasts) check_toasts "$@" ;;
+  check-html) check_html "$@" ;;
   check-rows) check_rows "$@" ;;
   check-scroll) check_scroll "$@" ;;
   dump) dump "$@" ;;
