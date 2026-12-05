@@ -208,6 +208,15 @@ public static class HostingKinds
         /// <summary>What goes before a pull request's number: <c>#12</c> on GitHub and Bitbucket, <c>!12</c> on GitLab
         /// and Azure DevOps (as their pages write it). Issues keep <c>#</c>.</summary>
         public string NumberPrefix => kind is HostingKind.GitLab or HostingKind.AzureDevOps ? "!" : "#";
+
+        /// <summary>The repository a remote URL names on this kind's host: GitHub's <c>owner/repo</c>
+        /// (<paramref name="basePath"/> unused); null when the URL names none. Only the GitHub client exists yet: every
+        /// other kind gives null until its client comes (phases 11, 13, 15).</summary>
+        public HostedRepository? RepositoryFromRemoteUrl(string url, string? basePath) => kind switch
+        {
+            HostingKind.GitHub => GitHubClient.RepositoryFromRemoteUrl(url),
+            _ => null,
+        };
     }
 }
 

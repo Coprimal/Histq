@@ -245,8 +245,10 @@ public sealed class HostingCacheTests
         Assert.Empty(stub.Unmatched);
     }
 
+    // A repository-wide list is read once until it is forgotten (what a write does: the client rows in
+    // GitHubClientCacheTests drop it through a real client write).
     [Fact]
-    public async Task ARepositoryWideListIsReadOnceUntilAWriteToItDropsIt()
+    public async Task ARepositoryWideListIsReadOnceUntilItIsForgotten()
     {
         using var stub = new StubHandler(Routes, etags: true);
         var key = Key();
@@ -254,7 +256,6 @@ public sealed class HostingCacheTests
         _ = await Labels(stub, "token-a", key);
         Assert.Single(Reads(stub, LabelsPath));
 
-        _ = await Send(stub, HttpMethod.Post, "/repos/octo/hello/issues/7/labels", "token-a", key);
         HostingCache.Shared.Forget(["labels"], key, Repository);
         _ = await Labels(stub, "token-a", key);
         Assert.Equal(2, Reads(stub, LabelsPath).Count);

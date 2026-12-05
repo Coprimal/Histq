@@ -1,0 +1,183 @@
+// Security rows for the provider registry (HostingProviders): the token only ever goes to the account's own host,
+// GitHub asks the token provider once with no rejected token, the client keeps the account's cache entries under the
+// key HostingCacheKey makes of (profile, account), a bent account host is refused, and a remote picks only the account
+// on its own host. No Mac test spec (the Mac registry is App code, GitHubStore.swift at 76522de, with no
+// HostingStoreTests there): these rows are Windows-only. Served by StubHandler, fake tokens, no network.
+//
+// The clients ForAsync makes always carry an account key, so their requests look up HostingCache.Shared: these rows
+// run in the cache collection, which runs alone.
+namespace Histq.Core.Tests;
+
+[Collection(HostingCacheTests.Collection)]
+public sealed class HostingProvidersTests
+{
+    private const string Token = GitHubClientTests.Token;
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    /// <summary>A token provider that hands out <see cref="Token"/> and records every <c>rejected</c> it was asked
+    /// with.</summary>
+    private sealed class Tokens
+    {
+        private readonly List<string?> _asked = [];
+
+        public IReadOnlyList<string?> Asked
+        {
+            get
+            {
+                lock (_asked)
+                    return [.. _asked];
+            }
+        }
+
+        public HostingTokenProvider Provider => (rejected, _) =>
+        {
+            lock (_asked)
+                _asked.Add(rejected);
+            return Task.FromResult(Token);
+        };
+    }
+
+    private static StubReply? Routes(StubRequest request) => request.Path switch
+    {
+        "/user" or "/api/v3/user" => StubReply.Json("""{"id": 1, "login": "octo"}"""),
+        "/repos/octo/hello/labels" or "/api/v3/repos/octo/hello/labels" =>
+            StubReply.Json("""[{"name": "bug", "color": "ffffff"}]"""),
+        _ => null,
+    };
+
+    // A GitHub account's client talks to that account's host only: its API there gets the token (asked once, with no
+    // rejected token), and a repository on any other host is refused unsent.
+    [Theory]
+    [InlineData("github.com", "api.github.com", "/user")]
+    [InlineData("GHE.Example.com", "ghe.example.com", "/api/v3/user")]
+    public async Task AGitHubClientSendsTheTokenOnlyToItsAccountsHost(string accountHost, string apiHost, string userPath)
+    {
+        using var stub = new StubHandler(Routes);
+        var tokens = new Tokens();
+        var account = new HostingAccount(HostingKind.GitHub, accountHost, "octo");
+
+        var provider = await HostingProviders.ForAsync(account, Guid.NewGuid(), tokens.Provider, stub.Client, Ct);
+
+        var client = Assert.IsType<GitHubClient>(provider);
+        Assert.Equal(accountHost.ToLowerInvariant(), client.Host);
+        Assert.Equal("octo", (await client.CurrentUserAsync(Ct)).Login);
+        _ = await client.LabelsAsync(new HostedRepository(accountHost.ToLowerInvariant(), "octo", "hello"), Ct);
+        foreach (var other in new[] { "evil.example", accountHost == "github.com" ? "ghe.example.com" : "github.com" })
+        {
+            Assert.Equal(
+                HostingError.WrongHost(other),
+                await Assert.ThrowsAsync<HostingError>(() => client.LabelsAsync(new HostedRepository(other, "octo", "hello"), Ct)));
+        }
+
+        Assert.Equal(new string?[] { null }, tokens.Asked);
+        Assert.Equal(2, stub.Requests.Count);
+        Assert.Equal(userPath, stub.Requests[0].Path);
+        Assert.All(stub.Requests, request => GitHubClientTests.AssertTokenOnlyInHeader(request, apiHost));
+        Assert.Empty(stub.Unmatched);
+    }
+
+    // The client keeps the account's lists under HostingCacheKey(profile, account): a second client of the same
+    // profile and account reads them from there, a key made the same way drops them, and another profile or login
+    // never shares them.
+    [Fact]
+    public async Task TheClientsCacheKeyIsTheAccountsKey()
+    {
+        using var stub = new StubHandler(Routes);
+        var tokens = new Tokens();
+        var profile = Guid.NewGuid();
+        var account = new HostingAccount(HostingKind.GitHub, "github.com", "octo");
+        var repo = new HostedRepository("github.com", "octo", "hello");
+        async Task<int> ReadsAfter(HostingAccount readAs, Guid profileId)
+        {
+            var client = await HostingProviders.ForAsync(readAs, profileId, tokens.Provider, stub.Client, Ct);
+            _ = await client!.LabelsAsync(repo, Ct);
+            return stub.Requests.Count;
+        }
+
+        Assert.Equal(1, await ReadsAfter(account, profile));
+        Assert.Equal(1, await ReadsAfter(account, profile));
+        Assert.Equal(1, await ReadsAfter(account with { Host = "GitHub.com" }, profile));
+        HostingCache.Shared.Forget(["labels"], new HostingCacheKey(profile, account), repo);
+        Assert.Equal(2, await ReadsAfter(account, profile));
+        Assert.Equal(3, await ReadsAfter(account, Guid.NewGuid()));
+        Assert.Equal(4, await ReadsAfter(account with { Login = "mona" }, profile));
+        Assert.Equal(4, await ReadsAfter(account, profile));
+    }
+
+    // A bent account host is refused before any client exists: a GitHub host that is not plain, a Bitbucket Cloud
+    // account off bitbucket.org, an Azure DevOps account off dev.azure.com.
+    [Theory]
+    [InlineData(HostingKind.GitHub, "ho st")]
+    [InlineData(HostingKind.GitHub, "github.com@evil.example")]
+    [InlineData(HostingKind.GitHub, "*.example.com")]
+    [InlineData(HostingKind.BitbucketCloud, "bitbucket.example.com")]
+    [InlineData(HostingKind.BitbucketCloud, "bitbucket.org.evil.example")]
+    [InlineData(HostingKind.AzureDevOps, "azure.example.com")]
+    [InlineData(HostingKind.AzureDevOps, "dev.azure.com.evil.example")]
+    public async Task ABentAccountHostIsRefused(HostingKind kind, string host)
+    {
+        using var stub = new StubHandler(Routes);
+        var tokens = new Tokens();
+
+        var error = await Assert.ThrowsAsync<HostingError>(() => HostingProviders.ForAsync(
+            new HostingAccount(kind, host, "octo"), Guid.NewGuid(), tokens.Provider, stub.Client, Ct));
+
+        Assert.Equal(HostingError.InvalidHost(host), error);
+        Assert.Empty(stub.Requests);
+        // Bitbucket Cloud and Azure DevOps check the host before they ask for a token.
+        if (kind != HostingKind.GitHub)
+            Assert.Empty(tokens.Asked);
+    }
+
+    // What the token provider throws (no token stored, a refresh refused) comes out of ForAsync as it is.
+    [Fact]
+    public async Task ATokenProviderFailureComesOutAsItIs()
+    {
+        var failure = HostingError.Unauthorized();
+        var thrown = await Assert.ThrowsAsync<HostingError>(() => HostingProviders.ForAsync(
+            new HostingAccount(HostingKind.GitHub, "github.com", "octo"), Guid.NewGuid(), (_, _) => throw failure,
+            ct: Ct));
+        // The same object, not an equal one: HostingError compares by value, so a fresh Unauthorized() would pass Equal.
+        Assert.Same(failure, thrown);
+    }
+
+    private static readonly Profile Work = new Profile("Work", "#3366FF", new ProfileIdentity("Octo", "octo@histq.invalid"))
+        .WithAccount(new HostingAccount(HostingKind.GitHub, "github.com", "octo"))
+        .WithAccount(new HostingAccount(HostingKind.GitHub, "GHE.example.com", "team-octo"));
+
+    // A remote picks the profile's account on the remote's own host (hosts compare case-insensitively); its kind reads
+    // the URL.
+    [Theory]
+    [InlineData("https://github.com/octo/hello.git", "github.com", "octo", "hello", "octo")]
+    [InlineData("git@ghe.example.com:Team/app.git", "ghe.example.com", "Team", "app", "team-octo")]
+    [InlineData("https://GHE.Example.com/team/app", "ghe.example.com", "team", "app", "team-octo")]
+    public void ARemotePicksTheAccountOnItsOwnHost(string url, string host, string owner, string name, string login)
+    {
+        var found = HostingProviders.RepositoryFor(url, Work);
+
+        Assert.NotNull(found);
+        Assert.Equal(new HostedRepository(host, owner, name), found.Value.Repository);
+        Assert.Equal(login, found.Value.Account.Login);
+        Assert.Equal(host, found.Value.Account.Host.ToLowerInvariant());
+        Assert.Equal(host, HostingProviders.AccountHost(url));
+    }
+
+    // No account on the remote's host, a host hidden behind userinfo, a host that only ends like an account's, a
+    // local path, or a URL that names no repository there: no account is picked, so no token goes anywhere.
+    [Theory]
+    [InlineData("https://evil.example/octo/hello.git")]
+    [InlineData("https://github.com@evil.example/octo/hello.git")]
+    [InlineData("https://notgithub.com/octo/hello.git")]
+    [InlineData("https://github.com.evil.example/octo/hello.git")]
+    [InlineData("https://gitlab.com/octo/hello.git")]
+    [InlineData("https://github.com/group/sub/proj.git")]
+    [InlineData("/srv/repos/hello.git")]
+    [InlineData("C:\\repos\\hello")]
+    public void ARemoteOffEveryAccountsHostPicksNone(string url) => Assert.Null(HostingProviders.RepositoryFor(url, Work));
+
+    // A profile without accounts picks none, even for github.com.
+    [Fact]
+    public void AProfileWithoutAccountsPicksNone() => Assert.Null(HostingProviders.RepositoryFor(
+        "https://github.com/octo/hello.git", new Profile("Home", "#000000", new ProfileIdentity("A", "a@histq.invalid"))));
+}

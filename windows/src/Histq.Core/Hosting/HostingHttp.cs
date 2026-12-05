@@ -511,12 +511,17 @@ public static partial class HostingHttp
     internal static Uri? NextLink(string? header) => Link(header, "next");
 
     /// <summary>The page count a <c>Link</c> header's <c>rel="last"</c> URL tells (its <c>page</c> query, a whole number
-    /// above 0), when that URL is on <paramref name="origin"/>'s origin, as a followed <c>next</c> must be; null
-    /// otherwise. The URL itself is never loaded.</summary>
-    internal static int? LastPage(string? header, Uri origin)
+    /// above 0), when that URL is on <paramref name="origin"/>'s origin and, with <paramref name="allowedPathPrefix"/>,
+    /// under that path (<see cref="IsPath"/>), as a followed <c>next</c> must be; null otherwise. The URL itself is
+    /// never loaded.</summary>
+    internal static int? LastPage(string? header, Uri origin, string? allowedPathPrefix = null)
     {
-        if (Link(header, "last") is not { } last || !IsSameOrigin(last, origin))
+        if (Link(header, "last") is not { } last || !IsSameOrigin(last, origin)
+            || (allowedPathPrefix is not null && !IsPath(last, allowedPathPrefix)))
+        {
             return null;
+        }
+
         var value = QueryItems(last).FirstOrDefault(item => string.Equals(item.Name, "page", StringComparison.Ordinal)).Value;
         return ParseInt(value) is { } page && page > 0 ? page : null;
     }

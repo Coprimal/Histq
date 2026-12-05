@@ -179,6 +179,7 @@ public sealed class HostingPagingTests
         Assert.Equal([1, 2, 3, 4, 5, 6], serial.Levels);
     }
 
+    // Without rel="last" (which would make page 2 a page number on the first URL), the next link itself is followed.
     [Fact]
     public async Task AListFollowsTheNextLinkWithTheTokenOnlyInTheAuthorizationHeader()
     {
@@ -187,7 +188,7 @@ public sealed class HostingPagingTests
             ? StubReply.Json("""[{"name": "b"}]""")
             : StubReply.Json(
                 """[{"name": "a"}]""",
-                headers: new Dictionary<string, string> { ["Link"] = $"<{Page2}>; rel=\"next\", <{Page2}>; rel=\"last\"" }));
+                headers: new Dictionary<string, string> { ["Link"] = $"<{Page2}>; rel=\"next\"" }));
 
         var answers = await ListReader.ReadAsync(
             stub.Client, new Uri("https://api.github.com/repos/octo/hello/pulls?state=open&per_page=100"),
@@ -197,6 +198,8 @@ public sealed class HostingPagingTests
         Assert.Equal(2, answers.Count);
         Assert.Equal(2, stub.Requests.Count);
         Assert.Equal("/repos/octo/hello/pulls", stub.Requests[0].Path);
+        Assert.Equal("/repositories/1/pulls", stub.Requests[1].Path);
+        Assert.Equal("2", stub.Requests[1].Query("page"));
         Assert.All(stub.Requests, request =>
         {
             Assert.Equal("api.github.com", request.Url.Host);
