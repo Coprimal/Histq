@@ -699,7 +699,8 @@ enum RepoMenus {
             entries += [.separator, deleteRemote(branch, session)]
         }
         entries += visibility(ref, canHide: true, session)
-        let copies: [MenuEntry] = [.action("Branch Name") { copy(name) }] + (branch.map { [copyLink(to: $0, session)] } ?? [])
+        let copies: [MenuEntry] = [.action("Branch Name") { copy(branch.map { localName(of: $0) } ?? name) }]
+            + (branch.map { [copyLink(to: $0, session)] } ?? [])
         entries += [.separator, .submenu("Copy", copies)]
         return entries
     }
