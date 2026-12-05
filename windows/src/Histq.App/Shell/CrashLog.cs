@@ -15,7 +15,8 @@ namespace Histq.App.Shell;
 /// tab row decoration drawn plainly), once per kind. Each entry is one synchronous append under a short lock wait, so a
 /// dying process still writes it and no thread waits long; a failed write is dropped. Only the exceptions' own text is
 /// written (their stacks name local source and module paths), nothing else about the tabs, and with every URL's userinfo
-/// removed (<see cref="DisplayText.RedactUrlCredentials"/>: a message can quote git's stderr or a remote's URL).
+/// removed and token-shaped secrets masked (<see cref="DisplayText.RedactSecrets"/>: a message can quote git's stderr, a
+/// remote's URL or a hosting request's headers).
 /// </summary>
 internal static class CrashLog
 {
@@ -69,7 +70,7 @@ internal static class CrashLog
             if (fatal && s_lastThrown is { } thrown && (error is null || !Chain(error, 0).Any(item => ReferenceEquals(item.Exception, thrown))))
                 text.Append("Last exception thrown before it (first chance):\n").Append(Entry("first chance", thrown, null));
 
-            string shown = DisplayText.RedactUrlCredentials(text.ToString());
+            string shown = DisplayText.RedactSecrets(text.ToString());
             if (!Gate.TryEnter(TimeSpan.FromSeconds(1)))
                 return;
             try

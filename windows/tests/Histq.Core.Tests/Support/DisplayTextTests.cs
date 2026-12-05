@@ -34,6 +34,57 @@ public sealed class DisplayTextTests
     public void RedactsUrlCredentials(string text, string expected) =>
         Assert.Equal(expected, DisplayText.RedactUrlCredentials(text));
 
+    // Fake token bodies, built from parts so no scanner takes this file for one holding live secrets.
+    private const string Body = "Ab1Ab1Ab1Ab1Ab1Ab1";
+
+    // Security: token-shaped secrets are masked, the text around them kept, with the Mac's replacement text
+    // (AIPrompts.swift at 76522de, redactingSecrets; x-access-token is Windows only).
+    [Theory]
+    [InlineData("> Authorization: Basic " + Body + "\nnext", "> Authorization: [redacted]\nnext")]
+    [InlineData("authorization:token " + Body, "authorization:[redacted]")]
+    [InlineData(
+        "grant_type=refresh_token&refresh_token=" + Body + "&client_id=histq&client_secret=" + Body,
+        "grant_type=refresh_token&refresh_token=[redacted]&client_id=histq&client_secret=[redacted]")]
+    [InlineData("env GH_TOKEN=" + Body + " db_password=" + Body, "env GH_TOKEN=[redacted] db_password=[redacted]")]
+    [InlineData(
+        "curl -H \"X-Auth: Bearer " + Body + ".sig\" https://example.com/api?access_token=" + Body + "&page=2",
+        "curl -H \"X-Auth: Bearer [redacted]\" https://example.com/api?access_token=[redacted]&page=2")]
+    [InlineData("hook: found ghp_" + Body + " in config.yml", "hook: found ghp_[redacted] in config.yml")]
+    [InlineData("gho_" + Body + " ghu_" + Body + " ghs_" + Body + " ghr_" + Body,
+        "gho_[redacted] ghu_[redacted] ghs_[redacted] ghr_[redacted]")]
+    [InlineData("push protection: github_pat_" + Body + "_" + Body + " found", "push protection: github_pat_[redacted] found")]
+    [InlineData("glpat-" + Body + "-x expired", "glpat-[redacted] expired")]
+    [InlineData("aws key AKIA" + "FAKEFAKEFAKEFAKE" + " leaked", "aws key AKIA[redacted] leaked")]
+    [InlineData("slack xoxb-1234-5678-" + Body + ", xoxp-" + Body, "slack xoxb-[redacted], xoxp-[redacted]")]
+    [InlineData("credential x-access-token:" + Body + "@github.com", "credential x-access-token:[redacted]@github.com")]
+    [InlineData("fatal: 'https://x-access-token:" + Body + "@github.com/o/r'", "fatal: 'https://github.com/o/r'")]
+    public void RedactsTokenShapedSecrets(string text, string expected)
+    {
+        Assert.Equal(expected, DisplayText.RedactSecrets(text));
+        Assert.Equal(expected, DisplayText.RedactUrlCredentials(text));
+    }
+
+    // Security: ordinary words, short look-alikes and already masked text stay as they are (a second pass changes
+    // nothing).
+    [Theory]
+    [InlineData("remote: Invalid username or token. Password authentication is not supported.")]
+    [InlineData("the secret is a token; check your password")]
+    [InlineData("authorization failed for ghp_short and AKIA1234")]
+    [InlineData("Bearer abc, glpat-short, xoxb-1234, github_pattern")]
+    [InlineData("x-access-token is the user name; AKIA" + "FAKEFAKEFAKEFAKE1 is no key")]
+    [InlineData("Authorization: [redacted]\ntoken=[redacted] Bearer [redacted] ghp_[redacted] x-access-token:[redacted]")]
+    public void KeepsTextWithoutSecrets(string text) =>
+        Assert.Equal(text, DisplayText.RedactSecrets(text));
+
+    // Security: git's error tail (the M6 redacting path every toast and activity entry reads) masks tokens too.
+    [Fact]
+    public void GitErrorTailMasksTokens()
+    {
+        var error = GitError.Auth(128, "remote: Authorization: Bearer " + Body + "\nfatal: token ghs_" + Body + " expired\n");
+        Assert.DoesNotContain(Body, error.StderrTail, StringComparison.Ordinal);
+        Assert.Equal("remote: Authorization: [redacted]\nfatal: token ghs_[redacted] expired\n", error.StderrTail);
+    }
+
     // Security (regression): an 8 KiB stderr tail cut mid-userinfo (its URL's scheme fell off the front) and a
     // password holding a raw "/" both leak nothing.
     [Fact]

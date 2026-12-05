@@ -1,10 +1,11 @@
-// A file a pull request changes, and the files of a git diff read the way the code hosts list them. Only what
-// GitOperations.PullRequestFilesAsync returns comes here; the hosting clients (and the JSON names of the hosts' file
-// lists) come with the hosting milestone (M8).
+// A file a pull request changes (`GET .../pulls/<n>/files`, and what GitOperations.PullRequestFilesAsync returns), and
+// the files of a git diff read the way the code hosts list them. One of the hosting models (HostedModels.cs has the
+// mapping rules).
 //
 // Ported from HostedModels.swift at 888c259 (HostedPullRequestFile 677) and BitbucketCloudClient.swift at 888c259
-// (files(fromDiff:) 1155-1185).
+// (files(fromDiff:) 1155-1185); the JSON names, `Id` and `Diff` from HostedModels.swift at 76522de.
 using System.Text;
+using System.Text.Json.Serialization;
 
 namespace Histq.Core;
 
@@ -17,9 +18,50 @@ namespace Histq.Core;
 /// <c>unchanged</c>.</param>
 /// <param name="PreviousFilename">A renamed or copied file's old path; null otherwise.</param>
 public sealed record HostedPullRequestFile(
-    string Filename, string Status, int Additions, int Deletions, string? Patch, string? PreviousFilename)
+    [property: JsonPropertyName("filename")] string Filename,
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("additions")] int Additions,
+    [property: JsonPropertyName("deletions")] int Deletions,
+    [property: JsonPropertyName("patch")] string? Patch = null,
+    [property: JsonPropertyName("previous_filename")] string? PreviousFilename = null)
 {
     private static ReadOnlySpan<byte> DiffGit => "diff --git "u8;
+
+    [JsonIgnore]
+    public string Id => Filename;
+
+    /// <summary>
+    /// <see cref="Patch"/> parsed with git's diff parser, read-only (it has no header lines, so PatchBuilder cannot
+    /// replay it); null without a patch. The change comes from <see cref="Status"/> (<c>added</c>, <c>removed</c>,
+    /// <c>renamed</c>, <c>copied</c>, anything else modified); the old path is <see cref="PreviousFilename"/>, else
+    /// <see cref="Filename"/>.
+    /// </summary>
+    [JsonIgnore]
+    public FileDiff? Diff
+    {
+        get
+        {
+            if (Patch is null)
+            {
+                return null;
+            }
+
+            var change = Status switch
+            {
+                "added" => FileDiffChange.Added,
+                "removed" => FileDiffChange.Deleted,
+                "renamed" => FileDiffChange.Renamed,
+                "copied" => FileDiffChange.Copied,
+                _ => FileDiffChange.Modified,
+            };
+            var newPath = Encoding.UTF8.GetBytes(Filename);
+            var oldPath = PreviousFilename is null ? newPath : Encoding.UTF8.GetBytes(PreviousFilename);
+            return new FileDiff(
+                change, change == FileDiffChange.Added ? null : oldPath, change == FileDiffChange.Deleted ? null : newPath,
+                oldMode: null, newMode: null, similarity: null, isBinary: false, isCombined: false,
+                ignoresWhitespace: false, DiffReader.ParseHunks(Encoding.UTF8.GetBytes(Patch)), headerLines: []);
+        }
+    }
 
     private static ReadOnlySpan<byte> HunkMarker => "@@"u8;
 

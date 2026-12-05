@@ -86,9 +86,24 @@ public static partial class DisplayText
     /// (<c>file:///a@b</c>) and the scp form (<c>git@host:path</c>) have no secret and stay. With
     /// <paramref name="cut"/> (a tail whose front was cut off, so a URL's userinfo may start it without its
     /// <c>://</c>), the first line, up to and with its first line break, is dropped: all of the text when it has none.
-    /// Run it on the raw text, before any cap; running it again without <paramref name="cut"/> changes nothing.
+    /// Token-shaped secrets are masked too: it is <see cref="RedactSecrets"/>, so every text that goes through it (git's
+    /// error tails, toasts, the activity log) has both. Run it on the raw text, before any cap; running it again
+    /// without <paramref name="cut"/> changes nothing.
     /// </summary>
-    public static string RedactUrlCredentials(string? text, bool cut = false)
+    public static string RedactUrlCredentials(string? text, bool cut = false) => RedactSecrets(text, cut);
+
+    /// <summary>
+    /// <paramref name="text"/> without its URL userinfo (as <see cref="RedactUrlCredentials"/> describes, the first
+    /// line dropped with <paramref name="cut"/>) and with the secret part of common token shapes replaced by
+    /// <c>[redacted]</c>, the text around it kept: GitHub (<c>ghp_</c>, <c>gho_</c>, <c>ghu_</c>, <c>ghs_</c>,
+    /// <c>ghr_</c>, <c>github_pat_</c>), GitLab (<c>glpat-</c>), AWS access key ids (<c>AKIA</c>), Slack (<c>xoxb-</c>,
+    /// <c>xoxp-</c>, ...), <c>Bearer</c> tokens, <c>Authorization:</c> header values (to the end of the line),
+    /// <c>...token=</c>, <c>...secret=</c>, <c>...password=</c> values and, Windows only, <c>x-access-token:</c> values
+    /// (git's GitHub username before a token). A best effort for what hooks and remotes print, never a guarantee. Run it
+    /// on the raw text, before any cap; running it again without <paramref name="cut"/> changes nothing. Ported from
+    /// AIPrompts.swift at 76522de (redactingSecrets).
+    /// </summary>
+    public static string RedactSecrets(string? text, bool cut = false)
     {
         if (string.IsNullOrEmpty(text))
             return string.Empty;
@@ -98,7 +113,11 @@ public static partial class DisplayText
             text = lineBreak < 0 ? string.Empty : text[(lineBreak + 1)..];
         }
 
-        return text.Contains("://", StringComparison.Ordinal) ? UrlUserInfoPattern().Replace(text, "://") : text;
+        if (text.Contains("://", StringComparison.Ordinal))
+            text = UrlUserInfoPattern().Replace(text, "://");
+        foreach (Regex pattern in SecretPatterns)
+            text = pattern.Replace(text, "$1[redacted]");
+        return text;
     }
 
     /// <summary>
@@ -141,6 +160,41 @@ public static partial class DisplayText
 
     [GeneratedRegex(@"://(?!/)\S*@", RegexOptions.CultureInvariant)]
     private static partial Regex UrlUserInfoPattern();
+
+    // Ported from AIPrompts.swift at 76522de (redactingSecrets): the Mac's patterns in the Mac's order, each keeping
+    // its first group, then x-access-token (Windows only).
+    private static readonly Regex[] SecretPatterns =
+    [
+        AuthorizationPattern(), BearerPattern(), GitHubTokenPattern(), GitHubPatPattern(), GitLabPatPattern(),
+        AwsKeyPattern(), SlackTokenPattern(), SecretValuePattern(), AccessTokenUserPattern(),
+    ];
+
+    [GeneratedRegex(@"(?i)\b(authorization\s*:\s*)[^\r\n]+", RegexOptions.CultureInvariant)]
+    private static partial Regex AuthorizationPattern();
+
+    [GeneratedRegex(@"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}", RegexOptions.CultureInvariant)]
+    private static partial Regex BearerPattern();
+
+    [GeneratedRegex(@"\b(gh[pousr]_)[A-Za-z0-9]{16,}", RegexOptions.CultureInvariant)]
+    private static partial Regex GitHubTokenPattern();
+
+    [GeneratedRegex(@"\b(github_pat_)[A-Za-z0-9_]{16,}", RegexOptions.CultureInvariant)]
+    private static partial Regex GitHubPatPattern();
+
+    [GeneratedRegex(@"\b(glpat-)[A-Za-z0-9_-]{16,}", RegexOptions.CultureInvariant)]
+    private static partial Regex GitLabPatPattern();
+
+    [GeneratedRegex(@"\b(AKIA)[0-9A-Z]{16}\b", RegexOptions.CultureInvariant)]
+    private static partial Regex AwsKeyPattern();
+
+    [GeneratedRegex(@"\b(xox[abposr]-)[A-Za-z0-9-]{8,}", RegexOptions.CultureInvariant)]
+    private static partial Regex SlackTokenPattern();
+
+    [GeneratedRegex(@"(?i)\b([a-z_]*(?:token|secret|password)=)[^&\s""'#]+", RegexOptions.CultureInvariant)]
+    private static partial Regex SecretValuePattern();
+
+    [GeneratedRegex(@"(?i)\b(x-access-token:)[^@\s""']+", RegexOptions.CultureInvariant)]
+    private static partial Regex AccessTokenUserPattern();
 
     private static bool IsBidi(char character) =>
         character is '\u061C' or '\u200E' or '\u200F' or (>= '\u202A' and <= '\u202E') or (>= '\u2066' and <= '\u2069');
