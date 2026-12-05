@@ -1,7 +1,13 @@
+// OAuth records ported from KeychainStore.swift at 76522de (OAuthKeychainStore's record and the `.oauth` item, named
+// `#oauth` here); the `#n` part records are Windows-only (Credential Manager's 2560-byte blob limit).
+using System.Buffers;
 using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Windows.Win32;
 using Windows.Win32.Foundation;
 using Windows.Win32.Security.Credentials;
@@ -55,12 +61,12 @@ public sealed record CredentialTarget
     /// <summary>
     /// The target <paramref name="name"/> names, or null for a target of another form (another app's, a Histq secret
     /// that is no account token). Positional, as hosts contain dots: the kind up to the first <c>.</c>, a 36-character
-    /// GUID, a <c>.</c>, then the rest as <see cref="Host"/>, which may carry a suffix such as the Mac's
-    /// <c>.oauth</c> record, so a profile's sweep finds those too.
+    /// GUID, a <c>.</c>, then the rest as <see cref="Host"/>. A name holding <c>#</c> is a target's <c>#oauth</c> or
+    /// <c>#n</c> record (<see cref="CredentialStore"/>), never a target: null.
     /// </summary>
     public static CredentialTarget? TryParse(string name)
     {
-        if (!name.StartsWith(Prefix, StringComparison.Ordinal) || !IsValidPart(name)) return null;
+        if (!name.StartsWith(Prefix, StringComparison.Ordinal) || !IsValidPart(name) || name.Contains('#', StringComparison.Ordinal)) return null;
         var body = name.AsSpan(Prefix.Length);
         var dot = body.IndexOf('.');
         if (dot < 0 || !IsValidKind(body[..dot])) return null;
@@ -123,13 +129,75 @@ public sealed record CredentialTarget
     public override string ToString() => Name;
 }
 
-/// <summary>A secret over <see cref="CredentialStore.MaxSecretBytes"/> in UTF-8 was refused. It carries no secret text.</summary>
+/// <summary>
+/// A secret over <see cref="CredentialStore.MaxTotalSecretBytes"/> in UTF-8 was refused. It carries no secret text.
+/// </summary>
 public sealed class CredentialTooLargeException()
-    : ArgumentException($"The credential is longer than {CredentialStore.MaxSecretBytes} bytes.", "secret");
+    : ArgumentException($"The credential is longer than {CredentialStore.MaxTotalSecretBytes} bytes.", "secret");
+
+/// <summary>
+/// A target's OAuth record (the Mac's <c>.oauth</c> item, <c>OAuthKeychainStore.Record</c>): the refresh token and the
+/// access token's expiry, saved as the Mac's JSON (<c>refresh_token</c>, <c>expires_at</c> in seconds since 1970; a
+/// null field left out). Only an account signed in with OAuth has one.
+/// </summary>
+public sealed record OAuthRecord(
+    [property: DebuggerBrowsable(DebuggerBrowsableState.Never)] string? RefreshToken,
+    DateTimeOffset? ExpiresAt)
+{
+    public override string ToString() =>
+        $"OAuthRecord(refresh: {(RefreshToken is null ? "none" : "set")}, expiresAt: {ExpiresAt?.ToString("O", CultureInfo.InvariantCulture) ?? "none"})";
+
+    internal string ToJson()
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            if (RefreshToken is not null) writer.WriteString("refresh_token", RefreshToken);
+            if (ExpiresAt is { } expiresAt) writer.WriteNumber("expires_at", expiresAt.ToUnixTimeMilliseconds() / 1000.0);
+            writer.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
+
+    /// <summary>The record of <paramref name="json"/>, or null when it is not one (never a parser message: it may quote the text).</summary>
+    internal static OAuthRecord? FromJson(string json)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return null;
+            string? refreshToken = null;
+            if (root.TryGetProperty("refresh_token", out var refresh))
+            {
+                if (refresh.ValueKind == JsonValueKind.String) refreshToken = refresh.GetString();
+                else if (refresh.ValueKind != JsonValueKind.Null) return null;
+            }
+            DateTimeOffset? expiresAt = null;
+            if (root.TryGetProperty("expires_at", out var expires))
+            {
+                if (expires.ValueKind == JsonValueKind.Number)
+                {
+                    if (!expires.TryGetDouble(out var seconds) || !(seconds >= -62_135_596_800 && seconds <= 253_402_300_799))
+                        return null;
+                    expiresAt = DateTimeOffset.FromUnixTimeMilliseconds((long)Math.Round(seconds * 1000));
+                }
+                else if (expires.ValueKind != JsonValueKind.Null) return null;
+            }
+            return new OAuthRecord(refreshToken, expiresAt);
+        }
+        catch (Exception error) when (error is JsonException or FormatException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+}
 
 /// <summary>
 /// The account secrets of Histq's profiles. Every call blocks on Credential Manager: never call it on the UI thread.
-/// Errors are <see cref="Win32Exception"/> with the Win32 code only, <see cref="CredentialTooLargeException"/> or
+/// Errors are <see cref="Win32Exception"/> with the Win32 code only (<c>ERROR_INVALID_DATA</c>, 13, for a secret whose
+/// records do not fit together or an OAuth record that is not ours), <see cref="CredentialTooLargeException"/> or
 /// <see cref="ArgumentException"/>; none carries secret text.
 /// </summary>
 public interface ICredentialStore
@@ -137,26 +205,49 @@ public interface ICredentialStore
     /// <summary>The secret at <paramref name="target"/>, or null when there is none.</summary>
     string? Read(CredentialTarget target);
 
-    /// <summary>Creates or replaces the secret at <paramref name="target"/>.</summary>
+    /// <summary>Creates or replaces the secret at <paramref name="target"/>; its OAuth record stays.</summary>
     void Write(CredentialTarget target, string secret);
 
-    /// <summary>Deletes the secret at <paramref name="target"/>; false when there was none.</summary>
+    /// <summary>Deletes the secret at <paramref name="target"/> and its OAuth record; false when there was no secret.</summary>
     bool Delete(CredentialTarget target);
+
+    /// <summary>The OAuth record next to the secret at <paramref name="target"/>, or null when there is none.</summary>
+    OAuthRecord? ReadOAuth(CredentialTarget target);
+
+    /// <summary>Creates or replaces the OAuth record next to the secret at <paramref name="target"/>.</summary>
+    void WriteOAuth(CredentialTarget target, OAuthRecord record);
+
+    /// <summary>Deletes only the OAuth record of <paramref name="target"/> (a pasted token saved over an OAuth sign-in); false when there was none.</summary>
+    bool DeleteOAuth(CredentialTarget target);
 
     /// <summary>
     /// The Histq targets whose name starts with <c>Histq/</c> + <paramref name="prefix"/> (empty: all), parsed;
-    /// targets of another form are left out. The prefix holds no <c>*</c> or control character.
+    /// targets of another form, and the <c>#oauth</c> and <c>#n</c> records, are left out. The prefix holds no
+    /// <c>*</c> or control character.
     /// </summary>
     IReadOnlyList<CredentialTarget> List(string prefix = "");
 
-    /// <summary>Deletes every target of the profile <paramref name="profileId"/> (any kind and host); returns how many.</summary>
+    /// <summary>
+    /// Deletes every record of the profile <paramref name="profileId"/> (any kind and host: secrets, OAuth records and
+    /// their parts); returns how many records.
+    /// </summary>
     int DeleteProfile(Guid profileId);
 }
 
 /// <summary>
 /// Account secrets in Windows Credential Manager (macOS <c>KeychainStore</c>): generic credentials named by
-/// <see cref="CredentialTarget"/>, the secret as a UTF-8 blob of at most <see cref="MaxSecretBytes"/> bytes, persisted
-/// for this user on this machine (not roamed). Credential Manager compares target names case-insensitively.
+/// <see cref="CredentialTarget"/>, the secret as UTF-8, persisted for this user on this machine (not roamed).
+/// Credential Manager compares target names case-insensitively.
+/// <para>
+/// Records of a target <c>T</c>: <c>T</c> itself, <c>T#oauth</c> for its <see cref="OAuthRecord"/>, and for a value over
+/// <see cref="MaxSecretBytes"/> (one blob) the parts <c>T#2</c>…<c>T#n</c> (<c>T#oauth#2</c>… for an OAuth record),
+/// at most <see cref="MaxSecretParts"/> records in all. No target name holds <c>#</c> (kind, GUID and host exclude it),
+/// so a <c>#</c> suffix is never part of a host. A value of one blob is written as M5 did: the blob alone, no comment.
+/// A split value's records each carry the comment <c>&lt;parts&gt; &lt;bytes&gt; &lt;write id&gt;</c>: a read joins them only
+/// when every part is there with the same comment and its exact size, else fails (never a partial or mixed secret).
+/// The first record is written last and deleted first, so a reader racing a write or delete sees the old value, a
+/// failure, or none.
+/// </para>
 /// <para>
 /// The managed and native buffers holding a secret are zeroed after use, enumerated blobs included, and every buffer
 /// Credential Manager returns is released with <c>CredFree</c>; the returned string itself cannot be zeroed.
@@ -164,27 +255,203 @@ public interface ICredentialStore
 /// </summary>
 public sealed class CredentialStore : ICredentialStore
 {
-    /// <summary>CRED_MAX_CREDENTIAL_BLOB_SIZE (5*512).</summary>
+    /// <summary>One record's blob: CRED_MAX_CREDENTIAL_BLOB_SIZE (5*512). A longer value is split.</summary>
     public const int MaxSecretBytes = (int)PInvoke.CRED_MAX_CREDENTIAL_BLOB_SIZE;
+
+    /// <summary>The most records one value is split into.</summary>
+    public const int MaxSecretParts = 16;
+
+    /// <summary>The longest value in UTF-8 bytes (40 KB).</summary>
+    public const int MaxTotalSecretBytes = MaxSecretBytes * MaxSecretParts;
+
+    private const string OAuthSuffix = "#oauth";
 
     // Credential Manager ignores a generic credential's user name; cmdkey shows it.
     private const string UserName = "Histq";
 
-    public unsafe string? Read(CredentialTarget target)
+    public string? Read(CredentialTarget target)
     {
         ArgumentNullException.ThrowIfNull(target);
-        if (!PInvoke.CredRead(target.Name, CRED_TYPE.CRED_TYPE_GENERIC, out var credential))
+        return ReadValue(target.Name);
+    }
+
+    public void Write(CredentialTarget target, string secret)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(secret);
+        WriteValue(target.Name, secret);
+    }
+
+    public bool Delete(CredentialTarget target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        var deleted = DeleteValue(target.Name);
+        DeleteValue(target.Name + OAuthSuffix);
+        return deleted;
+    }
+
+    public OAuthRecord? ReadOAuth(CredentialTarget target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        if (ReadValue(target.Name + OAuthSuffix) is not { } json) return null;
+        return OAuthRecord.FromJson(json) ?? throw Corrupt();
+    }
+
+    public void WriteOAuth(CredentialTarget target, OAuthRecord record)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(record);
+        WriteValue(target.Name + OAuthSuffix, record.ToJson());
+    }
+
+    public bool DeleteOAuth(CredentialTarget target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        return DeleteValue(target.Name + OAuthSuffix);
+    }
+
+    public IReadOnlyList<CredentialTarget> List(string prefix = "")
+    {
+        ArgumentNullException.ThrowIfNull(prefix);
+        // CredEnumerate takes only a trailing *.
+        if (!CredentialTarget.IsValidPart(prefix) || CredentialTarget.Prefix.Length + prefix.Length + 1 > PInvoke.CRED_MAX_GENERIC_TARGET_NAME_LENGTH)
+            throw new ArgumentException("The prefix holds * or a control character, or is too long.", nameof(prefix));
+        var targets = new List<CredentialTarget>();
+        foreach (var name in Names(CredentialTarget.Prefix + prefix))
+        {
+            if (CredentialTarget.TryParse(name) is { } target) targets.Add(target);
+        }
+        return targets;
+    }
+
+    public int DeleteProfile(Guid profileId)
+    {
+        var deleted = 0;
+        // First records first, as a single delete does: a reader sees no secret rather than a broken one. By the count
+        // of #: a secret, then its #oauth record and #n parts, then the #oauth record's #oauth#n parts.
+        foreach (var name in Names(CredentialTarget.Prefix).OrderBy(name => name.Count(c => c == '#')))
+        {
+            // A record of a target: the target's name, then #oauth or #n.
+            var hash = name.IndexOf('#', StringComparison.Ordinal);
+            if (hash >= 0 && !IsRecordSuffix(name.AsSpan(hash))) continue;
+            var target = CredentialTarget.TryParse(hash < 0 ? name : name[..hash]);
+            // A record already gone (another window deleting the same profile) is not an error.
+            if (target?.ProfileId == profileId && DeleteName(name)) deleted++;
+        }
+        return deleted;
+    }
+
+    /// <summary>The value named <paramref name="name"/> joined from its records; null when its first record is missing.</summary>
+    private static string? ReadValue(string name)
+    {
+        if (ReadRecord(name, out var first) is not { } comment)
+        {
+            if (first is null) return null;
+            // One blob, as M5 wrote every secret.
+            try
+            {
+                return Encoding.UTF8.GetString(first);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(first);
+            }
+        }
+
+        byte[]? joined = null;
+        try
+        {
+            var (parts, size) = ParseComment(comment);
+            if (first!.Length != PartLength(size, 1)) throw Corrupt();
+            joined = GC.AllocateUninitializedArray<byte>(size, pinned: true);
+            first.CopyTo(joined, 0);
+            for (var part = 2; part <= parts; part++)
+            {
+                byte[]? blob = null;
+                try
+                {
+                    if (ReadRecord(PartName(name, part), out blob) != comment || blob is null || blob.Length != PartLength(size, part))
+                        throw Corrupt();
+                    blob.CopyTo(joined, (part - 1) * MaxSecretBytes);
+                }
+                finally
+                {
+                    if (blob is not null) CryptographicOperations.ZeroMemory(blob);
+                }
+            }
+            return Encoding.UTF8.GetString(joined);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(first);
+            if (joined is not null) CryptographicOperations.ZeroMemory(joined);
+        }
+    }
+
+    /// <summary>Writes the value named <paramref name="name"/>: its parts, then its first record, then drops parts left over from a longer value.</summary>
+    private static void WriteValue(string name, string secret)
+    {
+        var size = Encoding.UTF8.GetByteCount(secret);
+        if (size > MaxTotalSecretBytes) throw new CredentialTooLargeException();
+        var parts = Math.Max(1, (size + MaxSecretBytes - 1) / MaxSecretBytes);
+
+        // Pinned, so the GC never leaves a copy of the secret behind before it is zeroed.
+        var blob = GC.AllocateUninitializedArray<byte>(size, pinned: true);
+        try
+        {
+            Encoding.UTF8.GetBytes(secret, blob);
+            string? comment = parts == 1
+                ? null
+                : string.Create(CultureInfo.InvariantCulture, $"{parts} {size} {RandomNumberGenerator.GetHexString(16)}");
+            for (var part = parts; part >= 2; part--)
+                WriteRecord(PartName(name, part), blob.AsSpan((part - 1) * MaxSecretBytes, PartLength(size, part)), comment);
+            WriteRecord(name, blob.AsSpan(0, PartLength(size, 1)), comment);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(blob);
+        }
+        DeleteParts(name, after: parts);
+    }
+
+    /// <summary>Deletes the value named <paramref name="name"/>, first record first; false when that was missing.</summary>
+    private static bool DeleteValue(string name)
+    {
+        var deleted = DeleteName(name);
+        DeleteParts(name, after: 1);
+        return deleted;
+    }
+
+    /// <summary>Deletes the parts <c>#n</c> of <paramref name="name"/> with n over <paramref name="after"/>.</summary>
+    private static void DeleteParts(string name, int after)
+    {
+        foreach (var record in Names(name + "#"))
+        {
+            if (PartNumber(record.AsSpan(name.Length + 1)) > after) DeleteName(record);
+        }
+    }
+
+    /// <summary>
+    /// Reads one record: its blob (pinned, the caller zeroes it) and comment. Null blob and comment when there is no
+    /// such record.
+    /// </summary>
+    private static unsafe string? ReadRecord(string name, out byte[]? blob)
+    {
+        if (!PInvoke.CredRead(name, CRED_TYPE.CRED_TYPE_GENERIC, out var credential))
         {
             var error = Marshal.GetLastPInvokeError();
+            blob = null;
             if (error == (int)WIN32_ERROR.ERROR_NOT_FOUND) return null;
             throw new Win32Exception(error);
         }
         try
         {
-            var blob = new Span<byte>(credential->CredentialBlob, (int)credential->CredentialBlobSize);
-            var secret = Encoding.UTF8.GetString(blob);
-            CryptographicOperations.ZeroMemory(blob);
-            return secret;
+            var native = new Span<byte>(credential->CredentialBlob, (int)credential->CredentialBlobSize);
+            blob = GC.AllocateUninitializedArray<byte>(native.Length, pinned: true);
+            native.CopyTo(blob);
+            CryptographicOperations.ZeroMemory(native);
+            var comment = credential->Comment.Value is null ? null : credential->Comment.ToString();
+            return string.IsNullOrEmpty(comment) ? null : comment;
         }
         finally
         {
@@ -192,53 +459,31 @@ public sealed class CredentialStore : ICredentialStore
         }
     }
 
-    public unsafe void Write(CredentialTarget target, string secret)
+    private static unsafe void WriteRecord(string name, ReadOnlySpan<byte> blob, string? comment)
     {
-        ArgumentNullException.ThrowIfNull(target);
-        ArgumentNullException.ThrowIfNull(secret);
-        var size = Encoding.UTF8.GetByteCount(secret);
-        if (size > MaxSecretBytes) throw new CredentialTooLargeException();
-
-        // Pinned, so the GC never leaves a copy of the secret behind before it is zeroed.
-        var blob = GC.AllocateUninitializedArray<byte>(size, pinned: true);
-        try
+        fixed (char* targetName = name)
+        fixed (char* userName = UserName)
+        fixed (char* commentText = comment)
+        fixed (byte* data = blob)
         {
-            Encoding.UTF8.GetBytes(secret, blob);
-            fixed (char* targetName = target.Name)
-            fixed (char* userName = UserName)
-            fixed (byte* data = blob)
+            var credential = new CREDENTIALW
             {
-                var credential = new CREDENTIALW
-                {
-                    Type = CRED_TYPE.CRED_TYPE_GENERIC,
-                    TargetName = new PWSTR(targetName),
-                    UserName = new PWSTR(userName),
-                    CredentialBlob = data,
-                    CredentialBlobSize = (uint)size,
-                    Persist = CRED_PERSIST.CRED_PERSIST_LOCAL_MACHINE,
-                };
-                if (!PInvoke.CredWrite(credential, 0)) throw new Win32Exception(Marshal.GetLastPInvokeError());
-            }
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(blob);
+                Type = CRED_TYPE.CRED_TYPE_GENERIC,
+                TargetName = new PWSTR(targetName),
+                Comment = new PWSTR(commentText),
+                UserName = new PWSTR(userName),
+                CredentialBlob = data,
+                CredentialBlobSize = (uint)blob.Length,
+                Persist = CRED_PERSIST.CRED_PERSIST_LOCAL_MACHINE,
+            };
+            if (!PInvoke.CredWrite(credential, 0)) throw new Win32Exception(Marshal.GetLastPInvokeError());
         }
     }
 
-    public bool Delete(CredentialTarget target)
+    /// <summary>The generic target names starting with <paramref name="prefix"/> (no <c>*</c> in it).</summary>
+    private static unsafe List<string> Names(string prefix)
     {
-        ArgumentNullException.ThrowIfNull(target);
-        return DeleteName(target.Name);
-    }
-
-    public unsafe IReadOnlyList<CredentialTarget> List(string prefix = "")
-    {
-        ArgumentNullException.ThrowIfNull(prefix);
-        // CredEnumerate takes only a trailing *.
-        if (!CredentialTarget.IsValidPart(prefix) || CredentialTarget.Prefix.Length + prefix.Length + 1 > PInvoke.CRED_MAX_GENERIC_TARGET_NAME_LENGTH)
-            throw new ArgumentException("The prefix holds * or a control character, or is too long.", nameof(prefix));
-        if (!PInvoke.CredEnumerate(CredentialTarget.Prefix + prefix + "*", out var count, out var credentials))
+        if (!PInvoke.CredEnumerate(prefix + "*", out var count, out var credentials))
         {
             var error = Marshal.GetLastPInvokeError();
             if (error == (int)WIN32_ERROR.ERROR_NOT_FOUND) return [];
@@ -246,32 +491,20 @@ public sealed class CredentialStore : ICredentialStore
         }
         try
         {
-            var targets = new List<CredentialTarget>();
+            var names = new List<string>();
             for (var i = 0; i < count; i++)
             {
                 var credential = credentials[i];
                 // Enumeration returns every blob too: zero them before the buffer goes back.
                 CryptographicOperations.ZeroMemory(new Span<byte>(credential->CredentialBlob, (int)credential->CredentialBlobSize));
-                if (credential->Type != CRED_TYPE.CRED_TYPE_GENERIC) continue;
-                if (CredentialTarget.TryParse(credential->TargetName.ToString()) is { } target) targets.Add(target);
+                if (credential->Type == CRED_TYPE.CRED_TYPE_GENERIC) names.Add(credential->TargetName.ToString());
             }
-            return targets;
+            return names;
         }
         finally
         {
             PInvoke.CredFree(credentials);
         }
-    }
-
-    public int DeleteProfile(Guid profileId)
-    {
-        var deleted = 0;
-        foreach (var target in List())
-        {
-            // A target already gone (another window deleting the same profile) is not an error.
-            if (target.ProfileId == profileId && DeleteName(target.Name)) deleted++;
-        }
-        return deleted;
     }
 
     private static bool DeleteName(string name)
@@ -281,4 +514,44 @@ public sealed class CredentialStore : ICredentialStore
         if (error == (int)WIN32_ERROR.ERROR_NOT_FOUND) return false;
         throw new Win32Exception(error);
     }
+
+    private static string PartName(string name, int part) => name + "#" + part.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>The bytes of part <paramref name="part"/> (from 1) of a value of <paramref name="size"/> bytes.</summary>
+    private static int PartLength(int size, int part) => Math.Min(MaxSecretBytes, size - (part - 1) * MaxSecretBytes);
+
+    /// <summary>n for a part suffix <c>n</c> (2 to <see cref="MaxSecretParts"/>, no leading zero), else 0.</summary>
+    private static int PartNumber(ReadOnlySpan<char> suffix)
+    {
+        if (suffix.Length is 0 or > 2 || suffix[0] == '0') return 0;
+        foreach (var c in suffix)
+        {
+            if (!char.IsAsciiDigit(c)) return 0;
+        }
+        var part = int.Parse(suffix, CultureInfo.InvariantCulture);
+        return part is >= 2 and <= MaxSecretParts ? part : 0;
+    }
+
+    /// <summary>Whether <paramref name="suffix"/> (from the first <c>#</c>) is <c>#oauth</c>, <c>#n</c> or <c>#oauth#n</c>.</summary>
+    private static bool IsRecordSuffix(ReadOnlySpan<char> suffix)
+    {
+        if (suffix.StartsWith(OAuthSuffix, StringComparison.OrdinalIgnoreCase)) suffix = suffix[OAuthSuffix.Length..];
+        return suffix.IsEmpty || (suffix[0] == '#' && PartNumber(suffix[1..]) > 0);
+    }
+
+    /// <summary>The part count and byte size of a split value's comment, checked against each other.</summary>
+    private static (int Parts, int Size) ParseComment(string comment)
+    {
+        var fields = comment.Split(' ');
+        if (fields.Length != 3
+            || !int.TryParse(fields[0], NumberStyles.None, CultureInfo.InvariantCulture, out var parts)
+            || !int.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out var size)
+            || parts is < 2 or > MaxSecretParts
+            || size <= (parts - 1) * MaxSecretBytes || size > parts * MaxSecretBytes)
+            throw Corrupt();
+        return (parts, size);
+    }
+
+    /// <summary>A secret whose records do not fit together; the code only.</summary>
+    private static Win32Exception Corrupt() => new((int)WIN32_ERROR.ERROR_INVALID_DATA);
 }

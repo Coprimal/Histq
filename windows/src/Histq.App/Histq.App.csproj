@@ -23,6 +23,24 @@
     <!-- Never PublishTrimmed or NativeAOT: CsWin32 classic COM interop (Histq.Platform, phase 7) breaks under trimming and AOT. -->
   </PropertyGroup>
 
+  <!-- Histq's public OAuth client ids (Support/HostingClientIds.cs reads them from the assembly metadata): the Mac's
+       project.yml values. Override with -p:HistqGitHubClientId=... (empty: that sign-in is not configured). The
+       Bitbucket secret is never here: a build without -p:HistqBitbucketClientSecret=... has no Bitbucket client. -->
+  <PropertyGroup>
+    <HistqGitHubClientId>Ov23ct3if1iFB6cEigym</HistqGitHubClientId>
+    <HistqGitLabClientId>2b3ce01fe36183b5b9d7bab9da5792350c26c5fcf272686a64ed156826d17c01</HistqGitLabClientId>
+    <HistqBitbucketClientId>niJlylklLcAGhUoVOArgjecG2vtpxoZG</HistqBitbucketClientId>
+    <HistqAzureClientId>34b16aee-a5ef-44e1-aaaa-4c73db78c499</HistqAzureClientId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="HistqGitHubClientId" Value="$(HistqGitHubClientId)" />
+    <AssemblyMetadata Include="HistqGitLabClientId" Value="$(HistqGitLabClientId)" />
+    <AssemblyMetadata Include="HistqBitbucketClientId" Value="$(HistqBitbucketClientId)" />
+    <AssemblyMetadata Include="HistqBitbucketClientSecret" Value="$(HistqBitbucketClientSecret)" />
+    <AssemblyMetadata Include="HistqAzureClientId" Value="$(HistqAzureClientId)" />
+  </ItemGroup>
+
   <ItemGroup>
     <!-- WASDK component packages, not the metapackage (see Directory.Packages.props). -->
     <PackageReference Include="Microsoft.WindowsAppSDK.Base" />

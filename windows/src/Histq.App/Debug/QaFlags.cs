@@ -8691,7 +8691,7 @@ namespace Histq.App
             // No Credential Manager call: the size is checked first, so it runs even when the write above failed.
             try
             {
-                store.Write(target, new string('x', CredentialStore.MaxSecretBytes + 1));
+                store.Write(target, new string('x', CredentialStore.MaxTotalSecretBytes + 1));
                 result.Refused = false;
             }
             catch (CredentialTooLargeException)
