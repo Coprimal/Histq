@@ -364,6 +364,11 @@ message names the fix, `gh run rerun <run id> -R Coprimal/Histq` (or
 Then check the cask with the `grep -qF 'version "X.Y.Z"'` command of Resume (c2); if it fails,
 run `scripts/publish-cask.sh X.Y.Z` once and check again, and STOP with its error if it still fails.
 
+Then, only once the feed and cask checks above passed, delete this release's leftover working
+copies on this Mac (`publish-appcast.sh`'s copy and the unzipped app; the zip and DMG stay in
+`release/export/`, and `build/qa` is never touched):
+`rm -rf release/appcast-archives release/export/Histq.app`.
+
 ```
 Shipped (local flow):
   Histq vX.Y.Z — notarized + stapled Histq-X.Y.Z.zip (Sparkle update) and
@@ -371,6 +376,7 @@ Shipped (local flow):
   GitHub Release: https://github.com/Coprimal/Histq/releases/tag/vX.Y.Z
   Appcast: https://histq.coprimal.dev/appcast.xml (served by pages.yml)
   Homebrew: brew install --cask coprimal/tap/histq (Coprimal/homebrew-tap, Casks/histq.rb)
+  This Mac: release/appcast-archives and release/export/Histq.app deleted
 ```
 
 ---
