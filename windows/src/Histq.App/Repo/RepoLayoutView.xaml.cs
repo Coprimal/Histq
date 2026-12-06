@@ -64,6 +64,15 @@ namespace Histq.App.Repo;
 /// a sidebar ref or a compare close the diff and show the graph again. The search bar is shared (FindBar at 368befe):
 /// Ctrl+F opens the graph's bar over the graph, or the open diff's find in file bar above its card while a diff shows;
 /// Esc closes the diff's bar before the diff.
+/// </para>
+/// <para>
+/// A row of the sidebar's PRs tab opens its pull request or issue in the graph's place (RepoLayoutView.swift's panel2
+/// overlays, 476-488 at 76522de): the row is selected and the session starts the load in the click's call, and in that
+/// frame the graph's card collapses and the hosted card shows its placeholder (skeleton bars, a spinner fading in after
+/// SpinnerDelay); the pull request's view (<see cref="IHostedDetailView"/>) shows once its detail is in. An open pull
+/// request hides the detail and its divider, the card taking their room (RepoLayoutView.hidesDetail, Classic); an issue
+/// keeps them. A graph selection, a sidebar ref, a compare, a file or a tool opened, or Esc closes it and clears the
+/// PRs tab's selection.
 /// </para> When it is unmounted (the tab closed or no longer kept, its window closed)
 /// <see cref="Close"/> stops the load.
 /// <para>
@@ -111,6 +120,14 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     /// <summary>The tool <see cref="_toolCard"/> holds a view for; null while no tool is open.</summary>
     private RepoTool? _hostedTool;
+
+    /// <summary>The open pull request's or issue's card in the graph's place; null until the first one opens.</summary>
+    private HostedCard? _hostedCard;
+
+    /// <summary>The pull request view <see cref="CreatePullRequestView"/> made (once, with the first pull request
+    /// opened); null while none is plugged in.</summary>
+    private IHostedDetailView? _pullView;
+    private bool _pullViewAsked;
 
     /// <summary>The app, not the user, is selecting in the graph: the selection keeps the tool open. A tool's row
     /// selecting its commit (RepoSession.selectKeepingTool, opensHistoryEntry), or new data (<see cref="OnLoaded"/>).
@@ -186,6 +203,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _sidebar = new SidebarView(_window.Manager.SidebarSections);
         SidebarPanel.Children.Add(_sidebar);
         _sidebar.RowInvoked += OnSidebarRowInvoked;
+        _sidebar.HostedInvoked += OnHostedInvoked;
         _sidebar.SetHost(this);
         _graph.RowMenuRequested += OnGraphRowMenuRequested;
         _graph.BadgeActivated += OnGraphBadgeActivated;
@@ -240,6 +258,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _session.ViewLoaded += OnViewLoaded;
         _session.FileSelected += OnFileSelected;
         _session.ToolChanged += OnToolChanged;
+        _session.HostedChanged += OnHostedChanged;
+        _session.PullDetailChanged += OnPullDetailChanged;
         _session.Loaded += OnLoaded;
         _session.Failed += OnFailed;
         _session.FolderGone += () => _window.Manager.ShowFolderGone(_session);
@@ -326,6 +346,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             conflict.FocusContent();
         else if (_toolCard is { Visibility: Visibility.Visible } card)
             card.Focus(FocusState.Programmatic);
+        else if (IsHostedOpen)
+            _hostedCard!.Card.Focus(FocusState.Programmatic);
         else
             _graph.Canvas.Focus(FocusState.Programmatic);
     }
@@ -353,6 +375,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _diff?.Release();
         _conflictEditor?.Release();
         ReleaseToolView();
+        _hostedCard?.Release();
+        _pullView?.Release();
         _graph.Release();
     }
 
@@ -389,15 +413,16 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         }
 
         // The conflict editor has no find yet: the graph's search stays closed behind it.
-        if (GraphFailure.Visibility == Visibility.Visible || IsToolOpen || IsConflictOpen)
+        if (GraphFailure.Visibility == Visibility.Visible || IsToolOpen || IsConflictOpen || IsHostedOpen)
             return;
         _search.Open();
         args.Handled = true;
     }
 
     /// <summary>Esc in the layout: closes the open diff's find bar, else the open diff (the tool or the graph shows
-    /// again), else the open tool (the graph shows again), else the graph's open search bar, else (in the graph's rows)
-    /// the focused line.</summary>
+    /// again), else the open tool (the graph shows again), else the open pull request or issue (not from a text box,
+    /// and an Esc its view handled never comes here), else the graph's open search bar, else (in the graph's rows) the
+    /// focused line.</summary>
     private void OnLayoutKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (e.Key != VirtualKey.Escape)
@@ -418,6 +443,14 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         else if (IsToolOpen)
         {
             _session.CloseTool();
+            e.Handled = true;
+        }
+        else if (IsHostedOpen)
+        {
+            // Not from a text box (a reply, the description): the Mac's back button is off while one is edited.
+            if (e.OriginalSource is TextBox or RichEditBox)
+                return;
+            _session.CloseHosted();
             e.Handled = true;
         }
         else if (_search.IsOpen)
@@ -484,6 +517,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             return;
         }
 
+        // A file opened over a pull request or issue closes it (RepoSession.selectFile).
+        _session.CloseHosted();
         if (target.IsConflict)
         {
             ConflictEditorView editor = ConflictPanel();
@@ -539,8 +574,11 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     {
         if (!_session.LeavePending)
             _focusGraphOnClose = false;
-        if (!_closed)
-            ShowOpenFileRows();
+        if (_closed)
+            return;
+        ShowOpenFileRows();
+        // A pull request or issue whose open waited for the prompt: its row gives the selection back.
+        _sidebar.ShowHostedSelection(_session.OpenHosted);
     }
 
     /// <summary>
@@ -685,6 +723,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             return;
         }
 
+        // A tool opened over a pull request or issue closes it (RepoSession.selectTool's closePanel2).
+        _session.CloseHosted();
         _hostedTool = tool;
         ReleaseToolView();
         host.Child = ToolView(tool);
@@ -840,6 +880,364 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         return _toolCard = card;
     }
 
+    // Pull requests and issues
+
+    /// <summary>An open pull request or issue shows in the graph's place.</summary>
+    private bool IsHostedOpen => _hostedCard is { Card.Visibility: Visibility.Visible };
+
+    /// <summary>
+    /// Makes the view of an open pull request (task 8.3's PrDetailView), once per layout, with the first pull request
+    /// opened. Its file implements this hook in this partial class, so plugging the view in never touches the layout:
+    /// <code>
+    /// public sealed partial class RepoLayoutView
+    /// {
+    ///     partial void CreatePullRequestView(ref IHostedDetailView? view) => view = new PrDetailView(_session, ...);
+    /// }
+    /// </code>
+    /// Not implemented, it is compiled away and a pull request shows the hosted card's minimal card once loaded.
+    /// </summary>
+    partial void CreatePullRequestView(ref IHostedDetailView? view);
+
+    /// <summary>A row of the PRs tab was clicked (it is selected already): the session opens its item, which shows in
+    /// this call (<see cref="OnHostedChanged"/>). An open that waits for the leave prompt gives the row's selection
+    /// back to what panel 2 shows.</summary>
+    private void OnHostedInvoked(HostedItem item)
+    {
+        if (_closed)
+            return;
+        _session.SelectHosted(item, _window.Manager.GraphLook.DateFormat);
+        _sidebar.ShowHostedSelection(_session.OpenHosted);
+    }
+
+    /// <summary>
+    /// The session opened a pull request or issue (null: closed it), in the click's call. Opened: in this frame the
+    /// graph's card collapses (never released, as for the diff) and the hosted card shows the item's placeholder, or its
+    /// kept detail; a pull request also hides the detail and its divider, the card and the operation banner spanning
+    /// their columns (RepoLayoutView.hidesDetail). Closed: the detail comes back and the graph shows again (unless a file
+    /// or tool opened in its place), taking the focus when it was inside the card. The PRs tab's selection follows
+    /// either way.
+    /// </summary>
+    private void OnHostedChanged(HostedItem? item)
+    {
+        if (_closed)
+            return;
+        _sidebar.ShowHostedSelection(item);
+        if (item is null)
+        {
+            HideHosted();
+            return;
+        }
+
+        HostedCard card = HostedPanel();
+        bool isPull = item is HostedItem.PullRequest;
+        if (isPull)
+            MakePullView(card);
+        int span = isPull ? 3 : 1;
+        Grid.SetColumnSpan(card.Card, span);
+        Grid.SetColumnSpan(_banner, span);
+        SetShown(DetailPanel, !isPull);
+        SetShown(DetailDivider, !isPull);
+        AutomationProperties.SetName(card.Card, isPull ? _session.Hosting.Kind.PullRequestNoun : "Issue");
+        SetShown(_graphCard, false);
+        if (_toolCard is { } tool)
+            SetShown(tool, false);
+        SetShown(card.Card, true);
+        if (isPull)
+            _pullView?.Show(item.Number);
+        else
+            _pullView?.Hide();
+        ShowHostedState(card, item, opened: true);
+    }
+
+    /// <summary>The open pull request's page changed (a load's answer, an action): its view reads it again, and the
+    /// card swaps the placeholder for it once the detail is in. UI thread.</summary>
+    private void OnPullDetailChanged()
+    {
+        if (_closed || _hostedCard is not { } card || _session.OpenHosted is not HostedItem.PullRequest item)
+            return;
+        _pullView?.Refresh();
+        ShowHostedState(card, item, opened: false);
+    }
+
+    /// <summary>
+    /// What the hosted card shows for <paramref name="item"/>: a pull request's view at once when one is plugged in (it
+    /// draws its header, back button and tabs over its own content placeholder from the click's frame, as
+    /// PRDetailView does, its cards on a bare card: no panel container); else the placeholder until its detail is in
+    /// (a kept detail is in at once), then a minimal card (its title, a load's failure, Open on the host). An issue
+    /// shows that minimal card at once: its page (IssueDetailView) is not built yet, and nothing loads.
+    /// <paramref name="opened"/>: a new open, whose spinner waits SpinnerDelay again.
+    /// </summary>
+    private void ShowHostedState(HostedCard card, HostedItem item, bool opened)
+    {
+        HostingStore store = _session.Hosting;
+        HostingKind kind = store.Kind;
+        bool bare = item is HostedItem.PullRequest && _pullView is not null;
+        if (bare)
+        {
+            card.Card.Background = null;
+            card.Card.BorderThickness = new Thickness(0);
+        }
+        else
+        {
+            card.Card.ClearValue(Border.BackgroundProperty);
+            card.Card.ClearValue(Border.BorderThicknessProperty);
+        }
+
+        if (item is HostedItem.PullRequest)
+        {
+            if (_pullView is not null)
+            {
+                card.ShowView();
+                return;
+            }
+
+            Loadable<PullRequestDetail> state = _session.PullDetail.State;
+            if (state.State is LoadableState.Idle or LoadableState.Loading)
+            {
+                card.ShowPlaceholder(opened);
+                return;
+            }
+
+            string? title = state.Value?.Pull.Title ?? store.Row(item)?.Title;
+            card.ShowMinimal(
+                Heading(kind.PullRequestNoun, kind, item, title),
+                state.State == LoadableState.Failed && state.Message is { } failure ? DisplayText.Sanitize(failure) : null,
+                kind, store.WebUrl(new HostedWebTarget.PullRequest(item.Number)));
+            return;
+        }
+
+        card.ShowMinimal(
+            Heading("Issue", kind, item, store.Row(item)?.Title),
+            "This issue's page is not in this build yet.",
+            kind, store.WebUrl(new HostedWebTarget.Issue(item.Number)));
+    }
+
+    /// <summary>"Pull request #12 · Title" (the host's title sanitized; the noun and number alone without one).</summary>
+    private static string Heading(string noun, HostingKind kind, HostedItem item, string? title)
+    {
+        string head = $"{noun} {kind.Reference(item)}";
+        return string.IsNullOrWhiteSpace(title) ? head : $"{head} · {DisplayText.Sanitize(title)}";
+    }
+
+    /// <summary>The hosted card goes (the item closed): the detail and its divider come back, the banner spans panel 2
+    /// alone again, and the graph shows unless a file or tool took its place.</summary>
+    private void HideHosted()
+    {
+        if (_hostedCard is not { } card)
+            return;
+        bool focusGraph = HasFocusInside(card.Card);
+        _pullView?.Hide();
+        card.Hide();
+        Grid.SetColumnSpan(_banner, 1);
+        SetShown(DetailPanel, true);
+        SetShown(DetailDivider, true);
+        if (SetShown(card.Card, false) is not false || IsFileOpen || IsToolOpen)
+            return;
+        SetShown(_graphCard, true);
+        if (focusGraph)
+            _graph.Canvas.Focus(FocusState.Programmatic);
+    }
+
+    /// <summary>Asks <see cref="CreatePullRequestView"/> for the pull request view once and puts it in the card.</summary>
+    private void MakePullView(HostedCard card)
+    {
+        if (_pullViewAsked)
+            return;
+        _pullViewAsked = true;
+        IHostedDetailView? view = null;
+        CreatePullRequestView(ref view);
+        if (view is null)
+            return;
+        _pullView = view;
+        card.SetView(view.Element);
+    }
+
+    private HostedCard HostedPanel()
+    {
+        if (_hostedCard is { } made)
+            return made;
+        var card = new HostedCard(
+            (Style)Resources["PanelCardStyle"], (Style)Resources["SkeletonBarStyle"],
+            DispatcherQueue.GetForCurrentThread());
+        Grid.SetColumn(card.Card, 2);
+        Grid.SetRow(card.Card, 1);
+        PanelsGrid.Children.Add(card.Card);
+        return _hostedCard = card;
+    }
+
+    /// <summary>
+    /// The card of an open pull request or issue in the graph's place (code-built, as the tool's card): the layout's
+    /// placeholder (the detail's skeleton bars and a spinner that fades in only after SpinnerDelay, so a fast load never
+    /// flashes it), the pull request view plugged in (<see cref="IHostedDetailView"/>), and a minimal card (a heading,
+    /// a line of text, Open on the host) where no view shows the item. One of the three shows at a time.
+    /// </summary>
+    private sealed class HostedCard
+    {
+        private readonly Grid _root;
+        private readonly Grid _placeholder;
+        private readonly ProgressRing _spinner;
+        private readonly DispatcherQueueTimer _spinnerTimer;
+        private readonly StackPanel _minimal;
+        private readonly TextBlock _heading;
+        private readonly TextBlock _message;
+        private readonly Button _open;
+        private FrameworkElement? _view;
+        private Uri? _webUrl;
+        private bool _released;
+
+        public HostedCard(Style cardStyle, Style barStyle, DispatcherQueue dispatcher)
+        {
+            _root = new Grid();
+            Card = new Border
+            {
+                Style = cardStyle,
+                Visibility = Visibility.Collapsed,
+                IsTabStop = true,
+                UseSystemFocusVisuals = false,
+                Child = _root,
+            };
+
+            var bars = new StackPanel { Padding = new Thickness(12, 14, 12, 0), Spacing = 12 };
+            foreach (double width in new[] { 260.0, 180.0, 300.0, 240.0, 280.0, 200.0 })
+                bars.Children.Add(new Border { Width = width, Style = barStyle });
+            _spinner = new ProgressRing
+            {
+                Width = 24,
+                Height = 24,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsActive = false,
+                Opacity = 0,
+                OpacityTransition = new ScalarTransition
+                {
+                    Duration = PaletteResources.TimeSpan("MotionStandardDuration"),
+                },
+            };
+            _placeholder = new Grid { IsHitTestVisible = false };
+            _placeholder.Children.Add(bars);
+            _placeholder.Children.Add(_spinner);
+            _root.Children.Add(_placeholder);
+
+            _heading = new TextBlock
+            {
+                FontSize = 15,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap,
+                IsTextSelectionEnabled = true,
+            };
+            _message = new TextBlock
+            {
+                FontSize = 13,
+                Opacity = 0.6,
+                TextWrapping = TextWrapping.Wrap,
+                IsTextSelectionEnabled = true,
+            };
+            _open = new Button { HorizontalAlignment = HorizontalAlignment.Left };
+            _open.Click += (_, _) => BrowserLaunch.Open(_webUrl?.AbsoluteUri);
+            _minimal = new StackPanel
+            {
+                Padding = new Thickness(16, 14, 16, 14),
+                Spacing = 10,
+                Visibility = Visibility.Collapsed,
+            };
+            _minimal.Children.Add(_heading);
+            _minimal.Children.Add(_message);
+            _minimal.Children.Add(_open);
+            _root.Children.Add(_minimal);
+
+            _spinnerTimer = dispatcher.CreateTimer();
+            _spinnerTimer.Interval = PaletteResources.TimeSpan("SpinnerDelay");
+            _spinnerTimer.IsRepeating = false;
+            _spinnerTimer.Tick += (_, _) => ShowSpinner();
+        }
+
+        /// <summary>The card, put in panel 2 by the layout.</summary>
+        public Border Card { get; }
+
+        /// <summary>What the card shows now (one at a time; for the QA probes too): the placeholder, the pull request
+        /// view, or the minimal card.</summary>
+        public bool ShowsPlaceholder => _placeholder.Visibility == Visibility.Visible;
+
+        public bool ShowsView => _view is { Visibility: Visibility.Visible };
+
+        public bool ShowsMinimal => _minimal.Visibility == Visibility.Visible;
+
+        /// <summary>Puts the pull request view in the card (collapsed until <see cref="ShowView"/>).</summary>
+        public void SetView(FrameworkElement view)
+        {
+            view.Visibility = Visibility.Collapsed;
+            _root.Children.Add(view);
+            _view = view;
+        }
+
+        /// <summary>The placeholder shows; <paramref name="restart"/> (a new open) hides the spinner and waits
+        /// SpinnerDelay again before it fades in.</summary>
+        public void ShowPlaceholder(bool restart)
+        {
+            bool shown = SetShown(_placeholder, true) is true;
+            SetShown(_minimal, false);
+            if (_view is not null)
+                SetShown(_view, false);
+            if (!restart && !shown)
+                return;
+            StopSpinner();
+            _spinnerTimer.Start();
+        }
+
+        /// <summary>The pull request view shows (its detail is in, or its load failed).</summary>
+        public void ShowView()
+        {
+            StopSpinner();
+            SetShown(_placeholder, false);
+            SetShown(_minimal, false);
+            if (_view is not null)
+                SetShown(_view, true);
+        }
+
+        /// <summary>The minimal card shows <paramref name="heading"/>, <paramref name="message"/> (none: no line) and
+        /// "Open on" the host when <paramref name="webUrl"/> is known.</summary>
+        public void ShowMinimal(string heading, string? message, HostingKind kind, Uri? webUrl)
+        {
+            StopSpinner();
+            SetShown(_placeholder, false);
+            if (_view is not null)
+                SetShown(_view, false);
+            _heading.Text = heading;
+            _message.Text = message ?? "";
+            SetShown(_message, message is not null);
+            _webUrl = webUrl;
+            _open.Content = $"Open on {HostingStore.KindName(kind)}";
+            SetShown(_open, webUrl is not null);
+            SetShown(_minimal, true);
+        }
+
+        /// <summary>The card is being hidden: the spinner's wait stops.</summary>
+        public void Hide() => StopSpinner();
+
+        /// <summary>The layout closed: the spinner's timer stops for good.</summary>
+        public void Release()
+        {
+            _released = true;
+            StopSpinner();
+        }
+
+        private void StopSpinner()
+        {
+            _spinnerTimer.Stop();
+            _spinner.IsActive = false;
+            _spinner.Opacity = 0;
+        }
+
+        /// <summary>The load is still under way after SpinnerDelay: the spinner fades in.</summary>
+        private void ShowSpinner()
+        {
+            if (_released || _placeholder.Visibility != Visibility.Visible || Card.Visibility != Visibility.Visible)
+                return;
+            _spinner.IsActive = true;
+            _spinner.Opacity = 1;
+        }
+    }
+
     /// <summary>
     /// A row was selected (a click, a Ctrl or Shift click, the arrow keys, a search match, a parent link) or the selected
     /// one went away: the detail panel for it (one row, another worktree's row, several rows) shows its cards'
@@ -852,8 +1250,14 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             return;
         _session.NoteSelection();
         CloseDiff();
+        // Another row shows the graph again (RepoSession.select's closePanel2): the open pull request or issue closes
+        // with the tool, and the PRs tab's row is no longer selected.
         if (!_keepsTool)
+        {
             _session.CloseTool();
+            _session.CloseHosted();
+        }
+
         _pendingReveal = null;
         _defaultSelected = true;
         if (item is not null)
@@ -901,6 +1305,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _vanished = null;
         CloseDiff();
         _session.CloseTool();
+        _session.CloseHosted();
         _sidebar.ClearSubmoduleSelection();
         CompareDetailPanel panel = CompareDetail();
         panel.Show(compare);
@@ -1242,6 +1647,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             return;
         CloseDiff();
         _session.CloseTool();
+        _session.CloseHosted();
         _pendingReveal = null;
         if (row.Kind == SidebarRowKind.Submodule)
         {
@@ -1745,4 +2151,33 @@ public sealed partial class PanelDivider : Grid
         Background = new SolidColorBrush(Colors.Transparent);
         ProtectedCursor = InputSystemCursor.Create(InputSystemCursorShape.SizeWestEast);
     }
+}
+
+/// <summary>
+/// The view of an open pull request in panel 2 (task 8.3's PrDetailView), made by
+/// <see cref="RepoLayoutView"/>'s <c>CreatePullRequestView</c> hook, once per layout, and kept across pull requests.
+/// It reads the tab session's <see cref="RepoTabSession.PullDetail"/> (with <see cref="RepoTabSession.PageHost"/> for
+/// its actions) on the UI thread. Once plugged in, the layout shows it from the click's frame in every state, on a bare
+/// card: it draws its own header and its content's placeholder while the state is Loading (a kept detail is Loaded in
+/// the click's frame).
+/// </summary>
+internal interface IHostedDetailView
+{
+    /// <summary>The element put in the hosted card (collapsed while the placeholder or another item shows).</summary>
+    FrameworkElement Element { get; }
+
+    /// <summary>Pull request <paramref name="number"/> was opened (a row's click, its load already started): the view
+    /// resets to it, in the click's call, before the layout picks the placeholder or the view.</summary>
+    void Show(int number);
+
+    /// <summary>The page's state changed (<see cref="RepoTabSession.PullDetailChanged"/>, on the UI thread, coalesced):
+    /// read it again.</summary>
+    void Refresh();
+
+    /// <summary>The pull request closed (another selection, a file or tool, Esc): per-page work stops; the element is
+    /// kept for the next one.</summary>
+    void Hide();
+
+    /// <summary>The layout closed (the tab, its window): everything stops.</summary>
+    void Release();
 }

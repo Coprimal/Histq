@@ -12,11 +12,20 @@
 // - The app becoming active (the Mac's `refreshIfStale` on didBecomeActive) is the tab shown again here: its restart
 //   reloads stale lists (RefreshIfStale only when the show restarted nothing).
 // - The sidebar lists shown are read from the prefs at each refresh, off the UI thread; a list shown again does not
-//   load at once yet (the Mac's `onChange(of: pullRequestLists)`): it comes with the PRs tab (phase 8), as does the
-//   caller of SetPrsTabShown.
+//   load at once yet (the Mac's `onChange(of: pullRequestLists)`): it comes with the PRs tab (phase 8). SetPrsTabShown
+//   is called by the sidebar (SidebarView.ShowTab, and AttachSession when the PRs tab already shows).
 // - The store's Changed comes on a thread-pool thread: HostingChanged is raised on the UI thread, at most one queued.
 // - QA builds with `-HistqGitHubStub YES` give the Source the GitHub stub's client and repository (the Mac's
 //   `isStub`, GitHubDriver), so no profile or token is read.
+// - The pull request or issue panel 2 shows (`openHosted` 1269-1275, `selectHosted` 4004-4016, `pullDetail` 1317):
+//   SelectHosted closes the open file and tool, records the item and starts the pull request's load in the click's
+//   call (Load only reads the store and sets the page's state there; its requests run off the UI thread), then raises
+//   HostedChanged, so the layout shows the detail's placeholder in that frame. The Mac closes it inside closeFile and
+//   selectFile; here the layout calls CloseHosted where a file or tool opens and on a graph, ref or compare selection
+//   (Diff.cs and Tools.cs know nothing of it). The page's Changed comes on any thread: PullDetailChanged is raised on
+//   the UI thread, at most one queued. Its actions show in the footer's running status (beginOperation, 1410:
+//   BeginRunning, ended on the UI thread); Azure's local diff and the Activity sort setting are left to its defaults
+//   (no seam for them yet). An issue has no page model yet (IssueDetailModel, phase 10): nothing loads.
 // Ported from RepoSession.swift at 76522de.
 using System.Diagnostics;
 using Histq.App.Settings;
@@ -40,6 +49,14 @@ internal sealed partial class RepoTabSession
 
     /// <summary>1 while a <see cref="HostingChanged"/> is queued on the UI thread (any thread, Interlocked).</summary>
     private int _hostingChangeQueued;
+
+    // UI thread: the open pull request's page model and its view of the store, made on first use.
+    private PullRequestPage? _pullDetail;
+    private HostingStorePageHost? _pageHost;
+
+    /// <summary>1 while a <see cref="PullDetailChanged"/> is queued on the UI thread (any thread,
+    /// Interlocked).</summary>
+    private int _pullChangeQueued;
 
     /// <summary>The tab's code host repository, its lists and the graph's PR chips (the Mac's
     /// <c>RepoSession.github</c>): its account is the tab profile's for the remote's host, its token read through
@@ -70,6 +87,100 @@ internal sealed partial class RepoTabSession
             return;
         _prsTabShown = shown;
         UpdateHosting();
+    }
+
+    /// <summary>The pull request or issue panel 2 shows instead of the graph (the Mac's <c>openHosted</c>); null shows
+    /// the graph, the open file or the open tool. Never set with <see cref="OpenFile"/> or <see cref="OpenTool"/>. UI
+    /// thread.</summary>
+    internal HostedItem? OpenHosted { get; private set; }
+
+    /// <summary>A pull request or issue was opened (<see cref="SelectHosted"/>) or closed (null), in that call. UI
+    /// thread.</summary>
+    internal event Action<HostedItem?>? HostedChanged;
+
+    /// <summary>The open pull request's page model (the Mac's <c>pullDetail</c>), one per tab, its last 8 details kept
+    /// for a revisit. Read its properties on the UI thread after <see cref="PullDetailChanged"/>. UI thread.</summary>
+    internal PullRequestPage PullDetail
+    {
+        get
+        {
+            if (_pullDetail is null)
+            {
+                _pullDetail = new PullRequestPage(beginOperation: BeginPageOperation);
+                _pullDetail.Changed += OnPullDetailChanged;
+            }
+
+            return _pullDetail;
+        }
+    }
+
+#if HISTQ_QA
+    /// <summary>QA (<c>-HistqPrRun</c>): the load the last pull request click started (<see cref="SelectHosted"/>),
+    /// whose <see cref="PrLoadRun.Completed"/> is the page settled; null before the first. UI thread.</summary>
+    internal PrLoadRun? QaLastPullRun { get; private set; }
+
+#endif
+    /// <summary>The page model's view of <see cref="Hosting"/> (client, repository, list rows, refresh, notice), for
+    /// its loads and actions. UI thread.</summary>
+    internal IPrPageHost PageHost => _pageHost ??= new HostingStorePageHost(Hosting);
+
+    /// <summary><see cref="PullDetail"/>'s state changed (a load's answer, an action). UI thread, at most one
+    /// queued.</summary>
+    internal event Action? PullDetailChanged;
+
+    /// <summary>
+    /// Shows <paramref name="item"/> in panel 2 now (a click on its row in the PRs tab; RepoSession.selectHosted): the
+    /// open file and tool close, a pull request's load starts (<see cref="PullDetail"/> is Loading, or shows its kept
+    /// detail, when this returns; its absolute dates in <paramref name="dateFormat"/>, the dateFormat preference, null
+    /// or empty for its default) and <see cref="HostedChanged"/> is raised before this returns, so the placeholder
+    /// shows in the click's frame. The same item again loads it again. Leaving the editor's unsaved text, or the conflict
+    /// editor's unsaved ticks, asks first: the open then waits for Save or Don't Save and is dropped by Cancel. UI
+    /// thread.
+    /// </summary>
+    internal void SelectHosted(HostedItem item, string? dateFormat)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        if (_disposed)
+            return;
+        FlushConflictEdits?.Invoke();
+        if (LeaveAsks)
+        {
+            LeaveThen(() => SelectHosted(item, dateFormat));
+            return;
+        }
+
+        NoteSelection();
+        if (OpenFile is not null)
+            SelectFile(null);
+        CloseTool();
+        OpenHosted = item;
+        if (item is HostedItem.PullRequest pull)
+        {
+            PullRequestPage page = PullDetail;
+            page.DateFormat = string.IsNullOrWhiteSpace(dateFormat) ? null : dateFormat;
+#if HISTQ_QA
+            QaLastPullRun = page.Load(pull.Number, PageHost);
+#else
+            _ = page.Load(pull.Number, PageHost);
+#endif
+        }
+        else
+        {
+            _pullDetail?.Close();
+        }
+
+        HostedChanged?.Invoke(item);
+    }
+
+    /// <summary>Closes the open pull request or issue (another selection, a file or tool opened, Esc): a load still on
+    /// its way is dropped and <see cref="HostedChanged"/> is raised with null in this call. UI thread.</summary>
+    internal void CloseHosted()
+    {
+        if (OpenHosted is null)
+            return;
+        OpenHosted = null;
+        _pullDetail?.Close();
+        HostedChanged?.Invoke(null);
     }
 
     /// <summary>The tab was shown or hidden (<see cref="SetShown"/>): the watch restarts with it, and the restart reloads
@@ -168,10 +279,89 @@ internal sealed partial class RepoTabSession
     {
         _hostingCancel?.Cancel();
         _hostingCancel = null;
+        OpenHosted = null;
+        if (_pullDetail is { } page)
+        {
+            page.Changed -= OnPullDetailChanged;
+            page.Close();
+        }
+
         if (_hosting is not { } store)
             return;
         store.Changed -= OnHostingChanged;
         store.Stop();
+    }
+
+    /// <summary>The page model's footer operation (RepoSession.beginOperation, set on pullDetail at 1410): an action's
+    /// title shows in <see cref="RunningTitle"/> from its start (on the UI thread; a start on another thread is queued
+    /// there) until the returned action runs (any thread, once; the end is queued to the UI thread after the start).
+    /// </summary>
+    private Action BeginPageOperation(string title)
+    {
+        DispatcherQueue? dispatcher;
+        lock (_gate)
+            dispatcher = _dispatcher;
+        if (dispatcher is null)
+            return static () => { };
+        // UI thread only: the operation shown, until its end.
+        RunningOperation? running = null;
+
+        void Begin()
+        {
+            if (!_disposed)
+                running = BeginRunning(title);
+        }
+
+        void End()
+        {
+            if (running is not { } operation)
+                return;
+            running = null;
+            EndRunning(operation);
+        }
+
+        if (dispatcher.HasThreadAccess)
+            Begin();
+        else
+            dispatcher.TryEnqueue(Begin);
+        int ended = 0;
+        return () =>
+        {
+            if (Interlocked.Exchange(ref ended, 1) == 1)
+                return;
+            if (dispatcher.HasThreadAccess)
+                End();
+            else
+                dispatcher.TryEnqueue(End);
+        };
+    }
+
+    /// <summary>The page model changed (any thread, also inside Load and Close on the UI thread):
+    /// <see cref="PullDetailChanged"/> is queued on the UI thread, once until it ran.</summary>
+    private void OnPullDetailChanged()
+    {
+        if (Interlocked.Exchange(ref _pullChangeQueued, 1) == 1)
+            return;
+        DispatcherQueue? dispatcher;
+        lock (_gate)
+            dispatcher = _dispatcher;
+        if (dispatcher is null || !dispatcher.TryEnqueue(RaisePullDetailChanged))
+            Volatile.Write(ref _pullChangeQueued, 0);
+    }
+
+    private void RaisePullDetailChanged()
+    {
+        Volatile.Write(ref _pullChangeQueued, 0);
+        if (_disposed)
+            return;
+        try
+        {
+            PullDetailChanged?.Invoke();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("RepoTabSession.PullDetailChanged", error);
+        }
     }
 
     /// <summary>The token seam (<see cref="HostingAccessToken"/>): the account's token from the profiles' credential

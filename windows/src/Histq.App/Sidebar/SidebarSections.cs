@@ -1,4 +1,5 @@
-// The sidebar's sections as the user orders and hides them (ported from App/Sidebar/SidebarSections.swift at 6fa6d40;
+// The sidebar's sections as the user orders and hides them (ported from App/Sidebar/SidebarSections.swift at 6fa6d40,
+// the PRs tab and its lists at 76522de;
 // PrefKey.SidebarSectionOrder, PrefKey.HiddenSidebarSections): the Branches tab's cards (Submodules only in a repo that
 // has some), the Tags card and the PRs tab's lists. A section moves only inside its tab; a tab with nothing left to
 // show goes away, except Branches, which then says all its sections are hidden. Also the cards' filter (FileSearch.matches
@@ -9,7 +10,7 @@ using Histq.Core;
 
 namespace Histq.App.Sidebar;
 
-/// <summary>A sidebar tab. The PRs tab comes with the hosting integrations (M8): its lists' ids are kept already.</summary>
+/// <summary>A sidebar tab: Branches, Tags, and Pull requests &amp; Issues (the code host's lists, M8).</summary>
 internal enum SidebarTab
 {
     Branches,
@@ -107,9 +108,13 @@ internal sealed class SidebarSections
     /// <summary>The visible sections of <paramref name="tab"/>, in order.</summary>
     public IReadOnlyList<SidebarSectionId> Ids(SidebarTab tab) => Visible.Where(id => id.Tab() == tab).ToList();
 
-    /// <summary>The tabs with a visible section, Branches always; the PRs tab not yet (M8).</summary>
+    /// <summary>The tabs with a visible section, Branches always, in their order (Branches, Tags, PRs).</summary>
     public IReadOnlyList<SidebarTab> Tabs =>
-        [SidebarTab.Branches, .. Ids(SidebarTab.Tags).Count > 0 ? [SidebarTab.Tags] : Array.Empty<SidebarTab>()];
+        [.. Enum.GetValues<SidebarTab>().Where(tab => tab == SidebarTab.Branches || Ids(tab).Count > 0)];
+
+    /// <summary>The PRs tab's visible lists, in order (the Mac's <c>pullRequestLists</c>).</summary>
+    public IReadOnlyList<HostingList> PullRequestLists =>
+        [.. Ids(SidebarTab.Prs).Select(id => HostingLists.All.First(list => list.RawValue == id.Name()))];
 
     /// <summary>The tab the sidebar shows for <paramref name="tab"/>: Branches when that one is hidden.</summary>
     public SidebarTab ShownTab(SidebarTab tab) => Tabs.Contains(tab) ? tab : SidebarTab.Branches;

@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Globalization;
 using Histq.App.Graph;
+using Histq.App.Hosting;
 using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
@@ -16,6 +17,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
@@ -226,7 +228,7 @@ public sealed partial class SidebarCard : Grid
 
 /// <summary>
 /// A repo tab's sidebar (ported from SidebarView, App/Sidebar/SidebarView.swift at 6fa6d40 and fa39b0c, its Branches and
-/// Tags tabs):
+/// Tags tabs, and at 76522de its PRs tab):
 /// the tab picker, then the shown tab's cards. Branches: Local (the checked-out branch with a check, ahead/behind or
 /// "gone"), Remote (branches under their remote's row), Worktrees (this tab's own with a check; a pencil for uncommitted
 /// changes; the branch, short HEAD or "missing"), Submodules (only in a repo that has some, read after the first rows:
@@ -261,7 +263,7 @@ public sealed partial class SidebarCard : Grid
 /// and its menu has the checkout, rename and delete items (<see cref="RefMenus.Ref"/>). The Worktrees card's "…" adds a
 /// worktree or prunes the missing ones, and a worktree row's menu opens it in a tab, removes it (confirmed; Force Remove
 /// for one with changes), copies its path or reveals it (<see cref="WorktreeMenu"/>; GraphMenus.swift 1001-1054 at
-/// 888c259). Not ported yet: a worktree row's double-click open, the other operation items of the menus, the PRs cards,
+/// 888c259). Not ported yet: a worktree row's double-click open, the other operation items of the menus,
 /// remotes with no fetched branch, owner avatars, the "Show Sections" button to Settings.
 /// </para>
 /// <para>
@@ -283,6 +285,14 @@ public sealed partial class SidebarCard : Grid
 /// or copies their name), as its "…" menu's filter keeps them (All Tags, Local Only, Remote Only); Check Remote Tags
 /// there lists every remote, the card's count turning into a spinner while a listing runs (after the spinner delay) and
 /// the filter's empty row saying it checks. A remote branch's menu fetches its remote.
+/// </para>
+/// <para>
+/// The PRs tab ("Pull requests &amp; Issues", "PRs" on its capsule; "Merge requests &amp; Issues" and "MRs" on GitLab) shows
+/// the session's code host lists (<see cref="PrListSection"/>, made again on <see cref="RepoTabSession.HostingChanged"/>),
+/// or the Connect card without an account for the remote's host. The session hears whether it shows
+/// (<see cref="RepoTabSession.SetPrsTabShown"/>), so the lists poll only then. A row's click selects it at once and
+/// raises <see cref="HostedInvoked"/> in the same call (<see cref="ClickHosted"/>): the repo layout shows its item in
+/// panel 2; <see cref="ShowHostedSelection"/> follows panel 2 from outside.
 /// </para>
 /// </summary>
 public sealed partial class SidebarView : UserControl
@@ -325,6 +335,9 @@ public sealed partial class SidebarView : UserControl
     private readonly Card _submodules;
     private readonly Card _stashes;
     private readonly Card _tags;
+
+    /// <summary>The PRs tab's cards.</summary>
+    private readonly PrListSection _prs;
 
     // The data the cards were last made from.
     private Refs? _refs;
@@ -382,15 +395,22 @@ public sealed partial class SidebarView : UserControl
 
         RestackBranches();
         Stack(TagsCards, [_tags]);
-        if (!sections.Tabs.Contains(SidebarTab.Tags))
-        {
-            TagsTab.Visibility = Visibility.Collapsed;
-            Grid.SetColumnSpan(BranchesTab, 2);
-        }
+        _prs = new PrListSection(sections.PullRequestLists, () => _host?.Manager.OpenSettings("integrations"));
+        _prs.ItemInvoked += item => HostedInvoked?.Invoke(item);
+        _prs.Refresh();
+        PrsCards.Content = _prs.Root;
+        LayOutTabs();
     }
 
     /// <summary>A row was clicked (or invoked with the keyboard): reveal it. UI thread.</summary>
     internal event Action<SidebarRow>? RowInvoked;
+
+    /// <summary>A pull request's or an issue's row in the PRs tab was clicked (or invoked with the keyboard): it is
+    /// selected already, in this same call; show its item in panel 2 now. UI thread.</summary>
+    internal event Action<HostedItem>? HostedInvoked;
+
+    /// <summary>The PRs tab's selected row's item; null for none.</summary>
+    internal HostedItem? SelectedHosted => _prs.Selected;
 
     /// <summary>The tab shown now.</summary>
     internal SidebarTab Tab { get; private set; } = SidebarTab.Branches;
@@ -401,14 +421,7 @@ public sealed partial class SidebarView : UserControl
     /// </summary>
     internal void Show(GraphData data)
     {
-        if (_session is null && _host?.Session is { } session)
-        {
-            _session = session;
-            session.RemoteTagsChanged += OnRemoteTagsChanged;
-            session.SubmodulesChanged += OnSubmodulesChanged;
-            if (session.Submodules is not null || session.SubmodulesFailure is not null)
-                OnSubmodulesChanged();
-        }
+        AttachSession();
 
         Refs? previous = _refs;
         bool viewChanged = _host is { } host && !(host.View.Equals(_view) && host.Visibility.Equals(_visibility));
@@ -454,6 +467,73 @@ public sealed partial class SidebarView : UserControl
 
     /// <summary>The repo layout, whose view and visibility the ref rows show and whose actions the menus run.</summary>
     internal void SetHost(IRepoMenuHost host) => _host = host;
+
+    /// <summary>Takes the host's session once it has one (the first data, or a PRs tab shown before it): the Tags card's
+    /// remote status, the Submodules card and the PRs tab's lists follow it from then on.</summary>
+    private void AttachSession()
+    {
+        if (_session is not null || _host?.Session is not { } session)
+            return;
+        _session = session;
+        session.RemoteTagsChanged += OnRemoteTagsChanged;
+        session.SubmodulesChanged += OnSubmodulesChanged;
+        session.HostingChanged += OnHostingChanged;
+        if (session.Submodules is not null || session.SubmodulesFailure is not null)
+            OnSubmodulesChanged();
+        // The store may have resolved before this: its state shows now.
+        _prs.Attach(session);
+        UpdatePrsTabTitle();
+        if (Tab == SidebarTab.Prs)
+            session.SetPrsTabShown(true);
+    }
+
+    /// <summary>The code host's lists, connection or notice changed: the PRs tab's cards and its capsule's words
+    /// follow.</summary>
+    private void OnHostingChanged()
+    {
+        _prs.Refresh();
+        UpdatePrsTabTitle();
+    }
+
+    /// <summary>The PRs capsule in the connected host's words: "PRs" ("MRs" on GitLab), its full name "Pull requests &amp;
+    /// Issues" in its tooltip and UI Automation name.</summary>
+    private void UpdatePrsTabTitle()
+    {
+        if (_session is not { } session)
+            return;
+        HostingKind kind = session.Hosting.Kind;
+        PrsTabTitle.Text = kind.ShortNoun + "s";
+        string title = kind.PullRequestsNoun + " & Issues";
+        AutomationProperties.SetName(PrsTab, title);
+        ToolTipService.SetToolTip(PrsTab, title);
+    }
+
+    /// <summary>A PRs tab row's click path (a pointer's, the keyboard's, a probe's): selects the row of
+    /// <paramref name="item"/> at once and raises <see cref="HostedInvoked"/> in the same call. UI thread.</summary>
+    internal void ClickHosted(HostedItem item) => _prs.Click(item);
+
+    /// <summary>Panel 2 shows <paramref name="item"/> (null: no pull request or issue): the PRs tab's selection follows,
+    /// raising nothing. UI thread.</summary>
+    internal void ShowHostedSelection(HostedItem? item) => _prs.ShowSelection(item);
+
+    /// <summary>The tab capsules for the tabs with a visible section (<see cref="SidebarSections.Tabs"/>), each an equal
+    /// share of the picker's width.</summary>
+    private void LayOutTabs()
+    {
+        List<SidebarTab> tabs = [.. _sections.Tabs];
+        TabButtons.ColumnDefinitions.Clear();
+        foreach (SidebarTab _ in tabs)
+            TabButtons.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        foreach ((SidebarTab tab, ToggleButton button) in new[]
+        {
+            (SidebarTab.Branches, BranchesTab), (SidebarTab.Tags, TagsTab), (SidebarTab.Prs, PrsTab),
+        })
+        {
+            int column = tabs.IndexOf(tab);
+            button.Visibility = column >= 0 ? Visibility.Visible : Visibility.Collapsed;
+            Grid.SetColumn(button, Math.Max(column, 0));
+        }
+    }
 
     /// <summary>
     /// The graph's view or what it leaves out changed (a Hide, Solo, Pin, Show All, Hide Stale Branches; new refs): the
@@ -551,16 +631,23 @@ public sealed partial class SidebarView : UserControl
     }
 
     private void OnTabClick(object sender, RoutedEventArgs e) =>
-        ShowTab(ReferenceEquals(sender, TagsTab) ? SidebarTab.Tags : SidebarTab.Branches);
+        ShowTab(ReferenceEquals(sender, TagsTab) ? SidebarTab.Tags
+            : ReferenceEquals(sender, PrsTab) ? SidebarTab.Prs
+            : SidebarTab.Branches);
 
-    /// <summary>Shows <paramref name="tab"/>'s cards (Branches when it is hidden); the capsules follow.</summary>
+    /// <summary>Shows <paramref name="tab"/>'s cards (Branches when it is hidden); the capsules follow, and the session
+    /// hears whether the PRs tab shows (its lists poll only then).</summary>
     internal void ShowTab(SidebarTab tab)
     {
         Tab = _sections.ShownTab(tab);
         BranchesTab.IsChecked = Tab == SidebarTab.Branches;
         TagsTab.IsChecked = Tab == SidebarTab.Tags;
+        PrsTab.IsChecked = Tab == SidebarTab.Prs;
         BranchesCards.Visibility = Tab == SidebarTab.Branches ? Visibility.Visible : Visibility.Collapsed;
         TagsCards.Visibility = Tab == SidebarTab.Tags ? Visibility.Visible : Visibility.Collapsed;
+        PrsCards.Visibility = Tab == SidebarTab.Prs ? Visibility.Visible : Visibility.Collapsed;
+        AttachSession();
+        _session?.SetPrsTabShown(Tab == SidebarTab.Prs);
     }
 
     // Rows

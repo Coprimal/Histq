@@ -97,6 +97,10 @@ namespace Histq.App
     /// <item><c>-HistqSignInRun github</c> (with <c>-HistqGitHubStub YES</c> and <c>-HistqStateDir</c>, alone):
     /// Settings › Integrations › Add Account › GitHub on the stub, then Disconnect; refused without a hosting stub
     /// flag; see <see cref="QaSignInRun"/>.</item>
+    /// <item><c>-HistqPrRun stub</c> (with <c>-HistqGitHubStub YES</c>, <c>-HistqStateDir</c> and a repo tab) or
+    /// <c>-HistqPrRun real:2</c> (no stub flag, the persistent profile's demo repo): a PRs tab row's click, the
+    /// Conversation's placeholder and content timing, reply/resolve (and react on the stub) with their request counts;
+    /// real mode cleans up its own reply and resolve; see <see cref="QaPrRun"/>.</item>
     /// <item><c>-HistqOpenSettings &lt;pane&gt;</c>: once the launch's windows are restored, the Settings window opens at
     /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>, <c>integrations</c>; unknown: the pane shown last), as Settings… does
     /// (<see cref="WindowManager.OpenSettings"/>), for the VM checks.</item>
@@ -195,6 +199,9 @@ namespace Histq.App
         /// <summary>The stub sign-in run (<see cref="QaSignInRun"/>); null without its flag.</summary>
         private readonly QaSignInRun? _signInRun;
 
+        /// <summary>The pull request run (<see cref="QaPrRun"/>); null without its flag.</summary>
+        private readonly QaPrRun? _prRun;
+
         /// <summary>The Settings pane to open at launch; null without the flag.</summary>
         private readonly string? _openSettings;
 
@@ -204,10 +211,11 @@ namespace Histq.App
             QaCredentialProbe? credentialProbe, QaTrustHostProbe? trustHostProbe, QaPushProbe? pushProbe,
             QaToastProbe? toastProbe, QaCloneProbe? cloneProbe, QaSyncProbe? syncProbe, QaWorktreeProbe? worktreeProbe,
             QaSubmoduleProbe? submoduleProbe, QaCloneDialogProbe? cloneDialogProbe, QaPatchProbe? patchProbe,
-            QaHtmlRun? htmlRun, QaSignInRun? signInRun, string? openSettings)
+            QaHtmlRun? htmlRun, QaSignInRun? signInRun, QaPrRun? prRun, string? openSettings)
         {
             _htmlRun = htmlRun;
             _signInRun = signInRun;
+            _prRun = prRun;
             _patchProbe = patchProbe;
             _submoduleProbe = submoduleProbe;
             _cloneDialogProbe = cloneDialogProbe;
@@ -255,7 +263,8 @@ namespace Histq.App
                 QaTrustHostProbe.Read(arguments), QaPushProbe.Read(arguments), QaToastProbe.Read(arguments),
                 QaCloneProbe.Read(arguments), QaSyncProbe.Read(arguments), QaWorktreeProbe.Read(arguments),
                 QaSubmoduleProbe.Read(arguments), QaCloneDialogProbe.Read(arguments), QaPatchProbe.Read(arguments),
-                QaHtmlRun.Read(arguments), QaSignInRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)));
+                QaHtmlRun.Read(arguments), QaSignInRun.Read(arguments), QaPrRun.Read(arguments),
+                NonEmpty(flags.String(OpenSettingsFlag)));
         }
 
         /// <summary>
@@ -278,6 +287,7 @@ namespace Histq.App
             _patchProbe?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _htmlRun?.Start(Task.WhenAll(restored, launched, workspaceRun), paths);
             _signInRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _prRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);
@@ -14853,6 +14863,1261 @@ namespace Histq.App
         }
     }
 
+    /// <summary>
+    /// <c>-HistqPrRun stub|real:2</c> (QA builds only; with <c>-HistqStateDir</c>, a repo tab shown, alone): a pull
+    /// request opened by its PRs tab row's click path (<see cref="SidebarView.ClickHosted"/>), its Conversation's
+    /// placeholder and content timing, its open's requests, then actions through the page model's own
+    /// <see cref="PullRequestPage.Perform(PullRequestAction, int, IPrPageHost, Action?)"/>, written to
+    /// <c>&lt;stateDir&gt;\Probes\pr.json</c>; the process then quits as File › Exit saves and exits (0 when every check
+    /// passes, 1 otherwise or when a step threw, 2 for a refusal, 3 when not done in 5 minutes). <c>qa-data.sh
+    /// check-pr</c> on the file is the verdict. Ported from scripts/perf-ux.sh's pr-open, pr-reply, pr-resolve and
+    /// pr-react scenarios at 76522de (stub delay 300); the Mac's launch-time actions exist only while
+    /// <c>GitHubStub.isEnabled</c> (PRDetailView.swift 811-818, 852-853), and so does every stub mode here.
+    /// <para>
+    /// <c>stub</c>: refused (<c>refused</c> true, its reason, no request made, exit 2) unless a hosting stub flag is on
+    /// (<see cref="GitHubStub.IsEnabled"/>; the later hosts' stub flags join it) and <c>-HistqStateDir</c> is given.
+    /// It opens the stub's #1, replies "QA reply" to its first review thread, resolves its first unresolved one and
+    /// toggles the first reaction of its first general comment with one (the Mac's <c>reply</c>, <c>resolve</c> and
+    /// <c>react</c>). The stub keeps neither the reply nor the resolve (Mac parity): a step passes on its write going
+    /// through (no action error) and its counts.
+    /// </para>
+    /// <para>
+    /// <c>real:2</c>: the only QA path that writes to a real host. Refused (as above) when any hosting stub flag is on
+    /// (the modes stay apart), when the value is not exactly <c>real:2</c>, without <c>-HistqStateDir</c>, when the
+    /// tab's <c>origin</c> fetch URL is not exactly (ordinal) <c>https://github.com/Coprimal/histq-deep-demo</c> or the
+    /// same with <c>.git</c>, or when the tab's connected repository is not github.com Coprimal/histq-deep-demo through
+    /// <c>origin</c>. It opens PR #2 and fails without a write when the viewer has a pending review there, the thread
+    /// states did not load, no review thread is unresolved or the first unresolved one cannot be resolved by the
+    /// viewer. Else it replies <see cref="ReplyBody"/> on that thread, resolves it, then deletes its own reply (the one
+    /// comment of the thread that was not there before, by the viewer, with that body) and unresolves the thread. Once
+    /// the reply may exist, the clean-up runs on every exit path (a failed step, the watchdog, an unhandled exception;
+    /// bounded), each outcome checked on the page's state after it and recorded (<c>cleanup.replyDeleted</c>,
+    /// <c>cleanup.threadUnresolved</c>: ok, failed, notFound, ambiguous, pending or notNeeded). The thread's node id and
+    /// the reply id are written to pr.json as soon as they are known, so a crash still leaves them for a manual
+    /// clean-up. Never a create, merge, close or label, never another pull request or repository. BrowserLaunch only
+    /// records.
+    /// </para>
+    /// <para>
+    /// Requests are counted by the async flow that made them (an <see cref="AsyncLocal{T}"/> phase set around the
+    /// row's click and around each Perform, read by a <see cref="HostingHttp.RequestObserver"/> chained after the
+    /// stub's): the open's (<c>requests.perOpen</c>: from the click until the page settled; the PRs tab's list loads and
+    /// every other request of the tab left out), those made by the first content frame (<c>atFirstContent</c>), and per
+    /// action the write (the phase's first request other than a GET) and the re-reads after it (<c>rereads</c>); the
+    /// clean-up's apart. Each request is kept as method, route template (owner, repository, numbers and hashes as
+    /// <c>:x</c>, no query) and status only; <c>hosts</c> counts every hosting request since the run started, by host.
+    /// The "only api.github.com and github.com" rule of real mode is a check of that ledger after the fact, not a
+    /// guard: what keeps the writes on the demo repository is that they go only through the tab's client, whose
+    /// connected repository and host were verified before the first one.
+    /// "Settled" is the click's own load ending: the <see cref="PrLoadRun.Completed"/> of the load the row's click
+    /// started (<see cref="RepoTabSession.QaLastPullRun"/>), every part and the mergeability re-poll in.
+    /// </para>
+    /// Timing (<c>timing</c>): <c>placeholderAtClick</c> (the view's skeleton shows when the click's call returns:
+    /// frame 1), the frames and ms to the placeholder and to the content (the skeleton gone and the Conversation shown:
+    /// the Mac's <c>conversationShown</c>, not WebView2's paint), and <c>settledMs</c>. <c>webView</c>: the counters of
+    /// the WebView2 pages in the view's tree at the end (requests denied with a local 403 never leave the process).
+    /// Never a token, a header or a comment's text: ids, booleans, counts, routes and timings only.
+    /// </summary>
+    internal sealed class QaPrRun
+    {
+        internal const string Flag = "-HistqPrRun";
+
+        /// <summary>The fixed body of the real mode's reply (deleted again by the run).</summary>
+        internal const string ReplyBody = "Histq Windows QA probe reply (auto-deleted)";
+
+        private const string StubValue = "stub";
+        private const string RealValue = "real:2";
+        private const int StubNumber = 1;
+        private const int RealNumber = 2;
+        private const string StubReplyBody = "QA reply";
+        private const string Remote = "origin";
+
+        /// <summary>The only origins real mode runs on (ordinal, the fetch URL as <c>git remote -v</c> reports
+        /// it).</summary>
+        private static readonly string[] RealOrigins =
+            ["https://github.com/Coprimal/histq-deep-demo", "https://github.com/Coprimal/histq-deep-demo.git"];
+
+        private static readonly HostedRepository RealRepository = new("github.com", "Coprimal", "histq-deep-demo");
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(5);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan LoadLimit = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan PageLimit = TimeSpan.FromSeconds(90);
+        private static readonly TimeSpan ActionLimit = TimeSpan.FromSeconds(60);
+        private static readonly TimeSpan CleanupLimit = TimeSpan.FromSeconds(150);
+        private static readonly TimeSpan IdleLimit = TimeSpan.FromSeconds(15);
+        private static readonly TimeSpan Quiet = TimeSpan.FromSeconds(1);
+        private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(50);
+
+        /// <summary>The first-content gate at stub delay 300 (the Mac's 686 ms × 2).</summary>
+        private const double ContentLimitMs = 1372;
+
+        /// <summary>The phase of the async flow a hosting request is made in; null: not the run's.</summary>
+        private static readonly AsyncLocal<string?> s_phase = new();
+
+        private readonly string? _mode;
+        private readonly int? _number;
+        private readonly string? _flagError;
+        private readonly PrResult _result = new();
+        private readonly object _resultGate = new();
+        private readonly object _recordsGate = new();
+        private readonly List<Record> _records = [];
+        private readonly SortedDictionary<string, int> _hosts = new(StringComparer.Ordinal);
+        private readonly Stopwatch _clock = new();
+        private readonly Stopwatch _sinceStart = new();
+        private string _file = string.Empty;
+        private volatile string _step = "load";
+        private bool _stateDirMode;
+        private int _observed;
+        private long _lastUntaggedMs;
+        private int _finished;
+
+        /// <summary>1 once the main path recorded the counts it graded: Finish keeps them (QaQuit then stops the tab's
+        /// store, whose loads cancelled by the quit are not the run's).</summary>
+        private int _countsFinal;
+
+        // Real mode's write state, read by the clean-up on any thread; under _resultGate.
+        private PullRequestPage? _page;
+        private IPrPageHost? _pageHost;
+        private long? _rootId;
+        private HostedReviewThreadState? _threadState;
+        private HashSet<long>? _commentsBefore;
+        private string? _viewer;
+        private bool _replyAttempted;
+        private long? _replyId;
+        private string? _replyHostKey;
+        private bool _replyAmbiguous;
+        private bool _resolveAttempted;
+        private bool _resolveWrote;
+        private Task? _cleanup;
+        private int _writesInFlight;
+
+        private QaPrRun(string? mode, int? number, string? flagError)
+        {
+            _mode = mode;
+            _number = number;
+            _flagError = flagError;
+        }
+
+        private bool IsReal => _mode == "real";
+
+        /// <summary>The run of <paramref name="arguments"/>; null without the flag.</summary>
+        public static QaPrRun? Read(IReadOnlyList<string> arguments)
+        {
+            if (!arguments.Contains(Flag, StringComparer.Ordinal))
+                return null;
+            string? value = new LaunchFlags(arguments).String(Flag);
+            if (value == StubValue)
+                return new QaPrRun("stub", StubNumber, null);
+            if (value == RealValue)
+                return new QaPrRun("real", RealNumber, null);
+            if (value is not null && value.StartsWith("real:", StringComparison.Ordinal))
+            {
+                return new QaPrRun("real", null,
+                    $"refused: real mode acts only on pull request #2 ({Flag} {RealValue}), not '{DisplayText.Sanitize(value[5..], 32)}'");
+            }
+
+            return new QaPrRun(null, null,
+                $"refused: the mode must be {StubValue} or {RealValue}, not '{DisplayText.Sanitize(value, 64)}'");
+        }
+
+        /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread, after the hosting stub's
+        /// install (App), so the observer chained here runs after the stub's ledger.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "pr.json");
+            _stateDirMode = paths.IsStateDirMode;
+            _sinceStart.Start();
+            lock (_resultGate)
+            {
+                _result.Mode = _mode ?? "invalid";
+                _result.Number = _number;
+            }
+
+            // Chained, never replaced: under a stub flag the stub's ledger is fed first.
+            Action<string, Uri, long, long, int>? previous = HostingHttp.RequestObserver;
+            HostingHttp.RequestObserver = (method, url, start, end, status) =>
+            {
+                previous?.Invoke(method, url, start, end, status);
+                Observe(method, url, status);
+            };
+            if (IsReal)
+                Support.BrowserLaunch.RecordOnly = true;
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3),
+                TaskScheduler.Default);
+            // In the handler itself, before the process goes: Finish blocks it until the clean-up ended (which needs
+            // nothing of the UI thread: Perform runs off it and only queues to it).
+            Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1);
+            _ = RunAsync(windows, ready);
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready)
+        {
+            // Before anything else: a refused run makes no request.
+            string? refusal = _flagError
+                ?? (_mode == "stub" && !GitHubStub.IsEnabled
+                    ? $"refused: a hosting stub flag ({GitHubStub.Flag} YES) is required for {Flag} {StubValue}; without it the run would reach the real host"
+                    : IsReal && GitHubStub.IsEnabled
+                        ? $"refused: {Flag} {RealValue} runs without any hosting stub flag ({GitHubStub.Flag} is on)"
+                        : !_stateDirMode
+                            ? $"refused: {StatePaths.StateDirFlag} <dir> is required: the run writes Probes\\pr.json under it"
+                            : null);
+            if (refusal is not null)
+            {
+                await Task.Run(() => Refuse(refusal));
+                return;
+            }
+
+            string? failure = null;
+            try
+            {
+                // Resumes on the UI thread, as every await below without ConfigureAwait.
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                _step = "layout";
+                RepoLayoutView layout = await LayoutAsync(windows);
+                RepoTabSession session = layout.QaSession;
+                if (IsReal && await RealRefusalAsync(session) is { } refused)
+                {
+                    await Task.Run(() => Refuse(refused));
+                    return;
+                }
+
+                _clock.Start();
+                try
+                {
+                    if (IsReal)
+                        await RealAsync(layout, session);
+                    else
+                        await StubAsync(layout, session);
+                }
+                finally
+                {
+                    RecordWebView(layout);
+                }
+            }
+            catch (Exception error)
+            {
+                failure = $"{_step}: {error.GetType().Name}: {error.Message}";
+                lock (_resultGate)
+                    _result.FailedStep = _step;
+            }
+
+            if (IsReal)
+            {
+                try
+                {
+                    await CleanupOnceAsync().WaitAsync(CleanupLimit);
+                }
+                catch (TimeoutException)
+                {
+                    failure ??= $"cleanup: not done within {CleanupLimit.TotalSeconds} s";
+                }
+            }
+
+            RecordCounts();
+            Volatile.Write(ref _countsFinal, 1);
+            if (failure is null && FailedChecks() is { Count: > 0 } failed)
+                failure = "checks failed: " + string.Join(", ", failed);
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1));
+        }
+
+        /// <summary>Real mode's guards on the open tab, before any request of the run: its origin's fetch URL, then its
+        /// connected repository. The refusal's reason, or null to go on. UI thread.</summary>
+        private async Task<string?> RealRefusalAsync(RepoTabSession session)
+        {
+            _step = "origin";
+            await WaitAsync(() => session.RemoteNames is not null, LoadLimit, "the repo's remotes were not read");
+            string? origin = session.RemoteUrlOf(Remote);
+            // Never the URL itself in the reason: it may hold a password.
+            if (origin is null || !RealOrigins.Contains(origin, StringComparer.Ordinal))
+                return $"refused: the open repo's origin is not exactly {RealOrigins[0]} or {RealOrigins[1]}";
+            _step = "connect";
+            HostingStore store = session.Hosting;
+            await WaitAsync(() => store.Connection is HostingConnection.Connected, LoadLimit,
+                "the tab did not connect to github.com (no account on the tab's profile?)");
+            if (store.Api is not { } api || api.Remote != Remote || api.Client.Kind != HostingKind.GitHub
+                || api.Repository.Path.Count != 2
+                || !string.Equals(api.Repository.Host, RealRepository.Host, StringComparison.Ordinal)
+                || !string.Equals(api.Repository.Owner, RealRepository.Owner, StringComparison.Ordinal)
+                || !string.Equals(api.Repository.Name, RealRepository.Name, StringComparison.Ordinal))
+            {
+                return $"refused: the tab's connected repository is not github.com {RealRepository.Owner}/{RealRepository.Name} through {Remote}";
+            }
+
+            return null;
+        }
+
+        // The stub run.
+
+        private async Task StubAsync(RepoLayoutView layout, RepoTabSession session)
+        {
+            lock (_resultGate)
+            {
+                _result.StubDelayMs = GitHubStubHandler.DelayMs;
+                _result.StubPartDelays = GitHubStubHandler.HasPartDelays;
+            }
+
+            PullRequestPage page = session.PullDetail;
+            IPrPageHost host = session.PageHost;
+            await OpenAsync(layout, session, StubNumber);
+
+            _step = "reply";
+            HostedReviewThread first = Detail(page, StubNumber).Threads.Value?.All.FirstOrDefault()
+                ?? throw new InvalidOperationException("the stub's pull request has no review thread");
+            await ActionAsync("reply", page, host, StubNumber, new PullRequestAction.Reply(first.Id, StubReplyBody));
+
+            _step = "resolve";
+            HostedReviewThreadState state = Detail(page, StubNumber).Threads.Value?.All
+                .Select(thread => thread.State).FirstOrDefault(each => each is { IsResolved: false })
+                ?? throw new InvalidOperationException("the stub's pull request has no unresolved review thread");
+            await ActionAsync("resolve", page, host, StubNumber, new PullRequestAction.Resolve(state, true));
+
+            _step = "react";
+            HostedComment comment = Detail(page, StubNumber).Comments
+                .FirstOrDefault(each => each.Reactions.Any(reaction => reaction.Count > 0))
+                ?? throw new InvalidOperationException("the stub's pull request has no general comment with a reaction");
+            HostedReaction reaction = comment.Reactions.First(each => each.Count > 0);
+            var target = new PrReactionTarget(
+                HostedCommentKind.General, comment.Id, comment.HostKey, comment.Reactions, comment.User?.Login ?? "ghost");
+            await ActionAsync("react", page, host, StubNumber,
+                new PullRequestAction.General(new PrGeneralAction.React(target, reaction.Kind, !reaction.ViewerReacted)));
+        }
+
+        // The real run.
+
+        private async Task RealAsync(RepoLayoutView layout, RepoTabSession session)
+        {
+            PullRequestPage page = session.PullDetail;
+            IPrPageHost host = session.PageHost;
+            await OpenAsync(layout, session, RealNumber);
+
+            _step = "pick";
+            PullRequestDetail detail = Detail(page, RealNumber);
+            if (detail.HasPending)
+                throw new InvalidOperationException("the viewer has a pending review on #2: a reply would go into it; nothing written");
+            string viewer = detail.Viewer?.Login is { Length: > 0 } login
+                ? login
+                : throw new InvalidOperationException("the token's user is not known; nothing written");
+            PrThreads threads = detail.Threads.Value
+                ?? throw new InvalidOperationException("the review threads did not load; nothing written");
+            if (threads.StatesFailed || threads.ResolveUnavailable is not null)
+                throw new InvalidOperationException("the review threads' states did not load; nothing written");
+            HostedReviewThread thread = threads.All.FirstOrDefault(each => each.State is { IsResolved: false })
+                ?? throw new InvalidOperationException("no review thread of #2 is unresolved; nothing written");
+            HostedReviewThreadState state = thread.State!;
+            lock (_resultGate)
+            {
+                _result.ThreadNodeId = DisplayText.Sanitize(state.Id, 100);
+                _result.ThreadViewerCanResolve = state.ViewerCanResolve;
+            }
+
+            if (!state.ViewerCanResolve)
+                throw new InvalidOperationException("the viewer cannot resolve the first unresolved thread; nothing written");
+            if (page.ActionError is not null || page.IsBusy(RealNumber))
+                throw new InvalidOperationException("the page shows an action error or runs an action; nothing written");
+            lock (_resultGate)
+            {
+                _page = page;
+                _pageHost = host;
+                _rootId = thread.Id;
+                _threadState = state;
+                _commentsBefore = [.. thread.Comments.Select(comment => comment.Id)];
+                _viewer = viewer;
+                // From here on the clean-up runs on every exit path.
+                _replyAttempted = true;
+                _result.Cleanup = new PrCleanup { ReplyDeleted = "pending", ThreadUnresolved = "notNeeded" };
+            }
+
+            WriteSnapshot();
+
+            _step = "reply";
+            Phase reply = await ActionAsync("reply", page, host, RealNumber, new PullRequestAction.Reply(thread.Id, ReplyBody));
+            (long? replyId, string? hostKey, int matches) = FindReply();
+            if (matches == 0 && reply.Ok != true)
+            {
+                // The write may still have gone through (an error after it reached the host): one quiet reload, then
+                // look again.
+                await Tagged("replyLookup", () => page.Reload(host).Completed).WaitAsync(PageLimit);
+                (replyId, hostKey, matches) = FindReply();
+            }
+
+            KeepReply(replyId, hostKey, matches);
+            WriteSnapshot();
+            if (reply.Ok != true)
+                throw new InvalidOperationException("the reply was not posted" + (matches > 0 ? " (yet a new reply of the viewer's shows)" : ""));
+            if (matches != 1)
+                throw new InvalidOperationException($"the posted reply shows {matches} times on the thread after its re-read");
+
+            _step = "resolve";
+            HostedReviewThreadState current = CurrentThread()?.State ?? state;
+            lock (_resultGate)
+            {
+                _resolveAttempted = true;
+                _result.Cleanup!.ThreadUnresolved = "pending";
+            }
+
+            Phase resolve = await ActionAsync("resolve", page, host, RealNumber, new PullRequestAction.Resolve(current, true));
+            lock (_resultGate)
+                _resolveWrote = resolve.Wrote == true;
+            if (resolve.Ok != true)
+                throw new InvalidOperationException("the thread was not resolved");
+            if (CurrentThread()?.State?.IsResolved != true)
+                throw new InvalidOperationException("the thread does not read resolved after its re-read");
+        }
+
+        /// <summary>The thread's comments now: the one comment that was not there before, by the viewer, with a host id
+        /// (not a placeholder) and <see cref="ReplyBody"/> as its raw body (GitHub's <c>full+json</c> sends it; a
+        /// comment without a body never matches, so it is never deleted): its id and host key, and how many
+        /// matched.</summary>
+        private (long? Id, string? HostKey, int Matches) FindReply()
+        {
+            HashSet<long>? before;
+            string? viewer;
+            lock (_resultGate)
+                (before, viewer) = (_commentsBefore, _viewer);
+            if (before is null || viewer is null || CurrentThread() is not { } thread)
+                return (null, null, 0);
+            List<HostedReviewComment> found =
+            [
+                .. thread.Comments.Where(comment => !before.Contains(comment.Id) && !PrPlaceholderID.IsPlaceholder(comment.Id)
+                    && !comment.IsPending && string.Equals(comment.User?.Login, viewer, StringComparison.Ordinal)
+                    && comment.Body is not null && string.Equals(comment.Body.Trim(), ReplyBody, StringComparison.Ordinal)),
+            ];
+            return found.Count == 1 ? (found[0].Id, found[0].HostKey, 1) : (null, null, found.Count);
+        }
+
+        private void KeepReply(long? id, string? hostKey, int matches)
+        {
+            lock (_resultGate)
+            {
+                if (matches == 1)
+                {
+                    _replyId = id;
+                    _replyHostKey = hostKey;
+                    _result.ReplyId = id;
+                }
+                else if (matches > 1)
+                {
+                    _replyAmbiguous = true;
+                }
+            }
+        }
+
+        /// <summary>The run's thread as the page shows it now; null when it does not show.</summary>
+        private HostedReviewThread? CurrentThread()
+        {
+            PullRequestPage? page;
+            long? root;
+            lock (_resultGate)
+                (page, root) = (_page, _rootId);
+            if (page is null || root is not { } id || page.State.Value is not { } detail || detail.Pull.Number != RealNumber)
+                return null;
+            return detail.Threads.Value?.All.FirstOrDefault(thread => thread.Id == id);
+        }
+
+        /// <summary>Real writes of the main flow whose Perform has not ended (under <see cref="_resultGate"/>, marked
+        /// together with the check that the clean-up has not started, so the two exclude each other).</summary>
+        private int WritesInFlight
+        {
+            get
+            {
+                lock (_resultGate)
+                    return _writesInFlight;
+            }
+        }
+
+        /// <summary>The real mode's clean-up, once (any thread, every exit path): deletes the run's reply and unresolves
+        /// the thread when the run resolved it (or may have), each outcome checked on the page's state after it.</summary>
+        private Task CleanupOnceAsync()
+        {
+            lock (_resultGate)
+                return _cleanup ??= Task.Run(CleanupAsync);
+        }
+
+        private async Task CleanupAsync()
+        {
+            PullRequestPage? page;
+            IPrPageHost? host;
+            bool replyAttempted;
+            lock (_resultGate)
+                (page, host, replyAttempted) = (_page, _pageHost, _replyAttempted);
+            if (page is null || host is null || !replyAttempted)
+                return;
+            _step = "cleanup";
+            try
+            {
+                // A real write still in flight (a watchdog's or an exception's clean-up) ends first: its reply may land
+                // after it, and the lookup below must see it. No new real write starts once the clean-up has.
+                try
+                {
+                    await WaitAsync(() => WritesInFlight == 0 && !page.IsBusy(RealNumber), ActionLimit, "a write of #2 still runs")
+                        .ConfigureAwait(false);
+                }
+                catch (TimeoutException error)
+                {
+                    NoteCleanupError(error);
+                }
+
+                // Each branch on its own: a failure in one is recorded and the other is still tried.
+                try
+                {
+                    await DeleteReplyAsync(page, host).ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    NoteCleanupError(error);
+                    SetCleanupIfPending(reply: "failed");
+                }
+
+                try
+                {
+                    await UnresolveAsync(page, host).ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    NoteCleanupError(error);
+                    SetCleanupIfPending(thread: "failed");
+                }
+            }
+            finally
+            {
+                WriteSnapshot();
+            }
+        }
+
+        /// <summary>The clean-up's reply branch: the reply looked up again when it is not known yet (a quiet reload),
+        /// then deleted and checked gone from the thread. Any thread.</summary>
+        private async Task DeleteReplyAsync(PullRequestPage page, IPrPageHost host)
+        {
+            long? replyId;
+            string? hostKey, viewer;
+            bool ambiguous;
+            lock (_resultGate)
+                (replyId, hostKey, viewer, ambiguous) = (_replyId, _replyHostKey, _viewer, _replyAmbiguous);
+            if (replyId is null && !ambiguous)
+            {
+                // Not found yet (a step failed before it was looked for, or the write ended after): one quiet reload,
+                // then look again.
+                await Tagged("replyLookup", () => page.Reload(host).Completed).WaitAsync(PageLimit).ConfigureAwait(false);
+                (long? found, string? key, int matches) = FindReply();
+                KeepReply(found, key, matches);
+                (replyId, hostKey, ambiguous) = (found, key, matches > 1);
+            }
+
+            if (replyId is not { } id)
+            {
+                SetCleanup(reply: ambiguous ? "ambiguous" : "notFound");
+                return;
+            }
+
+            var target = new PrCommentTarget(HostedCommentKind.Review, id, hostKey, "", viewer ?? "ghost", false, true);
+            Phase deleted = await ActionAsync(
+                "deleteReply", page, host, RealNumber,
+                new PullRequestAction.General(new PrGeneralAction.Delete(target)), cleanup: true).ConfigureAwait(false);
+            bool gone = CurrentThread() is { } shown && shown.Comments.All(comment => comment.Id != id);
+            SetCleanup(reply: deleted.Ok == true && gone ? "ok" : "failed");
+        }
+
+        /// <summary>The clean-up's thread branch: only when the run attempted the resolve; unresolves the thread (it was
+        /// unresolved before the run) unless the resolve clearly did not happen, then checks it reads unresolved. Any
+        /// thread.</summary>
+        private async Task UnresolveAsync(PullRequestPage page, IPrPageHost host)
+        {
+            bool resolveAttempted, resolveWrote;
+            HostedReviewThreadState? saved;
+            lock (_resultGate)
+                (resolveAttempted, resolveWrote, saved) = (_resolveAttempted, _resolveWrote, _threadState);
+            if (!resolveAttempted)
+                return;
+            HostedReviewThreadState? state = CurrentThread()?.State;
+            if (!resolveWrote && state is { IsResolved: false })
+            {
+                SetCleanup(thread: "notNeeded");
+                return;
+            }
+
+            Phase unresolved = await ActionAsync(
+                "unresolve", page, host, RealNumber, new PullRequestAction.Resolve((state ?? saved)!, false), cleanup: true)
+                .ConfigureAwait(false);
+            SetCleanup(thread: unresolved.Ok == true && CurrentThread()?.State?.IsResolved == false ? "ok" : "failed");
+        }
+
+        /// <summary>A clean-up failure, redacted and short: the first one, the later ones appended (at most 300
+        /// characters).</summary>
+        private void NoteCleanupError(Exception error)
+        {
+            string text = DisplayText.Sanitize(DisplayText.RedactSecrets($"{error.GetType().Name}: {error.Message}"), 200);
+            lock (_resultGate)
+            {
+                _result.CleanupError = _result.CleanupError is null
+                    ? text
+                    : DisplayText.Sanitize(_result.CleanupError + "; " + text, 300);
+            }
+        }
+
+        /// <summary>A clean-up branch that threw: its outcome "failed" unless it got one already.</summary>
+        private void SetCleanupIfPending(string? reply = null, string? thread = null)
+        {
+            lock (_resultGate)
+            {
+                if (_result.Cleanup is not { } cleanup)
+                    return;
+                if (reply is not null && cleanup.ReplyDeleted == "pending")
+                    cleanup.ReplyDeleted = reply;
+                if (thread is not null && cleanup.ThreadUnresolved == "pending")
+                    cleanup.ThreadUnresolved = thread;
+            }
+        }
+
+        private void SetCleanup(string? reply = null, string? thread = null)
+        {
+            lock (_resultGate)
+            {
+                _result.Cleanup ??= new PrCleanup();
+                if (reply is not null)
+                    _result.Cleanup.ReplyDeleted = reply;
+                if (thread is not null)
+                    _result.Cleanup.ThreadUnresolved = thread;
+            }
+        }
+
+        // The open and the actions.
+
+        /// <summary>
+        /// Clicks pull request <paramref name="number"/>'s PRs tab row through its click path once the tab is
+        /// connected, the row listed and the tab's other requests quiet, and counts the frames until the view shows its
+        /// placeholder and its Conversation; then waits until the page settled. Throws when the page fails or does not
+        /// come. UI thread.
+        /// </summary>
+        private async Task OpenAsync(RepoLayoutView layout, RepoTabSession session, int number)
+        {
+            _step = "row";
+            HostingStore store = session.Hosting;
+            var item = new HostedItem.PullRequest(number);
+            await WaitAsync(() => store.Connection is HostingConnection.Connected, LoadLimit, "the tab did not connect to its code host");
+            // The PRs tab shown restarts the store's watch, which cancels its loads in flight (the stub's ledger counts
+            // a load cancelled before it reached the stub as bypassed): quiet first.
+            await QuietAsync();
+            layout.QaSidebar.ShowTab(SidebarTab.Prs);
+            await WaitAsync(() => store.Row(item) is not null, LoadLimit, $"#{number} did not show in the PRs tab's lists");
+            Step("row");
+            // The tab's own reads (lists, checks) quiet down first; they are never counted either way.
+            await QuietAsync();
+
+            _step = "open";
+            PullRequestPage page = session.PullDetail;
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            TimeSpan? previous = null;
+            int frames = 0;
+            int? placeholder = null;
+            int? content = null;
+            double? contentMs = null;
+            int? atContent = null;
+            var clock = new Stopwatch();
+
+            Histq.App.Hosting.PrDetailView? View() => layout.QaPullView as Histq.App.Hosting.PrDetailView;
+
+            bool ShowsContent() =>
+                Equals(session.OpenHosted, item) && View() is { ShowsPlaceholder: false }
+                && page.State is { State: LoadableState.Loaded, Value: { } detail } && detail.Pull.Number == number
+                && page.Tab == PrTab.Conversation;
+
+            void OnRendering(object? sender, object e)
+            {
+                try
+                {
+                    if (e is not RenderingEventArgs args || args.RenderingTime == previous)
+                        return;
+                    previous = args.RenderingTime;
+                    frames++;
+                    bool shows = ShowsContent();
+                    if (placeholder is null && (shows || View() is { ShowsPlaceholder: true }))
+                        placeholder = frames;
+                    if (content is null && shows)
+                    {
+                        content = frames;
+                        contentMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                        atContent = Count("open");
+                        done.TrySetResult();
+                    }
+                    else if (page.State.State == LoadableState.Failed)
+                    {
+                        done.TrySetResult();
+                    }
+                }
+                catch (Exception error)
+                {
+                    done.TrySetException(error);
+                }
+            }
+
+            bool atClick, contentAtClick;
+            double placeholderMs;
+            PrLoadRun? before = session.QaLastPullRun;
+            PrLoadRun? run;
+            CompositionTarget.Rendering += OnRendering;
+            try
+            {
+                clock.Start();
+                _ = Tagged("open", () =>
+                {
+                    layout.QaSidebar.ClickHosted(item);
+                    return 0;
+                });
+                placeholderMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                // The load the click started (a leave prompt or a disposed tab starts none).
+                run = ReferenceEquals(session.QaLastPullRun, before) ? null : session.QaLastPullRun;
+                // The view is made inside the click (the first pull request opened).
+                atClick = Equals(session.OpenHosted, item) && View() is { ShowsPlaceholder: true };
+                contentAtClick = ShowsContent();
+                await Task.WhenAny(done.Task, Task.Delay(PageLimit));
+            }
+            finally
+            {
+                CompositionTarget.Rendering -= OnRendering;
+            }
+
+            if (done.Task.IsFaulted)
+                throw done.Task.Exception!.InnerException ?? done.Task.Exception;
+            lock (_resultGate)
+            {
+                _result.Timing = new PrTiming
+                {
+                    PlaceholderAtClick = atClick,
+                    ContentAtClick = contentAtClick,
+                    PlaceholderMs = placeholderMs,
+                    PlaceholderFrames = placeholder,
+                    ContentFrames = content,
+                    ContentMs = contentMs,
+                    Frames = frames,
+                };
+                _result.Requests.AtFirstContent = atContent;
+            }
+
+            if (page.State is { State: LoadableState.Failed } failed)
+                throw new InvalidOperationException($"#{number} did not load: {failed.Message}");
+            if (content is null)
+                throw new TimeoutException($"the Conversation of #{number} did not show within {PageLimit.TotalSeconds} s");
+            Step("content");
+
+            // Settled: the click's own load ended (every part and the mergeability re-poll in; Completed never
+            // faults). No tail wait: every request of the open is in by then, and the slots' rebuild that follows makes
+            // no hosting request (avatars are initials until phase 18).
+            _step = "settle";
+            if (run is null)
+                throw new InvalidOperationException($"the click on #{number} started no load");
+            await run.Completed.WaitAsync(PageLimit);
+            lock (_resultGate)
+                _result.Timing.SettledMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            Step("settled");
+            _ = Detail(page, number);
+        }
+
+        /// <summary>Waits until no hosting request outside the run's flows ended for <see cref="Quiet"/> (at most
+        /// <see cref="IdleLimit"/>, then goes on: they are not counted anyway).</summary>
+        private async Task QuietAsync()
+        {
+            var clock = Stopwatch.StartNew();
+            while (clock.Elapsed < IdleLimit)
+            {
+                long last = Interlocked.Read(ref _lastUntaggedMs);
+                if (_sinceStart.ElapsedMilliseconds - last >= Quiet.TotalMilliseconds)
+                    return;
+                await Task.Delay(Poll);
+            }
+        }
+
+        /// <summary>
+        /// Runs <paramref name="action"/> through the page model (its write, then its re-read) in the flow
+        /// <paramref name="phase"/>, after any action of the pull request ended; records the phase: whether the write
+        /// went through (Perform's success callback), the action error the page shows (redacted), the requests, the
+        /// write's route and the re-reads after it. Never throws for the action's own failure (see <see cref="Phase.Ok"/>).
+        /// </summary>
+        private async Task<Phase> ActionAsync(
+            string phase, PullRequestPage page, IPrPageHost host, int number, PullRequestAction action, bool cleanup = false)
+        {
+            // A write of the main flow never starts once the clean-up has (a watchdog's or an unhandled exception's), and
+            // one that starts is marked in flight under the same lock: the clean-up waits for it to end before it looks
+            // for the reply.
+            if (!cleanup)
+            {
+                lock (_resultGate)
+                {
+                    if (_cleanup is not null)
+                        throw new OperationCanceledException($"{phase}: the clean-up has started");
+                    _writesInFlight++;
+                }
+            }
+
+            var wrote = new System.Runtime.CompilerServices.StrongBox<int>(0);
+            Task run;
+            try
+            {
+                await WaitAsync(() => !page.IsBusy(number), ActionLimit, $"{phase}: another action of #{number} still runs");
+                run = Tagged(phase, () => page.Perform(action, number, host, () => Volatile.Write(ref wrote.Value, 1)));
+            }
+            catch
+            {
+                if (!cleanup)
+                    EndWrite();
+                throw;
+            }
+
+            if (!cleanup)
+                _ = run.ContinueWith(_ => EndWrite(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            bool timedOut = false;
+            try
+            {
+                await run.WaitAsync(ActionLimit);
+            }
+            catch (TimeoutException)
+            {
+                timedOut = true;
+            }
+
+            string? error = page.ActionError;
+            List<Record> records = Records(phase);
+            int write = records.FindIndex(record => record.Method != "GET");
+            var result = new Phase
+            {
+                Wrote = Volatile.Read(ref wrote.Value) == 1,
+                Total = records.Count,
+                WriteRoute = write >= 0 ? records[write].Text : null,
+                WriteStatus = write >= 0 ? records[write].Status : null,
+                Rereads = write >= 0 ? records.Count - write - 1 : null,
+                Routes = [.. records.Select(record => record.Text)],
+                Error = error is null ? (timedOut ? $"not done within {ActionLimit.TotalSeconds} s" : null)
+                    : DisplayText.Sanitize(DisplayText.RedactSecrets(error), 300),
+            };
+            result.Ok = result.Wrote == true && error is null && !timedOut;
+            lock (_resultGate)
+                (cleanup ? _result.Requests.Cleanup : _result.Requests.Actions)[phase] = result;
+            Step(phase);
+            return result;
+        }
+
+        private void EndWrite()
+        {
+            lock (_resultGate)
+                _writesInFlight--;
+        }
+
+        /// <summary>Starts <paramref name="start"/> in the flow <paramref name="phase"/>: every request it starts (also
+        /// on the tasks it starts) is the phase's; the caller's flow is left as it was.</summary>
+        private static T Tagged<T>(string phase, Func<T> start)
+        {
+            string? saved = s_phase.Value;
+            s_phase.Value = phase;
+            try
+            {
+                return start();
+            }
+            finally
+            {
+                s_phase.Value = saved;
+            }
+        }
+
+        /// <summary>The detail of <paramref name="number"/> as the page shows it; throws when it is not loaded.</summary>
+        private static PullRequestDetail Detail(PullRequestPage page, int number) =>
+            page.State is { State: LoadableState.Loaded, Value: { } detail } && detail.Pull.Number == number
+                ? detail
+                : throw new InvalidOperationException($"#{number} is not loaded ({page.State.State})");
+
+        /// <summary>The front window's shown repo layout once it has one (its graph not needed: the demo repo has no
+        /// commit); throws when none came.</summary>
+        private static async Task<RepoLayoutView> LayoutAsync(WindowManager windows)
+        {
+            var clock = Stopwatch.StartNew();
+            while (clock.Elapsed < LoadLimit)
+            {
+                if (windows.Windows.Count > 0 && windows.Windows[0] is { } window
+                    && window.QaContentHost.QaShownLayout(window.Tabs) is { } layout)
+                {
+                    return layout;
+                }
+
+                await Task.Delay(Poll);
+            }
+
+            throw new TimeoutException($"no repo tab was shown within {LoadLimit.TotalMinutes} minutes (open one with -HistqOpen <dir>)");
+        }
+
+        /// <summary>The WebView2 pages in the pull request view's tree now (parked ones left out): their counters
+        /// summed (requests seen, documents served, requests denied with a local 403: none leaves the process). UI
+        /// thread.</summary>
+        private void RecordWebView(RepoLayoutView layout)
+        {
+            if (layout.QaPullView is not Histq.App.Hosting.PrDetailView view)
+                return;
+            var pages = new List<Histq.App.Hosting.HostedHtmlView>();
+            var pending = new Stack<DependencyObject>([view.Element]);
+            while (pending.Count > 0)
+            {
+                DependencyObject node = pending.Pop();
+                if (node is Histq.App.Hosting.HostedHtmlView page)
+                    pages.Add(page);
+                for (int index = VisualTreeHelper.GetChildrenCount(node) - 1; index >= 0; index--)
+                    pending.Push(VisualTreeHelper.GetChild(node, index));
+            }
+
+            lock (_resultGate)
+            {
+                _result.WebView = new PrWebView
+                {
+                    Pages = pages.Count,
+                    RequestsSeen = pages.Sum(page => page.Counters.RequestsSeen),
+                    DocumentsServed = pages.Sum(page => page.Counters.DocumentsServed),
+                    RequestsDenied = pages.Sum(page => page.Counters.RequestsDenied),
+                    LinksHandedOff = pages.Sum(page => page.Counters.LinksHandedOff),
+                };
+            }
+        }
+
+        // The request ledger.
+
+        /// <summary>HostingHttp.RequestObserver (any thread, once per load as it ends): the host counted; a load in one
+        /// of the run's flows kept as method, route template and status. Never a header, a body or a query.</summary>
+        private void Observe(string method, Uri url, int status)
+        {
+            try
+            {
+                string? phase = s_phase.Value;
+                string host = url.Host.ToLowerInvariant();
+                lock (_recordsGate)
+                {
+                    _observed++;
+                    _hosts[host] = _hosts.GetValueOrDefault(host) + 1;
+                    if (phase is not null)
+                        _records.Add(new Record(phase, method, Template(url), status));
+                }
+
+                if (phase is null)
+                    Interlocked.Exchange(ref _lastUntaggedMs, _sinceStart.ElapsedMilliseconds);
+            }
+            catch (Exception error)
+            {
+                Trace.WriteLine($"Histq: {Flag} observer: {error.GetType().Name}");
+            }
+        }
+
+        /// <summary>The URL's path with the repository's owner and name, numbers, hashes and branch or user names as
+        /// <c>:x</c> (as the Mac's PROpenRequestTests name routes); no query, no host.</summary>
+        internal static string Template(Uri url)
+        {
+            string[] parts = url.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            for (int index = 0; index < parts.Length; index++)
+            {
+                string part = parts[index];
+                string? before = index > 0 ? parts[index - 1] : null;
+                bool named = (parts[0] == "repos" && index is 1 or 2)
+                    || before is "heads" or "tags" or "users" or "orgs"
+                    || part.All(char.IsAsciiDigit)
+                    || (part.Length is 40 or 64 && part.All(char.IsAsciiHexDigit))
+                    || !part.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_' or '.');
+                if (named)
+                    parts[index] = ":x";
+            }
+
+            return "/" + string.Join("/", parts);
+        }
+
+        private List<Record> Records(string phase)
+        {
+            lock (_recordsGate)
+                return [.. _records.Where(record => record.Phase == phase)];
+        }
+
+        private int Count(string phase)
+        {
+            lock (_recordsGate)
+                return _records.Count(record => record.Phase == phase);
+        }
+
+        // The result.
+
+        private void Step(string id)
+        {
+            lock (_resultGate)
+                _result.Steps.Add(new PrStep { Id = id, Ms = Math.Round(_clock.Elapsed.TotalMilliseconds, 1) });
+        }
+
+        private List<string> FailedChecks()
+        {
+            lock (_resultGate)
+            {
+                var failed = new List<string>();
+                void Need(bool ok, string name)
+                {
+                    if (!ok)
+                        failed.Add(name);
+                }
+
+                PrRequests requests = _result.Requests;
+                Need(_result.Timing.PlaceholderAtClick == true, "placeholderAtClick");
+                Need(_result.Timing.ContentMs is not null, "contentMs");
+                Need(_result.BrowserLaunched == 0, "browserLaunched");
+                if (IsReal)
+                {
+                    Need(requests.PerOpen is >= 10 and <= 17, "perOpen");
+                    foreach (string phase in new[] { "reply", "resolve" })
+                    {
+                        Need(requests.Actions.GetValueOrDefault(phase) is { Ok: true, Rereads: >= 2 and <= 4 }, phase);
+                    }
+
+                    Need(_result.Cleanup is { ReplyDeleted: "ok", ThreadUnresolved: "ok" }, "cleanup");
+                    Need(_result.ReplyId is not null && _result.ThreadNodeId is not null, "ids");
+                    Need(requests.Hosts.Keys.All(host => host is "api.github.com" or "github.com"), "hosts");
+                }
+                else
+                {
+                    if (_result.StubDelayMs == 300 && _result.StubPartDelays == false)
+                        Need(_result.Timing.ContentMs <= ContentLimitMs, "contentMs<=1372");
+                    foreach ((string phase, int rereads) in new[] { ("reply", 3), ("resolve", 4), ("react", 2) })
+                    {
+                        Need(requests.Actions.GetValueOrDefault(phase) is { Ok: true } done && done.Rereads == rereads,
+                            $"{phase} rereads {rereads}");
+                    }
+
+                    Need(requests.NonStub == 0 && requests.Bypassed == 0 && requests.Refused == 0
+                        && requests.ForeignToken == 0, "nonStubRequests");
+                }
+
+                return failed;
+            }
+        }
+
+        /// <summary>The request counts as they are now.</summary>
+        private void RecordCounts()
+        {
+            Dictionary<string, List<Record>> byPhase;
+            SortedDictionary<string, int> hosts;
+            int observed;
+            lock (_recordsGate)
+            {
+                byPhase = _records.GroupBy(record => record.Phase).ToDictionary(group => group.Key, group => group.ToList());
+                hosts = new SortedDictionary<string, int>(_hosts, StringComparer.Ordinal);
+                observed = _observed;
+            }
+
+            lock (_resultGate)
+            {
+                PrRequests requests = _result.Requests;
+                List<Record> open = byPhase.GetValueOrDefault("open") ?? [];
+                requests.PerOpen = _result.Timing.ContentFrames is null && open.Count == 0 ? null : open.Count;
+                requests.OpenRoutes = [.. open.Select(record => record.Text)];
+                requests.ReplyLookup = byPhase.GetValueOrDefault("replyLookup")?.Count;
+                requests.Probe = byPhase.Values.Sum(list => list.Count);
+                requests.Observed = observed;
+                requests.Hosts = hosts;
+                if (GitHubStub.IsEnabled)
+                {
+                    requests.Answered = GitHubStub.Ledger.Answered;
+                    requests.NotFound = GitHubStub.Ledger.NotFound;
+                    requests.Refused = GitHubStub.Ledger.Refused;
+                    requests.Bypassed = GitHubStub.Ledger.Bypassed;
+                    requests.NonStub = GitHubStub.Ledger.NonStub;
+                    requests.ForeignToken = GitHubStub.Ledger.ForeignToken;
+                }
+
+                _result.BrowserRecorded = [.. Support.BrowserLaunch.Recorded.Select(url => DisplayText.Sanitize(url, 200))];
+                _result.BrowserLaunched = Support.BrowserLaunch.Launched;
+            }
+        }
+
+        /// <summary>A refusal: written (no request was made by the run; the tab's own reads are in
+        /// <c>requests.observed</c>) and exit 2. Off the UI thread.</summary>
+        private void Refuse(string reason)
+        {
+            lock (_resultGate)
+                _result.Refused = true;
+            Finish(reason, 2);
+        }
+
+        /// <summary>pr.json as it stands, the run still going (<c>ok</c> false, <c>error</c> "running"), so the ids
+        /// are on disk before the next write. Any thread; never throws.</summary>
+        private void WriteSnapshot()
+        {
+            if (Volatile.Read(ref _finished) == 1)
+                return;
+            RecordCounts();
+            Write("running: " + _step, null);
+        }
+
+        /// <summary>Real mode's clean-up first (bounded, when the run may have written), then pr.json, then exits with
+        /// <paramref name="code"/>; once. Any thread (on the UI thread it blocks it while the clean-up runs on the
+        /// pool).</summary>
+        private void Finish(string? error, int code)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            if (IsReal)
+            {
+                try
+                {
+                    if (!CleanupOnceAsync().Wait(CleanupLimit))
+                        error ??= $"cleanup: not done within {CleanupLimit.TotalSeconds} s";
+                }
+                catch (Exception failure)
+                {
+                    error ??= $"cleanup: {failure.GetType().Name}";
+                }
+            }
+
+            try
+            {
+                if (Volatile.Read(ref _countsFinal) == 0)
+                    RecordCounts();
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: {Flag} counts not read: {failure.GetType().Name}");
+            }
+
+            Write(error, code);
+            Environment.Exit(code);
+        }
+
+        /// <summary>Writes pr.json: <paramref name="code"/> null is a snapshot (not ok, the run going on). Never
+        /// throws.</summary>
+        private void Write(string? error, int? code)
+        {
+            try
+            {
+                lock (_resultGate)
+                {
+                    // Never a token: the error is redacted, and the stub's fake token is cut out too.
+                    _result.Error = error is null
+                        ? null
+                        : DisplayText.Sanitize(DisplayText.RedactSecrets(error), 500)
+                            .Replace(GitHubStub.Token, "<token>", StringComparison.Ordinal);
+                    _result.Ok = code == 0 && error is null;
+                    _result.Exit = code;
+                    Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                    string temp = _file + ".partial";
+                    File.WriteAllText(temp, JsonSerializer.Serialize(_result, QaFlags.JsonOptions));
+                    File.Move(temp, _file, overwrite: true);
+                }
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.GetType().Name}");
+            }
+        }
+
+        /// <summary>Waits until <paramref name="done"/> (read on the caller's thread), polling; throws
+        /// <see cref="TimeoutException"/> with <paramref name="what"/> after <paramref name="limit"/>.</summary>
+        private static async Task WaitAsync(Func<bool> done, TimeSpan limit, string what)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!done())
+            {
+                if (clock.Elapsed >= limit)
+                    throw new TimeoutException($"{what} within {limit.TotalSeconds} s");
+                await Task.Delay(Poll);
+            }
+        }
+
+        /// <summary>One hosting request of a run's flow: its phase, method, route template and status.</summary>
+        private sealed record Record(string Phase, string Method, string Route, int Status)
+        {
+            public string Text => $"{Method} {Route} {Status.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+        }
+
+        /// <summary>pr.json: ids, booleans, counts, routes and timings; never a token, a header or a comment's
+        /// text.</summary>
+        private sealed class PrResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public int? Exit { get; set; }
+            public string Mode { get; set; } = string.Empty;
+            public string Host { get; set; } = "github";
+            public int? Number { get; set; }
+            public bool Refused { get; set; }
+            public string? FailedStep { get; set; }
+            public int? StubDelayMs { get; set; }
+            public bool? StubPartDelays { get; set; }
+            public PrTiming Timing { get; set; } = new();
+            public PrRequests Requests { get; set; } = new();
+            public string? ThreadNodeId { get; set; }
+            public bool? ThreadViewerCanResolve { get; set; }
+            public long? ReplyId { get; set; }
+            public PrCleanup? Cleanup { get; set; }
+            public string? CleanupError { get; set; }
+            public PrWebView? WebView { get; set; }
+            public List<string> BrowserRecorded { get; set; } = [];
+            public int BrowserLaunched { get; set; }
+            public List<PrStep> Steps { get; set; } = [];
+        }
+
+        private sealed class PrTiming
+        {
+            public bool? PlaceholderAtClick { get; set; }
+            public bool? ContentAtClick { get; set; }
+            public double? PlaceholderMs { get; set; }
+            public int? PlaceholderFrames { get; set; }
+            public int? ContentFrames { get; set; }
+            public double? ContentMs { get; set; }
+            public double? SettledMs { get; set; }
+            public int? Frames { get; set; }
+        }
+
+        private sealed class PrRequests
+        {
+            public int? PerOpen { get; set; }
+            public int? AtFirstContent { get; set; }
+            public List<string> OpenRoutes { get; set; } = [];
+            public SortedDictionary<string, Phase> Actions { get; set; } = new(StringComparer.Ordinal);
+            public SortedDictionary<string, Phase> Cleanup { get; set; } = new(StringComparer.Ordinal);
+            public int? ReplyLookup { get; set; }
+            public int Probe { get; set; }
+            public int Observed { get; set; }
+            public SortedDictionary<string, int> Hosts { get; set; } = new(StringComparer.Ordinal);
+            public int? Answered { get; set; }
+            public int? NotFound { get; set; }
+            public int? Refused { get; set; }
+            public int? Bypassed { get; set; }
+            public int? NonStub { get; set; }
+            public int? ForeignToken { get; set; }
+        }
+
+        private sealed class Phase
+        {
+            public bool? Ok { get; set; }
+            public bool? Wrote { get; set; }
+            public int Total { get; set; }
+            public string? WriteRoute { get; set; }
+            public int? WriteStatus { get; set; }
+            public int? Rereads { get; set; }
+            public List<string> Routes { get; set; } = [];
+            public string? Error { get; set; }
+        }
+
+        private sealed class PrWebView
+        {
+            public int Pages { get; set; }
+            public int RequestsSeen { get; set; }
+            public int DocumentsServed { get; set; }
+            public int RequestsDenied { get; set; }
+            public int LinksHandedOff { get; set; }
+        }
+
+        private sealed class PrCleanup
+        {
+            public string ReplyDeleted { get; set; } = "notNeeded";
+            public string ThreadUnresolved { get; set; } = "notNeeded";
+        }
+
+        private sealed class PrStep
+        {
+            public string Id { get; set; } = string.Empty;
+            public double Ms { get; set; }
+        }
+    }
+
     /// <summary>A tab's content as the click probe reads it (<see cref="TabContentHost.QaState"/>).</summary>
     /// <param name="Kind">"repo", "missing", "welcome", or "none" when nothing is mounted for the tab.</param>
     /// <param name="Visible">The content is Visible (the selected tab's).</param>
@@ -15155,6 +16420,10 @@ namespace Histq.App.Repo
 
         /// <summary>The sidebar (<see cref="QaRowClickProbe"/>).</summary>
         internal SidebarView QaSidebar => _sidebar;
+
+        /// <summary>The open pull request's view, made with the first pull request opened (<see cref="QaPrRun"/>);
+        /// null before.</summary>
+        internal IHostedDetailView? QaPullView => _pullView;
 
         /// <summary>The graph row a click on <paramref name="row"/> reveals now (the same resolution as the click's);
         /// -1 for none.</summary>

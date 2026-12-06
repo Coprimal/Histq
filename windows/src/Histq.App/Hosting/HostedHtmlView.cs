@@ -85,9 +85,13 @@ internal sealed partial class HostedHtmlView : UserControl
 
     /// <summary>The policy, in the document's answer header and its head's first element. <c>form-action</c> and
     /// <c>base-uri</c> do not fall back to <c>default-src</c>: without the latter a page's <c>&lt;base href&gt;</c>
-    /// would retarget its relative and fragment links to another host, handed to the browser.</summary>
+    /// would retarget its relative and fragment links to another host, handed to the browser. <c>script-src</c>,
+    /// <c>object-src</c> and <c>img-src</c> fall back to <c>default-src 'none'</c>; they are spelled out so a later
+    /// change to <c>default-src</c> cannot open them (the measuring script runs through ExecuteScriptAsync, which the
+    /// page's policy does not govern).</summary>
     public const string ContentSecurityPolicy =
-        "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'";
+        "default-src 'none'; script-src 'none'; object-src 'none'; img-src 'none'; style-src 'unsafe-inline'; "
+        + "form-action 'none'; base-uri 'none'";
 
     private const string PageHost = "page.histq.invalid";
 

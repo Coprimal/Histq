@@ -327,11 +327,27 @@
 #       Prints PASS or FAIL per check (values only as booleans, numbers or a type name) and INFO lines (steps with their
 #       ms, request counts, routes, recorded links by host; free text withheld when the file holds a leak); FAIL when
 #       the file is not a JSON object; exits 1 on any FAIL, 2 on bad arguments.
+#   windows/scripts/qa-data.sh check-pr <pr.json>
+#       Grades a -HistqPrRun output (Probes/pr.json; M8 phase 8) by its mode field (missing or another value is a FAIL).
+#       Every mode: not refused (a refused run, e.g. a stub mode without a hosting stub flag or real mode off the demo
+#       repo, FAILs here); ok and exit 0; timing.placeholderAtClick true (the detail's placeholder in the row click's own
+#       call: frame 1); timing.contentMs recorded; browserLaunched 0; no leak-grep pattern anywhere in the file.
+#       stub (-HistqPrRun stub -HistqGitHubStub YES -HistqGitHubStubDelay 300, a repo tab, -HistqStateDir): stubDelayMs
+#       300 with no part delays; first content (timing.contentMs) <= 1372 ms (the Mac's 686 x 2); requests.actions
+#       reply, resolve and react each ok, written (writeStatus 2xx) and re-reading exactly 3, 4 and 2 requests after the
+#       write (rereads); the stub answered (requests.answered > 0) and requests.nonStub, bypassed, refused and
+#       foreignToken 0. real (-HistqPrRun real:2 on the persistent profile's demo repo, no stub flag): requests.perOpen
+#       10-17 (the row click until the page settled, the PRs tab's list loads left out); reply and resolve ok, written
+#       (2xx) and re-reading 2-4 requests after the write; cleanup.replyDeleted and cleanup.threadUnresolved "ok";
+#       replyId (a positive integer) and threadNodeId recorded; requests.hosts non-empty and naming only api.github.com
+#       and github.com. A missing field is a FAIL. Prints INFO lines (timings, request counts, each action's counts and
+#       routes, hosts, the error; free text withheld when the file holds a leak) and PASS or FAIL per check; exits 1 on
+#       any FAIL, 2 on bad arguments.
 #   windows/scripts/qa-data.sh leak-grep <file|dir>...
 #       Scans the files (a folder: every file under it) for token text: ghp_, gho_, ghu_, ghs_, ghr_ tokens,
 #       github_pat_, glpat-, x-access-token, a Bearer token (not "Bearer [redacted]"), refresh_token and the GitHub
 #       stub's fake token histq_stub_fake_token (UTF-8, and UTF-16 when the file has a BOM or NUL bytes). The same
-#       patterns serve check-activity and check-signin. Prints "LEAK <file>: <pattern name>" per hit, never the matched
+#       patterns serve check-activity, check-signin and check-pr. Prints "LEAK <file>: <pattern name>" per hit, never the matched
 #       text; exits 1 on any hit, an unreadable file or no file scanned, 2 on bad arguments or a missing path.
 #   windows/scripts/qa-data.sh persist-profile
 #       Prints (changes nothing itself) the PowerShell 5 script (ASCII) that seeds the M8 persistent sign-in profile in
@@ -550,7 +566,7 @@ usage() {
     "| check-fetch <op-run.json> [--remote <name>] [--pruned <branch>] [--tag <tag>] [--expect-error <step>=<Type>]..." \
     "| check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>] [--rescheduled <prefValue>] [--stopped]" \
     "| check-hints <op-run.json> [--expect <step>=<kind>[,trust]]... | check-trust <trust-host.json> [--trusted|--refused <kind>]" \
-    "| check-push <push.json> | check-signin <signin.json> | leak-grep <file|dir>... | persist-profile" \
+    "| check-push <push.json> | check-signin <signin.json> | check-pr <pr.json> | leak-grep <file|dir>... | persist-profile" \
     "| check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
@@ -575,7 +591,7 @@ log_args=(
 )
 
 # The leak grep's patterns, one "<name> <Python regex>" per line (a name holds no space), handed to the checkers as
-# QA_LEAK_PATTERNS (check-activity, check-signin, leak-grep). A hit is reported by its name only, never its text.
+# QA_LEAK_PATTERNS (check-activity, check-signin, check-pr, leak-grep). A hit is reported by its name only, never its text.
 # Bearer needs a token character after it, so the redactor's "Bearer [redacted]" is no hit; refresh_token is matched
 # bare (no probe file or log has a reason to name it); histq_stub_fake_token is the GitHub stub's token (GitHubStub.Token).
 leak_patterns='ghp_ (?i)ghp_[A-Za-z0-9]{8,}
@@ -2852,6 +2868,169 @@ grade(all(count(get(key)) and get(key) == 0 for key in ("avatarRequests", "webVi
       "no avatar or WebView2 request", avatarRequests=get("avatarRequests"), webViewRequests=get("webViewRequests"))
 grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
 print("check-signin: FAIL" if failed else "check-signin: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+# check-pr <pr.json>: grades a -HistqPrRun output (QaPrRun in windows/src/Histq.App/Debug/QaFlags.cs) by its mode.
+check_pr() {
+  [ $# -eq 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$1"
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, "rb") as f:
+    raw = decode(f.read())
+try:
+    probe = json.loads(raw)
+except ValueError as error:
+    probe = error
+leaks = leak_names(raw)
+failed = False
+MISSING = object()
+CONTENT_LIMIT_MS = 1372
+STUB_REREADS = (("reply", 3), ("resolve", 4), ("react", 2))
+REAL_HOSTS = {"api.github.com", "github.com"}
+CLEANUP_WORDS = {"ok", "failed", "notFound", "ambiguous", "pending", "notNeeded"}
+
+
+def v(value):
+    """A VM value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def show(value):
+    """A value as graded: a boolean, a number or null as JSON, "missing", else only its type (never free text)."""
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return type(value).__name__
+
+
+def grade(passed, label, /, **fields):
+    global failed
+    detail = "  ".join(f"{key} {show(value)}" for key, value in fields.items())
+    print(f"{'PASS' if passed else 'FAIL'}  {label}" + (f": {detail}" if detail else ""))
+    failed |= not passed
+
+
+def count(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(path)} is a JSON object: {type(probe).__name__}")
+    grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
+    print("check-pr: FAIL")
+    sys.exit(1)
+
+get = lambda key, obj=probe: obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+mode = get("mode")
+timing = get("timing")
+requests = get("requests")
+actions = get("actions", requests)
+cleanups = get("cleanup", requests)
+word = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
+
+# INFO first; free text (the error, routes) only when the file holds no leak.
+print(f"INFO  mode: {v(mode) if word.match(str(mode)) else show(mode)}  number: {show(get('number'))}  "
+      f"failedStep: {v(get('failedStep')) if word.match(str(get('failedStep'))) else show(get('failedStep'))}  "
+      f"stubDelayMs: {show(get('stubDelayMs'))}  stubPartDelays: {show(get('stubPartDelays'))}")
+print("INFO  timing: " + "  ".join(f"{key} {show(get(key, timing))}" for key in
+                                   ("placeholderAtClick", "contentAtClick", "placeholderFrames", "placeholderMs",
+                                    "contentFrames", "contentMs", "settledMs")))
+print("INFO  requests: " + "  ".join(f"{key} {show(get(key, requests))}" for key in
+                                     ("perOpen", "atFirstContent", "replyLookup", "probe", "observed", "answered",
+                                      "notFound", "refused", "bypassed", "nonStub", "foreignToken")))
+print("INFO  webView: " + "  ".join(f"{key} {show(get(key, get('webView')))}" for key in
+                                    ("pages", "requestsSeen", "documentsServed", "requestsDenied", "linksHandedOff")))
+for group in (actions, cleanups):
+    for name, phase in sorted(group.items()) if isinstance(group, dict) else []:
+        label = v(name) if word.match(str(name)) else "?"
+        print(f"INFO  {label}: " + "  ".join(f"{key} {show(get(key, phase))}" for key in
+                                             ("ok", "wrote", "total", "writeStatus", "rereads")))
+if leaks:
+    print("INFO  error and routes withheld: the file holds a leak-grep pattern")
+else:
+    if get("error") not in (MISSING, None):
+        print(f"INFO  error: {v(get('error'))}")
+    for route in get("openRoutes", requests) if isinstance(get("openRoutes", requests), list) else []:
+        print(f"INFO  open {v(route)}")
+    for group in (actions, cleanups):
+        for name, phase in sorted(group.items()) if isinstance(group, dict) else []:
+            for route in get("routes", phase) if isinstance(get("routes", phase), list) else []:
+                print(f"INFO  {v(name)} {v(route)}")
+    hosts = get("hosts", requests)
+    for host, n in sorted(hosts.items()) if isinstance(hosts, dict) else []:
+        print(f"INFO  host {v(host)}: {show(n)}")
+
+grade(mode in ("stub", "real"), "mode is stub or real", mode=mode if mode is MISSING else (mode in ("stub", "real")))
+grade(get("refused") is False, "not refused", refused=get("refused"))
+grade(get("ok") is True and count(get("exit")) and get("exit") == 0, "ok, exit 0", ok=get("ok"), exit=get("exit"))
+grade(get("placeholderAtClick", timing) is True, "the detail's placeholder shows in the click's own call (frame 1)",
+      placeholderAtClick=get("placeholderAtClick", timing))
+grade(number(get("contentMs", timing)), "the Conversation showed (contentMs)", contentMs=get("contentMs", timing))
+
+
+def action(name, low, high):
+    phase = get(name, actions)
+    rereads, status = get("rereads", phase), get("writeStatus", phase)
+    grade(get("ok", phase) is True and count(status) and 200 <= status < 300 and count(rereads) and low <= rereads <= high,
+          f"{name}: written (2xx) and {low if low == high else f'{low}-{high}'} re-read requests after the write",
+          ok=get("ok", phase), writeStatus=status, rereads=rereads)
+
+
+if mode == "stub":
+    grade(get("stubDelayMs") == 300 and get("stubPartDelays") is False,
+          "the stub's answers wait 300 ms (-HistqGitHubStubDelay 300, no part delays)",
+          stubDelayMs=get("stubDelayMs"), stubPartDelays=get("stubPartDelays"))
+    content = get("contentMs", timing)
+    grade(number(content) and content <= CONTENT_LIMIT_MS, f"first content <= {CONTENT_LIMIT_MS} ms at delay 300",
+          contentMs=content)
+    for name, n in STUB_REREADS:
+        action(name, n, n)
+    grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
+          "the stub answered", answered=get("answered", requests))
+    zero = ("nonStub", "bypassed", "refused", "foreignToken")
+    grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
+          "no request outside the stub, bypassed, refused or with a foreign token",
+          **{key: get(key, requests) for key in zero})
+elif mode == "real":
+    per_open = get("perOpen", requests)
+    grade(count(per_open) and 10 <= per_open <= 17, "10-17 requests per open (row click until settled, lists left out)",
+          perOpen=per_open)
+    for name in ("reply", "resolve"):
+        action(name, 2, 4)
+    cleanup = get("cleanup")
+    replied, unresolved = get("replyDeleted", cleanup), get("threadUnresolved", cleanup)
+    grade(replied == "ok" and unresolved == "ok", "clean-up done: the reply deleted, the thread unresolved",
+          replyDeleted=replied if replied is MISSING else replied == "ok",
+          threadUnresolved=unresolved if unresolved is MISSING else unresolved == "ok")
+    for key, state in (("replyDeleted", replied), ("threadUnresolved", unresolved)):
+        if state != "ok":
+            print(f"INFO  cleanup {key}: {state if state in CLEANUP_WORDS else show(state)}")
+    reply_id, node_id = get("replyId"), get("threadNodeId")
+    grade(count(reply_id) and reply_id > 0 and isinstance(node_id, str) and node_id.strip() != "",
+          "the reply id and the thread node id recorded",
+          replyId=reply_id if reply_id is MISSING else count(reply_id),
+          threadNodeId=node_id if node_id is MISSING else isinstance(node_id, str) and node_id.strip() != "")
+    hosts = get("hosts", requests)
+    others = sorted(set(hosts) - REAL_HOSTS) if isinstance(hosts, dict) else []
+    grade(isinstance(hosts, dict) and len(hosts) > 0 and not others,
+          "no request to a host other than api.github.com or github.com",
+          hosts=hosts if hosts is MISSING else len(hosts) if isinstance(hosts, dict) else hosts, others=len(others))
+grade(count(get("browserLaunched")) and get("browserLaunched") == 0, "no browser launched",
+      browserLaunched=get("browserLaunched"))
+grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
+print("check-pr: FAIL" if failed else "check-pr: PASS")
 sys.exit(1 if failed else 0)
 PY
 }
@@ -5992,6 +6171,7 @@ case "$command" in
   check-trust) check_trust "$@" ;;
   check-push) check_push "$@" ;;
   check-signin) check_signin "$@" ;;
+  check-pr) check_pr "$@" ;;
   leak-grep) leak_grep "$@" ;;
   persist-profile) persist_profile "$@" ;;
   check-toasts) check_toasts "$@" ;;

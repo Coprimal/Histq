@@ -35,6 +35,11 @@
 // - Only GitHub: the GitLab, Bitbucket Cloud, Bitbucket Data Center and Azure DevOps stubs and
 //   `-HistqHostingStubKind` come with their App phases (12, 14, 16), as hosts of GitHubStubHandler.
 // - The request counters (Ledger), the refused-host failure and the foreign token count are Windows additions.
+// - The pull request routes the Conversation's open, its re-reads and the reply/resolve/react actions use are the
+//   Mac's (pulls/1, its reviews, review comments and replies, commits, files, issue comments, timeline, check-runs,
+//   GraphQL thread states, resolve/unresolve, viewer states, reactions); `-HistqPrRun stub` (QaPrRun) drives them at
+//   `-HistqGitHubStubDelay 300` and reads DelayMs. As on the Mac, a reply (814) and a resolve answer but are not kept
+//   for the next load.
 // - A delayed answer waits with Task.Delay (cancelled with its request) instead of a run loop timer.
 // - Paging (`-HistqGitHubStubPageSize`) answers api.github.com only; GitLab's X-Next-Page comes with its stub.
 // - Swift's JSONSerialization request reads are System.Text.Json reads (a number read as Int must fit an int).
@@ -1599,6 +1604,13 @@ internal sealed class GitHubStubHandler : HttpMessageHandler
     /// <summary><c>-HistqGitHubStubDelay "&lt;ms&gt;[,&lt;path part&gt;=&lt;ms&gt;...]"</c>: every stub answer comes ms
     /// late, or the ms of the first path part its URL's path contains; none: at once.</summary>
     private static readonly (int All, (string Part, int Ms)[] Parts) Delays = ReadDelays();
+
+    /// <summary>The ms every answer waits (<c>-HistqGitHubStubDelay</c>'s value for all paths; 0 without one), for
+    /// the probe JSON of <see cref="QaPrRun"/> (its first-content gate holds at 300).</summary>
+    internal static int DelayMs => Delays.All;
+
+    /// <summary>Some path part has a delay of its own (<c>-HistqGitHubStubDelay "300,files=900"</c>).</summary>
+    internal static bool HasPartDelays => Delays.Parts.Length > 0;
 
     /// <summary><c>-HistqGitHubStubPageSize &lt;n&gt;</c>: the items of a list page; null without the flag.</summary>
     private static readonly int? PageSize =
