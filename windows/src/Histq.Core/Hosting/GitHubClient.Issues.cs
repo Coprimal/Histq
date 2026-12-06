@@ -2,14 +2,12 @@
 // conversation comments, labels and assignees, closing and reopening, the description, the history entries (timeline),
 // the issue and pull request extras (GraphQL), and the reactions on the item itself (GraphQL).
 // Ported from GitHubClient.swift at 76522de. Differences from the Swift struct:
-// - MarkdownHTML.escape is not ported yet (phase 7): the history entries use `Escaped` here, the same five
-//   replacements, but per UTF-16 char rather than per Character (see `Escaped`).
+// - The history entries escape through `MarkdownHtml.Escape`, which works per UTF-16 char rather than per Character.
 // - The Swift `async let` side reads (the projects beside the extras, the project count beside the titles) start at
 //   once as tasks; one still running when its method ends is cancelled and awaited first, as Swift does at scope exit.
 // - A `try?` GraphQL read skips only a HostingError, but for the projects' reads, which never fail (they also skip a
 //   cancellation): the caller's cancellation is thrown by the main read.
 using System.Globalization;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -200,12 +198,12 @@ public sealed partial class GitHubClient
             var items = commits.Select(commit =>
             {
                 var sha = commit.Sha ?? "";
-                var shortSha = Escaped(Prefix(sha, 7));
+                var shortSha = MarkdownHtml.Escape(Prefix(sha, 7));
                 var link = WebURL(new HostedWebTarget.Commit(sha), repo) is { } commitUrl
-                    ? $"<a href=\"{Escaped(commitUrl.AbsoluteUri)}\"><code>{shortSha}</code></a>"
+                    ? $"<a href=\"{MarkdownHtml.Escape(commitUrl.AbsoluteUri)}\"><code>{shortSha}</code></a>"
                     : $"<code>{shortSha}</code>";
                 var subject = SwiftLines(commit.Message ?? "") is { Count: > 0 } lines ? lines[0] : "";
-                return $"<li>{link} {Escaped(subject)}</li>";
+                return $"<li>{link} {MarkdownHtml.Escape(subject)}</li>";
             });
             // The commits' git author by name only (not an account: no id, avatar or role is looked up for it; the
             // entry shows the name alone).
@@ -234,7 +232,7 @@ public sealed partial class GitHubClient
                 ? eventID.ToString(CultureInfo.InvariantCulture)
                 : string.Create(CultureInfo.InvariantCulture, $"at{index}");
             entries.Add(new HostedTimelineEvent(
-                $"event-{id}", timelineEvent.Actor, timelineEvent.CreatedAt, text, $"<p>{Escaped(text)}</p>",
+                $"event-{id}", timelineEvent.Actor, timelineEvent.CreatedAt, text, $"<p>{MarkdownHtml.Escape(text)}</p>",
                 timelineEvent.Event, timelineEvent.Event));
         }
 
@@ -304,36 +302,6 @@ public sealed partial class GitHubClient
         for (var taken = 0; taken < count && index < text.Length; taken++)
             index += StringInfo.GetNextTextElementLength(text, index);
         return text[..index];
-    }
-
-    /// <summary>
-    /// Text for an HTML text node or a quoted attribute value: each UTF-16 char that is <c>&amp;</c>, <c>&lt;</c>,
-    /// <c>&gt;</c>, <c>"</c> or <c>'</c> replaced, every other char kept. Ported from the Swift
-    /// <c>MarkdownHTML.escape</c>, but deliberately per char, unlike Swift's per-<c>Character</c> loop: a grapheme can
-    /// hide a markup char (a Prepend char before <c>&lt;</c>, a combining mark after <c>"</c>), which a per-grapheme
-    /// match would leave live.
-    /// </summary>
-    private static string Escaped(string text)
-    {
-        var result = new StringBuilder(text.Length);
-        foreach (var character in text)
-        {
-            var replacement = character switch
-            {
-                '&' => "&amp;",
-                '<' => "&lt;",
-                '>' => "&gt;",
-                '"' => "&quot;",
-                '\'' => "&#39;",
-                _ => null,
-            };
-            if (replacement is null)
-                result.Append(character);
-            else
-                result.Append(replacement);
-        }
-
-        return result.ToString();
     }
 
     // Issue extras
