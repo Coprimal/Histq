@@ -21,13 +21,22 @@
 // requests). Every GET's 200 carries a weak `ETag`; with a cache key, a second open's reads are 304s
 // (`not-modified=<n>`).
 //
-// The re-read row (PRRereads, PRDetailView.swift 510-533 at 76522de) counts the requests one action reads after its
-// write, the write itself not counted: GitHub reply / resolve / react 3 / 4 / 2 (the panel2-pr-perf numbers). It serves
-// the same answers with every list in one page, as the app's stub does (with the open's 3-page comments, a general
-// comment's react would read 3 pages + its viewer states), plus the three writes, which the Mac open has none of.
+// The re-read rows (PRRereads, PRDetailView.swift 510-533 at 76522de) count the requests one action reads after its
+// write, the write itself not counted: GitHub reply / resolve / react 3 / 4 / 2 (the panel2-pr-perf numbers), GitLab
+// reply / resolve 3 / 3. panel2-pr-perf 4.3 measured GitLab 4 / 5 before its 5.2 shared the merge request's read
+// (GitLabClient.swift at 76522de: `pullRequest`, `reviewComments` and `reviewThreadStates` all join
+// `memo.mergeRequestLoads`, and `reread` starts them side by side), so at 76522de a reply reads the merge request once
+// beside the discussions and their note states, and a resolve's pull request joins that same read (the Mac lists no
+// GitLab react). They serve the same answers with every list in one page, as
+// the app's stub does (with the open's 3-page comments, a general comment's react would read 3 pages + its viewer
+// states), plus the writes, which the Mac open has none of.
 //
-// Only GitHub here: the other hosts join PROpenHosts.All and Expected in their Core phases (11, 13, 15). The rows share
-// HostingCache.Shared (process-wide) and run alone, which also keeps the waves' quiet period clear of other tests' load.
+// GitHub and GitLab here (GitLab from PROpenRequestTests.swift 723-805: GitLab paging by `X-Next-Page` and
+// `X-Total-Pages`, its GraphQL note states in one page); the other hosts join PROpenHosts.All and Expected in their Core
+// phases (13, 15). As on the Mac, an open also asserts (PROpenSharedReads, PROpenDiffRead) that GitLab reads its merge
+// request once (one in-flight read shared by the pull request, its threads' heads and the checks) and its diff once,
+// for the Files part only, so its conversation-depth is below the baseline's 5. The rows share HostingCache.Shared
+// (process-wide) and run alone, which also keeps the waves' quiet period clear of other tests' load.
 using System.Globalization;
 
 namespace Histq.Core.Tests;
@@ -57,6 +66,19 @@ public sealed class PROpenRequestTests(ITestOutputHelper output)
                 "pr-open github/2 total=21 distinct=10 depth=3 conversation-depth=3 not-modified=13",
                 .. GitHubRoutes("github/2"),
             ]),
+        ["gitlab"] = (
+            [
+                "pr-open gitlab total=19 distinct=17 depth=3 conversation-depth=3 not-modified=0",
+                .. GitLabRoutes("gitlab", cached: false),
+            ],
+            [
+                "pr-open gitlab total=19 distinct=17 depth=3 conversation-depth=3 not-modified=1",
+                .. GitLabRoutes("gitlab", cached: false),
+            ],
+            [
+                "pr-open gitlab/2 total=16 distinct=14 depth=3 conversation-depth=3 not-modified=15",
+                .. GitLabRoutes("gitlab/2", cached: true),
+            ]),
     };
 
     private static string[] GitHubRoutes(string name) =>
@@ -73,15 +95,55 @@ public sealed class PROpenRequestTests(ITestOutputHelper output)
         $"pr-open-route {name} POST /graphql count=8 levels=1,2,3",
     ];
 
+    /// <summary>GitLab's route lines; a second open with the account's cache (<paramref name="cached"/>) reads no
+    /// project, labels or users.</summary>
+    private static string[] GitLabRoutes(string name, bool cached) =>
+    [
+        .. cached ? Array.Empty<string>() :
+        [
+            $"pr-open-route {name} GET /api/v4/projects/:x count=1 levels=1",
+            $"pr-open-route {name} GET /api/v4/projects/:x/labels count=1 levels=1",
+        ],
+        $"pr-open-route {name} GET /api/v4/projects/:x/members/all count=1 levels=3",
+        $"pr-open-route {name} GET /api/v4/projects/:x/merge_requests/:x count=1 levels=1",
+        $"pr-open-route {name} GET /api/v4/projects/:x/merge_requests/:x/approvals count=1 levels=1",
+        $"pr-open-route {name} GET /api/v4/projects/:x/merge_requests/:x/commits count=1 levels=1",
+        $"pr-open-route {name} GET /api/v4/projects/:x/merge_requests/:x/diffs count=1 levels=1",
+        $"pr-open-route {name} GET /api/v4/projects/:x/merge_requests/:x/discussions count=3 levels=1,2",
+        $"pr-open-route {name} GET /api/v4/projects/:x/merge_requests/:x/draft_notes count=1 levels=1",
+        $"pr-open-route {name} GET /api/v4/projects/:x/merge_requests/:x/resource_label_events count=1 levels=1",
+        $"pr-open-route {name} GET /api/v4/projects/:x/merge_requests/:x/resource_milestone_events count=1 levels=1",
+        $"pr-open-route {name} GET /api/v4/projects/:x/merge_requests/:x/resource_state_events count=1 levels=1",
+        $"pr-open-route {name} GET /api/v4/projects/:x/merge_requests/:x/reviewers count=1 levels=1",
+        $"pr-open-route {name} GET /api/v4/projects/:x/repository/commits/:x/statuses count=1 levels=2",
+        .. cached ? Array.Empty<string>() : [$"pr-open-route {name} GET /api/v4/projects/:x/users count=1 levels=1"],
+        $"pr-open-route {name} GET /api/v4/user count=1 levels=1",
+        $"pr-open-route {name} POST /api/graphql count=1 levels=1",
+    ];
+
     [Fact]
     public async Task RequestsPerHost()
     {
         foreach (var host in PROpenHosts.All)
         {
-            var (lines, problems, _) = await PROpenRun.Run(host, Ct);
+            var (lines, problems, records) = await PROpenRun.Run(host, Ct);
             Print(lines);
             Assert.True(problems.Count == 0, $"{host.Name}: {string.Join("; ", problems)}");
             Assert.Equal(Expected[host.Name].Open, lines);
+            var requests = records[0];
+            foreach (var route in PROpenSharedReads.All.GetValueOrDefault(host.Name, []))
+            {
+                var reads = requests.Count(request => PROpenSharedReads.IsFirstRead(request, route));
+                Assert.True(reads == 1, $"{host.Name}: {route} read {reads} times per open");
+            }
+
+            if (!PROpenDiffRead.All.TryGetValue(host.Name, out var diff))
+                continue;
+            Assert.True(requests.Count(diff.IsRead) == 1, $"{host.Name}: one diff read per open");
+            var depth = int.Parse(
+                lines[0].Split(' ').Single(word => word.StartsWith("conversation-depth=", StringComparison.Ordinal))
+                    ["conversation-depth=".Length..], CultureInfo.InvariantCulture);
+            Assert.True(depth < diff.BaselineConversationDepth, $"{host.Name}: {lines[0]}");
         }
     }
 
@@ -156,6 +218,57 @@ public sealed class PROpenRequestTests(ITestOutputHelper output)
         Assert.Equal([3, 4, 2], counts);
     }
 
+    // On GitLab, after a reply and a resolve on its diff thread, the page reads again only the threads (the
+    // discussions, their GraphQL note states, the merge request their heads come from), with the pull request for a
+    // resolve, which joins the threads' merge request read: 3 / 3 requests (the 76522de client's shared reads; see the
+    // header for the older 4 / 5).
+    [Fact]
+    public async Task OnGitLabEachActionRereadsOnlyItsParts()
+    {
+        var host = PROpenHosts.GitLab(pageSize: 100, writes: true);
+        using var server = new PROpenServer(host.Routes);
+        var api = new PrPageApi(host.Client(server.Client, null), host.Repository, "origin");
+        var pageHost = new PROpenPageHost(api, host.Head);
+        var page = PROpenRun.Page();
+        var run = page.Load(host.Number, pageHost);
+        await run.Completed.WaitAsync(Patience, Ct);
+        var detail = page.State.Value;
+        Assert.NotNull(detail);
+        var thread = detail.Threads.Value!.All.Single();
+        var counts = new List<int>();
+        PullRequestAction[] actions =
+        [
+            new PullRequestAction.Reply(thread.Id, "r"),
+            new PullRequestAction.Resolve(thread.State!, true),
+        ];
+        foreach (var action in actions)
+        {
+            server.Reset();
+            await page.Perform(action, host.Number, pageHost).WaitAsync(Patience, Ct);
+            var records = server.Records;
+            var writes = records.Where(PROpenServer.IsWrite).ToList();
+            Assert.True(writes.Count == 1, $"{action.GetType().Name}: {writes.Count} writes");
+            Assert.Null(page.ActionError);
+            Assert.All(records, record => Assert.True(
+                record.Status is (>= 200 and < 300) or 304, $"{record.Method} {record.Path} {record.Status}"));
+            var rereads = records.Skip(records.ToList().IndexOf(writes[0]) + 1).ToList();
+            counts.Add(rereads.Count);
+            Assert.Equal(
+                [
+                    "GET /api/v4/projects/:x/merge_requests/:x",
+                    "GET /api/v4/projects/:x/merge_requests/:x/discussions",
+                    "POST /api/graphql NoteStates",
+                ],
+                rereads.Select(record => $"{record.Method} {PROpenServer.Route(record.Url)}"
+                    + (PROpenServer.Operation(record) is { } operation ? " " + operation : "")).Order(StringComparer.Ordinal));
+            Print([.. records.Select(record => $"gitlab {action.GetType().Name} {record.Method} {PROpenServer.Route(record.Url)} "
+                + (PROpenServer.Operation(record) ?? ""))]);
+        }
+
+        Assert.Empty(server.Unmatched);
+        Assert.Equal([3, 3], counts);
+    }
+
     private void Print(IEnumerable<string> lines)
     {
         foreach (var line in lines)
@@ -177,6 +290,35 @@ internal static class PROpenCachedLists
 
     public static bool IsRead(StubRequest record) =>
         record.Method == "GET" && Routes.Contains(PROpenServer.Route(record.Url));
+}
+
+/// <summary>The lists every caller of one open shares (GitLab's merge request: the pull request, its threads' heads
+/// and the checks), per host: each is read once per open, a logical read (its first page: no <c>page</c> or
+/// <c>page=1</c>, no <c>start</c> or <c>start=0</c>).</summary>
+internal static class PROpenSharedReads
+{
+    public static readonly Dictionary<string, string[]> All = new(StringComparer.Ordinal)
+    {
+        ["gitlab"] = ["/api/v4/projects/:x/merge_requests/:x"],
+    };
+
+    public static bool IsFirstRead(StubRequest request, string route) =>
+        request.Method == "GET" && PROpenServer.Route(request.Url) == route
+        && request.Query("page") is null or "1" && request.Query("start") is null or "0";
+}
+
+/// <summary>A host whose threads' hunks the page cuts from the Files part's diff: its diff route, read once per open (a
+/// logical read: GitLab's <c>diffs</c> pages count once, by their first page), and the Mac Phase 2 baseline's
+/// <c>conversation-depth</c>, when the review comments also read the diff.</summary>
+internal sealed record PROpenDiffRead(string Route, int BaselineConversationDepth)
+{
+    public static readonly Dictionary<string, PROpenDiffRead> All = new(StringComparer.Ordinal)
+    {
+        ["gitlab"] = new("/api/v4/projects/:x/merge_requests/:x/diffs", 5),
+    };
+
+    public bool IsRead(StubRequest request) =>
+        request.Method == "GET" && PROpenServer.Route(request.Url) == Route && request.Query("page") is null or "1";
 }
 
 /// <summary>The page's host side for one open: the client on the server's HttpClient, the repository and remote; the
@@ -255,7 +397,7 @@ internal static class PROpenRun
             records.Add(openRecords);
             problems.AddRange(openRecords.Where(record => record.Status is not ((>= 200 and < 300) or 304))
                 .Select(record => $"open {open}: {record.Method} {record.Path} answered {record.Status}"));
-            problems.AddRange(Unloaded(page).Select(part => $"open {open}: {part}"));
+            problems.AddRange(Unloaded(page, client).Select(part => $"open {open}: {part}"));
         }
 
         problems.InsertRange(0, server.Unmatched);
@@ -263,8 +405,9 @@ internal static class PROpenRun
     }
 
     /// <summary>The parts of the page's detail that did not load (the page turns a failed read into a missing
-    /// part).</summary>
-    private static IEnumerable<string> Unloaded(PullRequestPage page)
+    /// part). The pull request extras only where the page asks for them (GitHub's sidebar), as the Mac's
+    /// <c>fetch</c>.</summary>
+    private static IEnumerable<string> Unloaded(PullRequestPage page, IHostingProvider client)
     {
         if (page.State.Value is not { } detail)
         {
@@ -288,8 +431,11 @@ internal static class PROpenRun
             yield return "no viewer";
         if (detail.Events is null)
             yield return "no timeline events";
-        if (detail.Extras is null)
+        if (detail.Extras is null && PrPageLayout.For(client.Kind).GitHubSidebar
+            && client.Capabilities.HasFlag(HostingCapabilities.PullRequestExtras))
+        {
             yield return "no pull request extras";
+        }
         if (detail.MemberRoles is null)
             yield return "no member roles";
     }
@@ -298,7 +444,7 @@ internal static class PROpenRun
 /// <summary>The canned answers, per host.</summary>
 internal static class PROpenHosts
 {
-    public static IReadOnlyList<PROpenHost> All => [GitHub()];
+    public static IReadOnlyList<PROpenHost> All => [GitHub(), GitLab()];
 
     private const string Head = "1111111111111111111111111111111111111111";
     private const string Base = "2222222222222222222222222222222222222222";
@@ -308,6 +454,9 @@ internal static class PROpenHosts
     private const int ListLength = 6;
 
     private const string Patch = @"@@ -1 +1 @@\n-a\n+b";
+
+    /// <summary>A made-up token the GitLab client's provider hands out.</summary>
+    private const string GitLabToken = "histq-fake-token-0123456789";
 
     /// <summary><paramref name="items"/>' page <paramref name="page"/> (from 1) of <paramref name="pageSize"/>, and
     /// whether another follows.</summary>
@@ -404,5 +553,97 @@ internal static class PROpenHosts
                 _ => null,
             },
             (client, cacheKey) => new GitHubClient("github.com", "histq-fake-github-token-0123456789", client, cacheKey));
+    }
+    /// <summary>GitLab's answers (lists of <paramref name="pageSize"/> a page, 2 as the Mac's, paged by
+    /// <c>X-Next-Page</c> and <c>X-Total-Pages</c> as GitLab sends them; the GraphQL note states in one page); with
+    /// <paramref name="writes"/>, also a reply to the diff thread and its resolve.</summary>
+    public static PROpenHost GitLab(int pageSize = 2, bool writes = false)
+    {
+        static string User(int id) =>
+            $$"""{"id": {{id}}, "username": "u{{id}}", "name": "User {{id}}", "avatar_url": "https://git.example.com/a/{{id}}.png", "web_url": "https://git.example.com/u{{id}}"}""";
+        var mergeRequest = $$"""
+            {"id": 9007, "iid": 7, "title": "Add feature", "state": "opened",
+             "web_url": "https://git.example.com/octo/hello/-/merge_requests/7", "source_branch": "feature",
+             "target_branch": "main", "sha": "{{Head}}", "source_project_id": 1, "target_project_id": 1,
+             "detailed_merge_status": "mergeable",
+             "author": {{User(1)}}, "description": "Hi", "description_html": "<p>Hi</p>", "created_at": "{{Date}}",
+             "diff_refs": {"base_sha": "{{Base}}", "head_sha": "{{Head}}", "start_sha": "{{Base}}"} }
+            """;
+        static string Note(int id, string? type, bool system = false, bool diff = false, bool resolved = false)
+        {
+            var position = !diff ? "" : $$"""
+                , "position": {"base_sha": "{{Base}}", "start_sha": "{{Base}}", "head_sha": "{{Head}}",
+                 "old_path": "a.txt", "new_path": "a.txt", "new_line": 1, "position_type": "text"}
+                """;
+            var kind = type is null ? "null" : $"\"{type}\"";
+            return $$"""
+                {"id": {{id}}, "type": {{kind}}, "body": "note {{id}}",
+                 "author": {{User(id % 2 + 1)}}, "created_at": "{{Date}}", "system": {{(system ? "true" : "false")}},
+                 "resolvable": {{(diff ? "true" : "false")}}, "resolved": {{(resolved ? "true" : "false")}}{{position}} }
+                """;
+        }
+
+        static string Discussion(int id, bool individual, params string[] notes) =>
+            $$"""{"id": "d{{id}}", "individual_note": {{(individual ? "true" : "false")}}, "notes": [{{string.Join(", ", notes)}}]}""";
+        string[] discussions =
+        [
+            Discussion(1, true, Note(101, null)),
+            Discussion(2, false, Note(201, "DiffNote", diff: true), Note(202, "DiffNote", diff: true)),
+            Discussion(3, true, Note(301, null, system: true)),
+            Discussion(4, true, Note(401, null)),
+            Discussion(5, false, Note(501, "DiscussionNote"), Note(502, "DiscussionNote")),
+            Discussion(6, true, Note(601, null)),
+        ];
+        const string noteStates = """
+            {"data": {"project": {"mergeRequest": {"id": "gid://gitlab/MergeRequest/9007", "awardEmoji": {"nodes": []},
+             "discussions": {"nodes": [], "pageInfo": {"hasNextPage": false, "endCursor": null}}}}}}
+            """;
+
+        StubReply Paged(StubRequest request, IReadOnlyList<string> items)
+        {
+            var index = Number(request.Query("page"));
+            var (body, more) = Page(items, index, pageSize);
+            return StubReply.Json(body, headers: new Dictionary<string, string>
+            {
+                ["X-Next-Page"] = more ? (index + 1).ToString(CultureInfo.InvariantCulture) : "",
+                ["X-Total-Pages"] = Pages(items, pageSize).ToString(CultureInfo.InvariantCulture),
+            });
+        }
+
+        const string project = "/api/v4/projects/octo%2Fhello";
+        const string mr = project + "/merge_requests/7";
+        return new PROpenHost(
+            "gitlab", new HostedRepository("git.example.com", ["octo", "hello"]), 7, Head,
+            request => (request.Method, request.Path) switch
+            {
+                ("POST", "/api/graphql") => PROpenServer.Operation(request) == "NoteStates" ? StubReply.Json(noteStates) : null,
+                ("GET", "/api/v4/user") => StubReply.Json(User(1)),
+                ("GET", project) => StubReply.Json(
+                    """{"id": 1, "name": "hello", "path_with_namespace": "octo/hello", "default_branch": "main", "merge_method": "merge"}"""),
+                ("GET", project + "/merge_requests") => StubReply.Json($"[{mergeRequest}]"),
+                ("GET", project + "/users") => StubReply.Json($"[{User(1)}, {User(2)}]"),
+                ("GET", project + "/labels") => StubReply.Json("""[{"name": "bug", "color": "#ff0000"}]"""),
+                ("GET", project + "/members/all") => StubReply.Json(
+                    """[{"id": 1, "username": "u1", "access_level": 40}, {"id": 2, "username": "u2", "access_level": 30}]"""),
+                ("GET", project + "/repository/commits/" + Head + "/statuses") => StubReply.Json(
+                    """[{"id": 5, "name": "ci", "status": "success"}]"""),
+                ("GET", mr) => StubReply.Json(mergeRequest),
+                ("GET", mr + "/discussions") => Paged(request, discussions),
+                ("GET", mr + "/approvals") => StubReply.Json(
+                    """{"approvals_required": 1, "approvals_left": 1, "approved_by": [], "user_can_approve": true, "user_has_approved": false}"""),
+                ("GET", mr + "/reviewers") or ("GET", mr + "/draft_notes") or ("GET", mr + "/resource_state_events")
+                    or ("GET", mr + "/resource_label_events") or ("GET", mr + "/resource_milestone_events") => StubReply.Json("[]"),
+                ("GET", mr + "/commits") => StubReply.Json(
+                    $$"""[{"id": "{{Head}}", "title": "m", "message": "m", "author_name": "n", "author_email": "n@example.com", "authored_date": "{{Date}}", "web_url": "https://git.example.com/c/1"}]"""),
+                ("GET", mr + "/diffs") => StubReply.Json(
+                    $$"""[{"old_path": "a.txt", "new_path": "a.txt", "diff": "{{Patch}}", "new_file": false, "renamed_file": false, "deleted_file": false}]"""),
+                ("POST", mr + "/discussions/d2/notes") when writes => StubReply.Json(Note(203, "DiffNote", diff: true), 201),
+                ("PUT", mr + "/discussions/d2") when writes => StubReply.Json(Discussion(
+                    2, false, Note(201, "DiffNote", diff: true, resolved: request.Query("resolved") == "true"),
+                    Note(202, "DiffNote", diff: true, resolved: request.Query("resolved") == "true"))),
+                _ => null,
+            },
+            (client, cacheKey) => new GitLabClient(
+                (_, _) => Task.FromResult(GitLabToken), "git.example.com", client: client, cacheKey: cacheKey));
     }
 }

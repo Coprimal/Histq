@@ -1,7 +1,7 @@
 // Remote URL parsing. Security-relevant: the parsed host decides where a token goes, so a bent host must never
 // parse, and the userinfo must never stand in for the host. Ported from RemoteURLTests.swift at 888c259 (the first
-// case), and its GitHub provider rows and the repository path row from RemoteURLTests.swift at 76522de (the GitLab,
-// Bitbucket and Azure DevOps rows come with their clients, phases 11, 13 and 15).
+// case), and its GitHub and GitLab provider rows and the repository path row from RemoteURLTests.swift at 76522de (the
+// Bitbucket and Azure DevOps rows come with their clients, phases 13 and 15).
 namespace Histq.Core.Tests;
 
 public sealed class RemoteURLTests
@@ -103,22 +103,57 @@ public sealed class RemoteURLTests
         Assert.Equal(expected, GitHubClient.RepositoryFromRemoteUrl(url));
     }
 
+    // url, base path, then the repository's host, owner (its groups) and name; a null host means the URL names no
+    // GitLab project.
+    public static TheoryData<string, string?, string?, string?, string?> GitLabUrls => new()
+    {
+        // Relative root: stripped, subgroups kept.
+        { "https://example.com/gitlab/group/sub/proj.git", "gitlab", "example.com", "group/sub", "proj" },
+        { "https://example.com:8443/a/b/group/proj.git", "a/b", "example.com:8443", "group", "proj" },
+        { "https://gitlab.com/group/sub/sub2/proj.git", null, "gitlab.com", "group/sub/sub2", "proj" },
+        // An https remote not under the relative root, a near-miss root, or one segment left: nothing.
+        { "https://example.com/group/sub/proj.git", "gitlab", null, null, null },
+        { "https://example.com/gitlabx/group/proj.git", "gitlab", null, null, null },
+        { "https://example.com/gitlab/proj.git", "gitlab", null, null, null },
+        { "https://example.com/gitlab/group/my%20proj.git", "gitlab", null, null, null },
+        { "https://example.com/gitlab/group/proj.git", "../gitlab", null, null, null },
+        // ssh and scp remotes never carry the root, so nothing is stripped, even a first segment that matches it.
+        { "git@example.com:group/sub/sub2/proj.git", "gitlab", "example.com", "group/sub/sub2", "proj" },
+        { "ssh://git@example.com:2222/group/sub/proj.git", "gitlab", "example.com", "group/sub", "proj" },
+        { "git@example.com:gitlab/group/proj.git", "gitlab", "example.com", "gitlab/group", "proj" },
+    };
+
+    // GitLab keeps subgroups and strips the relative root from https remotes only.
+    [Theory]
+    [MemberData(nameof(GitLabUrls))]
+    public void GitLabRepository(string url, string? basePath, string? host, string? owner, string? name)
+    {
+        var expected = host is null ? null : new HostedRepository(host, owner!, name!);
+        Assert.Equal(expected, GitLabClient.RepositoryFromRemoteUrl(url, basePath));
+    }
+
     // kind, url, base path, then the repository's host, owner and name (null: none).
     public static TheoryData<HostingKind, string, string?, string?, string?, string?> KindUrls => new()
     {
+        { HostingKind.GitLab, "https://gitlab.com/group/sub/proj.git", null, "gitlab.com", "group/sub", "proj" },
+        { HostingKind.GitLab, "https://example.com/gitlab/group/sub/proj.git", "gitlab", "example.com", "group/sub", "proj" },
+        { HostingKind.GitLab, "git@example.com:group/sub/proj.git", "gitlab", "example.com", "group/sub", "proj" },
+        { HostingKind.GitLab, "https://example.com/group/proj.git", "gitlab", null, null, null },
         { HostingKind.GitHub, "https://github.com/octo/hello.git", null, "github.com", "octo", "hello" },
         { HostingKind.GitHub, "git@ghe.example.com:Team/app.git", "ignored", "ghe.example.com", "Team", "app" },
         { HostingKind.GitHub, "https://gitlab.com/group/sub/proj.git", null, null, null, null },
     };
 
-    // An account's kind resolves its remotes: GitHub's two segments as before, the base path unused.
+    // An account's kind resolves its remotes: GitLab subgroups and base paths, GitHub's two segments as before (its
+    // base path unused).
     [Theory]
     [MemberData(nameof(KindUrls))]
     public void KindRepository(HostingKind kind, string url, string? basePath, string? host, string? owner, string? name)
     {
         var expected = host is null ? null : new HostedRepository(host, owner!, name!);
         Assert.Equal(expected, kind.RepositoryFromRemoteUrl(url, basePath));
-        Assert.Equal(expected, GitHubClient.RepositoryFromRemoteUrl(url));
+        if (kind == HostingKind.GitHub)
+            Assert.Equal(expected, GitHubClient.RepositoryFromRemoteUrl(url));
     }
 
     // A repository's path splits into owner and name, and the owner/name init round-trips.

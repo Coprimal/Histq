@@ -4,11 +4,13 @@
 // Ported from GitHubStore.swift at 76522de (`client(for:profileID:token:)`, `remote(in:profile:)`'s account pick and
 // `accountHost(forRemoteURL:)`), which lives in the Mac app; the Windows App calls this. Differences from the Swift:
 // - The Mac app reads the token, then builds the client; here the caller's token provider is asked once
-//   (`rejected: null`) for GitHub, whose client keeps that token as on the Mac, and only once the account's host is
-//   a plain host (the client checks the rest of it).
-// - Only the GitHub client exists yet. The Bitbucket Cloud and Azure DevOps host checks are in place; GitLab,
-//   Bitbucket Cloud, Bitbucket Data Center and Azure DevOps give null until their clients land (phases 11, 13 and 15:
-//   each passes the token provider itself, so a renewed token is used at once).
+//   (`rejected: null`), and only once the account's host is a plain host (the client checks the rest of it): GitHub's
+//   client keeps that token as on the Mac; GitLab's is built first (its host and base path checks), then the provider
+//   is asked once only to tell an account without a token (the Mac's makeClient gives no client then), and the
+//   client asks the provider itself on every request, so a renewed token is used at once.
+// - The GitHub and GitLab clients exist. The Bitbucket Cloud and Azure DevOps host checks are in place; Bitbucket
+//   Cloud, Bitbucket Data Center and Azure DevOps give null until their clients land (phases 13 and 15: each passes the
+//   token provider itself).
 // - `AccountHost` reads only RemoteUrl's host until the Azure DevOps client brings its remote parse (phase 15), which
 //   goes first there.
 namespace Histq.Core;
@@ -22,10 +24,12 @@ public static class HostingProviders
     /// <summary>
     /// The client of <paramref name="account"/>'s kind for the profile <paramref name="profileId"/>, through
     /// <paramref name="client"/> (default <see cref="HostingHttp.Client"/>). GitHub keeps the token
-    /// <paramref name="tokenProvider"/> gives once; the other kinds will ask it on each request (an OAuth sign-in
-    /// renewed, a token saved again in Settings is used at once). Throws <see cref="HostingError"/> for a bad host or
-    /// token (a Bitbucket Cloud or Azure DevOps account on another host than <c>bitbucket.org</c> or
-    /// <c>dev.azure.com</c>, a GitHub host that is not plain), and whatever <paramref name="tokenProvider"/> throws.
+    /// <paramref name="tokenProvider"/> gives once; GitLab (and the other kinds, as they land) asks it on each request
+    /// (an OAuth sign-in renewed, a token saved again in Settings is used at once), after one ask here that tells an
+    /// account without a token. Throws <see cref="HostingError"/> for a bad host or token (a Bitbucket Cloud or Azure
+    /// DevOps account on another host than <c>bitbucket.org</c> or <c>dev.azure.com</c>, a GitHub host that is not
+    /// plain, a GitLab host or base path that is not plain), and whatever <paramref name="tokenProvider"/> throws (no
+    /// token stored, a sign-in to renew).
     /// Null for a kind whose client is not ported yet. Each client keeps the account's entries in the in-memory host
     /// cache under (profile, kind, host, base path, login), never the token.
     /// </summary>
@@ -50,8 +54,13 @@ public static class HostingProviders
                 // Phase 13: the Bitbucket Cloud client.
                 return null;
             case HostingKind.GitLab:
-                // Phase 11: the GitLab client (its host and base path checks are its constructor's).
-                return null;
+            {
+                // The host and base path are checked (the constructor) before the token is asked for; the client only
+                // ever sends it to its own API base and GraphQL URL.
+                var gitLab = new GitLabClient(tokenProvider, account.Host, account.BasePath, client, cacheKey);
+                _ = await tokenProvider(null, ct).ConfigureAwait(false);
+                return gitLab;
+            }
             case HostingKind.BitbucketDataCenter:
                 // Phase 13: the Bitbucket Data Center client (its host and base path checks are its constructor's).
                 return null;

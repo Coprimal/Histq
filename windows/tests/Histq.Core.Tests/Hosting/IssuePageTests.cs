@@ -61,16 +61,23 @@ public sealed class IssuePageTests(ITestOutputHelper output)
     }
 
     // A comment shows at once at the end of the page (on it before the write reaches the host), the box cleared; once
-    // written the lists are read again and the issue loads again (quietly: the detail stays on screen).
+    // written the lists are read again and the issue loads again (quietly: the detail stays on screen). The write is
+    // held until the at-once checks ran: the action runs off the caller's thread and the stub answers at once, so it
+    // could otherwise finish before them.
     [Fact]
     public async Task ACommentShowsAtOnceThenTheIssueLoadsAgain()
     {
         IssuePage? shown = null;
         int? countAtWrite = null;
+        using var checkedAtOnce = new ManualResetEventSlim();
         using var stub = new StubHandler(request =>
         {
             if (request.Method == "POST" && request.Path == Repository + "/issues/7/comments")
+            {
                 countAtWrite = shown?.State.Value?.CommentCount;
+                Assert.True(checkedAtOnce.Wait(StubHandler.Patience), "the at-once checks never ran");
+            }
+
             return Route(request, failsComment: false);
         });
         var host = new Host(new PrPageApi(GitHubClientTests.Client(stub), Repo, "origin"));
@@ -82,6 +89,7 @@ public sealed class IssuePageTests(ITestOutputHelper output)
         var write = page.Perform(new IssueAction.Comment("Thanks"), 7, host);
         Assert.Equal("", page.Draft);
         Assert.IsType<IssueAction.Comment>(page.Running);
+        checkedAtOnce.Set();
         await write.WaitAsync(StubHandler.Patience, Ct);
 
         Assert.Equal(2, countAtWrite);

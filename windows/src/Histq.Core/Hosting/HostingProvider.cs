@@ -210,11 +210,13 @@ public static class HostingKinds
         public string NumberPrefix => kind is HostingKind.GitLab or HostingKind.AzureDevOps ? "!" : "#";
 
         /// <summary>The repository a remote URL names on this kind's host: GitHub's <c>owner/repo</c>
-        /// (<paramref name="basePath"/> unused); null when the URL names none. Only the GitHub client exists yet: every
-        /// other kind gives null until its client comes (phases 11, 13, 15).</summary>
+        /// (<paramref name="basePath"/> unused), GitLab's whole path after the instance's <paramref name="basePath"/>,
+        /// subgroups included; null when the URL names none. Bitbucket and Azure DevOps give null until their clients
+        /// come (phases 13, 15).</summary>
         public HostedRepository? RepositoryFromRemoteUrl(string url, string? basePath) => kind switch
         {
             HostingKind.GitHub => GitHubClient.RepositoryFromRemoteUrl(url),
+            HostingKind.GitLab => GitLabClient.RepositoryFromRemoteUrl(url, basePath),
             _ => null,
         };
     }

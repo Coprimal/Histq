@@ -77,6 +77,58 @@ public sealed class HostingProvidersTests
         Assert.Empty(stub.Unmatched);
     }
 
+    // A GitLab account (Self-Managed, under a base path) gets the GitLab client of its host and base path: the token
+    // provider is asked once with no rejected token to tell an account without a token, then on each request; the token
+    // goes only to that host's API under the base path, and a project on any other host is refused unsent.
+    [Fact]
+    public async Task AGitLabClientSendsTheTokenOnlyToItsAccountsHostAndBasePath()
+    {
+        using var stub = new StubHandler(request => request.Path == "/gitlab/api/v4/user"
+            ? StubReply.Json("""{"id": 1, "username": "octo"}""")
+            : null);
+        var tokens = new Tokens();
+        var account = new HostingAccount(HostingKind.GitLab, "Git.Example.com", "octo", "/gitlab/");
+
+        var provider = await HostingProviders.ForAsync(account, Guid.NewGuid(), tokens.Provider, stub.Client, Ct);
+
+        var client = Assert.IsType<GitLabClient>(provider);
+        Assert.Equal("git.example.com", client.Host);
+        Assert.Equal(["gitlab"], client.BasePath);
+        Assert.Equal(new string?[] { null }, tokens.Asked);
+        Assert.Equal("octo", (await client.CurrentUserAsync(Ct)).Login);
+        Assert.Equal(
+            HostingError.WrongHost("evil.example"),
+            await Assert.ThrowsAsync<HostingError>(() => client.LabelsAsync(new HostedRepository("evil.example", "octo", "hello"), Ct)));
+        Assert.Equal(new string?[] { null, null }, tokens.Asked);
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal("/gitlab/api/v4/user", request.Path);
+        GitHubClientTests.AssertTokenOnlyInHeader(request, "git.example.com");
+        Assert.Empty(stub.Unmatched);
+        Assert.Equal(
+            new HostedRepository("git.example.com", ["group", "sub", "proj"]),
+            HostingProviders.RepositoryFor(
+                "https://git.example.com/gitlab/group/sub/proj.git",
+                new Profile("Work", "#3366FF", new ProfileIdentity("Octo", "octo@histq.invalid")).WithAccount(account))?.Repository);
+    }
+
+    // A GitLab host or base path that is not plain is refused before the token provider is asked.
+    [Theory]
+    [InlineData("ho st", null)]
+    [InlineData("git.example.com", "a/../b")]
+    [InlineData("git.example.com", "a b")]
+    public async Task ABentGitLabHostOrBasePathIsRefusedBeforeTheToken(string host, string? basePath)
+    {
+        using var stub = new StubHandler(Routes);
+        var tokens = new Tokens();
+
+        var error = await Assert.ThrowsAsync<HostingError>(() => HostingProviders.ForAsync(
+            new HostingAccount(HostingKind.GitLab, host, "octo", basePath), Guid.NewGuid(), tokens.Provider, stub.Client, Ct));
+
+        Assert.Equal(HostingError.InvalidHost(host), error);
+        Assert.Empty(stub.Requests);
+        Assert.Empty(tokens.Asked);
+    }
+
     // The client keeps the account's lists under HostingCacheKey(profile, account): a second client of the same
     // profile and account reads them from there, a key made the same way drops them, and another profile or login
     // never shares them.
