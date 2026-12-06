@@ -13,9 +13,13 @@
 // - Menus are MenuFlyouts at the glyph; Delete asks with the app's ConfirmDialog. Return starts a new line in a box,
 //   Ctrl+Enter sends (the Mac's ⌘↩); Esc in an editor is its Cancel.
 // - Avatars are the login's initials (real avatars come in phase 18).
+// - The general threads, editors, quotes and reactions act through an IPrGeneralThreadModel (the Mac's
+//   PRGeneralThreadModel): the tab's PullDetail by default, the IssuePage on an issue's page (task 10.1), which has no
+//   review threads and gives the description's reaction row its own toggle.
 // - Not mapped: the DEBUG slot probe and launch-delete hooks (`probedReactions`, `launchDelete`, phase 8.4 ports what
 //   the probes need), and the UITiming lines.
 // UI thread; every host string shown natively is sanitized.
+using System.Collections.Immutable;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using Histq.App.Repo;
@@ -50,8 +54,8 @@ internal sealed record PrItemReactions(IReadOnlyList<string> Kinds, IReadOnlyLis
 /// One Conversation page of <see cref="HtmlSlotLayer"/> with its native views (PRTimelinePage): <see cref="Show"/> loads
 /// the page (kept parked by key for a fast revisit) and <see cref="Refresh"/> applies the page model's state (folds,
 /// open editors, shown hidden comments, busy actions) to the shown page and its views. Actions go through the tab's
-/// <see cref="RepoTabSession.PullDetail"/>; a view-only change (a fold, Show) calls back <c>changed</c>, as the page
-/// model raises nothing for it. UI thread.
+/// <see cref="RepoTabSession.PullDetail"/>, or the general thread model given (an issue's page); a view-only change (a
+/// fold, Show) calls back <c>changed</c>, as the page model raises nothing for it. UI thread.
 /// </summary>
 internal sealed class PrTimelineSlots
 {
@@ -77,6 +81,8 @@ internal sealed class PrTimelineSlots
     private readonly RepoTabSession _session;
     private readonly HtmlSlotLayer _layer;
     private readonly Action _changed;
+    private readonly IPrGeneralThreadModel? _general;
+    private readonly Action<string, bool>? _itemReaction;
     private readonly ConditionalWeakTable<HostedHtmlView, PageSlots> _pages = new();
 
     private PrTimelineHtml? _timeline;
@@ -88,13 +94,30 @@ internal sealed class PrTimelineSlots
     private Action? _pending;
     private bool _waitsForLoad;
 
-    public PrTimelineSlots(RepoTabSession session, HtmlSlotLayer layer, Action changed)
+    /// <param name="general">The page model the general threads act through; null: the tab's
+    /// <see cref="RepoTabSession.PullDetail"/>.</param>
+    /// <param name="itemReaction">The description's reaction row's toggle (kind, add); null: the pull request's
+    /// <see cref="PullRequestAction.ItemReaction"/>.</param>
+    public PrTimelineSlots(
+        RepoTabSession session, HtmlSlotLayer layer, Action changed, IPrGeneralThreadModel? general = null,
+        Action<string, bool>? itemReaction = null)
     {
         _session = session;
         _layer = layer;
         _changed = changed;
+        _general = general;
+        _itemReaction = itemReaction;
         layer.Measured += (_, _) => Sync();
     }
+
+    /// <summary>The model the general threads, editors, quotes and reactions act through.</summary>
+    private IPrGeneralThreadModel General => _general ?? _session.PullDetail;
+
+    /// <summary>The review threads' folds (pull request state): none on a page with its own general thread model (an
+    /// issue's, which has no review threads), so it never reads the tab's pull request page; general threads fold by
+    /// <see cref="General"/>'s <see cref="IPrGeneralThreadModel.GeneralExpanded"/>.</summary>
+    private IReadOnlyDictionary<long, bool> ReviewExpanded =>
+        _general is null ? _session.PullDetail.ThreadExpanded : ImmutableDictionary<long, bool>.Empty;
 
     /// <summary>The page's stylesheet (the Mac's colors in the dark appearance), built once.</summary>
     internal static string Stylesheet => s_stylesheet ??= PrTimelineHtml.Stylesheet(PrPageColors.Dark);
@@ -104,14 +127,22 @@ internal sealed class PrTimelineSlots
     /// <summary>Shows <paramref name="timeline"/> of pull request <paramref name="number"/> as the page
     /// <paramref name="pageKey"/> (a parked page of that key is swapped in; its HTML loads again only when it
     /// changed), then its views.</summary>
-    public void Show(string pageKey, PrTimelineHtml timeline, PullRequestDetail detail, int number, PrItemReactions? items)
+    public void Show(string pageKey, PrTimelineHtml timeline, PullRequestDetail detail, int number, PrItemReactions? items) =>
+        ShowPage(pageKey, timeline, detail, number, items);
+
+    /// <summary>Shows <paramref name="timeline"/> of issue <paramref name="number"/> (a page with no review threads) as
+    /// the page <paramref name="pageKey"/>, then its views.</summary>
+    public void Show(string pageKey, PrTimelineHtml timeline, int number, PrItemReactions? items) =>
+        ShowPage(pageKey, timeline, null, number, items);
+
+    private void ShowPage(string pageKey, PrTimelineHtml timeline, PullRequestDetail? detail, int number, PrItemReactions? items)
     {
         if (_closed)
             return;
         if (!_layer.IsLoaded)
         {
             // WebView2 starts only in a loaded tree: the page loads once the layer is (its card was just shown).
-            _pending = () => Show(pageKey, timeline, detail, number, items);
+            _pending = () => ShowPage(pageKey, timeline, detail, number, items);
             if (!_waitsForLoad)
             {
                 _waitsForLoad = true;
@@ -127,7 +158,7 @@ internal sealed class PrTimelineSlots
         _number = number;
         _items = items;
         var threads = new Dictionary<long, HostedReviewThread>();
-        foreach (HostedReviewThread thread in detail.Threads.Value?.All ?? [])
+        foreach (HostedReviewThread thread in detail?.Threads.Value?.All ?? [])
             threads.TryAdd(thread.Id, thread);
         _threads = threads;
         Task load = _layer.ShowPageAsync(pageKey, timeline.Html, Stylesheet);
@@ -191,8 +222,9 @@ internal sealed class PrTimelineSlots
     {
         if (_timeline is not { } timeline)
             return;
-        PullRequestPage page = _session.PullDetail;
-        var expanded = page.ThreadExpanded;
+        IPrGeneralThreadModel page = General;
+        // An issue's page has no review threads (nor a pull request page model to ask).
+        IReadOnlyDictionary<long, bool> expanded = _threads.Count == 0 ? ImmutableDictionary<long, bool>.Empty : ReviewExpanded;
         var generalExpanded = page.GeneralExpanded;
         var collapsed = new Dictionary<string, bool>(StringComparer.Ordinal);
         foreach (HostedReviewThread thread in _threads.Values)
@@ -245,7 +277,7 @@ internal sealed class PrTimelineSlots
     /// PRTimelinePage's overlay does per slot id.</summary>
     private void Sync()
     {
-        if (_closed || _layer.View is not { } view || _timeline is null || _detail is null)
+        if (_closed || _layer.View is not { } view || _timeline is null)
             return;
         PageSlots slots = Slots(view);
         IReadOnlyDictionary<string, Windows.Foundation.Rect> rects = view.SlotRects;
@@ -255,7 +287,8 @@ internal sealed class PrTimelineSlots
             _layer.RemoveSlot(id);
         }
 
-        var context = new SlotContext(_session.PullDetail, _session.PullDetail.IsBusy(_number));
+        IPrGeneralThreadModel general = General;
+        var context = new SlotContext(general, general.IsBusy(_number));
         foreach ((string id, Windows.Foundation.Rect rect) in rects)
         {
             SlotSpec? spec = Spec(id, rect, context);
@@ -300,7 +333,7 @@ internal sealed class PrTimelineSlots
     private SlotSpec? Spec(string id, Windows.Foundation.Rect rect, SlotContext context)
     {
         PrTimelineHtml timeline = _timeline!;
-        PullRequestPage page = context.Page;
+        IPrGeneralThreadModel page = context.General;
         bool busy = context.Busy;
         if (id.StartsWith("avatar-", StringComparison.Ordinal))
         {
@@ -311,7 +344,7 @@ internal sealed class PrTimelineSlots
 
         if (Number(id, "chevron-") is { } chevronId && _threads.TryGetValue(chevronId, out HostedReviewThread? folded))
         {
-            bool collapsed = PrTimeline.IsCollapsed(folded, page.ThreadExpanded, timeline.CollapsesReplies);
+            bool collapsed = PrTimeline.IsCollapsed(folded, ReviewExpanded, timeline.CollapsesReplies);
             bool fills = rect.Width > ChevronWidth;
             return new(("chevron", chevronId, collapsed, fills), () => Chevron(collapsed, folded.Path, fills, () =>
             {
@@ -323,7 +356,7 @@ internal sealed class PrTimelineSlots
         if (Number(id, "reply-") is { } replyId && _threads.TryGetValue(replyId, out HostedReviewThread? replied))
         {
             if (!timeline.ThreadsStayOpen
-                && PrTimeline.IsCollapsed(replied, page.ThreadExpanded, timeline.CollapsesReplies))
+                && PrTimeline.IsCollapsed(replied, ReviewExpanded, timeline.CollapsesReplies))
                 return null;
             return new(("reply", replyId), Row: () => new ReplyRow(this, replyId));
         }
@@ -335,7 +368,7 @@ internal sealed class PrTimelineSlots
             string subject = $"{DisplayText.Sanitize(general.Root.User?.Login ?? "ghost")}'s comment";
             return new(("gchevron", gchevronId, collapsed, fills), () => Chevron(collapsed, subject, fills, () =>
             {
-                _session.PullDetail.GeneralExpanded = _session.PullDetail.GeneralExpanded.SetItem(general.Root.Id, collapsed);
+                General.GeneralExpanded = General.GeneralExpanded.SetItem(general.Root.Id, collapsed);
                 _changed();
             }));
         }
@@ -366,10 +399,11 @@ internal sealed class PrTimelineSlots
         }
 
         if (Key(id, "csugg-") is { } suggKey && timeline.Comments.TryGetValue(suggKey, out PrCommentTarget? suggested)
-            && suggested.SuggestionButtons)
+            && suggested.SuggestionButtons && _general is null)
         {
-            bool batched = suggested.Suggestion is PrCommentSuggestion.Apply apply && page.SuggestionBatch.ContainsKey(apply.Id);
-            int count = page.SuggestionBatch.Count;
+            PullRequestPage pull = _session.PullDetail;
+            bool batched = suggested.Suggestion is PrCommentSuggestion.Apply apply && pull.SuggestionBatch.ContainsKey(apply.Id);
+            int count = pull.SuggestionBatch.Count;
             return new(("csugg", suggested, busy, batched, count), () => SuggestionButtons(suggested, busy, batched, count));
         }
 
@@ -427,7 +461,7 @@ internal sealed class PrTimelineSlots
         _ = _session.PullDetail.Perform(action, _number, _session.PageHost);
 
     private void Perform(PrGeneralAction action) =>
-        _ = _session.PullDetail.Perform(action, _number, _session.PageHost);
+        _ = General.Perform(action, _number, _session.PageHost);
 
     /// <summary>Delete's confirmation (PRCommentMenu.deleteConfirmation), then the delete (shown gone at once, then
     /// written).</summary>
@@ -493,7 +527,7 @@ internal sealed class PrTimelineSlots
             $"Actions on {DisplayText.Sanitize(target.Subject)}", busy, size: 11);
         button.Click += (_, _) =>
         {
-            if (!_closed && !_session.PullDetail.IsBusy(_number))
+            if (!_closed && !General.IsBusy(_number))
                 MenuFor(target, editsInHeader).ShowAt(button);
         };
         return button;
@@ -503,9 +537,9 @@ internal sealed class PrTimelineSlots
     {
         var menu = new MenuFlyout();
         if (target.CanEdit && !editsInHeader)
-            menu.Items.Add(Item("Edit", () => _session.PullDetail.BeginEdit(target)));
+            menu.Items.Add(Item("Edit", () => General.BeginEdit(target)));
         if (target.Quote is not null)
-            menu.Items.Add(Item("Quote reply", () => _session.PullDetail.Quote(target)));
+            menu.Items.Add(Item("Quote reply", () => General.Quote(target)));
         if (target.CopyMarkdown)
             menu.Items.Add(Item("Copy Markdown", () => PrUi.Copy(target.Body)));
         switch (target.Suggestion)
@@ -514,7 +548,7 @@ internal sealed class PrTimelineSlots
                 break;
             case PrCommentSuggestion.Apply:
                 menu.Items.Add(Item("Apply suggestion",
-                    () => _ = _session.PullDetail.ApplySuggestion(target, _number, _session.PageHost)));
+                    () => _ = General.ApplySuggestion(target, _number, _session.PageHost)));
                 break;
             case PrCommentSuggestion.Open open:
                 menu.Items.Add(Item($"Apply on {HostingStore.KindName(_session.Hosting.Kind)}",
@@ -533,7 +567,7 @@ internal sealed class PrTimelineSlots
                     sub.Items.Add(Item(title, () =>
                     {
                         // It collapses at once, its Show toggle closed.
-                        _session.PullDetail.RevealedComments = _session.PullDetail.RevealedComments.Remove(target.Key);
+                        General.RevealedComments = General.RevealedComments.Remove(target.Key);
                         Perform(new PrGeneralAction.Hide(target, reason));
                     }));
                 }
@@ -595,8 +629,8 @@ internal sealed class PrTimelineSlots
             Button quote = GlyphButton(QuoteGlyph, "Quote reply", $"Quote {author}'s comment in a reply", busy);
             quote.Click += (_, _) =>
             {
-                if (!_session.PullDetail.IsBusy(_number))
-                    _session.PullDetail.Quote(target);
+                if (!General.IsBusy(_number))
+                    General.Quote(target);
             };
             pair.Children.Add(quote);
         }
@@ -606,7 +640,7 @@ internal sealed class PrTimelineSlots
             Button delete = GlyphButton(DeleteGlyph, "Delete the comment", $"Delete {author}'s comment", busy);
             delete.Click += (_, _) =>
             {
-                if (!_session.PullDetail.IsBusy(_number))
+                if (!General.IsBusy(_number))
                     ConfirmDelete(target, delete.XamlRoot);
             };
             pair.Children.Add(delete);
@@ -622,8 +656,8 @@ internal sealed class PrTimelineSlots
             $"Edit {DisplayText.Sanitize(target.Subject)}", busy);
         button.Click += (_, _) =>
         {
-            if (!_session.PullDetail.IsBusy(_number))
-                _session.PullDetail.BeginEdit(target);
+            if (!General.IsBusy(_number))
+                General.BeginEdit(target);
         };
         return button;
     }
@@ -676,7 +710,7 @@ internal sealed class PrTimelineSlots
         button.CornerRadius = new CornerRadius(9);
         button.Click += (_, _) =>
         {
-            PullRequestPage page = _session.PullDetail;
+            IPrGeneralThreadModel page = General;
             page.RevealedComments = page.RevealedComments.Contains(key)
                 ? page.RevealedComments.Remove(key)
                 : page.RevealedComments.Add(key);
@@ -699,7 +733,11 @@ internal sealed class PrTimelineSlots
         };
         void Toggle(string kind, bool add)
         {
-            if (!_session.PullDetail.IsBusy(_number))
+            if (General.IsBusy(_number))
+                return;
+            if (_itemReaction is { } toggle)
+                toggle(kind, add);
+            else
                 Perform(new PullRequestAction.ItemReaction(kind, add));
         }
 
@@ -726,7 +764,7 @@ internal sealed class PrTimelineSlots
         {
             row.Children.Add(Chip(reaction, busy, () =>
             {
-                if (!_session.PullDetail.IsBusy(_number))
+                if (!General.IsBusy(_number))
                     Perform(new PrGeneralAction.React(target, reaction.Kind, !reaction.ViewerReacted));
             }));
         }
@@ -740,7 +778,7 @@ internal sealed class PrTimelineSlots
     {
         void Toggle(string kind, bool add)
         {
-            if (!_session.PullDetail.IsBusy(_number))
+            if (!General.IsBusy(_number))
                 Perform(new PrGeneralAction.React(target, kind, add));
         }
 
@@ -938,7 +976,7 @@ internal sealed class PrTimelineSlots
 
     // State shared by the views of one Sync.
 
-    private readonly record struct SlotContext(PullRequestPage Page, bool Busy);
+    private readonly record struct SlotContext(IPrGeneralThreadModel General, bool Busy);
 
     /// <summary>A slot's wanted view: its signature, and either how to build a plain view or a stateful row.</summary>
     private readonly record struct SlotSpec(object Signature, Func<FrameworkElement>? Build = null, Func<Row>? Row = null);
@@ -1042,7 +1080,7 @@ internal sealed class PrTimelineSlots
                 Box.SelectionStart = Box.Text.Length;
             }
 
-            PullRequestPage page = Owner._session.PullDetail;
+            IPrGeneralThreadModel page = Owner.General;
             if (string.Equals(page.QuoteFocus, FocusKey, StringComparison.Ordinal))
             {
                 page.QuoteFocus = null;
@@ -1199,7 +1237,7 @@ internal sealed class PrTimelineSlots
             _resolve = PrUi.TextButton("", spinner: _resolveSpinner);
             _resolve.Click += (_, _) =>
             {
-                if (Thread is { } thread && !Owner._session.PullDetail.IsBusy(Owner._number))
+                if (Thread is { } thread && !Owner.General.IsBusy(Owner._number))
                     Owner.Perform(new PrGeneralAction.Resolve(thread.Root, !thread.IsResolved));
             };
             Buttons.Children.Add(_reply);
@@ -1210,10 +1248,10 @@ internal sealed class PrTimelineSlots
 
         protected override string Draft
         {
-            get => Owner._session.PullDetail.GeneralReplyDrafts.GetValueOrDefault(_root, "");
+            get => Owner.General.GeneralReplyDrafts.GetValueOrDefault(_root, "");
             set
             {
-                PullRequestPage page = Owner._session.PullDetail;
+                IPrGeneralThreadModel page = Owner.General;
                 page.GeneralReplyDrafts = value.Length == 0
                     ? page.GeneralReplyDrafts.Remove(_root)
                     : page.GeneralReplyDrafts.SetItem(_root, value);
@@ -1232,7 +1270,7 @@ internal sealed class PrTimelineSlots
             _reply.Visibility = replies ? Visibility.Visible : Visibility.Collapsed;
             if (replies)
                 SyncDraft();
-            PrGeneralAction? running = Owner._session.PullDetail.RunningGeneral(Owner._number);
+            PrGeneralAction? running = Owner.General.RunningGeneral(Owner._number);
             bool replying = running is PrGeneralAction.Reply reply && reply.Root.Id == _root;
             bool resolving = running is PrGeneralAction.Resolve resolve && resolve.Root.Id == _root;
             Box.IsEnabled = !replying;
@@ -1246,14 +1284,14 @@ internal sealed class PrTimelineSlots
 
         protected override void UpdateButtons()
         {
-            bool busy = Owner._session.PullDetail.IsBusy(Owner._number);
+            bool busy = Owner.General.IsBusy(Owner._number);
             _reply.IsEnabled = Text.Length > 0 && !busy;
             _resolve.IsEnabled = !busy;
         }
 
         protected override void Submit()
         {
-            if (Thread is not { } thread || Text.Length == 0 || Owner._session.PullDetail.IsBusy(Owner._number)
+            if (Thread is not { } thread || Text.Length == 0 || Owner.General.IsBusy(Owner._number)
                 || !Owner._session.Hosting.Offers(HostingCapabilities.GeneralReplies))
                 return;
             Owner.Perform(new PrGeneralAction.Reply(thread.Root, Text));
@@ -1282,11 +1320,11 @@ internal sealed class PrTimelineSlots
             bool description = target?.IsDescription == true;
             string label = $"Edit {DisplayText.Sanitize(target?.Subject ?? "the comment")}";
             _box = Box(description ? "Add a description" : "Write a comment", label, 12);
-            _original = owner._session.PullDetail.CommentEditDrafts.GetValueOrDefault(key, "");
+            _original = owner.General.CommentEditDrafts.GetValueOrDefault(key, "");
             _box.Text = _original;
             _box.TextChanged += (_, _) =>
             {
-                PullRequestPage page = _owner._session.PullDetail;
+                IPrGeneralThreadModel page = _owner.General;
                 page.CommentEditDrafts = page.CommentEditDrafts.SetItem(_key, Body);
                 UpdateButtons();
             };
@@ -1300,14 +1338,14 @@ internal sealed class PrTimelineSlots
                 else if (e.Key == VirtualKey.Escape)
                 {
                     e.Handled = true;
-                    _owner._session.PullDetail.EndEdit(_key);
+                    _owner.General.EndEdit(_key);
                 }
             };
             // The keyboard in the box as it opens, so Esc and Ctrl+Enter are its own.
             _box.Loaded += (_, _) => _box.DispatcherQueue.TryEnqueue(() => _box.Focus(FocusState.Programmatic));
             Button cancel = PrUi.TextButton("Cancel");
             ToolTipService.SetToolTip(cancel, "Cancel (Esc)");
-            cancel.Click += (_, _) => _owner._session.PullDetail.EndEdit(_key);
+            cancel.Click += (_, _) => _owner.General.EndEdit(_key);
             _save = PrUi.TextButton("Save", prominent: true);
             ToolTipService.SetToolTip(_save, "Save (Ctrl+Enter)");
             _save.Click += (_, _) => Save();
@@ -1335,13 +1373,13 @@ internal sealed class PrTimelineSlots
         }
 
         private void UpdateButtons() =>
-            _save.IsEnabled = Body.Trim().Length > 0 && !_owner._session.PullDetail.IsBusy(_owner._number);
+            _save.IsEnabled = Body.Trim().Length > 0 && !_owner.General.IsBusy(_owner._number);
 
         private void Save()
         {
             string body = Body;
             if (_owner._timeline?.Comments.GetValueOrDefault(_key) is not { } target || body.Trim().Length == 0
-                || _owner._session.PullDetail.IsBusy(_owner._number))
+                || _owner.General.IsBusy(_owner._number))
                 return;
             _owner.Perform(new PrGeneralAction.Edit(target, body));
         }

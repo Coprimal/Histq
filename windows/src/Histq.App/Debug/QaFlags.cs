@@ -14896,6 +14896,15 @@ namespace Histq.App
     /// <c>git ls-remote</c> against it (<c>qa-data.sh pr-stub-repo</c> makes a repo with a local bare origin). A step
     /// that cannot run records why (<c>pageSteps.notRun</c>) and the run goes on. The stub keeps neither the merge nor
     /// the close (Mac parity): #1 reads open again after each reload. Never a comment's or review's text in pr.json.
+    /// Before the merge, the phase-10 steps of task 10.6 (stub mode only, under the same stub-flag guard; <c>phase10</c>,
+    /// a failed step in <c>pageSteps.notRun</c>): <c>issue</c> (issue #2's PRs tab row clicked: the issue view's
+    /// placeholder at frame 1, its content ms and the open's requests, then a comment, <c>requests.actions.issueComment</c>);
+    /// <c>createPr</c> (<c>origin/feature</c>'s menu lists "Create Pull Request from origin/feature…" enabled, its click's call
+    /// opens the form, whose description the pr-stub-repo template's marker line filled, Create pressed as its button
+    /// does, <c>requests.actions.createPr</c>, and the stub's #3 open in panel 2); <c>chip</c> (panel 2 back to the
+    /// graph, another row selected, a press on #1's drawn chip through the canvas's press path: #1 opens in the press's
+    /// call, the selection unchanged); <c>refresh</c> (Fetch All in its own flow: the refresh it starts reads the open
+    /// pull requests). Only booleans, counts, routes and timings: never the description's text.
     /// </para>
     /// <para>
     /// <c>real:2</c>: the only QA path that writes to a real host. Refused (as above) when any hosting stub flag is on
@@ -14949,12 +14958,25 @@ namespace Histq.App
         private const string StubReviewBody = "QA review";
         private const string StubLabel = "bug";
 
+        /// <summary>The stub's open issue (GitHubStub's #2) and the comment the issue step posts on it.</summary>
+        private const int StubIssue = 2;
+        private const string StubIssueComment = "QA issue comment";
+
+        /// <summary>The stub's pull request head branch (GitHubStub's #1; a create there always makes #3).</summary>
+        private const string StubHead = "feature";
+
+        /// <summary>The line of the pr-stub-repo fixture's <c>.github/pull_request_template.md</c> (qa-data.sh).</summary>
+        private const string TemplateMarker = "Histq QA pull request template marker";
+
         /// <summary>The stub's other user (GitHubStub.Reviewer), whom the sidebar steps assign and ask to review.</summary>
         private static readonly HostedUser StubReviewer = new(1002, "reviewer");
 
         /// <summary>The page steps' writes (task 9.5), graded in stub mode: each ok and answered 2xx.</summary>
         private static readonly string[] PageWrites =
             ["inline", "review", "assignees", "reviewers", "labels", "close", "reopen", "merge"];
+
+        /// <summary>The phase-10 steps' writes (task 10.6), graded in stub mode: each ok and answered 2xx.</summary>
+        private static readonly string[] Phase10Writes = ["issueComment", "createPr"];
 
         /// <summary>The tabs the page steps select, in order, with their names in pr.json.</summary>
         private static readonly (PrTab Tab, string Name)[] PageTabs =
@@ -15250,7 +15272,13 @@ namespace Histq.App
                 "close", page, host, StubNumber, new PullRequestAction.SetOpen(false)));
             await PageStepAsync(steps, "reopen", () => ActionAsync(
                 "reopen", page, host, StubNumber, new PullRequestAction.SetOpen(true)));
-            await PageStepAsync(steps, "merge", () => MergeAsync(view, page, steps));
+            await Phase10StepsAsync(layout, session, steps);
+            await PageStepAsync(steps, "merge", async () =>
+            {
+                // The phase-10 steps leave another item open when one failed: #1 back through its row first.
+                await ShowStubPullAsync(layout, session, page);
+                await MergeAsync(view, page, steps);
+            });
         }
 
         /// <summary>Runs one page step after the requests of the one before quieted (a list load of the PRs tab that the
@@ -15414,6 +15442,427 @@ namespace Histq.App
                 merge.MergedBoxShown = box.QaMergedBoxShown;
                 merge.AfterSuccess = Volatile.Read(ref succeeded) == 1;
             }
+        }
+
+        // The stub run's phase-10 steps (task 10.6).
+
+        /// <summary>
+        /// The phase-10 steps, stub mode only (before the merge, so its prune never meets the fetch): the issue open and
+        /// a comment on it, Create Pull Request from the menu entry's path, the chip's click, and the refresh after Fetch
+        /// All (<c>phase10</c>; each failure in <c>pageSteps.notRun</c> under its name). UI thread.
+        /// </summary>
+        private async Task Phase10StepsAsync(RepoLayoutView layout, RepoTabSession session, PrPageSteps steps)
+        {
+            if (IsReal || !GitHubStub.IsEnabled)
+                return;
+            var phase10 = new PrPhase10();
+            lock (_resultGate)
+                _result.Phase10 = phase10;
+            await PageStepAsync(steps, "issue", () => IssueStepAsync(layout, session, phase10));
+            await PageStepAsync(steps, "createPr", () => CreatePrStepAsync(layout, session, phase10));
+            await PageStepAsync(steps, "chip", () => ChipStepAsync(layout, session, phase10));
+            await PageStepAsync(steps, "refresh", () => RefreshStepAsync(session, phase10));
+        }
+
+        /// <summary>Issue #2 opened by its PRs tab row's click path (the Assigned card lists it): the issue view's
+        /// placeholder in the click's own call (frame 1), the frames and ms to its content, the open's requests (click
+        /// until its load ended); then a comment through the page model (<c>requests.actions.issueComment</c>; the stub
+        /// answers it without keeping it). UI thread.</summary>
+        private async Task IssueStepAsync(RepoLayoutView layout, RepoTabSession session, PrPhase10 phase10)
+        {
+            var step = new PrIssueStep { Number = StubIssue };
+            lock (_resultGate)
+                phase10.Issue = step;
+            HostingStore store = session.Hosting;
+            var item = new HostedItem.Issue(StubIssue);
+            layout.QaSidebar.ShowTab(SidebarTab.Prs);
+            await WaitAsync(() => store.Row(item) is not null, LoadLimit, $"issue #{StubIssue} did not show in the PRs tab's lists");
+            lock (_resultGate)
+                step.RowListed = true;
+            await QuietAsync(all: true);
+
+            IssuePage page = session.IssueDetail;
+            Histq.App.Hosting.IssueDetailView? View() => layout.QaIssueView as Histq.App.Hosting.IssueDetailView;
+            Task? before = session.QaLastIssueLoad;
+            OpenWatch watch = await WatchOpenAsync(
+                "issue-open",
+                () =>
+                {
+                    layout.QaSidebar.ClickHosted(item);
+                    return true;
+                },
+                () => Equals(session.OpenHosted, item) && View() is { ShowsPlaceholder: true },
+                () => Equals(session.OpenHosted, item) && View() is { ShowsPlaceholder: false }
+                    && page.State is { State: LoadableState.Loaded, Value: { } detail } && detail.Issue.Number == StubIssue,
+                () => page.State.State == LoadableState.Failed);
+            Task? load = ReferenceEquals(session.QaLastIssueLoad, before) ? null : session.QaLastIssueLoad;
+            lock (_resultGate)
+            {
+                step.PlaceholderAtClick = watch.PlaceholderAtClick;
+                step.ContentAtClick = watch.ContentAtClick;
+                step.PlaceholderFrames = watch.PlaceholderFrames;
+                step.ContentFrames = watch.ContentFrames;
+                step.ContentMs = watch.ContentMs;
+            }
+
+            if (page.State is { State: LoadableState.Failed })
+                throw new InvalidOperationException($"issue #{StubIssue} did not load");
+            if (watch.ContentFrames is null)
+                throw new TimeoutException($"issue #{StubIssue} did not show within {PageLimit.TotalSeconds} s");
+            if (load is null)
+                throw new InvalidOperationException($"the click on issue #{StubIssue} started no load");
+            await load.WaitAsync(PageLimit);
+            List<Record> open = Records("issue-open");
+            lock (_resultGate)
+            {
+                step.SettledMs = Math.Round(watch.Clock.Elapsed.TotalMilliseconds, 1);
+                step.Requests = open.Count;
+                step.Routes = [.. open.Select(record => record.Text)];
+            }
+
+            Step("issue-open");
+            await QuietAsync(all: true);
+            await PhaseAsync(
+                "issueComment", () => page.IsBusy(StubIssue), () => page.ActionError,
+                $"another action of issue #{StubIssue} still runs",
+                wrote => page.Perform(new IssueAction.Comment(StubIssueComment), StubIssue, session.PageHost).ContinueWith(
+                    _ =>
+                    {
+                        if (page.ActionError is null)
+                            wrote();
+                    },
+                    CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default),
+                cleanup: false, started: null);
+        }
+
+        /// <summary>
+        /// Create Pull Request on the stub: the remote branch <c>origin/feature</c>'s menu (RefMenus.Ref) lists "Create
+        /// Pull Request from origin/feature…" (RefMenus.PullRequestEntry's title) enabled, then its click's own call
+        /// opens the form; its description filled from
+        /// the template on <c>origin/main</c> (the marker line of <c>qa-data.sh pr-stub-repo</c>; only booleans in
+        /// pr.json); Create pressed as its button presses it (<c>requests.actions.createPr</c>: the stub always makes
+        /// #3); the new pull request open in panel 2 (content shown, its load ended). The form is closed on any exit.
+        /// UI thread.
+        /// </summary>
+        private async Task CreatePrStepAsync(RepoLayoutView layout, RepoTabSession session, PrPhase10 phase10)
+        {
+            var step = new PrCreateStep();
+            lock (_resultGate)
+                phase10.CreatePr = step;
+            if (session.Hosting.Api is not { Remote: var remote })
+                throw new InvalidOperationException("the tab is not connected to the stub");
+            string branch = $"{remote}/{StubHead}";
+            var head = new RefMenus.MenuRef(SidebarRowKind.Remote, branch);
+            var actions = new TabContextMenu.MenuActions(new Microsoft.UI.Xaml.Controls.MenuFlyout());
+            // The entry's title as RefMenus words it ("Create Pull Request from origin/feature…"), then that entry
+            // looked up in the branch's own menu.
+            string text = RefMenus.PullRequestEntry(head, null, layout, actions).Text;
+            Microsoft.UI.Xaml.Controls.MenuFlyoutItem? entry = RefMenus.Ref(SidebarRowKind.Remote, branch, layout, actions)
+                .OfType<Microsoft.UI.Xaml.Controls.MenuFlyoutItem>()
+                .FirstOrDefault(each => string.Equals(each.Text, text, StringComparison.Ordinal));
+            lock (_resultGate)
+            {
+                step.EntryListed = entry is not null;
+                step.EntryEnabled = entry?.IsEnabled;
+            }
+
+            if (entry is not { IsEnabled: true })
+                throw new InvalidOperationException($"{branch}'s menu has no enabled Create Pull Request entry from it");
+            if (Histq.App.Hosting.CreatePrDialog.QaShown is not null)
+                throw new InvalidOperationException("a Create form is up already");
+
+            Histq.App.Hosting.CreatePrDialog.QaForm? form = null;
+            try
+            {
+                Tagged("createPrOpen", () =>
+                {
+                    RefMenus.QaOpenCreatePullRequest(head, null, layout);
+                    return 0;
+                });
+                await WaitAsync(() => (form = Histq.App.Hosting.CreatePrDialog.QaShown) is { } shown && shown.Opened(),
+                    PageLimit, "the Create form did not open");
+                lock (_resultGate)
+                    step.DialogShown = true;
+                await WaitAsync(() => form!.TemplateRead(), PageLimit, "the form's template read did not end");
+                string description = form!.Description();
+                lock (_resultGate)
+                {
+                    step.TemplateRead = true;
+                    step.DescriptionPrefilled = description.Length > 0;
+                    step.TemplateMarker = description.Contains(TemplateMarker, StringComparison.Ordinal);
+                }
+
+                await WaitAsync(() => form.Dialog.IsPrimaryButtonEnabled, PageLimit, "Create stayed disabled");
+                // The form's lists in first: the form's close cancels a read still on its way (counted as bypassed).
+                await QuietAsync(all: true);
+                PullRequestPage page = session.PullDetail;
+                PrLoadRun? before = session.QaLastPullRun;
+                var clock = Stopwatch.StartNew();
+                Phase write = await PhaseAsync("createPr", () => false, () => null, "", wrote =>
+                    form.Dialog.QaPressPrimary()?.ContinueWith(
+                        _ =>
+                        {
+                            if (form.Created() is not null)
+                                wrote();
+                        },
+                        CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default),
+                    cleanup: false, started: null);
+                int? created = form.Created();
+                lock (_resultGate)
+                    step.Number = created;
+                if (write.Ok != true || created is not { } number)
+                    throw new InvalidOperationException("Create did not go through (the form stayed open with the stub's refusal)");
+
+                var item = new HostedItem.PullRequest(number);
+                Histq.App.Hosting.PrDetailView? View() => layout.QaPullView as Histq.App.Hosting.PrDetailView;
+                await WaitAsync(() => Equals(session.OpenHosted, item) && View() is { ShowsPlaceholder: false }
+                        && page.State is { State: LoadableState.Loaded, Value: { } detail } && detail.Pull.Number == number,
+                    PageLimit, $"#{number} did not open in panel 2");
+                double openMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                if (!ReferenceEquals(session.QaLastPullRun, before) && session.QaLastPullRun is { } run)
+                    await run.Completed.WaitAsync(PageLimit);
+                List<Record> opened = Records("createPrOpen");
+                lock (_resultGate)
+                {
+                    step.OpenedInPanel = true;
+                    step.OpenMs = openMs;
+                    step.OpenRequests = opened.Count;
+                    step.OpenRoutes = [.. opened.Select(record => record.Text)];
+                }
+
+                Step("createPr-opened");
+            }
+            finally
+            {
+                // Never left up: the merge's confirmation and any other dialog need the window's dialog gate.
+                if (form is not null && ReferenceEquals(Histq.App.Hosting.CreatePrDialog.QaShown, form))
+                    form.Dialog.Hide();
+            }
+        }
+
+        /// <summary>
+        /// The chip's click: panel 2 back to the graph (the open item closed), a frame that drew #1's chip on the
+        /// <c>origin/feature</c> badge waited for, another row selected first, then a left press on the chip through
+        /// the canvas's press path: #1 opens in the press's own call (its placeholder or content), the graph's selection
+        /// unchanged by the press, its content shown and its load ended. A badge drawn cut (no chip) fails the step.
+        /// UI thread.
+        /// </summary>
+        private async Task ChipStepAsync(RepoLayoutView layout, RepoTabSession session, PrPhase10 phase10)
+        {
+            var step = new PrChipStep { Number = StubNumber };
+            lock (_resultGate)
+                phase10.Chip = step;
+            session.CloseHosted();
+            GraphView graph = layout.QaGraph;
+            GraphCanvas canvas = graph.Canvas;
+            await WaitAsync(() => canvas.QaChipPoint(StubNumber) is not null || canvas.QaChipCut(StubNumber), PageLimit,
+                $"no frame drew #{StubNumber}'s chip");
+            if (canvas.QaChipPoint(StubNumber) is not { } chip)
+            {
+                lock (_resultGate)
+                    step.Cut = true;
+                throw new InvalidOperationException($"#{StubNumber}'s badge is drawn cut, without its chip: nothing to press");
+            }
+
+            lock (_resultGate)
+            {
+                step.Drawn = true;
+                step.Cut = false;
+                step.Row = chip.Row;
+            }
+
+            // Another row than the chip's selected, as a click selects it: the press must leave it so.
+            long other = chip.Row == 0 ? 1 : 0;
+            if (graph.ItemAt(other) is { } otherItem)
+                graph.Select(otherItem);
+            await Task.Delay(TimeSpan.FromMilliseconds(250));
+
+            PullRequestPage page = session.PullDetail;
+            var item = new HostedItem.PullRequest(StubNumber);
+            Histq.App.Hosting.PrDetailView? View() => layout.QaPullView as Histq.App.Hosting.PrDetailView;
+            long selectedBefore = canvas.SelectedRow;
+            int countBefore = canvas.SelectedRows.Count;
+            long selectedAfter = -2;
+            int countAfter = -1;
+            bool openedAtPress = false;
+            bool pressed = false;
+            PrLoadRun? before = session.QaLastPullRun;
+            OpenWatch watch = await WatchOpenAsync(
+                "chip",
+                () =>
+                {
+                    pressed = canvas.QaPressChip(StubNumber);
+                    selectedAfter = canvas.SelectedRow;
+                    countAfter = canvas.SelectedRows.Count;
+                    openedAtPress = Equals(session.OpenHosted, item);
+                    return pressed;
+                },
+                () => Equals(session.OpenHosted, item) && View() is { ShowsPlaceholder: true },
+                () => Equals(session.OpenHosted, item) && View() is { ShowsPlaceholder: false }
+                    && page.State is { State: LoadableState.Loaded, Value: { } detail } && detail.Pull.Number == StubNumber,
+                () => page.State.State == LoadableState.Failed);
+            lock (_resultGate)
+            {
+                step.Pressed = pressed;
+                step.OpenedAtPress = openedAtPress;
+                step.PlaceholderAtPress = watch.PlaceholderAtClick || watch.ContentAtClick;
+                step.ContentMs = watch.ContentMs;
+                step.SelectedBefore = selectedBefore;
+                step.SelectedAfter = selectedAfter;
+                step.SelectionUnchanged = selectedBefore == selectedAfter && countBefore == countAfter
+                    && selectedBefore >= 0 && selectedBefore != chip.Row;
+            }
+
+            if (!pressed)
+                throw new InvalidOperationException($"the press found no chip of #{StubNumber}");
+            if (watch.ContentFrames is null)
+                throw new TimeoutException($"#{StubNumber} did not show within {PageLimit.TotalSeconds} s after the chip's press");
+            if (!ReferenceEquals(session.QaLastPullRun, before) && session.QaLastPullRun is { } run)
+                await run.Completed.WaitAsync(PageLimit);
+            lock (_resultGate)
+                step.Requests = Count("chip");
+            Step("chip");
+        }
+
+        /// <summary>Fetch All (the tab's user operation, on the fixture's local origin) in its own flow: once it went
+        /// through, the store's refresh it starts reads the open pull requests (<c>GET /repos/:x/:x/pulls</c> in that
+        /// flow; the store's own watch is not counted). UI thread.</summary>
+        private async Task RefreshStepAsync(RepoTabSession session, PrPhase10 phase10)
+        {
+            var step = new PrRefreshStep();
+            lock (_resultGate)
+                phase10.Refresh = step;
+            var clock = Stopwatch.StartNew();
+            bool ok = await Tagged("fetch", () => session.FetchAllAsync()).WaitAsync(ActionLimit);
+            lock (_resultGate)
+                step.FetchOk = ok;
+            if (!ok)
+                throw new InvalidOperationException("Fetch All did not go through");
+            try
+            {
+                await WaitAsync(() => OpenPullReads("fetch") > 0, IdleLimit, "no open pull request read after the fetch");
+            }
+            finally
+            {
+                await QuietAsync(all: true);
+                List<Record> records = Records("fetch");
+                lock (_resultGate)
+                {
+                    step.PullsAfterFetch = OpenPullReads("fetch");
+                    step.Requests = records.Count;
+                    step.Routes = [.. records.Select(record => record.Text)];
+                    step.Ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                }
+            }
+
+            Step("refresh");
+        }
+
+        /// <summary>The open pull requests' list reads (<c>GET /repos/:x/:x/pulls</c>, answered) in the flow
+        /// <paramref name="phase"/>.</summary>
+        private int OpenPullReads(string phase) =>
+            Records(phase).Count(record => record.Method == "GET" && record.Route == "/repos/:x/:x/pulls"
+                && record.Status is >= 200 and < 300);
+
+        /// <summary>#1 shown in panel 2 again through its row's click (not the chip's, so the merge never depends on the
+        /// chip step) unless it is open and loaded already. UI thread.</summary>
+        private async Task ShowStubPullAsync(RepoLayoutView layout, RepoTabSession session, PullRequestPage page)
+        {
+            var item = new HostedItem.PullRequest(StubNumber);
+            if (Equals(session.OpenHosted, item) && page.State is { State: LoadableState.Loaded, Value: { } shown }
+                && shown.Pull.Number == StubNumber)
+            {
+                return;
+            }
+
+            if (Histq.App.Hosting.CreatePrDialog.QaShown is { } form)
+                form.Dialog.Hide();
+            layout.QaSidebar.ShowTab(SidebarTab.Prs);
+            await WaitAsync(() => session.Hosting.Row(item) is not null, LoadLimit, $"#{StubNumber} did not show in the PRs tab's lists");
+            PrLoadRun? before = session.QaLastPullRun;
+            Tagged("reshow", () =>
+            {
+                layout.QaSidebar.ClickHosted(item);
+                return 0;
+            });
+            await WaitAsync(() => page.State is { State: LoadableState.Loaded, Value: { } detail } && detail.Pull.Number == StubNumber,
+                PageLimit, $"#{StubNumber} did not load again");
+            if (!ReferenceEquals(session.QaLastPullRun, before) && session.QaLastPullRun is { } run)
+                await run.Completed.WaitAsync(PageLimit);
+        }
+
+        /// <summary>
+        /// Runs <paramref name="click"/> (true when it started an open) in the flow <paramref name="phase"/> and counts
+        /// the frames until <paramref name="placeholder"/> and then <paramref name="content"/> hold (or
+        /// <paramref name="failed"/>, or <see cref="PageLimit"/>), as <see cref="OpenAsync"/> does for the row's click;
+        /// <c>PlaceholderAtClick</c> and <c>ContentAtClick</c> are read when the click's call returns (frame 1). UI
+        /// thread.
+        /// </summary>
+        private static async Task<OpenWatch> WatchOpenAsync(
+            string phase, Func<bool> click, Func<bool> placeholder, Func<bool> content, Func<bool> failed)
+        {
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var watch = new OpenWatch();
+            TimeSpan? previous = null;
+
+            void OnRendering(object? sender, object e)
+            {
+                try
+                {
+                    if (e is not RenderingEventArgs args || args.RenderingTime == previous)
+                        return;
+                    previous = args.RenderingTime;
+                    watch.Frames++;
+                    bool shows = content();
+                    if (watch.PlaceholderFrames is null && (shows || placeholder()))
+                        watch.PlaceholderFrames = watch.Frames;
+                    if (watch.ContentFrames is null && shows)
+                    {
+                        watch.ContentFrames = watch.Frames;
+                        watch.ContentMs = Math.Round(watch.Clock.Elapsed.TotalMilliseconds, 1);
+                        done.TrySetResult();
+                    }
+                    else if (failed())
+                    {
+                        done.TrySetResult();
+                    }
+                }
+                catch (Exception error)
+                {
+                    done.TrySetException(error);
+                }
+            }
+
+            CompositionTarget.Rendering += OnRendering;
+            try
+            {
+                watch.Clock.Start();
+                bool started = Tagged(phase, click);
+                watch.PlaceholderAtClick = placeholder();
+                watch.ContentAtClick = content();
+                if (started)
+                    await Task.WhenAny(done.Task, Task.Delay(PageLimit));
+            }
+            finally
+            {
+                CompositionTarget.Rendering -= OnRendering;
+            }
+
+            if (done.Task.IsFaulted)
+                throw done.Task.Exception!.InnerException ?? done.Task.Exception;
+            return watch;
+        }
+
+        /// <summary>An open watched by <see cref="WatchOpenAsync"/>: its clock (from the click) and frame counts.</summary>
+        private sealed class OpenWatch
+        {
+            public Stopwatch Clock { get; } = new();
+            public int Frames { get; set; }
+            public bool PlaceholderAtClick { get; set; }
+            public bool ContentAtClick { get; set; }
+            public int? PlaceholderFrames { get; set; }
+            public int? ContentFrames { get; set; }
+            public double? ContentMs { get; set; }
         }
 
         /// <summary>What a remote URL is, never the URL itself: "none", "local" (a drive path, a rooted path or
@@ -15893,9 +16342,18 @@ namespace Histq.App
         /// the Perform it makes (a view's click path, as the merge box's) and returns its task, or null when it started
         /// none (recorded as not started, not ok).
         /// </summary>
-        private async Task<Phase> PhaseAsync(
+        private Task<Phase> PhaseAsync(
             string phase, PullRequestPage page, int number, Func<Action, Task?> start, bool cleanup = false,
-            Action? started = null)
+            Action? started = null) =>
+            PhaseAsync(phase, () => page.IsBusy(number), () => page.ActionError, $"another action of #{number} still runs",
+                start, cleanup, started);
+
+        /// <summary><see cref="PhaseAsync(string, PullRequestPage, int, Func{Action, Task?}, bool, Action?)"/> for any
+        /// page model: <paramref name="busy"/> (waited for first, <paramref name="busyWhat"/> when it does not end) and
+        /// <paramref name="actionError"/> (read after the run) are its own.</summary>
+        private async Task<Phase> PhaseAsync(
+            string phase, Func<bool> busy, Func<string?> actionError, string busyWhat, Func<Action, Task?> start,
+            bool cleanup, Action? started)
         {
             // A write of the main flow never starts once the clean-up has (a watchdog's or an unhandled exception's), and
             // one that starts is marked in flight under the same lock: the clean-up waits for it to end before it looks
@@ -15915,7 +16373,7 @@ namespace Histq.App
             Task? run;
             try
             {
-                await WaitAsync(() => !page.IsBusy(number), ActionLimit, $"{phase}: another action of #{number} still runs");
+                await WaitAsync(() => !busy(), ActionLimit, $"{phase}: {busyWhat}");
                 clock.Start();
                 run = Tagged(phase, () => start(() => Volatile.Write(ref wrote.Value, 1)));
             }
@@ -15950,7 +16408,7 @@ namespace Histq.App
                 timedOut = true;
             }
 
-            string? error = page.ActionError;
+            string? error = actionError();
             List<Record> records = Records(phase);
             int write = records.FindIndex(record => record.Method != "GET");
             var result = new Phase
@@ -16174,6 +16632,17 @@ namespace Histq.App
 
                     Need(steps?.Inline is { ComposerAtClick: true, OptimisticThread: true, OptimisticCard: true }, "inline shown");
                     Need(steps?.Merge is { Started: true, MergedBoxShown: true, MethodShown: "squash" }, "merge shown");
+
+                    // The phase-10 steps (task 10.6).
+                    PrPhase10? phase10 = _result.Phase10;
+                    Need(phase10?.Issue is { PlaceholderAtClick: true, ContentMs: not null }, "issue open");
+                    Need(phase10?.CreatePr is { EntryEnabled: true, TemplateMarker: true, OpenedInPanel: true }, "createPr shown");
+                    Need(phase10?.Chip is { OpenedAtPress: true, SelectionUnchanged: true, ContentMs: not null }, "chip opens");
+                    Need(phase10?.Refresh is { FetchOk: true, PullsAfterFetch: > 0 }, "refresh after fetch");
+                    foreach (string phase in Phase10Writes)
+                    {
+                        Need(requests.Actions.GetValueOrDefault(phase) is { Ok: true, WriteStatus: >= 200 and < 300 }, phase);
+                    }
                 }
 
                 return failed;
@@ -16340,6 +16809,7 @@ namespace Histq.App
             public string? CleanupError { get; set; }
             public PrWebView? WebView { get; set; }
             public PrPageSteps? PageSteps { get; set; }
+            public PrPhase10? Phase10 { get; set; }
             public List<string> BrowserRecorded { get; set; } = [];
             public int BrowserLaunched { get; set; }
             public List<PrStep> Steps { get; set; } = [];
@@ -16426,6 +16896,79 @@ namespace Histq.App
             public bool? Started { get; set; }
             public bool? MergedBoxShown { get; set; }
             public bool? AfterSuccess { get; set; }
+        }
+
+        /// <summary>The stub run's phase-10 steps (task 10.6); their writes are in <c>requests.actions</c>
+        /// (<c>issueComment</c>, <c>createPr</c>), a step that failed in <c>pageSteps.notRun</c>.</summary>
+        private sealed class PrPhase10
+        {
+            public PrIssueStep? Issue { get; set; }
+            public PrCreateStep? CreatePr { get; set; }
+            public PrChipStep? Chip { get; set; }
+            public PrRefreshStep? Refresh { get; set; }
+        }
+
+        private sealed class PrIssueStep
+        {
+            public int Number { get; set; }
+            public bool? RowListed { get; set; }
+            public bool? PlaceholderAtClick { get; set; }
+            public bool? ContentAtClick { get; set; }
+            public int? PlaceholderFrames { get; set; }
+            public int? ContentFrames { get; set; }
+            public double? ContentMs { get; set; }
+            public double? SettledMs { get; set; }
+
+            /// <summary>The open's requests: from the click until its load ended.</summary>
+            public int? Requests { get; set; }
+            public List<string> Routes { get; set; } = [];
+        }
+
+        private sealed class PrCreateStep
+        {
+            public bool? EntryListed { get; set; }
+            public bool? EntryEnabled { get; set; }
+            public bool? DialogShown { get; set; }
+            public bool? TemplateRead { get; set; }
+            public bool? DescriptionPrefilled { get; set; }
+            public bool? TemplateMarker { get; set; }
+            public int? Number { get; set; }
+            public bool? OpenedInPanel { get; set; }
+
+            /// <summary>From Create's press until the new pull request's content showed.</summary>
+            public double? OpenMs { get; set; }
+
+            /// <summary>The form's flow: the default branch, the lists, then the lists' refresh and the new pull
+            /// request's load after the create.</summary>
+            public int? OpenRequests { get; set; }
+            public List<string> OpenRoutes { get; set; } = [];
+        }
+
+        private sealed class PrChipStep
+        {
+            public int Number { get; set; }
+            public bool? Drawn { get; set; }
+            public bool? Cut { get; set; }
+            public long? Row { get; set; }
+            public bool? Pressed { get; set; }
+            public bool? OpenedAtPress { get; set; }
+            public bool? PlaceholderAtPress { get; set; }
+            public double? ContentMs { get; set; }
+            public long? SelectedBefore { get; set; }
+            public long? SelectedAfter { get; set; }
+            public bool? SelectionUnchanged { get; set; }
+            public int? Requests { get; set; }
+        }
+
+        private sealed class PrRefreshStep
+        {
+            public bool? FetchOk { get; set; }
+
+            /// <summary>The open pull requests' reads in the fetch's own flow (the refresh it started).</summary>
+            public int? PullsAfterFetch { get; set; }
+            public int? Requests { get; set; }
+            public List<string> Routes { get; set; } = [];
+            public double? Ms { get; set; }
         }
 
         private sealed class PrWebView
@@ -16757,6 +17300,10 @@ namespace Histq.App.Repo
         /// null before.</summary>
         internal IHostedDetailView? QaPullView => _pullView;
 
+        /// <summary>The open issue's view, made with the first issue opened (<see cref="QaPrRun"/>' issue step); null
+        /// before.</summary>
+        internal IHostedDetailView? QaIssueView => _issueView;
+
         /// <summary>The graph row a click on <paramref name="row"/> reveals now (the same resolution as the click's);
         /// -1 for none.</summary>
         internal long QaTargetRow(SidebarRow row) => Resolve(row.Targets) is { } item ? _graph.RowOf(item) : -1;
@@ -16934,6 +17481,25 @@ namespace Histq.App.Graph
 
             return (source.Count, dimmed, faded);
         }
+    }
+
+    /// <summary>What <see cref="QaPrRun"/>' chip step reads and presses of the graph's pull request chips.</summary>
+    public sealed partial class GraphCanvas
+    {
+        /// <summary>The middle of pull request <paramref name="number"/>'s chip as the last frame drew it (its row and
+        /// the point in the canvas); null when no frame drew it.</summary>
+        internal (long Row, Windows.Foundation.Point Point)? QaChipPoint(int number) =>
+            _disposedRenderers || _badges.QaChipPoint(number) is not { } chip
+                ? null
+                : (chip.Row, new Windows.Foundation.Point(chip.X, TopOfRow(chip.Row) + chip.Y));
+
+        /// <summary>The last frame drew pull request <paramref name="number"/>'s badge cut, without its chip.</summary>
+        internal bool QaChipCut(int number) => !_disposedRenderers && _badges.QaChipCut(number);
+
+        /// <summary>A left press on pull request <paramref name="number"/>'s drawn chip through the press's own path
+        /// (<see cref="PressPullRequest"/>: the hit test, then <see cref="PullRequestPressed"/>); false when no chip of
+        /// it is drawn or the press found none.</summary>
+        internal bool QaPressChip(int number) => QaChipPoint(number) is { } chip && PressPullRequest(chip.Point);
     }
 
     /// <summary>What the repo probes drive of a search bar, the graph's or the open diff's (<see cref="QaRepoProbes"/>).</summary>
@@ -17510,6 +18076,27 @@ namespace Histq.App.Shell
 
 namespace Histq.App.Shell.Dialogs
 {
+    /// <summary>What <see cref="QaPrRun"/>' Create Pull Request step presses in a form.</summary>
+    internal sealed partial class OperationFormDialog
+    {
+        /// <summary>The action, as its button's click runs it (<see cref="OnPrimaryClick"/>): with a
+        /// <see cref="Check"/> the check then the close once it passed (the returned task), else the close at once; null
+        /// while the action is disabled.</summary>
+        internal Task? QaPressPrimary()
+        {
+            if (!IsPrimaryButtonEnabled)
+                return null;
+            if (Check is null)
+            {
+                _submitted = true;
+                Hide();
+                return Task.CompletedTask;
+            }
+
+            return CheckThenSubmitAsync();
+        }
+    }
+
     /// <summary>What <see cref="QaCloneDialogProbe"/> reads and drives in the Clone dialog.</summary>
     internal sealed partial class CloneForm
     {
@@ -17541,6 +18128,10 @@ namespace Histq.App.Shell.Dialogs
         /// folder name and "Clone submodules".</summary>
         internal void QaFill(string url, string parent, string name, bool submodules)
         {
+            // The URL source first: with a connected GitHub account the form may have made GitHub its source already
+            // (task 10.5's default), which hides the URL box.
+            SetSource(null);
+            UpdateSources();
             _url.Text = url;
             OnUrlChanged();
             SetParent(parent);

@@ -133,6 +133,13 @@ internal static class GraphPalette
 
     public static Color TagFill => Current.TagFill;
 
+    /// <summary>A pull request chip's fill on a branch badge: GitHub's open green, a draft's grey
+    /// (Palette.graphPullOpenFill / graphPullDraftFill in App/GlassStyle.swift at 76522de). Fixed hues, as on the Mac,
+    /// not theme resources.</summary>
+    public static Color PullOpenFill { get; } = ColorHelper.FromArgb(0xFF, 0x23, 0x86, 0x36);
+
+    public static Color PullDraftFill { get; } = ColorHelper.FromArgb(0xFF, 0x6E, 0x76, 0x81);
+
     /// <summary>A WIP row's edited, added and deleted counts' glyphs: orange, green, red.</summary>
     public static Color Edited => Current.Vivid.Lines[1];
 

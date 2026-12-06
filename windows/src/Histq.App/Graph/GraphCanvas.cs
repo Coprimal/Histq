@@ -222,6 +222,10 @@ public sealed partial class GraphCanvas : UserControl
     /// on a row raises nothing.</summary>
     internal event Action<long, RefBadge>? BadgeDoubleTapped;
 
+    /// <summary>A left press on a pull request chip drawn on a badge (GraphView.swift openPullRequest(at:) at 76522de):
+    /// its pull request opens; the press selects no row and arms or focuses no line.</summary>
+    internal event Action<PullRequestChip>? PullRequestPressed;
+
     /// <summary>The row a right press in the rows selected; -1 when the last press was another (its release opens no
     /// menu unless it is on that row).</summary>
     private long _rightPressRow = -1;
@@ -795,6 +799,14 @@ public sealed partial class GraphCanvas : UserControl
             return;
         }
 
+        // A pull request chip opens its pull request at once; the row's selection and its detail are left alone (a row
+        // select would close the pull request again), as on the Mac.
+        if (point.Properties.IsLeftButtonPressed && PressPullRequest(position))
+        {
+            e.Handled = true;
+            return;
+        }
+
         if (point.Properties.IsLeftButtonPressed && LinePressed?.Invoke(LineHitAt(position.X, position.Y)) == true)
         {
             // As a row press would: Esc then reaches the graph to clear the focus.
@@ -863,6 +875,13 @@ public sealed partial class GraphCanvas : UserControl
         long row = position.X >= 0 && position.X < _canvas.ActualWidth && !InScrollBarZone(position.X, position.Y)
             ? HitTest(position.Y)
             : -1;
+        // A double-click on a chip opened its pull request (its two presses): it never activates (checks out) the badge.
+        if (row >= 0 && PullRequestAt(row, position) is not null)
+        {
+            e.Handled = true;
+            return;
+        }
+
         if (row < 0 || BadgeAt(row, position) is not { } badge)
         {
             base.OnDoubleTapped(e);
@@ -892,6 +911,23 @@ public sealed partial class GraphCanvas : UserControl
 
         return null;
     }
+
+    /// <summary>A left press at <paramref name="position"/> (in the canvas) on a chip the last frame drew: raises
+    /// <see cref="PullRequestPressed"/> and is true; false when no chip is there or nothing listens.</summary>
+    private bool PressPullRequest(Windows.Foundation.Point position)
+    {
+        if (PullRequestPressed is not { } pressed || PullRequestAt(HitTest(position.Y), position) is not { } pull)
+            return false;
+        pressed(pull);
+        return true;
+    }
+
+    /// <summary>The pull request whose chip the last frame drew in <paramref name="row"/> under
+    /// <paramref name="position"/> (in the canvas); null for none.</summary>
+    private PullRequestChip? PullRequestAt(long row, Windows.Foundation.Point position) =>
+        row < 0 || row >= _count || _disposedRenderers
+            ? null
+            : _badges.PullRequestAt(row, position.X, position.Y - TopOfRow(row));
 
     protected override void OnPointerMoved(PointerRoutedEventArgs e)
     {

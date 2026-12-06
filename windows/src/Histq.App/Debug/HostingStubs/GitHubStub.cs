@@ -38,6 +38,11 @@
 //   write of the phase-9 page (merge, update branch, delete and restore branch, review, inline comment, close and
 //   reopen, the pending review's GraphQL mutations) is the Mac's route; as on the Mac, a merge or a close is not kept
 //   (#1 reads open again on the reload).
+// - The clone picker's `GET /user/repos` lists the Mac's five repositories, but each `clone_url` is a local bare
+//   repository under C:\HistqQA\data\m8-pr-stub\hosted (HostedClones, made by `qa-data.sh pr-stub-repo`) instead of
+//   https://github.com/<owner>/<name>.git, so a clone picked from the stub never reaches the network (task 10.6). The
+//   issue routes (#2's detail, comments, timeline, reactions and extras, its comment and close/reopen) and the create
+//   (#3, which Windows then opens in panel 2 with the routes #3 already had) are the Mac's.
 // - Only GitHub: the GitLab, Bitbucket Cloud, Bitbucket Data Center and Azure DevOps stubs and
 //   `-HistqHostingStubKind` come with their App phases (12, 14, 16), as hosts of GitHubStubHandler.
 // - The request counters (Ledger), the refused-host failure and the foreign token count are Windows additions.
@@ -849,14 +854,21 @@ internal static class GitHubStub
          "avatar_url": "https://avatars.githubusercontent.com/u/1001"}
         """;
 
-    /// <summary>The clone picker: <c>stub</c>'s own repositories and an organization's, sorted by full name.</summary>
+    /// <summary>Where <c>qa-data.sh pr-stub-repo</c> makes a local bare repository for each entry of
+    /// <see cref="UserRepos"/>: <c>&lt;HostedClones&gt;\&lt;owner&gt;\&lt;name&gt;.git</c> in the VM.</summary>
+    internal const string HostedClones = @"C:\HistqQA\data\m8-pr-stub\hosted";
+
+    /// <summary>The clone picker: <c>stub</c>'s own repositories and an organization's, sorted by full name. Windows
+    /// only: each <c>clone_url</c> is the local bare repository <c>qa-data.sh pr-stub-repo</c> makes under
+    /// <see cref="HostedClones"/> (the Mac's is https://github.com/&lt;owner&gt;/&lt;name&gt;.git), so a clone picked from
+    /// the stub never reaches the network.</summary>
     private static readonly string UserRepos = "[" + string.Join(", ", new (string Owner, string Name, bool Private)[]
     {
         ("acme", "api-gateway", true), ("acme", "design-system", false), ("acme", "infra", true),
         ("stub", "dotfiles", false), ("stub", "stub", false),
     }.Select((repo, index) => $$"""
         {"id": {{5000 + index}}, "name": "{{repo.Name}}", "full_name": "{{repo.Owner}}/{{repo.Name}}", "private": {{Bool(repo.Private)}},
-         "fork": false, "clone_url": "https://github.com/{{repo.Owner}}/{{repo.Name}}.git",
+         "fork": false, "clone_url": "{{JsonText($@"{HostedClones}\{repo.Owner}\{repo.Name}.git")}}",
          "owner": {"id": {{(repo.Owner == "stub" ? 1001 : 2001)}}, "login": "{{repo.Owner}}"} }
         """)) + "]";
 

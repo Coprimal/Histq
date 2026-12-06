@@ -132,6 +132,13 @@ public sealed partial class GraphView : UserControl
 
     private static readonly IReadOnlySet<string> NoBranches = System.Collections.Frozen.FrozenSet<string>.Empty;
 
+    private static readonly IReadOnlyDictionary<string, PullRequestChip> NoPullRequests =
+        System.Collections.Frozen.FrozenDictionary<string, PullRequestChip>.Empty;
+
+    /// <summary>The open pull requests by remote branch (<see cref="SetPullRequests"/>): their chips on the
+    /// badges.</summary>
+    private IReadOnlyDictionary<string, PullRequestChip> _pullRequests = NoPullRequests;
+
     private SnapshotSource? _source;
     private GraphItem? _selected;
 
@@ -205,6 +212,7 @@ public sealed partial class GraphView : UserControl
         Rows.RowsSelected += OnRowsSelected;
         Rows.RowContextRequested += OnRowContextRequested;
         Rows.BadgeDoubleTapped += OnBadgeDoubleTapped;
+        Rows.PullRequestPressed += pull => PullRequestOpened?.Invoke(pull.Number);
         Rows.ContextRequested += OnRowsContextRequested;
         Rows.LineHovered += HoverLine;
         Rows.LinePressed = ToggleLineFocus;
@@ -234,6 +242,10 @@ public sealed partial class GraphView : UserControl
     /// <summary>A badge was double-clicked: its row's item and the badge (the first click selected the row). UI
     /// thread.</summary>
     internal event Action<GraphItem, RefBadge>? BadgeActivated;
+
+    /// <summary>A click on a badge's pull request chip, with its number (the Mac's onOpenPullRequest): the row's
+    /// selection is left alone. UI thread.</summary>
+    internal event Action<int>? PullRequestOpened;
 
     /// <summary>The visibility chip's Show All was clicked. UI thread.</summary>
     internal event Action? ShowAllRequested;
@@ -376,6 +388,25 @@ public sealed partial class GraphView : UserControl
         old?.Dispose();
         _layoutWidth = -1;
         ApplyLayout();
+        Rows.Redraw();
+    }
+
+    /// <summary>
+    /// The open pull requests by remote branch (the tab's <see cref="HostingStore.BranchPullRequests"/>, the Mac's
+    /// GraphView.pullRequests): a local branch's badge shows its upstream's chip, a remote branch's badge its own. The
+    /// store swaps its map only when its entries change, so the same map again (every quiet poll) does nothing; another
+    /// one drops the shown rows' texts (each row's badges get their chips again when it is next drawn) and redraws,
+    /// with no new layout. UI thread.
+    /// </summary>
+    internal void SetPullRequests(IReadOnlyDictionary<string, PullRequestChip>? pullRequests)
+    {
+        pullRequests ??= NoPullRequests;
+        if (ReferenceEquals(pullRequests, _pullRequests))
+            return;
+        _pullRequests = pullRequests;
+        if (_released || _source is not { } source)
+            return;
+        source.PullRequests = pullRequests;
         Rows.Redraw();
     }
 
@@ -542,6 +573,7 @@ public sealed partial class GraphView : UserControl
             data, _dates, commit => Rows.Avatars?.EmojiOf(commit.AuthorEmail, commit.AuthorName), _lines)
         {
             Dimming = GraphDimming.Merged(_dimming, _authors.Dimming, data.Snapshot),
+            PullRequests = _pullRequests,
         };
         // Data with the same commits and refs (a new status or new worktrees, say) keeps their claims.
         if (old?.Claims is { } claims && ReferenceEquals(old.Data.Snapshot.Commits, data.Snapshot.Commits)
@@ -1141,6 +1173,7 @@ public sealed partial class GraphView : UserControl
         private Dictionary<string, Stash>? _stashes;
         private GraphDimming? _dimming;
         private BranchClaims? _claims;
+        private IReadOnlyDictionary<string, PullRequestChip> _pullRequests = NoPullRequests;
 
         /// <summary>The branches (<see cref="BranchClaims"/>) with a commit the dimming matches; null while nothing fades
         /// with its branch (no dimming of this snapshot, or no claims of its commits).</summary>
@@ -1169,6 +1202,21 @@ public sealed partial class GraphView : UserControl
             {
                 _dimming = value;
                 Light();
+            }
+        }
+
+        /// <summary>The open pull requests by remote branch: a commit row's badges carry their chips
+        /// (<see cref="RefBadge.WithPullRequests"/>, when the row's text is made). Another map drops the cached
+        /// texts.</summary>
+        public IReadOnlyDictionary<string, PullRequestChip> PullRequests
+        {
+            get => _pullRequests;
+            set
+            {
+                if (ReferenceEquals(value, _pullRequests))
+                    return;
+                _pullRequests = value;
+                _texts.Clear();
             }
         }
 
@@ -1341,9 +1389,12 @@ public sealed partial class GraphView : UserControl
                     Commit commit = _snapshot.Commits[index];
                     // The snapshot's subject is raw (the search and Copy Message read it): made safe to draw and to
                     // read through UI Automation here, once per row (TextOf caches it).
+                    // The row's badges with their pull request chips: the same array when none has one.
+                    IReadOnlyList<RefBadge>? badges = _data.Badges?.GetValueOrDefault(commit.Hash);
                     return new GraphRowText(
                         DisplayText.Sanitize(commit.Subject), Author: DisplayText.Sanitize(commit.AuthorName),
-                        Date: _dates.Format(commit.AuthorDate), Badges: _data.Badges?.GetValueOrDefault(commit.Hash));
+                        Date: _dates.Format(commit.AuthorDate),
+                        Badges: badges is null ? null : RefBadge.WithPullRequests(badges, _pullRequests));
                 case { Synthetic: { Kind: GraphSyntheticRowKind.Stash } stash }:
                     Stash? found = Stash(stash.Id);
                     return new GraphRowText(

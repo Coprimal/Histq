@@ -1,6 +1,6 @@
 // Rows for the pull request page model (PullRequestPage, PrThreads): the threads' REST comments joined with their
-// GraphQL states and why resolving is unavailable, the parts each action reads again after it (PRRereads), and the last
-// 8 details kept for a revisit. The request counts of an open and of the re-reads are PROpenRequestTests' (task 7.6).
+// GraphQL states and why resolving is unavailable, the parts each action reads again after it (PRRereads), the last
+// 8 details kept for a revisit, and a newer load dropping an older one's answer. The request counts of an open and of the re-reads are PROpenRequestTests' (task 7.6).
 // Ported from PRDetailView.swift at 76522de (PRThreads 117, PullRequestAction.rereads 488-519, the detail cache 1410).
 // No Mac test spec: the Mac model is App code and no Mac test exercises it; these rows are Windows-only. Served by
 // StubHandler with a fake token, an injected clock and wait, so nothing sleeps.
@@ -108,6 +108,40 @@ public sealed class PullRequestPageTests
         await kept.Completed.WaitAsync(StubHandler.Patience, Ct);
         Assert.DoesNotContain(stub.Unmatched, request => request.Path != "/graphql");
     }
+
+    // A load the user left for another pull request never puts its answer in, however late it comes.
+    [Fact]
+    public async Task ANewerLoadDropsAnOlderLoadsAnswer()
+    {
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var open = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var stub = new StubHandler(request =>
+        {
+            if (request.Method == "GET" && request.Path == "/repos/octo/hello/pulls/1")
+            {
+                arrived.TrySetResult();
+                Hold(open.Task);
+            }
+
+            return Route(request);
+        });
+        var host = new Host(new PrPageApi(GitHubClientTests.Client(stub), Repo, "origin"));
+        var page = new PullRequestPage(now: () => DateTimeOffset.UnixEpoch, sleep: (_, _) => Task.CompletedTask);
+
+        var older = page.Load(1, host);
+        await arrived.Task.WaitAsync(StubHandler.Patience, Ct);
+        await page.Load(2, host).Completed.WaitAsync(StubHandler.Patience, Ct);
+        open.TrySetResult();
+        await older.Completed.WaitAsync(StubHandler.Patience, Ct);
+
+        Assert.Equal(LoadableState.Loaded, page.State.State);
+        Assert.Equal(2, page.State.Value?.Pull.Number);
+        Assert.Null(page.ActionError);
+    }
+
+    /// <summary>Holds the stub's thread until <paramref name="open"/> completes (bounded by
+    /// <see cref="StubHandler.Patience"/>).</summary>
+    private static void Hold(Task open) => open.Wait(StubHandler.Patience);
 
     /// <summary>A pull request numbered by its path, with one comment, review and review comment; GraphQL is left
     /// unanswered (its parts may fail on their own).</summary>

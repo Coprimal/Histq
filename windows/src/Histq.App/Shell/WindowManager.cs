@@ -395,7 +395,8 @@ internal sealed partial class WindowManager
             if (window.Content?.XamlRoot is not { } root)
                 return;
             var request = new CloneDialogRequest(
-                DefaultCloneParent(), () => PickFolderAsync(window), context ?? CloneContextAsync, closed.Token);
+                DefaultCloneParent(), () => PickFolderAsync(window), context ?? CloneContextAsync, closed.Token,
+                ProfileLibrary, () => OpenSettings("integrations"));
             CloneOutcome? outcome = await CloneDialog.AskAsync(root, request);
             // The await resumes on the UI thread; the window may have closed meanwhile.
             if (outcome is null || _quitting || !_windows.Contains(window))

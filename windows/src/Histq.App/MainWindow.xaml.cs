@@ -200,6 +200,14 @@ public sealed partial class MainWindow : Window
         VersionText.Text = $"v{Version}";
         AttachRunningStatus();
         AttachActivityLog();
+        // The Mac's didBecomeActive (6830fd9): the shown tab reloads its stale code host lists, so a pull request opened
+        // in the browser gets its graph chip, also with the PRs tab hidden. The store's StaleAfter bounds it (a switch
+        // between Histq's own windows activates one too); its reads run off the UI thread.
+        Activated += (_, args) =>
+        {
+            if (args.WindowActivationState != WindowActivationState.Deactivated)
+                ContentHost.SelectedSession?.RefreshHostingIfStale();
+        };
 
         if (saved is not null)
             RestoreFrame(saved);

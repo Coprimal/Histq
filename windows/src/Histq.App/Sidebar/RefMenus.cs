@@ -22,8 +22,16 @@
 // or copies its name. A tag's "Push <tag> to <remote>" and "Delete <tag> from <remote>…" follow the remotes' tags (tag
 // 892-917, remoteOnlyTag 919-931 and deleteRemoteTag 932-939 at 888c259; 6fd6694). The checkout flow every checkout goes through (CheckoutFlow:
 // RepoMenus.checkout, checkout(_:catchingUpTo:_:), checkoutAskingIfDirty and confirmDetached, GraphMenus.swift
-// 1351-1427 and 1465-1478 at 52c12c9) is here too.
+// 1351-1427 and 1465-1478 at 52c12c9) is here too. Pull requests (GraphMenus.swift 614-623, 688-697 and 1258-1362 at
+// 76522de): a local branch's "Create Pull Request…" into the default branch and, on a branch other than the checked-out
+// one, "Create Pull Request from <current> into <it>…" (a graph badge groups them in one "Create Pull Request" submenu);
+// a remote branch of the hosting remote's "Create Pull Request from <current> into <it>…" and "Create Pull Request from
+// <it>…"; a local head the host lacks, or ahead of its branch there, reads "Push <branch> and Create Pull Request…" and
+// opens the form (CreatePrDialog) only once that push went through (RepoTabSession.PushForPullRequestAsync); each
+// disabled with the Mac's reason ("GitHub is not connected for this tab: …", no remote, no other branch). Copy ›
+// "Link to <remote branch>" (copyLink 845-851, webLink 798-832) on a local branch with an upstream and a remote branch.
 using Histq.App.Graph;
+using Histq.App.Hosting;
 using Histq.App.Rebase;
 using Histq.App.Repo;
 using Histq.App.Shell;
@@ -144,6 +152,16 @@ internal static class RefMenus
                 // GraphMenus.swift 610-612 at 888c259.
                 items.Add(actions.Item($"Add Worktree for {shown}…", () => _ = SidebarView.AddWorktreeAsync(
                     host, new GitOperations.WorktreeSource.Branch(name), name)));
+                // In its own group (GraphMenus.swift 614-623 at 76522de): on another branch, first the checked-out
+                // branch into it, then this branch into the default branch.
+                items.Add(new MenuFlyoutSeparator());
+                var pullRequests = new List<MenuFlyoutItemBase>();
+                if (current is not null && !isCurrent)
+                    pullRequests.Add(PullRequestEntry(new(SidebarRowKind.Local, current), new(SidebarRowKind.Local, name), host, actions));
+                pullRequests.Add(PullRequestEntry(new(SidebarRowKind.Local, name), null, host, actions));
+                // The host's noun, as each entry words it ("Create Merge Request" on GitLab), so Group strips it.
+                string createTitle = "Create " + CreatePrDialog.Capitalized(host.Session.Hosting.Kind.PullRequestNoun);
+                items.AddRange(grouped ? Group(createTitle, pullRequests, capitalized: true) : pullRequests);
                 items.Add(new MenuFlyoutSeparator());
                 if (current is not null && !isCurrent)
                 {
@@ -169,7 +187,10 @@ internal static class RefMenus
 
                 items.AddRange(grouped ? Group("Delete", deletes) : deletes);
                 items.AddRange(Visibility("refs/heads/" + name, !isCurrent, true, host, actions));
-                items.Add(Copy(host, actions, ("Branch Name", name)));
+                MenuFlyoutSubItem localCopy = Copy(host, actions, ("Branch Name", name));
+                if (upstream is not null)
+                    localCopy.Items.Add(CopyLink(upstream, host, actions));
+                items.Add(localCopy);
                 break;
             case SidebarRowKind.Remote:
                 RemoteBranch? remote = host.Refs?.RemoteBranches.FirstOrDefault(
@@ -178,6 +199,22 @@ internal static class RefMenus
                 items.Add(actions.Item($"Checkout {local}", () => CheckoutFlow.Start(host, "refs/remotes/" + name)));
                 if (current is not null)
                     items.AddRange(Integrate(name, "refs/remotes/" + name, remote?.Commit, current, twoWay: false, host, actions));
+                // Only a branch of the hosting remote can be a pull request's head (GraphMenus.swift 688-697 at
+                // 76522de): first the checked-out branch into this one (pushed first when the host lacks its commits),
+                // unless it is this branch's own local branch; then this branch into the default branch.
+                if (remote is not null && string.Equals(remote.Remote, host.Session.Hosting.Api?.Remote, StringComparison.Ordinal))
+                {
+                    items.Add(new MenuFlyoutSeparator());
+                    if (current is not null && !string.Equals(
+                            HostedBranch(new(SidebarRowKind.Local, current), host), CheckoutFlow.LocalName(remote),
+                            StringComparison.Ordinal))
+                    {
+                        items.Add(PullRequestEntry(new(SidebarRowKind.Local, current), new(SidebarRowKind.Remote, name), host, actions));
+                    }
+
+                    items.Add(PullRequestEntry(new(SidebarRowKind.Remote, name), null, host, actions));
+                }
+
                 // Its remote as the refs read it (a remote's name may hold a slash: never split from the branch's).
                 if (remote is not null)
                 {
@@ -190,7 +227,10 @@ internal static class RefMenus
                 }
 
                 items.AddRange(Visibility("refs/remotes/" + name, true, true, host, actions));
-                items.Add(Copy(host, actions, ("Branch Name", name)));
+                MenuFlyoutSubItem remoteCopy = Copy(host, actions, ("Branch Name", name));
+                if (remote is not null)
+                    remoteCopy.Items.Add(CopyLink(remote, host, actions));
+                items.Add(remoteCopy);
                 break;
             case SidebarRowKind.Tag:
                 items.AddRange(PushTag(name, host, actions));
@@ -343,9 +383,10 @@ internal static class RefMenus
     /// <summary>
     /// A graph badge's <paramref name="entries"/> in one <paramref name="title"/> submenu when there are several (group,
     /// GraphMenus.swift 757-767 at 888c259): each item's title loses its leading "&lt;title&gt; " ("Delete main…" →
-    /// "main…"); one entry stays as it is.
+    /// "main…"; with <paramref name="capitalized"/> its next letter in upper case, "From main into dev…", 76522de); one
+    /// entry stays as it is.
     /// </summary>
-    private static List<MenuFlyoutItemBase> Group(string title, List<MenuFlyoutItemBase> entries)
+    private static List<MenuFlyoutItemBase> Group(string title, List<MenuFlyoutItemBase> entries, bool capitalized = false)
     {
         if (entries.Count <= 1)
             return entries;
@@ -353,7 +394,11 @@ internal static class RefMenus
         foreach (MenuFlyoutItemBase entry in entries)
         {
             if (entry is MenuFlyoutItem item && item.Text.StartsWith(title + " ", StringComparison.Ordinal))
-                item.Text = item.Text[(title.Length + 1)..];
+            {
+                string rest = item.Text[(title.Length + 1)..];
+                item.Text = capitalized && rest.Length > 0 ? rest[..1].ToUpperInvariant() + rest[1..] : rest;
+            }
+
             submenu.Items.Add(entry);
         }
 
@@ -527,6 +572,271 @@ internal static class RefMenus
         }
 
         return items;
+    }
+
+    // Pull requests (GraphMenus.swift 1258-1365 at 76522de) and the web links (796-857).
+
+    /// <summary>A branch or tag a pull request menu entry names (the Mac's <c>SidebarItem</c>): its kind and its short
+    /// name (a remote branch's with its remote), raw.</summary>
+    internal readonly record struct MenuRef(SidebarRowKind Kind, string Name)
+    {
+        /// <summary>The branch's name; null for a tag (SidebarItem.branchName).</summary>
+        public string? BranchName => Kind == SidebarRowKind.Tag ? null : Name;
+    }
+
+    /// <summary>"Push &lt;branch&gt; and Create Pull Request…"'s push (the Mac's <c>Write.push</c> of
+    /// pushBeforePullRequest): the local <paramref name="Branch"/> to <paramref name="Remote"/> as
+    /// <paramref name="RemoteBranch"/> (null: the same name), with <c>-u</c> as <paramref name="SetUpstream"/>.</summary>
+    internal sealed record PullRequestPush(string Branch, string Remote, string? RemoteBranch, bool SetUpstream);
+
+    /// <summary>
+    /// The branch on the tab's hosting remote that <paramref name="item"/> stands for, by its name there (gitHubBranch,
+    /// 1263-1278): a remote branch of that remote, a local branch's upstream on it, or else the remote branch of the
+    /// same name. Null when it is not on that remote (or no account is connected): the host opens a pull request only
+    /// from a branch it has.
+    /// </summary>
+    internal static string? HostedBranch(MenuRef item, IRepoMenuHost host)
+    {
+        if (host.Session.Hosting.Api is not { Remote: var remote } || host.Refs is not { } refs)
+            return null;
+        List<RemoteBranch> remoteBranches =
+            [.. refs.RemoteBranches.Where(branch => string.Equals(branch.Remote, remote, StringComparison.Ordinal))];
+        RemoteBranch? found;
+        switch (item.Kind)
+        {
+            case SidebarRowKind.Local:
+                string? upstream = refs.LocalBranches
+                    .FirstOrDefault(branch => string.Equals(branch.Name, item.Name, StringComparison.Ordinal))?.Upstream;
+                found = remoteBranches.FirstOrDefault(branch => string.Equals(branch.Name, upstream, StringComparison.Ordinal))
+                    ?? remoteBranches.FirstOrDefault(branch => string.Equals(branch.Name, $"{remote}/{item.Name}", StringComparison.Ordinal));
+                break;
+            case SidebarRowKind.Remote:
+                found = remoteBranches.FirstOrDefault(branch => string.Equals(branch.Name, item.Name, StringComparison.Ordinal));
+                break;
+            default:
+                return null;
+        }
+
+        return found is null ? null : CheckoutFlow.LocalName(found);
+    }
+
+    /// <summary>
+    /// The entry that opens the Create Pull Request form for <paramref name="head"/> into <paramref name="base"/> (else
+    /// the default branch; pullRequestEntry, 1283-1305). A local head the host lacks, or with commits its branch there
+    /// lacks, is pushed first ("Push X and Create Pull Request…", <see cref="PushBeforePullRequest"/>): the form opens
+    /// once the push went through, never after a refused one. The title names the head when it is not plain from the
+    /// menu: with a base, a local branch that is not checked out, or a remote branch. Disabled with the Mac's reason
+    /// (<see cref="CreatePullRequestUnavailableReason"/>). Names sanitized.
+    /// </summary>
+    internal static MenuFlyoutItem PullRequestEntry(
+        MenuRef head, MenuRef? @base, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        string headName = DisplayText.Sanitize(head.BranchName ?? "");
+        string into = @base?.BranchName is { } baseName ? " into " + DisplayText.Sanitize(baseName) : "";
+        string? current = host.Refs?.Head is Head.Branch checkedOut ? checkedOut.Name : null;
+        // A remote head is named too: its menu also offers the checked-out branch into it.
+        bool namesHead = head.Kind != SidebarRowKind.Local
+            || @base is not null || !string.Equals(head.Name, current, StringComparison.Ordinal);
+        PullRequestPush? push = head.Kind == SidebarRowKind.Local ? PushBeforePullRequest(head.Name, host) : null;
+        string? reason = CreatePullRequestUnavailableReason(head, @base, host, pushing: push is not null);
+        string? toolTip = reason is null ? null : DisplayText.Sanitize(reason);
+        string noun = CreatePrDialog.Capitalized(host.Session.Hosting.Kind.PullRequestNoun);
+        if (push is null)
+        {
+            return actions.Item($"Create {noun}{(namesHead ? " from " + headName : "")}{into}…",
+                () => OpenCreatePullRequest(head, @base, host, null), enabled: reason is null, toolTip: toolTip);
+        }
+
+        return actions.Item($"Push {headName} and Create {noun}{into}…",
+            () => _ = PushThenCreateAsync(push, head, @base, host), enabled: reason is null, toolTip: toolTip);
+    }
+
+    /// <summary>
+    /// The push the local branch <paramref name="name"/> needs before it can head a pull request
+    /// (pushBeforePullRequest, 1311-1322): to the hosting remote when the host has no branch for it (setting the
+    /// upstream when it has none or it is gone), or to its upstream there when it is ahead of it. Null when the host has
+    /// all its commits, when its branch there has commits it lacks (that push would be refused), when its branch there
+    /// is only a same-name branch that is not its upstream (ahead/behind count against the upstream only), or without a
+    /// connected account.
+    /// </summary>
+    internal static PullRequestPush? PushBeforePullRequest(string name, IRepoMenuHost host)
+    {
+        if (host.Session.Hosting.Api is not { Remote: var remote }
+            || host.Refs?.LocalBranches.FirstOrDefault(branch => string.Equals(branch.Name, name, StringComparison.Ordinal))
+                is not { } branch)
+        {
+            return null;
+        }
+
+        if (HostedBranch(new MenuRef(SidebarRowKind.Local, name), host) is not { } hostedName)
+            return new PullRequestPush(name, remote, null, branch.Upstream is null || branch.UpstreamGone);
+        if (!string.Equals(branch.Upstream, $"{remote}/{hostedName}", StringComparison.Ordinal) || branch.Ahead <= 0
+            || branch.Behind != 0)
+        {
+            return null;
+        }
+
+        return new PullRequestPush(name, remote, hostedName, false);
+    }
+
+    /// <summary>
+    /// Why Create Pull Request… is disabled for <paramref name="head"/> (into <paramref name="base"/>, or the default
+    /// branch; createPullRequestUnavailableReason, 1324-1354), in the Mac's words: no connected account (by the hosting
+    /// connection), or a head that is not on the hosting remote and is not <paramref name="pushing"/> there first, a
+    /// base the host lacks, both the same branch. Null when it can run. Raw (names unsanitized).
+    /// </summary>
+    internal static string? CreatePullRequestUnavailableReason(
+        MenuRef head, MenuRef? @base, IRepoMenuHost host, bool pushing = false)
+    {
+        HostingStore store = host.Session.Hosting;
+        if (store.Api is not { Remote: var remote })
+        {
+            string? hostedHost = HostedRemoteHost(host.Session);
+            return store.Connection switch
+            {
+                HostingConnection.Resolving => "The account is still connecting.",
+                HostingConnection.NoRemote when hostedHost is null => "No remote of this repository has a connected account.",
+                HostingConnection.NotConnected { Account: { } account } =>
+                    $"{HostingStore.ProviderName(account)} is not connected for this tab: connect it in Settings › Integrations.",
+                _ => "Connect an account" + (hostedHost is null ? "" : $" for {hostedHost}")
+                    + " to this tab's profile in Settings › Integrations.",
+            };
+        }
+
+        string noun = store.Kind.PullRequestNoun.ToLowerInvariant();
+        if (head.BranchName is not { } headName)
+            return $"Only a branch can be a {noun}'s head.";
+        string? headBranch = HostedBranch(head, host);
+        if (headBranch is null && !pushing)
+            return $"Push {headName} to {remote} first: the host opens a {noun} only from a branch it has.";
+        if (@base is not { } target)
+        {
+            // The form's base is another branch of the hosting remote: without one, its Base picker is empty.
+            bool others = host.Refs?.RemoteBranches.Any(branch =>
+                string.Equals(branch.Remote, remote, StringComparison.Ordinal)
+                && !string.Equals(CheckoutFlow.LocalName(branch), headBranch, StringComparison.Ordinal)) == true;
+            return others ? null : $"{remote} has no other branch for {headName} to go into.";
+        }
+
+        if (HostedBranch(target, host) is not { } baseBranch)
+            return $"{target.BranchName ?? "The target"} is not on {remote}: a {noun} goes into a branch the host has.";
+        return string.Equals(headBranch, baseBranch, StringComparison.Ordinal) ? $"Both are the same branch on {remote}." : null;
+    }
+
+    /// <summary>Opens the Create Pull Request form for <paramref name="head"/> (and <paramref name="base"/>, else the
+    /// default branch), by their names on the hosting remote (openCreatePullRequest, 1359-1362); after a push whose
+    /// refs are not in yet, the head is <paramref name="pushedAs"/> (the name it was pushed as).</summary>
+    private static void OpenCreatePullRequest(MenuRef head, MenuRef? @base, IRepoMenuHost host, string? pushedAs)
+    {
+        if ((HostedBranch(head, host) ?? pushedAs) is not { } headBranch)
+            return;
+        string? baseBranch = @base is { } target ? HostedBranch(target, host) : null;
+        _ = CreatePrDialog.OpenAsync(host.XamlRoot, host.Session, new PullRequestForm(headBranch, baseBranch),
+            host.Manager.GraphLook.DateFormat);
+    }
+
+#if HISTQ_QA
+    /// <summary>QA (<c>-HistqPrRun stub</c>, task 10.6): what a click on <see cref="PullRequestEntry"/> without a push
+    /// runs (its menu's flyout never shows in the probe, so the item's own Click never fires; the probe checks the entry
+    /// is listed and enabled first).</summary>
+    internal static void QaOpenCreatePullRequest(MenuRef head, MenuRef? @base, IRepoMenuHost host) =>
+        OpenCreatePullRequest(head, @base, host, null);
+
+#endif
+    /// <summary>"Push X and Create Pull Request…": the push through the tab's push flow (footer status, toasts, the
+    /// Force Push offer), then the form, only once the push went through (the Mac's <c>session.run(push) { … }</c>).
+    /// Never throws.</summary>
+    private static async Task PushThenCreateAsync(PullRequestPush push, MenuRef head, MenuRef? @base, IRepoMenuHost host)
+    {
+        try
+        {
+            if (await host.Session.PushForPullRequestAsync(push.Branch, push.Remote, push.RemoteBranch, push.SetUpstream))
+                OpenCreatePullRequest(head, @base, host, push.RemoteBranch ?? push.Branch);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Push and create pull request", error);
+        }
+    }
+
+    /// <summary>The host of the first https remote whose URL names a hosted repository on a host the profile has no
+    /// account for (RepoSession.hostedRemoteHost, <see cref="PrListSection.HostedRemoteHost"/>); null when none
+    /// does.</summary>
+    private static string? HostedRemoteHost(RepoTabSession session)
+    {
+        var remotes = new List<HostingRemote>();
+        foreach (string name in session.RemoteNames ?? [])
+        {
+            if (session.RemoteUrlOf(name) is { } url)
+                remotes.Add(new HostingRemote(name, url));
+        }
+
+        return PrListSection.HostedRemoteHost(
+            session.CurrentProfile,
+            [.. remotes.Where(remote => remote.Name == "origin"), .. remotes.Where(remote => remote.Name != "origin")]);
+    }
+
+    /// <summary>
+    /// The web page of <paramref name="target"/> (a branch, a commit) of the repository <paramref name="remote"/>'s URL
+    /// names (webLink, 798-832): the connected provider's page when <paramref name="remote"/> is its remote, else in
+    /// GitHub's URL layout (<c>https://&lt;host&gt;/&lt;owner&gt;/&lt;repo&gt;</c> and <c>/tree/…</c>,
+    /// <c>/commit/…</c>), owner and repository plain ASCII (a Bitbucket account's host too, as on the Mac). Null when
+    /// the URL names no host/owner/repo, and (until their clients land, phases 11 and 15) when the profile's account on
+    /// the remote's host is a GitLab or Azure DevOps one, whose layouts differ. No request, no token.
+    /// </summary>
+    internal static string? WebLink(string remote, HostedWebTarget target, IRepoMenuHost host)
+    {
+        RepoTabSession session = host.Session;
+        if (session.Hosting.Api is { } api && string.Equals(api.Remote, remote, StringComparison.Ordinal))
+            return api.Client.WebURL(target, api.Repository)?.AbsoluteUri;
+        if (session.RemoteUrlOf(remote) is not { } url || RemoteUrl.Parse(url) is not { } parsed)
+            return null;
+        if (session.CurrentProfile?.AccountForHost(parsed.Host) is { Kind: HostingKind.GitLab or HostingKind.AzureDevOps })
+            return null;
+        if (parsed.Segments is not [var owner, var repo] || !IsSafeSegment(owner, "-_") || !IsSafeSegment(repo, "-_."))
+            return null;
+        string? path = target switch
+        {
+            HostedWebTarget.Repository => "",
+            HostedWebTarget.Branch branch => "/tree/" + string.Join("/", branch.Name.Split('/').Select(Uri.EscapeDataString)),
+            HostedWebTarget.Commit commit when commit.Sha.Length > 0 && commit.Sha.All(char.IsAsciiHexDigit) => "/commit/" + commit.Sha,
+            HostedWebTarget.PullRequest pull => "/pull/" + pull.Number.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            HostedWebTarget.Issue issue => "/issues/" + issue.Number.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            _ => null,
+        };
+        return path is null ? null : $"https://{parsed.Host}/{owner}/{repo}{path}";
+    }
+
+    /// <summary>ASCII letters, digits and <paramref name="extra"/>: an owner (<c>-_</c>) or repository name
+    /// (<c>-_.</c>) put into a link as it is.</summary>
+    private static bool IsSafeSegment(string text, string extra) =>
+        text.Length > 0 && text.All(c => char.IsAsciiLetterOrDigit(c) || extra.Contains(c, StringComparison.Ordinal));
+
+    /// <summary>Why a link is off: "The URL of &lt;remote&gt; is not a host/owner/repository URL." (sanitized).</summary>
+    internal static string NoWebLink(string remote) =>
+        DisplayText.Sanitize($"The URL of {remote} is not a host/owner/repository URL.");
+
+    /// <summary>Copy › "Link to &lt;remote branch&gt;": its page on the remote's host (copyLink, 845-851).</summary>
+    private static MenuFlyoutItem CopyLink(RemoteBranch branch, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        string? link = WebLink(branch.Remote, new HostedWebTarget.Branch(CheckoutFlow.LocalName(branch)), host);
+        string title = $"Link to {DisplayText.Sanitize(branch.Name)}";
+        return actions.Item(title, () =>
+        {
+            if (link is not null)
+                host.Copy(link, "Link");
+        }, enabled: link is not null, toolTip: link is null ? NoWebLink(branch.Remote) : null);
+    }
+
+    /// <summary>The remote a commit's link points at (linkRemote, 854-857): the connected provider's remote, else
+    /// <c>origin</c>, else the first one; null without a remote.</summary>
+    internal static string? LinkRemote(IRepoMenuHost host)
+    {
+        RepoTabSession session = host.Session;
+        if (session.Hosting.Api is { } api)
+            return api.Remote;
+        IReadOnlyList<string> remotes = session.Remotes;
+        return remotes.Contains("origin", StringComparer.Ordinal) ? "origin" : remotes.FirstOrDefault();
     }
 
     /// <summary>Rename &lt;name&gt;…: the Rename Branch form, then the rename (nothing when the name is unchanged, or

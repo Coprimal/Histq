@@ -1,7 +1,8 @@
 // The tab's code host side (the sidebar's PRs tab and the graph's PR chips): the tab's own HostingStore (`let github =
 // HostingStore()`, 1315), driven as the Mac's GitHubDriver drives it (App/GitHub/PRListSection.swift 15-62 at 76522de:
 // `.task(id: source)` restarts `watch` when the profile, the remotes, the shown tab or the sidebar tab change), read
-// again after a fetch only while the tab shows (1839, 6607), and stopped with the tab (`github.stop()`, 1605).
+// again after a done user Fetch All, Fetch or Pull (6607) and, only while the tab shows, after an auto-fetch (1839), and
+// stopped with the tab (`github.stop()`, 1605).
 // Differences from the Mac:
 // - The session drives the store itself (no SwiftUI view): the watch restarts on the UI thread whenever its Source
 //   changes (a profile swap, a read of the remotes, the tab shown or hidden, the PRs tab shown or hidden), each watch
@@ -9,8 +10,10 @@
 // - The window's visibility and Settings being open reach no session yet: WindowVisible follows the tab shown, and
 //   SettingsOpen is always false. Every sign-in and Disconnect in Settings › Integrations changes the profile's
 //   accounts (a sign-in needs the host free), so the profile swap restarts the watch and the token is read again.
-// - The app becoming active (the Mac's `refreshIfStale` on didBecomeActive) is the tab shown again here: its restart
-//   reloads stale lists (RefreshIfStale only when the show restarted nothing).
+// - The app becoming active (the Mac's `refreshIfStale` on didBecomeActive, also with the PRs tab hidden, 6830fd9) is
+//   the window activated here (MainWindow: RefreshHostingIfStale on its shown tab, not on every visible window's), so
+//   it also comes on a switch between Histq's own windows; the store's StaleAfter bounds it. The tab shown again
+//   restarts the watch, which reloads stale lists (RefreshIfStale only when the show restarted nothing).
 // - The sidebar lists shown are read from the prefs at each refresh, off the UI thread; a list shown again does not
 //   load at once yet (the Mac's `onChange(of: pullRequestLists)`): it comes with the PRs tab (phase 8). SetPrsTabShown
 //   is called by the sidebar (SidebarView.ShowTab, and AttachSession when the PRs tab already shows).
@@ -25,7 +28,8 @@
 //   (Diff.cs and Tools.cs know nothing of it). The page's Changed comes on any thread: PullDetailChanged is raised on
 //   the UI thread, at most one queued. Its actions show in the footer's running status (beginOperation, 1410:
 //   BeginRunning, ended on the UI thread); Azure's local diff and the Activity sort setting are left to its defaults
-//   (no seam for them yet). An issue has no page model yet (IssueDetailModel, phase 10): nothing loads.
+//   (no seam for them yet). An issue has its own page model (IssueDetail, the Mac's `issueDetail`), loaded the same way
+//   in the click's call, with its own IssueDetailChanged; opening one closes the other's page.
 // Ported from RepoSession.swift at 76522de.
 using System.Diagnostics;
 using Histq.App.Settings;
@@ -57,6 +61,13 @@ internal sealed partial class RepoTabSession
     /// <summary>1 while a <see cref="PullDetailChanged"/> is queued on the UI thread (any thread,
     /// Interlocked).</summary>
     private int _pullChangeQueued;
+
+    // UI thread: the open issue's page model, made on first use.
+    private IssuePage? _issueDetail;
+
+    /// <summary>1 while an <see cref="IssueDetailChanged"/> is queued on the UI thread (any thread,
+    /// Interlocked).</summary>
+    private int _issueChangeQueued;
 
     /// <summary>The tab's code host repository, its lists and the graph's PR chips (the Mac's
     /// <c>RepoSession.github</c>): its account is the tab profile's for the remote's host, its token read through
@@ -114,10 +125,34 @@ internal sealed partial class RepoTabSession
         }
     }
 
+    /// <summary>The open issue's page model (the Mac's <c>issueDetail</c>), one per tab, its last 8 details kept for a
+    /// revisit. Read its properties on the UI thread after <see cref="IssueDetailChanged"/>. UI thread.</summary>
+    internal IssuePage IssueDetail
+    {
+        get
+        {
+            if (_issueDetail is null)
+            {
+                _issueDetail = new IssuePage(beginOperation: BeginPageOperation);
+                _issueDetail.Changed += OnIssueDetailChanged;
+            }
+
+            return _issueDetail;
+        }
+    }
+
+    /// <summary><see cref="IssueDetail"/>'s state changed (a load's answer, an action). UI thread, at most one
+    /// queued.</summary>
+    internal event Action? IssueDetailChanged;
+
 #if HISTQ_QA
     /// <summary>QA (<c>-HistqPrRun</c>): the load the last pull request click started (<see cref="SelectHosted"/>),
     /// whose <see cref="PrLoadRun.Completed"/> is the page settled; null before the first. UI thread.</summary>
     internal PrLoadRun? QaLastPullRun { get; private set; }
+
+    /// <summary>QA: the load the last issue click started (<see cref="SelectHosted"/>), ended once its answer is in;
+    /// null before the first. UI thread.</summary>
+    internal Task? QaLastIssueLoad { get; private set; }
 
 #endif
     /// <summary>The page model's view of <see cref="Hosting"/> (client, repository, list rows, refresh, notice), for
@@ -130,12 +165,12 @@ internal sealed partial class RepoTabSession
 
     /// <summary>
     /// Shows <paramref name="item"/> in panel 2 now (a click on its row in the PRs tab; RepoSession.selectHosted): the
-    /// open file and tool close, a pull request's load starts (<see cref="PullDetail"/> is Loading, or shows its kept
-    /// detail, when this returns; its absolute dates in <paramref name="dateFormat"/>, the dateFormat preference, null
-    /// or empty for its default) and <see cref="HostedChanged"/> is raised before this returns, so the placeholder
-    /// shows in the click's frame. The same item again loads it again. Leaving the editor's unsaved text, or the conflict
-    /// editor's unsaved ticks, asks first: the open then waits for Save or Don't Save and is dropped by Cancel. UI
-    /// thread.
+    /// open file and tool close, a pull request's or an issue's load starts (<see cref="PullDetail"/> or
+    /// <see cref="IssueDetail"/> is Loading, or shows its kept detail, when this returns; its absolute dates in
+    /// <paramref name="dateFormat"/>, the dateFormat preference, null or empty for its default) and
+    /// <see cref="HostedChanged"/> is raised before this returns, so the placeholder shows in the click's frame. The
+    /// same item again loads it again. Leaving the editor's unsaved text, or the conflict editor's unsaved ticks, asks
+    /// first: the open then waits for Save or Don't Save and is dropped by Cancel. UI thread.
     /// </summary>
     internal void SelectHosted(HostedItem item, string? dateFormat)
     {
@@ -154,10 +189,12 @@ internal sealed partial class RepoTabSession
             SelectFile(null);
         CloseTool();
         OpenHosted = item;
+        string? format = string.IsNullOrWhiteSpace(dateFormat) ? null : dateFormat;
         if (item is HostedItem.PullRequest pull)
         {
+            _issueDetail?.Close();
             PullRequestPage page = PullDetail;
-            page.DateFormat = string.IsNullOrWhiteSpace(dateFormat) ? null : dateFormat;
+            page.DateFormat = format;
 #if HISTQ_QA
             QaLastPullRun = page.Load(pull.Number, PageHost);
 #else
@@ -167,6 +204,13 @@ internal sealed partial class RepoTabSession
         else
         {
             _pullDetail?.Close();
+            IssuePage page = IssueDetail;
+            page.DateFormat = format;
+#if HISTQ_QA
+            QaLastIssueLoad = page.Load(item.Number, PageHost);
+#else
+            _ = page.Load(item.Number, PageHost);
+#endif
         }
 
         HostedChanged?.Invoke(item);
@@ -180,8 +224,89 @@ internal sealed partial class RepoTabSession
             return;
         OpenHosted = null;
         _pullDetail?.Close();
+        _issueDetail?.Close();
         HostedChanged?.Invoke(null);
     }
+
+    /// <summary>
+    /// "Push &lt;branch&gt; and Create Pull Request…"'s push (RepoMenus.pullRequestEntry and pushBeforePullRequest,
+    /// GraphMenus.swift 1283-1322 at 76522de): <paramref name="branch"/> to <paramref name="remote"/> (the hosting
+    /// remote) as <paramref name="remoteBranch"/> (null: the same name), with <c>-u</c> when
+    /// <paramref name="setUpstream"/>, titled "Push &lt;branch&gt; to &lt;remote&gt;/&lt;name&gt;", through the push
+    /// flow (footer status, the rejection's Force Push offer, the toasts). True once it went through and the refs read
+    /// after it are handed out (or <see cref="CheckoutHold"/> passed), so the form opened next finds the new remote
+    /// branch; false for a refused push. UI thread; returns there.
+    /// </summary>
+    internal async Task<bool> PushForPullRequestAsync(string branch, string remote, string? remoteBranch, bool setUpstream)
+    {
+        if (_disposed)
+            return false;
+        var push = new PushWrite(branch, remote, remoteBranch, setUpstream, null);
+        if (!await RunPushAsync(push, $"Push {branch} to {push.Destination}") || _disposed)
+            return false;
+        int serial;
+        lock (_gate)
+            serial = _statusRequests;
+        await ShownAfterAsync(serial);
+        return !_disposed;
+    }
+
+    /// <summary>The template the host's own Create form starts with, at <paramref name="ref"/> (a full ref;
+    /// <see cref="PullRequestTemplate"/>, GitLab's <c>Default.md</c> alone; RepoSession.pullRequestTemplate at 76522de),
+    /// read off the UI thread with the read environment; null when there is none or it can't be read. Never
+    /// throws.</summary>
+    internal Task<string?> PullRequestTemplateAsync(string @ref, HostingKind kind) =>
+        ReadQuietlyAsync("pull request template", (runner, env, ct) =>
+            PullRequestTemplate.ReadAsync(@ref, runner, _path, env, kind: kind, defaultOnly: true, ct: ct));
+
+    /// <summary>The subjects of the commits a pull request from <paramref name="head"/> into <paramref name="base"/>
+    /// would have, newest first, at most <paramref name="limit"/> (both full refs, the remote-tracking branches the host
+    /// compares; RepoSession.commitSubjects at 76522de), read off the UI thread; null when git cannot read them. Never
+    /// throws.</summary>
+    internal Task<IReadOnlyList<string>?> CommitSubjectsAsync(string @base, string head, int limit) =>
+        ReadQuietlyAsync<IReadOnlyList<string>>("commit subjects", async (runner, env, ct) =>
+        {
+            GitResult result = await runner.RunAsync(
+                ["log", "-z", "--no-show-signature", "--format=%s",
+                    "--max-count=" + limit.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    "--end-of-options", $"{@base}..{head}", "--"], _path, env, ct: ct).ConfigureAwait(false);
+            return result.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        });
+
+    /// <summary>A warning toast of a hosting action (the Mac's <c>postToast(.warning(…))</c>: a created pull request
+    /// whose follow-ups failed). UI thread.</summary>
+    internal void WarnHosted(string title, string detail)
+    {
+        if (!_disposed)
+            WriteFailed?.Invoke(Warning(title, detail));
+    }
+
+    /// <summary>Runs the git read <paramref name="read"/> on a thread-pool thread with the runner and the read
+    /// environment; null when git is not resolved yet, the read fails or the tab closed (another failure is recorded as
+    /// <paramref name="what"/>).</summary>
+    private Task<T?> ReadQuietlyAsync<T>(
+        string what, Func<GitRunner, Dictionary<string, string>, CancellationToken, Task<T?>> read)
+        where T : class =>
+        Task.Run(async () =>
+        {
+            if (_runner is not { } runner || _disposed)
+                return null;
+            try
+            {
+                CancellationToken token = _cancel.Token;
+                Dictionary<string, string> env = await ReadEnvironmentAsync(_path, token).ConfigureAwait(false);
+                return await read(runner, env, token).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is GitError or OperationCanceledException or ObjectDisposedException)
+            {
+                return null;
+            }
+            catch (Exception error)
+            {
+                CrashLog.Recovered($"RepoTabSession {what} (not read)", error);
+                return null;
+            }
+        });
 
     /// <summary>The tab was shown or hidden (<see cref="SetShown"/>): the watch restarts with it, and the restart reloads
     /// stale lists as the tab shows. UI thread.</summary>
@@ -263,14 +388,28 @@ internal sealed partial class RepoTabSession
     }
 
     /// <summary>A fetch or pull went through: the lists are read again (a pull request opened meanwhile gets its
-    /// chip), only in the shown tab; a hidden one reloads its stale lists as it shows again. UI thread.</summary>
-    private void RefreshHostingAfterFetch()
+    /// chip), also with the PRs tab hidden. A user's Fetch All, Fetch or Pull reads them whether the tab shows or not
+    /// (RepoSession.swift 6607 at 76522de); an auto-fetch (<paramref name="autoFetch"/>) only in the shown tab, a hidden
+    /// one reloads its stale lists as it shows again (1839). UI thread.</summary>
+    private void RefreshHostingAfterFetch(bool autoFetch = false)
+    {
+        bool shown;
+        lock (_gate)
+            shown = !_hidden;
+        if ((shown || !autoFetch) && !_disposed && _hosting is { } store)
+            _ = store.RefreshNow();
+    }
+
+    /// <summary>The window was activated (the Mac's <c>refreshIfStale</c> on didBecomeActive, 6830fd9): the shown tab
+    /// reloads its lists, and so the graph's chips, when they are older than <see cref="HostingStore.StaleAfter"/>,
+    /// also with the PRs tab hidden. Never blocks: the reads run off the UI thread. UI thread.</summary>
+    internal void RefreshHostingIfStale()
     {
         bool shown;
         lock (_gate)
             shown = !_hidden;
         if (shown && !_disposed && _hosting is { } store)
-            _ = store.RefreshNow();
+            _ = store.RefreshIfStale();
     }
 
     /// <summary>The tab closed: the watch is cancelled (the store's Stop does not end it) and the store stops, its
@@ -284,6 +423,12 @@ internal sealed partial class RepoTabSession
         {
             page.Changed -= OnPullDetailChanged;
             page.Close();
+        }
+
+        if (_issueDetail is { } issue)
+        {
+            issue.Changed -= OnIssueDetailChanged;
+            issue.Close();
         }
 
         if (_hosting is not { } store)
@@ -361,6 +506,34 @@ internal sealed partial class RepoTabSession
         catch (Exception error)
         {
             CrashLog.Recovered("RepoTabSession.PullDetailChanged", error);
+        }
+    }
+
+    /// <summary>The issue page model changed (any thread, also inside Load and Close on the UI thread):
+    /// <see cref="IssueDetailChanged"/> is queued on the UI thread, once until it ran.</summary>
+    private void OnIssueDetailChanged()
+    {
+        if (Interlocked.Exchange(ref _issueChangeQueued, 1) == 1)
+            return;
+        DispatcherQueue? dispatcher;
+        lock (_gate)
+            dispatcher = _dispatcher;
+        if (dispatcher is null || !dispatcher.TryEnqueue(RaiseIssueDetailChanged))
+            Volatile.Write(ref _issueChangeQueued, 0);
+    }
+
+    private void RaiseIssueDetailChanged()
+    {
+        Volatile.Write(ref _issueChangeQueued, 0);
+        if (_disposed)
+            return;
+        try
+        {
+            IssueDetailChanged?.Invoke();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("RepoTabSession.IssueDetailChanged", error);
         }
     }
 

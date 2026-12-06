@@ -69,10 +69,10 @@ namespace Histq.App.Repo;
 /// A row of the sidebar's PRs tab opens its pull request or issue in the graph's place (RepoLayoutView.swift's panel2
 /// overlays, 476-488 at 76522de): the row is selected and the session starts the load in the click's call, and in that
 /// frame the graph's card collapses and the hosted card shows its placeholder (skeleton bars, a spinner fading in after
-/// SpinnerDelay); the pull request's view (<see cref="IHostedDetailView"/>) shows once its detail is in. An open pull
-/// request hides the detail and its divider, the card taking their room (RepoLayoutView.hidesDetail, Classic); an issue
-/// keeps them. A graph selection, a sidebar ref, a compare, a file or a tool opened, or Esc closes it and clears the
-/// PRs tab's selection.
+/// SpinnerDelay); the pull request's or the issue's view (<see cref="IHostedDetailView"/>) shows from that frame,
+/// drawing its own placeholder until its detail is in. An open pull request hides the detail and its divider, the card
+/// taking their room (RepoLayoutView.hidesDetail, Classic); an issue keeps them. A graph selection, a sidebar ref, a
+/// compare, a file or a tool opened, or Esc closes it and clears the PRs tab's selection.
 /// </para> When it is unmounted (the tab closed or no longer kept, its window closed)
 /// <see cref="Close"/> stops the load.
 /// <para>
@@ -128,6 +128,11 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// opened); null while none is plugged in.</summary>
     private IHostedDetailView? _pullView;
     private bool _pullViewAsked;
+
+    /// <summary>The issue view <see cref="CreateIssueView"/> made (once, with the first issue opened); null while none is
+    /// plugged in.</summary>
+    private IHostedDetailView? _issueView;
+    private bool _issueViewAsked;
 
     /// <summary>The app, not the user, is selecting in the graph: the selection keeps the tool open. A tool's row
     /// selecting its commit (RepoSession.selectKeepingTool, opensHistoryEntry), or new data (<see cref="OnLoaded"/>).
@@ -207,6 +212,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _sidebar.SetHost(this);
         _graph.RowMenuRequested += OnGraphRowMenuRequested;
         _graph.BadgeActivated += OnGraphBadgeActivated;
+        // A badge's pull request chip opens it in panel 2 as a PRs tab row does (the Mac's onOpenPullRequest).
+        _graph.PullRequestOpened += number => OnHostedInvoked(new HostedItem.PullRequest(number));
         _graph.ShowAllRequested += () => ((IRepoMenuHost)this).ShowAll();
 
         // Ctrl+F: the graph search of the shown tab (a kept tab's layout is Collapsed and leaves it to the others).
@@ -260,6 +267,11 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _session.ToolChanged += OnToolChanged;
         _session.HostedChanged += OnHostedChanged;
         _session.PullDetailChanged += OnPullDetailChanged;
+        _session.IssueDetailChanged += OnIssueDetailChanged;
+        // The graph's PR chips follow the store's map (the same map again draws nothing new); a layout made again for
+        // a kept session shows the chips it already has.
+        _session.HostingChanged += () => _graph.SetPullRequests(_session.Hosting.BranchPullRequests);
+        _graph.SetPullRequests(_session.Hosting.BranchPullRequests);
         _session.Loaded += OnLoaded;
         _session.Failed += OnFailed;
         _session.FolderGone += () => _window.Manager.ShowFolderGone(_session);
@@ -377,6 +389,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         ReleaseToolView();
         _hostedCard?.Release();
         _pullView?.Release();
+        _issueView?.Release();
         _graph.Release();
     }
 
@@ -898,6 +911,13 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// </summary>
     partial void CreatePullRequestView(ref IHostedDetailView? view);
 
+    /// <summary>
+    /// Makes the view of an open issue (task 10.1's IssueDetailView), once per layout, with the first issue opened, the
+    /// same way (its file implements this hook). Not implemented, an issue shows the hosted card's placeholder, then its
+    /// minimal card.
+    /// </summary>
+    partial void CreateIssueView(ref IHostedDetailView? view);
+
     /// <summary>A row of the PRs tab was clicked (it is selected already): the session opens its item, which shows in
     /// this call (<see cref="OnHostedChanged"/>). An open that waits for the leave prompt gives the row's selection
     /// back to what panel 2 shows.</summary>
@@ -932,6 +952,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         bool isPull = item is HostedItem.PullRequest;
         if (isPull)
             MakePullView(card);
+        else
+            MakeIssueView(card);
         int span = isPull ? 3 : 1;
         Grid.SetColumnSpan(card.Card, span);
         Grid.SetColumnSpan(_banner, span);
@@ -943,9 +965,16 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             SetShown(tool, false);
         SetShown(card.Card, true);
         if (isPull)
+        {
+            _issueView?.Hide();
             _pullView?.Show(item.Number);
+        }
         else
+        {
             _pullView?.Hide();
+            _issueView?.Show(item.Number);
+        }
+
         ShowHostedState(card, item, opened: true);
     }
 
@@ -959,19 +988,28 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         ShowHostedState(card, item, opened: false);
     }
 
+    /// <summary>The open issue's page changed (a load's answer, an action): its view reads it again. UI thread.</summary>
+    private void OnIssueDetailChanged()
+    {
+        if (_closed || _hostedCard is not { } card || _session.OpenHosted is not HostedItem.Issue item)
+            return;
+        _issueView?.Refresh();
+        ShowHostedState(card, item, opened: false);
+    }
+
     /// <summary>
-    /// What the hosted card shows for <paramref name="item"/>: a pull request's view at once when one is plugged in (it
-    /// draws its header, back button and tabs over its own content placeholder from the click's frame, as
-    /// PRDetailView does, its cards on a bare card: no panel container); else the placeholder until its detail is in
-    /// (a kept detail is in at once), then a minimal card (its title, a load's failure, Open on the host). An issue
-    /// shows that minimal card at once: its page (IssueDetailView) is not built yet, and nothing loads.
-    /// <paramref name="opened"/>: a new open, whose spinner waits SpinnerDelay again.
+    /// What the hosted card shows for <paramref name="item"/>: a pull request's or an issue's view at once when one is
+    /// plugged in (it draws its header and back button over its own content placeholder from the click's frame, as
+    /// PRDetailView and IssueDetailView do, its cards on a bare card: no panel container); else the placeholder until
+    /// its detail is in (a kept detail is in at once), then a minimal card (its title, a load's failure, Open on the
+    /// host). <paramref name="opened"/>: a new open, whose spinner waits SpinnerDelay again.
     /// </summary>
     private void ShowHostedState(HostedCard card, HostedItem item, bool opened)
     {
         HostingStore store = _session.Hosting;
         HostingKind kind = store.Kind;
-        bool bare = item is HostedItem.PullRequest && _pullView is not null;
+        IHostedDetailView? view = item is HostedItem.PullRequest ? _pullView : _issueView;
+        bool bare = view is not null;
         if (bare)
         {
             card.Card.Background = null;
@@ -983,14 +1021,14 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             card.Card.ClearValue(Border.BorderThicknessProperty);
         }
 
+        if (view is not null)
+        {
+            card.ShowView(view.Element);
+            return;
+        }
+
         if (item is HostedItem.PullRequest)
         {
-            if (_pullView is not null)
-            {
-                card.ShowView();
-                return;
-            }
-
             Loadable<PullRequestDetail> state = _session.PullDetail.State;
             if (state.State is LoadableState.Idle or LoadableState.Loading)
             {
@@ -1006,9 +1044,18 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             return;
         }
 
+        Loadable<IssueDetail> issueState = _session.IssueDetail.State;
+        if (issueState.State is LoadableState.Idle or LoadableState.Loading)
+        {
+            card.ShowPlaceholder(opened);
+            return;
+        }
+
         card.ShowMinimal(
-            Heading("Issue", kind, item, store.Row(item)?.Title),
-            "This issue's page is not in this build yet.",
+            Heading("Issue", kind, item, issueState.Value?.Issue.Title ?? store.Row(item)?.Title),
+            issueState.State == LoadableState.Failed && issueState.Message is { } issueFailure
+                ? DisplayText.Sanitize(issueFailure)
+                : null,
             kind, store.WebUrl(new HostedWebTarget.Issue(item.Number)));
     }
 
@@ -1027,6 +1074,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             return;
         bool focusGraph = HasFocusInside(card.Card);
         _pullView?.Hide();
+        _issueView?.Hide();
         card.Hide();
         Grid.SetColumnSpan(_banner, 1);
         SetShown(DetailPanel, true);
@@ -1052,6 +1100,20 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         card.SetView(view.Element);
     }
 
+    /// <summary>Asks <see cref="CreateIssueView"/> for the issue view once and puts it in the card.</summary>
+    private void MakeIssueView(HostedCard card)
+    {
+        if (_issueViewAsked)
+            return;
+        _issueViewAsked = true;
+        IHostedDetailView? view = null;
+        CreateIssueView(ref view);
+        if (view is null)
+            return;
+        _issueView = view;
+        card.SetView(view.Element);
+    }
+
     private HostedCard HostedPanel()
     {
         if (_hostedCard is { } made)
@@ -1068,8 +1130,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// <summary>
     /// The card of an open pull request or issue in the graph's place (code-built, as the tool's card): the layout's
     /// placeholder (the detail's skeleton bars and a spinner that fades in only after SpinnerDelay, so a fast load never
-    /// flashes it), the pull request view plugged in (<see cref="IHostedDetailView"/>), and a minimal card (a heading,
-    /// a line of text, Open on the host) where no view shows the item. One of the three shows at a time.
+    /// flashes it), the pull request and issue views plugged in (<see cref="IHostedDetailView"/>), and a minimal card (a
+    /// heading, a line of text, Open on the host) where no view shows the item. One of them shows at a time.
     /// </summary>
     private sealed class HostedCard
     {
@@ -1081,7 +1143,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         private readonly TextBlock _heading;
         private readonly TextBlock _message;
         private readonly Button _open;
-        private FrameworkElement? _view;
+        private readonly List<FrameworkElement> _views = [];
         private Uri? _webUrl;
         private bool _released;
 
@@ -1154,20 +1216,20 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         /// <summary>The card, put in panel 2 by the layout.</summary>
         public Border Card { get; }
 
-        /// <summary>What the card shows now (one at a time; for the QA probes too): the placeholder, the pull request
-        /// view, or the minimal card.</summary>
+        /// <summary>What the card shows now (one at a time; for the QA probes too): the placeholder, a plugged-in view,
+        /// or the minimal card.</summary>
         public bool ShowsPlaceholder => _placeholder.Visibility == Visibility.Visible;
 
-        public bool ShowsView => _view is { Visibility: Visibility.Visible };
+        public bool ShowsView => _views.Exists(view => view.Visibility == Visibility.Visible);
 
         public bool ShowsMinimal => _minimal.Visibility == Visibility.Visible;
 
-        /// <summary>Puts the pull request view in the card (collapsed until <see cref="ShowView"/>).</summary>
+        /// <summary>Puts a pull request or issue view in the card (collapsed until <see cref="ShowView"/>).</summary>
         public void SetView(FrameworkElement view)
         {
             view.Visibility = Visibility.Collapsed;
             _root.Children.Add(view);
-            _view = view;
+            _views.Add(view);
         }
 
         /// <summary>The placeholder shows; <paramref name="restart"/> (a new open) hides the spinner and waits
@@ -1176,22 +1238,31 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         {
             bool shown = SetShown(_placeholder, true) is true;
             SetShown(_minimal, false);
-            if (_view is not null)
-                SetShown(_view, false);
+            HideViews(null);
             if (!restart && !shown)
                 return;
             StopSpinner();
             _spinnerTimer.Start();
         }
 
-        /// <summary>The pull request view shows (its detail is in, or its load failed).</summary>
-        public void ShowView()
+        /// <summary><paramref name="view"/> shows (a view put in with <see cref="SetView"/>), the others not.</summary>
+        public void ShowView(FrameworkElement view)
         {
             StopSpinner();
             SetShown(_placeholder, false);
             SetShown(_minimal, false);
-            if (_view is not null)
-                SetShown(_view, true);
+            HideViews(view);
+            SetShown(view, true);
+        }
+
+        /// <summary>Every view but <paramref name="kept"/> is collapsed.</summary>
+        private void HideViews(FrameworkElement? kept)
+        {
+            foreach (FrameworkElement each in _views)
+            {
+                if (each != kept)
+                    SetShown(each, false);
+            }
         }
 
         /// <summary>The minimal card shows <paramref name="heading"/>, <paramref name="message"/> (none: no line) and
@@ -1200,8 +1271,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         {
             StopSpinner();
             SetShown(_placeholder, false);
-            if (_view is not null)
-                SetShown(_view, false);
+            HideViews(null);
             _heading.Text = heading;
             _message.Text = message ?? "";
             SetShown(_message, message is not null);
@@ -2155,7 +2225,10 @@ public sealed partial class PanelDivider : Grid
 
 /// <summary>
 /// The view of an open pull request in panel 2 (task 8.3's PrDetailView), made by
-/// <see cref="RepoLayoutView"/>'s <c>CreatePullRequestView</c> hook, once per layout, and kept across pull requests.
+/// <see cref="RepoLayoutView"/>'s <c>CreatePullRequestView</c> hook, once per layout, and kept across pull requests; an
+/// open issue's (task 10.1's IssueDetailView, <c>CreateIssueView</c>) the same way, with
+/// <see cref="RepoTabSession.IssueDetail"/> and <see cref="RepoTabSession.IssueDetailChanged"/> in place of the pull
+/// request's.
 /// It reads the tab session's <see cref="RepoTabSession.PullDetail"/> (with <see cref="RepoTabSession.PageHost"/> for
 /// its actions) on the UI thread. Once plugged in, the layout shows it from the click's frame in every state, on a bare
 /// card: it draws its own header and its content's placeholder while the state is Loading (a kept detail is Loaded in

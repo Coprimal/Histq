@@ -342,8 +342,14 @@
 #       own call: frame 1); requests.actions inline, review, assignees, reviewers, labels, close, reopen and merge each
 #       ok and written (writeStatus 2xx; their re-reads are a full reload plus the PRs tab's lists, not graded);
 #       pageSteps.inline composerAtClick, optimisticThread and optimisticCard true; pageSteps.merge started and
-#       mergedBoxShown true with methodShown "squash"; pageSteps.notRun empty. A missing page-step field FAILs in stub
-#       mode only. real (-HistqPrRun real:2 on the persistent profile's demo repo, no stub flag): requests.perOpen
+#       mergedBoxShown true with methodShown "squash"; then the phase-10 steps of M8 task 10.6 (phase10, run before the
+#       merge; needs the pr-stub-repo fixture made after task 10.6, whose main holds the PR template):
+#       phase10.issue placeholderAtClick true and contentMs recorded (issue #2's row click); phase10.createPr
+#       entryEnabled and templateMarker true (the description filled from the template), openedInPanel true and number
+#       recorded; phase10.chip openedAtPress and selectionUnchanged true with contentMs recorded; phase10.refresh fetchOk
+#       true and pullsAfterFetch > 0 (Fetch All, then the open pull requests read in its flow); requests.actions
+#       issueComment and createPr each ok and written (2xx); pageSteps.notRun empty (a failed phase-10 step is listed
+#       there too). A missing page-step or phase-10 field FAILs in stub mode only. real (-HistqPrRun real:2 on the persistent profile's demo repo, no stub flag): requests.perOpen
 #       10-17 (the row click until the page settled, the PRs tab's list loads left out); reply and resolve ok, written
 #       (2xx) and re-reading 2-4 requests after the write; cleanup.replyDeleted and cleanup.threadUnresolved "ok";
 #       replyId (a positive integer) and threadNodeId recorded; requests.hosts non-empty and naming only api.github.com
@@ -370,9 +376,15 @@
 #   windows/scripts/qa-data.sh pr-stub-repo
 #       Prints (changes nothing itself) the PowerShell 5 script (ASCII) that makes the repo of the -HistqPrRun stub run
 #       (M8 task 9.5): C:\HistqQA\data\m8-pr-stub\origin.git, a LOCAL bare origin with main, feature and
-#       refs/pull/1/head (3 small commits), and C:\HistqQA\data\m8-pr-stub\demo, its clone-like work repo (git init,
+#       refs/pull/1/head (3 small commits; main's first one also holds .github/pull_request_template.md with the line
+#       "Histq QA pull request template marker", task 10.6's Create Pull Request prefill), and
+#       C:\HistqQA\data\m8-pr-stub\demo, its clone-like work repo (git init,
 #       user.name/user.email, commit.gpgsign and core.autocrlf false in its own config, origin = that bare repo's path, main checked out
-#       with origin/main and origin/feature fetched), plus the run's fresh state folder C:\HistqQA\state\m8-pr-stub with
+#       with origin/main and origin/feature fetched, no local feature branch, so origin/feature is its row's only badge
+#       and draws the stub's #1 chip whole), a local bare copy of the origin for each repository of the GitHub
+#       stub's clone picker (GET /user/repos: C:\HistqQA\data\m8-pr-stub\hosted\<owner>\<name>.git for acme/api-gateway,
+#       acme/design-system, acme/infra, stub/dotfiles and stub/stub, the stub's clone_url values, so a clone picked from
+#       the stub never reaches the network; task 10.6), plus the run's fresh state folder C:\HistqQA\state\m8-pr-stub with
 #       preferences.json (auto-fetch off; [IO.File]::WriteAllText, no BOM). The stub needs no github.com URL: with
 #       -HistqGitHubStub YES the tab's HostingStore takes the stub's client and stub/stub before it reads any remote
 #       (TryResolveLocked), through the remote named origin, so origin stays a local path and the merge's prune
@@ -2913,6 +2925,7 @@ CONTENT_LIMIT_MS = 1372
 STUB_REREADS = (("reply", 3), ("resolve", 4), ("react", 2))
 PAGE_TABS = ("commits", "checks", "files", "conversation")
 PAGE_WRITES = ("inline", "review", "assignees", "reviewers", "labels", "close", "reopen", "merge")
+PHASE10_WRITES = ("issueComment", "createPr")
 REAL_HOSTS = {"api.github.com", "github.com"}
 CLEANUP_WORDS = {"ok", "failed", "notFound", "ambiguous", "pending", "notNeeded"}
 
@@ -2987,6 +3000,12 @@ for key in ("inline", "merge"):
     part = get(key, steps)
     if isinstance(part, dict):
         print(f"INFO  {key}: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())))
+phase10 = get("phase10")
+for key in ("issue", "createPr", "chip", "refresh"):
+    part = get(key, phase10)
+    if isinstance(part, dict):
+        print(f"INFO  phase10 {key}: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())
+                                                  if not isinstance(value, (list, dict))))
 if leaks:
     print("INFO  error and routes withheld: the file holds a leak-grep pattern")
 else:
@@ -3010,6 +3029,10 @@ else:
     merge_part = get("merge", steps)
     if get("methodShown", merge_part) not in (MISSING, None):
         print(f"INFO  merge method shown: {v(get('methodShown', merge_part))}")
+    for key, field in (("issue", "routes"), ("createPr", "openRoutes"), ("refresh", "routes")):
+        routes = get(field, get(key, phase10))
+        for route in routes if isinstance(routes, list) else []:
+            print(f"INFO  phase10 {key} {v(route)}")
 
 grade(mode in ("stub", "real"), "mode is stub or real", mode=mode if mode is MISSING else (mode in ("stub", "real")))
 grade(get("refused") is False, "not refused", refused=get("refused"))
@@ -3068,6 +3091,35 @@ if mode == "stub":
           "merge: squash picked, Merge clicked (confirmation by the QA hook), the merged box shown",
           started=get("started", merge), mergedBoxShown=get("mergedBoxShown", merge),
           methodSquash=method if method is MISSING else method == "squash")
+    # The phase-10 steps (M8 task 10.6); a missing field FAILs here, in stub mode only.
+    issue = get("issue", phase10)
+    grade(get("placeholderAtClick", issue) is True and number(get("contentMs", issue)),
+          "issue #2: its row's click shows the issue's placeholder in the click's own call (frame 1), then its content",
+          placeholderAtClick=get("placeholderAtClick", issue), contentMs=get("contentMs", issue),
+          requests=get("requests", issue))
+    create = get("createPr", phase10)
+    grade(get("entryEnabled", create) is True and get("templateMarker", create) is True,
+          "Create Pull Request: the menu entry enabled, the form's description filled from the template",
+          entryEnabled=get("entryEnabled", create), dialogShown=get("dialogShown", create),
+          descriptionPrefilled=get("descriptionPrefilled", create), templateMarker=get("templateMarker", create))
+    grade(get("openedInPanel", create) is True and count(get("number", create)),
+          "Create Pull Request: the created pull request opens in panel 2",
+          openedInPanel=get("openedInPanel", create), number=get("number", create), openMs=get("openMs", create))
+    chip = get("chip", phase10)
+    grade(get("openedAtPress", chip) is True and get("selectionUnchanged", chip) is True and number(get("contentMs", chip)),
+          "chip: a press on #1's drawn chip opens it in the press's call, the graph's selection unchanged",
+          drawn=get("drawn", chip), cut=get("cut", chip), openedAtPress=get("openedAtPress", chip),
+          selectionUnchanged=get("selectionUnchanged", chip), contentMs=get("contentMs", chip))
+    refresh = get("refresh", phase10)
+    pulls = get("pullsAfterFetch", refresh)
+    grade(get("fetchOk", refresh) is True and count(pulls) and pulls > 0,
+          "refresh after fetch: Fetch All went through, then the open pull requests were read in its flow",
+          fetchOk=get("fetchOk", refresh), pullsAfterFetch=pulls)
+    for name in PHASE10_WRITES:
+        phase = get(name, actions)
+        status = get("writeStatus", phase)
+        grade(get("ok", phase) is True and count(status) and 200 <= status < 300, f"{name}: written (2xx)",
+              ok=get("ok", phase), writeStatus=status, rereads=get("rereads", phase), ms=get("ms", phase))
     not_run = get("notRun", steps)
     grade(isinstance(not_run, dict) and not not_run, "every page step ran (pageSteps.notRun empty)",
           notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
@@ -3180,7 +3232,9 @@ pr_stub_repo() {
   cat <<'PS'
 # Generated by windows/scripts/qa-data.sh pr-stub-repo: the repo of the -HistqPrRun stub run (plan
 # 2026-12-04-windows-m8-hosting-prs, task 9.5). C:\HistqQA\data\m8-pr-stub\origin.git is a LOCAL bare origin (main,
-# feature, refs/pull/1/head); C:\HistqQA\data\m8-pr-stub\demo is the work repo whose origin is that path; the run's
+# feature, refs/pull/1/head; main holds .github/pull_request_template.md for the Create Pull Request prefill);
+# C:\HistqQA\data\m8-pr-stub\hosted\<owner>\<name>.git are bare copies of it, the GitHub stub's clone picker URLs
+# (task 10.6); C:\HistqQA\data\m8-pr-stub\demo is the work repo whose origin is that path; the run's
 # state folder C:\HistqQA\state\m8-pr-stub is made fresh with auto-fetch off. No github.com URL is needed: with
 # -HistqGitHubStub YES the tab's HostingStore takes the stub's client and stub/stub before it reads any remote, through
 # the remote named origin, so the merge's prune (git ls-remote origin) and any fetch never leave the VM. The stub's
@@ -3199,6 +3253,7 @@ $root = 'C:\HistqQA\data\m8-pr-stub'
 $state = 'C:\HistqQA\state\m8-pr-stub'
 $origin = "$root\origin.git"
 $demo = "$root\demo"
+$hosted = "$root\hosted"
 if (-not (Test-Path $g)) { throw "no git at $g" }
 function Invoke-Git {
   & $g @args
@@ -3220,7 +3275,11 @@ Invoke-Git -C $demo config commit.gpgsign false
 # LF files as written (no CRLF warning on stderr from Git for Windows' autocrlf default).
 Invoke-Git -C $demo config core.autocrlf false
 [IO.File]::WriteAllText("$demo\README.md", "Histq QA stub pull request repo`n")
-Invoke-Git -C $demo add README.md
+# The Create Pull Request form's template (task 10.6): on main from the first commit, so origin/main has it after the
+# fetch below; the probe looks for its marker line.
+New-Item -ItemType Directory -Force "$demo\.github" | Out-Null
+[IO.File]::WriteAllText("$demo\.github\pull_request_template.md", "## Summary`n`nHistq QA pull request template marker`n`n- [ ] Tested`n")
+Invoke-Git -C $demo add README.md .github/pull_request_template.md
 Invoke-Git -C $demo commit -q -m 'Initial commit'
 Invoke-Git -C $demo checkout -q -b feature
 [IO.File]::WriteAllText("$demo\feature.txt", ((1..10 | ForEach-Object { "line $_" }) -join "`n") + "`n")
@@ -3233,9 +3292,19 @@ Invoke-Git -C $demo checkout -q main
 Invoke-Git -C $demo remote add origin $origin
 Invoke-Git -C $demo push -q -u origin main
 Invoke-Git -C $demo push -q origin feature 'feature:refs/pull/1/head'
+# No local feature (task 10.6): origin/feature is then its row's only badge, whole in the default 150 epx Branch / Tag
+# column, so it draws #1's chip (a second badge on the row would leave only the first one drawn, without the chip).
+Invoke-Git -C $demo branch -q -D feature
 Invoke-Git -C $demo fetch -q origin
 Invoke-Git -C $demo update-index -q --refresh
-'made ' + $demo + ': origin ' + (& $g -C $demo remote get-url origin) + ', origin refs ' + ((& $g -C $origin for-each-ref --format='%(refname)') -join ' ') + '; state ' + $state
+# The GitHub stub's clone picker (GET /user/repos, task 10.6): each listed repository's clone_url is a local bare copy
+# of the origin under $hosted (GitHubStub.HostedClones), so a clone picked there never reaches the network.
+foreach ($repo in @('acme/api-gateway', 'acme/design-system', 'acme/infra', 'stub/dotfiles', 'stub/stub')) {
+  $owner, $name = $repo -split '/'
+  New-Item -ItemType Directory -Force "$hosted\$owner" | Out-Null
+  Invoke-Git clone -q --bare $origin "$hosted\$owner\$name.git"
+}
+'made ' + $demo + ': origin ' + (& $g -C $demo remote get-url origin) + ', origin refs ' + ((& $g -C $origin for-each-ref --format='%(refname)') -join ' ') + '; clone list ' + $hosted + '; state ' + $state
 PS
 }
 

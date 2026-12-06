@@ -540,7 +540,10 @@ public sealed partial class PullRequestPage
             dropped = _loadCts;
             _loadCts = null;
             _generation++;
-            _reloading = reloads;
+            // The header's icon spins from the click (a quiet load changes nothing else it shows), raised below.
+            var reloading = reloads && api is not null;
+            _dirty |= reloading != _reloading;
+            _reloading = reloading;
             if (number != _number)
                 ResetForAnother();
             _number = number;

@@ -826,8 +826,16 @@ public sealed partial class PullRequestPage
         var kind = client.Kind;
         if (c.Optimistic is { } optimistic)
         {
-            var page = Paged(optimistic.Shown, optimistic.Comments, optimistic.Threads, c.Inputs);
-            ReplacePage(optimistic.Shown.LoadID, number, page, c.SavedDescription, optimistic.Shown.ExcerptsPending, client);
+            // A page that cannot be built shows no optimistic change: the write and its cleanup still run.
+            try
+            {
+                var page = Paged(optimistic.Shown, optimistic.Comments, optimistic.Threads, c.Inputs);
+                ReplacePage(optimistic.Shown.LoadID, number, page, c.SavedDescription, optimistic.Shown.ExcerptsPending, client);
+            }
+            catch (Exception unbuilt)
+            {
+                System.Diagnostics.Trace.WriteLine($"Histq: the pull request's optimistic page was not built: {unbuilt.GetType().Name}");
+            }
         }
 
         var error = await RunAsync(action, c.HostKey, client, c.Api.Repository, number, c.Pending).ConfigureAwait(false);

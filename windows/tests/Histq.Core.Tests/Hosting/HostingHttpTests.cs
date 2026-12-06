@@ -3,7 +3,8 @@
 // only in the Authorization header and only to the request's own origin (a redirect anywhere else is not followed: its
 // 3xx comes back and no request reaches the other host), and no error text shows it. The Mac rows run over HostingHttp
 // until the clients come in phase 4. Windows rows: the redirect methods, the hop cap, transport failures, the GitLab,
-// Bitbucket and OAuth error bodies (checked against HostingHTTP.swift at 76522de, otherMessage), and Decode<T>.
+// Bitbucket and OAuth error bodies (checked against HostingHTTP.swift at 76522de, otherMessage), Decode<T>, and the
+// clone URL host check (IsHttpsUrlOnHost).
 namespace Histq.Core.Tests;
 
 public sealed class HostingHttpTests
@@ -548,4 +549,39 @@ public sealed class HostingHttpObserverTests
         Assert.Equal(["/user", "/login/device/code"], stub.Requests.Select(request => request.Path));
         Assert.Empty(stub.Unmatched);
     }
+
+    // Windows row (no Mac counterpart: the Mac clones the API's clone_url as is): a listed repository's clone URL is
+    // cloned only when it is https on the account's own host with no userinfo, as both System.Uri and git read it.
+    [Theory]
+    [InlineData("https://github.com/octo/hello.git", "github.com", true)]
+    [InlineData("https://GitHub.com/octo/hello.git", "github.com", true)]
+    [InlineData("https://github.com/octo/hello.git", "GitHub.com", true)]
+    [InlineData("https://ghe.histq.invalid:8443/octo/hello.git", "ghe.histq.invalid:8443", true)]
+    [InlineData("https://ghe.histq.invalid/octo/hello.git", "ghe.histq.invalid:8443", false)]
+    [InlineData("https://ghe.histq.invalid:8443/octo/hello.git", "ghe.histq.invalid", false)]
+    [InlineData("http://github.com/octo/hello.git", "github.com", false)]
+    [InlineData("HTTPS://github.com/octo/hello.git", "github.com", false)]
+    [InlineData("ssh://git@github.com/octo/hello.git", "github.com", false)]
+    [InlineData("git@github.com:octo/hello.git", "github.com", false)]
+    [InlineData("ext::sh -c touch% /tmp/x", "github.com", false)]
+    [InlineData("https://user@github.com/octo/hello.git", "github.com", false)]
+    [InlineData("https://user:pass@github.com/octo/hello.git", "github.com", false)]
+    [InlineData("https://github.com@evil.histq.invalid/octo/hello.git", "github.com", false)]
+    [InlineData("https://github.com.evil.histq.invalid/octo/hello.git", "github.com", false)]
+    [InlineData("https://evil.histq.invalid/github.com/hello.git", "github.com", false)]
+    [InlineData("https://github.com./octo/hello.git", "github.com", false)]
+    [InlineData("https://github.com\\@evil.histq.invalid/octo/hello.git", "github.com", false)]
+    [InlineData("https://evil.histq.invalid\\@github.com/octo/hello.git", "github.com", false)]
+    [InlineData("https://g\u0456thub.com/octo/hello.git", "github.com", false)]
+    [InlineData("https://github.com", "github.com", false)]
+    [InlineData(" https://github.com/octo/hello.git", "github.com", false)]
+    [InlineData("https://github.com/octo/hello.git\n", "github.com", false)]
+    [InlineData("https://github.com/octo hello.git", "github.com", false)]
+    [InlineData("-https://github.com/octo/hello.git", "github.com", false)]
+    [InlineData("C:\\HistqQA\\data\\hello.git", "github.com", false)]
+    [InlineData("file:///C:/HistqQA/hello.git", "github.com", false)]
+    [InlineData("https://github.com/octo/hello.git", "github.com/evil", false)]
+    [InlineData("https://github.com/octo/hello.git", "", false)]
+    public void ACloneUrlIsHttpsOnTheAccountsHostOnly(string url, string host, bool expected) =>
+        Assert.Equal(expected, HostingHttp.IsHttpsUrlOnHost(url, host));
 }

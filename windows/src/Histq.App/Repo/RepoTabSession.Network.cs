@@ -710,8 +710,9 @@ internal sealed partial class RepoTabSession
             if (tags is not null)
             {
                 MergeRemoteTags(tags, generations);
-                // A pull request opened meanwhile gets its graph chip (RepoSession.swift 1839 at 76522de).
-                RefreshHostingAfterFetch();
+                // A pull request opened meanwhile gets its graph chip, only in the shown tab (RepoSession.swift 1839 at
+                // 76522de).
+                RefreshHostingAfterFetch(autoFetch: true);
             }
         }
         finally

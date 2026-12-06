@@ -638,6 +638,28 @@ public static partial class HostingHttp
     }
 
     /// <summary>
+    /// Whether a code host's <paramref name="url"/> (a repository's <c>clone_url</c>) may be cloned as an account on
+    /// <paramref name="host"/> (the account's host, its web host: <c>github.com</c>, never the API's): both parsers must
+    /// agree. System.Uri reads it as absolute <c>https</c> with no userinfo and its IDN-normalised host and port equal to
+    /// <paramref name="host"/> once validated (<see cref="ValidatedHost"/>, a default port counts as none); and the raw
+    /// text is <c>https://&lt;host&gt;/...</c> as git reads it (<see cref="GitInvocation.IsTokenUrl"/>: printable ASCII,
+    /// the authority up to the first <c>/</c>, no userinfo). A non-ASCII host is refused, as ValidatedHost refuses it.
+    /// Windows-only (the Mac clones the API's <c>clone_url</c> as is).
+    /// </summary>
+    public static bool IsHttpsUrlOnHost(string url, string host)
+    {
+        if (ValidatedHost(host) is not { } expected || !GitInvocation.IsTokenUrl(url, expected)
+            || !Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps
+            || uri.UserInfo.Length > 0)
+        {
+            return false;
+        }
+
+        var authority = uri.IsDefaultPort ? uri.IdnHost : $"{uri.IdnHost}:{uri.Port.ToString(CultureInfo.InvariantCulture)}";
+        return ValidatedHost(authority) == expected;
+    }
+
+    /// <summary>
     /// Printable ASCII without spaces or backslashes, and not empty: a newline would end the HTTP header (or a
     /// credential helper's line), and an <c>echo</c> that expands backslashes could print <c>\n</c> as one. GitHub
     /// tokens have neither.

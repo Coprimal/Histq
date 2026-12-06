@@ -390,8 +390,6 @@ public sealed partial class PullRequestPage
                 Pending = pendingReview,
                 ExcerptsPending = excerptsPending,
             };
-            // Every read is in: the source is no longer watched.
-            group.Dispose();
             return (Paged(detail, detail.Comments, detail.Threads, inputs), null);
         }
         catch (Exception error)
@@ -399,6 +397,11 @@ public sealed partial class PullRequestPage
             await group.CancelAsync().ConfigureAwait(false);
             Observe(pullRequest, comments, reviews);
             return (null, error);
+        }
+        finally
+        {
+            // Every read is in, or cancelled: the source is no longer watched.
+            group.Dispose();
         }
     }
 
@@ -924,7 +927,18 @@ public sealed partial class PullRequestPage
 
         _ = Task.Run(() =>
         {
-            var page = Paged(shown, shown.Comments, shown.Threads, inputs);
+            PullRequestDetail page;
+            try
+            {
+                page = Paged(shown, shown.Comments, shown.Threads, inputs);
+            }
+            catch (Exception error)
+            {
+                // The shown page stays; the controls already show the new filter or sort.
+                System.Diagnostics.Trace.WriteLine($"Histq: the pull request's Activity page was not built: {error.GetType().Name}");
+                return;
+            }
+
             var again = false;
             lock (_lock)
             {
@@ -953,7 +967,7 @@ public sealed partial class PullRequestPage
     // Helpers
 
     /// <summary>A read that may fail on its own: its value, or its failure in the host's words.</summary>
-    private static async Task<Loadable<T>> PartAsync<T>(HostingKind kind, Func<Task<T>> read)
+    internal static async Task<Loadable<T>> PartAsync<T>(HostingKind kind, Func<Task<T>> read)
     {
         try
         {
@@ -965,11 +979,11 @@ public sealed partial class PullRequestPage
         }
     }
 
-    private static Task<Loadable<T>> Idle<T>() => Task.FromResult(Loadable<T>.Idle);
+    internal static Task<Loadable<T>> Idle<T>() => Task.FromResult(Loadable<T>.Idle);
 
     /// <summary>Starts <paramref name="call"/>, a call that throws before its first await faulting the task
     /// instead.</summary>
-    private static Task<T> Start<T>(Func<Task<T>> call)
+    internal static Task<T> Start<T>(Func<Task<T>> call)
     {
         try
         {
@@ -982,7 +996,7 @@ public sealed partial class PullRequestPage
     }
 
     /// <summary>The token's user, null when the read fails.</summary>
-    private static async Task<HostedUser?> ViewerAsync(IHostingProvider client, CancellationToken token)
+    internal static async Task<HostedUser?> ViewerAsync(IHostingProvider client, CancellationToken token)
     {
         try
         {
@@ -995,14 +1009,14 @@ public sealed partial class PullRequestPage
     }
 
     /// <summary>Observes the failures of reads a failed fetch leaves behind.</summary>
-    private static void Observe(params Task[] tasks)
+    internal static void Observe(params Task[] tasks)
     {
         foreach (var task in tasks)
             _ = task.ContinueWith(static done => _ = done.Exception, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
-    private static bool Has(IHostingProvider client, HostingCapabilities capability) =>
+    internal static bool Has(IHostingProvider client, HostingCapabilities capability) =>
         (client.Capabilities & capability) == capability;
 
     private static bool HasAny(IHostingProvider client, HostingCapabilities capabilities) =>

@@ -11,8 +11,9 @@
 // takes parent 1) (RepoMenus.commit, GraphMenus.swift 340-366 at 52c12c9; each through CheckoutFlow or a form of
 // OperationDialogs, then the session's write); after them "Squash N Commits…" (the clicked row of a multi-selection) and
 // "Interactive Rebase from Here…", each off with the Mac's reason, open the rebase sheet (GraphMenus.swift 370-379 at
-// d4011a0; InteractiveRebaseView). The other operations come with their milestones; Copy › Link on <remote>
-// with the hosting integrations (M8). Patches (ported from GraphMenus.swift at 888c259: wipPatch 214-245, filePatch
+// d4011a0; InteractiveRebaseView). The other operations come with their milestones. The commit's Copy › "Link on
+// <remote>" (GraphMenus.swift 394-399 and webLink 796-857 at 76522de: the connected provider's page, else GitHub's URL
+// layout; RefMenus.WebLink). Patches (ported from GraphMenus.swift at 888c259: wipPatch 214-245, filePatch
 // 246-259, the commit menu's Copy as Patch / Save as Patch… 400-415, patchSelection 451-467): the commit menu's "Copy as
 // Patch" and "Save as Patch…" ("Copy N Commits as Patch" on the clicked row of a multi-selection), off with the reason
 // for a merge or a selection that is not only commits; the WIP row's "Copy as Patch" and "Save as Patch" submenus by
@@ -424,6 +425,18 @@ internal static class GraphMenus
             if (commit is not null)
                 host.Copy(commit.Body.Length == 0 ? commit.Subject : commit.Subject + "\n\n" + commit.Body, "Message");
         }, enabled: commit is not null));
+        // Copy › "Link on <remote>": the commit's page on the connected provider's remote, else origin's or the first
+        // remote's (RepoMenus.commit, GraphMenus.swift 394-399 at 76522de).
+        if (RefMenus.LinkRemote(host) is { } linkRemote)
+        {
+            string? link = RefMenus.WebLink(linkRemote, new HostedWebTarget.Commit(hash), host);
+            copy.Items.Add(actions.Item($"Link on {DisplayText.Sanitize(linkRemote)}", () =>
+            {
+                if (link is not null)
+                    host.Copy(link, "Link");
+            }, enabled: link is not null, toolTip: link is null ? RefMenus.NoWebLink(linkRemote) : null));
+        }
+
         items.Add(copy);
         items.Add(new MenuFlyoutSeparator());
         items.AddRange(CompareSelection(new GraphItem(GraphItemKind.Commit, hash), data, selection, compare, actions));
