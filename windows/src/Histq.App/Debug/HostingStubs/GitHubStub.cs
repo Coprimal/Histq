@@ -32,6 +32,12 @@
 //   interval 1 s) and `POST /login/oauth/access_token` (`authorization_pending` on a code's first poll, then
 //   `histq_stub_fake_token`; the stub sends no refresh token, so no `#oauth` record is written; a refresh grant gets
 //   `bad_refresh_token`), so `-HistqSignInRun` drives Add Account on the stub. `GET /user` is the Mac's route.
+// - Windows-only routes for the pull request page's sidebar edits on #1 (`POST pulls/1/requested_reviewers`,
+//   `POST issues/1/labels`, `POST issues/1/assignees`; the Mac stub answers them on #3 only, for Create PR): answered as
+//   #3's, nothing kept, so `-HistqPrRun stub` drives Perform(RequestReviewers / AddLabels / AddAssignees). Every other
+//   write of the phase-9 page (merge, update branch, delete and restore branch, review, inline comment, close and
+//   reopen, the pending review's GraphQL mutations) is the Mac's route; as on the Mac, a merge or a close is not kept
+//   (#1 reads open again on the reload).
 // - Only GitHub: the GitLab, Bitbucket Cloud, Bitbucket Data Center and Azure DevOps stubs and
 //   `-HistqHostingStubKind` come with their App phases (12, 14, 16), as hosts of GitHubStubHandler.
 // - The request counters (Ledger), the refused-host failure and the foreign token count are Windows additions.
@@ -271,6 +277,13 @@ internal static class GitHubStub
                 return (200, $"[{Labels}]");
             case "POST" when path == $"{repo}/issues/3/assignees":
                 return (201, Pull(3, full: true));
+            // Windows-only: #1's sidebar edits (the Mac stub answers them on #3 only), answered as #3's; nothing kept.
+            case "POST" when path == $"{repo}/pulls/1/requested_reviewers":
+                return (201, Pull(1, full: true));
+            case "POST" when path == $"{repo}/issues/1/labels":
+                return (200, $"[{Labels}]");
+            case "POST" when path == $"{repo}/issues/1/assignees":
+                return (201, Pull(1, full: true));
             case "POST" when path == $"{repo}/pulls/1/comments":
                 return NewReviewComment(body);
             // GitHub refuses a reply to a reply or to an unknown comment: only the two roots take one.

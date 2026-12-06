@@ -8,8 +8,11 @@
 // trustHost, remoteHost, scan and trust: 6960-7030). The remote-tags generation guard from App/Repo/RepoSession.swift at
 // 6fd6694 (remoteTagsGeneration, checked by autoFetch and listRemoteTags), kept per remote here. The code host's lists
 // read again after an auto-fetch (1839) and a user Fetch All, Fetch or Pull (6607) from RepoSession.swift at 76522de,
-// and the remotes handed to the code host's store with each read of them (RepoTabSession.Hosting.cs).
+// and the remotes handed to the code host's store with each read of them (RepoTabSession.Hosting.cs); pruneMergedBranch
+// (RepoActionBar.swift 177-196 at 76522de), after a pull request's merge, and the checkoutPullRequest write (6405-6414 at
+// 76522de), a pull request's Checkout Locally.
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using Histq.App.Settings;
 using Histq.App.Shell;
 using Histq.App.Support;
@@ -267,6 +270,124 @@ internal sealed partial class RepoTabSession
             _checkingRemoteTags = false;
             EndRunning(running);
             RaiseRemoteTagsChanged();
+        }
+    }
+
+    /// <summary>
+    /// After a pull request of <paramref name="branch"/> (a branch of the tab's code host remote) merged
+    /// (pruneMergedBranch, RepoActionBar.swift 177-196 at 76522de): when the host deleted the branch, its
+    /// remote-tracking branch goes (<see cref="GitOperations.PruneRemoteBranchIfDeletedAsync"/>, a network write through
+    /// the write lane and the token gate, the status and the refs read again after it) and a success toast says so.
+    /// Quiet otherwise, a failure too (the merge went through): no running status, no failure toast, Undo untouched.
+    /// The host may delete the branch a moment after the merge: a branch still there is asked about once more, 3 s
+    /// later. Nothing without a connected remote. UI thread.
+    /// </summary>
+    internal void PruneMergedBranch(string branch)
+    {
+        if (_disposed || Hosting.Api is not { } api)
+            return;
+        _ = PruneMergedBranchAsync(branch, api.Remote, HostingStore.KindName(api.Client.Kind));
+    }
+
+    private async Task PruneMergedBranchAsync(string branch, string remote, string host)
+    {
+        var operation = new RepoOperation("Prune " + branch) { IsNetwork = true };
+
+        async Task<bool?> PruneAsync()
+        {
+            try
+            {
+                return await RunWriteAsync(operation, (ops, ct) => ops.PruneRemoteBranchIfDeletedAsync(remote, branch, ct),
+                    new StrongBox<int>(), new StrongBox<IReadOnlyDictionary<string, string>?>());
+            }
+            catch (Exception error)
+            {
+                // Its kind only: git's words may quote the remote's URL.
+                if (error is not OperationCanceledException)
+                    Trace.WriteLine($"Histq: the merged branch's remote-tracking branch not pruned: {error.GetType().Name}");
+                return null;
+            }
+        }
+
+        bool? pruned = await PruneAsync();
+        if (pruned == false)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(3));
+            if (_disposed)
+                return;
+            pruned = await PruneAsync();
+        }
+
+        if (_disposed || pruned != true)
+            return;
+        OperationSucceeded?.Invoke($"{DisplayText.Sanitize(branch)} was deleted on {host}",
+            $"Its remote-tracking branch {DisplayText.Sanitize(remote)}/{DisplayText.Sanitize(branch)} is removed.");
+    }
+
+    /// <summary>
+    /// A pull request's Checkout Locally when <c>pr/&lt;number&gt;</c> does not exist yet (the checkoutPullRequest write,
+    /// RepoSession.swift 6405-6414 at 76522de): <paramref name="way"/>'s ref of <paramref name="remote"/>
+    /// (<c>pull/12/head</c>), or its branch of its own remote, fetched into the new branch
+    /// (<see cref="GitOperations.FetchRefspecAsync"/>, never forced), then that branch checked out with the local changes as
+    /// <paramref name="mode"/> says (Stash or Carry, as for <see cref="CheckoutBranchAsync"/>). One network write through
+    /// the token gate that makes a branch (a missing profile refuses it), titled <paramref name="title"/> ("Checkout #12"),
+    /// busy as a checkout with <c>pr/&lt;number&gt;</c> in <see cref="CheckingOut"/>; an unknown host key offers Trust Host
+    /// and runs it again; the remote's tags are listed again after it (noteRemoteTags, 1996). Not marked not-undoable (the
+    /// Mac's Write.notUndoable leaves it out). False, and nothing runs, for an unavailable way or while a checkout runs.
+    /// UI thread; returns there.
+    /// </summary>
+    internal Task<bool> CheckoutPullRequestAsync(
+        HostedCheckout way, int number, string remote, string title, GitOperations.AutostashMode mode) =>
+        CheckoutPullRequestAsync(way, number, remote, title, mode, retry: false);
+
+    /// <param name="retry">Trust Host's run again: not refused by the failed run's checkout, which stays in
+    /// <see cref="CheckingOut"/> until its refs are read.</param>
+    private async Task<bool> CheckoutPullRequestAsync(
+        HostedCheckout way, int number, string remote, string title, GitOperations.AutostashMode mode, bool retry)
+    {
+        if (_disposed || (!retry && CheckingOut is not null))
+            return false;
+        string branch = "pr/" + number.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        (string from, string refspec) = way switch
+        {
+            HostedCheckout.Ref named => (remote, $"{named.Name}:{branch}"),
+            HostedCheckout.Branch other => (other.Remote, $"heads/{other.Name}:{branch}"),
+            _ => ("", ""),
+        };
+        if (from.Length == 0)
+            return false;
+
+        var checkout = new RunningCheckout(branch);
+        _checkouts.Add(checkout);
+        int refresh = 0;
+        try
+        {
+            OperationResult<bool> result = await RunAsync(
+                new RepoOperation(title)
+                {
+                    Busy = [new WriteKey(WriteAction.Checkout)],
+                    ShowsSuccess = true,
+                    ChangesStashes = mode == GitOperations.AutostashMode.Stash,
+                    NeedsProfile = true,
+                    IsNetwork = true,
+                    MovesSubmodules = true,
+                    Retry = new FetchRetry(
+                        from, () => CheckoutPullRequestAsync(way, number, remote, title, mode, retry: true)),
+                },
+                async (ops, ct) =>
+                {
+                    await ops.FetchRefspecAsync(from, refspec, ct).ConfigureAwait(false);
+                    await ops.CheckoutAsync(branch, mode, ct).ConfigureAwait(false);
+                    return true;
+                });
+            refresh = result.Refresh;
+            if (result.Done)
+                _ = RelistRemoteTagsAsync([from], null);
+            return result.Done;
+        }
+        finally
+        {
+            _ = ReleaseCheckoutAsync(checkout, refresh);
         }
     }
 

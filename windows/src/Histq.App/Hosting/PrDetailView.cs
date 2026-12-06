@@ -1,15 +1,20 @@
 // An open pull request in panel 2 (the layout's IHostedDetailView): the header card, the tabs row, a failed action's
 // card, the pending review's card, then the selected tab. Ported from PRDetailView.swift at 76522de (PRDetailView
 // 2659, PRHeaderCard 2706, PRTabsRow 3092, PRReloadButton 3323, PRStatePill 3347, PRActionErrorCard 3374,
-// PRPendingReviewCard 3405, PRContent 3460, PRSkeleton 7048). Differences from the Mac:
+// PRPendingReviewCard 3405, PRContent 3460, PRSkeleton 7048); the merge box and the header review buttons are in
+// PrMergeColumn.cs. Differences from the Mac:
 // - The view is made once per layout and kept across pull requests (RepoLayoutView's CreatePullRequestView hook). It
 //   shows from the click's frame: the header (the PRs tab row's title until the detail is in, skeleton lines for the
 //   rest, back at once) and the tabs over the content's skeleton, whose spinner fades in after SpinnerDelay (the Mac's
 //   PlaceholderCard); the layout's card stays bare under these cards (cards per part, no panel container).
-// - Only the Conversation tab has its content in this build (PrConversationTab); Commits, Checks and Files changed
-//   show in the tabs row with their counts and can be selected, where a card says the tab is not in this build yet
-//   (phase 9 fills them in). The header's review buttons (Bitbucket's), its AI menu and the side column are not here
-//   yet (phase 9 and M10).
+// - The Conversation (PrConversationTab), Commits (PrCommitsTab), Files changed (PrFilesTab) and Checks (PrChecksTab)
+//   tabs have their content. A tab's click shows its content (or its part's loading card) in the click's own call.
+//   The Conversation holds the merge box (PrMergeBox, updated with it, its other buttons PrActionsCard's); the header
+//   holds Bitbucket's review buttons (PrHeaderReviewButtons) after the state pill. The side column (PrSideColumn) is to
+//   the right of the Conversation in its own scroll (220 wide, 16 apart) while the Conversation's row is at least 560
+//   wide, at the end of the Conversation's column otherwise (PRConversationTab's wideEnough; only the side cards move,
+//   the pages keep their WebView2s); the loading skeleton's side cards follow the same width. The header's AI menu is
+//   not here (M9).
 // - The sentence under the title is GitHub's and the default's ("wants to merge", the state first or not); the GitLab,
 //   Bitbucket and Azure DevOps sentences come with their hosts' app phases (they show the default's until then).
 // - Every host string shown natively (title, logins, branches, errors) goes through DisplayText.Sanitize. UI thread.
@@ -49,6 +54,14 @@ namespace Histq.App.Hosting
         /// <summary>Narrower than this, Open on the host shows its icon only and the sentence takes two lines.</summary>
         private const double NarrowWidth = 480;
 
+        /// <summary>Narrower than this, the side cards go at the end of the Conversation's column
+        /// (PRConversationTab.wideEnough).</summary>
+        private const double WideEnough = 560;
+
+        /// <summary>The side column's width and its gap from the Conversation (sideWidth, columnGap).</summary>
+        private const double SideWidth = 220;
+        private const double ColumnGap = 16;
+
         private readonly RepoTabSession _session;
         private readonly Grid _root;
 
@@ -85,22 +98,38 @@ namespace Histq.App.Hosting
         // The content.
         private readonly Grid _content;
         private readonly Grid _skeleton;
+        private readonly FrameworkElement _skeletonSideNarrow;
+        private readonly FrameworkElement _skeletonSideWide;
         private readonly ProgressRing _skeletonSpinner;
         private readonly DispatcherQueueTimer _spinnerTimer;
+        private readonly PrHeaderReviewButtons _reviewButtons;
+        private readonly PrMergeBox _merge;
         private readonly PrConversationTab _conversation;
-        private readonly Border _laterCard;
-        private readonly TextBlock _laterTitle;
+        private readonly Grid _conversationRow;
+        private readonly Border _sideHost;
+        private readonly Border _sideWide;
+        private readonly PrSideColumn _side;
+        private readonly PrActionsCard _actions;
+        private readonly PrCommitsTab _commits;
+        private readonly PrChecksTab _checks;
+        private readonly PrFilesTab _files;
         private readonly Border _failedCard;
         private readonly TextBlock _failedTitle;
         private readonly TextBlock _failedText;
 
         private int? _number;
         private bool _narrow;
+        private bool? _sideIsWide;
         private bool _released;
         private PullRequestDetail? _sentenceOf;
         private bool _sentenceNarrow;
 
-        public PrDetailView(RepoTabSession session)
+        /// <param name="selectCommit">Selects a commit's graph row by its SHA as a click does (the Commits tab's row
+        /// click); false when the graph has no row for it.</param>
+        /// <param name="codeFontSize">The code font size of Files changed's lines (codeFontSize).</param>
+        /// <param name="manager">The windows' manager (Checkout Locally's AutoStash preference and prompt).</param>
+        public PrDetailView(
+            RepoTabSession session, WindowManager manager, Func<string, bool> selectCommit, double codeFontSize)
         {
             _session = session;
             double spacing = PaletteResources.Double("CardSpacing");
@@ -155,7 +184,9 @@ namespace Histq.App.Hosting
             _open = PrUi.TextButton("");
             _open.Click += (_, _) => OpenOnHost();
             _trailing = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+            _reviewButtons = new PrHeaderReviewButtons(session);
             _trailing.Children.Add(_statePillHost);
+            _trailing.Children.Add(_reviewButtons.Element);
             _trailing.Children.Add(_reload);
             _trailing.Children.Add(_open);
             _trailingSkeleton = PrUi.SkeletonBar(56, 20);
@@ -268,7 +299,8 @@ namespace Histq.App.Hosting
                 OpacityTransition = new ScalarTransition { Duration = PaletteResources.TimeSpan("MotionStandardDuration") },
             };
             _skeleton = new Grid { IsHitTestVisible = false };
-            _skeleton.Children.Add(Skeleton());
+            (FrameworkElement skeletonContent, _skeletonSideNarrow, _skeletonSideWide) = Skeleton();
+            _skeleton.Children.Add(skeletonContent);
             _skeleton.Children.Add(_skeletonSpinner);
             _spinnerTimer = DispatcherQueue.GetForCurrentThread().CreateTimer();
             _spinnerTimer.Interval = PaletteResources.TimeSpan("SpinnerDelay");
@@ -280,23 +312,47 @@ namespace Histq.App.Hosting
                 _skeletonSpinner.IsActive = true;
                 _skeletonSpinner.Opacity = 1;
             };
-            _conversation = new PrConversationTab(session, Refresh);
-            _laterTitle = new TextBlock { FontSize = 13, FontWeight = FontWeights.SemiBold };
-            _laterCard = PrUi.SectionCard(_laterTitle, null, null, new TextBlock
+            _merge = new PrMergeBox(session, SelectTab);
+            _actions = new PrActionsCard(session, manager, _merge, Refresh);
+            _conversation = new PrConversationTab(session, Refresh, _merge.Element);
+            _side = new PrSideColumn(session);
+            // The Conversation's row: the column, then the side column in its own scroll when the row is wide enough.
+            _conversationRow = new Grid();
+            _conversationRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            _conversationRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            _conversationRow.Children.Add(_conversation.Element);
+            _sideWide = new Border();
+            _sideHost = new Border
             {
-                Text = "This tab is not in this build yet.",
-                FontSize = 13,
-                Opacity = 0.6,
-                TextWrapping = TextWrapping.Wrap,
-            });
-            _laterCard.VerticalAlignment = VerticalAlignment.Top;
+                Width = SideWidth,
+                Margin = new Thickness(ColumnGap, 0, 0, 0),
+                Visibility = Visibility.Collapsed,
+                Child = new ScrollViewer
+                {
+                    Content = _sideWide,
+                    VerticalScrollMode = ScrollMode.Auto,
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
+                    HorizontalScrollMode = ScrollMode.Disabled,
+                    HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                },
+            };
+            Grid.SetColumn(_sideHost, 1);
+            _conversationRow.Children.Add(_sideHost);
+            // The row's own width (not the column's, which narrows when the side column shows).
+            _conversationRow.SizeChanged += (_, e) => PlaceSide(e.NewSize.Width >= WideEnough);
+            PlaceSide(wide: false);
+            _commits = new PrCommitsTab(session, selectCommit);
+            _checks = new PrChecksTab(session);
+            _files = new PrFilesTab(session, Refresh, codeFontSize);
             _failedTitle = new TextBlock { FontSize = 13, FontWeight = FontWeights.SemiBold };
             _failedText = new TextBlock { FontSize = 13, Opacity = 0.6, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
             _failedCard = PrUi.SectionCard(_failedTitle, WarningGlyph, null, _failedText);
             _failedCard.VerticalAlignment = VerticalAlignment.Top;
-            _content.Children.Add(_conversation.Element);
+            _content.Children.Add(_conversationRow);
+            _content.Children.Add(_commits.Element);
+            _content.Children.Add(_checks.Element);
+            _content.Children.Add(_files.Element);
             _content.Children.Add(_skeleton);
-            _content.Children.Add(_laterCard);
             _content.Children.Add(_failedCard);
             Grid.SetRow(_content, 4);
             _root.Children.Add(_content);
@@ -318,7 +374,13 @@ namespace Histq.App.Hosting
             if (another)
             {
                 _sentenceOf = null;
+                _merge.Reset();
+                _actions.Reset();
+                _side.Reset();
                 _conversation.Reset();
+                _commits.Reset();
+                _checks.Reset();
+                _files.Reset();
             }
 
             RestartSpinner();
@@ -345,15 +407,28 @@ namespace Histq.App.Hosting
             {
                 case LoadableState.Loaded when value is not null:
                     StopSpinner();
-                    if (page.Tab == PrTab.Conversation)
+                    switch (page.Tab)
                     {
-                        _conversation.Show(value, number);
-                        ShowContent(_conversation.Element);
-                    }
-                    else
-                    {
-                        _laterTitle.Text = layout.Title(page.Tab);
-                        ShowContent(_laterCard);
+                        case PrTab.Conversation:
+                            // The other buttons first: the merge box arranges its row with them.
+                            _actions.Show(value, number);
+                            _merge.Show(value, number);
+                            _conversation.Show(value, number);
+                            _side.Show(value, number);
+                            ShowContent(_conversationRow);
+                            break;
+                        case PrTab.Commits:
+                            _commits.Show(value);
+                            ShowContent(_commits.Element);
+                            break;
+                        case PrTab.Checks:
+                            _checks.Show(value);
+                            ShowContent(_checks.Element);
+                            break;
+                        default:
+                            _files.Show(value);
+                            ShowContent(_files.Element);
+                            break;
                     }
 
                     break;
@@ -382,7 +457,13 @@ namespace Histq.App.Hosting
         {
             _released = true;
             StopSpinner();
+            _merge.Release();
+            _actions.Release();
+            _side.Release();
             _conversation.Release();
+            _commits.Release();
+            _checks.Release();
+            _files.Release();
         }
 
         // Header
@@ -408,6 +489,7 @@ namespace Histq.App.Hosting
             if (value is not null)
             {
                 _statePillHost.Child = layout.MergeSentence == PrMergeSentence.WantsToMerge ? PrUi.StatePill(value) : null;
+                _reviewButtons.Update(value, layout.ReviewButtonsInHeader && value.IsOpen);
                 bool reloading = page.Reloading;
                 string noun = kind.PullRequestNoun.ToLowerInvariant();
                 _reloadIcon.Opacity = reloading ? 0 : 0.6;
@@ -551,7 +633,8 @@ namespace Histq.App.Hosting
             }
         }
 
-        /// <summary>A tab's click: it shows at once (Conversation's page is kept; another tab's card for now).</summary>
+        /// <summary>A tab's click: it shows at once (Conversation's page is kept; Commits, Files changed and Checks show
+        /// their content or their part's loading card).</summary>
         private void SelectTab(PrTab tab)
         {
             _session.PullDetail.Tab = tab;
@@ -601,19 +684,68 @@ namespace Histq.App.Hosting
 
         // Content
 
+        /// <summary>The side column to the right of the Conversation (<paramref name="wide"/>) or at the end of its
+        /// column; only the side cards move.</summary>
+        private void PlaceSide(bool wide)
+        {
+            if (_sideIsWide == wide)
+                return;
+            _sideIsWide = wide;
+            FrameworkElement side = _side.Element;
+            // Out of its old place first: an element has one parent.
+            _sideWide.Child = null;
+            _conversation.SideSlot.Child = null;
+            if (wide)
+                _sideWide.Child = side;
+            else
+                _conversation.SideSlot.Child = side;
+            _sideHost.Visibility = wide ? Visibility.Visible : Visibility.Collapsed;
+            _conversation.SideSlot.Visibility = wide ? Visibility.Collapsed : Visibility.Visible;
+            _skeletonSideWide.Visibility = wide ? Visibility.Visible : Visibility.Collapsed;
+            _skeletonSideNarrow.Visibility = wide ? Visibility.Collapsed : Visibility.Visible;
+        }
+
         private void ShowContent(FrameworkElement shown)
         {
-            foreach (FrameworkElement element in new FrameworkElement[] { _skeleton, _laterCard, _failedCard })
+            foreach (FrameworkElement element in new FrameworkElement[]
+                     { _skeleton, _commits.Element, _checks.Element, _files.Element, _failedCard })
                 element.Visibility = element == shown ? Visibility.Visible : Visibility.Collapsed;
             // The Conversation stays in the layout while hidden (a hidden WebView2 keeps its width and its page).
-            bool conversation = shown == _conversation.Element;
-            _conversation.Element.Opacity = conversation ? 1 : 0;
-            _conversation.Element.IsHitTestVisible = conversation;
-            AutomationProperties.SetAccessibilityView(_conversation.Element, conversation
+            bool conversation = shown == _conversationRow;
+            _conversationRow.Opacity = conversation ? 1 : 0;
+            _conversationRow.IsHitTestVisible = conversation;
+            AutomationProperties.SetAccessibilityView(_conversationRow, conversation
                 ? Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Content
                 : Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
         }
 
+#if HISTQ_QA
+        /// <summary>QA (<c>-HistqPrRun</c>): a tab button's click, through what its Click calls (<see cref="SelectTab"/>).</summary>
+        internal void QaSelectTab(PrTab tab) => SelectTab(tab);
+
+        /// <summary>QA: whether <paramref name="tab"/> shows now: the page has it selected and its content (or its part's
+        /// loading card) is the shown content, not the skeleton; the Conversation by its opacity and hit testing (it
+        /// stays in the layout while hidden).</summary>
+        internal bool QaShowsTab(PrTab tab)
+        {
+            if (_session.PullDetail.Tab != tab || _skeleton.Visibility == Visibility.Visible)
+                return false;
+            return tab switch
+            {
+                PrTab.Conversation => _conversationRow.Opacity > 0.5 && _conversationRow.IsHitTestVisible,
+                PrTab.Commits => _commits.Element.Visibility == Visibility.Visible,
+                PrTab.Checks => _checks.Element.Visibility == Visibility.Visible,
+                _ => _files.Element.Visibility == Visibility.Visible,
+            };
+        }
+
+        /// <summary>QA: the Files changed tab (its inline comment entry point).</summary>
+        internal PrFilesTab QaFiles => _files;
+
+        /// <summary>QA: the merge box (its merge entry point and merged box latch).</summary>
+        internal PrMergeBox QaMerge => _merge;
+
+#endif
         private void RestartSpinner()
         {
             StopSpinner();
@@ -628,8 +760,9 @@ namespace Histq.App.Hosting
         }
 
         /// <summary>The loading detail in the loaded Conversation's arrangement (PRSkeleton): the Conversation card's
-        /// lines, the merge box's and the comment box's shapes.</summary>
-        private static FrameworkElement Skeleton()
+        /// lines, the merge box's and the comment box's shapes, and the side column's Reviewers, Assignees and Labels
+        /// cards, to the right (<c>Wide</c>) or at the end of the column (<c>Narrow</c>), one of them shown.</summary>
+        private static (FrameworkElement Content, FrameworkElement Narrow, FrameworkElement Wide) Skeleton()
         {
             var column = new StackPanel { Spacing = PaletteResources.Double("CardSpacing") };
 
@@ -674,7 +807,37 @@ namespace Histq.App.Hosting
             submit.HorizontalAlignment = HorizontalAlignment.Right;
             comment.Children.Add(submit);
             column.Children.Add(PrUi.SectionCard(PrUi.HeaderTitle("Comment"), "", null, comment));
-            return column;
+
+            StackPanel narrow = SkeletonSideCards();
+            column.Children.Add(narrow);
+            StackPanel wide = SkeletonSideCards();
+            wide.Width = SideWidth;
+            wide.Margin = new Thickness(ColumnGap, 0, 0, 0);
+            wide.VerticalAlignment = VerticalAlignment.Top;
+            wide.Visibility = Visibility.Collapsed;
+            var content = new Grid();
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            content.Children.Add(column);
+            Grid.SetColumn(wide, 1);
+            content.Children.Add(wide);
+            return (content, narrow, wide);
+        }
+
+        /// <summary>The side column's loading cards (PRSkeleton.sideCards): Reviewers, Assignees and Labels, each two
+        /// lines.</summary>
+        private static StackPanel SkeletonSideCards()
+        {
+            var cards = new StackPanel { Spacing = PaletteResources.Double("CardSpacing") };
+            foreach (string title in new[] { "Reviewers", "Assignees", "Labels" })
+            {
+                var lines = new StackPanel { Spacing = 8 };
+                lines.Children.Add(PrUi.SkeletonBar(140, 11));
+                lines.Children.Add(PrUi.SkeletonBar(90, 11));
+                cards.Children.Add(PrUi.SectionCard(PrUi.HeaderTitle(title), null, null, lines));
+            }
+
+            return cards;
         }
     }
 
@@ -1079,6 +1242,25 @@ namespace Histq.App.Repo
     public sealed partial class RepoLayoutView
     {
         /// <summary>Task 8.3's pull request view, made once per layout (the hook RepoLayoutView declares).</summary>
-        partial void CreatePullRequestView(ref IHostedDetailView? view) => view = new Hosting.PrDetailView(_session);
+        partial void CreatePullRequestView(ref IHostedDetailView? view) =>
+            view = new Hosting.PrDetailView(
+                _session, _window.Manager, SelectPullRequestCommit,
+                _window.Manager.Preferences.Get<double>(PrefKey.CodeFontSize));
+
+        /// <summary>
+        /// A pull request's Commits row: commit <paramref name="sha"/>'s graph row is selected as a click on it does, so
+        /// the pull request closes and the graph and the commit's detail show again in this call; when that row was
+        /// selected already (no selection change), the pull request is closed here. False, and nothing changes, when
+        /// the graph has no row for it.
+        /// </summary>
+        private bool SelectPullRequestCommit(string sha)
+        {
+            if (_closed || !_graph.Select(
+                    new global::Histq.App.Graph.GraphItem(global::Histq.App.Graph.GraphItemKind.Commit, sha),
+                    _search.IsOpen ? _search.ActualHeight : 0))
+                return false;
+            _session.CloseHosted();
+            return true;
+        }
     }
 }

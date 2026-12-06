@@ -5,9 +5,12 @@
 //   own card, then "Comments" with All / Unresolved / Mine and the comment box over the comments; another layout: the
 //   Conversation card with the whole timeline, then the comment box in its own card. Each page is its own
 //   HtmlSlotLayer (PrTimelineSlots), whose last pages stay parked by key for a fast revisit.
-// - Not here yet: the merge box and the approval box (PRActionsCard, PRApprovalBoxCard: phase 9), the side column
-//   (PRSideColumn: phase 9; the column is the panel's whole width meanwhile), GitLab's award bar and the Activity
-//   filter and sort (their hosts' app phases), the composer's "Post as" (Start thread) choice (GitLab's phase), and
+// - The merge box (PrMergeBox, made and updated by PrDetailView) is placed here as on the Mac: first for GitHub's merge
+//   box, GitLab's merge boxes and Bitbucket's merge area, else between the conversation and the comment box.
+// - The side column's cards (PrSideColumn, placed by PrDetailView) go in SideSlot at the end of the column when the
+//   panel is narrow, as on the Mac (main(sideCards:)).
+// - Not here yet: the approval box (PRApprovalBoxCard: GitLab's phase), GitLab's award bar and the Activity filter and
+//   sort (their hosts' app phases), the composer's "Post as" (Start thread) choice (GitLab's phase), and
 //   the description card's title and Edit for Bitbucket (its phase); the DEBUG scroll-to hooks.
 // UI thread; actions go through the tab's PullDetail with its PageHost.
 using System.Globalization;
@@ -34,6 +37,8 @@ internal sealed class PrConversationTab
     private readonly RepoTabSession _session;
     private readonly Action _changed;
     private readonly ScrollViewer _scroll;
+    private readonly StackPanel _column;
+    private readonly FrameworkElement? _mergeCard;
 
     // GitHub's new page: the description card and the "Comments" card.
     private readonly Border _descriptionCard;
@@ -63,12 +68,15 @@ internal sealed class PrConversationTab
     private int _number;
     private bool _released;
 
-    public PrConversationTab(RepoTabSession session, Action changed)
+    /// <param name="mergeCard">The merge box's card (PrMergeBox.Element), placed in the column by the layout.</param>
+    public PrConversationTab(RepoTabSession session, Action changed, FrameworkElement? mergeCard = null)
     {
         _session = session;
         _changed = changed;
+        _mergeCard = mergeCard;
         _composer = new Composer(this);
         var column = new StackPanel { Spacing = PaletteResources.Double("CardSpacing") };
+        _column = column;
         _scroll = new ScrollViewer
         {
             Content = column,
@@ -122,9 +130,16 @@ internal sealed class PrConversationTab
         _composerCard = PrUi.SectionCard(composerHeading, null, _composer.CardTabs, _composerCardBody);
         _composerCard.Visibility = Visibility.Collapsed;
         column.Children.Add(_composerCard);
+
+        SideSlot = new Border { Visibility = Visibility.Collapsed };
+        column.Children.Add(SideSlot);
     }
 
     public FrameworkElement Element => _scroll;
+
+    /// <summary>The column's last place, where PrDetailView puts the side column's cards when the panel is narrow
+    /// (collapsed while it holds nothing).</summary>
+    public Border SideSlot { get; }
 
     /// <summary>Another pull request opens: its pages load anew at the top of the column.</summary>
     public void Reset()
@@ -220,6 +235,21 @@ internal sealed class PrConversationTab
         if (host.Child != box)
             host.Child = box;
         _composer.Embedded = split;
+
+        // The merge box: GitHub's, GitLab's and Bitbucket's first, above the description; the Actions card after the
+        // conversation, before the comment box.
+        if (_mergeCard is { } merge)
+        {
+            bool first = layout.MergeBoxes || layout.GitHubMergeBox || layout.BitbucketMergeArea;
+            int current = _column.Children.IndexOf(merge);
+            bool placed = first ? current == 0 : current >= 0 && current == _column.Children.IndexOf(_composerCard) - 1;
+            if (!placed)
+            {
+                if (current >= 0)
+                    _column.Children.RemoveAt(current);
+                _column.Children.Insert(first ? 0 : _column.Children.IndexOf(_composerCard), merge);
+            }
+        }
     }
 
     /// <summary>The description's reaction row (PrPageLayout.DescriptionReactions): the pull request's own reactions;

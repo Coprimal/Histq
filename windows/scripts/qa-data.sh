@@ -336,7 +336,14 @@
 #       300 with no part delays; first content (timing.contentMs) <= 1372 ms (the Mac's 686 x 2); requests.actions
 #       reply, resolve and react each ok, written (writeStatus 2xx) and re-reading exactly 3, 4 and 2 requests after the
 #       write (rereads); the stub answered (requests.answered > 0) and requests.nonStub, bypassed, refused and
-#       foreignToken 0. real (-HistqPrRun real:2 on the persistent profile's demo repo, no stub flag): requests.perOpen
+#       foreignToken 0; then the page steps of M8 task 9.5 (pageSteps, on the repo of pr-stub-repo): pageSteps.originKind
+#       "local" or "none" (never "network": the merge's prune runs git ls-remote against origin); pageSteps.tabs commits,
+#       checks, files and conversation each atClick true (the tab's content or its part's loading card in the click's
+#       own call: frame 1); requests.actions inline, review, assignees, reviewers, labels, close, reopen and merge each
+#       ok and written (writeStatus 2xx; their re-reads are a full reload plus the PRs tab's lists, not graded);
+#       pageSteps.inline composerAtClick, optimisticThread and optimisticCard true; pageSteps.merge started and
+#       mergedBoxShown true with methodShown "squash"; pageSteps.notRun empty. A missing page-step field FAILs in stub
+#       mode only. real (-HistqPrRun real:2 on the persistent profile's demo repo, no stub flag): requests.perOpen
 #       10-17 (the row click until the page settled, the PRs tab's list loads left out); reply and resolve ok, written
 #       (2xx) and re-reading 2-4 requests after the write; cleanup.replyDeleted and cleanup.threadUnresolved "ok";
 #       replyId (a positive integer) and threadNodeId recorded; requests.hosts non-empty and naming only api.github.com
@@ -360,6 +367,18 @@
 #       Credential Manager. Its header comments hold the copy and run lines, the reseed, the launch on it (vm-install.ps1
 #       -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs) and the teardown (cmdkey.exe /delete of the profile's
 #       Histq/github.<id>.github.com target and its #oauth record, the folder removed, cmdkey /list checked).
+#   windows/scripts/qa-data.sh pr-stub-repo
+#       Prints (changes nothing itself) the PowerShell 5 script (ASCII) that makes the repo of the -HistqPrRun stub run
+#       (M8 task 9.5): C:\HistqQA\data\m8-pr-stub\origin.git, a LOCAL bare origin with main, feature and
+#       refs/pull/1/head (3 small commits), and C:\HistqQA\data\m8-pr-stub\demo, its clone-like work repo (git init,
+#       user.name/user.email, commit.gpgsign and core.autocrlf false in its own config, origin = that bare repo's path, main checked out
+#       with origin/main and origin/feature fetched), plus the run's fresh state folder C:\HistqQA\state\m8-pr-stub with
+#       preferences.json (auto-fetch off; [IO.File]::WriteAllText, no BOM). The stub needs no github.com URL: with
+#       -HistqGitHubStub YES the tab's HostingStore takes the stub's client and stub/stub before it reads any remote
+#       (TryResolveLocked), through the remote named origin, so origin stays a local path and the merge's prune
+#       (git ls-remote origin) and any fetch never leave the VM. The stub's commit hashes are its own, not the fixture's.
+#       It throws when the folders exist; -Force removes them and makes them again (run it before every probe run).
+#       Its header comments hold the copy, run and launch lines.
 #   windows/scripts/qa-data.sh check-toasts <toasts.json>
 #       Grades a -HistqToastProbe <name> output (Probes/toasts.json; run the app alone with the flag on a repo tab, e.g.
 #       -HistqOpen on a fresh fx-ops copy; nothing is written to the repo). -HistqStateDir <dir> is required: the probe
@@ -566,7 +585,7 @@ usage() {
     "| check-fetch <op-run.json> [--remote <name>] [--pruned <branch>] [--tag <tag>] [--expect-error <step>=<Type>]..." \
     "| check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>] [--rescheduled <prefValue>] [--stopped]" \
     "| check-hints <op-run.json> [--expect <step>=<kind>[,trust]]... | check-trust <trust-host.json> [--trusted|--refused <kind>]" \
-    "| check-push <push.json> | check-signin <signin.json> | check-pr <pr.json> | leak-grep <file|dir>... | persist-profile" \
+    "| check-push <push.json> | check-signin <signin.json> | check-pr <pr.json> | leak-grep <file|dir>... | persist-profile | pr-stub-repo" \
     "| check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
@@ -2892,6 +2911,8 @@ failed = False
 MISSING = object()
 CONTENT_LIMIT_MS = 1372
 STUB_REREADS = (("reply", 3), ("resolve", 4), ("react", 2))
+PAGE_TABS = ("commits", "checks", "files", "conversation")
+PAGE_WRITES = ("inline", "review", "assignees", "reviewers", "labels", "close", "reopen", "merge")
 REAL_HOSTS = {"api.github.com", "github.com"}
 CLEANUP_WORDS = {"ok", "failed", "notFound", "ambiguous", "pending", "notNeeded"}
 
@@ -2956,7 +2977,16 @@ for group in (actions, cleanups):
     for name, phase in sorted(group.items()) if isinstance(group, dict) else []:
         label = v(name) if word.match(str(name)) else "?"
         print(f"INFO  {label}: " + "  ".join(f"{key} {show(get(key, phase))}" for key in
-                                             ("ok", "wrote", "total", "writeStatus", "rereads")))
+                                             ("ok", "wrote", "total", "writeStatus", "rereads", "ms")))
+steps = get("pageSteps")
+for tab in get("tabs", steps) if isinstance(get("tabs", steps), list) else []:
+    name = get("tab", tab)
+    print(f"INFO  tab {v(name) if word.match(str(name)) else show(name)}: " + "  ".join(
+        f"{key} {show(get(key, tab))}" for key in ("atClick", "ms", "partLoaded", "requests")))
+for key in ("inline", "merge"):
+    part = get(key, steps)
+    if isinstance(part, dict):
+        print(f"INFO  {key}: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())))
 if leaks:
     print("INFO  error and routes withheld: the file holds a leak-grep pattern")
 else:
@@ -2971,6 +3001,15 @@ else:
     hosts = get("hosts", requests)
     for host, n in sorted(hosts.items()) if isinstance(hosts, dict) else []:
         print(f"INFO  host {v(host)}: {show(n)}")
+    for key in ("originKind",):
+        if get(key, steps) not in (MISSING, None):
+            print(f"INFO  pageSteps {key}: {v(get(key, steps))}")
+    not_run = get("notRun", steps)
+    for name, reason in sorted(not_run.items()) if isinstance(not_run, dict) else []:
+        print(f"INFO  not run {v(name)}: {v(reason)}")
+    merge_part = get("merge", steps)
+    if get("methodShown", merge_part) not in (MISSING, None):
+        print(f"INFO  merge method shown: {v(get('methodShown', merge_part))}")
 
 grade(mode in ("stub", "real"), "mode is stub or real", mode=mode if mode is MISSING else (mode in ("stub", "real")))
 grade(get("refused") is False, "not refused", refused=get("refused"))
@@ -3003,6 +3042,35 @@ if mode == "stub":
     grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
           "no request outside the stub, bypassed, refused or with a foreign token",
           **{key: get(key, requests) for key in zero})
+    # The page steps (M8 task 9.5); a missing field FAILs here, in stub mode only.
+    origin = get("originKind", steps)
+    grade(origin in ("local", "none"), "the repo's origin is a local path or none (the merge's prune stays local)",
+          originLocal=origin if origin is MISSING else origin in ("local", "none"))
+    tabs = get("tabs", steps)
+    by_tab = {get("tab", tab): tab for tab in tabs if isinstance(tab, dict)} if isinstance(tabs, list) else {}
+    for name in PAGE_TABS:
+        tab = by_tab.get(name, MISSING)
+        grade(get("atClick", tab) is True, f"tab {name}: shows in the click's own call (frame 1)",
+              atClick=get("atClick", tab), ms=get("ms", tab))
+    for name in PAGE_WRITES:
+        phase = get(name, actions)
+        status = get("writeStatus", phase)
+        grade(get("ok", phase) is True and count(status) and 200 <= status < 300, f"{name}: written (2xx)",
+              ok=get("ok", phase), writeStatus=status, rereads=get("rereads", phase), ms=get("ms", phase))
+    inline = get("inline", steps)
+    grade(all(get(key, inline) is True for key in ("composerAtClick", "optimisticThread", "optimisticCard")),
+          "inline comment: the box opened under the line at the press, its thread shown before the host answered",
+          composerAtClick=get("composerAtClick", inline), optimisticThread=get("optimisticThread", inline),
+          optimisticCard=get("optimisticCard", inline))
+    merge = get("merge", steps)
+    method = get("methodShown", merge)
+    grade(get("started", merge) is True and get("mergedBoxShown", merge) is True and method == "squash",
+          "merge: squash picked, Merge clicked (confirmation by the QA hook), the merged box shown",
+          started=get("started", merge), mergedBoxShown=get("mergedBoxShown", merge),
+          methodSquash=method if method is MISSING else method == "squash")
+    not_run = get("notRun", steps)
+    grade(isinstance(not_run, dict) and not not_run, "every page step ran (pageSteps.notRun empty)",
+          notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
 elif mode == "real":
     per_open = get("perOpen", requests)
     grade(count(per_open) and 10 <= per_open <= 17, "10-17 requests per open (row click until settled, lists left out)",
@@ -3102,6 +3170,73 @@ if ($LASTEXITCODE) { throw "git config user.email failed ($LASTEXITCODE)" }
 if ($LASTEXITCODE) { throw "git remote add failed ($LASTEXITCODE)" }
 'seeded ' + $p + ': profile ' + $id + ', origin ' + (& $g -C $demo remote get-url origin)
 BODY
+}
+
+# pr-stub-repo: the repo of the -HistqPrRun stub run (M8 task 9.5), a PowerShell 5 script (ASCII) whose header
+# comments hold the copy, run and launch lines. Its origin is a local bare repo: the stub maps the tab to stub/stub
+# without reading remote URLs, and the merge step's prune (git ls-remote origin) and any fetch stay in the VM.
+pr_stub_repo() {
+  [ $# -eq 0 ] || usage
+  cat <<'PS'
+# Generated by windows/scripts/qa-data.sh pr-stub-repo: the repo of the -HistqPrRun stub run (plan
+# 2026-12-04-windows-m8-hosting-prs, task 9.5). C:\HistqQA\data\m8-pr-stub\origin.git is a LOCAL bare origin (main,
+# feature, refs/pull/1/head); C:\HistqQA\data\m8-pr-stub\demo is the work repo whose origin is that path; the run's
+# state folder C:\HistqQA\state\m8-pr-stub is made fresh with auto-fetch off. No github.com URL is needed: with
+# -HistqGitHubStub YES the tab's HostingStore takes the stub's client and stub/stub before it reads any remote, through
+# the remote named origin, so the merge's prune (git ls-remote origin) and any fetch never leave the VM. The stub's
+# commit hashes are its own, not this repo's. Copy and run (ASCII, no BOM; -Force makes it again, before every run):
+#   windows/scripts/qa-data.sh pr-stub-repo > ~/Downloads/HistqQA-data/m8-pr-stub.ps1 &&
+#     "$VMPAL" --cli cp ~/Downloads/HistqQA-data/m8-pr-stub.ps1 'WinVM2:C:\HistqQA\data'
+#   "$VMPAL" --cli exec "WinVM2" --timeout 2m -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\HistqQA\data\m8-pr-stub.ps1 -Force
+# Launch the probe on it (vm-build's output; -AppArgs needs -Wait), then copy Probes\pr.json back and run check-pr:
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+#   "$VMPAL" --cli cp 'WinVM2:C:\HistqQA\state\m8-pr-stub\Probes\pr.json' ~/Downloads/HistqQA-probes/ &&
+#     windows/scripts/qa-data.sh check-pr ~/Downloads/HistqQA-probes/pr.json
+param([switch]$Force)
+$ErrorActionPreference = 'Stop'
+$g = 'C:\Program Files\Git\cmd\git.exe'
+$root = 'C:\HistqQA\data\m8-pr-stub'
+$state = 'C:\HistqQA\state\m8-pr-stub'
+$origin = "$root\origin.git"
+$demo = "$root\demo"
+if (-not (Test-Path $g)) { throw "no git at $g" }
+function Invoke-Git {
+  & $g @args
+  if ($LASTEXITCODE) { throw ('git ' + ($args -join ' ') + " failed ($LASTEXITCODE)") }
+}
+foreach ($folder in @($root, $state)) {
+  if (Test-Path $folder) {
+    if (-not $Force) { throw ($folder + ' already exists: run with -Force to make it again') }
+    Remove-Item -Recurse -Force $folder
+  }
+}
+New-Item -ItemType Directory -Force $root, $state | Out-Null
+[IO.File]::WriteAllText("$state\preferences.json", '{"autoFetchMinutes":0}')
+Invoke-Git init -q --bare -b main $origin
+Invoke-Git init -q -b main $demo
+Invoke-Git -C $demo config user.name 'Histq QA M8'
+Invoke-Git -C $demo config user.email 'qa-m8@histq.invalid'
+Invoke-Git -C $demo config commit.gpgsign false
+# LF files as written (no CRLF warning on stderr from Git for Windows' autocrlf default).
+Invoke-Git -C $demo config core.autocrlf false
+[IO.File]::WriteAllText("$demo\README.md", "Histq QA stub pull request repo`n")
+Invoke-Git -C $demo add README.md
+Invoke-Git -C $demo commit -q -m 'Initial commit'
+Invoke-Git -C $demo checkout -q -b feature
+[IO.File]::WriteAllText("$demo\feature.txt", ((1..10 | ForEach-Object { "line $_" }) -join "`n") + "`n")
+Invoke-Git -C $demo add feature.txt
+Invoke-Git -C $demo commit -q -m 'Add feature'
+[IO.File]::WriteAllText("$demo\feature.txt", ((1..12 | ForEach-Object { "line $_" }) -join "`n") + "`n")
+Invoke-Git -C $demo commit -q -a -m 'Polish feature'
+Invoke-Git -C $demo checkout -q main
+# The origin is the bare repo's local path: nothing of this repo's remote traffic leaves the VM.
+Invoke-Git -C $demo remote add origin $origin
+Invoke-Git -C $demo push -q -u origin main
+Invoke-Git -C $demo push -q origin feature 'feature:refs/pull/1/head'
+Invoke-Git -C $demo fetch -q origin
+Invoke-Git -C $demo update-index -q --refresh
+'made ' + $demo + ': origin ' + (& $g -C $demo remote get-url origin) + ', origin refs ' + ((& $g -C $origin for-each-ref --format='%(refname)') -join ' ') + '; state ' + $state
+PS
 }
 
 check_toasts() {
@@ -6174,6 +6309,7 @@ case "$command" in
   check-pr) check_pr "$@" ;;
   leak-grep) leak_grep "$@" ;;
   persist-profile) persist_profile "$@" ;;
+  pr-stub-repo) pr_stub_repo "$@" ;;
   check-toasts) check_toasts "$@" ;;
   check-html) check_html "$@" ;;
   check-rows) check_rows "$@" ;;

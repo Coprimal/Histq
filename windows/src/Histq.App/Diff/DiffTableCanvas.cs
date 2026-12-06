@@ -61,6 +61,12 @@ public readonly record struct DiffDrawInfo(double DrawMs, int FirstRow, int Last
 /// the lines (a hunk button with none selected: the whole hunk) and the diff they belong to; the view asks and writes.
 /// The selection is drawn under the text in the same pass, and is cleared by new rows or another mode.
 /// </para>
+/// <para>
+/// A pull request's Files changed leaves room under some rows (<see cref="SetInsets"/>) for its thread rows and new
+/// comment box, XAML cards its tab places over the canvas (<see cref="InsetTopOfRow"/>, again on each
+/// <see cref="ViewportChanged"/>); a row's line is drawn at its own height, its inset left empty and taking no press.
+/// Without insets (every other diff) the layout, the drawing and the pointer are as before.
+/// </para>
 /// </summary>
 public sealed partial class DiffTableCanvas : UserControl
 {
@@ -92,6 +98,14 @@ public sealed partial class DiffTableCanvas : UserControl
     private bool _wraps;
     private IReadOnlyList<DiffTableRow> _rows = NoRows;
     private DiffLayout _layout = DiffLayout.Empty;
+
+    /// <summary>The rows' own heights (lines and hunk headers). The same object as <see cref="_layout"/> unless rows
+    /// have insets (<see cref="SetInsets"/>).</summary>
+    private DiffLayout _baseLayout = DiffLayout.Empty;
+
+    /// <summary>Room under some rows, by row (a pull request's thread rows and new comment box, drawn by the owner over
+    /// it); null for none, the only case outside a pull request's Files changed.</summary>
+    private IReadOnlyDictionary<int, double>? _insets;
 
     /// <summary>The wrap column count the layout was built for (0: unwrapped).</summary>
     private int _layoutColumns;
@@ -178,6 +192,10 @@ public sealed partial class DiffTableCanvas : UserControl
 
     /// <summary>Raised at the end of every Draw, with its time and the rows it drew.</summary>
     public event EventHandler<DiffDrawInfo>? DrawCompleted;
+
+    /// <summary>The rows moved on screen (a scroll, or a new layout): an owner that draws over the rows' insets places
+    /// its views again. UI thread.</summary>
+    internal event Action? ViewportChanged;
 
     /// <summary>A hunk button or a line menu item: the action, the lines (ids of <c>file</c>'s added and removed lines)
     /// and the diff they belong to (the one the rows of the mode shown carry). UI thread.</summary>
@@ -314,6 +332,9 @@ public sealed partial class DiffTableCanvas : UserControl
         _mode = mode;
         _wraps = wraps;
         _rows = section?.TableRows(mode) ?? NoRows;
+        // Insets are by row: other rows have none until the owner sets them again.
+        if (!same || modeChanged)
+            _insets = null;
         if (!same && !keepScroll)
         {
             _offset = 0;
@@ -360,7 +381,7 @@ public sealed partial class DiffTableCanvas : UserControl
             return;
         DiffMetrics m = Renderer.Metrics;
         double top = _layout.TopOf(match.Row);
-        double height = _layout.HeightOf(match.Row);
+        double height = _baseLayout.HeightOf(match.Row);
         if (_layoutColumns > 0 && match.Columns is { } wrapped && height > m.LineHeight)
         {
             top += m.WrapPadding / 2 + wrapped.Start / _layoutColumns * m.WrapLineHeight;
@@ -409,7 +430,9 @@ public sealed partial class DiffTableCanvas : UserControl
         _rows = NoRows;
         ResetSelection([]);
         _menu?.Hide();
+        _insets = null;
         _layout = DiffLayout.Empty;
+        _baseLayout = DiffLayout.Empty;
         _canvas.RemoveFromVisualTree();
     }
 
@@ -436,7 +459,66 @@ public sealed partial class DiffTableCanvas : UserControl
     /// <summary>The top edge of <paramref name="row"/> from the viewport's top (negative above it).</summary>
     internal double TopOfRow(int row) => _layout.TopOf(row) - _offset;
 
-    internal double HeightOfRow(int row) => _layout.HeightOf(row);
+    /// <summary>The height of <paramref name="row"/>'s own line (or hunk header), its inset left out.</summary>
+    internal double HeightOfRow(int row) => _baseLayout.HeightOf(row);
+
+    /// <summary>
+    /// Leaves <paramref name="insets"/> (epx, by row of the rows shown) of room under those rows, for views the owner
+    /// places there itself (<see cref="InsetTopOfRow"/>, again on each <see cref="ViewportChanged"/>); null or empty for
+    /// none. The rows on screen stay where they are (the top row keeps its offset). Cleared by other rows (another
+    /// section or mode). UI thread, outside a layout pass.
+    /// </summary>
+    internal void SetInsets(IReadOnlyDictionary<int, double>? insets)
+    {
+        if (insets is { Count: 0 })
+            insets = null;
+        if (SameInsets(insets, _insets))
+            return;
+        int anchorRow = FirstVisibleRow;
+        double anchorDelta = anchorRow >= 0 ? _offset - _layout.TopOf(anchorRow) : 0;
+        _insets = insets;
+        _layout = Inset(_baseLayout);
+        if (anchorRow >= 0 && anchorRow < _rows.Count)
+            SetOffset(_layout.TopOf(anchorRow) + Math.Min(anchorDelta, _layout.HeightOf(anchorRow)), _offsetX, force: true);
+        else
+            SetOffset(_offset, _offsetX, force: true);
+    }
+
+    /// <summary>Where <paramref name="row"/>'s inset starts, from the viewport's top: under its own line.</summary>
+    internal double InsetTopOfRow(int row) => _layout.TopOf(row) + _baseLayout.HeightOf(row) - _offset;
+
+    /// <summary>The line row (not a hunk header, nor an inset) at <paramref name="y"/> (viewport epx); -1 for
+    /// none.</summary>
+    internal int LineRowAt(double y) => RowAtY(y) is var row && IsSelectableRow(row) ? row : -1;
+
+    /// <summary>Where a unified row's sign column starts in the viewport (sideways scroll included); NaN in Split or
+    /// without rows.</summary>
+    internal double SignColumnX => _section is { } section && _mode != DiffMode.Split
+        ? 2 * Renderer.Metrics.NumberWidth(section.LargestLine) - _offsetX
+        : double.NaN;
+
+    /// <summary><paramref name="layout"/> with the rows' insets added; itself without insets.</summary>
+    private DiffLayout Inset(DiffLayout layout)
+    {
+        if (_insets is not { } insets)
+            return layout;
+        return new DiffLayout(layout.Count, row => layout.HeightOf(row) + insets.GetValueOrDefault(row));
+    }
+
+    private static bool SameInsets(IReadOnlyDictionary<int, double>? a, IReadOnlyDictionary<int, double>? b)
+    {
+        if (a is null || b is null)
+            return a is null && b is null;
+        if (a.Count != b.Count)
+            return false;
+        foreach ((int row, double height) in a)
+        {
+            if (!b.TryGetValue(row, out double other) || Math.Abs(other - height) > 0.25)
+                return false;
+        }
+
+        return true;
+    }
 
     /// <summary>The name of <paramref name="row"/> in UI Automation (raw; the peer sanitizes it): a hunk header's text,
     /// a context line's text, "Removed: …" and "Added: …" for a change (both for a Split pair).</summary>
@@ -640,7 +722,11 @@ public sealed partial class DiffTableCanvas : UserControl
     {
         if (_rows.Count == 0 || y < 0 || _offset + y >= _layout.TotalHeight)
             return -1;
-        return _layout.RowAt(_offset + y);
+        int row = _layout.RowAt(_offset + y);
+        // In a row's inset (under its line): no row.
+        if (_insets is not null && _offset + y >= _layout.TopOf(row) + _baseLayout.HeightOf(row))
+            return -1;
+        return row;
     }
 
     /// <summary>The row nearest <paramref name="y"/> (a drag past the rows' ends takes the first or last row on
@@ -1136,8 +1222,10 @@ public sealed partial class DiffTableCanvas : UserControl
             _layoutColumns = columns;
             _layoutRows = _rows;
             _layoutMetrics = renderer.Metrics;
-            _layout = DiffLayout.For(_rows, renderer.Metrics, columns > 0 ? columns : null, renderer.MeasureLines);
+            _baseLayout = DiffLayout.For(_rows, renderer.Metrics, columns > 0 ? columns : null, renderer.MeasureLines);
         }
+
+        _layout = Inset(_baseLayout);
 
         if (anchorRow >= 0 && anchorRow < _rows.Count)
             SetOffset(_layout.TopOf(anchorRow) + anchorFraction * _layout.HeightOf(anchorRow), _offsetX, force: true);
@@ -1187,6 +1275,7 @@ public sealed partial class DiffTableCanvas : UserControl
         if (scrolled)
             _scrollBar.Show();
         _canvas.Invalidate();
+        ViewportChanged?.Invoke();
     }
 
     private OverlayScrollState ScrollState() =>
@@ -1254,7 +1343,8 @@ public sealed partial class DiffTableCanvas : UserControl
                     break;
                 last = r;
                 float top = (float)(rowTop - _offset);
-                float rowHeight = (float)_layout.HeightOf(r);
+                // The row's own height: an inset under it stays empty (its owner's views are over it).
+                float rowHeight = (float)_baseLayout.HeightOf(r);
                 DiffTableRow row = _rows[r];
                 // This row's matches: [rowStart, cursor), the old half's before the new half's ([rowStart, newStart)).
                 while (cursor < foundEnd && matches![cursor].Row < r)

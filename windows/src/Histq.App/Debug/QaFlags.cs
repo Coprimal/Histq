@@ -100,7 +100,9 @@ namespace Histq.App
     /// <item><c>-HistqPrRun stub</c> (with <c>-HistqGitHubStub YES</c>, <c>-HistqStateDir</c> and a repo tab) or
     /// <c>-HistqPrRun real:2</c> (no stub flag, the persistent profile's demo repo): a PRs tab row's click, the
     /// Conversation's placeholder and content timing, reply/resolve (and react on the stub) with their request counts;
-    /// real mode cleans up its own reply and resolve; see <see cref="QaPrRun"/>.</item>
+    /// on the stub only, then the page steps (tab switches, inline comment, review, sidebar edits, close/reopen, merge;
+    /// the repo from <c>qa-data.sh pr-stub-repo</c>, its origin a local bare repo); real mode cleans up its own reply
+    /// and resolve; see <see cref="QaPrRun"/>.</item>
     /// <item><c>-HistqOpenSettings &lt;pane&gt;</c>: once the launch's windows are restored, the Settings window opens at
     /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>, <c>integrations</c>; unknown: the pane shown last), as Settings… does
     /// (<see cref="WindowManager.OpenSettings"/>), for the VM checks.</item>
@@ -14880,6 +14882,20 @@ namespace Histq.App
     /// toggles the first reaction of its first general comment with one (the Mac's <c>reply</c>, <c>resolve</c> and
     /// <c>react</c>). The stub keeps neither the reply nor the resolve (Mac parity): a step passes on its write going
     /// through (no action error) and its counts.
+    /// Then the page steps of task 9.5 (stub mode only; <c>pageSteps</c>, each write in <c>requests.actions</c> with its
+    /// route, status, re-reads and ms): the Commits, Checks, Files changed and Conversation tabs each selected through
+    /// the tab button's click path (<c>tabs</c>: whether the tab's content or its part's loading card shows when the
+    /// click's call returns, frame 1, and its ms); an inline comment (Files changed: the "+" press on the first file's
+    /// first line opens the box, then the comment posted as the box's Comment posts it, PostInline's NewInline; whether
+    /// its optimistic thread was in the page model at once and its card placed under the line before the host
+    /// answered); a Comment review as the Conversation's composer in Review mode sends it; the sidebar edits through
+    /// Perform (AddAssignees, RequestReviewers, AddLabels: GitHub's page has no edit UI for them, PrSideColumn); close
+    /// and reopen (Perform SetOpen); and last the merge: the method picked (squash) and Merge's click with its
+    /// confirmation answered by the merge box's QA hook (only while the GitHub stub flag is on), its merged box seen,
+    /// refused (recorded, nothing merged) when the repo's <c>origin</c> is not a local path, since the merge's prune runs
+    /// <c>git ls-remote</c> against it (<c>qa-data.sh pr-stub-repo</c> makes a repo with a local bare origin). A step
+    /// that cannot run records why (<c>pageSteps.notRun</c>) and the run goes on. The stub keeps neither the merge nor
+    /// the close (Mac parity): #1 reads open again after each reload. Never a comment's or review's text in pr.json.
     /// </para>
     /// <para>
     /// <c>real:2</c>: the only QA path that writes to a real host. Refused (as above) when any hosting stub flag is on
@@ -14929,6 +14945,20 @@ namespace Histq.App
         private const int StubNumber = 1;
         private const int RealNumber = 2;
         private const string StubReplyBody = "QA reply";
+        private const string StubInlineBody = "QA inline comment";
+        private const string StubReviewBody = "QA review";
+        private const string StubLabel = "bug";
+
+        /// <summary>The stub's other user (GitHubStub.Reviewer), whom the sidebar steps assign and ask to review.</summary>
+        private static readonly HostedUser StubReviewer = new(1002, "reviewer");
+
+        /// <summary>The page steps' writes (task 9.5), graded in stub mode: each ok and answered 2xx.</summary>
+        private static readonly string[] PageWrites =
+            ["inline", "review", "assignees", "reviewers", "labels", "close", "reopen", "merge"];
+
+        /// <summary>The tabs the page steps select, in order, with their names in pr.json.</summary>
+        private static readonly (PrTab Tab, string Name)[] PageTabs =
+            [(PrTab.Commits, "commits"), (PrTab.Checks, "checks"), (PrTab.Files, "files"), (PrTab.Conversation, "conversation")];
         private const string Remote = "origin";
 
         /// <summary>The only origins real mode runs on (ordinal, the fetch URL as <c>git remote -v</c> reports
@@ -14969,6 +14999,7 @@ namespace Histq.App
         private bool _stateDirMode;
         private int _observed;
         private long _lastUntaggedMs;
+        private long _lastAnyMs;
         private int _finished;
 
         /// <summary>1 once the main path recorded the counts it graded: Finish keeps them (QaQuit then stops the tab's
@@ -15183,6 +15214,220 @@ namespace Histq.App
                 HostedCommentKind.General, comment.Id, comment.HostKey, comment.Reactions, comment.User?.Login ?? "ghost");
             await ActionAsync("react", page, host, StubNumber,
                 new PullRequestAction.General(new PrGeneralAction.React(target, reaction.Kind, !reaction.ViewerReacted)));
+
+            await PageStepsAsync(layout, session, page, host);
+        }
+
+        // The stub run's page steps (task 9.5).
+
+        /// <summary>The page steps after react, stub mode only: tabs, inline comment, review, sidebar edits, close and
+        /// reopen, merge (last: its prune's retry may still wait when the run quits). Each step catches its own failure,
+        /// records why under <c>pageSteps.notRun</c> and the next one runs. UI thread.</summary>
+        private async Task PageStepsAsync(RepoLayoutView layout, RepoTabSession session, PullRequestPage page, IPrPageHost host)
+        {
+            if (IsReal || !GitHubStub.IsEnabled)
+                return;
+            var steps = new PrPageSteps { OriginKind = OriginKind(session.RemoteUrlOf(Remote)) };
+            lock (_resultGate)
+                _result.PageSteps = steps;
+            if (layout.QaPullView is not Histq.App.Hosting.PrDetailView view)
+            {
+                lock (_resultGate)
+                    steps.NotRun["all"] = "the pull request view is not shown";
+                return;
+            }
+
+            await PageStepAsync(steps, "tabs", () => TabsAsync(view, page, steps));
+            await PageStepAsync(steps, "inline", () => InlineAsync(view, page, host, steps));
+            await PageStepAsync(steps, "review", () => ReviewAsync(view, page, host));
+            await PageStepAsync(steps, "assignees", () => ActionAsync(
+                "assignees", page, host, StubNumber, new PullRequestAction.AddAssignees([StubReviewer])));
+            await PageStepAsync(steps, "reviewers", () => ActionAsync(
+                "reviewers", page, host, StubNumber, new PullRequestAction.RequestReviewers([StubReviewer])));
+            await PageStepAsync(steps, "labels", () => ActionAsync(
+                "labels", page, host, StubNumber, new PullRequestAction.AddLabels([StubLabel])));
+            await PageStepAsync(steps, "close", () => ActionAsync(
+                "close", page, host, StubNumber, new PullRequestAction.SetOpen(false)));
+            await PageStepAsync(steps, "reopen", () => ActionAsync(
+                "reopen", page, host, StubNumber, new PullRequestAction.SetOpen(true)));
+            await PageStepAsync(steps, "merge", () => MergeAsync(view, page, steps));
+        }
+
+        /// <summary>Runs one page step after the requests of the one before quieted (a list load of the PRs tab that the
+        /// next action's refresh cancels would count as bypassed); its failure recorded, never thrown.</summary>
+        private async Task PageStepAsync(PrPageSteps steps, string name, Func<Task> step)
+        {
+            _step = name;
+            try
+            {
+                await QuietAsync(all: true);
+                await step();
+            }
+            catch (Exception error)
+            {
+                string reason = DisplayText.Sanitize(DisplayText.RedactSecrets($"{error.GetType().Name}: {error.Message}"), 300)
+                    .Replace(GitHubStub.Token, "<token>", StringComparison.Ordinal);
+                lock (_resultGate)
+                    steps.NotRun[name] = reason;
+                Step(name + "-failed");
+            }
+        }
+
+        /// <summary>Each tab selected through its button's click path, in <see cref="PageTabs"/>' order: whether it shows
+        /// (its content or its part's loading card) when the click's call returns, the call's ms, whether its part was
+        /// loaded, and the requests the switch made. UI thread.</summary>
+        private async Task TabsAsync(Histq.App.Hosting.PrDetailView view, PullRequestPage page, PrPageSteps steps)
+        {
+            foreach ((PrTab tab, string name) in PageTabs)
+            {
+                string phase = "tab-" + name;
+                _step = phase;
+                PullRequestDetail detail = Detail(page, StubNumber);
+                bool? partLoaded = tab switch
+                {
+                    PrTab.Commits => detail.Commits.State == LoadableState.Loaded,
+                    PrTab.Checks => detail.Checks.State == LoadableState.Loaded,
+                    PrTab.Files => detail.Files.State == LoadableState.Loaded,
+                    _ => null,
+                };
+                var clock = Stopwatch.StartNew();
+                Tagged(phase, () =>
+                {
+                    view.QaSelectTab(tab);
+                    return 0;
+                });
+                double ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                bool atClick = view.QaShowsTab(tab);
+                // A few frames in the tab before the next click (it renders; a part it starts may ask for data).
+                await Task.Delay(TimeSpan.FromMilliseconds(250));
+                lock (_resultGate)
+                {
+                    steps.Tabs.Add(new PrTabStep
+                    {
+                        Tab = name,
+                        AtClick = atClick,
+                        Ms = ms,
+                        PartLoaded = partLoaded,
+                        Requests = Count(phase),
+                    });
+                }
+
+                Step(phase);
+            }
+        }
+
+        /// <summary>Files changed: the "+" press on the first file's first line (the box shows in the press's call), then
+        /// the comment posted as the box's Comment posts it (PostInline: NewInline at the box's line, on the head the
+        /// patch was loaded at); its optimistic thread in the page model when Perform returns and its card placed under
+        /// the line before the host answered, then whether the reload brought it from the stub. UI thread.</summary>
+        private async Task InlineAsync(
+            Histq.App.Hosting.PrDetailView view, PullRequestPage page, IPrPageHost host, PrPageSteps steps)
+        {
+            var inline = new PrInlineStep();
+            lock (_resultGate)
+                steps.Inline = inline;
+            view.QaSelectTab(PrTab.Files);
+            Histq.App.Hosting.PrFilesTab files = view.QaFiles;
+            await WaitAsync(() => files.QaLinesShown, PageLimit, "the first file's diff did not show in Files changed");
+            bool opened = files.QaCommentOnFirstLine();
+            lock (_resultGate)
+                inline.ComposerAtClick = opened;
+            if (!opened || page.InlineComposer is not { } composer)
+                throw new InvalidOperationException("the comment box did not open under the first line");
+            PullRequestDetail detail = Detail(page, StubNumber);
+            PrFile file = detail.Files.Value?.FirstOrDefault(each => each.Id == composer.Path)
+                ?? throw new InvalidOperationException("the comment box's file is not in the files");
+            var added = PrNewInline.From(composer, file.File, detail.Pull.Head.Sha, StubInlineBody);
+            files.QaOptimisticCardShown = false;
+            bool optimisticThread = false;
+            await ActionAsync("inline", page, host, StubNumber, new PullRequestAction.NewInline(added), started: () =>
+                optimisticThread = page.State.Value?.Threads.Value?.All.Any(thread => PrPlaceholderID.IsOptimistic(thread.Id)) == true);
+            bool kept = Detail(page, StubNumber).Threads.Value?.All.Any(thread => thread.Comments.Any(comment =>
+                !PrPlaceholderID.IsPlaceholder(comment.Id) && comment.Body is not null
+                && string.Equals(comment.Body.Trim(), StubInlineBody, StringComparison.Ordinal))) == true;
+            lock (_resultGate)
+            {
+                inline.OptimisticThread = optimisticThread;
+                inline.OptimisticCard = files.QaOptimisticCardShown;
+                inline.KeptAfterReload = kept;
+            }
+        }
+
+        /// <summary>A Comment review with a text, as the Conversation's composer in Review mode sends it (Submit:
+        /// Perform Review; an approval is not offered on GitHub's layout); the composer back in Comment mode after.
+        /// UI thread.</summary>
+        private async Task ReviewAsync(Histq.App.Hosting.PrDetailView view, PullRequestPage page, IPrPageHost host)
+        {
+            view.QaSelectTab(PrTab.Conversation);
+            if (Detail(page, StubNumber).HasPending)
+                throw new InvalidOperationException("the stub shows a pending review: the composer would submit it instead");
+            page.Composer = PrComposer.Review;
+            page.ReviewEvent = HostedReviewEvent.Comment;
+            try
+            {
+                await ActionAsync("review", page, host, StubNumber,
+                    new PullRequestAction.Review(HostedReviewEvent.Comment, StubReviewBody));
+            }
+            finally
+            {
+                page.Composer = PrComposer.Comment;
+            }
+        }
+
+        /// <summary>
+        /// The merge, last: squash picked as the method menu picks it, then Merge's click with its confirmation answered
+        /// by the merge box's QA hook (GitHub stub flag only), its success callback (the prune) and the run's own; the
+        /// merged box seen (latched by the box; the stub's reload brings #1 back open). Refused, nothing merged, when the
+        /// repo's origin is not a local path: the prune after the merge runs <c>git ls-remote</c> against it. UI thread.
+        /// </summary>
+        private async Task MergeAsync(Histq.App.Hosting.PrDetailView view, PullRequestPage page, PrPageSteps steps)
+        {
+            var merge = new PrMergeStep { Method = HostedMergeMethod.Squash.RawValue };
+            lock (_resultGate)
+                steps.Merge = merge;
+            if (steps.OriginKind == "network")
+                throw new InvalidOperationException("the repo's origin is not a local path: the merge's prune would run git ls-remote against it; nothing merged");
+            view.QaSelectTab(PrTab.Conversation);
+            await WaitAsync(() => view.QaShowsTab(PrTab.Conversation) && page.State.Value is { IsOpen: true, IsMerged: false } shown
+                    && shown.Pull.Number == StubNumber && !page.IsBusy(StubNumber),
+                PageLimit, "#1 does not show open in the Conversation");
+            Histq.App.Hosting.PrMergeBox box = view.QaMerge;
+            box.QaMergedBoxShown = false;
+            int succeeded = 0;
+            bool started = false;
+            string? shownMethod = null;
+            await PhaseAsync("merge", page, StubNumber, wrote =>
+            {
+                Task? run = box.QaMerge(HostedMergeMethod.Squash, () =>
+                {
+                    wrote();
+                    Interlocked.Exchange(ref succeeded, 1);
+                });
+                started = run is not null;
+                shownMethod = box.QaShownMethod;
+                return run;
+            });
+            lock (_resultGate)
+            {
+                merge.Started = started;
+                merge.MethodShown = shownMethod;
+                merge.MergedBoxShown = box.QaMergedBoxShown;
+                merge.AfterSuccess = Volatile.Read(ref succeeded) == 1;
+            }
+        }
+
+        /// <summary>What a remote URL is, never the URL itself: "none", "local" (a drive path, a rooted path or
+        /// <c>file://</c>), else "network" (http, ssh, git, scp-like, UNC, relative).</summary>
+        internal static string OriginKind(string? url)
+        {
+            if (url is null)
+                return "none";
+            string text = url.Trim();
+            if (text.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
+                return "local";
+            if (text.Length >= 3 && char.IsAsciiLetter(text[0]) && text[1] == ':' && text[2] is '\\' or '/')
+                return "local";
+            return text.StartsWith('/') && !text.StartsWith("//", StringComparison.Ordinal) ? "local" : "network";
         }
 
         // The real run.
@@ -15615,14 +15860,15 @@ namespace Histq.App
             _ = Detail(page, number);
         }
 
-        /// <summary>Waits until no hosting request outside the run's flows ended for <see cref="Quiet"/> (at most
+        /// <summary>Waits until no hosting request outside the run's flows (with <paramref name="all"/>: no hosting
+        /// request at all, the run's own list refreshes included) ended for <see cref="Quiet"/> (at most
         /// <see cref="IdleLimit"/>, then goes on: they are not counted anyway).</summary>
-        private async Task QuietAsync()
+        private async Task QuietAsync(bool all = false)
         {
             var clock = Stopwatch.StartNew();
             while (clock.Elapsed < IdleLimit)
             {
-                long last = Interlocked.Read(ref _lastUntaggedMs);
+                long last = all ? Interlocked.Read(ref _lastAnyMs) : Interlocked.Read(ref _lastUntaggedMs);
                 if (_sinceStart.ElapsedMilliseconds - last >= Quiet.TotalMilliseconds)
                     return;
                 await Task.Delay(Poll);
@@ -15635,8 +15881,21 @@ namespace Histq.App
         /// went through (Perform's success callback), the action error the page shows (redacted), the requests, the
         /// write's route and the re-reads after it. Never throws for the action's own failure (see <see cref="Phase.Ok"/>).
         /// </summary>
-        private async Task<Phase> ActionAsync(
-            string phase, PullRequestPage page, IPrPageHost host, int number, PullRequestAction action, bool cleanup = false)
+        /// <param name="started">Runs right after Perform returned (its optimistic change made), before the write's
+        /// answer.</param>
+        private Task<Phase> ActionAsync(
+            string phase, PullRequestPage page, IPrPageHost host, int number, PullRequestAction action, bool cleanup = false,
+            Action? started = null) =>
+            PhaseAsync(phase, page, number, wrote => page.Perform(action, number, host, wrote), cleanup, started);
+
+        /// <summary>
+        /// <see cref="ActionAsync"/> with its own start: <paramref name="start"/> gets the success callback to hand to
+        /// the Perform it makes (a view's click path, as the merge box's) and returns its task, or null when it started
+        /// none (recorded as not started, not ok).
+        /// </summary>
+        private async Task<Phase> PhaseAsync(
+            string phase, PullRequestPage page, int number, Func<Action, Task?> start, bool cleanup = false,
+            Action? started = null)
         {
             // A write of the main flow never starts once the clean-up has (a watchdog's or an unhandled exception's), and
             // one that starts is marked in flight under the same lock: the clean-up waits for it to end before it looks
@@ -15652,11 +15911,13 @@ namespace Histq.App
             }
 
             var wrote = new System.Runtime.CompilerServices.StrongBox<int>(0);
-            Task run;
+            var clock = new Stopwatch();
+            Task? run;
             try
             {
                 await WaitAsync(() => !page.IsBusy(number), ActionLimit, $"{phase}: another action of #{number} still runs");
-                run = Tagged(phase, () => page.Perform(action, number, host, () => Volatile.Write(ref wrote.Value, 1)));
+                clock.Start();
+                run = Tagged(phase, () => start(() => Volatile.Write(ref wrote.Value, 1)));
             }
             catch
             {
@@ -15665,6 +15926,18 @@ namespace Histq.App
                 throw;
             }
 
+            if (run is null)
+            {
+                if (!cleanup)
+                    EndWrite();
+                var none = new Phase { Ok = false, Wrote = false, Error = "not started" };
+                lock (_resultGate)
+                    (cleanup ? _result.Requests.Cleanup : _result.Requests.Actions)[phase] = none;
+                Step(phase);
+                return none;
+            }
+
+            started?.Invoke();
             if (!cleanup)
                 _ = run.ContinueWith(_ => EndWrite(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             bool timedOut = false;
@@ -15690,6 +15963,7 @@ namespace Histq.App
                 Routes = [.. records.Select(record => record.Text)],
                 Error = error is null ? (timedOut ? $"not done within {ActionLimit.TotalSeconds} s" : null)
                     : DisplayText.Sanitize(DisplayText.RedactSecrets(error), 300),
+                Ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1),
             };
             result.Ok = result.Wrote == true && error is null && !timedOut;
             lock (_resultGate)
@@ -15796,6 +16070,7 @@ namespace Histq.App
 
                 if (phase is null)
                     Interlocked.Exchange(ref _lastUntaggedMs, _sinceStart.ElapsedMilliseconds);
+                Interlocked.Exchange(ref _lastAnyMs, _sinceStart.ElapsedMilliseconds);
             }
             catch (Exception error)
             {
@@ -15883,6 +16158,22 @@ namespace Histq.App
 
                     Need(requests.NonStub == 0 && requests.Bypassed == 0 && requests.Refused == 0
                         && requests.ForeignToken == 0, "nonStubRequests");
+
+                    // The page steps (task 9.5).
+                    PrPageSteps? steps = _result.PageSteps;
+                    Need(steps is not null && steps.OriginKind != "network", "pageSteps.originKind");
+                    foreach ((_, string name) in PageTabs)
+                    {
+                        Need(steps?.Tabs.FirstOrDefault(each => each.Tab == name) is { AtClick: true }, $"tab {name} at click");
+                    }
+
+                    foreach (string phase in PageWrites)
+                    {
+                        Need(requests.Actions.GetValueOrDefault(phase) is { Ok: true, WriteStatus: >= 200 and < 300 }, phase);
+                    }
+
+                    Need(steps?.Inline is { ComposerAtClick: true, OptimisticThread: true, OptimisticCard: true }, "inline shown");
+                    Need(steps?.Merge is { Started: true, MergedBoxShown: true, MethodShown: "squash" }, "merge shown");
                 }
 
                 return failed;
@@ -16048,6 +16339,7 @@ namespace Histq.App
             public PrCleanup? Cleanup { get; set; }
             public string? CleanupError { get; set; }
             public PrWebView? WebView { get; set; }
+            public PrPageSteps? PageSteps { get; set; }
             public List<string> BrowserRecorded { get; set; } = [];
             public int BrowserLaunched { get; set; }
             public List<PrStep> Steps { get; set; } = [];
@@ -16094,6 +16386,46 @@ namespace Histq.App
             public int? Rereads { get; set; }
             public List<string> Routes { get; set; } = [];
             public string? Error { get; set; }
+            public double? Ms { get; set; }
+        }
+
+        /// <summary>The stub run's page steps (task 9.5); the writes themselves are in <c>requests.actions</c>.</summary>
+        private sealed class PrPageSteps
+        {
+            /// <summary>"none", "local" or "network": what the repo's origin is (never its URL).</summary>
+            public string OriginKind { get; set; } = "none";
+            public List<PrTabStep> Tabs { get; set; } = [];
+            public PrInlineStep? Inline { get; set; }
+            public PrMergeStep? Merge { get; set; }
+
+            /// <summary>The steps that could not run, with why.</summary>
+            public SortedDictionary<string, string> NotRun { get; set; } = new(StringComparer.Ordinal);
+        }
+
+        private sealed class PrTabStep
+        {
+            public string Tab { get; set; } = string.Empty;
+            public bool AtClick { get; set; }
+            public double Ms { get; set; }
+            public bool? PartLoaded { get; set; }
+            public int Requests { get; set; }
+        }
+
+        private sealed class PrInlineStep
+        {
+            public bool? ComposerAtClick { get; set; }
+            public bool? OptimisticThread { get; set; }
+            public bool? OptimisticCard { get; set; }
+            public bool? KeptAfterReload { get; set; }
+        }
+
+        private sealed class PrMergeStep
+        {
+            public string Method { get; set; } = string.Empty;
+            public string? MethodShown { get; set; }
+            public bool? Started { get; set; }
+            public bool? MergedBoxShown { get; set; }
+            public bool? AfterSuccess { get; set; }
         }
 
         private sealed class PrWebView
