@@ -1744,6 +1744,14 @@ final class RepoSession: Identifiable {
         if profileID != id { profileID = id }
     }
 
+    /// A worktree opened from another tab (`WindowModel.openTab(_:opener:)`) takes that tab's profile, unless the
+    /// worktree remembers one of its own. As `restoreProfile`, the worktree remembers nothing.
+    func inheritProfile(_ id: UUID?) {
+        guard let store = ProfileLibrary.shared.store,
+              store.repoProfiles[ProfileStore.repoKey(url)] == nil else { return }
+        restoreProfile(id)
+    }
+
     /// The profile a write runs with: waits for the store's first read when the tab opened before it ended.
     private func writeProfile() async -> Profile? {
         await profileTask?.value

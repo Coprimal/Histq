@@ -439,6 +439,8 @@ final class WindowModel {
             tabs[index].repoURL = url
             resolveRepoKeys([tabs[index].id])
         } else if let opener = opener.flatMap({ id in tabs.firstIndex { $0.id == id } }) {
+            // The worktree starts with its opener's profile, not the app's default.
+            let source = sessions[tabs[opener].id]
             var tab = Tab(repoURL: url)
             tab.repoKey = tabs[opener].repoKey
             tab.groupID = tabs[opener].groupID
@@ -451,6 +453,9 @@ final class WindowModel {
             normalize()
             selectedTabID = tab.id
             resolveRepoKeys([tab.id])
+            activateSelectedTab()
+            if let source, source.profileResolved { sessions[tab.id]?.inheritProfile(source.profileID) }
+            return
         } else {
             let tab = Tab(repoURL: url)
             tabs.insert(tab, at: normalEnd)
