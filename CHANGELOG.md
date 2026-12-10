@@ -4,6 +4,19 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-10
+
+### Added
+- A merged pull request box has a Delete branch menu: delete the remote branch, or the remote and the local one. A Revert action is offered there too.
+- A tab whose folder no longer exists shows "Repo not found" instead of an empty or broken view.
+
+### Changed
+- Tabs have a roomier icon inset and their content is vertically centered.
+
+### Fixed
+- A worktree tab opened from a tab now inherits that tab's profile.
+- Copying a remote branch name from the graph no longer includes the remote prefix.
+
 ## [0.8.4] - 2026-12-02
 
 ### Added
