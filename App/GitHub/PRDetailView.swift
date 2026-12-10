@@ -4881,6 +4881,8 @@ private struct PRActionsCard: View {
     @Environment(WindowModel.self) private var model
     /// GitHub's merge box: the column whose details show under the columns (`PRMergeColumn.Kind`), one at a time.
     @State private var openColumn: PRMergeColumn.Kind? = Self.launchColumn
+    /// Revert is waiting for the host's new pull request.
+    @State private var reverting = false
 
     #if DEBUG
     /// DEBUG `-HistqMergeColumn checks|comments|approvals`: that column starts open (for shots).
@@ -5451,21 +5453,20 @@ private struct PRActionsCard: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityElement(children: .combine)
-                if let exists = detail.headBranchExists {
+                let exists = detail.headBranchExists
+                let revert = canRevert
+                if exists != nil || revert {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(exists ? "Delete the \(pull.head.ref) branch to tidy up."
-                             : "The \(pull.head.ref) branch was deleted.")
-                            .font(.callout)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if let exists {
+                            Text(exists ? "Delete the \(pull.head.ref) branch to tidy up."
+                                 : "The \(pull.head.ref) branch was deleted.")
+                                .font(.callout)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         Spacer(minLength: 8)
-                        if exists {
-                            Button { confirmDeleteBranch() } label: {
-                                Text("Delete branch")
-                            }
-                            .buttonStyle(RowTextButtonStyle(formRow: true))
-                            .fixedSize()
-                            .disabled(busy != nil)
-                        } else {
+                        if exists == true {
+                            deleteBranchMenu(busy: busy)
+                        } else if exists == false {
                             Button {
                                 session.pullDetail.perform(.restoreBranch(pull.head.ref, sha: pull.head.sha),
                                                            on: pull.number, github: session.github)
@@ -5476,6 +5477,7 @@ private struct PRActionsCard: View {
                             .fixedSize()
                             .disabled(busy != nil)
                         }
+                        if revert { revertButton(busy: busy) }
                     }
                 }
             }
@@ -5486,17 +5488,119 @@ private struct PRActionsCard: View {
         .overlay(shape.strokeBorder(Palette.mergedTone.opacity(0.35), lineWidth: 1))
     }
 
-    /// Delete branch's confirmation, in the window's modal: its button deletes the branch (shown gone at once).
-    private func confirmDeleteBranch() {
+    /// Delete branch, as a menu: the branch on the host alone, or the local branch of the same name first, then the
+    /// one on the host (only while a local branch of that name exists and is not checked out).
+    private func deleteBranchMenu(busy: PullRequestAction?) -> some View {
+        let branch = detail.pull.head.ref
+        let host = session.github.kind.name
+        let hasLocal = session.refs.value?.localBranches.contains { $0.name == branch } == true
+        let isCurrent = session.currentBranch == branch
+        let both = "Delete on \(host) and Locally…"
+        return Menu {
+            Button("Delete on \(host)…") { confirmDeleteBranch(locally: false) }
+            Button(isCurrent ? "\(both) (checked out)" : hasLocal ? both : "\(both) (no local branch)") {
+                confirmDeleteBranch(locally: true)
+            }
+            .disabled(!hasLocal || isCurrent)
+        } label: {
+            HStack(spacing: MenuChevron.gap) {
+                Text("Delete branch").lineLimit(1)
+                MenuChevron()
+            }
+            .font(.body)
+        }
+        .menuStyle(.button)
+        .buttonStyle(BottomBarButtonStyle(height: 24, horizontalPadding: 12, menu: true))
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(busy != nil)
+        .help("Delete \(branch) on \(host), or on \(host) and in this repository")
+    }
+
+    /// Delete branch's confirmation, in the window's modal: its button deletes the branch on the host (shown gone at
+    /// once), then its remote-tracking branch. `locally`: the local branch goes first (`branch -d`, which refuses
+    /// unmerged commits); the host's branch is deleted only once it went.
+    private func confirmDeleteBranch(locally: Bool) {
         let pull = detail.pull
         let kind = session.github.kind
+        let branch = pull.head.ref
+        let deleteOnHost = { [session, number = pull.number] in
+            session.pullDetail.perform(.deleteBranch(branch), on: number, github: session.github) {
+                session.pruneMergedBranch(branch)
+            }
+        }
         model.presentModal(.confirmation(ModalConfirmation(
-            title: "Delete branch `\(pull.head.ref)`?",
-            message: "The branch is deleted on \(kind.name). Restore branch brings it back at its last commit.",
+            title: locally ? "Delete branch `\(branch)` on \(kind.name) and locally?" : "Delete branch `\(branch)`?",
+            message: locally
+                ? "The local branch is deleted first (git refuses if it has commits no other branch has), then the "
+                    + "branch on \(kind.name). Restore branch brings back only the one on \(kind.name)."
+                : "The branch is deleted on \(kind.name). Restore branch brings it back at its last commit.",
             button: "Delete Branch", isDestructive: true,
-            perform: { [session, number = pull.number, branch = pull.head.ref] in
-                session.pullDetail.perform(.deleteBranch(branch), on: number, github: session.github)
+            perform: { [session] in
+                if locally {
+                    session.run(.deleteBranch(branch, force: false), title: "Delete branch \(branch)") {
+                        deleteOnHost()
+                    }
+                } else {
+                    deleteOnHost()
+                }
             })))
+    }
+
+    /// Whether the merged box offers Revert: the host opens a revert pull request, and the viewer may push.
+    private var canRevert: Bool {
+        session.github.offers(.revertPullRequest) && detail.pull.viewerCanPush == true
+    }
+
+    /// Revert: after a confirmation, the host opens a pull request that reverts this one, which then shows.
+    private func revertButton(busy: PullRequestAction?) -> some View {
+        Button { confirmRevert() } label: {
+            HStack(spacing: 6) {
+                if reverting { ProgressView().controlSize(.mini) }
+                Text("Revert")
+            }
+        }
+        .buttonStyle(RowTextButtonStyle(formRow: true))
+        .fixedSize()
+        .disabled(busy != nil || reverting)
+        .help("Open a \(session.github.kind.pullRequestNoun.lowercased()) that reverts this one")
+    }
+
+    private func confirmRevert() {
+        let pull = detail.pull
+        let kind = session.github.kind
+        let reference = kind.reference(.pullRequest(pull.number))
+        let noun = kind.pullRequestNoun.lowercased()
+        model.presentModal(.confirmation(ModalConfirmation(
+            title: "Revert \(reference)?",
+            message: "\(kind.name) makes a branch that reverts the changes of \(reference) and opens a \(noun) of it "
+                + "into `\(pull.base.ref)`. Nothing changes on `\(pull.base.ref)` until that one is merged.",
+            button: "Revert", isDestructive: false,
+            perform: { revert() })))
+    }
+
+    private func revert() {
+        guard let api = session.github.api else { return }
+        let number = detail.pull.number
+        let kind = api.client.kind
+        reverting = true
+        UITiming.content("pr \(number) action revert clicked")
+        Task { [session] in
+            do {
+                let created = try await api.client.revertPullRequest(number, in: api.repository)
+                reverting = false
+                UITiming.content("pr \(number) action revert ok \(created)")
+                session.github.refreshNow()
+                session.selectHosted(.pullRequest(created))
+                session.postToast(.success("Opened \(kind.reference(.pullRequest(created)))",
+                                           detail: "It reverts \(kind.reference(.pullRequest(number)))."))
+            } catch {
+                reverting = false
+                UITiming.content("pr \(number) action revert failed")
+                session.postToast(.failure("Revert \(kind.reference(.pullRequest(number)))", error: error,
+                                           message: PullRequestDetailModel.message(for: error, kind: kind)))
+            }
+        }
     }
 
     // MARK: GitLab's merge box

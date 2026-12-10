@@ -978,6 +978,13 @@ enum GitHubStub {
                 + #""state": "OPEN", "url": null, "repository": {"nameWithOwner": "stub/stub"}}"# : ""
             return (200, #"{"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"nodes": [\#(nodes)]}}}}}"#)
         }
+        // The merged box's Revert of #1 (`-HistqPRMergeable merged`): GitHub opens #3, the create form's pull request.
+        if query.contains("PullRequestNodeID") {
+            return (200, #"{"data": {"repository": {"pullRequest": {"id": "PR_stub_1"}}}}"#)
+        }
+        if query.contains("RevertPullRequest") {
+            return (200, #"{"data": {"revertPullRequest": {"revertPullRequest": {"number": 3}}}}"#)
+        }
         if query.contains("ItemProjects") {
             return (200, #"{"errors": [{"type": "INSUFFICIENT_SCOPES", "message": "needs read:project"}]}"#)
         }

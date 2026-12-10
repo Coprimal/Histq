@@ -133,7 +133,7 @@ public struct GitHubClient: HostingProvider, CustomStringConvertible, CustomDebu
             .labels, .assignees, .issues, .requestChanges, .resolveThreads, .draft, .reopen, .reviewRequests,
             .editComments, .deleteComments, .reactions, .newInlineComments, .multiLineInlineComments, .itemReactions,
             .timelineEvents, .updateBranch, .deleteHeadBranch, .issueExtras, .pullRequestExtras, .editDescription,
-            .pendingReviews, .suggestions, .hideComments, .editPendingComments,
+            .pendingReviews, .suggestions, .hideComments, .editPendingComments, .revertPullRequest,
         ]
     }
 
@@ -234,11 +234,28 @@ public struct GitHubClient: HostingProvider, CustomStringConvertible, CustomDebu
             pull.mergedBy = extra.mergedBy
             pull.mergeCommitSHA = extra.mergeCommitSHA
             pull.viewerCanPush = extra.base?.repo?.permissions?.push
-            // A push right edits any description; without it, only the author's own (left to the app).
-            if pull.viewerCanPush == true { pull.viewerCanEditDescription = true }
             pull.milestone = extra.milestone.map { HostedMilestone(title: $0.title, dueDate: $0.dueOn) }
         }
+        // github.com no longer nests `permissions` in the pull request's base repository: read them from the
+        // repository itself (kept like the other repository-wide reads). A failure leaves it unknown.
+        if pull.viewerCanPush == nil {
+            pull.viewerCanPush = try? await viewerCanPush(to: repo)
+        }
+        // A push right edits any description; without it, only the author's own (left to the app).
+        if pull.viewerCanPush == true { pull.viewerCanEditDescription = true }
         return pull
+    }
+
+    /// Whether the token's user may push to `repo` (`GET repos/<repo>`'s `permissions.push`); nil when it is not said.
+    private func viewerCanPush(to repo: HostedRepository) async throws -> Bool? {
+        struct Repository: Decodable {
+            struct Permissions: Decodable { var push: Bool? }
+            var permissions: Permissions?
+        }
+        return try await HostingCache.shared.list(cacheKey, "viewerCanPush", in: repo) {
+            let found: Repository = try await get(url(try repoPath(repo)))
+            return found.permissions?.push
+        }
     }
 
     public func issues(in repo: HostedRepository, state: HostedListState) async throws -> [HostedIssue] {
@@ -1228,6 +1245,29 @@ public struct GitHubClient: HostingProvider, CustomStringConvertible, CustomDebu
         struct Result: Decodable { var ref: String }
         let _: Result = try await send(
             "POST", url(try repoPath(repo) + ["git", "refs"]), body: ["ref": "refs/heads/\(branch)", "sha": sha])
+    }
+
+    /// GraphQL's `revertPullRequest` (REST has none): GitHub makes a branch with the revert of the merge and opens a
+    /// pull request of it into the same base, as the merged box's Revert does on github.com.
+    public func revertPullRequest(_ number: Int, in repo: HostedRepository) async throws -> Int {
+        struct Variables: Encodable {
+            struct Input: Encodable { var pullRequestId: String }
+            var input: Input
+        }
+        struct Answer: Decodable {
+            struct Payload: Decodable { var revertPullRequest: Pull? }
+            struct Pull: Decodable { var number: Int }
+            var revertPullRequest: Payload?
+        }
+        let id = try await pullRequestNodeID(number, in: repo)
+        let answer: Answer = try await graphQL(
+            "mutation RevertPullRequest($input: RevertPullRequestInput!) { "
+                + "revertPullRequest(input: $input) { revertPullRequest { number } } }",
+            variables: Variables(input: .init(pullRequestId: id)))
+        guard let created = answer.revertPullRequest?.revertPullRequest?.number else {
+            throw HostingError.invalidResponse("a revert without its pull request")
+        }
+        return created
     }
 
     /// `heads` then the branch's segments (`feature/x` is two), each percent-encoded by `url`; a branch with an

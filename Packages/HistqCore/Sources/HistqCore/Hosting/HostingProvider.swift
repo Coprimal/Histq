@@ -225,6 +225,9 @@ public struct HostingCapabilities: OptionSet, Sendable, Hashable {
     /// (`editPendingComment(_:on:in:body:)`, `deletePendingComment(_:on:in:)`), through the host's own pending calls:
     /// a pending comment's id (`HostedPendingReview.idBase`'s band) never goes to the published comments' endpoints.
     public static let editPendingComments = HostingCapabilities(rawValue: 1 << 32)
+    /// A merged pull request's Revert: the host opens a new pull request that reverts it
+    /// (`revertPullRequest(_:in:)`).
+    public static let revertPullRequest = HostingCapabilities(rawValue: 1 << 33)
 }
 
 /// A pull request or an issue: one number space on GitHub, two on hosts where merge request !5 and issue #5 differ.
@@ -493,6 +496,9 @@ public protocol HostingProvider: Sendable {
     func deleteHeadBranch(_ branch: String, in repo: HostedRepository) async throws
     /// Makes branch `branch` of `repo` again at `sha` (only with `deleteHeadBranch`).
     func restoreHeadBranch(_ branch: String, sha: String, in repo: HostedRepository) async throws
+    /// Opens a new pull request that reverts merged pull request `number`, and returns its number (only with
+    /// `revertPullRequest`).
+    func revertPullRequest(_ number: Int, in repo: HostedRepository) async throws -> Int
     /// Issue `number`'s pinned comment, type, fields, projects and relationships (only with `issueExtras`).
     func issueExtras(_ number: Int, in repo: HostedRepository) async throws -> HostedIssueExtras
     /// Pull request `number`'s projects and the issues it closes (only with `pullRequestExtras`).
@@ -687,6 +693,11 @@ extension HostingProvider {
 
     public func restoreHeadBranch(_ branch: String, sha: String, in repo: HostedRepository) async throws {
         throw HostingError.validationFailed(message: "this host cannot restore the branch")
+    }
+
+    /// A host without the `revertPullRequest` capability refuses it unsent.
+    public func revertPullRequest(_ number: Int, in repo: HostedRepository) async throws -> Int {
+        throw HostingError.validationFailed(message: "this host cannot revert a pull request")
     }
 
     /// A host without the `issueExtras` capability has none.

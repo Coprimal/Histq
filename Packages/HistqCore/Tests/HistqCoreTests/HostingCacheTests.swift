@@ -30,12 +30,14 @@ struct HostingCacheTests {
         """
     }
 
-    /// GitHub's PR #7 (titled after the token that asks) and its labels.
+    /// GitHub's PR #7 (titled after the token that asks), its labels and the repository's push right.
     static let routes: @Sendable (PROpenServer.Request) -> PROpenServer.Reply? = { request in
         switch (request.method, request.path) {
         case ("GET", "/repos/octo/hello/pulls/7"):
             return .init(body: pull(request.headers["Authorization"] == "Bearer token-b" ? "B" : "A"))
         case ("GET", "/repos/octo/hello/labels"): return .init(body: #"[{"name": "bug", "color": "ffffff"}]"#)
+        // The push right the pull request does not nest (`GitHubClient.pullRequest`).
+        case ("GET", "/repos/octo/hello"): return .init(body: #"{"permissions": {"push": true}}"#)
         case ("POST", "/repos/octo/hello/issues/7/labels"): return .init(body: #"[{"name": "new", "color": "ffffff"}]"#)
         default: return nil
         }

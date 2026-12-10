@@ -61,7 +61,9 @@ struct GitHubClientTests {
 
         _ = try await client.pullRequest(1, in: repo)
 
-        #expect(stub.requests.map(\.cachePolicy) == [.reloadIgnoringLocalCacheData])
+        // The pull request, then (without nested permissions) its repository's: none from a URL cache.
+        #expect(!stub.requests.isEmpty)
+        #expect(stub.requests.allSatisfy { $0.cachePolicy == .reloadIgnoringLocalCacheData })
         #expect(HostingHTTP.session.configuration.urlCache == nil)
         #expect(HostingHTTP.session.configuration.requestCachePolicy == .reloadIgnoringLocalCacheData)
     }
@@ -112,7 +114,7 @@ struct GitHubClientTests {
             .labels, .assignees, .issues, .requestChanges, .resolveThreads, .draft, .reopen, .reviewRequests,
             .editComments, .deleteComments, .reactions, .newInlineComments, .multiLineInlineComments, .itemReactions,
             .timelineEvents, .updateBranch, .deleteHeadBranch, .issueExtras, .pullRequestExtras, .editDescription,
-            .pendingReviews, .suggestions, .hideComments, .editPendingComments,
+            .pendingReviews, .suggestions, .hideComments, .editPendingComments, .revertPullRequest,
         ])
         #expect(client.reactionKinds == ["+1", "-1", "laugh", "hooray", "confused", "heart", "rocket", "eyes"])
         await #expect(throws: HostingError.self) {
@@ -1161,6 +1163,52 @@ struct GitHubClientTests {
 
         #expect(pull.mergedBy?.login == "octo" && pull.mergeCommitSHA == "m123" && pull.viewerCanPush == true)
         #expect(pull.milestone == HostedMilestone(title: "1.0", dueDate: "2026-12-01T08:00:00Z"))
+    }
+
+    @Test("without permissions nested in the pull request's base repository, the push right comes from the repository")
+    func pullRequestPushFromRepository() async throws {
+        let stub = StubServer { request in
+            if request.url?.path() == "/repos/octo/push-fallback" {
+                return .init(body: #"{"full_name": "octo/push-fallback", "permissions": {"push": true}}"#)
+            }
+            return .init(body: """
+                {"id": 1, "number": 7, "title": "T", "state": "closed", "html_url": "https://github.com/octo/x/pull/7",
+                 "head": {"ref": "f", "sha": "h", "label": "octo:f"},
+                 "base": {"ref": "main", "sha": "b", "label": "octo:main", "repo": {"full_name": "octo/push-fallback"}}}
+                """)
+        }
+        let client = try GitHubClient(token: Self.token, session: stub.session)
+        let pull = try await client.pullRequest(
+            7, in: HostedRepository(host: "github.com", owner: "octo", name: "push-fallback"))
+
+        #expect(pull.viewerCanPush == true && pull.viewerCanEditDescription == true)
+        #expect(stub.requests.map { $0.url?.path() } == ["/repos/octo/push-fallback/pulls/7", "/repos/octo/push-fallback"])
+    }
+
+    @Test("revert: the pull request's node id, then GraphQL revertPullRequest on it (values in variables), answering the new number")
+    func revertPullRequest() async throws {
+        let stub = StubServer { request in
+            let body = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data())) as? [String: Any]
+            let query = body?["query"] as? String ?? ""
+            if query.contains("PullRequestNodeID") {
+                return .init(body: #"{"data": {"repository": {"pullRequest": {"id": "PR_n7"}}}}"#)
+            }
+            return .init(body: #"{"data": {"revertPullRequest": {"revertPullRequest": {"number": 9}}}}"#)
+        }
+        let client = try GitHubClient(token: Self.token, session: stub.session)
+
+        let created = try await client.revertPullRequest(
+            7, in: HostedRepository(host: "github.com", owner: "octo", name: "hello"))
+
+        #expect(created == 9)
+        let bodies = try stub.requests.map { request in
+            #expect(request.url?.path() == "/graphql")
+            return try #require(JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any])
+        }
+        #expect(bodies.count == 2)
+        #expect((bodies.last?["query"] as? String)?.contains("revertPullRequest(input: $input)") == true)
+        let input = (bodies.last?["variables"] as? [String: Any])?["input"] as? [String: String]
+        #expect(input == ["pullRequestId": "PR_n7"])
     }
 
     @Test("a comment with GitHub's reactions rollup and node_id decodes its counts and node id; one without both too")
