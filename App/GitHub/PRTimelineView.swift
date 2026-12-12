@@ -2721,7 +2721,9 @@ private struct PRItemReactionRow: View {
             }
             if trailing { picker }
         }
-        .frame(maxWidth: .infinity, alignment: trailing ? .trailing : .leading)
+        // Centered in the slot's height (22, a chip's): the picker alone (18) would sit at its top, above the header's
+        // other buttons.
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: trailing ? .trailing : .leading)
     }
 
     private var picker: some View {
