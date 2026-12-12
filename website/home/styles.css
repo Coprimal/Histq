@@ -27,12 +27,18 @@ h3 { font-size: var(--text-title); line-height: 1.2; letter-spacing: -0.015em; }
 .btn--line:hover { background: var(--color-paper-2); border-color: var(--color-ink-2); }
 .btn--sm { min-height: 32px; padding: 0 var(--space-sm); font-size: var(--text-sm); }
 
-.seg { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: var(--radius-pill); background: var(--color-paper-2); }
+.seg { position: relative; display: inline-flex; flex-wrap: wrap; gap: 2px; width: fit-content; max-width: 100%; padding: 3px; border-radius: var(--radius-pill); background: var(--color-paper-2); }
 .seg__btn { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 0 var(--space-sm); border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--color-ink-2); font: 600 var(--text-sm)/1 var(--font-body); white-space: nowrap; cursor: pointer; transition: background-color var(--dur-short) var(--ease-out), color var(--dur-short) var(--ease-out); }
 .seg__btn code { font-weight: 400; opacity: 0.7; }
 .seg__btn:hover { color: var(--color-ink); background: var(--color-paper-3); }
 .seg__btn:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 1px; }
 .seg__btn[aria-checked="true"], .seg__btn[aria-selected="true"], .seg__btn[aria-pressed="true"] { background: var(--color-ink); color: var(--color-paper); }
+/* A capsule slides under the picked tab; site.js adds it and sets its place. */
+.seg__btn { position: relative; z-index: 1; }
+.seg__ind { position: absolute; top: 0; left: 0; z-index: 0; border-radius: var(--radius-pill); background: var(--color-ink); pointer-events: none; transition: transform var(--dur-short) var(--ease-out), width var(--dur-short) var(--ease-out), height var(--dur-short) var(--ease-out); }
+.seg--slide:not(.is-ready) .seg__ind { transition: none; }
+.seg--slide .seg__btn[aria-checked="true"], .seg--slide .seg__btn[aria-selected="true"] { background: transparent; }
+@media (prefers-reduced-motion: reduce) { .seg__ind { transition: none; } }
 
 /* ---------- nav ---------- */
 .nav { position: relative; z-index: var(--z-sticky-nav); }

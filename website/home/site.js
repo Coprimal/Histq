@@ -16,8 +16,29 @@
     b.setAttribute(attr, String(b === picked));
     b.tabIndex = b === picked ? 0 : -1;
   });
+  /* A capsule under the picked button slides to the new pick. */
+  const slider = (seg) => {
+    if (!seg) return () => {};
+    const ind = document.createElement("span");
+    ind.className = "seg__ind";
+    ind.setAttribute("aria-hidden", "true");
+    seg.prepend(ind);
+    seg.classList.add("seg--slide");
+    const place = () => {
+      const b = $('[aria-selected="true"], [aria-checked="true"]', seg);
+      if (!b || !b.offsetWidth) return;
+      ind.style.width = `${b.offsetWidth}px`;
+      ind.style.height = `${b.offsetHeight}px`;
+      ind.style.transform = `translate(${b.offsetLeft}px, ${b.offsetTop}px)`;
+    };
+    place();
+    new ResizeObserver(place).observe(seg);
+    requestAnimationFrame(() => requestAnimationFrame(() => seg.classList.add("is-ready")));
+    return place;
+  };
   const group = (items, onPick) => {
-    const pick = (b) => { choose(items, b); onPick(b); };
+    const place = slider(items[0].closest(".seg"));
+    const pick = (b) => { choose(items, b); place(); onPick(b); };
     items.forEach((b) => b.addEventListener("click", () => pick(b)));
     roving(items, pick);
   };
