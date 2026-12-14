@@ -93,16 +93,19 @@ namespace Histq.App
     /// its browser arguments), see <see cref="QaHtmlRun"/>.</item>
     /// <item><c>-HistqGitHubStub YES</c>: every hosting request is answered in process by the GitHub stub (installed by
     /// <see cref="App"/> before any window opens; zero requests leave the process), see <see cref="GitHubStub"/>, with
-    /// <c>-HistqGitHubStubDelay "&lt;ms&gt;[,&lt;path part&gt;=&lt;ms&gt;...]"</c> and the Mac's other stub flags.</item>
-    /// <item><c>-HistqSignInRun github</c> (with <c>-HistqGitHubStub YES</c> and <c>-HistqStateDir</c>, alone):
-    /// Settings › Integrations › Add Account › GitHub on the stub, then Disconnect; refused without a hosting stub
-    /// flag; see <see cref="QaSignInRun"/>.</item>
+    /// <c>-HistqGitHubStubDelay "&lt;ms&gt;[,&lt;path part&gt;=&lt;ms&gt;...]"</c> and the Mac's other stub flags;
+    /// <c>-HistqHostingStubKind gitlab</c> makes it GitLab's (<see cref="GitLabStub"/>, gitlab.com only).</item>
+    /// <item><c>-HistqSignInRun github|gitlab</c> (with <c>-HistqGitHubStub YES</c>, for gitlab with
+    /// <c>-HistqHostingStubKind gitlab</c>, and <c>-HistqStateDir</c>, alone): Settings › Integrations › Add Account ›
+    /// GitHub or GitLab on the stub, then Disconnect; refused without the stub of its host; see
+    /// <see cref="QaSignInRun"/>.</item>
     /// <item><c>-HistqPrRun stub</c> (with <c>-HistqGitHubStub YES</c>, <c>-HistqStateDir</c> and a repo tab) or
     /// <c>-HistqPrRun real:2</c> (no stub flag, the persistent profile's demo repo): a PRs tab row's click, the
     /// Conversation's placeholder and content timing, reply/resolve (and react on the stub) with their request counts;
     /// on the stub only, then the page steps (tab switches, inline comment, review, sidebar edits, close/reopen, merge;
-    /// the repo from <c>qa-data.sh pr-stub-repo</c>, its origin a local bare repo); real mode cleans up its own reply
-    /// and resolve; see <see cref="QaPrRun"/>.</item>
+    /// the repo from <c>qa-data.sh pr-stub-repo</c>, its origin a local bare repo; on GitLab's stub its own steps:
+    /// approve/unapprove, award, Start thread, the Activity's sort, merge with Squash commits); real mode cleans up its
+    /// own reply and resolve; see <see cref="QaPrRun"/>.</item>
     /// <item><c>-HistqOpenSettings &lt;pane&gt;</c>: once the launch's windows are restored, the Settings window opens at
     /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>, <c>integrations</c>; unknown: the pane shown last), as Settings… does
     /// (<see cref="WindowManager.OpenSettings"/>), for the VM checks.</item>
@@ -14315,15 +14318,17 @@ namespace Histq.App
     }
 
     /// <summary>
-    /// <c>-HistqSignInRun github</c> (QA builds only; with <c>-HistqGitHubStub YES</c> and <c>-HistqStateDir</c>, alone):
-    /// Settings › Integrations › Add Account › GitHub on the stub, through the pane's and the dialog's own code paths,
-    /// then Disconnect, written to <c>&lt;stateDir&gt;\Probes\signin.json</c>; the process then quits as File › Exit
-    /// saves and exits (0 when every check passes, 1 otherwise or when a step threw, 2 for a bad kind or a refusal, 3
-    /// when not done in 3 minutes). <c>qa-data.sh check-signin</c> on the file is the verdict.
+    /// <c>-HistqSignInRun github|gitlab</c> (QA builds only; with <c>-HistqGitHubStub YES</c>, for gitlab also
+    /// <c>-HistqHostingStubKind gitlab</c>, and <c>-HistqStateDir</c>, alone): Settings › Integrations › Add Account ›
+    /// GitHub (github.com) or GitLab (gitlab.com) on the stub, through the pane's and the dialog's own code paths, then
+    /// Disconnect, written to <c>&lt;stateDir&gt;\Probes\signin.json</c>; the process then quits as File › Exit saves and
+    /// exits (0 when every check passes, 1 otherwise or when a step threw, 2 for a bad kind or a refusal, 3 when not done
+    /// in 3 minutes). <c>qa-data.sh check-signin</c> on the file is the verdict.
     /// <para>
     /// It refuses (<c>refused</c> true, its reason, zero requests, exit 2) before anything else unless a hosting stub
-    /// flag is on (<see cref="GitHubStub.IsEnabled"/>; the later hosts' stub flags join it), so it never starts a real
-    /// device flow, and unless <c>-HistqStateDir</c> (or <c>HISTQ_DATA_ROOT</c>) is given: it writes profiles.json.
+    /// flag is on (<see cref="GitHubStub.IsEnabled"/>) with the stub's kind (<see cref="GitHubStub.Kind"/>,
+    /// <c>-HistqHostingStubKind</c>) the run's, so it never starts a real device flow (the stub refuses every other
+    /// host), and unless <c>-HistqStateDir</c> (or <c>HISTQ_DATA_ROOT</c>) is given: it writes profiles.json.
     /// </para>
     /// Steps (each in <c>steps</c> with its ms since the run began, after the launch's windows settled):
     /// <list type="number">
@@ -14338,18 +14343,18 @@ namespace Histq.App
     /// <item><c>dialogOpened</c>: Add Account › GitHub as its menu item picks it; the dialog opened.</item>
     /// <item><c>codeShown</c>: Sign In (its button's automation invoke): the stub's device code shows
     /// (<c>userCodeShown</c>, a boolean; never the code or a token).</item>
-    /// <item><c>open</c>: "Open github.com/login/device" (its button's invoke): BrowserLaunch records the URL
-    /// (<c>openRecorded</c>) and launches nothing.</item>
-    /// <item><c>signedIn</c>: the dialog closed on its own and the profile has the github.com account
+    /// <item><c>open</c>: "Open github.com/login/device" (GitLab: "Open gitlab.com/oauth/device"; its button's invoke):
+    /// BrowserLaunch records the URL (<c>openRecorded</c>) and launches nothing.</item>
+    /// <item><c>signedIn</c>: the dialog closed on its own and the profile has the account of the kind's host
     /// (<c>accountLogin</c>); the token reads through HostingTokens (<c>tokenReadable</c>, <c>tokenLength</c>,
     /// <c>tokenIsStubToken</c>) and its target is listed (<c>ownTargetListed</c>).</item>
-    /// <item><c>paneChecked</c>: the pane's token row says Stored once its GET /user check answered
-    /// (<c>paneTokenStored</c>).</item>
+    /// <item><c>paneChecked</c>: the pane's token row says Stored once its GET /user check answered (GitLab's
+    /// <c>GET /api/v4/user</c>; <c>paneTokenStored</c>).</item>
     /// <item><c>disconnected</c>: Disconnect through the pane's code path after its confirmation (the confirmation dialog
     /// itself is not shown); the account left the profile.</item>
     /// </list>
     /// Then: <c>ownTargetsAfter</c> (the probe id's targets listed: 0), <c>ownTokenAfter</c> and <c>ownOAuthAfter</c>
-    /// (its github.com target and <c>#oauth</c> record read: false), <c>persistentPresentBefore</c>,
+    /// (its target on the kind's host and <c>#oauth</c> record read: false), <c>persistentPresentBefore</c>,
     /// <c>persistentPresentAfter</c> and <c>persistentUnchanged</c> (its secret and <c>#oauth</c> presence the same,
     /// compared in memory), the request counts (<c>requests</c>: answered by the stub, its 404s, refused, bypassed,
     /// non-stub, foreign tokens, the routes answered; <c>avatarRequests</c> and <c>webViewRequests</c> 0: no such path
@@ -14360,7 +14365,9 @@ namespace Histq.App
     internal sealed class QaSignInRun
     {
         private const string Flag = "-HistqSignInRun";
-        private const string AccountHost = "github.com";
+
+        /// <summary>The persistent profile's host (its github.com target is compared before and after).</summary>
+        private const string PersistentHost = "github.com";
 
         private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(3);
         private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
@@ -14389,15 +14396,28 @@ namespace Histq.App
             _flagError = flagError;
         }
 
+        /// <summary>The run's host kind: GitLab for <c>gitlab</c>, else GitHub.</summary>
+        private HostingKind Kind => _kind == "gitlab" ? HostingKind.GitLab : HostingKind.GitHub;
+
+        /// <summary>The account's host: gitlab.com or github.com.</summary>
+        private string AccountHost => Kind == HostingKind.GitLab ? GitLabStub.Repository.Host : "github.com";
+
+        /// <summary>The verification page the stub sends (Open records it).</summary>
+        private string VerificationUri => Kind == HostingKind.GitLab ? GitLabStub.VerificationUri : GitHubStub.VerificationUri;
+
+        /// <summary>The token check's route in the stub's ledger (the dialog's and the pane's GET of the token's
+        /// user).</summary>
+        private string UserRoute => Kind == HostingKind.GitLab ? "GET gitlab.com/api/v4/user" : "GET api.github.com/user";
+
         /// <summary>The run of <paramref name="arguments"/>; null without the flag.</summary>
         public static QaSignInRun? Read(IReadOnlyList<string> arguments)
         {
             if (!arguments.Contains(Flag, StringComparer.Ordinal))
                 return null;
             string? kind = new LaunchFlags(arguments).String(Flag);
-            return kind == "github"
+            return kind is "github" or "gitlab"
                 ? new QaSignInRun(kind, null)
-                : new QaSignInRun(null, $"the kind must be github (the only host with a stub yet), not '{DisplayText.Sanitize(kind, 64)}'");
+                : new QaSignInRun(null, $"the kind must be github or gitlab (the hosts with a stub yet), not '{DisplayText.Sanitize(kind, 64)}'");
         }
 
         /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
@@ -14424,6 +14444,8 @@ namespace Histq.App
             // Before anything else, so a refused run makes no request and starts no device flow.
             string? refusal = !GitHubStub.IsEnabled
                 ? $"refused: a hosting stub flag ({GitHubStub.Flag} YES) is required; without it the sign-in would reach the real host"
+                : GitHubStub.Kind != Kind
+                    ? $"refused: {Flag} {_kind} needs the hosting stub of its host (-HistqHostingStubKind {(Kind == HostingKind.GitLab ? "gitlab" : "none or github")}); the stub serves another host"
                 : !_stateDirMode
                     ? $"refused: {StatePaths.StateDirFlag} <dir> is required: the run writes profiles.json, which must not be the real state folder's"
                     : null;
@@ -14523,9 +14545,9 @@ namespace Histq.App
 
             _step = "add";
             Settings.HostingAddKind kind = Settings.HostingAddKind.All.First(
-                each => each.Kind == HostingKind.GitHub && each.Host == AccountHost);
+                each => each.Kind == Kind && each.Host == AccountHost && !each.TypedClientId);
             if (!kind.CanSignIn)
-                throw new InvalidOperationException("this build has no GitHub client id: Sign in with GitHub is not offered");
+                throw new InvalidOperationException($"this build has no {kind.Title} client id: its sign-in is not offered");
             XamlRoot root = settings.Content!.XamlRoot!;
             await WaitAsync(() => !Shell.Dialogs.DialogGate.IsShowing(root), SettleLimit, "another dialog is up in Settings");
             Settings.SignInDialog? dialog = null;
@@ -14575,7 +14597,7 @@ namespace Histq.App
                     // The Click may be raised on a later turn: a bounded wait for its record.
                     await WaitAsync(
                         () => Support.BrowserLaunch.Recorded.Skip(recordedBefore)
-                            .Contains(GitHubStub.VerificationUri, StringComparer.Ordinal),
+                            .Contains(VerificationUri, StringComparer.Ordinal),
                         OpenLimit, "the verification page was not recorded");
                     recorded = true;
                 }
@@ -14596,7 +14618,7 @@ namespace Histq.App
                 throw new InvalidOperationException($"the dialog failed: {finishError}");
             await WaitAsync(
                 () => library.Store?.ProfileById(id)?.AccountForHost(AccountHost) is not null, StepLimit,
-                "the profile has no github.com account");
+                $"the profile has no {AccountHost} account");
             HostingAccount account = library.Store!.ProfileById(id)!.AccountForHost(AccountHost)!;
             (bool Readable, int? Length, bool IsStub) token = await Task.Run(async () =>
             {
@@ -14622,7 +14644,7 @@ namespace Histq.App
             {
                 await WaitAsync(
                     () => integrations.QaTokenState(AccountHost) == Settings.TokenState.Stored
-                        && GitHubStub.Ledger.Count("GET api.github.com/user") >= 2,
+                        && GitHubStub.Ledger.Count(UserRoute) >= 2,
                     StepLimit, "the pane did not check the token");
                 lock (_resultGate)
                     _result.PaneTokenStored = true;
@@ -14647,7 +14669,7 @@ namespace Histq.App
             _step = "after";
             (int Own, bool Token, bool OAuth, (bool Present, byte[]? Digest, bool OAuth) Persistent) after = await Task.Run(() =>
             {
-                var target = new CredentialTarget(Support.HostingTokens.RawKind(HostingKind.GitHub), id, AccountHost);
+                var target = new CredentialTarget(Support.HostingTokens.RawKind(Kind), id, AccountHost);
                 return (OwnTargets(credentials, id), credentials.Read(target) is not null, credentials.ReadOAuth(target) is not null,
                     Persistent(credentials));
             });
@@ -14668,7 +14690,7 @@ namespace Histq.App
         private static (bool Present, byte[]? Digest, bool OAuth) Persistent(ICredentialStore credentials)
         {
             var target = new CredentialTarget(
-                Support.HostingTokens.RawKind(HostingKind.GitHub), QaFlags.PersistentProfileId, AccountHost);
+                Support.HostingTokens.RawKind(HostingKind.GitHub), QaFlags.PersistentProfileId, PersistentHost);
             string? secret = credentials.Read(target);
             return (secret is not null, secret is null ? null : SHA256.HashData(Encoding.UTF8.GetBytes(secret)),
                 credentials.ReadOAuth(target) is not null);
@@ -14907,6 +14929,23 @@ namespace Histq.App
     /// pull requests). Only booleans, counts, routes and timings: never the description's text.
     /// </para>
     /// <para>
+    /// <c>stub</c> under <c>-HistqHostingStubKind gitlab</c> (GitLabStub on gitlab.com; pr.json <c>host</c> "gitlab";
+    /// refused, like every stub mode, without the stub flag): the same open of !1 (placeholder at frame 1, first content
+    /// ms, the open's requests) and the same reply ("QA reply" on diff thread A), resolve (A) and react (toggling the
+    /// first reaction of its first general comment, a GraphQL award) with their re-reads, then GitLab's page steps
+    /// instead of GitHub's (task 12.3; <c>pageSteps</c> and <c>gitLab</c>, each write in <c>requests.actions</c>): the
+    /// tabs as above; <c>approve</c> (as the approval box's Approve sends it, a Review with Approve and no text) and
+    /// <c>unapprove</c> (as Revoke approval sends it; the stub keeps neither, so Revoke never shows); <c>award</c> (the
+    /// award bar's first emoji toggled, as its button sends it; kept by the stub, checked after the re-read);
+    /// <c>startThread</c> (the comment box's Start thread with "QA thread"; kept, checked after the re-read);
+    /// <c>activitySort</c> (the shown Activity controls' sort button pressed through its click path: the new order in
+    /// the click's call and in the page, then pressed again to put it back; no request); and last the merge with the
+    /// Squash commits option ticked by the merge box's QA hook (GitLab stub only) and its merged box seen. GitHub's
+    /// inline, review, sidebar, close/reopen and phase-10 steps do not run. It fails at the reply under
+    /// <c>-HistqStubPageSeed YES</c>: the seed's suggestion thread is then the first one and takes no reply on the stub
+    /// (the Mac's 404).
+    /// </para>
+    /// <para>
     /// <c>real:2</c>: the only QA path that writes to a real host. Refused (as above) when any hosting stub flag is on
     /// (the modes stay apart), when the value is not exactly <c>real:2</c>, without <c>-HistqStateDir</c>, when the
     /// tab's <c>origin</c> fetch URL is not exactly (ordinal) <c>https://github.com/Coprimal/histq-deep-demo</c> or the
@@ -14968,6 +15007,9 @@ namespace Histq.App
         /// <summary>The line of the pr-stub-repo fixture's <c>.github/pull_request_template.md</c> (qa-data.sh).</summary>
         private const string TemplateMarker = "Histq QA pull request template marker";
 
+        /// <summary>The body of GitLab's Start thread step (task 12.3).</summary>
+        private const string StubThreadBody = "QA thread";
+
         /// <summary>The stub's other user (GitHubStub.Reviewer), whom the sidebar steps assign and ask to review.</summary>
         private static readonly HostedUser StubReviewer = new(1002, "reviewer");
 
@@ -14977,6 +15019,20 @@ namespace Histq.App
 
         /// <summary>The phase-10 steps' writes (task 10.6), graded in stub mode: each ok and answered 2xx.</summary>
         private static readonly string[] Phase10Writes = ["issueComment", "createPr"];
+
+        /// <summary>GitLab's page steps' writes (task 12.3), graded in stub mode on GitLab: each ok and answered 2xx.</summary>
+        private static readonly string[] GitLabWrites = ["approve", "unapprove", "award", "startThread", "merge"];
+
+        /// <summary>GitLab's open of !1 at <c>-HistqGitHubStubDelay 300</c>: 17 requests, each route once (derived from
+        /// the Core page's GitLab call set: PROpenRequestTests' 17 GitLab routes with the discussions in one page; the
+        /// Mac's total 19 reads them in 3 pages of 2; the merge request and its approvals are read once only because
+        /// their shared in-flight read is joined while the stub's answer waits).</summary>
+        private const int GitLabPerOpen = 17;
+
+        /// <summary>The re-reads after reply / resolve / react on GitLab (the Core rows: the 76522de client shares the
+        /// merge request's read, so a reply and a resolve read the merge request, the discussions and their GraphQL note
+        /// states, 3 each; a general comment's award reads the discussions and their note states, 2).</summary>
+        private static readonly (string Phase, int Rereads)[] GitLabRereads = [("reply", 3), ("resolve", 3), ("react", 2)];
 
         /// <summary>The tabs the page steps select, in order, with their names in pr.json.</summary>
         private static readonly (PrTab Tab, string Name)[] PageTabs =
@@ -15053,6 +15109,9 @@ namespace Histq.App
 
         private bool IsReal => _mode == "real";
 
+        /// <summary>Stub mode on GitLab's stub (<c>-HistqHostingStubKind gitlab</c>).</summary>
+        private bool IsGitLab => _mode == "stub" && GitHubStub.IsGitLab;
+
         /// <summary>The run of <paramref name="arguments"/>; null without the flag.</summary>
         public static QaPrRun? Read(IReadOnlyList<string> arguments)
         {
@@ -15084,6 +15143,7 @@ namespace Histq.App
             {
                 _result.Mode = _mode ?? "invalid";
                 _result.Number = _number;
+                _result.Host = IsGitLab ? "gitlab" : "github";
             }
 
             // Chained, never replaced: under a stub flag the stub's ledger is fed first.
@@ -15214,6 +15274,8 @@ namespace Histq.App
 
             PullRequestPage page = session.PullDetail;
             IPrPageHost host = session.PageHost;
+            if (IsGitLab && GitHubStub.SeedsPage)
+                throw new InvalidOperationException("-HistqStubPageSeed YES: the seed's suggestion thread comes first and takes no reply on GitLab's stub; run without it");
             await OpenAsync(layout, session, StubNumber);
 
             _step = "reply";
@@ -15237,7 +15299,117 @@ namespace Histq.App
             await ActionAsync("react", page, host, StubNumber,
                 new PullRequestAction.General(new PrGeneralAction.React(target, reaction.Kind, !reaction.ViewerReacted)));
 
-            await PageStepsAsync(layout, session, page, host);
+            if (IsGitLab)
+                await GitLabPageStepsAsync(layout, session, page, host);
+            else
+                await PageStepsAsync(layout, session, page, host);
+        }
+
+        // The stub run's GitLab page steps (task 12.3).
+
+        /// <summary>GitLab's page steps after react (stub mode on GitLab's stub only): tabs, approve and unapprove, the
+        /// award bar, Start thread, the Activity's sort, then the merge with Squash commits ticked. Each step catches its
+        /// own failure, records why under <c>pageSteps.notRun</c> and the next one runs. UI thread.</summary>
+        private async Task GitLabPageStepsAsync(RepoLayoutView layout, RepoTabSession session, PullRequestPage page, IPrPageHost host)
+        {
+            if (!IsGitLab)
+                return;
+            var steps = new PrPageSteps { OriginKind = OriginKind(session.RemoteUrlOf(Remote)) };
+            var gitLab = new PrGitLabSteps();
+            lock (_resultGate)
+            {
+                _result.PageSteps = steps;
+                _result.GitLab = gitLab;
+            }
+
+            if (layout.QaPullView is not Histq.App.Hosting.PrDetailView view)
+            {
+                lock (_resultGate)
+                    steps.NotRun["all"] = "the merge request view is not shown";
+                return;
+            }
+
+            await PageStepAsync(steps, "tabs", () => TabsAsync(view, page, steps));
+            await PageStepAsync(steps, "approve", async () =>
+            {
+                PullRequestDetail detail = Detail(page, StubNumber);
+                bool approved = detail.Approvals?.ViewerHasApproved ?? detail.ViewerApproved;
+                lock (_resultGate)
+                    gitLab.ApproveOffered = detail.IsOpen && !approved && detail.Approvals?.ViewerCanApprove != false;
+                await ActionAsync("approve", page, host, StubNumber, new PullRequestAction.Review(HostedReviewEvent.Approve, ""));
+            });
+            await PageStepAsync(steps, "unapprove", () => ActionAsync(
+                "unapprove", page, host, StubNumber, new PullRequestAction.Unapprove()));
+            await PageStepAsync(steps, "award", () => AwardAsync(page, host, gitLab));
+            await PageStepAsync(steps, "startThread", async () =>
+            {
+                await ActionAsync("startThread", page, host, StubNumber, new PullRequestAction.StartThread(StubThreadBody));
+                bool kept = Detail(page, StubNumber).Comments.Any(comment => !PrPlaceholderID.IsPlaceholder(comment.Id)
+                    && comment.Body is not null && string.Equals(comment.Body.Trim(), StubThreadBody, StringComparison.Ordinal));
+                lock (_resultGate)
+                    gitLab.ThreadKept = kept;
+            });
+            await PageStepAsync(steps, "activitySort", () => ActivitySortAsync(view, page, gitLab));
+            await PageStepAsync(steps, "merge", () => MergeAsync(view, page, steps));
+        }
+
+        /// <summary>The award bar's first emoji toggled as its button sends it (an ItemReaction: added when
+        /// <c>stub</c> has none of it, else removed), then whether the re-read shows it so (the stub keeps it). UI
+        /// thread.</summary>
+        private async Task AwardAsync(PullRequestPage page, IPrPageHost host, PrGitLabSteps gitLab)
+        {
+            PullRequestDetail detail = Detail(page, StubNumber);
+            string kind = detail.ReactionKinds.FirstOrDefault()
+                ?? throw new InvalidOperationException("the merge request offers no award emoji");
+            bool add = !detail.Pull.Reactions.Any(each => each.Kind == kind && each.ViewerReacted);
+            lock (_resultGate)
+            {
+                gitLab.AwardKind = DisplayText.Sanitize(kind, 32);
+                gitLab.AwardAdded = add;
+            }
+
+            await ActionAsync("award", page, host, StubNumber, new PullRequestAction.ItemReaction(kind, add));
+            bool kept = Detail(page, StubNumber).Pull.Reactions.Any(each => each.Kind == kind && each.ViewerReacted) == add;
+            lock (_resultGate)
+                gitLab.AwardKept = kept;
+        }
+
+        /// <summary>The Activity's sort: the shown controls' sort button's click through what its Click calls (the new
+        /// order in the button and in the page model when the click's call returns: frame 1), then again to put the
+        /// order back; neither makes a request (the page rebuilds its Activity from what it holds; counted in the flow
+        /// <c>activitySort</c>). UI thread.</summary>
+        private async Task ActivitySortAsync(Histq.App.Hosting.PrDetailView view, PullRequestPage page, PrGitLabSteps gitLab)
+        {
+            view.QaSelectTab(PrTab.Conversation);
+            await WaitAsync(() => view.QaShowsTab(PrTab.Conversation) && !page.IsBusy(StubNumber)
+                    && view.QaConversation.QaActivityNewestFirst is not null,
+                PageLimit, "the Conversation shows no Activity controls");
+            Histq.App.Hosting.PrConversationTab conversation = view.QaConversation;
+            bool was = conversation.QaActivityNewestFirst!.Value;
+            var clock = Stopwatch.StartNew();
+            bool pressed = Tagged("activitySort", () => conversation.QaSortActivity());
+            double ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            bool atClick = pressed && conversation.QaActivityNewestFirst == !was && page.ActivityView.NewestFirst == !was;
+            lock (_resultGate)
+            {
+                gitLab.SortPressed = pressed;
+                gitLab.SortAtClick = atClick;
+                gitLab.SortMs = ms;
+            }
+
+            if (!pressed)
+                throw new InvalidOperationException("the Activity's sort button does not show");
+            // A few frames in the new order (the page rebuilds off the UI thread), then back.
+            await Task.Delay(TimeSpan.FromMilliseconds(250));
+            Tagged("activitySort", () => conversation.QaSortActivity());
+            await Task.Delay(TimeSpan.FromMilliseconds(250));
+            lock (_resultGate)
+            {
+                gitLab.SortRestored = conversation.QaActivityNewestFirst == was && page.ActivityView.NewestFirst == was;
+                gitLab.SortRequests = Count("activitySort");
+            }
+
+            Step("activitySort");
         }
 
         // The stub run's page steps (task 9.5).
@@ -16604,6 +16776,44 @@ namespace Histq.App
                     Need(_result.ReplyId is not null && _result.ThreadNodeId is not null, "ids");
                     Need(requests.Hosts.Keys.All(host => host is "api.github.com" or "github.com"), "hosts");
                 }
+                else if (IsGitLab)
+                {
+                    // No first-content gate: the 1372 ms one is GitHub's (the Mac's pr-open 686 ms x 2); GitLab's is
+                    // recorded only. Its open and re-read counts are the derived ones (see GitLabPerOpen); the open's
+                    // only at delay 300 (without a delay the shared merge request and approvals reads are not joined).
+                    if (_result.StubDelayMs == 300 && _result.StubPartDelays == false)
+                        Need(requests.PerOpen == GitLabPerOpen, $"perOpen {GitLabPerOpen}");
+                    foreach ((string phase, int rereads) in GitLabRereads)
+                    {
+                        Need(requests.Actions.GetValueOrDefault(phase) is { Ok: true } done && done.Rereads == rereads,
+                            $"{phase} rereads {rereads}");
+                    }
+
+                    Need(requests.NonStub == 0 && requests.Bypassed == 0 && requests.Refused == 0
+                        && requests.ForeignToken == 0, "nonStubRequests");
+                    Need(requests.Hosts.Keys.All(host => host == GitLabStub.Repository.Host), "hosts");
+
+                    // GitLab's page steps (task 12.3).
+                    PrPageSteps? steps = _result.PageSteps;
+                    PrGitLabSteps? gitLab = _result.GitLab;
+                    Need(steps is not null && steps.OriginKind != "network", "pageSteps.originKind");
+                    foreach ((_, string name) in PageTabs)
+                    {
+                        Need(steps?.Tabs.FirstOrDefault(each => each.Tab == name) is { AtClick: true }, $"tab {name} at click");
+                    }
+
+                    foreach (string phase in GitLabWrites)
+                    {
+                        Need(requests.Actions.GetValueOrDefault(phase) is { Ok: true, WriteStatus: >= 200 and < 300 }, phase);
+                    }
+
+                    Need(gitLab is { ApproveOffered: true }, "approve offered");
+                    Need(gitLab is { AwardKept: true }, "award kept");
+                    Need(gitLab is { ThreadKept: true }, "startThread kept");
+                    Need(gitLab is { SortPressed: true, SortAtClick: true, SortRestored: true, SortRequests: 0 }, "activity sort");
+                    Need(steps?.Merge is { Started: true, MergedBoxShown: true, MethodShown: "squash" }, "merge shown");
+                    Need(steps is { NotRun.Count: 0 }, "pageSteps.notRun");
+                }
                 else
                 {
                     if (_result.StubDelayMs == 300 && _result.StubPartDelays == false)
@@ -16810,6 +17020,7 @@ namespace Histq.App
             public PrWebView? WebView { get; set; }
             public PrPageSteps? PageSteps { get; set; }
             public PrPhase10? Phase10 { get; set; }
+            public PrGitLabSteps? GitLab { get; set; }
             public List<string> BrowserRecorded { get; set; } = [];
             public int BrowserLaunched { get; set; }
             public List<PrStep> Steps { get; set; } = [];
@@ -16896,6 +17107,32 @@ namespace Histq.App
             public bool? Started { get; set; }
             public bool? MergedBoxShown { get; set; }
             public bool? AfterSuccess { get; set; }
+        }
+
+        /// <summary>The stub run's GitLab page steps (task 12.3); their writes are in <c>requests.actions</c>
+        /// (<c>approve</c>, <c>unapprove</c>, <c>award</c>, <c>startThread</c>, <c>merge</c>), a step that failed in
+        /// <c>pageSteps.notRun</c>.</summary>
+        private sealed class PrGitLabSteps
+        {
+            /// <summary>The approval box would offer Approve (open, not approved by the token's user, may approve).</summary>
+            public bool? ApproveOffered { get; set; }
+            public string? AwardKind { get; set; }
+            public bool? AwardAdded { get; set; }
+
+            /// <summary>The award reads as toggled after the action's re-read (the stub keeps it).</summary>
+            public bool? AwardKept { get; set; }
+
+            /// <summary>The new thread shows after the action's re-read (the stub keeps it).</summary>
+            public bool? ThreadKept { get; set; }
+            public bool? SortPressed { get; set; }
+
+            /// <summary>The new order in the sort button and the page model when the click's call returned.</summary>
+            public bool? SortAtClick { get; set; }
+            public double? SortMs { get; set; }
+            public bool? SortRestored { get; set; }
+
+            /// <summary>Hosting requests the two presses made (none: the sort is the page's own).</summary>
+            public int? SortRequests { get; set; }
         }
 
         /// <summary>The stub run's phase-10 steps (task 10.6); their writes are in <c>requests.actions</c>

@@ -18,11 +18,12 @@
 // loadRepositoriesIfNeeded, refreshRepositories, selectRepository, loadRepositories, fetchRepositories,
 // isGitHubConnected, repoList, repoListError: 478-628), the CloneCard's Source picker and titles (851-958),
 // RepositoryRow (1003-1060) and RepositoryPicker (1062-1297), with FuzzyRank.swift's ranking for the search.
-// Windows deviations: only GitHub and GitHub Enterprise Server accounts are listed (the Mac lists every kind; the other
-// kinds' clients come with phases 11-16); the list sits in the dialog under a search box (no popover: a pick is the
-// list's selection, so Up/Down in the search box pick, where the Mac's only highlight); a refused or missing list
-// reloads when the profiles change (the Mac's "back from Settings" reload), and a missing token's row has Try Again
-// too (a reconnect of the same account changes no profile); no UITiming lines, no `-HistqWelcome*` QA flags (10.6).
+// Windows deviations: only GitHub, GitHub Enterprise Server, GitLab and GitLab Self-Managed accounts are listed (the
+// Mac lists every kind; the other kinds' clients come with phases 13-16); the list sits in the dialog under a search
+// box (no popover: a pick is the list's selection, so Up/Down in the search box pick, where the Mac's only
+// highlight); a refused or missing list reloads when the profiles change (the Mac's "back from Settings" reload), and
+// a missing token's row has Try Again too (a reconnect of the same account changes no profile); no UITiming lines, no
+// `-HistqWelcome*` QA flags (10.6).
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
@@ -408,9 +409,11 @@ internal sealed record RepoGroup(string Owner, IReadOnlyList<HostedCloneReposito
 /// anything.</summary>
 internal static class CloneRepos
 {
-    /// <summary>The accounts the Source picker lists: GitHub's and GitHub Enterprise Server's (the other kinds' clients
-    /// come with their phases).</summary>
-    private static bool Listed(HostingAccount account) => account.Kind == HostingKind.GitHub;
+    /// <summary>The accounts the Source picker lists: GitHub's, GitHub Enterprise Server's, GitLab's and GitLab
+    /// Self-Managed's (the other kinds' clients come with their phases). A GitLab project's <c>http_url_to_repo</c>
+    /// (under the base path on Self-Managed) passes <see cref="CloneRefusal"/>, which checks the host and port
+    /// only.</summary>
+    private static bool Listed(HostingAccount account) => account.Kind is HostingKind.GitHub or HostingKind.GitLab;
 
     /// <summary>Every listed account of every profile, the default profile's first, each profile's in its order: the
     /// Source picker's GitHub entries.</summary>

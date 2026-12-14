@@ -15,8 +15,9 @@
 //   wide, at the end of the Conversation's column otherwise (PRConversationTab's wideEnough; only the side cards move,
 //   the pages keep their WebView2s); the loading skeleton's side cards follow the same width. The header's AI menu is
 //   not here (M9).
-// - The sentence under the title is GitHub's and the default's ("wants to merge", the state first or not); the GitLab,
-//   Bitbucket and Azure DevOps sentences come with their hosts' app phases (they show the default's until then).
+// - The sentence under the title is GitHub's and the default's ("wants to merge", the state first or not) or GitLab's
+//   ("[Open] stub requested to merge [feature] [copy] into [main] 1 week ago", requestedSummary 2901); the Bitbucket
+//   and Azure DevOps sentences come with their hosts' app phases (they show the default's until then).
 // - Every host string shown natively (title, logins, branches, errors) goes through DisplayText.Sanitize. UI thread.
 using System.Globalization;
 using Histq.App.Repo;
@@ -50,6 +51,7 @@ namespace Histq.App.Hosting
         private const string WarningGlyph = "";
         private const string DismissGlyph = "";
         private const string PendingGlyph = "";
+        private const string CopyGlyph = "\uE8C8";
 
         /// <summary>Narrower than this, Open on the host shows its icon only and the sentence takes two lines.</summary>
         private const double NarrowWidth = 480;
@@ -533,9 +535,12 @@ namespace Histq.App.Hosting
         }
 
         /// <summary>"[Open] stub wants to merge 2 commits into [main] from [stub:feature]" (merged: "merged"; closed:
-        /// "wanted to merge"), GitHub's with the state first; on two lines before "into" in a narrow card.</summary>
+        /// "wanted to merge"), GitHub's with the state first; GitLab's "requested to merge" (<see cref="RequestedSentence"/>);
+        /// on two lines before "into" in a narrow card.</summary>
         private FrameworkElement Sentence(PullRequestDetail value, HostingKind kind, PrPageLayout layout)
         {
+            if (layout.MergeSentence == PrMergeSentence.RequestedToMerge)
+                return RequestedSentence(value, kind);
             bool stateFirst = layout.MergeSentence == PrMergeSentence.StateFirst;
             HostedPullRequest pull = value.Pull;
             int count = pull.Commits ?? value.Commits.Value?.Count ?? 0;
@@ -580,6 +585,57 @@ namespace Histq.App.Hosting
                 DisplayText.Sanitize(actor), $"{verb} {count.ToString(CultureInfo.InvariantCulture)} {(count == 1 ? "commit" : "commits")}",
                 "into", DisplayText.Sanitize(pull.Base.Ref), "from", DisplayText.Sanitize(HeadName(pull, kind)),
             }));
+            return sentence;
+        }
+
+        /// <summary>GitLab's "[Open] stub requested to merge [feature] [copy] into [main] 1 week ago" (whatever the state, as
+        /// GitLab writes it), on one line, or on two before "into" in a narrow card; the copy button puts the source
+        /// branch's name on the clipboard; the time is the creation's, relative, the absolute date in the tooltip
+        /// (requestedSummary).</summary>
+        private FrameworkElement RequestedSentence(PullRequestDetail value, HostingKind kind)
+        {
+            HostedPullRequest pull = value.Pull;
+            string actor = DisplayText.Sanitize(pull.User?.Login ?? "ghost");
+            var first = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Height = 20 };
+            first.Children.Add(PrUi.StatePill(value));
+            first.Children.Add(new TextBlock
+            {
+                Text = actor,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            first.Children.Add(PrUi.Secondary("requested to merge"));
+            first.Children.Add(PrUi.BranchChip(HeadName(pull, kind)));
+            Button copy = PrUi.IconButton(CopyGlyph, "Copy branch name", "Copy branch name", size: 11);
+            string head = pull.Head.Ref;
+            copy.Click += (_, _) => PrUi.Copy(head);
+            first.Children.Add(copy);
+
+            var second = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Height = 20 };
+            second.Children.Add(PrUi.Secondary("into"));
+            second.Children.Add(PrUi.BranchChip(pull.Base.Ref));
+            string created = "";
+            if (pull.CreatedAt is { } date)
+            {
+                var dates = new PrPageDates(value.Now, _session.PullDetail.DateFormat);
+                created = dates.Relative(date);
+                TextBlock time = PrUi.Secondary(created);
+                ToolTipService.SetToolTip(time, dates.Absolute(date));
+                second.Children.Add(time);
+            }
+
+            var sentence = new StackPanel
+            {
+                Orientation = _narrow ? Orientation.Vertical : Orientation.Horizontal,
+                Spacing = 6,
+            };
+            sentence.Children.Add(first);
+            sentence.Children.Add(second);
+            AutomationProperties.SetName(sentence, string.Join(" ", new[]
+            {
+                actor, "requested to merge", DisplayText.Sanitize(HeadName(pull, kind)), "into",
+                DisplayText.Sanitize(pull.Base.Ref), created,
+            }).TrimEnd());
             return sentence;
         }
 
@@ -744,6 +800,9 @@ namespace Histq.App.Hosting
 
         /// <summary>QA: the merge box (its merge entry point and merged box latch).</summary>
         internal PrMergeBox QaMerge => _merge;
+
+        /// <summary>QA: the Conversation tab (its Activity sort, GitLab's page steps).</summary>
+        internal PrConversationTab QaConversation => _conversation;
 
 #endif
         private void RestartSpinner()

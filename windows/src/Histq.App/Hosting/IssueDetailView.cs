@@ -12,9 +12,11 @@
 // - The side column is to the right of the Conversation in its own scroll (220 wide, 16 apart) while the content is at
 //   least 560 wide, at the end of the Conversation's column otherwise (IssueContent.wideEnough; only the side cards
 //   move, the page keeps its WebView2); the skeleton's side cards follow the same width.
-// - Not here yet: the host's sidebar with its Edit menus (PrPageLayout.Sidebar: those layouts show the side cards
-//   until GitLab's app phase), GitLab's award bar card and the Activity's filter and sort controls (GitLab's app
-//   phase), the DEBUG launch actions (`-HistqIssueAction`, task 10.6's probes) and the UITiming lines.
+// - GitLab's layout: the award bar first in the column (PrAwardBar, PrPageLayout.ReactionBar), the Activity's filter and
+//   sort on the conversation card (PrActivityControls, PrPageLayout.IssueActivity), and the host's sidebar after the
+//   Actions card (PrSideColumn.AddHostSidebar without its Reviewers part, PrPageLayout.Sidebar), its Edit menus adding
+//   assignees and labels through the page.
+// - Not here yet: the DEBUG launch actions (`-HistqIssueAction`, task 10.6's probes) and the UITiming lines.
 // - Avatars are the login's initials (real avatars come in phase 18).
 // - Every host string shown natively (title, logins, labels, milestone, type, fields, projects, relationships, errors)
 //   goes through DisplayText.Sanitize. UI thread; actions go through the tab's IssueDetail with its PageHost (the write
@@ -102,6 +104,8 @@ namespace Histq.App.Hosting
         private readonly TextBlock _conversationCount;
         private readonly Border _conversationCard;
         private readonly PrTimelineSlots _page;
+        private readonly PrAwardBar _awardBar;
+        private readonly PrActivityControls _activity;
         private readonly CommentBox _comment;
         private readonly Border _sideSlot;
         private readonly Border _sideHost;
@@ -250,8 +254,10 @@ namespace Histq.App.Hosting
                 _skeletonSpinner.Opacity = 1;
             };
 
-            // The column: the Conversation, the comment box, then the side cards when narrow.
+            // The column: the award bar (GitLab's), the Conversation, the comment box, then the side cards when narrow.
             var column = new StackPanel { Spacing = spacing };
+            _awardBar = new PrAwardBar(ToggleItemReaction);
+            column.Children.Add(_awardBar.Element);
             var layer = new HtmlSlotLayer();
             _page = new PrTimelineSlots(session, layer, Refresh, session.IssueDetail, ToggleItemReaction);
             _conversationTitle = PrUi.HeaderTitle("Conversation");
@@ -259,7 +265,12 @@ namespace Histq.App.Hosting
             var heading = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
             heading.Children.Add(_conversationTitle);
             heading.Children.Add(_conversationCount);
-            _conversationCard = PrUi.SectionCard(heading, PrUi.CommentsGlyph, null, layer);
+            _activity = new PrActivityControls(view =>
+            {
+                if (!_released)
+                    _session.IssueDetail.SetActivity(view, _session.PageHost);
+            });
+            _conversationCard = PrUi.SectionCard(heading, PrUi.CommentsGlyph, _activity.Element, layer);
             column.Children.Add(_conversationCard);
             _comment = new CommentBox(this);
             column.Children.Add(PrUi.SectionCard(PrUi.HeaderTitle("Comment"), CommentGlyph, null, _comment.Element));
@@ -529,6 +540,9 @@ namespace Histq.App.Hosting
                 _page.Refresh(items);
             }
 
+            _awardBar.Update(detail.Layout.ReactionBar ? detail.ReactionKinds : [], detail.Issue.Reactions, page.IsBusy(number),
+                "issue");
+            _activity.Update(detail.Layout.IssueActivity, page.ActivityView);
             _comment.Update(page, number);
             IssueAction? busy = page.Busy.GetValueOrDefault(number);
             if (_sideOf is { } side && ReferenceEquals(side.Detail, detail) && Equals(side.Busy, busy))
@@ -595,13 +609,19 @@ namespace Histq.App.Hosting
         // The side column
 
         /// <summary>The Actions card, then the assignees and the labels, each in its own card, and on GitHub's layout
-        /// Type, Fields, Projects, Milestone, Relationships and Participants (IssueSideColumn). The host's sidebar
-        /// (PrPageLayout.Sidebar) comes with its host's app phase: those layouts show these cards until then.</summary>
+        /// Type, Fields, Projects, Milestone, Relationships and Participants; on a layout with the host's sidebar
+        /// (PrPageLayout.Sidebar, GitLab's), the Actions card then that sidebar (IssueSideColumn).</summary>
         private void SideColumn(IssueDetail detail, int number, IssueAction? busy)
         {
             HostingStore store = _session.Hosting;
             HostedIssue issue = detail.Issue;
             _side.Children.Add(ActionsCard(detail, busy));
+            if (detail.Layout.Sidebar)
+            {
+                HostSidebar(detail, number, busy);
+                return;
+            }
+
             if (store.Offers(HostingCapabilities.Assignees))
             {
                 IReadOnlyList<HostedUser> assignees = issue.Assignees ?? [];
@@ -640,6 +660,37 @@ namespace Histq.App.Hosting
                 .Concat(issue.Assignees ?? []).Concat(detail.Comments.Select(comment => comment.User)));
             _side.Children.Add(PrSideCards.Card("Participants", ParticipantsGlyph, participants.Count,
                 PrSideCards.Avatars(participants, withNames: false)));
+        }
+
+        /// <summary>The host's sidebar after the Actions card (Close/Reopen stays reachable), its Edit menus running the
+        /// page's add-only actions; no Reviewers part: an issue has none (hostSidebar).</summary>
+        private void HostSidebar(IssueDetail detail, int number, IssueAction? busy)
+        {
+            HostingStore store = _session.Hosting;
+            HostedIssue issue = detail.Issue;
+            PrSideColumn.Part? running = busy switch
+            {
+                IssueAction.AddAssignees => PrSideColumn.Part.Assignees,
+                IssueAction.AddLabels => PrSideColumn.Part.Labels,
+                _ => null,
+            };
+            IReadOnlyList<HostedUser> assignees = issue.Assignees ?? [];
+            IReadOnlyList<HostedUser> participants = PrSideCards.Participants(new[] { issue.User }
+                .Concat(assignees).Concat(detail.Comments.Select(comment => comment.User)));
+            PrSideColumn.AddHostSidebar(_side, assignees, reviewers: null, approvalNote: null, issue.Labels ?? [],
+                issue.Milestone, issue.TimeStats, participants, detail.Candidates, detail.LabelChoices, detail.Viewer,
+                store.Offers(HostingCapabilities.Assignees), canReview: false, store.Offers(HostingCapabilities.Labels),
+                running, busy is not null, edit =>
+                {
+                    IssueAction? action = edit switch
+                    {
+                        PrSidebarEdit.Assign assign => new IssueAction.AddAssignees([assign.User]),
+                        PrSidebarEdit.Label label => new IssueAction.AddLabels([label.Name]),
+                        _ => null,
+                    };
+                    if (action is not null && !_released)
+                        _ = Page.Perform(action, number, _session.PageHost);
+                });
         }
 
         /// <summary>Close Issue or Reopen Issue (Reopen where the provider reopens), and the running action under

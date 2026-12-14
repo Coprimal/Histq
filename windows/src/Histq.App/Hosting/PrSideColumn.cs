@@ -6,8 +6,9 @@
 //   Milestone, Development and Participants), read-only as on the Mac. The host's sidebar (PrPageLayout.Sidebar,
 //   GitLab's) gets its Edit menus, which only add (assign, ask to review, add a label: the Core's AddAssignees,
 //   RequestReviewers and AddLabels): a click shows its part's spinner (faded in after SpinnerDelay) and turns every edit
-//   off while an action runs, the write runs off the UI thread (PullRequestPage.Perform). Bitbucket's and Azure DevOps's
-//   sidebars come with their hosts' app phases: those layouts show the side cards until then.
+//   off while an action runs, the write runs off the UI thread (PullRequestPage.Perform). The issue page builds the same
+//   sidebar without its Reviewers part (AddHostSidebar, IssueDetailView). Bitbucket's and Azure DevOps's sidebars come
+//   with their hosts' app phases: those layouts show the side cards until then.
 // - Avatars are the login's initials (PrUi.Avatar; real avatars come in phase 18).
 // - A Development issue of this repository opens in the detail (its card until the issue page lands, phase 10); another
 //   repository's opens on the host only when its URL is on the pull request page's host (PrUi.OpenOnHost).
@@ -259,19 +260,15 @@ internal sealed class PrSideColumn
     // The host's sidebar
 
     /// <summary>The part whose edit runs (HostSidebar.Part).</summary>
-    private enum Part
+    internal enum Part
     {
         Assignees,
         Reviewers,
         Labels,
     }
 
-    /// <summary>
-    /// GitLab's right sidebar (hostSidebar, HostSidebar), in its order and words, each part a card: "N Assignees" (Edit,
-    /// "None - assign yourself"), "N Reviewers" (Edit, "Approval is optional · Assign", "None - assign yourself"), Labels
-    /// (Edit), Milestone, Time tracking (where the host sent it) and "N Participants". The Edit menus only add; a click
-    /// shows its part running at once and the write runs off the UI thread.
-    /// </summary>
+    /// <summary>The merge request's host sidebar (hostSidebar): its parts from the detail, its Edit menus running the
+    /// detail's add-only actions.</summary>
     private void HostSidebar(PullRequestDetail detail, int number, PullRequestAction? busyAction)
     {
         HostingStore store = _session.Hosting;
@@ -283,7 +280,6 @@ internal sealed class PrSideColumn
             PullRequestAction.AddLabels => Part.Labels,
             _ => null,
         };
-        bool busy = _session.PullDetail.IsBusy(number);
         string? approvalNote = detail.Approvals is { } approvals
             ? approvals.IsOptional ? "Approval is optional"
                 : $"Requires {(approvals.Required ?? 0).ToString(CultureInfo.InvariantCulture)} {((approvals.Required ?? 0) == 1 ? "approval" : "approvals")}"
@@ -293,76 +289,92 @@ internal sealed class PrSideColumn
         var requested = new HashSet<string>((pull.RequestedReviewers ?? []).Select(user => user.Login), StringComparer.Ordinal);
         List<PrReviewer> reviewers = [.. detail.Reviewers.Where(reviewer => requested.Contains(reviewer.Login))];
         IReadOnlyList<HostedUser> assignees = pull.Assignees ?? [];
-        IReadOnlyList<HostedLabel> labels = pull.Labels ?? [];
         IReadOnlyList<HostedUser> participants = PrSideCards.Participants(new[] { pull.User }
             .Concat(assignees).Concat(pull.RequestedReviewers ?? [])
             .Concat(detail.Comments.Select(comment => comment.User))
             .Concat((detail.Threads.Value?.All ?? []).SelectMany(thread => thread.Comments.Select(comment => comment.User))));
-        HostedUser? viewer = detail.Viewer;
-        IReadOnlyList<HostedUser> candidates = detail.ReviewerCandidates;
-        bool canAssign = store.Offers(HostingCapabilities.Assignees);
-        bool canReview = detail.IsOpen && store.Offers(HostingCapabilities.ReviewRequests);
-        bool canLabel = store.Offers(HostingCapabilities.Labels);
 
-        void Perform(PrSidebarEdit edit)
-        {
-            if (_released)
-                return;
-            PullRequestAction action = edit switch
+        AddHostSidebar(_root, assignees, reviewers, approvalNote, pull.Labels ?? [], pull.Milestone, pull.TimeStats,
+            participants, detail.ReviewerCandidates, detail.LabelChoices, detail.Viewer,
+            store.Offers(HostingCapabilities.Assignees), detail.IsOpen && store.Offers(HostingCapabilities.ReviewRequests),
+            store.Offers(HostingCapabilities.Labels), running, _session.PullDetail.IsBusy(number), edit =>
             {
-                PrSidebarEdit.Assign assign => new PullRequestAction.AddAssignees([assign.User]),
-                PrSidebarEdit.Review review => new PullRequestAction.RequestReviewers([review.User]),
-                PrSidebarEdit.Label label => new PullRequestAction.AddLabels([label.Name]),
-                _ => throw new InvalidOperationException(),
-            };
-            _ = _session.PullDetail.Perform(action, number, _session.PageHost);
-        }
+                if (_released)
+                    return;
+                PullRequestAction action = edit switch
+                {
+                    PrSidebarEdit.Assign assign => new PullRequestAction.AddAssignees([assign.User]),
+                    PrSidebarEdit.Review review => new PullRequestAction.RequestReviewers([review.User]),
+                    PrSidebarEdit.Label label => new PullRequestAction.AddLabels([label.Name]),
+                    _ => throw new InvalidOperationException(),
+                };
+                _ = _session.PullDetail.Perform(action, number, _session.PageHost);
+            });
+    }
 
+    /// <summary>
+    /// GitLab's right sidebar on the merge request and issue pages (HostSidebar), added to <paramref name="root"/> in
+    /// its order and words, each part a card: "N Assignees" (Edit, "None - assign yourself"), on a merge request "N
+    /// Reviewers" (Edit, "Approval is optional · Assign", "None - assign yourself"; <paramref name="reviewers"/> null:
+    /// no part, an issue), Labels (Edit), Milestone, Time tracking (<paramref name="timeStats"/> null: no part) and "N
+    /// Participants". The Edit menus only add; a click shows its part running at once (<paramref name="perform"/> runs
+    /// the write off the UI thread). <paramref name="busy"/>: an action runs on the item, every edit is off.
+    /// </summary>
+    internal static void AddHostSidebar(
+        Panel root, IReadOnlyList<HostedUser> assignees, IReadOnlyList<PrReviewer>? reviewers, string? approvalNote,
+        IReadOnlyList<HostedLabel> labels, HostedMilestone? milestone, HostedTimeStats? timeStats,
+        IReadOnlyList<HostedUser> participants, IReadOnlyList<HostedUser> candidates,
+        IReadOnlyList<HostedLabel> labelChoices, HostedUser? viewer, bool canAssign, bool canReview, bool canLabel,
+        Part? running, bool busy, Action<PrSidebarEdit> perform)
+    {
         // Assignees
-        _root.Children.Add(PrSideCards.Card(Counted(assignees.Count, "Assignee"), AssigneesGlyph, null,
+        root.Children.Add(PrSideCards.Card(Counted(assignees.Count, "Assignee"), AssigneesGlyph, null,
             People(assignees.Select(user => (user.Login, (string?)null)), showsState: false, busy,
-                canAssign && viewer is { } me ? () => Perform(new PrSidebarEdit.Assign(me)) : null),
+                canAssign && viewer is { } me ? () => perform(new PrSidebarEdit.Assign(me)) : null),
             UserMenu(Part.Assignees, "Edit", canAssign, [.. assignees.Select(user => user.Login)], candidates, running,
-                busy, spinner: true, user => Perform(new PrSidebarEdit.Assign(user)))));
+                busy, spinner: true, user => perform(new PrSidebarEdit.Assign(user)))));
 
         // Reviewers
-        var reviewersBody = new StackPanel { Spacing = 8 };
-        if (approvalNote is not null)
+        if (reviewers is not null)
         {
-            var noteRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            noteRow.Children.Add(PrSideCards.Empty(approvalNote));
-            if (UserMenu(Part.Reviewers, "Assign", canReview, [.. reviewers.Select(reviewer => reviewer.Login)],
-                    candidates, running, busy, spinner: false, user => Perform(new PrSidebarEdit.Review(user))) is { } assign)
-                noteRow.Children.Add(assign);
-            reviewersBody.Children.Add(noteRow);
+            var reviewersBody = new StackPanel { Spacing = 8 };
+            if (approvalNote is not null)
+            {
+                var noteRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+                noteRow.Children.Add(PrSideCards.Empty(approvalNote));
+                if (UserMenu(Part.Reviewers, "Assign", canReview, [.. reviewers.Select(reviewer => reviewer.Login)],
+                        candidates, running, busy, spinner: false, user => perform(new PrSidebarEdit.Review(user))) is { } assign)
+                    noteRow.Children.Add(assign);
+                reviewersBody.Children.Add(noteRow);
+            }
+
+            reviewersBody.Children.Add(People(reviewers.Select(reviewer => (reviewer.Login, reviewer.State)), showsState: true,
+                busy, canReview && viewer is { } reviewer ? () => perform(new PrSidebarEdit.Review(reviewer)) : null));
+            root.Children.Add(PrSideCards.Card(Counted(reviewers.Count, "Reviewer"), ReviewersGlyph, null, reviewersBody,
+                UserMenu(Part.Reviewers, "Edit", canReview, [.. reviewers.Select(reviewer => reviewer.Login)], candidates,
+                    running, busy, spinner: true, user => perform(new PrSidebarEdit.Review(user)))));
         }
 
-        reviewersBody.Children.Add(People(reviewers.Select(reviewer => (reviewer.Login, reviewer.State)), showsState: true,
-            busy, canReview && viewer is { } reviewer ? () => Perform(new PrSidebarEdit.Review(reviewer)) : null));
-        _root.Children.Add(PrSideCards.Card(Counted(reviewers.Count, "Reviewer"), ReviewersGlyph, null, reviewersBody,
-            UserMenu(Part.Reviewers, "Edit", canReview, [.. reviewers.Select(reviewer => reviewer.Login)], candidates,
-                running, busy, spinner: true, user => Perform(new PrSidebarEdit.Review(user)))));
-
         // Labels
-        _root.Children.Add(PrSideCards.Card("Labels", LabelsGlyph, null,
+        root.Children.Add(PrSideCards.Card("Labels", LabelsGlyph, null,
             labels.Count == 0 ? PrSideCards.Empty("None") : PrSideCards.Labels(labels),
-            LabelMenu(labels, detail.LabelChoices, canLabel, running == Part.Labels, busy,
-                name => Perform(new PrSidebarEdit.Label(name)))));
+            LabelMenu(labels, labelChoices, canLabel, running == Part.Labels, busy,
+                name => perform(new PrSidebarEdit.Label(name)))));
 
         // Milestone
-        FrameworkElement milestone = pull.Milestone is { } set
+        FrameworkElement shownMilestone = milestone is { } set
             ? PrSideCards.Line(set.Title, set.DueDate is { } due
                 ? $"{DisplayText.Sanitize(set.Title)}, due {DisplayText.Sanitize(due)}"
                 : DisplayText.Sanitize(set.Title))
             : PrSideCards.Empty("None");
-        _root.Children.Add(PrSideCards.Card("Milestone", MilestoneGlyph, null, milestone));
+        root.Children.Add(PrSideCards.Card("Milestone", MilestoneGlyph, null, shownMilestone));
 
         // Time tracking
-        if (pull.TimeStats is { } time)
-            _root.Children.Add(PrSideCards.Card("Time tracking", TimeGlyph, null, TimeTracking(time)));
+        if (timeStats is { } time)
+            root.Children.Add(PrSideCards.Card("Time tracking", TimeGlyph, null, TimeTracking(time)));
 
         // Participants
-        _root.Children.Add(PrSideCards.Card(Counted(participants.Count, "Participant"), ParticipantsGlyph, null,
+        root.Children.Add(PrSideCards.Card(Counted(participants.Count, "Participant"), ParticipantsGlyph, null,
             participants.Count == 0 ? PrSideCards.Empty("None") : PrSideCards.Avatars(participants, withNames: true)));
     }
 

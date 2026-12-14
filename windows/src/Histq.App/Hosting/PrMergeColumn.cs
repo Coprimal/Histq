@@ -8,8 +8,14 @@
 // GitHub store's merge methods are GitHubStore.swift mergeMethods 388-390. Differences from the Mac:
 // - GitHub's layout gets GitHub's merge box (a card without a title: the merge state, the Checks / Comments /
 //   Approvals columns with their details, the merge row; the merged box with Delete branch / Restore branch); every
-//   other layout gets the Actions card's merge part. GitLab's merge boxes and Bitbucket's merge area (with its Close
-//   source branch option) come with their hosts' app phases: those layouts show the Actions card's until then.
+//   other layout gets the Actions card's merge part. GitLab's layout (PrPageLayout.MergeBoxes) gets GitLab's merge box
+//   (mergeBoxCard 5509, gitLabStatus, gitLabDetails, rebaseButton, isSquashing, deletesSourceBranch, gitLabOptions,
+//   gitLabMergeButton): a card without a title, the headline in the tinted status box with its chevron and details
+//   (behind with Rebase source branch, the last merge error, what the merge adds, whether the source branch goes), the
+//   Delete source branch and Squash commits options, then Merge before the other buttons; its approval box above it is
+//   PrApprovalBox (PRApprovalBoxCard 3788). Bitbucket's merge area (with its Close source branch option) comes with its
+//   host's app phase: that layout shows the Actions card's until then. GitLab offers no "merge when the pipeline
+//   succeeds" on the Mac, so neither does this box.
 // - The merge row's other buttons (Checkout Locally, Close or Reopen) are PrActionsCard's, in PrMergeBox.Trailing (with
 //   its RowNote for an unavailable checkout). The conflicts box has no Resolve buttons (no Windows entry point for
 //   resolving a pull request's conflicts yet; Resolve with AI is M9). The DEBUG -HistqMergeColumn launch flag is not
@@ -69,6 +75,8 @@ internal sealed class PrMergeBox
     private const string ThreadGlyph = "";
     private const string OpenGlyph = "";
     private const string NeutralGlyph = "";
+    private const string ChevronDownGlyph = "\uE70D";
+    private const string ChevronUpGlyph = "\uE70E";
 
     /// <summary>A column's least width side by side (frame(minWidth: 150)); narrower, they go under each other.</summary>
     private const double ColumnMinWidth = 150;
@@ -96,6 +104,9 @@ internal sealed class PrMergeBox
     private readonly StackPanel _mergeControls;
     private readonly DropDownButton _method;
     private readonly Button _merge;
+    private readonly StackPanel _gitLabOptions;
+    private readonly CheckBox _deleteSource;
+    private readonly CheckBox _squash;
     private readonly StackPanel _running;
     private readonly ProgressRing _runningSpinner;
     private readonly TextBlock _runningText;
@@ -105,10 +116,11 @@ internal sealed class PrMergeBox
     private PullRequestDetail? _detail;
     private int _number;
     private PrMergeColumnKind? _openColumn;
-    private (PullRequestDetail Detail, PullRequestAction? Busy)? _stateOf;
+    private (PullRequestDetail Detail, PullRequestAction? Busy, (bool Expanded, bool? Squash, bool? Delete) GitLab)? _stateOf;
     private (PullRequestDetail Detail, PrMergeColumnKind? Open)? _detailsOf;
     private bool _wide = true;
     private int _controlsForm = -1;
+    private bool _mergeFirst;
     private bool _released;
 
     /// <param name="selectTab">Shows a tab of the page at once (a conversation row's click goes to Files
@@ -175,8 +187,18 @@ internal sealed class PrMergeBox
         _running.Children.Add(_runningSpinner);
         _running.Children.Add(_runningText);
 
+        // GitLab's options under its status box: kept across refreshes (a click keeps its focus).
+        _deleteSource = new CheckBox { Content = "Delete source branch", MinWidth = 0 };
+        _deleteSource.Click += (_, _) => ChooseGitLabOption(delete: _deleteSource.IsChecked == true, squash: null);
+        _squash = new CheckBox { Content = "Squash commits", MinWidth = 0 };
+        _squash.Click += (_, _) => ChooseGitLabOption(delete: null, squash: _squash.IsChecked == true);
+        _gitLabOptions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 14, Visibility = Visibility.Collapsed };
+        _gitLabOptions.Children.Add(_deleteSource);
+        _gitLabOptions.Children.Add(_squash);
+
         _body = new StackPanel { Spacing = 10 };
         _body.Children.Add(_stateHost);
+        _body.Children.Add(_gitLabOptions);
         _body.Children.Add(_columnsArea);
         _body.Children.Add(_controlsRow);
         _body.Children.Add(RowNote);
@@ -230,12 +252,15 @@ internal sealed class PrMergeBox
         _number = number;
         PrPageLayout layout = detail.Layout;
         bool gitHub = layout.GitHubMergeBox;
-        PullRequestAction? busy = _session.PullDetail.Busy.GetValueOrDefault(number);
+        bool gitLab = layout.MergeBoxes && !gitHub;
+        PullRequestPage page = _session.PullDetail;
+        PullRequestAction? busy = page.Busy.GetValueOrDefault(number);
 
-        // The card of the layout, the body moved into it.
-        Border card = gitHub ? _plainCard : _actionsCard;
-        Border bodyHost = gitHub ? (Border)_plainCard.Child : _actionsBody;
-        Border otherHost = gitHub ? _actionsBody : (Border)_plainCard.Child;
+        // The card of the layout, the body moved into it (GitHub's and GitLab's without a title).
+        bool plain = gitHub || gitLab;
+        Border card = plain ? _plainCard : _actionsCard;
+        Border bodyHost = plain ? (Border)_plainCard.Child : _actionsBody;
+        Border otherHost = plain ? _actionsBody : (Border)_plainCard.Child;
         if (otherHost.Child == _body)
             otherHost.Child = null;
         if (bodyHost.Child != _body)
@@ -245,19 +270,29 @@ internal sealed class PrMergeBox
         bool shows = detail.IsMerged || detail.IsOpen || Trailing.Children.Count > 0;
         _host.Visibility = shows ? Visibility.Visible : Visibility.Collapsed;
 
-        if (_stateOf is not { } state || !ReferenceEquals(state.Detail, detail) || !Equals(state.Busy, busy))
+        // GitLab's box also follows its details' chevron and the user's options, which the page raises nothing for.
+        (bool, bool?, bool?) gitLabState = gitLab
+            ? (page.MergeDetailsExpanded, page.SquashChoice, page.DeleteSourceBranchChoice) : default;
+        if (_stateOf is not { } state || !ReferenceEquals(state.Detail, detail) || !Equals(state.Busy, busy)
+            || state.GitLab != gitLabState)
         {
-            _stateOf = (detail, busy);
+            _stateOf = (detail, busy, gitLabState);
             _stateHost.Child = detail.IsMerged ? gitHub ? GitHubMergedBox(detail, busy) : MergedBox(detail)
-                : detail.IsOpen ? StatusBox(Status(detail),
+                : !detail.IsOpen ? null
+                : gitLab ? GitLabStatusBox(detail, busy, page.MergeDetailsExpanded)
+                : StatusBox(Status(detail),
                     gitHub && detail.Pull.MergeableState == "behind" && _session.Hosting.Offers(HostingCapabilities.UpdateBranch)
-                        ? UpdateBranchButton(detail, busy) : null)
-                : null;
+                        ? UpdateBranchButton(detail, busy) : null);
         }
+
+        bool options = gitLab && detail.IsOpen && !detail.IsMerged;
+        _gitLabOptions.Visibility = options ? Visibility.Visible : Visibility.Collapsed;
+        if (options)
+            UpdateGitLabOptions(detail, busy);
 
         _stateHost.Visibility = _stateHost.Child is null ? Visibility.Collapsed : Visibility.Visible;
 #if HISTQ_QA
-        if (gitHub && detail.IsMerged && shows)
+        if ((gitHub || gitLab) && detail.IsMerged && shows)
             QaMergedBoxShown = true;
 #endif
 
@@ -267,8 +302,12 @@ internal sealed class PrMergeBox
             UpdateColumns(detail);
 
         bool open = detail.IsOpen && !detail.IsMerged;
-        _mergeControls.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
-        if (open)
+        // GitLab's Merge only for members who may merge (can_merge), before the other buttons, without a method picker.
+        bool merges = open && (!gitLab || detail.Pull.MergeDetails?.ViewerCanMerge != false);
+        _mergeFirst = gitLab;
+        _method.Visibility = gitLab ? Visibility.Collapsed : Visibility.Visible;
+        _mergeControls.Visibility = merges ? Visibility.Visible : Visibility.Collapsed;
+        if (merges)
             UpdateMergeControls(detail, busy);
         _controlsRow.Visibility = open || Trailing.Children.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         _controlsForm = -1;
@@ -294,14 +333,16 @@ internal sealed class PrMergeBox
         double trailingWidth = Natural(Trailing);
         int form = (merge ? mergeWidth + _controlsRow.ColumnSpacing + trailingWidth : trailingWidth) <= width ? 0
             : trailingWidth <= width ? 1 : 2;
+        // The form also differs by layout (GitLab's Merge first): Show resets it.
         if (form == _controlsForm)
             return;
         _controlsForm = form;
         Grid.SetRow(Trailing, form == 0 ? 0 : 1);
-        Grid.SetColumn(Trailing, form == 0 && merge ? 2 : 0);
-        Grid.SetColumnSpan(Trailing, form == 0 && merge ? 1 : 3);
+        // GitLab's row: Merge first, the other buttons right after it.
+        Grid.SetColumn(Trailing, form == 0 && merge ? _mergeFirst ? 1 : 2 : 0);
+        Grid.SetColumnSpan(Trailing, form == 0 && merge ? _mergeFirst ? 2 : 1 : 3);
         Trailing.Orientation = form == 2 ? Orientation.Vertical : Orientation.Horizontal;
-        Trailing.HorizontalAlignment = form == 0 && merge ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+        Trailing.HorizontalAlignment = form == 0 && merge && !_mergeFirst ? HorizontalAlignment.Right : HorizontalAlignment.Left;
         // Without merge controls the first row is Trailing's own.
         if (!merge && form != 0)
             Grid.SetRow(Trailing, 0);
@@ -385,8 +426,9 @@ internal sealed class PrMergeBox
     private static bool MergesCleanly(HostedPullRequest pull) =>
         pull.Mergeable == true && pull.Draft != true && pull.MergeableState is not ("dirty" or "blocked" or "behind");
 
-    /// <summary>The status in a box tinted with its tone (neutral without one), its details under its text.</summary>
-    private static Border StatusBox(StatusLine status, FrameworkElement? details)
+    /// <summary>The status in a box tinted with its tone (neutral without one), its details under its text;
+    /// <paramref name="trailing"/> (GitLab's chevron) at its end.</summary>
+    private static Border StatusBox(StatusLine status, FrameworkElement? details, FrameworkElement? trailing = null)
     {
         var text = new StackPanel { Spacing = 2 };
         text.Children.Add(new TextBlock
@@ -403,16 +445,24 @@ internal sealed class PrMergeBox
         column.Children.Add(text);
         if (details is not null)
             column.Children.Add(details);
-        return TintedBox(status.Tone, status.Glyph, column);
+        return TintedBox(status.Tone, status.Glyph, column, trailing);
     }
 
     /// <summary>A box of the merge state: its icon in the tone, the content, the fill and edge tinted with the tone
     /// (the tab fill and the surface border without one).</summary>
-    private static Border TintedBox(Brush? tone, string glyph, FrameworkElement content)
+    private static Border TintedBox(Brush? tone, string glyph, FrameworkElement content, FrameworkElement? trailing = null)
     {
         var grid = new Grid { ColumnSpacing = 10 };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        if (trailing is not null)
+        {
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            trailing.VerticalAlignment = VerticalAlignment.Top;
+            Grid.SetColumn(trailing, 2);
+            grid.Children.Add(trailing);
+        }
+
         var icon = new FontIcon { Glyph = glyph, FontSize = 16, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 1, 0, 0) };
         if (tone is null)
             icon.Opacity = 0.6;
@@ -946,6 +996,229 @@ internal sealed class PrMergeBox
         VerticalAlignment = VerticalAlignment.Center,
     };
 
+    // GitLab's merge box
+
+    /// <summary>GitLab's status box for an open merge request: its headline, the chevron that shows or hides the
+    /// details, and the details inside it while shown (open at first, as on GitLab).</summary>
+    private Border GitLabStatusBox(PullRequestDetail detail, PullRequestAction? busy, bool expanded)
+    {
+        string title = expanded ? "Hide the details" : "Show the details";
+        Button chevron = PrUi.IconButton(expanded ? ChevronUpGlyph : ChevronDownGlyph, title, title);
+        chevron.Click += (_, _) =>
+        {
+            PullRequestPage page = _session.PullDetail;
+            page.MergeDetailsExpanded = !page.MergeDetailsExpanded;
+            if (_detail is { } shown && !_released)
+                Show(shown, _number);
+        };
+        return StatusBox(GitLabStatus(detail, busy), expanded ? GitLabDetails(detail, busy) : null, chevron);
+    }
+
+    /// <summary>GitLab's headline for an open merge request, from detailed_merge_status (HostedMergeDetails.Status) in
+    /// GitLab's words: conflicts first, then a draft, a rebase running, then ready (to the token's user, or to the
+    /// members who can write to the target branch when GitLab says they cannot merge), still checking, or the reason it
+    /// is blocked (any value Histq does not know as a generic block) (gitLabStatus).</summary>
+    private StatusLine GitLabStatus(PullRequestDetail detail, PullRequestAction? busy)
+    {
+        HostedPullRequest pull = detail.Pull;
+        HostedMergeDetails? details = pull.MergeDetails;
+        string @base = DisplayText.Sanitize(pull.Base.Ref);
+        string host = HostingStore.KindName(_session.Hosting.Kind);
+        if (HasConflicts(pull))
+        {
+            return new(PaletteResources.Brush("DiffRemovedSignBrush"), WarningGlyph,
+                "Merge blocked: merge conflicts must be resolved.", $"Resolve the conflicts with {@base} to merge it.");
+        }
+
+        if (pull.Draft == true || details?.Status == "draft_status")
+        {
+            return new(null, DraftGlyph, "Merge blocked: this merge request is still a draft.",
+                $"Mark it as ready on {host} to merge it.");
+        }
+
+        if (details?.RebaseInProgress == true || busy is PullRequestAction.Rebase)
+            return new(null, ClockGlyph, $"Rebasing the source branch onto {@base}…", null);
+        Brush green = PaletteResources.Brush("DiffAddedSignBrush");
+        Brush blocked = new SolidColorBrush(PaletteResources.Color("ConflictToneColor"));
+        StatusLine Blocked(string title) => new(blocked, LockGlyph, title, null);
+        return (details?.Status ?? (pull.Mergeable == true ? "mergeable" : null)) switch
+        {
+            "mergeable" => details?.ViewerCanMerge == false
+                ? new(green, SuccessGlyph, "Ready to merge by members who can write to the target branch.", null)
+                : new(green, SuccessGlyph, "Ready to merge!", null),
+            null or "checking" or "unchecked" or "preparing" or "approvals_syncing" =>
+                new(null, ClockGlyph, "Checking whether this merge request can be merged…", null),
+            "not_approved" => Blocked("Merge blocked: all required approvals must be given."),
+            "discussions_not_resolved" => Blocked("Merge blocked: all threads must be resolved."),
+            "ci_must_pass" => Blocked("Merge blocked: the pipeline must succeed."),
+            "ci_still_running" => Blocked("Merge blocked: the pipeline is still running."),
+            "need_rebase" => Blocked("Merge blocked: the source branch must be rebased onto the target branch."),
+            "requested_changes" => Blocked("Merge blocked: the requested changes must be approved by their reviewer."),
+            "merge_request_blocked" => Blocked("Merge blocked: another merge request must be merged first."),
+            "status_checks_must_pass" => Blocked("Merge blocked: all status checks must pass."),
+            "not_open" => Blocked("Merge blocked: the merge request must be open."),
+            _ => new(blocked, LockGlyph, "Merge blocked: this merge request cannot be merged yet.", $"Open it on {host} to see why."),
+        };
+    }
+
+    /// <summary>The merge box's details, one bulleted line each: how far the source branch is behind the target with
+    /// Rebase source branch, GitLab's last merge or rebase error, the commits the merge adds to the target, and whether
+    /// the source branch goes (gitLabDetails).</summary>
+    private StackPanel GitLabDetails(PullRequestDetail detail, PullRequestAction? busy)
+    {
+        HostedPullRequest pull = detail.Pull;
+        HostedMergeDetails? details = pull.MergeDetails;
+        var lines = new StackPanel { Spacing = 6, Padding = new Thickness(4, 0, 0, 0) };
+        if (details?.CommitsBehind is > 0 and var behind)
+        {
+            var row = new Grid { ColumnSpacing = 8 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.Children.Add(DetailText(
+                $"The source branch is {behind.ToString(CultureInfo.InvariantCulture)} {(behind == 1 ? "commit" : "commits")} behind the target branch."));
+            if (_session.Hosting.Offers(HostingCapabilities.RebaseSourceBranch))
+            {
+                Button rebase = RebaseButton(detail, busy);
+                rebase.VerticalAlignment = VerticalAlignment.Center;
+                Grid.SetColumn(rebase, 1);
+                row.Children.Add(rebase);
+            }
+            lines.Children.Add(DetailLine(row));
+        }
+
+        if (details?.MergeError is { Length: > 0 } error)
+        {
+            TextBlock text = DetailText(DisplayText.Sanitize(error));
+            text.Foreground = PaletteResources.Brush("DiffRemovedSignBrush");
+            lines.Children.Add(DetailLine(text));
+        }
+
+        // "N commits and 1 merge commit will be added to <target>.": the commits (one when squashed), with the merge
+        // commit where the project's merge method makes one; none while the commits are unknown.
+        if ((IsSquashing(detail) ? 1 : pull.Commits ?? detail.Commits.Value?.Count) is { } count)
+        {
+            string merge = detail.RepositoryInfo?.MergeCommit == true ? " and 1 merge commit" : "";
+            TextBlock added = DetailText("");
+            added.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
+            {
+                Text = $"{count.ToString(CultureInfo.InvariantCulture)} {(count == 1 ? "commit" : "commits")}{merge} will be added to ",
+            });
+            added.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
+            {
+                Text = DisplayText.Sanitize(pull.Base.Ref),
+                FontFamily = new FontFamily(SettingsRows.MonoFont),
+            });
+            added.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = "." });
+            lines.Children.Add(DetailLine(added));
+        }
+
+        lines.Children.Add(DetailLine(DetailText(DeletesSourceBranch(detail)
+            ? "Source branch will be deleted." : "Source branch will not be deleted.")));
+        return lines;
+    }
+
+    /// <summary>A bulleted line of the merge box's details.</summary>
+    private static Grid DetailLine(FrameworkElement content)
+    {
+        var grid = new Grid { ColumnSpacing = 6 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var bullet = new TextBlock { Text = "•", FontSize = 12, Opacity = 0.6, VerticalAlignment = VerticalAlignment.Center };
+        AutomationProperties.SetAccessibilityView(bullet, AccessibilityView.Raw);
+        grid.Children.Add(bullet);
+        content.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(content, 1);
+        grid.Children.Add(content);
+        return grid;
+    }
+
+    private static TextBlock DetailText(string text) => new()
+    {
+        Text = text,
+        FontSize = 12,
+        TextWrapping = TextWrapping.Wrap,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+
+    /// <summary>Rebase source branch: GitLab rebases the source branch onto the target, the head pinned to the shown
+    /// one; busy from the click until GitLab has finished (rebaseButton).</summary>
+    private Button RebaseButton(PullRequestDetail detail, PullRequestAction? busy)
+    {
+        HostedPullRequest pull = detail.Pull;
+        ProgressRing spinner = PrUi.Spinner();
+        Button button = PrUi.TextButton("Rebase source branch", spinner: spinner);
+        PrUi.SetSpinner(spinner, busy is PullRequestAction.Rebase);
+        button.IsEnabled = busy is null && pull.MergeDetails?.RebaseInProgress != true;
+        ToolTipService.SetToolTip(button, $"Rebase {DisplayText.Sanitize(pull.Head.Ref)} onto {DisplayText.Sanitize(pull.Base.Ref)} "
+            + $"on {HostingStore.KindName(_session.Hosting.Kind)}");
+        int number = pull.Number;
+        string sha = pull.Head.Sha;
+        button.Click += (_, _) =>
+        {
+            if (_session.PullDetail.Running is null)
+                _ = _session.PullDetail.Perform(new PullRequestAction.Rebase(sha), number, _session.PageHost);
+        };
+        return button;
+    }
+
+    /// <summary>The connected provider's merge methods include squash (merge, squash and rebase while none is
+    /// connected: GitHubStore.mergeMethods).</summary>
+    private bool OffersSquash => _session.Hosting.Api?.Client.MergeMethods.Contains(HostedMergeMethod.Squash) ?? true;
+
+    /// <summary>Whether the merge squashes: the user's choice, else the project's rule (squash_option: always, never, or
+    /// the merge request's own squash_on_merge, else the rule's default) (isSquashing).</summary>
+    private bool IsSquashing(PullRequestDetail detail)
+    {
+        if (!OffersSquash)
+            return false;
+        HostedSquashOption? option = detail.RepositoryInfo?.SquashOption;
+        return option switch
+        {
+            HostedSquashOption.Always => true,
+            HostedSquashOption.Never => false,
+            _ => _session.PullDetail.SquashChoice ?? detail.Pull.MergeDetails?.SquashOnMerge ?? option == HostedSquashOption.DefaultOn,
+        };
+    }
+
+    /// <summary>Whether the merge deletes the source branch: the user's choice, else the merge request's own setting
+    /// (deletesSourceBranch).</summary>
+    private bool DeletesSourceBranch(PullRequestDetail detail) =>
+        _session.PullDetail.DeleteSourceBranchChoice ?? detail.Pull.MergeDetails?.DeletesSourceBranch ?? false;
+
+    /// <summary>Whether the provider takes GitLab's delete-source-branch option with a merge.</summary>
+    private bool SupportsDeleteSourceBranch =>
+        _session.Hosting.Api?.Client.SupportedMergeOptions.Contains(HostedMergeOption.DeleteSourceBranch) ?? false;
+
+    /// <summary>The merge options (gitLabOptions): Delete source branch (where the provider takes it) and Squash
+    /// commits (unless the project never squashes; locked on when it always does); off while an action runs.</summary>
+    private void UpdateGitLabOptions(PullRequestDetail detail, PullRequestAction? busy)
+    {
+        HostedSquashOption? option = detail.RepositoryInfo?.SquashOption;
+        _deleteSource.Visibility = SupportsDeleteSourceBranch ? Visibility.Visible : Visibility.Collapsed;
+        _deleteSource.IsChecked = DeletesSourceBranch(detail);
+        _deleteSource.IsEnabled = busy is null;
+        bool squashes = OffersSquash && option != HostedSquashOption.Never;
+        _squash.Visibility = squashes ? Visibility.Visible : Visibility.Collapsed;
+        _squash.IsChecked = IsSquashing(detail);
+        _squash.IsEnabled = busy is null && option != HostedSquashOption.Always;
+        ToolTipService.SetToolTip(_squash, option == HostedSquashOption.Always ? "The project always squashes" : null);
+        _gitLabOptions.Visibility = _deleteSource.Visibility == Visibility.Visible || squashes
+            ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>An option's click: kept as the user's choice for the open merge request, shown at once (the details'
+    /// lines follow it).</summary>
+    private void ChooseGitLabOption(bool? delete, bool? squash)
+    {
+        PullRequestPage page = _session.PullDetail;
+        if (delete is { } deletes)
+            page.DeleteSourceBranchChoice = deletes;
+        if (squash is { } squashes)
+            page.SquashChoice = squashes;
+        if (_detail is { } detail && !_released)
+            Show(detail, _number);
+    }
+
     // The merge row
 
     /// <summary>The methods the picker offers: the pull request's own (Bitbucket's destination branch) where the host
@@ -998,6 +1271,14 @@ internal sealed class PrMergeBox
     private void UpdateMergeControls(PullRequestDetail detail, PullRequestAction? busy)
     {
         HostedPullRequest pull = detail.Pull;
+        if (detail.Layout.MergeBoxes && !detail.Layout.GitHubMergeBox)
+        {
+            // GitLab's Merge (gitLabMergeButton): squash or not by the option, no picker.
+            PrUi.SetTitle(_merge, "Merge");
+            SetMergeEnabled(pull, busy);
+            return;
+        }
+
         List<HostedMergeMethod> methods = MergeMethods(detail);
         HostedMergeMethod shown = ShownMergeMethod(detail, methods);
         string title = MethodTitle(detail, shown);
@@ -1017,6 +1298,12 @@ internal sealed class PrMergeBox
         _method.Flyout = menu;
 
         PrUi.SetTitle(_merge, detail.Layout.Words.Complete ?? "Merge");
+        SetMergeEnabled(pull, busy);
+    }
+
+    /// <summary>Merge: off with conflicts, for a draft or while an action runs; green with the green status box.</summary>
+    private void SetMergeEnabled(HostedPullRequest pull, PullRequestAction? busy)
+    {
         _merge.IsEnabled = busy is null && pull.Draft != true && !HasConflicts(pull);
         if (MergesCleanly(pull))
         {
@@ -1055,15 +1342,20 @@ internal sealed class PrMergeBox
             if (_detail is not { } detail || _host.XamlRoot is not { } root)
                 return;
             HostedPullRequest pull = detail.Pull;
-            List<HostedMergeMethod> methods = MergeMethods(detail);
-            HostedMergeMethod method = ShownMergeMethod(detail, methods);
+            bool gitLab = detail.Layout.MergeBoxes && !detail.Layout.GitHubMergeBox;
+            HostedMergeMethod method = gitLab
+                ? IsSquashing(detail) ? HostedMergeMethod.Squash : HostedMergeMethod.Merge
+                : ShownMergeMethod(detail, MergeMethods(detail));
             int number = pull.Number;
             string sha = pull.Head.Sha;
             string head = pull.Head.Ref;
             string @base = pull.Base.Ref;
             bool sameRepository = pull.IsFromSameRepository;
             int count = pull.Commits ?? detail.Commits.Value?.Count ?? 0;
-            HostedMergeOptions options = new();
+            // GitLab's merge box choices; none from the Actions card or GitHub's box.
+            HostedMergeOptions options = gitLab
+                ? new HostedMergeOptions(SupportsDeleteSourceBranch ? DeletesSourceBranch(detail) : null)
+                : new();
             HostingKind kind = _session.Hosting.Kind;
             string host = HostingStore.KindName(kind);
             string how = method switch
@@ -1128,25 +1420,43 @@ internal sealed class PrMergeBox
     private Action? _qaAfterSuccess;
     private Task? _qaMergeRun;
 
-    /// <summary>QA (<c>-HistqPrRun</c>): latched once GitHub's merged box was put in a shown merge box; the probe resets
-    /// it before its merge.</summary>
+    /// <summary>QA (<c>-HistqPrRun</c>): latched once GitHub's or GitLab's merged box was put in a shown merge box; the
+    /// probe resets it before its merge.</summary>
     internal bool QaMergedBoxShown { get; set; }
 
-    /// <summary>QA: the method the merge row shows now (its raw value), null before a detail.</summary>
-    internal string? QaShownMethod => _detail is { } detail ? ShownMergeMethod(detail, MergeMethods(detail)).RawValue : null;
+    /// <summary>QA: the method the merge would use now (its raw value), null before a detail: the merge row's on GitHub's
+    /// box, squash or a merge commit by the Squash commits option on GitLab's (as <see cref="ConfirmMerge"/> picks
+    /// it).</summary>
+    internal string? QaShownMethod => _detail is not { } detail ? null
+        : IsGitLabBox(detail) ? (IsSquashing(detail) ? HostedMergeMethod.Squash : HostedMergeMethod.Merge).RawValue
+        : ShownMergeMethod(detail, MergeMethods(detail)).RawValue;
+
+    private static bool IsGitLabBox(PullRequestDetail detail) => detail.Layout.MergeBoxes && !detail.Layout.GitHubMergeBox;
 
     /// <summary>
-    /// QA (<c>-HistqPrRun stub</c> only): <paramref name="method"/> picked as the method menu picks it, then Merge's click
+    /// QA (<c>-HistqPrRun stub</c> only): <paramref name="method"/> picked as the method menu picks it (on GitLab's box,
+    /// the Squash commits option ticked for squash and cleared otherwise, as its click sets it), then Merge's click
     /// (<see cref="ConfirmMerge"/>) with its confirmation answered Merge without the dialog; <paramref name="afterSuccess"/>
     /// runs after the merge's own success callback (the prune), off the UI thread. The Perform task the click started,
-    /// null when it started none (no detail, not in a window, another action running, or the GitHub stub flag off:
-    /// nothing confirms a merge on a real host). UI thread.
+    /// null when it started none (no detail, not in a window, another action running, or no stub of the box's host:
+    /// the GitHub stub flag off, or GitLab's box without <c>-HistqHostingStubKind gitlab</c>: nothing confirms a merge
+    /// on a real host). UI thread.
     /// </summary>
     internal Task? QaMerge(HostedMergeMethod method, Action afterSuccess)
     {
         if (!GitHubStub.IsEnabled || _released || _detail is not { } detail)
             return null;
-        PickMethod(method, OwnList(detail));
+        if (IsGitLabBox(detail))
+        {
+            if (!GitHubStub.IsGitLab)
+                return null;
+            ChooseGitLabOption(delete: null, squash: method == HostedMergeMethod.Squash);
+        }
+        else
+        {
+            PickMethod(method, OwnList(detail));
+        }
+
         _qaMergeRun = null;
         _qaAcceptsMerge = true;
         _qaAfterSuccess = afterSuccess;
@@ -1409,5 +1719,224 @@ internal sealed class PrHeaderReviewButtons
             icon.Foreground = tone;
             icon.Opacity = 1;
         }
+    }
+}
+
+/// <summary>
+/// GitLab's approval box (PRApprovalBoxCard, <see cref="PrPageLayout.MergeBoxes"/>), under the award bar: Approve or
+/// Revoke approval (the review and unapprove actions), whether approval is optional or how many approvals are required,
+/// who approved, and Assign reviewers (a menu of the users the merge request may be assigned to, RequestReviewers). One
+/// row when it fits, the menu under the rest otherwise (ViewThatFits). Each click shows its action running at once and
+/// writes off the UI thread (<see cref="PullRequestPage.Perform(PullRequestAction, int, IPrPageHost, Action?)"/>);
+/// rebuilt only when the detail or the running action changed. Every host string (logins, names) is sanitized. UI
+/// thread.
+/// </summary>
+internal sealed class PrApprovalBox
+{
+    private const string ApprovalGlyph = "\uEA18";
+
+    private readonly RepoTabSession _session;
+    private readonly Border _card;
+    private readonly Grid _grid;
+    private FrameworkElement? _leading;
+    private FrameworkElement? _menu;
+    private (PullRequestDetail Detail, PullRequestAction? Busy)? _shownOf;
+    private bool _stacked;
+
+    public PrApprovalBox(RepoTabSession session)
+    {
+        _session = session;
+        _grid = new Grid { ColumnSpacing = 10, RowSpacing = 8, Padding = new Thickness(4, 0, 0, 0) };
+        _grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        _grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        _grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        _grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        _grid.SizeChanged += (_, e) => Arrange(e.NewSize.Width);
+        _card = PrUi.Card(_grid, new Thickness(8));
+        _card.Visibility = Visibility.Collapsed;
+        AutomationProperties.SetName(_card, "Approvals");
+    }
+
+    public FrameworkElement Element => _card;
+
+    /// <summary>Shows the box of <paramref name="detail"/> (merge request <paramref name="number"/>) on GitLab's layout;
+    /// hidden on every other.</summary>
+    public void Show(PullRequestDetail detail, int number)
+    {
+        _card.Visibility = detail.Layout.MergeBoxes ? Visibility.Visible : Visibility.Collapsed;
+        if (!detail.Layout.MergeBoxes)
+            return;
+        PullRequestAction? busy = _session.PullDetail.Busy.GetValueOrDefault(number);
+        if (_shownOf is { } shown && ReferenceEquals(shown.Detail, detail) && Equals(shown.Busy, busy))
+            return;
+        _shownOf = (detail, busy);
+        _grid.Children.Clear();
+        _leading = Leading(detail, number, busy);
+        _grid.Children.Add(_leading);
+        _menu = AssignMenu(detail, number, busy);
+        if (_menu is not null)
+            _grid.Children.Add(_menu);
+        Arrange(_grid.ActualWidth, force: true);
+    }
+
+    /// <summary>The menu at the row's end while both fit at their own widths, else under the rest.</summary>
+    private void Arrange(double width, bool force = false)
+    {
+        if (_leading is null)
+            return;
+        double needed = 0;
+        if (_menu is not null)
+        {
+            _leading.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+            _menu.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+            needed = _leading.DesiredSize.Width + _grid.ColumnSpacing + _menu.DesiredSize.Width + _grid.Padding.Left;
+        }
+
+        bool stacked = _menu is not null && width > 0 && needed > width;
+        if (stacked == _stacked && !force)
+            return;
+        _stacked = stacked;
+        Grid.SetColumnSpan(_leading, stacked || _menu is null ? 2 : 1);
+        if (_menu is null)
+            return;
+        Grid.SetRow(_menu, stacked ? 1 : 0);
+        Grid.SetColumn(_menu, stacked ? 0 : 1);
+        _menu.HorizontalAlignment = stacked ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+    }
+
+    /// <summary>The icon, Approve or Revoke approval, the requirement and "Approved by" with the approvers.</summary>
+    private FrameworkElement Leading(PullRequestDetail detail, int number, PullRequestAction? busy)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        var icon = new FontIcon { Glyph = ApprovalGlyph, FontSize = 14, Opacity = 0.6, VerticalAlignment = VerticalAlignment.Center };
+        AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
+        row.Children.Add(icon);
+        if (ApproveButton(detail, number, busy) is { } approve)
+            row.Children.Add(approve);
+        if (Requirement(detail) is { } requirement)
+        {
+            row.Children.Add(new TextBlock
+            {
+                Text = requirement.Title,
+                Opacity = 0.6,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            if (requirement.Count is { } count)
+                row.Children.Add(new TextBlock { Text = count, FontSize = 12, Opacity = 0.45, VerticalAlignment = VerticalAlignment.Center });
+        }
+
+        if (ApprovedBy(detail) is { } approvedBy)
+            row.Children.Add(approvedBy);
+        return row;
+    }
+
+    /// <summary>Revoke approval once the token's user approved (where the provider can revoke), else Approve where
+    /// GitLab says the user may approve; on an open merge request only.</summary>
+    private Button? ApproveButton(PullRequestDetail detail, int number, PullRequestAction? busy)
+    {
+        HostingStore store = _session.Hosting;
+        bool approved = detail.Approvals?.ViewerHasApproved ?? detail.ViewerApproved;
+        if (detail.IsOpen && approved && store.Offers(HostingCapabilities.Unapprove))
+        {
+            ProgressRing spinner = PrUi.Spinner();
+            Button revoke = PrUi.TextButton("Revoke approval", spinner: spinner);
+            PrUi.SetSpinner(spinner, busy is PullRequestAction.Unapprove);
+            revoke.IsEnabled = busy is null;
+            ToolTipService.SetToolTip(revoke, "Revoke your approval");
+            revoke.Click += (_, _) => Act(new PullRequestAction.Unapprove(), number);
+            return revoke;
+        }
+
+        if (detail.IsOpen && !approved && detail.Approvals?.ViewerCanApprove != false)
+        {
+            ProgressRing spinner = PrUi.Spinner();
+            Button approve = PrUi.TextButton("Approve", prominent: true, spinner: spinner);
+            PrUi.SetSpinner(spinner, busy is PullRequestAction.Review { Event: var chosen } && chosen == HostedReviewEvent.Approve);
+            approve.IsEnabled = busy is null;
+            ToolTipService.SetToolTip(approve, "Approve this merge request");
+            approve.Click += (_, _) => Act(new PullRequestAction.Review(HostedReviewEvent.Approve, ""), number);
+            return approve;
+        }
+
+        return null;
+    }
+
+    /// <summary>"Approval is optional", or "Requires N approvals from eligible users." with "k of M approvals"
+    /// ("Approved" once none is left); null when the approvals did not load.</summary>
+    private static (string Title, string? Count)? Requirement(PullRequestDetail detail)
+    {
+        if (detail.Approvals is not { } approvals)
+            return null;
+        if (approvals.IsOptional)
+            return ("Approval is optional", null);
+        int required = approvals.Required ?? 0;
+        int left = Math.Min(Math.Max(approvals.Left ?? required, 0), required);
+        string count = $"{(required - left).ToString(CultureInfo.InvariantCulture)} of {required.ToString(CultureInfo.InvariantCulture)} approvals";
+        return left > 0
+            ? ($"Requires {left.ToString(CultureInfo.InvariantCulture)} {(left == 1 ? "approval" : "approvals")} from eligible users.", count)
+            : ("Approved", count);
+    }
+
+    /// <summary>"Approved by" and the approvers' avatars (GitLab's approved_by, else the reviewers who approved); null
+    /// without any.</summary>
+    private static FrameworkElement? ApprovedBy(PullRequestDetail detail)
+    {
+        List<string> logins = detail.Approvals is { } approvals
+            ? [.. approvals.ApprovedBy.Select(user => user.Login)]
+            : [.. detail.Reviewers.Where(reviewer => reviewer.State == "APPROVED").Select(reviewer => reviewer.Login)];
+        if (logins.Count == 0)
+            return null;
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+        row.Children.Add(new TextBlock { Text = "Approved by", Opacity = 0.6, VerticalAlignment = VerticalAlignment.Center });
+        foreach (string login in logins.Distinct(StringComparer.Ordinal))
+            row.Children.Add(PrUi.Avatar(login, 18));
+        AutomationProperties.SetName(row, "Approved by " + string.Join(", ", logins.Select(DisplayText.Sanitize)));
+        return row;
+    }
+
+    /// <summary>Assign reviewers: the users the merge request may be assigned to who are not asked yet, each asked with
+    /// one click; on an open merge request where the provider takes review requests and the users loaded.</summary>
+    private FrameworkElement? AssignMenu(PullRequestDetail detail, int number, PullRequestAction? busy)
+    {
+        if (!detail.IsOpen || !_session.Hosting.Offers(HostingCapabilities.ReviewRequests) || detail.ReviewerCandidates.Count == 0)
+            return null;
+        var asked = new HashSet<string>((detail.Pull.RequestedReviewers ?? []).Select(user => user.Login), StringComparer.Ordinal);
+        List<HostedUser> candidates = [.. detail.ReviewerCandidates.Where(user => !asked.Contains(user.Login))];
+        var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
+        foreach (HostedUser user in candidates)
+        {
+            string login = DisplayText.Sanitize(user.Login);
+            var item = new MenuFlyoutItem { Text = user.Name is { } name ? $"{DisplayText.Sanitize(name)} (@{login})" : login };
+            HostedUser chosen = user;
+            item.Click += (_, _) => Act(new PullRequestAction.RequestReviewers([chosen]), number);
+            menu.Items.Add(item);
+        }
+
+        ProgressRing spinner = PrUi.Spinner();
+        PrUi.SetSpinner(spinner, busy is PullRequestAction.RequestReviewers);
+        var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        content.Children.Add(spinner);
+        content.Children.Add(new TextBlock { Text = "Assign reviewers", FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+        var button = new DropDownButton
+        {
+            Content = content,
+            Flyout = menu,
+            Height = 24,
+            MinHeight = 0,
+            Padding = new Thickness(12, 0, 8, 0),
+            CornerRadius = new CornerRadius(12),
+            FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsEnabled = busy is null && candidates.Count > 0,
+        };
+        AutomationProperties.SetName(button, "Assign reviewers");
+        ToolTipService.SetToolTip(button, candidates.Count == 0 ? "Everyone who can review is asked already" : "Ask someone to review");
+        return button;
+    }
+
+    private void Act(PullRequestAction action, int number)
+    {
+        if (_session.PullDetail.Running is null)
+            _ = _session.PullDetail.Perform(action, number, _session.PageHost);
     }
 }

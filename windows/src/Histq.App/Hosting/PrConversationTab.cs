@@ -6,12 +6,13 @@
 //   Conversation card with the whole timeline, then the comment box in its own card. Each page is its own
 //   HtmlSlotLayer (PrTimelineSlots), whose last pages stay parked by key for a fast revisit.
 // - The merge box (PrMergeBox, made and updated by PrDetailView) is placed here as on the Mac: first for GitHub's merge
-//   box, GitLab's merge boxes and Bitbucket's merge area, else between the conversation and the comment box.
+//   box, GitLab's merge boxes and Bitbucket's merge area, else between the conversation and the comment box. GitLab's
+//   order (PrPageLayout.ReactionBar, MergeBoxes): the award bar (PrAwardBar), the approval box (PrApprovalBox), the
+//   merge box, then the Activity card with its filter and sort (PrActivityControls) and the comment box with its "Post
+//   as" (Comment / Start thread) choice.
 // - The side column's cards (PrSideColumn, placed by PrDetailView) go in SideSlot at the end of the column when the
 //   panel is narrow, as on the Mac (main(sideCards:)).
-// - Not here yet: the approval box (PRApprovalBoxCard: GitLab's phase), GitLab's award bar and the Activity filter and
-//   sort (their hosts' app phases), the composer's "Post as" (Start thread) choice (GitLab's phase), and
-//   the description card's title and Edit for Bitbucket (its phase); the DEBUG scroll-to hooks.
+// - Not here yet: the description card's title and Edit for Bitbucket (its phase); the DEBUG scroll-to hooks.
 // UI thread; actions go through the tab's PullDetail with its PageHost.
 using System.Globalization;
 using Histq.App.Repo;
@@ -37,8 +38,11 @@ internal sealed class PrConversationTab
     private readonly RepoTabSession _session;
     private readonly Action _changed;
     private readonly ScrollViewer _scroll;
-    private readonly StackPanel _column;
     private readonly FrameworkElement? _mergeCard;
+    private readonly PrAwardBar _awardBar;
+    private readonly PrApprovalBox _approval;
+    private readonly Border _mergeFirst;
+    private readonly Border _mergeLater;
 
     // GitHub's new page: the description card and the "Comments" card.
     private readonly Border _descriptionCard;
@@ -47,6 +51,7 @@ internal sealed class PrConversationTab
     private readonly TextBlock _commentsTitle;
     private readonly TextBlock _commentsCount;
     private readonly Border _filterTrack;
+    private readonly PrActivityControls _commentsActivity;
     private readonly Dictionary<PrCommentFilter, ToggleButton> _filters = [];
     private readonly Border _embeddedComposer;
     private readonly PrTimelineSlots _comments;
@@ -56,6 +61,7 @@ internal sealed class PrConversationTab
     private readonly TextBlock _conversationTitle;
     private readonly TextBlock _conversationCount;
     private readonly PrTimelineSlots _page;
+    private readonly PrActivityControls _conversationActivity;
     private readonly Border _composerCard;
     private readonly TextBlock _composerTitle;
     private readonly FontIcon _composerIcon;
@@ -76,7 +82,6 @@ internal sealed class PrConversationTab
         _mergeCard = mergeCard;
         _composer = new Composer(this);
         var column = new StackPanel { Spacing = PaletteResources.Double("CardSpacing") };
-        _column = column;
         _scroll = new ScrollViewer
         {
             Content = column,
@@ -85,6 +90,18 @@ internal sealed class PrConversationTab
             HorizontalScrollMode = ScrollMode.Disabled,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
         };
+
+        // GitLab's award bar and approval box, then the merge box's first place (GitHub's, GitLab's, Bitbucket's).
+        _awardBar = new PrAwardBar((kind, add) =>
+        {
+            if (!_released && !_session.PullDetail.IsBusy(_number))
+                _ = _session.PullDetail.Perform(new PullRequestAction.ItemReaction(kind, add), _number, _session.PageHost);
+        });
+        column.Children.Add(_awardBar.Element);
+        _approval = new PrApprovalBox(session);
+        column.Children.Add(_approval.Element);
+        _mergeFirst = new Border { Visibility = Visibility.Collapsed };
+        column.Children.Add(_mergeFirst);
 
         var descriptionLayer = new HtmlSlotLayer();
         _description = new PrTimelineSlots(session, descriptionLayer, changed);
@@ -106,20 +123,29 @@ internal sealed class PrConversationTab
         }
 
         _filterTrack = PrUi.CapsuleTrack(filters, small: true);
+        _commentsActivity = new PrActivityControls(SetActivity);
+        var commentsAccessory = new Grid();
+        commentsAccessory.Children.Add(_filterTrack);
+        commentsAccessory.Children.Add(_commentsActivity.Element);
         _embeddedComposer = new Border();
         var commentsBody = new StackPanel { Spacing = 10, Padding = new Thickness(0, 4, 0, 0) };
         commentsBody.Children.Add(_embeddedComposer);
         commentsBody.Children.Add(commentsLayer);
-        _commentsCard = PrUi.SectionCard(commentsHeading, PrUi.CommentsGlyph, _filterTrack, commentsBody, CommentsHeaderHeight);
+        _commentsCard = PrUi.SectionCard(commentsHeading, PrUi.CommentsGlyph, commentsAccessory, commentsBody, CommentsHeaderHeight);
         _commentsCard.Visibility = Visibility.Collapsed;
         column.Children.Add(_commentsCard);
 
         var pageLayer = new HtmlSlotLayer();
         _page = new PrTimelineSlots(session, pageLayer, changed);
         (_conversationTitle, _conversationCount, FrameworkElement conversationHeading) = Heading();
-        _conversationCard = PrUi.SectionCard(conversationHeading, PrUi.CommentsGlyph, null, pageLayer);
+        _conversationActivity = new PrActivityControls(SetActivity);
+        _conversationCard = PrUi.SectionCard(conversationHeading, PrUi.CommentsGlyph, _conversationActivity.Element, pageLayer);
         _conversationCard.Visibility = Visibility.Collapsed;
         column.Children.Add(_conversationCard);
+
+        // The merge box's other place: after the conversation, before the comment box (the Actions card).
+        _mergeLater = new Border { Visibility = Visibility.Collapsed };
+        column.Children.Add(_mergeLater);
 
         _composerTitle = PrUi.HeaderTitle("Comment");
         _composerIcon = new FontIcon { Glyph = Composer.CommentGlyph, FontSize = 13, VerticalAlignment = VerticalAlignment.Center };
@@ -187,6 +213,12 @@ internal sealed class PrConversationTab
         PrCommentFilter filter = PrCommentFilters.Parse(page.ActivityView.Filter);
         foreach ((PrCommentFilter each, ToggleButton tab) in _filters)
             tab.IsChecked = each == filter;
+        PrPageLayout layout = detail.Layout;
+        _commentsActivity.Update(_split is not null ? layout.Activity : null, page.ActivityView, detail.Timeline.EntryCount);
+        _conversationActivity.Update(_split is null ? layout.Activity : null, page.ActivityView);
+        _awardBar.Update(layout.ReactionBar ? detail.ReactionKinds : [], detail.Pull.Reactions, page.IsBusy(number),
+            _session.Hosting.Kind.PullRequestNoun.ToLowerInvariant());
+        _approval.Show(detail, number);
         _composer.Update(detail, number);
         _composerTitle.Text = page.Composer == PrComposer.Review ? "Review" : "Comment";
         _composerIcon.Glyph = page.Composer == PrComposer.Review ? Composer.ReviewGlyph : Composer.CommentGlyph;
@@ -236,21 +268,45 @@ internal sealed class PrConversationTab
             host.Child = box;
         _composer.Embedded = split;
 
-        // The merge box: GitHub's, GitLab's and Bitbucket's first, above the description; the Actions card after the
-        // conversation, before the comment box.
+        // The merge box: GitHub's, GitLab's (after the award bar and the approval box) and Bitbucket's first, above
+        // the description; the Actions card after the conversation, before the comment box.
         if (_mergeCard is { } merge)
         {
             bool first = layout.MergeBoxes || layout.GitHubMergeBox || layout.BitbucketMergeArea;
-            int current = _column.Children.IndexOf(merge);
-            bool placed = first ? current == 0 : current >= 0 && current == _column.Children.IndexOf(_composerCard) - 1;
-            if (!placed)
-            {
-                if (current >= 0)
-                    _column.Children.RemoveAt(current);
-                _column.Children.Insert(first ? 0 : _column.Children.IndexOf(_composerCard), merge);
-            }
+            Border place = first ? _mergeFirst : _mergeLater;
+            Border away = first ? _mergeLater : _mergeFirst;
+            if (away.Child == merge)
+                away.Child = null;
+            if (place.Child != merge)
+                place.Child = merge;
+            place.Visibility = Visibility.Visible;
+            away.Visibility = Visibility.Collapsed;
         }
     }
+
+    /// <summary>The Activity's filter or sort: shown at once in its controls, the page follows off the UI thread.</summary>
+    private void SetActivity(PrActivityView view)
+    {
+        if (!_released)
+            _session.PullDetail.SetActivity(view, _session.PageHost);
+    }
+
+#if HISTQ_QA
+    /// <summary>QA (<c>-HistqPrRun stub</c>, GitLab): the shown Activity controls' sort button's click (what its Click
+    /// calls); false when no Activity controls or no sort button show.</summary>
+    internal bool QaSortActivity()
+    {
+        PrActivityControls? shown = _conversationActivity.QaShown ? _conversationActivity
+            : _commentsActivity.QaShown ? _commentsActivity : null;
+        return shown?.QaSort() == true;
+    }
+
+    /// <summary>QA: the order the shown Activity controls show (null while none show).</summary>
+    internal bool? QaActivityNewestFirst =>
+        _conversationActivity.QaShown ? _conversationActivity.QaNewestFirst
+        : _commentsActivity.QaShown ? _commentsActivity.QaNewestFirst : null;
+
+#endif
 
     /// <summary>The description's reaction row (PrPageLayout.DescriptionReactions): the pull request's own reactions;
     /// none without the row or when they did not load.</summary>
@@ -281,9 +337,10 @@ internal sealed class PrConversationTab
     }
 
     /// <summary>
-    /// The comment box (PRComposerCard): a plain comment or a review (its event: Approve, Request changes where the host
-    /// has it, Comment), Revoke Approval where the host has it, and the submit button; with a pending review, Review
-    /// publishes it. The text is the model's draft (written on every keystroke); a click shows its action at once.
+    /// The comment box (PRComposerCard): a plain comment (or, where the layout and the host start threads, a new thread:
+    /// GitLab's "Post as" Comment / Start thread) or a review (its event: Approve, Request changes where the host has it,
+    /// Comment), Revoke Approval where the host has it, and the submit button; with a pending review, Review publishes
+    /// it. The text is the model's draft (written on every keystroke); a click shows its action at once.
     /// </summary>
     private sealed class Composer
     {
@@ -297,6 +354,7 @@ internal sealed class PrConversationTab
         private readonly Dictionary<PrComposer, ToggleButton> _rowTabButtons = [];
         private readonly Dictionary<PrComposer, ToggleButton> _cardTabButtons = [];
         private readonly DropDownButton _event;
+        private readonly DropDownButton _postAs;
         private readonly Button _revoke;
         private readonly ProgressRing _revokeSpinner;
         private readonly Button _submit;
@@ -330,6 +388,8 @@ internal sealed class PrConversationTab
             CardTabs = Tabs(_cardTabButtons);
             _event = new DropDownButton { CornerRadius = new CornerRadius(14), MinHeight = 28, Visibility = Visibility.Collapsed };
             AutomationProperties.SetName(_event, "Review");
+            _postAs = new DropDownButton { CornerRadius = new CornerRadius(14), MinHeight = 28, Visibility = Visibility.Collapsed };
+            ToolTipService.SetToolTip(_postAs, "A comment, or a new thread others can reply to and resolve");
             _revokeSpinner = PrUi.Spinner();
             _revoke = PrUi.TextButton("Revoke Approval", spinner: _revokeSpinner);
             ToolTipService.SetToolTip(_revoke, "Revoke your approval");
@@ -346,6 +406,7 @@ internal sealed class PrConversationTab
             var leading = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             leading.Children.Add(_rowTabs);
             leading.Children.Add(_event);
+            leading.Children.Add(_postAs);
             var trailing = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             trailing.Children.Add(_revoke);
             trailing.Children.Add(_submit);
@@ -416,11 +477,34 @@ internal sealed class PrConversationTab
                 _event.Flyout = menu;
             }
 
+            bool startThread = OffersStartThread(detail);
+            _postAs.Visibility = !isReview && startThread ? Visibility.Visible : Visibility.Collapsed;
+            if (!isReview && startThread)
+            {
+                string postAs = page.StartsThread ? "Start thread" : "Comment";
+                _postAs.Content = postAs;
+                AutomationProperties.SetName(_postAs, $"Post as: {postAs}");
+                var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
+                foreach ((bool starts, string title) in new[] { (false, "Comment"), (true, "Start thread") })
+                {
+                    var item = new ToggleMenuFlyoutItem { Text = title, IsChecked = starts == page.StartsThread };
+                    bool picked = starts;
+                    item.Click += (_, _) =>
+                    {
+                        Page.StartsThread = picked;
+                        _owner._changed();
+                    };
+                    menu.Items.Add(item);
+                }
+
+                _postAs.Flyout = menu;
+            }
+
             PullRequestAction? running = page.Busy.GetValueOrDefault(number);
             _revoke.Visibility = isReview && detail.ViewerApproved && Store.Offers(HostingCapabilities.Unapprove)
                 && !detail.Layout.MergeBoxes ? Visibility.Visible : Visibility.Collapsed;
             PrUi.SetSpinner(_revokeSpinner, running is PullRequestAction.Unapprove);
-            PrUi.SetTitle(_submit, isReview ? "Submit Review" : "Comment");
+            PrUi.SetTitle(_submit, isReview ? "Submit Review" : StartsThread(detail) ? "Start Thread" : "Comment");
             PrUi.SetSpinner(_submitSpinner, running is PullRequestAction.Comment or PullRequestAction.Review
                 or PullRequestAction.StartThread or PullRequestAction.SubmitPending);
             UpdateButtons();
@@ -457,6 +541,12 @@ internal sealed class PrConversationTab
             [.. HostedReviewEvent.All.Where(each => each != HostedReviewEvent.RequestChanges
                     || Store.Offers(HostingCapabilities.RequestChanges))
                 .Where(each => each != HostedReviewEvent.Approve || !detail.Layout.MergeBoxes)];
+
+        /// <summary>The layout has GitLab's "Comment" / "Start thread" choice and the provider starts threads.</summary>
+        private bool OffersStartThread(PullRequestDetail detail) =>
+            detail.Layout.StartThread && Store.Offers(HostingCapabilities.StartThreads);
+
+        private bool StartsThread(PullRequestDetail detail) => OffersStartThread(detail) && Page.StartsThread;
 
         /// <summary>The chosen event when offered, else the first offered.</summary>
         private HostedReviewEvent Event(PullRequestDetail detail)
@@ -496,8 +586,201 @@ internal sealed class PrConversationTab
                 ? detail.HasPending
                     ? new PullRequestAction.SubmitPending(chosen, body)
                     : new PullRequestAction.Review(chosen, body)
-                : new PullRequestAction.Comment(body);
+                : StartsThread(detail)
+                    ? new PullRequestAction.StartThread(body)
+                    : new PullRequestAction.Comment(body);
             _ = Page.Perform(action, _owner._number, _owner._session.PageHost);
         }
     }
+}
+
+/// <summary>
+/// The award bar (PRAwardBarCard: the detail's reaction kinds not empty, GitLab's, first on the Conversation tab and the
+/// issue page): a chip for each of the host's first two kinds (thumbs up and down, even at 0) and then for every other
+/// kind given, the viewer's own highlighted, a click toggling it, then the picker of the host's kinds. Each click goes
+/// to <c>perform</c> (the page shows it at once and writes off the UI thread); off while an action runs on the item.
+/// The chips are rebuilt only when the kinds, the reactions or the busy state changed. UI thread.
+/// </summary>
+internal sealed class PrAwardBar
+{
+    private readonly Action<string, bool> _perform;
+    private readonly StackPanel _row;
+    private readonly Border _card;
+    private PrItemReactions? _shownOf;
+
+    /// <param name="perform">Adds (true) or removes the viewer's reaction of a kind.</param>
+    public PrAwardBar(Action<string, bool> perform)
+    {
+        _perform = perform;
+        _row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Padding = new Thickness(4, 0, 0, 0) };
+        _card = PrUi.Card(_row, new Thickness(8));
+        _card.Visibility = Visibility.Collapsed;
+        AutomationProperties.SetName(_card, "Reactions");
+    }
+
+    public FrameworkElement Element => _card;
+
+    /// <summary>Shows <paramref name="kinds"/> (none: the card hides) with the item's <paramref name="given"/>
+    /// reactions; <paramref name="noun"/> ("merge request", "issue") names the picker.</summary>
+    public void Update(IReadOnlyList<string> kinds, IReadOnlyList<HostedReaction> given, bool busy, string noun)
+    {
+        _card.Visibility = kinds.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        var shownOf = new PrItemReactions(kinds, given, busy, noun);
+        if (kinds.Count == 0 || shownOf.Equals(_shownOf))
+            return;
+        _shownOf = shownOf;
+        _row.Children.Clear();
+        List<HostedReaction> pinned =
+        [
+            .. kinds.Take(2).Select(kind => given.FirstOrDefault(reaction => string.Equals(reaction.Kind, kind, StringComparison.Ordinal))
+                ?? new HostedReaction(kind, 0)),
+        ];
+        IEnumerable<HostedReaction> shown = pinned.Concat(given.Where(reaction =>
+            !pinned.Any(pin => string.Equals(pin.Kind, reaction.Kind, StringComparison.Ordinal))));
+        foreach (HostedReaction reaction in shown)
+        {
+            HostedReaction toggled = reaction;
+            _row.Children.Add(PrTimelineSlots.Chip(reaction, busy, () =>
+            {
+                if (!busy)
+                    _perform(toggled.Kind, !toggled.ViewerReacted);
+            }));
+        }
+
+        _row.Children.Add(PrTimelineSlots.Picker(kinds, given, busy, $"Add a reaction to the {noun}", (kind, add) =>
+        {
+            if (!busy)
+                _perform(kind, add);
+        }));
+    }
+}
+
+/// <summary>
+/// The Activity card's filter ("All activity" or one of the host's categories) and sort toggle (oldest or newest first;
+/// none where the host's order is fixed) in its header (PRActivityControls): a choice shows at once in its control,
+/// <c>set</c> hands it to the page, which rebuilds off the UI thread (SetActivity). UI thread.
+/// </summary>
+internal sealed class PrActivityControls
+{
+    private const string NewestGlyph = "\uE74B";
+    private const string OldestGlyph = "\uE74A";
+
+    private readonly Action<PrActivityView> _set;
+    private readonly StackPanel _panel;
+    private readonly DropDownButton _filter;
+    private readonly Button _sort;
+    private readonly FontIcon _sortIcon;
+    private PrActivity? _activity;
+    private PrActivityView _view = new();
+    private int? _count;
+
+    /// <param name="set">The page's SetActivity.</param>
+    public PrActivityControls(Action<PrActivityView> set)
+    {
+        _set = set;
+        _filter = new DropDownButton
+        {
+            Height = 24,
+            MinHeight = 0,
+            Padding = new Thickness(10, 0, 6, 0),
+            CornerRadius = new CornerRadius(12),
+            FontSize = 12,
+        };
+        _sortIcon = new FontIcon { Glyph = OldestGlyph, FontSize = 11 };
+        _sort = new Button
+        {
+            Content = _sortIcon,
+            Height = 24,
+            MinHeight = 0,
+            MinWidth = 0,
+            Padding = new Thickness(9, 0, 9, 0),
+            CornerRadius = new CornerRadius(12),
+        };
+        _sort.Click += (_, _) => Choose(_view with { NewestFirst = !_view.NewestFirst });
+        _panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Visibility = Visibility.Collapsed };
+        _panel.Children.Add(_filter);
+        _panel.Children.Add(_sort);
+    }
+
+    public FrameworkElement Element => _panel;
+
+    /// <summary>Shows <paramref name="activity"/>'s controls at <paramref name="view"/> (null: hidden);
+    /// <paramref name="count"/>: every entry's count, after the host's AllTitle ("Show everything (7)").</summary>
+    public void Update(PrActivity? activity, PrActivityView view, int? count = null)
+    {
+        _panel.Visibility = activity is null ? Visibility.Collapsed : Visibility.Visible;
+        if (activity is null)
+            return;
+        bool rebuilds = !ReferenceEquals(activity, _activity) || _count != count || view.Filter != _view.Filter;
+        _activity = activity;
+        _count = count;
+        _view = view;
+        Apply(rebuilds);
+    }
+
+    /// <summary>A choice: shown at once, then handed to the page.</summary>
+    private void Choose(PrActivityView view)
+    {
+        if (_activity is null || view == _view)
+            return;
+        _view = view;
+        Apply(rebuildsMenu: true);
+        _set(view);
+    }
+
+    private string Title(string filter)
+    {
+        if (filter != PrActivity.All || _activity is null)
+            return filter;
+        return _activity.AllTitle is { } all
+            ? _count is { } count ? $"{all} ({count.ToString(CultureInfo.InvariantCulture)})" : all
+            : PrActivity.All;
+    }
+
+    private void Apply(bool rebuildsMenu)
+    {
+        if (_activity is not { } activity)
+            return;
+        string title = Title(_view.Filter);
+        if (_filter.Content as string != title)
+            _filter.Content = title;
+        AutomationProperties.SetName(_filter, $"Show: {title}");
+        if (rebuildsMenu || _filter.Flyout is null)
+        {
+            var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
+            foreach (string filter in new[] { PrActivity.All }.Concat(activity.Categories))
+            {
+                var item = new ToggleMenuFlyoutItem { Text = Title(filter), IsChecked = filter == _view.Filter };
+                string picked = filter;
+                item.Click += (_, _) => Choose(_view with { Filter = picked });
+                menu.Items.Add(item);
+            }
+
+            _filter.Flyout = menu;
+        }
+
+        // A host whose order is fixed (Bitbucket's newest first) has no toggle.
+        _sort.Visibility = activity.NewestFirst is null ? Visibility.Visible : Visibility.Collapsed;
+        _sortIcon.Glyph = _view.NewestFirst ? NewestGlyph : OldestGlyph;
+        ToolTipService.SetToolTip(_sort, _view.NewestFirst ? "Newest first: show oldest first" : "Oldest first: show newest first");
+        AutomationProperties.SetName(_sort, _view.NewestFirst ? "Sorted newest first" : "Sorted oldest first");
+    }
+#if HISTQ_QA
+
+    /// <summary>QA: the controls show (an Activity on the page).</summary>
+    internal bool QaShown => _panel.Visibility == Visibility.Visible && _activity is not null;
+
+    /// <summary>QA: the order the sort button shows.</summary>
+    internal bool QaNewestFirst => _view.NewestFirst;
+
+    /// <summary>QA: the sort button's click, through what its Click calls (<see cref="Choose"/> with the other order),
+    /// so its effect is there when this returns; false when it does not show.</summary>
+    internal bool QaSort()
+    {
+        if (!QaShown || _sort.Visibility != Visibility.Visible)
+            return false;
+        Choose(_view with { NewestFirst = !_view.NewestFirst });
+        return true;
+    }
+#endif
 }

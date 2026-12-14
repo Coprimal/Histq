@@ -13,7 +13,7 @@
 //   Mac passes HostingHTTP.session, so the request observer and the stub handlers see each one.
 // - DeviceCode's `device_code` is `Code` (C# forbids a member named as its type), and its ToString leaves it out.
 // - DeviceFlowError's host texts (code, description) go through DisplayText.RedactSecrets, as HostingError's do.
-// - GitLabClient.basePathSegments (not ported yet) is BasePathSegments here.
+// - GitLabClient.basePathSegments is BasePathSegments here (GitLabClient.BasePathSegments calls it).
 // - The host's `interval` (also after `slow_down`) is kept within 1..MaxPollInterval seconds and its `expires_in` at
 //   most MaxExpiresIn seconds, so a host cannot make a flow sleep for days (Task.Delay throws past ~49 days) or poll
 //   forever; the Mac takes both as sent.

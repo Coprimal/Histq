@@ -2,12 +2,13 @@
 // read from Credential Manager, Disconnect, and Add Account (SignInDialog). Its parts are the profile group,
 // accountsGroup, accountRow, tokenStatus, organizationAccessRow, addAccountRow and disconnect. Ported from
 // IntegrationsSettings.swift at 76522de. Differences from the Swift view:
-// - Add Account opens SignInDialog (the Mac shows its connect groups below the accounts); its menu lists GitHub and
-//   GitHub Enterprise Server only until the other hosts' App phases add theirs (HostingAddKind.All). Rows show every
-//   kind profiles.json holds, and Disconnect works for each.
-// - "Reconnect needed" also covers a refused token: after the token reads, a GitHub account's token is checked with
-//   GET /user (Windows addition; only a 401 or an unusable token says so, offline or a rate limit says nothing); an
-//   OAuth sign-in the refresher cannot renew says so as on the Mac (isSignInExpired).
+// - Add Account opens SignInDialog (the Mac shows its connect groups below the accounts); its menu lists GitHub,
+//   GitHub Enterprise Server, GitLab and GitLab Self-Managed only until the other hosts' App phases add theirs
+//   (HostingAddKind.All). Rows show every kind profiles.json holds, and Disconnect works for each.
+// - "Reconnect needed" also covers a refused token: after the token reads, a GitHub or GitLab account's token is
+//   checked with GET /user (Windows addition; only a 401 or an unusable token says so, offline, a rate limit or a 404
+//   says nothing; a GitLab 401 is first retried once with a renewed token through the refresher); an OAuth sign-in the
+//   refresher cannot renew says so as on the Mac (isSignInExpired).
 // - The tokens are read again when the profile or its accounts change (the Mac also reads them at each select of the
 //   page); Azure DevOps organizations, the Bitbucket Data Center username note and the DEBUG fake-login flags are not
 //   ported yet (their phases).
@@ -236,7 +237,7 @@ internal sealed partial class IntegrationsPane : StackPanel
         var label = new StackPanel { Spacing = 4 };
         label.Children.Add(_addTitle);
         label.Children.Add(SettingsRows.Caption(
-            "GitHub on github.com or on your own GitHub Enterprise Server: one account per host."));
+            "GitHub or GitLab, on their own sites or on your own host: one account per host."));
         rows.Children.Add(SettingsRows.Row(label, _add));
         _error.Margin = new Thickness(0, 8, 0, 0);
         _error.Visibility = Visibility.Collapsed;
@@ -442,7 +443,7 @@ internal sealed partial class IntegrationsPane : StackPanel
     }
 
     /// <summary>Each account's token from Credential Manager first (every row), then the host's check of each GitHub
-    /// token that reads. Nothing shows once another check began or the window closed.</summary>
+    /// and GitLab token that reads. Nothing shows once another check began or the window closed.</summary>
     private async Task CheckAsync(
         Guid profileId, IReadOnlyList<HostingAccount> accounts, ICredentialStore store, int check, CancellationToken cancellation)
     {
@@ -459,7 +460,8 @@ internal sealed partial class IntegrationsPane : StackPanel
 
             foreach (HostingAccount account in accounts)
             {
-                if (account.Kind != HostingKind.GitHub || _tokens.GetValueOrDefault(account.Host) != TokenState.Stored)
+                if (account.Kind is not (HostingKind.GitHub or HostingKind.GitLab)
+                    || _tokens.GetValueOrDefault(account.Host) != TokenState.Stored)
                     continue;
                 bool refused = await Task.Run(() => IsRefusedAsync(account, profileId, store, cancellation), cancellation);
                 if (!Shows(check))
@@ -520,9 +522,10 @@ internal sealed partial class IntegrationsPane : StackPanel
         }
     }
 
-    /// <summary>Whether GitHub refuses the token of <paramref name="account"/> (GET /user answers 401, or the stored
-    /// text cannot be a token). Any other failure (offline, a rate limit) is no answer: false. Worker thread; throws only
-    /// <see cref="OperationCanceledException"/>.</summary>
+    /// <summary>Whether GitHub or GitLab refuses the token of <paramref name="account"/> (GET /user answers 401, or the
+    /// stored text cannot be a token). GitLab's client asks again after a 401: an OAuth sign-in's token is renewed once
+    /// through the refresher (a pasted one is read again). Any other failure (offline, a rate limit, a 404) is no
+    /// answer: false. Worker thread; throws only <see cref="OperationCanceledException"/>.</summary>
     private static async Task<bool> IsRefusedAsync(
         HostingAccount account, Guid profileId, ICredentialStore store, CancellationToken cancellation)
     {
@@ -530,6 +533,22 @@ internal sealed partial class IntegrationsPane : StackPanel
         {
             if (await HostingTokens.AccessTokenAsync(account, profileId, store).ConfigureAwait(false) is not { } token)
                 return false;
+            if (account.Kind == HostingKind.GitLab)
+            {
+                // GitHubClient checks the text itself; GitLabClient takes a provider, so it is checked here.
+                if (!HostingHttp.IsUsableToken(token))
+                    return true;
+                HostingTokenProvider tokens = (rejected, inner) => rejected is null
+                    ? Task.FromResult(token)
+                    : HostingStore.TokenProvider(
+                        (each, id, refused, wait) =>
+                            HostingTokens.AccessTokenAsync(each, id, store, refused).WaitAsync(wait),
+                        account, profileId)(rejected, inner);
+                await new GitLabClient(tokens, account.Host, account.BasePath).CurrentUserAsync(cancellation)
+                    .ConfigureAwait(false);
+                return false;
+            }
+
             await new GitHubClient(account.Host, token).CurrentUserAsync(cancellation).ConfigureAwait(false);
             return false;
         }

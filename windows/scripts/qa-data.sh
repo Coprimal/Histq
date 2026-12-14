@@ -327,6 +327,13 @@
 #       Prints PASS or FAIL per check (values only as booleans, numbers or a type name) and INFO lines (steps with their
 #       ms, request counts, routes, recorded links by host; free text withheld when the file holds a leak); FAIL when
 #       the file is not a JSON object; exits 1 on any FAIL, 2 on bad arguments.
+#       kind "gitlab" (-HistqSignInRun gitlab -HistqGitHubStub YES -HistqHostingStubKind gitlab; M8 task 12.3: Add
+#       Account > GitLab on gitlab.com): the same checks with gitlab.com's names (Open gitlab.com/oauth/device, its
+#       gitlab.com target), plus: every answered route on gitlab.com; the device flow on the stub (POST
+#       gitlab.com/oauth/authorize_device at least once, POST gitlab.com/oauth/token at least twice: the pending poll and
+#       the token) and GET gitlab.com/api/v4/user at least twice (the dialog's and the pane's checks); the only recorded
+#       link https://gitlab.com/oauth/device (no code in it). Without that kind (github or missing) the output is as
+#       before.
 #   windows/scripts/qa-data.sh check-pr <pr.json>
 #       Grades a -HistqPrRun output (Probes/pr.json; M8 phase 8) by its mode field (missing or another value is a FAIL).
 #       Every mode: not refused (a refused run, e.g. a stub mode without a hosting stub flag or real mode off the demo
@@ -356,6 +363,18 @@
 #       and github.com. A missing field is a FAIL. Prints INFO lines (timings, request counts, each action's counts and
 #       routes, hosts, the error; free text withheld when the file holds a leak) and PASS or FAIL per check; exits 1 on
 #       any FAIL, 2 on bad arguments.
+#       stub with host "gitlab" (-HistqPrRun stub -HistqGitHubStub YES -HistqHostingStubKind gitlab
+#       -HistqGitHubStubDelay 300, on the pr-stub-repo fixture, without -HistqStubPageSeed; M8 task 12.3) is graded
+#       instead of the GitHub stub checks above: stubDelayMs 300 without part delays; requests.perOpen exactly 17 (the
+#       open's 17 routes once each, derived from the Core page's GitLab call set; atFirstContent shown, not graded; no
+#       first-content gate, contentMs only recorded); reply, resolve and react ok, written (2xx) and re-reading exactly
+#       3, 3 and 2 requests (the 76522de client's shared merge request read; the plan's older 4 / 5 predates it); the stub
+#       answered and requests.nonStub, bypassed, refused and foreignToken 0; requests.hosts naming only gitlab.com;
+#       pageSteps.originKind "local" or "none"; the four tabs atClick true; requests.actions approve, unapprove, award,
+#       startThread and merge each ok and written (2xx); gitLab.approveOffered, awardKept and threadKept true;
+#       gitLab.sortPressed, sortAtClick and sortRestored true with sortRequests 0 (the Activity's sort); pageSteps.merge
+#       started and mergedBoxShown true with methodShown "squash" (Squash commits ticked); pageSteps.notRun empty. GitHub
+#       stub files (host "github") are graded as before.
 #   windows/scripts/qa-data.sh leak-grep <file|dir>...
 #       Scans the files (a folder: every file under it) for token text: ghp_, gho_, ghu_, ghs_, ghr_ tokens,
 #       github_pat_, glpat-, x-access-token, a Bearer token (not "Bearer [redacted]"), refresh_token and the GitHub
@@ -390,7 +409,8 @@
 #       (TryResolveLocked), through the remote named origin, so origin stays a local path and the merge's prune
 #       (git ls-remote origin) and any fetch never leave the VM. The stub's commit hashes are its own, not the fixture's.
 #       It throws when the folders exist; -Force removes them and makes them again (run it before every probe run).
-#       Its header comments hold the copy, run and launch lines.
+#       Its header comments hold the copy, run and launch lines, GitLab's stub run too (M8 task 12.3: the same fixture
+#       with -HistqHostingStubKind gitlab; the tab takes gitlab.com stub/stub through origin the same way).
 #   windows/scripts/qa-data.sh check-toasts <toasts.json>
 #       Grades a -HistqToastProbe <name> output (Probes/toasts.json; run the app alone with the flag on a repo tab, e.g.
 #       -HistqOpen on a fresh fx-ops copy; nothing is written to the repo). -HistqStateDir <dir> is required: the probe
@@ -2860,6 +2880,9 @@ else:
     print(f"INFO  browserRecorded: {len(recorded)}" + (f" ({', '.join(v(h) for h in hosts)})" if hosts else ""))
     print(f"INFO  accountLogin: {v(get('accountLogin')) if word.match(str(get('accountLogin'))) else show(get('accountLogin'))}")
 
+gitlab = get("kind") == "gitlab"
+# The kind's host and verification page (GitHub's lines as before; GitLab's from M8 task 12.3).
+account_host, device_page = ("gitlab.com", "gitlab.com/oauth/device") if gitlab else ("github.com", "github.com/login/device")
 grade(get("refused") is False, "not refused (a hosting stub flag and -HistqStateDir on)", refused=get("refused"))
 grade(get("ok") is True and count(get("exit")) and get("exit") == 0, "ok, exit 0", ok=get("ok"), exit=get("exit"))
 grade(get("probeIdIsPersistent") is False, "the probe seeded its own random profile id, not the persistent one",
@@ -2867,11 +2890,11 @@ grade(get("probeIdIsPersistent") is False, "the probe seeded its own random prof
 grade(count(get("ownTargetsBefore")) and get("ownTargetsBefore") == 0, "none of the probe id's targets before",
       ownTargetsBefore=get("ownTargetsBefore"))
 for key, label in (("userCodeShown", "the device code shown"),
-                   ("openRecorded", "Open github.com/login/device recorded by BrowserLaunch"),
+                   ("openRecorded", f"Open {device_page} recorded by BrowserLaunch"),
                    ("signedIn", "signed in: the dialog closed, the account on the profile"),
                    ("tokenReadable", "the token reads back through HostingTokens"),
                    ("tokenIsStubToken", "the token is the stub's"),
-                   ("ownTargetListed", "the probe's github.com target listed"),
+                   ("ownTargetListed", f"the probe's {account_host} target listed"),
                    ("paneTokenStored", "the pane's token row says Stored")):
     grade(get(key) is True, label, **{key: get(key)})
 grade(get("disconnectError") is False, "Disconnect showed no error", disconnectError=get("disconnectError"))
@@ -2897,6 +2920,23 @@ grade(count(get("browserLaunched")) and get("browserLaunched") == 0, "no browser
       browserLaunched=get("browserLaunched"))
 grade(all(count(get(key)) and get(key) == 0 for key in ("avatarRequests", "webViewRequests")),
       "no avatar or WebView2 request", avatarRequests=get("avatarRequests"), webViewRequests=get("webViewRequests"))
+if gitlab:
+    # GitLab (M8 task 12.3): the device flow and the token checks on the stub's gitlab.com only.
+    routes = get("routes", requests)
+    routes = routes if isinstance(routes, dict) else {}
+    hosts = {str(route).split(" ", 1)[-1].split("/", 1)[0] for route in routes}
+    grade(len(routes) > 0 and hosts == {"gitlab.com"}, "every answered route on gitlab.com",
+          routes=len(routes), otherHosts=len(hosts - {"gitlab.com"}))
+    flow = {route: routes.get(route, 0) for route in
+            ("POST gitlab.com/oauth/authorize_device", "POST gitlab.com/oauth/token", "GET gitlab.com/api/v4/user")}
+    grade(all(count(n) for n in flow.values()) and flow["POST gitlab.com/oauth/authorize_device"] >= 1
+          and flow["POST gitlab.com/oauth/token"] >= 2 and flow["GET gitlab.com/api/v4/user"] >= 2,
+          "the device flow on the stub (a code, a pending poll, the token) and two GET /api/v4/user checks",
+          authorizeDevice=flow["POST gitlab.com/oauth/authorize_device"], token=flow["POST gitlab.com/oauth/token"],
+          user=flow["GET gitlab.com/api/v4/user"])
+    recorded = get("browserRecorded") if isinstance(get("browserRecorded"), list) else []
+    grade(len(recorded) > 0 and all(str(url) == "https://gitlab.com/oauth/device" for url in recorded),
+          "the only recorded link is https://gitlab.com/oauth/device (no code in it)", recorded=len(recorded))
 grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
 print("check-signin: FAIL" if failed else "check-signin: PASS")
 sys.exit(1 if failed else 0)
@@ -2923,6 +2963,14 @@ failed = False
 MISSING = object()
 CONTENT_LIMIT_MS = 1372
 STUB_REREADS = (("reply", 3), ("resolve", 4), ("react", 2))
+# GitLab's stub run (M8 task 12.3), derived from the Core page's GitLab call set at -HistqGitHubStubDelay 300: the open
+# reads 17 routes once each (PROpenRequestTests' GitLab routes, the discussions in one page; the Mac's total 19 reads
+# them in 3 pages of 2), and a reply and a resolve re-read the merge request, the discussions and their GraphQL note
+# states (3 / 3: the 76522de client shares the merge request's read; the older 4 / 5 predates it), a general comment's
+# award the discussions and their note states (2).
+GITLAB_PER_OPEN = 17
+GITLAB_REREADS = (("reply", 3), ("resolve", 3), ("react", 2))
+GITLAB_WRITES = ("approve", "unapprove", "award", "startThread", "merge")
 PAGE_TABS = ("commits", "checks", "files", "conversation")
 PAGE_WRITES = ("inline", "review", "assignees", "reviewers", "labels", "close", "reopen", "merge")
 PHASE10_WRITES = ("issueComment", "createPr")
@@ -2968,6 +3016,7 @@ if not isinstance(probe, dict):
 
 get = lambda key, obj=probe: obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
 mode = get("mode")
+gitlab = mode == "stub" and get("host") == "gitlab"
 timing = get("timing")
 requests = get("requests")
 actions = get("actions", requests)
@@ -3000,6 +3049,11 @@ for key in ("inline", "merge"):
     part = get(key, steps)
     if isinstance(part, dict):
         print(f"INFO  {key}: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())))
+if gitlab:
+    print(f"INFO  host: gitlab")
+    part = get("gitLab")
+    if isinstance(part, dict):
+        print("INFO  gitLab: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())))
 phase10 = get("phase10")
 for key in ("issue", "createPr", "chip", "refresh"):
     part = get(key, phase10)
@@ -3050,7 +3104,64 @@ def action(name, low, high):
           ok=get("ok", phase), writeStatus=status, rereads=rereads)
 
 
-if mode == "stub":
+if gitlab:
+    # GitLab's stub run (M8 task 12.3): the derived counts; no first-content gate (1372 ms is GitHub's), recorded only.
+    grade(get("stubDelayMs") == 300 and get("stubPartDelays") is False,
+          "the stub's answers wait 300 ms (-HistqGitHubStubDelay 300, no part delays)",
+          stubDelayMs=get("stubDelayMs"), stubPartDelays=get("stubPartDelays"))
+    per_open = get("perOpen", requests)
+    grade(count(per_open) and per_open == GITLAB_PER_OPEN,
+          f"{GITLAB_PER_OPEN} requests per open of !1 (row click until settled, lists left out)", perOpen=per_open,
+          atFirstContent=get("atFirstContent", requests))
+    for name, n in GITLAB_REREADS:
+        action(name, n, n)
+    grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
+          "the stub answered", answered=get("answered", requests))
+    zero = ("nonStub", "bypassed", "refused", "foreignToken")
+    grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
+          "no request outside the stub, bypassed, refused or with a foreign token",
+          **{key: get(key, requests) for key in zero})
+    hosts = get("hosts", requests)
+    others = sorted(set(hosts) - {"gitlab.com"}) if isinstance(hosts, dict) else []
+    grade(isinstance(hosts, dict) and len(hosts) > 0 and not others, "every hosting request went to gitlab.com",
+          hosts=hosts if hosts is MISSING else len(hosts) if isinstance(hosts, dict) else hosts, others=len(others))
+    origin = get("originKind", steps)
+    grade(origin in ("local", "none"), "the repo's origin is a local path or none (the merge's prune stays local)",
+          originLocal=origin if origin is MISSING else origin in ("local", "none"))
+    tabs = get("tabs", steps)
+    by_tab = {get("tab", tab): tab for tab in tabs if isinstance(tab, dict)} if isinstance(tabs, list) else {}
+    for name in PAGE_TABS:
+        tab = by_tab.get(name, MISSING)
+        grade(get("atClick", tab) is True, f"tab {name}: shows in the click's own call (frame 1)",
+              atClick=get("atClick", tab), ms=get("ms", tab))
+    for name in GITLAB_WRITES:
+        phase = get(name, actions)
+        status = get("writeStatus", phase)
+        grade(get("ok", phase) is True and count(status) and 200 <= status < 300, f"{name}: written (2xx)",
+              ok=get("ok", phase), writeStatus=status, rereads=get("rereads", phase), ms=get("ms", phase))
+    part = get("gitLab")
+    grade(get("approveOffered", part) is True, "approve: the approval box offered Approve",
+          approveOffered=get("approveOffered", part))
+    grade(get("awardKept", part) is True, "award: the award bar's emoji reads toggled after the re-read",
+          awardKept=get("awardKept", part), awardAdded=get("awardAdded", part))
+    grade(get("threadKept", part) is True, "Start thread: the new thread shows after the re-read",
+          threadKept=get("threadKept", part))
+    sort_requests = get("sortRequests", part)
+    grade(get("sortPressed", part) is True and get("sortAtClick", part) is True and get("sortRestored", part) is True
+          and count(sort_requests) and sort_requests == 0,
+          "Activity sort: the new order in the click's own call, put back after, no request",
+          sortPressed=get("sortPressed", part), sortAtClick=get("sortAtClick", part),
+          sortRestored=get("sortRestored", part), sortRequests=sort_requests)
+    merge = get("merge", steps)
+    method = get("methodShown", merge)
+    grade(get("started", merge) is True and get("mergedBoxShown", merge) is True and method == "squash",
+          "merge: Squash commits ticked, Merge clicked (confirmation by the QA hook), the merged box shown",
+          started=get("started", merge), mergedBoxShown=get("mergedBoxShown", merge),
+          methodSquash=method if method is MISSING else method == "squash")
+    not_run = get("notRun", steps)
+    grade(isinstance(not_run, dict) and not not_run, "every page step ran (pageSteps.notRun empty)",
+          notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
+elif mode == "stub":
     grade(get("stubDelayMs") == 300 and get("stubPartDelays") is False,
           "the stub's answers wait 300 ms (-HistqGitHubStubDelay 300, no part delays)",
           stubDelayMs=get("stubDelayMs"), stubPartDelays=get("stubPartDelays"))
@@ -3246,6 +3357,9 @@ pr_stub_repo() {
 #   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
 #   "$VMPAL" --cli cp 'WinVM2:C:\HistqQA\state\m8-pr-stub\Probes\pr.json' ~/Downloads/HistqQA-probes/ &&
 #     windows/scripts/qa-data.sh check-pr ~/Downloads/HistqQA-probes/pr.json
+# GitLab's stub run (task 12.3) on the same fixture, made again first (-Force; the tab takes gitlab.com stub/stub through
+# origin before it reads any remote URL, so origin stays this local path; no -HistqStubPageSeed):
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','gitlab','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
 param([switch]$Force)
 $ErrorActionPreference = 'Stop'
 $g = 'C:\Program Files\Git\cmd\git.exe'

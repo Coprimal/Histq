@@ -86,6 +86,7 @@ public enum PrefKey
     ToastLevel,
     HiddenRefs,
     OnboardingDone,
+    HostedActivityNewestFirst,
 }
 
 public static class PrefKeys
@@ -169,6 +170,7 @@ public static class PrefKeys
             PrefKey.ToastLevel => "all",
             PrefKey.HiddenRefs => new Dictionary<string, string[]>(),
             PrefKey.OnboardingDone => false,
+            PrefKey.HostedActivityNewestFirst => false,
             _ => throw new ArgumentOutOfRangeException(nameof(key), key, "Not a preference key."),
         };
     }

@@ -790,7 +790,7 @@ internal sealed class PrTimelineSlots
 
     /// <summary>One reaction (PRReactionChip): its emoji and count in a capsule, in the accent color when the viewer
     /// gave it.</summary>
-    private static FrameworkElement Chip(HostedReaction reaction, bool busy, Action toggle)
+    internal static FrameworkElement Chip(HostedReaction reaction, bool busy, Action toggle)
     {
         bool mine = reaction.ViewerReacted;
         string name = ReactionGlyphs.Name(reaction.Kind);
@@ -828,7 +828,7 @@ internal sealed class PrTimelineSlots
 
     /// <summary>The add-reaction smiley (PRReactionPicker): the host's kinds in a menu, the viewer's checked; a pick
     /// toggles one.</summary>
-    private static FrameworkElement Picker(
+    internal static FrameworkElement Picker(
         IReadOnlyList<string> kinds, IReadOnlyList<HostedReaction> reactions, bool busy, string label,
         Action<string, bool> toggle)
     {

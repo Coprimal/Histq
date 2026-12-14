@@ -6,14 +6,19 @@
 // view:
 // - A dialog over the Settings window instead of groups below the accounts; it is the only form, so Cancel or Esc (and
 //   the Settings window closing) cancels the connection in flight, device code polling included.
-// - Only GitHub (github.com: device flow or token) and GitHub Enterprise Server (a token) for now; GitLab, Bitbucket and
-//   Azure DevOps come with their App phases as rows of HostingAddKind.All. A build without Histq's GitHub client id
-//   offers the token only (the Mac shows a hint where the sign-in button would be). The GitHub CLI import is not
-//   ported.
+// - GitHub (github.com: device flow or token), GitHub Enterprise Server (a token), GitLab (gitlab.com: device flow with
+//   Histq's application, or token) and GitLab Self-Managed (host, optional base path and optional Application ID: the
+//   device flow with that application on that host, or a token) for now; Bitbucket and Azure DevOps come with their
+//   App phases as rows of HostingAddKind.All. A build without Histq's GitHub client id offers the token only (the Mac
+//   shows a hint where the sign-in button would be); GitLab offers the sign-in only with an application ID, as on the
+//   Mac. The GitHub CLI import is not ported.
 // - When the code comes, it is copied as on the Mac, but the browser is not opened by itself: "Open github.com/login/
-//   device" opens it (BrowserLaunch takes only links the user clicked). The host's verification URL is opened only when
-//   it is https on the account's own host and port without userinfo, else Histq's own https://<host>/login/device is,
-//   and the host's address is shown as text only.
+//   device" (GitLab: "Open <host>[/<base path>]/oauth/device") opens it (BrowserLaunch takes only links the user
+//   clicked). The host's verification URL is opened only when it is https on the account's own host and port without
+//   userinfo, else Histq's own https://<host>/login/device (GitLab: https://<host>[/<base path>]/oauth/device) is, and
+//   the host's address is shown as text only.
+// - A Self-Managed sign-in keeps its Application ID on the account (HostingAccount.OAuthClientID: its token renews
+//   with it, HostingTokens); gitlab.com and pasted tokens keep none, as on the Mac.
 // - Tokens: the token box is a PasswordBox without its reveal button, emptied as soon as its text is taken; no token
 //   is put in a message, a log line or the dialog's state beyond the connection's own task.
 using System.ComponentModel;
@@ -38,8 +43,11 @@ namespace Histq.App.Settings;
 
 /// <summary>
 /// An entry of Add Account (the Mac's <c>AddKind</c>): its title, the account's kind, its fixed host (null: the user
-/// types it, as for GitHub Enterprise Server), and Histq's OAuth client id for the device flow (null: a token only).
-/// A later phase adds its host as a row of <see cref="All"/> (with its own sign-in when it has one).
+/// types it, as for GitHub Enterprise Server), and Histq's OAuth client id for the device flow (null: a token only,
+/// unless <see cref="TypedClientId"/>). <see cref="HasBasePath"/>: the host takes a base path (GitLab Self-Managed);
+/// <see cref="TypedClientId"/>: the user types the Application ID of the host's own OAuth application, which the
+/// device flow then uses (GitLab Self-Managed). A later phase adds its host as a row of <see cref="All"/> (with its own
+/// sign-in when it has one).
 /// </summary>
 internal sealed record HostingAddKind(
     string Title, HostingKind Kind, string? Host, string? SignInClientId, string HostExample, string TokenPlaceholder,
@@ -50,15 +58,33 @@ internal sealed record HostingAddKind(
     [
         new("GitHub", HostingKind.GitHub, "github.com", HostingClientIds.GitHub, string.Empty, "ghp_…", GitHubTokenHint),
         new("GitHub Enterprise Server", HostingKind.GitHub, null, null, "github.example.com", "ghp_…", GitHubTokenHint),
+        new("GitLab", HostingKind.GitLab, "gitlab.com", HostingClientIds.GitLab, string.Empty, "glpat-…",
+            GitLabTokenHint),
+        new("GitLab Self-Managed", HostingKind.GitLab, null, null, "gitlab.example.com", "glpat-…", GitLabTokenHint)
+        {
+            HasBasePath = true,
+            TypedClientId = true,
+        },
     ];
 
     private const string GitHubTokenHint =
         "Classic: the repo scope (and workflow to push workflow files). Fine-grained: Contents read and write.";
 
+    private const string GitLabTokenHint =
+        "Scopes api, read_user, read_repository and write_repository. A fine-grained token with the same access "
+        + "works too.";
+
+    /// <summary>Whether the host takes a base path (GitLab Self-Managed's relative URL root).</summary>
+    internal bool HasBasePath { get; init; }
+
+    /// <summary>Whether the device flow uses an Application ID the user types (GitLab Self-Managed).</summary>
+    internal bool TypedClientId { get; init; }
+
     /// <summary>The host's product name ("GitHub").</summary>
     internal string Name => HostingStore.KindName(Kind);
 
-    /// <summary>Whether it signs in with the device flow (a client id is set).</summary>
+    /// <summary>Whether it signs in with Histq's own client (a client id is set). An entry with
+    /// <see cref="TypedClientId"/> signs in once an Application ID is typed (the dialog's own check).</summary>
     internal bool CanSignIn => SignInClientId is not null;
 }
 
@@ -83,6 +109,9 @@ internal sealed partial class SignInDialog : ContentDialog
     private readonly StackPanel _form;
     private readonly TextBox? _host;
     private readonly TextBlock? _hostCaption;
+    private readonly TextBox? _basePath;
+    private readonly TextBlock? _basePathCaption;
+    private readonly TextBox? _applicationId;
     private readonly Button[] _methods;
     private readonly Grid _methodRow;
     private readonly Border _methodDivider = SettingsRows.Divider();
@@ -157,6 +186,18 @@ internal sealed partial class SignInDialog : ContentDialog
             _host.TextChanged += (_, _) => UpdateForm();
         }
 
+        if (kind.HasBasePath)
+        {
+            _basePath = SettingsRows.Field("Base path", "gitlab", 240);
+            _basePath.TextChanged += (_, _) => UpdateForm();
+        }
+
+        if (kind.TypedClientId)
+        {
+            _applicationId = SettingsRows.Field("Application ID", string.Empty, 240);
+            _applicationId.TextChanged += (_, _) => UpdateForm();
+        }
+
         _token = new PasswordBox
         {
             PlaceholderText = kind.TokenPlaceholder,
@@ -168,7 +209,7 @@ internal sealed partial class SignInDialog : ContentDialog
         _token.PasswordChanged += (_, _) => UpdateForm();
         _token.KeyDown += OnTokenKeyDown;
         _methods = [SettingsRows.Button($"Sign in with {kind.Name}"), SettingsRows.Button("Personal access token")];
-        _form = Form(out _hostCaption, out _methodRow, out _signInRow, out _tokenRow);
+        _form = Form(out _hostCaption, out _basePathCaption, out _methodRow, out _signInRow, out _tokenRow);
         _codeGroup = CodeGroup();
 
         var content = new StackPanel { Spacing = 16, MinWidth = 480 };
@@ -238,15 +279,35 @@ internal sealed partial class SignInDialog : ContentDialog
 
     // Form.
 
-    private StackPanel Form(out TextBlock? hostCaption, out Grid methodRow, out Grid signInRow, out Grid tokenRow)
+    private StackPanel Form(
+        out TextBlock? hostCaption, out TextBlock? basePathCaption, out Grid methodRow, out Grid signInRow,
+        out Grid tokenRow)
     {
         StackPanel group = SettingsRows.Group(null, null, out StackPanel rows);
         hostCaption = null;
+        basePathCaption = null;
         if (_host is not null)
         {
             StackPanel label = SettingsRows.Label("Host", $"Your {_kind.Title} host.", out TextBlock caption);
             hostCaption = caption;
             rows.Children.Add(SettingsRows.Row(label, _host));
+            rows.Children.Add(SettingsRows.Divider());
+        }
+
+        if (_basePath is not null)
+        {
+            StackPanel label = SettingsRows.Label("Base path", BasePathHint, out TextBlock caption);
+            basePathCaption = caption;
+            rows.Children.Add(SettingsRows.Row(label, _basePath));
+            rows.Children.Add(SettingsRows.Divider());
+        }
+
+        if (_applicationId is not null)
+        {
+            rows.Children.Add(SettingsRows.Row("Application ID",
+                "Optional: for Sign in with GitLab, the ID of an application on this GitLab that is not confidential, "
+                + "has the device authorization grant on and the scopes api, read_user, read_repository and "
+                + "write_repository.", _applicationId));
             rows.Children.Add(SettingsRows.Divider());
         }
 
@@ -291,15 +352,51 @@ internal sealed partial class SignInDialog : ContentDialog
         UpdateForm();
     }
 
+    private const string BasePathHint =
+        "Optional: only when GitLab lives under a path, such as gitlab for https://example.com/gitlab.";
+
     /// <summary>The host of the account being added, lowercased: the kind's own, else the typed one when it is a host
     /// name (<see cref="HostingHttp.ValidatedHost"/>); null otherwise.</summary>
     private string? DraftHost => _kind.Host ?? HostingHttp.ValidatedHost(_host?.Text.Trim() ?? string.Empty);
 
+    /// <summary>The typed base path as GitLab's client reads it (outer <c>/</c> trimmed, segments joined with
+    /// <c>/</c>, "" at the root); "" for a kind without one, null when the typed text is not a plain path (the Mac's
+    /// draftBasePath, checked by the client itself).</summary>
+    private string? DraftBasePath
+    {
+        get
+        {
+            if (_basePath is null)
+                return string.Empty;
+            try
+            {
+                return string.Join("/", new GitLabClient(
+                    static (_, _) => Task.FromResult(string.Empty), "gitlab.com", _basePath.Text.Trim()).BasePath);
+            }
+            catch (HostingError)
+            {
+                return null;
+            }
+        }
+    }
+
+    /// <summary>The OAuth client id "Sign in with" uses: Histq's for the kind, or the typed Application ID (trimmed)
+    /// for GitLab Self-Managed; null when there is none (the Mac's signInClientID).</summary>
+    private string? SignInClientId()
+    {
+        if (_applicationId is null)
+            return _kind.SignInClientId;
+        string typed = _applicationId.Text.Trim();
+        return typed.Length == 0 ? null : typed;
+    }
+
     /// <summary>Whether the profile already has an account on <paramref name="host"/> (one account per host).</summary>
     private bool HasAccount(string host) => _library.Store?.ProfileById(_profileId)?.AccountForHost(host) is not null;
 
-    /// <summary><see cref="DraftHost"/> when the profile has no account there yet, else null.</summary>
-    private string? ConnectableHost() => DraftHost is { } host && !HasAccount(host) ? host : null;
+    /// <summary><see cref="DraftHost"/> when the profile has no account there yet and the base path is plain, else
+    /// null.</summary>
+    private string? ConnectableHost() =>
+        DraftHost is { } host && DraftBasePath is not null && !HasAccount(host) ? host : null;
 
     /// <summary>Shows the form as the method, host and state say.</summary>
     private void UpdateForm()
@@ -316,10 +413,24 @@ internal sealed partial class SignInDialog : ContentDialog
             _host.IsEnabled = !_running;
         }
 
+        string? basePath = DraftBasePath;
+        if (_basePath is not null && _basePathCaption is not null)
+        {
+            SettingsRows.SetCaption(_basePathCaption, BasePathHint,
+                basePath is null
+                    ? "Enter only the path, such as gitlab or tools/gitlab: letters, digits, -, _, . and ~."
+                    : null);
+            _basePath.IsEnabled = !_running;
+        }
+
+        if (_applicationId is not null)
+            _applicationId.IsEnabled = !_running;
+
         _duplicate.Text = duplicate ? $"This profile already has an account on {DisplayText.Sanitize(host)}. Disconnect it first." : string.Empty;
         _duplicate.Visibility = duplicate ? Visibility.Visible : Visibility.Collapsed;
 
-        bool both = _kind.CanSignIn;
+        // GitLab Self-Managed offers the sign-in once an Application ID is typed, the token again when it is cleared.
+        bool both = SignInClientId() is not null;
         _methodRow.Visibility = both ? Visibility.Visible : Visibility.Collapsed;
         _methodDivider.Visibility = both ? Visibility.Visible : Visibility.Collapsed;
         for (int index = 0; index < _methods.Length; index++)
@@ -337,7 +448,7 @@ internal sealed partial class SignInDialog : ContentDialog
         bool signIn = _method == MethodSignIn && both;
         _signInRow.Visibility = signIn ? Visibility.Visible : Visibility.Collapsed;
         _tokenRow.Visibility = signIn ? Visibility.Collapsed : Visibility.Visible;
-        bool connectable = !_running && host is not null && !duplicate;
+        bool connectable = !_running && host is not null && basePath is not null && !duplicate;
         _signIn.IsEnabled = connectable;
         _token.IsEnabled = !_running;
         _save.IsEnabled = connectable && _token.Password.Trim().Length > 0;
@@ -377,15 +488,15 @@ internal sealed partial class SignInDialog : ContentDialog
 
     /// <summary>Shows <paramref name="code"/>: the user code (copied, as on the Mac), Open on the verification URL that
     /// is safe to open (<see cref="VerificationUrl"/>), and the host's own address as text when it is not that one.</summary>
-    private void ShowCode(DeviceFlow.DeviceCode code, string host)
+    private void ShowCode(DeviceFlow.DeviceCode code, string host, string? basePath)
     {
         _userCodeText = code.UserCode;
         _userCode.Text = DisplayText.Sanitize(code.UserCode, 64);
         // Its name is the code itself, so UI Automation (a screen reader, the VM checks) reads it.
         AutomationProperties.SetName(_userCode, _userCode.Text);
         _copyCode.Content = SettingsRows.Copy(code.UserCode) ? "Copied" : "Copy Code";
-        _openUri = VerificationUrl(code, host, complete: true);
-        Uri shown = VerificationUrl(code, host, complete: false);
+        _openUri = VerificationUrl(code, _kind.Kind, host, basePath, complete: true);
+        Uri shown = VerificationUrl(code, _kind.Kind, host, basePath, complete: false);
         _open.Content = $"Open {_openUri.Authority}{_openUri.AbsolutePath}";
         string? sent = code.VerificationUriComplete ?? code.VerificationUri;
         bool refused = OnHost(code.VerificationUriComplete, host) is null && OnHost(code.VerificationUri, host) is null;
@@ -409,15 +520,20 @@ internal sealed partial class SignInDialog : ContentDialog
     /// <summary>
     /// The flow's verification URL (with <paramref name="complete"/>, the one with the code filled in when the host sent
     /// it) when it is https on the account's <paramref name="host"/> and port, without userinfo; else
-    /// <c>https://&lt;host&gt;/login/device</c>: the URL comes from the server, and the browser only ever opens the
-    /// account's own host (the Mac's verificationURL).
+    /// <c>https://&lt;host&gt;/login/device</c> on GitHub and
+    /// <c>https://&lt;host&gt;[/&lt;basePath&gt;]/oauth/device</c> on GitLab (<paramref name="basePath"/>: the flow's
+    /// validated segments joined with <c>/</c>, null or "" at the root): the URL comes from the server, and the browser
+    /// only ever opens the account's own host (the Mac's verificationURL).
     /// </summary>
-    internal static Uri VerificationUrl(DeviceFlow.DeviceCode code, string host, bool complete)
+    internal static Uri VerificationUrl(
+        DeviceFlow.DeviceCode code, HostingKind kind, string host, string? basePath, bool complete)
     {
         if (complete && OnHost(code.VerificationUriComplete, host) is { } filled)
             return filled;
-        // GitHub's page; GitLab's (<basePath>/oauth/device) comes with its App phase.
-        return OnHost(code.VerificationUri, host) ?? new Uri($"https://{host}/login/device", UriKind.Absolute);
+        string path = kind == HostingKind.GitLab
+            ? (basePath is { Length: > 0 } root ? "/" + root : string.Empty) + "/oauth/device"
+            : "/login/device";
+        return OnHost(code.VerificationUri, host) ?? new Uri($"https://{host}{path}", UriKind.Absolute);
     }
 
     /// <summary><paramref name="text"/> as a URL when it is https on <paramref name="host"/> (a validated host, with an
@@ -435,28 +551,43 @@ internal sealed partial class SignInDialog : ContentDialog
 
     // Connect.
 
-    /// <summary>Sign In: the device flow on the account's host, with Histq's client id.</summary>
+    /// <summary>Sign In: the device flow on the account's host (and base path), with Histq's client id, or the typed
+    /// Application ID on GitLab Self-Managed, which the account then keeps (its token renews with it); on github.com
+    /// and gitlab.com the account keeps none.</summary>
     private void StartSignIn()
     {
-        if (_running || ConnectableHost() is not { } host || _kind.SignInClientId is not { } clientId)
+        if (_running || ConnectableHost() is not { } host || DraftBasePath is not { } basePath
+            || SignInClientId() is not { } clientId)
             return;
+        string? ownClientId = _kind.TypedClientId ? clientId : null;
         CancellationToken token = Begin($"Asking {_kind.Name} for a code…");
-        _ = SignInAsync(host, clientId, token);
+        _ = SignInAsync(host, basePath.Length == 0 ? null : basePath, clientId, ownClientId, token);
     }
 
-    private async Task SignInAsync(string host, string clientId, CancellationToken cancellation)
+    private async Task SignInAsync(
+        string host, string? basePath, string clientId, string? ownClientId, CancellationToken cancellation)
     {
         try
         {
-            var flow = new DeviceFlow(clientId, _kind.Kind, host);
-            DeviceFlow.DeviceCode code = await Task.Run(() => flow.StartAsync(cancellation), cancellation);
+            var flow = new DeviceFlow(clientId, _kind.Kind, host, basePath);
+            DeviceFlow.DeviceCode code;
+            try
+            {
+                code = await Task.Run(() => flow.StartAsync(cancellation), cancellation);
+            }
+            catch (Exception error) when (_kind.Kind == HostingKind.GitLab && LacksDeviceGrant(error))
+            {
+                throw new NoDeviceGrantException();
+            }
+
             cancellation.ThrowIfCancellationRequested();
-            ShowCode(code, host);
+            ShowCode(code, host, basePath);
             DeviceFlow.Token token = await Task.Run(() => flow.WaitForTokenAsync(code, cancellation), cancellation);
             cancellation.ThrowIfCancellationRequested();
             HideCode();
             SetStatus($"Checking the token with {_kind.Name}…");
-            await FinishAsync(host, token.AccessToken, token.RefreshToken, token.ExpiresIn, cancellation);
+            await FinishAsync(
+                host, basePath, token.AccessToken, token.RefreshToken, token.ExpiresIn, ownClientId, cancellation);
         }
         catch (Exception error)
         {
@@ -464,24 +595,41 @@ internal sealed partial class SignInDialog : ContentDialog
         }
     }
 
+    /// <summary>A GitLab whose device-code request failed because it has no device authorization grant.</summary>
+    private sealed class NoDeviceGrantException : Exception;
+
+    /// <summary>Whether a GitLab device-code request failed for want of the device authorization grant: a 404 (no such
+    /// endpoint), <c>unsupported_grant_type</c>, or <c>invalid_request</c> about the device grant (the Mac's
+    /// lacksDeviceGrant).</summary>
+    private static bool LacksDeviceGrant(Exception error) => error switch
+    {
+        HostingError { Kind: HostingErrorKind.NotFound } => true,
+        DeviceFlowError { Kind: DeviceFlowErrorKind.Failed, Code: "unsupported_grant_type" } => true,
+        DeviceFlowError
+        {
+            Kind: DeviceFlowErrorKind.Failed, Code: "invalid_request", ErrorDescription: { } description,
+        } => description.Contains("device", StringComparison.OrdinalIgnoreCase),
+        _ => false,
+    };
+
     /// <summary>Save: checks the pasted token, then saves it. The box is emptied at once.</summary>
     private void SavePasted()
     {
-        if (_running || ConnectableHost() is not { } host)
+        if (_running || ConnectableHost() is not { } host || DraftBasePath is not { } basePath)
             return;
         string token = _token.Password.Trim();
         _token.Password = string.Empty;
         if (token.Length == 0)
             return;
         CancellationToken cancellation = Begin($"Checking the token with {_kind.Name}…");
-        _ = PastedAsync(host, token, cancellation);
+        _ = PastedAsync(host, basePath.Length == 0 ? null : basePath, token, cancellation);
     }
 
-    private async Task PastedAsync(string host, string token, CancellationToken cancellation)
+    private async Task PastedAsync(string host, string? basePath, string token, CancellationToken cancellation)
     {
         try
         {
-            await FinishAsync(host, token, null, null, cancellation);
+            await FinishAsync(host, basePath, token, null, null, null, cancellation);
         }
         catch (Exception error)
         {
@@ -490,16 +638,19 @@ internal sealed partial class SignInDialog : ContentDialog
     }
 
     /// <summary>
-    /// Checks <paramref name="token"/> with GET /user on <paramref name="host"/>, saves it in Credential Manager (with a
-    /// sign-in's refresh token and expiry in its <c>#oauth</c> record), then adds the account (kind, host, login) to the
-    /// profile and closes the dialog. Once the save starts it runs to its end, even when the dialog closes meanwhile, so
-    /// a saved token always has its account. A profile deleted meanwhile gets its new token deleted again.
+    /// Checks <paramref name="token"/> with GET /user on <paramref name="host"/> (under <paramref name="basePath"/>),
+    /// saves it in Credential Manager (with a sign-in's refresh token and expiry in its <c>#oauth</c> record), then
+    /// adds the account (kind, host, base path, login and a Self-Managed sign-in's <paramref name="oauthClientId"/>) to
+    /// the profile and closes the dialog. Once the save starts it runs to its end, even when the dialog closes
+    /// meanwhile, so a saved token always has its account. A profile deleted meanwhile gets its new token deleted
+    /// again.
     /// </summary>
     private async Task FinishAsync(
-        string host, string token, string? refreshToken, int? expiresIn, CancellationToken cancellation)
+        string host, string? basePath, string token, string? refreshToken, int? expiresIn, string? oauthClientId,
+        CancellationToken cancellation)
     {
         HostingKind kind = _kind.Kind;
-        string login = await Task.Run(() => LoginAsync(kind, host, token, cancellation), cancellation);
+        string login = await Task.Run(() => LoginAsync(kind, host, basePath, token, cancellation), cancellation);
         cancellation.ThrowIfCancellationRequested();
         if (_library.Store?.ProfileById(_profileId) is not { } profile)
         {
@@ -513,7 +664,7 @@ internal sealed partial class SignInDialog : ContentDialog
             return;
         }
 
-        var account = new HostingAccount(kind, host, login);
+        var account = new HostingAccount(kind, host, login, BasePath: basePath, OAuthClientID: oauthClientId);
         Guid id = _profileId;
         ICredentialStore store = _library.Credentials;
         await HostingTokens.SaveAsync(account, id, store, token, refreshToken, expiresIn);
@@ -538,20 +689,32 @@ internal sealed partial class SignInDialog : ContentDialog
             Hide();
     }
 
-    /// <summary>The login of <paramref name="token"/> on <paramref name="host"/> (GET /user). Worker thread.</summary>
-    private static async Task<string> LoginAsync(HostingKind kind, string host, string token, CancellationToken cancellation)
+    /// <summary>The login of <paramref name="token"/> on <paramref name="host"/> (under GitLab's
+    /// <paramref name="basePath"/>) (GET /user). Worker thread.</summary>
+    private static async Task<string> LoginAsync(
+        HostingKind kind, string host, string? basePath, string token, CancellationToken cancellation)
     {
+        HostedUser user;
         switch (kind)
         {
             case HostingKind.GitHub:
-                HostedUser user = await new GitHubClient(host, token).CurrentUserAsync(cancellation).ConfigureAwait(false);
-                if (string.IsNullOrWhiteSpace(user.Login))
-                    throw HostingError.InvalidResponse("no login");
-                return user.Login;
+                user = await new GitHubClient(host, token).CurrentUserAsync(cancellation).ConfigureAwait(false);
+                break;
+            case HostingKind.GitLab:
+                // GitHubClient checks this itself; GitLabClient takes a provider, so the text is checked here.
+                if (!HostingHttp.IsUsableToken(token))
+                    throw HostingError.InvalidToken();
+                user = await new GitLabClient((_, _) => Task.FromResult(token), host, basePath)
+                    .CurrentUserAsync(cancellation).ConfigureAwait(false);
+                break;
             default:
-                // GitLab, Bitbucket and Azure DevOps check their tokens with their clients (their App phases).
+                // Bitbucket and Azure DevOps check their tokens with their clients (their App phases).
                 throw new NotSupportedException();
         }
+
+        if (string.IsNullOrWhiteSpace(user.Login))
+            throw HostingError.InvalidResponse("no login");
+        return user.Login;
     }
 
     /// <summary>Starts a connection: the working state in this frame, the status line with <paramref name="status"/>;
@@ -618,7 +781,7 @@ internal sealed partial class SignInDialog : ContentDialog
     internal static string Message(Exception error, HostingKind kind)
     {
         string name = HostingStore.KindName(kind);
-        string text = error switch
+        string text = error is HostingError host && HostMessage(host, kind) is { } own ? own : error switch
         {
             HostingError { Kind: HostingErrorKind.Unauthorized } => $"{name} refused the token: it is wrong, expired or revoked.",
             HostingError { Kind: HostingErrorKind.InvalidToken } =>
@@ -628,9 +791,47 @@ internal sealed partial class SignInDialog : ContentDialog
             Win32Exception win32 => $"The token could not be saved in Credential Manager (Win32 error {win32.NativeErrorCode}).",
             CredentialTooLargeException => "The token is too long to be saved in Credential Manager.",
             NotSupportedException => $"Histq cannot check {name} tokens yet.",
+            NoDeviceGrantException => "This GitLab does not support device sign-in; use a token.",
             OperationCanceledException => "The connection was stopped.",
             _ => $"The connection failed ({error.GetType().Name}).",
         };
         return DisplayText.Sanitize(text, 300);
+    }
+
+    /// <summary>GitLab's (and the later hosts') wording of the errors a token check can get (HostingError's own copy
+    /// names GitHub's cases); null for GitHub and for the cases the common wording covers. A 403 shows the server's
+    /// (redacted) text: a GitLab group or instance that requires fine-grained tokens says so there. The Mac's
+    /// hostMessage.</summary>
+    private static string? HostMessage(HostingError error, HostingKind kind)
+    {
+        if (kind == HostingKind.GitHub)
+            return null;
+        string name = HostingStore.KindName(kind);
+        string text = error.Text ?? string.Empty;
+        return error.Kind switch
+        {
+            HostingErrorKind.Unauthorized => $"{name} refused the token: it is wrong, expired or revoked.",
+            HostingErrorKind.Forbidden =>
+                $"{name} refused the token: " + (text.Length == 0 ? "access denied (403)." : text),
+            HostingErrorKind.NotFound => kind switch
+            {
+                HostingKind.GitLab => "GitLab's API was not found there: check the host and the base path.",
+                HostingKind.BitbucketDataCenter =>
+                    $"{name}'s API was not found there: check the host and the context path.",
+                _ => $"{name}'s API was not found.",
+            },
+            HostingErrorKind.RateLimited or HostingErrorKind.SecondaryRateLimited =>
+                $"{name} asks to slow down: try again in a minute.",
+            HostingErrorKind.Http => $"{name} answered {error.Status}" + (text.Length == 0 ? "." : $": {text}"),
+            HostingErrorKind.InvalidResponse => $"Unexpected answer from {name}: {text}",
+            HostingErrorKind.Transport => $"Could not reach {name}: {text}",
+            HostingErrorKind.InvalidHost => kind switch
+            {
+                HostingKind.GitLab => $"Not a valid GitLab host or base path: {text}",
+                HostingKind.BitbucketDataCenter => $"Not a valid {name} host or context path: {text}",
+                _ => $"Not a {name} host: {text}",
+            },
+            _ => null,
+        };
     }
 }

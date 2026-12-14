@@ -117,7 +117,8 @@ internal sealed partial class RepoTabSession
         {
             if (_pullDetail is null)
             {
-                _pullDetail = new PullRequestPage(beginOperation: BeginPageOperation);
+                _pullDetail = new PullRequestPage(
+                    readNewestFirst: ReadActivitySort, saveNewestFirst: SaveActivitySort, beginOperation: BeginPageOperation);
                 _pullDetail.Changed += OnPullDetailChanged;
             }
 
@@ -133,7 +134,8 @@ internal sealed partial class RepoTabSession
         {
             if (_issueDetail is null)
             {
-                _issueDetail = new IssuePage(beginOperation: BeginPageOperation);
+                _issueDetail = new IssuePage(
+                    readNewestFirst: ReadActivitySort, saveNewestFirst: SaveActivitySort, beginOperation: BeginPageOperation);
                 _issueDetail.Changed += OnIssueDetailChanged;
             }
 
@@ -144,6 +146,19 @@ internal sealed partial class RepoTabSession
     /// <summary><see cref="IssueDetail"/>'s state changed (a load's answer, an action). UI thread, at most one
     /// queued.</summary>
     internal event Action? IssueDetailChanged;
+
+    /// <summary>The last write of the Activity's sort (<see cref="SaveActivitySort"/>), chained so they land in order.</summary>
+    private Task _activitySortWrite = Task.CompletedTask;
+
+    /// <summary>The Activity's sort the app keeps (<see cref="PrActivityView.NewestFirstKey"/>), read by each load of a
+    /// pull request or issue page.</summary>
+    private bool ReadActivitySort() => _preferences.Get<bool>(PrefKey.HostedActivityNewestFirst);
+
+    /// <summary>The Activity's sort toggle: kept for the app, written off the UI thread (a write saves the file).</summary>
+    private void SaveActivitySort(bool newestFirst) =>
+        _activitySortWrite = _activitySortWrite.ContinueWith(
+            _ => _preferences.Set(PrefKey.HostedActivityNewestFirst, newestFirst), CancellationToken.None,
+            TaskContinuationOptions.None, TaskScheduler.Default);
 
 #if HISTQ_QA
     /// <summary>QA (<c>-HistqPrRun</c>): the load the last pull request click started (<see cref="SelectHosted"/>),

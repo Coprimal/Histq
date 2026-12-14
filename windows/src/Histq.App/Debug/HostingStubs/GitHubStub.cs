@@ -43,8 +43,12 @@
 //   https://github.com/<owner>/<name>.git, so a clone picked from the stub never reaches the network (task 10.6). The
 //   issue routes (#2's detail, comments, timeline, reactions and extras, its comment and close/reopen) and the create
 //   (#3, which Windows then opens in panel 2 with the routes #3 already had) are the Mac's.
-// - Only GitHub: the GitLab, Bitbucket Cloud, Bitbucket Data Center and Azure DevOps stubs and
-//   `-HistqHostingStubKind` come with their App phases (12, 14, 16), as hosts of GitHubStubHandler.
+// - `-HistqHostingStubKind gitlab` (with `-HistqGitHubStub YES`, the Mac's flag scheme) makes the tab's stub GitLab's
+//   (GitLabStub, gitlab.com through GitLabClient); under it the handler answers only gitlab.com and refuses (and
+//   counts) api.github.com and github.com, where the Mac's protocol answers every stub host whatever the kind. The
+//   Welcome clone picker, still GitHub's on the Mac, then lists through the GitLab stub client (StubHost), whose
+//   project list the stub answers 404. Bitbucket Cloud, Bitbucket Data Center and Azure DevOps come with their App
+//   phases (14, 16).
 // - The request counters (Ledger), the refused-host failure and the foreign token count are Windows additions.
 // - The pull request routes the Conversation's open, its re-reads and the reply/resolve/react actions use are the
 //   Mac's (pulls/1, its reviews, review comments and replies, commits, files, issue comments, timeline, check-runs,
@@ -52,7 +56,8 @@
 //   `-HistqGitHubStubDelay 300` and reads DelayMs. As on the Mac, a reply (814) and a resolve answer but are not kept
 //   for the next load.
 // - A delayed answer waits with Task.Delay (cancelled with its request) instead of a run loop timer.
-// - Paging (`-HistqGitHubStubPageSize`) answers api.github.com only; GitLab's X-Next-Page comes with its stub.
+// - Paging (`-HistqGitHubStubPageSize`) answers api.github.com (`Link`) and, under kind gitlab, gitlab.com
+//   (`X-Next-Page`, empty on the last page, and `X-Total-Pages`), as on the Mac.
 // - Swift's JSONSerialization request reads are System.Text.Json reads (a number read as Int must fit an int).
 //
 // Ported from GitHubStub.swift at 76522de.
@@ -79,6 +84,16 @@ internal static class GitHubStub
     internal static bool IsEnabled { get; } = Yes(Flags.String(Flag));
 
     internal static readonly HostedRepository Repository = new("github.com", "stub", "stub");
+
+    /// <summary><c>-HistqHostingStubKind gitlab</c> (with <see cref="Flag"/> YES, as on the Mac): the tab's stub is
+    /// GitLab's (<see cref="GitLabStub"/>) and the handler answers only gitlab.com; any other value or none: GitHub's.
+    /// </summary>
+    internal static HostingKind Kind { get; } = Flags.String("-HistqHostingStubKind") == "gitlab"
+        ? HostingKind.GitLab
+        : HostingKind.GitHub;
+
+    /// <summary>The stub is on and serves GitLab (<see cref="Kind"/>).</summary>
+    internal static bool IsGitLab => IsEnabled && Kind == HostingKind.GitLab;
 
     /// <summary>Never a real token: nothing leaves the stub.</summary>
     internal const string Token = "histq_stub_fake_token";
@@ -120,7 +135,9 @@ internal static class GitHubStub
     private static readonly Writes Written = new();
 
     private static readonly Lazy<HostingStore.StubHost?> LazyStubHost = new(() =>
-        IsEnabled ? new HostingStore.StubHost(new GitHubClient(Repository.Host, Token), Repository) : null);
+        !IsEnabled ? null
+        : Kind == HostingKind.GitLab ? new HostingStore.StubHost(GitLabStub.Client(), GitLabStub.Repository)
+        : new HostingStore.StubHost(new GitHubClient(Repository.Host, Token), Repository));
 
     private static int s_installed;
 
@@ -140,8 +157,9 @@ internal static class GitHubStub
         BrowserLaunch.RecordOnly = true;
     }
 
-    /// <summary>The tab's stub client and repository (the Mac's <c>GitHubStub.hosting()</c> for GitHub), one instance
-    /// for the run; null without the flag. Read after <see cref="InstallIfEnabled"/>.</summary>
+    /// <summary>The tab's stub client and repository (the Mac's <c>GitHubStub.hosting()</c>: GitHub's, or GitLab's
+    /// under <see cref="Kind"/> gitlab), one instance for the run; null without the flag. Read after
+    /// <see cref="InstallIfEnabled"/>.</summary>
     internal static HostingStore.StubHost? StubHost => LazyStubHost.Value;
 
     /// <summary><paramref name="text"/> as the inside of a JSON string literal.</summary>
@@ -475,7 +493,7 @@ internal static class GitHubStub
     }
 
     /// <summary>An <c>application/x-www-form-urlencoded</c> body's fields (the first of each name).</summary>
-    private static Dictionary<string, string> Form(byte[]? body)
+    internal static Dictionary<string, string> Form(byte[]? body)
     {
         var form = new Dictionary<string, string>(StringComparer.Ordinal);
         if (body is null)
@@ -1621,8 +1639,9 @@ internal static class GitHubStub
 /// <summary>
 /// Answers every request of the stub's client itself (the Mac's GitHubStubProtocol): the last handler, with no inner
 /// handler, so it can never pass a request on. api.github.com gets <see cref="GitHubStub.Reply"/>, github.com
-/// <see cref="GitHubStub.WebReply"/> (https on the default port only); any other host fails as a transport error
-/// without an answer and is counted (<see cref="GitHubStub.Ledger.Refuse"/>).
+/// <see cref="GitHubStub.WebReply"/>; under <c>-HistqHostingStubKind gitlab</c> gitlab.com alone gets
+/// <see cref="GitLabStub.Reply"/> (https on the default port only); any other host fails as a transport error without
+/// an answer and is counted (<see cref="GitHubStub.Ledger.Refuse"/>).
 /// </summary>
 internal sealed class GitHubStubHandler : HttpMessageHandler
 {
@@ -1660,10 +1679,13 @@ internal sealed class GitHubStubHandler : HttpMessageHandler
         return (all, [.. parts]);
     }
 
-    /// <summary>Whether the stub answers <paramref name="url"/>: https on api.github.com or github.com, default
-    /// port.</summary>
+    /// <summary>Whether the stub answers <paramref name="url"/>: https on the default port, on api.github.com or
+    /// github.com, or on gitlab.com alone under kind gitlab.</summary>
     private static bool Serves(Uri url) =>
-        url.Scheme == Uri.UriSchemeHttps && url.IsDefaultPort && url.Host is "api.github.com" or "github.com";
+        url.Scheme == Uri.UriSchemeHttps && url.IsDefaultPort
+        && (GitHubStub.Kind == HostingKind.GitLab
+            ? url.Host == GitLabStub.Repository.Host
+            : url.Host is "api.github.com" or "github.com");
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
@@ -1683,16 +1705,28 @@ internal sealed class GitHubStubHandler : HttpMessageHandler
             && authorization != $"token {GitHubStub.Token}";
         GitHubStub.Ledger.Arrived(method, url, foreignToken);
 
+        bool gitLab = url.Host == GitLabStub.Repository.Host;
         (int Status, string Body) reply;
-        if (GitHubStub.FailsWrites && url.Host == "api.github.com" && GitHubStub.IsWrite(method, url, body))
+        // The writes of the API hosts fail; the sign-in's OAuth routes and GitLab's rebase (which fails later, through
+        // its merge_error) are let through, as on the Mac.
+        if (GitHubStub.FailsWrites && GitHubStub.IsWrite(method, url, body)
+            && (url.Host == "api.github.com" || (gitLab && !GitLabStub.IsOAuth(url) && !GitLabStub.IsRebase(method, url))))
+        {
             reply = (500, """{"message": "Stub write failure"}""");
+        }
         else
-            reply = url.Host == "github.com" ? GitHubStub.WebReply(method, url, body) : GitHubStub.Reply(method, url, body);
+        {
+            reply = gitLab ? GitLabStub.Reply(method, url, body)
+                : url.Host == "github.com" ? GitHubStub.WebReply(method, url, body)
+                : GitHubStub.Reply(method, url, body);
+        }
+
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (Page(reply, url, method) is { } page)
         {
             reply = (reply.Status, page.Body);
-            headers["Link"] = page.Link;
+            foreach ((string name, string value) in page.Headers)
+                headers[name] = value;
         }
 
         int delay = Delays.Parts.FirstOrDefault(part => url.AbsolutePath.Contains(part.Part, StringComparison.Ordinal)) is
@@ -1714,11 +1748,13 @@ internal sealed class GitHubStubHandler : HttpMessageHandler
     }
 
     /// <summary>With <c>-HistqGitHubStubPageSize</c>, the page <paramref name="url"/>'s <c>page</c> query asks (1
-    /// without) of an api.github.com GET's list (a JSON array, or GitHub's <c>items</c> or <c>check_runs</c> list in
-    /// its object), and the <c>Link</c> header to the next and last pages; null for any other answer.</summary>
-    private static (string Body, string Link)? Page((int Status, string Body) reply, Uri url, string method)
+    /// without) of an api.github.com or gitlab.com GET's list (a JSON array, or GitHub's <c>items</c> or
+    /// <c>check_runs</c> list in its object), and the headers to the next and last pages: GitHub's <c>Link</c>, GitLab's
+    /// <c>X-Next-Page</c> (empty on the last page) and <c>X-Total-Pages</c>; null for any other answer.</summary>
+    private static (string Body, (string Name, string Value)[] Headers)? Page((int Status, string Body) reply, Uri url, string method)
     {
-        if (PageSize is not { } size || method != "GET" || reply.Status != 200 || url.Host != "api.github.com")
+        bool gitLab = url.Host == GitLabStub.Repository.Host;
+        if (PageSize is not { } size || method != "GET" || reply.Status != 200 || !(gitLab || url.Host == "api.github.com"))
             return null;
         JsonNode? json;
         try
@@ -1730,7 +1766,7 @@ internal sealed class GitHubStubHandler : HttpMessageHandler
             return null;
         }
 
-        string? key = json is JsonObject found
+        string? key = !gitLab && json is JsonObject found
             ? new[] { "items", "check_runs" }.FirstOrDefault(name => found[name] is JsonArray)
             : null;
         if ((key is null ? json as JsonArray : json![key] as JsonArray) is not { } items)
@@ -1746,6 +1782,15 @@ internal sealed class GitHubStubHandler : HttpMessageHandler
             paged = copy;
         }
 
+        if (gitLab)
+        {
+            return (paged.ToJsonString(),
+            [
+                ("X-Next-Page", number < last ? (number + 1).ToString(CultureInfo.InvariantCulture) : ""),
+                ("X-Total-Pages", last.ToString(CultureInfo.InvariantCulture)),
+            ]);
+        }
+
         // The request's URL with only `page` changed: the client checks the link's origin.
         string Link(int page, string rel)
         {
@@ -1759,7 +1804,7 @@ internal sealed class GitHubStubHandler : HttpMessageHandler
 
         List<string> links = number < last ? [Link(number + 1, "next")] : [];
         links.Add(Link(last, "last"));
-        return (paged.ToJsonString(), string.Join(", ", links));
+        return (paged.ToJsonString(), [("Link", string.Join(", ", links))]);
     }
 }
 #endif
