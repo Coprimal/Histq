@@ -1,5 +1,5 @@
-// A commit or a stash in the detail panel, its parts in cards: the commit info (subject, body, author and
-// committer with their avatars, date, sha with a copy button, parents that jump to their row, and the AI button
+// A commit or a stash in the detail panel, its parts in cards: the commit info (subject, body, author,
+// committer and the message's `Co-authored-by` co-authors with their avatars, date, sha with a copy button, parents that jump to their row, and the AI button
 // Explain), then its files.
 import AppKit
 import Combine
@@ -575,6 +575,7 @@ private struct CommitInfoCard: View {
                         PersonRow(session: session, role: "Committer", name: commit.committerName,
                                   email: commit.committerEmail, date: format(commit.committerDate))
                     }
+                    coAuthorRows
                     ShaRow(hash: commit.hash)
                     parentsRow
                 }
@@ -612,6 +613,19 @@ private struct CommitInfoCard: View {
         #if DEBUG
         .task(id: commit.hash) { await debugEditMessage() }
         #endif
+    }
+
+    /// A row per co-author, up to `InfoMetrics.coAuthorRows`; past that, the last row gathers the rest (a squash
+    /// merge can name many) so the message keeps its room.
+    @ViewBuilder private var coAuthorRows: some View {
+        let coAuthors = CoAuthors.parse(body: commit.body, authorEmail: commit.authorEmail)
+        let shown = coAuthors.count > InfoMetrics.coAuthorRows ? InfoMetrics.coAuthorRows - 1 : coAuthors.count
+        ForEach(Array(coAuthors.prefix(shown).enumerated()), id: \.offset) { _, coAuthor in
+            PersonRow(session: session, role: "Co-author", name: coAuthor.name, email: coAuthor.email, date: nil)
+        }
+        if shown < coAuthors.count {
+            MoreCoAuthorsRow(coAuthors: Array(coAuthors.dropFirst(shown)))
+        }
     }
 
     /// The subject, a blank line and the body (when there is one).
@@ -879,21 +893,24 @@ private struct CappedMessageLayout: Layout {
 private enum InfoMetrics {
     static let labelWidth: CGFloat = 52
     static let avatar: CGFloat = 24
+    /// The most co-author rows; the last one gathers the rest when there are more.
+    static let coAuthorRows = 3
 }
 
-/// An avatar, the name, then the email and the date under it.
+/// An avatar, the name, then the email and the date (none for a co-author) under it.
 private struct PersonRow: View {
     let session: RepoSession
     let role: String
     let name: String
     let email: String
-    let date: String
+    let date: String?
 
     var body: some View {
         HStack(spacing: 8) {
             // On the avatar: the text beside it is selectable and shows the text menu.
             AvatarImage(email: email, name: name, size: InfoMetrics.avatar)
-                .authorEmojiMenu(email: email, name: name, session, includesFilter: role != "Committer")
+                // The author filter matches commit authors only.
+                .authorEmojiMenu(email: email, name: name, session, includesFilter: role == "Author")
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(name)
@@ -903,7 +920,7 @@ private struct PersonRow: View {
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
-                Text(email.isEmpty ? date : "\(email) · \(date)")
+                Text([email, date ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -912,6 +929,29 @@ private struct PersonRow: View {
             .textSelection(.enabled)
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// The co-authors past the rows: their avatars overlapping, then "+N more co-authors"; their names and emails in
+/// the tooltip.
+private struct MoreCoAuthorsRow: View {
+    let coAuthors: [CoAuthor]
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: -InfoMetrics.avatar / 2) {
+                ForEach(Array(coAuthors.prefix(4).enumerated()), id: \.offset) { _, coAuthor in
+                    AvatarImage(email: coAuthor.email, name: coAuthor.name, size: InfoMetrics.avatar)
+                }
+            }
+            Text("+\(coAuthors.count) more co-author\(coAuthors.count == 1 ? "" : "s")")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+        .help(coAuthors.map { "\($0.name) <\($0.email)>" }.joined(separator: "\n"))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("More co-authors: " + coAuthors.map(\.name).joined(separator: ", "))
     }
 }
 
