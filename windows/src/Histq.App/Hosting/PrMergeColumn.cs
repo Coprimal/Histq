@@ -1890,7 +1890,7 @@ internal sealed class PrApprovalBox
         row.Children.Add(new TextBlock { Text = "Approved by", Opacity = 0.6, VerticalAlignment = VerticalAlignment.Center });
         foreach (string login in logins.Distinct(StringComparer.Ordinal))
             row.Children.Add(PrUi.Avatar(login, 18));
-        AutomationProperties.SetName(row, "Approved by " + string.Join(", ", logins.Select(DisplayText.Sanitize)));
+        AutomationProperties.SetName(row, "Approved by " + string.Join(", ", logins.Select(login => DisplayText.Sanitize(login))));
         return row;
     }
 
