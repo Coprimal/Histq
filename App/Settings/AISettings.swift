@@ -499,16 +499,16 @@ struct AISettings: View {
         .settingsSearchAnchor("Model")
     }
 
-    /// "N models": picking one fills the model field. The check marks the model in use.
+    /// "N models": a popover with a fuzzy filter over the ids (OpenRouter lists hundreds); picking one fills the model
+    /// field. The check marks the model in use.
     private func loadedModelsPicker(_ ids: [String], provider: AIProvider) -> some View {
-        CapsuleMenuPicker(label: "Loaded models",
-                          selection: Binding(get: { setup.model(for: provider) },
-                                             set: { setup.setTypedModel($0, for: provider) }),
-                          title: Text(ids.count == 1 ? "1 model" : "\(ids.count) models")) {
-            ForEach(ids, id: \.self) { id in
-                Text(verbatim: id).tag(id)
-            }
-        }
+        FilterCapsulePicker(label: "Loaded models",
+                            selection: Binding(get: { setup.model(for: provider) },
+                                               set: { setup.setTypedModel($0, for: provider) }),
+                            items: ids,
+                            title: { _ in ids.count == 1 ? "1 model" : "\(ids.count) models" },
+                            rowTitle: { $0 },
+                            fuzzy: true)
     }
 
     /// Load models can run: a built-in provider has its key saved; a custom server has a valid base URL (its key is

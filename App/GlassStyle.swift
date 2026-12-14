@@ -1,5 +1,6 @@
 // The window's look (dark mode only): colors, motion, cards, the window glass and small controls.
 import AppKit
+import HistqCore
 import SwiftUI
 
 /// The single place for macOS 26 feature gates. Call sites still need `if #available(macOS 26, *)` for the
@@ -717,6 +718,7 @@ extension CapsuleMenuPicker where Footer == EmptyView {
 /// - `loadingText`: while the items are still being built, a caption under the list ("Loading authors…"), or in
 ///   place of "None" / "No match" when nothing matches.
 /// - `systemImage`: an SF Symbol before the capsule's title.
+/// - `fuzzy`: the filter ranks the rows with `FuzzyRank` (prefixes, word starts, abbreviations), best match first.
 struct FilterCapsulePicker: View {
     let label: String
     @Binding var selection: String
@@ -726,6 +728,7 @@ struct FilterCapsulePicker: View {
     var rowTitle: ((String) -> String)? = nil
     var loadingText: String? = nil
     var systemImage: String? = nil
+    var fuzzy = false
     @State private var ownIsOpen = false
 
     var body: some View {
@@ -747,7 +750,7 @@ struct FilterCapsulePicker: View {
         .accessibilityValue(Text(title(selection)))
         .popover(isPresented: open, arrowEdge: .bottom) {
             FilterPickerList(label: label, selection: $selection, items: items, title: rowTitle ?? title,
-                             loadingText: loadingText, isOpen: open)
+                             loadingText: loadingText, fuzzy: fuzzy, isOpen: open)
         }
     }
 }
@@ -759,6 +762,7 @@ private struct FilterPickerList: View {
     let items: [String]
     let title: (String) -> String
     let loadingText: String?
+    let fuzzy: Bool
     @Binding var isOpen: Bool
     @State private var query = ""
     @State private var highlighted: String?
@@ -838,9 +842,14 @@ private struct FilterPickerList: View {
     }
 
     /// The items whose title holds every word of the query (case- and diacritic-insensitive); all for an empty one.
+    /// `fuzzy`: the items every word hits by `FuzzyRank`, best first.
     private var matches: [String] {
         let words = query.split(whereSeparator: \.isWhitespace).map(String.init)
         guard !words.isEmpty else { return items }
+        if fuzzy {
+            let texts = items.map { [title($0).lowercased()] }
+            return FuzzyRank.rank(texts, query: query, limit: items.count).map { items[$0] }
+        }
         return items.filter { item in
             let text = title(item)
             return words.allSatisfy { text.localizedStandardContains($0) }
