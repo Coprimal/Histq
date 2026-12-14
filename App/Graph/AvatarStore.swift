@@ -2,9 +2,10 @@
 // "real" (Gravatar by the SHA-256 of the email, the GitHub avatar for `@users.noreply.github.com`), "generated" (a
 // deterministic pattern and color from the email's hash), "initials" (monochrome initials) or "colored" (the initials on
 // a soft, muted color from the email's hash, one per author). In every mode, a provider's
-// no-reply address (GitHub's web-flow committer, ...) shows the provider's bundled logo and GitHub's bots their real avatar.
+// no-reply address (GitHub's web-flow committer, ...) and an AI coding agent's address (`CodingAgent`: Claude, Codex,
+// Cursor, Copilot, ...) show their bundled logo, and GitHub's other bots their real avatar.
 // An author's emoji (`setEmoji`, stored app-wide in `PrefKey.authorEmojis`, so the same in every repository on this Mac)
-// wins over every mode; provider, bot, `owner:` and email-less identities never get one.
+// wins over every mode; provider, agent, bot, `owner:` and email-less identities never get one.
 // `avatar(email:name:pixels:)` never waits: in real mode it returns the generated avatar until the real one is loaded
 // (memory, then the disk cache under `StatePaths`, then the network, off the main thread), then posts `didChange` so
 // the graphs redraw the rows of that email. A 404 is remembered on disk for 7 days; an offline or failed load keeps
@@ -91,10 +92,12 @@ final class AvatarStore {
     /// The avatar to draw now for an author: `pixels` is the node's diameter in device pixels (the size real avatars
     /// are fetched at). Never blocks; in real mode a missing avatar starts its load and the generated one stands in.
     /// A hosting provider's own address (GitHub's web-flow committer, ...) shows its bundled logo, and GitHub's bots
-    /// (`dependabot[bot]`, ...) their real avatar, in every mode. An author's emoji wins over the mode.
+    /// (`dependabot[bot]`, ...) their real avatar, in every mode; an AI coding agent's address (`CodingAgent`) its
+    /// bundled logo, in every mode too. An author's emoji wins over the mode.
     func avatar(email: String, name: String, pixels: Int) -> NSImage? {
         let identity = Self.identity(email: email, name: name)
         if let provider = Self.provider(of: identity) { return providerAvatar(provider) }
+        if let agent = CodingAgent.of(email: identity) { return agentAvatar(agent) }
         if Self.allowsEmoji(identity), let emoji = emojis[identity] { return emojiAvatar(emoji) }
         let fallback = drawnAvatar(mode: mode, identity: identity, name: name)
         // An author email can spell an owner or avatar URL identity (`owner:<host>/<x>`, `avatar:<url>`): never a
@@ -122,15 +125,15 @@ final class AvatarStore {
         return Self.allowsEmoji(identity) ? emojis[identity] : nil
     }
 
-    /// Whether the author can get an emoji: not without an email, nor a provider's no-reply address, a GitHub bot or
-    /// an owner identity (they keep their logo or avatar).
+    /// Whether the author can get an emoji: not without an email, nor a provider's no-reply address, an AI coding
+    /// agent, a GitHub bot or an owner identity (they keep their logo or avatar).
     func canSetEmoji(email: String, name: String) -> Bool {
         Self.allowsEmoji(Self.identity(email: email, name: name))
     }
 
     private static func allowsEmoji(_ identity: String) -> Bool {
         !identity.hasPrefix("name:") && !identity.hasPrefix("owner:") && provider(of: identity) == nil
-            && !identity.hasSuffix("[bot]@users.noreply.github.com")
+            && CodingAgent.of(email: identity) == nil && !identity.hasSuffix("[bot]@users.noreply.github.com")
     }
 
     /// Sets the author's emoji (the last emoji of `emoji`, `TabEmoji.normalized`), or removes it for nil or text
@@ -373,11 +376,42 @@ final class AvatarStore {
 
     /// The provider's logo in its color on the generated avatar's dark disc.
     private func providerAvatar(_ provider: Provider) -> NSImage? {
-        let cacheKey = "p|\(provider.rawValue)" as NSString
+        logoAvatar(asset: provider.asset, color: provider.color, cacheKey: "p|\(provider.rawValue)")
+    }
+
+    /// The agent's logo (`agent-<rawValue>`: simple-icons, CC0 (Copilot MIT); LobeHub icons, MIT; Aider's own,
+    /// Apache-2.0) in its color on the dark disc.
+    private func agentAvatar(_ agent: CodingAgent) -> NSImage? {
+        logoAvatar(asset: "agent-" + agent.rawValue, color: Self.agentColor(agent), cacheKey: "a|\(agent.rawValue)")
+    }
+
+    /// The brand color, readable on the dark disc: white for a black or too dark brand (Cursor, Copilot, Amp, ...).
+    private static func agentColor(_ agent: CodingAgent) -> NSColor {
+        let hex: UInt32 = switch agent {
+        case .claude: 0xD97757
+        case .codex: 0x7A9DFF
+        case .gemini: 0x8E75B2
+        case .jules: 0x715CD7
+        case .devin: 0x21C19A
+        case .aider: 0x14B014
+        case .junie: 0x47E054
+        case .kiro: 0x9046FF
+        case .qwen: 0x6950EF
+        case .kilocode: 0xF8F675
+        case .trae: 0x32F08C
+        case .openhands: 0xFFE165
+        case .cursor, .copilot, .windsurf, .amp, .opencode, .cline, .roocode, .goose: 0xFFFFFF
+        }
+        return NSColor(srgbRed: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255,
+                       blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+    }
+
+    /// The bundled logo `asset` tinted `color` on the generated avatar's dark disc, cached under `cacheKey`.
+    private func logoAvatar(asset: String, color: NSColor, cacheKey: String) -> NSImage? {
+        let cacheKey = cacheKey as NSString
         if let image = drawn.object(forKey: cacheKey) { return image }
-        guard let logo = NSImage(named: provider.asset) else { return nil }
+        guard let logo = NSImage(named: asset) else { return nil }
         let background = Self.background
-        let color = provider.color
         let image = NSImage(size: NSSize(width: 20, height: 20), flipped: false) { rect in
             background.setFill()
             rect.fill()
