@@ -14,6 +14,9 @@ enum HistqApp {
 
     static func main() {
         UITiming.markLaunch()
+        #if DEBUG || HISTQ_PERF
+        MainStallWatchdog.start()
+        #endif
         // Start resolving git and the login shell's PATH (seconds, for writes) before the first repo needs them.
         GitToolchain.prepare()
         StatePaths.prepare()
@@ -1744,6 +1747,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func isOnboarding(in window: NSWindow?) -> Bool {
         entry(for: window)?.model.isOnboarding == true
     }
+
+    #if DEBUG
+    /// The window whose tabs hold `session` (DEBUG `-HistqUIWalk resize`).
+    func window(of session: RepoSession) -> NSWindow? {
+        entries.first { $0.model.sessions.values.contains { $0 === session } }?.window
+    }
+    #endif
 
     // MARK: Find
 

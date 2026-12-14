@@ -20,6 +20,10 @@ struct ConflictOutputView: NSViewRepresentable {
     var onEdit: @MainActor (String, ClosedRange<Int>) -> ThreeWayMerge? = { _, _ in nil }
     @AppStorage(PrefKey.codeFontSize.rawValue, store: Preferences.defaults) private(set) var fontSize = 12.0
     @Environment(\.tabIsShown) private var tabIsShown
+    #if DEBUG
+    /// The tab's session (DEBUG `-HistqUIWalk type-conflict`).
+    @Environment(\.uiWalkSession) var walkSession
+    #endif
 
     func makeCoordinator() -> ConflictOutputController { ConflictOutputController() }
 
@@ -143,6 +147,10 @@ final class ConflictOutputController: NSObject, NSTextViewDelegate {
             NotificationCenter.default.addObserver(
                 self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: clip)
         }
+        #if DEBUG
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(walkStep(_:)), name: UIWalkStep.requested, object: nil)
+        #endif
     }
 
     @objc private func scrolled() {
@@ -339,6 +347,22 @@ final class ConflictOutputController: NSObject, NSTextViewDelegate {
         // The merge may differ from what was typed (a line break between two regions comes back): show it.
         show(merge)
     }
+
+    #if DEBUG
+    /// DEBUG `-HistqUIWalk type-conflict` for this view's tab: one key at the end of Output through the text view's
+    /// `insertText`, so the real edit path runs (`shouldChangeTextIn`, `textDidChange`, `onEdit`), as `-HistqEditorRun`'s
+    /// `append` does in the file editor. Nothing while Output is read-only.
+    @objc private func walkStep(_ note: Notification) {
+        guard let request = UIWalkStep.request(note), request.step == .typeConflict, let session = view?.walkSession,
+              note.object as? RepoSession === session, let textView, textView.isEditable
+        else { return }
+        let end = (textView.string as NSString).length
+        textView.setSelectedRange(NSRange(location: end, length: 0))
+        textView.insertText(UIWalkStep.key(request.index, arg: request.arg),
+                            replacementRange: NSRange(location: end, length: 0))
+        request.step.done(request.index, "output \(end) -> \((textView.string as NSString).length)")
+    }
+    #endif
 }
 
 /// Output's text view: draws each line's band behind the text, full width, at its fixed line position (the ruler draws

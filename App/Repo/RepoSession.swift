@@ -1530,6 +1530,10 @@ final class RepoSession: Identifiable {
         if let spec = AppState.launchFlag("-HistqFileWalk") {
             Task { [weak self] in await self?.runFileWalk(spec) }
         }
+        // `-HistqUIWalk <step>,<n>[,<ms>[,<arg>]]`: repeats one UI action, a `ui-step` line each (`runUIWalk`).
+        if let spec = AppState.launchFlag("-HistqUIWalk") {
+            Task { [weak self] in await self?.runUIWalk(spec) }
+        }
         // `-HistqPRWalk <number>,<n>[,<ms>]`: times opening a pull request and going back to HEAD (`runPRWalk`).
         if let spec = AppState.launchFlag("-HistqPRWalk") {
             Task { [weak self] in await self?.runPRWalk(spec) }

@@ -161,6 +161,9 @@ struct CommitFilesCard<Content: View>: View {
     @State private var isSearching = false
     @State private var query = ""
     @FocusState private var searchFocused: Bool
+    #if DEBUG
+    @Environment(\.uiWalkSession) private var walkSession
+    #endif
 
     var body: some View {
         SectionCard(title, systemImage: "doc.on.doc", count: count, countIsLoading: count == nil, contentPadding: 6) {
@@ -198,6 +201,9 @@ struct CommitFilesCard<Content: View>: View {
             }
         }
         .modifier(FilesLayoutLog(token: token, detail: detail, state: state))
+        #if DEBUG
+        .onUIWalkStep(state == "loaded" ? walkSession : nil) { step, index, arg in typeWalkKey(step, index, arg) }
+        #endif
     }
 
     /// Opens the field (it takes the focus as it appears), or closes it and clears the query.
@@ -205,6 +211,26 @@ struct CommitFilesCard<Content: View>: View {
         isSearching = on
         if !on { query = "" }
     }
+
+    #if DEBUG
+    /// DEBUG `-HistqUIWalk type-filter`: one key into the search field (opened first, as the search button does),
+    /// through its field editor once it has the focus (`no-focus` when it never comes within 200 ms).
+    private func typeWalkKey(_ step: UIWalkStep, _ index: Int, _ arg: String?) {
+        guard step == .typeFilter, let walkSession else { return }
+        let key = UIWalkStep.key(index, arg: arg)
+        if !isSearching { setSearching(true) }
+        Task {
+            let window = (NSApp.delegate as? AppDelegate)?.window(of: walkSession)
+            for _ in 0..<20 {
+                if UIWalkStep.type(key, in: window, holding: query) {
+                    return step.done(index, "field query=\(query)")
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            step.done(index, "no-focus")
+        }
+    }
+    #endif
 }
 
 /// The skeleton of the commit detail, in the loaded cards' frames: the info card's lines, then the Files card

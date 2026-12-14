@@ -524,6 +524,8 @@ enum UITiming {
     static func probe(_ event: String, _ detail: String) { record(event, detail) }
     /// DEBUG `-HistqSelectWalk`: `walk start <n> every <ms> ms`, then `walk done`.
     static func walk(_ detail: String) { record("walk", detail) }
+    /// DEBUG `-HistqUIWalk`: step `index` (from 1) of the walk is performed now: `ui-step <step> <index>`.
+    static func uiStep(_ step: String, _ index: Int) { record("ui-step", "\(step) \(index)") }
     /// The selected tab's area changed to another tab: `tab-shown <index> <repo>`.
     static func tabShown(_ detail: @autoclosure () -> String) {
         #if DEBUG || HISTQ_PERF
@@ -839,6 +841,14 @@ enum UITiming {
         HostingHTTP.requestObserver = { method, url, start, end, status in
             http(method, url, start: start, end: end, status: status)
         }
+        #endif
+    }
+
+    /// `MainStallWatchdog`: the main queue ran nothing for `ms` (>= 100): `main-stall <ms>`, written when the stall
+    /// ends, so it began at t − ms.
+    static func mainStall(ms: Double) {
+        #if DEBUG || HISTQ_PERF
+        record("main-stall", String(format: "%.1f", ms))
         #endif
     }
 

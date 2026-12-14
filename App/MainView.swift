@@ -202,6 +202,9 @@ private struct TabContent: View {
                     .accessibilityHidden(!isShown)
                     .disabled(!isShown)
                     .environment(\.tabIsShown, isShown)
+                    #if DEBUG
+                    .environment(\.uiWalkSession, session)
+                    #endif
             }
             if selected == nil {
                 if let index = model.selectedIndex, model.tabs[index].isMissing, let url = model.tabs[index].repoURL {

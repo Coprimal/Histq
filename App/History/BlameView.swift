@@ -492,6 +492,10 @@ private final class BlameTableController: NSObject, NSTableViewDataSource, NSTab
         table.controller = self
         table.dataSource = self
         table.delegate = self
+        #if DEBUG
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(walkStep(_:)), name: UIWalkStep.requested, object: nil)
+        #endif
     }
 
     func update(_ view: BlameTable) {
@@ -551,6 +555,19 @@ private final class BlameTableController: NSObject, NSTableViewDataSource, NSTab
         guard let map, map.owners.indices.contains(row) else { return nil }
         return map.commit(at: row)
     }
+
+    #if DEBUG
+    /// DEBUG `-HistqUIWalk blame-gutter` for this table's tab (its session's `blameTable`): the gutter click on row
+    /// `<arg>` + index − 1 (0-based).
+    @objc private func walkStep(_ note: Notification) {
+        guard let request = UIWalkStep.request(note), request.step == .blameGutter, let table,
+              (note.object as? RepoSession)?.blameTable === table
+        else { return }
+        let row = (request.arg.flatMap { Int($0) } ?? 0) + request.index - 1
+        clickGutter(row: row)
+        request.step.done(request.index, "row=\(row) commit=\(commit(at: row)?.hash.prefix(7) ?? "-")")
+    }
+    #endif
 
     // MARK: Data
 

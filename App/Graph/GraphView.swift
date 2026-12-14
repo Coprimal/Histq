@@ -715,6 +715,8 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         if let request = AppState.launchFlag("-HistqMenuWalk") { debugMenuWalk(request) }
         if let request = AppState.launchFlag("-HistqShiftWalk") { debugShiftWalk(request) }
         if let request = AppState.launchFlag("-HistqScrollWalk") { debugScrollWalk(request) }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(walkStep(_:)), name: UIWalkStep.requested, object: nil)
         #endif
     }
 
@@ -1794,6 +1796,25 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         return log.commits[i].parents.first == log.commits[j].hash
             || log.commits[j].parents.first == log.commits[i].hash
     }
+
+    #if DEBUG
+    /// DEBUG `-HistqUIWalk line-arm` for this table's tab (its session's graph table): the pointer rests on the line
+    /// through row `<arg>`'s commit and its dwell ends (`hoverLine`, then `armLine`); a line armed before is dropped
+    /// first, as moving off it does.
+    @objc private func walkStep(_ note: Notification) {
+        guard let request = UIWalkStep.request(note), request.step == .lineArm, let table,
+              (note.object as? RepoSession)?.graphSearch.table === table, let row = request.arg.flatMap({ Int($0) }),
+              case .commit(let index)? = log.entry(at: row)
+        else { return }
+        lineDwell?.cancel()
+        lineDwell = nil
+        isOnLineNode = false
+        disarmLine()
+        pendingLineOwner = Int32(index)
+        armLine()
+        request.step.done(request.index, "row=\(row) line=\(armedLine?.count ?? 0)")
+    }
+    #endif
 
     /// Drops the armed line, if any, and its pointing hand.
     private func disarmLine() {

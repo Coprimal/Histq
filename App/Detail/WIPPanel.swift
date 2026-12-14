@@ -838,6 +838,7 @@ private struct CommitBox: View {
             AIStub.log("amend on")
             amendBinding.wrappedValue = true
         }
+        .onUIWalkStep(session) { step, index, arg in typeWalkKey(step, index, arg) }
         #endif
     }
 
@@ -860,6 +861,24 @@ private struct CommitBox: View {
     #if DEBUG
     /// `-HistqCommitBox` typed and clicked, or `-HistqCommitDraft` filled, once.
     private static var commitBoxSeamTaken = false
+
+    /// DEBUG `-HistqUIWalk type-commit`: one key into the summary, through its text view once it has the focus
+    /// (`no-focus` when it never comes within 200 ms).
+    private func typeWalkKey(_ step: UIWalkStep, _ index: Int, _ arg: String?) {
+        guard step == .typeCommit else { return }
+        let key = UIWalkStep.key(index, arg: arg)
+        summaryFocused = true
+        Task {
+            let window = (NSApp.delegate as? AppDelegate)?.window(of: session)
+            for _ in 0..<20 {
+                if UIWalkStep.type(key, in: window, holding: session.commitDraft.summary) {
+                    return step.done(index, "field summary=\(session.commitDraft.summary)")
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            step.done(index, "no-focus")
+        }
+    }
     #endif
 
     /// Why Generate Message cannot run: nothing staged (Amend covers the last commit), or the amended message still
