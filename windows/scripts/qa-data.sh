@@ -3179,7 +3179,7 @@ sys.exit(1 if failed else 0)
 PY
 }
 
-# check-ai <probe-dir> [--typed <query>]: grades a -HistqAI test|load-models|save-key run (QaAIRun in
+# check-ai <probe-dir> [--typed <query>]: grades a -HistqAI test|load-models|save-key|custom-key-origin run (QaAIRun in
 # windows/src/Histq.App/Debug/QaAIRun.cs; M9 gate V1): <probe-dir>/ai.json (or Probes/ai.json) and ai.log.
 check_ai() {
   local dir="" typed=""
@@ -3332,7 +3332,7 @@ grade(isinstance(requests, dict) and get("nonStub", requests) == 0 and get("host
 stub_on = stub in ("YES", "error")
 refused = get("refused")
 if not stub_on or refused is True:
-    allowed = not stub_on or (hook == "save-key" and get("memoryKeychain") is False)
+    allowed = not stub_on or (hook in ("save-key", "custom-key-origin") and get("memoryKeychain") is False)
     grade(allowed and refused is True and outcome == "refused",
           "refused" + ("" if stub_on else " (no stub: no -HistqAIStub YES|error in a -HistqStateDir run)"),
           stubOn=stub_on, refused=refused, outcomeRefused=outcome == "refused")
@@ -3347,8 +3347,9 @@ if not stub_on or refused is True:
 
 grade(refused is False, "not refused", refused=refused)
 grade(get("ok") is True and count(get("exit")) and get("exit") == 0, "ok, exit 0", ok=get("ok"), exit=get("exit"))
-grade(hook in ("test", "load-models", "save-key"), "the hook is test, load-models or save-key",
-      hook=hook if hook is MISSING else (hook in ("test", "load-models", "save-key")))
+grade(hook in ("test", "load-models", "save-key", "custom-key-origin"),
+      "the hook is test, load-models, save-key or custom-key-origin",
+      hook=hook if hook is MISSING else (hook in ("test", "load-models", "save-key", "custom-key-origin")))
 grade(get("stateDirMode") is True and get("memoryKeychain") is True,
       "a -HistqStateDir run with -HistqKeychain memory", stateDirMode=get("stateDirMode"),
       memoryKeychain=get("memoryKeychain"))
@@ -3434,6 +3435,39 @@ elif hook == "save-key":
           has401=error_text is not None and "401" in error_text, keyGoneBeforeSave=get("keyGoneBeforeSave"),
           keyStoredAfter=get("keyStoredAfter"))
     grade(any(line.startswith(f"key not saved {provider}:") for line in log_lines), "ai.log: key not saved <provider>")
+elif hook == "custom-key-origin":
+    # Windows-only: the custom key is bound to the origin it was saved for (a.stub.invalid), never sent to another.
+    grade(provider == "custom" and outcome == "checked", "the custom provider checked", custom=provider == "custom",
+          checked=outcome == "checked")
+    grade(get("keyStoredAtFirst") is True and get("keyStoredAtSecond") is False and get("keyBoxShownAtSecond") is True
+          and get("removeShownAtSecond") is True and get("keyNoteAtSecond") is True,
+          "the key counts at its own origin only; elsewhere the key row shows the box, Remove and a note naming that origin",
+          keyStoredAtFirst=get("keyStoredAtFirst"), keyStoredAtSecond=get("keyStoredAtSecond"),
+          keyBoxShownAtSecond=get("keyBoxShownAtSecond"), removeShownAtSecond=get("removeShownAtSecond"),
+          keyNoteAtSecond=get("keyNoteAtSecond"))
+    if stub == "YES":
+        grade(get("testAtFirst") == "ok" and get("testAtSecond") == "ok", "Test Connection answered at both origins",
+              first=get("testAtFirst") == "ok", second=get("testAtSecond") == "ok")
+    sent = [re.match(r"^stub request \S+ ([a-z.]+)/\S* key-header (present|none) ", line) for line in log_lines]
+    sent = [(m.group(1), m.group(2)) for m in sent if m]
+    first = [header for host, header in sent if host == "a.stub.invalid"]
+    second = [header for host, header in sent if host == "b.stub.invalid"]
+    grade(first == ["present"] and second == ["none"],
+          "ai.log: the key went to a.stub.invalid only, b.stub.invalid got no key header",
+          firstRequests=len(first), firstKey=first == ["present"], secondRequests=len(second), secondNoKey=second == ["none"])
+    if body_count is not None and os.path.isdir(bodies_dir):
+        records = []
+        for name in sorted(os.listdir(bodies_dir)):
+            try:
+                with open(os.path.join(bodies_dir, name), "rb") as f:
+                    records.append(json.loads(decode(f.read())))
+            except (OSError, ValueError):
+                pass
+        at = lambda host: [r for r in records if isinstance(r, dict) and r.get("host") == host]
+        grade(all(r.get("authHeldFakeKey") is True for r in at("a.stub.invalid")) and len(at("a.stub.invalid")) > 0
+              and all(r.get("keyHeader") is False for r in at("b.stub.invalid")) and len(at("b.stub.invalid")) > 0,
+              "ai-bodies: the fake key in a.stub.invalid's request, no key header in b.stub.invalid's",
+              first=len(at("a.stub.invalid")), second=len(at("b.stub.invalid")))
 print("check-ai: FAIL" if failed else "check-ai: PASS")
 sys.exit(1 if failed else 0)
 PY

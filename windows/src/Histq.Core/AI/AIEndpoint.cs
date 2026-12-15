@@ -121,6 +121,24 @@ public static partial class AIEndpoint
             : throw new AIEndpointError(AIEndpointErrorKind.InvalidUrl);
     }
 
+    /// <summary>
+    /// The origin (scheme, host and port) <paramref name="raw"/> normalizes to, as <c>https://host</c> or
+    /// <c>https://host:8443</c> (scheme and host lower case, a default port left out); null when
+    /// <see cref="Normalize"/> refuses it. Windows: a custom server's key is bound to the origin it was saved for, and
+    /// only sent while the base URL's origin is that same string (compared ordinally); the Mac has no such binding.
+    /// </summary>
+    public static string? Origin(string raw)
+    {
+        try
+        {
+            return Normalize(raw).GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped);
+        }
+        catch (AIEndpointError)
+        {
+            return null;
+        }
+    }
+
     /// <summary>The streaming chat endpoint of <paramref name="baseUrl"/> for <paramref name="wire"/>.</summary>
     public static Uri ChatUrl(Uri baseUrl, AIWire wire) =>
         Append(baseUrl, wire == AIWire.ChatCompletions ? "chat/completions" : "messages");

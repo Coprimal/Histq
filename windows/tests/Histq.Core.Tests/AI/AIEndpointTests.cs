@@ -85,6 +85,49 @@ public sealed class AIEndpointTests
     public void HttpIsAllowedForThisComputerOnlyAndPastedEndpointSuffixesAreStripped(string raw, string expected) =>
         Assert.Equal(expected, AIEndpoint.Normalize(raw).AbsoluteUri);
 
+    // Windows: the origin a custom server's key is bound to.
+
+    public static TheoryData<string, string, bool> Origins => new()
+    {
+        { "https://llm.example.com/v1", "https://llm.example.com/api/v2/chat/completions", true },
+        { "https://llm.example.com", "https://LLM.Example.com:443/v1/", true },
+        { "HTTPS://llm.example.com/v1", "https://llm.example.com/other", true },
+        { "http://localhost:11434", "http://localhost:11434/v1/models", true },
+        { "http://127.0.0.1/v1", "http://127.0.0.1:80/v1", true },
+        { "https://llm.example.com/v1", "https://other.example.com/v1", false },
+        { "https://llm.example.com/v1", "https://llm.example.com.evil.test/v1", false },
+        { "https://llm.example.com/v1", "https://llm.example.com:8443/v1", false },
+        { "https://localhost:8080/v1", "http://localhost:8080/v1", false },
+        { "http://localhost:11434/v1", "http://localhost:11435/v1", false },
+    };
+
+    [Theory]
+    [MemberData(nameof(Origins))]
+    public void TheOriginIgnoresThePathAndADefaultPortButNotTheSchemeHostOrPort(string first, string second, bool same)
+    {
+        var a = AIEndpoint.Origin(first);
+        var b = AIEndpoint.Origin(second);
+        Assert.NotNull(a);
+        Assert.NotNull(b);
+        Assert.Equal(same, string.Equals(a, b, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void TheOriginIsSchemeHostAndAnExplicitPortOnly()
+    {
+        Assert.Equal("https://llm.example.com", AIEndpoint.Origin("https://LLM.example.com:443/v1/chat/completions"));
+        Assert.Equal("http://localhost:11434", AIEndpoint.Origin("http://localhost:11434"));
+        Assert.Equal("http://[::1]:8080", AIEndpoint.Origin("http://[::1]:8080/v1"));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("http://api.example.com/v1")]
+    [InlineData("https://user@api.example.com/v1")]
+    [InlineData("api.example.com")]
+    public void ABaseUrlNormalizeRefusesHasNoOrigin(string raw) => Assert.Null(AIEndpoint.Origin(raw));
+
     // Requests
 
     public static TheoryData<AIProvider, string, string> ProviderRequests => new()

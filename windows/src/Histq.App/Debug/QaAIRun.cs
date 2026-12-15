@@ -1,5 +1,5 @@
 #if HISTQ_QA
-// QA builds `-HistqAI test|load-models|save-key` (M9 task 6.4; the Mac's Settings › AI seams, AISettings.swift and
+// QA builds `-HistqAI test|load-models|save-key|custom-key-origin` (M9 task 6.4; the Mac's Settings › AI seams, AISettings.swift and
 // AIStub.swift at ee39bcc): Settings › AI's Test Connection, Load models and Save on the AI stub, through the pane's own
 // handlers, written to `<stateDir>\Probes\ai.json` and graded by `windows/scripts/qa-data.sh check-ai`. Windows-only:
 // the probe file, the `refused` probe and the request counts (the Mac's evidence is ai.log alone, which the stub and the
@@ -36,6 +36,15 @@ namespace Histq.App
     /// and <c>keyGoneBeforeSave</c>: the memory store read after the remove), then the fake key typed and Save;
     /// <c>outcome</c> <c>saved</c> (with <c>keyStoredAfter</c>, <c>keyIsFakeKey</c>: the store read again; booleans,
     /// never the key) or <c>notSaved</c> with <c>errorText</c>.</item>
+    /// <item><c>custom-key-origin</c> (<c>-HistqKeychain memory</c> only; Windows-only, no Mac seam): the custom
+    /// provider is selected with the base URL <see cref="FirstOrigin"/> (and the model <c>stub-model-a</c> when none is
+    /// typed), its key removed, the fake key saved there (<c>keyStoredAtFirst</c>) and Test Connection run
+    /// (<c>testAtFirst</c>); then the base URL becomes <see cref="SecondOrigin"/> (<c>keyStoredAtSecond</c>,
+    /// <c>keyBoxShownAtSecond</c>, <c>removeShownAtSecond</c>: Remove still offered for the stored key,
+    /// <c>keyNoteAtSecond</c>: the key row's caption names the first origin) and Test
+    /// Connection runs again (<c>testAtSecond</c>). The stub's <c>stub request ... key-header present|none</c> lines say
+    /// which request carried a key; <c>outcome</c> <c>checked</c>. The state dir's preferences keep the custom
+    /// provider.</item>
     /// </list>
     /// Each hook records the provider and model, <c>runningAtClick</c> (the row's running state set in the click's own
     /// call, so it shows in that frame), <c>clickToFrameMs</c> (the click to the next CompositionTarget.Rendering),
@@ -54,7 +63,13 @@ namespace Histq.App
     internal sealed class QaAIRun
     {
         /// <summary>The hooks this run drives (Settings › AI).</summary>
-        private static readonly string[] SettingsHooks = ["test", "load-models", "save-key"];
+        private static readonly string[] SettingsHooks = ["test", "load-models", "save-key", "custom-key-origin"];
+
+        /// <summary>The custom-key-origin probe's base URLs: the key is saved at the first, never sent to the
+        /// second.</summary>
+        private const string FirstOrigin = "https://a.stub.invalid/v1";
+
+        private const string SecondOrigin = "https://b.stub.invalid/v1";
 
         /// <summary>The filter queries the load-models probe runs through the pane's filter.</summary>
         private static readonly string[] FilterQueries = ["b", "model-b"];
@@ -103,8 +118,8 @@ namespace Histq.App
                 ? $"refused: {StatePaths.StateDirFlag} <dir> is required: the AI hooks run only in state-dir runs"
                 : !AIStub.IsEnabled
                     ? $"refused: {QaAIFlags.StubFlag} YES|error is required: without it an AI hook would reach a real provider"
-                : hook == "save-key" && !AIKeys.IsInMemory
-                    ? $"refused: save-key needs {QaAIFlags.KeychainFlag} memory: it removes and saves a key, never in Credential Manager"
+                : hook is ("save-key" or "custom-key-origin") && !AIKeys.IsInMemory
+                    ? $"refused: {hook} needs {QaAIFlags.KeychainFlag} memory: it removes and saves a key, never in Credential Manager"
                 : null;
             if (refusal is null && (hook is null || !SettingsHooks.Contains(hook, StringComparer.Ordinal)))
             {
@@ -166,6 +181,9 @@ namespace Histq.App
                         break;
                     case "load-models":
                         await LoadModelsAsync(pane);
+                        break;
+                    case "custom-key-origin":
+                        await CustomKeyOriginAsync(pane);
                         break;
                     default:
                         await SaveKeyAsync(pane);
@@ -393,6 +411,78 @@ namespace Histq.App
             Step("save-key");
         }
 
+        /// <summary>Windows: the custom key saved at <see cref="FirstOrigin"/> is sent there and not to
+        /// <see cref="SecondOrigin"/> (see the class summary). Only booleans and the pane's texts are kept.</summary>
+        private async Task CustomKeyOriginAsync(AIPane pane)
+        {
+            _step = "custom-key-origin";
+            AISetup setup = AISetup.Shared;
+            if (!AIKeys.IsInMemory)
+            {
+                AIStub.LogUnavailable("custom-key-origin", "the key store is not the memory one");
+                throw new InvalidOperationException("custom-key-origin is unavailable: the key store is not the memory one");
+            }
+
+            if (!AIStub.TakeSeam("custom-key-origin"))
+                throw new InvalidOperationException("the custom-key-origin seam was taken already");
+            setup.SetProvider(AIProvider.Custom);
+            if (setup.Model(AIProvider.Custom).Length == 0)
+                setup.SetTypedModel("stub-model-a", AIProvider.Custom);
+            setup.SetCustomBaseUrl(FirstOrigin);
+            // The in-memory store only: the seam never removes a real key.
+            await pane.QaRemoveKeyAsync();
+            lock (_gate)
+            {
+                _result.Provider = setup.Provider.RawValue;
+                _result.Model = DisplayText.Sanitize(setup.Model(setup.Provider), 200);
+            }
+
+            long start = Stopwatch.GetTimestamp();
+            Task<double?> frame = NextFrameAsync(start);
+            pane.QaSaveKey(AIStub.FakeKey);
+            bool busy = pane.QaKeyBusy;
+            double? frameMs = await frame;
+            await WaitAsync(() => pane.QaSaveDone && !pane.QaKeyBusy, StepLimit, "Save did not end");
+            bool storedAtFirst = setup.KeyStored.TryGetValue(AIProvider.Custom, out bool first) && first;
+            lock (_gate)
+            {
+                _result.RunningAtClick = busy;
+                _result.ClickToFrameMs = frameMs;
+                _result.KeyStoredAtFirst = storedAtFirst;
+                if (pane.QaSaveFailure is { } failure)
+                    _result.ErrorText = DisplayText.Sanitize(failure, 300);
+            }
+
+            string testAtFirst = await RunTestAsync(pane);
+            setup.SetCustomBaseUrl(SecondOrigin);
+            bool storedAtSecond = setup.KeyStored.TryGetValue(AIProvider.Custom, out bool second) && second;
+            bool boxShown = pane.QaKeyBoxShown;
+            bool removeShown = pane.QaRemoveShown;
+            bool noted = pane.QaKeyCaption.Contains("a.stub.invalid", StringComparison.Ordinal);
+            string testAtSecond = await RunTestAsync(pane);
+            lock (_gate)
+            {
+                _result.TestAtFirst = testAtFirst;
+                _result.KeyStoredAtSecond = storedAtSecond;
+                _result.KeyBoxShownAtSecond = boxShown;
+                _result.RemoveShownAtSecond = removeShown;
+                _result.KeyNoteAtSecond = noted;
+                _result.TestAtSecond = testAtSecond;
+                _result.Outcome = "checked";
+            }
+
+            Step("custom-key-origin");
+        }
+
+        /// <summary>Test Connection through the pane, to its end: <c>ok</c> or <c>failed</c>.</summary>
+        private static async Task<string> RunTestAsync(AIPane pane)
+        {
+            pane.QaClickTest();
+            await WaitAsync(() => pane.QaTestState is AITestState.Succeeded or AITestState.Failed, StepLimit,
+                "Test Connection did not end");
+            return pane.QaTestState == AITestState.Succeeded ? "ok" : "failed";
+        }
+
         /// <summary>A filter typed in the loaded models' picker (load-models stays up): kept and written. UI
         /// thread.</summary>
         private void OnFilterTyped(string query, IReadOnlyList<string> ids)
@@ -588,6 +678,13 @@ namespace Histq.App
             public bool? KeyFieldClearedAtClick { get; set; }
             public bool? KeyStoredAfter { get; set; }
             public bool? KeyIsFakeKey { get; set; }
+            public bool? KeyStoredAtFirst { get; set; }
+            public string? TestAtFirst { get; set; }
+            public bool? KeyStoredAtSecond { get; set; }
+            public bool? KeyBoxShownAtSecond { get; set; }
+            public bool? RemoveShownAtSecond { get; set; }
+            public bool? KeyNoteAtSecond { get; set; }
+            public string? TestAtSecond { get; set; }
             public RequestCounts? Requests { get; set; }
             public List<StepProbe> Steps { get; set; } = [];
         }
@@ -711,6 +808,15 @@ namespace Histq.App.Settings
         internal bool QaKeyBusy => _keyBusy;
 
         internal bool QaKeyBoxEmpty => _keyBox.Password.Length == 0;
+
+        /// <summary>The key box shows (no key counts as stored for the provider).</summary>
+        internal bool QaKeyBoxShown => _keyBox.Visibility == Visibility.Visible;
+
+        /// <summary>The key row offers Remove.</summary>
+        internal bool QaRemoveShown => _removeKey.Visibility == Visibility.Visible;
+
+        /// <summary>The key row's caption (hint, note or error).</summary>
+        internal string QaKeyCaption => _keyCaption.Text;
 
         /// <summary>The last Save ended (saved or refused).</summary>
         internal bool QaSaveDone => _qaSaveDone;

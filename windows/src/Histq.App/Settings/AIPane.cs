@@ -604,7 +604,7 @@ internal sealed partial class AIPane : StackPanel
         SettingsRows.SetCaption(_keyCaption,
             provider.RequiresApiKey
                 ? $"Kept in Windows Credential Manager; only sent to {HostName(provider)}."
-                : "Optional (many local servers take none). Kept in Windows Credential Manager.",
+                : CustomKeyNote() ?? "Optional (many local servers take none). Kept in Windows Credential Manager.",
             _keyError.Length > 0 ? _keyError : null);
 
         _model.PlaceholderText = provider.DefaultModel.Length == 0 ? "model id" : provider.DefaultModel;
@@ -616,8 +616,10 @@ internal sealed partial class AIPane : StackPanel
     {
         AIProvider provider = Provider;
         bool stored = _setup.KeyStored.TryGetValue(provider, out bool present) && present;
+        // Windows: a custom key bound to another origin (or none) is still offered for Remove, beside the key box.
+        bool removable = stored || (provider == AIProvider.Custom && _setup.CustomKeyPresent);
         _keySaved.Visibility = stored ? Visibility.Visible : Visibility.Collapsed;
-        _removeKey.Visibility = stored ? Visibility.Visible : Visibility.Collapsed;
+        _removeKey.Visibility = removable ? Visibility.Visible : Visibility.Collapsed;
         _removeKey.IsEnabled = !_keyBusy;
         _keyBox.Visibility = stored ? Visibility.Collapsed : Visibility.Visible;
         _saveKey.Visibility = _keyBox.Visibility;
@@ -689,6 +691,18 @@ internal sealed partial class AIPane : StackPanel
         }
 
         return 0;
+    }
+
+    /// <summary>Windows: why the key row shows the key box (and Remove) while a custom key is stored for another origin
+    /// than the base URL's (the key is not sent); null otherwise, or while the base URL shows its own error.</summary>
+    private string? CustomKeyNote()
+    {
+        if (!_setup.CustomKeyElsewhere || _setup.CustomUrlError is not null)
+            return null;
+        string origin = DisplayText.Sanitize(_setup.CustomKeyOrigin, 200);
+        return origin.Length > 0
+            ? $"The key was saved for {origin}; enter it again for this base URL, or remove it."
+            : "The saved key is not tied to this base URL; enter it again, or remove it.";
     }
 
     private static string HostName(AIProvider provider) =>

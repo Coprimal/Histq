@@ -8,6 +8,10 @@
 //   UserDefaults).
 // - The key store is AIKeys' (Credential Manager `Histq/ai.<provider>`); the AI clients use AIHttp.Client (no cache,
 //   no cookie), or in a QA `-HistqAIStub` run the stub's client, which never reaches the network.
+// - The custom server's key is bound to the origin (AIEndpoint.Origin) it was saved for, kept in the aiCustomKeyOrigin
+//   preference: while the base URL has another origin the key counts as not stored and is never read or sent, so a
+//   base URL change alone (an edit, a preferences file with another URL) cannot send it to another host. The Mac
+//   sends the key to whatever base URL is set.
 // - Error texts are the Mac's descriptions: AIClientError's message (without the key), Credential Manager's code
 //   (AIKeys.Describe), never an exception's text.
 using System.ComponentModel;
@@ -30,6 +34,7 @@ internal sealed class AISetup
     private readonly DispatcherQueue _dispatcher;
     private readonly Dictionary<string, string> _models;
     private readonly Dictionary<AIProvider, bool> _keyStored = [];
+    private bool _customKeyPresent;
     private int _load;
     private bool _loadStarted;
 
@@ -42,6 +47,7 @@ internal sealed class AISetup
         _models = new Dictionary<string, string>(
             preferences.Get<Dictionary<string, string>>(PrefKey.AiModels), StringComparer.Ordinal);
         CustomBaseUrl = preferences.Get<string>(PrefKey.AiCustomBaseURL);
+        CustomKeyOrigin = preferences.Get<string>(PrefKey.AiCustomKeyOrigin);
         ShowFeatures = preferences.Get<bool>(PrefKey.AiShowFeatures);
         ChatBubbleHidden = preferences.Get<bool>(PrefKey.AiChatBubbleHidden);
         // Raised for every key, on the write worker (read there, off the UI thread); only a change of the switch is
@@ -71,8 +77,21 @@ internal sealed class AISetup
     /// <summary>The custom provider's base URL as typed.</summary>
     internal string CustomBaseUrl { get; private set; }
 
+    /// <summary>Windows: the origin the custom server's key was saved for (aiCustomKeyOrigin); empty when none is
+    /// bound.</summary>
+    internal string CustomKeyOrigin { get; private set; }
+
+    /// <summary>Windows: a custom key is stored but bound to another origin than the base URL's (or to none): it counts as
+    /// not stored and is never sent.</summary>
+    internal bool CustomKeyElsewhere => _customKeyPresent && !CustomKeyMatches(CustomBaseUrl, CustomKeyOrigin);
+
+    /// <summary>Windows: the store holds a custom key (`Histq/ai.custom`), whatever origin it is bound to (read with
+    /// the other keys' presence, off the UI thread): Settings offers Remove for it.</summary>
+    internal bool CustomKeyPresent => _customKeyPresent;
+
     /// <summary>Whether each provider's key is stored; a provider missing here is not read yet, or its read
-    /// failed.</summary>
+    /// failed. Windows: the custom server's key counts only while the base URL has the origin it was saved
+    /// for.</summary>
     internal IReadOnlyDictionary<AIProvider, bool> KeyStored => _keyStored;
 
     /// <summary>The first key read has finished.</summary>
@@ -138,6 +157,7 @@ internal sealed class AISetup
             return;
         CustomBaseUrl = text;
         _ = _manager.SetPreference(PrefKey.AiCustomBaseURL, text);
+        UpdateCustomKeyStored();
         RaiseChanged();
     }
 
@@ -209,6 +229,16 @@ internal sealed class AISetup
         _keyStored.Clear();
         foreach ((AIProvider provider, bool present) in stored)
             _keyStored[provider] = present;
+        if (stored.TryGetValue(AIProvider.Custom, out bool customPresent))
+        {
+            _customKeyPresent = customPresent;
+            UpdateCustomKeyStored();
+        }
+        else
+        {
+            _customKeyPresent = false;
+        }
+
         KeysLoaded = true;
 #if HISTQ_QA
         AIStub.Log($"keys read: {Provider.RawValue} ready {(IsReady ? "true" : "false")} problem {SetupProblem(Provider) ?? "none"}");
@@ -222,13 +252,22 @@ internal sealed class AISetup
     /// so only its characters are checked. Throws <see cref="AIClientError"/> (<see cref="AIClientErrorKind.InvalidApiKey"/>
     /// for spaces or other characters a key never has, the provider's refusal, or why it could not be reached: the key
     /// is not saved unchecked), <see cref="Win32Exception"/> or <see cref="CredentialTooLargeException"/> when the save
-    /// failed. Nothing is saved when it throws.
+    /// failed. Nothing is saved when it throws. Windows: a custom server's key is bound to the base URL's origin, so it
+    /// needs a valid base URL (<see cref="AIClientErrorKind"/> InvalidEndpoint otherwise).
     /// </summary>
     internal async Task SaveKeyAsync(string raw, AIProvider provider)
     {
         string key = raw.Trim();
         if (!AIChatClient.IsUsableApiKey(key))
             throw AIClientError.InvalidApiKey();
+        string? origin = null;
+        if (provider == AIProvider.Custom)
+        {
+            origin = AIEndpoint.Origin(CustomBaseUrl);
+            if (origin is null)
+                throw AIClientError.InvalidEndpoint(CustomUrlError?.Kind ?? AIEndpointErrorKind.InvalidUrl);
+        }
+
         if (provider.RequiresApiKey)
         {
             HttpClient? client = ClientSession;
@@ -237,9 +276,33 @@ internal sealed class AISetup
 
         // A key read started before the save (or during it) may predate the write: it no longer wins.
         ++_load;
-        await AIKeys.SaveAsync(key, provider);
+        if (origin is not null)
+        {
+            try
+            {
+                // Windows: a key bound to another origin is unbound before the write and the new one bound after it,
+                // so a failure between leaves a key bound to no origin (never sent), never the old key bound to the new
+                // origin.
+                if (!string.Equals(CustomKeyOrigin, origin, StringComparison.Ordinal))
+                    await SetCustomKeyOriginAsync(string.Empty);
+                await AIKeys.SaveAsync(key, provider);
+                _customKeyPresent = true;
+                // Bound in memory only once the preference is written, so the pane shows what was saved.
+                await _manager.SetPreference(PrefKey.AiCustomKeyOrigin, origin);
+                CustomKeyOrigin = origin;
+            }
+            finally
+            {
+                UpdateCustomKeyStored();
+            }
+        }
+        else
+        {
+            await AIKeys.SaveAsync(key, provider);
+            _keyStored[provider] = true;
+        }
+
         ++_load;
-        _keyStored[provider] = true;
         RaiseChanged();
     }
 
@@ -249,9 +312,18 @@ internal sealed class AISetup
         ++_load;
         // Forgotten first: even if the delete fails, the buttons stop using the key the user asked to remove.
         _keyStored[provider] = false;
+        Task unbound = Task.CompletedTask;
+        if (provider == AIProvider.Custom)
+        {
+            // Windows: unbound too, so a key the delete left behind is never sent.
+            _customKeyPresent = false;
+            unbound = SetCustomKeyOriginAsync(string.Empty);
+        }
+
         RaiseChanged();
         try
         {
+            await unbound;
             await AIKeys.DeleteAsync(provider);
         }
         finally
@@ -275,14 +347,39 @@ internal sealed class AISetup
     }
 
     /// <summary>The client of <paramref name="provider"/> with its key (read off the UI thread here, never kept), its
-    /// fixed base URL or the custom one, over the AI transport. Throws <see cref="AIClientError"/> or
-    /// <see cref="Win32Exception"/>.</summary>
+    /// fixed base URL or the custom one, over the AI transport. Windows: the custom server's key is read and sent only
+    /// while the base URL has the origin it was saved for; otherwise the client has no key. Throws
+    /// <see cref="AIClientError"/> or <see cref="Win32Exception"/>.</summary>
     internal async Task<AIChatClient> MakeClientAsync(AIProvider provider)
     {
         string baseUrl = CustomBaseUrl;
+        string keyOrigin = CustomKeyOrigin;
         HttpClient? client = ClientSession;
-        string? key = await AIKeys.KeyAsync(provider);
+        string? key = provider == AIProvider.Custom && !CustomKeyMatches(baseUrl, keyOrigin)
+            ? null
+            : await AIKeys.KeyAsync(provider);
+        // Windows: a custom key unbound or bound elsewhere while it was read is dropped.
+        if (provider == AIProvider.Custom && !string.Equals(CustomKeyOrigin, keyOrigin, StringComparison.Ordinal))
+            key = null;
         return new AIChatClient(provider, key, baseUrl, client);
+    }
+
+    /// <summary>Windows: <paramref name="baseUrl"/> has the origin <paramref name="keyOrigin"/> a custom key was saved
+    /// for; never when either is empty or invalid.</summary>
+    private static bool CustomKeyMatches(string baseUrl, string keyOrigin) =>
+        keyOrigin.Length > 0 && string.Equals(AIEndpoint.Origin(baseUrl), keyOrigin, StringComparison.Ordinal);
+
+    /// <summary>Windows: the custom key counts as stored only while it is bound to the base URL's origin.</summary>
+    private void UpdateCustomKeyStored()
+    {
+        if (_keyStored.ContainsKey(AIProvider.Custom) || _customKeyPresent)
+            _keyStored[AIProvider.Custom] = _customKeyPresent && !CustomKeyElsewhere;
+    }
+
+    private Task SetCustomKeyOriginAsync(string origin)
+    {
+        CustomKeyOrigin = origin;
+        return _manager.SetPreference(PrefKey.AiCustomKeyOrigin, origin);
     }
 
     /// <summary>A failure as Settings and its toasts show it: an AI client error's description (never the key), a
