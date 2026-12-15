@@ -139,6 +139,74 @@ public sealed class AIChatClientTests
         Assert.DoesNotContain(Key, error.ToString(), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task ALoopbackRequestNeverGoesThroughTheSystemProxyAndAnotherHostDoes()
+    {
+        // Windows row: plain http (the key in clear text) is allowed only to a loopback host, so a configured proxy
+        // must never carry it. The server stands in for the provider on loopback and for the proxy of the other host.
+        await using var server = new LoopbackServer((_, stream, token) =>
+            LoopbackServer.WriteAsync(stream, 200, "text/plain", "", token));
+        var systemProxy = new RecordingProxy(new Uri($"http://127.0.0.1:{server.Port}"));
+        using var client = new HttpClient(AIHttp.Handler(systemProxy)) { Timeout = Bound };
+
+        using (await client.GetAsync($"http://127.0.0.1:{server.Port}/v1/models", Ct))
+        {
+        }
+
+        // Direct: origin-form target, and the system proxy was never asked.
+        Assert.Equal("GET /v1/models", Assert.Single(server.Requests).Line);
+        Assert.Empty(systemProxy.Asked);
+
+        // Positive control: another host is the system proxy's call, so it reaches the server in absolute form.
+        using (await client.GetAsync("http://ai.example.test/v1/models", Ct))
+        {
+        }
+
+        Assert.Equal("GET http://ai.example.test/v1/models", server.Requests[1].Line);
+        Assert.Contains(new Uri("http://ai.example.test/v1/models"), systemProxy.Asked);
+        var proxy = new LoopbackBypassProxy(systemProxy);
+        Assert.True(proxy.IsBypassed(new Uri("http://[::1]:8080/v1")));
+        Assert.True(proxy.IsBypassed(new Uri("http://localhost:8080/v1")));
+        Assert.False(proxy.IsBypassed(new Uri("http://127.0.0.1.example.test/v1")));
+    }
+
+    /// <summary>A system proxy that sends every host it is asked about to <paramref name="target"/>, and records
+    /// them.</summary>
+    private sealed class RecordingProxy(Uri target) : IWebProxy
+    {
+        private readonly Lock _lock = new();
+        private readonly List<Uri> _asked = [];
+
+        public ICredentials? Credentials { get; set; }
+
+        public IReadOnlyList<Uri> Asked
+        {
+            get
+            {
+                lock (_lock)
+                    return [.. _asked];
+            }
+        }
+
+        public Uri? GetProxy(Uri destination)
+        {
+            Record(destination);
+            return target;
+        }
+
+        public bool IsBypassed(Uri host)
+        {
+            Record(host);
+            return false;
+        }
+
+        private void Record(Uri uri)
+        {
+            lock (_lock)
+                _asked.Add(uri);
+        }
+    }
+
     /// <summary>One request as the loopback server read it.</summary>
     private sealed class Received(string line, IReadOnlyDictionary<string, string> headers, string body)
     {

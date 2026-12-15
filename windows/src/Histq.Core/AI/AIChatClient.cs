@@ -303,18 +303,25 @@ public static class AIHttp
     /// <summary>
     /// The default client of every <see cref="AIChatClient"/> made without one (read when the client is made). Its
     /// handler follows no redirect (<see cref="SendAsync"/> does, on the same origin only) and keeps no cookie; it
-    /// accepts gzip, deflate and brotli bodies as URLSession does. Test seam: QA builds replace it once at launch, before
+    /// accepts gzip, deflate and brotli bodies as URLSession does, and sends a loopback request past the system proxy
+    /// (<see cref="LoopbackBypassProxy"/>). Test seam: QA builds replace it once at launch, before
     /// any request (the AI stub's in-process handler); shipped builds never set it. A replacement's handler must not
     /// follow redirects either.
     /// </summary>
-    public static HttpClient Client { get; set; } = new(new SocketsHttpHandler
+    public static HttpClient Client { get; set; } = new(Handler(HttpClient.DefaultProxy))
+    {
+        Timeout = IdleTimeout,
+    };
+
+    /// <summary>The handler of <see cref="Client"/>: no redirect, no cookie, every body encoding, and
+    /// <paramref name="systemProxy"/> for every host but a loopback one (see <see cref="LoopbackBypassProxy"/>).</summary>
+    internal static SocketsHttpHandler Handler(IWebProxy systemProxy) => new()
     {
         AllowAutoRedirect = false,
         UseCookies = false,
         AutomaticDecompression = DecompressionMethods.All,
-    })
-    {
-        Timeout = IdleTimeout,
+        UseProxy = true,
+        Proxy = new LoopbackBypassProxy(systemProxy),
     };
 
     /// <summary>
@@ -407,6 +414,25 @@ public static class AIHttp
         (status == 303 && method != HttpMethod.Head) || (status is 301 or 302 && method == HttpMethod.Post)
             ? HttpMethod.Get
             : method;
+}
+
+/// <summary>
+/// Windows: the system proxy for every host but a loopback one. A custom endpoint may use plain http only on a loopback
+/// host (<see cref="AIEndpoint.Normalize"/>), so its key would cross the network in clear text if a configured proxy
+/// carried that request; a loopback request therefore always goes direct. Every other host is the inner proxy's call
+/// (<see cref="HttpClient.DefaultProxy"/> in shipped builds).
+/// </summary>
+internal sealed class LoopbackBypassProxy(IWebProxy inner) : IWebProxy
+{
+    public ICredentials? Credentials
+    {
+        get => inner.Credentials;
+        set => inner.Credentials = value;
+    }
+
+    public Uri? GetProxy(Uri destination) => IsBypassed(destination) ? null : inner.GetProxy(destination);
+
+    public bool IsBypassed(Uri host) => AIEndpoint.IsLoopback(host.Host) || inner.IsBypassed(host);
 }
 
 /// <summary>

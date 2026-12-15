@@ -288,6 +288,30 @@ public sealed class AISSEParserTests
         Assert.Equal(AIStreamError.InvalidToolCall("The model called a tool that was not offered."), error);
     }
 
+    [Theory]
+    [MemberData(nameof(Wires))]
+    public void AnEventWhoseDataLinesPassTheCapWithoutABlankLineIsRefusedAsTheyArrive(AIWire wire)
+    {
+        // Windows row (the Mac has no event cap). A 1024-byte data line counts 1024 (1023 + its line break), an empty
+        // one counts 1: 1023 long lines and 1024 empty ones fill the cap exactly.
+        var longLine = Encoding.UTF8.GetBytes("data: " + new string('x', 1023) + "\n");
+        var emptyLine = "data:\n"u8.ToArray();
+        var full = new List<byte>();
+        for (var line = 0; line < AISSEParser.MaxEventBytes / 1024 - 1; line++)
+            full.AddRange(longLine);
+        for (var line = 0; line < 1024; line++)
+            full.AddRange(emptyLine);
+
+        var parser = new AISSEParser(wire);
+        // Positive control: an event at the cap is buffered, and its blank line resets the count.
+        Assert.Empty(parser.Consume([.. full]));
+        Assert.Empty(parser.Consume("\n"u8));
+        Assert.Empty(parser.Consume([.. full]));
+        // One more empty data line, still no blank line: refused before it is buffered.
+        var error = Assert.Throws<AIStreamError>(() => parser.Consume(emptyLine));
+        Assert.Equal(AIStreamError.LineTooLong(), error);
+    }
+
     public static TheoryData<AIWire, string> NonObjectInputs => new()
     {
         { AIWire.ChatCompletions, "[1]" },

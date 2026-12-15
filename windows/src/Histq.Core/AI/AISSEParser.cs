@@ -43,7 +43,8 @@ public enum AIStreamErrorKind
     /// <summary>An error event the provider sent in the stream; the text is the provider's message.</summary>
     Provider,
 
-    /// <summary>One line went past <see cref="AISSEParser.MaxLineBytes"/> without a line break.</summary>
+    /// <summary>One line went past <see cref="AISSEParser.MaxLineBytes"/> without a line break, or (Windows) one event's
+    /// data past <see cref="AISSEParser.MaxEventBytes"/> without a blank line.</summary>
     LineTooLong,
 
     /// <summary>A tool call that is refused (not offered, malformed, over a cap or cut off); the text never holds model
@@ -101,6 +102,11 @@ public sealed class AISSEParser
     /// server can make the client hold by never sending a line break.</summary>
     public const int MaxLineBytes = 1 << 20;
 
+    /// <summary>The most data one event buffers before its blank line: its data lines' UTF-8 bytes plus one per line,
+    /// so empty lines count too. Windows: the Mac has no such cap (only the line one), so a server that never sends a
+    /// blank line could make it hold every data line; here that event is refused as an oversized line.</summary>
+    public const int MaxEventBytes = 1 << 20;
+
     /// <summary>Max bytes of one tool call's streamed arguments.</summary>
     public const int MaxToolInputBytes = 64 * 1024;
 
@@ -123,6 +129,9 @@ public sealed class AISSEParser
     private readonly Dictionary<long, PendingToolCall> _pendingTools = [];
 
     private readonly List<string> _dataLines = [];
+
+    /// <summary>The bytes of <see cref="_dataLines"/> as <see cref="MaxEventBytes"/> counts them.</summary>
+    private int _dataBytes;
 
     /// <summary>The last byte was a CR, so an LF right after it (maybe in the next chunk) ends no second line.</summary>
     private bool _afterCR;
@@ -217,8 +226,17 @@ public sealed class AISSEParser
         if (name == "event")
             _eventName = value;
         else if (name == "data")
-            _dataLines.Add(value);
+            AppendData(value);
         return [];
+    }
+
+    private void AppendData(string value)
+    {
+        var bytes = Encoding.UTF8.GetByteCount(value) + 1;
+        if (_dataBytes + bytes > MaxEventBytes)
+            throw AIStreamError.LineTooLong();
+        _dataLines.Add(value);
+        _dataBytes += bytes;
     }
 
     private List<AIStreamDelta> Dispatch()
@@ -254,6 +272,7 @@ public sealed class AISSEParser
         {
             _eventName = null;
             _dataLines.Clear();
+            _dataBytes = 0;
         }
     }
 
