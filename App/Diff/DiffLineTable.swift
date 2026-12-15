@@ -740,9 +740,7 @@ struct DiffLayout {
         for row in rows where row.isLine {
             largest = max(largest, row.oldLine ?? 0, row.newLine ?? 0)
             // As wide as it draws: a long line's visible part and its mark (`LongLine`).
-            let text = LongLine.measured(row.text)
-            let tabs = text.utf16.count { $0 == 0x09 }
-            longest = max(longest, text.utf16.count + tabs * (Self.tabWidth - 1))
+            longest = max(longest, Self.columns(LongLine.measured(row.text)))
         }
         let digits = max(3, String(largest).count)
         numberWidth = CGFloat(digits) * Self.charWidth + 14
@@ -756,6 +754,13 @@ struct DiffLayout {
         oneGutter = false
     }
 
+    /// The columns `text` takes on one line, a whole stop per tab. `nonisolated` as `asciiLines`.
+    private nonisolated static func columns(_ text: String) -> Int {
+        var columns = text.utf16.count
+        for unit in text.utf8 where unit == 0x09 { columns += tabWidth - 1 }
+        return columns
+    }
+
     /// The width a row's text wraps at in a row `rowWidth` wide: whole columns of the monospaced font (a little over,
     /// so the last column always fits), at least one.
     @MainActor func wrapWidth(rowWidth: CGFloat, split: Bool) -> CGFloat {
@@ -764,25 +769,30 @@ struct DiffLayout {
         return CGFloat(columns) * Self.charWidth + 0.5
     }
 
-    /// How many lines `text` takes wrapped at `width` (`wrapWidth`). ASCII is counted by columns (tabs to the next
-    /// stop), which is how the monospaced font lays it out; other text is measured.
+    /// How many lines ASCII `text` takes wrapped at `columns` (tabs to the next stop), which is how the monospaced font
+    /// lays it out; nil for other text. One plain loop over every byte of a wrapped file: `nonisolated` keeps actor
+    /// checks out of it, but it still runs on the caller's thread.
+    private nonisolated static func asciiLines(_ text: String, columns: Int) -> Int? {
+        var lines = 1
+        var column = 0
+        for unit in text.utf8 {
+            guard unit < 0x80 else { return nil }
+            var advance = unit == 0x09 ? tabWidth - column % tabWidth : 1
+            if column + advance > columns, column > 0 {
+                lines += 1
+                column = 0
+                advance = unit == 0x09 ? tabWidth : 1
+            }
+            column += advance
+        }
+        return lines
+    }
+
+    /// How many lines `text` takes wrapped at `width` (`wrapWidth`). ASCII is counted by columns (`asciiLines`); other
+    /// text is measured.
     @MainActor static func wrappedLines(_ text: String, width: CGFloat) -> Int {
         guard !text.isEmpty else { return 1 }
-        if text.utf8.allSatisfy({ $0 < 0x80 }) {
-            let columns = max(1, Int(width / charWidth))
-            var lines = 1
-            var column = 0
-            for unit in text.utf8 {
-                var advance = unit == 0x09 ? tabWidth - column % tabWidth : 1
-                if column + advance > columns, column > 0 {
-                    lines += 1
-                    column = 0
-                    advance = unit == 0x09 ? tabWidth : 1
-                }
-                column += advance
-            }
-            return lines
-        }
+        if let lines = asciiLines(text, columns: max(1, Int(width / charWidth))) { return lines }
         let height = NSAttributedString(string: text, attributes: DiffLineDrawing.wrappedText)
             .boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin])
             .height
@@ -1162,7 +1172,8 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
     private var view: DiffLineTable?
     private var rows: [DiffTableRow] = []
     private var layout = DiffLayout()
-    /// Wrapped rows' heights, for `heightsWidth` (the column's width they were measured at).
+    /// Wrapped rows' heights, for `heightsWidth` (`wrapRowWidth` when they were measured); empty until the card has its
+    /// width, with each line one line high.
     private var heights: [CGFloat] = []
     private var heightsWidth: CGFloat = -1
     /// The last jump this table saw (followed or not), so a redraw does not repeat it.
@@ -1265,11 +1276,11 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
             let wasTyping = composerHasFocus()
             let typingInThread = focusedThreadBox()
             placeRows(view)
-            (table.enclosingScrollView as? DiffScrollView)?.ruler.marks =
-                view.mode == .full ? DiffChangeRuler.marks(rows) : []
             layout = DiffLayout(rows: view.section.rows(view.mode),
                                 oneGutter: [.untracked, .file].contains(view.section.side))
-            heightsWidth = -1
+            measureHeights()
+            (table.enclosingScrollView as? DiffScrollView)?.ruler.marks =
+                view.mode == .full ? DiffChangeRuler.marks(rows) : []
             textSelection = nil
             // A reload after a stage keeps the scroll offset; the selection goes (its lines may be gone).
             // `reloadData` keeps the selected row indexes, which would now point at other lines, so clear them.
@@ -1860,7 +1871,7 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         guard let view, let table else { return }
         shownComposer = composer
         placeRows(view)
-        heightsWidth = -1
+        measureHeights()
         textSelection = nil
         table.reloadData()
         table.deselectAll(nil)
@@ -1925,19 +1936,28 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         if case .composer = rows[row] { return DiffComposerCellView.height }
         guard rows[row].isLine else { return DiffLayout.hunkHeight }
         guard view?.wraps == true else { return DiffLayout.lineHeight }
-        measureHeights()
         return heights.indices.contains(row) ? heights[row] : DiffLayout.lineHeight
     }
 
-    /// The column's width, which wrapped rows are measured at.
+    /// The column's width.
     private var rowWidth: CGFloat {
         table?.tableColumns.first?.width ?? 0
     }
 
-    /// Measures every wrapped row at the column's width, unless that was done already.
+    /// The width wrapped rows are measured at: the one the column has, or takes at the next `DiffTableView.tile` (the
+    /// card's); 0 until the card is laid out.
+    private var wrapRowWidth: CGFloat {
+        let card = threadWidth
+        return abs(rowWidth - card) <= 0.5 ? rowWidth : card
+    }
+
+    /// Measures every wrapped row at `wrapRowWidth`; none before the card is laid out. The table keeps the heights it
+    /// was given, so this runs only where it is told to ask again (a reload, `remeasure`), never in `heightOfRow`.
     private func measureHeights() {
-        let width = rowWidth
-        guard width != heightsWidth || heights.count != rows.count else { return }
+        heights = []
+        heightsWidth = -1
+        let width = wrapRowWidth
+        guard view?.wraps == true, width > 0 else { return }
         heightsWidth = width
         let split = view?.mode == .split
         let wrapWidth = layout.wrapWidth(rowWidth: width, split: split)
@@ -1956,8 +1976,23 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         }
     }
 
-    /// The column got wider or narrower: wrapped rows are measured again (after this layout pass), and thread rows
-    /// when the card's visible width changed.
+    /// Wrapped rows measured at another width than the card's, or not yet.
+    private var needsMeasure: Bool {
+        view?.wraps == true && wrapRowWidth > 0 && abs(wrapRowWidth - heightsWidth) > 0.5
+    }
+
+    /// The wrapped rows measured again at the card's new width, and the table told at once (no animation).
+    private func remeasure() {
+        guard let table else { return }
+        measureHeights()
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<rows.count))
+        }
+    }
+
+    /// The column got wider or narrower: wrapped rows are measured again (after this layout pass; in it for the first
+    /// width, so they never draw one line high), and thread rows when the card's visible width changed.
     func widthChanged() {
         if quotedReply != nil, threadWidth > 0 {
             // After the thread rows' own re-measure below (queued first, so it runs first).
@@ -1986,11 +2021,11 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
                 #endif
             }
         }
-        guard view?.wraps == true, abs(rowWidth - heightsWidth) > 0.5 else { return }
+        guard needsMeasure else { return }
+        if heights.isEmpty { return remeasure() }
         DispatchQueue.main.async { [weak self] in
-            guard let self, let table, view?.wraps == true, abs(rowWidth - heightsWidth) > 0.5 else { return }
-            measureHeights()
-            table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<rows.count))
+            guard let self, needsMeasure else { return }
+            remeasure()
         }
     }
 
