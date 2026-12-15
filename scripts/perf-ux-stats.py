@@ -29,7 +29,35 @@ first / done / n, `menu-built`, `shift-range` (its first number), `restore-scrol
 serial depth: the longest chain of `http` intervals one after the other (each starting at or after the previous one's
 end) among those that started after the click and ended before `first`. The thread actions (`pr-reply`, `pr-resolve`,
 `pr-react`) add the `http` lines that started at or after the action's answer, up to its `settled` line.
+
+Main-thread stalls: the watchdog's `main-stall <ms>` line is written when the stall ends (and under-reads it by 0-16 ms),
+so a stall began at `t - ms`; each is listed as `start=<t - ms> ms=<ms> after=<the last other line at or before its
+start>`. Neither `main-stall` nor the UI walk's `ui-step` lines count as activity (`settled`). Per run: `stall-max`
+(0 without a stall), `n>=100`, `n>=250`, `gate-cand` (stalls >= 234 ms: a 250 ms stall may read as low as 234),
+`launch-stall-max`, the largest stall that began in the launch window, `later-stall-max`, the largest that began at or
+after its end, and `driven-stall-max`, the largest that began inside the span the harness drove: the first `ui-step` to
+`walk done` (a `-HistqUIWalk` run), else the first `walk start` to `walk done` (`-HistqMenuWalk` and the other walks),
+else the first `select palette` or `select file search` to the run's end (palette-refs, file-search-50k), else the first
+`refresh` line with a `refs` scope (refresh.log: the app's own mark, on the main thread, of the refresh it starts) at or
+after the first `refs-edit` anchor in the meta to the run's end (refs-refresh: the anchor is the last log line before
+the move, so it can precede a post-load stall still running; that stall is not the refresh's); `-` without any of those
+(refs-refresh without such a refresh line too). The go/skip verdict and the
+keep/revert rule read `driven-stall-max` when it is there, else `later-stall-max` (which also holds a post-load stall
+that no driven step caused).
+The launch window ends at the earliest of the first `walk start`, the first `op-click`, the harness's first outside edit
+(`edit` / `refs-edit` in the meta), the first `content log-complete` (the launch's own log read) and the first driven
+palette or file-search line (`select palette`, `palette frame open`, `select file search`, `placeholder file search`:
+palette-refs and file-search-50k have no `walk start`); with none of those, at the run's end. Other `select` lines do not
+end it: a `-HistqSelect` launch seam logs one within the first second, which would make the same first-load stall launch
+in one scenario and not in another. Only 100-250 ms stalls depend on the window: one >= 250 ms fails wherever it falls.
+A click window's `stall-max` is the largest stall that began inside it. Gate: a run FAILs when any stall is >= 250 ms
+(launch included) or any stall outside the launch window is >= 100 ms; the scenario's `stall-gate` is PASS when its best
+run passes (minimum over runs, as the plan's keep/revert rule judges), and its line counts the runs that failed, so an
+outlier stays visible. A run the harness judged invalid (its meta's `exercised` verdict starts with `NOT EXERCISED`, or
+its `end` result is not `ok*`) is listed as `run <name>: NOT EXERCISED` and counted as failed, but left out of the gate,
+the stall columns over runs and the windows' `stall-max`; a meta without an `exercised` line (older results) is never invalid.
 """
+import bisect
 import os
 import re
 import statistics
@@ -57,6 +85,12 @@ PRS = {"pr-open", "pr-open-slow", "pr-action", "pr-mergeable", "pr-open-pages", 
 CLICK_KINDS = ("commit ", "wip", "file ", "tab ", "pr ")
 FEEDBACK = ("placeholder", "content-info", "content", "tab-shown", "op-feedback")
 REREAD_VERBS = {"status", "for-each-ref", "log", "rev-list"}
+# Main-thread stall gate (see the docstring).
+STALL_FAIL_MS = 250
+STALL_LATER_MS = 100
+STALL_CANDIDATE_MS = 234
+# Lines that are not the app's activity: never the end of a window's `settled`.
+NOT_ACTIVITY = ("walk", "tab-frame", "mem", "select", "refresh", "main-stall", "ui-step")
 
 
 def main_verbs(scenario):
@@ -141,6 +175,7 @@ class Run:
                 continue
             self.gits.append(git)
         self.end = self.events[-1][0] if self.events else 0.0
+        self.stalls = None
         self.file_lines = {}
         for _, event, detail in self.events:
             match = event == "file-load" and re.search(r" lines=(\d+)", detail)
@@ -317,9 +352,10 @@ def read_window(run, t, detail, stop, same):
     for tt, event, _ in run.events:
         if tt >= stop:
             break
-        if tt > t and event not in ("walk", "tab-frame", "mem", "select", "refresh"):
+        if tt > t and event not in NOT_ACTIVITY:
             last = tt
     w["settled"] = last - t if last is not None else None
+    w["stall-max"] = window_stall_max(run, t, stop)
     w.update(git_summary(run.gits_in(t, stop)))
     return w
 
@@ -364,8 +400,125 @@ def op_window(run, scenario, t, detail, stop):
     else:
         w["main"] = "none"
         w["O1"] = w["unaccounted"] = None
+    w["stall-max"] = window_stall_max(run, t, stop)
     w.update(git_summary(run.gits_in(t, stop)))
     return w
+
+
+# ---- Main-thread stalls ----
+
+
+class Stall:
+    __slots__ = ("start", "ms", "after")
+
+    def __init__(self, start, ms, after):
+        self.start, self.ms, self.after = start, ms, after
+
+
+def stalls(run):
+    """Each `main-stall <ms>` line as a Stall: began at `t - ms`, after the last other line at or before that."""
+    if run.stalls is None:
+        others = [line for line in run.events if line[1] != "main-stall"]
+        times = [line[0] for line in others]
+        run.stalls = []
+        for t, event, detail in run.events:
+            ms = number(detail.split(" ")) if event == "main-stall" else None
+            if ms is None:
+                continue
+            i = bisect.bisect_right(times, t - ms)
+            after = f"{others[i - 1][1]} {others[i - 1][2]}".strip()[:60] if i else "-"
+            run.stalls.append(Stall(t - ms, ms, after))
+    return run.stalls
+
+
+# The first line of a driven palette or file search (palette-refs, file-search-50k: no `walk start`).
+DRIVEN_MARKS = (("select", "palette"), ("palette", "frame open"), ("select", "file search"),
+                ("placeholder", "file search"))
+
+
+def launch_end(run):
+    """The end of the launch window (see the docstring)."""
+    marks = [run.first(0, float("inf"), lambda e, d: e == "walk" and d.startswith("start")),
+             run.first(0, float("inf"), lambda e, d: e == "op-click"),
+             run.first(0, float("inf"), lambda e, d: e == "content" and d.startswith("log-complete")),
+             run.first(0, float("inf"), lambda e, d: any(e == me and d.startswith(md) for me, md in DRIVEN_MARKS))]
+    for raw in read_lines_raw(sibling(run.path, "meta")).splitlines():
+        key, _, rest = raw.partition(" ")
+        if key in ("edit", "refs-edit"):
+            marks.append(number(rest.split(" ")))
+    marks = [m for m in marks if m is not None]
+    return min(marks) if marks else run.end + 1
+
+
+def window_stall_max(run, t, stop):
+    return max((s.ms for s in stalls(run) if t <= s.start < stop), default=0.0)
+
+
+def driven_span(run):
+    """The span the harness drove (see the docstring): (start, end), None without a driver."""
+    inf = float("inf")
+    start = run.first(0, inf, lambda e, d: e == "ui-step")
+    if start is None:
+        start = run.first(0, inf, lambda e, d: e == "walk" and d.startswith("start"))
+    if start is not None:
+        done = run.first(start, inf, lambda e, d: e == "walk" and d == "done")
+        return start, done if done is not None else run.end + 1
+    start = run.first(0, inf, lambda e, d: e == "select" and d in ("palette", "file search"))
+    if start is None:
+        for raw in read_lines_raw(sibling(run.path, "meta")).splitlines():
+            key, _, rest = raw.partition(" ")
+            if key == "refs-edit":
+                # The anchor lags the move and precedes any post-load stall still running: start at the app's own
+                # mark of the refresh the moves caused instead (None: the moves were never read).
+                anchor = number(rest.split(" "))
+                if anchor is not None:
+                    start = run.first(anchor, inf, lambda e, d: e == "refresh" and "refs" in d)
+                break
+    return None if start is None else (start, run.end + 1)
+
+
+def stall_summary(run):
+    """The run's stall columns, its launch window's end and its gate (True = pass)."""
+    ss = stalls(run)
+    end = launch_end(run)
+    later = [s.ms for s in ss if s.start >= end]
+    span = driven_span(run)
+    return {
+        "stall-max": max((s.ms for s in ss), default=0.0),
+        "n>=100": sum(1 for s in ss if s.ms >= 100),
+        "n>=250": sum(1 for s in ss if s.ms >= STALL_FAIL_MS),
+        "gate-cand": sum(1 for s in ss if s.ms >= STALL_CANDIDATE_MS),
+        "launch-stall-max": max((s.ms for s in ss if s.start < end), default=0.0),
+        "later-stall-max": max(later, default=0.0),
+        "driven-stall-max": max((s.ms for s in ss if span[0] <= s.start < span[1]), default=0.0) if span else None,
+        "launch-end": end,
+        "pass": all(ms < STALL_FAIL_MS for ms in (s.ms for s in ss)) and all(ms < STALL_LATER_MS for ms in later),
+    }
+
+
+STALL_COLUMNS = ("stall-max", "n>=100", "n>=250", "gate-cand", "launch-stall-max", "later-stall-max", "driven-stall-max")
+
+
+def stall_text(summary, gate=True):
+    return (" ".join(f"{key}={fmt(summary[key]) if 'max' in key else summary[key]}" for key in STALL_COLUMNS)
+            + f" launch-end={fmt(summary['launch-end'])}"
+            + (f" gate={'PASS' if summary['pass'] else 'FAIL'}" if gate else ""))
+
+
+def not_exercised(run):
+    """Why the harness judged the run invalid (its meta's `exercised` verdict starts with NOT EXERCISED, or its `end`
+    result is not `ok*`), else None. A meta without an `exercised` line (older results) is never invalid."""
+    verdict = run.meta.get("exercised")
+    if verdict is None:
+        return None
+    if verdict.startswith("NOT EXERCISED"):
+        return verdict
+    result = run.meta.get("end", "").partition(" ")[2]
+    return None if result.startswith("ok") else f"NOT EXERCISED (end {result or 'missing'})"
+
+
+def stall_lines(run):
+    return [f"stall start={fmt(s.start)} ms={fmt(s.ms)} after={s.after}" for s in stalls(run)]
 
 
 # ---- Run-level extras ----
@@ -528,7 +681,9 @@ def gates(run, scenario):
             add("tool-load lines", [len(loads)])
             add("log signal", [sum(1 for g in run.gits if g.verb == "log" and g.signal)])
     elif scenario.startswith("menu-"):
-        add("menu-built", [number(w) for w in lines_of(run, "menu-built", scenario[5:])])
+        # menu-badge-refs: the badge menus on the many-refs fixture.
+        kind = "badge" if scenario.startswith("menu-badge") else scenario[5:]
+        add("menu-built", [number(w) for w in lines_of(run, "menu-built", kind)])
     elif scenario == "shift-click":
         add("shift-range", [number(w) for w in lines_of(run, "shift-range")])
     elif scenario == "hide-ref":
@@ -740,11 +895,15 @@ def row(scenario, timing):
                      if a else "after-action: no answer line")
     if not ws and not gated:
         parts.append("no click window")
+    parts.append(stall_text(stall_summary(run)))
+    parts.extend(stall_lines(run))
     return " | ".join(parts)
 
 
-METRICS_READ = ("F", "content", "spinner", "settled", "frame-max", "over16", "reread", "git", "git-ms", "serial", "signal")
-METRICS_OP = ("F", "pre", "end", "settled", "O1", "O2", "O3", "git", "git-ms", "serial", "signal", "lane-git", "unaccounted")
+METRICS_READ = ("F", "content", "spinner", "settled", "frame-max", "over16", "reread", "git", "git-ms", "serial", "signal",
+                "stall-max")
+METRICS_OP = ("F", "pre", "end", "settled", "O1", "O2", "O3", "git", "git-ms", "serial", "signal", "lane-git", "unaccounted",
+              "stall-max")
 
 
 def table(scenario, timings):
@@ -756,9 +915,14 @@ def table(scenario, timings):
     repo_verbs = defaultdict(lambda: defaultdict(Counter))
     extras = defaultdict(list)
     gate_values = defaultdict(list)
+    stall_runs = []
     for timing in timings:
         run = Run(timing)
+        invalid = not_exercised(run)
+        stall_runs.append((os.path.basename(timing), stall_summary(run), stall_lines(run), invalid))
         for w in windows(run, scenario):
+            if invalid:
+                w = dict(w, **{"stall-max": None})
             group = f"op {w['op']}" if w["kind"] == "op" else w.get("group", "?")
             groups[group].append(w)
             verbs[group].update(w["verb-ms"])
@@ -815,6 +979,22 @@ def table(scenario, timings):
         print(f"  {key:22s} {stat(values)}")
     for key, values in extras.items():
         print(f"  {key}: {' | '.join(values)}")
+    valid = [summary for _, summary, _, invalid in stall_runs if invalid is None]
+    for key in STALL_COLUMNS:
+        print(f"  {key:22s} {stat([summary[key] for summary in valid])}")
+    for name, summary, lines, invalid in stall_runs:
+        if invalid:
+            print(f"  run {name}: {invalid}, left out of the stall gate and columns | {stall_text(summary, gate=False)}")
+        else:
+            print(f"  run {name}: {stall_text(summary)}")
+        for line in lines:
+            print(f"    {line}")
+    invalid = len(stall_runs) - len(valid)
+    failed = sum(1 for summary in valid if not summary["pass"]) + invalid
+    best = "PASS" if any(summary["pass"] for summary in valid) else "FAIL"
+    print(f"  stall-gate {best} (best run {'passes' if best == 'PASS' else 'fails'}; {failed}/{len(stall_runs)} run(s)"
+          f" failed{f' ({invalid} NOT EXERCISED)' if invalid else ''}: any stall >= {STALL_FAIL_MS} ms, or >="
+          f" {STALL_LATER_MS} ms after the launch window)")
 
 
 def read_lines_raw(path):

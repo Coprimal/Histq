@@ -23,7 +23,10 @@
 # build): panel 2 history-big history-nocg history-follow history-close blame-deep files-50k; graph (1M commits)
 # menu-row menu-badge shift-click hide-ref find-open scroll-big; large files diff-2mb diff-2mb-full editor-2mb
 # conflict-big long-line long-line-blame; pull requests on other hosts pr-open-pages pr-open-pages-gitlab pr-open-gitlab
-# pr-open-bitbucket pr-open-bbdc pr-open-azure pr-reply pr-resolve pr-react. Fixtures: build/qa/perf/ux/fx
+# pr-open-bitbucket pr-open-bbdc pr-open-azure pr-reply pr-resolve pr-react. Main-thread stalls (not in all; read the
+# watchdog's `main-stall` lines): many refs sidebar-refs sidebar-tags palette-refs menu-badge-refs refs-refresh;
+# typing and views wip-type filter-50k file-search-50k diff-wrap diff-resize conflict-type blame-click; 1M commits
+# line-arm-1m idle (60 s from `content log-complete`, nothing driven: the noise floor). Fixtures: build/qa/perf/ux/fx
 # (make-fixtures.sh, --perf-extra for the large ones), build/qa/perf/ux/base (big-cg, self) and, read only, the 1M
 # fixtures build/qa/perf/big-cg (with a commit-graph) and build/qa/perf/big (without).
 #
@@ -261,6 +264,12 @@ EXTRA_SCENARIOS+=" menu-row menu-badge shift-click hide-ref find-open scroll-big
 EXTRA_SCENARIOS+=" diff-2mb diff-2mb-full editor-2mb conflict-big long-line long-line-blame"
 EXTRA_SCENARIOS+=" pr-open-pages pr-open-pages-gitlab pr-open-gitlab pr-open-bitbucket pr-open-bbdc pr-open-azure"
 EXTRA_SCENARIOS+=" pr-reply pr-resolve pr-react"
+# The main-thread stall scenarios, not in `all`: the many-refs fixture's sidebar, palette, badge menus and outside ref
+# moves; keys typed into the commit summary, a 50,000-file filter and the conflict output; the file search on 50,000
+# files; Wrap Long Lines and window resizes over a 2 MB diff; blame gutter clicks; the graph's line focus on 1M commits;
+# an idle 1M launch. Each checks its own fixtures (stall_fixtures).
+STALL_SCENARIOS="sidebar-refs sidebar-tags palette-refs menu-badge-refs refs-refresh wip-type filter-50k"
+STALL_SCENARIOS+=" file-search-50k diff-wrap diff-resize conflict-type blame-click line-arm-1m idle"
 # The 1M-commit fixtures (src/f1.txt, ref topic merged into main), copied, never written.
 BIG1M="$ROOT/build/qa/perf/big-cg"
 BIG1M_NOCG="$ROOT/build/qa/perf/big"
@@ -268,10 +277,12 @@ BIG1M_NOCG="$ROOT/build/qa/perf/big"
 PR_DELAY=300
 
 # One run's scenario, set by prepare_scenario: the run copy, the repos to open (in tab order), the scenario's app args,
-# its end line (walk | run | rebase | settled | edited | pr-action | mergeable | resolve | pr-settled | editor | line),
+# its end line (walk | run | rebase | settled | edited | pr-action | mergeable | resolve | pr-settled | editor | line |
+# refs: the outside ref moves done and a `refs` refresh written after the last | idle: 60 s after `content log-complete`),
 # the pull request action it waits for (pr-settled), the timing.log line it waits for (line: an extended regex), the
 # launch's time limit in seconds, when the harness edits a tracked file from outside (tail: on `walk tail`; settled:
-# 1 s after `op-settled`) and which file of which repo, the run's state dir.
+# 1 s after `op-settled`; refs: `git branch -f`, see refs_tick) and which file (refs: which branch) of which repo, the
+# run's state dir.
 S_DIR=""
 S_REPOS=()
 S_ARGS=()
@@ -336,6 +347,15 @@ prepare_scenario() {
   S_EDIT_FILE=""
   S_EDITED=0
   case "$s" in
+    # The stall scenarios first: menu-* and file-* below would catch menu-badge-refs and file-search-50k.
+    sidebar-*|palette-refs|menu-badge-refs|refs-refresh)
+      copy_from "$FX/many-refs" many-refs; S_REPOS=("$S_DIR/many-refs"); S_WAIT=300 ;;
+    wip-type) copy_graph ;;
+    filter-50k|file-search-50k) copy_from "$FX/many-files" many-files; S_REPOS=("$S_DIR/many-files"); S_WAIT=300 ;;
+    diff-wrap|diff-resize) copy_from "$FX/big-file" big-file; S_REPOS=("$S_DIR/big-file"); S_WAIT=300 ;;
+    conflict-type) copy_from "$FX/big-conflict" big-conflict; S_REPOS=("$S_DIR/big-conflict"); S_WAIT=300 ;;
+    blame-click) copy_from "$FX/deep-file" deep-file; S_REPOS=("$S_DIR/deep-file"); S_WAIT=300 ;;
+    line-arm-1m|idle) copy_big1m; S_REPOS=("$S_DIR/big1m"); S_WAIT=300 ;;
     history-big|history-follow|menu-*|shift-click|hide-ref|find-open|scroll-big)
       copy_big1m; S_REPOS=("$S_DIR/big1m"); S_WAIT=300 ;;
     history-nocg|history-close) copy_big1m_nocg; S_REPOS=("$S_DIR/big1m-nocg"); S_WAIT=300 ;;
@@ -491,6 +511,56 @@ prepare_scenario() {
     pr-reply|pr-resolve|pr-react)
       S_END=pr-settled; S_ACTION="${s#pr-}"
       S_ARGS=(-HistqGitHubStub YES -HistqGitHubStubDelay "$PR_DELAY" -HistqSelect pr:1 -HistqPRAction "$S_ACTION") ;;
+    # Main-thread stalls (the watchdog's `main-stall` lines). many-refs: auto-fetch off in the argument domain (as
+    # checkout-fail's autoStash; the shared QA suite is not changed), so neither its timer nor the remote tag listing
+    # on open runs against the deliberately missing origin. The ref walk picks local, remote and tag rows in turn and
+    # switches the sidebar tab to each row's own, so sidebar-tags differs from sidebar-refs only in the tab it starts on.
+    sidebar-refs) S_END=walk; S_ARGS=(-autoFetchMinutes 0 -HistqSelect sidebar:branches -HistqUIWalk ref,30,300) ;;
+    sidebar-tags) S_END=walk; S_ARGS=(-autoFetchMinutes 0 -HistqSelect sidebar:tags -HistqUIWalk ref,30,300) ;;
+    # The palette opened, `main` typed key by key, closed and opened 3 more times (`palette frame open 4` is the last).
+    palette-refs)
+      S_END=line; S_LINE=" palette frame open 4 "
+      S_ARGS=(-autoFetchMinutes 0 -HistqOpenPalette "" -HistqPaletteType main) ;;
+    # 10 badge menus, the first badge at or after every 5,000th row.
+    menu-badge-refs) S_END=walk; S_ARGS=(-autoFetchMinutes 0 -HistqMenuWalk badge,10,5000) ;;
+    # Nothing driven: 3 outside `git branch -f` moves once the log is in (refs_tick).
+    refs-refresh)
+      S_END=refs; S_EDIT=refs; S_EDIT_REPO="$S_DIR/many-refs"; S_EDIT_FILE=feature/b0300
+      S_ARGS=(-autoFetchMinutes 0) ;;
+    # stash-many's 300 changed files, staged (the commit box shows only with a staged file); auto-fetch off as on
+    # many-refs (graph's origin exists: its remote tag listing on open would run during the typing).
+    wip-type)
+      clean_tree "$g"; mkdir "$g/many"
+      for i in $(seq -w 1 300); do printf 'line\n' > "$g/many/f$i.txt"; done
+      cgit "$g" add many; cgit "$g" commit -q -m "Add 300 files"
+      for i in $(seq -w 1 300); do append_line "$g" "many/f$i.txt"; done
+      cgit "$g" add many
+      S_END=walk; S_ARGS=(-autoFetchMinutes 0 -HistqSelect wip -HistqUIWalk type-commit,20,150) ;;
+    # The commit that adds the 50,000 files, its Files search typed into (10 keys, narrowing the match each time).
+    filter-50k)
+      S_END=walk
+      S_ARGS=(-HistqSelect "commit:$(cgit "$S_DIR/many-files" rev-parse HEAD)" -HistqUIWalk type-filter,10,200,pkg07/mod3) ;;
+    # The palette's Blame… opens the file search, which reads and ranks the 50,000 tracked files (no pick). Launched on
+    # HEAD~1 (the README commit, 1 file), so the launch overview never lists HEAD's 50,000 files beside it.
+    file-search-50k)
+      S_END=line; S_LINE=" content file search "
+      S_ARGS=(-HistqSelect "commit:$(cgit "$S_DIR/many-files" rev-parse HEAD~1)"
+        -HistqOpenPalette Blame -HistqPaletteRun -HistqFileSearch file19) ;;
+    # The 2 MB file's diff on screen (Diff mode), then Wrap Long Lines flipped 6 times, or the window resized 10 times
+    # (an even count leaves it at its width).
+    diff-wrap|diff-resize)
+      S_END=walk
+      S_ARGS=(-HistqDiffMode diff -HistqSelect "commitfile:$(cgit "$S_DIR/big-file" rev-parse HEAD):Sources/Big.swift"
+        -HistqUIWalk "$([ "$s" = diff-wrap ] && echo wrap,6,500 || echo resize,10,200)") ;;
+    conflict-type) S_END=walk; S_ARGS=(-HistqSelect conflict:Sources/Conflict.swift -HistqUIWalk type-conflict,20,150) ;;
+    # The deep file's blame, opened as long-line-blame opens it (kept open), then 20 gutter clicks from row 0.
+    blame-click)
+      S_END=walk
+      S_ARGS=(-HistqOpenPalette Blame -HistqPaletteRun -HistqFileSearch src/Engine.swift -HistqFileSearchPick YES
+        -HistqUIWalk blame-gutter,20,150,0) ;;
+    # The line focus armed through row 900,000 of the 1M graph (its line runs up to row 0), 5 times.
+    line-arm-1m) S_END=walk; S_ARGS=(-HistqUIWalk line-arm,5,500,900000) ;;
+    idle) S_END=idle; S_ARGS=() ;;
     *) die "unknown scenario $s" ;;
   esac
 }
@@ -506,6 +576,7 @@ last_stamp() {
 # last `select file`). Writes `edit <ms> <repo folder> <path>` to <state>/meta for the stats' proof column.
 edit_tick() {
   local state="$1" tl="$1/timing.log" name anchor
+  if [ "$S_EDIT" = refs ]; then refs_tick "$state"; return 0; fi
   [ -n "$S_EDIT" ] && [ "$S_EDITED" = 0 ] || return 0
   case "$S_EDIT" in
     tail)
@@ -529,6 +600,47 @@ edit_tick() {
   append_line "$S_EDIT_REPO" "$S_EDIT_FILE"
   S_EDITED=1
   echo "edit $anchor $(basename "$S_EDIT_REPO") $S_EDIT_FILE" >> "$state/meta"
+}
+
+# refs_tick <state>: refs-refresh's outside ref moves, once the app caught up after loading the whole log
+# (refs_caught_up, or 15 s after `content log-complete` was first seen: an idle app may log nothing that late; checked
+# again on each tick, never blocking): `git branch -f <branch>` 3 times, 2 s apart, between main~10 and main~20 (the
+# branch starts elsewhere, so each move is real; never HEAD's branch). Each writes `refs-edit <ms> <repo folder> <branch>
+# <commit>` to <state>/meta (not `edit`, which the stats' proof reads), <ms> the last log line before it, then, once the
+# move is done, `refs-refreshes <n>`, n the `refs` refresh lines in refresh.log by then (refs_refreshed). The stats'
+# `driven-stall-max` starts at the first `refs` refresh line at or after the first anchor. Blocks the wait loop for the
+# moves' 4 s.
+REFS_EDITS=3
+refs_tick() {
+  local state="$1" i commit
+  [ "$S_EDITED" = 0 ] || return 0
+  grep -q " content log-complete " "$state/timing.log" || return 0
+  S_SEEN="${S_SEEN:-$SECONDS}"
+  refs_caught_up "$state" || [ $((SECONDS - S_SEEN)) -ge 15 ] || return 0
+  for i in $(seq "$REFS_EDITS"); do
+    commit="$(cgit "$S_EDIT_REPO" rev-parse "main~$((i % 2 == 1 ? 10 : 20))")"
+    echo "refs-edit $(last_stamp "$state") $(basename "$S_EDIT_REPO") $S_EDIT_FILE $commit" >> "$state/meta"
+    cgit "$S_EDIT_REPO" branch -f "$S_EDIT_FILE" "$commit"
+    echo "refs-refreshes $(refs_refresh_count "$state")" >> "$state/meta"
+    [ "$i" -eq "$REFS_EDITS" ] || sleep 2
+  done
+  S_EDITED="$REFS_EDITS"
+}
+
+# refs_caught_up <state>: a line in timing.log or refresh.log stamped at least 1 s after the first `content
+# log-complete` (a `main-stall` line counts: the main thread was free when it was written), so the moves never start
+# inside a post-load stall, whose line comes only when it ends. `git` and `http` lines do not count: they are written
+# when a process or request ends, off the main thread, so one can land inside a stall.
+refs_caught_up() {
+  { cat "$1/timing.log" "$1/refresh.log" 2>/dev/null || true; } \
+    | awk '$2 == "content" && $3 == "log-complete" && !c { c = $1 + 1000 }
+      c && $1 + 0 >= c && $2 != "git" && $2 != "http" { ok = 1 }
+      END { exit !ok }'
+}
+
+# refs_refresh_count <state>: the `refresh` lines of refresh.log whose scope reads the refs (0 without the file).
+refs_refresh_count() {
+  awk '$2 == "refresh" && $3 ~ /refs/ { n++ } END { print n + 0 }' "$1/refresh.log" 2>/dev/null || echo 0
 }
 
 # end_reached <state>: the scenario's end line is in.
@@ -558,15 +670,27 @@ end_reached() {
       S_SEEN="${S_SEEN:-$SECONDS}"
       [ $((SECONDS - S_SEEN)) -ge 15 ] ;;
     line) grep -qE -- "$S_LINE" "$tl" ;;
+    # The last outside ref move made and a `refs` refresh line written after it (refs_refreshed), so the wait never ends
+    # before the refresh's own stall began; the quiet wait follows. None: the run times out (NOT EXERCISED).
+    refs) [ "$S_EDITED" -ge "$REFS_EDITS" ] && refs_refreshed "$1" ;;
+    # Nothing driven: 60 s after the whole log is in (`content log-complete`, so a slow load never leaves a short
+    # noise floor; none: the run times out).
+    idle)
+      grep -q " content log-complete " "$tl" || return 1
+      S_SEEN="${S_SEEN:-$SECONDS}"
+      [ $((SECONDS - S_SEEN)) -ge 60 ] ;;
     *) return 1 ;;
   esac
 }
 
 # wait_scenario <state> <seconds> <app args…>: until the end line (at most <seconds>), making the outside edit on the
-# way, then until 2 s without a new line in timing.log and refresh.log (at most 30 s). pr-mergeable ends on its fourth
-# `content pr 1 mergeable` line (the first answer and 3 re-asks) or 12 s after the first, without the quiet wait.
+# way, then until 2 s without a new line in timing.log and refresh.log, 4 s for the stall scenarios (at most 30 s; the
+# watchdog's `main-stall` and the UI walk's `ui-step` lines do not count, so a stall's own line never extends the wait;
+# a stall writes its line only when it ends, so their quiet wait outlasts the 2.5-3 s refresh and post-load stalls
+# rather than quitting the app inside one). pr-mergeable ends on its fourth `content pr 1 mergeable` line (the first
+# answer and 3 re-asks) or 12 s after the first, without the quiet wait.
 wait_scenario() {
-  local state="$1" deadline=$((SECONDS + $2)) n since="" size last="" quiet=0
+  local state="$1" deadline=$((SECONDS + $2)) n since="" size last="" quiet=0 polls=10
   S_RESULT="timeout ($2 s)"
   while [ $SECONDS -lt $deadline ]; do
     is_ours "$UX_PID" "$state" || { S_RESULT="exited"; return 0; }
@@ -585,19 +709,22 @@ wait_scenario() {
     sleep 0.2
   done
   [ "$S_RESULT" = ok ] || return 0
+  case " $STALL_SCENARIOS " in *" $SCENARIO "*) polls=20 ;; esac
   deadline=$((SECONDS + 30))
   while [ $SECONDS -lt $deadline ]; do
-    size="$({ cat "$state/timing.log" "$state/refresh.log" 2>/dev/null || true; } | wc -c | tr -d ' ')"
+    size="$({ cat "$state/timing.log" "$state/refresh.log" 2>/dev/null || true; } \
+      | { grep -v -e ' main-stall ' -e ' ui-step ' || true; } | wc -c | tr -d ' ')"
     if [ "$size" = "$last" ]; then quiet=$((quiet + 1)); else quiet=0; last="$size"; fi
-    [ $quiet -lt 10 ] || return 0
+    [ $quiet -lt $polls ] || return 0
     sleep 0.2
   done
-  S_RESULT="ok (never 2 s quiet within 30 s)"
+  S_RESULT="ok (never $((polls / 5)) s quiet within 30 s)"
 }
 
 # exercised <scenario> <state>: whether the run did what it is for: a write's op-click and its op-end with the expected
 # outcome (fail for checkout-fail and commit-fail), no `missing` menu step; pr-action's `action … ok`; the end line for
-# the others.
+# the others, with every step of a -HistqUIWalk done (walk_valid), diff-wrap's and diff-resize's diff in before the walk
+# (diff_before_walk) and refs-refresh's refreshes (refs_refreshed).
 exercised() {
   local s="$1" tl="$2/timing.log" ops="$2/operations.txt" want=ok id kind result
   if grep -q "^missing " "$ops" 2>/dev/null; then echo "NOT EXERCISED ($(grep -m1 '^missing ' "$ops"))"; return; fi
@@ -615,12 +742,60 @@ exercised() {
         if grep -qE " content pr [0-9]+ action ${S_ACTION:-[^ ]+} ok$" "$tl"; then
           echo "exercised: $(grep -m1 -oE 'action [^ ]+ ok$' "$tl")"
         else echo "NOT EXERCISED (the action failed)"; fi
+      elif ! walk_valid "$2"; then
+        echo "NOT EXERCISED ($WALK_WHY)"
+      elif [[ "$s" == diff-wrap || "$s" == diff-resize ]] && ! diff_before_walk "$tl"; then
+        echo "NOT EXERCISED (the diff of Sources/Big.swift was not on screen before the first ui-step, or it failed)"
+      elif [ "$s" = refs-refresh ] && ! refs_refreshed "$2"; then
+        echo "NOT EXERCISED (no refresh line after the last outside ref move)"
       elif ! metric_seen "$s" "$tl"; then
         echo "NOT EXERCISED (no $METRIC line)"
       else
-        echo "exercised: end line"
+        echo "exercised: end line${WALK_WHY:+ ($WALK_WHY)}"
       fi ;;
   esac
+}
+
+# walk_valid <state>: a -HistqUIWalk run performed each of its n steps: n `ui-step <step>` lines in timing.log and, for
+# a view-side step (all but ref, wrap and resize), n `ui-did <step>` lines in operations.txt whose outcome is not
+# `no-focus` (a view that never took the step writes none; `no-focus` means nothing was typed), so a broken scenario
+# never passes for a clean stall number. Sets WALK_WHY to the counts (empty without -HistqUIWalk, then true).
+WALK_WHY=""
+walk_valid() {
+  local state="$1" i spec="" step n rest steps did
+  WALK_WHY=""
+  for i in "${!S_ARGS[@]}"; do [ "${S_ARGS[$i]}" != -HistqUIWalk ] || spec="${S_ARGS[$((i + 1))]:-}"; done
+  [ -n "$spec" ] || return 0
+  IFS=, read -r step n rest <<< "$spec"
+  steps="$(awk -v s="$step" '$2 == "ui-step" && $3 == s { c++ } END { print c + 0 }' "$state/timing.log")"
+  case "$step" in
+    ref|wrap|resize) did="$steps" ;;
+    *) did="$(awk -v s="$step" '$1 == "ui-did" && $2 == s && $4 != "no-focus" { c++ } END { print c + 0 }' \
+         "$state/operations.txt" 2>/dev/null || echo 0)" ;;
+  esac
+  WALK_WHY="ui-step $step $steps/$n, done $did/$n"
+  [ "$steps" -ge "$n" ] && [ "$did" -ge "$n" ]
+}
+
+# diff_before_walk <timing.log>: diff-wrap and diff-resize: the 2 MB file's diff was in (`content file
+# Sources/Big.swift`, not its `… failed` line) before the walk's first step, and its read never failed; the driver waits
+# only for the refs and the log, not the diff.
+diff_before_walk() {
+  awk '$2 == "content" && $3 == "file" && $4 == "Sources/Big.swift" && $5 == "failed" { f = 1 }
+    $2 == "content" && $3 == "file" && $4 == "Sources/Big.swift" && NF == 4 && !c { c = $1 + 0 }
+    $2 == "ui-step" && !u { u = $1 + 0 } END { exit !(c && u && c < u && !f) }' "$1"
+}
+
+# refs_refreshed <state>: the outside ref moves were read: a `refs` refresh line in refresh.log written after the last
+# move was done, i.e. more such lines than the last `refs-refreshes <n>` in meta (counted once its `git branch -f`
+# returned). Lines are appended in order, so any line past that count was written after the move, and a refresh started
+# then reads the moved ref, whichever move's event triggered it. No clock is needed: the harness has no launch origin in
+# the app's ms, and the `refs-edit` anchors lag the moves (a stalled main thread logs nothing), so a refresh after the
+# last anchor can still be the one of an earlier move.
+refs_refreshed() {
+  local moved
+  moved="$(awk '$1 == "refs-refreshes" { n = $2 } END { print n }' "$1/meta" 2>/dev/null || true)"
+  [ -n "$moved" ] && [ "$(refs_refresh_count "$1")" -gt "$moved" ]
 }
 
 # metric_seen <scenario> <timing.log>: the extra scenarios logged their metric (a walk can end without it); sets
@@ -634,6 +809,10 @@ metric_seen() {
     files-50k|diff-2mb*) pattern=" content file " ;;
     menu-row) pattern=" menu-built row " ;;
     menu-badge) pattern=" menu-built badge "; min=5 ;;
+    menu-badge-refs) pattern=" menu-built badge "; min=10 ;;
+    palette-refs) pattern=" palette frame open 4 " ;;
+    file-search-50k) pattern=" content file search " ;;
+    idle) pattern=" content log-complete " ;;
     shift-click) pattern=" shift-range " ;;
     hide-ref) pattern=" restore-scroll " ;;
     find-open) pattern=" find-index " ;;
@@ -667,8 +846,9 @@ remove_run() {
 }
 
 # run_one <scenario> <run> <label>: one run in a subshell of its own (a die ends only this run): copy, scenario state,
-# launch, wait, logs to results/<label>/<scenario>-<run>.*, copy removed, stats row printed. Exits 3 when the row
-# says NOT EXERCISED.
+# launch, wait, logs to results/<label>/<scenario>-<run>.*, the verdict appended to its .meta (`exercised <verdict>`: the
+# stats leave a NOT EXERCISED run out of the stall gate), copy removed, stats row printed. Exits 3 when the row says NOT
+# EXERCISED.
 run_one() {
   local s="$1" k="$2" label="$3" out f check front stats cg
   SCENARIO="$s"
@@ -683,11 +863,11 @@ run_one() {
   prepare_scenario "$s"
   wait_for_builds
   UX_WAIT=wait_scenario
-  launch_app "$S_STATE" "$S_WAIT" "${S_REPOS[@]}" -- "${S_ARGS[@]}" ${EXTRA[@]+"${EXTRA[@]}"} >/dev/null
+  launch_app "$S_STATE" "$S_WAIT" "${S_REPOS[@]}" -- ${S_ARGS[@]+"${S_ARGS[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} >/dev/null
   {
     echo "scenario $s"
     for f in "${S_REPOS[@]}"; do cg="$(commit_graphs "$f")"; echo "commit-graph $(basename "$f") ${cg:-no}"; done
-    echo "args ${S_ARGS[*]} ${EXTRA[*]:-}"
+    echo "args ${S_ARGS[*]:-} ${EXTRA[*]:-}"
     echo "end $S_END $S_RESULT"
     echo "qa autoStash=$(qa_key autoStash) pullMode=$(qa_key pullMode) pruneOnFetch=$(qa_key pruneOnFetch)"
     echo "head $(git -C "$ROOT" rev-parse HEAD)"
@@ -696,6 +876,7 @@ run_one() {
     if [ -f "$S_STATE/$f" ]; then cp "$S_STATE/$f" "$out.$f"; fi
   done
   check="$(exercised "$s" "$S_STATE")"
+  echo "exercised $check" >> "$out.meta"
   front="$(cat "$S_STATE/front.txt" 2>/dev/null || echo "front app: not checked")"
   stats="$(python3 "$ROOT/scripts/perf-ux-stats.py" --row "$s" "$out.timing.log" 2>&1 || true)"
   printf '%-18s %s | %s | %s | %s | %s\n' "$s" "$k" "$S_RESULT" "$check" "$front" "$stats"
@@ -704,6 +885,30 @@ run_one() {
 
 # A key of the shared QA suite, or "default" when unset (the app's registered default applies).
 qa_key() { defaults read com.math2it.histq.qa "$1" 2>/dev/null || echo default; }
+
+# stall_fixtures <scenario>: dies, naming the command that makes it, when a fixture the stall scenario copies is missing.
+stall_fixtures() {
+  local f fixtures=() fx_cmd="scripts/make-fixtures.sh build/qa/perf/ux/fx --big 50000 --perf-extra"
+  case "$1" in
+    sidebar-*|palette-refs|menu-badge-refs|refs-refresh) fixtures=("$FX/many-refs") ;;
+    wip-type) fixtures=("$FX/graph" "$FX/graph-origin.git" "$FX/graph-wt") ;;
+    filter-50k|file-search-50k) fixtures=("$FX/many-files") ;;
+    diff-wrap|diff-resize) fixtures=("$FX/big-file") ;;
+    conflict-type) fixtures=("$FX/big-conflict") ;;
+    blame-click) fixtures=("$FX/deep-file") ;;
+    line-arm-1m|idle) fixtures=("$BIG1M") ;;
+  esac
+  for f in "${fixtures[@]}"; do
+    [ -d "$f" ] && continue
+    case "$f" in
+      "$FX/many-refs") die "missing fixture $f: run $fx_cmd --many-refs (it rebuilds every fx fixture, same bytes)" ;;
+      "$BIG1M")
+        die "missing fixture $f: run scripts/make-fixtures.sh build/qa/bigfx --big 1000000, then cp -cR" \
+          "build/qa/bigfx/big $f and its commit-graph write (CONTRIBUTING.md, reload benchmark)" ;;
+      *) die "missing fixture $f: run $fx_cmd (CONTRIBUTING.md, \"UX latency benchmark\")" ;;
+    esac
+  done
+}
 
 # scenarios <scenario|all> [runs] [label] [-- <extra app args…>]
 scenarios() {
@@ -717,18 +922,18 @@ scenarios() {
   [[ "$label" =~ ^[A-Za-z0-9._-]+$ ]] || die "label must be letters, digits, '.', '_' or '-', got '$label'"
   if [ "$which" = all ]; then list="$SCENARIOS"
   else
-    case " $SCENARIOS $CHECK_SCENARIOS $EXTRA_SCENARIOS " in
+    case " $SCENARIOS $CHECK_SCENARIOS $EXTRA_SCENARIOS $STALL_SCENARIOS " in
       *" $which "*) list="$which" ;;
-      *) die "unknown scenario '$which' (one of: $SCENARIOS $CHECK_SCENARIOS $EXTRA_SCENARIOS)" ;;
+      *) die "unknown scenario '$which' (one of: $SCENARIOS $CHECK_SCENARIOS $EXTRA_SCENARIOS $STALL_SCENARIOS)" ;;
     esac
   fi
   case "$APP/" in
     "$UX"/app-perf/*) stamp_matches || die "refusing $APP: its STAMP does not match the source tree (run the PERF chain)" ;;
     *) note "$APP is not under build/qa/perf/ux/app-perf/: not stamp-checked" ;;
   esac
-  # The extra scenarios check their own fixture when they copy it (copy_from).
-  case " $EXTRA_SCENARIOS " in
-    *" $which "*) ;;
+  # The extra scenarios check their own fixture when they copy it (copy_from), the stall scenarios before any run.
+  case " $EXTRA_SCENARIOS $STALL_SCENARIOS " in
+    *" $which "*) case " $STALL_SCENARIOS " in *" $which "*) stall_fixtures "$which" ;; esac ;;
     *)
       for f in "$FX/graph" "$FX/graph-origin.git" "$FX/graph-wt" "$FX/conflict-pr" "$FX/conflict-pr-origin.git" \
         "$FX/conflict-rebase" "$BASE/big-cg" "$BASE/self"; do

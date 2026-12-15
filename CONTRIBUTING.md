@@ -137,14 +137,14 @@ dated up to 2027), a minute apart, with `maintenance.auto` and `gc.auto` off.
 processes each click or operation runs. It reads the timing lines a Debug build or the measurement build writes to
 `timing.log` in its state folder (`select`, `placeholder`, `content`, `op-click` / `op-start` / `op-end` /
 `op-settled`, `op-feedback`, one `git <verb> <ms> <repo>` line per git process, `tab-shown`, `focus`, `tab-frame`,
-`walk …`). Everything
+`walk …`, `ui-step`, `main-stall`). Everything
 lives under `build/qa/perf/ux/`: the fixtures in `fx` and `base`, a fresh APFS copy per run in `run` (removed after
 the run), the logs in `results/<label>/`, the measurement app and its stamp in `app-perf`.
 
 Set up the fixtures once (they are only read; each run works on its own copy):
 
 ```sh
-scripts/make-fixtures.sh build/qa/perf/ux/fx --big 50000 --perf-extra
+scripts/make-fixtures.sh build/qa/perf/ux/fx --big 50000 --perf-extra --many-refs
 mkdir -p build/qa/perf/ux/base && cp -cR build/qa/perf/ux/fx/big build/qa/perf/ux/base/big-cg
 git -C build/qa/perf/ux/base/big-cg -c maintenance.auto=false -c gc.auto=0 commit-graph write --reachable
 git clone -q . build/qa/perf/ux/base/self && git -C build/qa/perf/ux/base/self checkout -q --detach 399b9ee
@@ -159,6 +159,17 @@ with its newline, one value changed in HEAD) and `many-files` (HEAD adds 50,000 
 `pkgNN/modNN/`). The graph and history scenarios also read the 1M-commit fixtures of the reload benchmark, copied per run
 and never written: `build/qa/perf/big-cg` (with a commit-graph) and `build/qa/perf/big` (the same repo without one;
 `cp -cR build/qa/bigfx/big build/qa/perf/big`; the harness refuses it once it has one).
+
+`--many-refs` (needs `--big`) adds `many-refs` for the main-thread stall scenarios: an APFS clone of `big` with 500
+local branches `feature/bNNNN` (200 with an upstream, written in bulk to `.git/config`), 5,000 `refs/remotes/origin/*`
+and 2,000 tags (500 annotated), spread over the history and packed. Its `origin` URL (`../many-refs-origin.git`) is
+deliberately missing, so no fetch can prune the remote branches. The script rebuilds every fixture of its output
+folder (same bytes), so to add `many-refs` to an existing `fx`, build it in a scratch folder and move it:
+
+```sh
+scripts/make-fixtures.sh build/qa/perf/ux/fx-mr --big 50000 --many-refs && mv build/qa/perf/ux/fx-mr/many-refs \
+  build/qa/perf/ux/fx/ && rm -rf build/qa/perf/ux/fx-mr
+```
 
 Measure on the measurement build: Release with the DEBUG launch seams on the app target only (`HISTQ_SEAMS`, which no
 package target reads), copied to `app-perf` and stamped with the source state it was built from. Scenario mode refuses
@@ -179,11 +190,15 @@ xcodebuild -project Histq.xcodeproj -scheme Histq -configuration Release -skipPa
 times. A Debug app passed by path works too (smoke runs; not stamp-checked); never pass the plain Release build (it
 ignores `-HistqBackground` and would come to front, so the script refuses a build without the launch seams). Each run
 copies the fixture, sets the scenario's state with plain git, launches the app in the background (`open -g`,
-`-HistqBackground YES`, its own state folder, `-HistqLayout classic`), waits for the scenario's end line and then 2 s
-without a new line, quits only that instance, and copies `timing.log`, `refresh.log`, `operations.txt`, the load
-average (`uptime`), the shared QA preferences (`com.math2it.histq.qa`; autoStash, pullMode and pruneOnFetch also go
-to the `.meta` file) and the front app check to `results/<label>/<scenario>-<run>.*`; `results/<label>/HEAD` records
-the commit and source stamp of each invocation. The script waits while any `xcodebuild` runs: no measurement during a
+`-HistqBackground YES`, its own state folder, `-HistqLayout classic`, `-NSAppSleepDisabled YES` so App Nap never
+slows the background app), waits for the scenario's end line and then 2 s without a new line, 4 s for the stall
+scenarios (`main-stall` and `ui-step` lines do not count, so a stall's own line never extends the wait; a stall writes
+its line only when it ends, so the longer wait outlasts a 2.5-3 s stall instead of quitting the app inside it), quits
+only that instance, and copies
+`timing.log`, `refresh.log`, `operations.txt`, the load average (`uptime`), the shared QA preferences
+(`com.math2it.histq.qa`; autoStash, pullMode and pruneOnFetch also go to the `.meta` file) and the front app check
+to `results/<label>/<scenario>-<run>.*`; `results/<label>/HEAD` records the commit and source stamp of each
+invocation. The script waits while any `xcodebuild` runs: no measurement during a
 build. The machine is often busy: compare minimums over runs, taken at a 1-minute load average below 15.
 
 Scenarios (27 in `all`, plus 2 checks):
@@ -240,6 +255,34 @@ below:
   -HistqPRAction reply|resolve|react`; end on `content pr 1 action <kind> settled`, or 3 s after `… action <kind>
   ok|failed` when no re-fetch logs `settled`).
 
+Main-thread stall scenarios, not in `all` either (name them; they read the watchdog's `main-stall` lines, below). Each
+checks its fixtures first and names the command that makes a missing one:
+
+- Many refs, on `many-refs` with auto-fetch off (`-autoFetchMinutes 0`, so neither the timer nor the remote tag
+  listing on open runs against the missing origin): `sidebar-refs` (`-HistqSelect sidebar:branches -HistqUIWalk
+  ref,30,300`), `sidebar-tags` (the same, starting on the Tags tab), `palette-refs` (`-HistqOpenPalette ""
+  -HistqPaletteType main`: the palette opened, `main` typed key by key, closed and opened 3 more times; ends on
+  `palette frame open 4`), `menu-badge-refs` (`-HistqMenuWalk badge,10,5000`), `refs-refresh` (nothing driven: once the app
+  caught up after `content log-complete` (a non-`git`, non-`http` line stamped at least 1 s after it, a `main-stall`
+  line included, so the moves never start inside a post-load stall; else 15 s after it was seen), `git branch -f
+  feature/b0300` 3 times, 2 s apart, between `main~10` and `main~20`; each move is a `refs-edit <ms> …` line in the
+  `.meta` file (`<ms>` = the last log line before it), then a `refs-refreshes <n>` line once it is done (`n` = the
+  `refs` refresh lines in `refresh.log` by then); the run ends once `refresh.log` has more such lines than the last
+  count, i.e. a refresh started after the last move, then the quiet wait, so the refresh's own stall is in the log;
+  without one it times out and is NOT EXERCISED).
+- Typing and views: `wip-type` (`graph` with stash-many's 300 changed files, staged, `-HistqSelect wip -HistqUIWalk
+  type-commit,20,150`), `filter-50k` (the `many-files` commit's Files search, `type-filter,10,200,pkg07/mod3`),
+  `file-search-50k` (the palette's Blame… file search ranking the 50,000 files, `-HistqFileSearch file19`, no pick;
+  launched on `-HistqSelect commit:<HEAD~1>`, the 1-file README commit, so the launch overview never lists HEAD's
+  50,000 files beside the search; ends on `content file search`), `diff-wrap` / `diff-resize` (the `big-file` commit's 2 MB diff in Diff mode, then
+  `wrap,6,500` / `resize,10,200`; the diff must be in before the first step, and a `content file Sources/Big.swift
+  failed` line makes the run NOT EXERCISED), `conflict-type` (`big-conflict`,
+  `type-conflict,20,150`), `blame-click` (`deep-file`'s blame, opened as `long-line-blame` opens it, then
+  `blame-gutter,20,150,0`).
+- 1M commits (`big-cg`): `line-arm-1m` (`line-arm,5,500,900000`: the line focus armed through row 900,000, whose line
+  runs up to row 0) and `idle` (60 s from `content log-complete`, nothing driven: the noise floor; a run without that
+  line times out and is NOT EXERCISED, so a slow load never gives a short or empty noise floor).
+
 The seams (DEBUG launch arguments; each `*Walk` logs `walk start …` and `walk done`):
 
 | Argument | What it does |
@@ -253,6 +296,8 @@ The seams (DEBUG launch arguments; each `*Walk` logs `walk start …` and `walk 
 | `-HistqResolve repeat=<n>` | Ticks then unticks side A of conflict 1 n times, each waited for until Output shows it (2n `conflict-tick`); then `resolve state: …` in `operations.txt`, no `walk done`. |
 | `-HistqGitHubStubPageSize <n>` | With `-HistqGitHubStub YES`: every GitHub stub list answers n items a page with a `Link` header (`next`, `last`); GitLab's REST lists send `X-Next-Page` / `X-Total-Pages`. |
 | `-HistqGitHubStubFiles <n>` | With `-HistqGitHubStub YES`: the stub's pull request #1 changes n files, for every stub kind except Azure (which diffs the files locally). |
+| `-HistqUIWalk <step>,<n>[,<ms>[,<arg>]]` | Once the refs, the whole log and the worktrees are read and the step's view can act (up to 2 min), logs `walk start ui <step> <n> every <ms> ms`, then n times `ui-step <step> <i>` and the step, `ms` apart (default 300), then `walk done`. Steps: `ref` (selects a ref as a sidebar row's tap, round-robin over local branches, remote branches and tags, each spread over its list; switches the sidebar tab), `wrap` (flips Wrap Long Lines, put back before `walk done`), `resize` (the window 200 pt wider on odd steps, back on even ones), `type-commit` (one key into the WIP commit summary, shown only with a staged file), `type-filter` (one key into the commit detail's Files search), `type-conflict` (one key at the end of the conflict Output), `blame-gutter` (a click on the blame gutter at row `<arg>` + i − 1, `<arg>` 0 by default), `line-arm` (arms the graph's line focus through table row `<arg>`, as the hover's dwell does; needs `<arg>`). The `type-*` steps type `<arg>`'s characters in turn, else `e`; `wrap` and `resize` wait for the open file's diff. The view steps (`type-*`, `blame-gutter`, `line-arm`) write `ui-did <step> <i> <outcome>` to `operations.txt`; `no-focus` means nothing was typed (the field never took the focus within 200 ms). A run is NOT EXERCISED unless every `ui-step` is in and, for a view step, n `ui-did` lines other than `no-focus`. |
+| `-HistqStallProbe <ms>` | Blocks the main thread once for `ms`, about 2 s after launch: the watchdog's self-test (one `main-stall` of about `ms`). |
 
 The lines they read (`timing.log`, ms):
 
@@ -272,6 +317,13 @@ The lines they read (`timing.log`, ms):
   every other segment as `:x` (no host, query, token or name); status 0 when no answer came.
 - `content pr <n> first` (the Conversation first shows after a load) and `content pr <n> action <kind> settled` (an
   action's re-fetch ended; missing when no re-fetch started or a newer load replaced it).
+- `main-stall <ms>` (one decimal): the main-stall watchdog (`App/Support/MainStallWatchdog.swift`, DEBUG and
+  `HISTQ_PERF` builds, so the measurement build too). A dedicated thread keeps one ping in flight on the main queue,
+  sent 16 ms after the previous one ran; a ping that waits 100 ms or more is logged when it runs, that is when the
+  stall ends, so the stall began at `t − ms`. It under-reads a stall by 0–16 ms (the ping goes out after the sleep). A
+  ping sent after the thread's own sleep overslept by 50 ms or more is dropped: the machine was loaded, not the main
+  thread.
+- `ui-step <step> <i>`: a `-HistqUIWalk` step about to run (logged first, so a stall it causes ends after it).
 
 Each run prints one row: `<scenario> <run> | <end> | exercised: … | front app: unchanged (…) | <stats>`. `exercised`
 says the operation really ran (a write's `op-click` and its `op-end`, `fail` for the two failing scenarios). Any other
@@ -322,12 +374,37 @@ front app is a warning: someone switched apps meanwhile, or the launch came to f
   files request before it, and (first open) `routes` = count per `<METHOD> <route>`.
 - Thread actions (`pr-reply`, `pr-resolve`, `pr-react`): `after-action http=<n> settled=<ms> routes=…`, the `http`
   lines that started at or after the action's answer, up to its `settled` line (`settled` in ms after the answer).
-- The `.meta` file records `commit-graph <repo> yes|no` for each repo copy.
+- Main-thread stalls, on every row: `stall-max` (0 without a stall), `n>=100`, `n>=250`, `gate-cand` (the count of
+  stalls >= 234 ms: a 250 ms stall may read as low as 234), `launch-stall-max` (the largest stall that began in the
+  launch window), `later-stall-max` (the largest that began at or after the launch window's end), `driven-stall-max`
+  (the largest that began inside the span the harness drove: the first `ui-step` to `walk done` for a `-HistqUIWalk`
+  run, else the first `walk start` to `walk done` for `-HistqMenuWalk` and the other walks, else the first `select
+  palette` or `select file search` to the run's end for `palette-refs` and `file-search-50k`, else the first `refresh` line
+  with a `refs` scope in `refresh.log` (the app's mark of the refresh it starts) at or after the first `refs-edit`
+  anchor in the `.meta` file to the run's end for `refs-refresh` (the anchor itself can precede a post-load stall still
+  running); `-` without any of those),
+  `launch-end` and `gate=PASS|FAIL`, then each stall as `stall start=<t − ms> ms=<ms> after=<the last other line at or
+  before its start>`. The go/skip verdict ("a stall >= 100 ms outside launch") and the keep/revert rule (`stall-max` <
+  100 or down >= 20%) read `driven-stall-max` when it is there, else `later-stall-max` (which also holds a post-load
+  stall that no driven step caused, as the many-refs log's last stall before a walk starts). The launch
+  window ends at the earliest of the first `walk start`, the first `op-click`, the harness's first outside edit (`edit` /
+  `refs-edit` in the `.meta` file), the first `content log-complete` and the first driven palette or file-search line
+  (`select palette`, `palette frame open`, `select file search`, `placeholder file search`: `palette-refs` and
+  `file-search-50k` have no `walk start`); with none of those, at the run's end (other `select` lines do not end it: a
+  `-HistqSelect` seam logs one within the first second). A run FAILs when any stall is >= 250 ms (launch included) or any stall that began after the launch
+  window is >= 100 ms. Read and write windows also get their own `stall-max` (the largest stall that began inside
+  them); `main-stall` and `ui-step` lines never count toward `settled`.
+- The `.meta` file records `commit-graph <repo> yes|no` for each repo copy, and `exercised <verdict>` (the run's
+  `exercised: …` or `NOT EXERCISED (…)` check).
 
 `scripts/perf-ux-stats.py build/qa/perf/ux/results/<label>` prints the tables over all runs of a label (min, median,
 p90 and max per metric; reads split into first visits and revisits, files by size, tabs into first visits, revisits
 and the two windows after the outside change, each with its git verbs per repo); `scripts/perf-ux-stats.py <scenario> <timing.log>…` does the same for
-some logs, and `--row <scenario> <timing.log>` prints one run's row.
+some logs, and `--row <scenario> <timing.log>` prints one run's row. Each scenario's table ends with the stall columns
+(over runs), each run's stall line and stalls, and `stall-gate PASS|FAIL`: PASS when its best run passes (the minimum
+over runs, as for the other numbers), with the count of failed runs, so an outlier stays visible. A run whose `.meta`
+verdict is `NOT EXERCISED`, or whose `end` result is not `ok*`, is listed as `run <name>: NOT EXERCISED` and counted as
+failed, but left out of the gate, the stall columns over runs and the windows' `stall-max` (results without an `exercised` line are all counted).
 
 ## Screenshots
 
@@ -406,7 +483,7 @@ state. Outcomes go to `timing.log` or `operations.txt` in the state dir. Exact b
 | `-HistqFind "<query>[;next\|prev...]"` / `-HistqFindEarly YES` | Opens the Cmd-F search, types the query, runs each step; `FindEarly` starts on the log's first page. |
 | `-HistqDoubleClick toolbar\|toolbargap\|tabrow` | Double-clicks that window row; logs `click`, `dblclick` and `zoom`. |
 | `-HistqToolbarFrames YES` | Logs the repo and branch dropdowns' frames (`toolbar`). |
-| `-HistqOpenPalette "<query>"` / `-HistqPaletteRun` | Opens the command palette with that query; runs its first row. |
+| `-HistqOpenPalette "<query>"` / `-HistqPaletteRun` | Opens the command palette with that query once the selected repo tab's refs, status, whole log, worktrees and launch detail (its files) are read, then 1 s more (a stall starting by then delays it until it ends; up to about 30 s of waiting, then it opens anyway); runs its first row. |
 | `-HistqPaletteType "<text>"` (with `-HistqOpenPalette`) | Opens the palette, types `<text>` one letter at a time, then closes and opens it 3 more times; logs `palette snapshot`, `palette rank` and `palette frame <step> max=<ms> over16=<ms>` (the main thread's holds) to `timing.log`. Not with `-HistqPaletteDown` or `-HistqPaletteRun`. |
 | `-HistqPaletteDown "<n>[ <text>]"` (with `-HistqOpenPalette`) | Presses Down `n` times in the palette, then types `text`, for a shot of the scrolled highlight. |
 | `-HistqFileSearch "<query>"` | Types that query in the File History…, Blame… or Edit File… modal when it opens (`-HistqOpenPalette "File History" -HistqPaletteRun`). |

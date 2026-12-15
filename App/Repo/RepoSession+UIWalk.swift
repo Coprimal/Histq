@@ -147,10 +147,20 @@ extension RepoSession {
     }
 
     /// The view a view-side step goes to can act: the WIP status read, the commit's files read, the conflict loaded,
-    /// the blame on screen and wholly read, the graph on screen.
+    /// the blame on screen and wholly read, the graph on screen. `wrap` and `resize` wait for the open file's diff
+    /// (read or failed), and for a file to open at all while a launch `-HistqSelect file:`/`commitfile:` is pending;
+    /// with no file to wait for they are ready at once.
     private func walkReady(_ step: UIWalkStep) -> Bool {
         switch step {
-        case .ref, .wrap, .resize: true
+        case .ref: true
+        case .wrap, .resize:
+            if openFile != nil {
+                fileDiff.isSettled
+            } else if let kind = AppState.launchSelection?.kind, [.file, .commitfile].contains(kind) {
+                false
+            } else {
+                true
+            }
         case .typeCommit: status.value != nil
         case .typeFilter: detail.value?.isReady == true
         case .typeConflict: conflict.value != nil

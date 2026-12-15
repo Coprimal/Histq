@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds Histq's git fixture repos, deterministic and isolated from the user's git config.
 #
-# Usage: scripts/make-fixtures.sh <dir> [--big N] [--perf-extra] [--portable]
+# Usage: scripts/make-fixtures.sh <dir> [--big N [--many-refs]] [--perf-extra] [--portable]
 #
 #   <dir>/graph            branches, merges, tags, stashes, remote, worktree, WIP (HEAD = main)
 #   <dir>/graph-origin.git bare remote of graph (graph's origin = ../graph-origin.git)
@@ -12,6 +12,9 @@
 #   <dir>/conflict-pr-origin.git bare remote of conflict-pr: main, feature, refs/pull/1/head = feature
 #   <dir>/expected/        expected results (long-A1-B2-AB3.txt)
 #   <dir>/big              --big N: N commits (linear plus merges) via git fast-import
+#   <dir>/many-refs        --many-refs (needs --big): APFS clone of big plus 500 local branches (200 with an upstream),
+#                          5,000 refs/remotes/origin/* and 2,000 tags (500 annotated) spread over the history; origin =
+#                          ../many-refs-origin.git, which does not exist (no fetch can prune the remote branches)
 #   --perf-extra (the UX latency benchmark's large-content fixtures, CONTRIBUTING.md):
 #   <dir>/deep-file        src/Engine.swift, 20,000 lines changed by 5,000 commits (20 scattered lines each), renamed
 #                          from src/OldEngine.swift 1,000 commits before HEAD (git fast-import)
@@ -29,13 +32,14 @@
 set -euo pipefail
 
 die() { echo "make-fixtures: $*" >&2; exit 1; }
-usage() { echo "usage: make-fixtures.sh <dir> [--big N] [--perf-extra] [--portable]" >&2; exit 2; }
+usage() { echo "usage: make-fixtures.sh <dir> [--big N [--many-refs]] [--perf-extra] [--portable]" >&2; exit 2; }
 
-dir="" npos=0 big="" portable=0 perf_extra=0
+dir="" npos=0 big="" portable=0 perf_extra=0 many_refs=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --big) [ $# -ge 2 ] || usage; big="$2"; shift 2 ;;
     --perf-extra) perf_extra=1; shift ;;
+    --many-refs) many_refs=1; shift ;;
     --portable) portable=1; shift ;;
     -h|--help) usage ;;
     -?*) usage ;;
@@ -48,6 +52,7 @@ if [ -n "$big" ]; then
   case "$big" in *[!0-9]*) die "--big needs a positive number" ;; esac
   [ "$big" -gt 0 ] || die "--big needs a positive number"
 fi
+[ "$many_refs" -eq 0 ] || [ -n "$big" ] || die "--many-refs needs --big"
 
 # ---- Safety guard (runs before anything is written) ----
 MARKER=".histq-fixtures"
@@ -74,6 +79,7 @@ rm -rf "${root:?}/graph" "${root:?}/graph-origin.git" "${root:?}/graph-wt" \
   "${root:?}/conflict" "${root:?}/conflict-rebase" "${root:?}/conflict-pr" "${root:?}/conflict-pr-origin.git" \
   "${root:?}/expected" "${root:?}/.home"
 if [ -n "$big" ]; then rm -rf "${root:?}/big"; fi
+if [ "$many_refs" -eq 1 ]; then rm -rf "${root:?}/many-refs"; fi
 if [ "$perf_extra" -eq 1 ]; then
   rm -rf "${root:?}/deep-file" "${root:?}/big-file" "${root:?}/big-conflict" "${root:?}/long-line" \
     "${root:?}/many-files"
@@ -400,6 +406,55 @@ make_big() (
   git reset -q --hard
 )
 
+# An APFS clone of big with many refs, all made in bulk: 500 local branches feature/bNNNN, 5,000 remote branches
+# (origin/feature/bNNNN for the 500 local ones, origin/main, origin/team/rNNNN), 1,500 lightweight tags build-NNNN and
+# 500 annotated tags v1.N.N (git fast-import, tagged one minute after the tip), each on a commit spread over
+# `git rev-list HEAD`. feature/b0000..b0199 track origin: the even ones in sync, the odd ones a few commits ahead.
+many_refs_gen() { # $1 = refs | tags | config; reads .git/many-refs-commits
+  MODE="$1" TAGGED="$((T0 + (big + 1) * 60))" python3 - <<'PY'
+import os, sys
+mode, tagged = os.environ["MODE"], int(os.environ["TAGGED"])
+commits = open(".git/many-refs-commits").read().split()
+m = len(commits)
+def at(i, count, offset=0):
+    return commits[min(i * m // count + offset, m - 1)]
+out = []
+if mode == "refs":
+    for i in range(500):
+        out.append("create refs/heads/feature/b%04d %s" % (i, at(i, 500)))
+        out.append("create refs/remotes/origin/feature/b%04d %s" % (i, at(i, 500, 2 if i < 200 and i % 2 else 0)))
+    out.append("create refs/remotes/origin/main %s" % commits[0])
+    for i in range(501, 5000):
+        out.append("create refs/remotes/origin/team/r%04d %s" % (i, at(i, 5000)))
+    for i in range(1500):
+        out.append("create refs/tags/build-%04d %s" % (i, at(i, 1500)))
+elif mode == "tags":
+    for i in range(500):
+        name = "v1.%d.%d" % (i // 50, i % 50)
+        msg = "Release " + name + "\n"
+        out += ["tag " + name, "from " + at(i, 500, 1),
+                "tagger Histq Fixture <fixture@histq.invalid> %d +0000" % tagged, "data %d" % len(msg), msg]
+else:
+    for i in range(200):
+        out += ['[branch "feature/b%04d"]' % i, "\tremote = origin", "\tmerge = refs/heads/feature/b%04d" % i]
+sys.stdout.write("\n".join(out) + "\n")
+PY
+}
+
+make_many_refs() (
+  mgit() { git -c maintenance.auto=false -c gc.auto=0 "$@"; }
+  cp -cR "$root/big" "$root/many-refs"
+  cd "$root/many-refs"
+  mgit rev-list HEAD > .git/many-refs-commits
+  many_refs_gen refs | mgit update-ref --stdin
+  many_refs_gen tags | mgit fast-import --quiet
+  mgit remote add origin ../many-refs-origin.git
+  mgit symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+  many_refs_gen config >> .git/config
+  rm .git/many-refs-commits
+  mgit pack-refs --all
+)
+
 # ---- --perf-extra ----
 # The generators are python3 (as scripts/perf-ux-stats.py): ASCII only, index arithmetic, no randomness, so every run
 # writes the same bytes and the same commits.
@@ -608,6 +663,7 @@ make_conflict_rebase
 make_conflict_pr
 make_expected
 if [ -n "$big" ]; then make_big "$big"; fi
+if [ "$many_refs" -eq 1 ]; then make_many_refs; fi
 if [ "$perf_extra" -eq 1 ]; then
   make_deep_file
   make_big_file

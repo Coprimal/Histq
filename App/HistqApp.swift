@@ -262,29 +262,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     #if DEBUG
-    /// DEBUG `-HistqOpenPalette "<query>"` (QA of the command palette): once the selected repo tab's refs, status and
-    /// log are read (the palette copies its rows when it opens), opens the front window's palette with `query` typed.
+    /// DEBUG `-HistqOpenPalette "<query>"` (QA of the command palette): once the selected repo tab's refs, status,
+    /// whole log and worktrees are read (the palette copies its rows when it opens) and its launch detail is ready, and
+    /// 1 s more (a stall starting by then delays it until that stall ends), opens the front window's palette with
+    /// `query` typed, so the opening is not timed against the launch's last work.
     /// With `-HistqPaletteRun` it then runs the first row as Return does, once ranked; a confirmation the row asks is
     /// accepted (as `-HistqRun` does) and the outcome goes to `operations.txt`. For QA on fixture copies only.
     private func debugOpenPalette() async {
         let value = AppState.launchFlag("-HistqOpenPalette") ?? ""
         // An empty query may not reach the app as an argument: the next flag is then not the query.
         let query = value.hasPrefix("-Histq") ? "" : value
-        for _ in 0..<200 {
+        for _ in 0..<600 {
             guard let model = target()?.model else { return }
             let session = model.selectedSession
             let isRepoTab = model.selectedIndex.map { model.tabs[$0].repoURL != nil && !model.tabs[$0].isMissing } ?? false
-            // The worktree list too: worktree rows (merge in another worktree) read it.
-            if !isRepoTab || (session?.refs.value != nil && session?.status.value != nil && session?.log.value != nil
-                && session?.worktrees.value != nil) {
+            // The worktree list too: worktree rows (merge in another worktree) read it. The whole log and the launch
+            // detail's files: the post-load work and the detail's file list are not timed as the palette's.
+            if !isRepoTab || (session?.refs.value != nil && session?.status.value != nil
+                && session?.log.value?.isComplete == true && session?.worktrees.value != nil
+                && session?.detail.value?.isReady == true) {
                 break
             }
             try? await Task.sleep(for: .milliseconds(50))
         }
+        // Lets the launch's last frames go by, so the opening is not timed against them.
+        try? await Task.sleep(for: .seconds(1))
         guard let model = target()?.model else { return }
         if let typed = AppState.launchFlag("-HistqPaletteType") {
-            // Lets the launch's last frames go by, so the opening is not timed against them.
-            try? await Task.sleep(for: .seconds(1))
             await paletteProbe("open") { model.openPalette(query: query) }
             guard let palette = model.palette else { return }
             for count in 1...max(typed.count, 1) {
