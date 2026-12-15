@@ -226,6 +226,9 @@ struct FileListView<Trailing: View>: View {
     @AppStorage private var mode: String
     /// The tree's rows, folder file sets and sizes, built once per list instead of in each body pass.
     @State private var tree = FileTree.Cache()
+    /// A long list's tree rows, made off main (`buildTree`); a short list's are made in the body.
+    @State private var built: FileTree.Built?
+    @Environment(\.textSize) private var textSize
 
     init(files: [FileChange], repoURL: URL, card: FileListCard,
          @ViewBuilder trailing: @escaping (FileChange) -> Trailing)
@@ -285,19 +288,33 @@ struct FileListView<Trailing: View>: View {
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 0) {
             if mode == FileListMode.tree.rawValue {
-                ForEach(tree.rows(for: files, sizes: sizes)) { row in
-                    switch row.content {
-                    case .folder(let name, let path):
-                        let under = tree.files(under: path)
-                        FolderRow(name: name, path: path, repoURL: repoURL, depth: row.depth, size: tree.size(of: path),
-                                  trailing: folderTrailing.map { $0(path, under) }) {
-                            folderMenuEntries(path, under)
+                let (rows, isCurrent) = tree.rows(for: files, sizes: sizes, built: built)
+                if isCurrent || !rows.isEmpty {
+                    ForEach(rows) { row in
+                        switch row.content {
+                        case .folder(let name, let path):
+                            let under = tree.files(under: path)
+                            FolderRow(name: name, path: path, repoURL: repoURL, depth: row.depth,
+                                      size: tree.size(of: path), trailing: folderTrailing.map { $0(path, under) }) {
+                                folderMenuEntries(path, under)
+                            }
+                        case .file(let file):
+                            FileRow(file: file, repoURL: repoURL, depth: row.depth, showsFolder: false,
+                                    trailing: trailing, menu: menu, isSelected: file.path == selectedPath,
+                                    onSelect: onSelect, size: sizes?[file.path])
                         }
-                    case .file(let file):
-                        FileRow(file: file, repoURL: repoURL, depth: row.depth, showsFolder: false, trailing: trailing,
-                                menu: menu, isSelected: file.path == selectedPath, onSelect: onSelect,
-                                size: sizes?[file.path])
                     }
+                    // A long list's rows still being made off main (~100 ms): the previous list's rows stay in place
+                    // (and the scroll position with them) but take no click, key or menu, so none of their actions
+                    // runs on the new list. Not dimmed: a load under 150 ms must not flash.
+                    .allowsHitTesting(isCurrent)
+                    .disabled(!isCurrent)
+                } else {
+                    // No previous rows to keep: skeleton rows only when the build takes over 150 ms.
+                    DelayedReveal(token: true, detail: "file-tree") {
+                        SkeletonFileRows(fractions: [0.6, 0.45, 0.7, 0.5])
+                    }
+                    .frame(height: 4 * Self.rowHeight(textSize))
                 }
             } else {
                 ForEach(files) { file in
@@ -306,6 +323,20 @@ struct FileListView<Trailing: View>: View {
                 }
             }
         }
+        .task(id: offMainFiles) { await buildTree() }
+    }
+
+    /// The list whose tree rows are made off main: a tree of more than `FileTree.inlineLimit` files.
+    private var offMainFiles: [FileChange]? {
+        mode == FileListMode.tree.rawValue && files.count > FileTree.inlineLimit ? files : nil
+    }
+
+    /// Makes `offMainFiles`' rows off main and publishes them, unless a newer list replaced it meanwhile.
+    private func buildTree() async {
+        guard let files = offMainFiles, built?.files != files else { return }
+        let rows = await FileTree.rowsOffMain(for: files)
+        guard !Task.isCancelled else { return }
+        built = FileTree.Built(files: files, rows: rows)
     }
 }
 
@@ -497,8 +528,11 @@ private struct FileSizeText: View {
 /// The tree view's rows: each folder once (a chain of single-child folders joined as `a/b/c`), then its files, sorted
 /// folders first and by name. Also the pull request's Files changed list (`PRPageLayout.filesTree`).
 enum FileTree {
-    struct Row: Identifiable {
-        enum Content {
+    /// Lists of up to this many files get their rows in the body (`FileListView`); longer ones off main.
+    static let inlineLimit = 5_000
+
+    struct Row: Identifiable, Sendable {
+        enum Content: Sendable {
             /// Its label (single-child folders joined) and its root-relative path.
             case folder(name: String, path: String)
             case file(FileChange)
@@ -507,6 +541,12 @@ enum FileTree {
         let id: String
         let depth: Int
         let content: Content
+    }
+
+    /// A list's rows made off main (`rowsOffMain`), for `Cache.rows(for:sizes:built:)`.
+    struct Built {
+        let files: [FileChange]
+        let rows: [Row]
     }
 
     /// A list's rows, and each folder's files and total size on first use, kept until the list or its sizes change
@@ -520,15 +560,34 @@ enum FileTree {
 
         func rows(for files: [FileChange], sizes: [String: Int64]?) -> [Row] {
             if files != self.files {
-                self.files = files
-                rows = FileTree.rows(for: files)
-                under = [:]
+                show(files, rows: FileTree.rows(for: files))
             }
             if sizes != self.sizes {
                 self.sizes = sizes
                 folderSizes = [:]
             }
             return rows
+        }
+
+        /// `rows(for:sizes:)`, but a list of more than `inlineLimit` files takes its rows from `built` (made off
+        /// main). Until `built` holds that list, the previous list's rows (none at first), not current.
+        func rows(for files: [FileChange], sizes: [String: Int64]?, built: Built?) -> (rows: [Row], isCurrent: Bool) {
+            guard files.count > inlineLimit else { return (rows(for: files, sizes: sizes), true) }
+            if files != self.files {
+                guard let built, built.files == files else { return (rows, false) }
+                show(files, rows: built.rows)
+            }
+            if sizes != self.sizes {
+                self.sizes = sizes
+                folderSizes = [:]
+            }
+            return (rows, true)
+        }
+
+        private func show(_ files: [FileChange], rows: [Row]) {
+            self.files = files
+            self.rows = rows
+            under = [:]
         }
 
         /// The files under `folder`, in the list's order.
@@ -577,6 +636,12 @@ enum FileTree {
         var rows: [Row] = []
         append(root, path: "", depth: 0, to: &rows)
         return rows
+    }
+
+    /// `rows(for:)` off the main actor.
+    @concurrent
+    static func rowsOffMain(for files: [FileChange]) async -> [Row] {
+        rows(for: files)
     }
 
     private static func append(_ node: Node, path: String, depth: Int, to rows: inout [Row]) {

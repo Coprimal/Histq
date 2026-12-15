@@ -11,23 +11,35 @@ public enum LaneLine {
     ) -> Set<Int32> {
         guard rows.count == commits.count, commits.indices.contains(index) else { return [] }
         let lane = rows[index].lane
-        var line: Set<Int32> = [Int32(index)]
+        // Gathered in an array and hashed into the set once at its final size: a line can hold most of a 1M-commit
+        // log, and growing the set insert by insert rehashes it about 20 times.
+        var line: [Int32] = [Int32(index)]
 
-        // Down: first parents in the same lane; a parent always comes after its child.
+        // Down: first parents in the same lane; a parent always comes after its child. When every hash is unique (one
+        // `commitIndex` entry per commit), the lane's next row is tried first, without hashing: the first parent
+        // continues the lane there. Else `commitIndex` decides.
+        let unique = commitIndex.count == commits.count
         var bottom = index
-        while let parent = commits[bottom].parents.first, let at = commitIndex[parent], at > bottom,
-              at < commits.count, commits[at].hash == parent, rows[at].lane == lane {
-            line.insert(Int32(at))
+        while let parent = commits[bottom].parents.first {
+            var at = unique ? bottom + 1 : rows.count
+            while at < rows.count, rows[at].lane != lane { at += 1 }
+            if at == rows.count || commits[at].hash != parent {
+                guard let found = commitIndex[parent], found > bottom, found < commits.count,
+                      commits[found].hash == parent, rows[found].lane == lane
+                else { break }
+                at = found
+            }
+            line.append(Int32(at))
             bottom = at
         }
 
         // Up: the child above whose first parent is the line's top, in the same lane. One pass, O(index).
-        var top = index
+        var topHash = commits[index].hash
         for i in stride(from: index - 1, through: 0, by: -1)
-        where rows[i].lane == lane && commits[i].parents.first == commits[top].hash {
-            line.insert(Int32(i))
-            top = i
+        where rows[i].lane == lane && commits[i].parents.first == topHash {
+            line.append(Int32(i))
+            topHash = commits[i].hash
         }
-        return line
+        return Set(line)
     }
 }

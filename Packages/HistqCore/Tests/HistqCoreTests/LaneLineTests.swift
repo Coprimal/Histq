@@ -22,6 +22,18 @@ struct LaneLineTests {
                 "main's line runs from M2 to the root, without T2 or S")
         #expect(LaneLine.commits(through: 3, commits: commits, rows: Array(rows.dropLast()), commitIndex: index)
             .isEmpty, "mismatched input gives nothing")
+
+        // M merges S; S and A fork from F; the tip O, below F, reuses S's lane. Lanes [0, 1, 0, 0, 1, 0].
+        let reused = [
+            commit("m", ["a", "s"]), commit("s", ["f"]), commit("a", ["f"]), commit("f", ["x"]), commit("o", ["x"]),
+            commit("x", []),
+        ]
+        var reusedLayout = GraphLayout()
+        let reusedRows = reusedLayout.append(reused)
+        let reusedIndex = Dictionary(uniqueKeysWithValues: reused.enumerated().map { ($1.hash, $0) })
+        #expect(reusedRows.map(\.lane) == [0, 1, 0, 0, 1, 0])
+        #expect(LaneLine.commits(through: 1, commits: reused, rows: reusedRows, commitIndex: reusedIndex) == [1],
+                "S's line ends above the fork F and does not take O, the next commit in its lane")
     }
 
     private func commit(_ hash: String, _ parents: [String]) -> Commit {
