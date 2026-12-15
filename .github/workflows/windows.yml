@@ -5,13 +5,9 @@ name: Windows
 # app folder per architecture for the QA VM (artifact Histq-win-<arch>).
 # No MSIX, no signing, no certificate and no secrets: the app runs straight from the folder.
 
+# No push trigger: day-to-day builds and tests run in the Windows VM (windows/scripts/vm-build.sh). Run this by hand
+# (or through a pull request) before a milestone or a release, as the check on real x64 hardware.
 on:
-  push:
-    branches: [main, windows-port]
-    paths:
-      - 'windows/**'
-      - 'scripts/make-fixtures.sh'
-      - '.github/workflows/windows.yml'
   pull_request:
     paths:
       - 'windows/**'
@@ -30,7 +26,7 @@ on:
 permissions:
   contents: read
 
-# The event name keeps a workflow_dispatch run and a push run on the same ref from cancelling each other.
+# The event name keeps a workflow_dispatch run and a pull_request run on the same ref from cancelling each other.
 concurrency:
   group: windows-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true

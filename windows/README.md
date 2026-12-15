@@ -62,7 +62,7 @@ For the VM's tab QA, `fixture-bridge export-workspace <out>` writes a `.histqws`
 
 ## CI
 
-`.github/workflows/windows.yml` runs on pushes to `main` and on pull requests that touch `windows/`, `scripts/make-fixtures.sh` or the workflow, and by hand (`workflow_dispatch`):
+`.github/workflows/windows.yml` runs on pull requests that touch `windows/`, `scripts/make-fixtures.sh` or the workflow, and by hand (`workflow_dispatch`), not on pushes: day-to-day builds and tests run in the Windows VM (`windows/scripts/vm-build.sh`), and CI is the check on real x64 hardware before a milestone or a release:
 
 - `test` (windows-latest, x64) and `test-arm64` (windows-11-arm): `dotnet test` of `tests/Histq.Core.Tests`, with the runner's Git for Windows. Each job sets `core.autocrlf false` before checkout, so the scripts keep LF line endings under Git Bash.
 
