@@ -284,8 +284,8 @@ private struct TabTrack: View {
                     .mask(EdgeFade(leading: edges.leading, trailing: edges.trailing))
                     .frame(width: min(rowWidth, available))
                     .background(WindowDragBlocker())
-                    .onChange(of: model.selectedTabID) { _, id in
-                        guard let id else { return }
+                    .onChange(of: model.selectedTabID, initial: true) { old, id in
+                        guard let id, old != id || model.startsWithSwitch else { return }
                         // On the next turn: a new tab is selected in the same update that adds it, before the row
                         // has laid it out, so scrolling now would stop short of it.
                         DispatchQueue.main.async { withAnimation(animation) { scroller.scrollTo(id) } }

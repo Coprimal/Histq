@@ -7,17 +7,18 @@ import AppKit
 import HistqCore
 import SwiftUI
 
-/// Output's text view and ruler. `revision` changes with every tick or edit; `loadID` with every load.
+/// Output's text view and ruler.
 struct ConflictOutputView: NSViewRepresentable {
-    let merge: ThreeWayMerge
-    let revision: Int
-    let loadID: Int
+    let shown: ConflictMerge
     let sync: ScrollSync
     /// False for a file that is not UTF-8: a typed edit would save the region's U+FFFD display text over its bytes, so
     /// Output is read-only there and only ticks (byte-exact) resolve it.
     var isEditable = true
     /// A typed edit: the new text of the first region of the range (the others become empty). Returns the new merge.
     var onEdit: @MainActor (String, ClosedRange<Int>) -> ThreeWayMerge? = { _, _ in nil }
+    var merge: ThreeWayMerge { shown.merge }
+    var revision: Int { shown.revision }
+    var loadID: Int { shown.loadID }
     @AppStorage(PrefKey.codeFontSize.rawValue, store: Preferences.defaults) private(set) var fontSize = 12.0
     @Environment(\.tabIsShown) private var tabIsShown
     #if DEBUG
@@ -88,7 +89,7 @@ struct ConflictOutputView: NSViewRepresentable {
 
 /// Keeps the text view equal to the merge's Output and turns typing into manual overrides.
 @MainActor
-final class ConflictOutputController: NSObject, NSTextViewDelegate {
+final class ConflictOutputController: NSObject, NSTextViewDelegate, @MainActor NSTextStorageDelegate {
     private weak var textView: ConflictTextView?
     private weak var ruler: ConflictLineRuler?
     private var view: ConflictOutputView?
@@ -106,6 +107,12 @@ final class ConflictOutputController: NSObject, NSTextViewDelegate {
     /// The text is exactly `merge`'s Output (false from a typed edit until the merge is shown again): only then can a
     /// tick patch the regions it changed.
     private var textMatchesMerge = false
+    /// The character changes the text took, other than the controller's own, since it was last exactly `merge`'s Output.
+    private var edits: [(range: NSRange, delta: Int)] = []
+    /// `fillLayout` of the last load or font size.
+    private var layoutTask: Task<Void, Never>?
+    /// The longest one turn of `fillLayout` keeps the main actor (nanoseconds).
+    private static let layoutSlice: UInt64 = 8_000_000
 
     private static var styles: [CGFloat: [NSAttributedString.Key: Any]] = [:]
 
@@ -140,6 +147,7 @@ final class ConflictOutputController: NSObject, NSTextViewDelegate {
         self.textView = textView
         self.ruler = ruler
         textView.delegate = self
+        textView.textStorage?.delegate = self
         textView.controller = self
         // The ruler draws the numbers of the lines on screen: it redraws with every scroll.
         if let clip = textView.enclosingScrollView?.contentView {
@@ -163,10 +171,12 @@ final class ConflictOutputController: NSObject, NSTextViewDelegate {
         guard shown?.loadID != view.loadID || shown?.revision != view.revision || shown?.fontSize != view.fontSize
         else { return }
         let resized = shown.map { $0.fontSize != view.fontSize } ?? false
+        let loaded = shown?.loadID != view.loadID
         shown = (view.loadID, view.revision, view.fontSize)
         DiffLayout.use(view.fontSize)
         if resized { resize() }
         show(view.merge)
+        if loaded || resized { fillLayout() }
         UITiming.conflictTickShown()
         #if DEBUG
         // DEBUG `-HistqConflictCheck YES`: `conflict-text mismatch <0|1>`, whether the text differs from the merge's Output.
@@ -176,13 +186,34 @@ final class ConflictOutputController: NSObject, NSTextViewDelegate {
         #endif
     }
 
+    /// Lays the text out to its end in slices over main actor turns, as the file editor does: the layout is contiguous,
+    /// so the first key typed further down would otherwise lay out every line above it at once.
+    private func fillLayout() {
+        layoutTask?.cancel()
+        layoutTask = Task { [weak self] in
+            while let manager = self?.textView?.layoutManager, let length = self?.textView?.textStorage?.length {
+                var next = manager.firstUnlaidCharacterIndex()
+                guard next < length else { return }
+                let deadline = DispatchTime.now().uptimeNanoseconds &+ Self.layoutSlice
+                repeat {
+                    let from = next
+                    manager.ensureLayout(forCharacterRange: NSRange(location: from, length: min(16_384, length - from)))
+                    next = manager.firstUnlaidCharacterIndex()
+                    guard next > from else { return }
+                } while next < length && DispatchTime.now().uptimeNanoseconds < deadline
+                guard (try? await Task.sleep(for: .milliseconds(1))) != nil else { return }
+            }
+        }
+    }
+
     /// Makes the text equal to `merge`'s Output, replacing only the lines of the regions re-rendered since the merge it
-    /// shows (`patch`), else only the characters between the common start and end (the scroll offset and the caret stay
-    /// where they were), then redraws the tints and the numbers.
-    private func show(_ merge: ThreeWayMerge) {
+    /// shows (`patch`), nothing when the typed edit `merge` was made from already left it so (`holds`), else only the
+    /// characters between the common start and end (the scroll offset and the caret stay where they were), then redraws
+    /// the tints and the numbers.
+    private func show(_ merge: ThreeWayMerge, typedIn regions: ClosedRange<Int>? = nil) {
         defer { self.merge = merge }
         guard let textView, let storage = textView.textStorage else { return }
-        if !patch(to: merge, storage: storage) {
+        if !patch(to: merge, storage: storage), !holds(merge, typedIn: regions, storage: storage) {
             let new = merge.outputText as NSString
             let old = storage.string as NSString
             if !new.isEqual(to: old as String) {
@@ -206,6 +237,7 @@ final class ConflictOutputController: NSObject, NSTextViewDelegate {
             lineStarts = starts
         }
         textMatchesMerge = true
+        edits = []
         textView.tints = Self.tints(merge)
         textView.needsDisplay = true
         ruler?.tints = textView.tints
@@ -229,20 +261,51 @@ final class ConflictOutputController: NSObject, NSTextViewDelegate {
         let newLines = merge.regions[first].output.lowerBound..<merge.regions[last].output.upperBound
         let start = lineStarts[oldLines.lowerBound]
         let end = lineStarts[oldLines.upperBound]
+        replace(NSRange(location: start, length: end - start), with: merge.outputLines[newLines].joined())
+        moveLineStarts(oldLines, to: merge.outputLines[newLines])
+        return true
+    }
+
+    /// A typed edit's change: whether the text already is `merge`'s Output, so nothing is left to replace. It is when
+    /// the text took exactly one change since it was the shown merge's Output, inside the lines of `regions`, those lines
+    /// now read as `merge`'s, and the two merges have the same Output around them. Compares only those lines. False when
+    /// any of this does not hold (a line break the merge put back, several changes at once): `show` then compares the
+    /// whole text.
+    private func holds(_ merge: ThreeWayMerge, typedIn regions: ClosedRange<Int>?, storage: NSTextStorage) -> Bool {
+        guard let regions, let shown = self.merge, edits.count == 1, let edit = edits.first,
+              lineStarts.count == shown.outputLines.count + 1, storage.length == lineStarts[lineStarts.count - 1] + edit.delta,
+              merge.matchesOutput(of: shown, outside: regions)
+        else { return false }
+        let oldLines = shown.regions[regions.lowerBound].output.lowerBound..<shown.regions[regions.upperBound].output.upperBound
+        let newLines = merge.regions[regions.lowerBound].output.lowerBound..<merge.regions[regions.upperBound].output.upperBound
+        let start = lineStarts[oldLines.lowerBound]
+        let end = lineStarts[oldLines.upperBound] + edit.delta
+        guard edit.range.location >= start, NSMaxRange(edit.range) <= end else { return false }
+        // UTF-16 units, not `String ==`: that one takes é and e + U+0301 as equal.
+        let new = Array(merge.outputLines[newLines].joined().utf16)
+        guard new.count == end - start else { return false }
+        var typed = [unichar](repeating: 0, count: new.count)
+        storage.mutableString.getCharacters(&typed, range: NSRange(location: start, length: typed.count))
+        guard typed == new else { return false }
+        moveLineStarts(oldLines, to: merge.outputLines[newLines])
+        return true
+    }
+
+    /// `lineStarts` once `lines` took the place of the lines `oldLines`: theirs, and the later ones moved.
+    private func moveLineStarts(_ oldLines: Range<Int>, to lines: ArraySlice<String>) {
+        let end = lineStarts[oldLines.upperBound]
         var starts: [Int] = []
-        starts.reserveCapacity(newLines.count)
-        var offset = start
-        for line in merge.outputLines[newLines] {
+        starts.reserveCapacity(lines.count)
+        var offset = lineStarts[oldLines.lowerBound]
+        for line in lines {
             starts.append(offset)
             offset += line.utf16.count
         }
-        replace(NSRange(location: start, length: end - start), with: merge.outputLines[newLines].joined())
         let delta = offset - end
         lineStarts.replaceSubrange(oldLines, with: starts)
         if delta != 0 {
             for index in (oldLines.lowerBound + starts.count)..<lineStarts.count { lineStarts[index] += delta }
         }
-        return true
     }
 
     /// Replaces `replaced` with `text` as the controller (not a user edit); a caret after it moves with the text after
@@ -304,10 +367,7 @@ final class ConflictOutputController: NSObject, NSTextViewDelegate {
     func textView(_ textView: NSTextView, shouldChangeTextIn range: NSRange, replacementString: String?) -> Bool {
         guard !isSyncing else { return true }
         guard let merge, let replacementString else { return false }
-        // The UTF-16 offset where each Output line starts, and the end.
-        var starts = [0]
-        starts.reserveCapacity(merge.outputLines.count + 1)
-        for line in merge.outputLines { starts.append(starts[starts.count - 1] + line.utf16.count) }
+        let starts = lineStarts
         func line(at offset: Int) -> Int {
             var low = 0
             var high = starts.count - 1
@@ -334,6 +394,12 @@ final class ConflictOutputController: NSObject, NSTextViewDelegate {
         return true
     }
 
+    func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorageEditActions,
+                     range editedRange: NSRange, changeInLength delta: Int)
+    {
+        if !isSyncing, editedMask.contains(.editedCharacters) { edits.append((editedRange, delta)) }
+    }
+
     func textDidChange(_ notification: Notification) {
         guard !isSyncing else { return }
         // The text now holds the typing: no patch until the merge is shown again.
@@ -345,7 +411,7 @@ final class ConflictOutputController: NSObject, NSTextViewDelegate {
         guard NSMaxRange(span) <= text.length else { return }
         guard let merge = view.onEdit(text.substring(with: span), pending.regions) else { return }
         // The merge may differ from what was typed (a line break between two regions comes back): show it.
-        show(merge)
+        show(merge, typedIn: pending.regions)
     }
 
     #if DEBUG

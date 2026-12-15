@@ -124,9 +124,14 @@ private struct VerticalTabList: View {
             }
             .scrollBounceBehavior(.basedOnSize)
             .background(WindowDragBlocker())
-            .onChange(of: model.selectedTabID) { _, id in
+            .onChange(of: model.selectedTabID, initial: true) { old, id in
                 guard let id else { return }
-                withAnimation(animation) { scroller.scrollTo(id) }
+                if old != id {
+                    withAnimation(animation) { scroller.scrollTo(id) }
+                } else if model.startsWithSwitch {
+                    // On the next turn: the rows are not laid out in the first update.
+                    DispatchQueue.main.async { withAnimation(animation) { scroller.scrollTo(id) } }
+                }
             }
             .onChange(of: model.groupPopoverID) { _, id in
                 guard let id else { return }

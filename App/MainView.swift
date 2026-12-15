@@ -215,7 +215,10 @@ private struct TabContent: View {
             }
         }
         // Every switch, whether or not the tab's view is rebuilt: the shown tab takes the keyboard in this update.
-        .onChange(of: model.selectedTabID) {
+        .onChange(of: model.selectedTabID, initial: true) { old, new in
+            guard old != new || model.startsWithSwitch else { return }
+            // Next turn: the tab strip reads it in this update too.
+            if model.startsWithSwitch { DispatchQueue.main.async { model.startsWithSwitch = false } }
             let repo = model.selectedIndex.flatMap { model.tabs[$0].repoURL?.lastPathComponent } ?? "-"
             UITiming.tabShown("\(model.selectedIndex ?? -1) \(repo)")
             model.focusShownTab(repo: repo)

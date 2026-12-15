@@ -123,6 +123,27 @@ struct ThreeWayMergeTests {
         #expect(merge.unresolvedCount == 1)
     }
 
+    @Test("matchesOutput is true only when nothing outside the edited regions changed")
+    func matchesOutputOutsideEditedRegions() async throws {
+        let fx = try await Repo()
+        defer { fx.copy.remove() }
+        let shown = try await fx.longMerge()
+        let first = shown.conflictRegions[0]
+
+        var edited = shown
+        // No final newline: the merge adds it back, so the line after the region keeps its bytes.
+        edited.setManualText("hand merged 10\nand one more line", region: first)
+        #expect(edited.matchesOutput(of: shown, outside: first...first))
+
+        // A change in another region breaks the match for the first region alone, not for the span over both.
+        let second = shown.conflictRegions[1]
+        edited.setTicked(true, side: .b, conflict: 1)
+        #expect(!edited.matchesOutput(of: shown, outside: first...first))
+        #expect(edited.matchesOutput(of: shown, outside: first...second))
+
+        #expect(!edited.matchesOutput(of: shown, outside: first...shown.regions.count))
+    }
+
     @Test("gone.txt loads as modify/delete and add.txt as add/add without a base")
     func otherConflictKinds() async throws {
         let fx = try await Repo()

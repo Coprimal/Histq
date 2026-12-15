@@ -115,9 +115,32 @@ enum FileSearch {
         return words.allSatisfy { text.contains($0) }
     }
 
+    /// `text` without case and diacritics, each run of "-", "_", "/" and white space as one space. A plain pass, not a
+    /// regex: it runs for every path of a commit on each key.
     private static func fold(_ text: String) -> String {
-        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
-            .replacing(/[-_\/\s]+/, with: " ")
+        let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+        var inRun = false
+        if folded.utf8.allSatisfy({ $0 < 0x80 }) {
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(folded.utf8.count)
+            for byte in folded.utf8 {
+                let isSeparator = switch byte {
+                case UInt8(ascii: "-"), UInt8(ascii: "_"), UInt8(ascii: "/"), UInt8(ascii: " "), 0x09...0x0D: true
+                default: false
+                }
+                if !isSeparator { bytes.append(byte) } else if !inRun { bytes.append(UInt8(ascii: " ")) }
+                inRun = isSeparator
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        // By character, so a separator with a combining mark on it counts as it would in a regex.
+        var result = ""
+        for character in folded {
+            let isSeparator = character == "-" || character == "_" || character == "/" || character.isWhitespace
+            if !isSeparator { result.append(character) } else if !inRun { result.append(" ") }
+            inRun = isSeparator
+        }
+        return result
     }
 }
 

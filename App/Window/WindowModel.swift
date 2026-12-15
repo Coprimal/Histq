@@ -163,6 +163,9 @@ final class WindowModel {
     /// first select), applied when it is made; until then the next save keeps them as they were. Observed: a profile
     /// picked in such a tab's menu (`setProfile`) redraws its dot and saves the session.
     private var restored: [Tab.ID: SavedTab] = [:]
+    /// The window opens on another tab than the one it was made with (a restored session, several folders at once):
+    /// its content's first update, which sees no change of the selected tab, acts as on a tab switch. Off after it.
+    @ObservationIgnored var startsWithSwitch = false
     /// The page the window shows: the selected tab (`.home`).
     let navigation = Navigation()
     /// The Settings modal shows over the page (task 9.7). Read only by `ModalHost`, the toolbar and the backdrop

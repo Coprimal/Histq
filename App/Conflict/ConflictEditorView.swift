@@ -69,6 +69,26 @@ struct ConflictDocument: Sendable {
     }
 }
 
+/// Equal when they are the same load with the same choices, without reading a line: SwiftUI compares the document (in
+/// every view and closure that holds it) at each update, and a file can have tens of thousands of lines. `revision`
+/// changes with every change of `merge`; the rest is read once per load.
+extension ConflictDocument: Equatable {
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.loadID == b.loadID && a.revision == b.revision && a.current == b.current
+            && a.isAIIgnored == b.isAIIgnored && a.aiIgnoreUnreadable == b.aiIgnoreUnreadable
+    }
+}
+
+/// The merge a view of the editor shows: equal by its load and revision, as the document is, never line by line.
+/// `revision` changes with every tick or edit; `loadID` with every load.
+struct ConflictMerge: Equatable {
+    let merge: ThreeWayMerge
+    let loadID: Int
+    let revision: Int
+
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.loadID == b.loadID && a.revision == b.revision }
+}
+
 /// Panel2 while a conflicted file is open: the header card at once, then the editor's cards (skeletons until loaded).
 struct ConflictEditorView: View {
     let session: RepoSession
@@ -210,17 +230,18 @@ private struct ConflictContent: View {
     var body: some View {
         if let merge = document.merge {
             let _ = sync.merge = merge
+            let shown = ConflictMerge(merge: merge, loadID: document.loadID, revision: document.revision)
             VStack(spacing: SectionCardMetrics.spacing) {
                 // A and B in one card, side by side, split by a 1 pt line (a `Divider` in an HStack is vertical).
                 SectionCard(nil, contentPadding: 0) {
                     HStack(spacing: 0) {
-                        pane(.a, merge: merge)
+                        pane(.a, shown)
                         Divider()
-                        pane(.b, merge: merge)
+                        pane(.b, shown)
                     }
                 }
                 .frame(maxHeight: .infinity)
-                ConflictOutputCard(session: session, document: document, merge: merge, sync: sync)
+                ConflictOutputCard(session: session, document: document, shown: shown, sync: sync)
                     .frame(maxHeight: .infinity)
             }
             .task(id: document.loadID) {
@@ -234,8 +255,9 @@ private struct ConflictContent: View {
     }
 
     /// One side's header (its tick-all checkbox, badge and title) over its lines.
-    private func pane(_ side: ThreeWayMerge.Side, merge: ThreeWayMerge) -> some View {
+    private func pane(_ side: ThreeWayMerge.Side, _ shown: ConflictMerge) -> some View {
         let isA = side == .a
+        let merge = shown.merge
         let hasLines = merge.conflictLineCount(side) > 0
         let allTicked = merge.allConflictLinesTicked(side)
         return VStack(spacing: 0) {
@@ -257,8 +279,7 @@ private struct ConflictContent: View {
             .frame(height: 34)
             Divider()
             ConflictLinePane(
-                side: side, lines: isA ? document.aLines : document.bLines, merge: merge,
-                revision: document.revision, loadID: document.loadID, sync: sync,
+                side: side, lines: isA ? document.aLines : document.bLines, shown: shown, sync: sync,
                 onTickLines: { [session] ticked, lines in session.setConflictTicked(ticked, side: side, lines: lines) })
                 .frame(maxHeight: .infinity)
         }
@@ -312,8 +333,9 @@ private struct PaneTitle: View {
 private struct ConflictOutputCard: View {
     let session: RepoSession
     let document: ConflictDocument
-    let merge: ThreeWayMerge
+    let shown: ConflictMerge
     let sync: ScrollSync
+    private var merge: ThreeWayMerge { shown.merge }
 
     var body: some View {
         let count = merge.conflictCount
@@ -329,7 +351,7 @@ private struct ConflictOutputCard: View {
                 .frame(height: 34)
                 Divider()
                 ConflictOutputView(
-                    merge: merge, revision: document.revision, loadID: document.loadID, sync: sync,
+                    shown: shown, sync: sync,
                     isEditable: document.isUTF8,
                     onEdit: { [session] text, regions in session.editConflictOutput(text, regions: regions) })
                     .frame(maxHeight: .infinity)

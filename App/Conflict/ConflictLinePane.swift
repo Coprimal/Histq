@@ -14,17 +14,18 @@ enum ConflictLayout {
     static let barWidth: CGFloat = 3
 }
 
-/// One side's lines and checkboxes. `revision` changes with every tick or edit (the rows redraw); `loadID` with every
-/// load (the rows reload), as a new code font size does.
+/// One side's lines and checkboxes. `shown.revision` changes with every tick or edit (the rows redraw); `shown.loadID`
+/// with every load (the rows reload), as a new code font size does.
 struct ConflictLinePane: NSViewRepresentable {
     let side: ThreeWayMerge.Side
     /// The side's lines without their line breaks.
     let lines: [String]
-    let merge: ThreeWayMerge
-    let revision: Int
-    let loadID: Int
+    let shown: ConflictMerge
     let sync: ScrollSync
     var onTickLines: @MainActor (Bool, [Int]) -> Void = { _, _ in }
+    var merge: ThreeWayMerge { shown.merge }
+    var revision: Int { shown.revision }
+    var loadID: Int { shown.loadID }
     @AppStorage(PrefKey.codeFontSize.rawValue, store: Preferences.defaults) private(set) var fontSize = 12.0
     @Environment(\.tabIsShown) private var tabIsShown
 
@@ -127,8 +128,12 @@ final class ConflictPaneController: NSObject, NSTableViewDataSource, NSTableView
                 uniqueKeysWithValues: view.merge.conflictRegions.enumerated().map { ($0.element, $0.offset) })
             let digits = max(3, String(view.lines.count).count)
             numberWidth = CGFloat(digits) * DiffLayout.charWidth + 12
-            let longest = view.lines.reduce(0) { longest, line in
-                max(longest, line.utf16.count + line.utf16.count { $0 == 0x09 } * (DiffLayout.tabWidth - 1))
+            // Plain loops: a closure per character checks that it runs on the main actor each time (millions of them).
+            var longest = 0
+            for line in view.lines {
+                var tabs = 0
+                for byte in line.utf8 where byte == 0x09 { tabs += 1 }
+                longest = max(longest, line.utf16.count + tabs * (DiffLayout.tabWidth - 1))
             }
             table.reloadData()
             table.contentWidth = textX + CGFloat(longest) * DiffLayout.charWidth + 24

@@ -165,6 +165,21 @@ public struct ThreeWayMerge: Sendable, Hashable {
         return first..<(last + 1)
     }
 
+    /// Whether Output before and after the regions `edited` is byte for byte `shown`'s: an edit of those regions changed
+    /// nothing else (a line break added to or dropped from the line before them would). Cheap: the two merges share the
+    /// bytes of the lines neither re-made.
+    public func matchesOutput(of shown: ThreeWayMerge, outside edited: ClosedRange<Int>) -> Bool {
+        guard regions.count == shown.regions.count, regions.indices.contains(edited.lowerBound),
+              regions.indices.contains(edited.upperBound)
+        else { return false }
+        let start = regions[edited.lowerBound].output.lowerBound
+        let end = regions[edited.upperBound].output.upperBound
+        let shownStart = shown.regions[edited.lowerBound].output.lowerBound
+        let shownEnd = shown.regions[edited.upperBound].output.upperBound
+        return outputBytes[..<start] == shown.outputBytes[..<shownStart]
+            && outputBytes[end...] == shown.outputBytes[shownEnd...]
+    }
+
     /// Ticks or unticks every line of one side of conflict `k` (the per-hunk checkbox).
     public mutating func setTicked(_ ticked: Bool, side: Side, conflict k: Int) {
         let region = regions[conflictRegions[k]]

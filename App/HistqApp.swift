@@ -512,8 +512,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     /// Creates a window with one Welcome tab, at `frame` when it is on a screen (session restore), in `workspace` (nil:
-    /// Untitled); it is not shown yet.
-    private func newWindow(frame: NSRect? = nil, workspace: Workspace? = nil) -> Entry {
+    /// Untitled); it is not shown yet. `fill` opens the window's first tabs, before the content is built: the content's
+    /// first layout is then the one shown, never a Welcome page replaced at once.
+    private func newWindow(frame: NSRect? = nil, workspace: Workspace? = nil, fill: (Entry) -> Void = { _ in }) -> Entry {
         let model = WindowModel()
         // Before any session is made, so each one's `profileScope` follows the membership.
         model.workspace = workspace
@@ -524,7 +525,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         hosting.sizingOptions = []
         // The window's toolbar is AppKit's (`HeaderToolbar`): SwiftUI bridges none, so content updates never touch it.
         hosting.sceneBridgingOptions = []
-        let window = NSWindow(contentViewController: hosting)
+        // The content joins last, once the window has its frame and tabs: each earlier change of the window would lay
+        // it out again. Full size content: the background runs under the toolbar too.
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: WindowSizing.preferred),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: true)
         let toolbar = HeaderToolbar(model: model, updater: updater)
         window.toolbar = toolbar.toolbar
         toolbar.insertItemsIfMissing()
@@ -541,8 +547,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             window.setValue(true, forKey: "titlebarHandlesDoubleClickWhenTransparent")
         }
         window.titlebarSeparatorStyle = .none
-        // Full size content: the background runs under the toolbar too.
-        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.isReleasedWhenClosed = false
         let previewScreen = WindowSizing.previewScreen
         window.setContentSize(WindowSizing.launchSize ?? WindowSizing.initialSize(on: previewScreen ?? NSScreen.main))
@@ -580,9 +584,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // restore does.
         model.openWindow = { [weak self, weak model] tabs, groups, selected, missing in
             guard let self else { return }
-            let entry = newWindow(workspace: model?.workspace)
-            entry.model.restore(tabs, selected: selected, missing: missing, groups: groups)
-            show(entry)
+            show(newWindow(workspace: model?.workspace) { entry in
+                entry.model.restore(tabs, selected: selected, missing: missing, groups: groups)
+            })
         }
         model.window = window
         let entry = Entry(window: window, model: model, state: state, toolbar: toolbar)
@@ -591,6 +595,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         entries.append(entry)
         trackSession(of: model)
+        let firstTabID = model.selectedTabID
+        fill(entry)
+        model.startsWithSwitch = model.selectedTabID != firstTabID
+        // At the window's size, or the window would take the content's.
+        hosting.view.frame = NSRect(origin: .zero, size: window.contentRect(forFrameRect: window.frame).size)
+        window.contentViewController = hosting
         return entry
     }
 
@@ -638,9 +648,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // Same while the workspaces were read: their layouts stay `open` for the next launch.
         guard entries.isEmpty else { return }
         var placed = (loaded?.session.windows ?? []).map { saved in
-            let entry = newWindow(frame: saved.frame)
-            entry.model.restore(saved.tabs, selected: saved.selectedTab, missing: loaded?.missing ?? [],
-                                groups: saved.manualTabGroups, closedGroups: saved.closedTabGroups)
+            let entry = newWindow(frame: saved.frame) { entry in
+                entry.model.restore(saved.tabs, selected: saved.selectedTab, missing: loaded?.missing ?? [],
+                                    groups: saved.manualTabGroups, closedGroups: saved.closedTabGroups)
+            }
             return Placed(entry: entry, group: saved.group, tabIndex: saved.tabIndex,
                           isSelectedInGroup: saved.isSelectedInGroup)
         }
@@ -683,18 +694,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         for window in layout?.windows ?? [] where saved[window.id] == nil { saved[window.id] = window }
         let placed = resolved.windows.map { window in
             let place = saved[window.id]
-            let entry = newWindow(frame: place.map { NSRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) },
-                                  workspace: workspace)
-            entry.model.windowID = window.id
             let collapsed = Set(place?.collapsedGroups ?? [])
             let groups = window.tabGroups?.map { group in
                 SavedTabGroup(id: group.id, name: group.name, color: group.color,
                               collapsed: collapsed.contains(group.id) ? true : nil)
             }
-            entry.model.restore(window.tabs, selected: selectedTab(of: window, path: place?.selectedPath,
-                                                                    collapsed: collapsed),
-                                missing: resolved.missing, groups: groups, closedGroups: window.closedTabGroups,
-                                repoKeys: repoKeys)
+            let entry = newWindow(frame: place.map { NSRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) },
+                                  workspace: workspace) { entry in
+                entry.model.windowID = window.id
+                entry.model.restore(window.tabs, selected: selectedTab(of: window, path: place?.selectedPath,
+                                                                        collapsed: collapsed),
+                                    missing: resolved.missing, groups: groups, closedGroups: window.closedTabGroups,
+                                    repoKeys: repoKeys)
+            }
             return Placed(entry: entry, group: place?.group, tabIndex: place?.tabIndex ?? 0,
                           isSelectedInGroup: place?.isSelectedInGroup ?? true)
         }
@@ -991,7 +1003,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return openTabbedWindows(folders, count: count)
         }
         #endif
-        let entry = target() ?? newWindow()
+        guard let entry = target() else {
+            return show(newWindow { entry in for folder in folders { entry.model.openTab(folder) } })
+        }
         // Never under the onboarding (its tour's demo tab keeps the selection): the folders open once it ends.
         if entry.model.isOnboarding {
             entry.model.openAfterOnboarding(folders)
