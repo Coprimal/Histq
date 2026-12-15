@@ -95,20 +95,23 @@ namespace Histq.App
     /// <see cref="App"/> before any window opens; zero requests leave the process), see <see cref="GitHubStub"/>, with
     /// <c>-HistqGitHubStubDelay "&lt;ms&gt;[,&lt;path part&gt;=&lt;ms&gt;...]"</c> and the Mac's other stub flags;
     /// <c>-HistqHostingStubKind gitlab</c> makes it GitLab's (<see cref="GitLabStub"/>, gitlab.com only), <c>bitbucket</c>
-    /// Bitbucket Cloud's (<see cref="BitbucketStub"/>, api.bitbucket.org only) and <c>bbdc</c> Bitbucket Data Center's
-    /// (<see cref="BitbucketDCStub"/>, bitbucket.example.com only).</item>
-    /// <item><c>-HistqSignInRun github|gitlab</c> (with <c>-HistqGitHubStub YES</c>, for gitlab with
-    /// <c>-HistqHostingStubKind gitlab</c>, and <c>-HistqStateDir</c>, alone): Settings › Integrations › Add Account ›
-    /// GitHub or GitLab on the stub, then Disconnect; refused without the stub of its host; see
-    /// <see cref="QaSignInRun"/>.</item>
+    /// Bitbucket Cloud's (<see cref="BitbucketStub"/>, api.bitbucket.org only), <c>bbdc</c> Bitbucket Data Center's
+    /// (<see cref="BitbucketDCStub"/>, bitbucket.example.com only) and <c>azure</c> Azure DevOps's
+    /// (<see cref="AzureDevOpsStub"/>, dev.azure.com and app.vssps.visualstudio.com, and the Entra token route).</item>
+    /// <item><c>-HistqSignInRun github|gitlab|azure</c> (with <c>-HistqGitHubStub YES</c>, for gitlab or azure with
+    /// <c>-HistqHostingStubKind gitlab</c> or <c>azure</c>, and <c>-HistqStateDir</c>, alone): Settings › Integrations ›
+    /// Add Account › GitHub, GitLab or Azure DevOps (Sign in with Microsoft through the loopback) on the stub, then
+    /// Disconnect; refused without the stub of its host; see <see cref="QaSignInRun"/>.</item>
     /// <item><c>-HistqPrRun stub</c> (with <c>-HistqGitHubStub YES</c>, <c>-HistqStateDir</c> and a repo tab) or
     /// <c>-HistqPrRun real:2</c> (no stub flag, the persistent profile's demo repo): a PRs tab row's click, the
     /// Conversation's placeholder and content timing, reply/resolve (and react on the stub) with their request counts;
     /// on the stub only, then the page steps (tab switches, inline comment, review, sidebar edits, close/reopen, merge;
     /// the repo from <c>qa-data.sh pr-stub-repo</c>, its origin a local bare repo; on GitLab's stub its own steps:
     /// approve/unapprove, award, Start thread, the Activity's sort, merge with Squash commits; on Bitbucket's no react,
-    /// then approve, request changes, tasks, decline (and Data Center's reopen), merge with Close source branch); real
-    /// mode cleans up its own reply and resolve; see <see cref="QaPrRun"/>.</item>
+    /// then approve, request changes, tasks, decline (and Data Center's reopen), merge with Close source branch; on Azure
+    /// DevOps's a like as the react, then the local diff's files and inline threads, approve and wait for author,
+    /// abandon and reactivate, complete with squash); real mode cleans up its own reply and resolve; see
+    /// <see cref="QaPrRun"/>.</item>
     /// <item><c>-HistqOpenSettings &lt;pane&gt;</c>: once the launch's windows are restored, the Settings window opens at
     /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>, <c>integrations</c>; unknown: the pane shown last), as Settings… does
     /// (<see cref="WindowManager.OpenSettings"/>), for the VM checks.</item>
@@ -14364,6 +14367,21 @@ namespace Histq.App
     /// runs in this flow yet), BrowserLaunch's records and launches, and <c>cleanupDeleted</c> (a final
     /// DeleteProfile of the probe id on every exit path, 0 when Disconnect left nothing). Never a token, a device code or
     /// a secret: lengths, booleans, counts, routes and timings only.
+    /// <para>
+    /// <c>azure</c> (task 16.3; with <c>-HistqHostingStubKind azure</c>): Add Account › Azure DevOps, Sign in with
+    /// Microsoft on the stub, through the dialog's own loopback flow. There is no device code: <c>codeShown</c> and
+    /// <c>open</c> are replaced by <c>authorized</c>: the dialog opened Microsoft's authorize URL, which BrowserLaunch
+    /// recorded (no browser), and the stub's authorize step (AzureDevOpsStub.AuthorizeRecorded) read it and delivered a
+    /// code and the state to the listener on 127.0.0.1 (<c>authorize</c>: booleans of what the URL held and the
+    /// callback's status; <c>browserRecorded</c> keeps only each URL's scheme, host and path, never its query). Then
+    /// <c>signedIn</c> as above with the stub's long token (<c>tokenBytes</c> over 2560, so it is stored in parts,
+    /// <c>tokenRecords</c> and <c>oauthRecords</c>: the target's own Credential Manager records counted by name, never
+    /// read; <c>oauthRecord</c> and <c>oauthRefresh</c>: its <c>#oauth</c> record and refresh token read back);
+    /// <c>paneChecked</c> also waits for the row's Organizations line (<c>organizations</c>: how many; the stub has one);
+    /// <c>renewed</c>: one renewal through the app's refresher (the token handed in as refused, as after a 401), the
+    /// refresh token rotated (compared in memory as SHA-256) and the token still the stub's; then <c>disconnected</c>,
+    /// with <c>ownRecordsAfter</c> (every record of the probe id by name, parts included: 0).
+    /// </para>
     /// </summary>
     internal sealed class QaSignInRun
     {
@@ -14399,18 +14417,39 @@ namespace Histq.App
             _flagError = flagError;
         }
 
-        /// <summary>The run's host kind: GitLab for <c>gitlab</c>, else GitHub.</summary>
-        private HostingKind Kind => _kind == "gitlab" ? HostingKind.GitLab : HostingKind.GitHub;
+        /// <summary>The run's host kind: GitLab for <c>gitlab</c>, Azure DevOps for <c>azure</c>, else GitHub.</summary>
+        private HostingKind Kind => _kind switch
+        {
+            "gitlab" => HostingKind.GitLab,
+            "azure" => HostingKind.AzureDevOps,
+            _ => HostingKind.GitHub,
+        };
 
-        /// <summary>The account's host: gitlab.com or github.com.</summary>
-        private string AccountHost => Kind == HostingKind.GitLab ? GitLabStub.Repository.Host : "github.com";
+        /// <summary>Azure DevOps's run (task 16.3): Sign in with Microsoft through the loopback, no device code.</summary>
+        private bool IsAzure => Kind == HostingKind.AzureDevOps;
+
+        /// <summary>The account's host: gitlab.com, dev.azure.com or github.com.</summary>
+        private string AccountHost => Kind switch
+        {
+            HostingKind.GitLab => GitLabStub.Repository.Host,
+            HostingKind.AzureDevOps => AzureDevOpsStub.Repository.Host,
+            _ => "github.com",
+        };
 
         /// <summary>The verification page the stub sends (Open records it).</summary>
         private string VerificationUri => Kind == HostingKind.GitLab ? GitLabStub.VerificationUri : GitHubStub.VerificationUri;
 
         /// <summary>The token check's route in the stub's ledger (the dialog's and the pane's GET of the token's
         /// user).</summary>
-        private string UserRoute => Kind == HostingKind.GitLab ? "GET gitlab.com/api/v4/user" : "GET api.github.com/user";
+        private string UserRoute => Kind switch
+        {
+            HostingKind.GitLab => "GET gitlab.com/api/v4/user",
+            HostingKind.AzureDevOps => $"GET {AzureDevOpsStub.ProfileHost}/_apis/profile/profiles/me",
+            _ => "GET api.github.com/user",
+        };
+
+        /// <summary>Azure DevOps's organizations read in the stub's ledger (the pane's check).</summary>
+        private static string AccountsRoute => $"GET {AzureDevOpsStub.ProfileHost}/_apis/accounts";
 
         /// <summary>The run of <paramref name="arguments"/>; null without the flag.</summary>
         public static QaSignInRun? Read(IReadOnlyList<string> arguments)
@@ -14418,9 +14457,9 @@ namespace Histq.App
             if (!arguments.Contains(Flag, StringComparer.Ordinal))
                 return null;
             string? kind = new LaunchFlags(arguments).String(Flag);
-            return kind is "github" or "gitlab"
+            return kind is "github" or "gitlab" or "azure"
                 ? new QaSignInRun(kind, null)
-                : new QaSignInRun(null, $"the kind must be github or gitlab (the hosts with a stub yet), not '{DisplayText.Sanitize(kind, 64)}'");
+                : new QaSignInRun(null, $"the kind must be github, gitlab or azure (the hosts with a stub sign-in), not '{DisplayText.Sanitize(kind, 64)}'");
         }
 
         /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
@@ -14448,7 +14487,7 @@ namespace Histq.App
             string? refusal = !GitHubStub.IsEnabled
                 ? $"refused: a hosting stub flag ({GitHubStub.Flag} YES) is required; without it the sign-in would reach the real host"
                 : GitHubStub.Kind != Kind
-                    ? $"refused: {Flag} {_kind} needs the hosting stub of its host (-HistqHostingStubKind {(Kind == HostingKind.GitLab ? "gitlab" : "none or github")}); the stub serves another host"
+                    ? $"refused: {Flag} {_kind} needs the hosting stub of its host (-HistqHostingStubKind {(Kind switch { HostingKind.GitLab => "gitlab", HostingKind.AzureDevOps => "azure", _ => "none or github" })}); the stub serves another host"
                 : !_stateDirMode
                     ? $"refused: {StatePaths.StateDirFlag} <dir> is required: the run writes profiles.json, which must not be the real state folder's"
                     : null;
@@ -14580,7 +14619,114 @@ namespace Histq.App
             _step = "signIn";
             if (!signIn.QaSignInEnabled)
                 throw new InvalidOperationException("Sign In is not enabled");
+            int recordedAtSignIn = Support.BrowserLaunch.Recorded.Count;
             signIn.QaSignIn();
+            if (IsAzure)
+            {
+                await AuthorizedAsync(signIn, recordedAtSignIn);
+            }
+            else
+            {
+                await DeviceCodeAsync(signIn);
+            }
+
+            _step = "signedIn";
+            await WaitAsync(
+                () => signIn.QaClosed || signIn.QaErrorText is not null, StepLimit, "the dialog did not finish the sign-in");
+            if (signIn.QaErrorText is { } finishError)
+                throw new InvalidOperationException($"the dialog failed: {finishError}");
+            await WaitAsync(
+                () => library.Store?.ProfileById(id)?.AccountForHost(AccountHost) is not null, StepLimit,
+                $"the profile has no {AccountHost} account");
+            HostingAccount account = library.Store!.ProfileById(id)!.AccountForHost(AccountHost)!;
+            string stubToken = IsAzure ? AzureDevOpsStub.SignInToken : GitHubStub.Token;
+            (bool Readable, int? Length, bool IsStub) token = await Task.Run(async () =>
+            {
+                string? read = await Support.HostingTokens.AccessTokenAsync(account, id, credentials).ConfigureAwait(false);
+                return (read is not null, read?.Length, string.Equals(read, stubToken, StringComparison.Ordinal));
+            });
+            int ownListed = await Task.Run(() => OwnTargets(credentials, id));
+            lock (_resultGate)
+            {
+                _result.SignedIn = true;
+                _result.AccountLogin = DisplayText.Sanitize(account.Login, 64);
+                _result.TokenReadable = token.Readable;
+                _result.TokenLength = token.Length;
+                _result.TokenIsStubToken = token.IsStub;
+                _result.OwnTargetListed = ownListed > 0;
+            }
+
+            if (IsAzure)
+                await StoredInPartsAsync(credentials, id);
+            Step("signedIn");
+
+            _step = "paneChecked";
+            // The dialog's own GET /user, then the pane's check of the saved token (Azure DevOps: the dialog's profile
+            // read, then the pane's profile and organizations, whose line the row shows).
+            try
+            {
+                await WaitAsync(
+                    () => integrations.QaTokenState(AccountHost) == Settings.TokenState.Stored
+                        && GitHubStub.Ledger.Count(UserRoute) >= 2
+                        && (!IsAzure || (GitHubStub.Ledger.Count(AccountsRoute) >= 1 && integrations.QaOrganizations(AccountHost) is not null)),
+                    StepLimit, "the pane did not check the token");
+                lock (_resultGate)
+                {
+                    _result.PaneTokenStored = true;
+                    if (IsAzure)
+                        _result.Organizations = integrations.QaOrganizations(AccountHost)?.Count;
+                }
+            }
+            catch (TimeoutException)
+            {
+                lock (_resultGate)
+                    _result.PaneTokenStored = false;
+            }
+
+            Step("paneChecked");
+
+            if (IsAzure)
+                await RenewAsync(account, id, credentials);
+
+            _step = "disconnect";
+            await integrations.QaDisconnectAsync(id, account);
+            await WaitAsync(
+                () => library.Store?.ProfileById(id)?.AccountForHost(AccountHost) is null, StepLimit,
+                "the account is still in the profile");
+            lock (_resultGate)
+                _result.DisconnectError = integrations.QaErrorShown;
+            Step("disconnected");
+
+            _step = "after";
+            (int Own, bool Token, bool OAuth, (bool Present, byte[]? Digest, bool OAuth) Persistent) after = await Task.Run(() =>
+            {
+                var target = new CredentialTarget(Support.HostingTokens.RawKind(Kind), id, AccountHost);
+                return (OwnTargets(credentials, id), credentials.Read(target) is not null, credentials.ReadOAuth(target) is not null,
+                    Persistent(credentials));
+            });
+            if (IsAzure)
+            {
+                int records = await Task.Run(() => OwnRecords(id));
+                lock (_resultGate)
+                    _result.OwnRecordsAfter = records;
+            }
+
+            lock (_resultGate)
+            {
+                _result.OwnTargetsAfter = after.Own;
+                _result.OwnTokenAfter = after.Token;
+                _result.OwnOAuthAfter = after.OAuth;
+                _result.PersistentPresentAfter = after.Persistent.Present;
+                _result.PersistentUnchanged = before.Present == after.Persistent.Present && before.OAuth == after.Persistent.OAuth
+                    && (before.Digest is null ? after.Persistent.Digest is null
+                        : after.Persistent.Digest is not null && CryptographicOperations.FixedTimeEquals(before.Digest, after.Persistent.Digest));
+            }
+        }
+
+        /// <summary>GitHub's and GitLab's device flow: the code shows (never read out), then "Open …" records the
+        /// verification page (<c>codeShown</c>, <c>open</c>). UI thread.</summary>
+        private async Task DeviceCodeAsync(Settings.SignInDialog signIn)
+        {
             await WaitAsync(() => signIn.QaUserCodeShown || signIn.QaClosed || signIn.QaErrorText is not null, StepLimit,
                 "no device code showed");
             if (signIn.QaErrorText is { } signInError)
@@ -14613,80 +14759,165 @@ namespace Histq.App
                 _result.OpenRecorded = recorded;
 
             Step("open");
+        }
 
-            _step = "signedIn";
+        /// <summary>Azure DevOps (task 16.3): the authorize URL recorded once the listener runs, then the stub's
+        /// authorize step's callback answered by the listener (<c>authorized</c>). Booleans and the status only, never
+        /// the URL's query. UI thread.</summary>
+        private async Task AuthorizedAsync(Settings.SignInDialog signIn, int recordedBefore)
+        {
+            _step = "authorize";
             await WaitAsync(
-                () => signIn.QaClosed || signIn.QaErrorText is not null, StepLimit, "the dialog did not finish the sign-in");
-            if (signIn.QaErrorText is { } finishError)
-                throw new InvalidOperationException($"the dialog failed: {finishError}");
-            await WaitAsync(
-                () => library.Store?.ProfileById(id)?.AccountForHost(AccountHost) is not null, StepLimit,
-                $"the profile has no {AccountHost} account");
-            HostingAccount account = library.Store!.ProfileById(id)!.AccountForHost(AccountHost)!;
-            (bool Readable, int? Length, bool IsStub) token = await Task.Run(async () =>
-            {
-                string? read = await Support.HostingTokens.AccessTokenAsync(account, id, credentials).ConfigureAwait(false);
-                return (read is not null, read?.Length, string.Equals(read, GitHubStub.Token, StringComparison.Ordinal));
-            });
-            int ownListed = await Task.Run(() => OwnTargets(credentials, id));
-            lock (_resultGate)
-            {
-                _result.SignedIn = true;
-                _result.AccountLogin = DisplayText.Sanitize(account.Login, 64);
-                _result.TokenReadable = token.Readable;
-                _result.TokenLength = token.Length;
-                _result.TokenIsStubToken = token.IsStub;
-                _result.OwnTargetListed = ownListed > 0;
-            }
-
-            Step("signedIn");
-
-            _step = "paneChecked";
-            // The dialog's own GET /user, then the pane's check of the saved token.
+                () => Support.BrowserLaunch.Recorded.Count > recordedBefore || signIn.QaClosed || signIn.QaErrorText is not null,
+                StepLimit, "the authorize page was not recorded");
+            bool recorded = Support.BrowserLaunch.Recorded.Skip(recordedBefore).Any(url =>
+                Uri.TryCreate(url, UriKind.Absolute, out Uri? parsed) && parsed.Scheme == Uri.UriSchemeHttps
+                && parsed.Host == AzureDevOpsStub.LoginHost
+                && parsed.AbsolutePath == "/organizations/oauth2/v2.0/authorize");
             try
             {
-                await WaitAsync(
-                    () => integrations.QaTokenState(AccountHost) == Settings.TokenState.Stored
-                        && GitHubStub.Ledger.Count(UserRoute) >= 2,
-                    StepLimit, "the pane did not check the token");
-                lock (_resultGate)
-                    _result.PaneTokenStored = true;
+                // Not the dialog closing: the sign-in can finish before the step has read the listener's answer.
+                await WaitAsync(() => AzureDevOpsStub.LastAuthorize is { Finished: true } || signIn.QaErrorText is not null,
+                    StepLimit, "the stub's authorize step did not end");
             }
-            catch (TimeoutException)
+            finally
             {
+                AzureDevOpsStub.AuthorizeCheck? check = AzureDevOpsStub.LastAuthorize;
                 lock (_resultGate)
-                    _result.PaneTokenStored = false;
+                {
+                    _result.AuthorizeRecorded = recorded;
+                    _result.Authorize = check is null ? null : new SignInAuthorize
+                    {
+                        Endpoint = check.Endpoint,
+                        ClientId = check.ClientId,
+                        ResponseCode = check.ResponseCode,
+                        LoopbackRedirect = check.LoopbackRedirect,
+                        State = check.State,
+                        S256Challenge = check.S256Challenge,
+                        Scopes = check.Scopes,
+                        CallbackStatus = check.CallbackStatus,
+                    };
+                }
             }
 
-            Step("paneChecked");
+            if (signIn.QaErrorText is { } signInError)
+                throw new InvalidOperationException($"the dialog failed: {signInError}");
+            Step("authorized");
+        }
 
-            _step = "disconnect";
-            await integrations.QaDisconnectAsync(id, account);
-            await WaitAsync(
-                () => library.Store?.ProfileById(id)?.AccountForHost(AccountHost) is null, StepLimit,
-                "the account is still in the profile");
-            lock (_resultGate)
-                _result.DisconnectError = integrations.QaErrorShown;
-            Step("disconnected");
-
-            _step = "after";
-            (int Own, bool Token, bool OAuth, (bool Present, byte[]? Digest, bool OAuth) Persistent) after = await Task.Run(() =>
+        /// <summary>Azure DevOps: the stored token's UTF-8 size (over one Credential Manager blob: kept in parts), its
+        /// own records counted by name (the token's <c>#n</c> parts, the <c>#oauth</c> record and its parts; never
+        /// read), and the <c>#oauth</c> record read back with a refresh token. UI thread; the reads on a worker.</summary>
+        private async Task StoredInPartsAsync(ICredentialStore credentials, Guid id)
+        {
+            (int Bytes, int TokenRecords, int OAuthRecords, bool OAuth, bool Refresh) stored = await Task.Run(() =>
             {
                 var target = new CredentialTarget(Support.HostingTokens.RawKind(Kind), id, AccountHost);
-                return (OwnTargets(credentials, id), credentials.Read(target) is not null, credentials.ReadOAuth(target) is not null,
-                    Persistent(credentials));
+                string? secret = credentials.Read(target);
+                OAuthRecord? record = credentials.ReadOAuth(target);
+                List<string> names = RecordNames(target.Name + "*");
+                int tokenRecords = names.Count(name => string.Equals(name, target.Name, StringComparison.OrdinalIgnoreCase)
+                    || IsPart(name, target.Name + "#"));
+                int oauthRecords = names.Count(name => string.Equals(name, target.Name + "#oauth", StringComparison.OrdinalIgnoreCase)
+                    || IsPart(name, target.Name + "#oauth#"));
+                return (secret is null ? 0 : Encoding.UTF8.GetByteCount(secret), tokenRecords, oauthRecords, record is not null,
+                    record?.RefreshToken is { Length: > 0 });
             });
             lock (_resultGate)
             {
-                _result.OwnTargetsAfter = after.Own;
-                _result.OwnTokenAfter = after.Token;
-                _result.OwnOAuthAfter = after.OAuth;
-                _result.PersistentPresentAfter = after.Persistent.Present;
-                _result.PersistentUnchanged = before.Present == after.Persistent.Present && before.OAuth == after.Persistent.OAuth
-                    && (before.Digest is null ? after.Persistent.Digest is null
-                        : after.Persistent.Digest is not null && CryptographicOperations.FixedTimeEquals(before.Digest, after.Persistent.Digest));
+                _result.TokenBytes = stored.Bytes;
+                _result.TokenRecords = stored.TokenRecords;
+                _result.OAuthRecords = stored.OAuthRecords;
+                _result.OAuthRecord = stored.OAuth;
+                _result.OAuthRefresh = stored.Refresh;
             }
         }
+
+        /// <summary>Whether <paramref name="name"/> is <paramref name="prefix"/> and a part number (2 to 16).</summary>
+        private static bool IsPart(string name, string prefix) =>
+            name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            && int.TryParse(name.AsSpan(prefix.Length), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out int part)
+            && part is >= 2 and <= 16;
+
+        /// <summary>Azure DevOps: one renewal through the app's refresher (the token handed in as the refused one, as
+        /// a 401 does), then whether the stub's refresh grant answered it, the refresh token rotated (SHA-256 compared in
+        /// memory) and the token still reads as the stub's (<c>renewed</c>). UI thread; the reads on a worker.</summary>
+        private async Task RenewAsync(HostingAccount account, Guid id, ICredentialStore credentials)
+        {
+            _step = "renew";
+            int refreshesBefore = AzureDevOpsStub.TokenGrants.Refreshes;
+            (bool Renewed, bool Rotated, bool IsStub) renewed = await Task.Run(async () =>
+            {
+                var target = new CredentialTarget(Support.HostingTokens.RawKind(Kind), id, AccountHost);
+                byte[]? before = Digest(credentials.ReadOAuth(target)?.RefreshToken);
+                string? current = credentials.Read(target);
+                string? token = await Support.HostingTokens.AccessTokenAsync(account, id, credentials, rejecting: current)
+                    .ConfigureAwait(false);
+                byte[]? after = Digest(credentials.ReadOAuth(target)?.RefreshToken);
+                return (AzureDevOpsStub.TokenGrants.Refreshes > refreshesBefore,
+                    before is not null && after is not null && !CryptographicOperations.FixedTimeEquals(before, after),
+                    string.Equals(token, AzureDevOpsStub.SignInToken, StringComparison.Ordinal)
+                    && string.Equals(credentials.Read(target), AzureDevOpsStub.SignInToken, StringComparison.Ordinal));
+            });
+            lock (_resultGate)
+            {
+                _result.Renewed = renewed.Renewed;
+                _result.RefreshRotated = renewed.Rotated;
+                _result.TokenAfterRenewIsStubToken = renewed.IsStub;
+            }
+
+            Step("renewed");
+        }
+
+        private static byte[]? Digest(string? text) => text is null ? null : SHA256.HashData(Encoding.UTF8.GetBytes(text));
+
+        /// <summary>How many records of the profile <paramref name="id"/> (any kind and host, <c>#oauth</c> and
+        /// <c>#n</c> parts included) Credential Manager lists, by name. Worker thread.</summary>
+        private static int OwnRecords(Guid id)
+        {
+            string infix = "." + id.ToString("D").ToUpperInvariant() + ".";
+            return RecordNames(CredentialTarget.Prefix + "*").Count(name => name.Contains(infix, StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>The names of the generic credentials matching <paramref name="filter"/> (CredEnumerateW's filter: a
+        /// name prefix and a trailing <c>*</c>): names only, no blob is read. Worker thread.</summary>
+        private static List<string> RecordNames(string filter)
+        {
+            const int ErrorNotFound = 1168;
+            if (!CredEnumerate(filter, 0, out int count, out nint list))
+            {
+                int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+                return error == ErrorNotFound ? [] : throw new System.ComponentModel.Win32Exception(error);
+            }
+
+            try
+            {
+                var names = new List<string>(count);
+                for (int index = 0; index < count; index++)
+                {
+                    nint credential = System.Runtime.InteropServices.Marshal.ReadIntPtr(list, index * nint.Size);
+                    // CREDENTIALW: Flags (4 bytes), Type (4 bytes), then TargetName.
+                    nint name = System.Runtime.InteropServices.Marshal.ReadIntPtr(credential, 8);
+                    if (System.Runtime.InteropServices.Marshal.PtrToStringUni(name) is { } text)
+                        names.Add(text);
+                }
+
+                return names;
+            }
+            finally
+            {
+                CredFree(list);
+            }
+        }
+
+        [System.Runtime.InteropServices.DllImport("advapi32.dll", EntryPoint = "CredEnumerateW",
+            CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        private static extern bool CredEnumerate(string? filter, int flags, out int count, out nint credentials);
+
+        [System.Runtime.InteropServices.DllImport("advapi32.dll")]
+        private static extern void CredFree(nint buffer);
 
         /// <summary>The persistent profile's github.com target: whether it is there, its secret's SHA-256 (kept in
         /// memory only, never written) and whether it has an <c>#oauth</c> record. Worker thread.</summary>
@@ -14755,8 +14986,24 @@ namespace Histq.App
 
                 Need(_result.ProbeIdIsPersistent == false, "probeIdIsPersistent");
                 Need(_result.OwnTargetsBefore == 0, "ownTargetsBefore");
-                Need(_result.UserCodeShown == true, "userCodeShown");
-                Need(_result.OpenRecorded == true, "openRecorded");
+                if (IsAzure)
+                {
+                    // Sign in with Microsoft (task 16.3): no device code; the authorize step, the parts, the renewal.
+                    Need(_result.AuthorizeRecorded == true, "authorizeRecorded");
+                    Need(_result.Authorize is { Endpoint: true, ClientId: true, ResponseCode: true, LoopbackRedirect: true,
+                        State: true, S256Challenge: true, Scopes: true, CallbackStatus: 200 }, "authorize");
+                    Need(_result.TokenBytes > CredentialStore.MaxSecretBytes && _result.TokenRecords >= 2, "tokenInParts");
+                    Need(_result.OAuthRecord == true && _result.OAuthRefresh == true && _result.OAuthRecords >= 1, "oauthRecord");
+                    Need(_result.Organizations == 1, "organizations");
+                    Need(_result.Renewed == true && _result.RefreshRotated == true && _result.TokenAfterRenewIsStubToken == true, "renewed");
+                    Need(_result.OwnRecordsAfter == 0, "ownRecordsAfter");
+                }
+                else
+                {
+                    Need(_result.UserCodeShown == true, "userCodeShown");
+                    Need(_result.OpenRecorded == true, "openRecorded");
+                }
+
                 Need(_result.SignedIn == true, "signedIn");
                 Need(_result.TokenReadable == true, "tokenReadable");
                 Need(_result.TokenIsStubToken == true, "tokenIsStubToken");
@@ -14798,7 +15045,11 @@ namespace Histq.App
                 };
                 _result.AvatarRequests = 0;
                 _result.WebViewRequests = 0;
-                _result.BrowserRecorded = [.. Support.BrowserLaunch.Recorded.Select(url => DisplayText.Sanitize(url, 200))];
+                // Azure DevOps's authorize URL holds the state, the PKCE challenge and the loopback port: only its scheme,
+                // host and path.
+                _result.BrowserRecorded = [.. Support.BrowserLaunch.Recorded.Select(url => IsAzure
+                    ? DisplayText.Sanitize(Uri.TryCreate(url, UriKind.Absolute, out Uri? parsed) ? parsed.GetLeftPart(UriPartial.Path) : "?", 200)
+                    : DisplayText.Sanitize(url, 200))];
                 _result.BrowserLaunched = Support.BrowserLaunch.Launched;
             }
         }
@@ -14819,6 +15070,7 @@ namespace Histq.App
                     _result.Error = error is null
                         ? null
                         : DisplayText.Sanitize(DisplayText.RedactSecrets(error), 500)
+                            .Replace(AzureDevOpsStub.SignInToken, "<token>", StringComparison.Ordinal)
                             .Replace(GitHubStub.Token, "<token>", StringComparison.Ordinal);
                     _result.Ok = error is null;
                     _result.Exit = code;
@@ -14863,12 +15115,40 @@ namespace Histq.App
             public bool? PersistentUnchanged { get; set; }
             public int? CleanupDeleted { get; set; }
             public int? CleanupWin32Error { get; set; }
+
+            // Azure DevOps (task 16.3); null (left out) on the other kinds.
+            public bool? AuthorizeRecorded { get; set; }
+            public SignInAuthorize? Authorize { get; set; }
+            public int? TokenBytes { get; set; }
+            public int? TokenRecords { get; set; }
+            public int? OAuthRecords { get; set; }
+            public bool? OAuthRecord { get; set; }
+            public bool? OAuthRefresh { get; set; }
+            public int? Organizations { get; set; }
+            public bool? Renewed { get; set; }
+            public bool? RefreshRotated { get; set; }
+            public bool? TokenAfterRenewIsStubToken { get; set; }
+            public int? OwnRecordsAfter { get; set; }
             public SignInRequests Requests { get; set; } = new();
             public int AvatarRequests { get; set; }
             public int WebViewRequests { get; set; }
             public List<string> BrowserRecorded { get; set; } = [];
             public int BrowserLaunched { get; set; }
             public List<SignInStep> Steps { get; set; } = [];
+        }
+
+        /// <summary>Azure DevOps: what the stub's authorize step found in the recorded URL, and the listener's answer to
+        /// its callback (null: not delivered).</summary>
+        private sealed class SignInAuthorize
+        {
+            public bool Endpoint { get; set; }
+            public bool ClientId { get; set; }
+            public bool ResponseCode { get; set; }
+            public bool LoopbackRedirect { get; set; }
+            public bool State { get; set; }
+            public bool S256Challenge { get; set; }
+            public bool Scopes { get; set; }
+            public int? CallbackStatus { get; set; }
         }
 
         private sealed class SignInRequests
@@ -14961,6 +15241,21 @@ namespace Histq.App
     /// and Close source branch ticked through the checkbox's QA hook, its merged box seen, and what the stub received
     /// (Cloud's close_source_branch, Data Center's branch delete). It fails under <c>-HistqStubPageSeed YES</c> (the
     /// seed's open task, and Data Center's veto, block the merge).
+    /// </para>
+    /// <para>
+    /// <c>stub</c> under <c>-HistqHostingStubKind azure</c> (AzureDevOpsStub on dev.azure.com and
+    /// app.vssps.visualstudio.com; pr.json <c>host</c> "azure"; refused, like every stub mode, without the stub flag;
+    /// task 16.3): the same open of #1, reply ("QA reply" on the first file thread, long.txt's new side) and resolve (the
+    /// first active one) with their re-reads, then the react as Azure's like (the general thread's liked root: its like
+    /// taken back, as the like button sends it; <c>azure.likeKept</c> after the re-read), then Azure DevOps's page steps
+    /// (<c>pageSteps</c> and <c>azure</c>, each write in <c>requests.actions</c>): the tabs Files, Commits and Overview;
+    /// <c>files</c> (the Files tab's local diff of the fixture's real origin/main and origin/feature, which the stub's #1
+    /// names: loaded, how many files, long.txt listed, then long.txt's row clicked and the thread cards placed under its
+    /// lines, its new side's line 10 and old side's line 40); <c>approve</c> and <c>wait</c> (Wait for author) as the
+    /// header's buttons send them (whether Approve was offered; each vote kept by the stub, checked after its re-read);
+    /// <c>abandon</c> and <c>reactivate</c> (not kept); and last the merge (Complete) with squash picked through the
+    /// merge box's QA hook, its merged box seen and the strategy the stub received. It fails under
+    /// <c>-HistqStubPageSeed YES</c> (the seed's rejected blocking policy blocks the completion).
     /// </para>
     /// <para>
     /// <c>real:2</c>: the only QA path that writes to a real host. Refused (as above) when any hosting stub flag is on
@@ -15083,7 +15378,32 @@ namespace Histq.App
 
         private static readonly (string Phase, int Rereads)[] BitbucketDCRereads = [("reply", 1), ("resolve", 4)];
 
-        /// <summary>Bitbucket's tabs (Overview, Files, Commits; no Checks) in the order the page steps select them.</summary>
+        /// <summary>
+        /// Azure DevOps's open of #1 at <c>-HistqGitHubStubDelay 300</c> (task 16.3), derived by driving the Core client,
+        /// HostingStore (its lists first, so the open has the All open list's head and base) and page through the stub's
+        /// answers (a console harness, as for GitLab and Bitbucket): 9 requests (the pull request, its commits, threads and
+        /// statuses, the head's statuses, the merge strategy policies and the token's profile once each, the policy
+        /// evaluations twice: the checks' and the merge checks' are not shared), 8 of them in by the Conversation; the
+        /// files come from the local diff, no request. Without a delay the pull request's shared read is not joined (11,
+        /// the plan's figure), so the open is graded only at delay 300.
+        /// </summary>
+        private const int AzurePerOpen = 9;
+
+        /// <summary>The re-reads after reply / resolve / like on Azure DevOps (the harness the same at delay 0 and 300; the
+        /// Core row OnAzureDevOpsEachActionRereadsOnlyItsParts for reply and resolve): a reply reads the threads (1), a
+        /// resolve also the pull request, the merge strategy policies and the policy evaluations (4), a like the threads
+        /// (1). The plan's reply 2 / resolve 6 predates the client's shared threads and pull request reads.</summary>
+        private static readonly (string Phase, int Rereads)[] AzureRereads = [("reply", 1), ("resolve", 4), ("react", 1)];
+
+        /// <summary>Azure DevOps's page steps' writes (task 16.3), graded in stub mode on Azure's stub: each ok and
+        /// answered 2xx (their re-reads are a full reload with the lists, not graded).</summary>
+        private static readonly string[] AzureWrites = ["approve", "wait", "abandon", "reactivate", "merge"];
+
+        /// <summary>The fixture's file whose lines the stub's file threads are on (new side 10, old side 40).</summary>
+        private const string AzureThreadFile = "long.txt";
+
+        /// <summary>Bitbucket's tabs (Overview, Files, Commits; no Checks) in the order the page steps select them; Azure
+        /// DevOps's are the same (Overview, Files, Commits).</summary>
         private static readonly (PrTab Tab, string Name)[] BitbucketTabs =
             [(PrTab.Files, "files"), (PrTab.Commits, "commits"), (PrTab.Conversation, "conversation")];
 
@@ -15171,8 +15491,11 @@ namespace Histq.App
         /// <summary>Stub mode on Bitbucket Data Center's stub (<c>bbdc</c>).</summary>
         private bool IsBitbucketDC => IsBitbucket && GitHubStub.Kind == HostingKind.BitbucketDataCenter;
 
-        /// <summary>pr.json's <c>host</c>: github, gitlab, bitbucket or bbdc (the stub kind's flag value).</summary>
-        private string HostName => IsGitLab ? "gitlab" : IsBitbucketDC ? "bbdc" : IsBitbucket ? "bitbucket" : "github";
+        /// <summary>Stub mode on Azure DevOps's stub (<c>-HistqHostingStubKind azure</c>, task 16.3).</summary>
+        private bool IsAzure => _mode == "stub" && GitHubStub.IsAzure;
+
+        /// <summary>pr.json's <c>host</c>: github, gitlab, bitbucket, bbdc or azure (the stub kind's flag value).</summary>
+        private string HostName => IsGitLab ? "gitlab" : IsBitbucketDC ? "bbdc" : IsBitbucket ? "bitbucket" : IsAzure ? "azure" : "github";
 
         /// <summary>The run of <paramref name="arguments"/>; null without the flag.</summary>
         public static QaPrRun? Read(IReadOnlyList<string> arguments)
@@ -15340,6 +15663,8 @@ namespace Histq.App
                 throw new InvalidOperationException("-HistqStubPageSeed YES: the seed's suggestion thread comes first and takes no reply on GitLab's stub; run without it");
             if (IsBitbucket && GitHubStub.SeedsPage)
                 throw new InvalidOperationException("-HistqStubPageSeed YES: the seed's open task (and Data Center's veto) blocks the merge step on Bitbucket's stub; run without it");
+            if (IsAzure && GitHubStub.SeedsPage)
+                throw new InvalidOperationException("-HistqStubPageSeed YES: the seed's rejected blocking policy blocks the completion on Azure DevOps's stub; run without it");
             await OpenAsync(layout, session, StubNumber);
 
             _step = "reply";
@@ -15369,6 +15694,18 @@ namespace Histq.App
                 HostedCommentKind.General, comment.Id, comment.HostKey, comment.Reactions, comment.User?.Login ?? "ghost");
             await ActionAsync("react", page, host, StubNumber,
                 new PullRequestAction.General(new PrGeneralAction.React(target, reaction.Kind, !reaction.ViewerReacted)));
+
+            if (IsAzure)
+            {
+                // Azure's like (its one reaction): taken back or given as the like button sends it, kept by the stub.
+                HostedReaction? after = Detail(page, StubNumber).Comments.FirstOrDefault(each => each.Id == comment.Id)?
+                    .Reactions.FirstOrDefault(each => string.Equals(each.Kind, reaction.Kind, StringComparison.Ordinal));
+                var azure = new PrAzureSteps { LikeKept = (after?.ViewerReacted ?? false) == !reaction.ViewerReacted };
+                lock (_resultGate)
+                    _result.Azure = azure;
+                await AzurePageStepsAsync(layout, session, page, host, azure);
+                return;
+            }
 
             if (IsGitLab)
                 await GitLabPageStepsAsync(layout, session, page, host);
@@ -15531,6 +15868,95 @@ namespace Histq.App
             }
 
             await PageStepAsync(steps, "merge", () => MergeAsync(view, page, steps));
+        }
+
+        // The stub run's Azure DevOps page steps (task 16.3).
+
+        /// <summary>Azure DevOps's page steps after the like (stub mode on Azure's stub only): tabs (Files, Commits,
+        /// Overview), the Files tab's local diff and its inline threads on long.txt, the header's Approve and Wait for
+        /// author (each a vote the stub keeps, checked after its re-read), abandon and reactivate (not kept), then the
+        /// completion with squash picked through the merge box's QA hook. Each step catches its own failure, records why
+        /// under <c>pageSteps.notRun</c> and the next one runs. UI thread.</summary>
+        private async Task AzurePageStepsAsync(
+            RepoLayoutView layout, RepoTabSession session, PullRequestPage page, IPrPageHost host, PrAzureSteps azure)
+        {
+            if (!IsAzure)
+                return;
+            var steps = new PrPageSteps { OriginKind = OriginKind(session.RemoteUrlOf(Remote)) };
+            lock (_resultGate)
+                _result.PageSteps = steps;
+            if (layout.QaPullView is not Histq.App.Hosting.PrDetailView view)
+            {
+                lock (_resultGate)
+                    steps.NotRun["all"] = "the pull request view is not shown";
+                return;
+            }
+
+            await PageStepAsync(steps, "tabs", () => TabsAsync(view, page, steps, BitbucketTabs));
+            await PageStepAsync(steps, "files", () => AzureFilesAsync(view, page, azure));
+            await PageStepAsync(steps, "approve", async () =>
+            {
+                view.QaSelectTab(PrTab.Conversation);
+                PullRequestDetail detail = Detail(page, StubNumber);
+                lock (_resultGate)
+                    azure.ApproveOffered = view.QaReviewButtonsShown && detail.IsOpen && !detail.ViewerApproved;
+                await ActionAsync("approve", page, host, StubNumber, new PullRequestAction.Review(HostedReviewEvent.Approve, ""));
+                bool approved = Detail(page, StubNumber).ViewerApproved;
+                lock (_resultGate)
+                    azure.ApproveKept = approved;
+            });
+            await PageStepAsync(steps, "wait", async () =>
+            {
+                int waiting = Detail(page, StubNumber).Reviews.Count(review => review.State == "CHANGES_REQUESTED");
+                await ActionAsync("wait", page, host, StubNumber, new PullRequestAction.Review(HostedReviewEvent.RequestChanges, ""));
+                PullRequestDetail detail = Detail(page, StubNumber);
+                bool kept = !detail.ViewerApproved
+                    && detail.Reviews.Count(review => review.State == "CHANGES_REQUESTED") == waiting + 1;
+                lock (_resultGate)
+                    azure.WaitKept = kept;
+            });
+            await PageStepAsync(steps, "abandon", () => ActionAsync(
+                "abandon", page, host, StubNumber, new PullRequestAction.SetOpen(false)));
+            await PageStepAsync(steps, "reactivate", () => ActionAsync(
+                "reactivate", page, host, StubNumber, new PullRequestAction.SetOpen(true)));
+            await PageStepAsync(steps, "merge", () => MergeAsync(view, page, steps));
+        }
+
+        /// <summary>Files: the local diff loaded (the session's git diff of the stub's head and base, the fixture's
+        /// origin/feature and origin/main), its files counted and long.txt listed, then long.txt's row clicked and the
+        /// thread cards placed under its lines counted once its table shows. UI thread.</summary>
+        private async Task AzureFilesAsync(Histq.App.Hosting.PrDetailView view, PullRequestPage page, PrAzureSteps azure)
+        {
+            view.QaSelectTab(PrTab.Files);
+            await WaitAsync(() => Detail(page, StubNumber).Files.State is LoadableState.Loaded or LoadableState.Failed, PageLimit,
+                "the local diff did not end");
+            PullRequestDetail detail = Detail(page, StubNumber);
+            IReadOnlyList<PrFile> files = detail.Files.Value ?? [];
+            lock (_resultGate)
+            {
+                azure.LocalFilesLoaded = detail.Files.State == LoadableState.Loaded;
+                azure.LocalFiles = files.Count;
+                azure.ThreadFileListed = files.Any(file => string.Equals(file.File.Filename, AzureThreadFile, StringComparison.Ordinal));
+            }
+
+            if (detail.Files.State != LoadableState.Loaded)
+                throw new InvalidOperationException("the local diff failed");
+            Histq.App.Hosting.PrFilesTab tab = view.QaFiles;
+            // The list may still be filling from the part's answer: the row's click until its card shows.
+            await WaitAsync(() => tab.QaSelectFile(AzureThreadFile), PageLimit, $"{AzureThreadFile} is not in the Files tab's list");
+            await WaitAsync(() => tab.QaLinesShown, PageLimit, $"{AzureThreadFile}'s diff did not show");
+            // The cards are placed with the table: both file threads, or whatever is placed after a bounded wait.
+            try
+            {
+                await WaitAsync(() => tab.QaThreadCardsPlaced >= 2, TimeSpan.FromSeconds(5), "long.txt's thread cards were not placed");
+            }
+            catch (TimeoutException)
+            {
+            }
+
+            int placed = tab.QaThreadCardsPlaced;
+            lock (_resultGate)
+                azure.ThreadCardsPlaced = placed;
         }
 
         /// <summary>The Tasks card's writes as it sends them: a new task (kept by the stub, checked after the re-read),
@@ -15773,6 +16199,10 @@ namespace Histq.App
                         ? BitbucketDCStub.BranchDeletes > branchDeletes
                         : BitbucketStub.LastMergeClosedSource == true;
                 }
+
+                // Azure DevOps (task 16.3): the completion's merge strategy as the stub received it.
+                if (IsAzure)
+                    merge.StrategySent = AzureDevOpsStub.LastMergeStrategy;
             }
         }
 
@@ -17013,6 +17443,45 @@ namespace Histq.App
                     Need(steps?.Merge is { CloseSourceShown: true, CloseSourceSent: true }, "merge closes the source branch");
                     Need(steps is { NotRun.Count: 0 }, "pageSteps.notRun");
                 }
+                else if (IsAzure)
+                {
+                    // Azure DevOps's stub runs (task 16.3): the derived counts (see AzurePerOpen); no first-content gate
+                    // (1372 ms is GitHub's), recorded only; the open's count only at delay 300.
+                    if (_result.StubDelayMs == 300 && _result.StubPartDelays == false)
+                        Need(requests.PerOpen == AzurePerOpen, $"perOpen {AzurePerOpen}");
+                    foreach ((string phase, int rereads) in AzureRereads)
+                    {
+                        Need(requests.Actions.GetValueOrDefault(phase) is { Ok: true } done && done.Rereads == rereads,
+                            $"{phase} rereads {rereads}");
+                    }
+
+                    Need(requests.NonStub == 0 && requests.Bypassed == 0 && requests.Refused == 0
+                        && requests.ForeignToken == 0, "nonStubRequests");
+                    Need(requests.Hosts.Count > 0 && requests.Hosts.Keys.All(host =>
+                        host == AzureDevOpsStub.Repository.Host || host == AzureDevOpsStub.ProfileHost), "hosts");
+
+                    // Azure DevOps's page steps.
+                    PrPageSteps? steps = _result.PageSteps;
+                    PrAzureSteps? azure = _result.Azure;
+                    Need(steps is not null && steps.OriginKind != "network", "pageSteps.originKind");
+                    foreach ((_, string name) in BitbucketTabs)
+                    {
+                        Need(steps?.Tabs.FirstOrDefault(each => each.Tab == name) is { AtClick: true }, $"tab {name} at click");
+                    }
+
+                    foreach (string phase in AzureWrites)
+                    {
+                        Need(requests.Actions.GetValueOrDefault(phase) is { Ok: true, WriteStatus: >= 200 and < 300 }, phase);
+                    }
+
+                    Need(azure is { LikeKept: true }, "like kept");
+                    Need(azure is { LocalFilesLoaded: true, LocalFiles: >= 3, ThreadFileListed: true }, "local diff");
+                    Need(azure is { ThreadCardsPlaced: >= 2 }, "inline threads placed");
+                    Need(azure is { ApproveOffered: true, ApproveKept: true, WaitKept: true }, "votes kept");
+                    Need(steps?.Merge is { Started: true, MergedBoxShown: true, MethodShown: "squash", StrategySent: "squash" },
+                        "merge shown");
+                    Need(steps is { NotRun.Count: 0 }, "pageSteps.notRun");
+                }
                 else
                 {
                     if (_result.StubDelayMs == 300 && _result.StubPartDelays == false)
@@ -17221,6 +17690,7 @@ namespace Histq.App
             public PrPhase10? Phase10 { get; set; }
             public PrGitLabSteps? GitLab { get; set; }
             public PrBitbucketSteps? Bitbucket { get; set; }
+            public PrAzureSteps? Azure { get; set; }
             public List<string> BrowserRecorded { get; set; } = [];
             public int BrowserLaunched { get; set; }
             public List<PrStep> Steps { get; set; } = [];
@@ -17315,6 +17785,37 @@ namespace Histq.App
             /// <summary>Bitbucket: the merge took the source branch with it (Cloud's close_source_branch true as the
             /// stub received it, Data Center's branch delete after the merge answered).</summary>
             public bool? CloseSourceSent { get; set; }
+
+            /// <summary>Azure DevOps (task 16.3): the completion's <c>mergeStrategy</c> as the stub received it.</summary>
+            public string? StrategySent { get; set; }
+        }
+
+        /// <summary>The stub run's Azure DevOps steps (task 16.3); their writes are in <c>requests.actions</c>
+        /// (<c>react</c>: the like; <c>approve</c>, <c>wait</c>, <c>abandon</c>, <c>reactivate</c>, <c>merge</c>), a
+        /// step that failed in <c>pageSteps.notRun</c>.</summary>
+        private sealed class PrAzureSteps
+        {
+            /// <summary>The like reads as toggled after the react's re-read (the stub keeps it).</summary>
+            public bool? LikeKept { get; set; }
+
+            /// <summary>The Files tab's local diff loaded (real git under the stub).</summary>
+            public bool? LocalFilesLoaded { get; set; }
+            public int? LocalFiles { get; set; }
+
+            /// <summary>long.txt (the stub's file threads' file) is in the local diff's list.</summary>
+            public bool? ThreadFileListed { get; set; }
+
+            /// <summary>Thread cards placed under long.txt's lines once its table showed.</summary>
+            public int? ThreadCardsPlaced { get; set; }
+
+            /// <summary>The header offered Approve: its buttons shown, #1 open and not approved by the token's user.</summary>
+            public bool? ApproveOffered { get; set; }
+
+            /// <summary>The token's user reads as approved after the approve's re-read (the stub keeps the vote).</summary>
+            public bool? ApproveKept { get; set; }
+
+            /// <summary>After Wait for author's re-read: not approved, one more reviewer waiting for the author.</summary>
+            public bool? WaitKept { get; set; }
         }
 
         /// <summary>The stub run's Bitbucket page steps (task 14.3); their writes are in <c>requests.actions</c>
@@ -18647,6 +19148,10 @@ namespace Histq.App.Settings
 
         /// <summary>The accounts group shows an error line (a Disconnect that failed).</summary>
         internal bool QaErrorShown => _error.Visibility == Visibility.Visible;
+
+        /// <summary>The organizations the row of the Azure DevOps account on <paramref name="host"/> lists (its
+        /// "Organizations:" line); null before its check answered (task 16.3).</summary>
+        internal IReadOnlyList<string>? QaOrganizations(string host) => _organizations.GetValueOrDefault(host);
     }
 
     /// <summary>What <see cref="QaSignInRun"/> reads and presses in Add Account.</summary>

@@ -1,8 +1,8 @@
 // The side column of an open pull request's Conversation: the host's side cards. Ported from PRDetailView.swift at
 // 76522de: PRSideColumn 4104 (reviewersCard, hostSidebar, sideCards, gitHubMilestoneAndParticipants) and its extension's
-// development 4254, PRBitbucketSidebar 4303-4482, PRMergeCheckRow 4486, PRSideStatusRow 4578, HostProjectsCard 4600,
-// HostSidebarEdit 4641, HostSidebar 4653-4877, PRSideEmpty 6009, PRPersonRow 6020, PRLabelChip 6165. Differences from
-// the Mac:
+// development 4254, PRBitbucketSidebar 4303-4482, PRMergeCheckRow 4486, PRAzureSidebar 4504, PRSideStatusRow 4578,
+// HostProjectsCard 4600, HostSidebarEdit 4641, HostSidebar 4653-4877, PRSideEmpty 6009, PRPersonRow 6020, PRLabelChip
+// 6165. Differences from the Mac:
 // - GitHub's and the default layouts get the side cards (Reviewers, Assignees, Labels; on GitHub then Projects,
 //   Milestone, Development and Participants), read-only as on the Mac. The host's sidebar (PrPageLayout.Sidebar,
 //   GitLab's) gets its Edit menus, which only add (assign, ask to review, add a label: the Core's AddAssignees,
@@ -15,7 +15,9 @@
 //   sending while an action runs) and, on Cloud, Jira work items (opens the pull request on the host). A part whose
 //   read failed says it could not be read; Merge checks and Tasks are left out when not read. The Tasks card is kept
 //   across refreshes (only its rows are rebuilt), so the new task's box keeps its focus and caret. Azure DevOps's
-//   sidebar comes with its host's app phase: that layout shows the side cards until then.
+//   sidebar (PRAzureSidebar 4504-4577, PrPageLayout.AzureSidebar): Reviewers under Required and Optional with each
+//   one's vote in Azure's words and its toned icon, then Tags (read-only); Azure's policies show in its merge area
+//   (PrMergeColumn), and the Mac shows no work items.
 // - Avatars are the login's initials (PrUi.Avatar; real avatars come in phase 18).
 // - A Development issue of this repository opens in the detail (its card until the issue page lands, phase 10); another
 //   repository's opens on the host only when its URL is on the pull request page's host (PrUi.OpenOnHost).
@@ -28,6 +30,7 @@ using Histq.App.Repo;
 using Histq.App.Support;
 using Histq.App.Theme;
 using Histq.Core;
+using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
@@ -80,6 +83,7 @@ internal sealed class PrSideColumn
     private const string TaskOpenGlyph = "";
     private const string TaskResolvedGlyph = "";
     private const string DeleteTaskGlyph = "";
+    private const string NoVoteGlyph = "\uEA3A";
 
     private readonly RepoTabSession _session;
     private readonly StackPanel _root;
@@ -133,6 +137,8 @@ internal sealed class PrSideColumn
         _root.Children.Clear();
         if (detail.Layout.Sidebar)
             HostSidebar(detail, number, busy);
+        else if (detail.Layout.AzureSidebar)
+            AzureSidebar(detail);
         else
             SideCards(detail, number);
     }
@@ -345,6 +351,83 @@ internal sealed class PrSideColumn
                 _root.Children.Add(cards[index]);
         }
     }
+
+    // Azure DevOps's sidebar
+
+    /// <summary>Azure DevOps's sidebar (PRAzureSidebar): Reviewers under "Required" and "Optional", each with their
+    /// vote as Azure words it (<see cref="HostedReview.Vote"/>, <see cref="HostedReview.IsRequired"/>), then Tags (the
+    /// labels, read-only: Azure keeps no list of tags to pick from).</summary>
+    private void AzureSidebar(PullRequestDetail detail)
+    {
+        List<HostedReview> reviews = [.. detail.Reviews.Where(review => review.Vote is not null && review.User is not null)];
+        var groups = new StackPanel { Spacing = 10 };
+        groups.Children.Add(VoteGroup("Required", [.. reviews.Where(review => review.IsRequired == true)], "No required reviewers"));
+        groups.Children.Add(VoteGroup("Optional", [.. reviews.Where(review => review.IsRequired != true)], "No optional reviewers"));
+        _root.Children.Add(PrSideCards.Card("Reviewers", ReviewersGlyph, reviews.Count, groups));
+        IReadOnlyList<HostedLabel> labels = detail.Pull.Labels ?? [];
+        _root.Children.Add(PrSideCards.Card("Tags", LabelsGlyph, labels.Count,
+            labels.Count == 0 ? PrSideCards.Empty("No tags") : PrSideCards.Labels(labels)));
+    }
+
+    /// <summary>A reviewers' group: its title, then each reviewer's row (avatar, name, vote and its icon), or
+    /// <paramref name="empty"/>.</summary>
+    private static StackPanel VoteGroup(string title, IReadOnlyList<HostedReview> reviews, string empty)
+    {
+        var group = new StackPanel { Spacing = 6 };
+        group.Children.Add(new TextBlock { Text = title, FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.6 });
+        if (reviews.Count == 0)
+            group.Children.Add(PrSideCards.Empty(empty));
+        foreach (HostedReview review in reviews)
+            group.Children.Add(VoteRow(review));
+        return group;
+    }
+
+    /// <summary>A reviewer and their vote: the avatar, the name (else the login) over the vote's words, the vote's icon
+    /// at the end in its tone.</summary>
+    private static Grid VoteRow(HostedReview review)
+    {
+        HostedUser user = review.User ?? new HostedUser(0, "ghost");
+        string name = DisplayText.Sanitize(user.Name ?? user.Login);
+        (string words, string glyph, Brush? tone) = Vote(review.Vote ?? 0);
+        var row = new Grid { ColumnSpacing = 8 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Border avatar = PrUi.Avatar(user.Login, 22);
+        avatar.VerticalAlignment = VerticalAlignment.Center;
+        row.Children.Add(avatar);
+        var text = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
+        text.Children.Add(new TextBlock
+        {
+            Text = name,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.NoWrap,
+        });
+        text.Children.Add(new TextBlock { Text = words, FontSize = 12, Opacity = 0.6 });
+        Grid.SetColumn(text, 1);
+        row.Children.Add(text);
+        var icon = new FontIcon { Glyph = glyph, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
+        if (tone is null)
+            icon.Opacity = 0.6;
+        else
+            icon.Foreground = tone;
+        AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
+        Grid.SetColumn(icon, 2);
+        row.Children.Add(icon);
+        AutomationProperties.SetName(row, $"{name}, {words}");
+        return row;
+    }
+
+    /// <summary>A vote as Azure DevOps words it, its icon and tone: 10 approved, 5 approved with suggestions, -5 waiting
+    /// for the author, -10 rejected, else no vote.</summary>
+    private static (string Words, string Glyph, Brush? Tone) Vote(int vote) => vote switch
+    {
+        10 => ("Approved", PrSideCards.PassedGlyph, PaletteResources.Brush("DiffAddedSignBrush")),
+        5 => ("Approved with suggestions", PrSideCards.PassedGlyph, PaletteResources.Brush("DiffAddedSignBrush")),
+        -5 => ("Waiting for author", PrSideCards.PendingGlyph, PrSideCards.PendingTone),
+        -10 => ("Rejected", PrSideCards.FailedGlyph, PaletteResources.Brush("DiffRemovedSignBrush")),
+        _ => ("No vote", NoVoteGlyph, null),
+    };
 
     /// <summary>The head's builds (its statuses): "N of M builds passed", each a row opening its page.</summary>
     private static Border BuildsCard(PullRequestDetail detail)

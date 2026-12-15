@@ -18,8 +18,8 @@
 // - The sentence under the title is GitHub's and the default's ("wants to merge", the state first or not), GitLab's
 //   ("[Open] stub requested to merge [feature] [copy] into [main] 1 week ago", requestedSummary 2901) or Bitbucket's
 //   ("[avatar] stub [feature] -> [main] [Open] · Created 1 week ago · Last updated 2 days ago", bitbucketSummary 2951,
-//   Cloud and Data Center); the Azure DevOps sentence comes with its host's app phase (it shows the default's until
-//   then).
+//   Cloud and Data Center) or Azure DevOps's ("[Active] [avatar] stub proposes to merge [feature] [copy] into [main]
+//   1/3 comments resolved", azureSummary 2998, the state pill in Azure's words).
 // - Every host string shown natively (title, logins, branches, errors) goes through DisplayText.Sanitize. UI thread.
 using System.Globalization;
 using Histq.App.Repo;
@@ -546,6 +546,8 @@ namespace Histq.App.Hosting
                 return RequestedSentence(value, kind);
             if (layout.MergeSentence == PrMergeSentence.Bitbucket)
                 return BitbucketSentence(value, kind);
+            if (layout.MergeSentence == PrMergeSentence.AzureDevOps)
+                return AzureSentence(value, kind, layout);
             bool stateFirst = layout.MergeSentence == PrMergeSentence.StateFirst;
             HostedPullRequest pull = value.Pull;
             int count = pull.Commits ?? value.Commits.Value?.Count ?? 0;
@@ -699,6 +701,68 @@ namespace Histq.App.Hosting
             {
                 name, DisplayText.Sanitize(HeadName(pull, kind)), "into", DisplayText.Sanitize(pull.Base.Ref), state,
             }.Concat(spoken)));
+            return sentence;
+        }
+
+        /// <summary>Azure DevOps's "[Active] [avatar] stub proposes to merge [feature] [copy] into [main] 1/3 comments
+        /// resolved" (the general threads and the threads on files with a status, as loaded), on one line, or on two
+        /// before "into" in a narrow card; the state in Azure's words; the copy button puts the source branch's name on
+        /// the clipboard (azureSummary).</summary>
+        private FrameworkElement AzureSentence(PullRequestDetail value, HostingKind kind, PrPageLayout layout)
+        {
+            HostedPullRequest pull = value.Pull;
+            HostedUser? user = pull.User;
+            List<HostedComment> roots = [.. value.Comments.Where(comment => comment.ParentID is null && comment.Resolvable == true)];
+            List<HostedReviewThreadState> states = [.. (value.Threads.Value?.All ?? [])
+                .Select(thread => thread.State).OfType<HostedReviewThreadState>()];
+            int total = roots.Count + states.Count;
+            int resolved = roots.Count(comment => comment.Resolved == true) + states.Count(state => state.IsResolved);
+            string name = DisplayText.Sanitize(user?.Name ?? user?.Login ?? "ghost");
+
+            var first = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Height = 20 };
+            first.Children.Add(PrUi.StatePill(value, layout.Words.States));
+            if (user is not null)
+            {
+                Border avatar = PrUi.Avatar(user.Login, 18);
+                ToolTipService.SetToolTip(avatar, DisplayText.Sanitize(user.Name ?? user.Login));
+                first.Children.Add(avatar);
+            }
+
+            first.Children.Add(new TextBlock
+            {
+                Text = name,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            first.Children.Add(PrUi.Secondary("proposes to merge"));
+            first.Children.Add(PrUi.BranchChip(HeadName(pull, kind)));
+            Button copy = PrUi.IconButton(CopyGlyph, "Copy branch name", "Copy branch name", size: 11);
+            string head = pull.Head.Ref;
+            copy.Click += (_, _) => PrUi.Copy(head);
+            first.Children.Add(copy);
+
+            var second = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Height = 20 };
+            second.Children.Add(PrUi.Secondary("into"));
+            second.Children.Add(PrUi.BranchChip(pull.Base.Ref));
+            string comments = total > 0
+                ? $"{resolved.ToString(CultureInfo.InvariantCulture)}/{total.ToString(CultureInfo.InvariantCulture)} comments resolved"
+                : "";
+            if (comments.Length > 0)
+                second.Children.Add(PrUi.Secondary(comments));
+
+            var sentence = new StackPanel
+            {
+                Orientation = _narrow ? Orientation.Vertical : Orientation.Horizontal,
+                Spacing = 6,
+            };
+            sentence.Children.Add(first);
+            sentence.Children.Add(second);
+            string state = PrUi.StateTitle(value, layout.Words.States);
+            AutomationProperties.SetName(sentence, string.Join(" ", new[]
+            {
+                state, name, "proposes to merge", DisplayText.Sanitize(HeadName(pull, kind)), "into",
+                DisplayText.Sanitize(pull.Base.Ref), comments,
+            }).TrimEnd());
             return sentence;
         }
 
@@ -1258,8 +1322,17 @@ namespace Histq.App.Hosting
             return chip;
         }
 
-        /// <summary>Open (green), Draft, Merged or Closed (red), as on GitHub (PRStatePill).</summary>
-        internal static Border StatePill(PullRequestDetail detail)
+        /// <summary>The state pill's title: Histq's ("Open", "Draft", "Merged", "Closed"), or the host's word for it in
+        /// <paramref name="titles"/> (PRPageWords.states, Azure DevOps's Active, Completed, Abandoned).</summary>
+        internal static string StateTitle(PullRequestDetail detail, IReadOnlyDictionary<string, string>? titles = null)
+        {
+            string state = detail.IsMerged ? "Merged" : !detail.IsOpen ? "Closed" : detail.Pull.Draft == true ? "Draft" : "Open";
+            return titles is not null && titles.TryGetValue(state, out string? title) ? title : state;
+        }
+
+        /// <summary>Open (green), Draft, Merged or Closed (red), as on GitHub (PRStatePill); <paramref name="titles"/>:
+        /// the host's words for them (Azure DevOps's).</summary>
+        internal static Border StatePill(PullRequestDetail detail, IReadOnlyDictionary<string, string>? titles = null)
         {
             (string state, string glyph, Brush fill, Brush text) = detail.IsMerged
                 ? ("Merged", "", new SolidColorBrush(PaletteResources.Color("MergedToneColor")),
@@ -1273,6 +1346,7 @@ namespace Histq.App.Hosting
                         : ("Open", PrListSection.PullRequestGlyph,
                             new SolidColorBrush(PaletteResources.Color("DiffAddedFillColor")),
                             PaletteResources.Brush("DiffAddedSignBrush"));
+            state = titles is not null && titles.TryGetValue(state, out string? title) ? title : state;
             var label = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
             label.Children.Add(new FontIcon { Glyph = glyph, FontSize = 11, Foreground = text, VerticalAlignment = VerticalAlignment.Center });
             label.Children.Add(new TextBlock

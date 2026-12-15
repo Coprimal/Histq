@@ -10,11 +10,18 @@
 //   Histq's application, or token), GitLab Self-Managed (host, optional base path and optional Application ID: the
 //   device flow with that application on that host, or a token), Bitbucket (bitbucket.org: an Atlassian API token
 //   only, with a button that opens Atlassian's API token page on click, a Windows addition) and Bitbucket Data Center
-//   (host, optional context path, an HTTP access token) for now; Azure DevOps comes with its App phase as a row of
-//   HostingAddKind.All. A build without Histq's GitHub client id offers the token only (the Mac shows a hint where the
-//   sign-in button would be); GitLab offers the sign-in only with an application ID, as on the Mac. No "Sign in with
+//   (host, optional context path, an HTTP access token) and Azure DevOps (dev.azure.com: "Sign in with Microsoft"
+//   only, as on the Mac, which offers no token there; a build without Histq's Entra client id says so in place of the
+//   button). A build without Histq's GitHub client id offers the token only (the Mac shows a hint where the sign-in
+//   button would be); GitLab offers the sign-in only with an application ID, as on the Mac. No "Sign in with
 //   Bitbucket" (the authorization code flow) on Windows: as a Mac build without Histq's client secret. The GitHub CLI
 //   import is not ported.
+// - "Sign in with Microsoft" (the Mac's startCodeFlow, Azure DevOps): Histq's Entra app, authorization code + PKCE over
+//   a loopback redirect http://localhost:<random port> (OAuthCodeFlow.AzureDevOps; LoopbackRedirect listens on
+//   127.0.0.1 only, checks the state, answers 404 to anything else, gives up after 5 minutes). The browser opens on
+//   Microsoft's authorize page once the listener runs, as on the Mac (the user's Sign In click opened it). Windows
+//   addition: a bind refused for another reason than "in use" (a port Windows reserved) tries another random port, at
+//   most twice. The code, the state and the callback's request never reach a status line, a log or an error text.
 // - When the code comes, it is copied as on the Mac, but the browser is not opened by itself: "Open github.com/login/
 //   device" (GitLab: "Open <host>[/<base path>]/oauth/device") opens it (BrowserLaunch takes only links the user
 //   clicked). The host's verification URL is opened only when it is https on the account's own host and port without
@@ -79,6 +86,12 @@ internal sealed record HostingAddKind(
         {
             HasBasePath = true,
         },
+        // Sign in with Microsoft only: the Mac offers no token (Azure DevOps personal access tokens are retiring).
+        new("Azure DevOps", HostingKind.AzureDevOps, AzureDevOpsClient.Host, HostingClientIds.Azure, string.Empty,
+            "Access token", "Azure DevOps connects with Sign in with Microsoft.")
+        {
+            SignInOnly = true,
+        },
     ];
 
     private const string GitHubTokenHint =
@@ -128,6 +141,24 @@ internal sealed record HostingAddKind(
 
     /// <summary>Whether the device flow uses an Application ID the user types (GitLab Self-Managed).</summary>
     internal bool TypedClientId { get; init; }
+
+    /// <summary>Whether the host connects only by signing in (Azure DevOps, the Mac's <c>[.signIn]</c>): no token row
+    /// and no method switch; without a client id the sign-in row says the build has none.</summary>
+    internal bool SignInOnly { get; init; }
+
+    /// <summary>The sign-in method's name: "Sign in with Microsoft" for Azure DevOps, else "Sign in with
+    /// &lt;host&gt;".</summary>
+    internal string SignInTitle => Kind == HostingKind.AzureDevOps ? "Sign in with Microsoft" : $"Sign in with {Name}";
+
+    /// <summary>The sign-in row's hint (the Mac's signInRow).</summary>
+    internal string SignInHint => Kind switch
+    {
+        HostingKind.AzureDevOps when !CanSignIn => "This build has no Azure DevOps sign-in.",
+        HostingKind.AzureDevOps =>
+            "Opens Microsoft's sign-in in your browser: use the work or school account of your Azure DevOps "
+            + "organizations.",
+        _ => $"Shows a one-time code to enter on {Name} in your browser.",
+    };
 
     /// <summary>The host's product name ("GitHub").</summary>
     internal string Name => HostingStore.KindName(Kind);
@@ -209,7 +240,7 @@ internal sealed partial class SignInDialog : ContentDialog
         Title = $"Add {kind.Title} account";
         CloseButtonText = "Cancel";
         DefaultButton = ContentDialogButton.None;
-        _method = kind.CanSignIn ? MethodSignIn : MethodToken;
+        _method = kind.CanSignIn || kind.SignInOnly ? MethodSignIn : MethodToken;
 
         _spinner = new ProgressRing
         {
@@ -257,7 +288,7 @@ internal sealed partial class SignInDialog : ContentDialog
         AutomationProperties.SetName(_token, "Token");
         _token.PasswordChanged += (_, _) => UpdateForm();
         _token.KeyDown += OnTokenKeyDown;
-        _methods = [SettingsRows.Button($"Sign in with {kind.Name}"), SettingsRows.Button(kind.TokenTitle)];
+        _methods = [SettingsRows.Button(kind.SignInTitle), SettingsRows.Button(kind.TokenTitle)];
         _form = Form(out _hostCaption, out _basePathCaption, out _methodRow, out _signInRow, out _tokenRow);
         _codeGroup = CodeGroup();
 
@@ -377,8 +408,10 @@ internal sealed partial class SignInDialog : ContentDialog
         rows.Children.Add(_methodDivider);
 
         _signIn.Click += (_, _) => StartSignIn();
-        signInRow = SettingsRows.Row($"Sign in with {_kind.Name}",
-            $"Shows a one-time code to enter on {_kind.Name} in your browser.", _signIn);
+        // Without Histq's client a sign-in-only host has no button, only the hint that says so.
+        if (_kind.SignInOnly && !_kind.CanSignIn)
+            _signIn.Visibility = Visibility.Collapsed;
+        signInRow = SettingsRows.Row(_kind.SignInTitle, _kind.SignInHint, _signIn);
         rows.Children.Add(signInRow);
 
         _save.Click += (_, _) => SavePasted();
@@ -484,8 +517,10 @@ internal sealed partial class SignInDialog : ContentDialog
         _duplicate.Text = duplicate ? $"This profile already has an account on {DisplayText.Sanitize(host)}. Disconnect it first." : string.Empty;
         _duplicate.Visibility = duplicate ? Visibility.Visible : Visibility.Collapsed;
 
-        // GitLab Self-Managed offers the sign-in once an Application ID is typed, the token again when it is cleared.
-        bool both = SignInClientId() is not null;
+        // GitLab Self-Managed offers the sign-in once an Application ID is typed, the token again when it is cleared;
+        // a sign-in-only host (Azure DevOps) shows its sign-in row alone.
+        bool hasClient = SignInClientId() is not null;
+        bool both = hasClient && !_kind.SignInOnly;
         _methodRow.Visibility = both ? Visibility.Visible : Visibility.Collapsed;
         _methodDivider.Visibility = both ? Visibility.Visible : Visibility.Collapsed;
         for (int index = 0; index < _methods.Length; index++)
@@ -500,11 +535,11 @@ internal sealed partial class SignInDialog : ContentDialog
             AutomationProperties.SetItemStatus(button, selected ? "Selected" : string.Empty);
         }
 
-        bool signIn = _method == MethodSignIn && both;
+        bool signIn = _kind.SignInOnly || (_method == MethodSignIn && both);
         _signInRow.Visibility = signIn ? Visibility.Visible : Visibility.Collapsed;
         _tokenRow.Visibility = signIn ? Visibility.Collapsed : Visibility.Visible;
         bool connectable = !_running && host is not null && basePath is not null && !duplicate;
-        _signIn.IsEnabled = connectable;
+        _signIn.IsEnabled = connectable && hasClient;
         _token.IsEnabled = !_running;
         _save.IsEnabled = connectable && _token.Password.Trim().Length > 0;
     }
@@ -614,9 +649,140 @@ internal sealed partial class SignInDialog : ContentDialog
         if (_running || ConnectableHost() is not { } host || DraftBasePath is not { } basePath
             || SignInClientId() is not { } clientId)
             return;
+        if (_kind.Kind == HostingKind.AzureDevOps)
+        {
+            _ = MicrosoftSignInAsync(host, clientId, Begin(MicrosoftWaiting));
+            return;
+        }
+
         string? ownClientId = _kind.TypedClientId ? clientId : null;
         CancellationToken token = Begin($"Asking {_kind.Name} for a code…");
         _ = SignInAsync(host, basePath.Length == 0 ? null : basePath, clientId, ownClientId, token);
+    }
+
+    private const string MicrosoftWaiting = "Waiting for you to sign in with Microsoft in your browser…";
+
+    /// <summary>How many random ports a Microsoft sign-in tries when Windows refuses a bind for another reason than
+    /// "in use" (a port in a reserved range).</summary>
+    private const int MicrosoftBinds = 3;
+
+    /// <summary>
+    /// "Sign in with Microsoft" (the Mac's startCodeFlow for Azure DevOps): Microsoft's authorize page in the browser,
+    /// which sends the code back to the loopback listener; the code is exchanged with the PKCE verifier, the token
+    /// checked with Azure DevOps and saved with its refresh token and expiry (the <c>#oauth</c> record; Histq's Entra
+    /// app renews it, so the account keeps no client id). Requests and the listener run on workers; the listener's
+    /// callbacks come back to the UI thread.
+    /// </summary>
+    private async Task MicrosoftSignInAsync(string host, string clientId, CancellationToken cancellation)
+    {
+        try
+        {
+            DispatcherQueue queue = DispatcherQueue;
+            OAuthCodeFlow flow;
+            OAuthCodeFlow.Attempt attempt;
+            string target;
+            for (int bind = 1; ; bind++)
+            {
+                OAuthCodeFlow each = OAuthCodeFlow.AzureDevOps(clientId);
+                OAuthCodeFlow.Attempt started = each.Start();
+                ushort port = (ushort)each.RedirectUri.Port;
+                int listened = 0;
+                try
+                {
+                    target = await Task.Run(() => LoopbackRedirect.CallbackAsync(
+                        each, started,
+                        portBusy: () => queue.TryEnqueue(() =>
+                        {
+                            if (!cancellation.IsCancellationRequested && !_closed)
+                                SetStatus($"Port {port} is busy (the last sign-in may still hold it): waiting for it to "
+                                    + "free up…");
+                        }),
+                        listening: _ =>
+                        {
+                            Volatile.Write(ref listened, 1);
+                            queue.TryEnqueue(() => OpenAuthorizePage(started, cancellation));
+                        },
+                        cancellationToken: cancellation), cancellation);
+                    flow = each;
+                    attempt = started;
+                    break;
+                }
+                catch (LoopbackRedirectFailure failure) when (failure.Kind == LoopbackRedirectFailureKind.ListenerFailed
+                    && Volatile.Read(ref listened) == 0 && bind < MicrosoftBinds)
+                {
+                    // Not listening yet: most likely a port Windows reserves; another random one.
+                    Trace.WriteLine("Histq: the Microsoft sign-in's port could not be bound; trying another one");
+                }
+            }
+
+            cancellation.ThrowIfCancellationRequested();
+            string code = MicrosoftCode(flow, target, attempt);
+            SetStatus("Getting the token from Microsoft…");
+            DeviceFlow.Token token = await Task.Run(() => flow.ExchangeAsync(code, attempt, cancellation), cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            SetStatus($"Checking the token with {_kind.Name}…");
+            await FinishAsync(host, null, token.AccessToken, token.RefreshToken, token.ExpiresIn, null, cancellation);
+        }
+        catch (Exception error)
+        {
+            Fail(error, cancellation);
+        }
+    }
+
+    /// <summary>Once the listener runs: the waiting line, and Microsoft's authorize page in the browser (the Mac opens
+    /// it then too), unless the sign-in was stopped meanwhile. UI thread.</summary>
+    private void OpenAuthorizePage(OAuthCodeFlow.Attempt attempt, CancellationToken cancellation)
+    {
+        if (cancellation.IsCancellationRequested || _closed)
+            return;
+        SetStatus(MicrosoftWaiting);
+        BrowserLaunch.Open(attempt.Url.AbsoluteUri);
+#if HISTQ_QA
+        // QA, Azure DevOps's stub only (task 16.3): the stub's authorize step answers the URL just recorded, delivering a
+        // code and the state to the listener (no browser, no request to Microsoft).
+        AzureDevOpsStub.AuthorizeRecorded();
+#endif
+    }
+
+    /// <summary>
+    /// The code of the callback <paramref name="target"/>. An error keeps Entra's <c>error_description</c> as the
+    /// tenant wrote it (a form-encoded <c>+</c> read as a space; CodeFromCallback keeps a <c>+</c>): Entra also answers
+    /// <c>access_denied</c> when the tenant refuses the sign-in (conditional access, an account it does not take). The
+    /// Mac's code(_:callback:for:kind:).
+    /// </summary>
+    private static string MicrosoftCode(OAuthCodeFlow flow, string target, OAuthCodeFlow.Attempt attempt)
+    {
+        try
+        {
+            return flow.CodeFromCallback(target, attempt);
+        }
+        catch (CodeFlowError error) when (error.Kind is CodeFlowErrorKind.AccessDenied or CodeFlowErrorKind.Failed)
+        {
+            string code = error.Kind == CodeFlowErrorKind.AccessDenied ? "access_denied" : error.Code ?? string.Empty;
+            if (QueryValue(target, "error_description") is not { Length: > 0 } description)
+                throw;
+            throw CodeFlowError.Failed(code, description);
+        }
+    }
+
+    /// <summary>The first query item <paramref name="name"/> of the request target <paramref name="target"/> (already
+    /// checked by CodeFromCallback: RFC 3986 characters, well-formed escapes), <c>+</c> read as a space, then
+    /// percent-decoded; null when there is none.</summary>
+    private static string? QueryValue(string target, string name)
+    {
+        int hash = target.IndexOf('#', StringComparison.Ordinal);
+        string beforeFragment = hash < 0 ? target : target[..hash];
+        int question = beforeFragment.IndexOf('?', StringComparison.Ordinal);
+        if (question < 0)
+            return null;
+        foreach (string item in beforeFragment[(question + 1)..].Split('&'))
+        {
+            string[] pair = item.Split('=', 2);
+            if (string.Equals(pair[0], name, StringComparison.Ordinal))
+                return pair.Length == 2 ? Uri.UnescapeDataString(pair[1].Replace("+", "%20", StringComparison.Ordinal)) : null;
+        }
+
+        return null;
     }
 
     private async Task SignInAsync(
@@ -670,7 +836,7 @@ internal sealed partial class SignInDialog : ContentDialog
     /// <summary>Save: checks the pasted token, then saves it. The box is emptied at once.</summary>
     private void SavePasted()
     {
-        if (_running || ConnectableHost() is not { } host || DraftBasePath is not { } basePath)
+        if (_running || _kind.SignInOnly || ConnectableHost() is not { } host || DraftBasePath is not { } basePath)
             return;
         string token = _token.Password.Trim();
         _token.Password = string.Empty;
@@ -777,8 +943,17 @@ internal sealed partial class SignInDialog : ContentDialog
                 user = await new BitbucketDCClient((_, _) => Task.FromResult(token), host, basePath)
                     .CurrentUserAsync(cancellation).ConfigureAwait(false);
                 break;
+            case HostingKind.AzureDevOps:
+                // As GitLab's: the client takes a provider, so the token is checked here. GET
+                // app.vssps.visualstudio.com/_apis/profile/profiles/me; the login is the email address.
+                if (!HostingHttp.IsUsableToken(token))
+                    throw HostingError.InvalidToken();
+                if (!string.Equals(host, AzureDevOpsClient.Host, StringComparison.OrdinalIgnoreCase))
+                    throw HostingError.InvalidHost(host);
+                user = await new AzureDevOpsClient((_, _) => Task.FromResult(token))
+                    .CurrentUserAsync(cancellation).ConfigureAwait(false);
+                break;
             default:
-                // Azure DevOps checks its tokens with its client (its App phase).
                 throw new NotSupportedException();
         }
 
@@ -858,6 +1033,8 @@ internal sealed partial class SignInDialog : ContentDialog
                 "That is not a token: it has spaces or other characters a token never has.",
             HostingError hosting => hosting.Description(name, kind.PullRequestNoun.ToLowerInvariant()),
             DeviceFlowError flow => flow.Description(name),
+            CodeFlowError flow => flow.Description(kind == HostingKind.AzureDevOps ? "Microsoft" : name),
+            LoopbackRedirectFailure loopback => loopback.Message,
             Win32Exception win32 => $"The token could not be saved in Credential Manager (Win32 error {win32.NativeErrorCode}).",
             CredentialTooLargeException => "The token is too long to be saved in Credential Manager.",
             NotSupportedException => $"Histq cannot check {name} tokens yet.",
@@ -865,8 +1042,20 @@ internal sealed partial class SignInDialog : ContentDialog
             OperationCanceledException => "The connection was stopped.",
             _ => $"The connection failed ({error.GetType().Name}).",
         };
-        return DisplayText.Sanitize(text, 300);
+        string shown = DisplayText.Sanitize(text, 300);
+        // After the cut, so a long tenant text never drops it (the Mac's microsoftMessage).
+        return kind == HostingKind.AzureDevOps && IsPersonalAccountRefusal(error)
+            ? shown + "\nAzure DevOps sign-in needs a work or school account."
+            : shown;
     }
+
+    /// <summary>A Microsoft sign-in refused for an account or tenant that does not take it (<c>AADSTS50020</c> an
+    /// account from elsewhere, <c>AADSTS65001</c> no consent, <c>AADSTS53003</c> conditional access): a personal
+    /// Microsoft account cannot be used.</summary>
+    private static bool IsPersonalAccountRefusal(Exception error) =>
+        error is CodeFlowError { Kind: CodeFlowErrorKind.Failed, ErrorDescription: { } description }
+        && new[] { "AADSTS50020", "AADSTS65001", "AADSTS53003" }
+            .Any(code => description.Contains(code, StringComparison.Ordinal));
 
     /// <summary>GitLab's (and the later hosts') wording of the errors a token check can get (HostingError's own copy
     /// names GitHub's cases); null for GitHub and for the cases the common wording covers. A 403 shows the server's

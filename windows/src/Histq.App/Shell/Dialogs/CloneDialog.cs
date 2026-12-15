@@ -18,8 +18,8 @@
 // loadRepositoriesIfNeeded, refreshRepositories, selectRepository, loadRepositories, fetchRepositories,
 // isGitHubConnected, repoList, repoListError: 478-628), the CloneCard's Source picker and titles (851-958),
 // RepositoryRow (1003-1060) and RepositoryPicker (1062-1297), with FuzzyRank.swift's ranking for the search.
-// Windows deviations: only GitHub, GitHub Enterprise Server, GitLab, GitLab Self-Managed, Bitbucket and Bitbucket Data
-// Center accounts are listed (the Mac lists every kind; Azure DevOps' client comes with phases 15-16); the list sits in the dialog under a search
+// Windows deviations: every kind's accounts are listed, as on the Mac, but a listed repository is cloned only from an
+// https link git would give the account's token to (CloneRefusal; the Mac clones any link); the list sits in the dialog under a search
 // box (no popover: a pick is the list's selection, so Up/Down in the search box pick, where the Mac's only
 // highlight); a refused or missing list reloads when the profiles change (the Mac's "back from Settings" reload), and
 // a missing token's row has Try Again too (a reconnect of the same account changes no profile); no UITiming lines, no
@@ -410,12 +410,12 @@ internal sealed record RepoGroup(string Owner, IReadOnlyList<HostedCloneReposito
 internal static class CloneRepos
 {
     /// <summary>The accounts the Source picker lists: GitHub's, GitHub Enterprise Server's, GitLab's, GitLab
-    /// Self-Managed's, Bitbucket's and Bitbucket Data Center's (Azure DevOps' client comes with its phase). A GitLab
-    /// project's <c>http_url_to_repo</c> (under the base path on Self-Managed) and a Bitbucket Data Center
+    /// Self-Managed's, Bitbucket's, Bitbucket Data Center's and Azure DevOps' (its organizations' repositories). A
+    /// GitLab project's <c>http_url_to_repo</c> (under the base path on Self-Managed) and a Bitbucket Data Center
     /// repository's <c>http</c> clone link (under the context path) pass <see cref="CloneRefusal"/>, which checks the
     /// host and port only.</summary>
     private static bool Listed(HostingAccount account) => account.Kind is HostingKind.GitHub or HostingKind.GitLab
-        or HostingKind.BitbucketCloud or HostingKind.BitbucketDataCenter;
+        or HostingKind.BitbucketCloud or HostingKind.BitbucketDataCenter or HostingKind.AzureDevOps;
 
     /// <summary>Every listed account of every profile, the default profile's first, each profile's in its order: the
     /// Source picker's GitHub entries.</summary>
@@ -478,30 +478,34 @@ internal static class CloneRepos
 
     /// <summary>Why <paramref name="url"/>, a listed repository's <c>clone_url</c>, is not cloned as
     /// <paramref name="account"/> (raw: sanitize to show it); null when it is https on the account's host with no
-    /// userinfo (<see cref="HostingHttp.IsHttpsUrlOnHost"/>), or on Bitbucket and Bitbucket Data Center with a bare
-    /// username only (<c>https://jdoe@bitbucket.org/ws/repo.git</c>, as their own clone links carry one; never a
-    /// password): the URL is cloned as given, as on the Mac, and git gets the account's token from Histq's credential
-    /// helper only for a URL <see cref="GitInvocation.IsTokenUrl"/> takes, the same bare-username rule. QA builds under
-    /// the GitHub stub also take the stub's local bare repositories under <c>GitHubStub.HostedClones</c>, and no other
-    /// path.</summary>
+    /// userinfo (<see cref="HostingHttp.IsHttpsUrlOnHost"/>), or on Bitbucket, Bitbucket Data Center and Azure DevOps
+    /// with a bare username only (<c>https://jdoe@bitbucket.org/ws/repo.git</c>,
+    /// <c>https://org@dev.azure.com/org/project/_git/repo</c>, as their own clone links carry one; never a password),
+    /// or for Azure DevOps on an organization's legacy <c>https://&lt;org&gt;.visualstudio.com/...</c> (the links git's
+    /// token gate takes, GitInvocation.NetworkTokenAsync): the URL is cloned as given, as on the Mac, and git gets the
+    /// account's token from Histq's credential helper only for a URL <see cref="GitInvocation.IsTokenUrl"/> takes, the
+    /// same bare-username rule. QA builds under the GitHub stub also take the stub's local bare repositories under
+    /// <c>GitHubStub.HostedClones</c>, and no other path.</summary>
     public static string? CloneRefusal(string url, HostingAccount account)
     {
 #if HISTQ_QA
         if (GitHubStub.IsEnabled && IsStubClone(url))
             return null;
 #endif
-        return HostingHttp.IsHttpsUrlOnHost(url, account.Host) || IsBitbucketUserUrl(url, account)
+        return HostingHttp.IsHttpsUrlOnHost(url, account.Host) || IsUserUrl(url, account)
+            || IsVisualStudioUrl(url, account)
             ? null
             : $"{HostingStore.ProviderName(account)} gave a clone URL that is not https on {account.Host}.";
     }
 
-    /// <summary>A Bitbucket (Cloud or Data Center) clone link with a bare username (letters, digits, <c>.</c>,
-    /// <c>_</c> and <c>-</c>; no password) on the account's host and port: without the username it is
+    /// <summary>A Bitbucket (Cloud or Data Center) or Azure DevOps clone link with a bare username (letters, digits,
+    /// <c>.</c>, <c>_</c> and <c>-</c>; no password) on the account's host and port: without the username it is
     /// <see cref="HostingHttp.IsHttpsUrlOnHost"/>, and <see cref="GitInvocation.IsTokenUrl"/> takes it with a
     /// username.</summary>
-    private static bool IsBitbucketUserUrl(string url, HostingAccount account)
+    private static bool IsUserUrl(string url, HostingAccount account)
     {
-        if (account.Kind is not (HostingKind.BitbucketCloud or HostingKind.BitbucketDataCenter)
+        if (account.Kind is not (HostingKind.BitbucketCloud or HostingKind.BitbucketDataCenter
+                or HostingKind.AzureDevOps)
             || HostingHttp.ValidatedHost(account.Host) is not { } host
             || !GitInvocation.IsTokenUrl(url, host, allowsUsername: true))
         {
@@ -513,6 +517,34 @@ internal static class CloneRepos
         int slash = url.IndexOf('/', scheme.Length);
         string bare = at >= 0 && at < slash ? scheme + url[(at + 1)..] : url;
         return HostingHttp.IsHttpsUrlOnHost(bare, host);
+    }
+
+    /// <summary>An Azure DevOps (dev.azure.com) account's clone link on an organization's legacy host,
+    /// <c>https://&lt;org&gt;.visualstudio.com/...</c>: exactly one label of ASCII letters, digits and <c>-</c> (not
+    /// first nor last, at most 63) before <c>visualstudio.com</c>, not <c>vs-ssh</c>, no port, and
+    /// <see cref="GitInvocation.IsTokenUrl"/> takes it for that host with a bare username: the rule git's token gate
+    /// gives the account's token by (GitInvocation.VisualStudioCredential, internal to Core).</summary>
+    private static bool IsVisualStudioUrl(string url, HostingAccount account)
+    {
+        const string scheme = "https://";
+        if (account.Kind != HostingKind.AzureDevOps
+            || !string.Equals(account.Host, AzureDevOpsClient.Host, StringComparison.OrdinalIgnoreCase)
+            || !url.StartsWith(scheme, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string rest = url[scheme.Length..];
+        int slash = rest.IndexOf('/', StringComparison.Ordinal);
+        string authority = slash < 0 ? rest : rest[..slash];
+        string host = authority.Split('@')[^1].ToLowerInvariant();
+        string[] labels = host.Split('.');
+        if (labels.Length != 3 || labels[1] != "visualstudio" || labels[2] != "com" || labels[0] == "vs-ssh")
+            return false;
+        string organization = labels[0];
+        return organization.Length is >= 1 and <= 63 && !organization.StartsWith('-') && !organization.EndsWith('-')
+            && organization.All(c => char.IsAsciiLetterOrDigit(c) || c == '-')
+            && GitInvocation.IsTokenUrl(url, host, allowsUsername: true);
     }
 
 #if HISTQ_QA

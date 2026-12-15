@@ -1613,8 +1613,8 @@ internal sealed class PrMergeBox
     /// runs after the merge's own success callback (the prune), off the UI thread. The Perform task the click started,
     /// null when it started none (no detail, not in a window, another action running, or no stub of the box's host:
     /// the GitHub stub flag off, GitLab's box without <c>-HistqHostingStubKind gitlab</c>, or Bitbucket's merge area
-    /// without a Bitbucket stub kind: nothing confirms a merge on a real host). Bitbucket's Close source branch goes
-    /// with the merge as the checkbox shows it. UI thread.
+    /// without a Bitbucket or Azure DevOps stub kind: nothing confirms a merge on a real host). Bitbucket's Close source
+    /// branch goes with the merge as the checkbox shows it. UI thread.
     /// </summary>
     internal Task? QaMerge(HostedMergeMethod method, Action afterSuccess)
     {
@@ -1628,9 +1628,11 @@ internal sealed class PrMergeBox
         }
         else
         {
-            // Bitbucket's merge area only on a Bitbucket stub (-HistqHostingStubKind, task 14.3).
+            // Bitbucket's merge area (Azure DevOps's too) only on a stub of its host (-HistqHostingStubKind, tasks 14.3
+            // and 16.3).
             if (IsBitbucketArea(detail)
-                && GitHubStub.Kind is not (HostingKind.BitbucketCloud or HostingKind.BitbucketDataCenter))
+                && GitHubStub.Kind is not (HostingKind.BitbucketCloud or HostingKind.BitbucketDataCenter
+                    or HostingKind.AzureDevOps))
                 return null;
             PickMethod(method, OwnList(detail));
         }

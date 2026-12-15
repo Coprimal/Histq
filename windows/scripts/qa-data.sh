@@ -334,6 +334,19 @@
 #       the token) and GET gitlab.com/api/v4/user at least twice (the dialog's and the pane's checks); the only recorded
 #       link https://gitlab.com/oauth/device (no code in it). Without that kind (github or missing) the output is as
 #       before.
+#       kind "azure" (-HistqSignInRun azure -HistqGitHubStub YES -HistqHostingStubKind azure; M8 task 16.3: Add Account >
+#       Azure DevOps, Sign in with Microsoft through the loopback on the stub): the same checks with dev.azure.com's
+#       names but no device code (userCodeShown and openRecorded are not graded), plus: every answered route on
+#       dev.azure.com or app.vssps.visualstudio.com, login.microsoftonline.com only for POST
+#       /organizations/oauth2/v2.0/token; that token route exactly twice (the code exchange and the probe's one
+#       renewal), GET app.vssps.visualstudio.com/_apis/profile/profiles/me at least twice (the dialog's and the pane's
+#       checks) and GET .../_apis/accounts at least once (the pane's organizations); authorizeRecorded true and every
+#       authorize boolean (endpoint, clientId, responseCode, loopbackRedirect, state, s256Challenge, scopes) true with
+#       callbackStatus 200 (the stub's raw GET to the listener on 127.0.0.1 answered); the only recorded link
+#       https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize, without its query; tokenBytes over 2560
+#       and tokenRecords at least 2 (the token stored in #n parts, seen by name); oauthRecord, oauthRefresh true and
+#       oauthRecords at least 1; organizations 1; renewed, refreshRotated and tokenAfterRenewIsStubToken true;
+#       ownRecordsAfter 0 (no record of the probe id left, parts included).
 #   windows/scripts/qa-data.sh check-pr <pr.json>
 #       Grades a -HistqPrRun output (Probes/pr.json; M8 phase 8) by its mode field (missing or another value is a FAIL).
 #       Every mode: not refused (a refused run, e.g. a stub mode without a hosting stub flag or real mode off the demo
@@ -390,6 +403,21 @@
 #       taskDeletedGone true; pageSteps.merge started and mergedBoxShown true with methodShown "squash",
 #       closeSourceShown and closeSourceSent true (Close source branch ticked and received by the stub);
 #       pageSteps.notRun empty.
+#       stub with host "azure" (-HistqPrRun stub -HistqGitHubStub YES -HistqHostingStubKind azure -HistqGitHubStubDelay
+#       300, on the pr-stub-repo fixture made after M8 task 16.3 (long.txt, add.txt, gone.txt), without
+#       -HistqStubPageSeed) is graded instead of the GitHub stub checks: stubDelayMs 300 without part delays;
+#       requests.perOpen exactly 9, derived from the Core client, HostingStore and page driven through the stub at delay
+#       300 (without the delay the pull request's shared read is not joined: 11, the plan's figure; atFirstContent shown,
+#       not graded; no first-content gate, contentMs only recorded); reply, resolve and react (Azure's like) ok, written
+#       (2xx) and re-reading exactly 1, 4 and 1 requests (the 76522de client's shared reads, as PROpenRequestTests'
+#       Azure row; the plan's older 2 / 6 predates them); the stub answered and requests.nonStub, bypassed, refused and
+#       foreignToken 0; requests.hosts naming only dev.azure.com and app.vssps.visualstudio.com;
+#       pageSteps.originKind "local" or "none"; the tabs files, commits and conversation atClick true; requests.actions
+#       approve, wait, abandon, reactivate and merge each ok and written (2xx); azure.likeKept true; azure
+#       localFilesLoaded true, localFiles at least 3 and threadFileListed true (the Files tab's local diff, real git);
+#       azure.threadCardsPlaced at least 2 (long.txt's new line 10 and old line 40); azure.approveOffered, approveKept
+#       and waitKept true; pageSteps.merge started and mergedBoxShown true with methodShown and strategySent "squash";
+#       pageSteps.notRun empty.
 #   windows/scripts/qa-data.sh leak-grep <file|dir>...
 #       Scans the files (a folder: every file under it) for token text: ghp_, gho_, ghu_, ghs_, ghr_ tokens,
 #       github_pat_, glpat-, x-access-token, a Bearer token (not "Bearer [redacted]"), refresh_token and the GitHub
@@ -425,8 +453,11 @@
 #       (git ls-remote origin) and any fetch never leave the VM. The stub's commit hashes are its own, not the fixture's.
 #       It throws when the folders exist; -Force removes them and makes them again (run it before every probe run).
 #       Its header comments hold the copy, run and launch lines, GitLab's stub run too (M8 task 12.3: the same fixture
-#       with -HistqHostingStubKind gitlab; the tab takes gitlab.com stub/stub through origin the same way), and
-#       Bitbucket Cloud's and Data Center's (M8 task 14.3: -HistqHostingStubKind bitbucket or bbdc).
+#       with -HistqHostingStubKind gitlab; the tab takes gitlab.com stub/stub through origin the same way),
+#       Bitbucket Cloud's and Data Center's (M8 task 14.3: -HistqHostingStubKind bitbucket or bbdc), and Azure DevOps's
+#       (M8 task 16.3: -HistqHostingStubKind azure; its Files tab diffs the fixture's real origin/main and
+#       origin/feature, so main also holds long.txt (50 lines) and gone.txt, and feature's first commit adds add.txt,
+#       removes gone.txt and changes long.txt's lines 10 and 40, the lines of the stub's file threads).
 #   windows/scripts/qa-data.sh check-toasts <toasts.json>
 #       Grades a -HistqToastProbe <name> output (Probes/toasts.json; run the app alone with the flag on a repo tab, e.g.
 #       -HistqOpen on a fresh fx-ops copy; nothing is written to the repo). -HistqStateDir <dir> is required: the probe
@@ -2897,21 +2928,25 @@ else:
     print(f"INFO  accountLogin: {v(get('accountLogin')) if word.match(str(get('accountLogin'))) else show(get('accountLogin'))}")
 
 gitlab = get("kind") == "gitlab"
-# The kind's host and verification page (GitHub's lines as before; GitLab's from M8 task 12.3).
+azure = get("kind") == "azure"
+# The kind's host and verification page (GitHub's lines as before; GitLab's from M8 task 12.3; Azure DevOps has no
+# device code, M8 task 16.3).
 account_host, device_page = ("gitlab.com", "gitlab.com/oauth/device") if gitlab else ("github.com", "github.com/login/device")
+if azure:
+    account_host, device_page = "dev.azure.com", None
 grade(get("refused") is False, "not refused (a hosting stub flag and -HistqStateDir on)", refused=get("refused"))
 grade(get("ok") is True and count(get("exit")) and get("exit") == 0, "ok, exit 0", ok=get("ok"), exit=get("exit"))
 grade(get("probeIdIsPersistent") is False, "the probe seeded its own random profile id, not the persistent one",
       probeIdIsPersistent=get("probeIdIsPersistent"))
 grade(count(get("ownTargetsBefore")) and get("ownTargetsBefore") == 0, "none of the probe id's targets before",
       ownTargetsBefore=get("ownTargetsBefore"))
-for key, label in (("userCodeShown", "the device code shown"),
-                   ("openRecorded", f"Open {device_page} recorded by BrowserLaunch"),
-                   ("signedIn", "signed in: the dialog closed, the account on the profile"),
+for key, label in ((() if azure else (("userCodeShown", "the device code shown"),
+                                     ("openRecorded", f"Open {device_page} recorded by BrowserLaunch")))
+                   + (("signedIn", "signed in: the dialog closed, the account on the profile"),
                    ("tokenReadable", "the token reads back through HostingTokens"),
                    ("tokenIsStubToken", "the token is the stub's"),
                    ("ownTargetListed", f"the probe's {account_host} target listed"),
-                   ("paneTokenStored", "the pane's token row says Stored")):
+                   ("paneTokenStored", "the pane's token row says Stored"))):
     grade(get(key) is True, label, **{key: get(key)})
 grade(get("disconnectError") is False, "Disconnect showed no error", disconnectError=get("disconnectError"))
 grade(count(get("ownTargetsAfter")) and get("ownTargetsAfter") == 0 and get("ownTokenAfter") is False
@@ -2953,6 +2988,53 @@ if gitlab:
     recorded = get("browserRecorded") if isinstance(get("browserRecorded"), list) else []
     grade(len(recorded) > 0 and all(str(url) == "https://gitlab.com/oauth/device" for url in recorded),
           "the only recorded link is https://gitlab.com/oauth/device (no code in it)", recorded=len(recorded))
+if azure:
+    # Azure DevOps (M8 task 16.3): Sign in with Microsoft through the loopback on the stub, no device code, no browser.
+    routes = get("routes", requests)
+    routes = routes if isinstance(routes, dict) else {}
+    token_route = "POST login.microsoftonline.com/organizations/oauth2/v2.0/token"
+    profile_route = "GET app.vssps.visualstudio.com/_apis/profile/profiles/me"
+    accounts_route = "GET app.vssps.visualstudio.com/_apis/accounts"
+    allowed = {"dev.azure.com", "app.vssps.visualstudio.com"}
+    hosts = {str(route).split(" ", 1)[-1].split("/", 1)[0] for route in routes}
+    grade(len(routes) > 0 and all(host in allowed or str(route) == token_route
+                                  for route, host in ((r, str(r).split(" ", 1)[-1].split("/", 1)[0]) for r in routes)),
+          "every answered route on the stub's hosts (login.microsoftonline.com: the token route alone)",
+          routes=len(routes), otherHosts=len(hosts - allowed - {"login.microsoftonline.com"}))
+    flow = {route: routes.get(route, 0) for route in (token_route, profile_route, accounts_route)}
+    grade(all(count(n) for n in flow.values()) and flow[token_route] == 2 and flow[profile_route] >= 2
+          and flow[accounts_route] >= 1,
+          "the code exchange and one renewal on the token route, the dialog's and the pane's profile reads, the "
+          "organizations read", token=flow[token_route], profile=flow[profile_route], accounts=flow[accounts_route])
+    authorize = get("authorize")
+    keys = ("endpoint", "clientId", "responseCode", "loopbackRedirect", "state", "s256Challenge", "scopes")
+    grade(get("authorizeRecorded") is True and isinstance(authorize, dict)
+          and all(get(key, authorize) is True for key in keys) and get("callbackStatus", authorize) == 200,
+          "authorize: the URL recorded (no browser), read by the stub's authorize step (Microsoft's endpoint, the "
+          "client id, a code response, a http://localhost redirect, state, S256, the scopes), the listener answered 200",
+          authorizeRecorded=get("authorizeRecorded"), callbackStatus=get("callbackStatus", authorize),
+          **{key: get(key, authorize) for key in keys})
+    recorded = get("browserRecorded") if isinstance(get("browserRecorded"), list) else []
+    grade(len(recorded) > 0 and all(str(url) == "https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize"
+                                    for url in recorded),
+          "the only recorded link is Microsoft's authorize page without its query (no state, challenge or port)",
+          recorded=len(recorded), withQuery=sum(1 for url in recorded if "?" in str(url) or "#" in str(url)))
+    token_bytes = get("tokenBytes")
+    grade(count(token_bytes) and token_bytes > 2560 and count(get("tokenRecords")) and get("tokenRecords") >= 2,
+          "the token is over one Credential Manager blob and stored in parts (its #n records seen by name)",
+          tokenBytes=token_bytes, tokenRecords=get("tokenRecords"))
+    grade(get("oauthRecord") is True and get("oauthRefresh") is True and count(get("oauthRecords"))
+          and get("oauthRecords") >= 1, "the #oauth record read back with its refresh token",
+          oauthRecord=get("oauthRecord"), oauthRefresh=get("oauthRefresh"), oauthRecords=get("oauthRecords"))
+    grade(get("organizations") == 1, "the account's row lists its organizations (the stub's one)",
+          organizations=get("organizations"))
+    grade(all(get(key) is True for key in ("renewed", "refreshRotated", "tokenAfterRenewIsStubToken")),
+          "one renewal through the refresher: the refresh token rotated, the token still the stub's",
+          renewed=get("renewed"), refreshRotated=get("refreshRotated"),
+          tokenAfterRenewIsStubToken=get("tokenAfterRenewIsStubToken"))
+    grade(count(get("ownRecordsAfter")) and get("ownRecordsAfter") == 0,
+          "no record of the probe id left after Disconnect (parts and #oauth included)",
+          ownRecordsAfter=get("ownRecordsAfter"))
 grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
 print("check-signin: FAIL" if failed else "check-signin: PASS")
 sys.exit(1 if failed else 0)
@@ -3000,6 +3082,17 @@ BITBUCKET = {
              "writes": BITBUCKET_WRITES + ("reopen",)},
 }
 BITBUCKET_TABS = ("files", "commits", "conversation")
+# Azure DevOps's stub run (M8 task 16.3), derived from the Core client, HostingStore and page driven through the stub at
+# -HistqGitHubStubDelay 300 (a console harness, as for GitLab and Bitbucket): the open reads 9 (the pull request, its
+# commits, threads and statuses, the head's statuses, the merge strategy policies and the profile once each, the policy
+# evaluations twice; the files come from the local diff, no request; without the delay the pull request's shared read is
+# not joined: 11, the plan's figure); a reply re-reads the threads (1), a resolve also the pull request, the policies and
+# the evaluations (4; PROpenRequestTests' Azure row), a like the threads (1). The plan's reply 2 / resolve 6 predates the
+# shared reads. Its tabs are Bitbucket's (Overview, Files, Commits).
+AZURE_PER_OPEN = 9
+AZURE_REREADS = (("reply", 1), ("resolve", 4), ("react", 1))
+AZURE_WRITES = ("approve", "wait", "abandon", "reactivate", "merge")
+AZURE_HOSTS = {"dev.azure.com", "app.vssps.visualstudio.com"}
 PAGE_TABS = ("commits", "checks", "files", "conversation")
 PAGE_WRITES = ("inline", "review", "assignees", "reviewers", "labels", "close", "reopen", "merge")
 PHASE10_WRITES = ("issueComment", "createPr")
@@ -3047,6 +3140,7 @@ get = lambda key, obj=probe: obj.get(key, MISSING) if isinstance(obj, dict) else
 mode = get("mode")
 gitlab = mode == "stub" and get("host") == "gitlab"
 bitbucket = BITBUCKET.get(get("host")) if mode == "stub" and isinstance(get("host"), str) else None
+azure = mode == "stub" and get("host") == "azure"
 timing = get("timing")
 requests = get("requests")
 actions = get("actions", requests)
@@ -3089,6 +3183,11 @@ if bitbucket:
     part = get("bitbucket")
     if isinstance(part, dict):
         print("INFO  bitbucket: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())))
+if azure:
+    print("INFO  host: azure")
+    part = get("azure")
+    if isinstance(part, dict):
+        print("INFO  azure: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())))
 phase10 = get("phase10")
 for key in ("issue", "createPr", "chip", "refresh"):
     part = get(key, phase10)
@@ -3247,6 +3346,68 @@ elif bitbucket:
     grade(get("closeSourceShown", merge) is True and get("closeSourceSent", merge) is True,
           "merge: Close source branch ticked and the source branch closed with it (as the stub received it)",
           closeSourceShown=get("closeSourceShown", merge), closeSourceSent=get("closeSourceSent", merge))
+    not_run = get("notRun", steps)
+    grade(isinstance(not_run, dict) and not not_run, "every page step ran (pageSteps.notRun empty)",
+          notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
+elif azure:
+    # Azure DevOps's stub run (M8 task 16.3): the derived counts; no first-content gate (1372 ms is GitHub's), recorded.
+    grade(get("stubDelayMs") == 300 and get("stubPartDelays") is False,
+          "the stub's answers wait 300 ms (-HistqGitHubStubDelay 300, no part delays)",
+          stubDelayMs=get("stubDelayMs"), stubPartDelays=get("stubPartDelays"))
+    per_open = get("perOpen", requests)
+    grade(count(per_open) and per_open == AZURE_PER_OPEN,
+          f"{AZURE_PER_OPEN} requests per open of #1 (row click until settled, lists left out)", perOpen=per_open,
+          atFirstContent=get("atFirstContent", requests))
+    for name, n in AZURE_REREADS:
+        action(name, n, n)
+    grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
+          "the stub answered", answered=get("answered", requests))
+    zero = ("nonStub", "bypassed", "refused", "foreignToken")
+    grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
+          "no request outside the stub, bypassed, refused or with a foreign token",
+          **{key: get(key, requests) for key in zero})
+    hosts = get("hosts", requests)
+    others = sorted(set(hosts) - AZURE_HOSTS) if isinstance(hosts, dict) else []
+    grade(isinstance(hosts, dict) and len(hosts) > 0 and not others,
+          "every hosting request went to dev.azure.com or app.vssps.visualstudio.com",
+          hosts=hosts if hosts is MISSING else len(hosts) if isinstance(hosts, dict) else hosts, others=len(others))
+    origin = get("originKind", steps)
+    grade(origin in ("local", "none"), "the repo's origin is a local path or none (the merge's prune stays local)",
+          originLocal=origin if origin is MISSING else origin in ("local", "none"))
+    tabs = get("tabs", steps)
+    by_tab = {get("tab", tab): tab for tab in tabs if isinstance(tab, dict)} if isinstance(tabs, list) else {}
+    for name in BITBUCKET_TABS:
+        tab = by_tab.get(name, MISSING)
+        grade(get("atClick", tab) is True, f"tab {name}: shows in the click's own call (frame 1)",
+              atClick=get("atClick", tab), ms=get("ms", tab))
+    for name in AZURE_WRITES:
+        phase = get(name, actions)
+        status = get("writeStatus", phase)
+        grade(get("ok", phase) is True and count(status) and 200 <= status < 300, f"{name}: written (2xx)",
+              ok=get("ok", phase), writeStatus=status, rereads=get("rereads", phase), ms=get("ms", phase))
+    part = get("azure")
+    grade(get("likeKept", part) is True, "like: taken back and read so after the re-read (the stub keeps it)",
+          likeKept=get("likeKept", part))
+    files = get("localFiles", part)
+    grade(get("localFilesLoaded", part) is True and count(files) and files >= 3 and get("threadFileListed", part) is True,
+          "files: the local diff loaded (real git under the stub) with long.txt listed",
+          localFilesLoaded=get("localFilesLoaded", part), localFiles=files, threadFileListed=get("threadFileListed", part))
+    placed = get("threadCardsPlaced", part)
+    grade(count(placed) and placed >= 2, "files: long.txt's file threads placed under its lines (new 10, old 40)",
+          threadCardsPlaced=placed)
+    grade(all(get(key, part) is True for key in ("approveOffered", "approveKept", "waitKept")),
+          "votes: Approve offered, then approve and wait for author each read back after its re-read",
+          approveOffered=get("approveOffered", part), approveKept=get("approveKept", part),
+          waitKept=get("waitKept", part))
+    merge = get("merge", steps)
+    method = get("methodShown", merge)
+    sent = get("strategySent", merge)
+    grade(get("started", merge) is True and get("mergedBoxShown", merge) is True and method == "squash"
+          and sent == "squash",
+          "merge: squash picked, Complete clicked (confirmation by the QA hook), the completed box shown, squash sent",
+          started=get("started", merge), mergedBoxShown=get("mergedBoxShown", merge),
+          methodSquash=method if method is MISSING else method == "squash",
+          strategySquash=sent if sent is MISSING else sent == "squash")
     not_run = get("notRun", steps)
     grade(isinstance(not_run, dict) and not not_run, "every page step ran (pageSteps.notRun empty)",
           notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
@@ -3453,6 +3614,14 @@ pr_stub_repo() {
 # takes bitbucket.org stub/stub or bitbucket.example.com PROJ/repo through origin; no -HistqStubPageSeed):
 #   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','bitbucket','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
 #   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','bbdc','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+# Azure DevOps's stub run (task 16.3) the same way, the fixture made again first (the tab takes dev.azure.com
+# histq-demo/demo/demo through origin; the stub's #1 names this repo's real origin/main and origin/feature, so the Files
+# tab's local diff runs real git on them: main holds long.txt and gone.txt, feature adds add.txt, removes gone.txt and
+# changes long.txt's lines 10 and 40, where the stub's file threads are; no -HistqStubPageSeed):
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','azure','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+# Its sign-in run needs no fixture, only a fresh state folder (Credential Manager is per Windows user: the run seeds a
+# random profile id and deletes its records):
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-signin-azure','-HistqGitHubStub','YES','-HistqHostingStubKind','azure','-HistqSignInRun','azure'
 param([switch]$Force)
 $ErrorActionPreference = 'Stop'
 $g = 'C:\Program Files\Git\cmd\git.exe'
@@ -3486,11 +3655,18 @@ Invoke-Git -C $demo config core.autocrlf false
 # fetch below; the probe looks for its marker line.
 New-Item -ItemType Directory -Force "$demo\.github" | Out-Null
 [IO.File]::WriteAllText("$demo\.github\pull_request_template.md", "## Summary`n`nHistq QA pull request template marker`n`n- [ ] Tested`n")
-Invoke-Git -C $demo add README.md .github/pull_request_template.md
+# Azure DevOps's stub (task 16.3) diffs this repo's origin/main and origin/feature: long.txt (its file threads are on
+# the new side's line 10 and the old side's line 40, each changed on feature) and gone.txt (removed on feature).
+[IO.File]::WriteAllText("$demo\long.txt", ((1..50 | ForEach-Object { "line $_" }) -join "`n") + "`n")
+[IO.File]::WriteAllText("$demo\gone.txt", "This file goes away on feature.`n")
+Invoke-Git -C $demo add README.md .github/pull_request_template.md long.txt gone.txt
 Invoke-Git -C $demo commit -q -m 'Initial commit'
 Invoke-Git -C $demo checkout -q -b feature
 [IO.File]::WriteAllText("$demo\feature.txt", ((1..10 | ForEach-Object { "line $_" }) -join "`n") + "`n")
-Invoke-Git -C $demo add feature.txt
+[IO.File]::WriteAllText("$demo\add.txt", "A new file on feature.`n")
+[IO.File]::WriteAllText("$demo\long.txt", ((1..50 | ForEach-Object { if ($_ -eq 10) { 'line 10 says feature' } elseif ($_ -eq 40) { 'line 40 reworded' } else { "line $_" } }) -join "`n") + "`n")
+Invoke-Git -C $demo rm -q gone.txt
+Invoke-Git -C $demo add feature.txt add.txt long.txt
 Invoke-Git -C $demo commit -q -m 'Add feature'
 [IO.File]::WriteAllText("$demo\feature.txt", ((1..12 | ForEach-Object { "line $_" }) -join "`n") + "`n")
 Invoke-Git -C $demo commit -q -a -m 'Polish feature'

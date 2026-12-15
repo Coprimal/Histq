@@ -24,11 +24,15 @@
 //   call (Shift with a box open: a range, where the host takes ranges, checked for one hunk first, then the host's
 //   rule, PrNewInline.RangeRefusal); Comment and the pending review's button post through PullRequestPage.PostInline,
 //   off the UI thread. Ctrl+Enter posts, Esc cancels (the Mac's ⌘↩ and Esc).
+// - Azure DevOps's layout (PrPageLayout.HeaderDelete) has Quote reply and Delete icons on the menu's place, after the
+//   pencil, and its one reaction kind is a like button with its count (no chips row), as DiffThreadDrawing.header.
+//   Its files come from the session's local diff (RepoTabSession.PullRequestFilesAsync): loading until it lands, its
+//   failure line ("The files could not be diffed." or git's or Histq's words) in the part's card otherwise.
 // - Not mapped: host-like suggestion boxes with line numbers and their Apply buttons (a suggested change shows as the
-//   Mac's plain "Suggested change" with −/+ lines, and GitHub's pending note), the Azure DevOps header icons (quote,
-//   delete), the like button of a one-kind host, real avatars (phase 18), text selection across lines of the table, and
-//   the DEBUG probes and UITiming lines. Every thread of the shown file gets its card (the Mac makes views for the rows
-//   on screen only), placed again on each scroll: fine for a pull request's usual threads per file.
+//   Mac's plain "Suggested change" with −/+ lines, and GitHub's pending note), real avatars (phase 18), text selection
+//   across lines of the table, and the DEBUG probes and UITiming lines. Every thread of the shown file gets its card
+//   (the Mac makes views for the rows on screen only), placed again on each scroll: fine for a pull request's usual
+//   threads per file.
 // Every host string shown (paths, logins, bodies, errors) is sanitized; bodies are plain text, never HTML. UI thread.
 using System.Collections.Immutable;
 using System.Globalization;
@@ -73,6 +77,8 @@ internal sealed class PrFilesTab
     private const string ReactGlyph = "";
     private const string EditGlyph = "";
     private const string PlusGlyph = "";
+    private const string QuoteGlyph = "\uE8BD";
+    private const string DeleteGlyph = "\uE74D";
 
     private const double ListWidth = 240;
     private const double TreeWidth = 300;
@@ -895,6 +901,19 @@ internal sealed class PrFilesTab
         return false;
     }
 
+    /// <summary>QA (task 16.3): <paramref name="filename"/>'s row clicked, as <see cref="Select"/> runs it; whether its
+    /// card is the shown one. False when the list does not hold it.</summary>
+    internal bool QaSelectFile(string filename)
+    {
+        if (_files.FirstOrDefault(file => string.Equals(file.File.Filename, filename, StringComparison.Ordinal)) is not { } file)
+            return false;
+        Select(file.Id);
+        return string.Equals(_shownFile, file.Id, StringComparison.Ordinal);
+    }
+
+    /// <summary>QA: the thread cards placed under the shown file's lines.</summary>
+    internal int QaThreadCardsPlaced => _placed.Count(card => card is ThreadCard);
+
 #endif
     /// <summary>
     /// A "+" press on <paramref name="row"/>: the box opens under it (a box open elsewhere in the file moves there, its
@@ -1576,12 +1595,25 @@ internal sealed class PrFilesTab
 
             header.Children.Add(leading);
             var trailing = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
-            if (reactions is not null && detail.Timeline.ReactionKinds.Count > 0)
-                trailing.Children.Add(Picker(reactions, detail.Timeline.ReactionKinds, context.Busy));
+            IReadOnlyList<string> kinds = detail.Timeline.ReactionKinds;
+            if (reactions is not null && kinds.Count == 1)
+                trailing.Children.Add(LikeButton(reactions, kinds[0], context.Busy));
+            else if (reactions is not null && kinds.Count > 0)
+                trailing.Children.Add(Picker(reactions, kinds, context.Busy));
             if (menu is not null && context.Layout.HeaderEdit && menu.CanEdit)
                 trailing.Children.Add(EditButton(menu, context.Busy));
-            if (menu is not null && HasMenu(menu, context.Layout.HeaderEdit))
+            if (menu is not null && context.Layout.HeaderDelete)
+            {
+                // Azure DevOps's icons on the menu's place: Quote reply, then Delete.
+                if (menu.Quote is not null)
+                    trailing.Children.Add(QuoteButton(menu, context.Busy));
+                if (menu.CanDelete)
+                    trailing.Children.Add(DeleteButton(menu, context.Busy));
+            }
+            else if (menu is not null && HasMenu(menu, context.Layout.HeaderEdit))
+            {
                 trailing.Children.Add(MenuButton(menu, context.Busy, context.Layout.HeaderEdit));
+            }
             Grid.SetColumn(trailing, 1);
             header.Children.Add(trailing);
             stack.Children.Add(header);
@@ -1612,7 +1644,8 @@ internal sealed class PrFilesTab
                     stack.Children.Add(SuggestionView(old, @new, comment.IsPending && context.Options?.Suggestions == PrSuggestionMenu.Open, context.HostLike));
             }
 
-            if (reactions is not null && reactions.HasRow)
+            // One kind (Azure DevOps's like): its count is on the header's like button, no row.
+            if (reactions is not null && reactions.HasRow && kinds.Count != 1)
                 stack.Children.Add(ReactionRow(reactions, context.Busy, context.HostLike));
             AutomationProperties.SetName(stack, $"{author}, {(comment.CreatedAt is { } at ? context.Dates.Relative(at) : "")}");
             return stack;
@@ -1776,6 +1809,75 @@ internal sealed class PrFilesTab
                 if (!Owner.Page.IsBusy(Owner.Number))
                     Owner.Page.BeginEdit(target);
             };
+            return button;
+        }
+
+        /// <summary>A comment's Quote reply icon on the menu's place (Azure DevOps's,
+        /// <see cref="PrPageLayout.HeaderDelete"/>): the thread's reply box gets the quoted text and the keyboard.</summary>
+        private Button QuoteButton(PrCommentTarget target, bool busy)
+        {
+            string author = DisplayText.Sanitize(target.Author);
+            Button button = GlyphButton(QuoteGlyph, "Quote reply", $"Quote {author}'s comment in a reply", busy);
+            button.Click += (_, _) =>
+            {
+                if (!Owner._released && !Owner.Page.IsBusy(Owner.Number))
+                    Owner.Page.Quote(target);
+            };
+            return button;
+        }
+
+        /// <summary>A comment's Delete icon on the menu's place (Azure DevOps's): the app's confirmation first.</summary>
+        private Button DeleteButton(PrCommentTarget target, bool busy)
+        {
+            string author = DisplayText.Sanitize(target.Author);
+            Button button = GlyphButton(DeleteGlyph, "Delete the comment", $"Delete {author}'s comment", busy);
+            button.Click += (_, _) =>
+            {
+                if (!Owner._released && !Owner.Page.IsBusy(Owner.Number))
+                    Owner.ConfirmDelete(target, button.XamlRoot);
+            };
+            return button;
+        }
+
+        /// <summary>A host with one reaction kind (PRLikeButton, Azure DevOps's like): a thumbs-up with the count, in
+        /// the accent color when the viewer gave it; a click adds or removes the viewer's own at once.</summary>
+        private Button LikeButton(PrReactionTarget target, string kind, bool busy)
+        {
+            HostedReaction? reaction = target.Reactions.FirstOrDefault(r => string.Equals(r.Kind, kind, StringComparison.Ordinal));
+            bool mine = reaction?.ViewerReacted ?? false;
+            int count = reaction?.Count ?? 0;
+            Windows.UI.Color accent = PaletteResources.Color("BrandAccentColor");
+            var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3 };
+            content.Children.Add(new TextBlock { Text = ReactionGlyphs.Glyph(kind), FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+            if (count > 0)
+            {
+                var number = new TextBlock
+                {
+                    Text = count.ToString(CultureInfo.InvariantCulture),
+                    FontSize = 11,
+                    FontWeight = FontWeights.SemiBold,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                if (mine)
+                    number.Foreground = new SolidColorBrush(accent);
+                content.Children.Add(number);
+            }
+
+            Button button = PlainButton(content, mine ? new SolidColorBrush(PrUi.WithAlpha(accent, 0.18)) : null);
+            button.Height = 18;
+            button.Padding = new Thickness(5, 0, 5, 0);
+            button.CornerRadius = new CornerRadius(9);
+            button.VerticalAlignment = VerticalAlignment.Center;
+            button.Opacity = busy ? 0.45 : 1;
+            button.Click += (_, _) =>
+            {
+                if (!busy && !Owner._released && !Owner.Page.IsBusy(Owner.Number))
+                    Owner.Perform(new PrGeneralAction.React(target, kind, !mine));
+            };
+            string author = DisplayText.Sanitize(target.Author);
+            ToolTipService.SetToolTip(button, mine ? "Remove your like" : "Like");
+            AutomationProperties.SetName(button,
+                $"Like {author}'s comment, {count.ToString(CultureInfo.InvariantCulture)}{(mine ? ", including you" : "")}");
             return button;
         }
 

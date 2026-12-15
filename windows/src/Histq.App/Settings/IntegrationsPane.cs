@@ -3,16 +3,17 @@
 // accountsGroup, accountRow, tokenStatus, organizationAccessRow, addAccountRow and disconnect. Ported from
 // IntegrationsSettings.swift at 76522de. Differences from the Swift view:
 // - Add Account opens SignInDialog (the Mac shows its connect groups below the accounts); its menu lists GitHub,
-//   GitHub Enterprise Server, GitLab, GitLab Self-Managed, Bitbucket and Bitbucket Data Center until Azure DevOps' App
-//   phase adds its row (HostingAddKind.All). Rows show every kind profiles.json holds, and Disconnect works for each.
+//   GitHub Enterprise Server, GitLab, GitLab Self-Managed, Bitbucket, Bitbucket Data Center and Azure DevOps
+//   (HostingAddKind.All). Rows show every kind profiles.json holds, and Disconnect works for each.
 // - "Reconnect needed" also covers a refused token: after the token reads, a GitHub, GitLab, Bitbucket or Bitbucket
 //   Data Center account's token is checked with the host's current-user read (GET /user; Data Center's
 //   application-properties, under the account's context path) (Windows addition; only a 401 or an unusable token says
-//   so, offline, a rate limit or a 404 says nothing; a 401 on GitLab and Bitbucket is first retried once with the token
-//   read again, renewed through the refresher for an OAuth sign-in); an OAuth sign-in the refresher cannot renew says
-//   so as on the Mac (isSignInExpired).
+//   so, offline, a rate limit or a 404 says nothing; a 401 on GitLab, Bitbucket and Azure DevOps is first retried once
+//   with the token read again, renewed through the refresher for an OAuth sign-in); an OAuth sign-in the refresher
+//   cannot renew says so as on the Mac (isSignInExpired). An Azure DevOps account's check is the Mac's organizations
+//   read (its profile, then its organizations: two requests), which also gives the row's "Organizations:" line.
 // - The tokens are read again when the profile or its accounts change (the Mac also reads them at each select of the
-//   page); Azure DevOps organizations and the DEBUG fake-login flags are not ported yet (their phases).
+//   page); the DEBUG fake-login flags are not ported.
 // - Disconnect deletes the token with its #n parts and its #oauth record (HostingTokens.DeleteAsync, this account's
 //   target only), then removes the account from the profile; a token that cannot be deleted keeps the account and
 //   says so.
@@ -95,6 +96,10 @@ internal sealed partial class IntegrationsPane : StackPanel
     private int _check;
     private CancellationTokenSource? _checking;
     private readonly Dictionary<string, TokenState> _tokens = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Each Azure DevOps account's organizations (by host), read after the tokens; none when the read
+    /// failed.</summary>
+    private readonly Dictionary<string, IReadOnlyList<string>> _organizations = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The hosts whose Disconnect runs.</summary>
     private readonly HashSet<string> _disconnecting = new(StringComparer.OrdinalIgnoreCase);
@@ -238,7 +243,7 @@ internal sealed partial class IntegrationsPane : StackPanel
         var label = new StackPanel { Spacing = 4 };
         label.Children.Add(_addTitle);
         label.Children.Add(SettingsRows.Caption(
-            "GitHub, GitLab or Bitbucket, on their own sites or on your own host: one account per host."));
+            "GitHub, GitLab, Bitbucket or Azure DevOps, on their own sites or on your own host: one account per host."));
         rows.Children.Add(SettingsRows.Row(label, _add));
         _error.Margin = new Thickness(0, 8, 0, 0);
         _error.Visibility = Visibility.Collapsed;
@@ -285,6 +290,12 @@ internal sealed partial class IntegrationsPane : StackPanel
         connected.Foreground = _success;
         label.Children.Add(connected);
         label.Children.Add(Status(_tokens.GetValueOrDefault(account.Host, TokenState.Loading), provider));
+        if (account.Kind == HostingKind.AzureDevOps && _organizations.TryGetValue(account.Host, out var organizations))
+        {
+            label.Children.Add(SettingsRows.Caption(organizations.Count == 0
+                ? "No organizations found for this account."
+                : "Organizations: " + string.Join(", ", organizations.Select(name => DisplayText.Sanitize(name)))));
+        }
         if (UnsafeGitUsername(account) is { } note)
             label.Children.Add(note);
 
@@ -419,6 +430,7 @@ internal sealed partial class IntegrationsPane : StackPanel
         if (failure is null)
         {
             _tokens.Remove(account.Host);
+            _organizations.Remove(account.Host);
             _ = _library.UpdateAsync(latest => latest.ProfileById(profileId) is { } profile
                 ? latest.Upsert(profile.WithoutAccount(account.Host))
                 : latest);
@@ -443,6 +455,7 @@ internal sealed partial class IntegrationsPane : StackPanel
         StopChecks();
         _checkedKey = key;
         _tokens.Clear();
+        _organizations.Clear();
         int check = ++_check;
         _checking = new CancellationTokenSource();
         _ = CheckAsync(profile.Id, profile.Accounts, _library.Credentials, check, _checking.Token);
@@ -460,8 +473,8 @@ internal sealed partial class IntegrationsPane : StackPanel
     }
 
     /// <summary>Each account's token from Credential Manager first (every row), then the host's check of each GitHub,
-    /// GitLab, Bitbucket and Bitbucket Data Center token that reads. Nothing shows once another check began or the
-    /// window closed.</summary>
+    /// GitLab, Bitbucket, Bitbucket Data Center and Azure DevOps token that reads (Azure DevOps: its organizations).
+    /// Nothing shows once another check began or the window closed.</summary>
     private async Task CheckAsync(
         Guid profileId, IReadOnlyList<HostingAccount> accounts, ICredentialStore store, int check, CancellationToken cancellation)
     {
@@ -478,16 +491,19 @@ internal sealed partial class IntegrationsPane : StackPanel
 
             foreach (HostingAccount account in accounts)
             {
-                if (account.Kind is not (HostingKind.GitHub or HostingKind.GitLab or HostingKind.BitbucketCloud
-                        or HostingKind.BitbucketDataCenter)
-                    || _tokens.GetValueOrDefault(account.Host) != TokenState.Stored)
+                if (_tokens.GetValueOrDefault(account.Host) != TokenState.Stored)
                     continue;
-                bool refused = await Task.Run(() => IsRefusedAsync(account, profileId, store, cancellation), cancellation);
+                HostCheck answer = await Task.Run(() => CheckHostAsync(account, profileId, store, cancellation), cancellation);
                 if (!Shows(check))
                     return;
-                if (refused)
+                if (answer.Refused)
                 {
                     _tokens[account.Host] = TokenState.Reconnect;
+                    Refresh();
+                }
+                else if (answer.Organizations is { } organizations)
+                {
+                    _organizations[account.Host] = organizations;
                     Refresh();
                 }
             }
@@ -541,29 +557,35 @@ internal sealed partial class IntegrationsPane : StackPanel
         }
     }
 
+    /// <summary>What the host said of an account's token: <see cref="Refused"/>, and an Azure DevOps account's
+    /// organizations (null: not read).</summary>
+    private readonly record struct HostCheck(bool Refused, IReadOnlyList<string>? Organizations = null);
+
     /// <summary>Whether the host refuses the token of <paramref name="account"/> (its current-user read answers 401,
-    /// Bitbucket Data Center's without the token's user, or the stored text cannot be a token). The GitLab and
-    /// Bitbucket clients ask again after a 401: an OAuth sign-in's token is renewed once through the refresher (a
-    /// pasted one is read again). Bitbucket Data Center reads under the account's context path; a Bitbucket account off
-    /// bitbucket.org is not checked (its client only talks to api.bitbucket.org). Any other failure (offline, a rate
-    /// limit, a 404, a host that is not valid) is no answer: false. Worker thread; throws only
+    /// Bitbucket Data Center's without the token's user, or the stored text cannot be a token), and an Azure DevOps
+    /// account's organizations (the Mac's organizations(of:), through the client the tabs use: its profile, then its
+    /// organizations). The GitLab, Bitbucket and Azure DevOps clients ask again after a 401: an OAuth sign-in's token
+    /// is renewed once through the refresher (a pasted one is read again). Bitbucket Data Center reads under the
+    /// account's context path; a Bitbucket account off bitbucket.org and an Azure DevOps account off dev.azure.com are
+    /// not checked (their clients only talk to their own hosts). Any other failure (offline, a rate limit, a 404, a
+    /// host that is not valid) is no answer: not refused, no organizations. Worker thread; throws only
     /// <see cref="OperationCanceledException"/>.</summary>
-    private static async Task<bool> IsRefusedAsync(
+    private static async Task<HostCheck> CheckHostAsync(
         HostingAccount account, Guid profileId, ICredentialStore store, CancellationToken cancellation)
     {
         try
         {
             if (await HostingTokens.AccessTokenAsync(account, profileId, store).ConfigureAwait(false) is not { } token)
-                return false;
+                return new HostCheck(false);
             if (account.Kind == HostingKind.GitHub)
             {
                 await new GitHubClient(account.Host, token).CurrentUserAsync(cancellation).ConfigureAwait(false);
-                return false;
+                return new HostCheck(false);
             }
 
             // GitHubClient checks the text itself; the others take a provider, so it is checked here.
             if (!HostingHttp.IsUsableToken(token))
-                return true;
+                return new HostCheck(true);
             HostingTokenProvider tokens = (rejected, inner) => rejected is null
                 ? Task.FromResult(token)
                 : HostingStore.TokenProvider(
@@ -584,17 +606,21 @@ internal sealed partial class IntegrationsPane : StackPanel
                     await new BitbucketDCClient(tokens, account.Host, account.BasePath).CurrentUserAsync(cancellation)
                         .ConfigureAwait(false);
                     break;
+                case HostingKind.AzureDevOps
+                    when string.Equals(account.Host, AzureDevOpsClient.Host, StringComparison.OrdinalIgnoreCase):
+                    return new HostCheck(false, await new AzureDevOpsClient(tokens).OrganizationsAsync(cancellation)
+                        .ConfigureAwait(false));
             }
 
-            return false;
+            return new HostCheck(false);
         }
         catch (HostingError error) when (error.Kind is HostingErrorKind.Unauthorized or HostingErrorKind.InvalidToken)
         {
-            return true;
+            return new HostCheck(true);
         }
         catch (RefresherError error) when (error.Kind == RefresherErrorKind.ReconnectNeeded)
         {
-            return true;
+            return new HostCheck(true);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
@@ -603,7 +629,7 @@ internal sealed partial class IntegrationsPane : StackPanel
         catch (Exception error)
         {
             Trace.WriteLine($"Histq: a token was not checked with the host: {error.GetType().Name}");
-            return false;
+            return new HostCheck(false);
         }
     }
 }

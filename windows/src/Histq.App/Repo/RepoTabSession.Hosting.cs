@@ -27,9 +27,10 @@
 //   selectFile; here the layout calls CloseHosted where a file or tool opens and on a graph, ref or compare selection
 //   (Diff.cs and Tools.cs know nothing of it). The page's Changed comes on any thread: PullDetailChanged is raised on
 //   the UI thread, at most one queued. Its actions show in the footer's running status (beginOperation, 1410:
-//   BeginRunning, ended on the UI thread); Azure's local diff and the Activity sort setting are left to its defaults
-//   (no seam for them yet). An issue has its own page model (IssueDetail, the Mac's `issueDetail`), loaded the same way
-//   in the click's call, with its own IssueDetailChanged; opening one closes the other's page.
+//   BeginRunning, ended on the UI thread); Azure's local diff is PullRequestFilesAsync (`localFiles`, 1411 and
+//   pullRequestFiles(of:remote:) 6790), run off the UI thread with no footer status, as the Mac's. An issue has its own
+//   page model (IssueDetail, the Mac's `issueDetail`), loaded the same way in the click's call, with its own
+//   IssueDetailChanged; opening one closes the other's page.
 // Ported from RepoSession.swift at 76522de.
 using System.Diagnostics;
 using Histq.App.Settings;
@@ -118,7 +119,8 @@ internal sealed partial class RepoTabSession
             if (_pullDetail is null)
             {
                 _pullDetail = new PullRequestPage(
-                    readNewestFirst: ReadActivitySort, saveNewestFirst: SaveActivitySort, beginOperation: BeginPageOperation);
+                    readNewestFirst: ReadActivitySort, saveNewestFirst: SaveActivitySort, beginOperation: BeginPageOperation,
+                    localFiles: PullRequestFilesAsync);
                 _pullDetail.Changed += OnPullDetailChanged;
             }
 
@@ -368,6 +370,18 @@ internal sealed partial class RepoTabSession
         HostingStore.StubHost? stub = null;
 #if HISTQ_QA
         stub = GitHubStub.StubHost;
+        // Azure DevOps's stub (task 16.3) reads #1's commits in the first tab's repository (the Mac's noteOpened),
+        // once git is resolved for it (the stub's first list read may come before; at most 10 s).
+        if (GitHubStub.IsAzure)
+        {
+            AzureDevOpsStub.NoteOpened(async arguments =>
+            {
+                for (int wait = 0; _runner is null && !_disposed && wait < 100; wait++)
+                    await Task.Delay(100).ConfigureAwait(false);
+                return await ReadQuietlyAsync<string>("stub commits", async (runner, env, ct) =>
+                    (await runner.RunAsync(arguments, _path, env, ct: ct).ConfigureAwait(false)).Text).ConfigureAwait(false);
+            });
+        }
 #endif
         var source = new HostingStore.Source(
             loaded, profile?.Id, profile?.Accounts ?? [], remotes, RemotesKnown: _remoteNames is not null,
@@ -494,6 +508,63 @@ internal sealed partial class RepoTabSession
             else
                 dispatcher.TryEnqueue(End);
         };
+    }
+
+    /// <summary>The local diff's network operation: the profile's account tokens through the token gate, as a fetch
+    /// gets them.</summary>
+    private static readonly RepoOperation PullRequestDiffOperation = new("Diff pull request") { IsNetwork = true };
+
+    /// <summary>
+    /// An Azure DevOps pull request's files with their patches (Azure serves none), for the page's Files tab
+    /// (<see cref="PullRequestPage"/>'s <c>localFiles</c>; RepoSession.pullRequestFiles(of:remote:) 6790-6815): its two
+    /// branches fetched from <paramref name="remote"/> and diffed here (<see cref="GitOperations.PullRequestFilesAsync"/>:
+    /// no ref or FETCH_HEAD moves), off the UI thread, once the tab's profile is resolved, with the operations of a
+    /// network write (the profile's tokens only where the gate lets them go). A failure is the tab's line: git's words
+    /// (redacted and sanitized line by line), Histq's own, or "The source branch is no longer on the host." when git
+    /// says the head branch is gone. Anything else throws, and the page says the files could not be diffed. The page's
+    /// load or the tab closing cancels it while it waits for the lane, never a running git. Any thread.
+    /// </summary>
+    private Task<Loadable<IReadOnlyList<HostedPullRequestFile>>> PullRequestFilesAsync(
+        HostedPullRequest pull, string remote, CancellationToken ct) =>
+        Task.Run(async () =>
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _cancel.Token);
+            CancellationToken token = linked.Token;
+            try
+            {
+                await ProfileResolved.WaitAsync(token).ConfigureAwait(false);
+                GitOperations ops = await WriteOperationsAsync(PullRequestDiffOperation).ConfigureAwait(false);
+                IReadOnlyList<HostedPullRequestFile> files = await ops.PullRequestFilesAsync(
+                    remote, pull.Head.Ref, pull.Base.Ref, pull.Head.Sha, pull.Base.Sha, fromFork: pull.Head.Label is null,
+                    token).ConfigureAwait(false);
+                return Loadable<IReadOnlyList<HostedPullRequestFile>>.Loaded(files);
+            }
+            catch (Exception error) when (PullRequestFilesMessage(error, pull.Head.Ref) is { } message)
+            {
+                return Loadable<IReadOnlyList<HostedPullRequestFile>>.Failed(message);
+            }
+        }, CancellationToken.None);
+
+    /// <summary>The Files tab's line for a failed local diff (RepoSession.message(for:) with the gone branch's words);
+    /// null for a failure Histq does not expect (the page then says the files could not be diffed).</summary>
+    private static string? PullRequestFilesMessage(Exception error, string head)
+    {
+        switch (error)
+        {
+            case PullRequestDiffError diff:
+                return diff.Message;
+            case GitError or NetworkTokenWithheld:
+                // git's words for a branch the host deleted: "fatal: couldn't find remote ref refs/heads/<branch>".
+                string raw = error is GitError git ? git.StderrTail : error.Message;
+                string suffix = "couldn't find remote ref refs/heads/" + head;
+                bool gone = raw.Split('\n').Any(line => line.TrimEnd('\r').EndsWith(suffix, StringComparison.Ordinal));
+                return gone ? "The source branch is no longer on the host." : WriteMessage(error);
+            case GitOperationError or GitExecutableError or ProfileMissingError or AskPassMissingError
+                or InvalidOperationException:
+                return WriteMessage(error);
+            default:
+                return null;
+        }
     }
 
     /// <summary>The page model changed (any thread, also inside Load and Close on the UI thread):
