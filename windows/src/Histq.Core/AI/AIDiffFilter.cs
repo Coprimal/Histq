@@ -1,0 +1,613 @@
+// What of a diff an AI request may see: a repo's `.aiignore` (a gitignore subset) keeps files out of every AI request,
+// and lock or generated files are cut to their header because their contents only waste the size budget. `.aiignore`
+// is privacy-grade, so the paths of a file are read from every line that names them (header, renames, `---`/`+++`),
+// C-quoted paths are unquoted, and a header whose split is ambiguous is checked every way it can be read (fail closed).
+// `AIPrompts.Filtered` applies both before `Budgeted`. `AIIgnore.Load` reads a worktree's `.aiignore` (throwing on
+// anything but a small regular file), and `FilteredUnlessAllIgnored` reports a diff that `.aiignore` emptied, so neither
+// case sends unfiltered or empty content.
+//
+// Ported from AIDiffFilter.swift at ee39bcc. Windows: `.aiignore` is read without following a link by checking its
+// attributes first (a reparse point of any kind, a folder or a device is refused) instead of O_NOFOLLOW, and a path
+// written with `\` (Windows output) is also read with `/` separators, so a Windows path form never slips past a rule.
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace Histq.Core;
+
+/// <summary>
+/// The patterns of a <c>.aiignore</c> file: <c>#</c> comments, blank lines, <c>*</c> and <c>?</c> (never across
+/// <c>/</c>), <c>**</c> (any number of folders), <c>[...]</c> classes (ranges, <c>!</c> or <c>^</c> negation), <c>\</c>
+/// escapes (<c>\#</c>, <c>\!</c>, <c>\ </c> for a trailing space), a trailing <c>/</c> (folders only) and a leading or
+/// inner <c>/</c> (anchored to the repo root); a pattern without a slash matches a name at any depth. Matching ignores
+/// case so that it only ever over-excludes (the safe error): a class matches when any case of the character would. As in
+/// gitignore, a file is matched when a pattern matches its path or any folder above it. <c>!</c> negation is not
+/// supported: such lines are ignored.
+/// </summary>
+public sealed class AIIgnore : IEquatable<AIIgnore>
+{
+    internal sealed record Rule(IReadOnlyList<string> Segments, bool Anchored, bool FoldersOnly)
+    {
+        public bool Equals(Rule? other) =>
+            other is not null && Anchored == other.Anchored && FoldersOnly == other.FoldersOnly
+            && Segments.SequenceEqual(other.Segments, StringComparer.Ordinal);
+
+        public override int GetHashCode() => HashCode.Combine(Anchored, FoldersOnly, Segments.Count);
+    }
+
+    internal IReadOnlyList<Rule> Rules { get; }
+
+    public AIIgnore(string text)
+    {
+        var rules = new List<Rule>();
+        foreach (var rawLine in AIPrompts.SplitLines(text))
+        {
+            // A BOM would otherwise stick to the first pattern and silently disable it.
+            var line = AIPrompts.TrimWhitespace(rawLine, also: '\uFEFF');
+
+            // `\ ` keeps the trailing space the trim just took.
+            if (line.EndsWith('\\') && rawLine.Contains(line + " ", StringComparison.Ordinal))
+                line += " ";
+            if (line.Length == 0 || line.StartsWith('#') || line.StartsWith('!'))
+                continue;
+            var foldersOnly = line.EndsWith('/');
+            if (foldersOnly)
+                line = line[..^1];
+            var anchored = line.Contains('/', StringComparison.Ordinal);
+            var segments = line.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length == 0)
+                continue;
+            rules.Add(new Rule(segments, anchored, foldersOnly));
+        }
+
+        Rules = rules;
+    }
+
+    /// <summary>True when <paramref name="path"/> (relative to the repo root, <c>/</c>-separated) or a folder above it is
+    /// matched. With <paramref name="orFolder"/>, <paramref name="path"/> itself is also read as a folder (folders-only
+    /// rules apply to it), for a path that may name either. Windows: a path holding <c>\</c> is also read with
+    /// <c>/</c> in its place (a name never holds <c>\</c> on Windows), which can only match more.</summary>
+    public bool Matches(string path, bool orFolder = false) =>
+        MatchesSlashPath(path, orFolder)
+        || (path.Contains('\\', StringComparison.Ordinal) && MatchesSlashPath(path.Replace('\\', '/'), orFolder));
+
+    private bool MatchesSlashPath(string path, bool orFolder)
+    {
+        var components = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (var end = 0; end < components.Length; end++)
+        {
+            var prefix = components[..(end + 1)];
+            var isFolder = orFolder || end < components.Length - 1;
+            foreach (var rule in Rules)
+            {
+                if (!isFolder && rule.FoldersOnly)
+                    continue;
+                var matched = rule.Anchored
+                    ? MatchSegments(rule.Segments, prefix)
+                    : Glob(rule.Segments[0], prefix[^1]);
+                if (matched)
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>Pattern segments against path segments: <c>**</c> matches any number of segments (one or more when it
+    /// ends the pattern, as <c>dir/**</c> matches what is inside <c>dir</c>). Dynamic programming, so many <c>**</c>
+    /// never blow up.</summary>
+    internal static bool MatchSegments(IReadOnlyList<string> pattern, IReadOnlyList<string> path)
+    {
+        // `next[j]`: pattern[(i + 1)...] matches path[j...].
+        var next = new bool[path.Count + 1];
+        next[path.Count] = true;
+        for (var i = pattern.Count - 1; i >= 0; i--)
+        {
+            var row = new bool[path.Count + 1];
+            for (var j = path.Count; j >= 0; j--)
+            {
+                if (pattern[i] == "**")
+                {
+                    row[j] = i == pattern.Count - 1 ? j < path.Count : next[j] || (j < path.Count && row[j + 1]);
+                }
+                else
+                {
+                    row[j] = j < path.Count && Glob(pattern[i], path[j]) && next[j + 1];
+                }
+            }
+
+            next = row;
+        }
+
+        return next[0];
+    }
+
+    /// <summary>One token of a pattern segment: a run of anything, one character, a bracket class or a literal.</summary>
+    internal abstract record Token
+    {
+        private Token()
+        {
+        }
+
+        public sealed record Star : Token;
+
+        public sealed record Any : Token;
+
+        public sealed record Set(IReadOnlyList<(string Low, string High)> Ranges, bool Negated) : Token;
+
+        public sealed record Literal(string Character) : Token;
+
+        /// <summary>Literals ignore case; a class is tried with <paramref name="character"/> and its lower and upper
+        /// case, and matches when any of them is inside (or, negated, outside) its ranges, so a case difference never
+        /// lets a name through.</summary>
+        public bool Matches(string character)
+        {
+            switch (this)
+            {
+                case Literal literal:
+                    return string.Equals(literal.Character.ToLowerInvariant(), character.ToLowerInvariant(),
+                        StringComparison.Ordinal);
+                case Set set:
+                    var variants = new[] { character, character.ToLowerInvariant(), character.ToUpperInvariant() }
+                        .Where(variant => AIPrompts.CharacterCount(variant) == 1);
+                    return variants.Any(variant => set.Ranges.Any(range =>
+                        SwiftJson.CompareScalars(range.Low, variant) <= 0
+                        && SwiftJson.CompareScalars(variant, range.High) <= 0) != set.Negated);
+                default:
+                    return true;
+            }
+        }
+    }
+
+    /// <summary>A pattern segment as tokens: <c>\x</c> is a literal x; <c>[...]</c> a class with ranges, <c>!</c> or
+    /// <c>^</c> negation, a <c>]</c> first and a <c>-</c> first or last taken literally. An unterminated <c>[</c> and a
+    /// trailing <c>\</c> are literals.</summary>
+    internal static List<Token> Tokens(IReadOnlyList<string> pattern)
+    {
+        var tokens = new List<Token>();
+        var i = 0;
+        while (i < pattern.Count)
+        {
+            var c = pattern[i];
+            i++;
+            switch (c)
+            {
+                case "*":
+                    tokens.Add(new Token.Star());
+                    break;
+                case "?":
+                    tokens.Add(new Token.Any());
+                    break;
+                case "\\" when i < pattern.Count:
+                    tokens.Add(new Token.Literal(pattern[i]));
+                    i++;
+                    break;
+                case "[":
+                    if (Bracket(pattern, i) is (var set, var end))
+                    {
+                        tokens.Add(set);
+                        i = end;
+                    }
+                    else
+                    {
+                        tokens.Add(new Token.Literal(c));
+                    }
+
+                    break;
+                default:
+                    tokens.Add(new Token.Literal(c));
+                    break;
+            }
+        }
+
+        return tokens;
+    }
+
+    /// <summary>The class opened by the <c>[</c> before <paramref name="start"/>, and the index after its <c>]</c>; null
+    /// when it is not closed.</summary>
+    internal static (Token Set, int End)? Bracket(IReadOnlyList<string> p, int start)
+    {
+        var i = start;
+        var negated = i < p.Count && (p[i] == "!" || p[i] == "^");
+        if (negated)
+            i++;
+        var items = new List<string>();
+        var escaped = new List<bool>();
+        while (i < p.Count && (p[i] != "]" || items.Count == 0))
+        {
+            if (p[i] == "\\" && i + 1 < p.Count)
+            {
+                i++;
+                escaped.Add(true);
+            }
+            else
+            {
+                escaped.Add(false);
+            }
+
+            items.Add(p[i]);
+            i++;
+        }
+
+        if (i >= p.Count)
+            return null;
+        var ranges = new List<(string, string)>();
+        var k = 0;
+        while (k < items.Count)
+        {
+            if (k + 2 < items.Count && items[k + 1] == "-" && !escaped[k + 1])
+            {
+                ranges.Add((items[k], items[k + 2]));
+                k += 3;
+            }
+            else
+            {
+                ranges.Add((items[k], items[k]));
+                k++;
+            }
+        }
+
+        return (new Token.Set(ranges, negated), i + 1);
+    }
+
+    /// <summary>One name against one pattern segment (<c>*</c> any run, <c>?</c> one character, <c>[...]</c> a class,
+    /// <c>\</c> an escape), case-insensitively as <see cref="Token.Matches"/> (over-excluding is the safe error), by
+    /// Characters so a decomposed (NFD) file name still matches a composed pattern (Windows: both are composed to NFC
+    /// first, as Swift compares Characters by canonical equivalence). Backtracks only to the last <c>*</c>, so it stays
+    /// linear-ish.</summary>
+    internal static bool Glob(string pattern, string name)
+    {
+        var p = Tokens(Characters(pattern));
+        var n = Characters(name);
+        var pi = 0;
+        var ni = 0;
+        int? star = null;
+        var starName = 0;
+        while (ni < n.Count)
+        {
+            if (pi < p.Count && p[pi] is Token.Star)
+            {
+                star = pi;
+                starName = ni;
+                pi++;
+            }
+            else if (pi < p.Count && p[pi].Matches(n[ni]))
+            {
+                pi++;
+                ni++;
+            }
+            else if (star is { } last)
+            {
+                pi = last + 1;
+                starName++;
+                ni = starName;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        while (pi < p.Count && p[pi] is Token.Star)
+            pi++;
+        return pi == p.Count;
+    }
+
+    /// <summary><paramref name="text"/>'s Characters (text elements), composed to NFC first when it is well
+    /// formed.</summary>
+    private static List<string> Characters(string text)
+    {
+        try
+        {
+            text = text.Normalize(NormalizationForm.FormC);
+        }
+        catch (ArgumentException)
+        {
+            // An unpaired surrogate: compared as it is.
+        }
+
+        var characters = new List<string>();
+        var enumerator = StringInfo.GetTextElementEnumerator(text);
+        while (enumerator.MoveNext())
+            characters.Add(enumerator.GetTextElement());
+        return characters;
+    }
+
+    /// <summary>Why a <c>.aiignore</c> could not be loaded: it exists but is a link, not a regular file, over 64 KB,
+    /// not valid text or unreadable (Swift's <c>LoadError.unreadable</c>).</summary>
+    public sealed class LoadError() : Exception("The .aiignore file could not be read.");
+
+    /// <summary>The longest <c>.aiignore</c> read, in bytes.</summary>
+    internal const int LoadLimit = 64 * 1024;
+
+    /// <summary>
+    /// The <c>.aiignore</c> of <paramref name="worktree"/>: only a regular file of at most 64 KB, never read through a
+    /// link; null when it is missing. One that exists but is anything else, too big or unreadable throws
+    /// <see cref="LoadError"/>, so nothing is sent unfiltered. Windows: its attributes are read first (the entry itself,
+    /// not what a link points at), and a reparse point of any kind (a symlink, a junction, a mount point), a folder or a
+    /// device is refused before the file is opened (a folder or device again from the opened handle); the read is
+    /// capped at 64 KB + 1 byte, and the text is decoded by its BOM (<see cref="Decoded"/>).
+    /// </summary>
+    public static AIIgnore? Load(string worktree)
+    {
+        var path = Path.Combine(worktree, ".aiignore");
+        FileAttributes attributes;
+        try
+        {
+            attributes = File.GetAttributes(path);
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return null;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
+                                          or NotSupportedException)
+        {
+            throw new LoadError();
+        }
+
+        if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device)) != 0)
+            throw new LoadError();
+
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 1);
+            // Windows: the opened handle is checked too, so what was read is a regular file, never a folder or a
+            // device (the open follows a link, so a link swapped in after the check above shows its target here).
+            if ((File.GetAttributes(stream.SafeFileHandle)
+                 & (FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device)) != 0)
+            {
+                throw new LoadError();
+            }
+
+            if (stream.Length > LoadLimit)
+                throw new LoadError();
+            var data = new byte[LoadLimit + 1];
+            var count = 0;
+            while (count < data.Length && stream.Read(data, count, data.Length - count) is var read and > 0)
+                count += read;
+            if (count > LoadLimit)
+                throw new LoadError();
+            return new AIIgnore(Decoded(data.AsSpan(0, count)));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or NotSupportedException
+                                          or ArgumentException)
+        {
+            throw new LoadError();
+        }
+    }
+
+    /// <summary>The text of a <c>.aiignore</c>'s bytes. Windows: Windows PowerShell 5.1 writes UTF-16LE with a BOM
+    /// (<c>"secrets/" &gt; .aiignore</c>), so the encoding follows the BOM: UTF-8 (dropped), UTF-16LE or UTF-16BE; a
+    /// UTF-32 BOM, invalid bytes in any of them or a NUL in the text throws <see cref="LoadError"/> (fail closed), as
+    /// misread patterns would match nothing and let ignored files through. Without a BOM the bytes are strict
+    /// UTF-8.</summary>
+    private static string Decoded(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.StartsWith((ReadOnlySpan<byte>)[0xFF, 0xFE, 0x00, 0x00])
+            || bytes.StartsWith((ReadOnlySpan<byte>)[0x00, 0x00, 0xFE, 0xFF]))
+        {
+            throw new LoadError();
+        }
+
+        string text;
+        if (bytes.StartsWith((ReadOnlySpan<byte>)[0xEF, 0xBB, 0xBF]))
+            text = new UTF8Encoding(false, true).GetString(bytes[3..]);
+        else if (bytes.StartsWith((ReadOnlySpan<byte>)[0xFF, 0xFE]))
+            text = new UnicodeEncoding(bigEndian: false, byteOrderMark: false, throwOnInvalidBytes: true)
+                .GetString(bytes[2..]);
+        else if (bytes.StartsWith((ReadOnlySpan<byte>)[0xFE, 0xFF]))
+            text = new UnicodeEncoding(bigEndian: true, byteOrderMark: false, throwOnInvalidBytes: true)
+                .GetString(bytes[2..]);
+        else
+            text = new UTF8Encoding(false, true).GetString(bytes);
+        if (text.Contains('\0', StringComparison.Ordinal))
+            throw new LoadError();
+        return text;
+    }
+
+    /// <summary>A fingerprint of the rules <paramref name="ignore"/> applies (null: no <c>.aiignore</c>), so a saved AI
+    /// chat context can tell whether it was filtered with the rules in force now. Comments and blank lines do not change
+    /// it. The Mac's digest of the same rules, byte for byte.</summary>
+    public static string Digest(AIIgnore? ignore)
+    {
+        if (ignore is null)
+            return "none";
+        // Every part length-prefixed, so two rule lists never write the same text.
+        var text = new StringBuilder();
+        foreach (var rule in ignore.Rules)
+        {
+            text.Append(rule.Anchored ? 1 : 0).Append(rule.FoldersOnly ? 1 : 0)
+                .Append(rule.Segments.Count.ToString(CultureInfo.InvariantCulture)).Append(';');
+            foreach (var segment in rule.Segments)
+                text.Append(AIPrompts.Utf8(segment).ToString(CultureInfo.InvariantCulture)).Append(':').Append(segment);
+        }
+
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString())));
+    }
+
+    public bool Equals(AIIgnore? other) => other is not null && Rules.SequenceEqual(other.Rules);
+
+    public override bool Equals(object? obj) => Equals(obj as AIIgnore);
+
+    public override int GetHashCode() => Rules.Count;
+}
+
+public static partial class AIPrompts
+{
+    /// <summary><see cref="Filtered"/>, or null when <c>.aiignore</c> left out every file (only the closing note would be
+    /// sent). An empty diff is returned as it is.</summary>
+    public static string? FilteredUnlessAllIgnored(string diff, AIIgnore? ignore)
+    {
+        var kept = Filtered(diff, ignore);
+        var hasFile = kept.Split('\n', StringSplitOptions.RemoveEmptyEntries).Any(IsFileHeader);
+        return kept == diff || hasFile ? kept : null;
+    }
+
+    /// <summary>
+    /// <paramref name="text"/> (git's or a hook's output) without the lines that name a file <paramref name="ignore"/>
+    /// excludes, and a closing line "(N lines naming files excluded by .aiignore left out)" when any went (the lines then
+    /// end in <c>\n</c>); null <paramref name="ignore"/>, or no such line, returns <paramref name="text"/> as it is. Fails
+    /// closed: a line is split into words at every character a path rarely holds (spaces, quotes, <c>:</c>, brackets,
+    /// commas), and each word, as written and without its closing dots, is checked whole and from each of its folders on
+    /// (so <c>/abs/repo/secrets/key</c>, <c>a/secrets/key</c> and <c>./secrets/key</c> all match <c>secrets/**</c>).
+    /// Only the naming line goes: output printed under it without the path (a code frame) stays. Windows: a word's
+    /// folders are cut at <c>\</c> too, so <c>C:\repo\secrets\key</c>, <c>.\secrets\key</c> and <c>..\secrets\key</c>
+    /// match as well.
+    /// </summary>
+    public static string DroppingIgnoredLines(string text, AIIgnore? ignore)
+    {
+        if (ignore is null)
+            return text;
+        var dropped = 0;
+        var kept = SplitLines(text, omittingEmpty: false).Where(line =>
+        {
+            var named = PathWords(line).Any(word =>
+            {
+                // As written and without a sentence's closing dots ("see certs/server.pem.").
+                var end = word.Length;
+                while (end > 1 && word[end - 1] == '.')
+                    end--;
+                // Windows: each also read with its folders cut at `\` too.
+                return new[] { word, word[..end] }.Any(candidate =>
+                    NamesIgnored(candidate.Split('/'), ignore) || NamesIgnored(candidate.Split('/', '\\'), ignore));
+            });
+            if (named)
+                dropped++;
+            return !named;
+        }).ToList();
+        if (dropped == 0)
+            return text;
+        var output = string.Join("\n", kept);
+        if (output.Length > 0 && !output.EndsWith('\n'))
+            output += "\n";
+        return output + $"({dropped} line{(dropped == 1 ? "" : "s")} naming files excluded by .aiignore left out)";
+    }
+
+    /// <summary>Whether <paramref name="parts"/> (a word cut at its folders), without its empty and all-dot parts,
+    /// names an ignored path whole or from one of its folders on.</summary>
+    internal static bool NamesIgnored(string[] parts, AIIgnore ignore)
+    {
+        var kept = parts.Where(part => part.Length > 0 && part.Any(character => character != '.')).ToList();
+        return Enumerable.Range(0, kept.Count).Any(start => ignore.Matches(string.Join("/", kept.Skip(start))));
+    }
+
+    /// <summary>The words of <paramref name="line"/> for <see cref="DroppingIgnoredLines"/>: its runs of Characters
+    /// that are letters, digits or <c>/ . _ - ~ @ + \</c> (C-quoted bytes).</summary>
+    private static IEnumerable<string> PathWords(string line)
+    {
+        var word = new StringBuilder();
+        var enumerator = StringInfo.GetTextElementEnumerator(line);
+        while (enumerator.MoveNext())
+        {
+            var character = enumerator.GetTextElement();
+            if (IsPathCharacter(character))
+            {
+                word.Append(character);
+                continue;
+            }
+
+            if (word.Length > 0)
+                yield return word.ToString();
+            word.Clear();
+        }
+
+        if (word.Length > 0)
+            yield return word.ToString();
+    }
+
+    /// <summary>A Character a word of <see cref="DroppingIgnoredLines"/> keeps: letters, digits and
+    /// <c>/ . _ - ~ @ + \</c> (Swift's <c>isLetter</c> and <c>isNumber</c> read the first scalar).</summary>
+    private static bool IsPathCharacter(string character)
+    {
+        Rune.DecodeFromUtf16(character, out var first, out _);
+        return Rune.IsLetter(first) || Rune.IsNumber(first)
+               || (character.Length == 1 && "/._-~@+\\".Contains(character[0], StringComparison.Ordinal));
+    }
+
+    /// <summary>Lock and generated files, by name: their contents are left out of AI requests (the header stays).</summary>
+    internal static readonly string[] SkippedNames =
+    [
+        "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "package.resolved", "podfile.lock", "cargo.lock",
+        "gemfile.lock", "composer.lock", "poetry.lock", "go.sum", "*.min.js", "*.min.css", "*.map", "*.pb.go",
+        "*_generated.*", "*.g.dart", "*.designer.cs",
+    ];
+
+    /// <summary>True when the file name of <paramref name="path"/> is on the skip list (case-insensitively:
+    /// <c>Form1.Designer.cs</c>).</summary>
+    internal static bool IsLockOrGenerated(string path)
+    {
+        var parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var name = (parts.Length > 0 ? parts[^1] : path).ToLowerInvariant();
+        return SkippedNames.Any(pattern => AIIgnore.Glob(pattern, name));
+    }
+
+    /// <summary>
+    /// Every path a file of a diff (its lines from <see cref="SplitFiles"/>) may have: the old and new names from the
+    /// <c>rename</c>/<c>copy</c> and <c>---</c>/<c>+++</c> lines of its extended header (before the first <c>@@</c> or
+    /// binary patch), else from its <c>diff --git</c>/<c>--cc</c>/<c>--combined</c> header. An unquoted
+    /// <c>diff --git</c> header with spaces cannot be split for sure, so every split is returned.
+    /// </summary>
+    internal static List<string> FilePaths(IReadOnlyList<string> lines)
+    {
+        var paths = new List<string>();
+        void Add(byte[]? name)
+        {
+            if (name is not null)
+                paths.Add(Encoding.UTF8.GetString(name));
+        }
+
+        foreach (var line in lines.Skip(1))
+        {
+            if (line.StartsWith("@@", StringComparison.Ordinal)
+                || line.StartsWith("GIT binary patch", StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            foreach (var label in new[] { "rename from ", "rename to ", "copy from ", "copy to " })
+            {
+                if (line.StartsWith(label, StringComparison.Ordinal))
+                    Add(PathQuoting.Name(Encoding.UTF8.GetBytes(line[label.Length..])));
+            }
+
+            if (line.StartsWith("--- ", StringComparison.Ordinal))
+                Add(PathQuoting.PatchName(Encoding.UTF8.GetBytes(line[4..]), "a/"));
+            if (line.StartsWith("+++ ", StringComparison.Ordinal))
+                Add(PathQuoting.PatchName(Encoding.UTF8.GetBytes(line[4..]), "b/"));
+        }
+
+        if (paths.Count > 0 || lines.Count == 0)
+            return paths;
+        var header = lines[0];
+        foreach (var label in new[] { "diff --cc ", "diff --combined " })
+        {
+            if (!header.StartsWith(label, StringComparison.Ordinal))
+                continue;
+            Add(PathQuoting.Name(Encoding.UTF8.GetBytes(header[label.Length..])));
+            return paths;
+        }
+
+        var rest = Encoding.UTF8.GetBytes(DropCharacters(header, "diff --git ".Length));
+        if (rest.Length > 0 && rest[0] == (byte)'"' && PathQuoting.GitHeaderNames(rest) is (var a, var b))
+        {
+            Add(a);
+            Add(b);
+            return paths;
+        }
+
+        for (var index = 0; index < rest.Length; index++)
+        {
+            if (rest[index] != (byte)' ')
+                continue;
+            Add(PathQuoting.PatchName(rest.AsSpan(0, index), "a/"));
+            Add(PathQuoting.PatchName(rest.AsSpan(index + 1), "b/"));
+        }
+
+        return paths;
+    }
+
+    /// <summary>Swift's <c>dropFirst(_:)</c> on a String: without its first <paramref name="count"/>
+    /// Characters.</summary>
+    private static string DropCharacters(string text, int count) => text[CharacterPrefix(text, count).Length..];
+}
