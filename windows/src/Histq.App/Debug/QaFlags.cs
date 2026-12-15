@@ -15121,8 +15121,11 @@ namespace Histq.App
             public SignInAuthorize? Authorize { get; set; }
             public int? TokenBytes { get; set; }
             public int? TokenRecords { get; set; }
+            [JsonPropertyName("oauthRecords")]
             public int? OAuthRecords { get; set; }
+            [JsonPropertyName("oauthRecord")]
             public bool? OAuthRecord { get; set; }
+            [JsonPropertyName("oauthRefresh")]
             public bool? OAuthRefresh { get; set; }
             public int? Organizations { get; set; }
             public bool? Renewed { get; set; }

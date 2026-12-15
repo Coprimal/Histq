@@ -270,10 +270,17 @@ public static class LoopbackRedirect
                 // Stops listening and drops every connection, so the port is free once the wait returns.
                 await stop.CancelAsync().ConfigureAwait(false);
                 listener.Stop();
-                // A connection accepted as the wait ended, never served.
+                // A connection accepted as the wait ended, never served; an accept the stop cancelled or failed is
+                // observed here, so its exception never reaches TaskScheduler.UnobservedTaskException.
                 _ = accept?.ContinueWith(
-                    task => task.Result.Dispose(), CancellationToken.None,
-                    TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
+                    task =>
+                    {
+                        if (task.IsCompletedSuccessfully)
+                            task.Result.Dispose();
+                        else
+                            _ = task.Exception;
+                    },
+                    CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 lock (_connections)
                 {
                     foreach (var connection in _connections)
