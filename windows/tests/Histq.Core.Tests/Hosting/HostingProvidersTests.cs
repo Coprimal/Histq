@@ -1,5 +1,5 @@
 // Security rows for the provider registry (HostingProviders): the token only ever goes to the account's own host
-// (GitHub, GitLab, Bitbucket Cloud and Data Center), each asks the token provider once with no rejected token, the
+// (GitHub, GitLab, Bitbucket Cloud and Data Center, Azure DevOps), each asks the token provider once with no rejected token, the
 // client keeps the account's cache entries under the key HostingCacheKey makes of (profile, account), a bent account
 // host is refused, and a remote picks only the account on its own host. No Mac test spec (the Mac registry is App
 // code, GitHubStore.swift at 76522de, with no HostingStoreTests there): these rows are Windows-only. Served by
@@ -223,6 +223,65 @@ public sealed class HostingProvidersTests
         Assert.Empty(tokens.Asked);
     }
 
+    // An Azure DevOps account gets the Azure DevOps client: the token provider is asked once with no rejected token,
+    // then on each request; the token goes only under https://dev.azure.com/<org> and to the token's user's profile
+    // under https://app.vssps.visualstudio.com/_apis, never to the legacy <org>.visualstudio.com host (a remote form
+    // only), the ssh host or any other host, whose repository is refused unsent. Every Azure DevOps remote form picks the
+    // account on dev.azure.com.
+    [Fact]
+    public async Task AnAzureDevOpsClientSendsTheTokenOnlyToItsOrganizationAndProfileAPIs()
+    {
+        const string Repo = "/fabrikam/Web/_apis/git/repositories/app";
+        using var stub = new StubHandler(request => request.Path switch
+        {
+            "/_apis/profile/profiles/me" => StubReply.Json(
+                """{"id": "d6245f20-2af8-44f4-9451-8107cb2767db", "displayName": "Jane Doe", "emailAddress": "jane@example.com"}"""),
+            Repo => StubReply.Json("""{"id": "r1", "name": "app", "defaultBranch": "refs/heads/main"}"""),
+            _ => null,
+        });
+        var tokens = new Tokens();
+        var account = new HostingAccount(HostingKind.AzureDevOps, "Dev.Azure.com", "jane");
+
+        var provider = await HostingProviders.ForAsync(account, Guid.NewGuid(), tokens.Provider, stub.Client, Ct);
+
+        var client = Assert.IsType<AzureDevOpsClient>(provider);
+        Assert.Equal(new string?[] { null }, tokens.Asked);
+        Assert.Equal("jane@example.com", (await client.CurrentUserAsync(Ct)).Login);
+        var repo = new HostedRepository("dev.azure.com", ["fabrikam", "Web", "app"]);
+        Assert.Equal("main", (await client.RepositoryInfoAsync(repo, Ct)).DefaultBranch);
+        foreach (var host in new[] { "evil.example", "fabrikam.visualstudio.com", "ssh.dev.azure.com" })
+        {
+            Assert.Equal(
+                HostingError.WrongHost(host),
+                await Assert.ThrowsAsync<HostingError>(() => client.RepositoryInfoAsync(repo with { Host = host }, Ct)));
+        }
+
+        Assert.Equal(new string?[] { null, null, null }, tokens.Asked);
+        Assert.Collection(
+            stub.Requests,
+            request =>
+            {
+                Assert.Equal("/_apis/profile/profiles/me", request.Path);
+                GitHubClientTests.AssertTokenOnlyInHeader(request, "app.vssps.visualstudio.com");
+            },
+            request =>
+            {
+                Assert.Equal(Repo, request.Path);
+                GitHubClientTests.AssertTokenOnlyInHeader(request, "dev.azure.com");
+            });
+        Assert.Empty(stub.Unmatched);
+        var profile = new Profile("Work", "#3366FF", new ProfileIdentity("Octo", "octo@histq.invalid")).WithAccount(account);
+        foreach (var url in new[]
+                 {
+                     "https://fabrikam@dev.azure.com/fabrikam/Web/_git/app", "git@ssh.dev.azure.com:v3/fabrikam/Web/app",
+                     "https://fabrikam.visualstudio.com/DefaultCollection/Web/_git/app",
+                 })
+        {
+            Assert.Equal("dev.azure.com", HostingProviders.AccountHost(url));
+            Assert.Equal(repo, HostingProviders.RepositoryFor(url, profile)?.Repository);
+        }
+    }
+
     // The client keeps the account's lists under HostingCacheKey(profile, account): a second client of the same
     // profile and account reads them from there, a key made the same way drops them, and another profile or login
     // never shares them.
@@ -261,6 +320,7 @@ public sealed class HostingProvidersTests
     [InlineData(HostingKind.BitbucketCloud, "bitbucket.org.evil.example")]
     [InlineData(HostingKind.AzureDevOps, "azure.example.com")]
     [InlineData(HostingKind.AzureDevOps, "dev.azure.com.evil.example")]
+    [InlineData(HostingKind.AzureDevOps, "fabrikam.visualstudio.com")]
     public async Task ABentAccountHostIsRefused(HostingKind kind, string host)
     {
         using var stub = new StubHandler(Routes);

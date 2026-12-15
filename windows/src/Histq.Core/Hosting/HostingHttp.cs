@@ -1,10 +1,10 @@
 // What the hosting clients, the sign-in flows and the git network code share: loading with the redirect guard, status
 // mapping, `Link` paging, and the host and token checks. Ported from HostingHTTP.swift at 76522de (validatedHost and
-// isUsableToken first came at 24127bc) and AzureDevOpsClient.swift at 24127bc (host). The ETag store is HostingCache,
-// through IHostingAnswerCache. Decode<T> reads the Hosted* models as Swift's JSONDecoder with `.iso8601` dates does: a
-// missing non-optional field, a null in one, a wrong type or a date that is not ISO 8601 with an offset fails the whole
-// value. Not emulated: Swift also reads a whole number written as `1.0` or `1e2` into an Int, and rolls an
-// out-of-range date field over (`02-30` is March 1st), both of which fail here; and it refuses a null inside a list,
+// isUsableToken first came at 24127bc); Azure DevOps's host lives in AzureDevOpsClient.cs. The ETag store is
+// HostingCache, through IHostingAnswerCache. Decode<T> reads the Hosted* models as Swift's JSONDecoder with `.iso8601`
+// dates does: a missing non-optional field, a null in one, a wrong type or a date that is not ISO 8601 with an offset
+// fails the whole value. Not emulated: Swift also reads a whole number written as `1.0` or `1e2` into an Int, and rolls
+// an out-of-range date field over (`02-30` is March 1st), both of which fail here; and it refuses a null inside a list,
 // which System.Text.Json keeps as a null element.
 //
 // The redirect guard (the Mac SameOriginRedirects delegate) lives in LoadAsync: the shared client's handler never
@@ -688,14 +688,4 @@ public static partial class HostingHttp
         return !path.Skip(bases.Length).Any(segment =>
             Uri.UnescapeDataString(segment).Split('/').Any(part => part is "." or ".."));
     }
-}
-
-/// <summary>
-/// Azure DevOps Services (<c>dev.azure.com</c>). Only its host for now, for the git network code; the hosting milestone
-/// (M8) replaces this with the full client, keeping <see cref="Host"/>.
-/// </summary>
-public static class AzureDevOpsClient
-{
-    /// <summary>The host of every Azure DevOps Services account and of its API.</summary>
-    public const string Host = "dev.azure.com";
 }

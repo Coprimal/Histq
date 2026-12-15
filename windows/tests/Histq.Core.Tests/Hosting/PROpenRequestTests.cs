@@ -37,17 +37,29 @@
 // Center: the shared `pullRequestLoads` read, then its repository's strategies, `GET settings/pull-requests`, never
 // remembered) and the merge checks (Cloud `mergeability/checks`, Data Center `GET {PR}/merge`); Data Center's resolve
 // reads the root comment's version before its PUT, which is the write's, not counted. Neither host has a reaction.
+// Azure DevOps has likes, but its row covers reply and resolve only, as the plan's figures do: 1 / 4. The plan's older
+// 2 / 6 counted `reviewComments` and `reviewThreadStates` as two threads reads, and the resolve's `pullRequest` and
+// `mergeChecks` (Azure's page shows its merge checks in the merge area) as two pull request reads. At 76522de
+// (AzureDevOpsClient.swift `threadLoads`, `pullRequestLoads`, dropped by every non-GET in `perform`) the two thread
+// reads join one `GET {PR}/threads`, and `pullRequest` and `mergeChecks` join one `GET {PR}`; what each adds on its own
+// is the merge strategy policies (`GET policy/configurations`, for the allowed merge methods) and the policy
+// evaluations (`GET policy/evaluations`). The viewer's profile id is remembered from the open, so no profile read
+// follows a write.
 // They serve the same answers with every list in one page, as
 // the app's stub does (with the open's 3-page comments, a general comment's react would read 3 pages + its viewer
 // states), plus the writes, which the Mac open has none of.
 //
 // GitHub, GitLab (PROpenRequestTests.swift 723-805: GitLab paging by `X-Next-Page` and `X-Total-Pages`, its GraphQL
-// note states in one page), Bitbucket Cloud (806-874: paging by `next`) and Bitbucket Data Center (878-948: paging by
-// `isLastPage` and `nextPageStart`) here; Azure DevOps joins PROpenHosts.All and Expected in its Core phase (15). As on
-// the Mac, an open also asserts (PROpenSharedReads, PROpenDiffRead) that GitLab reads its merge request once (one
-// in-flight read shared by the pull request, its threads' heads and the checks), Bitbucket Cloud its comments once and
-// Data Center its activities and pull request once, and that each reads its diff once, for the Files part only, so
-// its conversation-depth is below the baseline's (GitLab 5, Bitbucket 4). Neither Bitbucket client sends
+// note states in one page), Bitbucket Cloud (806-874: paging by `next`), Bitbucket Data Center (878-948: paging by
+// `isLastPage` and `nextPageStart`) and Azure DevOps (950-1003: its threads in one answer, no paging). As on the Mac,
+// an open also asserts (PROpenSharedReads, PROpenDiffRead) that GitLab reads its merge request once (one in-flight
+// read shared by the pull request, its threads' heads and the checks), Bitbucket Cloud its comments once, Data Center
+// its activities and pull request once and Azure DevOps its threads and pull request once, and that GitLab and
+// Bitbucket read their diff once, for the Files part only, so their conversation-depth is below the baseline's
+// (GitLab 5, Bitbucket 4). Azure DevOps's files come from a local diff of the fetched branches (the page's
+// `localFiles`, RepoSession's on the Mac): the Mac mirror makes no files call for a pull request whose head and base
+// are known and injects no diff, so here the page keeps its default (idle) local diff, no request is made, and
+// `Unloaded` accepts an idle Files part on Azure DevOps only. Neither Bitbucket client sends
 // `If-None-Match`; a second open with the account's cache reads no Cloud permission again (the client remembers it).
 // The member roles are only asserted where the page shows role badges (GitHub, GitLab), as the Mac reads them. The
 // rows share HostingCache.Shared (process-wide) and run alone, which also keeps the waves' quiet period clear of other
@@ -119,6 +131,19 @@ public sealed class PROpenRequestTests(ITestOutputHelper output)
             [
                 "pr-open bbdc/2 total=12 distinct=10 depth=3 conversation-depth=3 not-modified=0",
                 .. BitbucketDataCenterRoutes("bbdc/2"),
+            ]),
+        ["azure"] = (
+            [
+                "pr-open azure total=9 distinct=8 depth=3 conversation-depth=2 not-modified=0",
+                .. AzureDevOpsRoutes("azure"),
+            ],
+            [
+                "pr-open azure total=9 distinct=8 depth=3 conversation-depth=2 not-modified=0",
+                .. AzureDevOpsRoutes("azure"),
+            ],
+            [
+                "pr-open azure/2 total=9 distinct=8 depth=3 conversation-depth=2 not-modified=0",
+                .. AzureDevOpsRoutes("azure/2"),
             ]),
     };
 
@@ -193,6 +218,20 @@ public sealed class PROpenRequestTests(ITestOutputHelper output)
         $"pr-open-route {name} GET /rest/api/latest/projects/:x/repos/:x/settings/pull-requests count=1 levels=2",
         $"pr-open-route {name} GET /rest/api/latest/users count=1 levels=2",
         $"pr-open-route {name} GET /rest/build-status/latest/commits/stats/:x count=1 levels=1",
+    ];
+
+    /// <summary>Azure DevOps's route lines, the same on every open (no cache, no <c>If-None-Match</c>; the files come
+    /// from a local diff, no request).</summary>
+    private static string[] AzureDevOpsRoutes(string name) =>
+    [
+        $"pr-open-route {name} GET /:x/:x/_apis/git/repositories/:x/commits/:x/statuses count=1 levels=1",
+        $"pr-open-route {name} GET /:x/:x/_apis/git/repositories/:x/pullrequests/:x count=1 levels=1",
+        $"pr-open-route {name} GET /:x/:x/_apis/git/repositories/:x/pullrequests/:x/commits count=1 levels=1",
+        $"pr-open-route {name} GET /:x/:x/_apis/git/repositories/:x/pullrequests/:x/statuses count=1 levels=2",
+        $"pr-open-route {name} GET /:x/:x/_apis/git/repositories/:x/pullrequests/:x/threads count=1 levels=1",
+        $"pr-open-route {name} GET /:x/:x/_apis/policy/configurations count=1 levels=2",
+        $"pr-open-route {name} GET /:x/:x/_apis/policy/evaluations count=2 levels=2,3",
+        $"pr-open-route {name} GET /_apis/profile/profiles/:x count=1 levels=1",
     ];
 
     [Fact]
@@ -415,6 +454,58 @@ public sealed class PROpenRequestTests(ITestOutputHelper output)
         Assert.Equal([reply.Length, resolve.Length], counts);
     }
 
+    // On Azure DevOps, after a reply and a resolve on the inline thread, the page reads again only the threads (one
+    // shared read), with the pull request (its read shared with the merge checks', plus its merge strategy policies)
+    // and the merge checks' policy evaluations (shown in the merge area) for a resolve: 1 / 4 requests (the 76522de
+    // client's shared reads; see the header for the older 2 / 6).
+    [Fact]
+    public async Task OnAzureDevOpsEachActionRereadsOnlyItsParts()
+    {
+        var host = PROpenHosts.AzureDevOps(writes: true);
+        using var server = new PROpenServer(host.Routes);
+        var api = new PrPageApi(host.Client(server.Client, null), host.Repository, "origin");
+        var pageHost = new PROpenPageHost(api, host.Head);
+        var page = PROpenRun.Page();
+        var run = page.Load(host.Number, pageHost);
+        await run.Completed.WaitAsync(Patience, Ct);
+        var detail = page.State.Value;
+        Assert.NotNull(detail);
+        Assert.NotNull(detail.MergeChecks);
+        var thread = detail.Threads.Value!.All.Single();
+        (PullRequestAction Action, string[] Routes)[] actions =
+        [
+            (new PullRequestAction.Reply(thread.Id, "r"), ["GET /:x/:x/_apis/git/repositories/:x/pullrequests/:x/threads"]),
+            (new PullRequestAction.Resolve(thread.State!, true),
+            [
+                "GET /:x/:x/_apis/git/repositories/:x/pullrequests/:x",
+                "GET /:x/:x/_apis/git/repositories/:x/pullrequests/:x/threads",
+                "GET /:x/:x/_apis/policy/configurations",
+                "GET /:x/:x/_apis/policy/evaluations",
+            ]),
+        ];
+        var counts = new List<int>();
+        foreach (var (action, routes) in actions)
+        {
+            server.Reset();
+            await page.Perform(action, host.Number, pageHost).WaitAsync(Patience, Ct);
+            var records = server.Records;
+            Print([.. records.Select(record => $"azure {action.GetType().Name} {record.Method} {PROpenServer.Route(record.Url)}")]);
+            var writes = records.Where(PROpenServer.IsWrite).ToList();
+            Assert.True(writes.Count == 1, $"{action.GetType().Name}: {writes.Count} writes");
+            Assert.Null(page.ActionError);
+            Assert.All(records, record => Assert.True(
+                record.Status is (>= 200 and < 300) or 304, $"{record.Method} {record.Path} {record.Status}"));
+            var rereads = records.Skip(records.ToList().IndexOf(writes[0]) + 1).ToList();
+            counts.Add(rereads.Count);
+            Assert.Equal(
+                routes,
+                rereads.Select(record => $"{record.Method} {PROpenServer.Route(record.Url)}").Order(StringComparer.Ordinal));
+        }
+
+        Assert.Empty(server.Unmatched);
+        Assert.Equal([1, 4], counts);
+    }
+
     private void Print(IEnumerable<string> lines)
     {
         foreach (var line in lines)
@@ -451,6 +542,11 @@ internal static class PROpenSharedReads
         [
             "/rest/api/latest/projects/:x/repos/:x/pull-requests/:x/activities",
             "/rest/api/latest/projects/:x/repos/:x/pull-requests/:x",
+        ],
+        ["azure"] =
+        [
+            "/:x/:x/_apis/git/repositories/:x/pullrequests/:x/threads",
+            "/:x/:x/_apis/git/repositories/:x/pullrequests/:x",
         ],
     };
 
@@ -574,7 +670,10 @@ internal static class PROpenRun
             yield return $"action error: {error}";
         if (detail.Commits.State != LoadableState.Loaded)
             yield return $"commits {detail.Commits.State}: {detail.Commits.Message}";
-        if (detail.Files.State != LoadableState.Loaded)
+        // Azure DevOps's files come from a local diff (the page's localFiles, idle here): the Mac mirror makes no
+        // files call for it once the pull request has its head and base, so nothing loads, and nothing fails.
+        var filesIdle = client.Kind == HostingKind.AzureDevOps && detail.Files.State == LoadableState.Idle;
+        if (detail.Files.State != LoadableState.Loaded && !filesIdle)
             yield return $"files {detail.Files.State}: {detail.Files.Message}";
         if (detail.Checks.State != LoadableState.Loaded)
             yield return $"checks {detail.Checks.State}: {detail.Checks.Message}";
@@ -599,7 +698,7 @@ internal static class PROpenRun
 /// <summary>The canned answers, per host.</summary>
 internal static class PROpenHosts
 {
-    public static IReadOnlyList<PROpenHost> All => [GitHub(), GitLab(), Bitbucket(), BitbucketDataCenter()];
+    public static IReadOnlyList<PROpenHost> All => [GitHub(), GitLab(), Bitbucket(), BitbucketDataCenter(), AzureDevOps()];
 
     private const string Head = "1111111111111111111111111111111111111111";
     private const string Base = "2222222222222222222222222222222222222222";
@@ -610,7 +709,7 @@ internal static class PROpenHosts
 
     private const string Patch = @"@@ -1 +1 @@\n-a\n+b";
 
-    /// <summary>A made-up token the GitLab and Bitbucket clients' providers hand out.</summary>
+    /// <summary>A made-up token the GitLab, Bitbucket and Azure DevOps clients' providers hand out.</summary>
     private const string Token = "histq-fake-token-0123456789";
 
     /// <summary><paramref name="items"/>' page <paramref name="page"/> (from 1) of <paramref name="pageSize"/>, and
@@ -957,5 +1056,60 @@ internal static class PROpenHosts
                 _ => null,
             },
             (client, cacheKey) => new BitbucketDCClient((_, _) => Task.FromResult(Token), "bb.example.com", client: client, cacheKey: cacheKey));
+    }
+
+    /// <summary>Azure DevOps's answers (PROpenRequestTests.swift 950-1003 at 76522de: the threads in one answer, no
+    /// paging); with <paramref name="writes"/>, also a reply to the inline thread (thread 2) and its resolve.</summary>
+    public static PROpenHost AzureDevOps(bool writes = false)
+    {
+        const string meID = "d6245f20-2af8-44f4-9451-8107cb2767db";
+        const string projectID = "a7573007-bbb3-4341-b726-0c4148a07853";
+        const string repositoryID = "3411ebc1-d5aa-464f-9615-0b527bc66719";
+        const string me = $$"""{"displayName": "Jane Doe", "id": "{{meID}}", "uniqueName": "jane@example.com"}""";
+        const string pull = $$"""
+            {"repository": {"id": "{{repositoryID}}", "name": "app", "project": {"id": "{{projectID}}", "name": "Web"} },
+             "pullRequestId": 7, "codeReviewId": 7, "status": "active", "createdBy": {{me}},
+             "creationDate": "2026-11-02T10:00:00.1234567Z", "title": "Add feature", "description": "Hi",
+             "sourceRefName": "refs/heads/feature", "targetRefName": "refs/heads/main", "mergeStatus": "succeeded",
+             "isDraft": false, "lastMergeSourceCommit": {"commitId": "{{Head}}"},
+             "lastMergeTargetCommit": {"commitId": "{{Base}}"},
+             "reviewers": [{"vote": 0, "hasDeclined": false, "isRequired": false, "displayName": "Jane Doe", "id": "{{meID}}"}],
+             "url": "https://dev.azure.com/fabrikam/{{projectID}}/_apis/git/repositories/{{repositoryID}}/pullRequests/7"}
+            """;
+        static string Comment(int id, int parent = 0, string type = "text") =>
+            FormattableString.Invariant($$"""{"id": {{id}}, "parentCommentId": {{parent}}, "author": {{me}}, "content": "c", "commentType": "{{type}}", "publishedDate": "2026-11-02T10:00:00Z"}""");
+        var threads = $$"""
+            {"count": 3, "value": [
+             {"id": 1, "status": "active", "properties": {}, "isDeleted": false, "comments": [{{Comment(1)}}, {{Comment(2, parent: 1)}}]},
+             {"id": 2, "status": "active", "properties": {}, "isDeleted": false,
+              "threadContext": {"filePath": "/a.txt", "rightFileStart": {"line": 1, "offset": 1}, "rightFileEnd": {"line": 1, "offset": 2} },
+              "comments": [{{Comment(1)}}]},
+             {"id": 3, "properties": {"CodeReviewThreadType": {"$type": "System.String", "$value": "VoteUpdate"},
+              "CodeReviewVoteResult": {"$type": "System.Int32", "$value": 10} }, "isDeleted": false,
+              "comments": [{{Comment(1, type: "system")}}]}]}
+            """;
+        const string empty = """{"count": 0, "value": []}""";
+        const string profile = $$"""{"displayName": "Jane Doe", "publicAlias": "{{meID}}", "emailAddress": "jane@example.com", "id": "{{meID}}"}""";
+        const string repo = "/fabrikam/Web/_apis/git/repositories/app";
+        const string pr = repo + "/pullrequests/7";
+        return new PROpenHost(
+            "azure", new HostedRepository("dev.azure.com", ["fabrikam", "Web", "app"]), 7, Head,
+            request => (request.Method, request.Path) switch
+            {
+                ("GET", "/_apis/profile/profiles/me") => StubReply.Json(profile),
+                ("GET", repo + "/pullrequests") => StubReply.Json($$"""{"count": 1, "value": [{{pull}}]}"""),
+                ("GET", pr) => StubReply.Json(pull),
+                ("GET", pr + "/threads") => StubReply.Json(threads),
+                ("GET", pr + "/statuses") or ("GET", repo + "/commits/" + Head + "/statuses")
+                    or ("GET", "/fabrikam/Web/_apis/policy/configurations")
+                    or ("GET", "/fabrikam/Web/_apis/policy/evaluations") => StubReply.Json(empty),
+                ("GET", pr + "/commits") => StubReply.Json(
+                    $$"""{"count": 1, "value": [{"commitId": "{{Head}}", "comment": "m", "author": {"name": "n", "email": "n@example.com", "date": "2026-11-02T10:00:00Z"} }]}"""),
+                ("POST", pr + "/threads/2/comments") when writes => StubReply.Json(Comment(2, parent: 1)),
+                ("PATCH", pr + "/threads/2") when writes => StubReply.Json(
+                    $$"""{"id": 2, "status": "fixed", "properties": {}, "isDeleted": false, "comments": [{{Comment(1)}}]}"""),
+                _ => null,
+            },
+            (client, cacheKey) => new AzureDevOpsClient((_, _) => Task.FromResult(Token), client, cacheKey));
     }
 }

@@ -1,7 +1,7 @@
 // Remote URL parsing. Security-relevant: the parsed host decides where a token goes, so a bent host must never
 // parse, and the userinfo must never stand in for the host. Ported from RemoteURLTests.swift at 888c259 (the first
-// case), and its GitHub, GitLab, Bitbucket Cloud and Bitbucket Data Center provider rows and the repository path row
-// from RemoteURLTests.swift at 76522de (the Azure DevOps rows come with its client, phase 15).
+// case), and its GitHub, GitLab, Bitbucket Cloud, Bitbucket Data Center and Azure DevOps provider rows and the
+// repository path row from RemoteURLTests.swift at 76522de.
 namespace Histq.Core.Tests;
 
 public sealed class RemoteURLTests
@@ -189,6 +189,47 @@ public sealed class RemoteURLTests
         Assert.Equal(expected, BitbucketDCClient.RepositoryFromRemoteUrl(url, basePath));
     }
 
+    // url, then the repository's path on dev.azure.com; a null path means the URL names no Azure DevOps repository.
+    public static TheoryData<string, string[]?> AzureDevOpsUrls => new()
+    {
+        { "https://dev.azure.com/org/project/_git/repo", ["org", "project", "repo"] },
+        { "https://org@dev.azure.com/org/project/_git/repo.git", ["org", "project", "repo"] },
+        { "https://org.visualstudio.com/project/_git/repo", ["org", "project", "repo"] },
+        { "https://Org.VisualStudio.com/DefaultCollection/project/_git/repo", ["org", "project", "repo"] },
+        { "git@ssh.dev.azure.com:v3/org/project/repo", ["org", "project", "repo"] },
+        { "ssh://git@ssh.dev.azure.com/v3/org/project/repo", ["org", "project", "repo"] },
+        { "org@vs-ssh.visualstudio.com:v3/org/project/repo", ["org", "project", "repo"] },
+        { "https://dev.azure.com/org/My%20Project/_git/my%20repo", ["org", "My Project", "my repo"] },
+        { "git@ssh.dev.azure.com:v3/org/My%20Project/my%20repo", ["org", "My Project", "my repo"] },
+        // A password, no `_git`, an extra segment, a wrong host or port, `v3` missing on ssh, `v3` on https or `_git`
+        // on ssh, an ssh host on https, a two-label visualstudio.com host, a reserved character, a leading `_`, the
+        // legacy short form without a project.
+        { "https://user:pass@dev.azure.com/org/project/_git/repo", null },
+        { "https://dev.azure.com/org/project/repo", null },
+        { "https://dev.azure.com/org/project/_git/repo/extra", null },
+        { "https://org.visualstudio.com/DefaultCollection/sub/project/_git/repo", null },
+        { "https://dev.azure.example.com/org/project/_git/repo", null },
+        { "https://dev.azure.com:8443/org/project/_git/repo", null },
+        { "git@ssh.dev.azure.com:org/project/repo", null },
+        { "https://dev.azure.com/v3/org/project/repo", null },
+        { "git@ssh.dev.azure.com:v3/org/_git/repo", null },
+        { "https://ssh.dev.azure.com/v3/org/project/repo", null },
+        { "https://vs-ssh.visualstudio.com/project/_git/repo", null },
+        { "https://app.vssps.visualstudio.com/project/_git/repo", null },
+        { "https://dev.azure.com/org/project/_git/repo%3Fx", null },
+        { "https://dev.azure.com/org/_project/_git/repo", null },
+        { "https://org.visualstudio.com/DefaultCollection/_git/repo", null },
+    };
+
+    // Azure DevOps maps its https, legacy and ssh forms to org/project/repo on dev.azure.com.
+    [Theory]
+    [MemberData(nameof(AzureDevOpsUrls))]
+    public void AzureDevOpsRepository(string url, string[]? path)
+    {
+        var expected = path is null ? null : new HostedRepository("dev.azure.com", path);
+        Assert.Equal(expected, AzureDevOpsClient.RepositoryFromRemoteUrl(url));
+    }
+
     // kind, url, base path, then the repository's host, owner and name (null: none).
     public static TheoryData<HostingKind, string, string?, string?, string?, string?> KindUrls => new()
     {
@@ -203,11 +244,13 @@ public sealed class RemoteURLTests
         { HostingKind.BitbucketCloud, "https://github.com/octo/hello.git", null, null, null, null },
         { HostingKind.BitbucketDataCenter, "https://example.com/bitbucket/scm/PROJ/repo.git", "bitbucket", "example.com", "PROJ", "repo" },
         { HostingKind.BitbucketDataCenter, "https://github.com/octo/hello.git", null, null, null, null },
+        { HostingKind.AzureDevOps, "https://org.visualstudio.com/project/_git/repo", null, "dev.azure.com", "org/project", "repo" },
+        { HostingKind.AzureDevOps, "https://github.com/octo/hello.git", null, null, null, null },
     };
 
     // An account's kind resolves its remotes: GitLab subgroups and base paths, GitHub's two segments as before (its
     // base path unused), Bitbucket Cloud's workspace and repository, Data Center's project and repo after its context
-    // path.
+    // path, Azure DevOps's organization, project and repository on dev.azure.com.
     [Theory]
     [MemberData(nameof(KindUrls))]
     public void KindRepository(HostingKind kind, string url, string? basePath, string? host, string? owner, string? name)

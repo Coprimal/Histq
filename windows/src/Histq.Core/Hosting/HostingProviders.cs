@@ -5,14 +5,10 @@
 // `accountHost(forRemoteURL:)`), which lives in the Mac app; the Windows App calls this. Differences from the Swift:
 // - The Mac app reads the token, then builds the client; here the caller's token provider is asked once
 //   (`rejected: null`), and only once the account's host is a plain host (the client checks the rest of it): GitHub's
-//   client keeps that token as on the Mac; GitLab's, Bitbucket Cloud's and Bitbucket Data Center's are built first
-//   (their host and base path checks), then the provider is asked once only to tell an account without a token (the
-//   Mac's makeClient gives no client then), and the client asks the provider itself on every request, so a renewed
-//   token is used at once.
-// - The GitHub, GitLab, Bitbucket Cloud and Bitbucket Data Center clients exist. The Azure DevOps host check is in
-//   place; Azure DevOps gives null until its client lands (phase 15: it passes the token provider itself).
-// - `AccountHost` reads only RemoteUrl's host until the Azure DevOps client brings its remote parse (phase 15), which
-//   goes first there.
+//   client keeps that token as on the Mac; GitLab's, Bitbucket Cloud's, Bitbucket Data Center's and Azure DevOps's are
+//   built first (their host and base path checks), then the provider is asked once only to tell an account without a
+//   token (the Mac's makeClient gives no client then), and the client asks the provider itself on every request, so a
+//   renewed token is used at once (the Mac hands Azure DevOps's client the account's token provider too).
 namespace Histq.Core;
 
 public static class HostingProviders
@@ -20,14 +16,14 @@ public static class HostingProviders
     /// <summary>
     /// The client of <paramref name="account"/>'s kind for the profile <paramref name="profileId"/>, through
     /// <paramref name="client"/> (default <see cref="HostingHttp.Client"/>). GitHub keeps the token
-    /// <paramref name="tokenProvider"/> gives once; GitLab and Bitbucket (and Azure DevOps, as it lands) ask it on
-    /// each request (an OAuth sign-in renewed, a token saved again in Settings is used at once), after one ask here
-    /// that tells an account without a token. Throws <see cref="HostingError"/> for a bad host or token (a Bitbucket
-    /// Cloud or Azure DevOps account on another host than <c>bitbucket.org</c> or <c>dev.azure.com</c>, a GitHub host
-    /// that is not plain, a GitLab or Bitbucket Data Center host or base path that is not plain), and whatever
-    /// <paramref name="tokenProvider"/> throws (no token stored, a sign-in to renew).
-    /// Null for a kind whose client is not ported yet. Each client keeps the account's entries in the in-memory host
-    /// cache under (profile, kind, host, base path, login), never the token.
+    /// <paramref name="tokenProvider"/> gives once; GitLab, Bitbucket and Azure DevOps ask it on each request (an
+    /// OAuth sign-in renewed, a token saved again in Settings is used at once), after one ask here that tells an
+    /// account without a token. Throws <see cref="HostingError"/> for a bad host or token (a Bitbucket Cloud or Azure
+    /// DevOps account on another host than <c>bitbucket.org</c> or <c>dev.azure.com</c>, a GitHub host that is not
+    /// plain, a GitLab or Bitbucket Data Center host or base path that is not plain), and whatever
+    /// <paramref name="tokenProvider"/> throws (no token stored, a sign-in to renew). Null for an unknown kind. Each
+    /// client keeps the account's entries in the in-memory host cache under (profile, kind, host, base path, login),
+    /// never the token.
     /// </summary>
     public static async Task<IHostingProvider?> ForAsync(
         HostingAccount account, Guid profileId, HostingTokenProvider tokenProvider, HttpClient? client = null,
@@ -70,10 +66,15 @@ public static class HostingProviders
                 return dataCenter;
             }
             case HostingKind.AzureDevOps:
+            {
                 if (account.Host.ToLowerInvariant() != AzureDevOpsClient.Host)
                     throw HostingError.InvalidHost(account.Host);
-                // Phase 15: the Azure DevOps client.
-                return null;
+                // The client only ever sends the token under https://dev.azure.com/<org> and
+                // https://app.vssps.visualstudio.com/_apis (the token's user's profile and organizations).
+                var azure = new AzureDevOpsClient(tokenProvider, client, cacheKey);
+                _ = await tokenProvider(null, ct).ConfigureAwait(false);
+                return azure;
+            }
             default:
                 return null;
         }
@@ -96,12 +97,12 @@ public static class HostingProviders
             : null;
     }
 
-    /// <summary>The host of the account a remote URL belongs to: the URL's own host (phase 15 adds
-    /// <c>dev.azure.com</c> for every Azure DevOps remote, its ssh hosts and the legacy
-    /// <c>&lt;org&gt;.visualstudio.com</c> too); null when it names none.</summary>
+    /// <summary>The host of the account a remote URL belongs to: <c>dev.azure.com</c> for every Azure DevOps remote
+    /// (its ssh hosts and the legacy <c>&lt;org&gt;.visualstudio.com</c> too), else the URL's own host; null when it
+    /// names none.</summary>
     public static string? AccountHost(string remoteUrl)
     {
         ArgumentNullException.ThrowIfNull(remoteUrl);
-        return RemoteUrl.Parse(remoteUrl)?.Host;
+        return AzureDevOpsClient.RepositoryFromRemoteUrl(remoteUrl)?.Host ?? RemoteUrl.Parse(remoteUrl)?.Host;
     }
 }

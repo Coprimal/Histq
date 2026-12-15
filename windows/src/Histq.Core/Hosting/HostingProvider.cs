@@ -213,14 +213,16 @@ public static class HostingKinds
         /// (<paramref name="basePath"/> unused), GitLab's whole path after the instance's <paramref name="basePath"/>,
         /// subgroups included, Bitbucket Cloud's <c>workspace/repo</c> on <c>bitbucket.org</c>
         /// (<paramref name="basePath"/> unused), Bitbucket Data Center's <c>PROJ/repo</c> after the context path
-        /// <paramref name="basePath"/> and <c>scm</c> (https only); null when the URL names none. Azure DevOps gives
-        /// null until its client comes (phase 15).</summary>
+        /// <paramref name="basePath"/> and <c>scm</c> (https only), Azure DevOps's <c>org/project/repo</c> on
+        /// <c>dev.azure.com</c> from any of its remote forms (<paramref name="basePath"/> unused); null when the URL names
+        /// none.</summary>
         public HostedRepository? RepositoryFromRemoteUrl(string url, string? basePath) => kind switch
         {
             HostingKind.GitHub => GitHubClient.RepositoryFromRemoteUrl(url),
             HostingKind.GitLab => GitLabClient.RepositoryFromRemoteUrl(url, basePath),
             HostingKind.BitbucketCloud => BitbucketCloudClient.RepositoryFromRemoteUrl(url),
             HostingKind.BitbucketDataCenter => BitbucketDCClient.RepositoryFromRemoteUrl(url, basePath),
+            HostingKind.AzureDevOps => AzureDevOpsClient.RepositoryFromRemoteUrl(url),
             _ => null,
         };
     }

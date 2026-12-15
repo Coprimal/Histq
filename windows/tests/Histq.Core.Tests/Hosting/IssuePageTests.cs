@@ -105,17 +105,28 @@ public sealed class IssuePageTests(ITestOutputHelper output)
     [Fact]
     public async Task AReloadSpinsFromTheClickAndKeepsTheDetail()
     {
-        using var stub = new StubHandler(request => Route(request, failsComment: false));
+        // The reload's issue read is held until the at-once checks ran, so the reload cannot end before them.
+        var reloading = 0;
+        using var checkedAtOnce = new ManualResetEventSlim();
+        using var stub = new StubHandler(request =>
+        {
+            if (Volatile.Read(ref reloading) == 1 && request.Method == "GET" && request.Path == Repository + "/issues/7")
+                Assert.True(checkedAtOnce.Wait(StubHandler.Patience), "the at-once checks never ran");
+            return Route(request, failsComment: false);
+        });
         var host = new Host(new PrPageApi(GitHubClientTests.Client(stub), Repo, "origin"));
         var page = new IssuePage(now: () => DateTimeOffset.UnixEpoch);
         await page.Load(7, host).WaitAsync(StubHandler.Patience, Ct);
         var changes = 0;
         page.Changed += () => Interlocked.Increment(ref changes);
 
+        Volatile.Write(ref reloading, 1);
         var reload = page.Reload(host);
         Assert.True(page.Reloading);
         Assert.True(Volatile.Read(ref changes) >= 1);
         Assert.Equal(LoadableState.Loaded, page.State.State);
+        Assert.False(reload.IsCompleted);
+        checkedAtOnce.Set();
         await reload.WaitAsync(StubHandler.Patience, Ct);
 
         Assert.False(page.Reloading);
