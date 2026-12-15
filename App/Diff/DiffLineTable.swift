@@ -673,6 +673,26 @@ struct DiffLayout {
         let wrapPadding: CGFloat
         /// The `+`/`−` gutter: 16 at 12 pt.
         let signWidth: CGFloat
+        /// Whether the font itself draws a character exactly one column wide, by its Unicode value (Latin with any
+        /// Vietnamese accent, Greek, Cyrillic, box drawing, …): never a mark that joins the character before it, nor a
+        /// character another font draws (CJK, emoji), whose width depends on its neighbors.
+        private(set) lazy var oneColumn: [Bool] = {
+            var units = (0..<UInt16(0x3000)).map { $0 }
+            var glyphs = [CGGlyph](repeating: 0, count: units.count)
+            CTFontGetGlyphsForCharacters(font, &units, &glyphs, units.count)
+            var advances = [CGSize](repeating: .zero, count: units.count)
+            CTFontGetAdvancesForGlyphs(font, .horizontal, glyphs, &advances, units.count)
+            return units.indices.map { index in
+                if index < 0x80 { return true }
+                guard glyphs[index] != 0, abs(advances[index].width - charWidth) < 0.001,
+                      let scalar = Unicode.Scalar(units[index]) else { return false }
+                switch scalar.properties.generalCategory {
+                case .nonspacingMark, .spacingMark, .enclosingMark, .lineSeparator, .paragraphSeparator, .control, .format:
+                    return false
+                default: return true
+                }
+            }
+        }()
 
         private init(size: CGFloat) {
             self.size = size
@@ -754,7 +774,8 @@ struct DiffLayout {
         oneGutter = false
     }
 
-    /// The columns `text` takes on one line, a whole stop per tab. `nonisolated` as `asciiLines`.
+    /// The columns `text` takes on one line, a whole stop per tab. `nonisolated` keeps actor checks out of its loop over
+    /// every byte of a file.
     private nonisolated static func columns(_ text: String) -> Int {
         var columns = text.utf16.count
         for unit in text.utf8 where unit == 0x09 { columns += tabWidth - 1 }
@@ -769,40 +790,103 @@ struct DiffLayout {
         return CGFloat(columns) * Self.charWidth + 0.5
     }
 
-    /// How many lines ASCII `text` takes wrapped at `columns` (tabs to the next stop), which is how the monospaced font
-    /// lays it out; nil for other text. One plain loop over every byte of a wrapped file: `nonisolated` keeps actor
-    /// checks out of it, but it still runs on the caller's thread.
-    private nonisolated static func asciiLines(_ text: String, columns: Int) -> Int? {
+    /// The height of a row whose text wraps to `lines` lines.
+    @MainActor static func wrappedHeight(lines: Int) -> CGFloat {
+        max(lineHeight, CGFloat(lines) * wrapLineHeight + wrapPadding)
+    }
+
+    /// The height of one line of code wrapped at `width`, measured now (a suggestion box's few lines).
+    @MainActor static func wrappedHeight(_ text: String, width: CGFloat) -> CGFloat {
+        wrappedHeight(lines: DiffWrapMeasure(width: width).measured(text, attributes: DiffLineDrawing.wrappedText))
+    }
+}
+
+/// Finds how many lines texts take wrapped at one width (`DiffLayout.wrapWidth`) in the current code font. Plain values
+/// only, so it also works off the main actor.
+struct DiffWrapMeasure: Sendable {
+    private let width: CGFloat
+    private let fontSize: CGFloat
+    private let charWidth: CGFloat
+    private let lineHeight: CGFloat
+    private let oneColumn: [Bool]
+
+    /// Whether `other` finds the same lines: the same width and font size.
+    func matches(_ other: DiffWrapMeasure) -> Bool { width == other.width && fontSize == other.fontSize }
+
+    @MainActor init(width: CGFloat) {
+        let metrics = DiffLayout.metrics
+        self.width = width
+        fontSize = metrics.size
+        charWidth = metrics.charWidth
+        lineHeight = metrics.wrapLineHeight
+        oneColumn = metrics.oneColumn
+    }
+
+    /// The lines of `text`, counted by columns (tabs to the next stop), which is how the font lays it out; nil when it
+    /// has a character that is not one column wide. A plain loop: it runs over every character of a wrapped file.
+    func counted(_ text: String) -> Int? {
+        let columns = max(1, Int(width / charWidth))
+        let tabWidth = DiffLayout.tabWidth
         var lines = 1
         var column = 0
-        for unit in text.utf8 {
-            guard unit < 0x80 else { return nil }
-            var advance = unit == 0x09 ? tabWidth - column % tabWidth : 1
+        for scalar in text.unicodeScalars {
+            let value = Int(scalar.value)
+            guard value < oneColumn.count, oneColumn[value] else { return nil }
+            var advance = value == 0x09 ? tabWidth - column % tabWidth : 1
             if column + advance > columns, column > 0 {
                 lines += 1
                 column = 0
-                advance = unit == 0x09 ? tabWidth : 1
+                advance = value == 0x09 ? tabWidth : 1
             }
             column += advance
         }
         return lines
     }
 
-    /// How many lines `text` takes wrapped at `width` (`wrapWidth`). ASCII is counted by columns (`asciiLines`); other
-    /// text is measured.
-    @MainActor static func wrappedLines(_ text: String, width: CGFloat) -> Int {
-        guard !text.isEmpty else { return 1 }
-        if let lines = asciiLines(text, columns: max(1, Int(width / charWidth))) { return lines }
-        let height = NSAttributedString(string: text, attributes: DiffLineDrawing.wrappedText)
-            .boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin])
-            .height
-        return max(1, Int((height / wrapLineHeight).rounded(.up)))
+    /// About the lines of `text`, for a row not measured yet. Leans high (a row a little too tall cuts no text): each
+    /// line may end a wide character short.
+    func guessed(_ text: String) -> Int {
+        var columns = 0.0
+        for scalar in text.unicodeScalars {
+            let value = Int(scalar.value)
+            if value == 0x09 {
+                columns += Double(DiffLayout.tabWidth)
+            } else if value < oneColumn.count, oneColumn[value] {
+                columns += 1
+            } else {
+                // CJK, then emoji, in columns.
+                columns += value < 0x10000 ? 1.7 : 2.3
+            }
+        }
+        let room = Double(width / charWidth)
+        return columns <= room ? 1 : Int((columns / max(1, room - 1.7)).rounded(.up))
     }
 
-    /// A row's height with its text wrapped at `width`.
-    @MainActor static func wrappedHeight(_ texts: [String], width: CGFloat) -> CGFloat {
-        let lines = texts.map { wrappedLines($0, width: width) }.max() ?? 1
-        return max(lineHeight, CGFloat(lines) * wrapLineHeight + wrapPadding)
+    /// What `measured` lays text out with, as `DiffLineDrawing` draws it.
+    var attributes: [NSAttributedString.Key: Any] {
+        [.font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular),
+         .paragraphStyle: DiffLineDrawing.wrappedParagraph(charWidth: charWidth, lineHeight: lineHeight)]
+    }
+
+    /// The lines of `text`: counted, or laid out when it can't be (slow: about 50 µs for a line of Japanese).
+    func measured(_ text: String, attributes: [NSAttributedString.Key: Any]) -> Int {
+        if let lines = counted(text) { return lines }
+        let height = NSAttributedString(string: text, attributes: attributes)
+            .boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin])
+            .height
+        return max(1, Int((height / lineHeight).rounded(.up)))
+    }
+
+    /// `measured` for each of `texts`, off the main actor; nil when the task is cancelled.
+    @concurrent func measuredOffMain(_ texts: [String]) async -> [String: Int]? {
+        let attributes = attributes
+        var lines: [String: Int] = [:]
+        lines.reserveCapacity(texts.count)
+        for text in texts where lines[text] == nil {
+            if Task.isCancelled { return nil }
+            lines[text] = measured(text, attributes: attributes)
+        }
+        return lines
     }
 }
 
@@ -1176,6 +1260,14 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
     /// width, with each line one line high.
     private var heights: [CGFloat] = []
     private var heightsWidth: CGFloat = -1
+    /// The measuring, off the main actor, of the rows `measureHeights` only guessed; a new `measureHeights` ends it.
+    private var guessedHeights: Task<Void, Never>?
+    /// The lines of the shown texts laid out so far (the ones `DiffWrapMeasure` can't count), and what measured them: a
+    /// reload at the same width and font size keeps their heights.
+    private var measuredLines: [String: Int] = [:]
+    private var lastMeasure: DiffWrapMeasure?
+    /// How long `measureHeights` may lay text out on the main actor, in seconds.
+    private static let measureBudget: TimeInterval = 0.015
     /// The last jump this table saw (followed or not), so a redraw does not repeat it.
     private var jumpSerial: Int?
     /// The search's matches by row (`DiffTableSearch`), the result they came from, the current match, and the last move
@@ -1228,6 +1320,8 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
     private static let threadID = NSUserInterfaceItemIdentifier("diffThread")
     private static let composerID = NSUserInterfaceItemIdentifier("diffComposer")
 
+    deinit { guessedHeights?.cancel() }
+
     func attach(_ table: DiffTableView) {
         self.table = table
         table.controller = self
@@ -1278,7 +1372,8 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
             placeRows(view)
             layout = DiffLayout(rows: view.section.rows(view.mode),
                                 oneGutter: [.untracked, .file].contains(view.section.side))
-            measureHeights()
+            // The rows about to show: a mode change goes to the first change (`scrollToFirstChange`).
+            measureHeights(from: modeChanged ? rows.firstIndex(where: \.isChange).map { max(0, $0 - 3) } : nil)
             (table.enclosingScrollView as? DiffScrollView)?.ruler.marks =
                 view.mode == .full ? DiffChangeRuler.marks(rows) : []
             textSelection = nil
@@ -1953,27 +2048,92 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
 
     /// Measures every wrapped row at `wrapRowWidth`; none before the card is laid out. The table keeps the heights it
     /// was given, so this runs only where it is told to ask again (a reload, `remeasure`), never in `heightOfRow`.
-    private func measureHeights() {
+    ///
+    /// Most rows are counted at once (`DiffWrapMeasure.counted`), or were measured before (`measuredLines`). The others
+    /// (CJK, emoji, …) are laid out for `measureBudget` at most, from row `first` on (nil: the first at the scroll
+    /// offset); the rest get a guess now and their height when it is measured off the main actor (`takeHeights`).
+    private func measureHeights(from first: Int? = nil) {
+        guessedHeights?.cancel()
+        guessedHeights = nil
         heights = []
         heightsWidth = -1
         let width = wrapRowWidth
         guard view?.wraps == true, width > 0 else { return }
         heightsWidth = width
-        let split = view?.mode == .split
-        let wrapWidth = layout.wrapWidth(rowWidth: width, split: split)
-        heights = rows.map { row in
+        let measure = DiffWrapMeasure(width: layout.wrapWidth(rowWidth: width, split: view?.mode == .split))
+        let known = lastMeasure?.matches(measure) == true ? measuredLines : [:]
+        lastMeasure = measure
+        // Only the shown texts' lines stay.
+        measuredLines = [:]
+        var guessed: [(row: Int, texts: [String])] = []
+        heights = rows.enumerated().map { index, row in
+            let texts: [String]
             switch row {
             case .single(let line):
-                line.isLine ? DiffLayout.wrappedHeight([LongLine.measured(line.text)], width: wrapWidth)
-                    : DiffLayout.hunkHeight
+                guard line.isLine else { return DiffLayout.hunkHeight }
+                texts = [LongLine.measured(line.text)]
             case .pair(let old, let new):
-                DiffLayout.wrappedHeight([old?.text, new?.text].compactMap { $0 }.map(LongLine.measured),
-                                         width: wrapWidth)
+                texts = [old?.text, new?.text].compactMap { $0 }.map(LongLine.measured)
             // Measured on its own (`threadHeight`): it does not wrap with the lines.
             case .thread, .composer:
-                0
+                return 0
             }
+            var isGuess = false
+            let lines = texts.map { text in
+                if let lines = measure.counted(text) { return lines }
+                if let lines = known[text] {
+                    measuredLines[text] = lines
+                    return lines
+                }
+                isGuess = true
+                return measure.guessed(text)
+            }
+            if isGuess { guessed.append((index, texts)) }
+            return DiffLayout.wrappedHeight(lines: lines.max() ?? 1)
         }
+        guard !guessed.isEmpty else { return }
+        let first = first ?? firstRowOnScreen
+        let start = guessed.firstIndex { $0.row >= first } ?? 0
+        var left = (guessed[start...] + guessed[..<start])[...]
+        let attributes = measure.attributes
+        let deadline = ProcessInfo.processInfo.systemUptime + Self.measureBudget
+        while let (row, texts) = left.first, ProcessInfo.processInfo.systemUptime < deadline {
+            let lines = texts.map { text in
+                if let lines = measure.counted(text) ?? measuredLines[text] { return lines }
+                let lines = measure.measured(text, attributes: attributes)
+                measuredLines[text] = lines
+                return lines
+            }
+            heights[row] = DiffLayout.wrappedHeight(lines: lines.max() ?? 1)
+            left.removeFirst()
+        }
+        guard !left.isEmpty else { return }
+        let rest = Array(left)
+        let texts = rest.flatMap(\.texts)
+        guessedHeights = Task { [weak self] in
+            guard let lines = await measure.measuredOffMain(texts), !Task.isCancelled else { return }
+            self?.takeHeights(of: rest, lines: lines)
+        }
+    }
+
+    /// The row at the top of the card by `heights` (the table may still have the rows' old heights, or other rows).
+    private var firstRowOnScreen: Int {
+        var y = table?.enclosingScrollView?.contentView.bounds.minY ?? 0
+        return heights.firstIndex { height in
+            y -= height
+            return y < 0
+        } ?? 0
+    }
+
+    /// The guessed rows' heights, measured.
+    private func takeHeights(of guessed: [(row: Int, texts: [String])], lines: [String: Int]) {
+        guessedHeights = nil
+        // Into the new ones (most of them): each line added is hashed here.
+        measuredLines = lines.merging(measuredLines) { new, _ in new }
+        for (row, texts) in guessed {
+            heights[row] = DiffLayout.wrappedHeight(lines: texts.compactMap { lines[$0] }.max() ?? 1)
+        }
+        noteLineHeights()
     }
 
     /// Wrapped rows measured at another width than the card's, or not yet.
@@ -1983,12 +2143,26 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
 
     /// The wrapped rows measured again at the card's new width, and the table told at once (no animation).
     private func remeasure() {
-        guard let table else { return }
-        measureHeights()
+        // The rows on screen stay there (`noteLineHeights`).
+        measureHeights(from: table.map { $0.rows(in: $0.visibleRect).location })
+        noteLineHeights()
+    }
+
+    /// The table asks for every row's height again, with no animation. The row in the middle of the card stays where it
+    /// is (a jump may have just put it there), or the top of the file when that shows.
+    private func noteLineHeights() {
+        guard let table, let clip = table.enclosingScrollView?.contentView else { return }
+        let kept = clip.bounds.minY > 0 ? table.row(at: NSPoint(x: clip.bounds.minX, y: clip.bounds.midY)) : -1
+        let before = kept < 0 ? 0 : table.rect(ofRow: kept).minY
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0
             table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<rows.count))
         }
+        guard kept >= 0 else { return }
+        let moved = table.rect(ofRow: kept).minY - before
+        guard moved != 0 else { return }
+        clip.scroll(to: clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: moved)).origin)
+        table.enclosingScrollView?.reflectScrolledClipView(clip)
     }
 
     /// The column got wider or narrower: wrapped rows are measured again (after this layout pass; in it for the first
@@ -2577,7 +2751,7 @@ enum LongLine {
     }
 
     /// `text` as wide as it draws, for measuring a wrapped row: its visible part, then one column per mark character
-    /// (ASCII, so `DiffLayout.wrappedLines` counts them by columns, as the monospaced font draws them).
+    /// (ASCII, so `DiffWrapMeasure` counts them by columns, as the monospaced font draws them).
     static func measured(_ text: String) -> String {
         guard let visible = visible(text) else { return text }
         return visible + String(repeating: "x", count: mark.count)
@@ -2637,13 +2811,8 @@ enum DiffLineDrawing {
             paragraph.tabStops = []
             paragraph.defaultTabInterval = CGFloat(DiffLayout.tabWidth) * metrics.charWidth
             paragraph.lineBreakMode = .byClipping
-            let wrappedParagraph = NSMutableParagraphStyle()
-            wrappedParagraph.tabStops = []
-            wrappedParagraph.defaultTabInterval = CGFloat(DiffLayout.tabWidth) * metrics.charWidth
-            // By character, as `DiffLayout.wrappedLines` counts, with a fixed line height.
-            wrappedParagraph.lineBreakMode = .byCharWrapping
-            wrappedParagraph.minimumLineHeight = metrics.wrapLineHeight
-            wrappedParagraph.maximumLineHeight = metrics.wrapLineHeight
+            let wrappedParagraph = DiffLineDrawing.wrappedParagraph(charWidth: metrics.charWidth,
+                                                                    lineHeight: metrics.wrapLineHeight)
             let numberParagraph = NSMutableParagraphStyle()
             numberParagraph.alignment = .right
             text = [.font: metrics.font, .foregroundColor: Palette.diffText, .paragraphStyle: paragraph]
@@ -2666,8 +2835,19 @@ enum DiffLineDrawing {
         return style
     }
 
-    /// The attributes of wrapped text (what `DiffLayout.wrappedLines` measures with).
+    /// The attributes of wrapped text.
     static var wrappedText: [NSAttributedString.Key: Any] { style.wrappedText }
+
+    /// How wrapped text breaks: by character, as `DiffWrapMeasure` counts, with a fixed line height.
+    nonisolated static func wrappedParagraph(charWidth: CGFloat, lineHeight: CGFloat) -> NSParagraphStyle {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.tabStops = []
+        paragraph.defaultTabInterval = CGFloat(DiffLayout.tabWidth) * charWidth
+        paragraph.lineBreakMode = .byCharWrapping
+        paragraph.minimumLineHeight = lineHeight
+        paragraph.maximumLineHeight = lineHeight
+        return paragraph
+    }
 
     /// The selected part of a line's text, and whether the selection goes on past its end (to the next line).
     struct Selection: Equatable {
@@ -3488,7 +3668,7 @@ extension DiffThreadDrawing {
     static func suggestionHeight(_ suggestion: DiffInlineThread.Suggestion, width: CGFloat) -> CGFloat {
         let wrapWidth = suggestionColumns(suggestion, width: width).wrapWidth
         let rows = (suggestion.old + suggestion.new).reduce(CGFloat(0)) { height, line in
-            height + DiffLayout.wrappedHeight([line], width: wrapWidth)
+            height + DiffLayout.wrappedHeight(line, width: wrapWidth)
         }
         return suggestionHeaderHeight + rows + (suggestion.pendingNote ? suggestionNoteHeight(width: width) : 0)
     }
@@ -4505,7 +4685,7 @@ final class DiffThreadCellView: NSView {
         }()
         var y = rect.minY + D.suggestionHeaderHeight
         func row(_ line: String, number lineNumber: Int?, added: Bool) {
-            let height = DiffLayout.wrappedHeight([line], width: columns.wrapWidth)
+            let height = DiffLayout.wrappedHeight(line, width: columns.wrapWidth)
             (added ? Palette.diffAddedFill : Palette.diffRemovedFill).setFill()
             NSRect(x: rect.minX, y: y, width: rect.width, height: height).fill(using: .sourceOver)
             let top = y + DiffLayout.wrapPadding / 2
