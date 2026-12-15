@@ -37,6 +37,7 @@
 // Every host string shown (paths, logins, bodies, errors) is sanitized; bodies are plain text, never HTML. UI thread.
 using System.Collections.Immutable;
 using System.Globalization;
+using System.Text;
 using Histq.App.Detail;
 using Histq.App.Diff;
 using Histq.App.Repo;
@@ -1681,7 +1682,7 @@ internal sealed class PrFilesTab
                     (List<string> old, List<string> @new) = suggestions[index];
                     stack.Children.Add(SuggestionView(
                         old, @new, comment.IsPending && context.Options?.Suggestions == PrSuggestionMenu.Open, context.HostLike,
-                        SuggestionAction(comment, index, context)));
+                        SuggestionAction(comment, index, context, old, @new, suggestions.Count)));
                 }
             }
 
@@ -1751,10 +1752,7 @@ internal sealed class PrFilesTab
                 MarkdownHtml.Suggestion block = blocks[index];
                 if (index < comment.Suggestions.Count && comment.Suggestions[index].FromContent is { } from)
                 {
-                    List<string> lines = [.. from.Split('\n')];
-                    if (lines.Count > 0 && lines[^1].Length == 0)
-                        lines.RemoveAt(lines.Count - 1);
-                    result.Add((lines, [.. block.Lines]));
+                    result.Add((HostLines(from), [.. block.Lines]));
                     continue;
                 }
 
@@ -1780,8 +1778,14 @@ internal sealed class PrFilesTab
         /// while it is appliable and not applied (off while an action runs; the page shows it applied at once), "Applied"
         /// once it is; null otherwise. Ported from PRDetailView.swift at 76522de (PRFilesTab.boxed) and
         /// DiffLineTable.swift at 76522de (DiffThreadCellView.applyRect, drawSuggestion).
+        /// Windows: Apply suggestion is offered only on what the box shows (<paramref name="old"/>,
+        /// <paramref name="new"/>) as the host's suggestion, failing closed: the body's blocks (<paramref name="count"/>)
+        /// pair one for one with the host's, the host gives both <c>from_content</c> and <c>to_content</c> and they are
+        /// the box's lines, and every line shows in full (none cut, none with an invisible character); else no button, and
+        /// the suggestion is applied on the host.
         /// </summary>
-        private FrameworkElement? SuggestionAction(HostedReviewComment comment, int index, CardContext context)
+        private FrameworkElement? SuggestionAction(
+            HostedReviewComment comment, int index, CardContext context, List<string> old, List<string> @new, int count)
         {
             if (!context.HostLike || context.Options?.Suggestions != PrSuggestionMenu.Apply || index >= comment.Suggestions.Count)
                 return null;
@@ -1795,7 +1799,10 @@ internal sealed class PrFilesTab
                 return Capsule("Applied", PaletteResources.Brush("DiffAddedSignBrush"));
             }
 
-            if (!host.Appliable)
+            if (!host.Appliable || count != comment.Suggestions.Count || host.FromContent is not { } from
+                || host.ToContent is not { } to || !ShowsInFull(old) || !ShowsInFull(@new)
+                || !HostLines(from).SequenceEqual(old, StringComparer.Ordinal)
+                || !HostLines(to).SequenceEqual(@new, StringComparer.Ordinal))
                 return null;
             Button apply = PrUi.TextButton("Apply suggestion");
             ToolTipService.SetToolTip(apply, "Commit this suggestion on the source branch");
@@ -1813,6 +1820,67 @@ internal sealed class PrFilesTab
 #endif
             return apply;
         }
+
+        /// <summary>Whether <see cref="SuggestionView"/> shows every one of <paramref name="lines"/> as it is: at most its
+        /// 200 lines, none cut or changed by DisplayText.Sanitize (tabs aside, which the box shows as tabs:
+        /// <see cref="ShownLine"/>), and none holding a character that shows as nothing or as another (format, control,
+        /// separator and private-use characters such as zero-width ones and tags; Hangul fillers; variation selectors).
+        /// Emoji built with a joiner or a variation selector fail too: no Apply button is better than one on text the box
+        /// cannot show.</summary>
+        private static bool ShowsInFull(List<string> lines) =>
+            lines.Count <= SuggestionLinesShown && lines.All(line =>
+                line.Length <= SuggestionLineLength
+                && string.Equals(ShownLine(line), line, StringComparison.Ordinal)
+                && line.EnumerateRunes().All(Visible));
+
+        /// <summary><paramref name="line"/> as a suggested change shows it: cut to <see cref="SuggestionLineLength"/>
+        /// UTF-16 units (with "…"), then sanitized between its tabs, the tabs kept. Sanitize also cuts a text element over
+        /// 64 units (a stack of combining marks), which is what makes such a line fail <see cref="ShowsInFull"/>.</summary>
+        private static string ShownLine(string line)
+        {
+            string shown = line;
+            if (shown.Length > SuggestionLineLength)
+            {
+                int end = char.IsHighSurrogate(shown[SuggestionLineLength - 1]) ? SuggestionLineLength - 1 : SuggestionLineLength;
+                shown = shown[..end] + "…";
+            }
+            return string.Join('\t', shown.Split('\t').Select(part => DisplayText.Sanitize(part, SuggestionLineLength)));
+        }
+
+        /// <summary>Whether <paramref name="rune"/> shows as itself in a suggested change's line.</summary>
+        private static bool Visible(Rune rune)
+        {
+            int value = rune.Value;
+            if (value == '\t')
+                return true;
+            if (value is 0x115F or 0x1160 or 0x3164 or 0xFFA0 or 0x034F or 0x180E or 0x17B4 or 0x17B5
+                || value is >= 0x180B and <= 0x180F || value is >= 0xFE00 and <= 0xFE0F || value is >= 0xE0100 and <= 0xE01EF)
+                return false;
+            return Rune.GetUnicodeCategory(rune) is not (UnicodeCategory.Format or UnicodeCategory.Control
+                or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator or UnicodeCategory.PrivateUse
+                or UnicodeCategory.Surrogate or UnicodeCategory.OtherNotAssigned);
+        }
+
+        /// <summary>A host's <c>from_content</c> or <c>to_content</c> as lines: one final line ending ("\r\n", "\r" or
+        /// "\n", as GitLab adds the replaced line's) dropped, split at "\n", each line without one final "\r" (a CRLF
+        /// file's); so "" is no lines, "\n" one empty line (as MarkdownHtml.Lines) and "a\r\n" one. A "\r" elsewhere in
+        /// a line stays, and hides the button.</summary>
+        private static List<string> HostLines(string content)
+        {
+            if (content.Length == 0)
+                return [];
+            if (content.EndsWith("\r\n", StringComparison.Ordinal))
+                content = content[..^2];
+            else if (content.EndsWith('\n') || content.EndsWith('\r'))
+                content = content[..^1];
+            return [.. content.Split('\n').Select(line => line.EndsWith('\r') ? line[..^1] : line)];
+        }
+
+        /// <summary>The most lines a side of a suggested change shows.</summary>
+        private const int SuggestionLinesShown = 200;
+
+        /// <summary>The longest line a suggested change shows.</summary>
+        private const int SuggestionLineLength = 4000;
 
         /// <summary>A suggested change: "Suggested change" (with <paramref name="action"/> at its end: Apply suggestion or
         /// Applied), the replaced lines "− " in red and the new ones "+ " in green (monospaced), and GitHub's note under a
@@ -1846,7 +1914,7 @@ internal sealed class PrFilesTab
                     Background = new SolidColorBrush(PrUi.WithAlpha(tone, 0.12)),
                     Child = new TextBlock
                     {
-                        Text = sign + DisplayText.Sanitize(text, 4000),
+                        Text = sign + ShownLine(text),
                         FontFamily = mono,
                         FontSize = 11,
                         Foreground = new SolidColorBrush(tone),
@@ -1856,9 +1924,9 @@ internal sealed class PrFilesTab
                 });
             }
 
-            foreach (string line in old.Take(200))
+            foreach (string line in old.Take(SuggestionLinesShown))
                 Add("− ", line, "DiffRemovedSignBrush");
-            foreach (string line in @new.Take(200))
+            foreach (string line in @new.Take(SuggestionLinesShown))
                 Add("+ ", line, "DiffAddedSignBrush");
             if (pendingNote)
             {
