@@ -112,6 +112,11 @@ namespace Histq.App
     /// DevOps's a like as the react, then the local diff's files and inline threads, approve and wait for author,
     /// abandon and reactivate, complete with squash); real mode cleans up its own reply and resolve; see
     /// <see cref="QaPrRun"/>.</item>
+    /// <item><c>-HistqAvatarMode real|generated|initials|colored</c>: the avatars' mode for the run, over the avatarMode
+    /// preference, which it never writes (the Mac's DEBUG flag, <see cref="AvatarModeFlag"/>).</item>
+    /// <item><c>-HistqAvatarRun stub</c> (with a hosting stub flag, a fresh <c>-HistqStateDir</c> and a repo tab, alone):
+    /// the real avatars on the stub's image routes in the graph, the detail and the multi-selection, a 404's local
+    /// avatar, the colored mode, and zero non-stub requests; see <see cref="QaAvatarRun"/>.</item>
     /// <item><c>-HistqOpenSettings &lt;pane&gt;</c>: once the launch's windows are restored, the Settings window opens at
     /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>, <c>integrations</c>; unknown: the pane shown last), as Settings… does
     /// (<see cref="WindowManager.OpenSettings"/>), for the VM checks.</item>
@@ -129,6 +134,7 @@ namespace Histq.App
         private const string TabPositionName = "-HistqTabPosition";
         private const string OpenFolderName = "-HistqOpen";
         private const string OpenSettingsFlag = "-HistqOpenSettings";
+        private const string AvatarModeName = "-HistqAvatarMode";
 
         /// <summary>How long the save waits for the repo key reads and folder checks.</summary>
         private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
@@ -213,6 +219,9 @@ namespace Histq.App
         /// <summary>The pull request run (<see cref="QaPrRun"/>); null without its flag.</summary>
         private readonly QaPrRun? _prRun;
 
+        /// <summary>The avatar run (<see cref="QaAvatarRun"/>); null without its flag.</summary>
+        private readonly QaAvatarRun? _avatarRun;
+
         /// <summary>The Settings pane to open at launch; null without the flag.</summary>
         private readonly string? _openSettings;
 
@@ -222,9 +231,10 @@ namespace Histq.App
             QaCredentialProbe? credentialProbe, QaTrustHostProbe? trustHostProbe, QaPushProbe? pushProbe,
             QaToastProbe? toastProbe, QaCloneProbe? cloneProbe, QaSyncProbe? syncProbe, QaWorktreeProbe? worktreeProbe,
             QaSubmoduleProbe? submoduleProbe, QaCloneDialogProbe? cloneDialogProbe, QaPatchProbe? patchProbe,
-            QaHtmlRun? htmlRun, QaSignInRun? signInRun, QaPrRun? prRun, string? openSettings)
+            QaHtmlRun? htmlRun, QaSignInRun? signInRun, QaPrRun? prRun, QaAvatarRun? avatarRun, string? openSettings)
         {
             _htmlRun = htmlRun;
+            _avatarRun = avatarRun;
             _signInRun = signInRun;
             _prRun = prRun;
             _patchProbe = patchProbe;
@@ -258,6 +268,13 @@ namespace Histq.App
         public static string? TabPositionFlag { get; } =
             new LaunchFlags(Environment.GetCommandLineArgs().Skip(1).ToList()).String(TabPositionName);
 
+        /// <summary>The <c>-HistqAvatarMode real|generated|initials|colored</c> value of the launch arguments (the Mac's
+        /// DEBUG flag, AvatarStore.swift at 76522de: it wins over the avatarMode preference for the run and is never
+        /// saved; anything unknown reads as generated, <see cref="AvatarModes.Parse"/>), or null without the flag. Read
+        /// once.</summary>
+        public static string? AvatarModeFlag { get; } =
+            NonEmpty(new LaunchFlags(Environment.GetCommandLineArgs().Skip(1).ToList()).String(AvatarModeName));
+
         /// <summary>The <c>-HistqOpen</c> folder of <paramref name="arguments"/> (the launch arguments, without the
         /// program's path), or null without the flag.</summary>
         public static string? OpenFolder(IReadOnlyList<string> arguments) =>
@@ -275,7 +292,7 @@ namespace Histq.App
                 QaCloneProbe.Read(arguments), QaSyncProbe.Read(arguments), QaWorktreeProbe.Read(arguments),
                 QaSubmoduleProbe.Read(arguments), QaCloneDialogProbe.Read(arguments), QaPatchProbe.Read(arguments),
                 QaHtmlRun.Read(arguments), QaSignInRun.Read(arguments), QaPrRun.Read(arguments),
-                NonEmpty(flags.String(OpenSettingsFlag)));
+                QaAvatarRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)));
         }
 
         /// <summary>
@@ -299,6 +316,7 @@ namespace Histq.App
             _htmlRun?.Start(Task.WhenAll(restored, launched, workspaceRun), paths);
             _signInRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _prRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _avatarRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);
@@ -2852,7 +2870,7 @@ namespace Histq.App
         }
 
         /// <summary>The front window's shown repo layout once its log is complete; throws when it failed or never came.</summary>
-        private static async Task<RepoLayoutView> CompleteLayoutAsync(WindowManager windows)
+        internal static async Task<RepoLayoutView> CompleteLayoutAsync(WindowManager windows)
         {
             var clock = Stopwatch.StartNew();
             while (clock.Elapsed < LoadLimit)
@@ -14363,8 +14381,9 @@ namespace Histq.App
     /// (its target on the kind's host and <c>#oauth</c> record read: false), <c>persistentPresentBefore</c>,
     /// <c>persistentPresentAfter</c> and <c>persistentUnchanged</c> (its secret and <c>#oauth</c> presence the same,
     /// compared in memory), the request counts (<c>requests</c>: answered by the stub, its 404s, refused, bypassed,
-    /// non-stub, foreign tokens, the routes answered; <c>avatarRequests</c> and <c>webViewRequests</c> 0: no such path
-    /// runs in this flow yet), BrowserLaunch's records and launches, and <c>cleanupDeleted</c> (a final
+    /// non-stub, foreign tokens, the routes answered; <c>avatarRequests</c>, the avatar loads' requests
+    /// (AvatarSources.FetchObserver), 0, and <c>webViewRequests</c> 0: no such path runs in this flow yet),
+    /// BrowserLaunch's records and launches, and <c>cleanupDeleted</c> (a final
     /// DeleteProfile of the probe id on every exit path, 0 when Disconnect left nothing). Never a token, a device code or
     /// a secret: lengths, booleans, counts, routes and timings only.
     /// <para>
@@ -15043,7 +15062,8 @@ namespace Histq.App
                     Routes = new SortedDictionary<string, int>(
                         GitHubStub.Ledger.AnsweredRoutes.ToDictionary(), StringComparer.Ordinal),
                 };
-                _result.AvatarRequests = 0;
+                // The avatar loads' requests (none should run in this flow; phase 18 counts them).
+                _result.AvatarRequests = GitHubStub.Ledger.AvatarFetches;
                 _result.WebViewRequests = 0;
                 // Azure DevOps's authorize URL holds the state, the PKCE challenge and the loopback port: only its scheme,
                 // host and path.
@@ -15167,6 +15187,392 @@ namespace Histq.App
         }
 
         private sealed class SignInStep
+        {
+            public string Id { get; set; } = string.Empty;
+            public double Ms { get; set; }
+        }
+    }
+
+    /// <summary>
+    /// <c>-HistqAvatarRun stub</c> (QA builds only, M8 task 18.5; with a hosting stub flag, a fresh
+    /// <c>-HistqStateDir</c> and a repo tab whose log has a commit by <c>fixture@histq.invalid</c> and one by
+    /// <c>other@histq.invalid</c>: the graph fixture with the author-filter prep's commit; alone): the real avatars on
+    /// the stub's image routes, written to <c>&lt;stateDir&gt;\Probes\avatars.json</c>; the process then quits as File ›
+    /// Exit saves and exits (0 when every check passes, 1 otherwise or when a step threw, 2 for a bad value or a
+    /// refusal, 3 when not done in 3 minutes). <c>qa-data.sh check-avatars</c> on the file is the verdict.
+    /// <para>
+    /// It refuses (<c>refused</c> true, its reason, exit 2) before anything else unless a hosting stub flag is on
+    /// (<see cref="GitHubStub.IsEnabled"/>, any kind: the stub answers the image hosts under every kind) and
+    /// <c>-HistqStateDir</c> (or <c>HISTQ_DATA_ROOT</c>) is given: it saves the avatar mode, and the avatars' disk cache
+    /// (<c>&lt;stateDir&gt;\Avatars</c>) must start empty, or its pictures and 404 marks would load nothing; and unless
+    /// <c>-HistqAvatarMode</c> is absent (the run sets the mode itself). A refused run switches no mode, so it starts no
+    /// avatar load.
+    /// </para>
+    /// Steps (each in <c>steps</c> with its ms since the run began, after the launch's windows settled and the log
+    /// completed): <c>real</c> (the avatar mode set to real as Settings sets it, after the cache was found empty; launch
+    /// it without <c>-HistqAvatarMode</c>, or the graph's first draw fills the cache before; <c>modeAtStart</c>),
+    /// <c>select</c> (the image author's newest commit selected as a click selects it),
+    /// <c>graph</c> (the graph drew a loaded picture in a node: <c>graphPicture</c>), <c>detail</c> (the detail's author
+    /// avatar shows the picture: <c>detailPicture</c>), <c>multiple</c> (the other author's newest commit added with
+    /// Ctrl, as a Ctrl press does: the multi-selection's image row shows the picture, <c>multiplePicture</c>, and once
+    /// the miss's 404 came, the other row still shows its generated avatar, <c>multipleMissLocal</c>), <c>colored</c>
+    /// (the mode set to colored: <c>coloredSet</c>, and the graph, the detail and every multi-selection row drawn in
+    /// it: <c>coloredGraph</c>, <c>coloredDetail</c>, <c>coloredMultiple</c>). Then, after a quiet second, the counts:
+    /// <c>imagesArrived</c> (identities AvatarStore.Changed told), <c>avatarFetches</c> and <c>avatarFetchRoutes</c>
+    /// (AvatarSources.FetchObserver, by route template and status), <c>avatarAnswered</c> and
+    /// <c>avatarAnsweredRoutes</c> (the stub's image answers), and <c>requests</c> (the stub's ledger: answered,
+    /// refused, bypassed, non-stub, foreign tokens). Never an email, a name, a hash or a URL: booleans, counts, route
+    /// templates and timings only.
+    /// </summary>
+    internal sealed class QaAvatarRun
+    {
+        private const string Flag = "-HistqAvatarRun";
+
+        /// <summary>The fixture author whose Gravatar the stub answers with a picture (GitHubStub.AvatarAuthors).</summary>
+        private const string ImageAuthor = "fixture@histq.invalid";
+
+        /// <summary>The author-filter prep's author, whose Gravatar the stub answers 404.</summary>
+        private const string MissAuthor = "other@histq.invalid";
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(3);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan StepLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan Quiet = TimeSpan.FromSeconds(1);
+
+        private readonly string? _flagError;
+        private readonly AvatarRunResult _result = new();
+        private readonly object _resultGate = new();
+        private readonly Stopwatch _clock = new();
+        private string _file = string.Empty;
+        private string _step = "load";
+        private bool _stateDirMode;
+        private string _cacheFolder = string.Empty;
+        private int _arrived;
+        private int _finished;
+
+        /// <summary>1 once the main path recorded the counts it graded: Finish keeps them (QaQuit then stops the tab's
+        /// store, whose loads cancelled by the quit are not the run's).</summary>
+        private int _countsFinal;
+
+        private QaAvatarRun(string? flagError) => _flagError = flagError;
+
+        /// <summary>The run of <paramref name="arguments"/>; null without the flag.</summary>
+        public static QaAvatarRun? Read(IReadOnlyList<string> arguments)
+        {
+            if (!arguments.Contains(Flag, StringComparer.Ordinal))
+                return null;
+            string? value = new LaunchFlags(arguments).String(Flag);
+            return new QaAvatarRun(value == "stub" ? null : $"the value must be stub, not '{DisplayText.Sanitize(value, 64)}'");
+        }
+
+        /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "avatars.json");
+            _stateDirMode = paths.IsStateDirMode;
+            _cacheFolder = AvatarStore.Folder(paths);
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ =>
+                {
+                    // The step the run was stuck in (a run that already finished keeps its result).
+                    lock (_resultGate)
+                    {
+                        if (Volatile.Read(ref _finished) == 0)
+                            _result.FailedStep = _step;
+                    }
+
+                    Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3);
+                },
+                TaskScheduler.Default);
+            Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1);
+            _ = RunAsync(windows, ready);
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready)
+        {
+            if (_flagError is not null)
+            {
+                await Task.Run(() => Finish(_flagError, 2));
+                return;
+            }
+
+            // Before anything else: a refused run switches no mode, so it loads no avatar.
+            string? refusal = !GitHubStub.IsEnabled
+                ? $"refused: a hosting stub flag ({GitHubStub.Flag} YES) is required; without it the avatars would load from the real image hosts"
+                : !_stateDirMode
+                    ? $"refused: {StatePaths.StateDirFlag} <dir> is required: the run saves the avatar mode and needs an empty avatar cache"
+                : QaFlags.AvatarModeFlag is not null
+                    ? "refused: launch it without -HistqAvatarMode: the run sets the real mode itself once it found the avatar cache empty"
+                    : null;
+            if (refusal is not null)
+            {
+                lock (_resultGate)
+                    _result.Refused = true;
+                await Task.Run(() => Finish(refusal, 2));
+                return;
+            }
+
+            string? failure = null;
+            AvatarStore.Shared.Changed += OnArrived;
+            try
+            {
+                // Resumes on the UI thread (its SynchronizationContext), as every await below.
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                _clock.Start();
+                await ProbeAsync(windows);
+            }
+            catch (Exception error)
+            {
+                failure = $"{_step}: {error.GetType().Name}: {error.Message}";
+                lock (_resultGate)
+                    _result.FailedStep = _step;
+            }
+            finally
+            {
+                AvatarStore.Shared.Changed -= OnArrived;
+            }
+
+            RecordCounts();
+            Volatile.Write(ref _countsFinal, 1);
+            if (failure is null && FailedChecks() is { Count: > 0 } failed)
+                failure = "checks failed: " + string.Join(", ", failed);
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1));
+        }
+
+        private void OnArrived(IReadOnlySet<string> identities) => _arrived += identities.Count;
+
+        private async Task ProbeAsync(WindowManager windows)
+        {
+            _step = "load";
+            bool cacheEmpty = await Task.Run(() =>
+                !Directory.Exists(_cacheFolder) || !Directory.EnumerateFileSystemEntries(_cacheFolder).Any());
+            RepoLayoutView layout = await QaRepoProbes.CompleteLayoutAsync(windows);
+            GraphView graph = layout.QaGraph;
+            GraphData data = graph.Data ?? throw new InvalidOperationException("the graph has no data");
+            Commit image = Newest(data, ImageAuthor);
+            Commit miss = Newest(data, MissAuthor);
+            lock (_resultGate)
+            {
+                _result.Kind = GitHubStub.Kind.ToString();
+                _result.CacheEmptyAtStart = cacheEmpty;
+                _result.ModeAtStart = AvatarModes.Name(AvatarModes.Parse(windows.GraphLook.AvatarMode));
+            }
+
+            _step = "real";
+            windows.SetAvatarMode(AvatarModes.Name(AvatarMode.Real));
+            await WaitAsync(() => graph.Canvas.Avatars?.QaMode == AvatarMode.Real, "the graph did not take the real mode");
+            Step("real");
+
+            _step = "select";
+            var imageItem = new GraphItem(GraphItemKind.Commit, image.Hash);
+            if (!graph.Select(imageItem))
+                throw new InvalidOperationException("the image author's commit has no row in the graph");
+            Step("select");
+
+            _step = "graph";
+            await WaitAsync(() => graph.Canvas.Avatars?.QaPictures > 0, "no loaded picture was drawn in the graph");
+            lock (_resultGate)
+                _result.GraphPicture = true;
+            Step("graph");
+
+            _step = "detail";
+            await WaitAsync(() => layout.QaSummary.QaAuthorAvatar == AvatarLook.Picture,
+                "the detail's author avatar did not show the picture");
+            lock (_resultGate)
+                _result.DetailPicture = true;
+            Step("detail");
+
+            _step = "multiple";
+            long missRow = graph.RowOf(new GraphItem(GraphItemKind.Commit, miss.Hash));
+            if (missRow < 0)
+                throw new InvalidOperationException("the other author's commit has no row in the graph");
+            graph.Canvas.PressRow(missRow, global::Windows.System.VirtualKeyModifiers.Control);
+            await WaitAsync(() => layout.QaMultiple?.QaAvatars.Contains(AvatarLook.Picture) == true,
+                "the multi-selection's image row did not show the picture");
+            lock (_resultGate)
+                _result.MultiplePicture = true;
+            // The miss: its 404 answered, then its row still draws the generated avatar.
+            await WaitAsync(() => GitHubStub.Ledger.AvatarFetchedRoutes.GetValueOrDefault("GET gravatar.com/avatar/:hash 404") > 0,
+                "the other author's avatar was never asked (no 404)");
+            await QaTabProbes.FramesAsync(10);
+            IReadOnlyList<AvatarLook> rows = layout.QaMultiple?.QaAvatars ?? [];
+            lock (_resultGate)
+                _result.MultipleMissLocal = rows.Count == 2 && rows.Contains(AvatarLook.Generated);
+            Step("multiple");
+
+            _step = "colored";
+            windows.SetAvatarMode(AvatarModes.Name(AvatarMode.Colored));
+            await WaitAsync(() => graph.Canvas.Avatars is { QaMode: AvatarMode.Colored, QaColored: > 0 },
+                "the graph drew no colored avatar");
+            await WaitAsync(() => layout.QaSummary.QaAuthorAvatar == AvatarLook.Colored,
+                "the detail's author avatar is not colored");
+            await WaitAsync(() => layout.QaMultiple?.QaAvatars is { Count: 2 } shown && shown.All(look => look == AvatarLook.Colored),
+                "the multi-selection's rows are not colored");
+            lock (_resultGate)
+            {
+                _result.ColoredSet = windows.GraphLook.AvatarMode == AvatarModes.Name(AvatarMode.Colored);
+                _result.ColoredGraph = true;
+                _result.ColoredDetail = true;
+                _result.ColoredMultiple = true;
+            }
+
+            Step("colored");
+
+            // The loads still running end before the counts are read.
+            _step = "quiet";
+            int last = -1;
+            while (GitHubStub.Ledger.AvatarFetches is var now && now != last)
+            {
+                last = now;
+                await Task.Delay(Quiet);
+            }
+        }
+
+        /// <summary>The newest loaded commit of <paramref name="email"/> (any case).</summary>
+        private static Commit Newest(GraphData data, string email) =>
+            data.Snapshot.Commits.FirstOrDefault(
+                commit => string.Equals(commit.AuthorEmail.Trim(), email, StringComparison.OrdinalIgnoreCase))
+            ?? throw new InvalidOperationException(
+                $"no loaded commit by the {(email == ImageAuthor ? "image" : "miss")} author (the graph fixture with the author-filter prep's commit is needed)");
+
+        private async Task WaitAsync(Func<bool> done, string failure)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!done())
+            {
+                if (clock.Elapsed > StepLimit)
+                    throw new TimeoutException($"{failure} within {StepLimit.TotalSeconds} s");
+                await Task.Delay(50);
+            }
+        }
+
+        private void Step(string id)
+        {
+            lock (_resultGate)
+                _result.Steps.Add(new AvatarRunStep { Id = id, Ms = Math.Round(_clock.Elapsed.TotalMilliseconds, 1) });
+        }
+
+        /// <summary>The checks avatars.json's own verdict uses (the grader repeats them).</summary>
+        private List<string> FailedChecks()
+        {
+            lock (_resultGate)
+            {
+                var failed = new List<string>();
+                void Need(bool passed, string name)
+                {
+                    if (!passed)
+                        failed.Add(name);
+                }
+
+                Need(_result.CacheEmptyAtStart == true, "cacheEmptyAtStart");
+                Need(_result.GraphPicture == true, "graphPicture");
+                Need(_result.DetailPicture == true, "detailPicture");
+                Need(_result.MultiplePicture == true, "multiplePicture");
+                Need(_result.MultipleMissLocal == true, "multipleMissLocal");
+                Need(_result.ColoredSet == true && _result.ColoredGraph == true && _result.ColoredDetail == true
+                    && _result.ColoredMultiple == true, "colored");
+                Need(_result.ImagesArrived > 0, "imagesArrived");
+                Need(_result.AvatarFetchRoutes.GetValueOrDefault("GET gravatar.com/avatar/:hash 200") > 0, "fetch200");
+                Need(_result.AvatarFetchRoutes.GetValueOrDefault("GET gravatar.com/avatar/:hash 404") > 0, "fetch404");
+                Need(_result.AvatarFetches == _result.AvatarAnswered, "avatarFetchesAnswered");
+                Need(_result.Requests.NonStub == 0 && _result.Requests.Refused == 0 && _result.Requests.Bypassed == 0,
+                    "nonStubRequests");
+                Need(_result.Requests.ForeignToken == 0, "foreignTokenRequests");
+                return failed;
+            }
+        }
+
+        /// <summary>The counts as they are now.</summary>
+        private void RecordCounts()
+        {
+            lock (_resultGate)
+            {
+                _result.ImagesArrived = _arrived;
+                _result.AvatarFetches = GitHubStub.Ledger.AvatarFetches;
+                _result.AvatarFetchRoutes = new SortedDictionary<string, int>(
+                    GitHubStub.Ledger.AvatarFetchedRoutes.ToDictionary(), StringComparer.Ordinal);
+                _result.AvatarAnswered = GitHubStub.Ledger.AvatarAnswered;
+                _result.AvatarAnsweredRoutes = new SortedDictionary<string, int>(
+                    GitHubStub.Ledger.AvatarAnsweredRoutes.ToDictionary(), StringComparer.Ordinal);
+                _result.Requests = new AvatarRunRequests
+                {
+                    Answered = GitHubStub.Ledger.Answered,
+                    Refused = GitHubStub.Ledger.Refused,
+                    Bypassed = GitHubStub.Ledger.Bypassed,
+                    NonStub = GitHubStub.Ledger.NonStub,
+                    ForeignToken = GitHubStub.Ledger.ForeignToken,
+                };
+            }
+        }
+
+        /// <summary>Writes avatars.json (the counts as they are), then exits with <paramref name="code"/>; once. Any
+        /// thread.</summary>
+        private void Finish(string? error, int code)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            try
+            {
+                if (code != 2 && Volatile.Read(ref _countsFinal) == 0)
+                    RecordCounts();
+                lock (_resultGate)
+                {
+                    _result.Error = error is null ? null : DisplayText.Sanitize(DisplayText.RedactSecrets(error), 500);
+                    _result.Ok = error is null;
+                    _result.Exit = code;
+                    Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                    File.WriteAllText(_file, JsonSerializer.Serialize(_result, QaFlags.JsonOptions));
+                }
+            }
+            catch (Exception failure)
+            {
+                Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.GetType().Name}");
+            }
+
+            Environment.Exit(code);
+        }
+
+        /// <summary>avatars.json: booleans, counts, route templates and timings; never an email, a name, a hash or a
+        /// URL.</summary>
+        private sealed class AvatarRunResult
+        {
+            public bool Ok { get; set; }
+            public string? Error { get; set; }
+            public int Exit { get; set; }
+            public bool Refused { get; set; }
+            public string? FailedStep { get; set; }
+            public string? Kind { get; set; }
+            public string? ModeAtStart { get; set; }
+            public bool? CacheEmptyAtStart { get; set; }
+            public bool? GraphPicture { get; set; }
+            public bool? DetailPicture { get; set; }
+            public bool? MultiplePicture { get; set; }
+            public bool? MultipleMissLocal { get; set; }
+            public bool? ColoredSet { get; set; }
+            public bool? ColoredGraph { get; set; }
+            public bool? ColoredDetail { get; set; }
+            public bool? ColoredMultiple { get; set; }
+            public int ImagesArrived { get; set; }
+            public int AvatarFetches { get; set; }
+            public SortedDictionary<string, int> AvatarFetchRoutes { get; set; } = new(StringComparer.Ordinal);
+            public int AvatarAnswered { get; set; }
+            public SortedDictionary<string, int> AvatarAnsweredRoutes { get; set; } = new(StringComparer.Ordinal);
+            public AvatarRunRequests Requests { get; set; } = new();
+            public List<AvatarRunStep> Steps { get; set; } = [];
+        }
+
+        private sealed class AvatarRunRequests
+        {
+            public int Answered { get; set; }
+            public int Refused { get; set; }
+            public int Bypassed { get; set; }
+            public int NonStub { get; set; }
+            public int ForeignToken { get; set; }
+        }
+
+        private sealed class AvatarRunStep
         {
             public string Id { get; set; } = string.Empty;
             public double Ms { get; set; }
@@ -18206,6 +18612,7 @@ namespace Histq.App
                     requests.Bypassed = GitHubStub.Ledger.Bypassed;
                     requests.NonStub = GitHubStub.Ledger.NonStub;
                     requests.ForeignToken = GitHubStub.Ledger.ForeignToken;
+                    requests.AvatarFetches = GitHubStub.Ledger.AvatarFetches;
                 }
 
                 _result.BrowserRecorded = [.. Support.BrowserLaunch.Recorded.Select(url => DisplayText.Sanitize(url, 200))];
@@ -18377,6 +18784,10 @@ namespace Histq.App
             public int? Bypassed { get; set; }
             public int? NonStub { get; set; }
             public int? ForeignToken { get; set; }
+
+            /// <summary>The avatar loads' requests (AvatarSources.FetchObserver, M8 task 18.5): 0 on a stub, where every
+            /// avatar is drawn.</summary>
+            public int? AvatarFetches { get; set; }
         }
 
         private sealed class Phase
@@ -18980,6 +19391,10 @@ namespace Histq.App.Repo
 
         /// <summary>The detail panel (<see cref="QaRowClickProbe"/>' files card).</summary>
         internal CommitDetailPanel QaDetail => _detail;
+
+        /// <summary>The multi-selection's panel, made with the first multi-selection (<see cref="QaAvatarRun"/>); null
+        /// before.</summary>
+        internal MultipleSelectionPanel? QaMultiple => _multipleDetail;
 
         /// <summary>The sidebar (<see cref="QaRowClickProbe"/>).</summary>
         internal SidebarView QaSidebar => _sidebar;

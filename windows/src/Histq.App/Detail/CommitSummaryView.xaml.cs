@@ -33,10 +33,14 @@ namespace Histq.App.Detail;
 /// <param name="RawSubject">A commit's subject as the log read it (<c>%s</c>), raw; null for other rows.</param>
 /// <param name="RawBody">A commit's body as the log read it (<c>%b</c>, its final line breaks dropped), raw; null for
 /// other rows.</param>
+/// <param name="AuthorPerson">A commit's author as git wrote them (email, name), raw: their avatar's identity; null for
+/// other rows.</param>
+/// <param name="CommitterPerson">A commit's committer when shown (another person), raw; null otherwise.</param>
 internal sealed record CommitSummary(
     string Kind, string Subject, string Body, string Author, string AuthorDetail, string Committer,
     string CommitterDetail, string? Hash, string ParentsLabel, IReadOnlyList<string> Parents,
-    string? RawMessage = null, string? RawHash = null, string? RawSubject = null, string? RawBody = null)
+    string? RawMessage = null, string? RawHash = null, string? RawSubject = null, string? RawBody = null,
+    (string Email, string Name)? AuthorPerson = null, (string Email, string Name)? CommitterPerson = null)
 {
     /// <summary>The most body lines shown: a hostile repository's huge message stays cheap.</summary>
     private const int MaxBodyLines = 200;
@@ -65,7 +69,8 @@ internal sealed record CommitSummary(
                     DisplayText.Sanitize(commit.Hash), commit.Parents.Count == 1 ? "Parent" : "Parents",
                     [.. commit.Parents.Select(parent => DisplayText.Sanitize(parent))],
                     commit.Body.Length == 0 ? commit.Subject : commit.Subject + "\n\n" + commit.Body, commit.Hash,
-                    commit.Subject, commit.Body);
+                    commit.Subject, commit.Body, (commit.AuthorEmail, commit.AuthorName),
+                    hasCommitter ? (commit.CommitterEmail, commit.CommitterName) : null);
             case GraphItemKind.Stash:
                 if (snapshot.Stashes.FirstOrDefault(s => string.Equals(s.Hash, item.Id, StringComparison.Ordinal))
                     is not { } stash)
@@ -139,6 +144,9 @@ public sealed partial class CommitSummaryView : UserControl
     private const string CopiedGlyph = "\uE73E";
     private const string EditGlyph = "\uE70F";
 
+    /// <summary>A person's avatar beside their name (InfoMetrics.avatar at 76522de).</summary>
+    private const double AvatarSize = 24;
+
     private readonly DispatcherQueueTimer _spinnerTimer;
     private readonly DispatcherQueueTimer _copiedTimer;
     private readonly Button _copyMessage;
@@ -147,6 +155,15 @@ public sealed partial class CommitSummaryView : UserControl
     private readonly Brush _editBrush;
     private readonly Brush _editingBrush;
     private readonly Brush _overBrush;
+    private readonly AvatarDisc _authorAvatar = new(AvatarSize);
+    private readonly AvatarDisc _committerAvatar = new(AvatarSize);
+
+    /// <summary>The author's and the committer's lines: the avatar, then the name over the email and the date.</summary>
+    private readonly Grid _authorLine;
+    private readonly Grid _committerLine;
+
+    /// <summary>The avatars' mode and the authors' emojis (the graphs' look); none: the defaults.</summary>
+    private GraphLook? _look;
 
     /// <summary>The summary shown (its raw message and SHA are what the buttons copy); null before the first.</summary>
     private CommitSummary? _shown;
@@ -200,6 +217,9 @@ public sealed partial class CommitSummaryView : UserControl
         _editBrush = PaletteResources.Brush("GraphSecondaryTextBrush");
         _editingBrush = PaletteResources.Brush("BrandAccentBrush");
         _overBrush = new SolidColorBrush(PaletteResources.Color("Lane1Color"));
+        // The avatars are made here, beside the rows of the XAML (PersonRow at 76522de).
+        _authorLine = PersonLine(AuthorRow, _authorAvatar);
+        _committerLine = PersonLine(CommitterRow, _committerAvatar);
         _edit = IconButton("Edit message", EditGlyph);
         _edit.Click += (_, _) => EditTapped();
         Grid.SetColumn(_edit, 2);
@@ -270,12 +290,24 @@ public sealed partial class CommitSummaryView : UserControl
         });
     }
 
-    /// <summary>The view is gone: no summary is shown any more and the spinner's timer stops.</summary>
+    /// <summary>The avatars' look (the graphs': <see cref="WindowManager.GraphLook"/>) at first and after it changed: the
+    /// shown people's avatars are drawn again. UI thread.</summary>
+    internal void SetLook(GraphLook look)
+    {
+        _look = look;
+        if (_shown is { } shown)
+            ShowAvatars(shown);
+    }
+
+    /// <summary>The view is gone: no summary is shown any more, the spinner's timer stops and the avatars stop following
+    /// the store.</summary>
     internal void Release()
     {
         _released = true;
         _spinnerTimer.Stop();
         _copiedTimer.Stop();
+        _authorAvatar.Release();
+        _committerAvatar.Release();
     }
 
 #if HISTQ_QA
@@ -284,6 +316,12 @@ public sealed partial class CommitSummaryView : UserControl
 
     /// <summary>A summary is shown.</summary>
     internal bool QaShowsSummary => SummaryContent.Visibility == Visibility.Visible;
+
+    /// <summary>What the author's avatar shows (the avatar probe).</summary>
+    internal AvatarLook QaAuthorAvatar =>
+        _authorLine.Visibility == Visibility.Visible && _authorAvatar.Visibility == Visibility.Visible
+            ? _authorAvatar.Look
+            : AvatarLook.None;
 #endif
 
     private void ShowPlaceholder()
@@ -330,6 +368,43 @@ public sealed partial class CommitSummaryView : UserControl
         ShowEditButton();
     }
 
+    /// <summary>Puts <paramref name="avatar"/> before <paramref name="texts"/> (a person's name over their email and
+    /// date) in a line of its own, in the texts' place.</summary>
+    private static Grid PersonLine(StackPanel texts, AvatarDisc avatar)
+    {
+        var parent = (Panel)texts.Parent;
+        int at = parent.Children.IndexOf(texts);
+        parent.Children.RemoveAt(at);
+        var line = new Grid();
+        line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        // Its gap is its own margin: a row without an avatar (a stash's) keeps the texts where they were.
+        avatar.Margin = new Thickness(0, 0, 8, 0);
+        avatar.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(texts, 1);
+        line.Children.Add(avatar);
+        line.Children.Add(texts);
+        parent.Children.Insert(at, line);
+        return line;
+    }
+
+    /// <summary>The author's and the committer's avatars (a commit's; none for other rows): the local avatar now, the
+    /// real one once loaded (AvatarImage at 76522de).</summary>
+    private void ShowAvatars(CommitSummary summary)
+    {
+        AvatarMode mode = AvatarModes.Parse(_look?.AvatarMode);
+        IReadOnlyDictionary<string, string> emojis = _look?.AuthorEmojis ?? new Dictionary<string, string>();
+        foreach ((AvatarDisc avatar, (string Email, string Name)? person) in new[]
+        {
+            (_authorAvatar, summary.AuthorPerson), (_committerAvatar, summary.CommitterPerson),
+        })
+        {
+            avatar.Visibility = Shown(person is not null);
+            if (person is { } shown)
+                avatar.ShowAuthor(shown.Email, shown.Name, mode, emojis);
+        }
+    }
+
     private void Fill(CommitSummary summary)
     {
         _spinnerTimer.Stop();
@@ -346,10 +421,11 @@ public sealed partial class CommitSummaryView : UserControl
         SetText(BodyText, summary.Body);
         SetText(AuthorText, summary.Author);
         SetText(AuthorDetailText, summary.AuthorDetail);
-        AuthorRow.Visibility = Shown(summary.Author.Length > 0 || summary.AuthorDetail.Length > 0);
+        _authorLine.Visibility = Shown(summary.Author.Length > 0 || summary.AuthorDetail.Length > 0);
         SetText(CommitterText, summary.Committer);
         SetText(CommitterDetailText, summary.CommitterDetail);
-        CommitterRow.Visibility = Shown(summary.Committer.Length > 0);
+        _committerLine.Visibility = Shown(summary.Committer.Length > 0);
+        ShowAvatars(summary);
         HashText.Text = summary.Hash ?? "";
         HashRow.Visibility = Shown(summary.Hash is not null);
         ParentsLabel.Text = summary.ParentsLabel;

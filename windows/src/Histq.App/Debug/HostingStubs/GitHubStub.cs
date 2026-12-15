@@ -57,6 +57,13 @@
 //   read in the opened repository first (AzureDevOpsStub.ReadyAsync); the sign-in's access token (SignInToken, over
 //   2560 bytes) counts as the stub's, not a foreign one.
 // - The request counters (Ledger), the refused-host failure and the foreign token count are Windows additions.
+// - Windows: the real avatars' image hosts (phase 18; the Mac stub draws avatars instead of loading them), answered under
+//   every kind, GET only: gravatar.com and www.gravatar.com `/avatar/<sha256>` (AvatarPng, an 8 x 8 PNG, for the
+//   hashes of the QA fixtures' authors, AvatarAuthors; 404 for any other hash, so both the picture and the miss paths
+//   run) and avatars.githubusercontent.com `/u/<id>` or `/<login>` (AvatarPng). They are counted apart
+//   (Ledger.AvatarAnswered, by route template and status), never in Answered or the routes, as the avatar loads stay
+//   out of the hosting counts; AvatarSources.FetchObserver feeds Ledger.AvatarFetches. A request to any other image
+//   host is refused and counted as non-stub, as every other host.
 // - The pull request routes the Conversation's open, its re-reads and the reply/resolve/react actions use are the
 //   Mac's (pulls/1, its reviews, review comments and replies, commits, files, issue comments, timeline, check-runs,
 //   GraphQL thread states, resolve/unresolve, viewer states, reactions); `-HistqPrRun stub` (QaPrRun) drives them at
@@ -131,6 +138,21 @@ internal static class GitHubStub
     /// <summary>Never a real token: nothing leaves the stub.</summary>
     internal const string Token = "histq_stub_fake_token";
 
+    /// <summary>Windows: the image hosts the stub answers under every kind (the real avatars' loads).</summary>
+    internal static readonly string[] AvatarHosts = ["gravatar.com", "www.gravatar.com", "avatars.githubusercontent.com"];
+
+    /// <summary>Windows: the authors of the QA fixtures whose Gravatar answers <see cref="AvatarPng"/>: the graph and
+    /// the other <c>qa-data.sh fixtures</c> repos (fixture@), the perf fixtures (big@, deep@, many@) and
+    /// <c>pr-stub-repo</c> (qa-m8@). Any other hash (the author-filter prep's other@) gets a 404.</summary>
+    private static readonly HashSet<string> AvatarAuthors = new(
+        new[] { "fixture@histq.invalid", "big@histq.invalid", "deep@histq.invalid", "many@histq.invalid", "qa-m8@histq.invalid" }
+            .Select(AvatarSources.Hash),
+        StringComparer.Ordinal);
+
+    /// <summary>Windows: the stub's avatar picture, an 8 x 8 PNG of one blue (made by a script, not typed).</summary>
+    private static readonly byte[] AvatarPng = Convert.FromBase64String(
+        "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR42mPQb/uNFTEMLQkAAD5sAXJoqM8AAAAASUVORK5CYII=");
+
     /// <summary>PR #1's head commit (the stub's check runs belong to it).</summary>
     internal const string HeadSha = "1111111111111111111111111111111111111111";
 
@@ -193,6 +215,8 @@ internal static class GitHubStub
             return;
         HostingHttp.Client = new HttpClient(new GitHubStubHandler(), disposeHandler: true);
         HostingHttp.RequestObserver = (method, url, _, _, _) => Ledger.Observe(method, url);
+        // Before any window opens: the graph's first draw can start avatar loads.
+        AvatarSources.FetchObserver = Ledger.AvatarFetched;
         BrowserLaunch.RecordOnly = true;
     }
 
@@ -1542,6 +1566,43 @@ internal static class GitHubStub
     private static string Search(IReadOnlyList<string> items) =>
         $$"""{"total_count": {{items.Count}}, "incomplete_results": false, "items": [{{string.Join(", ", items)}}]}""";
 
+    /// <summary>Windows: whether <paramref name="method"/> <paramref name="url"/> is an avatar image request the stub
+    /// answers (GET, https on the default port, on <see cref="AvatarHosts"/>), under every kind.</summary>
+    internal static bool IsAvatarRequest(string method, Uri url) =>
+        method == "GET" && url.Scheme == Uri.UriSchemeHttps && url.IsDefaultPort
+        && AvatarHosts.Contains(url.Host, StringComparer.Ordinal);
+
+    /// <summary>Windows: <paramref name="url"/>'s route template, its host and the kind of path only (never a hash, an
+    /// id, a login or a query): <c>gravatar.com/avatar/:hash</c>, <c>avatars.githubusercontent.com/u/:id</c> or
+    /// <c>/:login</c>, else <c>&lt;host&gt;/:path</c>.</summary>
+    internal static string AvatarRoute(Uri url)
+    {
+        string path = url.AbsolutePath;
+        return url.Host switch
+        {
+            "gravatar.com" or "www.gravatar.com" when path.StartsWith("/avatar/", StringComparison.Ordinal) =>
+                url.Host + "/avatar/:hash",
+            "avatars.githubusercontent.com" => path.StartsWith("/u/", StringComparison.Ordinal)
+                ? url.Host + "/u/:id"
+                : url.Host + "/:login",
+            _ => url.Host + "/:path",
+        };
+    }
+
+    /// <summary>Windows: the answer to an avatar request (<see cref="IsAvatarRequest"/>): <see cref="AvatarPng"/> for
+    /// a fixture author's Gravatar hash (<see cref="AvatarAuthors"/>) and for a GitHub id or login, 404 for anything
+    /// else.</summary>
+    internal static (int Status, byte[] Body) AvatarReply(Uri url)
+    {
+        string[] parts = url.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        bool found = url.Host == "avatars.githubusercontent.com"
+            ? parts is ["u", var id] ? id.Length is >= 1 and <= 20 && id.All(char.IsAsciiDigit)
+                : parts is [var login] && login.Length is >= 1 and <= 39
+                    && login.All(c => char.IsAsciiLetterOrDigit(c) || c == '-')
+            : parts is ["avatar", var hash] && AvatarAuthors.Contains(hash);
+        return found ? (200, AvatarPng) : (404, []);
+    }
+
     // The request counters.
 
     /// <summary>
@@ -1565,8 +1626,60 @@ internal static class GitHubStub
         private static int s_bypassed;
         private static int s_observed;
         private static int s_foreignToken;
+        private static readonly SortedDictionary<string, int> AvatarRoutes = new(StringComparer.Ordinal);
+        private static readonly SortedDictionary<string, int> AvatarFetchRoutes = new(StringComparer.Ordinal);
+        private static int s_avatarAnswered;
+        private static int s_avatarFetches;
 
         private static string Key(string method, Uri url) => method + " " + url.AbsoluteUri;
+
+        /// <summary>Windows: the stub answered an avatar request with <paramref name="status"/> (not in
+        /// <see cref="Answered"/> or the routes).</summary>
+        internal static void AvatarArrived(Uri url, int status)
+        {
+            lock (LedgerGate)
+            {
+                string route = $"GET {AvatarRoute(url)} {status.ToString(CultureInfo.InvariantCulture)}";
+                AvatarRoutes[route] = AvatarRoutes.GetValueOrDefault(route) + 1;
+                s_avatarAnswered++;
+            }
+        }
+
+        /// <summary>Windows: AvatarSources.FetchObserver: an avatar load's request ended with <paramref name="status"/>
+        /// (0: none came, a refused host among them).</summary>
+        internal static void AvatarFetched(Uri url, int status)
+        {
+            lock (LedgerGate)
+            {
+                string route = $"GET {AvatarRoute(url)} {status.ToString(CultureInfo.InvariantCulture)}";
+                AvatarFetchRoutes[route] = AvatarFetchRoutes.GetValueOrDefault(route) + 1;
+                s_avatarFetches++;
+            }
+        }
+
+        /// <summary>Avatar requests the stub answered.</summary>
+        internal static int AvatarAnswered
+        {
+            get { lock (LedgerGate) return s_avatarAnswered; }
+        }
+
+        /// <summary>Avatar loads that sent a request (AvatarSources.FetchObserver), answered or not.</summary>
+        internal static int AvatarFetches
+        {
+            get { lock (LedgerGate) return s_avatarFetches; }
+        }
+
+        /// <summary>The avatar requests the stub answered, by <c>GET &lt;route template&gt; &lt;status&gt;</c>.</summary>
+        internal static IReadOnlyDictionary<string, int> AvatarAnsweredRoutes
+        {
+            get { lock (LedgerGate) return new SortedDictionary<string, int>(AvatarRoutes, StringComparer.Ordinal); }
+        }
+
+        /// <summary>The avatar loads' requests, by <c>GET &lt;route template&gt; &lt;status&gt;</c>.</summary>
+        internal static IReadOnlyDictionary<string, int> AvatarFetchedRoutes
+        {
+            get { lock (LedgerGate) return new SortedDictionary<string, int>(AvatarFetchRoutes, StringComparer.Ordinal); }
+        }
 
         /// <summary>A request reached the stub for a host it serves (counted before it is answered).</summary>
         internal static void Arrived(string method, Uri url, bool foreignToken)
@@ -1725,12 +1838,14 @@ internal sealed class GitHubStubHandler : HttpMessageHandler
 
     /// <summary>Whether the stub answers <paramref name="method"/> <paramref name="url"/>: https on the default port, on
     /// api.github.com or github.com, on the kind's one host alone (gitlab.com, api.bitbucket.org,
-    /// bitbucket.example.com), or under kind azure on Azure DevOps's hosts and the Entra token route alone.</summary>
+    /// bitbucket.example.com), or under kind azure on Azure DevOps's hosts and the Entra token route alone; and
+    /// (Windows) an avatar image GET under every kind (<see cref="GitHubStub.IsAvatarRequest"/>).</summary>
     private static bool Serves(string method, Uri url) =>
         url.Scheme == Uri.UriSchemeHttps && url.IsDefaultPort
-        && (GitHubStub.Kind == HostingKind.AzureDevOps ? AzureDevOpsStub.Serves(method, url)
-            : GitHubStub.KindHost is { } host ? url.Host == host
-            : url.Host is "api.github.com" or "github.com");
+        && (GitHubStub.IsAvatarRequest(method, url)
+            || (GitHubStub.Kind == HostingKind.AzureDevOps ? AzureDevOpsStub.Serves(method, url)
+                : GitHubStub.KindHost is { } host ? url.Host == host
+                : url.Host is "api.github.com" or "github.com"));
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
@@ -1740,6 +1855,21 @@ internal sealed class GitHubStubHandler : HttpMessageHandler
         {
             GitHubStub.Ledger.Refuse(method, url);
             throw new HttpRequestException(HttpRequestError.ConnectionError, "the hosting stub does not serve this host");
+        }
+
+        // Windows: an avatar's picture, answered at once and counted apart (never in the hosting counts).
+        if (GitHubStub.IsAvatarRequest(method, url))
+        {
+            (int status, byte[] image) = GitHubStub.AvatarReply(url);
+            GitHubStub.Ledger.AvatarArrived(url, status);
+            var answer = new HttpResponseMessage((HttpStatusCode)status)
+            {
+                Content = new ByteArrayContent(image),
+                RequestMessage = request,
+            };
+            if (status == 200)
+                answer.Content.Headers.TryAddWithoutValidation("Content-Type", "image/png");
+            return answer;
         }
 
         byte[]? body = request.Content is null ? null : await request.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);

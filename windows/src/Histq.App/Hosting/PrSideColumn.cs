@@ -18,7 +18,10 @@
 //   sidebar (PRAzureSidebar 4504-4577, PrPageLayout.AzureSidebar): Reviewers under Required and Optional with each
 //   one's vote in Azure's words and its toned icon, then Tags (read-only); Azure's policies show in its merge area
 //   (PrMergeColumn), and the Mac shows no work items.
-// - Avatars are the login's initials (PrUi.Avatar; real avatars come in phase 18).
+// - Avatars are the login's initials (PrUi.Avatar), with the account's real picture over them once loaded as
+//   HostAvatars says (phase 18), as the Mac's GitHubUserAvatar: the reviewer and assignee rows, Azure DevOps's vote rows
+//   (always drawn there: its pictures need the token) and the participants. A reviewer known by its login alone loads
+//   GitHub's login avatar on github.com and stays drawn elsewhere (no avatar URL to load). Drawn in a stub run.
 // - A Development issue of this repository opens in the detail (its card until the issue page lands, phase 10); another
 //   repository's opens on the host only when its URL is on the pull request page's host (PrUi.OpenOnHost).
 // - The cards are rebuilt only when the detail or the running action changed (an open menu stays open across the
@@ -26,6 +29,7 @@
 // - Every host string shown (logins, names, labels, milestones, projects, issue titles, build, report, check and task
 //   texts), its tooltips and automation names go through DisplayText.Sanitize. UI thread.
 using System.Globalization;
+using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Support;
 using Histq.App.Theme;
@@ -150,7 +154,8 @@ internal sealed class PrSideColumn
     {
         FrameworkElement content = detail.Reviewers.Count == 0
             ? PrSideCards.Empty("No reviews")
-            : PrSideCards.People(detail.Reviewers.Select(reviewer => (reviewer.Login, reviewer.State)), showsState: true);
+            : PrSideCards.People(detail.Reviewers.Select(reviewer => (PrSideCards.Account(reviewer), reviewer.State)),
+                showsState: true, HostAvatars.Of(_session.Hosting));
         return PrSideCards.Card("Reviewers", ReviewersGlyph, detail.Reviewers.Count, content);
     }
 
@@ -166,7 +171,8 @@ internal sealed class PrSideColumn
             IReadOnlyList<HostedUser> assignees = pull.Assignees ?? [];
             _root.Children.Add(PrSideCards.Card("Assignees", AssigneesGlyph, assignees.Count, assignees.Count == 0
                 ? PrSideCards.Empty("No one assigned")
-                : PrSideCards.People(assignees.Select(user => (user.Login, (string?)null)), showsState: false)));
+                : PrSideCards.People(assignees.Select(user => (user, (string?)null)), showsState: false,
+                    HostAvatars.Of(store))));
         }
 
         if (store.Offers(HostingCapabilities.Labels))
@@ -192,7 +198,7 @@ internal sealed class PrSideColumn
             .Concat((detail.Threads.Value?.All ?? []).SelectMany(thread => thread.Comments.Select(comment => comment.User)));
         IReadOnlyList<HostedUser> participants = PrSideCards.Participants(everyone);
         _root.Children.Add(PrSideCards.Card("Participants", ParticipantsGlyph, participants.Count,
-            PrSideCards.Avatars(participants, withNames: false)));
+            PrSideCards.Avatars(participants, withNames: false, HostAvatars.Of(_session.Hosting))));
     }
 
     /// <summary>The Projects card (HostProjectsCard): the projects' titles, only their count when the token may not read
@@ -361,8 +367,9 @@ internal sealed class PrSideColumn
     {
         List<HostedReview> reviews = [.. detail.Reviews.Where(review => review.Vote is not null && review.User is not null)];
         var groups = new StackPanel { Spacing = 10 };
-        groups.Children.Add(VoteGroup("Required", [.. reviews.Where(review => review.IsRequired == true)], "No required reviewers"));
-        groups.Children.Add(VoteGroup("Optional", [.. reviews.Where(review => review.IsRequired != true)], "No optional reviewers"));
+        HostAvatars avatars = HostAvatars.Of(_session.Hosting);
+        groups.Children.Add(VoteGroup("Required", [.. reviews.Where(review => review.IsRequired == true)], "No required reviewers", avatars));
+        groups.Children.Add(VoteGroup("Optional", [.. reviews.Where(review => review.IsRequired != true)], "No optional reviewers", avatars));
         _root.Children.Add(PrSideCards.Card("Reviewers", ReviewersGlyph, reviews.Count, groups));
         IReadOnlyList<HostedLabel> labels = detail.Pull.Labels ?? [];
         _root.Children.Add(PrSideCards.Card("Tags", LabelsGlyph, labels.Count,
@@ -371,20 +378,20 @@ internal sealed class PrSideColumn
 
     /// <summary>A reviewers' group: its title, then each reviewer's row (avatar, name, vote and its icon), or
     /// <paramref name="empty"/>.</summary>
-    private static StackPanel VoteGroup(string title, IReadOnlyList<HostedReview> reviews, string empty)
+    private static StackPanel VoteGroup(string title, IReadOnlyList<HostedReview> reviews, string empty, HostAvatars avatars)
     {
         var group = new StackPanel { Spacing = 6 };
         group.Children.Add(new TextBlock { Text = title, FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.6 });
         if (reviews.Count == 0)
             group.Children.Add(PrSideCards.Empty(empty));
         foreach (HostedReview review in reviews)
-            group.Children.Add(VoteRow(review));
+            group.Children.Add(VoteRow(review, avatars));
         return group;
     }
 
     /// <summary>A reviewer and their vote: the avatar, the name (else the login) over the vote's words, the vote's icon
-    /// at the end in its tone.</summary>
-    private static Grid VoteRow(HostedReview review)
+    /// at the end in its tone. The avatar loads as <paramref name="avatars"/> says (drawn on Azure DevOps).</summary>
+    private static Grid VoteRow(HostedReview review, HostAvatars avatars)
     {
         HostedUser user = review.User ?? new HostedUser(0, "ghost");
         string name = DisplayText.Sanitize(user.Name ?? user.Login);
@@ -393,7 +400,7 @@ internal sealed class PrSideColumn
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Border avatar = PrUi.Avatar(user.Login, 22);
+        FrameworkElement avatar = PrUi.Avatar(user.Login, 22, avatars, user);
         avatar.VerticalAlignment = VerticalAlignment.Center;
         row.Children.Add(avatar);
         var text = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
@@ -732,7 +739,7 @@ internal sealed class PrSideColumn
                     _ => throw new InvalidOperationException(),
                 };
                 _ = _session.PullDetail.Perform(action, number, _session.PageHost);
-            });
+            }, HostAvatars.Of(_session.Hosting));
     }
 
     /// <summary>
@@ -748,12 +755,12 @@ internal sealed class PrSideColumn
         IReadOnlyList<HostedLabel> labels, HostedMilestone? milestone, HostedTimeStats? timeStats,
         IReadOnlyList<HostedUser> participants, IReadOnlyList<HostedUser> candidates,
         IReadOnlyList<HostedLabel> labelChoices, HostedUser? viewer, bool canAssign, bool canReview, bool canLabel,
-        Part? running, bool busy, Action<PrSidebarEdit> perform)
+        Part? running, bool busy, Action<PrSidebarEdit> perform, HostAvatars avatars = default)
     {
         // Assignees
         root.Children.Add(PrSideCards.Card(Counted(assignees.Count, "Assignee"), AssigneesGlyph, null,
-            People(assignees.Select(user => (user.Login, (string?)null)), showsState: false, busy,
-                canAssign && viewer is { } me ? () => perform(new PrSidebarEdit.Assign(me)) : null),
+            People(assignees.Select(user => (user, (string?)null)), showsState: false, busy,
+                canAssign && viewer is { } me ? () => perform(new PrSidebarEdit.Assign(me)) : null, avatars),
             UserMenu(Part.Assignees, "Edit", canAssign, [.. assignees.Select(user => user.Login)], candidates, running,
                 busy, spinner: true, user => perform(new PrSidebarEdit.Assign(user)))));
 
@@ -771,8 +778,9 @@ internal sealed class PrSideColumn
                 reviewersBody.Children.Add(noteRow);
             }
 
-            reviewersBody.Children.Add(People(reviewers.Select(reviewer => (reviewer.Login, reviewer.State)), showsState: true,
-                busy, canReview && viewer is { } reviewer ? () => perform(new PrSidebarEdit.Review(reviewer)) : null));
+            reviewersBody.Children.Add(People(reviewers.Select(reviewer => (PrSideCards.Account(reviewer), reviewer.State)),
+                showsState: true, busy, canReview && viewer is { } reviewer ? () => perform(new PrSidebarEdit.Review(reviewer)) : null,
+                avatars));
             root.Children.Add(PrSideCards.Card(Counted(reviewers.Count, "Reviewer"), ReviewersGlyph, null, reviewersBody,
                 UserMenu(Part.Reviewers, "Edit", canReview, [.. reviewers.Select(reviewer => reviewer.Login)], candidates,
                     running, busy, spinner: true, user => perform(new PrSidebarEdit.Review(user)))));
@@ -798,7 +806,7 @@ internal sealed class PrSideColumn
 
         // Participants
         root.Children.Add(PrSideCards.Card(Counted(participants.Count, "Participant"), ParticipantsGlyph, null,
-            participants.Count == 0 ? PrSideCards.Empty("None") : PrSideCards.Avatars(participants, withNames: true)));
+            participants.Count == 0 ? PrSideCards.Empty("None") : PrSideCards.Avatars(participants, withNames: true, avatars)));
     }
 
     /// <summary>"0 Assignees", "1 Assignee": GitLab's titles.</summary>
@@ -850,11 +858,11 @@ internal sealed class PrSideColumn
     /// <summary>The people of a part, or "None - assign yourself" (<paramref name="yourself"/>: the click, null for
     /// "None" alone).</summary>
     private static FrameworkElement People(
-        IEnumerable<(string Login, string? State)> list, bool showsState, bool busy, Action? yourself)
+        IEnumerable<(HostedUser User, string? State)> list, bool showsState, bool busy, Action? yourself, HostAvatars avatars)
     {
-        List<(string Login, string? State)> people = [.. list];
+        List<(HostedUser User, string? State)> people = [.. list];
         if (people.Count > 0)
-            return PrSideCards.People(people, showsState);
+            return PrSideCards.People(people, showsState, avatars);
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         row.Children.Add(PrSideCards.Empty(yourself is null ? "None" : "None -"));
         if (yourself is not null)
@@ -1094,25 +1102,32 @@ internal static class PrSideCards
         return line;
     }
 
-    /// <summary>A list of person rows.</summary>
-    internal static StackPanel People(IEnumerable<(string Login, string? State)> people, bool showsState)
+    /// <summary>A list of person rows, their avatars loaded as <paramref name="avatars"/> says (drawn only by
+    /// default).</summary>
+    internal static StackPanel People(
+        IEnumerable<(HostedUser User, string? State)> people, bool showsState, HostAvatars avatars = default)
     {
         var list = new StackPanel { Spacing = 6 };
-        foreach ((string login, string? state) in people)
-            list.Children.Add(PersonRow(login, state, showsState));
+        foreach ((HostedUser user, string? state) in people)
+            list.Children.Add(PersonRow(user, state, showsState, avatars));
         return list;
     }
 
-    /// <summary>A reviewer or an assignee (PRPersonRow): the avatar, the login, and for a reviewer the state of their
-    /// review at the end.</summary>
-    internal static Grid PersonRow(string rawLogin, string? state, bool showsState)
+    /// <summary>A reviewer's account (its id 0 when unknown), for its avatar: with neither id nor avatar URL it loads
+    /// GitHub's avatar of the login on github.com (<see cref="AvatarStore.GitHub"/> takes a login alone) and stays drawn
+    /// on the other hosts, which load only an avatar URL.</summary>
+    internal static HostedUser Account(PrReviewer reviewer) => new(reviewer.UserID ?? 0, reviewer.Login, reviewer.AvatarURL);
+
+    /// <summary>A reviewer or an assignee (PRPersonRow): the avatar (its picture as <paramref name="avatars"/> says for
+    /// <paramref name="user"/>, raw), the login, and for a reviewer the state of their review at the end.</summary>
+    internal static Grid PersonRow(HostedUser user, string? state, bool showsState, HostAvatars avatars = default)
     {
-        string login = DisplayText.Sanitize(rawLogin);
+        string login = DisplayText.Sanitize(user.Login);
         var row = new Grid { ColumnSpacing = 6 };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        row.Children.Add(PrUi.Avatar(login, 16));
+        row.Children.Add(PrUi.Avatar(login, 16, avatars, user));
         var name = new TextBlock
         {
             Text = login,
@@ -1231,9 +1246,11 @@ internal static class PrSideCards
         return [.. users.OfType<HostedUser>().Where(user => seen.Add(user.Login))];
     }
 
-    /// <summary>The participants' avatars, 22 wide and 6 apart, wrapping; each login (with its name:
-    /// <paramref name="withNames"/>, "Name (@login)") in its tooltip; read as one element.</summary>
-    internal static FrameworkElement Avatars(IReadOnlyList<HostedUser> participants, bool withNames)
+    /// <summary>The participants' avatars, 22 wide and 6 apart, wrapping, each with its real picture as
+    /// <paramref name="avatars"/> says (drawn only by default); each login (with its name: <paramref name="withNames"/>,
+    /// "Name (@login)") in its tooltip; read as one element.</summary>
+    internal static FrameworkElement Avatars(
+        IReadOnlyList<HostedUser> participants, bool withNames, HostAvatars avatars = default)
     {
         var grid = new VariableSizedWrapGrid
         {
@@ -1247,7 +1264,7 @@ internal static class PrSideCards
         {
             string login = DisplayText.Sanitize(user.Login);
             logins.Add(login);
-            Border avatar = PrUi.Avatar(login, 22);
+            FrameworkElement avatar = PrUi.Avatar(login, 22, avatars, user);
             avatar.HorizontalAlignment = HorizontalAlignment.Left;
             avatar.VerticalAlignment = VerticalAlignment.Top;
             if (withNames && user.Name is { } name)

@@ -554,6 +554,29 @@ public sealed class SessionStoreTests
     }
 
     [Fact]
+    public void AvatarModeUsesTheMacValuesAndUnknownReadsAsGenerated()
+    {
+        using var folder = new TempFolder();
+        var file = folder.Path("preferences.json");
+        Assert.Equal("avatarMode", PrefKey.AvatarMode.Name);
+        Assert.Equal(AvatarMode.Generated, AvatarModes.Parse(Preferences.Load(file).Get<string>(PrefKey.AvatarMode)));
+        foreach (AvatarMode mode in Enum.GetValues<AvatarMode>())
+        {
+            Preferences.Load(file).Set(PrefKey.AvatarMode, AvatarModes.Name(mode));
+            Assert.Equal(mode, AvatarModes.Parse(Preferences.Load(file).Get<string>(PrefKey.AvatarMode)));
+        }
+
+        Assert.Equal(["real", "generated", "initials", "colored"], Enum.GetValues<AvatarMode>().Select(AvatarModes.Name));
+        Assert.Equal([AvatarMode.Generated, AvatarMode.Real, AvatarMode.Initials, AvatarMode.Colored], AvatarModes.Offered);
+        Assert.Equal(AvatarMode.Generated, AvatarModes.Parse("Real"));
+        Assert.Equal(AvatarMode.Generated, AvatarModes.Parse("emoji"));
+        Assert.Equal(AvatarMode.Generated, AvatarModes.Parse(""));
+        Assert.Equal(AvatarMode.Generated, AvatarModes.Parse(null));
+        File.WriteAllText(file, """{"avatarMode": 3}""");
+        Assert.Equal(AvatarMode.Generated, AvatarModes.Parse(Preferences.Load(file).Get<string>(PrefKey.AvatarMode)));
+    }
+
+    [Fact]
     public void InvalidPreferencesAreMovedAsideWithoutLosingAnEarlierBackup()
     {
         using var folder = new TempFolder();

@@ -12,7 +12,8 @@
 //   replyHeights), so a box grown to more lines pushes the page down.
 // - Menus are MenuFlyouts at the glyph; Delete asks with the app's ConfirmDialog. Return starts a new line in a box,
 //   Ctrl+Enter sends (the Mac's ⌘↩); Esc in an editor is its Cancel.
-// - Avatars are the login's initials (real avatars come in phase 18).
+// - Avatars are the login's initials, with the account's real picture over them once loaded as HostAvatars says (phase
+//   18: drawn only, no request, on a stub run, GitHub Enterprise, Bitbucket Data Center and Azure DevOps).
 // - The general threads, editors, quotes and reactions act through an IPrGeneralThreadModel (the Mac's
 //   PRGeneralThreadModel): the tab's PullDetail by default, the IssuePage on an issue's page (task 10.1), which has no
 //   review threads and gives the description's reaction row its own toggle.
@@ -22,6 +23,7 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
@@ -337,9 +339,13 @@ internal sealed class PrTimelineSlots
         bool busy = context.Busy;
         if (id.StartsWith("avatar-", StringComparison.Ordinal))
         {
-            string login = timeline.Avatars.TryGetValue(id, out HostedUser? user) ? user.Login : "ghost";
+            HostedUser? user = timeline.Avatars.TryGetValue(id, out HostedUser? found) ? found : null;
+            string login = user?.Login ?? "ghost";
             double size = rect.Width;
-            return new(("avatar", login, Math.Round(size)), () => PrUi.Avatar(DisplayText.Sanitize(login), size));
+            // Where its picture comes from is in the signature: a tab that connects later makes the view again.
+            HostAvatars avatars = HostAvatars.Of(_session.Hosting);
+            return new(("avatar", login, Math.Round(size), avatars),
+                () => PrUi.Avatar(DisplayText.Sanitize(login), size, avatars, user));
         }
 
         if (Number(id, "chevron-") is { } chevronId && _threads.TryGetValue(chevronId, out HostedReviewThread? folded))

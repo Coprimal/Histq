@@ -32,6 +32,7 @@
 //   DisplayText.Sanitize; dialogs take them through DialogText. A click shows at once; writes go through
 //   PullRequestPage.Perform, off the UI thread. UI thread.
 using System.Globalization;
+using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Settings;
 using Histq.App.Shell;
@@ -942,8 +943,9 @@ internal sealed class PrMergeBox
             default:
                 if (detail.Reviewers.Count == 0)
                     rows.Children.Add(Note("No reviewers."));
+                HostAvatars avatars = HostAvatars.Of(_session.Hosting);
                 foreach (PrReviewer reviewer in detail.Reviewers)
-                    rows.Children.Add(ReviewerRow(reviewer));
+                    rows.Children.Add(ReviewerRow(reviewer, avatars));
                 break;
         }
 
@@ -1003,8 +1005,9 @@ internal sealed class PrMergeBox
     }
 
     /// <summary>A reviewer (PRMergeReviewerRow): their avatar and login, and their review ("Approved", "Changes
-    /// requested", "Commented", "Pending" while only requested).</summary>
-    private static Grid ReviewerRow(PrReviewer reviewer)
+    /// requested", "Commented", "Pending" while only requested). The avatar loads as <paramref name="avatars"/> says,
+    /// from the reviewer's login, id and avatar URL.</summary>
+    private static Grid ReviewerRow(PrReviewer reviewer, HostAvatars avatars)
     {
         (string Word, Brush? Tone) look = reviewer.State switch
         {
@@ -1021,7 +1024,7 @@ internal sealed class PrMergeBox
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Border avatar = PrUi.Avatar(login, 18);
+        FrameworkElement avatar = PrUi.Avatar(login, 18, avatars, PrSideCards.Account(reviewer));
         row.Children.Add(avatar);
         var name = new TextBlock
         {
@@ -2005,7 +2008,7 @@ internal sealed class PrApprovalBox
                 row.Children.Add(new TextBlock { Text = count, FontSize = 12, Opacity = 0.45, VerticalAlignment = VerticalAlignment.Center });
         }
 
-        if (ApprovedBy(detail) is { } approvedBy)
+        if (ApprovedBy(detail, HostAvatars.Of(_session.Hosting)) is { } approvedBy)
             row.Children.Add(approvedBy);
         return row;
     }
@@ -2057,20 +2060,20 @@ internal sealed class PrApprovalBox
             : ("Approved", count);
     }
 
-    /// <summary>"Approved by" and the approvers' avatars (GitLab's approved_by, else the reviewers who approved); null
-    /// without any.</summary>
-    private static FrameworkElement? ApprovedBy(PullRequestDetail detail)
+    /// <summary>"Approved by" and the approvers' avatars (GitLab's approved_by, else the reviewers who approved), each
+    /// loaded as <paramref name="avatars"/> says; null without any.</summary>
+    private static FrameworkElement? ApprovedBy(PullRequestDetail detail, HostAvatars avatars)
     {
-        List<string> logins = detail.Approvals is { } approvals
-            ? [.. approvals.ApprovedBy.Select(user => user.Login)]
-            : [.. detail.Reviewers.Where(reviewer => reviewer.State == "APPROVED").Select(reviewer => reviewer.Login)];
-        if (logins.Count == 0)
+        List<HostedUser> users = detail.Approvals is { } approvals
+            ? [.. approvals.ApprovedBy]
+            : [.. detail.Reviewers.Where(reviewer => reviewer.State == "APPROVED").Select(PrSideCards.Account)];
+        if (users.Count == 0)
             return null;
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
         row.Children.Add(new TextBlock { Text = "Approved by", Opacity = 0.6, VerticalAlignment = VerticalAlignment.Center });
-        foreach (string login in logins.Distinct(StringComparer.Ordinal))
-            row.Children.Add(PrUi.Avatar(login, 18));
-        AutomationProperties.SetName(row, "Approved by " + string.Join(", ", logins.Select(login => DisplayText.Sanitize(login))));
+        foreach (HostedUser user in users.DistinctBy(user => user.Login, StringComparer.Ordinal))
+            row.Children.Add(PrUi.Avatar(user.Login, 18, avatars, user));
+        AutomationProperties.SetName(row, "Approved by " + string.Join(", ", users.Select(user => DisplayText.Sanitize(user.Login))));
         return row;
     }
 

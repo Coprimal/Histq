@@ -11,14 +11,15 @@
 //   icon, title, count (a skeleton bar while loading) and search button; the PRs tab's cards scroll together in one
 //   ScrollViewer, as on the Mac. The rows are buttons (no ListView, whose own scrolling would fight the tab's).
 // - The cards' collapsed state is the section's (the Mac keeps it in the store): one per repo tab, never saved.
-// - Avatars are the author's initials on a neutral disc until real avatars come (phase 18); the Mac draws its avatar
-//   store's image, a skeleton disc while it loads.
+// - Avatars are the author's initials on a neutral disc, the account's picture over them once loaded as HostAvatars
+//   says (phase 18; the Mac shows a skeleton disc while it loads).
 // - "Keychain" reads "Windows Credential Manager"; Connect and Reconnect open Settings › Integrations through the
 //   caller's action (WindowManager.OpenSettings("integrations")).
 // - The selection lives here until the session keeps the open item (task 8.2): ShowSelection follows it from outside.
 // - Not ported: the DEBUG `-HistqToggleCard` probe, the UITiming log lines, and the reload when a list is shown again
 //   in Settings (the sections are read once at launch here).
 using System.Globalization;
+using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Settings;
 using Histq.App.Shell.Tabs;
@@ -601,7 +602,7 @@ internal sealed class PrListSection
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        grid.Children.Add(Avatar(login));
+        grid.Children.Add(Avatar(row, login));
         var number = new TextBlock
         {
             Text = reference,
@@ -737,29 +738,19 @@ internal sealed class PrListSection
             row.Button, SpokenText(row.Row, row.Title, row.Login, row.Checks, row.Kind) + (selected ? ", selected" : ""));
     }
 
-    /// <summary>The author's initials on a neutral disc (AvatarRenderer's initials look); real avatars come in phase
-    /// 18.</summary>
-    private static Border Avatar(string? login)
+    /// <summary>The author's initials on a neutral disc (AvatarRenderer's initials look), their picture over them once
+    /// loaded as <see cref="HostAvatars"/> says for the tab's repository (none without an author: authorAvatars at
+    /// 76522de); <paramref name="login"/> is the sanitized login shown.</summary>
+    private AvatarDisc Avatar(HostedRow row, string? login)
     {
-        var disc = new Border
+        var disc = new AvatarDisc(AvatarSize)
         {
-            Width = AvatarSize,
-            Height = AvatarSize,
-            CornerRadius = new CornerRadius(AvatarSize / 2),
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x48, 0x48, 0x4A)),
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
-            Child = new TextBlock
-            {
-                Text = Graph.AvatarRenderer.Initials(login ?? "?"),
-                FontSize = 7,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(0xEB, 0xFF, 0xFF, 0xFF)),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-            },
         };
-        AutomationProperties.SetAccessibilityView(disc, AccessibilityView.Raw);
+        HostedUser? author = row.AuthorLogin is { } raw ? new HostedUser(row.AuthorID ?? 0, raw, row.AuthorAvatarURL) : null;
+        HostAvatars avatars = author is not null && _session is { } session ? HostAvatars.Of(session.Hosting) : HostAvatars.Drawn;
+        disc.ShowAccount(login ?? "?", avatars, author);
         return disc;
     }
 

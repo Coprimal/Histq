@@ -176,6 +176,46 @@ public static class PrefKeys
     }
 }
 
+/// <summary>The commit avatars' modes, avatarMode's values (AvatarStore.Mode, ported from AvatarStore.swift at
+/// 76522de): "real" (Gravatar, GitHub), "generated" (a pattern from the email's hash, the default), "initials"
+/// (monochrome initials) or "colored" (the initials on a muted color of each author's own).</summary>
+public enum AvatarMode
+{
+    Real,
+    Generated,
+    Initials,
+    Colored,
+}
+
+/// <summary>Reads and names <see cref="AvatarMode"/> as the Mac stores it.</summary>
+public static class AvatarModes
+{
+    /// <summary>The modes in Settings' order (AppearanceSettings.swift at 76522de: generated, real, initials,
+    /// colored).</summary>
+    public static IReadOnlyList<AvatarMode> Offered { get; } =
+        [AvatarMode.Generated, AvatarMode.Real, AvatarMode.Initials, AvatarMode.Colored];
+
+    /// <summary>The stored value's mode; anything unknown (or null) reads as <see cref="AvatarMode.Generated"/>
+    /// (AvatarStore.resolveMode).</summary>
+    public static AvatarMode Parse(string? value) => value switch
+    {
+        "real" => AvatarMode.Real,
+        "initials" => AvatarMode.Initials,
+        "colored" => AvatarMode.Colored,
+        _ => AvatarMode.Generated,
+    };
+
+    /// <summary>The value stored for <paramref name="mode"/> (<c>real</c>, <c>generated</c>, <c>initials</c>,
+    /// <c>colored</c>).</summary>
+    public static string Name(AvatarMode mode) => mode switch
+    {
+        AvatarMode.Real => "real",
+        AvatarMode.Initials => "initials",
+        AvatarMode.Colored => "colored",
+        _ => "generated",
+    };
+}
+
 /// <summary>
 /// The preferences of one state folder, read once and written (atomically) on every change. Thread-safe. Keys this build
 /// does not know (a later build's) are kept as they are.

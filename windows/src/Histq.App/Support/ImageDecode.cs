@@ -30,13 +30,20 @@ internal static class ImageDecode
 
     /// <summary>
     /// <paramref name="data"/> decoded; null for no data, more than <paramref name="maxBytes"/>, a type that is not
-    /// decoded, a header past <see cref="MaxSide"/>, or bytes the decoder refuses. Throws
-    /// <see cref="OperationCanceledException"/> when <paramref name="ct"/> is cancelled. Any thread (off the UI
-    /// thread).
+    /// decoded, a header past <see cref="MaxSide"/>, or bytes the decoder refuses. Scaled down to
+    /// <paramref name="decodeSide"/> on the longer side (<see cref="DecodeSide"/> by default; an avatar asks for its
+    /// node's size). <paramref name="kinds"/>, when given, narrows the types decoded to those listed (an avatar takes PNG,
+    /// JPEG, GIF and WebP only); any other type is null. Throws <see cref="OperationCanceledException"/> when
+    /// <paramref name="ct"/> is cancelled. Any thread (off the UI thread).
     /// </summary>
-    internal static async Task<DecodedImage?> DecodeAsync(byte[]? data, int maxBytes, CancellationToken ct)
+    internal static async Task<DecodedImage?> DecodeAsync(
+        byte[]? data, int maxBytes, CancellationToken ct, int decodeSide = DecodeSide,
+        IReadOnlyCollection<ImageKind>? kinds = null)
     {
-        if (data is not { Length: > 0 } || data.Length > maxBytes || DecoderId(ImageSniff.Kind(data)) is not { } decoderId)
+        if (data is not { Length: > 0 } || data.Length > maxBytes)
+            return null;
+        ImageKind kind = ImageSniff.Kind(data);
+        if ((kinds is not null && !kinds.Contains(kind)) || DecoderId(kind) is not { } decoderId)
             return null;
         try
         {
@@ -49,7 +56,7 @@ internal static class ImageDecode
             if (width == 0 || height == 0 || width > MaxSide || height > MaxSide)
                 return null;
 
-            double scale = Math.Min(1, DecodeSide / (double)Math.Max(width, height));
+            double scale = Math.Min(1, Math.Max(1, decodeSide) / (double)Math.Max(width, height));
             uint scaledWidth = (uint)Math.Max(1, Math.Round(width * scale));
             uint scaledHeight = (uint)Math.Max(1, Math.Round(height * scale));
             var transform = new BitmapTransform

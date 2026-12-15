@@ -112,6 +112,12 @@ internal sealed partial class WindowManager
         _panelWidths = PanelWidths.Decode(preferences.Get<string>(PrefKey.PanelWidths));
         _graphColumns = GraphColumnSettings.Read(preferences);
         GraphLook look = GraphLook.Read(preferences);
+#if HISTQ_QA
+        // The Mac's DEBUG -HistqAvatarMode (AvatarStore.resolveMode at 76522de): wins over the preference for the run,
+        // never saved; a mode picked in Settings is saved and wins from then on.
+        if (QaFlags.AvatarModeFlag is { } avatarMode)
+            look = look with { AvatarMode = avatarMode };
+#endif
         GraphLook = look with { AuthorEmojis = AuthorEmojiDialog.Capped(look.AuthorEmojis) };
         SidebarSections = SidebarSections.Read(preferences);
         // Read now, off the UI thread, so the first tabs find their profile without waiting long.
@@ -130,11 +136,12 @@ internal sealed partial class WindowManager
     internal GraphColumnSettings GraphColumns => _graphColumns;
 
     /// <summary>The graphs' row density, lane colors, date format, worktree fading, avatars and authors' emojis: read at
-    /// launch; the row density (<see cref="SetRowDensity"/>) and the emojis (<see cref="SetAuthorEmoji"/>) change live,
-    /// every graph told through <see cref="GraphLookChanged"/>.</summary>
+    /// launch; the row density (<see cref="SetRowDensity"/>), the avatar mode (<see cref="SetAvatarMode"/>) and the
+    /// emojis (<see cref="SetAuthorEmoji"/>) change live, every graph told through <see cref="GraphLookChanged"/>.</summary>
     internal GraphLook GraphLook { get; private set; }
 
-    /// <summary>The row density or an author's emoji changed: every graph takes <see cref="GraphLook"/>.</summary>
+    /// <summary>The row density, the avatar mode or an author's emoji changed: every graph takes
+    /// <see cref="GraphLook"/>.</summary>
     public event EventHandler? GraphLookChanged;
 
     /// <summary>The sidebars' card order and hidden cards (sidebarSectionOrder, hiddenSidebarSections), as read at
@@ -504,6 +511,18 @@ internal sealed partial class WindowManager
             return;
         GraphLook = GraphLook with { RowDensity = density };
         _ = SetPreference(PrefKey.RowDensity, density);
+        GraphLookChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Settings › General's Commit avatars: <paramref name="mode"/> (avatarMode's "generated", "real",
+    /// "initials" or "colored") for every graph at once, and saved; every graph draws its avatars again
+    /// (<see cref="GraphLookChanged"/>).</summary>
+    internal void SetAvatarMode(string mode)
+    {
+        if (string.Equals(mode, GraphLook.AvatarMode, StringComparison.Ordinal))
+            return;
+        GraphLook = GraphLook with { AvatarMode = mode };
+        _ = SetPreference(PrefKey.AvatarMode, mode);
         GraphLookChanged?.Invoke(this, EventArgs.Empty);
     }
 

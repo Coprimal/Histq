@@ -1,5 +1,6 @@
 using Histq.App.Graph;
 using Histq.App.Repo;
+using Histq.App.Shell;
 using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.UI.Xaml;
@@ -39,6 +40,7 @@ internal sealed partial class MultipleSelectionPanel : Grid
     private const string FilesGlyph = "";
 
     private readonly RepoTabSession _session;
+    private readonly WindowManager _manager;
     private readonly Border _rowsCard;
     private readonly TextBlock _rowsCount;
     private readonly Button _compare;
@@ -58,9 +60,12 @@ internal sealed partial class MultipleSelectionPanel : Grid
 
     /// <param name="session">The tab's session: it reads the files and records the open file.</param>
     /// <param name="tree">The rows show as a tree (fileListMode), else as paths.</param>
-    public MultipleSelectionPanel(RepoTabSession session, bool tree)
+    /// <param name="manager">The app's windows: a commit row's avatar follows their graphs' look.</param>
+    public MultipleSelectionPanel(RepoTabSession session, bool tree, WindowManager manager)
     {
         _session = session;
+        _manager = manager;
+        manager.GraphLookChanged += OnGraphLookChanged;
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = new GridLength(RepoLayoutMetrics.Gap) });
         RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -226,7 +231,30 @@ internal sealed partial class MultipleSelectionPanel : Grid
     internal void Cancel() => _files.Cancel();
 
     /// <summary>The view is gone: no read is shown any more and the timers stop.</summary>
-    internal void Release() => _files.Release();
+    internal void Release()
+    {
+        _manager.GraphLookChanged -= OnGraphLookChanged;
+        _files.Release();
+        foreach (SelectedRowView view in ShownRows())
+            view.Release();
+    }
+
+    /// <summary>The avatar mode or an author's emoji changed: the shown rows' avatars are drawn again.</summary>
+    private void OnGraphLookChanged(object? sender, EventArgs e)
+    {
+        foreach (SelectedRowView view in ShownRows())
+            view.ShowAvatar(_manager.GraphLook);
+    }
+
+    /// <summary>The row views the list's containers hold now.</summary>
+    private IEnumerable<SelectedRowView> ShownRows() =>
+        _rows.ItemsPanelRoot?.Children.OfType<ListViewItem>().Select(container => container.Tag).OfType<SelectedRowView>()
+        ?? [];
+
+#if HISTQ_QA
+    /// <summary>What the shown commit rows' avatars show (the avatar probe).</summary>
+    internal IReadOnlyList<AvatarLook> QaAvatars => [.. ShownRows().Select(view => view.QaAvatar)];
+#endif
 
     /// <summary>The open file's path when it is one of this diff's files; null otherwise.</summary>
     private string? OpenPath() =>
@@ -298,15 +326,17 @@ internal sealed partial class MultipleSelectionPanel : Grid
 
         if (!ReferenceEquals(container.Content, view))
             container.Content = view;
-        (string glyph, string title, string subtitle, string? hash) = Describe(row.Item, data, dates);
-        view.Show(glyph, title, subtitle, hash);
+        (string glyph, string title, string subtitle, string? hash, (string, string)? author) =
+            Describe(row.Item, data, dates);
+        view.Show(glyph, title, subtitle, hash, author, _manager.GraphLook);
         AutomationProperties.SetName(container, DisplayText.ForAutomation(title + ", " + subtitle));
         args.Handled = true;
     }
 
-    /// <summary>A selected row's glyph, title, subtitle (sanitized) and full SHA (none for the WIP row): a commit from
-    /// the log, the WIP row from the status, a stash from the snapshot's stashes (SelectedRow.info).</summary>
-    private static (string Glyph, string Title, string Subtitle, string? Hash) Describe(
+    /// <summary>A selected row's glyph, title, subtitle (sanitized), full SHA (none for the WIP row) and a commit's author
+    /// (raw email and name, its avatar's identity): a commit from the log, the WIP row from the status, a stash from
+    /// the snapshot's stashes (SelectedRow.info).</summary>
+    private static (string Glyph, string Title, string Subtitle, string? Hash, (string Email, string Name)? Author) Describe(
         GraphItem item, GraphData data, GraphDateFormatter dates)
     {
         RepoSnapshot snapshot = data.Snapshot;
@@ -314,19 +344,21 @@ internal sealed partial class MultipleSelectionPanel : Grid
         {
             case GraphItemKind.Commit:
                 if (!snapshot.CommitIndex.TryGetValue(item.Id, out int index) || index >= snapshot.Commits.Count)
-                    return ("", CompareTarget.Short(item.Id), "", item.Id);
+                    return ("", CompareTarget.Short(item.Id), "", item.Id, null);
                 Commit commit = snapshot.Commits[index];
                 return ("", DisplayText.Sanitize(commit.Subject),
-                    dates.Format(commit.AuthorDate) + " by " + DisplayText.Sanitize(commit.AuthorName), commit.Hash);
+                    dates.Format(commit.AuthorDate) + " by " + DisplayText.Sanitize(commit.AuthorName), commit.Hash,
+                    (commit.AuthorEmail, commit.AuthorName));
             case GraphItemKind.Wip:
                 int count = snapshot.Status?.Entries.Count ?? 0;
-                return ("", "Working directory", count == 1 ? "1 file change" : $"{count} file changes", null);
+                return ("", "Working directory", count == 1 ? "1 file change" : $"{count} file changes", null, null);
             case GraphItemKind.Stash:
                 Stash? stash = snapshot.Stashes.FirstOrDefault(s => string.Equals(s.Hash, item.Id, StringComparison.Ordinal));
                 return ("", stash is null ? "Stash" : DisplayText.Sanitize(stash.Message),
-                    stash is null ? "" : dates.Format(stash.Date), item.Id);
+                    stash is null ? "" : dates.Format(stash.Date), item.Id, null);
             default:
-                return ("", DisplayText.Sanitize(PathFlavor.Host.LastComponent(item.Id)), DisplayText.Sanitize(item.Id), null);
+                return ("", DisplayText.Sanitize(PathFlavor.Host.LastComponent(item.Id)), DisplayText.Sanitize(item.Id), null,
+                    null);
         }
     }
 }
@@ -339,11 +371,20 @@ internal sealed partial class SelectedRowItem(GraphItem item)
 }
 
 /// <summary>
-/// A selected row's element (SelectedRow in App/Detail/CommitDetailPanel.swift at fa39b0c): its glyph, the title and the
-/// subtitle under it, then the short SHA, on a rounded fill. Made once per container and given each row it shows.
+/// A selected row's element (SelectedRow in App/Detail/CommitDetailPanel.swift at fa39b0c): its glyph (a commit's
+/// author avatar, AvatarImage at 76522de), the title and the subtitle under it, then the short SHA, on a rounded fill.
+/// Made once per container and given each row it shows.
 /// </summary>
 internal sealed partial class SelectedRowView : Grid
 {
+    /// <summary>The leading avatar's side (InfoMetrics.avatar at 76522de).</summary>
+    private const double LeadingSize = 24;
+
+    private readonly AvatarDisc _avatar = new(LeadingSize);
+
+    /// <summary>The shown commit's author (raw); null for another row.</summary>
+    private (string Email, string Name)? _author;
+
     private readonly FontIcon _glyph;
     private readonly TextBlock _title;
     private readonly TextBlock _subtitle;
@@ -355,7 +396,7 @@ internal sealed partial class SelectedRowView : Grid
         Padding = new Thickness(8, 0, 8, 0);
         CornerRadius = new CornerRadius(8);
         Background = PaletteResources.Brush("HoverFillBrush");
-        ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });
+        ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(LeadingSize) });
         ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         Brush secondary = PaletteResources.Brush("GraphSecondaryTextBrush");
@@ -388,18 +429,45 @@ internal sealed partial class SelectedRowView : Grid
         // The container's name reads the row: its parts are not read again.
         foreach (UIElement part in new UIElement[] { _glyph, texts, _hash })
             AutomationProperties.SetAccessibilityView(part, AccessibilityView.Raw);
+        _avatar.VerticalAlignment = VerticalAlignment.Center;
+        _avatar.Visibility = Visibility.Collapsed;
+        Children.Add(_avatar);
         Children.Add(_glyph);
         Children.Add(texts);
         Children.Add(_hash);
     }
 
-    /// <summary>Shows a row's parts (already safe to show). UI thread.</summary>
-    internal void Show(string glyph, string title, string subtitle, string? hash)
+    /// <summary>Shows a row's parts (already safe to show): a commit's author avatar (<paramref name="author"/>, raw, in
+    /// <paramref name="look"/>'s mode) in the glyph's place. UI thread.</summary>
+    internal void Show(
+        string glyph, string title, string subtitle, string? hash, (string Email, string Name)? author, GraphLook look)
     {
+        _author = author;
+        ShowAvatar(look);
         _glyph.Glyph = glyph;
         _title.Text = title;
         _subtitle.Text = subtitle;
         _hash.Text = hash is null ? "" : CompareTarget.Short(hash);
         ToolTipService.SetToolTip(_title, title);
     }
+
+    /// <summary>The author's avatar in <paramref name="look"/>'s mode and emojis (the glyph for another row).</summary>
+    internal void ShowAvatar(GraphLook look)
+    {
+        bool commit = _author is not null;
+        _avatar.Visibility = commit ? Visibility.Visible : Visibility.Collapsed;
+        _glyph.Visibility = commit ? Visibility.Collapsed : Visibility.Visible;
+        if (_author is { } author)
+            _avatar.ShowAuthor(author.Email, author.Name, AvatarModes.Parse(look.AvatarMode), look.AuthorEmojis);
+        else
+            _avatar.Release(); // A recycled container now on a stash or WIP row stops following the store.
+    }
+
+    /// <summary>The row is gone: its avatar stops following the store. UI thread.</summary>
+    internal void Release() => _avatar.Release();
+
+#if HISTQ_QA
+    /// <summary>What the row's avatar shows; none for a row without one (the avatar probe).</summary>
+    internal AvatarLook QaAvatar => _author is null ? AvatarLook.None : _avatar.Look;
+#endif
 }

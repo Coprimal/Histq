@@ -190,7 +190,8 @@ public sealed partial class GraphView : UserControl
         AutomationProperties.SetName(Rows, name);
         GraphLook look = manager.GraphLook;
         Rows.Metrics = look.Metrics;
-        Rows.Avatars = new AvatarRenderer(look.AvatarMode, look.AuthorEmojis);
+        Rows.Avatars = new AvatarRenderer(look.AvatarMode, look.AuthorEmojis, AvatarStore.Shared);
+        AvatarStore.Shared.Changed += OnAvatarsChanged;
         _dates = new GraphDateFormatter(look.DateFormat);
         _settings = manager.GraphColumns;
         _widths = GraphColumns.Widths(_settings.EncodedWidths);
@@ -375,8 +376,9 @@ public sealed partial class GraphView : UserControl
         RowMenuRequested?.Invoke(item, null, null);
     }
 
-    /// <summary>The row density or an author's emoji changed (<see cref="WindowManager.GraphLook"/>): the rows take the
-    /// new height (the graph column its width) and the avatars are drawn again. Outside a draw and a layout pass.</summary>
+    /// <summary>The row density, the avatar mode or an author's emoji changed (<see cref="WindowManager.GraphLook"/>):
+    /// the rows take the new height (the graph column its width) and the avatars are drawn again. Outside a draw and a
+    /// layout pass.</summary>
     private void OnGraphLookChanged(object? sender, EventArgs e)
     {
         if (_released)
@@ -384,11 +386,20 @@ public sealed partial class GraphView : UserControl
         GraphLook look = _manager.GraphLook;
         Rows.Metrics = look.Metrics;
         AvatarRenderer? old = Rows.Avatars;
-        Rows.Avatars = new AvatarRenderer(look.AvatarMode, look.AuthorEmojis);
+        Rows.Avatars = new AvatarRenderer(look.AvatarMode, look.AuthorEmojis, AvatarStore.Shared);
         old?.Dispose();
         _layoutWidth = -1;
         ApplyLayout();
         Rows.Redraw();
+    }
+
+    /// <summary>Real avatars arrived (<see cref="AvatarStore.Changed"/>, every tab's graph hears it): the authors drawn
+    /// with their local avatar ask again at the next draw (a frame only draws what is loaded), and the rows redraw when
+    /// one of them is in this graph's renderer (GraphView.avatarsChanged at 76522de).</summary>
+    private void OnAvatarsChanged(IReadOnlySet<string> identities)
+    {
+        if (!_released && Rows.Avatars is { } avatars && avatars.Forget(identities))
+            Rows.Redraw();
     }
 
     /// <summary>
@@ -679,6 +690,7 @@ public sealed partial class GraphView : UserControl
         _lineDwell.Tick -= OnLineDwellTick;
         _manager.GraphColumnsChanged -= OnGraphColumnsChanged;
         _manager.GraphLookChanged -= OnGraphLookChanged;
+        AvatarStore.Shared.Changed -= OnAvatarsChanged;
         _authors.Release();
         StopClaims();
         _source = null;

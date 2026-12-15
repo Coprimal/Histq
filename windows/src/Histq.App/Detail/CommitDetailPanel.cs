@@ -1,6 +1,7 @@
 using Histq.App.Graph;
 using Histq.App.Rebase;
 using Histq.App.Repo;
+using Histq.App.Shell;
 using Histq.Core;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -67,6 +68,7 @@ internal sealed partial class CommitDetailPanel : Grid
     private const string FilesGlyph = "\uE8C8";
 
     private readonly RepoTabSession _session;
+    private readonly WindowManager _manager;
     private readonly Border _infoCard;
     private readonly Border _filesCard;
     private readonly FilesCard _files;
@@ -92,14 +94,18 @@ internal sealed partial class CommitDetailPanel : Grid
 
     /// <param name="session">The tab's session: it reads the files and records the open file.</param>
     /// <param name="tree">The rows show as a tree (fileListMode), else as paths.</param>
-    public CommitDetailPanel(RepoTabSession session, bool tree)
+    /// <param name="manager">The app's windows: the avatars follow their graphs' look.</param>
+    public CommitDetailPanel(RepoTabSession session, bool tree, WindowManager manager)
     {
         _session = session;
+        _manager = manager;
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = new GridLength(RepoLayoutMetrics.Gap) });
         RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
         Summary = new CommitSummaryView();
+        Summary.SetLook(manager.GraphLook);
+        manager.GraphLookChanged += OnGraphLookChanged;
         _infoCard = FilesCard.Card(Summary);
         AutomationProperties.SetName(_infoCard, "Commit");
         Children.Add(_infoCard);
@@ -247,9 +253,13 @@ internal sealed partial class CommitDetailPanel : Grid
     internal void Release()
     {
         _editCheck++;
+        _manager.GraphLookChanged -= OnGraphLookChanged;
         _files.Release();
         Summary.Release();
     }
+
+    /// <summary>The avatar mode or an author's emoji changed: the info card's avatars are drawn again.</summary>
+    private void OnGraphLookChanged(object? sender, EventArgs e) => Summary.SetLook(_manager.GraphLook);
 
     /// <summary>Shows the rows as a tree or as paths (another card's switch). UI thread.</summary>
     internal void SetTree(bool tree) => _files.SetTree(tree);

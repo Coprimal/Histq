@@ -22,6 +22,7 @@
 //   1/3 comments resolved", azureSummary 2998, the state pill in Azure's words).
 // - Every host string shown natively (title, logins, branches, errors) goes through DisplayText.Sanitize. UI thread.
 using System.Globalization;
+using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Settings;
 using Histq.App.Shell;
@@ -657,7 +658,7 @@ namespace Histq.App.Hosting
             var first = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Height = 20 };
             if (user is not null)
             {
-                Border avatar = PrUi.Avatar(user.Login, 18);
+                FrameworkElement avatar = PrUi.Avatar(user.Login, 18, HostAvatars.Of(_session.Hosting), user);
                 ToolTipService.SetToolTip(avatar, DisplayText.Sanitize(user.Name ?? user.Login));
                 first.Children.Add(avatar);
             }
@@ -723,7 +724,7 @@ namespace Histq.App.Hosting
             first.Children.Add(PrUi.StatePill(value, layout.Words.States));
             if (user is not null)
             {
-                Border avatar = PrUi.Avatar(user.Login, 18);
+                FrameworkElement avatar = PrUi.Avatar(user.Login, 18, HostAvatars.Of(_session.Hosting), user);
                 ToolTipService.SetToolTip(avatar, DisplayText.Sanitize(user.Name ?? user.Login));
                 first.Children.Add(avatar);
             }
@@ -1370,30 +1371,17 @@ namespace Histq.App.Hosting
             return pill;
         }
 
-        /// <summary>A login's initials on a neutral disc (AvatarRenderer's initials look; real avatars come in phase
-        /// 18). The host's login is sanitized here (callers may have done it already: it changes nothing twice).</summary>
-        internal static Border Avatar(string? login, double size)
+        /// <summary>A login's initials on a neutral disc (AvatarRenderer's initials look), with the account's real picture
+        /// over it once loaded when <paramref name="avatars"/> loads one for <paramref name="user"/> (its raw login, id
+        /// and avatar URL; GitHubUserAvatar at 76522de); drawn only, never a request, by default. The host's login is
+        /// sanitized here (callers may have done it already: it changes nothing twice).</summary>
+        internal static AvatarDisc Avatar(string? login, double size, HostAvatars avatars = default, HostedUser? user = null)
         {
             login = login is null ? null : DisplayText.Sanitize(login);
-            var disc = new Border
-            {
-                Width = size,
-                Height = size,
-                CornerRadius = new CornerRadius(size / 2),
-                Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x48, 0x48, 0x4A)),
-                Child = new TextBlock
-                {
-                    Text = Graph.AvatarRenderer.Initials(login ?? "ghost"),
-                    FontSize = Math.Max(7, Math.Round(size * 0.4)),
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(0xEB, 0xFF, 0xFF, 0xFF)),
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center,
-                },
-            };
+            var disc = new AvatarDisc(size);
+            disc.ShowAccount(login ?? "ghost", avatars, user);
             if (login is not null)
                 ToolTipService.SetToolTip(disc, login);
-            AutomationProperties.SetAccessibilityView(disc, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
             return disc;
         }
 

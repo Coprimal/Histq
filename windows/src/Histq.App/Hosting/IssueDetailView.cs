@@ -17,11 +17,13 @@
 //   Actions card (PrSideColumn.AddHostSidebar without its Reviewers part, PrPageLayout.Sidebar), its Edit menus adding
 //   assignees and labels through the page.
 // - Not here yet: the DEBUG launch actions (`-HistqIssueAction`, task 10.6's probes) and the UITiming lines.
-// - Avatars are the login's initials (real avatars come in phase 18).
+// - Avatars are the login's initials; the assignees' and participants' get the account's real picture over them once
+//   loaded as HostAvatars says (phase 18).
 // - Every host string shown natively (title, logins, labels, milestone, type, fields, projects, relationships, errors)
 //   goes through DisplayText.Sanitize. UI thread; actions go through the tab's IssueDetail with its PageHost (the write
 //   runs off the UI thread).
 using System.Globalization;
+using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
@@ -627,7 +629,8 @@ namespace Histq.App.Hosting
                 IReadOnlyList<HostedUser> assignees = issue.Assignees ?? [];
                 _side.Children.Add(PrSideCards.Card("Assignees", AssigneesGlyph, assignees.Count, assignees.Count == 0
                     ? PrSideCards.Empty("No one assigned")
-                    : PrSideCards.People(assignees.Select(user => (user.Login, (string?)null)), showsState: false)));
+                    : PrSideCards.People(assignees.Select(user => (user, (string?)null)), showsState: false,
+                        HostAvatars.Of(store))));
             }
 
             if (store.Offers(HostingCapabilities.Labels))
@@ -659,7 +662,7 @@ namespace Histq.App.Hosting
             IReadOnlyList<HostedUser> participants = PrSideCards.Participants(new[] { issue.User }
                 .Concat(issue.Assignees ?? []).Concat(detail.Comments.Select(comment => comment.User)));
             _side.Children.Add(PrSideCards.Card("Participants", ParticipantsGlyph, participants.Count,
-                PrSideCards.Avatars(participants, withNames: false)));
+                PrSideCards.Avatars(participants, withNames: false, HostAvatars.Of(_session.Hosting))));
         }
 
         /// <summary>The host's sidebar after the Actions card (Close/Reopen stays reachable), its Edit menus running the
@@ -690,7 +693,7 @@ namespace Histq.App.Hosting
                     };
                     if (action is not null && !_released)
                         _ = Page.Perform(action, number, _session.PageHost);
-                });
+                }, HostAvatars.Of(_session.Hosting));
         }
 
         /// <summary>Close Issue or Reopen Issue (Reopen where the provider reopens), and the running action under

@@ -15,7 +15,7 @@
 //   their buttons and boxes; a wheel over a card scrolls the lines.
 // - Thread rows follow the Mac's placement (the root's own line, on its side; an outdated thread stays in the
 //   Conversation only), its collapse rule (shared with the Conversation through ThreadExpanded) and, on the host-like
-//   layouts, its chrome: avatar (initials until phase 18), author, badges, Pending, Applied, the date, the hidden note
+//   layouts, its chrome: avatar (initials, the account's picture over them as HostAvatars says), author, badges, Pending, Applied, the date, the hidden note
 //   with its Show toggle, the "…" menu (Edit, Quote reply, Copy Markdown, the suggestion's item, Hide or Unhide,
 //   Delete…), reactions and the reply row (Reply / Add review comment, the pending review's button, Resolve or
 //   Unresolve, or "Resolving unavailable"), all through the page model as the Conversation's. PrTimelineSlots' small
@@ -30,7 +30,7 @@
 //   failure line ("The files could not be diffed." or git's or Histq's words) in the part's card otherwise.
 // - A suggested change shows as the Mac's plain "Suggested change" with −/+ lines, GitHub's pending note under it, and
 //   where the page applies suggestions (GitLab's) its box's Apply suggestion or "Applied" at the end of its title.
-// - Not mapped: host-like suggestion boxes with line numbers, real avatars (phase 18), text selection
+// - Not mapped: host-like suggestion boxes with line numbers, text selection
 //   across lines of the table, and the DEBUG probes and UITiming lines. Every thread of the shown file gets its card
 //   (the Mac makes views for the rows on screen only), placed again on each scroll: fine for a pull request's usual
 //   threads per file.
@@ -39,6 +39,7 @@ using System.Collections.Immutable;
 using System.Globalization;
 using Histq.App.Detail;
 using Histq.App.Diff;
+using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Settings;
 using Histq.App.Shell;
@@ -1592,7 +1593,8 @@ internal sealed class PrFilesTab
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var leading = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
             if (context.HostLike)
-                leading.Children.Add(PrUi.Avatar(comment.User?.Login ?? "ghost", 20));
+                leading.Children.Add(PrUi.Avatar(
+                    comment.User?.Login ?? "ghost", 20, HostAvatars.Of(Owner._session.Hosting), comment.User));
             leading.Children.Add(new TextBlock { Text = author, FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
 
             string? hiddenNote = context.Hides && comment.IsMinimized ? PrHiddenReason.Note(comment.MinimizedReason) : null;

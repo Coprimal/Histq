@@ -255,7 +255,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
                 ((App)Application.Current).StatePaths.Root, DispatcherQueue.GetForCurrentThread(), stored);
         _tree = !string.Equals(
             _window.Manager.Preferences.Get<string>(PrefKey.FileListMode), "path", StringComparison.Ordinal);
-        _detail = new CommitDetailPanel(_session, _tree) { Visibility = Visibility.Collapsed };
+        _detail = new CommitDetailPanel(_session, _tree, _window.Manager) { Visibility = Visibility.Collapsed };
         DetailPanel.Children.Add(_detail);
         _detail.ParentClicked += OnParentClicked;
         _detail.CopyRequested += (text, what) => ((IRepoMenuHost)this).Copy(text, what);
@@ -1431,7 +1431,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     {
         if (_multipleDetail is { } made)
             return made;
-        var panel = new MultipleSelectionPanel(_session, _tree) { Visibility = Visibility.Collapsed };
+        var panel = new MultipleSelectionPanel(_session, _tree, _window.Manager) { Visibility = Visibility.Collapsed };
         panel.CopyRequested += (text, what) => ((IRepoMenuHost)this).Copy(text, what);
         panel.RevealRequested += relative => ExplorerReveal.ShowInRepo(_window, _session.WorktreeRoot, relative);
         panel.TreeModeChanged += OnTreeModeChanged;

@@ -347,11 +347,40 @@
 #       and tokenRecords at least 2 (the token stored in #n parts, seen by name); oauthRecord, oauthRefresh true and
 #       oauthRecords at least 1; organizations 1; renewed, refreshRotated and tokenAfterRenewIsStubToken true;
 #       ownRecordsAfter 0 (no record of the probe id left, parts included).
+#   windows/scripts/qa-data.sh check-avatars <avatars.json>
+#       Grades a -HistqAvatarRun stub output (Probes/avatars.json; M8 task 18.5: real avatars on the stub's image routes,
+#       on the graph fixture with the author-filter prep's commit by other@histq.invalid). Checks: not refused (a hosting
+#       stub flag and -HistqStateDir on); ok and exit 0; cacheEmptyAtStart true (a fresh state folder); graphPicture,
+#       detailPicture, multiplePicture and multipleMissLocal true (a loaded picture drawn in the graph, the detail and
+#       the multi-selection; the 404 author's row kept its generated avatar); coloredSet, coloredGraph, coloredDetail
+#       and coloredMultiple true; imagesArrived at least 1; avatarFetchRoutes with at least one
+#       "GET gravatar.com/avatar/:hash 200" and one "... 404", every route key a template (no hash, id, login or query)
+#       on gravatar.com, www.gravatar.com or avatars.githubusercontent.com; avatarFetches equal to avatarAnswered (every
+#       avatar request answered by the stub) and at least 2; requests.nonStub, refused, bypassed and foreignToken 0; no
+#       "@" (an email) and no "://" (a URL) anywhere in the file, and no leak-grep pattern. A missing field is a FAIL.
+#       Exact fetch counts are not graded (they follow the display scale and the views' sizes). Prints PASS or FAIL
+#       per check (values only as booleans, numbers or a type name) and INFO lines (steps with their ms, the routes);
+#       exits 1 on any FAIL, 2 on bad arguments.
+#       Its run in the Windows VM (fx-graph.zip from "qa-data.sh fixtures ~/Downloads/HistqQA-data graph"), one
+#       PowerShell line (vm-install.ps1 as the VM chain copies it; the state folder deleted first: the avatar cache
+#       lives in it and must start empty):
+#         Remove-Item -Recurse -Force C:\HistqQA\exit\avatars, C:\HistqQA\state\m8-avatars -ErrorAction SilentlyContinue;
+#         Expand-Archive -Force C:\HistqQA\data\fx-graph.zip C:\HistqQA\exit\avatars;
+#         & 'C:\Program Files\Git\cmd\git.exe' -C C:\HistqQA\exit\avatars\graph -c user.name=Other
+#           -c user.email=other@histq.invalid commit --allow-empty -q -m Other-author;
+#         & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs
+#           '-HistqStateDir','C:\HistqQA\state\m8-avatars','-HistqOpen','C:\HistqQA\exit\avatars\graph',
+#           '-HistqGitHubStub','YES','-HistqAvatarRun','stub'
+#       then copy C:\HistqQA\state\m8-avatars\Probes\avatars.json back and run check-avatars on it. No
+#       -HistqAvatarMode there: the run checks the empty cache, then sets the real mode itself (with the flag the graph's
+#       first draw would fill the cache first).
 #   windows/scripts/qa-data.sh check-pr <pr.json>
 #       Grades a -HistqPrRun output (Probes/pr.json; M8 phase 8) by its mode field (missing or another value is a FAIL).
 #       Every mode: not refused (a refused run, e.g. a stub mode without a hosting stub flag or real mode off the demo
 #       repo, FAILs here); ok and exit 0; timing.placeholderAtClick true (the detail's placeholder in the row click's own
-#       call: frame 1); timing.contentMs recorded; browserLaunched 0; no leak-grep pattern anywhere in the file.
+#       call: frame 1); timing.contentMs recorded; browserLaunched 0; no leak-grep pattern anywhere in the file. Every
+#       stub mode (M8 task 18.5): requests.avatarFetches 0 as well (avatars are drawn, never loaded, on a stub; the stub
+#       answers the image hosts, so a wrong load would not show as non-stub), graded with nonStub.
 #       stub (-HistqPrRun stub -HistqGitHubStub YES -HistqGitHubStubDelay 300, a repo tab, -HistqStateDir): stubDelayMs
 #       300 with no part delays; first content (timing.contentMs) <= 1372 ms (the Mac's 686 x 2); requests.actions
 #       reply, resolve and react each ok, written (writeStatus 2xx) and re-reading exactly 3, 4 and 2 requests after the
@@ -679,7 +708,7 @@ usage() {
     "| check-fetch <op-run.json> [--remote <name>] [--pruned <branch>] [--tag <tag>] [--expect-error <step>=<Type>]..." \
     "| check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>] [--rescheduled <prefValue>] [--stopped]" \
     "| check-hints <op-run.json> [--expect <step>=<kind>[,trust]]... | check-trust <trust-host.json> [--trusted|--refused <kind>]" \
-    "| check-push <push.json> | check-signin <signin.json> | check-pr <pr.json> | leak-grep <file|dir>... | persist-profile | pr-stub-repo" \
+    "| check-push <push.json> | check-signin <signin.json> | check-avatars <avatars.json> | check-pr <pr.json> | leak-grep <file|dir>... | persist-profile | pr-stub-repo" \
     "| check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
@@ -3056,6 +3085,128 @@ sys.exit(1 if failed else 0)
 PY
 }
 
+# check-avatars <avatars.json>: grades a -HistqAvatarRun stub output (QaAvatarRun in
+# windows/src/Histq.App/Debug/QaFlags.cs; M8 task 18.5).
+check_avatars() {
+  [ $# -eq 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$1"
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, "rb") as f:
+    raw = decode(f.read())
+try:
+    probe = json.loads(raw)
+except ValueError as error:
+    probe = error
+leaks = leak_names(raw)
+failed = False
+MISSING = object()
+
+
+def v(value):
+    """A VM value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def show(value):
+    """A value as graded: a boolean, a number or null as JSON, "missing", else only its type (never free text)."""
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return type(value).__name__
+
+
+def grade(passed, label, /, **fields):
+    global failed
+    detail = "  ".join(f"{key} {show(value)}" for key, value in fields.items())
+    print(f"{'PASS' if passed else 'FAIL'}  {label}" + (f": {detail}" if detail else ""))
+    failed |= not passed
+
+
+def count(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(path)} is a JSON object: {type(probe).__name__}")
+    grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
+    print("check-avatars: FAIL")
+    sys.exit(1)
+
+get = lambda key, obj=probe: obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+requests = get("requests")
+word = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
+# A route key: "GET <image host>/<template> <status>", the template never a hash, an id, a login or a query.
+route_key = re.compile(r"^GET (gravatar\.com|www\.gravatar\.com)/avatar/:hash \d{1,3}$"
+                       r"|^GET avatars\.githubusercontent\.com/(u/:id|:login) \d{1,3}$")
+
+print(f"INFO  kind: {v(get('kind')) if word.match(str(get('kind'))) else show(get('kind'))}  "
+      f"modeAtStart: {v(get('modeAtStart')) if word.match(str(get('modeAtStart'))) else show(get('modeAtStart'))}  "
+      f"failedStep: {v(get('failedStep')) if word.match(str(get('failedStep'))) else show(get('failedStep'))}")
+steps = get("steps") if isinstance(get("steps"), list) else []
+print("INFO  steps: " + (", ".join(
+    f"{v(step.get('id')) if word.match(str(step.get('id'))) else '?'} {show(step.get('ms'))} ms"
+    for step in steps if isinstance(step, dict)) or "none"))
+fetched = get("avatarFetchRoutes")
+fetched = fetched if isinstance(fetched, dict) else {}
+answered = get("avatarAnsweredRoutes")
+answered = answered if isinstance(answered, dict) else {}
+if leaks:
+    print("INFO  error and routes withheld: the file holds a leak-grep pattern")
+else:
+    if get("error") not in (MISSING, None):
+        error = str(get("error"))
+        print(f"INFO  error: {v(error) if '@' not in error and '://' not in error else '<withheld: an email or a URL>'}")
+    for name, routes in (("fetched", fetched), ("answered", answered)):
+        for route, n in sorted(routes.items()):
+            print(f"INFO  {name} {v(route) if route_key.match(str(route)) else '<not a template>'}: {show(n)}")
+
+grade(get("refused") is False, "not refused (a hosting stub flag and -HistqStateDir on)", refused=get("refused"))
+grade(get("ok") is True and count(get("exit")) and get("exit") == 0, "ok, exit 0", ok=get("ok"), exit=get("exit"))
+grade(get("cacheEmptyAtStart") is True, "the avatar cache started empty (a fresh state folder)",
+      cacheEmptyAtStart=get("cacheEmptyAtStart"))
+for key, label in (("graphPicture", "a loaded picture drawn in a graph node"),
+                   ("detailPicture", "the detail's author avatar shows the picture"),
+                   ("multiplePicture", "the multi-selection's image row shows the picture"),
+                   ("multipleMissLocal", "the 404 author's row kept its generated avatar"),
+                   ("coloredSet", "the colored mode set"),
+                   ("coloredGraph", "the graph drew colored avatars"),
+                   ("coloredDetail", "the detail's author avatar is colored"),
+                   ("coloredMultiple", "every multi-selection row is colored")):
+    grade(get(key) is True, label, **{key: get(key)})
+grade(count(get("imagesArrived")) and get("imagesArrived") >= 1, "pictures arrived (AvatarStore.Changed)",
+      imagesArrived=get("imagesArrived"))
+ok200 = fetched.get("GET gravatar.com/avatar/:hash 200", 0)
+ok404 = fetched.get("GET gravatar.com/avatar/:hash 404", 0)
+grade(count(ok200) and ok200 >= 1 and count(ok404) and ok404 >= 1,
+      "Gravatar fetched with a picture (200) and a miss (404)", fetch200=ok200, fetch404=ok404)
+keys = list(fetched) + list(answered)
+grade(len(fetched) > 0 and all(route_key.match(str(key)) for key in keys)
+      and all(count(n) and n > 0 for n in list(fetched.values()) + list(answered.values())),
+      "every avatar route a template on the stub's image hosts, with a count",
+      routes=len(keys), notTemplates=sum(1 for key in keys if not route_key.match(str(key))))
+fetches, served = get("avatarFetches"), get("avatarAnswered")
+grade(count(fetches) and count(served) and fetches == served and fetches >= 2
+      and sum(fetched.values()) == fetches and sum(answered.values()) == served,
+      "every avatar request answered by the stub (fetches = answered, the routes add up)",
+      avatarFetches=fetches, avatarAnswered=served)
+zero = ("nonStub", "refused", "bypassed", "foreignToken")
+grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
+      "no request outside the stub, refused, bypassed or with a foreign token",
+      **{key: get(key, requests) for key in zero})
+grade("@" not in raw and "://" not in raw, "no email and no URL in the file",
+      at=raw.count("@"), urls=raw.count("://"))
+grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
+print("check-avatars: FAIL" if failed else "check-avatars: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
 # check-pr <pr.json>: grades a -HistqPrRun output (QaPrRun in windows/src/Histq.App/Debug/QaFlags.cs) by its mode.
 check_pr() {
   [ $# -eq 1 ] || usage
@@ -3338,9 +3489,10 @@ if seeded:
           stubDelayMs=get("stubDelayMs"), stubPartDelays=get("stubPartDelays"))
     grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
           "the stub answered", answered=get("answered", requests))
-    zero = ("nonStub", "bypassed", "refused", "foreignToken")
+    # avatarFetches (M8 task 18.5): the stub answers the image hosts, so a wrong avatar load would not be refused.
+    zero = ("nonStub", "bypassed", "refused", "foreignToken", "avatarFetches")
     grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
-          "no request outside the stub, bypassed, refused or with a foreign token",
+          "no request outside the stub, bypassed, refused or with a foreign token, and no avatar fetch (drawn on a stub)",
           **{key: get(key, requests) for key in zero})
     if host == "gitlab":
         hosts = get("hosts", requests)
@@ -3367,9 +3519,10 @@ elif gitlab:
         action(name, n, n)
     grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
           "the stub answered", answered=get("answered", requests))
-    zero = ("nonStub", "bypassed", "refused", "foreignToken")
+    # avatarFetches (M8 task 18.5): the stub answers the image hosts, so a wrong avatar load would not be refused.
+    zero = ("nonStub", "bypassed", "refused", "foreignToken", "avatarFetches")
     grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
-          "no request outside the stub, bypassed, refused or with a foreign token",
+          "no request outside the stub, bypassed, refused or with a foreign token, and no avatar fetch (drawn on a stub)",
           **{key: get(key, requests) for key in zero})
     hosts = get("hosts", requests)
     others = sorted(set(hosts) - {"gitlab.com"}) if isinstance(hosts, dict) else []
@@ -3425,9 +3578,10 @@ elif bitbucket:
         action(name, n, n)
     grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
           "the stub answered", answered=get("answered", requests))
-    zero = ("nonStub", "bypassed", "refused", "foreignToken")
+    # avatarFetches (M8 task 18.5): the stub answers the image hosts, so a wrong avatar load would not be refused.
+    zero = ("nonStub", "bypassed", "refused", "foreignToken", "avatarFetches")
     grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
-          "no request outside the stub, bypassed, refused or with a foreign token",
+          "no request outside the stub, bypassed, refused or with a foreign token, and no avatar fetch (drawn on a stub)",
           **{key: get(key, requests) for key in zero})
     hosts = get("hosts", requests)
     others = sorted(set(hosts) - {bitbucket["host"]}) if isinstance(hosts, dict) else []
@@ -3480,9 +3634,10 @@ elif azure:
         action(name, n, n)
     grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
           "the stub answered", answered=get("answered", requests))
-    zero = ("nonStub", "bypassed", "refused", "foreignToken")
+    # avatarFetches (M8 task 18.5): the stub answers the image hosts, so a wrong avatar load would not be refused.
+    zero = ("nonStub", "bypassed", "refused", "foreignToken", "avatarFetches")
     grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
-          "no request outside the stub, bypassed, refused or with a foreign token",
+          "no request outside the stub, bypassed, refused or with a foreign token, and no avatar fetch (drawn on a stub)",
           **{key: get(key, requests) for key in zero})
     hosts = get("hosts", requests)
     others = sorted(set(hosts) - AZURE_HOSTS) if isinstance(hosts, dict) else []
@@ -3541,9 +3696,10 @@ elif mode == "stub":
         action(name, n, n)
     grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
           "the stub answered", answered=get("answered", requests))
-    zero = ("nonStub", "bypassed", "refused", "foreignToken")
+    # avatarFetches (M8 task 18.5): the stub answers the image hosts, so a wrong avatar load would not be refused.
+    zero = ("nonStub", "bypassed", "refused", "foreignToken", "avatarFetches")
     grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
-          "no request outside the stub, bypassed, refused or with a foreign token",
+          "no request outside the stub, bypassed, refused or with a foreign token, and no avatar fetch (drawn on a stub)",
           **{key: get(key, requests) for key in zero})
     # The page steps (M8 task 9.5); a missing field FAILs here, in stub mode only.
     origin = get("originKind", steps)
@@ -6882,6 +7038,7 @@ case "$command" in
   check-trust) check_trust "$@" ;;
   check-push) check_push "$@" ;;
   check-signin) check_signin "$@" ;;
+  check-avatars) check_avatars "$@" ;;
   check-pr) check_pr "$@" ;;
   leak-grep) leak_grep "$@" ;;
   persist-profile) persist_profile "$@" ;;
