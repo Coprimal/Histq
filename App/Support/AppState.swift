@@ -338,7 +338,8 @@ enum PrefKey: String, CaseIterable {
         case .showFileSizes: true
         case .commitBoxPosition: "bottom"
         case .stagedPosition: "below"
-        case .diffIgnoreWhitespace, .diffWrapLines: false
+        case .diffIgnoreWhitespace: false
+        case .diffWrapLines: true
         case .diffDefaultMode: "diff"
         case .blameWrapLines: false
         case .codeFontSize: 12.0

@@ -402,7 +402,7 @@ struct DiffControlsCard: View {
     let session: RepoSession
     let target: FileTarget?
     @AppStorage(PrefKey.layoutPreset.rawValue, store: Preferences.defaults) private var storedPreset = "classic"
-    @AppStorage(PrefKey.diffWrapLines.rawValue, store: Preferences.defaults) private var wrapLines = false
+    @AppStorage(PrefKey.diffWrapLines.rawValue, store: Preferences.defaults) private var wrapLines = true
 
     /// Between the groups of buttons, and between the buttons of a group.
     private static let groupSpacing: CGFloat = 16
@@ -594,7 +594,7 @@ private struct DiffContent: View {
     let session: RepoSession
     let target: FileTarget
     let detail: FileDiffDetail
-    @AppStorage(PrefKey.diffWrapLines.rawValue, store: Preferences.defaults) private var wrapLines = false
+    @AppStorage(PrefKey.diffWrapLines.rawValue, store: Preferences.defaults) private var wrapLines = true
 
     var body: some View {
         switch detail.content {

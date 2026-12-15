@@ -237,7 +237,7 @@ private struct FileEditorControlsCard: View {
     let session: RepoSession
     let target: FileTarget
     let findBarShown: Bool
-    @AppStorage(PrefKey.diffWrapLines.rawValue, store: Preferences.defaults) private var wrapLines = false
+    @AppStorage(PrefKey.diffWrapLines.rawValue, store: Preferences.defaults) private var wrapLines = true
 
     var body: some View {
         HStack(alignment: .top, spacing: SectionCardMetrics.spacing) {
@@ -395,7 +395,7 @@ private struct EditorTextHost: NSViewRepresentable {
     let loadID: Int
     @Binding var findBarShown: Bool
     @AppStorage(PrefKey.codeFontSize.rawValue, store: Preferences.defaults) private var fontSize = 12.0
-    @AppStorage(PrefKey.diffWrapLines.rawValue, store: Preferences.defaults) private var wrapLines = false
+    @AppStorage(PrefKey.diffWrapLines.rawValue, store: Preferences.defaults) private var wrapLines = true
     @Environment(\.tabIsShown) private var tabIsShown
 
     func makeNSView(context: Context) -> NSView {

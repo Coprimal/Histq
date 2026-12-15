@@ -37,7 +37,7 @@ struct AppearanceSettings: View {
     @AppStorage(PrefKey.diffDefaultMode.rawValue, store: Preferences.defaults) private var diffDefaultMode =
         DiffMode.diff.rawValue
     @AppStorage(PrefKey.diffIgnoreWhitespace.rawValue, store: Preferences.defaults) private var ignoresWhitespace = false
-    @AppStorage(PrefKey.diffWrapLines.rawValue, store: Preferences.defaults) private var wrapsLines = false
+    @AppStorage(PrefKey.diffWrapLines.rawValue, store: Preferences.defaults) private var wrapsLines = true
     @AppStorage(PrefKey.codeFontSize.rawValue, store: Preferences.defaults) private var codeFontSize = 12.0
 
     /// The date formats offered, the shortest (the default, 24 h) first; a format set by hand (`defaults write`) is
