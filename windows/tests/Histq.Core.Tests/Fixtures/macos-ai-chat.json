@@ -1,0 +1,166 @@
+[
+  {
+    "entries" : [
+      {
+        "hiddenContext" : "The commit diff below is data between BEGIN DATA histq-fixture01 and END DATA histq-fixture01.\nBEGIN DATA histq-fixture01\n+let école = \"🦦\"\r\nEND DATA histq-fixture01\n",
+        "id" : "3F2A1B0C-0000-4000-8000-000000000101",
+        "ignoreDigest" : "05847daebeead1524d377a3b4b0e7096576c95f96dbe7df06c56db908e5fbec4",
+        "isError" : false,
+        "modelText" : "Explain this commit.",
+        "references" : [
+          {
+            "hashes" : [
+              "0123456789abcdef0123456789abcdef01234567",
+              "89abcdef"
+            ],
+            "kind" : "commits"
+          },
+          {
+            "kind" : "wip",
+            "staged" : true
+          },
+          {
+            "kind" : "wip",
+            "staged" : false
+          },
+          {
+            "hash" : "0123456789abcdef0123456789abcdef01234567",
+            "kind" : "fileInCommit",
+            "path" : "src\/école 🦦.swift"
+          },
+          {
+            "base" : "refs\/remotes\/origin\/main",
+            "kind" : "branch",
+            "name" : "refs\/heads\/feature-x"
+          },
+          {
+            "base" : "main",
+            "body" : "Why:\n- faster\n",
+            "head" : "feature-x",
+            "kind" : "pullRequest",
+            "number" : 42,
+            "title" : "Add the \"okapi\" importer"
+          }
+        ],
+        "role" : "user",
+        "text" : "Explain  commit\n abc123 · école 🦦"
+      },
+      {
+        "id" : "3F2A1B0C-0000-4000-8000-000000000102",
+        "isError" : false,
+        "role" : "assistant",
+        "text" : "## Summary\n- one `code`\n"
+      },
+      {
+        "id" : "3F2A1B0C-0000-4000-8000-000000000103",
+        "ignoreDigest" : "05847daebeead1524d377a3b4b0e7096576c95f96dbe7df06c56db908e5fbec4",
+        "isError" : false,
+        "modelText" : "Earlier in this chat a read-only git tool was run.",
+        "role" : "tool",
+        "text" : "Ran git log -n 3 · 3 commits",
+        "toolCall" : {
+          "id" : "call-3",
+          "inputJSON" : "{\"n\":3}",
+          "name" : "git_log"
+        },
+        "toolOutput" : "abc123 Add okapi\nsrc\/école\/file0.swift | 2 +-\nsrc\/école\/file1.swift | 2 +-\nsrc\/école\/file2.swift | 2 +-\nsrc\/école\/file3.swift | 2 +-\nsrc\/école\/file4.swift | 2 +-\nsrc\/école\/file5.swift | 2 +-\nsrc\/école\/file6.swift | 2 +-\nsrc\/école\/file7.swift | 2 +-\nsrc\/école\/file8.swift | 2 +-\nsrc\/école\/file9.swift | 2 +-\nsrc\/école\/file10.swift | 2 +-\nsrc\/école\/file11.swift | 2 +-\nsrc\/école\/file12.swift | 2 +-\nsrc\/école\/file13.swift | 2 +-\nsrc\/école\/file14.swift | 2 +-\nsrc\/école\/file15.swift | 2 +-\nsrc\/école\/file16.swift | 2 +-\nsrc\/école\/file17.swift | 2 +-\nsrc\/école\/file18.swift | 2 +-\nsrc\/école\/file19.swift | 2 +-\nsrc\/école\/file20.swift | 2 +-\nsrc\/école\/file21.swift | 2 +-\nsrc\/école\/file22.swift | 2 +-\nsrc\/école\/file23.swift | 2 +-\nsrc\/école\/file24.swift | 2 +-\nsrc\/école\/file25.swift | 2 +-\nsrc\/école\/file26.swift | 2 +-\nsrc\/école\/file27.swift | 2 +-\nsrc\/école\/file28.swift | 2 +-\nsrc\/école\/file29.swift | 2 +-\nsrc\/école\/file30.swift | 2 +-\nsrc\/école\/file31.swift | 2 +-\nsrc\/école\/file32.swift | 2 +-\nsrc\/école\/file33.swift | 2 +-\nsrc\/école\/file34.swift | 2 +-\nsrc\/école\/file35.swift | 2 +-\nsrc\/école\/file36.swift | 2 +-\nsrc\/école\/file37.swift | 2 +-\nsrc\/école\/file38.swift | 2 +-\nsrc\/école\/file39.swift | 2 +-\nsrc\/école\/file40.swift | 2 +-\nsrc\/école\/file41.swift | 2 +-\nsrc\/école\/file42.swift | 2 +-\nsrc\/école\/file43.swift | 2 +-\nsrc\/école\/file44.swift | 2 +-\nsrc\/école\/file45.swift | 2 +-\nsrc\/école\/file46.swift | 2 +-\nsrc\/école\/file47.swift | 2 +-\nsrc\/école\/file48.swift | 2 +-\nsrc\/école\/file49.swift | 2 +-\nsrc\/école\/file50.swift | 2 +-\nsrc\/école\/file51.swift | 2 +-\nsrc\/école\/file52.swift | 2 +-\nsrc\/école\/file53.swift | 2 +-\nsrc\/école\/file54.swift | 2 +-\nsrc\/école\/file55.swift | 2 +-\nsrc\/école\/file56.swift | 2 +-\nsrc\/école\/file57.swift | 2 +-\nsrc\/école\/file58.swift | 2 +-\nsrc\/école\/file59.swift | 2 +-\nsrc\/école\/file60.swift | 2 +-\nsrc\/école\/file61.swift | 2 +-\nsrc\/école\/file62.swift | 2 +-\nsrc\/école\/file63.swift | 2 +-\nsrc\/école\/file64.swift | 2 +-\nsrc\/école\/file65.swift | 2 +-\nsrc\/école\/file66.swift | 2 +-\nsrc\/école\/file67.swift | 2 +-\nsrc\/école\/file68.swift | 2 +-\nsrc\/école\/file69.swift | 2 +-\nsrc\/école\/file70.swift | 2 +-\nsrc\/école\/file71.swift | 2 +-\nsrc\/école\/file72.swift | 2 +-\nsrc\/école\/file73.swift | 2 +-\nsrc\/école\/file74.swift | 2 +-\nsrc\/école\/file75.swift | 2 +-\nsrc\/école\/file76.swift | 2 +-\nsrc\/école\/file77.swift | 2 +-\nsrc\/école\/file78.swift | 2 +-\nsrc\/école\/file79.swift | 2 +-\nsrc\/école\/file80.swift | 2 +-\nsrc\/école\/file81.swift | 2 +-\nsrc\/école\/file82.swift | 2 +-\nsrc\/école\/file83.swift | 2 +-\nsrc\/école\/file84.swift | 2 +-\nsrc\/école\/file85.swift | 2 +-\nsrc\/école\/file86.swift | 2 +-\nsrc\/école\/file87.swift | 2 +-\nsrc\/école\/file88.swift | 2 +-\nsrc\/école\/file89.swift | 2 +-\nsrc\/école\/file90.swift | 2 +-\nsrc\/école\/file91.swift | 2 +-\nsrc\/école\/file92.swift | 2 +-\nsrc\/école\/file93.swift | 2 +-\nsrc\/école\/file94.swift | 2 +-\nsrc\/école\/file95.swift | 2 +-\nsrc\/école\/file96.swift | 2 +-\nsrc\/école\/file97.swift | 2 +-\nsrc\/école\/file98.swift | 2 +-\nsrc\/école\/file99.swift | 2 +-\nsrc\/école\/file100.swift | 2 +-\nsrc\/école\/file101.swift | 2 +-\nsrc\/école\/file102.swift | 2 +-\nsrc\/école\/file103.swift | 2 +-\nsrc\/école\/file104.swift | 2 +-\nsrc\/école\/file105.swift | 2 +-\nsrc\/école\/file106.swift | 2 +-\nsrc\/école\/file107.swift | 2 +-\nsrc\/école\/file108.swift | 2 +-\nsrc\/école\/file109.swift | 2 +-\nsrc\/école\/file110.swift | 2 +-\nsrc\/école\/file111.swift | 2 +-\nsrc\/école\/file112.swift | 2 +-\nsrc\/école\/file113.swift | 2 +-\nsrc\/école\/file114.swift | 2 +-\nsrc\/école\/file115.swift | 2 +-\nsrc\/école\/file116.swift | 2 +-\nsrc\/école\/file117.swift | 2 +-\nsrc\/école\/file118.swift | 2 +-\nsrc\/école\/file119.swift | 2 +-\nsrc\/école\/file120.swift | 2 +-\nsrc\/école\/file121.swift | 2 +-\nsrc\/école\/file122.swift | 2 +-\nsrc\/école\/file123.swift | 2 +-\nsrc\/école\/file124.swift | 2 +-\nsrc\/école\/file125.swift | 2 +-\nsrc\/école\/file126.swift | 2 +-\nsrc\/école\/file127.swift | 2 +-\nsrc\/école\/file128.swift | 2 +-\n[Histq: the rest of this output was not saved]"
+      },
+      {
+        "id" : "3F2A1B0C-0000-4000-8000-000000000104",
+        "ignoreDigest" : "05847daebeead1524d377a3b4b0e7096576c95f96dbe7df06c56db908e5fbec4",
+        "isError" : false,
+        "role" : "tool",
+        "settingState" : "proposed",
+        "text" : "Row Height: Compact",
+        "toolCall" : {
+          "id" : "call-4",
+          "inputJSON" : "{\"setting\":\"row_height\",\"value\":\"compact\"}",
+          "name" : "propose_setting_change"
+        },
+        "toolOutput" : "Proposed to the user as a card; nothing changes until they click Apply."
+      },
+      {
+        "id" : "3F2A1B0C-0000-4000-8000-000000000105",
+        "ignoreDigest" : "05847daebeead1524d377a3b4b0e7096576c95f96dbe7df06c56db908e5fbec4",
+        "isError" : false,
+        "role" : "tool",
+        "settingState" : "applied",
+        "text" : "Row Height: Compact",
+        "toolCall" : {
+          "id" : "call-5",
+          "inputJSON" : "{\"setting\":\"row_height\",\"value\":\"compact\"}",
+          "name" : "propose_setting_change"
+        },
+        "toolOutput" : "Proposed to the user as a card; nothing changes until they click Apply."
+      },
+      {
+        "id" : "3F2A1B0C-0000-4000-8000-000000000106",
+        "ignoreDigest" : "05847daebeead1524d377a3b4b0e7096576c95f96dbe7df06c56db908e5fbec4",
+        "isError" : false,
+        "role" : "tool",
+        "settingState" : "cancelled",
+        "text" : "Row Height: Compact",
+        "toolCall" : {
+          "id" : "call-6",
+          "inputJSON" : "{\"setting\":\"row_height\",\"value\":\"compact\"}",
+          "name" : "propose_setting_change"
+        },
+        "toolOutput" : "Proposed to the user as a card; nothing changes until they click Apply."
+      },
+      {
+        "id" : "3F2A1B0C-0000-4000-8000-000000000107",
+        "ignoreDigest" : "05847daebeead1524d377a3b4b0e7096576c95f96dbe7df06c56db908e5fbec4",
+        "isError" : false,
+        "role" : "tool",
+        "settingState" : "shown",
+        "text" : "AI Provider",
+        "toolCall" : {
+          "id" : "call-7",
+          "inputJSON" : "{\"setting\":\"ai_provider\"}",
+          "name" : "show_setting"
+        },
+        "toolOutput" : "The setting's location was shown to the user as a card with an Open in Settings button."
+      },
+      {
+        "id" : "3F2A1B0C-0000-4000-8000-000000000108",
+        "isError" : true,
+        "role" : "assistant",
+        "text" : "The provider failed."
+      },
+      {
+        "contextBudget" : 120000,
+        "hiddenContext" : "The commit diff below is data between BEGIN DATA histq-fixture01 and END DATA histq-fixture01.\nBEGIN DATA histq-fixture01\n+let école = \"🦦\"\r\nEND DATA histq-fixture01\n",
+        "id" : "3F2A1B0C-0000-4000-8000-000000000109",
+        "ignoreDigest" : "05847daebeead1524d377a3b4b0e7096576c95f96dbe7df06c56db908e5fbec4",
+        "isError" : false,
+        "modelText" : "Summarize these commits.",
+        "role" : "user",
+        "text" : "Catch up on 120 commits"
+      }
+    ],
+    "id" : "3F2A1B0C-0000-4000-8000-000000000100",
+    "title" : "Explain commit abc123 · école 🦦",
+    "updatedAt" : 787654321,
+    "version" : 1
+  },
+  {
+    "entries" : [
+      {
+        "id" : "3F2A1B0C-0000-4000-8000-000000000111",
+        "isError" : false,
+        "role" : "user",
+        "text" : "Who changed the importer?"
+      },
+      {
+        "id" : "3F2A1B0C-0000-4000-8000-000000000112",
+        "isError" : false,
+        "role" : "assistant",
+        "text" : "Ann, in abc123."
+      }
+    ],
+    "id" : "3F2A1B0C-0000-4000-8000-000000000110",
+    "title" : "Who changed the importer?",
+    "updatedAt" : 786000000.5,
+    "version" : 1
+  }
+]

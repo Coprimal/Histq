@@ -7,49 +7,6 @@ using System.Text;
 
 namespace Histq.Core;
 
-/// <summary>The files one commit changed against its first parent (the empty tree for a root commit), with their line
-/// counts. Paths come from the repo and are untrusted. A merge lists no files. Ported from CommitStatsReader.swift at
-/// ee39bcc (CommitStats, 7-35): declared here for <see cref="AIPrompts.ChatCatchUpContext"/>; it moves to
-/// CommitStatsReader.cs with its reader (M9 task 5.2).</summary>
-public sealed record CommitStats
-{
-    public CommitStats(IReadOnlyList<File>? files = null, bool isMerge = false)
-    {
-        Files = files ?? [];
-        IsMerge = isMerge;
-    }
-
-    public IReadOnlyList<File> Files { get; init; }
-
-    /// <summary>The commit has 2 or more parents (git prints no stats for it).</summary>
-    public bool IsMerge { get; init; }
-
-    /// <summary>One changed file.</summary>
-    /// <param name="Path">Root-relative; a rename's new path.</param>
-    /// <param name="OldPath">The path before this commit renamed the file; null otherwise.</param>
-    /// <param name="Added">Lines added; 0 for a binary file.</param>
-    /// <param name="Deleted">Lines deleted; 0 for a binary file.</param>
-    /// <param name="IsBinary">git counted no lines (<c>-\t-</c>).</param>
-    public sealed record File(string Path, string? OldPath, int Added, int Deleted, bool IsBinary);
-
-    public bool Equals(CommitStats? other) =>
-        other is not null && IsMerge == other.IsMerge && Files.SequenceEqual(other.Files);
-
-    public override int GetHashCode() => HashCode.Combine(IsMerge, Files.Count);
-}
-
-/// <summary>Catch Up's inputs. Ported from CatchUp.swift at ee39bcc (BranchTip, 12-29): declared here for
-/// <see cref="AIPrompts.ChatCatchUpContext"/>; the rest of CatchUp comes with CatchUp.cs (M9 task 5.2).</summary>
-public static partial class CatchUp
-{
-    /// <summary>A local or remote branch tip, as the caller's refs list it.</summary>
-    /// <param name="Name">The name the sheet shows (<c>main</c>, <c>origin/main</c>).</param>
-    /// <param name="RefName">The full ref name (<c>refs/heads/main</c>).</param>
-    /// <param name="Hash">The tip commit's hash.</param>
-    /// <param name="IsHead">Whether this is the checked-out branch.</param>
-    public sealed record BranchTip(string Name, string RefName, string Hash, bool IsHead = false);
-}
-
 public static partial class AIPrompts
 {
     // MARK: - Prompts

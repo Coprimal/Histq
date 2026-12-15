@@ -60,6 +60,22 @@ HISTQ_WRITE_FIXTURES=1 ~/.dotnet/dotnet test windows/tests/Histq.Core.Tests/Hist
 
 For the VM's tab QA, `fixture-bridge export-workspace <out>` writes a `.histqws` with HistqCore's own writer as if it were `C:\HistqQA\data\qa-tabs.histqws` (POSIX stand-in `/HistqQA/data/qa-tabs.histqws`): tabs docs (pinned), api and api-w2 in the group Docs, t1 and t2, each stored as `../fx/tabs/<name>`. `fixture-bridge check-workspace <file> <expected>` compares each tab's stored `path`, group and pin in a workspace the Windows app saved with the expected file.
 
+The AI chat file (`ai-chat\<stateKey>.json`, a JSON array of conversations) has its own pair, both with the same two chats (every entry role, each setting state, a cut tool output, every reference kind, `.aiignore` digests) and fixed ids that differ per side:
+
+- `macos-ai-chat.json`: written by HistqCore through `fixture-bridge export-ai-chat` (the chat store's encoder settings, keys sorted so the file is stable), read by `CrossPlatformFixtureTests`, which requires the C# fixture's values and the same JSON back.
+- `windows-ai-chat.json`: written by this port's chat store (`AIConversationStore`) in `CrossPlatformFixtureTests` under `HISTQ_WRITE_FIXTURES=1`, read by `fixture-bridge check-ai-chat`, which decodes it with HistqCore, requires the same JSON back and the Windows fixture's ids, dates and entries.
+
+Dates are seconds since 2001-01-01 (Swift's default), never 1970. Regenerate and check from the repo root:
+
+```sh
+swift run --package-path windows/tools/FixtureBridge fixture-bridge export-ai-chat windows/tests/Histq.Core.Tests/Fixtures/macos-ai-chat.json
+HISTQ_WRITE_FIXTURES=1 ~/.dotnet/dotnet test windows/tests/Histq.Core.Tests/Histq.Core.Tests.csproj --filter "FullyQualifiedName~CrossPlatformFixtureTests"
+swift run --package-path windows/tools/FixtureBridge fixture-bridge check-ai-chat windows/tests/Histq.Core.Tests/Fixtures/windows-ai-chat.json
+swift run --package-path windows/tools/FixtureBridge fixture-bridge check-ai-chat windows/tests/Histq.Core.Tests/Fixtures/windows-ai-chat.json --any
+```
+
+`--any` only requires the file to decode and re-encode unchanged with no `updatedAt` later than tomorrow (a 1970-epoch date read on the 2001 epoch lands decades ahead), no fixed values: for a real chat file the Windows app saved, pass the file copied from the VM in place of the fixture.
+
 ## CI
 
 `.github/workflows/windows.yml` runs on pull requests that touch `windows/`, `scripts/make-fixtures.sh` or the workflow, and by hand (`workflow_dispatch`), not on pushes: day-to-day builds and tests run in the Windows VM (`windows/scripts/vm-build.sh`), and CI is the check on real x64 hardware before a milestone or a release:

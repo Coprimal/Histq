@@ -11,8 +11,6 @@
 // the text around them kept, and that output lines naming a file `.aiignore` excludes are left out.
 //
 // The prompt texts are pinned with explicit "\n" (never multi-line literals), so a CRLF checkout cannot change them.
-// resolutionSeedKeepsThePathInBlocks keeps its seed half here; its replay half (AIChatEntry, AIChatHistory.messages)
-// comes with AIConversation (M9 task 5.1).
 using System.Text;
 
 namespace Histq.Core.Tests;
@@ -487,8 +485,6 @@ public sealed class AIPromptsTests
         }
     }
 
-    /// <summary>The seed half of the Swift row: the seed's blocks get fresh tokens and the path sits only inside them.
-    /// The replay through AIChatHistory.messages lands with AIConversation (M9 task 5.1).</summary>
     [Fact]
     public void ResolutionSeedKeepsThePathInBlocks()
     {
@@ -497,11 +493,22 @@ public sealed class AIPromptsTests
             path, null, "a\n", "b\n", (AIDataLabel.MergeIntent, "merge quokka into main"), token: One);
         string[] tokens = ["histq-s1", "histq-s2", "histq-s3", "histq-s4"];
         var context = AIPrompts.ChatSeedContext(prompt.Data, new TokenSequence(tokens).Next);
+        var digest = AIIgnore.Digest(null);
+        AIChatEntry[] entries =
+        [
+            new(AIChatEntryRole.User, $"Resolve conflict 1 of {path}",
+                modelText: "Earlier you wrote a conflict resolution for the data below; your answer follows.",
+                hiddenContext: context, ignoreDigest: digest),
+            new(AIChatEntryRole.Assistant, "a\nb\n"),
+            new(AIChatEntryRole.User, "Why keep both lines?"),
+        ];
+        var messages = AIChatHistory.Messages(entries, 4 * AIPrompts.DiffBudget, digest);
+        var text = string.Join("\n", messages.Select(message => message.Text));
 
-        Assert.StartsWith(AIPrompts.ChatSeedIntro + "\n\n", context, StringComparison.Ordinal);
-        // The seed's context holds the path.
-        Assert.Contains(path, context, StringComparison.Ordinal);
-        var outside = context;
+        Assert.Equal([AIChatRole.User, AIChatRole.Assistant, AIChatRole.User], messages.Select(message => message.Role));
+        Assert.StartsWith(AIPrompts.ChatSeedIntro + "\n\n", messages[0].Text, StringComparison.Ordinal);
+        Assert.Contains(path, text, StringComparison.Ordinal); // the seed's context is replayed
+        var outside = text;
         foreach (var token in tokens)
         {
             var begin = outside.IndexOf($"BEGIN DATA {token}\n", StringComparison.Ordinal);
@@ -514,7 +521,7 @@ public sealed class AIPromptsTests
         Assert.DoesNotContain("quokka", outside, StringComparison.Ordinal);
         Assert.DoesNotContain("BEGIN DATA x", outside, StringComparison.Ordinal);
         // The one-turn prompt's token is not reused.
-        Assert.DoesNotContain("histq-1", context, StringComparison.Ordinal);
+        Assert.DoesNotContain("histq-1", text, StringComparison.Ordinal);
     }
 
     [Fact]
