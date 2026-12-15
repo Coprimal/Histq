@@ -418,6 +418,21 @@
 #       azure.threadCardsPlaced at least 2 (long.txt's new line 10 and old line 40); azure.approveOffered, approveKept
 #       and waitKept true; pageSteps.merge started and mergedBoxShown true with methodShown and strategySent "squash";
 #       pageSteps.notRun empty.
+#       Every stub host also (M8 task 17.3) grades reviewExtras: pageSeed as the run's; each expected step's write
+#       ok and written (2xx) with reviewExtras.steps.<name> atOnce (shown before the host answered) and kept (read back
+#       after the re-read) true; quote draftQuoted and focusKeySet true with requests 0; every other step in
+#       reviewExtras.skipped with a reason word (notOffered, pageSeed, needsPageSeed, coveredByDiscard) and not run. The
+#       expected steps: GitHub editDescription, quote, pendingStart (also composerAtClick), pendingEdit, pendingDelete and
+#       pendingDiscard; GitLab the same without pendingDelete (coveredByDiscard); Bitbucket Cloud, Data Center and
+#       Azure DevOps editDescription and quote.
+#       stub with stubPageSeed true on host "github" or "gitlab" (the seeded variant: the same launch with
+#       -HistqStubPageSeed YES) is graded instead of that host's checks: the stub answered and requests.nonStub,
+#       bypassed, refused and foreignToken 0 (GitLab: requests.hosts naming only gitlab.com); pageSteps.originKind
+#       "local" or "none"; stubDelayMs 300 without part delays; reviewExtras with pageSeed true and the seed's steps
+#       only: GitHub hide and unhide (written, at once, kept) and applyOnHost (recorded, https, onHost true, requests
+#       0); GitLab applySuggestion (written as PUT /api/v4/suggestions/:x/apply, atOnce and kept, busyAtClick,
+#       appliedShown, shownBeforeAnswer, buttonGoneAtShown, buttonGone and menuShown true, menuOffersApply false);
+#       pageSteps.notRun empty. No open count, re-read or merge check.
 #   windows/scripts/qa-data.sh leak-grep <file|dir>...
 #       Scans the files (a folder: every file under it) for token text: ghp_, gho_, ghu_, ghs_, ghr_ tokens,
 #       github_pat_, glpat-, x-access-token, a Bearer token (not "Bearer [redacted]"), refresh_token and the GitHub
@@ -3093,6 +3108,21 @@ AZURE_PER_OPEN = 9
 AZURE_REREADS = (("reply", 1), ("resolve", 4), ("react", 1))
 AZURE_WRITES = ("approve", "wait", "abandon", "reactivate", "merge")
 AZURE_HOSTS = {"dev.azure.com", "app.vssps.visualstudio.com"}
+# The review extras (M8 task 17.3), QaPrRun's ExtrasNames, ExtrasWrites and ExtrasExpected: each host's stub run grades
+# its expected steps, every other one skipped with a reason word; the seeded variant (-HistqStubPageSeed YES, GitHub and
+# GitLab) only the steps that need the seed's data.
+EXTRAS_NAMES = ("editDescription", "quote", "pendingStart", "pendingEdit", "pendingDelete", "pendingDiscard", "hide",
+                "unhide", "applyOnHost", "applySuggestion")
+EXTRAS_WRITES = ("editDescription", "pendingStart", "pendingEdit", "pendingDelete", "pendingDiscard", "hide", "unhide",
+                 "applySuggestion")
+EXTRAS_EXPECTED = {
+    ("github", False): ("editDescription", "quote", "pendingStart", "pendingEdit", "pendingDelete", "pendingDiscard"),
+    ("github", True): ("hide", "unhide", "applyOnHost"),
+    ("gitlab", False): ("editDescription", "quote", "pendingStart", "pendingEdit", "pendingDiscard"),
+    ("gitlab", True): ("applySuggestion",),
+}
+EXTRAS_DEFAULT = ("editDescription", "quote")
+EXTRAS_SKIP_WORDS = {"notOffered", "pageSeed", "needsPageSeed", "coveredByDiscard"}
 PAGE_TABS = ("commits", "checks", "files", "conversation")
 PAGE_WRITES = ("inline", "review", "assignees", "reviewers", "labels", "close", "reopen", "merge")
 PHASE10_WRITES = ("issueComment", "createPr")
@@ -3141,6 +3171,7 @@ mode = get("mode")
 gitlab = mode == "stub" and get("host") == "gitlab"
 bitbucket = BITBUCKET.get(get("host")) if mode == "stub" and isinstance(get("host"), str) else None
 azure = mode == "stub" and get("host") == "azure"
+seeded = mode == "stub" and get("stubPageSeed") is True and get("host") in ("github", "gitlab")
 timing = get("timing")
 requests = get("requests")
 actions = get("actions", requests)
@@ -3188,6 +3219,15 @@ if azure:
     part = get("azure")
     if isinstance(part, dict):
         print("INFO  azure: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())))
+extras = get("reviewExtras")
+if isinstance(extras, dict):
+    print(f"INFO  reviewExtras: pageSeed {show(get('pageSeed', extras))}")
+    for name, step in sorted(get("steps", extras).items()) if isinstance(get("steps", extras), dict) else []:
+        print(f"INFO  reviewExtras {v(name) if word.match(str(name)) else '?'}: " + ("  ".join(
+            f"{key} {show(value)}" for key, value in sorted(step.items())) if isinstance(step, dict) else show(step)))
+    for name, reason in sorted(get("skipped", extras).items()) if isinstance(get("skipped", extras), dict) else []:
+        print(f"INFO  reviewExtras skipped {v(name) if word.match(str(name)) else '?'}: "
+              f"{v(reason) if isinstance(reason, str) and reason in EXTRAS_SKIP_WORDS else show(reason)}")
 phase10 = get("phase10")
 for key in ("issue", "createPr", "chip", "refresh"):
     part = get(key, phase10)
@@ -3238,7 +3278,83 @@ def action(name, low, high):
           ok=get("ok", phase), writeStatus=status, rereads=rereads)
 
 
-if gitlab:
+def review_extras(host, seeded_run):
+    """The review extras (M8 task 17.3): the host's expected steps ran, the others skipped with a reason word."""
+    part = get("reviewExtras")
+    ran, skipped = get("steps", part), get("skipped", part)
+    expected = EXTRAS_EXPECTED.get((host, seeded_run), EXTRAS_DEFAULT)
+    grade(get("pageSeed", part) is seeded_run, "review extras: recorded for this run's page seed",
+          pageSeed=get("pageSeed", part))
+    for name in expected:
+        step = get(name, ran)
+        if name in EXTRAS_WRITES:
+            phase = get(name, actions)
+            status = get("writeStatus", phase)
+            fields = {"ok": get("ok", phase), "writeStatus": status, "atOnce": get("atOnce", step),
+                      "kept": get("kept", step)}
+            if name == "pendingStart":
+                fields["composerAtClick"] = get("composerAtClick", step)
+            if name == "applySuggestion":
+                for key in ("busyAtClick", "appliedShown", "shownBeforeAnswer", "buttonGoneAtShown", "buttonGone",
+                            "menuShown"):
+                    fields[key] = get(key, step)
+            passed = (fields.pop("ok") is True and count(status) and 200 <= status < 300
+                      and all(value is True for key, value in fields.items() if key != "writeStatus"))
+            menu = get("menuOffersApply", step)
+            if name == "applySuggestion":
+                # The write is the suggestion's own apply (its id templated), not the batch's.
+                route = get("writeRoute", phase)
+                applies = isinstance(route, str) and route.startswith("PUT /api/v4/suggestions/:x/apply ")
+                passed = passed and menu is False and applies
+                fields["menuOffersApply"] = menu
+                fields["applyRoute"] = applies
+            grade(passed, f"review extras {name}: written (2xx), shown before the host answered, read back after",
+                  ok=get("ok", phase), **fields, ms=get("ms", phase))
+        elif name == "quote":
+            n = get("requests", step)
+            grade(get("draftQuoted", step) is True and get("focusKeySet", step) is True and count(n) and n == 0,
+                  "review extras quote: the box's draft quoted and its focus key set in the call, no request",
+                  draftQuoted=get("draftQuoted", step), focusKeySet=get("focusKeySet", step),
+                  focusTaken=get("focusTaken", step), requests=n)
+        else:
+            n = get("requests", step)
+            grade(all(get(key, step) is True for key in ("recorded", "https", "onHost")) and count(n) and n == 0,
+                  f"review extras {name}: one https link on the pull request's host recorded, no browser, no request",
+                  recorded=get("recorded", step), https=get("https", step), onHost=get("onHost", step), requests=n)
+    others = [name for name in EXTRAS_NAMES if name not in expected]
+    grade(isinstance(ran, dict) and isinstance(skipped, dict)
+          and all(name in skipped and name not in ran and isinstance(skipped[name], str) and skipped[name] in EXTRAS_SKIP_WORDS for name in others)
+          and not any(name in skipped for name in expected),
+          "review extras: every other step skipped with its reason",
+          skipped=len(skipped) if isinstance(skipped, dict) else skipped, others=len(others))
+
+
+if seeded:
+    # The seeded variant (M8 task 17.3, -HistqStubPageSeed YES on GitHub's or GitLab's stub): the open, then the seed's
+    # review extras only; no open count, re-read or merge check.
+    host = get("host")
+    grade(get("stubDelayMs") == 300 and get("stubPartDelays") is False,
+          "the stub's answers wait 300 ms (-HistqGitHubStubDelay 300, no part delays: atOnce needs the wait)",
+          stubDelayMs=get("stubDelayMs"), stubPartDelays=get("stubPartDelays"))
+    grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
+          "the stub answered", answered=get("answered", requests))
+    zero = ("nonStub", "bypassed", "refused", "foreignToken")
+    grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
+          "no request outside the stub, bypassed, refused or with a foreign token",
+          **{key: get(key, requests) for key in zero})
+    if host == "gitlab":
+        hosts = get("hosts", requests)
+        others = sorted(set(hosts) - {"gitlab.com"}) if isinstance(hosts, dict) else []
+        grade(isinstance(hosts, dict) and len(hosts) > 0 and not others, "every hosting request went to gitlab.com",
+              hosts=hosts if hosts is MISSING else len(hosts) if isinstance(hosts, dict) else hosts, others=len(others))
+    origin = get("originKind", steps)
+    grade(origin in ("local", "none"), "the repo's origin is a local path or none",
+          originLocal=origin if origin is MISSING else origin in ("local", "none"))
+    review_extras(host, True)
+    not_run = get("notRun", steps)
+    grade(isinstance(not_run, dict) and not not_run, "every review extra ran (pageSteps.notRun empty)",
+          notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
+elif gitlab:
     # GitLab's stub run (M8 task 12.3): the derived counts; no first-content gate (1372 ms is GitHub's), recorded only.
     grade(get("stubDelayMs") == 300 and get("stubPartDelays") is False,
           "the stub's answers wait 300 ms (-HistqGitHubStubDelay 300, no part delays)",
@@ -3292,6 +3408,7 @@ if gitlab:
           "merge: Squash commits ticked, Merge clicked (confirmation by the QA hook), the merged box shown",
           started=get("started", merge), mergedBoxShown=get("mergedBoxShown", merge),
           methodSquash=method if method is MISSING else method == "squash")
+    review_extras("gitlab", False)
     not_run = get("notRun", steps)
     grade(isinstance(not_run, dict) and not not_run, "every page step ran (pageSteps.notRun empty)",
           notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
@@ -3346,6 +3463,7 @@ elif bitbucket:
     grade(get("closeSourceShown", merge) is True and get("closeSourceSent", merge) is True,
           "merge: Close source branch ticked and the source branch closed with it (as the stub received it)",
           closeSourceShown=get("closeSourceShown", merge), closeSourceSent=get("closeSourceSent", merge))
+    review_extras(get("host"), False)
     not_run = get("notRun", steps)
     grade(isinstance(not_run, dict) and not not_run, "every page step ran (pageSteps.notRun empty)",
           notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
@@ -3408,6 +3526,7 @@ elif azure:
           started=get("started", merge), mergedBoxShown=get("mergedBoxShown", merge),
           methodSquash=method if method is MISSING else method == "squash",
           strategySquash=sent if sent is MISSING else sent == "squash")
+    review_extras("azure", False)
     not_run = get("notRun", steps)
     grade(isinstance(not_run, dict) and not not_run, "every page step ran (pageSteps.notRun empty)",
           notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
@@ -3481,6 +3600,7 @@ elif mode == "stub":
         status = get("writeStatus", phase)
         grade(get("ok", phase) is True and count(status) and 200 <= status < 300, f"{name}: written (2xx)",
               ok=get("ok", phase), writeStatus=status, rereads=get("rereads", phase), ms=get("ms", phase))
+    review_extras("github", False)
     not_run = get("notRun", steps)
     grade(isinstance(not_run, dict) and not not_run, "every page step ran (pageSteps.notRun empty)",
           notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
@@ -3610,6 +3730,10 @@ pr_stub_repo() {
 # GitLab's stub run (task 12.3) on the same fixture, made again first (-Force; the tab takes gitlab.com stub/stub through
 # origin before it reads any remote URL, so origin stays this local path; no -HistqStubPageSeed):
 #   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','gitlab','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+# The seeded variants of GitHub's and GitLab's stub runs (task 17.3: the review extras that need the seed's data, GitHub's
+# hide, unhide and Apply on GitHub, GitLab's Apply suggestion), each on the fixture made again first:
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqStubPageSeed','YES','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','gitlab','-HistqStubPageSeed','YES','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
 # Bitbucket Cloud's and Data Center's stub runs (task 14.3) the same way, the fixture made again before each (the tab
 # takes bitbucket.org stub/stub or bitbucket.example.com PROJ/repo through origin; no -HistqStubPageSeed):
 #   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','bitbucket','-HistqGitHubStubDelay','300','-HistqPrRun','stub'

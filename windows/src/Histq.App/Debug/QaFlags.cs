@@ -15227,9 +15227,36 @@ namespace Histq.App
     /// <c>activitySort</c> (the shown Activity controls' sort button pressed through its click path: the new order in
     /// the click's call and in the page, then pressed again to put it back; no request); and last the merge with the
     /// Squash commits option ticked by the merge box's QA hook (GitLab stub only) and its merged box seen. GitHub's
-    /// inline, review, sidebar, close/reopen and phase-10 steps do not run. It fails at the reply under
-    /// <c>-HistqStubPageSeed YES</c>: the seed's suggestion thread is then the first one and takes no reply on the stub
-    /// (the Mac's 404).
+    /// inline, review, sidebar, close/reopen and phase-10 steps do not run. Under <c>-HistqStubPageSeed YES</c> the
+    /// reply would fail (the seed's suggestion thread is then the first one and takes no reply on the stub, the Mac's
+    /// 404): that run is the seeded variant below.
+    /// </para>
+    /// <para>
+    /// The review extras (task 17.3; stub mode only, under the same stub-flag guard; <c>reviewExtras</c>, each write in
+    /// <c>requests.actions</c> under the step's name, a failed step in <c>pageSteps.notRun</c>), on every host just before
+    /// the merge (GitHub's after the phase-10 steps, #1 shown again first), each where the host offers it (else
+    /// <c>reviewExtras.skipped</c> "notOffered"): <c>editDescription</c> (Edit on the description's target saved with
+    /// "QA description": shown before the host answered, the re-read's description that text; Data Center's version
+    /// handshake answered 2xx), <c>quote</c> (Quote reply on the first quotable comment: the box's draft starting
+    /// "&gt; " and its focus key set when the call returns, no request; the drafts put back), and on GitHub and GitLab
+    /// the pending review: <c>pendingStart</c> (Start a review in Files changed: the "+" press's box, then a
+    /// PendingInline, Pending at once and in the reload), <c>pendingEdit</c>, GitHub's <c>pendingDelete</c> (GitLab's is
+    /// "coveredByDiscard": its discard deletes each draft note) and <c>pendingDiscard</c> (gone at once and after; the
+    /// Mac's <c>discard-review</c>, not <c>submit-review</c>, so the merge meets no published comment). The steps that
+    /// need the seed's data are "needsPageSeed" here. Only booleans, ids, counts, routes and timings: never a text.
+    /// </para>
+    /// <para>
+    /// The seeded variant: <c>stub</c> under <c>-HistqStubPageSeed YES</c> on GitHub's or GitLab's stub
+    /// (<c>stubPageSeed</c> true) makes the same open of #1 (or !1), then only the review extras that need the seed's
+    /// data, the others "pageSeed" in <c>reviewExtras.skipped</c>; no reply, resolve, react, page step or merge. GitHub:
+    /// <c>hide</c> (the first general comment offering Hide, with the first reason its menu lists) then <c>unhide</c> (that
+    /// comment), each at once and after the re-read, and <c>applyOnHost</c> (the seed's suggestion 815's "Apply on
+    /// GitHub" as its menu item runs it: one https link on github.com recorded, no browser, no request). GitLab:
+    /// <c>applySuggestion</c> (feature.txt's row clicked in Files changed, then the Apply suggestion button of discussion
+    /// 816's suggestion box pressed through its click path, <c>PUT /api/v4/suggestions/77/apply</c>: the action running
+    /// when the press returns, the box built showing "Applied" before the host answered, then after the reload applied,
+    /// the button gone and the comment's "…" menu, built as its click builds it, listing no Apply suggestion). The open is
+    /// not graded by its count here.
     /// </para>
     /// <para>
     /// <c>stub</c> under <c>-HistqHostingStubKind bitbucket</c> or <c>bbdc</c> (BitbucketStub on api.bitbucket.org,
@@ -15404,6 +15431,40 @@ namespace Histq.App
 
         /// <summary>The fixture's file whose lines the stub's file threads are on (new side 10, old side 40).</summary>
         private const string AzureThreadFile = "long.txt";
+
+        /// <summary>The review extras' texts (task 17.3): the description saved, the pending comment and its edit
+        /// (the Mac's PRAction <c>pending-comment</c> and <c>pending-edit</c> texts).</summary>
+        private const string StubDescriptionBody = "QA description";
+        private const string StubPendingBody = "QA pending comment";
+        private const string StubPendingEditBody = "QA edited pending comment";
+
+        /// <summary>GitLab's seeded suggestion (<c>-HistqStubPageSeed YES</c>): suggestion 77 of note 816 (discussion
+        /// 816) on feature.txt's new line 1.</summary>
+        private const long StubSuggestion = 77;
+        private const string StubSuggestionFile = "feature.txt";
+
+        /// <summary>The review extras (task 17.3) in their run order (pr.json <c>reviewExtras</c>); each runs where the
+        /// host offers it, else is skipped with its reason.</summary>
+        private static readonly string[] ExtrasNames =
+        [
+            "editDescription", "quote", "pendingStart", "pendingEdit", "pendingDelete", "pendingDiscard", "hide", "unhide",
+            "applyOnHost", "applySuggestion",
+        ];
+
+        /// <summary>The review extras that write (each in <c>requests.actions</c> under its name).</summary>
+        private static readonly string[] ExtrasWrites =
+            ["editDescription", "pendingStart", "pendingEdit", "pendingDelete", "pendingDiscard", "hide", "unhide", "applySuggestion"];
+
+        /// <summary>The review extras graded on each host's stub run (task 17.3); every other one is skipped. With
+        /// <c>-HistqStubPageSeed YES</c> (GitHub and GitLab only) only the ones that need the seed's data run.</summary>
+        private static string[] ExtrasExpected(string host, bool seeded) => (host, seeded) switch
+        {
+            ("github", false) => ["editDescription", "quote", "pendingStart", "pendingEdit", "pendingDelete", "pendingDiscard"],
+            ("github", true) => ["hide", "unhide", "applyOnHost"],
+            ("gitlab", false) => ["editDescription", "quote", "pendingStart", "pendingEdit", "pendingDiscard"],
+            ("gitlab", true) => ["applySuggestion"],
+            _ => ["editDescription", "quote"],
+        };
 
         /// <summary>Bitbucket's tabs (Overview, Files, Commits; no Checks) in the order the page steps select them; Azure
         /// DevOps's are the same (Overview, Files, Commits).</summary>
@@ -15662,8 +15723,18 @@ namespace Histq.App
 
             PullRequestPage page = session.PullDetail;
             IPrPageHost host = session.PageHost;
-            if (IsGitLab && GitHubStub.SeedsPage)
-                throw new InvalidOperationException("-HistqStubPageSeed YES: the seed's suggestion thread comes first and takes no reply on GitLab's stub; run without it");
+            lock (_resultGate)
+                _result.StubPageSeed = GitHubStub.SeedsPage;
+            if (GitHubStub.SeedsPage && !IsBitbucket && !IsAzure)
+            {
+                // GitHub's and GitLab's seeded variant (task 17.3): the open, then only the review extras that need the
+                // seed's data (the other steps fail under it: GitLab's reply, GitHub's review with the seeded pending
+                // review).
+                await OpenAsync(layout, session, StubNumber);
+                await SeededExtrasAsync(layout, session, page, host);
+                return;
+            }
+
             if (IsBitbucket && GitHubStub.SeedsPage)
                 throw new InvalidOperationException("-HistqStubPageSeed YES: the seed's open task (and Data Center's veto) blocks the merge step on Bitbucket's stub; run without it");
             if (IsAzure && GitHubStub.SeedsPage)
@@ -15761,6 +15832,7 @@ namespace Histq.App
                     gitLab.ThreadKept = kept;
             });
             await PageStepAsync(steps, "activitySort", () => ActivitySortAsync(view, page, gitLab));
+            await ReviewExtrasAsync(view, session, page, host, steps, null);
             await PageStepAsync(steps, "merge", () => MergeAsync(view, page, steps));
         }
 
@@ -15870,6 +15942,7 @@ namespace Histq.App
                     "reopen", page, host, StubNumber, new PullRequestAction.SetOpen(true)));
             }
 
+            await ReviewExtrasAsync(view, session, page, host, steps, null);
             await PageStepAsync(steps, "merge", () => MergeAsync(view, page, steps));
         }
 
@@ -15922,6 +15995,7 @@ namespace Histq.App
                 "abandon", page, host, StubNumber, new PullRequestAction.SetOpen(false)));
             await PageStepAsync(steps, "reactivate", () => ActionAsync(
                 "reactivate", page, host, StubNumber, new PullRequestAction.SetOpen(true)));
+            await ReviewExtrasAsync(view, session, page, host, steps, null);
             await PageStepAsync(steps, "merge", () => MergeAsync(view, page, steps));
         }
 
@@ -15982,6 +16056,510 @@ namespace Histq.App
                 bitbucket.TaskDeletedGone = gone;
         }
 
+        // The stub run's review extras (task 17.3).
+
+        /// <summary>
+        /// The seeded variant's steps (<c>-HistqStubPageSeed YES</c> on GitHub's or GitLab's stub, after the open): only
+        /// the review extras that need the seed's data (GitHub's hidden comment and suggestion, GitLab's suggestion 77);
+        /// the others skipped as <c>pageSeed</c>. UI thread.
+        /// </summary>
+        private async Task SeededExtrasAsync(RepoLayoutView layout, RepoTabSession session, PullRequestPage page, IPrPageHost host)
+        {
+            var steps = new PrPageSteps { OriginKind = OriginKind(session.RemoteUrlOf(Remote)) };
+            lock (_resultGate)
+                _result.PageSteps = steps;
+            if (layout.QaPullView is not Histq.App.Hosting.PrDetailView view)
+            {
+                lock (_resultGate)
+                    steps.NotRun["all"] = "the pull request view is not shown";
+                return;
+            }
+
+            await ReviewExtrasAsync(view, session, page, host, steps, null);
+        }
+
+        /// <summary>
+        /// The review extras (stub mode only, before the merge): each runs where the host offers it and the page seed
+        /// is as it needs (the seed's data on <c>-HistqStubPageSeed YES</c>, none without), else is skipped with its reason
+        /// (<c>notOffered</c>, <c>pageSeed</c>: the seeded variant runs only the seed's steps, <c>needsPageSeed</c>, or
+        /// <c>coveredByDiscard</c>: GitLab's discard is the draft notes' delete). Each runs as a page step (its failure in
+        /// <c>pageSteps.notRun</c>), after <paramref name="reshow"/> when given. Ported from PRDetailView.swift at
+        /// 76522de (the launch-time <c>-HistqPRAction</c> steps: <c>edit-description</c>, <c>quote</c>,
+        /// <c>pending-comment</c>, <c>pending-edit</c>, <c>pending-delete</c>, <c>discard-review</c>, <c>hide</c>,
+        /// <c>unhide</c>, <c>apply-suggestion</c>). UI thread.
+        /// </summary>
+        private async Task ReviewExtrasAsync(
+            Histq.App.Hosting.PrDetailView view, RepoTabSession session, PullRequestPage page, IPrPageHost host,
+            PrPageSteps steps, Func<Task>? reshow)
+        {
+            if (IsReal || !GitHubStub.IsEnabled)
+                return;
+            bool seeded = GitHubStub.SeedsPage;
+            var extras = new PrReviewExtras { PageSeed = seeded };
+            lock (_resultGate)
+                _result.ReviewExtras = extras;
+            HostingStore store = session.Hosting;
+            long? hidden = null;
+            (string Name, bool Offered, bool NeedsSeed, Func<PrExtraStep, Task> Run)[] all =
+            [
+                ("editDescription", store.Offers(HostingCapabilities.EditDescription), false,
+                    step => EditDescriptionAsync(page, host, step)),
+                ("quote", true, false, step => QuoteAsync(page, step)),
+                ("pendingStart", store.Offers(HostingCapabilities.PendingReviews), false,
+                    step => PendingStartAsync(view, page, host, step)),
+                ("pendingEdit", store.Offers(HostingCapabilities.EditPendingComments), false,
+                    step => PendingCommentAsync("pendingEdit", page, host, step)),
+                ("pendingDelete", store.Offers(HostingCapabilities.EditPendingComments), false,
+                    step => PendingCommentAsync("pendingDelete", page, host, step)),
+                ("pendingDiscard", store.Offers(HostingCapabilities.PendingReviews), false,
+                    step => PendingDiscardAsync(page, host, step)),
+                ("hide", store.Offers(HostingCapabilities.HideComments), true,
+                    async step => hidden = await HideAsync(page, host, step, null)),
+                ("unhide", store.Offers(HostingCapabilities.HideComments), true,
+                    async step => await HideAsync(page, host, step, hidden ?? throw new InvalidOperationException("hide did not run"))),
+                ("applyOnHost", store.Offers(HostingCapabilities.Suggestions) && !store.Offers(HostingCapabilities.ApplySuggestions), true,
+                    step => ApplyOnHostAsync(session, page, step)),
+                ("applySuggestion", store.Offers(HostingCapabilities.ApplySuggestions), true,
+                    step => ApplySuggestionAsync(view, page, step)),
+            ];
+            foreach ((string name, bool offered, bool needsSeed, Func<PrExtraStep, Task> run) in all)
+            {
+                string? skip = !offered ? "notOffered"
+                    : needsSeed != seeded ? (seeded ? "pageSeed" : "needsPageSeed")
+                    : name == "pendingDelete" && IsGitLab ? "coveredByDiscard"
+                    : null;
+                if (skip is not null)
+                {
+                    lock (_resultGate)
+                        extras.Skipped[name] = skip;
+                    continue;
+                }
+
+                var step = new PrExtraStep();
+                lock (_resultGate)
+                    extras.Steps[name] = step;
+                await PageStepAsync(steps, name, async () =>
+                {
+                    if (reshow is not null)
+                        await reshow();
+                    await run(step);
+                });
+            }
+        }
+
+        /// <summary>A review extra's write through the page model in the flow <paramref name="phase"/>
+        /// (<see cref="ActionAsync"/>), with <c>atOnce</c>: whether <paramref name="shows"/> held on the shown detail
+        /// before the host answered the write (the optimistic change).</summary>
+        private async Task<Phase> ExtraActionAsync(
+            string phase, PullRequestPage page, IPrPageHost host, PullRequestAction action, Func<PullRequestDetail, bool> shows,
+            PrExtraStep step)
+        {
+            Task<bool>? watch = null;
+            Phase written = await ActionAsync(phase, page, host, StubNumber, action, started: () =>
+                watch = BeforeAnswerAsync(phase, () => page.State.Value is { } shown && shown.Pull.Number == StubNumber && shows(shown)));
+            bool atOnce = watch is not null && await watch;
+            lock (_resultGate)
+                step.AtOnce = atOnce;
+            return written;
+        }
+
+        /// <summary>Whether <paramref name="shows"/> holds before the flow <paramref name="phase"/>'s write (its first
+        /// request other than a GET) is answered: polled from the call (the stub's answer waits its delay); false once
+        /// it is answered first, or after <see cref="ActionLimit"/>. UI thread.</summary>
+        private async Task<bool> BeforeAnswerAsync(string phase, Func<bool> shows)
+        {
+            var clock = Stopwatch.StartNew();
+            while (clock.Elapsed < ActionLimit)
+            {
+                bool answered = Records(phase).Any(record => record.Method != "GET");
+                if (shows())
+                    return !answered;
+                if (answered)
+                    return false;
+                await Task.Delay(TimeSpan.FromMilliseconds(10));
+            }
+
+            return false;
+        }
+
+        /// <summary>A body as the page compares it: line endings as <c>\n</c>, trimmed.</summary>
+        private static string Text(string? body) => (body ?? "").ReplaceLineEndings("\n").Trim();
+
+        /// <summary>The comment target key of a review comment (<c>r&lt;id&gt;</c>) or a general one
+        /// (<c>g&lt;id&gt;</c>), as the page keeps them.</summary>
+        private static string Key(HostedCommentKind kind, long id) =>
+            (kind == HostedCommentKind.General ? "g" : "r") + id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        /// <summary>The description saved as its editor's Save sends it (Edit on the description's target, which the page
+        /// offers where the viewer may: <c>d</c>), then whether the re-read shows the sent text. Ported from
+        /// PRTimelineView.swift at 76522de (PRGeneralAction.launchAction's <c>edit-description</c>). UI thread.</summary>
+        private async Task EditDescriptionAsync(PullRequestPage page, IPrPageHost host, PrExtraStep step)
+        {
+            PrCommentTarget? target = Detail(page, StubNumber).Timeline.Comments.GetValueOrDefault("d");
+            lock (_resultGate)
+                step.Offered = target is not null;
+            if (target is null)
+                throw new InvalidOperationException("the page offers no Edit on the description");
+            await ExtraActionAsync("editDescription", page, host,
+                new PullRequestAction.General(new PrGeneralAction.Edit(target, StubDescriptionBody)),
+                shown => Text(shown.Pull.Body) == StubDescriptionBody, step);
+            bool kept = Text(Detail(page, StubNumber).Pull.Body) == StubDescriptionBody;
+            lock (_resultGate)
+                step.Kept = kept;
+        }
+
+        /// <summary>
+        /// Quote reply as its menu item (or Azure DevOps's icon) runs it, on the first quotable comment: the first general
+        /// root's when it has a thread reply box, else the first review thread's first comment's, else the first general
+        /// root's into the comment box. Whether the box's draft holds the quote (starting "&gt; ") and its focus key is set
+        /// when the call returns (the box takes it on the next turn), and that no request was made; the boxes' drafts put
+        /// back after. Ported from PRTimelineView.swift at 76522de (PRGeneralThreadModel.launchQuote). UI thread.
+        /// </summary>
+        private async Task QuoteAsync(PullRequestPage page, PrExtraStep step)
+        {
+            PullRequestDetail detail = Detail(page, StubNumber);
+            IReadOnlyDictionary<string, PrCommentTarget> targets = detail.Timeline.Comments;
+            string? general = detail.Comments.FirstOrDefault(comment => comment.ParentID is null) is { } root
+                ? Key(HostedCommentKind.General, root.Id)
+                : null;
+            bool hasBox = general is not null && targets.GetValueOrDefault(general)?.Quote is { } boxed
+                && boxed is not PrQuoteTarget.Composer;
+            string? key = hasBox ? general
+                : detail.Threads.Value?.All.FirstOrDefault()?.Comments.FirstOrDefault() is { } first
+                    ? Key(HostedCommentKind.Review, first.Id)
+                    : general;
+            // The first quotable one otherwise (general comments as the host listed them, then review comments).
+            if (key is null || targets.GetValueOrDefault(key)?.Quote is null)
+            {
+                key = detail.Comments.Select(comment => Key(HostedCommentKind.General, comment.Id))
+                    .Concat((detail.Threads.Value?.All ?? []).SelectMany(thread => thread.Comments)
+                        .Select(comment => Key(HostedCommentKind.Review, comment.Id)))
+                    .FirstOrDefault(each => targets.GetValueOrDefault(each)?.Quote is not null);
+            }
+
+            if (key is null || targets.GetValueOrDefault(key) is not { Quote: { } quote } target)
+                throw new InvalidOperationException("no comment offers Quote reply");
+            lock (_resultGate)
+            {
+                step.Offered = true;
+                step.Box = quote switch
+                {
+                    PrQuoteTarget.Thread => "thread",
+                    PrQuoteTarget.General => "general",
+                    _ => "composer",
+                };
+            }
+
+            string draft = page.Draft;
+            var replies = page.ReplyDrafts;
+            var generalReplies = page.GeneralReplyDrafts;
+            try
+            {
+                var clock = Stopwatch.StartNew();
+                string? text = Tagged("quote", () => page.Quote(target));
+                double ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                string? box = quote switch
+                {
+                    PrQuoteTarget.Thread thread => page.ReplyDrafts.GetValueOrDefault(thread.Id),
+                    PrQuoteTarget.General thread => page.GeneralReplyDrafts.GetValueOrDefault(thread.Root),
+                    _ => page.Draft,
+                };
+                bool focus = string.Equals(page.QuoteFocus, quote.FocusKey, StringComparison.Ordinal);
+                lock (_resultGate)
+                {
+                    step.DraftQuoted = text is not null && string.Equals(box, text, StringComparison.Ordinal)
+                        && text.StartsWith("> ", StringComparison.Ordinal);
+                    step.FocusKeySet = focus;
+                    step.Ms = ms;
+                }
+
+                // A few frames: the box takes the focus key (and the focus) on the next turn.
+                await Task.Delay(TimeSpan.FromMilliseconds(250));
+                lock (_resultGate)
+                {
+                    step.FocusTaken = page.QuoteFocus is null;
+                    step.Requests = Count("quote");
+                }
+            }
+            finally
+            {
+                page.Draft = draft;
+                page.ReplyDrafts = replies;
+                page.GeneralReplyDrafts = generalReplies;
+            }
+
+            Step("quote");
+        }
+
+        /// <summary>Start a review in Files changed: the "+" press on the first file's first line opens the box (in the
+        /// press's call), then the comment sent as the box's second button sends it (PostInline with pending: a
+        /// PendingInline at the box's line); its thread shown Pending before the host answered, then the pending review
+        /// with the comment after the reload. Ported from PRDetailView.swift at 76522de (<c>pending-comment</c>). UI
+        /// thread.</summary>
+        private async Task PendingStartAsync(
+            Histq.App.Hosting.PrDetailView view, PullRequestPage page, IPrPageHost host, PrExtraStep step)
+        {
+            view.QaSelectTab(PrTab.Files);
+            Histq.App.Hosting.PrFilesTab files = view.QaFiles;
+            await WaitAsync(() => files.QaLinesShown, PageLimit, "the first file's diff did not show in Files changed");
+            bool opened = files.QaCommentOnFirstLine();
+            lock (_resultGate)
+                step.ComposerAtClick = opened;
+            if (!opened || page.InlineComposer is not { } composer)
+                throw new InvalidOperationException("the comment box did not open under the first line");
+            PullRequestDetail detail = Detail(page, StubNumber);
+            PrFile file = detail.Files.Value?.FirstOrDefault(each => each.Id == composer.Path)
+                ?? throw new InvalidOperationException("the comment box's file is not in the files");
+            var added = PrNewInline.From(composer, file.File, detail.Pull.Head.Sha, StubPendingBody);
+            await ExtraActionAsync("pendingStart", page, host, new PullRequestAction.PendingInline(added),
+                shown => shown.Threads.Value?.All.Any(thread => PrPlaceholderID.IsOptimistic(thread.Id)
+                    && thread.Comments.Any(comment => comment.IsPending)) == true,
+                step);
+            PullRequestDetail after = Detail(page, StubNumber);
+            bool kept = after.HasPending && after.Pending!.Comments.Any(comment => Text(comment.Body) == StubPendingBody);
+            lock (_resultGate)
+                step.Kept = kept;
+        }
+
+        /// <summary><c>pendingEdit</c> (the text saved as its editor saves it) or <c>pendingDelete</c> (Delete confirmed)
+        /// on the first pending comment the page offers it on (its target <c>r&lt;id&gt;</c>), through the host's
+        /// pending calls; the pending review changed at once, then the reload checked. Ported from PRTimelineView.swift at
+        /// 76522de (PRGeneralAction.launchAction's <c>pending-edit</c> and <c>pending-delete</c>). UI thread.</summary>
+        private async Task PendingCommentAsync(string phase, PullRequestPage page, IPrPageHost host, PrExtraStep step)
+        {
+            bool edit = phase == "pendingEdit";
+            PullRequestDetail detail = Detail(page, StubNumber);
+            PrCommentTarget? target = (detail.Pending?.Comments ?? [])
+                .Select(comment => detail.Timeline.Comments.GetValueOrDefault(Key(HostedCommentKind.Review, comment.Id)))
+                .FirstOrDefault(each => each is { IsPending: true } && (edit ? each.CanEdit : each.CanDelete));
+            lock (_resultGate)
+                step.Offered = target is not null;
+            if (target is null)
+                throw new InvalidOperationException($"no pending comment offers {(edit ? "Edit" : "Delete")}");
+            long id = target.Id;
+            if (edit)
+            {
+                await ExtraActionAsync(phase, page, host,
+                    new PullRequestAction.General(new PrGeneralAction.Edit(target, StubPendingEditBody)),
+                    shown => shown.Pending?.Comments.Any(comment => comment.Id == id && Text(comment.Body) == StubPendingEditBody) == true,
+                    step);
+            }
+            else
+            {
+                await ExtraActionAsync(phase, page, host, new PullRequestAction.General(new PrGeneralAction.Delete(target)),
+                    shown => shown.Pending?.Comments.All(comment => comment.Id != id) != false, step);
+            }
+
+            IReadOnlyList<HostedReviewComment> pending = Detail(page, StubNumber).Pending?.Comments ?? [];
+            bool kept = edit
+                ? pending.Any(comment => comment.Id == id && Text(comment.Body) == StubPendingEditBody)
+                : pending.All(comment => comment.Id != id);
+            lock (_resultGate)
+                step.Kept = kept;
+        }
+
+        /// <summary>Discard review (the pending review deleted): gone at once, and after the reload. Ported from
+        /// PRDetailView.swift at 76522de (<c>discard-review</c>). UI thread.</summary>
+        private async Task PendingDiscardAsync(PullRequestPage page, IPrPageHost host, PrExtraStep step)
+        {
+            bool has = Detail(page, StubNumber).HasPending;
+            lock (_resultGate)
+                step.Offered = has;
+            if (!has)
+                throw new InvalidOperationException("no pending review to discard");
+            await ExtraActionAsync("pendingDiscard", page, host, new PullRequestAction.DiscardPending(),
+                shown => !shown.HasPending, step);
+            PullRequestDetail after = Detail(page, StubNumber);
+            bool gone = !after.HasPending
+                && after.Threads.Value?.All.Any(thread => thread.Comments.Any(comment => comment.IsPending)) != true;
+            lock (_resultGate)
+                step.Kept = gone;
+        }
+
+        /// <summary>
+        /// Hide (<paramref name="unhide"/> null: on the first general comment, in the host's order, the page offers Hide
+        /// on, with the first reason the menu lists) or Unhide (on general comment <paramref name="unhide"/>, the one just
+        /// hidden), as the comment's menu sends it; hidden or shown at once, then checked after the re-read (the stub keeps
+        /// it). The hidden comment's id, for Unhide. Ported from PRTimelineView.swift at 76522de
+        /// (PRGeneralAction.launchAction's <c>hide</c> and <c>unhide</c>). UI thread.
+        /// </summary>
+        private async Task<long> HideAsync(PullRequestPage page, IPrPageHost host, PrExtraStep step, long? unhide)
+        {
+            PullRequestDetail detail = Detail(page, StubNumber);
+            PrCommentTarget? target = unhide is { } shownAgain
+                ? detail.Timeline.Comments.GetValueOrDefault(Key(HostedCommentKind.General, shownAgain)) is { Hide: PrCommentHide.Unhide } offered
+                    ? offered
+                    : null
+                : detail.Comments.Select(comment => detail.Timeline.Comments.GetValueOrDefault(Key(HostedCommentKind.General, comment.Id)))
+                    .FirstOrDefault(each => each?.Hide is PrCommentHide.Hide hide && hide.Reasons.Any(reason => PrHiddenReason.Title(reason) is not null));
+            lock (_resultGate)
+                step.Offered = target is not null;
+            if (target is null)
+                throw new InvalidOperationException(unhide is null ? "no general comment offers Hide" : "the hidden comment offers no Unhide");
+            long id = target.Id;
+            bool hiding = unhide is null;
+            PrGeneralAction action = hiding
+                ? new PrGeneralAction.Hide(target, ((PrCommentHide.Hide)target.Hide!).Reasons.First(reason => PrHiddenReason.Title(reason) is not null))
+                : new PrGeneralAction.Unhide(target);
+            await ExtraActionAsync(hiding ? "hide" : "unhide", page, host, new PullRequestAction.General(action),
+                shown => shown.Comments.FirstOrDefault(comment => comment.Id == id)?.IsMinimized == hiding, step);
+            bool kept = Detail(page, StubNumber).Comments.FirstOrDefault(comment => comment.Id == id)?.IsMinimized == hiding;
+            lock (_resultGate)
+                step.Kept = kept;
+            return id;
+        }
+
+        /// <summary>"Apply on &lt;host&gt;" on the first review comment the page offers it on (a suggestion the host
+        /// does not apply through its API), as its menu item runs it (PrUi.OpenOnHost): one https link on the pull
+        /// request page's host recorded (BrowserLaunch.RecordOnly under the stub), no request. UI thread.</summary>
+        private async Task ApplyOnHostAsync(RepoTabSession session, PullRequestPage page, PrExtraStep step)
+        {
+            PullRequestDetail detail = Detail(page, StubNumber);
+            PrCommentSuggestion.Open? open = (detail.Threads.Value?.All ?? [])
+                .SelectMany(thread => thread.Comments)
+                .Select(comment => detail.Timeline.Comments.GetValueOrDefault(Key(HostedCommentKind.Review, comment.Id))?.Suggestion)
+                .OfType<PrCommentSuggestion.Open>()
+                .FirstOrDefault();
+            lock (_resultGate)
+                step.Offered = open is not null;
+            if (open is null)
+                throw new InvalidOperationException("no review comment offers Apply on the host");
+            int before = Support.BrowserLaunch.Recorded.Count;
+            var clock = Stopwatch.StartNew();
+            bool opened = Tagged("applyOnHost", () => Histq.App.Hosting.PrUi.OpenOnHost(open.Url, session.Hosting, StubNumber));
+            double ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            IReadOnlyList<string> recorded = Support.BrowserLaunch.Recorded;
+            Uri? link = recorded.Count == before + 1 && Uri.TryCreate(recorded[^1], UriKind.Absolute, out Uri? parsed) ? parsed : null;
+            string? pageHost = session.Hosting.WebUrl(new HostedWebTarget.PullRequest(StubNumber))?.Host;
+            await Task.Delay(TimeSpan.FromMilliseconds(250));
+            lock (_resultGate)
+            {
+                step.Pressed = opened;
+                step.Recorded = link is not null;
+                step.Https = link is not null && link.Scheme == Uri.UriSchemeHttps;
+                step.OnHost = link is not null && pageHost is not null
+                    && string.Equals(link.Host, pageHost, StringComparison.OrdinalIgnoreCase);
+                step.Ms = ms;
+                step.Requests = Count("applyOnHost");
+            }
+
+            Step("applyOnHost");
+        }
+
+        /// <summary>
+        /// Apply suggestion on the seeded suggestion 77 (GitLab, <c>-HistqStubPageSeed YES</c>): Files changed shown,
+        /// feature.txt's row clicked, then the Apply suggestion button in discussion 816's suggestion box pressed through
+        /// its click path (<c>PUT /api/v4/suggestions/77/apply</c>): the action running when the press returns, the
+        /// suggestion applied in the page model and the box showing "Applied" before the host answered (the frames and ms
+        /// to it, and the button gone on that frame), then after the reload: applied, the button gone, and the comment's
+        /// "…" menu (built as its click builds it, before the press and after) listing no Apply suggestion. UI thread.
+        /// </summary>
+        private async Task ApplySuggestionAsync(Histq.App.Hosting.PrDetailView view, PullRequestPage page, PrExtraStep step)
+        {
+            bool Applied(PullRequestDetail? detail, long commentID) => detail?.Threads.Value?.All
+                .SelectMany(thread => thread.Comments).FirstOrDefault(comment => comment.Id == commentID)?
+                .Suggestions.FirstOrDefault(suggestion => suggestion.Id == StubSuggestion)?.Applied == true;
+
+            HostedReviewComment comment = Detail(page, StubNumber).Threads.Value?.All.SelectMany(thread => thread.Comments)
+                .FirstOrDefault(each => each.Suggestions.Any(suggestion => suggestion.Id == StubSuggestion))
+                ?? throw new InvalidOperationException($"suggestion {StubSuggestion} is not on the page (-HistqStubPageSeed YES?)");
+            lock (_resultGate)
+                step.CommentId = comment.Id;
+            view.QaSelectTab(PrTab.Files);
+            Histq.App.Hosting.PrFilesTab tab = view.QaFiles;
+            await WaitAsync(() => tab.QaSelectFile(StubSuggestionFile), PageLimit, $"{StubSuggestionFile} is not in the Files tab's list");
+            await WaitAsync(() => tab.QaLinesShown, PageLimit, $"{StubSuggestionFile}'s diff did not show");
+            await WaitAsync(() => tab.QaApplyShown(StubSuggestion), PageLimit, "the suggestion box's Apply suggestion did not show");
+            string menuKey = Key(HostedCommentKind.Review, comment.Id);
+            IReadOnlyList<string>? menuBefore = tab.QaMenuItems(menuKey);
+            lock (_resultGate)
+            {
+                step.Offered = true;
+                step.MenuApplyBefore = menuBefore?.Contains("Apply suggestion");
+            }
+
+            tab.QaAppliedShown.Clear();
+
+            int frames = 0;
+            int? shownFrames = null;
+            double? shownMs = null;
+            bool shownBeforeAnswer = false;
+            bool buttonGoneAtShown = false;
+            TimeSpan? previous = null;
+            var clock = new Stopwatch();
+            void OnRendering(object? sender, object e)
+            {
+                if (e is not RenderingEventArgs args || args.RenderingTime == previous || !clock.IsRunning)
+                    return;
+                previous = args.RenderingTime;
+                frames++;
+                if (shownFrames is null && tab.QaAppliedShown.Contains(StubSuggestion))
+                {
+                    shownFrames = frames;
+                    shownMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+                    shownBeforeAnswer = !Records("applySuggestion").Any(record => record.Method != "GET");
+                    buttonGoneAtShown = !tab.QaApplyShown(StubSuggestion);
+                }
+            }
+
+            bool pressed = false;
+            bool busyAtClick = false;
+            Task<bool>? modelWatch = null;
+            CompositionTarget.Rendering += OnRendering;
+            try
+            {
+                await PhaseAsync("applySuggestion", page, StubNumber, wrote =>
+                {
+                    clock.Start();
+                    Task? run = tab.QaApplySuggestion(StubSuggestion);
+                    pressed = run is not null;
+                    busyAtClick = pressed && page.IsBusy(StubNumber);
+                    // The click path hands Perform no success callback: the write went through when it ended without an
+                    // action error (as the issue comment's).
+                    return run?.ContinueWith(
+                        _ =>
+                        {
+                            if (page.ActionError is null)
+                                wrote();
+                        },
+                        CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                }, started: () => modelWatch = BeforeAnswerAsync("applySuggestion", () => Applied(page.State.Value, comment.Id)));
+            }
+            finally
+            {
+                CompositionTarget.Rendering -= OnRendering;
+            }
+
+            bool atOnce = modelWatch is not null && await modelWatch;
+            // The box built again from the reload: "Applied", the button gone.
+            try
+            {
+                await WaitAsync(() => !tab.QaApplyShown(StubSuggestion) && tab.QaAppliedShown.Contains(StubSuggestion),
+                    TimeSpan.FromSeconds(5), "the suggestion box did not show Applied");
+            }
+            catch (TimeoutException)
+            {
+            }
+
+            PullRequestDetail after = Detail(page, StubNumber);
+            IReadOnlyList<string>? menuAfter = tab.QaMenuItems(menuKey);
+            lock (_resultGate)
+            {
+                step.Pressed = pressed;
+                step.BusyAtClick = busyAtClick;
+                step.AtOnce = atOnce;
+                step.AppliedShown = tab.QaAppliedShown.Contains(StubSuggestion);
+                step.ShownFrames = shownFrames;
+                step.Ms = shownMs;
+                step.ShownBeforeAnswer = shownBeforeAnswer;
+                step.ButtonGoneAtShown = buttonGoneAtShown;
+                step.Kept = Applied(after, comment.Id);
+                step.ButtonGone = !tab.QaApplyShown(StubSuggestion);
+                step.MenuShown = menuAfter is not null;
+                step.MenuOffersApply = menuAfter?.Contains("Apply suggestion");
+            }
+        }
+
         // The stub run's page steps (task 9.5).
 
         /// <summary>The page steps after react, stub mode only: tabs, inline comment, review, sidebar edits, close and
@@ -16015,6 +16593,8 @@ namespace Histq.App
             await PageStepAsync(steps, "reopen", () => ActionAsync(
                 "reopen", page, host, StubNumber, new PullRequestAction.SetOpen(true)));
             await Phase10StepsAsync(layout, session, steps);
+            // The phase-10 steps may leave another item open: each review extra shows #1 again first.
+            await ReviewExtrasAsync(view, session, page, host, steps, () => ShowStubPullAsync(layout, session, page));
             await PageStepAsync(steps, "merge", async () =>
             {
                 // The phase-10 steps leave another item open when one failed: #1 back through its row first.
@@ -17354,6 +17934,53 @@ namespace Histq.App
                 }
 
                 PrRequests requests = _result.Requests;
+
+                // The review extras (task 17.3): the host's expected ones ran (each write 2xx, shown before the host
+                // answered and read back after it), every other one skipped with its reason.
+                void NeedExtras()
+                {
+                    PrReviewExtras? extras = _result.ReviewExtras;
+                    bool seeded = _result.StubPageSeed == true;
+                    string[] expected = ExtrasExpected(_result.Host, seeded);
+                    Need(extras is not null && extras.PageSeed == seeded, "reviewExtras");
+                    foreach (string name in expected)
+                    {
+                        PrExtraStep? step = extras?.Steps.GetValueOrDefault(name);
+                        if (ExtrasWrites.Contains(name))
+                        {
+                            Need(requests.Actions.GetValueOrDefault(name) is { Ok: true, WriteStatus: >= 200 and < 300 }
+                                && step is { AtOnce: true, Kept: true }, name);
+                        }
+                        else if (name == "quote")
+                        {
+                            Need(step is { DraftQuoted: true, FocusKeySet: true, Requests: 0 }, name);
+                        }
+                        else
+                        {
+                            Need(step is { Recorded: true, Https: true, OnHost: true, Requests: 0 }, name);
+                        }
+                    }
+
+                    if (expected.Contains("pendingStart"))
+                        Need(extras?.Steps.GetValueOrDefault("pendingStart") is { ComposerAtClick: true }, "pendingStart at click");
+                    if (expected.Contains("applySuggestion"))
+                    {
+                        Need(extras?.Steps.GetValueOrDefault("applySuggestion") is
+                            {
+                                BusyAtClick: true, AppliedShown: true, ShownBeforeAnswer: true, ButtonGoneAtShown: true,
+                                ButtonGone: true, MenuShown: true, MenuOffersApply: false,
+                            },
+                            "applySuggestion shown");
+                        Need(requests.Actions.GetValueOrDefault("applySuggestion")?.WriteRoute?
+                            .StartsWith("PUT /api/v4/suggestions/:x/apply ", StringComparison.Ordinal) == true,
+                            "applySuggestion route");
+                    }
+
+                    Need(extras is not null && ExtrasNames.All(name => expected.Contains(name)
+                        ? extras.Steps.ContainsKey(name) && !extras.Skipped.ContainsKey(name)
+                        : extras.Skipped.ContainsKey(name) && !extras.Steps.ContainsKey(name)), "reviewExtras skipped");
+                }
+
                 Need(_result.Timing.PlaceholderAtClick == true, "placeholderAtClick");
                 Need(_result.Timing.ContentMs is not null, "contentMs");
                 Need(_result.BrowserLaunched == 0, "browserLaunched");
@@ -17368,6 +17995,19 @@ namespace Histq.App
                     Need(_result.Cleanup is { ReplyDeleted: "ok", ThreadUnresolved: "ok" }, "cleanup");
                     Need(_result.ReplyId is not null && _result.ThreadNodeId is not null, "ids");
                     Need(requests.Hosts.Keys.All(host => host is "api.github.com" or "github.com"), "hosts");
+                }
+                else if (_result.StubPageSeed == true && !IsBitbucket && !IsAzure)
+                {
+                    // GitHub's and GitLab's seeded variant (task 17.3): the open, then the seed's review extras only;
+                    // the open's count, the re-reads and the merge are not this variant's (the seed changes the first,
+                    // the others do not run).
+                    Need(requests.NonStub == 0 && requests.Bypassed == 0 && requests.Refused == 0
+                        && requests.ForeignToken == 0, "nonStubRequests");
+                    if (IsGitLab)
+                        Need(requests.Hosts.Keys.All(host => host == GitLabStub.Repository.Host), "hosts");
+                    Need(_result.PageSteps is not null && _result.PageSteps.OriginKind != "network", "pageSteps.originKind");
+                    NeedExtras();
+                    Need(_result.PageSteps is { NotRun.Count: 0 }, "pageSteps.notRun");
                 }
                 else if (IsGitLab)
                 {
@@ -17405,6 +18045,7 @@ namespace Histq.App
                     Need(gitLab is { ThreadKept: true }, "startThread kept");
                     Need(gitLab is { SortPressed: true, SortAtClick: true, SortRestored: true, SortRequests: 0 }, "activity sort");
                     Need(steps?.Merge is { Started: true, MergedBoxShown: true, MethodShown: "squash" }, "merge shown");
+                    NeedExtras();
                     Need(steps is { NotRun.Count: 0 }, "pageSteps.notRun");
                 }
                 else if (IsBitbucket)
@@ -17444,6 +18085,7 @@ namespace Histq.App
                     Need(bitbucket is { TaskKept: true, TaskResolvedKept: true, TaskDeletedGone: true }, "tasks kept");
                     Need(steps?.Merge is { Started: true, MergedBoxShown: true, MethodShown: "squash" }, "merge shown");
                     Need(steps?.Merge is { CloseSourceShown: true, CloseSourceSent: true }, "merge closes the source branch");
+                    NeedExtras();
                     Need(steps is { NotRun.Count: 0 }, "pageSteps.notRun");
                 }
                 else if (IsAzure)
@@ -17483,6 +18125,7 @@ namespace Histq.App
                     Need(azure is { ApproveOffered: true, ApproveKept: true, WaitKept: true }, "votes kept");
                     Need(steps?.Merge is { Started: true, MergedBoxShown: true, MethodShown: "squash", StrategySent: "squash" },
                         "merge shown");
+                    NeedExtras();
                     Need(steps is { NotRun.Count: 0 }, "pageSteps.notRun");
                 }
                 else
@@ -17524,6 +18167,8 @@ namespace Histq.App
                     {
                         Need(requests.Actions.GetValueOrDefault(phase) is { Ok: true, WriteStatus: >= 200 and < 300 }, phase);
                     }
+
+                    NeedExtras();
                 }
 
                 return failed;
@@ -17681,6 +18326,9 @@ namespace Histq.App
             public string? FailedStep { get; set; }
             public int? StubDelayMs { get; set; }
             public bool? StubPartDelays { get; set; }
+
+            /// <summary>The run's <c>-HistqStubPageSeed YES</c> (task 17.3: GitHub's and GitLab's seeded variant).</summary>
+            public bool? StubPageSeed { get; set; }
             public PrTiming Timing { get; set; } = new();
             public PrRequests Requests { get; set; } = new();
             public string? ThreadNodeId { get; set; }
@@ -17694,6 +18342,7 @@ namespace Histq.App
             public PrGitLabSteps? GitLab { get; set; }
             public PrBitbucketSteps? Bitbucket { get; set; }
             public PrAzureSteps? Azure { get; set; }
+            public PrReviewExtras? ReviewExtras { get; set; }
             public List<string> BrowserRecorded { get; set; } = [];
             public int BrowserLaunched { get; set; }
             public List<PrStep> Steps { get; set; } = [];
@@ -17864,6 +18513,77 @@ namespace Histq.App
 
             /// <summary>Hosting requests the two presses made (none: the sort is the page's own).</summary>
             public int? SortRequests { get; set; }
+        }
+
+        /// <summary>The stub run's review extras (task 17.3): each step run, by name (its write, where it writes, in
+        /// <c>requests.actions</c> under the same name; a failed one in <c>pageSteps.notRun</c>), and each one skipped with
+        /// its reason (<c>notOffered</c>, <c>pageSeed</c>, <c>needsPageSeed</c>, <c>coveredByDiscard</c>).</summary>
+        private sealed class PrReviewExtras
+        {
+            public bool PageSeed { get; set; }
+            public SortedDictionary<string, PrExtraStep> Steps { get; set; } = new(StringComparer.Ordinal);
+            public SortedDictionary<string, string> Skipped { get; set; } = new(StringComparer.Ordinal);
+        }
+
+        /// <summary>One review extra (task 17.3); only booleans, ids, counts and timings, never a text. The fields a step
+        /// does not use stay null (not written).</summary>
+        private sealed class PrExtraStep
+        {
+            /// <summary>The page offered it (its target, button or pending review was there).</summary>
+            public bool? Offered { get; set; }
+
+            /// <summary>The change showed on the page before the host answered the write (the optimistic change).</summary>
+            public bool? AtOnce { get; set; }
+
+            /// <summary>After the write's re-read or reload: the change reads so (a delete or discard: it is gone).</summary>
+            public bool? Kept { get; set; }
+
+            /// <summary>Quote: the box the quote went to ("thread", "general" or "composer").</summary>
+            public string? Box { get; set; }
+
+            /// <summary>Quote: the box's draft is the returned text and starts with "&gt; ".</summary>
+            public bool? DraftQuoted { get; set; }
+
+            /// <summary>Quote: the page's focus key is the box's when the call returns.</summary>
+            public bool? FocusKeySet { get; set; }
+
+            /// <summary>Quote: the box took the focus key a few frames later.</summary>
+            public bool? FocusTaken { get; set; }
+
+            /// <summary>Hosting requests the step's own flow made (Quote, Apply on the host: none).</summary>
+            public int? Requests { get; set; }
+            public double? Ms { get; set; }
+
+            /// <summary>Start a review: the comment box showed under the line in the "+" press's call.</summary>
+            public bool? ComposerAtClick { get; set; }
+
+            /// <summary>The control's action ran (Apply on the host: the link taken; Apply suggestion: the press).</summary>
+            public bool? Pressed { get; set; }
+
+            /// <summary>Apply on the host: one link recorded (no browser started), https, on the pull request page's
+            /// host.</summary>
+            public bool? Recorded { get; set; }
+            public bool? Https { get; set; }
+            public bool? OnHost { get; set; }
+
+            /// <summary>Apply suggestion: the review comment whose suggestion it applied, the action running when the
+            /// press returned, the box built showing "Applied" (latched), the frames from the press to it, whether before
+            /// the host answered, the button gone after the reload, and whether the comment's menu would offer Apply
+            /// suggestion (by the menu's rule on its target).</summary>
+            public long? CommentId { get; set; }
+            public bool? BusyAtClick { get; set; }
+            public bool? AppliedShown { get; set; }
+            public int? ShownFrames { get; set; }
+            public bool? ShownBeforeAnswer { get; set; }
+            public bool? ButtonGone { get; set; }
+
+            /// <summary>Apply suggestion: the button was gone on the frame the box first showed "Applied"; the comment's
+            /// "…" menu built after the reload as its click builds it (Files changed's card), and whether it, or the one
+            /// before the press, lists Apply suggestion.</summary>
+            public bool? ButtonGoneAtShown { get; set; }
+            public bool? MenuShown { get; set; }
+            public bool? MenuOffersApply { get; set; }
+            public bool? MenuApplyBefore { get; set; }
         }
 
         /// <summary>The stub run's phase-10 steps (task 10.6); their writes are in <c>requests.actions</c>

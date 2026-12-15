@@ -28,8 +28,9 @@
 //   pencil, and its one reaction kind is a like button with its count (no chips row), as DiffThreadDrawing.header.
 //   Its files come from the session's local diff (RepoTabSession.PullRequestFilesAsync): loading until it lands, its
 //   failure line ("The files could not be diffed." or git's or Histq's words) in the part's card otherwise.
-// - Not mapped: host-like suggestion boxes with line numbers and their Apply buttons (a suggested change shows as the
-//   Mac's plain "Suggested change" with −/+ lines, and GitHub's pending note), real avatars (phase 18), text selection
+// - A suggested change shows as the Mac's plain "Suggested change" with −/+ lines, GitHub's pending note under it, and
+//   where the page applies suggestions (GitLab's) its box's Apply suggestion or "Applied" at the end of its title.
+// - Not mapped: host-like suggestion boxes with line numbers, real avatars (phase 18), text selection
 //   across lines of the table, and the DEBUG probes and UITiming lines. Every thread of the shown file gets its card
 //   (the Mac makes views for the rows on screen only), placed again on each scroll: fine for a pull request's usual
 //   threads per file.
@@ -914,6 +915,39 @@ internal sealed class PrFilesTab
     /// <summary>QA: the thread cards placed under the shown file's lines.</summary>
     internal int QaThreadCardsPlaced => _placed.Count(card => card is ThreadCard);
 
+    /// <summary>QA (task 17.3): the latest Apply suggestion button built for each host suggestion id, with what its
+    /// click runs; dropped once its box shows "Applied".</summary>
+    private readonly Dictionary<long, (Button Button, Func<Task> Press)> _qaApply = [];
+
+    /// <summary>QA: the host suggestion ids whose box was built showing "Applied" (latched; the probe clears it before
+    /// its press).</summary>
+    internal HashSet<long> QaAppliedShown { get; } = [];
+
+    /// <summary>QA: suggestion <paramref name="id"/>'s Apply suggestion button shows, enabled, in a placed card.</summary>
+    internal bool QaApplyShown(long id) =>
+        !_released && _qaApply.TryGetValue(id, out var entry) && entry.Button.IsEnabled && entry.Button.XamlRoot is not null;
+
+    /// <summary>QA (task 17.3): each comment's "…" menu as its click builds it, by the comment's target key (the latest
+    /// card's).</summary>
+    private readonly Dictionary<string, Func<MenuFlyout>> _qaMenus = new(StringComparer.Ordinal);
+
+    /// <summary>QA: the titles of the items the "…" click of the comment with target key <paramref name="key"/> would
+    /// show (a submenu by its own title); null when no card built that menu button.</summary>
+    internal IReadOnlyList<string>? QaMenuItems(string key) =>
+        !_released && _qaMenus.TryGetValue(key, out Func<MenuFlyout>? build)
+            ? [.. build().Items.Select(item => item switch
+            {
+                MenuFlyoutSubItem sub => sub.Text,
+                MenuFlyoutItem entry => entry.Text,
+                _ => "",
+            })]
+            : null;
+
+    /// <summary>QA: suggestion <paramref name="id"/>'s Apply suggestion pressed, as its Click runs it: the action's
+    /// task (it ends once the write and its reload are in); null when the button does not show
+    /// (<see cref="QaApplyShown"/>).</summary>
+    internal Task? QaApplySuggestion(long id) => QaApplyShown(id) ? _qaApply[id].Press() : null;
+
 #endif
     /// <summary>
     /// A "+" press on <paramref name="row"/>: the box opens under it (a box open elsewhere in the file moves there, its
@@ -1561,6 +1595,9 @@ internal sealed class PrFilesTab
                 leading.Children.Add(PrUi.Avatar(comment.User?.Login ?? "ghost", 20));
             leading.Children.Add(new TextBlock { Text = author, FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
 
+            string? hiddenNote = context.Hides && comment.IsMinimized ? PrHiddenReason.Note(comment.MinimizedReason) : null;
+            bool shown = hiddenNote is null || Owner._revealed.Contains(comment.Id);
+            IReadOnlyList<(List<string> Old, List<string> New)> suggestions = Suggestions(comment, context.Section);
             PrCommentTarget? menu = null;
             PrReactionTarget? reactions = null;
             if (context.HostLike && context.Options is { } options)
@@ -1570,7 +1607,9 @@ internal sealed class PrFilesTab
                     leading.Children.Add(Capsule(DisplayText.Sanitize(badge), PaletteResources.Brush("TabTitleBrush"), new SolidColorBrush(PrUi.WithAlpha(Microsoft.UI.Colors.White, 0.3))));
                 if (comment.IsPending)
                     leading.Children.Add(Capsule("Pending", ConflictTone));
-                if (PrCommentSuggestion.IsApplied(comment, options))
+                // Only while the suggestion boxes are not shown: each shown box says Applied itself
+                // (DiffLineTable.swift 3572-3573 at 76522de).
+                if (PrCommentSuggestion.IsApplied(comment, options) && !(shown && suggestions.Count > 0))
                     leading.Children.Add(Capsule("Applied", PaletteResources.Brush("DiffAddedSignBrush")));
             }
             else if (comment.IsPending)
@@ -1585,8 +1624,6 @@ internal sealed class PrFilesTab
                 leading.Children.Add(when);
             }
 
-            string? hiddenNote = context.Hides && comment.IsMinimized ? PrHiddenReason.Note(comment.MinimizedReason) : null;
-            bool shown = hiddenNote is null || Owner._revealed.Contains(comment.Id);
             if (hiddenNote is not null)
             {
                 leading.Children.Add(new TextBlock { Text = hiddenNote, FontSize = 11, Opacity = 0.6, VerticalAlignment = VerticalAlignment.Center });
@@ -1619,7 +1656,6 @@ internal sealed class PrFilesTab
             stack.Children.Add(header);
 
             bool editing = menu is not null && menu.CanEdit && context.Editing.Contains(menu.Key);
-            IReadOnlyList<(List<string> Old, List<string> New)> suggestions = Suggestions(comment, context.Section);
             if (editing && menu is not null)
             {
                 stack.Children.Add(Editor(menu, context.Busy));
@@ -1640,8 +1676,13 @@ internal sealed class PrFilesTab
                     });
                 }
 
-                foreach ((List<string> old, List<string> @new) in suggestions)
-                    stack.Children.Add(SuggestionView(old, @new, comment.IsPending && context.Options?.Suggestions == PrSuggestionMenu.Open, context.HostLike));
+                for (int index = 0; index < suggestions.Count; index++)
+                {
+                    (List<string> old, List<string> @new) = suggestions[index];
+                    stack.Children.Add(SuggestionView(
+                        old, @new, comment.IsPending && context.Options?.Suggestions == PrSuggestionMenu.Open, context.HostLike,
+                        SuggestionAction(comment, index, context)));
+                }
             }
 
             // One kind (Azure DevOps's like): its count is on the header's like button, no row.
@@ -1733,12 +1774,69 @@ internal sealed class PrFilesTab
             return result;
         }
 
-        /// <summary>A suggested change: "Suggested change", the replaced lines "− " in red and the new ones "+ " in green
-        /// (monospaced), and GitHub's note under a pending comment's.</summary>
-        private static FrameworkElement SuggestionView(List<string> old, List<string> @new, bool pendingNote, bool hostLike)
+        /// <summary>
+        /// The box's own control on suggested change <paramref name="index"/> of <paramref name="comment"/>, where the
+        /// page applies suggestions (PrSuggestionMenu.Apply, GitLab's): Apply suggestion with the host's suggestion id
+        /// while it is appliable and not applied (off while an action runs; the page shows it applied at once), "Applied"
+        /// once it is; null otherwise. Ported from PRDetailView.swift at 76522de (PRFilesTab.boxed) and
+        /// DiffLineTable.swift at 76522de (DiffThreadCellView.applyRect, drawSuggestion).
+        /// </summary>
+        private FrameworkElement? SuggestionAction(HostedReviewComment comment, int index, CardContext context)
+        {
+            if (!context.HostLike || context.Options?.Suggestions != PrSuggestionMenu.Apply || index >= comment.Suggestions.Count)
+                return null;
+            HostedSuggestion host = comment.Suggestions[index];
+            if (host.Applied)
+            {
+#if HISTQ_QA
+                Owner._qaApply.Remove(host.Id);
+                Owner.QaAppliedShown.Add(host.Id);
+#endif
+                return Capsule("Applied", PaletteResources.Brush("DiffAddedSignBrush"));
+            }
+
+            if (!host.Appliable)
+                return null;
+            Button apply = PrUi.TextButton("Apply suggestion");
+            ToolTipService.SetToolTip(apply, "Commit this suggestion on the source branch");
+            apply.IsEnabled = !context.Busy;
+            long commentID = comment.Id;
+            long id = host.Id;
+            // Owner.Perform's call, its task kept for the QA hook.
+            Task Press() => Owner._released || Owner.Page.IsBusy(Owner.Number)
+                ? Task.CompletedTask
+                : Owner.Page.Perform(new PullRequestAction.ApplySuggestion(commentID, id), Owner.Number, Owner._session.PageHost);
+
+            apply.Click += (_, _) => _ = Press();
+#if HISTQ_QA
+            Owner._qaApply[id] = (apply, Press);
+#endif
+            return apply;
+        }
+
+        /// <summary>A suggested change: "Suggested change" (with <paramref name="action"/> at its end: Apply suggestion or
+        /// Applied), the replaced lines "− " in red and the new ones "+ " in green (monospaced), and GitHub's note under a
+        /// pending comment's.</summary>
+        private static FrameworkElement SuggestionView(
+            List<string> old, List<string> @new, bool pendingNote, bool hostLike, FrameworkElement? action = null)
         {
             var stack = new StackPanel { Spacing = 0, Margin = new Thickness(hostLike ? 26 : 0, 4, 0, 0) };
-            stack.Children.Add(new TextBlock { Text = "Suggested change", FontSize = 11, FontWeight = FontWeights.SemiBold, Opacity = 0.6, Margin = new Thickness(0, 0, 0, 2) });
+            var title = new TextBlock { Text = "Suggested change", FontSize = 11, FontWeight = FontWeights.SemiBold, Opacity = 0.6, VerticalAlignment = VerticalAlignment.Center };
+            if (action is null)
+            {
+                title.Margin = new Thickness(0, 0, 0, 2);
+                stack.Children.Add(title);
+            }
+            else
+            {
+                var head = new Grid { ColumnSpacing = 6, Margin = new Thickness(0, 0, 0, 4) };
+                head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                head.Children.Add(title);
+                Grid.SetColumn(action, 1);
+                head.Children.Add(action);
+                stack.Children.Add(head);
+            }
             var mono = new FontFamily(SettingsRows.MonoFont);
             void Add(string sign, string text, string brush)
             {
@@ -1892,6 +1990,9 @@ internal sealed class PrFilesTab
                     return;
                 MenuFor(target, editsInHeader, button).ShowAt(button);
             };
+#if HISTQ_QA
+            Owner._qaMenus[target.Key] = () => MenuFor(target, editsInHeader, button);
+#endif
             return button;
         }
 
