@@ -464,10 +464,10 @@
 #       pageSteps.notRun empty. No open count, re-read or merge check.
 #   windows/scripts/qa-data.sh leak-grep <file|dir>...
 #       Scans the files (a folder: every file under it) for token text: ghp_, gho_, ghu_, ghs_, ghr_ tokens,
-#       github_pat_, glpat-, x-access-token, a Bearer token (not "Bearer [redacted]"), refresh_token and the GitHub
-#       stub's fake token histq_stub_fake_token (UTF-8, and UTF-16 when the file has a BOM or NUL bytes). The same
-#       patterns serve check-activity, check-signin and check-pr. Prints "LEAK <file>: <pattern name>" per hit, never the matched
-#       text; exits 1 on any hit, an unreadable file or no file scanned, 2 on bad arguments or a missing path.
+#       github_pat_, glpat-, x-access-token, a Bearer token (not "Bearer [redacted]"), refresh_token, the GitHub
+#       stub's fake token histq_stub_fake_token, a JWT (eyJ...) and a Bitbucket ATBB app password (UTF-8, and UTF-16
+#       when the file has a BOM or NUL bytes). The same patterns serve check-activity, check-signin and check-pr.
+#       Prints "LEAK <file>: <pattern name>" per hit, never the matched text; exits 1 on any hit, an unreadable file or no file scanned, 2 on bad arguments or a missing path.
 #   windows/scripts/qa-data.sh persist-profile
 #       Prints (changes nothing itself) the PowerShell 5 script (ASCII) that seeds the M8 persistent sign-in profile in
 #       C:\HistqQA\persist\m8-github: its own state folder (state\profiles.json: one default profile with the fixed id
@@ -711,6 +711,36 @@
 #       conflict's load and check-tool 160 / 100 and the recolour median 350 as exit-m4 does. A folder holding any other
 #       file (but .DS_Store, a WARN) is refused, nothing graded. Prints each check's lines, PASS or FAIL per run and
 #       "exit-m7: PASS|FAIL, n of m passed"; exits 1 on any FAIL, missing file or refused folder, 2 on bad arguments.
+#   windows/scripts/qa-data.sh exit-m8-plan [results-dir]
+#       Prints the M8 exit run for WinVM2 (default results-dir ~/Downloads/HistqQA-probes/m8-exit) on the build
+#       vm-build.sh -Test publishes to C:\Build\Histq\out\arm64 (no CI artifact): the build, fixtures (fx-graph, fx-ops
+#       and the perf zips) and pr-stub-repo script to copy, the First line, Setup (du; the zips, git, the build, the
+#       pr-stub script and the persistent profile checked; the Histq/ credentials listed), then every probe run with the
+#       launch that passed in M8 phases 2-19, each a PowerShell line (its fresh fixture and emptied state folder
+#       C:\HistqQA\state\m8-exit-<name>), a fetch line to <results-dir>/<name>.json, a crash.log line and a stand-alone
+#       grader line: html and html-interactive (-HistqHtmlRun, the latter with a real wheel and click), signin-github,
+#       signin-gitlab and signin-azure (stub sign-ins), signin-refused and pr-refused (no stub flag: refused), github-pr
+#       (with the phase-10 issue, create PR, chip and refresh steps), github-seeded, gitlab-pr, gitlab-seeded,
+#       bitbucket-pr, bbdc-pr and azure-pr (-HistqPrRun stub at delay 300 on the pr-stub-repo fixture made again),
+#       avatars and avatars-gl (-HistqAvatarRun stub), sync and toasts (phase 19's -HistqSyncProbe / -HistqToastProbe
+#       m6x), and exit-m4's perf gates with -HistqGitHubStub YES -HistqAvatarMode real (perf-history, perf-blame,
+#       perf-recolour). Then the real-click sessions (click-github, click-gitlab, click-bitbucket, click-avatars,
+#       click-menus), the real GitHub check (a read-only gh pre-check of PR #2, the fresh device-flow sign-in on the
+#       persistent profile: Disconnect, then Add Account, the user typing the code; pr-real, -HistqPrRun real:2 on its
+#       demo repo; a read-only gh read-back), Cleanup (crash.log, processes and a token grep of the logs and probe
+#       files; every Credential Manager record of the persistent profile id deleted and no Histq/ target left; the
+#       run's folders, the persistent profile, the pr-stub fixture, the installed build and the phases' leftovers
+#       removed; sshd's state and du; then the build output) and what is checked by hand. A results-dir that is empty, /, $HOME or
+#       holds a single quote is refused (exit 2); its First line removes only this plan's file names.
+#   windows/scripts/qa-data.sh exit-m8 <results-dir>
+#       Checks the M8 exit run's files in <results-dir>, named <name>.json as exit-m8-plan names them: each must record
+#       the planned fields (a pr file its mode, host and stubPageSeed, a sign-in file its kind, an avatars file its
+#       kind, sync and toasts their name, a perf file its spec), then check-html (--interactive for html-interactive),
+#       check-signin, check-pr, check-avatars, check-sync, check-toasts, check-tool 160 / 100 and the recolour median
+#       350 as exit-m4 does, and for the refused runs: refused, exit 2, ok not true and every request count 0; then
+#       leak-grep over the whole folder. A folder holding any other file (but .DS_Store, a WARN) is refused, nothing
+#       graded; a missing file is a FAIL. Prints each check's lines, PASS or FAIL per run and "exit-m8: PASS|FAIL, n
+#       of m passed"; exits 1 on any FAIL, missing file or refused folder, 2 on bad arguments.
 set -euo pipefail
 
 die() { echo "qa-data: $*" >&2; exit 1; }
@@ -728,7 +758,7 @@ usage() {
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
-    "| exit-m7 <results-dir> | exit-m7-plan [results-dir] | exit-m7-script" >&2
+    "| exit-m7 <results-dir> | exit-m7-plan [results-dir] | exit-m7-script | exit-m8 <results-dir> | exit-m8-plan [results-dir]" >&2
   exit 2
 }
 
@@ -750,7 +780,8 @@ log_args=(
 # The leak grep's patterns, one "<name> <Python regex>" per line (a name holds no space), handed to the checkers as
 # QA_LEAK_PATTERNS (check-activity, check-signin, check-pr, leak-grep). A hit is reported by its name only, never its text.
 # Bearer needs a token character after it, so the redactor's "Bearer [redacted]" is no hit; refresh_token is matched
-# bare (no probe file or log has a reason to name it); histq_stub_fake_token is the GitHub stub's token (GitHubStub.Token).
+# bare (no probe file or log has a reason to name it); histq_stub_fake_token is the GitHub stub's token (GitHubStub.Token);
+# jwt is a JWT's header and dot (Azure DevOps tokens), ATBB a Bitbucket app password.
 leak_patterns='ghp_ (?i)ghp_[A-Za-z0-9]{8,}
 gho_ (?i)gho_[A-Za-z0-9]{8,}
 ghu_ (?i)ghu_[A-Za-z0-9]{8,}
@@ -761,7 +792,9 @@ glpat- (?i)glpat-
 x-access-token (?i)x-access-token
 Bearer \bBearer\s+[A-Za-z0-9._~+/=-]
 refresh_token (?i)refresh_token
-histq_stub_fake_token histq_stub_fake_token'
+histq_stub_fake_token histq_stub_fake_token
+jwt eyJ[A-Za-z0-9_-]{10,}\.
+ATBB ATBB[A-Za-z0-9_=-]{8,}'
 
 is_count() { case "$1" in '' | *[!0-9]*) return 1 ;; esac; [ "$1" -gt 0 ]; }
 # has_word <word> <space-separated list>
@@ -7110,6 +7143,583 @@ exit_m7() {
   [ -z "$failures" ]
 }
 
+# The M8 exit run (phase 20). Every launch below is one that passed in WinVM2 in M8 phases 2-19 (each phase file's
+# ## Results), on the build windows/scripts/vm-build.sh publishes to C:\Build\Histq\out\arm64 (plan README "Build in
+# WinVM2, not on CI"; no CI artifact, no <RUN>), with fresh fixtures and state folders. Each run is one PowerShell line
+# (as exit-m6's), its probe file fetched through <results-dir>-incoming (seven runs write pr.json).
+m8_vm='WinVM2'
+m8_root='C:\HistqQA\m8-exit'
+m8_persist='C:\HistqQA\persist\m8-github'
+m8_demo='C:\HistqQA\data\m8-pr-stub\demo'
+m8_launch="\$f='C:\\Build\\Histq\\out\\arm64'; & \$f\\vm-install.ps1 -Folder \$f -Wait -AppArgs "
+m8_du="'{0:N0} bytes in C:\\HistqQA' -f (Get-ChildItem C:\\HistqQA -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum"
+
+# The M8 exit run's probe runs in VM order, fields split at "|": the result's name (<results-dir>/<name>.json), the
+# setup (none: only its emptied state folder; pr-stub: the pr-stub-repo fixture made again with -Force and its demo repo
+# opened, as phases 9-19 ran it; graph-other: a fresh fx-graph copy plus one commit by other@histq.invalid (phase 18);
+# ops-sync: a fresh fx-ops copy with exit-m6's sync prep, ops: a fresh fx-ops copy, both with auto-fetch off (phase 19);
+# zip:<fixture>: a fresh fx-<fixture> copy; persist: the persistent profile's own state folder and demo repo, never
+# emptied), the file copied from <stateDir>\Probes, the check (html, html-interactive, signin, pr, avatars, sync,
+# toasts, refused, tool:<ms>, recolour:<ms>), the fields its JSON must record (k=v,...: a file from another run is
+# never graded as this one; - for the perf runs, whose spec exit-m4's spec check compares) and the probe's flags as
+# flag|value pairs (the first value is the spec a perf run records). Issues, Create PR and the PR chips (phase 10) are
+# the github-pr run's phase10 steps; the review extras (phase 17) are every pr run's reviewExtras. The perf runs are
+# exit-m4's rows with the flags phase 18 measured them with. pr-real, the real GitHub check, is last.
+exit_m8_runs() {
+  cat <<'RUNS'
+html|none|html-run.json|html|mode=auto|-HistqHtmlRun|auto|-HistqWindowSize|1280,800
+html-interactive|none|html-run.json|html-interactive|mode=interactive|-HistqHtmlRun|interactive|-HistqWindowSize|1280,800
+signin-github|none|signin.json|signin|kind=github|-HistqGitHubStub|YES|-HistqSignInRun|github
+signin-gitlab|none|signin.json|signin|kind=gitlab|-HistqGitHubStub|YES|-HistqHostingStubKind|gitlab|-HistqSignInRun|gitlab
+signin-azure|none|signin.json|signin|kind=azure|-HistqGitHubStub|YES|-HistqHostingStubKind|azure|-HistqSignInRun|azure
+signin-refused|none|signin.json|refused|kind=github|-HistqSignInRun|github
+github-pr|pr-stub|pr.json|pr|mode=stub,host=github,stubPageSeed=false|-HistqGitHubStub|YES|-HistqGitHubStubDelay|300|-HistqPrRun|stub
+github-seeded|pr-stub|pr.json|pr|mode=stub,host=github,stubPageSeed=true|-HistqGitHubStub|YES|-HistqStubPageSeed|YES|-HistqGitHubStubDelay|300|-HistqPrRun|stub
+gitlab-pr|pr-stub|pr.json|pr|mode=stub,host=gitlab,stubPageSeed=false|-HistqGitHubStub|YES|-HistqHostingStubKind|gitlab|-HistqGitHubStubDelay|300|-HistqPrRun|stub
+gitlab-seeded|pr-stub|pr.json|pr|mode=stub,host=gitlab,stubPageSeed=true|-HistqGitHubStub|YES|-HistqHostingStubKind|gitlab|-HistqStubPageSeed|YES|-HistqGitHubStubDelay|300|-HistqPrRun|stub
+bitbucket-pr|pr-stub|pr.json|pr|mode=stub,host=bitbucket,stubPageSeed=false|-HistqGitHubStub|YES|-HistqHostingStubKind|bitbucket|-HistqGitHubStubDelay|300|-HistqPrRun|stub
+bbdc-pr|pr-stub|pr.json|pr|mode=stub,host=bbdc,stubPageSeed=false|-HistqGitHubStub|YES|-HistqHostingStubKind|bbdc|-HistqGitHubStubDelay|300|-HistqPrRun|stub
+azure-pr|pr-stub|pr.json|pr|mode=stub,host=azure,stubPageSeed=false|-HistqGitHubStub|YES|-HistqHostingStubKind|azure|-HistqGitHubStubDelay|300|-HistqPrRun|stub
+pr-refused|pr-stub|pr.json|refused|mode=stub|-HistqPrRun|stub
+avatars|graph-other|avatars.json|avatars|kind=GitHub|-HistqGitHubStub|YES|-HistqAvatarRun|stub
+avatars-gl|graph-other|avatars.json|avatars|kind=GitLab|-HistqGitHubStub|YES|-HistqHostingStubKind|gitlab|-HistqAvatarRun|stub
+sync|ops-sync|sync.json|sync|name=m6x|-HistqSyncProbe|m6x
+toasts|ops|toasts.json|toasts|name=m6x|-HistqToastProbe|m6x
+RUNS
+  local name fixture probe check prep rest
+  while IFS='|' read -r name fixture probe check prep rest; do
+    case "$name" in
+      tool-history | tool-blame | editor-recolour)
+        echo "perf-${name#*-}|zip:$fixture|$probe|$check|-|$rest|-HistqGitHubStub|YES|-HistqAvatarMode|real" ;;
+    esac
+  done < <(exit_m4_runs)
+  echo "pr-real|persist|pr.json|pr|mode=real,host=github|-HistqPrRun|real:2"
+}
+
+# The file names exit-m8 expects in its results folder, one per line: every run's <name>.json.
+exit_m8_expected() {
+  local name rest
+  while IFS='|' read -r name rest; do
+    [ -n "$name" ] && echo "$name.json"
+  done < <(exit_m8_runs)
+}
+
+# exit_m8_persist_id: QaFlags.PersistentProfileIdText, read as persist-profile reads it.
+exit_m8_persist_id() {
+  local source="$repo_root/windows/src/Histq.App/Debug/QaFlags.cs" id
+  [ -f "$source" ] || die "no $source: the persistent profile id is read from QaFlags.PersistentProfileIdText"
+  id="$(sed -n 's/.*const string PersistentProfileIdText = "\([^"]*\)";.*/\1/p' "$source")"
+  [[ "$id" =~ ^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$ ]] ||
+    die "QaFlags.PersistentProfileIdText not found once as an upper-case GUID in $source"
+  printf '%s\n' "$id"
+}
+
+# exit_m8_needs <name> <setup>: what a run expects and does, beyond Setup.
+exit_m8_needs() {
+  case "$1" in
+    html) echo "nothing (no repo tab); 1280 x 800 px client size; the WebView2 runtime" ;;
+    html-interactive)
+      echo "start the ps line in the background (README VM chain 5b), then with vmpal_tree / vmpal_act (focus checked"
+      echo "         first): at the status HTMLRUN READY a real wheel (vmpal_scroll) over the hostile page's box, then a"
+      echo "         real click on QA LINK (within 120 s); at HTMLRUN READY2 a real wheel over the 2.5 MB page (within"
+      echo "         60 s); it ends at HTMLRUN DONE" ;;
+    signin-*refused | pr-refused) echo "no hosting stub flag: refused before anything (exit 2, zero requests)" ;;
+    signin-*) echo "nothing (a fresh random profile id, Disconnect at its end; the persistent target is compared, never touched)" ;;
+    *-pr | *-seeded) echo "the pr-stub-repo fixture, made again by the line (C:\\HistqQA\\data\\m8-pr-stub.ps1 -Force)" ;;
+    avatars*) echo "an empty avatar cache (the emptied state folder); no -HistqAvatarMode (the run sets the mode)" ;;
+    sync | toasts) echo "nothing but the fixture (local bare remotes only); the name m6x as phase 19 ran it" ;;
+    perf-*) echo "the perf fixtures (qa-data.sh perf-fixtures); real avatars on the stub (phase 18's regression gates)" ;;
+    pr-real) echo "the fresh device-flow sign-in above, on the persistent profile; no hosting stub flag" ;;
+  esac
+}
+
+# exit_m8_ps <name> <setup> <state> <flags>: the run's PowerShell line (one argument for -Command).
+exit_m8_ps() {
+  local name="$1" setup="$2" state="$3" flags="$4" root="$m8_root\\$1" open="" args flag value
+  local git="\$g='C:\\Program Files\\Git\\cmd\\git.exe'; "
+  case "$setup" in
+    none) printf 'Remove-Item -Recurse -Force %s -ErrorAction SilentlyContinue; ' "$state" ;;
+    pr-stub)
+      printf '& C:\\HistqQA\\data\\m8-pr-stub.ps1 -Force | Select-Object -Last 1; '
+      printf 'Remove-Item -Recurse -Force %s -ErrorAction SilentlyContinue; ' "$state"
+      open="$m8_demo" ;;
+    graph-other)
+      printf '%s$r='"'"'%s'"'"'; Remove-Item -Recurse -Force $r, %s -ErrorAction SilentlyContinue; ' "$git" "$root" "$state"
+      printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-graph.zip $r; '
+      printf '& $g -C "$r\\graph" -c user.name=Other -c user.email=other@histq.invalid commit --allow-empty -q -m Other-author; '
+      open="$root\\graph" ;;
+    ops | ops-sync)
+      printf '%s$r='"'"'%s'"'"'; $o="$r\\ops"; Remove-Item -Recurse -Force $r, %s -ErrorAction SilentlyContinue; ' \
+        "$git" "$root" "$state"
+      printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-ops.zip $r; '
+      if [ "$setup" = ops-sync ]; then
+        exit_m6_prep sync "$name"
+        printf '& $g -C $o update-index -q --refresh; '
+      fi
+      exit_m6_seed - ops "$state"
+      open="$root\\ops" ;;
+    zip:*)
+      printf '$r='"'"'%s'"'"'; Remove-Item -Recurse -Force $r, %s -ErrorAction SilentlyContinue; ' "$root" "$state"
+      printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-%s.zip $r; ' "${setup#zip:}"
+      open="$root\\${setup#zip:}" ;;
+    persist)
+      # Never emptied: only this run's own outputs go, so an older pr.json is never fetched as this run's.
+      printf 'Remove-Item -Force %s\\Probes\\pr.json, %s\\Logs\\crash.log -ErrorAction SilentlyContinue; ' "$state" "$state"
+      open="$m8_persist\\demo" ;;
+    *) die "unknown exit-m8 setup '$setup'" ;;
+  esac
+  # vm-install joins -AppArgs with spaces: every probe value is quoted for Histq.exe's own command line.
+  args="'-HistqStateDir','$state'"
+  [ -z "$open" ] || args="$args,'-HistqOpen','$open'"
+  while [ -n "$flags" ]; do
+    flag="${flags%%|*}"
+    flags="${flags#*|}"
+    value="${flags%%|*}"
+    if [ "$value" = "$flags" ]; then flags=""; else flags="${flags#*|}"; fi
+    args="$args,'$flag','\"$value\"'"
+  done
+  printf '%s%s; "exit=$LASTEXITCODE"\n' "$m8_launch" "$args"
+}
+
+# exit_m8_grader <check> <file>: the stand-alone grader line of a run (exit-m8 also checks the planned fields), or a
+# note in parentheses for the checks only exit-m8 runs (refused, recolour).
+exit_m8_grader() {
+  case "$1" in
+    html) echo "check-html '$2'" ;;
+    html-interactive) echo "check-html '$2' --interactive" ;;
+    signin | pr | avatars | toasts) echo "check-$1 '$2'" ;;
+    sync) echo "check-sync '$2' m6x" ;;
+    tool:*) echo "check-tool '$2' ${1#tool:}" ;;
+    recolour:*) echo "(graded only by exit-m8: the recolour median <= ${1#recolour:} ms, as exit-m4 grades it)" ;;
+    refused) echo "(graded only by exit-m8: refused, exit 2, zero requests)" ;;
+  esac
+}
+
+# exit_m8_print_run <index> <count> <dir> <name> <setup> <probe> <check> <fields> <flags>: one run's lines.
+exit_m8_print_run() {
+  local index="$1" count="$2" dir="$3" name="$4" setup="$5" probe="$6" check="$7" fields="$8" flags="$9" state grader
+  if [ "$setup" = persist ]; then state="$m8_persist\\state"; else state="C:\\HistqQA\\state\\m8-exit-$name"; fi
+  echo
+  [ "$fields" = - ] && fields="its spec"
+  echo "[$index/$count] $name  ($setup, $probe, check $check, fields $fields)"
+  echo "  needs: $(exit_m8_needs "$name")"
+  printf '  ps:    '
+  exit_m8_ps "$name" "$setup" "$state" "$flags"
+  printf "  fetch: rm -f '%s/%s.json' '%s-incoming/%s' && \"\$VMPAL\" --cli cp '%s:%s\\\\Probes\\\\%s' '%s-incoming/' && mv '%s-incoming/%s' '%s/%s.json'\n" \
+    "$dir" "$name" "$dir" "$probe" "$m8_vm" "$state" "$probe" "$dir" "$dir" "$probe" "$dir" "$name"
+  printf '  crash: "$VMPAL" --cli exec "%s" --timeout 1m -- powershell.exe -NoProfile -Command ' "$m8_vm"
+  printf '"Get-Content %s\\Logs\\crash.log -ErrorAction SilentlyContinue"\n' "$state"
+  grader="$(exit_m8_grader "$check" "$dir/$name.json")"
+  case "$grader" in
+    "("*) echo "  check: $grader" ;;
+    *) echo "  check: windows/scripts/qa-data.sh $grader" ;;
+  esac
+}
+
+# The real-click sessions (no probe: the window stays up until it is closed), fields name|setup|flags as
+# exit_m8_runs: click-github (phases 8-10 on the GitHub stub), click-gitlab (phase 12, the seeded stub MR),
+# click-bitbucket (phase 14), click-avatars (phase 18, the avatars run's repo on the stub, no -HistqAvatarMode: the
+# flag would win over the Settings picker) and
+# click-menus (phase 19: a fresh fx-ops copy with a stash, a linked worktree and an untracked file, auto-fetch off).
+exit_m8_clicks() {
+  cat <<'CLICKS'
+click-github|pr-stub|-HistqGitHubStub|YES
+click-gitlab|pr-stub|-HistqGitHubStub|YES|-HistqHostingStubKind|gitlab|-HistqStubPageSeed|YES
+click-bitbucket|pr-stub|-HistqGitHubStub|YES|-HistqHostingStubKind|bitbucket
+click-avatars|graph-other|-HistqGitHubStub|YES
+click-menus|ops|-
+CLICKS
+}
+
+# The checks exit-m8 does not do: the build, Mac, interactive and VM-side items of the M8 exit list (phase 20's Phase
+# verify), and the user-run checks the phases left.
+exit_m8_manual() {
+  cat <<'NOTE'
+Not checked here (phase 20's Phase verify; record each in its ## Results):
+  (1) Build and tests: vm-build.sh -Test (Setup) published the app and ran Histq.Core.Tests and Histq.Platform.Tests
+    natively on ARM64 with 0 failed (record both counts); every hosting suite is in Histq.Core.Tests. CI runs only when
+    windows-port is pushed at the M8 exit (README "Build in WinVM2, not on CI").
+  (2) Core pr-open lines equal the Mac's for all five hosts: PROpenRequestTests (it asserts the lines recorded from
+    76522de in phase 7.1) passed in that test run and on the Mac:
+    ~/.dotnet/dotnet test windows/tests/Histq.Core.Tests/Histq.Core.Tests.csproj --filter "FullyQualifiedName~PROpenRequestTests"
+  (3) The real GitHub check above: the fresh device-flow sign-in (Disconnect, then Add Account on the same profile and
+    state folder), pr-real graded here (10-17 requests per open, 2-4 per reply and resolve, clean-up ok), the Mac
+    read-back (the reply 404, the thread unresolved).
+  (4) Real clicks, after the probe runs and before the real GitHub check, one session at a time in this order
+    (vm-install stops every running Histq: close a session's window before the next line). Check focus with vmpal_tree
+    before every click; mask on for clicks and typing:
+    click-github (phases 8-10, GitHub stub): the sidebar's PRs tab capsule, and the three capsules still whole at the
+      narrowest sidebar width; a wheel over the PR list scrolls it; the PR list and header glyphs drawn (no boxes);
+      #1 opens with its placeholder at once, then the header (back, title, #1, state pill, reload, Open on GitHub),
+      still laid out at a 480 px wide window; Conversation: the reply row grows while typing, the reaction picker
+      opens, a comment's menu lists Edit, Quote reply, Copy Markdown; the merge box (status, Checks / Comments /
+      Approvals, Merge commit picker, Checkout Locally, Close, link) and the side column; Merge -> "Merge #1?" with the
+      Mac wording -> Merge -> no error (the stub keeps no merge); Files changed -> hover shows "+" with its tooltip ->
+      "Comment on line 3" -> type -> Comment -> a thread card under line 3 with a reply box; the #1 chip on the
+      origin/feature badge; right-click it -> Create Pull Request from origin/feature... -> main <- feature, title
+      Feature, description from the template ("## Summary", the marker line) -> Create -> #3 opens in panel 2; New Tab
+      -> Clone... -> Source GitHub (the default), "5 repositories", search "dot" -> dotfiles -> location
+      C:\HistqQA\data\m8-pr-stub -> Clone -> the dotfiles tab opens from the local hosted copy.
+    click-gitlab (phase 12, GitLab stub with the page seed): MRs tab with !1 and the !1 graph chip; the MR header
+      "stub requested to merge feature into main ...", tabs Overview / Commits / Pipelines / Changes, the Review pending
+      card, the award bar, the Approve box, the merge box "Ready to merge!" with Rebase source branch, Delete source
+      branch and Squash commits, the Activity sort toggle (its arrow flips, the description stays first), the sidebar
+      rows with Edit; Squash + Merge -> "Squash and Merge !1? ..." -> Cancel.
+    click-bitbucket (phase 14, Bitbucket Cloud stub): PRs tab (My PRs #1, Review requested #2, All open); the header
+      with Approve / Request changes; the merge area (Merge commit picker, Close source branch ticked, Checkout Locally,
+      Close Pull Request); the sidebar's Builds, Reports, Merge checks, Reviewers, Tasks; Create a task "Windows QA
+      task" + Enter -> Tasks 1 with the task; Merge -> "Merge #1? ..." -> Cancel.
+    click-avatars (phase 18; no phase listed a click for it, the avatars runs grade it: a look by eye only): Settings >
+      General > Avatars > Commit avatars: Real -> the stub's picture in the graph's nodes, the selected commit's
+      detail and a Ctrl multi-selection's rows, the other@histq.invalid author still drawn generated; Colored -> the
+      graph, the detail and the rows redrawn in it; back to Generated.
+    click-menus (phase 19, the user-run follow-up): the red destructive items as drawn: readable on hover, press and
+      keyboard focus, and a disabled red item grey, in the branch, tag, stash (stash@{0}), remote (origin), worktree
+      (ops-w2), commit row, WIP row (qa-untracked.txt) and graph badge Delete menus. The submodule menu is graded by
+      the toasts run's menus step only (fx-ops has no submodule); the rejected push's Pull card by the sync run (its
+      real button).
+  (5) User-run, not part of this run (each phase's Follow-ups): gate (c) of the WebView2 page at 100 % display scale
+    (phase 2; WinVM2 runs at 200 % and its shared scale is not changed); the loopback checks of phase 5 (two Bitbucket
+    sign-ins back to back on port 47823, Azure's http://localhost redirect from a real browser, the text for a port
+    Windows refuses: real Bitbucket and Microsoft accounts, outside the Real GitHub rules); a Bitbucket sign-in (no
+    -HistqSignInRun kind for it: the run knows github, gitlab and azure); the PR chip refreshed on window activation
+    (phase 10.4: needs a pull request made elsewhere on a real host, which the Real GitHub rules forbid).
+  (6) No crash.log: every run's crash line and Cleanup's list; no token in any probe JSON (exit-m8's leak-grep) or log
+    (Cleanup's token grep); no credential or prompt window at any time (vmpal_tree).
+  (7) VM cleaned: du of C:\HistqQA from Setup and Cleanup recorded; the persistent token deleted and cmdkey /list
+    showing no Histq/ target at all; C:\HistqQA\persist removed; sshd Stopped, Manual (Cleanup's line); the build
+    output removed after the run, WinVM2's diskUsedGB before and after reported; the final report tells the user to
+    revoke the Histq grant at github.com/settings/applications (a local delete does not revoke it).
+NOTE
+}
+
+exit_m8_plan() {
+  [ $# -le 1 ] || usage
+  local dir="${1-$HOME/Downloads/HistqQA-probes/m8-exit}" count index=0
+  # The "First:" line's rm -f is run as printed: no empty folder, /, $HOME or a quote that ends its quoting.
+  while [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
+  case "$dir" in
+    "" | "${HOME%/}" | *"'"*)
+      echo "qa-data: refused results folder '${1-}': empty, /, \$HOME or holding a single quote (its rm -f line is run as printed)" >&2
+      exit 2 ;;
+  esac
+  local name setup probe check fields rest names probes id run_real=""
+  local exec="\"\$VMPAL\" --cli exec \"$m8_vm\""
+  id="$(exit_m8_persist_id)"
+  count="$(exit_m8_runs | grep -c .)"
+  echo "M8 exit run: $count probe runs in $m8_vm on the vm-build.sh build (plan README, VM chain; pr-real is the real"
+  echo "  GitHub check), then:"
+  echo "  windows/scripts/qa-data.sh exit-m8 $dir"
+  echo "Build (on the Mac; VMBUILD chain, only when no other session builds in $m8_vm): bash windows/scripts/vm-build.sh -Test"
+  echo "  -> C:\\Build\\Histq\\out\\arm64 (app\\Histq.exe, vm-install.ps1 beside it), Core and Platform tests 0 failed."
+  echo "Fixtures (on the Mac): windows/scripts/qa-data.sh fixtures ~/Downloads/HistqQA-data graph ops and"
+  echo "  windows/scripts/qa-data.sh perf-fixtures ~/Downloads/HistqQA-data; copy fx-graph, fx-ops, fx-big-1m,"
+  echo "  fx-deep-file and fx-big-file .zip to '$m8_vm:C:\\HistqQA\\data'; then"
+  echo "  windows/scripts/qa-data.sh pr-stub-repo > ~/Downloads/HistqQA-data/m8-pr-stub.ps1 &&"
+  echo "  \"\$VMPAL\" --cli cp ~/Downloads/HistqQA-data/m8-pr-stub.ps1 '$m8_vm:C:\\HistqQA\\data' (the pr runs make it again)."
+  echo "Each run: its \"ps\" line is one PowerShell argument, given as is (no Mac shell quoting) to $m8_vm's vmpal_exec:"
+  echo "  command powershell.exe, args -NoProfile -ExecutionPolicy Bypass -Command <ps>, timeoutSeconds 1800 (or saved"
+  echo "  as an ASCII .ps1 in C:\\HistqQA\\data and run with -File). It empties the run's root (C:\\HistqQA\\m8-exit\\<name>)"
+  echo "  and state folder (C:\\HistqQA\\state\\m8-exit-<name>), makes a fresh fixture, then runs the build and prints"
+  echo "  exit=<Histq's code> (0 expected; 2 for the refused runs). Then its \"fetch\" line, then its \"crash\" line (expect"
+  echo "  no output); its \"check\" line grades it alone (but the refused and recolour runs, graded only by exit-m8)."
+  echo "  PowerShell 5 Start-Process splits an argument at spaces: every -AppArgs value is passed as '\"<value>\"'."
+  # Only this plan's own file names are removed, never the folder: a results dir given by mistake loses nothing else;
+  # exit-m8 refuses a folder holding any other file (incoming copies land beside it, not in it).
+  names=$(exit_m8_expected | tr '\n' ' ')
+  probes=$(exit_m8_runs | cut -d'|' -f3 | sort -u | tr '\n' ' ')
+  echo "  First: mkdir -p '$dir' '$dir-incoming' && (cd '$dir' && rm -f ${names% }) && (cd '$dir-incoming' && rm -f ${probes% })"
+  echo
+  echo "Setup (VM): du, then the fixtures, git, the build, the pr-stub script and the persistent profile checked,"
+  echo "  C:\\HistqQA\\m8-exit and the m8-exit state folders emptied, the Histq/ credentials listed (expect only the"
+  echo "  persistent profile's Histq/github.$id.github.com, no note, then setup: ready):"
+  echo "  du:    $m8_du"
+  printf '  ps:    %s' "\$g='C:\\Program Files\\Git\\cmd\\git.exe'; \$b='C:\\Build\\Histq\\out\\arm64'; "
+  printf '%s' "foreach (\$z in 'graph', 'ops', 'big-1m', 'deep-file', 'big-file') { if (-not (Test-Path \"C:\\HistqQA\\data\\fx-\$z.zip\")) { throw \"missing C:\\HistqQA\\data\\fx-\$z.zip (qa-data.sh fixtures / perf-fixtures)\" } }; "
+  printf '%s' "if (-not (Test-Path \$g)) { throw \"no git at \$g\" }; "
+  printf '%s' "if (-not (Test-Path \"\$b\\vm-install.ps1\") -or -not (Test-Path \"\$b\\app\\Histq.exe\")) { throw \"no build at \$b (vm-build.sh)\" }; "
+  printf '%s' "if (-not (Test-Path C:\\HistqQA\\data\\m8-pr-stub.ps1)) { throw 'missing C:\\HistqQA\\data\\m8-pr-stub.ps1 (qa-data.sh pr-stub-repo)' }; "
+  printf '%s' "if (-not (Test-Path $m8_persist\\state\\profiles.json)) { 'note: no persistent profile in $m8_persist: seed it (below) before the real GitHub check' }; "
+  printf '%s' "Remove-Item -Recurse -Force $m8_root, C:\\HistqQA\\state\\m8-exit-* -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force $m8_root | Out-Null; "
+  printf '%s\n' "cmdkey.exe /list | Select-String -SimpleMatch 'Histq/' | ForEach-Object { 'credential: ' + \$_.Line.Trim() }; 'setup: ready'"
+  echo "  Seed a missing persistent profile (README \"Persistent sign-in\"; the real GitHub check's sign-in then adds the"
+  echo "  account): windows/scripts/qa-data.sh persist-profile > ~/Downloads/HistqQA-data/m8-persist.ps1 &&"
+  echo "  \"\$VMPAL\" --cli cp ~/Downloads/HistqQA-data/m8-persist.ps1 '$m8_vm:C:\\HistqQA\\data' && $exec --timeout 2m --"
+  echo "  powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m8-persist.ps1"
+  while IFS='|' read -r name setup probe check fields rest <&3; do
+    [ -n "$name" ] || continue
+    index=$((index + 1))
+    if [ "$setup" = persist ]; then
+      run_real="$index|$name|$setup|$probe|$check|$fields|$rest"
+      continue
+    fi
+    exit_m8_print_run "$index" "$count" "$dir" "$name" "$setup" "$probe" "$check" "$fields" "$rest"
+  done 3< <(exit_m8_runs)
+  echo
+  echo "Real clicks (item (4) below), after the probe runs: one \"ps\" line per session, started in the background with"
+  echo "  timeoutSeconds 10800 (the VM tool stops the app when its command returns; the line ends when the window closes):"
+  local flags
+  while IFS='|' read -r name setup flags <&3; do
+    [ -n "$name" ] || continue
+    [ "$flags" = - ] && flags=""
+    printf '  %-15s ' "$name:"
+    if [ "$name" = click-menus ]; then
+      # fx-ops plus a stash (its dirty app.txt), a linked worktree and an untracked file for the WIP row's menu.
+      local root="$m8_root\\$name" state="C:\\HistqQA\\state\\m8-exit-$name"
+      printf '%s' "\$g='C:\\Program Files\\Git\\cmd\\git.exe'; \$r='$root'; \$o=\"\$r\\ops\"; Remove-Item -Recurse -Force \$r, $state -ErrorAction SilentlyContinue; "
+      printf '%s' "Expand-Archive -Force C:\\HistqQA\\data\\fx-ops.zip \$r; & \$g -C \$o stash -q; "
+      printf '%s' "& \$g -C \$o worktree add -q \"\$r\\ops-w2\" -b qa-wt ff-target 2>&1 | Out-Null; "
+      printf '%s' "[IO.File]::WriteAllText(\"\$o\\qa-untracked.txt\", \"qa\`n\"); & \$g -C \$o update-index -q --refresh; "
+      exit_m6_seed - ops "$state"
+      printf '%s%s; "exit=$LASTEXITCODE"\n' "$m8_launch" "'-HistqStateDir','$state','-HistqOpen','$root\\ops'"
+    else
+      exit_m8_ps "$name" "$setup" "C:\\HistqQA\\state\\m8-exit-$name" "$flags"
+    fi
+  done 3< <(exit_m8_clicks)
+  echo
+  echo "Real GitHub check (plan README: Persistent sign-in, Real GitHub rules, hard gate 4). Only while the user is there"
+  echo "  to type the device code (no one there: wait and ask, never skip). Real writes only on Coprimal/histq-deep-demo"
+  echo "  PR #2 (reply, resolve, then their clean-up); never a second profile or state folder."
+  echo "  R1 (Mac, read only): no pending review of the account on PR #2 and an unresolved thread it can resolve (expect"
+  echo "     \"pending reviews 0, unresolved threads the viewer can resolve <n>\" with n >= 1; a pending review: the user"
+  echo "     submits or discards it on github.com, never this run):"
+  cat <<'GH'
+     gh api graphql -f query='query { repository(owner: "Coprimal", name: "histq-deep-demo") { pullRequest(number: 2) { reviews(states: [PENDING], first: 5) { totalCount } reviewThreads(first: 100) { nodes { isResolved viewerCanResolve } } } } }' --jq '.data.repository.pullRequest | "pending reviews \(.reviews.totalCount), unresolved threads the viewer can resolve \([.reviewThreads.nodes[] | select((.isResolved | not) and .viewerCanResolve)] | length)"'
+GH
+  echo "  R2 (VM, interactive): the sign-in session, started in the background with timeoutSeconds 10800 (phase 6 lost a"
+  echo "     device code to a 1-hour timeout):"
+  printf '     ps:    %s%s; "exit=$LASTEXITCODE"\n' "$m8_launch" "'-HistqStateDir','$m8_persist\\state','-HistqOpenSettings','\"integrations\"'"
+  echo "     Settings opens at Integrations on profile \"QA M8 GitHub\": Disconnect the GitHub account (confirm) -> its row"
+  echo "     gone; then this line prints nothing (the token deleted):"
+  printf '       %s --timeout 1m -- powershell.exe -NoProfile -Command "cmdkey.exe /list | Select-String -SimpleMatch %s"\n' \
+    "$exec" "'$id'"
+  echo "     Add Account > GitHub (github.com) > Sign In -> read the code with vmpal_tree and ask the user to type it at"
+  echo "     github.com/login/device (never type it into a browser yourself) -> the row shows \"Connected to github.com\""
+  echo "     and \"The token is in Windows Credential Manager\" -> close Settings and the window (alt+F4) -> exit=0; the"
+  echo "     same cmdkey line then prints the one target Histq/github.$id.github.com (never its value)."
+  echo "     Then its crash line (expect no output; pr-real's run deletes this crash.log):"
+  printf '       %s --timeout 1m -- powershell.exe -NoProfile -Command ' "$exec"
+  printf '"Get-Content %s\\state\\Logs\\crash.log -ErrorAction SilentlyContinue"\n' "$m8_persist"
+  local real_index real_name real_setup real_probe real_check real_fields real_rest
+  IFS='|' read -r real_index real_name real_setup real_probe real_check real_fields real_rest <<<"$run_real"
+  echo "  R3 (VM): the real:2 run on the persistent profile's demo repo, graded by exit-m8 as pr-real (10-17 requests per"
+  echo "     open, reply and resolve 2-4 each, the clean-up deleting the reply and unresolving the thread):"
+  exit_m8_print_run "$real_index" "$count" "$dir" "$real_name" "$real_setup" "$real_probe" "$real_check" "$real_fields" "$real_rest" |
+    sed '1d; s/^/   /'
+  echo "  R4 (Mac, read only): the reply gone and the thread unresolved on GitHub (ids from pr-real.json):"
+  printf "     python3 -I -c 'import json,re,sys; p=json.load(open(sys.argv[1],encoding=\"utf-8-sig\")); r=str(p.get(\"replyId\")); t=p.get(\"threadNodeId\"); t=t if isinstance(t,str) else \"\"; ok=re.fullmatch(\"[0-9]+\",r) and re.fullmatch(\"[A-Za-z0-9_=-]+\",t); print(r, t) if ok else sys.exit(\"error: replyId or threadNodeId missing or not an id\")' '%s/pr-real.json'\n" "$dir"
+  echo "     gh api repos/Coprimal/histq-deep-demo/pulls/comments/<replyId> --silent; echo \"exit \$?\"   (expect HTTP 404, exit 1)"
+  cat <<'GH'
+     gh api graphql -f query='query { node(id: "<threadNodeId>") { ... on PullRequestReviewThread { isResolved } } }' --jq .data.node.isResolved   (expect false)
+GH
+  echo
+  echo "Cleanup (VM), after the real GitHub check and every fetch, in this order:"
+  echo "  C1 crash.log, processes and a token grep of the runs' logs and probe files (prints file names only; expect"
+  echo "     only \"scanned\"):"
+  printf '     ps:    %s' "Get-ChildItem C:\\HistqQA\\state\\m8-exit-*\\Logs\\crash.log, $m8_persist\\state\\Logs\\crash.log -ErrorAction SilentlyContinue | ForEach-Object { \"crash.log left: \$(\$_.FullName)\" }; "
+  printf '%s' "Get-Process Histq, git, histq-askpass, git-credential-manager -ErrorAction SilentlyContinue | ForEach-Object { \"process left: \$(\$_.ProcessName) \$(\$_.Id)\" }; "
+  printf '%s' "\$p='(?i:gh[opusr]_[A-Za-z0-9]{8,})|(?i:github_pat_)|(?i:glpat-)|(?i:x-access-token)|\\bBearer\\s+[A-Za-z0-9._~+/=-]|(?i:refresh_token)|histq_stub_fake_token|eyJ[A-Za-z0-9_-]{10,}\\.|ATBB[A-Za-z0-9_=-]{8,}'; "
+  printf '%s' "Get-ChildItem -Recurse -File -Force C:\\HistqQA\\state\\m8-exit-*\\Logs, C:\\HistqQA\\state\\m8-exit-*\\Probes, $m8_persist\\state -ErrorAction SilentlyContinue | "
+  printf '%s\n' "Where-Object { \$_.FullName -notlike '*\\EBWebView\\*' } | Select-String -CaseSensitive -List -Pattern \$p | ForEach-Object { \"token pattern in: \$(\$_.Path)\" }; 'scanned'"
+  echo "  C2 the persistent profile's token: every Credential Manager record of its id (the target, #oauth and any #n or"
+  echo "     #oauth#n part) deleted, then no Histq/ target at all (expect deleted lines, then \"no Histq/ target\", exit 0;"
+  echo "     \"not clean\" and exit 1 lists what is left: never delete another profile's target without asking):"
+  printf '     ps:    %s' "\$id='$id'; \$t=@(cmdkey.exe /list | Select-String -Pattern 'Histq/\\S+' -AllMatches | ForEach-Object { \$_.Matches } | ForEach-Object { \$_.Value } | Where-Object { \$_ -like \"Histq/*.\$id.*\" } | Sort-Object -Unique); "
+  printf '%s' "foreach (\$x in \$t) { cmdkey.exe /delete:\$x | Out-Null; \"deleted: \$x (cmdkey exit \$LASTEXITCODE)\" }; "
+  printf '%s\n' "\$left=@(cmdkey.exe /list | Select-String -SimpleMatch 'Histq/'); if (\$left.Count -gt 0) { \"not clean: \$(\$left.Count) Histq/ line(s) left\"; \$left | ForEach-Object { \$_.Line.Trim() }; exit 1 }; 'no Histq/ target'; exit 0"
+  echo "  C3 folders: any Histq stopped, this run's roots and state folders, the persistent profile, the pr-stub fixture,"
+  echo "     the installed build and the phases' leftovers removed, C:\\HistqQA\\persist removed when empty, sshd's state"
+  echo "     and du printed (expect sshd: Stopped, Manual, the du line, then clean, exit 0):"
+  printf '     ps:    %s' "Get-Process Histq -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue; "
+  printf '%s' "\$targets=@('$m8_root', 'C:\\HistqQA\\state\\m8-*', '$m8_persist', 'C:\\HistqQA\\data\\m8-pr-stub', 'C:\\HistqQA\\data\\m8-pr-stub.ps1', 'C:\\HistqQA\\data\\m8-persist.ps1', 'C:\\HistqQA\\builds\\arm64', "
+  printf '%s' "'C:\\HistqQA\\exit\\avatars', 'C:\\HistqQA\\exit\\avatars-gl', 'C:\\HistqQA\\exit\\perf-history', 'C:\\HistqQA\\exit\\perf-blame', 'C:\\HistqQA\\exit\\perf-recolour', "
+  printf '%s' "'C:\\HistqQA\\m6-exit\\sync', 'C:\\HistqQA\\m6-exit\\toasts', 'C:\\HistqQA\\state\\m6-exit-sync', 'C:\\HistqQA\\state\\m6-exit-toasts', 'C:\\HistqQA\\data\\m19-sync.ps1', 'C:\\HistqQA\\data\\m19-toasts.ps1'); "
+  printf '%s' "Remove-Item -Recurse -Force \$targets -ErrorAction SilentlyContinue; "
+  printf '%s' "if ((Test-Path C:\\HistqQA\\persist) -and -not (Get-ChildItem -Force C:\\HistqQA\\persist)) { Remove-Item -Force C:\\HistqQA\\persist }; "
+  printf '%s' "if (Test-Path C:\\HistqQA\\persist) { 'note: C:\\HistqQA\\persist kept, it holds: ' + ((Get-ChildItem -Force C:\\HistqQA\\persist | ForEach-Object { \$_.Name }) -join ', ') }; "
+  printf '%s' "Get-Service sshd -ErrorAction SilentlyContinue | ForEach-Object { \"sshd: \$(\$_.Status), \$(\$_.StartType)\" }; $m8_du; "
+  printf '%s\n' "\$left=@(\$targets | Where-Object { Test-Path \$_ } | ForEach-Object { Get-Item \$_ -Force -ErrorAction SilentlyContinue } | ForEach-Object { \$_.FullName }); if (\$left.Count -gt 0) { \"not clean: \$(\$left -join ', ')\"; exit 1 }; 'clean'; exit 0"
+  echo "  C4 the build output (README \"Build in the QA VM\"; only after exit-m8 passed and its results are recorded, and only"
+  echo "     when no other session builds in $m8_vm): WinVM2's diskUsedGB (vmpal_get_vm) before and after; NuGet's cache"
+  echo "     C:\\Build\\Histq\\nuget stays:"
+  printf '     ps:    %s\n' "Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force C:\\Build\\Histq\\out -ErrorAction SilentlyContinue; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
+  echo "  Then rm -rf '$dir-incoming' on the Mac, and tell the user: revoke the Histq grant at"
+  echo "  github.com/settings/applications (a local delete does not revoke it); sshd stays installed, Stopped, Manual."
+  echo
+  exit_m8_manual
+}
+
+# exit_m8_probe ident <file> <k=v,...> | refused <file>: the fields a run's JSON must record (true and false as JSON
+# booleans, anything else a string), or a refused run's checks (refused true, exit 2, ok not true, every count under
+# requests, which must be there, and the top-level request counts 0). Values come from the VM: printed with control
+# characters blanked.
+exit_m8_probe() {
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$@"
+import json
+import sys
+
+kind, path = sys.argv[1], sys.argv[2]
+with open(path, "rb") as f:
+    raw = decode(f.read())
+try:
+    probe = json.loads(raw)
+except ValueError:
+    probe = None
+failed = False
+MISSING = object()
+
+
+def v(value):
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def show(value):
+    return "missing" if value is MISSING else v(json.dumps(value))
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+def number(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+if not isinstance(probe, dict):
+    check(False, "the file is a JSON object")
+    sys.exit(1)
+leaks = leak_names(raw)
+if kind == "ident":
+    for pair in sys.argv[3].split(","):
+        key, _, want = pair.partition("=")
+        expected = {"true": True, "false": False}.get(want, want)
+        got = probe.get(key, MISSING)
+        same = got is not MISSING and type(got) is type(expected) and got == expected
+        check(same, f"{key} {show(got) if not leaks else '(withheld: a leak)'} is the planned {want}")
+elif kind == "refused":
+    check(probe.get("refused") is True, "refused true (no hosting stub flag: refused before anything)")
+    check(number(probe.get("exit")) and probe.get("exit") == 2, f"exit {show(probe.get('exit', MISSING))} is 2")
+    check(probe.get("ok") is not True, "ok not true")
+    counts = []
+
+    def walk(value, where):
+        if number(value):
+            counts.append((where, value))
+        elif isinstance(value, dict):
+            for key in sorted(value):
+                walk(value[key], f"{where}.{key}")
+        elif isinstance(value, list):
+            for at, item in enumerate(value):
+                walk(item, f"{where}[{at}]")
+
+    # Both refusal paths write their requests block (its counts all 0 when nothing was sent).
+    check(isinstance(probe.get("requests"), dict), "requests block recorded")
+    walk(probe.get("requests"), "requests")
+    for key in ("avatarRequests", "webViewRequests", "browserLaunched"):
+        if key in probe:
+            walk(probe[key], key)
+    print(f"INFO  {len(counts)} count(s) recorded")
+    nonzero = [f"{v(where)} {value}" for where, value in counts if value != 0]
+    check(not nonzero, "zero requests" + (": " + ", ".join(nonzero) if nonzero else ""))
+    if not leaks and isinstance(probe.get("error"), str):
+        print(f"INFO  error: {v(probe['error'])}")
+else:
+    print(f"qa-data: unknown exit-m8 probe kind {kind}", file=sys.stderr)
+    sys.exit(2)
+check(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
+sys.exit(1 if failed else 0)
+PY
+}
+
+# exit_m8_check <check> <file> <fields> <spec>: one run's check (see exit_m8_runs); exits 1 on a FAIL.
+exit_m8_check() {
+  local check="$1" file="$2" fields="$3" spec="$4"
+  if [ "$fields" != - ]; then
+    exit_m8_probe ident "$file" "$fields" || return 1
+  fi
+  case "$check" in
+    html) check_html "$file" ;;
+    html-interactive) check_html "$file" --interactive ;;
+    signin) check_signin "$file" ;;
+    pr) check_pr "$file" ;;
+    avatars) check_avatars "$file" ;;
+    sync) check_sync "$file" "$spec" ;;
+    toasts) check_toasts "$file" ;;
+    refused) exit_m8_probe refused "$file" ;;
+    tool:* | recolour:*) exit_m4_check "$check" "$file" "$spec" ;;
+    *) die "unknown exit check '$check'" ;;
+  esac
+}
+
+exit_m8() {
+  [ $# -eq 1 ] || usage
+  local dir="$1" expected entry base unknown="" passed=0 failures="" total=0
+  local name setup probe check fields rest spec file out
+  [ -d "$dir" ] || { echo "qa-data: no such folder: $dir" >&2; exit 2; }
+  # Only this plan's files: a stale or misnamed one is never graded (the M4 lesson), so the folder is refused.
+  expected="$(exit_m8_expected | tr '\n' ' ')"
+  while IFS= read -r entry; do
+    base="${entry##*/}"
+    if [ "$base" = .DS_Store ]; then
+      echo "WARN  ignored: $base"
+    elif [ ! -f "$entry" ] || ! has_word "$base" "$expected"; then
+      unknown="$unknown $base"
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1)
+  if [ -n "$unknown" ]; then
+    echo "FAIL  not from exit-m8-plan's list (stale or misnamed, never graded):$unknown"
+    echo "exit-m8: FAIL, $dir refused: empty it and copy the run's files again (expected: ${expected% })"
+    exit 1
+  fi
+  while IFS='|' read -r name setup probe check fields rest <&3; do
+    [ -n "$name" ] || continue
+    total=$((total + 1))
+    # The first flag's value: the spec a perf run's JSON records (and sync's name).
+    spec="${rest#*|}"
+    spec="${spec%%|*}"
+    file="$dir/$name.json"
+    echo "== $name ($name.json, $setup's $probe)"
+    if [ ! -f "$file" ]; then
+      echo "FAIL  $name: missing $file"
+      failures="$failures $name"
+      continue
+    fi
+    # A subshell: a FAIL (exit 1, or die in a checker) ends only this check.
+    if out="$( (exit_m8_check "$check" "$file" "$fields" "$spec") 2>&1)"; then
+      printf '%s\n' "$out" | sed 's/^/  /'
+      echo "PASS  $name"
+      passed=$((passed + 1))
+    else
+      printf '%s\n' "$out" | sed 's/^/  /'
+      echo "FAIL  $name"
+      failures="$failures $name"
+    fi
+  done 3< <(exit_m8_runs)
+  # Every file of the folder once more: no token text anywhere (each grader also greps its own file).
+  total=$((total + 1))
+  echo "== leak-grep (every file in $dir)"
+  if out="$( (leak_grep "$dir") 2>&1)"; then
+    printf '%s\n' "$out" | sed 's/^/  /'
+    echo "PASS  leak-grep"
+    passed=$((passed + 1))
+  else
+    printf '%s\n' "$out" | sed 's/^/  /'
+    echo "FAIL  leak-grep"
+    failures="$failures leak-grep"
+  fi
+  echo
+  if [ -n "$failures" ]; then
+    echo "exit-m8: FAIL, $passed of $total passed; failed:$failures"
+  else
+    echo "exit-m8: PASS, $passed of $total passed"
+  fi
+  exit_m8_manual
+  [ -z "$failures" ]
+}
+
 [ $# -ge 1 ] || usage
 command="$1"
 shift
@@ -7152,5 +7762,7 @@ case "$command" in
   exit-m7) exit_m7 "$@" ;;
   exit-m7-plan) exit_m7_plan "$@" ;;
   exit-m7-script) exit_m7_script "$@" ;;
+  exit-m8) exit_m8 "$@" ;;
+  exit-m8-plan) exit_m8_plan "$@" ;;
   *) usage ;;
 esac
