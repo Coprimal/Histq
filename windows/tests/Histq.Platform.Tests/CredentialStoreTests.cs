@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using Histq.Platform.SystemServices;
 
@@ -247,6 +248,128 @@ public sealed class CredentialStoreTests : IDisposable
 
         Assert.Equal(ErrorInvalidData, error.NativeErrorCode);
         Assert.DoesNotContain(marker, error.ToString(), StringComparison.Ordinal);
+    }
+
+    // The AI key form, Histq/ai.<provider> (M9 task 6.1). The real store only ever writes Histq/ai.custom, a random fake
+    // value, and only when that target does not exist yet (a key there is never overwritten: the test skips); it is
+    // deleted in finally, and every other AI target is left as it was.
+
+    [Fact]
+    public void AnAIKeyIsWrittenReadAndDeleted()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        var target = CredentialTarget.ForAi("custom");
+        Dictionary<string, bool> before = AiPresence();
+        Assert.SkipWhen(before["custom"], "Histq/ai.custom exists already: it is never overwritten");
+        var fake = "histq-qa-fake-ai-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+        var written = false;
+        try
+        {
+            Write(target, fake);
+            written = true;
+            Assert.Equal("Histq/ai.custom", target.Name);
+            Assert.True(_store.Contains(target));
+            Assert.Equal(fake, _store.Read(target));
+
+            Assert.True(_store.Delete(target));
+            written = false;
+            Assert.False(_store.Contains(target));
+            Assert.Null(_store.Read(target));
+        }
+        finally
+        {
+            if (written) Cleanup(target);
+        }
+
+        // No Histq/ai. target is left that was not there before (List never shows them: they are read one by one).
+        Assert.Equal(before, AiPresence());
+    }
+
+    [Fact]
+    public void AnAIKeyOverOneBlobIsRefusedAndNeverSplit()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        var target = CredentialTarget.ForAi("custom");
+        Assert.SkipWhen(AiPresence()["custom"], "Histq/ai.custom exists already: it is never overwritten");
+        var marker = Guid.NewGuid().ToString("N");
+        var tooLong = marker + new string('k', CredentialStore.MaxSecretBytes);
+        try
+        {
+            // Refused before anything is written, with no secret text; a profile target would take it in #n parts.
+            var error = Assert.Throws<CredentialTooLargeException>(() => _store.Write(target, tooLong));
+            Assert.Equal(CredentialStore.MaxSecretBytes, error.Limit);
+            Assert.DoesNotContain(marker, error.ToString(), StringComparison.Ordinal);
+            Assert.False(_store.Contains(target));
+            Assert.False(RawDelete("Histq/ai.custom#2"));
+        }
+        finally
+        {
+            Cleanup(target);
+        }
+    }
+
+    [Fact]
+    public void DeletingAProfileNeverDeletesAnAIKey()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        var target = CredentialTarget.ForAi("custom");
+        Assert.SkipWhen(AiPresence()["custom"], "Histq/ai.custom exists already: it is never overwritten");
+        var profile = NewTarget();
+        var written = false;
+        try
+        {
+            Write(target, "histq-qa-fake-ai-" + Guid.NewGuid().ToString("N"));
+            written = true;
+            Write(profile, "token-profile");
+
+            _store.DeleteProfile(Guid.NewGuid());
+            _store.DeleteProfile(Guid.Empty);
+            Assert.True(_store.DeleteProfile(profile.ProfileId) >= 1);
+            Assert.True(_store.Contains(target));
+            Assert.DoesNotContain(_store.List(), listed => listed.IsAi || listed.Name.StartsWith("Histq/ai.", StringComparison.OrdinalIgnoreCase));
+            Assert.Empty(_store.List("ai."));
+        }
+        finally
+        {
+            if (written) Cleanup(target);
+        }
+        Assert.False(_store.Contains(target));
+    }
+
+    [Fact]
+    public void TheAITargetFormIsNoProfileTarget()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        foreach (var provider in CredentialTarget.AiProviders)
+        {
+            var target = CredentialTarget.ForAi(provider);
+            Assert.True(target.IsAi);
+            Assert.Equal($"Histq/ai.{provider}", target.Name);
+            Assert.Null(CredentialTarget.TryParse(target.Name));
+        }
+        Assert.Throws<ArgumentException>(() => CredentialTarget.ForAi("openai"));
+        Assert.Throws<ArgumentException>(() => CredentialTarget.ForAi("ollama"));
+        Assert.Throws<ArgumentException>(() => CredentialTarget.ForAi(""));
+        // The kind ai is reserved, in any case: no profile target can share the AI keys' names.
+        Assert.Throws<ArgumentException>(() => new CredentialTarget("ai", Guid.NewGuid(), "example.com"));
+        Assert.Throws<ArgumentException>(() => new CredentialTarget("AI", Guid.NewGuid(), "example.com"));
+        Assert.Null(CredentialTarget.TryParse($"Histq/ai.{Guid.NewGuid().ToString("D").ToUpperInvariant()}.example.com"));
+        Assert.Throws<ArgumentException>(() => _store.WriteOAuth(CredentialTarget.ForAi("custom"), new OAuthRecord("x", null)));
+        Assert.Throws<ArgumentException>(() => _store.ReadOAuth(CredentialTarget.ForAi("custom")));
+    }
+
+    /// <summary>Whether each AI target exists (Contains, never a read; 1312 skips as <see cref="Write"/> does).</summary>
+    private Dictionary<string, bool> AiPresence()
+    {
+        try
+        {
+            return CredentialTarget.AiProviders.ToDictionary(provider => provider, provider => _store.Contains(CredentialTarget.ForAi(provider)), StringComparer.Ordinal);
+        }
+        catch (Win32Exception error) when (error.NativeErrorCode == ErrorNoSuchLogonSession)
+        {
+            Assert.Skip("Credential Manager has no logon session on this runner (1312)");
+            throw;
+        }
     }
 
     public void Dispose()

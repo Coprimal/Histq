@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Histq.App.AI;
 using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Settings;
@@ -125,6 +126,14 @@ internal sealed partial class WindowManager
             ProfileStore.FileFor(((App)Application.Current).StatePaths.Root), DispatcherQueue.GetForCurrentThread(),
             new CredentialStore());
         ProfileLibrary.LoadIfNeeded();
+#if HISTQ_QA
+        // -HistqAIStub YES|error (state-dir runs): every AI request is answered in process, from before any window opens.
+        AIStub.Install(((App)Application.Current).StatePaths);
+#endif
+        // The AI keys (Histq/ai.<provider>) live in the same Credential Manager store; the AI setup reads its
+        // preferences now, as the rest of this constructor does.
+        AIKeys.Configure(ProfileLibrary.Credentials);
+        AISetup.Start(this);
         _store.WriteResult = OnWorkspaceWritten;
     }
 

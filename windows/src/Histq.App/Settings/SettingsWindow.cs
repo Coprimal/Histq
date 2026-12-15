@@ -25,7 +25,7 @@ internal sealed record SettingsPane(string Id, string Title, string Glyph, Func<
 
 /// <summary>
 /// The panes, in the Mac's order (general, appearance, profiles, ssh, integrations, ai, terminal); General, Profiles,
-/// SSH and Integrations (M8) for now; M11 adds the others at their places (a row in <see cref="All"/> and its hook
+/// SSH and Integrations (M8) and AI (M9) for now; M11 adds the others at their places (a row in <see cref="All"/> and its hook
 /// declared here). A declared pane's file builds it by implementing its hook (one implementation per hook) in this
 /// partial class, so filling General, Profiles, SSH or Integrations never touches the shell:
 /// <code>
@@ -64,6 +64,14 @@ internal static partial class SettingsPanes
             CreateIntegrations(window, ref pane);
             return pane;
         }),
+        // M9 task 6.3: Settings › AI (AIPane.cs), after Integrations as on the Mac; its glyph is LightningBolt (the
+        // Mac's sparkles has no Segoe Fluent twin).
+        new("ai", "AI", "\uE945", window =>
+        {
+            UIElement? pane = null;
+            CreateAI(window, ref pane);
+            return pane;
+        }),
     ];
 
     /// <summary>The pane with <paramref name="id"/> (ordinal, ignoring case); null when there is none.</summary>
@@ -77,6 +85,8 @@ internal static partial class SettingsPanes
     static partial void CreateSsh(SettingsWindow window, ref UIElement? pane);
 
     static partial void CreateIntegrations(SettingsWindow window, ref UIElement? pane);
+
+    static partial void CreateAI(SettingsWindow window, ref UIElement? pane);
 }
 
 /// <summary>
@@ -175,6 +185,11 @@ internal sealed class SettingsWindow : Window
     /// <summary><see cref="ProfileId"/> changed. UI thread.</summary>
     internal event EventHandler? ProfileIdChanged;
 
+    /// <summary>A pane was selected (its id), built already or not, before a new one is built; the AI pane reads its
+    /// keys again when it is selected and stops its work when another one is (the Mac's onDisappear). UI
+    /// thread.</summary>
+    internal event EventHandler<string>? PaneShown;
+
     /// <summary>Shows pane <paramref name="id"/> (a row's click, Up/Down in the list, a pane's "show Profiles",
     /// <see cref="WindowManager.OpenSettings"/>): its row is highlighted and the pane, or its skeleton, shows in this
     /// call. Null or an unknown id keeps the pane shown.</summary>
@@ -193,6 +208,7 @@ internal sealed class SettingsWindow : Window
 
         foreach (var (pageId, page) in _built)
             page.Visibility = string.Equals(pageId, pane.Id, StringComparison.Ordinal) ? Visibility.Visible : Visibility.Collapsed;
+        PaneShown?.Invoke(this, pane.Id);
         if (_built.ContainsKey(pane.Id))
         {
             _skeleton.Visibility = Visibility.Collapsed;

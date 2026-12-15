@@ -118,10 +118,15 @@ namespace Histq.App
     /// the real avatars on the stub's image routes in the graph, the detail and the multi-selection, a 404's local
     /// avatar, the colored mode, and zero non-stub requests; see <see cref="QaAvatarRun"/>.</item>
     /// <item><c>-HistqOpenSettings &lt;pane&gt;</c>: once the launch's windows are restored, the Settings window opens at
-    /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>, <c>integrations</c>; unknown: the pane shown last), as Settings… does
+    /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>, <c>integrations</c>, <c>ai</c>; unknown: the pane shown last), as Settings… does
     /// (<see cref="WindowManager.OpenSettings"/>), for the VM checks.</item>
     /// <item><c>-HistqAutoFetchSeconds &lt;n&gt;</c>: the auto-fetch timer's period in seconds while an offered interval
     /// is set, and <c>Probes\autofetch.json</c>, see <see cref="QaAutoFetch"/> (read by the tabs, not here).</item>
+    /// <item>The AI flags <c>-HistqAIStub YES|error</c>, <c>-HistqKeychain memory</c>, <c>-HistqAI
+    /// &lt;hook&gt;[,options]</c>, <c>-HistqAIStubTool</c> and <c>-HistqAIStubAnswer</c> (M9; parsed by
+    /// <see cref="QaAIFlags"/>): the AI stub (<see cref="AIStub"/>), the in-memory AI key store
+    /// (<see cref="Support.AIKeys"/>) and the Settings › AI hooks <c>test</c>, <c>load-models</c> and <c>save-key</c>,
+    /// see <see cref="QaAIRun"/>.</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -225,14 +230,19 @@ namespace Histq.App
         /// <summary>The Settings pane to open at launch; null without the flag.</summary>
         private readonly string? _openSettings;
 
+        /// <summary>The AI hook run (<see cref="QaAIRun"/>); null without <c>-HistqAI</c>.</summary>
+        private readonly QaAIRun? _aiRun;
+
         private QaFlags(
             string? openWorkspace, string? saveWorkspace, QaTabProbes? tabProbes, QaRowClickProbe? rowProbe,
             QaRepoProbes? repoProbes, QaSshProbe? sshProbe, QaNetEnvProbe? netEnvProbe,
             QaCredentialProbe? credentialProbe, QaTrustHostProbe? trustHostProbe, QaPushProbe? pushProbe,
             QaToastProbe? toastProbe, QaCloneProbe? cloneProbe, QaSyncProbe? syncProbe, QaWorktreeProbe? worktreeProbe,
             QaSubmoduleProbe? submoduleProbe, QaCloneDialogProbe? cloneDialogProbe, QaPatchProbe? patchProbe,
-            QaHtmlRun? htmlRun, QaSignInRun? signInRun, QaPrRun? prRun, QaAvatarRun? avatarRun, string? openSettings)
+            QaHtmlRun? htmlRun, QaSignInRun? signInRun, QaPrRun? prRun, QaAvatarRun? avatarRun, string? openSettings,
+            QaAIRun? aiRun)
         {
+            _aiRun = aiRun;
             _htmlRun = htmlRun;
             _avatarRun = avatarRun;
             _signInRun = signInRun;
@@ -292,7 +302,7 @@ namespace Histq.App
                 QaCloneProbe.Read(arguments), QaSyncProbe.Read(arguments), QaWorktreeProbe.Read(arguments),
                 QaSubmoduleProbe.Read(arguments), QaCloneDialogProbe.Read(arguments), QaPatchProbe.Read(arguments),
                 QaHtmlRun.Read(arguments), QaSignInRun.Read(arguments), QaPrRun.Read(arguments),
-                QaAvatarRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)));
+                QaAvatarRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)), QaAIRun.Read(arguments));
         }
 
         /// <summary>
@@ -317,6 +327,7 @@ namespace Histq.App
             _signInRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _prRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _avatarRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _aiRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);
@@ -19350,6 +19361,61 @@ namespace Histq.App
         /// <summary>The shown tabs view draws the tab <paramref name="id"/> as selected.</summary>
         internal bool QaShowsSelected(Guid id) =>
             TabPosition == TabPosition.Left ? VerticalTabs.QaShowsSelected(id) : AppTitleBar.TabStrip.QaShowsSelected(id);
+    }
+
+    /// <summary>
+    /// The AI QA flags (M9; the Mac's DEBUG flag names, AIStub.swift and KeychainStore.swift at ee39bcc), parsed once
+    /// from the launch arguments. Only parsed here: <see cref="AIStub"/> decides whether the stub is on (a state-dir
+    /// run), <see cref="Support.AIKeys"/> takes the memory store and <see cref="QaAIRun"/> runs the Settings hooks.
+    /// <list type="bullet">
+    /// <item><c>-HistqAIStub YES|error</c>: <see cref="Stub"/>.</item>
+    /// <item><c>-HistqKeychain memory</c>: <see cref="MemoryKeychain"/>.</item>
+    /// <item><c>-HistqAI &lt;hook&gt;[,option...]</c>: <see cref="Hook"/> and <see cref="Options"/>.</item>
+    /// <item><c>-HistqAIStubTool '&lt;name&gt; &lt;json&gt;'</c>: <see cref="StubTool"/>.</item>
+    /// <item><c>-HistqAIStubAnswer &lt;file.json&gt;</c>: <see cref="StubAnswer"/>.</item>
+    /// </list>
+    /// </summary>
+    internal static class QaAIFlags
+    {
+        internal const string StubFlag = "-HistqAIStub";
+        internal const string KeychainFlag = "-HistqKeychain";
+        internal const string HookFlag = "-HistqAI";
+        internal const string StubToolFlag = "-HistqAIStubTool";
+        internal const string StubAnswerFlag = "-HistqAIStubAnswer";
+
+        private static readonly IReadOnlyList<string> Arguments = [.. Environment.GetCommandLineArgs().Skip(1)];
+        private static readonly LaunchFlags Flags = new(Arguments);
+
+        /// <summary>The <c>-HistqAIStub</c> value as given (the stub takes <c>YES</c> or <c>error</c>, exactly, as on
+        /// the Mac); null without the flag.</summary>
+        internal static string? Stub { get; } = Flags.String(StubFlag);
+
+        /// <summary><c>-HistqAIStub</c> is among the arguments, with or without a value.</summary>
+        internal static bool StubGiven { get; } = Arguments.Contains(StubFlag, StringComparer.Ordinal);
+
+        /// <summary><c>-HistqKeychain memory</c>: the AI keys live in process memory.</summary>
+        internal static bool MemoryKeychain { get; } = string.Equals(Flags.String(KeychainFlag), "memory", StringComparison.Ordinal);
+
+        /// <summary><c>-HistqAI</c> is among the arguments, with or without a value.</summary>
+        internal static bool HookGiven { get; } = Arguments.Contains(HookFlag, StringComparer.Ordinal);
+
+        /// <summary>The hook and its options; none when the flag has no value (another flag after it).</summary>
+        private static readonly string[] HookParts = Flags.String(HookFlag) is { } value && !value.StartsWith('-')
+            ? value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : [];
+
+        /// <summary>The hook <c>-HistqAI</c> names (<c>test</c>, <c>load-models</c>, <c>save-key</c>, later phases'
+        /// <c>generate</c>, <c>explain</c>, ...); null without one.</summary>
+        internal static string? Hook { get; } = HookParts.Length > 0 ? HookParts[0] : null;
+
+        /// <summary>The options after the hook (<c>apply</c>, <c>cancel</c>, <c>regenerate</c>, <c>undo</c>, ...).</summary>
+        internal static IReadOnlySet<string> Options { get; } = new HashSet<string>(HookParts.Skip(1), StringComparer.Ordinal);
+
+        /// <summary>The <c>-HistqAIStubTool</c> value (<c>&lt;name&gt; &lt;json&gt;</c>); null without one.</summary>
+        internal static string? StubTool { get; } = Flags.String(StubToolFlag);
+
+        /// <summary>The <c>-HistqAIStubAnswer</c> file; null without one.</summary>
+        internal static string? StubAnswer { get; } = QaFlags.NonEmpty(Flags.String(StubAnswerFlag));
     }
 }
 

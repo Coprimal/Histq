@@ -1,5 +1,7 @@
 // OAuth records ported from KeychainStore.swift at 76522de (OAuthKeychainStore's record and the `.oauth` item, named
-// `#oauth` here); the `#n` part records are Windows-only (Credential Manager's 2560-byte blob limit).
+// `#oauth` here); the `#n` part records are Windows-only (Credential Manager's 2560-byte blob limit). The AI key form
+// `Histq/ai.<provider>` is ported from AISettings.swift at ee39bcc (AIKeys: the Keychain account `ai.<provider>`, global,
+// no profile; KeychainStore.swift 1-30's "later `ai.<provider>`").
 using System.Buffers;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -21,18 +23,43 @@ namespace Histq.Platform.SystemServices;
 /// <see cref="Kind"/> is the <c>HostingKind</c> raw value the Mac saves (<c>github</c>, <c>bitbucketCloud</c>, ...;
 /// <c>qa</c> for tests and probes), ASCII letters only; <see cref="ProfileId"/> is written upper-case like the Mac's
 /// <c>uuidString</c>; <see cref="Host"/> is kept as the account has it.
+/// <para>
+/// The other form is an AI provider's key, <c>Histq/ai.&lt;provider&gt;</c> (<see cref="ForAi"/>; the Mac account
+/// <c>ai.&lt;provider&gt;</c>): global, with no profile and no host. It is never a profile target: <see cref="TryParse"/>
+/// returns null for it (so <see cref="ICredentialStore.List"/> and <see cref="ICredentialStore.DeleteProfile"/> skip
+/// it, and deleting a profile never deletes a key), and no profile target can have the kind <c>ai</c>. Its value is one
+/// record of at most <see cref="CredentialStore.MaxSecretBytes"/> (never <c>#n</c> parts) and it has no OAuth record.
+/// </para>
 /// </summary>
 public sealed record CredentialTarget
 {
     /// <summary>The prefix of every Histq target (<c>cmdkey /list:Histq/*</c> lists them).</summary>
     public const string Prefix = "Histq/";
 
+    /// <summary>The kind of the AI key form, reserved: no profile target takes it (in any case).</summary>
+    public const string AiKind = "ai";
+
     private const int MaxKindLength = 64;
     private const int MaxHostLength = 253;
 
+    /// <summary>The provider ids <see cref="ForAi"/> takes: the Mac's <c>AIProvider</c> raw values (Core's
+    /// <c>AIProviders.All</c>; Platform does not reference Core), compared ordinally.</summary>
+    public static IReadOnlyList<string> AiProviders { get; } = ["openAI", "anthropic", "gemini", "xAI", "custom"];
+
+    /// <summary><c>ai</c> for an AI key, else the hosting kind.</summary>
     public string Kind { get; }
+
+    /// <summary><see cref="Guid.Empty"/> for an AI key.</summary>
     public Guid ProfileId { get; }
+
+    /// <summary>Empty for an AI key.</summary>
     public string Host { get; }
+
+    /// <summary>The provider id of an AI key (<see cref="ForAi"/>); null for a profile target.</summary>
+    public string? AiProvider { get; }
+
+    /// <summary>An AI key's target (<see cref="ForAi"/>), not a profile's.</summary>
+    public bool IsAi => AiProvider is not null;
 
     /// <summary>The full target name, <c>Histq/&lt;kind&gt;.&lt;PROFILEID&gt;.&lt;host&gt;</c>.</summary>
     public string Name { get; }
@@ -43,6 +70,7 @@ public sealed record CredentialTarget
         ArgumentNullException.ThrowIfNull(kind);
         ArgumentNullException.ThrowIfNull(host);
         if (!IsValidKind(kind)) throw new ArgumentException("The credential kind is not 1 to 64 ASCII letters.", nameof(kind));
+        if (IsAiKind(kind)) throw new ArgumentException("The credential kind ai is reserved for the AI keys.", nameof(kind));
         if (!IsValidHost(host)) throw new ArgumentException("The credential host is not a valid host name.", nameof(host));
         Kind = kind;
         ProfileId = profileId;
@@ -58,24 +86,49 @@ public sealed record CredentialTarget
         Name = name;
     }
 
+    private CredentialTarget(string aiProvider)
+    {
+        Kind = AiKind;
+        ProfileId = Guid.Empty;
+        Host = string.Empty;
+        AiProvider = aiProvider;
+        Name = $"{Prefix}{AiKind}.{aiProvider}";
+    }
+
+    /// <summary>
+    /// The target of <paramref name="provider"/>'s AI key, <c>Histq/ai.&lt;provider&gt;</c> (e.g. <c>ForAi("openAI")</c>).
+    /// Throws <see cref="ArgumentException"/> unless the id is one of <see cref="AiProviders"/>.
+    /// </summary>
+    public static CredentialTarget ForAi(string provider)
+    {
+        ArgumentNullException.ThrowIfNull(provider);
+        if (!AiProviders.Contains(provider, StringComparer.Ordinal))
+            throw new ArgumentException("The AI provider is not one of openAI, anthropic, gemini, xAI or custom.", nameof(provider));
+        return new CredentialTarget(provider);
+    }
+
     /// <summary>
     /// The target <paramref name="name"/> names, or null for a target of another form (another app's, a Histq secret
     /// that is no account token). Positional, as hosts contain dots: the kind up to the first <c>.</c>, a 36-character
     /// GUID, a <c>.</c>, then the rest as <see cref="Host"/>. A name holding <c>#</c> is a target's <c>#oauth</c> or
-    /// <c>#n</c> record (<see cref="CredentialStore"/>), never a target: null.
+    /// <c>#n</c> record (<see cref="CredentialStore"/>), never a target: null. An AI key's target
+    /// (<c>Histq/ai.&lt;provider&gt;</c>), or any name of the kind <c>ai</c>, is never a profile target: null.
     /// </summary>
     public static CredentialTarget? TryParse(string name)
     {
         if (!name.StartsWith(Prefix, StringComparison.Ordinal) || !IsValidPart(name) || name.Contains('#', StringComparison.Ordinal)) return null;
         var body = name.AsSpan(Prefix.Length);
         var dot = body.IndexOf('.');
-        if (dot < 0 || !IsValidKind(body[..dot])) return null;
+        if (dot < 0 || !IsValidKind(body[..dot]) || IsAiKind(body[..dot])) return null;
         var afterKind = body[(dot + 1)..];
         const int guidLength = 36;
         if (afterKind.Length < guidLength + 2 || afterKind[guidLength] != '.') return null;
         if (!Guid.TryParseExact(afterKind[..guidLength], "D", out var profileId)) return null;
         return new CredentialTarget(body[..dot].ToString(), profileId, afterKind[(guidLength + 1)..].ToString(), name);
     }
+
+    /// <summary><c>ai</c> in any case (Credential Manager compares target names case-insensitively).</summary>
+    private static bool IsAiKind(ReadOnlySpan<char> kind) => kind.Equals(AiKind, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>1 to 64 ASCII letters: no <c>.</c>, so the parse stays unambiguous.</summary>
     private static bool IsValidKind(ReadOnlySpan<char> kind)
@@ -130,10 +183,15 @@ public sealed record CredentialTarget
 }
 
 /// <summary>
-/// A secret over <see cref="CredentialStore.MaxTotalSecretBytes"/> in UTF-8 was refused. It carries no secret text.
+/// A secret over <paramref name="limit"/> bytes in UTF-8 was refused: <see cref="CredentialStore.MaxTotalSecretBytes"/>,
+/// or <see cref="CredentialStore.MaxSecretBytes"/> for an AI key. It carries no secret text.
 /// </summary>
-public sealed class CredentialTooLargeException()
-    : ArgumentException($"The credential is longer than {CredentialStore.MaxTotalSecretBytes} bytes.", "secret");
+public sealed class CredentialTooLargeException(int limit = CredentialStore.MaxTotalSecretBytes)
+    : ArgumentException(string.Create(CultureInfo.InvariantCulture, $"The credential is longer than {limit} bytes."), "secret")
+{
+    /// <summary>The limit the secret was over, in UTF-8 bytes.</summary>
+    public int Limit { get; } = limit;
+}
 
 /// <summary>
 /// A target's OAuth record (the Mac's <c>.oauth</c> item, <c>OAuthKeychainStore.Record</c>): the refresh token and the
@@ -205,16 +263,24 @@ public interface ICredentialStore
     /// <summary>The secret at <paramref name="target"/>, or null when there is none.</summary>
     string? Read(CredentialTarget target);
 
-    /// <summary>Creates or replaces the secret at <paramref name="target"/>; its OAuth record stays.</summary>
+    /// <summary>Whether a secret is at <paramref name="target"/>, without reading it into a string (the Mac's
+    /// <c>contains</c>).</summary>
+    bool Contains(CredentialTarget target);
+
+    /// <summary>Creates or replaces the secret at <paramref name="target"/>; its OAuth record stays. An AI key over
+    /// <see cref="CredentialStore.MaxSecretBytes"/> is refused (<see cref="CredentialTooLargeException"/>): it is never
+    /// split.</summary>
     void Write(CredentialTarget target, string secret);
 
     /// <summary>Deletes the secret at <paramref name="target"/> and its OAuth record; false when there was no secret.</summary>
     bool Delete(CredentialTarget target);
 
-    /// <summary>The OAuth record next to the secret at <paramref name="target"/>, or null when there is none.</summary>
+    /// <summary>The OAuth record next to the secret at <paramref name="target"/>, or null when there is none. An AI
+    /// key has none: <see cref="ArgumentException"/>.</summary>
     OAuthRecord? ReadOAuth(CredentialTarget target);
 
-    /// <summary>Creates or replaces the OAuth record next to the secret at <paramref name="target"/>.</summary>
+    /// <summary>Creates or replaces the OAuth record next to the secret at <paramref name="target"/>. An AI key has
+    /// none: <see cref="ArgumentException"/>.</summary>
     void WriteOAuth(CredentialTarget target, OAuthRecord record);
 
     /// <summary>Deletes only the OAuth record of <paramref name="target"/> (a pasted token saved over an OAuth sign-in); false when there was none.</summary>
@@ -222,14 +288,14 @@ public interface ICredentialStore
 
     /// <summary>
     /// The Histq targets whose name starts with <c>Histq/</c> + <paramref name="prefix"/> (empty: all), parsed;
-    /// targets of another form, and the <c>#oauth</c> and <c>#n</c> records, are left out. The prefix holds no
-    /// <c>*</c> or control character.
+    /// targets of another form (the AI keys among them), and the <c>#oauth</c> and <c>#n</c> records, are left out. The
+    /// prefix holds no <c>*</c> or control character.
     /// </summary>
     IReadOnlyList<CredentialTarget> List(string prefix = "");
 
     /// <summary>
     /// Deletes every record of the profile <paramref name="profileId"/> (any kind and host: secrets, OAuth records and
-    /// their parts); returns how many records.
+    /// their parts); returns how many records. An AI key belongs to no profile and is never deleted here.
     /// </summary>
     int DeleteProfile(Guid profileId);
 }
@@ -275,10 +341,18 @@ public sealed class CredentialStore : ICredentialStore
         return ReadValue(target.Name);
     }
 
+    public bool Contains(CredentialTarget target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        return HasRecord(target.Name);
+    }
+
     public void Write(CredentialTarget target, string secret)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(secret);
+        // An AI key is one record: refused before anything is written, never split into #n parts.
+        if (target.IsAi && Encoding.UTF8.GetByteCount(secret) > MaxSecretBytes) throw new CredentialTooLargeException(MaxSecretBytes);
         WriteValue(target.Name, secret);
     }
 
@@ -293,6 +367,7 @@ public sealed class CredentialStore : ICredentialStore
     public OAuthRecord? ReadOAuth(CredentialTarget target)
     {
         ArgumentNullException.ThrowIfNull(target);
+        RefuseAi(target);
         if (ReadValue(target.Name + OAuthSuffix) is not { } json) return null;
         return OAuthRecord.FromJson(json) ?? throw Corrupt();
     }
@@ -301,6 +376,7 @@ public sealed class CredentialStore : ICredentialStore
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(record);
+        RefuseAi(target);
         WriteValue(target.Name + OAuthSuffix, record.ToJson());
     }
 
@@ -334,11 +410,39 @@ public sealed class CredentialStore : ICredentialStore
             // A record of a target: the target's name, then #oauth or #n.
             var hash = name.IndexOf('#', StringComparison.Ordinal);
             if (hash >= 0 && !IsRecordSuffix(name.AsSpan(hash))) continue;
+            // An AI key (Histq/ai.<provider>) parses to null: it belongs to no profile and is never deleted here.
             var target = CredentialTarget.TryParse(hash < 0 ? name : name[..hash]);
             // A record already gone (another window deleting the same profile) is not an error.
             if (target?.ProfileId == profileId && DeleteName(name)) deleted++;
         }
         return deleted;
+    }
+
+    /// <summary>An AI key has no OAuth record.</summary>
+    private static void RefuseAi(CredentialTarget target)
+    {
+        if (target.IsAi) throw new ArgumentException("An AI key has no OAuth record.", nameof(target));
+    }
+
+    /// <summary>Whether the record named <paramref name="name"/> exists; its blob is zeroed in Credential Manager's
+    /// buffer and never copied.</summary>
+    private static unsafe bool HasRecord(string name)
+    {
+        if (!PInvoke.CredRead(name, CRED_TYPE.CRED_TYPE_GENERIC, out var credential))
+        {
+            var error = Marshal.GetLastPInvokeError();
+            if (error == (int)WIN32_ERROR.ERROR_NOT_FOUND) return false;
+            throw new Win32Exception(error);
+        }
+        try
+        {
+            CryptographicOperations.ZeroMemory(new Span<byte>(credential->CredentialBlob, (int)credential->CredentialBlobSize));
+            return true;
+        }
+        finally
+        {
+            PInvoke.CredFree(credential);
+        }
     }
 
     /// <summary>The value named <paramref name="name"/> joined from its records; null when its first record is missing.</summary>

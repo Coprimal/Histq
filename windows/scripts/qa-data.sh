@@ -347,6 +347,37 @@
 #       and tokenRecords at least 2 (the token stored in #n parts, seen by name); oauthRecord, oauthRefresh true and
 #       oauthRecords at least 1; organizations 1; renewed, refreshRotated and tokenAfterRenewIsStubToken true;
 #       ownRecordsAfter 0 (no record of the probe id left, parts included).
+#   windows/scripts/qa-data.sh check-ai <probe-dir> [--typed <query>]
+#       Grades a -HistqAI test|load-models|save-key run (M9 gate V1; QaAIRun in windows/src/Histq.App/Debug/QaAIRun.cs):
+#       <probe-dir> holds ai.json (or Probes/ai.json) and ai.log as copied from the state dir, and the stub's request
+#       captures as its ai-bodies folder (the state dir's ai-bodies\) or an ai-bodies.zip of it (read in memory, never
+#       extracted); without either the bodies are not scanned (an INFO line says so, no FAIL). Checks, for every run:
+#       ai.json a JSON object with its requests counts; requests.nonStub and requests.hosting 0 (no AI request outside
+#       the stub, no HostingHttp request); no leak-grep pattern (the AI key shapes and the stub's fake key included) in
+#       ai.json, ai.log or any captured body. A run without the stub (stubMode missing: no -HistqAIStub, another value, or no
+#       -HistqStateDir) must be refused: refused true, outcome "refused", a refusal text, exit 2, and requests.ai and
+#       stubAnswered 0; a stub run is refused only for save-key without -HistqKeychain memory (memoryKeychain false).
+#       A stub run (stubMode "YES" or "error", not refused): ok true, exit 0, stateDirMode and memoryKeychain true,
+#       requests.stubAnswered > 0 and requests.ai equal to it, runningAtClick true (the click's state set in its own
+#       call), clickToFrameMs a number, the steps "settings" and the hook's own, ai.log's "click <hook>" and "stub
+#       request" lines, and per hook:
+#       test (YES): outcome "ok", testText "<provider> answered with <model>.", ai.log "test-connection ok <provider>
+#       pieces <n>" (n >= 1). test (error): outcome "failed", errorText holding 401 (the stub's 401 text), ai.log
+#       "test-connection failed".
+#       load-models (YES): outcome "loaded", ids exactly stub-model-a and stub-model-b (AIModelList strips the stub's
+#       "models/"), the filter "b" keeps both with stub-model-b first and "model-b" keeps stub-model-b alone,
+#       pickerShown true and pickerTitle "2 models", ai.log "models loaded <provider> 2: stub-model-a,stub-model-b";
+#       --typed <query>: typedFilters holds that query keeping stub-model-b (the filter typed in the VM by vmpal_act),
+#       with the same ids as the probe's own filter on it when the query is b or model-b.
+#       load-models (error): outcome "failed", errorText holding 401.
+#       save-key (YES): outcome "saved", keyStoredBeforeSave false and keyGoneBeforeSave true (the memory store read
+#       after the remove), keyFieldClearedAtClick true, keyStoredAfter and keyIsFakeKey true (the store read after
+#       Save), ai.log "key saved <provider>" after a "list models" line (the key checked first).
+#       save-key (error): outcome "notSaved", errorText holding 401, keyGoneBeforeSave true, keyStoredAfter false,
+#       ai.log "key not saved".
+#       A missing field is a FAIL. Prints PASS or FAIL per check (values only as booleans, numbers or a type name) and
+#       INFO lines (hook, stub mode, outcome, provider, model, steps, counts; free text withheld when a file holds a
+#       leak); exits 1 on any FAIL, 2 on bad arguments.
 #   windows/scripts/qa-data.sh check-avatars <avatars.json>
 #       Grades a -HistqAvatarRun stub output (Probes/avatars.json; M8 task 18.5: real avatars on the stub's image routes,
 #       on the graph fixture with the author-filter prep's commit by other@histq.invalid). Checks: not refused (a hosting
@@ -465,8 +496,12 @@
 #   windows/scripts/qa-data.sh leak-grep <file|dir>...
 #       Scans the files (a folder: every file under it) for token text: ghp_, gho_, ghu_, ghs_, ghr_ tokens,
 #       github_pat_, glpat-, x-access-token, a Bearer token (not "Bearer [redacted]"), refresh_token, the GitHub
-#       stub's fake token histq_stub_fake_token, a JWT (eyJ...) and a Bitbucket ATBB app password (UTF-8, and UTF-16
-#       when the file has a BOM or NUL bytes). The same patterns serve check-activity, check-signin and check-pr.
+#       stub's fake token histq_stub_fake_token, a JWT (eyJ...), a Bitbucket ATBB app password, and the AI provider key
+#       shapes (M9): sk-... and xai-... (not after a letter or digit, unless that ends a JSON escape such as \n or a
+#       percent escape such as %3D), sk-ant-,
+#       AIza... (Google) and
+#       the AI stub's fake key histq_ai_stub_fake_key (UTF-8, and UTF-16 when the file has a BOM or NUL bytes). The same
+#       patterns serve check-activity, check-signin, check-pr and check-ai.
 #       Prints "LEAK <file>: <pattern name>" per hit, never the matched text; exits 1 on any hit, an unreadable file or no file scanned, 2 on bad arguments or a missing path.
 #   windows/scripts/qa-data.sh persist-profile
 #       Prints (changes nothing itself) the PowerShell 5 script (ASCII) that seeds the M8 persistent sign-in profile in
@@ -753,7 +788,8 @@ usage() {
     "| check-fetch <op-run.json> [--remote <name>] [--pruned <branch>] [--tag <tag>] [--expect-error <step>=<Type>]..." \
     "| check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>] [--rescheduled <prefValue>] [--stopped]" \
     "| check-hints <op-run.json> [--expect <step>=<kind>[,trust]]... | check-trust <trust-host.json> [--trusted|--refused <kind>]" \
-    "| check-push <push.json> | check-signin <signin.json> | check-avatars <avatars.json> | check-pr <pr.json> | leak-grep <file|dir>... | persist-profile | pr-stub-repo" \
+    "| check-push <push.json> | check-signin <signin.json> | check-ai <probe-dir> [--typed <query>]" \
+    "| check-avatars <avatars.json> | check-pr <pr.json> | leak-grep <file|dir>... | persist-profile | pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
@@ -778,10 +814,15 @@ log_args=(
 )
 
 # The leak grep's patterns, one "<name> <Python regex>" per line (a name holds no space), handed to the checkers as
-# QA_LEAK_PATTERNS (check-activity, check-signin, check-pr, leak-grep). A hit is reported by its name only, never its text.
+# QA_LEAK_PATTERNS (check-activity, check-signin, check-pr, check-ai, leak-grep). A hit is reported by its name only, never its text.
 # Bearer needs a token character after it, so the redactor's "Bearer [redacted]" is no hit; refresh_token is matched
 # bare (no probe file or log has a reason to name it); histq_stub_fake_token is the GitHub stub's token (GitHubStub.Token);
-# jwt is a JWT's header and dot (Azure DevOps tokens), ATBB a Bitbucket app password.
+# jwt is a JWT's header and dot (Azure DevOps tokens), ATBB a Bitbucket app password. The AI key shapes (M9): sk- and
+# xai- only where no letter or digit comes before, or after a JSON escape such as \n or \u0022 or a percent escape
+# such as %3D (so "disk-cache-..." or "task-..." in a branch name is no hit, but a key at a line start inside an
+# escaped JSON string, or after "key%3D" in a URL-encoded body, is), sk-ant-
+# bare, AIza with Google's 35-character tail (30 or more here), and histq_ai_stub_fake_key, the AI stub's key
+# (AIStub.FakeKey).
 leak_patterns='ghp_ (?i)ghp_[A-Za-z0-9]{8,}
 gho_ (?i)gho_[A-Za-z0-9]{8,}
 ghu_ (?i)ghu_[A-Za-z0-9]{8,}
@@ -794,7 +835,12 @@ Bearer \bBearer\s+[A-Za-z0-9._~+/=-]
 refresh_token (?i)refresh_token
 histq_stub_fake_token histq_stub_fake_token
 jwt eyJ[A-Za-z0-9_-]{10,}\.
-ATBB ATBB[A-Za-z0-9_=-]{8,}'
+ATBB ATBB[A-Za-z0-9_=-]{8,}
+sk- (?:(?<![A-Za-z0-9])|(?<=\\[nrtbf])|(?<=\\u[0-9A-Fa-f]{4})|(?<=%[0-9A-Fa-f]{2}))sk-[A-Za-z0-9_-]{16,}
+sk-ant- sk-ant-
+xai- (?:(?<![A-Za-z0-9])|(?<=\\[nrtbf])|(?<=\\u[0-9A-Fa-f]{4})|(?<=%[0-9A-Fa-f]{2}))xai-[A-Za-z0-9]{16,}
+AIza AIza[0-9A-Za-z_-]{30,}
+histq_ai_stub_fake_key histq_ai_stub_fake_key'
 
 is_count() { case "$1" in '' | *[!0-9]*) return 1 ;; esac; [ "$1" -gt 0 ]; }
 # has_word <word> <space-separated list>
@@ -3129,6 +3175,266 @@ if azure:
           ownRecordsAfter=get("ownRecordsAfter"))
 grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
 print("check-signin: FAIL" if failed else "check-signin: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+# check-ai <probe-dir> [--typed <query>]: grades a -HistqAI test|load-models|save-key run (QaAIRun in
+# windows/src/Histq.App/Debug/QaAIRun.cs; M9 gate V1): <probe-dir>/ai.json (or Probes/ai.json) and ai.log.
+check_ai() {
+  local dir="" typed=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --typed)
+        [ $# -ge 2 ] || usage
+        typed="$2"
+        shift 2
+        ;;
+      -*) usage ;;
+      *)
+        [ -z "$dir" ] || usage
+        dir="$1"
+        shift
+        ;;
+    esac
+  done
+  [ -n "$dir" ] || usage
+  [ -d "$dir" ] || die "no such folder: $dir"
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$dir" "$typed"
+import json
+import sys
+
+folder, typed = sys.argv[1], sys.argv[2]
+failed = False
+MISSING = object()
+
+
+def v(value):
+    """A VM value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def show(value):
+    """A value as graded: a boolean, a number or null as JSON, "missing", else only its type (never free text)."""
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return type(value).__name__
+
+
+def grade(passed, label, /, **fields):
+    global failed
+    detail = "  ".join(f"{key} {show(value)}" for key, value in fields.items())
+    print(f"{'PASS' if passed else 'FAIL'}  {label}" + (f": {detail}" if detail else ""))
+    failed |= not passed
+
+
+def count(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def read(*names):
+    for name in names:
+        path = os.path.join(folder, *name.split("/"))
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                return path, decode(f.read())
+    return None, None
+
+
+probe_path, raw = read("ai.json", "Probes/ai.json")
+log_path, log = read("ai.log")
+if raw is None:
+    print(f"FAIL  {v(folder)} holds ai.json (or Probes/ai.json)")
+    print("check-ai: FAIL")
+    sys.exit(1)
+try:
+    probe = json.loads(raw)
+except ValueError as error:
+    probe = error
+leaks = leak_names(raw)
+log_leaks = leak_names(log) if log is not None else []
+# The stub's request captures: the ai-bodies folder, else an ai-bodies.zip read in memory (never extracted).
+bodies_dir, bodies_zip = os.path.join(folder, "ai-bodies"), os.path.join(folder, "ai-bodies.zip")
+body_count, body_leaks, body_error = None, set(), None
+if os.path.isdir(bodies_dir):
+    body_count = 0
+    for root, dirs, names in os.walk(bodies_dir):
+        dirs.sort()
+        for name in sorted(names):
+            try:
+                with open(os.path.join(root, name), "rb") as f:
+                    body_leaks.update(leak_names(decode(f.read())))
+                body_count += 1
+            except OSError as error:
+                body_error = type(error).__name__
+elif os.path.isfile(bodies_zip):
+    import zipfile
+    body_count = 0
+    try:
+        with zipfile.ZipFile(bodies_zip) as archive:
+            for member in archive.infolist():
+                if not member.is_dir():
+                    body_leaks.update(leak_names(decode(archive.read(member))))
+                    body_count += 1
+    except (OSError, zipfile.BadZipFile) as error:
+        body_error = type(error).__name__
+body_leaks = sorted(body_leaks)
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(probe_path)} is a JSON object: {type(probe).__name__}")
+    grade(not leaks, "no leak-grep pattern in ai.json" + (": " + ", ".join(leaks) if leaks else ""))
+    print("check-ai: FAIL")
+    sys.exit(1)
+
+get = lambda key, obj=probe: obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+word = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
+requests = get("requests")
+hook, stub, outcome = get("hook"), get("stubMode"), get("outcome")
+log_lines = [line.split(" ", 1)[1] if " " in line else line for line in (log or "").splitlines()]
+
+# INFO first; free text (texts, ids, log lines) only when no file holds a leak.
+print("INFO  " + "  ".join(
+    f"{key}: {v(get(key)) if word.match(str(get(key))) else show(get(key))}"
+    for key in ("hook", "stubMode", "outcome", "provider", "failedStep")))
+steps = get("steps") if isinstance(get("steps"), list) else []
+print("INFO  steps: " + (", ".join(
+    f"{v(step.get('id')) if word.match(str(step.get('id'))) else '?'} {show(step.get('ms'))} ms"
+    for step in steps if isinstance(step, dict)) or "none"))
+print("INFO  requests: " + "  ".join(f"{key} {show(get(key, requests))}" for key in ("ai", "stubAnswered", "nonStub", "hosting"))
+      + f"  clickToFrameMs {show(get('clickToFrameMs'))}  ai.log {'read' if log is not None else 'missing'}")
+print("INFO  ai-bodies: " + ("not copied (no ai-bodies folder or ai-bodies.zip): bodies not scanned" if body_count is None
+                             else f"{body_count} file(s) scanned" + (" from ai-bodies.zip" if not os.path.isdir(bodies_dir) else "")))
+if leaks or log_leaks or body_leaks:
+    print("INFO  texts, ids and ai.log withheld: a file holds a leak-grep pattern")
+else:
+    for key in ("model", "testText", "errorText", "refusal", "error"):
+        if get(key) not in (MISSING, None):
+            print(f"INFO  {key}: {v(get(key))}")
+    if isinstance(get("ids"), list):
+        print(f"INFO  ids: {', '.join(v(i) for i in get('ids'))}")
+    for line in log_lines[:60]:
+        print(f"INFO  ai.log: {v(line)}")
+
+grade(not leaks, "no leak-grep pattern in ai.json" + (": " + ", ".join(leaks) if leaks else ""))
+grade(not log_leaks, "no leak-grep pattern in ai.log" + (": " + ", ".join(log_leaks) if log_leaks else ""))
+if body_count is not None:
+    grade(not body_leaks and body_error is None,
+          "no leak-grep pattern in ai-bodies" + (": " + ", ".join(body_leaks) if body_leaks else ""),
+          files=body_count, **({"unreadable": body_error} if body_error else {}))
+grade(isinstance(requests, dict) and all(count(get(key, requests)) for key in ("ai", "stubAnswered", "nonStub", "hosting")),
+      "the request counts recorded", **{key: get(key, requests) for key in ("ai", "stubAnswered", "nonStub", "hosting")})
+grade(isinstance(requests, dict) and get("nonStub", requests) == 0 and get("hosting", requests) == 0,
+      "no AI request outside the stub and no HostingHttp request",
+      nonStub=get("nonStub", requests), hosting=get("hosting", requests))
+
+stub_on = stub in ("YES", "error")
+refused = get("refused")
+if not stub_on or refused is True:
+    allowed = not stub_on or (hook == "save-key" and get("memoryKeychain") is False)
+    grade(allowed and refused is True and outcome == "refused",
+          "refused" + ("" if stub_on else " (no stub: no -HistqAIStub YES|error in a -HistqStateDir run)"),
+          stubOn=stub_on, refused=refused, outcomeRefused=outcome == "refused")
+    grade(isinstance(get("refusal"), str) and len(get("refusal")) > 0, "the refusal says why", refusal=get("refusal"))
+    grade(count(get("exit")) and get("exit") == 2 and get("ok") is not True, "exit 2, not ok", exit=get("exit"), ok=get("ok"))
+    grade(isinstance(requests, dict) and get("ai", requests) == 0 and get("stubAnswered", requests) == 0,
+          "zero AI requests", ai=get("ai", requests), stubAnswered=get("stubAnswered", requests))
+    grade(get("ids") is MISSING and get("testText") is MISSING and get("runningAtClick") is MISSING,
+          "nothing ran (no click, no test text, no model list)")
+    print("check-ai: FAIL" if failed else "check-ai: PASS")
+    sys.exit(1 if failed else 0)
+
+grade(refused is False, "not refused", refused=refused)
+grade(get("ok") is True and count(get("exit")) and get("exit") == 0, "ok, exit 0", ok=get("ok"), exit=get("exit"))
+grade(hook in ("test", "load-models", "save-key"), "the hook is test, load-models or save-key",
+      hook=hook if hook is MISSING else (hook in ("test", "load-models", "save-key")))
+grade(get("stateDirMode") is True and get("memoryKeychain") is True,
+      "a -HistqStateDir run with -HistqKeychain memory", stateDirMode=get("stateDirMode"),
+      memoryKeychain=get("memoryKeychain"))
+grade(isinstance(requests, dict) and count(get("stubAnswered", requests)) and get("stubAnswered", requests) > 0
+      and get("ai", requests) == get("stubAnswered", requests),
+      "the stub answered every AI request", ai=get("ai", requests), stubAnswered=get("stubAnswered", requests))
+grade(get("runningAtClick") is True, "the click's running state set in its own call (the same frame)",
+      runningAtClick=get("runningAtClick"))
+grade(isinstance(get("clickToFrameMs"), (int, float)) and not isinstance(get("clickToFrameMs"), bool),
+      "the click to the next frame timed", clickToFrameMs=get("clickToFrameMs"))
+step_ids = [step.get("id") for step in steps if isinstance(step, dict)]
+grade("settings" in step_ids and hook in step_ids, "the steps settings and the hook's own",
+      settings="settings" in step_ids, hookStep=hook in step_ids)
+grade(log is not None, "ai.log read", aiLog=log is not None)
+grade(any(line == f"click {hook}" for line in log_lines), "ai.log: click <hook>",
+      click=any(line == f"click {hook}" for line in log_lines))
+grade(any(line.startswith("stub request ") for line in log_lines), "ai.log: the stub answered (stub request)",
+      stubRequest=sum(1 for line in log_lines if line.startswith("stub request ")))
+provider = get("provider") if isinstance(get("provider"), str) else ""
+error_text = get("errorText") if isinstance(get("errorText"), str) else None
+
+if hook == "test" and stub == "YES":
+    text = get("testText") if isinstance(get("testText"), str) else ""
+    grade(outcome == "ok" and re.search(r" answered with \S.*\.$", text) is not None,
+          "Test Connection answered (testText: <provider> answered with <model>.)",
+          ok=outcome == "ok", testText=get("testText"))
+    pieces = [re.match(rf"^test-connection ok {re.escape(provider)} pieces (\d+)$", line) for line in log_lines]
+    grade(any(m and int(m.group(1)) >= 1 for m in pieces), "ai.log: test-connection ok <provider> pieces n (n >= 1)",
+          logged=any(bool(m) for m in pieces))
+elif hook == "test":
+    grade(outcome == "failed" and error_text is not None and "401" in error_text,
+          "Test Connection failed with the stub's 401", failed=outcome == "failed",
+          has401=error_text is not None and "401" in error_text)
+    grade(any(line.startswith(f"test-connection failed {provider}:") for line in log_lines),
+          "ai.log: test-connection failed <provider>")
+elif hook == "load-models" and stub == "YES":
+    ids = get("ids")
+    grade(outcome == "loaded" and ids == ["stub-model-a", "stub-model-b"],
+          "Load models listed stub-model-a and stub-model-b", loaded=outcome == "loaded",
+          ids=len(ids) if isinstance(ids, list) else ids)
+    filters = {f.get("query"): f.get("ids") for f in get("filters") if isinstance(f, dict)} \
+        if isinstance(get("filters"), list) else {}
+    b, mb = filters.get("b", MISSING), filters.get("model-b", MISSING)
+    grade(isinstance(b, list) and len(b) == 2 and b[0] == "stub-model-b",
+          "the filter b keeps both, stub-model-b first", kept=len(b) if isinstance(b, list) else b)
+    grade(mb == ["stub-model-b"], "the filter model-b narrows to stub-model-b",
+          kept=len(mb) if isinstance(mb, list) else mb)
+    grade(get("pickerShown") is True and get("pickerTitle") == "2 models", "the picker shows \"2 models\"",
+          pickerShown=get("pickerShown"), pickerTitle=get("pickerTitle") == "2 models")
+    grade(f"models loaded {provider} 2: stub-model-a,stub-model-b" in log_lines,
+          "ai.log: models loaded <provider> 2: stub-model-a,stub-model-b")
+    if typed:
+        entries = [f for f in get("typedFilters") if isinstance(f, dict)] if isinstance(get("typedFilters"), list) else []
+        hit = [f for f in entries if f.get("query") == typed]
+        # The pane's own filter on the same query (filters) gives the ids the typed one must show.
+        expected = filters.get(typed, MISSING)
+        grade(any(isinstance(f.get("ids"), list) and "stub-model-b" in f["ids"]
+                  and (expected is MISSING or f["ids"] == expected) for f in hit),
+              "the typed filter keeps stub-model-b (the same ids as the probe's filter on that query, when it ran one)",
+              typed=len(entries), matching=len(hit), probeFilter=expected is not MISSING)
+elif hook == "load-models":
+    grade(outcome == "failed" and error_text is not None and "401" in error_text,
+          "Load models failed with the stub's 401", failed=outcome == "failed",
+          has401=error_text is not None and "401" in error_text)
+    grade(any(line.startswith(f"models failed {provider}:") for line in log_lines), "ai.log: models failed <provider>")
+elif hook == "save-key" and stub == "YES":
+    grade(outcome == "saved", "the key saved", saved=outcome == "saved")
+    grade(get("keyStoredBeforeSave") is False and get("keyGoneBeforeSave") is True
+          and get("keyFieldClearedAtClick") is True and get("keyStoredAfter") is True and get("keyIsFakeKey") is True,
+          "removed first (gone from the memory store), the field cleared at the click, the fake key stored in the memory store",
+          keyStoredBeforeSave=get("keyStoredBeforeSave"), keyGoneBeforeSave=get("keyGoneBeforeSave"),
+          keyFieldClearedAtClick=get("keyFieldClearedAtClick"), keyStoredAfter=get("keyStoredAfter"),
+          keyIsFakeKey=get("keyIsFakeKey"))
+    saved_at = next((i for i, line in enumerate(log_lines) if line == f"key saved {provider}"), None)
+    listed_at = next((i for i, line in enumerate(log_lines) if line.startswith("list models ")), None)
+    grade(saved_at is not None and listed_at is not None and listed_at < saved_at,
+          "ai.log: key saved <provider>, after the key was checked (list models)",
+          saved=saved_at is not None, checkedFirst=listed_at is not None and saved_at is not None and listed_at < saved_at)
+elif hook == "save-key":
+    grade(outcome == "notSaved" and error_text is not None and "401" in error_text and get("keyGoneBeforeSave") is True
+          and get("keyStoredAfter") is False,
+          "the key refused with the stub's 401 and not stored", notSaved=outcome == "notSaved",
+          has401=error_text is not None and "401" in error_text, keyGoneBeforeSave=get("keyGoneBeforeSave"),
+          keyStoredAfter=get("keyStoredAfter"))
+    grade(any(line.startswith(f"key not saved {provider}:") for line in log_lines), "ai.log: key not saved <provider>")
+print("check-ai: FAIL" if failed else "check-ai: PASS")
 sys.exit(1 if failed else 0)
 PY
 }
@@ -7741,6 +8047,7 @@ case "$command" in
   check-trust) check_trust "$@" ;;
   check-push) check_push "$@" ;;
   check-signin) check_signin "$@" ;;
+  check-ai) check_ai "$@" ;;
   check-avatars) check_avatars "$@" ;;
   check-pr) check_pr "$@" ;;
   leak-grep) leak_grep "$@" ;;
