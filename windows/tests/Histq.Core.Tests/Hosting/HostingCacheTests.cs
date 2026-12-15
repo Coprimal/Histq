@@ -40,11 +40,13 @@ public sealed class HostingCacheTests
          "labels": []}
         """;
 
-    /// <summary>GitHub's PR #7 (titled after the token that asks) and its labels.</summary>
+    /// <summary>GitHub's PR #7 (titled after the token that asks), its labels and the repository's push right.</summary>
     private static StubReply? Routes(StubRequest request) => (request.Method, request.Path) switch
     {
         ("GET", PullPath) => StubReply.Json(Pull(request.Header("Authorization") == "Bearer token-b" ? "B" : "A")),
         ("GET", LabelsPath) => StubReply.Json("""[{"name": "bug", "color": "ffffff"}]"""),
+        // The push right the pull request does not nest (GitHubClient.PullRequestAsync).
+        ("GET", "/repos/octo/hello") => StubReply.Json("""{"permissions": {"push": true}}"""),
         ("POST", "/repos/octo/hello/issues/7/labels") => StubReply.Json("""[{"name": "new", "color": "ffffff"}]"""),
         _ => null,
     };

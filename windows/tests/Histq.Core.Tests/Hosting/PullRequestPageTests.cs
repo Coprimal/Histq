@@ -151,6 +151,9 @@ public sealed class PullRequestPageTests
         var segments = request.Path.Split('/', StringSplitOptions.RemoveEmptyEntries);
         if (request.Path == "/user")
             return StubReply.Json(user);
+        // The push right the pull request does not nest (GitHubClient.PullRequestAsync).
+        if (request.Path == "/repos/octo/hello")
+            return StubReply.Json("""{"permissions": {"push": true}}""");
         if (segments is not ["repos", "octo", "hello", var kind, var number, .. var rest])
             return null;
         return (kind, rest) switch

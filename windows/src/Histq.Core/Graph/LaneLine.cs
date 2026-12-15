@@ -1,5 +1,5 @@
 // The graph line drawn through one commit, so a click on a lane line can focus it and fade the rest.
-// Ported from LaneLine.swift at 52c12c9.
+// Ported from LaneLine.swift at ee39bcc.
 namespace Histq.Core;
 
 public static class LaneLine
@@ -21,29 +21,46 @@ public static class LaneLine
         }
 
         var lane = rows[through].Lane;
-        var line = new HashSet<int> { through };
+        // Gathered in a list and hashed into the set once at its final size: a line can hold most of a 1M-commit log,
+        // and growing the set insert by insert rehashes it about 20 times.
+        var line = new List<int> { through };
 
-        // Down: first parents in the same lane; a parent always comes after its child.
+        // Down: first parents in the same lane; a parent always comes after its child. When every hash is unique (one
+        // `commitIndex` entry per commit), the lane's next row is tried first, without hashing: the first parent
+        // continues the lane there. Else `commitIndex` decides.
+        var unique = commitIndex.Count == commits.Count;
         var bottom = through;
-        while (commits[bottom].Parents is [var parent, ..]
-               && commitIndex.TryGetValue(parent, out var at) && at > bottom && at < commits.Count
-               && commits[at].Hash == parent && rows[at].Lane == lane)
+        while (commits[bottom].Parents is [var parent, ..])
         {
+            var at = unique ? bottom + 1 : rows.Count;
+            while (at < rows.Count && rows[at].Lane != lane)
+                at++;
+            if (at == rows.Count || commits[at].Hash != parent)
+            {
+                if (!commitIndex.TryGetValue(parent, out var found) || found <= bottom || found >= commits.Count
+                    || commits[found].Hash != parent || rows[found].Lane != lane)
+                {
+                    break;
+                }
+
+                at = found;
+            }
+
             line.Add(at);
             bottom = at;
         }
 
         // Up: the child above whose first parent is the line's top, in the same lane. One pass, O(through).
-        var top = through;
+        var topHash = commits[through].Hash;
         for (var i = through - 1; i >= 0; i--)
         {
-            if (rows[i].Lane == lane && commits[i].Parents is [var first, ..] && first == commits[top].Hash)
+            if (rows[i].Lane == lane && commits[i].Parents is [var first, ..] && first == topHash)
             {
                 line.Add(i);
-                top = i;
+                topHash = commits[i].Hash;
             }
         }
 
-        return line;
+        return new HashSet<int>(line);
     }
 }
