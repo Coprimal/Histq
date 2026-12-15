@@ -47,8 +47,10 @@
 //   (GitLabStub, gitlab.com through GitLabClient); under it the handler answers only gitlab.com and refuses (and
 //   counts) api.github.com and github.com, where the Mac's protocol answers every stub host whatever the kind. The
 //   Welcome clone picker, still GitHub's on the Mac, then lists through the GitLab stub client (StubHost), whose
-//   project list the stub answers 404. Bitbucket Cloud, Bitbucket Data Center and Azure DevOps come with their App
-//   phases (14, 16).
+//   project list the stub answers 404. `-HistqHostingStubKind bitbucket` and `bbdc` (task 14.3, the Mac's flag values)
+//   do the same with BitbucketStub (BitbucketCloudClient, answered on api.bitbucket.org alone) and BitbucketDCStub
+//   (BitbucketDCClient under `/bitbucket`, answered on bitbucket.example.com alone, `X-AUSERNAME: stub` on each
+//   answer); every other host is refused and counted. Azure DevOps comes with its App phase (16).
 // - The request counters (Ledger), the refused-host failure and the foreign token count are Windows additions.
 // - The pull request routes the Conversation's open, its re-reads and the reply/resolve/react actions use are the
 //   Mac's (pulls/1, its reviews, review comments and replies, commits, files, issue comments, timeline, check-runs,
@@ -85,15 +87,34 @@ internal static class GitHubStub
 
     internal static readonly HostedRepository Repository = new("github.com", "stub", "stub");
 
-    /// <summary><c>-HistqHostingStubKind gitlab</c> (with <see cref="Flag"/> YES, as on the Mac): the tab's stub is
-    /// GitLab's (<see cref="GitLabStub"/>) and the handler answers only gitlab.com; any other value or none: GitHub's.
-    /// </summary>
-    internal static HostingKind Kind { get; } = Flags.String("-HistqHostingStubKind") == "gitlab"
-        ? HostingKind.GitLab
-        : HostingKind.GitHub;
+    /// <summary><c>-HistqHostingStubKind gitlab|bitbucket|bbdc</c> (with <see cref="Flag"/> YES, the Mac's values): the
+    /// tab's stub is GitLab's (<see cref="GitLabStub"/>, the handler answering only gitlab.com), Bitbucket Cloud's
+    /// (<see cref="BitbucketStub"/>, only api.bitbucket.org) or Bitbucket Data Center's (<see cref="BitbucketDCStub"/>,
+    /// only its host); any other value or none: GitHub's.</summary>
+    internal static HostingKind Kind { get; } = Flags.String("-HistqHostingStubKind") switch
+    {
+        "gitlab" => HostingKind.GitLab,
+        "bitbucket" => HostingKind.BitbucketCloud,
+        "bbdc" => HostingKind.BitbucketDataCenter,
+        _ => HostingKind.GitHub,
+    };
 
     /// <summary>The stub is on and serves GitLab (<see cref="Kind"/>).</summary>
     internal static bool IsGitLab => IsEnabled && Kind == HostingKind.GitLab;
+
+    /// <summary>The stub is on and serves Bitbucket Cloud or Data Center (<see cref="Kind"/>).</summary>
+    internal static bool IsBitbucket =>
+        IsEnabled && Kind is HostingKind.BitbucketCloud or HostingKind.BitbucketDataCenter;
+
+    /// <summary>The one host the handler answers under a GitLab or Bitbucket kind; null under GitHub's (api.github.com
+    /// and github.com).</summary>
+    internal static string? KindHost => Kind switch
+    {
+        HostingKind.GitLab => GitLabStub.Repository.Host,
+        HostingKind.BitbucketCloud => BitbucketStub.ApiHost,
+        HostingKind.BitbucketDataCenter => BitbucketDCStub.Repository.Host,
+        _ => null,
+    };
 
     /// <summary>Never a real token: nothing leaves the stub.</summary>
     internal const string Token = "histq_stub_fake_token";
@@ -136,8 +157,13 @@ internal static class GitHubStub
 
     private static readonly Lazy<HostingStore.StubHost?> LazyStubHost = new(() =>
         !IsEnabled ? null
-        : Kind == HostingKind.GitLab ? new HostingStore.StubHost(GitLabStub.Client(), GitLabStub.Repository)
-        : new HostingStore.StubHost(new GitHubClient(Repository.Host, Token), Repository));
+        : Kind switch
+        {
+            HostingKind.GitLab => new HostingStore.StubHost(GitLabStub.Client(), GitLabStub.Repository),
+            HostingKind.BitbucketCloud => new HostingStore.StubHost(BitbucketStub.Client(), BitbucketStub.Repository),
+            HostingKind.BitbucketDataCenter => new HostingStore.StubHost(BitbucketDCStub.Client(), BitbucketDCStub.Repository),
+            _ => new HostingStore.StubHost(new GitHubClient(Repository.Host, Token), Repository),
+        });
 
     private static int s_installed;
 
@@ -157,8 +183,8 @@ internal static class GitHubStub
         BrowserLaunch.RecordOnly = true;
     }
 
-    /// <summary>The tab's stub client and repository (the Mac's <c>GitHubStub.hosting()</c>: GitHub's, or GitLab's
-    /// under <see cref="Kind"/> gitlab), one instance for the run; null without the flag. Read after
+    /// <summary>The tab's stub client and repository (the Mac's <c>GitHubStub.hosting()</c>: GitHub's, or GitLab's,
+    /// Bitbucket's or Data Center's by <see cref="Kind"/>), one instance for the run; null without the flag. Read after
     /// <see cref="InstallIfEnabled"/>.</summary>
     internal static HostingStore.StubHost? StubHost => LazyStubHost.Value;
 
@@ -905,7 +931,8 @@ internal static class GitHubStub
         _ => "\"mergeable\": true, \"mergeable_state\": \"clean\"",
     };
 
-    private static bool IsMerged => MergeableFlag == "merged";
+    /// <summary><c>-HistqPRMergeable merged</c>: #1 is already merged (Bitbucket's stubs serve it so too, task 14.3).</summary>
+    internal static bool IsMerged => MergeableFlag == "merged";
 
     private static string Bool(bool value) => value ? "true" : "false";
 
@@ -1640,8 +1667,10 @@ internal static class GitHubStub
 /// Answers every request of the stub's client itself (the Mac's GitHubStubProtocol): the last handler, with no inner
 /// handler, so it can never pass a request on. api.github.com gets <see cref="GitHubStub.Reply"/>, github.com
 /// <see cref="GitHubStub.WebReply"/>; under <c>-HistqHostingStubKind gitlab</c> gitlab.com alone gets
-/// <see cref="GitLabStub.Reply"/> (https on the default port only); any other host fails as a transport error without
-/// an answer and is counted (<see cref="GitHubStub.Ledger.Refuse"/>).
+/// <see cref="GitLabStub.Reply"/>, under <c>bitbucket</c> api.bitbucket.org alone <see cref="BitbucketStub.Reply"/>,
+/// under <c>bbdc</c> bitbucket.example.com alone <see cref="BitbucketDCStub.Reply"/> (each https on the default port
+/// only); any other host fails as a transport error without an answer and is counted
+/// (<see cref="GitHubStub.Ledger.Refuse"/>).
 /// </summary>
 internal sealed class GitHubStubHandler : HttpMessageHandler
 {
@@ -1680,11 +1709,11 @@ internal sealed class GitHubStubHandler : HttpMessageHandler
     }
 
     /// <summary>Whether the stub answers <paramref name="url"/>: https on the default port, on api.github.com or
-    /// github.com, or on gitlab.com alone under kind gitlab.</summary>
+    /// github.com, or on the kind's one host alone (gitlab.com, api.bitbucket.org, bitbucket.example.com).</summary>
     private static bool Serves(Uri url) =>
         url.Scheme == Uri.UriSchemeHttps && url.IsDefaultPort
-        && (GitHubStub.Kind == HostingKind.GitLab
-            ? url.Host == GitLabStub.Repository.Host
+        && (GitHubStub.KindHost is { } host
+            ? url.Host == host
             : url.Host is "api.github.com" or "github.com");
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -1706,22 +1735,32 @@ internal sealed class GitHubStubHandler : HttpMessageHandler
         GitHubStub.Ledger.Arrived(method, url, foreignToken);
 
         bool gitLab = url.Host == GitLabStub.Repository.Host;
+        bool cloud = url.Host == BitbucketStub.ApiHost;
+        bool dataCenter = url.Host == BitbucketDCStub.Repository.Host;
         (int Status, string Body) reply;
         // The writes of the API hosts fail; the sign-in's OAuth routes and GitLab's rebase (which fails later, through
-        // its merge_error) are let through, as on the Mac.
+        // its merge_error) are let through, as on the Mac (Bitbucket Cloud's failure in its own error shape).
         if (GitHubStub.FailsWrites && GitHubStub.IsWrite(method, url, body)
-            && (url.Host == "api.github.com" || (gitLab && !GitLabStub.IsOAuth(url) && !GitLabStub.IsRebase(method, url))))
+            && (url.Host == "api.github.com" || cloud || dataCenter
+                || (gitLab && !GitLabStub.IsOAuth(url) && !GitLabStub.IsRebase(method, url))))
         {
-            reply = (500, """{"message": "Stub write failure"}""");
+            reply = cloud
+                ? (500, """{"type": "error", "error": {"message": "Stub write failure"}}""")
+                : (500, """{"message": "Stub write failure"}""");
         }
         else
         {
             reply = gitLab ? GitLabStub.Reply(method, url, body)
+                : cloud ? BitbucketStub.Reply(method, url, body)
+                : dataCenter ? BitbucketDCStub.Reply(method, url, body)
                 : url.Host == "github.com" ? GitHubStub.WebReply(method, url, body)
                 : GitHubStub.Reply(method, url, body);
         }
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // Data Center names the token's user on every answer (its CurrentUserAsync reads it).
+        if (dataCenter)
+            headers["X-AUSERNAME"] = BitbucketDCStub.Username;
         if (Page(reply, url, method) is { } page)
         {
             reply = (reply.Status, page.Body);

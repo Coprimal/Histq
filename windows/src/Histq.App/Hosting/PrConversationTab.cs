@@ -12,7 +12,10 @@
 //   as" (Comment / Start thread) choice.
 // - The side column's cards (PrSideColumn, placed by PrDetailView) go in SideSlot at the end of the column when the
 //   panel is narrow, as on the Mac (main(sideCards:)).
-// - Not here yet: the description card's title and Edit for Bitbucket (its phase); the DEBUG scroll-to hooks.
+// - A layout with its description card's own title (PrPageLayout.DescriptionTitle, Bitbucket's "Description") gives
+//   that card its header with the description's Edit pencil (PRCommentEditButton, where the page offers the Edit), the
+//   text alone under it; GitHub's card stays without a title.
+// - Not here yet: the DEBUG scroll-to hooks.
 // UI thread; actions go through the tab's PullDetail with its PageHost.
 using System.Globalization;
 using Histq.App.Repo;
@@ -35,6 +38,8 @@ internal sealed class PrConversationTab
     /// <summary>The "Comments" card's header row, taller so the filter's tabs keep room (commentsHeaderHeight).</summary>
     private const double CommentsHeaderHeight = 44;
 
+    private const string DescriptionGlyph = "\uE8A5";
+
     private readonly RepoTabSession _session;
     private readonly Action _changed;
     private readonly ScrollViewer _scroll;
@@ -46,6 +51,11 @@ internal sealed class PrConversationTab
 
     // GitHub's new page: the description card and the "Comments" card.
     private readonly Border _descriptionCard;
+    private readonly Grid _descriptionHeader;
+    private readonly TextBlock _descriptionTitle;
+    private readonly Border _descriptionEdit;
+    private readonly Border _descriptionBody;
+    private (PrCommentTarget? Target, bool Busy)? _descriptionEditOf;
     private readonly PrTimelineSlots _description;
     private readonly Border _commentsCard;
     private readonly TextBlock _commentsTitle;
@@ -105,7 +115,14 @@ internal sealed class PrConversationTab
 
         var descriptionLayer = new HtmlSlotLayer();
         _description = new PrTimelineSlots(session, descriptionLayer, changed);
-        _descriptionCard = PrUi.Card(descriptionLayer, new Thickness(12, 10, 12, 6));
+        // The card's header (its own title, Bitbucket's, with the Edit pencil) shows only where the layout names it; the
+        // page stays in the same card either way (never moved: its WebView2 keeps its content).
+        (_descriptionHeader, _descriptionTitle, _descriptionEdit) = DescriptionHeader();
+        _descriptionBody = new Border { Child = descriptionLayer };
+        var descriptionStack = new StackPanel();
+        descriptionStack.Children.Add(_descriptionHeader);
+        descriptionStack.Children.Add(_descriptionBody);
+        _descriptionCard = PrUi.Card(descriptionStack, new Thickness(12, 10, 12, 6));
         _descriptionCard.Visibility = Visibility.Collapsed;
         column.Children.Add(_descriptionCard);
 
@@ -172,6 +189,7 @@ internal sealed class PrConversationTab
     {
         _shown = null;
         _split = null;
+        _descriptionEditOf = null;
         _scroll.ChangeView(null, 0, null, disableAnimation: true);
     }
 
@@ -214,6 +232,7 @@ internal sealed class PrConversationTab
         foreach ((PrCommentFilter each, ToggleButton tab) in _filters)
             tab.IsChecked = each == filter;
         PrPageLayout layout = detail.Layout;
+        UpdateDescriptionEdit(detail, page, number);
         _commentsActivity.Update(_split is not null ? layout.Activity : null, page.ActivityView, detail.Timeline.EntryCount);
         _conversationActivity.Update(_split is null ? layout.Activity : null, page.ActivityView);
         _awardBar.Update(layout.ReactionBar ? detail.ReactionKinds : [], detail.Pull.Reactions, page.IsBusy(number),
@@ -246,6 +265,17 @@ internal sealed class PrConversationTab
         PrPageLayout layout = detail.Layout;
         int count = detail.TimelineCount;
         _descriptionCard.Visibility = split ? Visibility.Visible : Visibility.Collapsed;
+        // The description card's own title (Bitbucket's "Description"): a section card's header and padding; GitHub's
+        // card without one.
+        string? descriptionTitle = layout.DescriptionTitle;
+        _descriptionHeader.Visibility = descriptionTitle is null ? Visibility.Collapsed : Visibility.Visible;
+        _descriptionTitle.Text = descriptionTitle ?? "";
+        _descriptionCard.Padding = descriptionTitle is null ? new Thickness(12, 10, 12, 6) : new Thickness(0);
+        _descriptionBody.Padding = descriptionTitle is null ? new Thickness(0) : new Thickness(12, 0, 12, 12);
+        if (descriptionTitle is null)
+            _descriptionCard.ClearValue(AutomationProperties.NameProperty);
+        else
+            AutomationProperties.SetName(_descriptionCard, descriptionTitle);
         _commentsCard.Visibility = split ? Visibility.Visible : Visibility.Collapsed;
         _conversationCard.Visibility = split ? Visibility.Collapsed : Visibility.Visible;
         _composerCard.Visibility = split ? Visibility.Collapsed : Visibility.Visible;
@@ -282,6 +312,45 @@ internal sealed class PrConversationTab
             place.Visibility = Visibility.Visible;
             away.Visibility = Visibility.Collapsed;
         }
+    }
+
+    /// <summary>The description card's header (SectionCard's): its icon, its title and the Edit pencil's place.</summary>
+    private static (Grid Header, TextBlock Title, Border Edit) DescriptionHeader()
+    {
+        var header = new Grid
+        {
+            ColumnSpacing = 6,
+            Padding = new Thickness(12, 0, 8, 0),
+            MinHeight = PaletteResources.Double("CardHeaderHeight"),
+            Visibility = Visibility.Collapsed,
+        };
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var icon = new FontIcon { Glyph = DescriptionGlyph, FontSize = 13, VerticalAlignment = VerticalAlignment.Center };
+        AutomationProperties.SetAccessibilityView(icon, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
+        header.Children.Add(icon);
+        TextBlock title = PrUi.HeaderTitle("");
+        Grid.SetColumn(title, 1);
+        header.Children.Add(title);
+        var edit = new Border { VerticalAlignment = VerticalAlignment.Center };
+        Grid.SetColumn(edit, 2);
+        header.Children.Add(edit);
+        return (header, title, edit);
+    }
+
+    /// <summary>The description's Edit on its card's title (Bitbucket's pencil), where the layout titles the card and
+    /// the page offers the Edit (its comment target <c>d</c>); dimmed while an action runs on the pull request. Made
+    /// again only when the target or the busy state changed.</summary>
+    private void UpdateDescriptionEdit(PullRequestDetail detail, PullRequestPage page, int number)
+    {
+        PrCommentTarget? target = _split is { } split && detail.Layout.DescriptionTitle is not null
+            && split.Description.Comments.TryGetValue("d", out PrCommentTarget? found) ? found : null;
+        bool busy = page.IsBusy(number);
+        if (_descriptionEditOf is { } shown && ReferenceEquals(shown.Target, target) && shown.Busy == busy)
+            return;
+        _descriptionEditOf = (target, busy);
+        _descriptionEdit.Child = target is null ? null : _description.EditButton(target, busy);
     }
 
     /// <summary>The Activity's filter or sort: shown at once in its controls, the page follows off the UI thread.</summary>

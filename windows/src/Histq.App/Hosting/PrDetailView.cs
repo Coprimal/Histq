@@ -15,9 +15,11 @@
 //   wide, at the end of the Conversation's column otherwise (PRConversationTab's wideEnough; only the side cards move,
 //   the pages keep their WebView2s); the loading skeleton's side cards follow the same width. The header's AI menu is
 //   not here (M9).
-// - The sentence under the title is GitHub's and the default's ("wants to merge", the state first or not) or GitLab's
-//   ("[Open] stub requested to merge [feature] [copy] into [main] 1 week ago", requestedSummary 2901); the Bitbucket
-//   and Azure DevOps sentences come with their hosts' app phases (they show the default's until then).
+// - The sentence under the title is GitHub's and the default's ("wants to merge", the state first or not), GitLab's
+//   ("[Open] stub requested to merge [feature] [copy] into [main] 1 week ago", requestedSummary 2901) or Bitbucket's
+//   ("[avatar] stub [feature] -> [main] [Open] · Created 1 week ago · Last updated 2 days ago", bitbucketSummary 2951,
+//   Cloud and Data Center); the Azure DevOps sentence comes with its host's app phase (it shows the default's until
+//   then).
 // - Every host string shown natively (title, logins, branches, errors) goes through DisplayText.Sanitize. UI thread.
 using System.Globalization;
 using Histq.App.Repo;
@@ -52,6 +54,7 @@ namespace Histq.App.Hosting
         private const string DismissGlyph = "";
         private const string PendingGlyph = "";
         private const string CopyGlyph = "\uE8C8";
+        private const string IntoGlyph = "\uE72A";
 
         /// <summary>Narrower than this, Open on the host shows its icon only and the sentence takes two lines.</summary>
         private const double NarrowWidth = 480;
@@ -541,6 +544,8 @@ namespace Histq.App.Hosting
         {
             if (layout.MergeSentence == PrMergeSentence.RequestedToMerge)
                 return RequestedSentence(value, kind);
+            if (layout.MergeSentence == PrMergeSentence.Bitbucket)
+                return BitbucketSentence(value, kind);
             bool stateFirst = layout.MergeSentence == PrMergeSentence.StateFirst;
             HostedPullRequest pull = value.Pull;
             int count = pull.Commits ?? value.Commits.Value?.Count ?? 0;
@@ -636,6 +641,64 @@ namespace Histq.App.Hosting
                 actor, "requested to merge", DisplayText.Sanitize(HeadName(pull, kind)), "into",
                 DisplayText.Sanitize(pull.Base.Ref), created,
             }).TrimEnd());
+            return sentence;
+        }
+
+        /// <summary>Bitbucket's "[avatar] stub [feature] -&gt; [main] [Open] · Created 1 week ago · Last updated 2 days
+        /// ago" (the author's name, else their login), on one line, or on two before the dates in a narrow card; each
+        /// date relative, the absolute one in its tooltip (bitbucketSummary).</summary>
+        private FrameworkElement BitbucketSentence(PullRequestDetail value, HostingKind kind)
+        {
+            HostedPullRequest pull = value.Pull;
+            HostedUser? user = pull.User;
+            string name = DisplayText.Sanitize(user?.Name ?? user?.Login ?? "ghost");
+            var first = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Height = 20 };
+            if (user is not null)
+            {
+                Border avatar = PrUi.Avatar(user.Login, 18);
+                ToolTipService.SetToolTip(avatar, DisplayText.Sanitize(user.Name ?? user.Login));
+                first.Children.Add(avatar);
+            }
+
+            first.Children.Add(new TextBlock
+            {
+                Text = name,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            first.Children.Add(PrUi.BranchChip(HeadName(pull, kind)));
+            var into = new FontIcon { Glyph = IntoGlyph, FontSize = 11, Opacity = 0.6, VerticalAlignment = VerticalAlignment.Center };
+            AutomationProperties.SetName(into, "into");
+            first.Children.Add(into);
+            first.Children.Add(PrUi.BranchChip(pull.Base.Ref));
+            first.Children.Add(PrUi.StatePill(value));
+
+            var second = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Height = 20 };
+            var dates = new PrPageDates(value.Now, _session.PullDetail.DateFormat);
+            var spoken = new List<string>();
+            foreach ((string words, DateTimeOffset? date) in new[] { ("Created", pull.CreatedAt), ("Last updated", pull.UpdatedAt) })
+            {
+                if (date is not { } when)
+                    continue;
+                string text = $"· {words} {dates.Relative(when)}";
+                TextBlock time = PrUi.Secondary(text);
+                ToolTipService.SetToolTip(time, dates.Absolute(when));
+                second.Children.Add(time);
+                spoken.Add(text);
+            }
+
+            var sentence = new StackPanel
+            {
+                Orientation = _narrow ? Orientation.Vertical : Orientation.Horizontal,
+                Spacing = 6,
+            };
+            sentence.Children.Add(first);
+            sentence.Children.Add(second);
+            string state = value.IsMerged ? "Merged" : !value.IsOpen ? "Closed" : pull.Draft == true ? "Draft" : "Open";
+            AutomationProperties.SetName(sentence, string.Join(" ", new[]
+            {
+                name, DisplayText.Sanitize(HeadName(pull, kind)), "into", DisplayText.Sanitize(pull.Base.Ref), state,
+            }.Concat(spoken)));
             return sentence;
         }
 
@@ -803,6 +866,9 @@ namespace Histq.App.Hosting
 
         /// <summary>QA: the Conversation tab (its Activity sort, GitLab's page steps).</summary>
         internal PrConversationTab QaConversation => _conversation;
+
+        /// <summary>QA: Bitbucket's Approve and Request changes show in the header (task 14.3).</summary>
+        internal bool QaReviewButtonsShown => _reviewButtons.Element.Visibility == Visibility.Visible;
 
 #endif
         private void RestartSpinner()

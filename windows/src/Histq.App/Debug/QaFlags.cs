@@ -94,7 +94,9 @@ namespace Histq.App
     /// <item><c>-HistqGitHubStub YES</c>: every hosting request is answered in process by the GitHub stub (installed by
     /// <see cref="App"/> before any window opens; zero requests leave the process), see <see cref="GitHubStub"/>, with
     /// <c>-HistqGitHubStubDelay "&lt;ms&gt;[,&lt;path part&gt;=&lt;ms&gt;...]"</c> and the Mac's other stub flags;
-    /// <c>-HistqHostingStubKind gitlab</c> makes it GitLab's (<see cref="GitLabStub"/>, gitlab.com only).</item>
+    /// <c>-HistqHostingStubKind gitlab</c> makes it GitLab's (<see cref="GitLabStub"/>, gitlab.com only), <c>bitbucket</c>
+    /// Bitbucket Cloud's (<see cref="BitbucketStub"/>, api.bitbucket.org only) and <c>bbdc</c> Bitbucket Data Center's
+    /// (<see cref="BitbucketDCStub"/>, bitbucket.example.com only).</item>
     /// <item><c>-HistqSignInRun github|gitlab</c> (with <c>-HistqGitHubStub YES</c>, for gitlab with
     /// <c>-HistqHostingStubKind gitlab</c>, and <c>-HistqStateDir</c>, alone): Settings › Integrations › Add Account ›
     /// GitHub or GitLab on the stub, then Disconnect; refused without the stub of its host; see
@@ -104,8 +106,9 @@ namespace Histq.App
     /// Conversation's placeholder and content timing, reply/resolve (and react on the stub) with their request counts;
     /// on the stub only, then the page steps (tab switches, inline comment, review, sidebar edits, close/reopen, merge;
     /// the repo from <c>qa-data.sh pr-stub-repo</c>, its origin a local bare repo; on GitLab's stub its own steps:
-    /// approve/unapprove, award, Start thread, the Activity's sort, merge with Squash commits); real mode cleans up its
-    /// own reply and resolve; see <see cref="QaPrRun"/>.</item>
+    /// approve/unapprove, award, Start thread, the Activity's sort, merge with Squash commits; on Bitbucket's no react,
+    /// then approve, request changes, tasks, decline (and Data Center's reopen), merge with Close source branch); real
+    /// mode cleans up its own reply and resolve; see <see cref="QaPrRun"/>.</item>
     /// <item><c>-HistqOpenSettings &lt;pane&gt;</c>: once the launch's windows are restored, the Settings window opens at
     /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>, <c>integrations</c>; unknown: the pane shown last), as Settings… does
     /// (<see cref="WindowManager.OpenSettings"/>), for the VM checks.</item>
@@ -14946,6 +14949,20 @@ namespace Histq.App
     /// (the Mac's 404).
     /// </para>
     /// <para>
+    /// <c>stub</c> under <c>-HistqHostingStubKind bitbucket</c> or <c>bbdc</c> (BitbucketStub on api.bitbucket.org,
+    /// BitbucketDCStub on bitbucket.example.com; pr.json <c>host</c> "bitbucket" or "bbdc"; refused, like every stub
+    /// mode, without the stub flag; task 14.3): the same open of #1 (placeholder at frame 1, first content ms, the open's
+    /// requests), reply ("QA reply" on inline thread A) and resolve (A) with their re-reads, no react (Bitbucket has no
+    /// reactions), then Bitbucket's page steps instead of GitHub's (<c>pageSteps</c> and <c>bitbucket</c>, each write in
+    /// <c>requests.actions</c>): the tabs Files, Commits and Overview; <c>approve</c> and <c>requestChanges</c> as the
+    /// header's buttons send them (whether Approve was offered recorded; the stub keeps neither); the Tasks card's
+    /// <c>taskCreate</c>, <c>taskResolve</c> and <c>taskDelete</c> (each checked after its re-read: the stub keeps them);
+    /// <c>decline</c> and, on Data Center, <c>reopen</c> (the stub keeps neither); and last the merge with squash picked
+    /// and Close source branch ticked through the checkbox's QA hook, its merged box seen, and what the stub received
+    /// (Cloud's close_source_branch, Data Center's branch delete). It fails under <c>-HistqStubPageSeed YES</c> (the
+    /// seed's open task, and Data Center's veto, block the merge).
+    /// </para>
+    /// <para>
     /// <c>real:2</c>: the only QA path that writes to a real host. Refused (as above) when any hosting stub flag is on
     /// (the modes stay apart), when the value is not exactly <c>real:2</c>, without <c>-HistqStateDir</c>, when the
     /// tab's <c>origin</c> fetch URL is not exactly (ordinal) <c>https://github.com/Coprimal/histq-deep-demo</c> or the
@@ -15034,6 +15051,42 @@ namespace Histq.App
         /// states, 3 each; a general comment's award reads the discussions and their note states, 2).</summary>
         private static readonly (string Phase, int Rereads)[] GitLabRereads = [("reply", 3), ("resolve", 3), ("react", 2)];
 
+        /// <summary>Bitbucket's page steps' writes (task 14.3), graded in stub mode on a Bitbucket stub: each ok and
+        /// answered 2xx. Data Center also reopens (Cloud cannot reopen a declined pull request: its client refuses it
+        /// unsent).</summary>
+        private static readonly string[] BitbucketWrites =
+            ["approve", "requestChanges", "taskCreate", "taskResolve", "taskDelete", "decline", "merge"];
+
+        /// <summary>The body of Bitbucket's task step (task 14.3).</summary>
+        private const string StubTaskBody = "QA task";
+
+        /// <summary>
+        /// Bitbucket's open of #1 at <c>-HistqGitHubStubDelay 300</c> (task 14.3), derived by driving the Core clients and
+        /// page through the stub's handler (a console harness, as for GitLab): Cloud 14 requests (the pull request, its
+        /// commits and its tasks read twice each, as the page's parts read them, with the comments, activity, merge
+        /// checks, diff, the head's statuses and reports, the token's user and its permission once; the user's uuid and
+        /// permission are not shared by the reads that ask for them), Data Center 10 (the pull request, commits, diff,
+        /// activities, tasks, merge status, settings, the head's build stats, application-properties and the user read
+        /// once each). Without a delay the shared reads are not joined: Cloud 16, Data Center 11, so the open is graded
+        /// only at delay 300. The plan's older figures (Cloud 14, Data Center 10) agree.
+        /// </summary>
+        private const int BitbucketCloudPerOpen = 14;
+
+        private const int BitbucketDCPerOpen = 10;
+
+        /// <summary>The re-reads after reply / resolve on Bitbucket (the Core rows OnBitbucketEachActionRereadsOnlyItsParts
+        /// at 76522de, the harness the same at delay 0 and 300): a reply reads the threads (Cloud's comments, Data
+        /// Center's activities) once, a resolve also the pull request and its merge checks (Cloud: 3; Data Center: the
+        /// activities, the pull request, its merge status and the settings, 4; its PUT's version read before the write is
+        /// not a re-read). The plan's reply 2 / resolve 5 predates the clients' shared thread reads.</summary>
+        private static readonly (string Phase, int Rereads)[] BitbucketCloudRereads = [("reply", 1), ("resolve", 3)];
+
+        private static readonly (string Phase, int Rereads)[] BitbucketDCRereads = [("reply", 1), ("resolve", 4)];
+
+        /// <summary>Bitbucket's tabs (Overview, Files, Commits; no Checks) in the order the page steps select them.</summary>
+        private static readonly (PrTab Tab, string Name)[] BitbucketTabs =
+            [(PrTab.Files, "files"), (PrTab.Commits, "commits"), (PrTab.Conversation, "conversation")];
+
         /// <summary>The tabs the page steps select, in order, with their names in pr.json.</summary>
         private static readonly (PrTab Tab, string Name)[] PageTabs =
             [(PrTab.Commits, "commits"), (PrTab.Checks, "checks"), (PrTab.Files, "files"), (PrTab.Conversation, "conversation")];
@@ -15112,6 +15165,15 @@ namespace Histq.App
         /// <summary>Stub mode on GitLab's stub (<c>-HistqHostingStubKind gitlab</c>).</summary>
         private bool IsGitLab => _mode == "stub" && GitHubStub.IsGitLab;
 
+        /// <summary>Stub mode on a Bitbucket stub (<c>-HistqHostingStubKind bitbucket</c> or <c>bbdc</c>, task 14.3).</summary>
+        private bool IsBitbucket => _mode == "stub" && GitHubStub.IsBitbucket;
+
+        /// <summary>Stub mode on Bitbucket Data Center's stub (<c>bbdc</c>).</summary>
+        private bool IsBitbucketDC => IsBitbucket && GitHubStub.Kind == HostingKind.BitbucketDataCenter;
+
+        /// <summary>pr.json's <c>host</c>: github, gitlab, bitbucket or bbdc (the stub kind's flag value).</summary>
+        private string HostName => IsGitLab ? "gitlab" : IsBitbucketDC ? "bbdc" : IsBitbucket ? "bitbucket" : "github";
+
         /// <summary>The run of <paramref name="arguments"/>; null without the flag.</summary>
         public static QaPrRun? Read(IReadOnlyList<string> arguments)
         {
@@ -15143,7 +15205,7 @@ namespace Histq.App
             {
                 _result.Mode = _mode ?? "invalid";
                 _result.Number = _number;
-                _result.Host = IsGitLab ? "gitlab" : "github";
+                _result.Host = HostName;
             }
 
             // Chained, never replaced: under a stub flag the stub's ledger is fed first.
@@ -15276,6 +15338,8 @@ namespace Histq.App
             IPrPageHost host = session.PageHost;
             if (IsGitLab && GitHubStub.SeedsPage)
                 throw new InvalidOperationException("-HistqStubPageSeed YES: the seed's suggestion thread comes first and takes no reply on GitLab's stub; run without it");
+            if (IsBitbucket && GitHubStub.SeedsPage)
+                throw new InvalidOperationException("-HistqStubPageSeed YES: the seed's open task (and Data Center's veto) blocks the merge step on Bitbucket's stub; run without it");
             await OpenAsync(layout, session, StubNumber);
 
             _step = "reply";
@@ -15288,6 +15352,13 @@ namespace Histq.App
                 .Select(thread => thread.State).FirstOrDefault(each => each is { IsResolved: false })
                 ?? throw new InvalidOperationException("the stub's pull request has no unresolved review thread");
             await ActionAsync("resolve", page, host, StubNumber, new PullRequestAction.Resolve(state, true));
+
+            // Bitbucket has no reactions: its page steps follow the resolve.
+            if (IsBitbucket)
+            {
+                await BitbucketPageStepsAsync(layout, session, page, host);
+                return;
+            }
 
             _step = "react";
             HostedComment comment = Detail(page, StubNumber).Comments
@@ -15412,6 +15483,76 @@ namespace Histq.App
             Step("activitySort");
         }
 
+        // The stub run's Bitbucket page steps (task 14.3).
+
+        /// <summary>Bitbucket's page steps after resolve (stub mode on a Bitbucket stub only): tabs (Files, Commits,
+        /// Overview), the header's Approve and Request changes (each as its button sends it: a Review without text; the
+        /// stub keeps neither), the Tasks card's create, resolve and delete (as the card sends them, through Perform),
+        /// decline (and on Data Center reopen; the stub keeps neither), then the merge with the squash strategy and Close
+        /// source branch ticked through the checkbox's QA hook. Each step catches its own failure, records why under
+        /// <c>pageSteps.notRun</c> and the next one runs. UI thread.</summary>
+        private async Task BitbucketPageStepsAsync(RepoLayoutView layout, RepoTabSession session, PullRequestPage page, IPrPageHost host)
+        {
+            if (!IsBitbucket)
+                return;
+            var steps = new PrPageSteps { OriginKind = OriginKind(session.RemoteUrlOf(Remote)) };
+            var bitbucket = new PrBitbucketSteps();
+            lock (_resultGate)
+            {
+                _result.PageSteps = steps;
+                _result.Bitbucket = bitbucket;
+            }
+
+            if (layout.QaPullView is not Histq.App.Hosting.PrDetailView view)
+            {
+                lock (_resultGate)
+                    steps.NotRun["all"] = "the pull request view is not shown";
+                return;
+            }
+
+            await PageStepAsync(steps, "tabs", () => TabsAsync(view, page, steps, BitbucketTabs));
+            await PageStepAsync(steps, "approve", async () =>
+            {
+                view.QaSelectTab(PrTab.Conversation);
+                PullRequestDetail detail = Detail(page, StubNumber);
+                lock (_resultGate)
+                    bitbucket.ApproveOffered = view.QaReviewButtonsShown && detail.IsOpen && !detail.ViewerApproved;
+                await ActionAsync("approve", page, host, StubNumber, new PullRequestAction.Review(HostedReviewEvent.Approve, ""));
+            });
+            await PageStepAsync(steps, "requestChanges", () => ActionAsync(
+                "requestChanges", page, host, StubNumber, new PullRequestAction.Review(HostedReviewEvent.RequestChanges, "")));
+            await PageStepAsync(steps, "tasks", () => TasksAsync(page, host, bitbucket));
+            await PageStepAsync(steps, "decline", () => ActionAsync(
+                "decline", page, host, StubNumber, new PullRequestAction.SetOpen(false)));
+            if (IsBitbucketDC)
+            {
+                await PageStepAsync(steps, "reopen", () => ActionAsync(
+                    "reopen", page, host, StubNumber, new PullRequestAction.SetOpen(true)));
+            }
+
+            await PageStepAsync(steps, "merge", () => MergeAsync(view, page, steps));
+        }
+
+        /// <summary>The Tasks card's writes as it sends them: a new task (kept by the stub, checked after the re-read),
+        /// its resolve (checked resolved after the re-read), then its delete (checked gone). UI thread.</summary>
+        private async Task TasksAsync(PullRequestPage page, IPrPageHost host, PrBitbucketSteps bitbucket)
+        {
+            await ActionAsync("taskCreate", page, host, StubNumber, new PullRequestAction.CreateTask(StubTaskBody));
+            HostedTask task = Detail(page, StubNumber).Tasks?.FirstOrDefault(each =>
+                    string.Equals(each.Body, StubTaskBody, StringComparison.Ordinal))
+                ?? throw new InvalidOperationException("the new task does not show after the re-read");
+            lock (_resultGate)
+                bitbucket.TaskKept = true;
+            await ActionAsync("taskResolve", page, host, StubNumber, new PullRequestAction.SetTask(task.Id, true));
+            bool resolved = Detail(page, StubNumber).Tasks?.FirstOrDefault(each => each.Id == task.Id)?.IsResolved == true;
+            lock (_resultGate)
+                bitbucket.TaskResolvedKept = resolved;
+            await ActionAsync("taskDelete", page, host, StubNumber, new PullRequestAction.DeleteTask(task.Id));
+            bool gone = Detail(page, StubNumber).Tasks?.All(each => each.Id != task.Id) == true;
+            lock (_resultGate)
+                bitbucket.TaskDeletedGone = gone;
+        }
+
         // The stub run's page steps (task 9.5).
 
         /// <summary>The page steps after react, stub mode only: tabs, inline comment, review, sidebar edits, close and
@@ -15476,9 +15617,11 @@ namespace Histq.App
         /// <summary>Each tab selected through its button's click path, in <see cref="PageTabs"/>' order: whether it shows
         /// (its content or its part's loading card) when the click's call returns, the call's ms, whether its part was
         /// loaded, and the requests the switch made. UI thread.</summary>
-        private async Task TabsAsync(Histq.App.Hosting.PrDetailView view, PullRequestPage page, PrPageSteps steps)
+        private async Task TabsAsync(
+            Histq.App.Hosting.PrDetailView view, PullRequestPage page, PrPageSteps steps,
+            IReadOnlyList<(PrTab Tab, string Name)>? tabs = null)
         {
-            foreach ((PrTab tab, string name) in PageTabs)
+            foreach ((PrTab tab, string name) in tabs ?? PageTabs)
             {
                 string phase = "tab-" + name;
                 _step = phase;
@@ -15592,6 +15735,16 @@ namespace Histq.App
                     && shown.Pull.Number == StubNumber && !page.IsBusy(StubNumber),
                 PageLimit, "#1 does not show open in the Conversation");
             Histq.App.Hosting.PrMergeBox box = view.QaMerge;
+            // Bitbucket (task 14.3): Close source branch ticked as its click ticks it (Cloud's is ticked already as #1
+            // was created; Data Center's starts unticked), so the merge sends it.
+            int branchDeletes = BitbucketDCStub.BranchDeletes;
+            if (IsBitbucket)
+            {
+                bool? ticked = box.QaChooseCloseSource(true);
+                lock (_resultGate)
+                    merge.CloseSourceShown = ticked;
+            }
+
             box.QaMergedBoxShown = false;
             int succeeded = 0;
             bool started = false;
@@ -15613,6 +15766,13 @@ namespace Histq.App
                 merge.MethodShown = shownMethod;
                 merge.MergedBoxShown = box.QaMergedBoxShown;
                 merge.AfterSuccess = Volatile.Read(ref succeeded) == 1;
+                // What the stub received: Cloud's close_source_branch, Data Center's branch delete after the merge.
+                if (IsBitbucket)
+                {
+                    merge.CloseSourceSent = IsBitbucketDC
+                        ? BitbucketDCStub.BranchDeletes > branchDeletes
+                        : BitbucketStub.LastMergeClosedSource == true;
+                }
             }
         }
 
@@ -16814,6 +16974,45 @@ namespace Histq.App
                     Need(steps?.Merge is { Started: true, MergedBoxShown: true, MethodShown: "squash" }, "merge shown");
                     Need(steps is { NotRun.Count: 0 }, "pageSteps.notRun");
                 }
+                else if (IsBitbucket)
+                {
+                    // Bitbucket's stub runs (task 14.3): the derived counts (see BitbucketCloudPerOpen); no first-content
+                    // gate (1372 ms is GitHub's), recorded only; the open's count only at delay 300.
+                    bool dataCenter = IsBitbucketDC;
+                    int perOpen = dataCenter ? BitbucketDCPerOpen : BitbucketCloudPerOpen;
+                    if (_result.StubDelayMs == 300 && _result.StubPartDelays == false)
+                        Need(requests.PerOpen == perOpen, $"perOpen {perOpen}");
+                    foreach ((string phase, int rereads) in dataCenter ? BitbucketDCRereads : BitbucketCloudRereads)
+                    {
+                        Need(requests.Actions.GetValueOrDefault(phase) is { Ok: true } done && done.Rereads == rereads,
+                            $"{phase} rereads {rereads}");
+                    }
+
+                    Need(requests.NonStub == 0 && requests.Bypassed == 0 && requests.Refused == 0
+                        && requests.ForeignToken == 0, "nonStubRequests");
+                    string stubHost = GitHubStub.KindHost ?? "";
+                    Need(requests.Hosts.Count > 0 && requests.Hosts.Keys.All(host => host == stubHost), "hosts");
+
+                    // Bitbucket's page steps.
+                    PrPageSteps? steps = _result.PageSteps;
+                    PrBitbucketSteps? bitbucket = _result.Bitbucket;
+                    Need(steps is not null && steps.OriginKind != "network", "pageSteps.originKind");
+                    foreach ((_, string name) in BitbucketTabs)
+                    {
+                        Need(steps?.Tabs.FirstOrDefault(each => each.Tab == name) is { AtClick: true }, $"tab {name} at click");
+                    }
+
+                    foreach (string phase in dataCenter ? [.. BitbucketWrites, "reopen"] : BitbucketWrites)
+                    {
+                        Need(requests.Actions.GetValueOrDefault(phase) is { Ok: true, WriteStatus: >= 200 and < 300 }, phase);
+                    }
+
+                    Need(bitbucket is { ApproveOffered: true }, "approve offered");
+                    Need(bitbucket is { TaskKept: true, TaskResolvedKept: true, TaskDeletedGone: true }, "tasks kept");
+                    Need(steps?.Merge is { Started: true, MergedBoxShown: true, MethodShown: "squash" }, "merge shown");
+                    Need(steps?.Merge is { CloseSourceShown: true, CloseSourceSent: true }, "merge closes the source branch");
+                    Need(steps is { NotRun.Count: 0 }, "pageSteps.notRun");
+                }
                 else
                 {
                     if (_result.StubDelayMs == 300 && _result.StubPartDelays == false)
@@ -17021,6 +17220,7 @@ namespace Histq.App
             public PrPageSteps? PageSteps { get; set; }
             public PrPhase10? Phase10 { get; set; }
             public PrGitLabSteps? GitLab { get; set; }
+            public PrBitbucketSteps? Bitbucket { get; set; }
             public List<string> BrowserRecorded { get; set; } = [];
             public int BrowserLaunched { get; set; }
             public List<PrStep> Steps { get; set; } = [];
@@ -17107,6 +17307,33 @@ namespace Histq.App
             public bool? Started { get; set; }
             public bool? MergedBoxShown { get; set; }
             public bool? AfterSuccess { get; set; }
+
+            /// <summary>Bitbucket (task 14.3): the Close source branch checkbox showed ticked after its QA click (null:
+            /// it did not show).</summary>
+            public bool? CloseSourceShown { get; set; }
+
+            /// <summary>Bitbucket: the merge took the source branch with it (Cloud's close_source_branch true as the
+            /// stub received it, Data Center's branch delete after the merge answered).</summary>
+            public bool? CloseSourceSent { get; set; }
+        }
+
+        /// <summary>The stub run's Bitbucket page steps (task 14.3); their writes are in <c>requests.actions</c>
+        /// (<c>approve</c>, <c>requestChanges</c>, <c>taskCreate</c>, <c>taskResolve</c>, <c>taskDelete</c>,
+        /// <c>decline</c>, Data Center's <c>reopen</c>, <c>merge</c>), a step that failed in
+        /// <c>pageSteps.notRun</c>.</summary>
+        private sealed class PrBitbucketSteps
+        {
+            /// <summary>The header offered Approve: its buttons shown, #1 open and not approved by the token's user.</summary>
+            public bool? ApproveOffered { get; set; }
+
+            /// <summary>The new task shows after its create's re-read (the stub keeps it).</summary>
+            public bool? TaskKept { get; set; }
+
+            /// <summary>The task reads resolved after its resolve's re-read.</summary>
+            public bool? TaskResolvedKept { get; set; }
+
+            /// <summary>The task is gone after its delete's re-read.</summary>
+            public bool? TaskDeletedGone { get; set; }
         }
 
         /// <summary>The stub run's GitLab page steps (task 12.3); their writes are in <c>requests.actions</c>

@@ -7,11 +7,14 @@
 // - A dialog over the Settings window instead of groups below the accounts; it is the only form, so Cancel or Esc (and
 //   the Settings window closing) cancels the connection in flight, device code polling included.
 // - GitHub (github.com: device flow or token), GitHub Enterprise Server (a token), GitLab (gitlab.com: device flow with
-//   Histq's application, or token) and GitLab Self-Managed (host, optional base path and optional Application ID: the
-//   device flow with that application on that host, or a token) for now; Bitbucket and Azure DevOps come with their
-//   App phases as rows of HostingAddKind.All. A build without Histq's GitHub client id offers the token only (the Mac
-//   shows a hint where the sign-in button would be); GitLab offers the sign-in only with an application ID, as on the
-//   Mac. The GitHub CLI import is not ported.
+//   Histq's application, or token), GitLab Self-Managed (host, optional base path and optional Application ID: the
+//   device flow with that application on that host, or a token), Bitbucket (bitbucket.org: an Atlassian API token
+//   only, with a button that opens Atlassian's API token page on click, a Windows addition) and Bitbucket Data Center
+//   (host, optional context path, an HTTP access token) for now; Azure DevOps comes with its App phase as a row of
+//   HostingAddKind.All. A build without Histq's GitHub client id offers the token only (the Mac shows a hint where the
+//   sign-in button would be); GitLab offers the sign-in only with an application ID, as on the Mac. No "Sign in with
+//   Bitbucket" (the authorization code flow) on Windows: as a Mac build without Histq's client secret. The GitHub CLI
+//   import is not ported.
 // - When the code comes, it is copied as on the Mac, but the browser is not opened by itself: "Open github.com/login/
 //   device" (GitLab: "Open <host>[/<base path>]/oauth/device") opens it (BrowserLaunch takes only links the user
 //   clicked). The host's verification URL is opened only when it is https on the account's own host and port without
@@ -65,6 +68,17 @@ internal sealed record HostingAddKind(
             HasBasePath = true,
             TypedClientId = true,
         },
+        // No "Sign in with Bitbucket" on Windows (an API token only, as a Mac build without Histq's client secret).
+        new("Bitbucket", HostingKind.BitbucketCloud, BitbucketCloudClient.Host, null, string.Empty, "API token",
+            BitbucketTokenHint)
+        {
+            TokenPage = "https://id.atlassian.com/manage-profile/security/api-tokens",
+        },
+        new("Bitbucket Data Center", HostingKind.BitbucketDataCenter, null, null, "bitbucket.example.com",
+            "HTTP access token", BitbucketDCTokenHint)
+        {
+            HasBasePath = true,
+        },
     ];
 
     private const string GitHubTokenHint =
@@ -74,8 +88,43 @@ internal sealed record HostingAddKind(
         "Scopes api, read_user, read_repository and write_repository. A fine-grained token with the same access "
         + "works too.";
 
-    /// <summary>Whether the host takes a base path (GitLab Self-Managed's relative URL root).</summary>
+    private const string BitbucketTokenHint =
+        "An Atlassian API token for Bitbucket with the scopes read:user, read:workspace, read:repository, "
+        + "write:repository, read:pullrequest and write:pullrequest (each :bitbucket).";
+
+    private const string BitbucketDCTokenHint =
+        "Create one in Bitbucket: your avatar › Manage account › HTTP access tokens, with Project read and Repository "
+        + "write.";
+
+    /// <summary>Whether the host takes a base path (GitLab Self-Managed's relative URL root, Bitbucket Data Center's
+    /// context path).</summary>
     internal bool HasBasePath { get; init; }
+
+    /// <summary>The page where the host's tokens are made, opened on click (Windows addition); null: none.</summary>
+    internal string? TokenPage { get; init; }
+
+    /// <summary>The token method's name (the Mac's ConnectMethod.token title).</summary>
+    internal string TokenTitle => Kind switch
+    {
+        HostingKind.BitbucketCloud => "API token",
+        HostingKind.BitbucketDataCenter => "HTTP access token",
+        _ => "Personal access token",
+    };
+
+    /// <summary>The base path row's label: Bitbucket Data Center's "Context path", GitLab's "Base path".</summary>
+    internal string BasePathLabel => Kind == HostingKind.BitbucketDataCenter ? "Context path" : "Base path";
+
+    /// <summary>The example path segment: <c>bitbucket</c> or <c>gitlab</c> (the field's placeholder).</summary>
+    internal string BasePathExample => Kind == HostingKind.BitbucketDataCenter ? "bitbucket" : "gitlab";
+
+    /// <summary>The base path row's hint (the Mac's basePathRow).</summary>
+    internal string BasePathHint =>
+        $"Optional: only when {(Kind == HostingKind.BitbucketDataCenter ? "Bitbucket" : "GitLab")} lives under a "
+        + $"path, such as {BasePathExample} for https://example.com/{BasePathExample}.";
+
+    /// <summary>The base path row's caption for a path that is not plain.</summary>
+    internal string BasePathProblem =>
+        $"Enter only the path, such as {BasePathExample} or tools/{BasePathExample}: letters, digits, -, _, . and ~.";
 
     /// <summary>Whether the device flow uses an Application ID the user types (GitLab Self-Managed).</summary>
     internal bool TypedClientId { get; init; }
@@ -188,7 +237,7 @@ internal sealed partial class SignInDialog : ContentDialog
 
         if (kind.HasBasePath)
         {
-            _basePath = SettingsRows.Field("Base path", "gitlab", 240);
+            _basePath = SettingsRows.Field(kind.BasePathLabel, kind.BasePathExample, 240);
             _basePath.TextChanged += (_, _) => UpdateForm();
         }
 
@@ -208,7 +257,7 @@ internal sealed partial class SignInDialog : ContentDialog
         AutomationProperties.SetName(_token, "Token");
         _token.PasswordChanged += (_, _) => UpdateForm();
         _token.KeyDown += OnTokenKeyDown;
-        _methods = [SettingsRows.Button($"Sign in with {kind.Name}"), SettingsRows.Button("Personal access token")];
+        _methods = [SettingsRows.Button($"Sign in with {kind.Name}"), SettingsRows.Button(kind.TokenTitle)];
         _form = Form(out _hostCaption, out _basePathCaption, out _methodRow, out _signInRow, out _tokenRow);
         _codeGroup = CodeGroup();
 
@@ -296,7 +345,7 @@ internal sealed partial class SignInDialog : ContentDialog
 
         if (_basePath is not null)
         {
-            StackPanel label = SettingsRows.Label("Base path", BasePathHint, out TextBlock caption);
+            StackPanel label = SettingsRows.Label(_kind.BasePathLabel, _kind.BasePathHint, out TextBlock caption);
             basePathCaption = caption;
             rows.Children.Add(SettingsRows.Row(label, _basePath));
             rows.Children.Add(SettingsRows.Divider());
@@ -334,8 +383,19 @@ internal sealed partial class SignInDialog : ContentDialog
 
         _save.Click += (_, _) => SavePasted();
         var tokenControls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _token, _save } };
-        tokenRow = SettingsRows.Row("Personal access token", _kind.TokenHint, tokenControls);
+        tokenRow = SettingsRows.Row(_kind.TokenTitle, _kind.TokenHint, tokenControls);
         rows.Children.Add(tokenRow);
+        if (_kind.TokenPage is { } page)
+        {
+            // Opened only on this click (BrowserLaunch takes only links the user clicked).
+            Button open = SettingsRows.Button($"Open {new Uri(page).Host}");
+            open.Click += (_, _) => BrowserLaunch.Open(page);
+            rows.Children.Add(SettingsRows.Divider());
+            rows.Children.Add(SettingsRows.Row($"Create an {_kind.TokenTitle}",
+                "Opens your Atlassian account's API tokens page in your browser: create one with scopes, for "
+                + "Bitbucket.",
+                open));
+        }
 
         _duplicate.Margin = new Thickness(0, 8, 0, 0);
         _duplicate.Visibility = Visibility.Collapsed;
@@ -352,14 +412,12 @@ internal sealed partial class SignInDialog : ContentDialog
         UpdateForm();
     }
 
-    private const string BasePathHint =
-        "Optional: only when GitLab lives under a path, such as gitlab for https://example.com/gitlab.";
-
     /// <summary>The host of the account being added, lowercased: the kind's own, else the typed one when it is a host
     /// name (<see cref="HostingHttp.ValidatedHost"/>); null otherwise.</summary>
     private string? DraftHost => _kind.Host ?? HostingHttp.ValidatedHost(_host?.Text.Trim() ?? string.Empty);
 
-    /// <summary>The typed base path as GitLab's client reads it (outer <c>/</c> trimmed, segments joined with
+    /// <summary>The typed base path (GitLab) or context path (Bitbucket Data Center) as their clients read it (both
+    /// with GitLab's rule: outer <c>/</c> trimmed, segments joined with
     /// <c>/</c>, "" at the root); "" for a kind without one, null when the typed text is not a plain path (the Mac's
     /// draftBasePath, checked by the client itself).</summary>
     private string? DraftBasePath
@@ -416,10 +474,7 @@ internal sealed partial class SignInDialog : ContentDialog
         string? basePath = DraftBasePath;
         if (_basePath is not null && _basePathCaption is not null)
         {
-            SettingsRows.SetCaption(_basePathCaption, BasePathHint,
-                basePath is null
-                    ? "Enter only the path, such as gitlab or tools/gitlab: letters, digits, -, _, . and ~."
-                    : null);
+            SettingsRows.SetCaption(_basePathCaption, _kind.BasePathHint, basePath is null ? _kind.BasePathProblem : null);
             _basePath.IsEnabled = !_running;
         }
 
@@ -689,8 +744,9 @@ internal sealed partial class SignInDialog : ContentDialog
             Hide();
     }
 
-    /// <summary>The login of <paramref name="token"/> on <paramref name="host"/> (under GitLab's
-    /// <paramref name="basePath"/>) (GET /user). Worker thread.</summary>
+    /// <summary>The login of <paramref name="token"/> on <paramref name="host"/> (under GitLab's or Bitbucket Data
+    /// Center's <paramref name="basePath"/>), as the host's client reads the token's user (GET /user; Bitbucket Data
+    /// Center's application-properties). Worker thread.</summary>
     private static async Task<string> LoginAsync(
         HostingKind kind, string host, string? basePath, string token, CancellationToken cancellation)
     {
@@ -707,8 +763,22 @@ internal sealed partial class SignInDialog : ContentDialog
                 user = await new GitLabClient((_, _) => Task.FromResult(token), host, basePath)
                     .CurrentUserAsync(cancellation).ConfigureAwait(false);
                 break;
+            case HostingKind.BitbucketCloud:
+                // As GitLab's: the client takes a provider, so the text is checked here.
+                if (!HostingHttp.IsUsableToken(token))
+                    throw HostingError.InvalidToken();
+                if (!string.Equals(host, BitbucketCloudClient.Host, StringComparison.OrdinalIgnoreCase))
+                    throw HostingError.InvalidHost(host);
+                user = await new BitbucketCloudClient((_, _) => Task.FromResult(token))
+                    .CurrentUserAsync(cancellation).ConfigureAwait(false);
+                break;
+            case HostingKind.BitbucketDataCenter:
+                // The account takes the token's own user (X-AUSERNAME); the client refuses an unusable token unsent.
+                user = await new BitbucketDCClient((_, _) => Task.FromResult(token), host, basePath)
+                    .CurrentUserAsync(cancellation).ConfigureAwait(false);
+                break;
             default:
-                // Bitbucket and Azure DevOps check their tokens with their clients (their App phases).
+                // Azure DevOps checks its tokens with its client (its App phase).
                 throw new NotSupportedException();
         }
 

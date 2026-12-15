@@ -1,21 +1,28 @@
 // The side column of an open pull request's Conversation: the host's side cards. Ported from PRDetailView.swift at
 // 76522de: PRSideColumn 4104 (reviewersCard, hostSidebar, sideCards, gitHubMilestoneAndParticipants) and its extension's
-// development 4254, HostProjectsCard 4600, HostSidebarEdit 4641, HostSidebar 4653-4877, PRSideEmpty 6009, PRPersonRow
-// 6020, PRLabelChip 6165. Differences from the Mac:
+// development 4254, PRBitbucketSidebar 4303-4482, PRMergeCheckRow 4486, PRSideStatusRow 4578, HostProjectsCard 4600,
+// HostSidebarEdit 4641, HostSidebar 4653-4877, PRSideEmpty 6009, PRPersonRow 6020, PRLabelChip 6165. Differences from
+// the Mac:
 // - GitHub's and the default layouts get the side cards (Reviewers, Assignees, Labels; on GitHub then Projects,
 //   Milestone, Development and Participants), read-only as on the Mac. The host's sidebar (PrPageLayout.Sidebar,
 //   GitLab's) gets its Edit menus, which only add (assign, ask to review, add a label: the Core's AddAssignees,
 //   RequestReviewers and AddLabels): a click shows its part's spinner (faded in after SpinnerDelay) and turns every edit
 //   off while an action runs, the write runs off the UI thread (PullRequestPage.Perform). The issue page builds the same
-//   sidebar without its Reviewers part (AddHostSidebar, IssueDetailView). Bitbucket's and Azure DevOps's sidebars come
-//   with their hosts' app phases: those layouts show the side cards until then.
+//   sidebar without its Reviewers part (AddHostSidebar, IssueDetailView). Bitbucket's sidebar
+//   (PrPageLayout.BitbucketSidebar, Cloud and Data Center) in its order: Builds (the head's statuses, a click opening an
+//   https page), Reports (Code Insights, once asked), Merge checks, Reviewers (the side cards' card), Tasks (resolve or
+//   reopen, delete, and a box that adds one: each shown at once through PullRequestPage.Perform, the box off only for
+//   sending while an action runs) and, on Cloud, Jira work items (opens the pull request on the host). A part whose
+//   read failed says it could not be read; Merge checks and Tasks are left out when not read. The Tasks card is kept
+//   across refreshes (only its rows are rebuilt), so the new task's box keeps its focus and caret. Azure DevOps's
+//   sidebar comes with its host's app phase: that layout shows the side cards until then.
 // - Avatars are the login's initials (PrUi.Avatar; real avatars come in phase 18).
 // - A Development issue of this repository opens in the detail (its card until the issue page lands, phase 10); another
 //   repository's opens on the host only when its URL is on the pull request page's host (PrUi.OpenOnHost).
 // - The cards are rebuilt only when the detail or the running action changed (an open menu stays open across the
 //   view's other refreshes).
-// - Every host string shown (logins, names, labels, milestones, projects, issue titles), its tooltips and automation
-//   names go through DisplayText.Sanitize. UI thread.
+// - Every host string shown (logins, names, labels, milestones, projects, issue titles, build, report, check and task
+//   texts), its tooltips and automation names go through DisplayText.Sanitize. UI thread.
 using System.Globalization;
 using Histq.App.Repo;
 using Histq.App.Support;
@@ -27,6 +34,7 @@ using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
+using Windows.System;
 
 namespace Histq.App.Hosting;
 
@@ -64,10 +72,31 @@ internal sealed class PrSideColumn
     private const string OpenIssueGlyph = "";
     private const string ClosedIssueGlyph = "";
 
+    private const string BuildsGlyph = "";
+    private const string ReportsGlyph = "";
+    private const string MergeChecksGlyph = "";
+    private const string TasksGlyph = "";
+    private const string JiraGlyph = "";
+    private const string TaskOpenGlyph = "";
+    private const string TaskResolvedGlyph = "";
+    private const string DeleteTaskGlyph = "";
+
     private readonly RepoTabSession _session;
     private readonly StackPanel _root;
     private (PullRequestDetail Detail, PullRequestAction? Busy)? _shownOf;
     private bool _released;
+
+    // Bitbucket's Tasks card, made once and kept across refreshes: its rows are rebuilt, its box stays.
+    private Border? _tasksCard;
+    private TextBlock? _tasksCount;
+    private StackPanel? _taskRows;
+    private TextBox? _taskBox;
+
+    /// <summary>The text the box last wrote to the page's task draft (null: none yet): the draft goes into the box only
+    /// when it differs (sent, put back after a failed write, another pull request), never over a keystroke.</summary>
+    private string? _taskWritten;
+
+    private int _tasksNumber;
 
     public PrSideColumn(RepoTabSession session)
     {
@@ -90,9 +119,17 @@ internal sealed class PrSideColumn
         if (_released)
             return;
         PullRequestAction? busy = _session.PullDetail.Busy.GetValueOrDefault(number);
+        // The task box follows the page's draft at every refresh (a sent task clears it, a failed one puts it back).
+        SyncTaskBox();
         if (_shownOf is { } shown && ReferenceEquals(shown.Detail, detail) && Equals(shown.Busy, busy))
             return;
         _shownOf = (detail, busy);
+        if (detail.Layout.BitbucketSidebar && !detail.Layout.Sidebar)
+        {
+            BitbucketSidebar(detail, number, busy);
+            return;
+        }
+
         _root.Children.Clear();
         if (detail.Layout.Sidebar)
             HostSidebar(detail, number, busy);
@@ -255,6 +292,309 @@ internal sealed class PrSideColumn
                 PrUi.OpenOnHost(url, _session.Hosting, shown.Detail.Pull.Number);
         };
         return button;
+    }
+
+    // Bitbucket's sidebar
+
+    /// <summary>Bitbucket's sidebar (PRBitbucketSidebar), in its order: Builds, Reports (once asked), Merge checks (when
+    /// read), Reviewers, Tasks (when read), then Jira work items (Cloud's <see cref="PrPageLayout.JiraCard"/>). The
+    /// Tasks card stays in the column across refreshes.</summary>
+    private void BitbucketSidebar(PullRequestDetail detail, int number, PullRequestAction? busyAction)
+    {
+        List<UIElement> cards = [BuildsCard(detail)];
+        if (detail.Reports.State != LoadableState.Idle)
+            cards.Add(ReportsCard(detail.Reports));
+        if (detail.MergeChecks is { } checks)
+            cards.Add(MergeChecksCard(checks));
+        cards.Add(ReviewersCard(detail));
+        if (detail.Tasks is { } tasks)
+            cards.Add(TasksCard(tasks, number, busyAction is not null));
+        if (detail.Layout.JiraCard)
+        {
+            string host = HostingStore.KindName(_session.Hosting.Kind);
+            string help = $"Open the Jira work items on {host}";
+            Button open = PrUi.IconButton(OpenOnHostGlyph, help, help);
+            open.Click += (_, _) =>
+                BrowserLaunch.Open(_session.Hosting.WebUrl(new HostedWebTarget.PullRequest(number))?.AbsoluteUri);
+            cards.Add(PrSideCards.Card("Jira work items", JiraGlyph, null, PrSideCards.Empty($"Shown on {host}"), open));
+        }
+
+        Replace(cards);
+    }
+
+    /// <summary>The column holds <paramref name="cards"/> in order; the Tasks card, when it stays, is never taken out
+    /// (its box keeps its focus).</summary>
+    private void Replace(List<UIElement> cards)
+    {
+        UIElement? kept = _tasksCard is { } tasks && cards.Contains(tasks) && _root.Children.Contains(tasks) ? tasks : null;
+        for (int index = _root.Children.Count - 1; index >= 0; index--)
+        {
+            if (!ReferenceEquals(_root.Children[index], kept))
+                _root.Children.RemoveAt(index);
+        }
+
+        // The kept card is the only child now: the cards before it go in front of it, the others after.
+        int keptAt = kept is null ? -1 : cards.IndexOf(kept);
+        for (int index = 0; index < cards.Count; index++)
+        {
+            if (index == keptAt)
+                continue;
+            if (index < keptAt)
+                _root.Children.Insert(index, cards[index]);
+            else
+                _root.Children.Add(cards[index]);
+        }
+    }
+
+    /// <summary>The head's builds (its statuses): "N of M builds passed", each a row opening its page.</summary>
+    private static Border BuildsCard(PullRequestDetail detail)
+    {
+        Loadable<IReadOnlyList<HostedCheckRun>> checks = detail.Checks;
+        IReadOnlyList<HostedCheckRun> runs = checks.Value ?? [];
+        FrameworkElement content;
+        switch (checks.State)
+        {
+            case LoadableState.Loaded when runs.Count == 0:
+                content = PrSideCards.Empty("No builds");
+                break;
+            case LoadableState.Loaded:
+                int passed = runs.Count(run => run.Status == "completed" && run.Conclusion == "success");
+                var list = new StackPanel { Spacing = 6 };
+                list.Children.Add(PrSideCards.Empty(Passed(passed, runs.Count, "build")));
+                foreach (HostedCheckRun run in runs)
+                {
+                    (string glyph, Brush? tone) = BuildState(run);
+                    list.Children.Add(PrSideCards.LinkRow(glyph, tone, run.Name, run.HtmlURL));
+                }
+
+                content = list;
+                break;
+            case LoadableState.Failed:
+                content = PrSideCards.Empty("Could not be read");
+                break;
+            default:
+                content = PrSideCards.Empty("Loading…");
+                break;
+        }
+
+        return PrSideCards.Card("Builds", BuildsGlyph, runs.Count, content);
+    }
+
+    /// <summary>A build's icon and tone: unfinished gold, passed green, failed, timed out or cancelled red, any other
+    /// result gray.</summary>
+    private static (string Glyph, Brush? Tone) BuildState(HostedCheckRun run)
+    {
+        if (run.Status != "completed")
+            return (PrSideCards.PendingGlyph, PrSideCards.PendingTone);
+        return run.Conclusion switch
+        {
+            "success" => (PrSideCards.PassedGlyph, PaletteResources.Brush("DiffAddedSignBrush")),
+            "failure" or "timed_out" or "cancelled" => (PrSideCards.FailedGlyph, PaletteResources.Brush("DiffRemovedSignBrush")),
+            _ => (PrSideCards.OtherGlyph, null),
+        };
+    }
+
+    /// <summary>Bitbucket's Reports (Code Insights on the head): "N of M reports passed", each report's result and
+    /// title, a click opening its page.</summary>
+    private static Border ReportsCard(Loadable<IReadOnlyList<HostedReport>> reports)
+    {
+        IReadOnlyList<HostedReport> list = reports.Value ?? [];
+        FrameworkElement content;
+        switch (reports.State)
+        {
+            case LoadableState.Loaded when list.Count == 0:
+                content = PrSideCards.Empty("No reports");
+                break;
+            case LoadableState.Loaded:
+                int passed = list.Count(report => report.Result == "PASSED");
+                var rows = new StackPanel { Spacing = 6 };
+                rows.Children.Add(PrSideCards.Empty(Passed(passed, list.Count, "report")));
+                foreach (HostedReport report in list)
+                {
+                    (string glyph, Brush? tone) = PrSideCards.ResultState(report.Result);
+                    rows.Children.Add(PrSideCards.LinkRow(glyph, tone, report.Title, report.Link?.OriginalString));
+                }
+
+                content = rows;
+                break;
+            case LoadableState.Failed:
+                content = PrSideCards.Empty("Could not be read");
+                break;
+            default:
+                content = PrSideCards.Empty("Loading…");
+                break;
+        }
+
+        return PrSideCards.Card("Reports", ReportsGlyph, list.Count, content);
+    }
+
+    /// <summary>The pull request's merge checks: "N of M checks passed", each a row (PRMergeCheckRow).</summary>
+    private static Border MergeChecksCard(IReadOnlyList<HostedMergeCheck> checks)
+    {
+        FrameworkElement content;
+        if (checks.Count == 0)
+        {
+            content = PrSideCards.Empty("No merge checks");
+        }
+        else
+        {
+            int passed = checks.Count(check => check.Status == "PASSED");
+            var rows = new StackPanel { Spacing = 6 };
+            rows.Children.Add(PrSideCards.Empty(Passed(passed, checks.Count, "check")));
+            foreach (HostedMergeCheck check in checks)
+                rows.Children.Add(PrSideCards.MergeCheckRow(check));
+            content = rows;
+        }
+
+        return PrSideCards.Card("Merge checks", MergeChecksGlyph, checks.Count, content);
+    }
+
+    /// <summary>"2 of 3 builds passed".</summary>
+    private static string Passed(int passed, int count, string noun) =>
+        $"{passed.ToString(CultureInfo.InvariantCulture)} of {count.ToString(CultureInfo.InvariantCulture)} {noun}{(count == 1 ? "" : "s")} passed";
+
+    /// <summary>
+    /// The Tasks card (tasksCard): its open tasks' count, each task with its box (a click resolves or reopens it) and a
+    /// delete button, "No tasks" without any, then the box that adds one (Enter). A click shows at once and writes off
+    /// the UI thread; the buttons are off while an action runs on the pull request or for a task not written yet. The
+    /// card and its box are made once; only the rows change.
+    /// </summary>
+    private Border TasksCard(IReadOnlyList<HostedTask> tasks, int number, bool busy)
+    {
+        _tasksNumber = number;
+        if (_tasksCard is null || _tasksCount is null || _taskRows is null || _taskBox is null)
+        {
+            _tasksCount = new TextBlock { FontSize = 12, Opacity = 0.6, VerticalAlignment = VerticalAlignment.Center };
+            var heading = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            heading.Children.Add(PrUi.HeaderTitle("Tasks"));
+            heading.Children.Add(_tasksCount);
+            _taskRows = new StackPanel { Spacing = 6 };
+            _taskBox = new TextBox { PlaceholderText = "Create a task", AcceptsReturn = false, TextWrapping = TextWrapping.NoWrap };
+            AutomationProperties.SetName(_taskBox, "Create a task");
+            TextBox box = _taskBox;
+            box.TextChanged += (_, _) =>
+            {
+                // The box's own write (raised after it, as a sent task's clear): never over a draft put back since.
+                if (string.Equals(box.Text, _taskWritten, StringComparison.Ordinal))
+                    return;
+                _taskWritten = box.Text;
+                _session.PullDetail.TaskDraft = box.Text;
+            };
+            box.KeyDown += (_, e) =>
+            {
+                if (e.Key != VirtualKey.Enter)
+                    return;
+                e.Handled = true;
+                SubmitTask();
+            };
+            var body = new StackPanel { Spacing = 6 };
+            body.Children.Add(_taskRows);
+            body.Children.Add(box);
+            _tasksCard = PrUi.SectionCard(heading, TasksGlyph, null, body);
+            SyncTaskBox();
+        }
+
+        int open = tasks.Count(task => !task.IsResolved);
+        string count = open.ToString(CultureInfo.InvariantCulture);
+        _tasksCount.Text = count;
+        AutomationProperties.SetName(_tasksCard, $"Tasks {count}");
+        _taskRows.Children.Clear();
+        if (tasks.Count == 0)
+            _taskRows.Children.Add(PrSideCards.Empty("No tasks"));
+        foreach (HostedTask task in tasks)
+            _taskRows.Children.Add(TaskRow(task, number, busy));
+        return _tasksCard;
+    }
+
+    /// <summary>One task: its box (resolve or reopen), its text (struck through once resolved) and its delete
+    /// button.</summary>
+    private Grid TaskRow(HostedTask task, int number, bool busy)
+    {
+        bool pending = PrPlaceholderID.IsPlaceholder(task.Id);
+        string text = DisplayText.Sanitize(task.Body);
+        var row = new Grid { ColumnSpacing = 6 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var icon = new FontIcon { Glyph = task.IsResolved ? TaskResolvedGlyph : TaskOpenGlyph, FontSize = 13 };
+        if (task.IsResolved)
+            icon.Foreground = PaletteResources.Brush("DiffAddedSignBrush");
+        else
+            icon.Opacity = 0.6;
+        Button toggle = PrSideCards.PlainButton(icon);
+        toggle.HorizontalAlignment = HorizontalAlignment.Left;
+        toggle.VerticalAlignment = VerticalAlignment.Top;
+        toggle.IsEnabled = !busy && !pending;
+        string toggleName = task.IsResolved ? "Reopen the task" : "Resolve the task";
+        ToolTipService.SetToolTip(toggle, toggleName);
+        AutomationProperties.SetName(toggle, $"{toggleName}: {text}");
+        long id = task.Id;
+        bool resolves = !task.IsResolved;
+        toggle.Click += (_, _) => Act(new PullRequestAction.SetTask(id, resolves), number);
+        row.Children.Add(toggle);
+
+        var body = new TextBlock
+        {
+            Text = text,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 2, 0, 0),
+        };
+        if (task.IsResolved)
+        {
+            body.TextDecorations = Windows.UI.Text.TextDecorations.Strikethrough;
+            body.Opacity = 0.6;
+        }
+
+        Grid.SetColumn(body, 1);
+        row.Children.Add(body);
+
+        Button delete = PrUi.IconButton(DeleteTaskGlyph, "Delete the task", $"Delete the task: {text}", size: 9);
+        delete.VerticalAlignment = VerticalAlignment.Top;
+        delete.IsEnabled = !busy && !pending;
+        delete.Click += (_, _) => Act(new PullRequestAction.DeleteTask(id), number);
+        Grid.SetColumn(delete, 2);
+        row.Children.Add(delete);
+        return row;
+    }
+
+    /// <summary>A task's click: shown at once by the page, written off the UI thread; nothing while an action runs.</summary>
+    private void Act(PullRequestAction action, int number)
+    {
+        if (_released || _session.PullDetail.IsBusy(number))
+            return;
+        _ = _session.PullDetail.Perform(action, number, _session.PageHost);
+    }
+
+    /// <summary>Enter in the task box: the trimmed text as a new task, the box emptied at once; nothing without a text
+    /// or while an action runs (typing stays open meanwhile).</summary>
+    private void SubmitTask()
+    {
+        if (_released || _taskBox is not { } box)
+            return;
+        PullRequestPage page = _session.PullDetail;
+        string text = box.Text.Trim();
+        int number = _tasksNumber;
+        if (text.Length == 0 || page.IsBusy(number) || page.Number != number)
+            return;
+        _taskWritten = "";
+        page.TaskDraft = "";
+        box.Text = "";
+        _ = page.Perform(new PullRequestAction.CreateTask(text), number, _session.PageHost);
+    }
+
+    /// <summary>The page's task draft into the box when it differs from what the box last wrote.</summary>
+    private void SyncTaskBox()
+    {
+        if (_taskBox is not { } box)
+            return;
+        string draft = _session.PullDetail.TaskDraft;
+        if (string.Equals(_taskWritten, draft, StringComparison.Ordinal))
+            return;
+        _taskWritten = draft;
+        box.Text = draft;
+        box.SelectionStart = draft.Length;
     }
 
     // The host's sidebar
@@ -577,6 +917,86 @@ internal static class PrSideCards
         VerticalAlignment = VerticalAlignment.Center,
     };
 
+    internal const string PendingGlyph = "\uE823";
+    internal const string PassedGlyph = "\uEC61";
+    internal const string FailedGlyph = "\uEB90";
+    internal const string OtherGlyph = "\uECC9";
+
+    /// <summary>The pending rows' gold (the conflict tone).</summary>
+    internal static Brush PendingTone => new SolidColorBrush(PaletteResources.Color("ConflictToneColor"));
+
+    /// <summary>A merge check's or a report's icon and tone by its result: <c>PASSED</c> green, <c>FAILED</c> red,
+    /// <c>PENDING</c> gold, anything else gray (null: the secondary opacity).</summary>
+    internal static (string Glyph, Brush? Tone) ResultState(string? result) => result switch
+    {
+        "PASSED" => (PassedGlyph, PaletteResources.Brush("DiffAddedSignBrush")),
+        "FAILED" => (FailedGlyph, PaletteResources.Brush("DiffRemovedSignBrush")),
+        "PENDING" => (PendingGlyph, PendingTone),
+        _ => (OtherGlyph, null),
+    };
+
+    /// <summary>A status row (PRSideStatusRow): the icon in its tone (the secondary opacity without one), then the host's
+    /// text on at most two lines.</summary>
+    internal static Grid StatusRow(string glyph, Brush? tone, string rawText)
+    {
+        string text = DisplayText.Sanitize(rawText);
+        var row = new Grid { ColumnSpacing = 6 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var icon = new FontIcon
+        {
+            Glyph = glyph,
+            FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 3, 0, 0),
+        };
+        if (tone is null)
+            icon.Opacity = 0.6;
+        else
+            icon.Foreground = tone;
+        AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
+        row.Children.Add(icon);
+        var label = new TextBlock
+        {
+            Text = text,
+            TextWrapping = TextWrapping.Wrap,
+            MaxLines = 2,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(label, 1);
+        row.Children.Add(label);
+        AutomationProperties.SetName(row, text);
+        return row;
+    }
+
+    /// <summary>A build's or a report's row: a click opens its page when the host gave an absolute https URL (without
+    /// userinfo, on any host, as the Checks tab's rows), off otherwise; "Open &lt;name&gt;" in its tooltip.</summary>
+    internal static Button LinkRow(string glyph, Brush? tone, string rawText, string? link)
+    {
+        string text = DisplayText.Sanitize(rawText);
+        string? url = WebLink.WebUri(link) is { } uri && string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal)
+            ? uri.AbsoluteUri
+            : null;
+        Button button = PlainButton(StatusRow(glyph, tone, rawText));
+        button.IsEnabled = url is not null;
+        ToolTipService.SetToolTip(button, url is null ? text : $"Open {text}");
+        AutomationProperties.SetName(button, url is null ? text : $"Open {text}");
+        button.Click += (_, _) => BrowserLaunch.Open(url);
+        return button;
+    }
+
+    /// <summary>A merge check's row (PRMergeCheckRow: Bitbucket's Merge checks card, Azure DevOps's merge area): passed,
+    /// failed, pending or other, its name, and whether it blocks the merge as its tooltip.</summary>
+    internal static Grid MergeCheckRow(HostedMergeCheck check)
+    {
+        (string glyph, Brush? tone) = ResultState(check.Status);
+        Grid row = StatusRow(glyph, tone, check.Name);
+        ToolTipService.SetToolTip(row, check.Blocking ? "Blocks the merge" : check.Required ? "Required"
+            : DisplayText.Sanitize(check.Name));
+        return row;
+    }
+
     /// <summary>One line of host text cut with an ellipsis, <paramref name="tooltip"/> (sanitized by the caller) in its
     /// tooltip.</summary>
     internal static TextBlock Line(string raw, string tooltip)
@@ -756,9 +1176,11 @@ internal static class PrSideCards
         return grid;
     }
 
-    /// <summary>A borderless button around <paramref name="content"/> with the hover fill (plain style).</summary>
+    /// <summary>A borderless button around <paramref name="content"/> with the hover fill (plain style), clear while off
+    /// (a task's box while an action runs, a build without a page).</summary>
     internal static Button PlainButton(UIElement content)
     {
+        var clear = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
         var button = new Button
         {
             Content = content,
@@ -767,10 +1189,12 @@ internal static class PrSideCards
             MinHeight = 0,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Left,
-            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            Background = clear,
             BorderThickness = new Thickness(0),
             CornerRadius = new CornerRadius(6),
         };
+        button.Resources["ButtonBackgroundDisabled"] = clear;
+        button.Resources["ButtonBorderBrushDisabled"] = clear;
         return button;
     }
 }

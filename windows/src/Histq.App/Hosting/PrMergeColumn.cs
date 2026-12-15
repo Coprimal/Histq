@@ -13,9 +13,16 @@
 //   gitLabMergeButton): a card without a title, the headline in the tinted status box with its chevron and details
 //   (behind with Rebase source branch, the last merge error, what the merge adds, whether the source branch goes), the
 //   Delete source branch and Squash commits options, then Merge before the other buttons; its approval box above it is
-//   PrApprovalBox (PRApprovalBoxCard 3788). Bitbucket's merge area (with its Close source branch option) comes with its
-//   host's app phase: that layout shows the Actions card's until then. GitLab offers no "merge when the pipeline
-//   succeeds" on the Mac, so neither does this box.
+//   PrApprovalBox (PRApprovalBoxCard 3788). GitLab offers no "merge when the pipeline succeeds" on the Mac, so neither
+//   does this box. Bitbucket's layout (PrPageLayout.BitbucketMergeArea, Cloud and Data Center) gets Bitbucket's merge
+//   area (bitbucketMergeCard 5099, closeSourceBranchToggle 5160, bitbucketMergedBox 5178, mergeOptions 5921): a card
+//   without a title first on the Overview, the state (the Actions card's status for an open pull request, "Declined"
+//   for a declined one, "Merged pull request" with "Merged in <source> (pull request #N)" and its facts for a merged
+//   one), the merge checks under the state where the layout lists them there (MergeChecksInMergeArea, Azure DevOps's),
+//   then the pull request's own strategies (AllowedMergeMethods from its destination branch, its DefaultMergeMethod
+//   shown first, the host's names), Merge, the Close source branch checkbox (Data Center's "Delete source branch after
+//   merging") for a branch of this repository, and the other buttons. In a narrow row the checkbox goes under the merge
+//   controls and the other buttons under it.
 // - The merge row's other buttons (Checkout Locally, Close or Reopen) are PrActionsCard's, in PrMergeBox.Trailing (with
 //   its RowNote for an unavailable checkout). The conflicts box has no Resolve buttons (no Windows entry point for
 //   resolving a pull request's conflicts yet; Resolve with AI is M9). The DEBUG -HistqMergeColumn launch flag is not
@@ -54,10 +61,11 @@ internal enum PrMergeColumnKind
 
 /// <summary>
 /// The merge box of the tab's open pull request (PRActionsCard's merge parts): GitHub's merge box on GitHub's layout,
-/// the Actions card elsewhere. <see cref="Show"/> with the detail at every refresh of the Conversation updates it in
-/// place (the open column stays open). Merge asks first (<see cref="ConfirmDialog.ChooseAsync"/>), then merges the
-/// shown head through <see cref="PullRequestPage.Perform(PullRequestAction, int, IPrPageHost, Action?)"/>; once
-/// merged, a branch of this repository has its remote-tracking branch pruned when the host deleted it
+/// GitLab's on GitLab's, Bitbucket's merge area on Bitbucket's, the Actions card elsewhere. <see cref="Show"/> with the
+/// detail at every refresh of the Conversation updates it in place (the open column stays open). Merge asks first
+/// (<see cref="ConfirmDialog.ChooseAsync"/>), then merges the shown head through
+/// <see cref="PullRequestPage.Perform(PullRequestAction, int, IPrPageHost, Action?)"/>; once merged, a branch of this
+/// repository has its remote-tracking branch pruned when the host deleted it
 /// (<see cref="RepoTabSession.PruneMergedBranch"/>). UI thread.
 /// </summary>
 internal sealed class PrMergeBox
@@ -107,6 +115,8 @@ internal sealed class PrMergeBox
     private readonly StackPanel _gitLabOptions;
     private readonly CheckBox _deleteSource;
     private readonly CheckBox _squash;
+    private readonly CheckBox _closeSource;
+    private readonly StackPanel _areaChecks;
     private readonly StackPanel _running;
     private readonly ProgressRing _runningSpinner;
     private readonly TextBlock _runningText;
@@ -196,8 +206,23 @@ internal sealed class PrMergeBox
         _gitLabOptions.Children.Add(_deleteSource);
         _gitLabOptions.Children.Add(_squash);
 
+        // Bitbucket's Close source branch, in the merge row: kept across refreshes (a click keeps its focus).
+        _closeSource = new CheckBox
+        {
+            Content = "Close source branch",
+            MinWidth = 0,
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed,
+        };
+        _closeSource.Click += (_, _) => ChooseCloseSource(_closeSource.IsChecked == true);
+        Grid.SetColumn(_closeSource, 1);
+        _controlsRow.Children.Add(_closeSource);
+        // The merge checks under the state where the merge area lists them (Azure DevOps's policies).
+        _areaChecks = new StackPanel { Spacing = 6, Margin = new Thickness(4, 0, 0, 0), Visibility = Visibility.Collapsed };
+
         _body = new StackPanel { Spacing = 10 };
         _body.Children.Add(_stateHost);
+        _body.Children.Add(_areaChecks);
         _body.Children.Add(_gitLabOptions);
         _body.Children.Add(_columnsArea);
         _body.Children.Add(_controlsRow);
@@ -253,11 +278,12 @@ internal sealed class PrMergeBox
         PrPageLayout layout = detail.Layout;
         bool gitHub = layout.GitHubMergeBox;
         bool gitLab = layout.MergeBoxes && !gitHub;
+        bool bitbucket = IsBitbucketArea(detail);
         PullRequestPage page = _session.PullDetail;
         PullRequestAction? busy = page.Busy.GetValueOrDefault(number);
 
-        // The card of the layout, the body moved into it (GitHub's and GitLab's without a title).
-        bool plain = gitHub || gitLab;
+        // The card of the layout, the body moved into it (GitHub's, GitLab's and Bitbucket's without a title).
+        bool plain = gitHub || gitLab || bitbucket;
         Border card = plain ? _plainCard : _actionsCard;
         Border bodyHost = plain ? (Border)_plainCard.Child : _actionsBody;
         Border otherHost = plain ? _actionsBody : (Border)_plainCard.Child;
@@ -277,12 +303,14 @@ internal sealed class PrMergeBox
             || state.GitLab != gitLabState)
         {
             _stateOf = (detail, busy, gitLabState);
-            _stateHost.Child = detail.IsMerged ? gitHub ? GitHubMergedBox(detail, busy) : MergedBox(detail)
-                : !detail.IsOpen ? null
+            _stateHost.Child = detail.IsMerged
+                ? gitHub ? GitHubMergedBox(detail, busy) : bitbucket ? BitbucketMergedBox(detail) : MergedBox(detail)
+                : !detail.IsOpen ? bitbucket ? DeclinedBox(detail) : null
                 : gitLab ? GitLabStatusBox(detail, busy, page.MergeDetailsExpanded)
                 : StatusBox(Status(detail),
                     gitHub && detail.Pull.MergeableState == "behind" && _session.Hosting.Offers(HostingCapabilities.UpdateBranch)
                         ? UpdateBranchButton(detail, busy) : null);
+            UpdateAreaChecks(detail, bitbucket);
         }
 
         bool options = gitLab && detail.IsOpen && !detail.IsMerged;
@@ -292,7 +320,7 @@ internal sealed class PrMergeBox
 
         _stateHost.Visibility = _stateHost.Child is null ? Visibility.Collapsed : Visibility.Visible;
 #if HISTQ_QA
-        if ((gitHub || gitLab) && detail.IsMerged && shows)
+        if ((gitHub || gitLab || bitbucket) && detail.IsMerged && shows)
             QaMergedBoxShown = true;
 #endif
 
@@ -309,6 +337,7 @@ internal sealed class PrMergeBox
         _mergeControls.Visibility = merges ? Visibility.Visible : Visibility.Collapsed;
         if (merges)
             UpdateMergeControls(detail, busy);
+        UpdateCloseSource(detail, bitbucket && open);
         _controlsRow.Visibility = open || Trailing.Children.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         _controlsForm = -1;
         ArrangeControls(_body.ActualWidth);
@@ -319,25 +348,38 @@ internal sealed class PrMergeBox
     }
 
     /// <summary>
-    /// The merge row in <paramref name="width"/> (ViewThatFits of actionsCard and gitHubMergeCard): the merge controls and
-    /// <see cref="Trailing"/> on one row when both fit at their own widths; else the merge controls above Trailing's
-    /// buttons side by side; else above them under each other. Without merge controls Trailing starts the row. Nothing
-    /// before the first layout (width 0).
+    /// The merge row in <paramref name="width"/> (ViewThatFits of actionsCard, gitHubMergeCard and bitbucketMergeCard):
+    /// the merge controls (and Bitbucket's Close source branch after them) and <see cref="Trailing"/> on one row when all
+    /// fit at their own widths; else the merge controls above the checkbox, above Trailing's buttons side by side; else
+    /// above them under each other. Without merge controls Trailing starts the row. Nothing before the first layout
+    /// (width 0).
     /// </summary>
     private void ArrangeControls(double width)
     {
         if (width <= 0 || _released)
             return;
         bool merge = _mergeControls.Visibility == Visibility.Visible;
+        bool close = merge && _closeSource.Visibility == Visibility.Visible;
         double mergeWidth = merge ? Natural(_mergeControls) : 0;
+        double closeWidth = close ? OwnWidth(_closeSource) + _controlsRow.ColumnSpacing : 0;
         double trailingWidth = Natural(Trailing);
-        int form = (merge ? mergeWidth + _controlsRow.ColumnSpacing + trailingWidth : trailingWidth) <= width ? 0
+        int form = (merge ? mergeWidth + closeWidth + _controlsRow.ColumnSpacing + trailingWidth : trailingWidth) <= width ? 0
             : trailingWidth <= width ? 1 : 2;
-        // The form also differs by layout (GitLab's Merge first): Show resets it.
+        // The form also differs by layout (GitLab's Merge first, Bitbucket's checkbox): Show resets it.
         if (form == _controlsForm)
             return;
         _controlsForm = form;
-        Grid.SetRow(Trailing, form == 0 ? 0 : 1);
+        // Bitbucket's checkbox beside the merge controls on one row, on its own row under them otherwise.
+        bool below = close && form != 0;
+        int rows = below ? 3 : 2;
+        while (_controlsRow.RowDefinitions.Count < rows)
+            _controlsRow.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        while (_controlsRow.RowDefinitions.Count > rows)
+            _controlsRow.RowDefinitions.RemoveAt(_controlsRow.RowDefinitions.Count - 1);
+        Grid.SetRow(_closeSource, below ? 1 : 0);
+        Grid.SetColumn(_closeSource, below ? 0 : 1);
+        Grid.SetColumnSpan(_closeSource, below ? 3 : 1);
+        Grid.SetRow(Trailing, form == 0 ? 0 : below ? 2 : 1);
         // GitLab's row: Merge first, the other buttons right after it.
         Grid.SetColumn(Trailing, form == 0 && merge ? _mergeFirst ? 1 : 2 : 0);
         Grid.SetColumnSpan(Trailing, form == 0 && merge ? _mergeFirst ? 2 : 1 : 3);
@@ -346,6 +388,13 @@ internal sealed class PrMergeBox
         // Without merge controls the first row is Trailing's own.
         if (!merge && form != 0)
             Grid.SetRow(Trailing, 0);
+    }
+
+    /// <summary>An element's own width.</summary>
+    private static double OwnWidth(UIElement element)
+    {
+        element.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+        return element.DesiredSize.Width;
     }
 
     /// <summary>A horizontal panel's width at its children's own widths (the visible ones, with its spacing).</summary>
@@ -511,6 +560,118 @@ internal sealed class PrMergeBox
 
         return TintedBox(new SolidColorBrush(PaletteResources.Color("MergedToneColor")), MergedGlyph, text);
     }
+
+    // Bitbucket's merge area
+
+    /// <summary>The layout has Bitbucket's merge area (not GitHub's or GitLab's box).</summary>
+    private static bool IsBitbucketArea(PullRequestDetail detail) =>
+        detail.Layout.BitbucketMergeArea && !detail.Layout.GitHubMergeBox && !detail.Layout.MergeBoxes;
+
+    /// <summary>Bitbucket's "Merged pull request" (bitbucketMergedBox): "Merged in &lt;source&gt; (pull request #N)",
+    /// then the merge commit's short hash, the builds, the author, who closed it and when, in the merged purple; the
+    /// absolute date in the facts' tooltip.</summary>
+    private Border BitbucketMergedBox(PullRequestDetail detail)
+    {
+        HostedPullRequest pull = detail.Pull;
+        var dates = new PrPageDates(detail.Now, _session.PullDetail.DateFormat);
+        var facts = new List<string>();
+        if (pull.MergeCommitSHA is { Length: > 0 } sha)
+            facts.Add(DisplayText.Sanitize(sha.Length > 7 ? sha[..7] : sha));
+        if (detail.Checks.Value is { Count: > 0 } runs)
+            facts.Add($"{runs.Count.ToString(CultureInfo.InvariantCulture)} {(runs.Count == 1 ? "build" : "builds")}");
+        if (pull.User is { } author)
+            facts.Add($"Author: {DisplayText.Sanitize(author.Name ?? author.Login)}");
+        if (pull.MergedBy is { } closer)
+            facts.Add($"Closed by: {DisplayText.Sanitize(closer.Name ?? closer.Login)}");
+        if (pull.MergedAt is { } date)
+            facts.Add(dates.Relative(date));
+
+        string title = detail.Layout.Words.Completed ?? "Merged pull request";
+        string mergedIn = $"Merged in {DisplayText.Sanitize(pull.Head.Ref)} (pull request #{pull.Number.ToString(CultureInfo.InvariantCulture)})";
+        string factLine = string.Join(" · ", facts);
+        var text = new StackPanel { Spacing = 2 };
+        text.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            TextWrapping = TextWrapping.Wrap,
+        });
+        text.Children.Add(new TextBlock { Text = mergedIn, FontSize = 13, TextWrapping = TextWrapping.Wrap });
+        TextBlock factText = Caption(factLine);
+        if (pull.MergedAt is { } when)
+            ToolTipService.SetToolTip(factText, dates.Absolute(when));
+        text.Children.Add(factText);
+        AutomationProperties.SetName(text, $"{title}. {mergedIn}. {factLine}");
+        return TintedBox(new SolidColorBrush(PaletteResources.Color("MergedToneColor")), MergedGlyph, text);
+    }
+
+    /// <summary>A declined pull request's state in Bitbucket's merge area: "Declined" (the layout's own word for it),
+    /// "This pull request was declined.", in red.</summary>
+    private static Border DeclinedBox(PullRequestDetail detail)
+    {
+        string? abandoned = detail.Layout.Words.Abandoned;
+        return StatusBox(new StatusLine(PaletteResources.Brush("DiffRemovedSignBrush"), FailureGlyph, abandoned ?? "Declined",
+            $"This pull request was {abandoned?.ToLowerInvariant() ?? "declined"}."), null);
+    }
+
+    /// <summary>The merge checks under the state of an open pull request where the merge area lists them
+    /// (<see cref="PrPageLayout.MergeChecksInMergeArea"/>: Azure DevOps's policies); hidden otherwise or without
+    /// any.</summary>
+    private void UpdateAreaChecks(PullRequestDetail detail, bool bitbucket)
+    {
+        _areaChecks.Children.Clear();
+        bool shows = bitbucket && detail.IsOpen && !detail.IsMerged && detail.Layout.MergeChecksInMergeArea
+            && detail.MergeChecks is { Count: > 0 };
+        _areaChecks.Visibility = shows ? Visibility.Visible : Visibility.Collapsed;
+        if (!shows || detail.MergeChecks is not { } checks)
+            return;
+        foreach (HostedMergeCheck check in checks)
+            _areaChecks.Children.Add(PrSideCards.MergeCheckRow(check));
+    }
+
+    /// <summary>
+    /// Bitbucket's Close source branch (closeSourceBranchToggle), beside Merge of an open pull request
+    /// (<paramref name="shows"/>), only for a branch of this repository: Cloud's where the pull request says its choice,
+    /// checked as it was created until the user changes it; Data Center's (<see cref="PrPageLayout.DeleteSourceBranchTitle"/>)
+    /// where the client deletes the branch with a merge, unchecked until the user checks it.
+    /// </summary>
+    private void UpdateCloseSource(PullRequestDetail detail, bool shows)
+    {
+        HostedPullRequest pull = detail.Pull;
+        string? title = detail.Layout.DeleteSourceBranchTitle;
+        bool offered = title is null ? pull.ClosesSourceBranch is not null : SupportsDeleteSourceBranch;
+        bool visible = shows && pull.IsFromSameRepository && offered;
+        _closeSource.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        if (!visible)
+            return;
+        string text = title ?? "Close source branch";
+        if (_closeSource.Content as string != text)
+            _closeSource.Content = text;
+        AutomationProperties.SetName(_closeSource, text);
+        _closeSource.IsChecked = ClosesSourceBranch(detail);
+        ToolTipService.SetToolTip(_closeSource,
+            $"Delete {DisplayText.Sanitize(pull.Head.Ref)} on {HostingStore.KindName(_session.Hosting.Kind)} once merged");
+    }
+
+    /// <summary>Whether the merge closes the source branch: the user's choice for this pull request, else its own.</summary>
+    private bool ClosesSourceBranch(PullRequestDetail detail) =>
+        _session.PullDetail.CloseSourceBranchChoice ?? detail.Pull.ClosesSourceBranch ?? false;
+
+    /// <summary>The checkbox's click: kept as the user's choice for the open pull request, shown at once.</summary>
+    private void ChooseCloseSource(bool closes)
+    {
+        _session.PullDetail.CloseSourceBranchChoice = closes;
+        if (_detail is { } detail && !_released)
+            Show(detail, _number);
+    }
+
+    /// <summary>The merge's options from Bitbucket's merge area (mergeOptions): Close source branch where the client
+    /// deletes the branch with a merge, for a branch of this repository; none elsewhere.</summary>
+    private HostedMergeOptions BitbucketMergeOptions(PullRequestDetail detail) =>
+        IsBitbucketArea(detail) && SupportsDeleteSourceBranch && detail.Pull.IsFromSameRepository
+            ? new HostedMergeOptions(ClosesSourceBranch(detail))
+            : new();
 
     /// <summary>GitHub's merged box: "Merged", "&lt;who&gt; merged commit &lt;short sha&gt; into &lt;base&gt;
     /// &lt;time&gt;", then Delete branch while the head branch exists or Restore branch once it is gone, only where
@@ -1185,7 +1346,7 @@ internal sealed class PrMergeBox
     private bool DeletesSourceBranch(PullRequestDetail detail) =>
         _session.PullDetail.DeleteSourceBranchChoice ?? detail.Pull.MergeDetails?.DeletesSourceBranch ?? false;
 
-    /// <summary>Whether the provider takes GitLab's delete-source-branch option with a merge.</summary>
+    /// <summary>Whether the provider takes the delete-source-branch option with a merge (GitLab's, Bitbucket's).</summary>
     private bool SupportsDeleteSourceBranch =>
         _session.Hosting.Api?.Client.SupportedMergeOptions.Contains(HostedMergeOption.DeleteSourceBranch) ?? false;
 
@@ -1352,10 +1513,10 @@ internal sealed class PrMergeBox
             string @base = pull.Base.Ref;
             bool sameRepository = pull.IsFromSameRepository;
             int count = pull.Commits ?? detail.Commits.Value?.Count ?? 0;
-            // GitLab's merge box choices; none from the Actions card or GitHub's box.
+            // GitLab's merge box choices, Bitbucket's Close source branch; none from the Actions card or GitHub's box.
             HostedMergeOptions options = gitLab
                 ? new HostedMergeOptions(SupportsDeleteSourceBranch ? DeletesSourceBranch(detail) : null)
-                : new();
+                : BitbucketMergeOptions(detail);
             HostingKind kind = _session.Hosting.Kind;
             string host = HostingStore.KindName(kind);
             string how = method switch
@@ -1420,8 +1581,8 @@ internal sealed class PrMergeBox
     private Action? _qaAfterSuccess;
     private Task? _qaMergeRun;
 
-    /// <summary>QA (<c>-HistqPrRun</c>): latched once GitHub's or GitLab's merged box was put in a shown merge box; the
-    /// probe resets it before its merge.</summary>
+    /// <summary>QA (<c>-HistqPrRun</c>): latched once GitHub's, GitLab's or Bitbucket's merged box was put in a shown
+    /// merge box; the probe resets it before its merge.</summary>
     internal bool QaMergedBoxShown { get; set; }
 
     /// <summary>QA: the method the merge would use now (its raw value), null before a detail: the merge row's on GitHub's
@@ -1433,14 +1594,27 @@ internal sealed class PrMergeBox
 
     private static bool IsGitLabBox(PullRequestDetail detail) => detail.Layout.MergeBoxes && !detail.Layout.GitHubMergeBox;
 
+    /// <summary>QA (<c>-HistqPrRun stub</c> on a Bitbucket stub, task 14.3): Bitbucket's Close source branch checkbox
+    /// set to <paramref name="closes"/> through what its click calls, only while it shows; then whether it shows so. Null
+    /// when it does not show (a fork's branch, a closed pull request, no merge area). UI thread.</summary>
+    internal bool? QaChooseCloseSource(bool closes)
+    {
+        if (!GitHubStub.IsBitbucket || _released || _closeSource.Visibility != Visibility.Visible)
+            return null;
+        _closeSource.IsChecked = closes;
+        ChooseCloseSource(closes);
+        return _closeSource.Visibility == Visibility.Visible && _closeSource.IsChecked == closes;
+    }
+
     /// <summary>
     /// QA (<c>-HistqPrRun stub</c> only): <paramref name="method"/> picked as the method menu picks it (on GitLab's box,
     /// the Squash commits option ticked for squash and cleared otherwise, as its click sets it), then Merge's click
     /// (<see cref="ConfirmMerge"/>) with its confirmation answered Merge without the dialog; <paramref name="afterSuccess"/>
     /// runs after the merge's own success callback (the prune), off the UI thread. The Perform task the click started,
     /// null when it started none (no detail, not in a window, another action running, or no stub of the box's host:
-    /// the GitHub stub flag off, or GitLab's box without <c>-HistqHostingStubKind gitlab</c>: nothing confirms a merge
-    /// on a real host). UI thread.
+    /// the GitHub stub flag off, GitLab's box without <c>-HistqHostingStubKind gitlab</c>, or Bitbucket's merge area
+    /// without a Bitbucket stub kind: nothing confirms a merge on a real host). Bitbucket's Close source branch goes
+    /// with the merge as the checkbox shows it. UI thread.
     /// </summary>
     internal Task? QaMerge(HostedMergeMethod method, Action afterSuccess)
     {
@@ -1454,6 +1628,10 @@ internal sealed class PrMergeBox
         }
         else
         {
+            // Bitbucket's merge area only on a Bitbucket stub (-HistqHostingStubKind, task 14.3).
+            if (IsBitbucketArea(detail)
+                && GitHubStub.Kind is not (HostingKind.BitbucketCloud or HostingKind.BitbucketDataCenter))
+                return null;
             PickMethod(method, OwnList(detail));
         }
 

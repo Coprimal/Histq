@@ -649,8 +649,9 @@ internal sealed class PrTimelineSlots
         return pair;
     }
 
-    /// <summary>A comment's Edit icon (PRCommentEditButton): the in-place editor opens at once.</summary>
-    private FrameworkElement EditButton(PrCommentTarget target, bool busy)
+    /// <summary>A comment's Edit icon (PRCommentEditButton): the in-place editor opens at once. Also the description
+    /// card's title's pencil (Bitbucket's "Description", PrConversationTab), on this page's pull request.</summary>
+    internal FrameworkElement EditButton(PrCommentTarget target, bool busy)
     {
         Button button = GlyphButton(EditGlyph, target.IsDescription ? "Edit the description" : "Edit the comment",
             $"Edit {DisplayText.Sanitize(target.Subject)}", busy);

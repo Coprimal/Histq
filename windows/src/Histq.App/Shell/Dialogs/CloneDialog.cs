@@ -18,8 +18,8 @@
 // loadRepositoriesIfNeeded, refreshRepositories, selectRepository, loadRepositories, fetchRepositories,
 // isGitHubConnected, repoList, repoListError: 478-628), the CloneCard's Source picker and titles (851-958),
 // RepositoryRow (1003-1060) and RepositoryPicker (1062-1297), with FuzzyRank.swift's ranking for the search.
-// Windows deviations: only GitHub, GitHub Enterprise Server, GitLab and GitLab Self-Managed accounts are listed (the
-// Mac lists every kind; the other kinds' clients come with phases 13-16); the list sits in the dialog under a search
+// Windows deviations: only GitHub, GitHub Enterprise Server, GitLab, GitLab Self-Managed, Bitbucket and Bitbucket Data
+// Center accounts are listed (the Mac lists every kind; Azure DevOps' client comes with phases 15-16); the list sits in the dialog under a search
 // box (no popover: a pick is the list's selection, so Up/Down in the search box pick, where the Mac's only
 // highlight); a refused or missing list reloads when the profiles change (the Mac's "back from Settings" reload), and
 // a missing token's row has Try Again too (a reconnect of the same account changes no profile); no UITiming lines, no
@@ -409,11 +409,13 @@ internal sealed record RepoGroup(string Owner, IReadOnlyList<HostedCloneReposito
 /// anything.</summary>
 internal static class CloneRepos
 {
-    /// <summary>The accounts the Source picker lists: GitHub's, GitHub Enterprise Server's, GitLab's and GitLab
-    /// Self-Managed's (the other kinds' clients come with their phases). A GitLab project's <c>http_url_to_repo</c>
-    /// (under the base path on Self-Managed) passes <see cref="CloneRefusal"/>, which checks the host and port
-    /// only.</summary>
-    private static bool Listed(HostingAccount account) => account.Kind is HostingKind.GitHub or HostingKind.GitLab;
+    /// <summary>The accounts the Source picker lists: GitHub's, GitHub Enterprise Server's, GitLab's, GitLab
+    /// Self-Managed's, Bitbucket's and Bitbucket Data Center's (Azure DevOps' client comes with its phase). A GitLab
+    /// project's <c>http_url_to_repo</c> (under the base path on Self-Managed) and a Bitbucket Data Center
+    /// repository's <c>http</c> clone link (under the context path) pass <see cref="CloneRefusal"/>, which checks the
+    /// host and port only.</summary>
+    private static bool Listed(HostingAccount account) => account.Kind is HostingKind.GitHub or HostingKind.GitLab
+        or HostingKind.BitbucketCloud or HostingKind.BitbucketDataCenter;
 
     /// <summary>Every listed account of every profile, the default profile's first, each profile's in its order: the
     /// Source picker's GitHub entries.</summary>
@@ -476,17 +478,41 @@ internal static class CloneRepos
 
     /// <summary>Why <paramref name="url"/>, a listed repository's <c>clone_url</c>, is not cloned as
     /// <paramref name="account"/> (raw: sanitize to show it); null when it is https on the account's host with no
-    /// userinfo (<see cref="HostingHttp.IsHttpsUrlOnHost"/>). QA builds under the GitHub stub also take the stub's local
-    /// bare repositories under <c>GitHubStub.HostedClones</c>, and no other path.</summary>
+    /// userinfo (<see cref="HostingHttp.IsHttpsUrlOnHost"/>), or on Bitbucket and Bitbucket Data Center with a bare
+    /// username only (<c>https://jdoe@bitbucket.org/ws/repo.git</c>, as their own clone links carry one; never a
+    /// password): the URL is cloned as given, as on the Mac, and git gets the account's token from Histq's credential
+    /// helper only for a URL <see cref="GitInvocation.IsTokenUrl"/> takes, the same bare-username rule. QA builds under
+    /// the GitHub stub also take the stub's local bare repositories under <c>GitHubStub.HostedClones</c>, and no other
+    /// path.</summary>
     public static string? CloneRefusal(string url, HostingAccount account)
     {
 #if HISTQ_QA
         if (GitHubStub.IsEnabled && IsStubClone(url))
             return null;
 #endif
-        return HostingHttp.IsHttpsUrlOnHost(url, account.Host)
+        return HostingHttp.IsHttpsUrlOnHost(url, account.Host) || IsBitbucketUserUrl(url, account)
             ? null
             : $"{HostingStore.ProviderName(account)} gave a clone URL that is not https on {account.Host}.";
+    }
+
+    /// <summary>A Bitbucket (Cloud or Data Center) clone link with a bare username (letters, digits, <c>.</c>,
+    /// <c>_</c> and <c>-</c>; no password) on the account's host and port: without the username it is
+    /// <see cref="HostingHttp.IsHttpsUrlOnHost"/>, and <see cref="GitInvocation.IsTokenUrl"/> takes it with a
+    /// username.</summary>
+    private static bool IsBitbucketUserUrl(string url, HostingAccount account)
+    {
+        if (account.Kind is not (HostingKind.BitbucketCloud or HostingKind.BitbucketDataCenter)
+            || HostingHttp.ValidatedHost(account.Host) is not { } host
+            || !GitInvocation.IsTokenUrl(url, host, allowsUsername: true))
+        {
+            return false;
+        }
+
+        const string scheme = "https://";
+        int at = url.IndexOf('@', StringComparison.Ordinal);
+        int slash = url.IndexOf('/', scheme.Length);
+        string bare = at >= 0 && at < slash ? scheme + url[(at + 1)..] : url;
+        return HostingHttp.IsHttpsUrlOnHost(bare, host);
     }
 
 #if HISTQ_QA

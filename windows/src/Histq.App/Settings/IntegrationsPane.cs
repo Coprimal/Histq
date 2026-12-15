@@ -3,15 +3,16 @@
 // accountsGroup, accountRow, tokenStatus, organizationAccessRow, addAccountRow and disconnect. Ported from
 // IntegrationsSettings.swift at 76522de. Differences from the Swift view:
 // - Add Account opens SignInDialog (the Mac shows its connect groups below the accounts); its menu lists GitHub,
-//   GitHub Enterprise Server, GitLab and GitLab Self-Managed only until the other hosts' App phases add theirs
-//   (HostingAddKind.All). Rows show every kind profiles.json holds, and Disconnect works for each.
-// - "Reconnect needed" also covers a refused token: after the token reads, a GitHub or GitLab account's token is
-//   checked with GET /user (Windows addition; only a 401 or an unusable token says so, offline, a rate limit or a 404
-//   says nothing; a GitLab 401 is first retried once with a renewed token through the refresher); an OAuth sign-in the
-//   refresher cannot renew says so as on the Mac (isSignInExpired).
+//   GitHub Enterprise Server, GitLab, GitLab Self-Managed, Bitbucket and Bitbucket Data Center until Azure DevOps' App
+//   phase adds its row (HostingAddKind.All). Rows show every kind profiles.json holds, and Disconnect works for each.
+// - "Reconnect needed" also covers a refused token: after the token reads, a GitHub, GitLab, Bitbucket or Bitbucket
+//   Data Center account's token is checked with the host's current-user read (GET /user; Data Center's
+//   application-properties, under the account's context path) (Windows addition; only a 401 or an unusable token says
+//   so, offline, a rate limit or a 404 says nothing; a 401 on GitLab and Bitbucket is first retried once with the token
+//   read again, renewed through the refresher for an OAuth sign-in); an OAuth sign-in the refresher cannot renew says
+//   so as on the Mac (isSignInExpired).
 // - The tokens are read again when the profile or its accounts change (the Mac also reads them at each select of the
-//   page); Azure DevOps organizations, the Bitbucket Data Center username note and the DEBUG fake-login flags are not
-//   ported yet (their phases).
+//   page); Azure DevOps organizations and the DEBUG fake-login flags are not ported yet (their phases).
 // - Disconnect deletes the token with its #n parts and its #oauth record (HostingTokens.DeleteAsync, this account's
 //   target only), then removes the account from the profile; a token that cannot be deleted keeps the account and
 //   says so.
@@ -237,7 +238,7 @@ internal sealed partial class IntegrationsPane : StackPanel
         var label = new StackPanel { Spacing = 4 };
         label.Children.Add(_addTitle);
         label.Children.Add(SettingsRows.Caption(
-            "GitHub or GitLab, on their own sites or on your own host: one account per host."));
+            "GitHub, GitLab or Bitbucket, on their own sites or on your own host: one account per host."));
         rows.Children.Add(SettingsRows.Row(label, _add));
         _error.Margin = new Thickness(0, 8, 0, 0);
         _error.Visibility = Visibility.Collapsed;
@@ -284,6 +285,8 @@ internal sealed partial class IntegrationsPane : StackPanel
         connected.Foreground = _success;
         label.Children.Add(connected);
         label.Children.Add(Status(_tokens.GetValueOrDefault(account.Host, TokenState.Loading), provider));
+        if (UnsafeGitUsername(account) is { } note)
+            label.Children.Add(note);
 
         bool disconnecting = _disconnecting.Contains(account.Host);
         Button disconnect = SettingsRows.Button(disconnecting ? "Disconnecting…" : "Disconnect");
@@ -321,6 +324,20 @@ internal sealed partial class IntegrationsPane : StackPanel
             TokenState.InvalidHost => "The host is not a valid host name, so no token can be kept for it. Disconnect it.",
             _ => "Credential Manager could not be read. Disconnect, then connect again if it stays so.",
         });
+    }
+
+    /// <summary>A Bitbucket Data Center token goes to git with the account's own username, which Core drops when the
+    /// helper cannot pass it safely (<see cref="GitCredential.IsSafeUsername"/>, e.g. an email-style
+    /// <c>jdoe@corp.com</c>): the row says so (the Mac's unsafeGitUsername). Null for any other account.</summary>
+    private static TextBlock? UnsafeGitUsername(HostingAccount account)
+    {
+        if (account.Kind != HostingKind.BitbucketDataCenter)
+            return null;
+        string username = account.GitUsername ?? account.Login;
+        return GitCredential.IsSafeUsername(username)
+            ? null
+            : SettingsRows.ErrorText("Git over HTTPS won't use this token: Histq can't pass the username "
+                + $"\"{DisplayText.Sanitize(username)}\" to git. Use an SSH remote for fetch and push.");
     }
 
     /// <summary>Histq's OAuth App exists on github.com only: an organization that restricts OAuth Apps hides its
@@ -442,8 +459,9 @@ internal sealed partial class IntegrationsPane : StackPanel
         checking.Dispose();
     }
 
-    /// <summary>Each account's token from Credential Manager first (every row), then the host's check of each GitHub
-    /// and GitLab token that reads. Nothing shows once another check began or the window closed.</summary>
+    /// <summary>Each account's token from Credential Manager first (every row), then the host's check of each GitHub,
+    /// GitLab, Bitbucket and Bitbucket Data Center token that reads. Nothing shows once another check began or the
+    /// window closed.</summary>
     private async Task CheckAsync(
         Guid profileId, IReadOnlyList<HostingAccount> accounts, ICredentialStore store, int check, CancellationToken cancellation)
     {
@@ -460,7 +478,8 @@ internal sealed partial class IntegrationsPane : StackPanel
 
             foreach (HostingAccount account in accounts)
             {
-                if (account.Kind is not (HostingKind.GitHub or HostingKind.GitLab)
+                if (account.Kind is not (HostingKind.GitHub or HostingKind.GitLab or HostingKind.BitbucketCloud
+                        or HostingKind.BitbucketDataCenter)
                     || _tokens.GetValueOrDefault(account.Host) != TokenState.Stored)
                     continue;
                 bool refused = await Task.Run(() => IsRefusedAsync(account, profileId, store, cancellation), cancellation);
@@ -522,10 +541,13 @@ internal sealed partial class IntegrationsPane : StackPanel
         }
     }
 
-    /// <summary>Whether GitHub or GitLab refuses the token of <paramref name="account"/> (GET /user answers 401, or the
-    /// stored text cannot be a token). GitLab's client asks again after a 401: an OAuth sign-in's token is renewed once
-    /// through the refresher (a pasted one is read again). Any other failure (offline, a rate limit, a 404) is no
-    /// answer: false. Worker thread; throws only <see cref="OperationCanceledException"/>.</summary>
+    /// <summary>Whether the host refuses the token of <paramref name="account"/> (its current-user read answers 401,
+    /// Bitbucket Data Center's without the token's user, or the stored text cannot be a token). The GitLab and
+    /// Bitbucket clients ask again after a 401: an OAuth sign-in's token is renewed once through the refresher (a
+    /// pasted one is read again). Bitbucket Data Center reads under the account's context path; a Bitbucket account off
+    /// bitbucket.org is not checked (its client only talks to api.bitbucket.org). Any other failure (offline, a rate
+    /// limit, a 404, a host that is not valid) is no answer: false. Worker thread; throws only
+    /// <see cref="OperationCanceledException"/>.</summary>
     private static async Task<bool> IsRefusedAsync(
         HostingAccount account, Guid profileId, ICredentialStore store, CancellationToken cancellation)
     {
@@ -533,23 +555,37 @@ internal sealed partial class IntegrationsPane : StackPanel
         {
             if (await HostingTokens.AccessTokenAsync(account, profileId, store).ConfigureAwait(false) is not { } token)
                 return false;
-            if (account.Kind == HostingKind.GitLab)
+            if (account.Kind == HostingKind.GitHub)
             {
-                // GitHubClient checks the text itself; GitLabClient takes a provider, so it is checked here.
-                if (!HostingHttp.IsUsableToken(token))
-                    return true;
-                HostingTokenProvider tokens = (rejected, inner) => rejected is null
-                    ? Task.FromResult(token)
-                    : HostingStore.TokenProvider(
-                        (each, id, refused, wait) =>
-                            HostingTokens.AccessTokenAsync(each, id, store, refused).WaitAsync(wait),
-                        account, profileId)(rejected, inner);
-                await new GitLabClient(tokens, account.Host, account.BasePath).CurrentUserAsync(cancellation)
-                    .ConfigureAwait(false);
+                await new GitHubClient(account.Host, token).CurrentUserAsync(cancellation).ConfigureAwait(false);
                 return false;
             }
 
-            await new GitHubClient(account.Host, token).CurrentUserAsync(cancellation).ConfigureAwait(false);
+            // GitHubClient checks the text itself; the others take a provider, so it is checked here.
+            if (!HostingHttp.IsUsableToken(token))
+                return true;
+            HostingTokenProvider tokens = (rejected, inner) => rejected is null
+                ? Task.FromResult(token)
+                : HostingStore.TokenProvider(
+                    (each, id, refused, wait) =>
+                        HostingTokens.AccessTokenAsync(each, id, store, refused).WaitAsync(wait),
+                    account, profileId)(rejected, inner);
+            switch (account.Kind)
+            {
+                case HostingKind.GitLab:
+                    await new GitLabClient(tokens, account.Host, account.BasePath).CurrentUserAsync(cancellation)
+                        .ConfigureAwait(false);
+                    break;
+                case HostingKind.BitbucketCloud
+                    when string.Equals(account.Host, BitbucketCloudClient.Host, StringComparison.OrdinalIgnoreCase):
+                    await new BitbucketCloudClient(tokens).CurrentUserAsync(cancellation).ConfigureAwait(false);
+                    break;
+                case HostingKind.BitbucketDataCenter:
+                    await new BitbucketDCClient(tokens, account.Host, account.BasePath).CurrentUserAsync(cancellation)
+                        .ConfigureAwait(false);
+                    break;
+            }
+
             return false;
         }
         catch (HostingError error) when (error.Kind is HostingErrorKind.Unauthorized or HostingErrorKind.InvalidToken)

@@ -375,6 +375,21 @@
 #       gitLab.sortPressed, sortAtClick and sortRestored true with sortRequests 0 (the Activity's sort); pageSteps.merge
 #       started and mergedBoxShown true with methodShown "squash" (Squash commits ticked); pageSteps.notRun empty. GitHub
 #       stub files (host "github") are graded as before.
+#       stub with host "bitbucket" or "bbdc" (-HistqPrRun stub -HistqGitHubStub YES -HistqHostingStubKind bitbucket|bbdc
+#       -HistqGitHubStubDelay 300, on the pr-stub-repo fixture, without -HistqStubPageSeed; M8 task 14.3) is graded
+#       instead of the GitHub stub checks: stubDelayMs 300 without part delays; requests.perOpen exactly 14 (Cloud) or 10
+#       (Data Center), derived from the Core clients and page driven through the stub at delay 300 (without the delay the
+#       shared reads are not joined: 16 / 11; atFirstContent shown, not graded; no first-content gate, contentMs only
+#       recorded); reply and resolve ok, written (2xx) and re-reading exactly 1 and 3 (Cloud) or 1 and 4 (Data Center)
+#       requests (the 76522de clients' shared thread reads, as PROpenRequestTests' Bitbucket rows; the plan's older 2 / 5
+#       predates them); no react; the stub answered and requests.nonStub, bypassed, refused and foreignToken 0;
+#       requests.hosts naming only api.bitbucket.org (Cloud) or bitbucket.example.com (Data Center);
+#       pageSteps.originKind "local" or "none"; the tabs files, commits and conversation atClick true (Bitbucket has no
+#       Checks tab); requests.actions approve, requestChanges, taskCreate, taskResolve, taskDelete, decline and merge
+#       (Data Center also reopen) each ok and written (2xx); bitbucket.approveOffered, taskKept, taskResolvedKept and
+#       taskDeletedGone true; pageSteps.merge started and mergedBoxShown true with methodShown "squash",
+#       closeSourceShown and closeSourceSent true (Close source branch ticked and received by the stub);
+#       pageSteps.notRun empty.
 #   windows/scripts/qa-data.sh leak-grep <file|dir>...
 #       Scans the files (a folder: every file under it) for token text: ghp_, gho_, ghu_, ghs_, ghr_ tokens,
 #       github_pat_, glpat-, x-access-token, a Bearer token (not "Bearer [redacted]"), refresh_token and the GitHub
@@ -410,7 +425,8 @@
 #       (git ls-remote origin) and any fetch never leave the VM. The stub's commit hashes are its own, not the fixture's.
 #       It throws when the folders exist; -Force removes them and makes them again (run it before every probe run).
 #       Its header comments hold the copy, run and launch lines, GitLab's stub run too (M8 task 12.3: the same fixture
-#       with -HistqHostingStubKind gitlab; the tab takes gitlab.com stub/stub through origin the same way).
+#       with -HistqHostingStubKind gitlab; the tab takes gitlab.com stub/stub through origin the same way), and
+#       Bitbucket Cloud's and Data Center's (M8 task 14.3: -HistqHostingStubKind bitbucket or bbdc).
 #   windows/scripts/qa-data.sh check-toasts <toasts.json>
 #       Grades a -HistqToastProbe <name> output (Probes/toasts.json; run the app alone with the flag on a repo tab, e.g.
 #       -HistqOpen on a fresh fx-ops copy; nothing is written to the repo). -HistqStateDir <dir> is required: the probe
@@ -2971,6 +2987,19 @@ STUB_REREADS = (("reply", 3), ("resolve", 4), ("react", 2))
 GITLAB_PER_OPEN = 17
 GITLAB_REREADS = (("reply", 3), ("resolve", 3), ("react", 2))
 GITLAB_WRITES = ("approve", "unapprove", "award", "startThread", "merge")
+# Bitbucket's stub runs (M8 task 14.3), derived from the Core clients and page driven through the stub at
+# -HistqGitHubStubDelay 300 (a console harness, as for GitLab): Cloud opens #1 in 14 requests, Data Center in 10 (the
+# plan's figures; without the delay 16 / 11, the shared reads not joined); a reply re-reads the threads (1), a resolve
+# also the pull request and its merge checks (Cloud 3; Data Center 4 with the settings), as PROpenRequestTests'
+# Bitbucket rows (the plan's older 2 / 5 predates the shared thread reads). Data Center also reopens.
+BITBUCKET_WRITES = ("approve", "requestChanges", "taskCreate", "taskResolve", "taskDelete", "decline", "merge")
+BITBUCKET = {
+    "bitbucket": {"host": "api.bitbucket.org", "per_open": 14, "rereads": (("reply", 1), ("resolve", 3)),
+                  "writes": BITBUCKET_WRITES},
+    "bbdc": {"host": "bitbucket.example.com", "per_open": 10, "rereads": (("reply", 1), ("resolve", 4)),
+             "writes": BITBUCKET_WRITES + ("reopen",)},
+}
+BITBUCKET_TABS = ("files", "commits", "conversation")
 PAGE_TABS = ("commits", "checks", "files", "conversation")
 PAGE_WRITES = ("inline", "review", "assignees", "reviewers", "labels", "close", "reopen", "merge")
 PHASE10_WRITES = ("issueComment", "createPr")
@@ -3017,6 +3046,7 @@ if not isinstance(probe, dict):
 get = lambda key, obj=probe: obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
 mode = get("mode")
 gitlab = mode == "stub" and get("host") == "gitlab"
+bitbucket = BITBUCKET.get(get("host")) if mode == "stub" and isinstance(get("host"), str) else None
 timing = get("timing")
 requests = get("requests")
 actions = get("actions", requests)
@@ -3054,6 +3084,11 @@ if gitlab:
     part = get("gitLab")
     if isinstance(part, dict):
         print("INFO  gitLab: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())))
+if bitbucket:
+    print(f"INFO  host: {get('host')}")
+    part = get("bitbucket")
+    if isinstance(part, dict):
+        print("INFO  bitbucket: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())))
 phase10 = get("phase10")
 for key in ("issue", "createPr", "chip", "refresh"):
     part = get(key, phase10)
@@ -3158,6 +3193,60 @@ if gitlab:
           "merge: Squash commits ticked, Merge clicked (confirmation by the QA hook), the merged box shown",
           started=get("started", merge), mergedBoxShown=get("mergedBoxShown", merge),
           methodSquash=method if method is MISSING else method == "squash")
+    not_run = get("notRun", steps)
+    grade(isinstance(not_run, dict) and not not_run, "every page step ran (pageSteps.notRun empty)",
+          notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
+elif bitbucket:
+    # Bitbucket's stub runs (M8 task 14.3): the derived counts; no first-content gate (1372 ms is GitHub's), recorded only.
+    grade(get("stubDelayMs") == 300 and get("stubPartDelays") is False,
+          "the stub's answers wait 300 ms (-HistqGitHubStubDelay 300, no part delays)",
+          stubDelayMs=get("stubDelayMs"), stubPartDelays=get("stubPartDelays"))
+    per_open = get("perOpen", requests)
+    grade(count(per_open) and per_open == bitbucket["per_open"],
+          f"{bitbucket['per_open']} requests per open of #1 (row click until settled, lists left out)", perOpen=per_open,
+          atFirstContent=get("atFirstContent", requests))
+    for name, n in bitbucket["rereads"]:
+        action(name, n, n)
+    grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
+          "the stub answered", answered=get("answered", requests))
+    zero = ("nonStub", "bypassed", "refused", "foreignToken")
+    grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
+          "no request outside the stub, bypassed, refused or with a foreign token",
+          **{key: get(key, requests) for key in zero})
+    hosts = get("hosts", requests)
+    others = sorted(set(hosts) - {bitbucket["host"]}) if isinstance(hosts, dict) else []
+    grade(isinstance(hosts, dict) and len(hosts) > 0 and not others, f"every hosting request went to {bitbucket['host']}",
+          hosts=hosts if hosts is MISSING else len(hosts) if isinstance(hosts, dict) else hosts, others=len(others))
+    origin = get("originKind", steps)
+    grade(origin in ("local", "none"), "the repo's origin is a local path or none (the merge's prune stays local)",
+          originLocal=origin if origin is MISSING else origin in ("local", "none"))
+    tabs = get("tabs", steps)
+    by_tab = {get("tab", tab): tab for tab in tabs if isinstance(tab, dict)} if isinstance(tabs, list) else {}
+    for name in BITBUCKET_TABS:
+        tab = by_tab.get(name, MISSING)
+        grade(get("atClick", tab) is True, f"tab {name}: shows in the click's own call (frame 1)",
+              atClick=get("atClick", tab), ms=get("ms", tab))
+    for name in bitbucket["writes"]:
+        phase = get(name, actions)
+        status = get("writeStatus", phase)
+        grade(get("ok", phase) is True and count(status) and 200 <= status < 300, f"{name}: written (2xx)",
+              ok=get("ok", phase), writeStatus=status, rereads=get("rereads", phase), ms=get("ms", phase))
+    part = get("bitbucket")
+    grade(get("approveOffered", part) is True, "approve: the header offered Approve",
+          approveOffered=get("approveOffered", part))
+    grade(all(get(key, part) is True for key in ("taskKept", "taskResolvedKept", "taskDeletedGone")),
+          "tasks: the new task shows, then reads resolved, then is gone, each after its re-read",
+          taskKept=get("taskKept", part), taskResolvedKept=get("taskResolvedKept", part),
+          taskDeletedGone=get("taskDeletedGone", part))
+    merge = get("merge", steps)
+    method = get("methodShown", merge)
+    grade(get("started", merge) is True and get("mergedBoxShown", merge) is True and method == "squash",
+          "merge: squash picked, Merge clicked (confirmation by the QA hook), the merged box shown",
+          started=get("started", merge), mergedBoxShown=get("mergedBoxShown", merge),
+          methodSquash=method if method is MISSING else method == "squash")
+    grade(get("closeSourceShown", merge) is True and get("closeSourceSent", merge) is True,
+          "merge: Close source branch ticked and the source branch closed with it (as the stub received it)",
+          closeSourceShown=get("closeSourceShown", merge), closeSourceSent=get("closeSourceSent", merge))
     not_run = get("notRun", steps)
     grade(isinstance(not_run, dict) and not not_run, "every page step ran (pageSteps.notRun empty)",
           notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
@@ -3360,6 +3449,10 @@ pr_stub_repo() {
 # GitLab's stub run (task 12.3) on the same fixture, made again first (-Force; the tab takes gitlab.com stub/stub through
 # origin before it reads any remote URL, so origin stays this local path; no -HistqStubPageSeed):
 #   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','gitlab','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+# Bitbucket Cloud's and Data Center's stub runs (task 14.3) the same way, the fixture made again before each (the tab
+# takes bitbucket.org stub/stub or bitbucket.example.com PROJ/repo through origin; no -HistqStubPageSeed):
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','bitbucket','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','bbdc','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
 param([switch]$Force)
 $ErrorActionPreference = 'Stop'
 $g = 'C:\Program Files\Git\cmd\git.exe'
