@@ -1,8 +1,9 @@
-// Security rows for the provider registry (HostingProviders): the token only ever goes to the account's own host,
-// GitHub asks the token provider once with no rejected token, the client keeps the account's cache entries under the
-// key HostingCacheKey makes of (profile, account), a bent account host is refused, and a remote picks only the account
-// on its own host. No Mac test spec (the Mac registry is App code, GitHubStore.swift at 76522de, with no
-// HostingStoreTests there): these rows are Windows-only. Served by StubHandler, fake tokens, no network.
+// Security rows for the provider registry (HostingProviders): the token only ever goes to the account's own host
+// (GitHub, GitLab, Bitbucket Cloud and Data Center), each asks the token provider once with no rejected token, the
+// client keeps the account's cache entries under the key HostingCacheKey makes of (profile, account), a bent account
+// host is refused, and a remote picks only the account on its own host. No Mac test spec (the Mac registry is App
+// code, GitHubStore.swift at 76522de, with no HostingStoreTests there): these rows are Windows-only. Served by
+// StubHandler, fake tokens, no network.
 //
 // The clients ForAsync makes always carry an account key, so their requests look up HostingCache.Shared: these rows
 // run in the cache collection, which runs alone.
@@ -123,6 +124,99 @@ public sealed class HostingProvidersTests
 
         var error = await Assert.ThrowsAsync<HostingError>(() => HostingProviders.ForAsync(
             new HostingAccount(HostingKind.GitLab, host, "octo", basePath), Guid.NewGuid(), tokens.Provider, stub.Client, Ct));
+
+        Assert.Equal(HostingError.InvalidHost(host), error);
+        Assert.Empty(stub.Requests);
+        Assert.Empty(tokens.Asked);
+    }
+
+    // A Bitbucket Cloud account gets the Bitbucket Cloud client: the token provider is asked once with no rejected
+    // token to tell an account without a token, then on each request; the token goes only to api.bitbucket.org under
+    // /2.0, and a repository on any other host is refused unsent.
+    [Fact]
+    public async Task ABitbucketCloudClientSendsTheTokenOnlyToItsAPI()
+    {
+        using var stub = new StubHandler(request => request.Path == "/2.0/user"
+            ? StubReply.Json("""{"uuid": "{u1}", "display_name": "Octo", "nickname": "octo"}""")
+            : null);
+        var tokens = new Tokens();
+        var account = new HostingAccount(HostingKind.BitbucketCloud, "Bitbucket.org", "octo");
+
+        var provider = await HostingProviders.ForAsync(account, Guid.NewGuid(), tokens.Provider, stub.Client, Ct);
+
+        var client = Assert.IsType<BitbucketCloudClient>(provider);
+        Assert.Equal(new string?[] { null }, tokens.Asked);
+        Assert.Equal("octo", (await client.CurrentUserAsync(Ct)).Login);
+        Assert.Equal(
+            HostingError.WrongHost("evil.example"),
+            await Assert.ThrowsAsync<HostingError>(() => client.CollaboratorsAsync(new HostedRepository("evil.example", ["ws", "repo"]), Ct)));
+        Assert.Equal(new string?[] { null, null }, tokens.Asked);
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal("/2.0/user", request.Path);
+        GitHubClientTests.AssertTokenOnlyInHeader(request, "api.bitbucket.org");
+        Assert.Empty(stub.Unmatched);
+        Assert.Equal(
+            new HostedRepository("bitbucket.org", ["ws", "repo"]),
+            HostingProviders.RepositoryFor(
+                "git@bitbucket.org:ws/repo.git",
+                new Profile("Work", "#3366FF", new ProfileIdentity("Octo", "octo@histq.invalid")).WithAccount(account))?.Repository);
+    }
+
+    // A Bitbucket Data Center account (under a context path) gets the Data Center client of its host and base path:
+    // the token provider is asked once with no rejected token, then on each request; the token goes only under that
+    // host's /<base path>/rest/, and a repository on any other host is refused unsent.
+    [Fact]
+    public async Task ABitbucketDataCenterClientSendsTheTokenOnlyToItsAccountsHostAndBasePath()
+    {
+        using var stub = new StubHandler(request => request.Path switch
+        {
+            "/bitbucket/rest/api/latest/application-properties" => StubReply.Json(
+                """{"version": "8.19.1", "displayName": "Bitbucket"}""",
+                headers: new Dictionary<string, string> { ["X-AUSERNAME"] = "octo" }),
+            "/bitbucket/rest/api/latest/users" => StubReply.Json(
+                """{"size": 1, "limit": 100, "start": 0, "isLastPage": true, "values": [{"name": "octo", "id": 1, "displayName": "Octo", "slug": "octo"}]}"""),
+            _ => null,
+        });
+        var tokens = new Tokens();
+        var account = new HostingAccount(HostingKind.BitbucketDataCenter, "BB.Example.com", "octo", "/bitbucket/");
+
+        var provider = await HostingProviders.ForAsync(account, Guid.NewGuid(), tokens.Provider, stub.Client, Ct);
+
+        var client = Assert.IsType<BitbucketDCClient>(provider);
+        Assert.Equal("bb.example.com", client.Host);
+        Assert.Equal(["bitbucket"], client.BasePath);
+        Assert.Equal(new string?[] { null }, tokens.Asked);
+        Assert.Equal("octo", (await client.CurrentUserAsync(Ct)).Login);
+        Assert.Equal(
+            HostingError.WrongHost("evil.example"),
+            await Assert.ThrowsAsync<HostingError>(() => client.CollaboratorsAsync(new HostedRepository("evil.example", ["PROJ", "repo"]), Ct)));
+        Assert.Equal(new string?[] { null, null, null }, tokens.Asked);
+        Assert.Equal(
+            ["/bitbucket/rest/api/latest/application-properties", "/bitbucket/rest/api/latest/users"],
+            stub.Requests.Select(request => request.Path));
+        Assert.All(stub.Requests, request => GitHubClientTests.AssertTokenOnlyInHeader(request, "bb.example.com"));
+        Assert.Empty(stub.Unmatched);
+        Assert.Equal(
+            new HostedRepository("bb.example.com", ["PROJ", "repo"]),
+            HostingProviders.RepositoryFor(
+                "https://bb.example.com/bitbucket/scm/PROJ/repo.git",
+                new Profile("Work", "#3366FF", new ProfileIdentity("Octo", "octo@histq.invalid")).WithAccount(account))?.Repository);
+    }
+
+    // A Bitbucket Data Center host or base path that is not plain is refused before the token provider is asked.
+    [Theory]
+    [InlineData("ho st", null)]
+    [InlineData("bb.example.com@evil.example", null)]
+    [InlineData("bb.example.com", "a/../b")]
+    [InlineData("bb.example.com", "a b")]
+    public async Task ABentBitbucketDataCenterHostOrBasePathIsRefusedBeforeTheToken(string host, string? basePath)
+    {
+        using var stub = new StubHandler(Routes);
+        var tokens = new Tokens();
+
+        var error = await Assert.ThrowsAsync<HostingError>(() => HostingProviders.ForAsync(
+            new HostingAccount(HostingKind.BitbucketDataCenter, host, "octo", basePath), Guid.NewGuid(), tokens.Provider,
+            stub.Client, Ct));
 
         Assert.Equal(HostingError.InvalidHost(host), error);
         Assert.Empty(stub.Requests);

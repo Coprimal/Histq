@@ -15,8 +15,8 @@
 // - The token comes from an injected seam (HostingAccessToken: the App's HostingTokens.AccessTokenAsync); a null token
 //   from it is HostingError Unauthorized (`TokenProvider`, also for other API callers), and the client is built by
 //   HostingProviders.ForAsync through an injectable HttpClient. A kind whose client is not ported yet reads as a
-//   missing token (NotConnected with the account) until its phase lands; the Bitbucket Data Center version read before
-//   connecting comes with that client (phase 13).
+//   missing token (NotConnected with the account) until its phase lands. A Bitbucket Data Center client reads its
+//   version (CurrentUserAsync) before the tab connects, as the Mac's makeClient does; a failed read is ignored.
 // - The polling wait and the clock are injected (`sleep`, `now`), so tests never sleep; which lists the sidebar shows
 //   is an injected function (the Mac reads `SidebarSections.current`).
 // - `WatchAsync` takes the cancellation token the Mac's `.task(id:)` cancellation stands for and returns quietly when it
@@ -589,6 +589,19 @@ public sealed class HostingStore
             client = await HostingProviders.ForAsync(
                 account, profileId, TokenProvider(_accessToken, account, profileId), _http, cancellationToken)
                 .ConfigureAwait(false);
+            // Data Center offers drafts only once CurrentUserAsync read its version, and Capabilities raises no
+            // change: read it before the tab connects, so Create PR's Draft switch is right from the start. A failed
+            // read still connects (without Draft); a cancel ends here with no connection, as a cancelled ForAsync.
+            if (client is BitbucketDCClient dataCenter)
+            {
+                try
+                {
+                    _ = await dataCenter.CurrentUserAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (HostingError)
+                {
+                }
+            }
         }
         catch (Exception)
         {

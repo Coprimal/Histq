@@ -1,7 +1,7 @@
 // Remote URL parsing. Security-relevant: the parsed host decides where a token goes, so a bent host must never
 // parse, and the userinfo must never stand in for the host. Ported from RemoteURLTests.swift at 888c259 (the first
-// case), and its GitHub and GitLab provider rows and the repository path row from RemoteURLTests.swift at 76522de (the
-// Bitbucket and Azure DevOps rows come with their clients, phases 13 and 15).
+// case), and its GitHub, GitLab, Bitbucket Cloud and Bitbucket Data Center provider rows and the repository path row
+// from RemoteURLTests.swift at 76522de (the Azure DevOps rows come with its client, phase 15).
 namespace Histq.Core.Tests;
 
 public sealed class RemoteURLTests
@@ -132,6 +132,63 @@ public sealed class RemoteURLTests
         Assert.Equal(expected, GitLabClient.RepositoryFromRemoteUrl(url, basePath));
     }
 
+    // url, then the repository's host and path; a null host means the URL names no Bitbucket Cloud repository.
+    public static TheoryData<string, string?, string[]?> BitbucketCloudUrls => new()
+    {
+        { "https://bitbucket.org/ws/repo.git", "bitbucket.org", ["ws", "repo"] },
+        { "https://me@bitbucket.org/ws/repo.git", "bitbucket.org", ["ws", "repo"] },
+        { "git@bitbucket.org:ws/repo.git", "bitbucket.org", ["ws", "repo"] },
+        { "ssh://git@bitbucket.org/ws/repo.git", "bitbucket.org", ["ws", "repo"] },
+        { "https://Bitbucket.org/ws/my.repo", "bitbucket.org", ["ws", "my.repo"] },
+        // Another host, the host hidden in the userinfo, three segments or one, a segment that is not plain.
+        { "https://bitbucket.example.com/ws/repo.git", null, null },
+        { "https://bitbucket.org@evil.example/ws/repo.git", null, null },
+        { "https://bitbucket.org/ws/sub/repo.git", null, null },
+        { "git@bitbucket.org:ws/sub/repo.git", null, null },
+        { "https://bitbucket.org/repo.git", null, null },
+        { "https://bitbucket.org/ws/my%20repo", null, null },
+    };
+
+    // Bitbucket Cloud wants bitbucket.org and exactly a workspace and a repository.
+    [Theory]
+    [MemberData(nameof(BitbucketCloudUrls))]
+    public void BitbucketCloudRepository(string url, string? host, string[]? path)
+    {
+        var expected = host is null ? null : new HostedRepository(host, path!);
+        Assert.Equal(expected, BitbucketCloudClient.RepositoryFromRemoteUrl(url));
+    }
+
+    // url, base path, then the repository's host and path; a null host means the URL names no Data Center
+    // repository.
+    public static TheoryData<string, string?, string?, string[]?> BitbucketDataCenterUrls => new()
+    {
+        { "https://bitbucket.example.com/scm/PROJ/repo.git", null, "bitbucket.example.com", ["PROJ", "repo"] },
+        { "https://Bitbucket.Example.com:8443/scm/PROJ/my.repo", null, "bitbucket.example.com:8443", ["PROJ", "my.repo"] },
+        { "https://me@bitbucket.example.com/scm/PROJ/repo.git", null, "bitbucket.example.com", ["PROJ", "repo"] },
+        { "https://example.com/bitbucket/scm/PROJ/repo.git", "/bitbucket", "example.com", ["PROJ", "repo"] },
+        { "https://bitbucket.example.com/scm/~jdoe/repo.git", null, "bitbucket.example.com", ["~jdoe", "repo"] },
+        { "ssh://git@bitbucket.example.com:7999/proj/repo.git", "/bitbucket", "bitbucket.example.com", ["proj", "repo"] },
+        { "ssh://git@bitbucket.example.com:7999/~jdoe/repo.git", null, "bitbucket.example.com", ["~jdoe", "repo"] },
+        // No scm, a wrong or missing context path, scm on ssh, a third segment, a password, a bare or doubled `~`.
+        { "https://bitbucket.example.com/PROJ/repo.git", null, null, null },
+        { "https://example.com/scm/PROJ/repo.git", "/bitbucket", null, null },
+        { "https://example.com/other/scm/PROJ/repo.git", "/bitbucket", null, null },
+        { "ssh://git@bitbucket.example.com:7999/scm/proj/repo.git", null, null, null },
+        { "https://bitbucket.example.com/scm/PROJ/sub/repo.git", null, null, null },
+        { "https://user:tok@bitbucket.example.com/scm/PROJ/repo.git", null, null, null },
+        { "https://bitbucket.example.com/scm/~/repo.git", null, null, null },
+        { "https://bitbucket.example.com/scm/PROJ/~repo.git", null, null, null },
+    };
+
+    // Bitbucket Data Center wants scm and the context path on https, neither on ssh, then a project and a repo.
+    [Theory]
+    [MemberData(nameof(BitbucketDataCenterUrls))]
+    public void BitbucketDataCenterRepository(string url, string? basePath, string? host, string[]? path)
+    {
+        var expected = host is null ? null : new HostedRepository(host, path!);
+        Assert.Equal(expected, BitbucketDCClient.RepositoryFromRemoteUrl(url, basePath));
+    }
+
     // kind, url, base path, then the repository's host, owner and name (null: none).
     public static TheoryData<HostingKind, string, string?, string?, string?, string?> KindUrls => new()
     {
@@ -142,10 +199,15 @@ public sealed class RemoteURLTests
         { HostingKind.GitHub, "https://github.com/octo/hello.git", null, "github.com", "octo", "hello" },
         { HostingKind.GitHub, "git@ghe.example.com:Team/app.git", "ignored", "ghe.example.com", "Team", "app" },
         { HostingKind.GitHub, "https://gitlab.com/group/sub/proj.git", null, null, null, null },
+        { HostingKind.BitbucketCloud, "git@bitbucket.org:ws/repo.git", null, "bitbucket.org", "ws", "repo" },
+        { HostingKind.BitbucketCloud, "https://github.com/octo/hello.git", null, null, null, null },
+        { HostingKind.BitbucketDataCenter, "https://example.com/bitbucket/scm/PROJ/repo.git", "bitbucket", "example.com", "PROJ", "repo" },
+        { HostingKind.BitbucketDataCenter, "https://github.com/octo/hello.git", null, null, null, null },
     };
 
     // An account's kind resolves its remotes: GitLab subgroups and base paths, GitHub's two segments as before (its
-    // base path unused).
+    // base path unused), Bitbucket Cloud's workspace and repository, Data Center's project and repo after its context
+    // path.
     [Theory]
     [MemberData(nameof(KindUrls))]
     public void KindRepository(HostingKind kind, string url, string? basePath, string? host, string? owner, string? name)

@@ -2,9 +2,10 @@
 // its token never goes to another host, the first load fills the four lists, the PR chips by branch, the open pull
 // requests by number and the checks, a stale load reloads only while the tab shows, polling runs only while the PRs
 // tab shows and ends with the watch, the token is read once per source, a refused token offers Reconnect and is read
-// again, a rate limit pauses the refreshes, another repository clears the lists, Stop drops answers in flight, and the
-// token seam's null is Unauthorized. Also the phase-4 carry-in of HostingProviders.ForAsync: a bent GitHub host is
-// refused before the token is asked for.
+// again, a rate limit pauses the refreshes, another repository clears the lists, Stop drops answers in flight, the
+// token seam's null is Unauthorized, and a Bitbucket Data Center client reads its version once before the lists (a
+// failed read still connects). Also the phase-4 carry-in of HostingProviders.ForAsync: a bent GitHub host is refused
+// before the token is asked for.
 // Ported from GitHubStore.swift at 76522de (the behaviours of the type HostingStore ports). No Mac test spec: the Mac store is App code (GitHubStore.swift at 76522de) and no Mac test exercises it (no Tests
 // file at 76522de names GitHubStore or HostingStore): these rows are Windows-only. Served by StubHandler, fake tokens,
 // an injected clock and an injected polling wait the test releases, so nothing sleeps and every wait is bounded.
@@ -655,6 +656,47 @@ public sealed class HostingStoreTests
         Assert.Equal(HostingError.Unauthorized(), await Assert.ThrowsAsync<HostingError>(() => Provider("reconnect")(null, Ct)));
         Assert.Same(thrown["failed"]!.InnerException, await Assert.ThrowsAsync<HostingError>(() => Provider("failed")(null, Ct)));
         Assert.Same(thrown["store"], await Assert.ThrowsAsync<RefresherError>(() => Provider("store")(null, Ct)));
+    }
+
+    // A Bitbucket Data Center client reads its version (application-properties) once, before the first list read, so
+    // Draft is offered from the start (Mac makeClient); a version read that fails still connects and reads the lists,
+    // without Draft.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ADataCenterVersionIsReadOnceBeforeTheListsAndAFailureStillConnects(bool versionAnswers)
+    {
+        const string api = "/rest/api/latest";
+        using var stub = new StubHandler(request => request.Path switch
+        {
+            api + "/application-properties" => versionAnswers
+                ? StubReply.Json(
+                    """{"version": "8.19.1", "displayName": "Bitbucket"}""",
+                    headers: new Dictionary<string, string> { ["X-AUSERNAME"] = "octo" })
+                : StubReply.Json("""{"errors": [{"message": "down"}]}""", 500),
+            api + "/users" => StubReply.Json("""
+                {"isLastPage": true, "values": [{"name": "octo", "slug": "octo", "id": 1, "displayName": "Octo"}]}
+                """),
+            api + "/projects/PROJ/repos/repo/pull-requests" or api + "/dashboard/pull-requests" =>
+                StubReply.Json("""{"isLastPage": true, "values": []}"""),
+            _ => null,
+        });
+        var account = new HostingAccount(HostingKind.BitbucketDataCenter, "bb.example.com", "octo");
+        var profile = ProfileWith(account);
+        var remotes = Remotes(("origin", "https://bb.example.com/scm/PROJ/repo.git"));
+        var store = Store(stub, new Tokens(), new Sleeper());
+
+        await store.WatchAsync(SourceOf(profile, remotes, visible: false), profile, Ct)
+            .WaitAsync(StubHandler.Patience, Ct);
+
+        var repository = new HostedRepository("bb.example.com", ["PROJ", "repo"]);
+        Assert.Equal(new HostingConnection.Connected(repository), store.Connection);
+        var paths = stub.Requests.Select(request => request.Path).ToList();
+        Assert.Equal(1, paths.Count(path => path == api + "/application-properties"));
+        Assert.Equal(api + "/application-properties", paths[0]);
+        Assert.Contains(api + "/projects/PROJ/repos/repo/pull-requests", paths);
+        Assert.Equal(versionAnswers, store.Offers(HostingCapabilities.Draft));
+        Assert.Empty(stub.Unmatched);
     }
 
     // Carry-in (phase 4): a bent GitHub account host is refused before the token is asked for, as Bitbucket Cloud's

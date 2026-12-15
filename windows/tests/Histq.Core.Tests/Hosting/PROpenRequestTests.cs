@@ -27,16 +27,31 @@
 // (GitLabClient.swift at 76522de: `pullRequest`, `reviewComments` and `reviewThreadStates` all join
 // `memo.mergeRequestLoads`, and `reread` starts them side by side), so at 76522de a reply reads the merge request once
 // beside the discussions and their note states, and a resolve's pull request joins that same read (the Mac lists no
-// GitLab react). They serve the same answers with every list in one page, as
+// GitLab react). Bitbucket Cloud reply / resolve 1 / 3 and Data Center 1 / 4: PRDetailView's static `reread`
+// (2273-2296) reads `.threads` as `reviewComments` beside `reviewThreadStates`, and `.pull` as `pullRequest` beside
+// `mergeChecks` when the shown page has merge checks (the Bitbucket sidebar reads them). Since panel2-pr-perf 5.1 the
+// two thread reads join one in-flight read (BitbucketCloudClient.swift `commentLoads`, BitbucketDCClient.swift
+// `activityLoads`), which the write dropped (`forget(after:)`), so a reply reads the comments (Cloud) or activities
+// (Data Center) once, where the plan's older Cloud reply 2 and Data Center 2 / 5 counted each thread read on its own.
+// A resolve adds the pull request (Cloud: its permission is remembered from the open, `myPermission(in:)`; Data
+// Center: the shared `pullRequestLoads` read, then its repository's strategies, `GET settings/pull-requests`, never
+// remembered) and the merge checks (Cloud `mergeability/checks`, Data Center `GET {PR}/merge`); Data Center's resolve
+// reads the root comment's version before its PUT, which is the write's, not counted. Neither host has a reaction.
+// They serve the same answers with every list in one page, as
 // the app's stub does (with the open's 3-page comments, a general comment's react would read 3 pages + its viewer
 // states), plus the writes, which the Mac open has none of.
 //
-// GitHub and GitLab here (GitLab from PROpenRequestTests.swift 723-805: GitLab paging by `X-Next-Page` and
-// `X-Total-Pages`, its GraphQL note states in one page); the other hosts join PROpenHosts.All and Expected in their Core
-// phases (13, 15). As on the Mac, an open also asserts (PROpenSharedReads, PROpenDiffRead) that GitLab reads its merge
-// request once (one in-flight read shared by the pull request, its threads' heads and the checks) and its diff once,
-// for the Files part only, so its conversation-depth is below the baseline's 5. The rows share HostingCache.Shared
-// (process-wide) and run alone, which also keeps the waves' quiet period clear of other tests' load.
+// GitHub, GitLab (PROpenRequestTests.swift 723-805: GitLab paging by `X-Next-Page` and `X-Total-Pages`, its GraphQL
+// note states in one page), Bitbucket Cloud (806-874: paging by `next`) and Bitbucket Data Center (878-948: paging by
+// `isLastPage` and `nextPageStart`) here; Azure DevOps joins PROpenHosts.All and Expected in its Core phase (15). As on
+// the Mac, an open also asserts (PROpenSharedReads, PROpenDiffRead) that GitLab reads its merge request once (one
+// in-flight read shared by the pull request, its threads' heads and the checks), Bitbucket Cloud its comments once and
+// Data Center its activities and pull request once, and that each reads its diff once, for the Files part only, so
+// its conversation-depth is below the baseline's (GitLab 5, Bitbucket 4). Neither Bitbucket client sends
+// `If-None-Match`; a second open with the account's cache reads no Cloud permission again (the client remembers it).
+// The member roles are only asserted where the page shows role badges (GitHub, GitLab), as the Mac reads them. The
+// rows share HostingCache.Shared (process-wide) and run alone, which also keeps the waves' quiet period clear of other
+// tests' load.
 using System.Globalization;
 
 namespace Histq.Core.Tests;
@@ -79,6 +94,32 @@ public sealed class PROpenRequestTests(ITestOutputHelper output)
                 "pr-open gitlab/2 total=16 distinct=14 depth=3 conversation-depth=3 not-modified=15",
                 .. GitLabRoutes("gitlab/2", cached: true),
             ]),
+        ["bitbucket"] = (
+            [
+                "pr-open bitbucket total=18 distinct=11 depth=4 conversation-depth=3 not-modified=0",
+                .. BitbucketRoutes("bitbucket", cached: false),
+            ],
+            [
+                "pr-open bitbucket total=18 distinct=11 depth=4 conversation-depth=3 not-modified=0",
+                .. BitbucketRoutes("bitbucket", cached: false),
+            ],
+            [
+                "pr-open bitbucket/2 total=17 distinct=10 depth=4 conversation-depth=3 not-modified=0",
+                .. BitbucketRoutes("bitbucket/2", cached: true),
+            ]),
+        ["bbdc"] = (
+            [
+                "pr-open bbdc total=12 distinct=10 depth=3 conversation-depth=3 not-modified=0",
+                .. BitbucketDataCenterRoutes("bbdc"),
+            ],
+            [
+                "pr-open bbdc total=12 distinct=10 depth=3 conversation-depth=3 not-modified=0",
+                .. BitbucketDataCenterRoutes("bbdc"),
+            ],
+            [
+                "pr-open bbdc/2 total=12 distinct=10 depth=3 conversation-depth=3 not-modified=0",
+                .. BitbucketDataCenterRoutes("bbdc/2"),
+            ]),
     };
 
     private static string[] GitHubRoutes(string name) =>
@@ -119,6 +160,39 @@ public sealed class PROpenRequestTests(ITestOutputHelper output)
         .. cached ? Array.Empty<string>() : [$"pr-open-route {name} GET /api/v4/projects/:x/users count=1 levels=1"],
         $"pr-open-route {name} GET /api/v4/user count=1 levels=1",
         $"pr-open-route {name} POST /api/graphql count=1 levels=1",
+    ];
+
+    /// <summary>Bitbucket Cloud's route lines; a second open with the account's cache (<paramref name="cached"/>) reads
+    /// no permission on the repository (the client remembers it).</summary>
+    private static string[] BitbucketRoutes(string name, bool cached) =>
+    [
+        $"pr-open-route {name} GET /2.0/repositories/:x/:x/commit/:x/reports count=1 levels=4",
+        $"pr-open-route {name} GET /2.0/repositories/:x/:x/commit/:x/statuses count=1 levels=1",
+        $"pr-open-route {name} GET /2.0/repositories/:x/:x/pullrequests/:x count=2 levels=1",
+        $"pr-open-route {name} GET /2.0/repositories/:x/:x/pullrequests/:x/activity count=3 levels=1,2,3",
+        $"pr-open-route {name} GET /2.0/repositories/:x/:x/pullrequests/:x/comments count=3 levels=1,2,3",
+        $"pr-open-route {name} GET /2.0/repositories/:x/:x/pullrequests/:x/commits count=2 levels=1",
+        $"pr-open-route {name} GET /2.0/repositories/:x/:x/pullrequests/:x/diff count=1 levels=1",
+        $"pr-open-route {name} GET /2.0/repositories/:x/:x/pullrequests/:x/mergeability/checks count=1 levels=1",
+        $"pr-open-route {name} GET /2.0/repositories/:x/:x/pullrequests/:x/tasks count=2 levels=1",
+        $"pr-open-route {name} GET /2.0/user count=1 levels=1",
+        .. cached ? Array.Empty<string>() :
+            [$"pr-open-route {name} GET /2.0/user/workspaces/:x/permissions/repositories count=1 levels=2"],
+    ];
+
+    /// <summary>Bitbucket Data Center's route lines, the same on every open (no cache, no <c>If-None-Match</c>).</summary>
+    private static string[] BitbucketDataCenterRoutes(string name) =>
+    [
+        $"pr-open-route {name} GET /rest/api/latest/application-properties count=1 levels=1",
+        $"pr-open-route {name} GET /rest/api/latest/projects/:x/repos/:x/pull-requests/:x count=1 levels=1",
+        $"pr-open-route {name} GET /rest/api/latest/projects/:x/repos/:x/pull-requests/:x.diff count=1 levels=1",
+        $"pr-open-route {name} GET /rest/api/latest/projects/:x/repos/:x/pull-requests/:x/activities count=3 levels=1,2,3",
+        $"pr-open-route {name} GET /rest/api/latest/projects/:x/repos/:x/pull-requests/:x/blocker-comments count=1 levels=1",
+        $"pr-open-route {name} GET /rest/api/latest/projects/:x/repos/:x/pull-requests/:x/commits count=1 levels=1",
+        $"pr-open-route {name} GET /rest/api/latest/projects/:x/repos/:x/pull-requests/:x/merge count=1 levels=1",
+        $"pr-open-route {name} GET /rest/api/latest/projects/:x/repos/:x/settings/pull-requests count=1 levels=2",
+        $"pr-open-route {name} GET /rest/api/latest/users count=1 levels=2",
+        $"pr-open-route {name} GET /rest/build-status/latest/commits/stats/:x count=1 levels=1",
     ];
 
     [Fact]
@@ -269,6 +343,78 @@ public sealed class PROpenRequestTests(ITestOutputHelper output)
         Assert.Equal([3, 3], counts);
     }
 
+    // On Bitbucket Cloud and Data Center, after a reply and a resolve on the inline thread, the page reads again only
+    // the threads (one shared read: Cloud's comments, Data Center's activities), with the pull request and its merge
+    // checks (shown in the Bitbucket sidebar) for a resolve: Cloud 1 / 3, Data Center 1 / 4 requests (the 76522de
+    // clients' shared reads; see the header for the older figures).
+    public static TheoryData<string, string[], string[]> BitbucketRereads => new()
+    {
+        {
+            "bitbucket",
+            ["GET /2.0/repositories/:x/:x/pullrequests/:x/comments"],
+            [
+                "GET /2.0/repositories/:x/:x/pullrequests/:x",
+                "GET /2.0/repositories/:x/:x/pullrequests/:x/comments",
+                "GET /2.0/repositories/:x/:x/pullrequests/:x/mergeability/checks",
+            ]
+        },
+        {
+            "bbdc",
+            ["GET /rest/api/latest/projects/:x/repos/:x/pull-requests/:x/activities"],
+            [
+                "GET /rest/api/latest/projects/:x/repos/:x/pull-requests/:x",
+                "GET /rest/api/latest/projects/:x/repos/:x/pull-requests/:x/activities",
+                "GET /rest/api/latest/projects/:x/repos/:x/pull-requests/:x/merge",
+                "GET /rest/api/latest/projects/:x/repos/:x/settings/pull-requests",
+            ]
+        },
+    };
+
+    [Theory]
+    [MemberData(nameof(BitbucketRereads))]
+    public async Task OnBitbucketEachActionRereadsOnlyItsParts(string name, string[] reply, string[] resolve)
+    {
+        var host = name == "bitbucket"
+            ? PROpenHosts.Bitbucket(pageSize: 100, writes: true)
+            : PROpenHosts.BitbucketDataCenter(pageSize: 100, writes: true);
+        using var server = new PROpenServer(host.Routes);
+        var api = new PrPageApi(host.Client(server.Client, null), host.Repository, "origin");
+        var pageHost = new PROpenPageHost(api, host.Head);
+        var page = PROpenRun.Page();
+        var run = page.Load(host.Number, pageHost);
+        await run.Completed.WaitAsync(Patience, Ct);
+        var detail = page.State.Value;
+        Assert.NotNull(detail);
+        Assert.NotNull(detail.MergeChecks);
+        var thread = detail.Threads.Value!.All.Single();
+        (PullRequestAction Action, string[] Routes)[] actions =
+        [
+            (new PullRequestAction.Reply(thread.Id, "r"), reply),
+            (new PullRequestAction.Resolve(thread.State!, true), resolve),
+        ];
+        var counts = new List<int>();
+        foreach (var (action, routes) in actions)
+        {
+            server.Reset();
+            await page.Perform(action, host.Number, pageHost).WaitAsync(Patience, Ct);
+            var records = server.Records;
+            var writes = records.Where(PROpenServer.IsWrite).ToList();
+            Assert.True(writes.Count == 1, $"{action.GetType().Name}: {writes.Count} writes");
+            Assert.Null(page.ActionError);
+            Assert.All(records, record => Assert.True(
+                record.Status is (>= 200 and < 300) or 304, $"{record.Method} {record.Path} {record.Status}"));
+            var rereads = records.Skip(records.ToList().IndexOf(writes[0]) + 1).ToList();
+            counts.Add(rereads.Count);
+            Assert.Equal(
+                routes,
+                rereads.Select(record => $"{record.Method} {PROpenServer.Route(record.Url)}").Order(StringComparer.Ordinal));
+            Print([.. records.Select(record => $"{name} {action.GetType().Name} {record.Method} {PROpenServer.Route(record.Url)}")]);
+        }
+
+        Assert.Empty(server.Unmatched);
+        Assert.Equal([reply.Length, resolve.Length], counts);
+    }
+
     private void Print(IEnumerable<string> lines)
     {
         foreach (var line in lines)
@@ -300,6 +446,12 @@ internal static class PROpenSharedReads
     public static readonly Dictionary<string, string[]> All = new(StringComparer.Ordinal)
     {
         ["gitlab"] = ["/api/v4/projects/:x/merge_requests/:x"],
+        ["bitbucket"] = ["/2.0/repositories/:x/:x/pullrequests/:x/comments"],
+        ["bbdc"] =
+        [
+            "/rest/api/latest/projects/:x/repos/:x/pull-requests/:x/activities",
+            "/rest/api/latest/projects/:x/repos/:x/pull-requests/:x",
+        ],
     };
 
     public static bool IsFirstRead(StubRequest request, string route) =>
@@ -315,6 +467,8 @@ internal sealed record PROpenDiffRead(string Route, int BaselineConversationDept
     public static readonly Dictionary<string, PROpenDiffRead> All = new(StringComparer.Ordinal)
     {
         ["gitlab"] = new("/api/v4/projects/:x/merge_requests/:x/diffs", 5),
+        ["bitbucket"] = new("/2.0/repositories/:x/:x/pullrequests/:x/diff", 4),
+        ["bbdc"] = new("/rest/api/latest/projects/:x/repos/:x/pull-requests/:x.diff", 4),
     };
 
     public bool IsRead(StubRequest request) =>
@@ -405,8 +559,9 @@ internal static class PROpenRun
     }
 
     /// <summary>The parts of the page's detail that did not load (the page turns a failed read into a missing
-    /// part). The pull request extras only where the page asks for them (GitHub's sidebar), as the Mac's
-    /// <c>fetch</c>.</summary>
+    /// part). The pull request extras only where the page asks for them (GitHub's sidebar) and the member roles only
+    /// where it shows role badges (GitHub, GitLab), as the Mac's <c>fetch</c> reads them only under
+    /// <c>.githubSidebar</c> and <c>.roleBadges</c>.</summary>
     private static IEnumerable<string> Unloaded(PullRequestPage page, IHostingProvider client)
     {
         if (page.State.Value is not { } detail)
@@ -436,7 +591,7 @@ internal static class PROpenRun
         {
             yield return "no pull request extras";
         }
-        if (detail.MemberRoles is null)
+        if (detail.MemberRoles is null && PrPageLayout.For(client.Kind).RoleBadges)
             yield return "no member roles";
     }
 }
@@ -444,7 +599,7 @@ internal static class PROpenRun
 /// <summary>The canned answers, per host.</summary>
 internal static class PROpenHosts
 {
-    public static IReadOnlyList<PROpenHost> All => [GitHub(), GitLab()];
+    public static IReadOnlyList<PROpenHost> All => [GitHub(), GitLab(), Bitbucket(), BitbucketDataCenter()];
 
     private const string Head = "1111111111111111111111111111111111111111";
     private const string Base = "2222222222222222222222222222222222222222";
@@ -455,8 +610,8 @@ internal static class PROpenHosts
 
     private const string Patch = @"@@ -1 +1 @@\n-a\n+b";
 
-    /// <summary>A made-up token the GitLab client's provider hands out.</summary>
-    private const string GitLabToken = "histq-fake-token-0123456789";
+    /// <summary>A made-up token the GitLab and Bitbucket clients' providers hand out.</summary>
+    private const string Token = "histq-fake-token-0123456789";
 
     /// <summary><paramref name="items"/>' page <paramref name="page"/> (from 1) of <paramref name="pageSize"/>, and
     /// whether another follows.</summary>
@@ -644,6 +799,163 @@ internal static class PROpenHosts
                 _ => null,
             },
             (client, cacheKey) => new GitLabClient(
-                (_, _) => Task.FromResult(GitLabToken), "git.example.com", client: client, cacheKey: cacheKey));
+                (_, _) => Task.FromResult(Token), "git.example.com", client: client, cacheKey: cacheKey));
+    }
+
+    /// <summary>Bitbucket Cloud's answers (PROpenRequestTests.swift 806-874 at 76522de: lists of
+    /// <paramref name="pageSize"/> a page, 2 as the Mac's, paged by <c>next</c>); with <paramref name="writes"/>, also a
+    /// reply to the inline thread (root 3) and its resolve.</summary>
+    public static PROpenHost Bitbucket(int pageSize = 2, bool writes = false)
+    {
+        static string Account(int id) =>
+            $$$"""{"uuid": "{u{{{id}}}}", "display_name": "User {{{id}}}", "nickname": "u{{{id}}}", "links": {"avatar": {"href": "https://avatar.example/{{{id}}}.png"} } }""";
+        var pull = $$"""
+            {"id": 7, "title": "Add feature", "state": "OPEN", "draft": false, "author": {{Account(1)}},
+             "summary": {"raw": "Hi", "markup": "markdown", "html": "<p>Hi</p>"},
+             "source": {"branch": {"name": "feature"}, "commit": {"hash": "{{Head}}"},
+                        "repository": {"uuid": "{r1}", "full_name": "ws/hello"} },
+             "destination": {"branch": {"name": "main", "merge_strategies": ["merge_commit", "squash"]},
+                             "commit": {"hash": "{{Base}}"}, "repository": {"uuid": "{r1}", "full_name": "ws/hello"} },
+             "reviewers": [{{Account(2)}}],
+             "participants": [{"user": {{Account(2)}}, "role": "REVIEWER", "approved": true, "state": "approved",
+                               "participated_on": "2026-11-03T10:00:00+00:00"}],
+             "comment_count": 6, "created_on": "2026-11-01T10:00:00+00:00", "updated_on": "2026-11-02T10:00:00+00:00",
+             "links": {"html": {"href": "https://bitbucket.org/ws/hello/pull-requests/7"} } }
+            """;
+        var comments = Enumerable.Range(1, ListLength).Select(index =>
+        {
+            var place = index switch
+            {
+                3 => """, "inline": {"path": "a.txt", "to": 1}""",
+                4 => """, "parent": {"id": 3}, "inline": {"path": "a.txt", "to": 1}""",
+                _ => "",
+            };
+            return $$"""
+                {"id": {{index}}, "content": {"raw": "c", "markup": "markdown", "html": "<p>c</p>"}, "user": {{Account(index % 2 + 1)}},
+                 "created_on": "2026-11-02T10:00:00+00:00", "deleted": false, "pending": false{{place}}}
+                """;
+        }).ToList();
+        var activity = Enumerable.Range(1, ListLength).Select(index => index % 2 == 0
+            ? $$"""{"approval": {"date": "2026-11-03T10:00:00+00:00", "user": {{Account(2)}} } }"""
+            : $$"""{"update": {"state": "OPEN", "date": "2026-11-02T10:00:00+00:00", "author": {{Account(1)}} } }""")
+            .ToList();
+
+        StubReply Paged(StubRequest request, IReadOnlyList<string> items)
+        {
+            var index = Number(request.Query("page"));
+            var (values, more) = Page(items, index, pageSize);
+            var next = more ? $", \"next\": \"{request.Link(index + 1)}\"" : "";
+            return StubReply.Json(FormattableString.Invariant(
+                $"{{\"pagelen\": {pageSize}, \"page\": {index}, \"values\": {values}{next}}}"));
+        }
+
+        static StubReply One(string values) => StubReply.Json($"{{\"pagelen\": 50, \"page\": 1, \"values\": {values}}}");
+        const string repo = "/2.0/repositories/ws/hello";
+        const string pr = repo + "/pullrequests/7";
+        return new PROpenHost(
+            "bitbucket", new HostedRepository("bitbucket.org", ["ws", "hello"]), 7, Head,
+            request => (request.Method, request.Path) switch
+            {
+                ("GET", "/2.0/user") => StubReply.Json(Account(1)),
+                ("GET", "/2.0/user/workspaces/ws/permissions/repositories") => One("""[{"permission": "write"}]"""),
+                ("GET", repo + "/pullrequests") => One($"[{pull}]"),
+                ("GET", pr) => StubReply.Json(pull),
+                ("GET", pr + "/comments") => Paged(request, comments),
+                ("GET", pr + "/activity") => Paged(request, activity),
+                ("GET", pr + "/commits") => One(
+                    $$"""[{"hash": "{{Head}}", "message": "m", "date": "2026-11-02T10:00:00+00:00", "author": {"raw": "N <n@example.com>"} }]"""),
+                ("GET", pr + "/tasks") or ("GET", pr + "/mergeability/checks") or ("GET", repo + "/commit/" + Head + "/reports")
+                    => One("[]"),
+                ("GET", pr + "/diff") => StubReply.Json(
+                    "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n",
+                    headers: new Dictionary<string, string> { ["Content-Type"] = "text/plain" }),
+                ("GET", repo + "/commit/" + Head + "/statuses") => One(
+                    """[{"state": "SUCCESSFUL", "key": "ci", "name": "ci", "created_on": "2026-11-02T10:00:00+00:00", "updated_on": "2026-11-02T10:05:00+00:00"}]"""),
+                ("POST", pr + "/comments") when writes => StubReply.Json(
+                    $$"""{"id": 8, "content": {"raw": "r", "markup": "markdown", "html": "<p>r</p>"}, "user": {{Account(1)}}, "created_on": "2026-11-02T11:00:00+00:00", "deleted": false, "pending": false, "parent": {"id": 3}, "inline": {"path": "a.txt", "to": 1} }""",
+                    201),
+                ("POST", pr + "/comments/3/resolve") when writes => StubReply.Json("""{"type": "comment_resolution"}"""),
+                _ => null,
+            },
+            (client, cacheKey) => new BitbucketCloudClient((_, _) => Task.FromResult(Token), client, cacheKey));
+    }
+
+    /// <summary>Bitbucket Data Center's answers (PROpenRequestTests.swift 878-948 at 76522de: the activities
+    /// <paramref name="pageSize"/> a page, 2 as the Mac's, paged by <c>isLastPage</c> and <c>nextPageStart</c>); with
+    /// <paramref name="writes"/>, also a reply to the inline thread (root 12) and its resolve (the comment's version
+    /// read first).</summary>
+    public static PROpenHost BitbucketDataCenter(int pageSize = 2, bool writes = false)
+    {
+        const long t0 = 1_762_077_600_000;
+        static string User(string name, int id) =>
+            $$"""{"name": "{{name}}", "emailAddress": "{{name}}@example.com", "id": {{id}}, "displayName": "User {{name}}", "active": true, "slug": "{{name.ToLowerInvariant()}}", "type": "NORMAL"}""";
+        var me = User("Jane.Doe", 101);
+        var reviewer = User("rev", 102);
+        const string repository = """{"slug": "hello", "id": 1, "name": "hello", "project": {"key": "PROJ", "id": 1} }""";
+        var pull = FormattableString.Invariant($$"""
+            {"id": 7, "version": 3, "title": "Add feature", "description": "Hi", "state": "OPEN", "open": true,
+             "closed": false, "createdDate": {{t0}}, "updatedDate": {{t0 + 1000}}, "locked": false,
+             "fromRef": {"id": "refs/heads/feature", "displayId": "feature", "latestCommit": "{{Head}}", "repository": {{repository}}},
+             "toRef": {"id": "refs/heads/main", "displayId": "main", "latestCommit": "{{Base}}", "repository": {{repository}}},
+             "author": {"user": {{me}}, "role": "AUTHOR", "approved": false, "status": "UNAPPROVED"},
+             "reviewers": [{"user": {{reviewer}}, "role": "REVIEWER", "approved": false, "status": "UNAPPROVED"}],
+             "participants": []}
+            """);
+        string Comment(int id, string threadResolved = "") => FormattableString.Invariant($$"""
+            {"id": {{id}}, "version": 0, "text": "c", "author": {{me}}, "createdDate": {{t0}}, "updatedDate": {{t0}},
+             "comments": [], "permittedOperations": {"editable": true, "deletable": true}, "severity": "NORMAL", "state": "OPEN"{{threadResolved}}}
+            """);
+        const string anchor = """{"line": 1, "lineType": "ADDED", "fileType": "TO", "path": "a.txt", "srcPath": "a.txt"}""";
+        string[] activities =
+        [
+            FormattableString.Invariant($$"""{"id": 1, "createdDate": {{t0}}, "user": {{me}}, "action": "COMMENTED", "commentAction": "ADDED", "comment": {{Comment(11)}}}"""),
+            FormattableString.Invariant($$"""{"id": 2, "createdDate": {{t0}}, "user": {{me}}, "action": "COMMENTED", "commentAction": "ADDED", "comment": {{Comment(12)}}, "commentAnchor": {{anchor}}}"""),
+            FormattableString.Invariant($$"""{"id": 3, "createdDate": {{t0}}, "user": {{reviewer}}, "action": "APPROVED"}"""),
+            FormattableString.Invariant($$"""{"id": 4, "createdDate": {{t0}}, "user": {{me}}, "action": "COMMENTED", "commentAction": "ADDED", "comment": {{Comment(13)}}}"""),
+            FormattableString.Invariant($$"""{"id": 5, "createdDate": {{t0}}, "user": {{me}}, "action": "RESCOPED", "added": {"commits": [{"id": "{{Head}}", "displayId": "1111111", "message": "m"}], "total": 1} }"""),
+            FormattableString.Invariant($$"""{"id": 6, "createdDate": {{t0}}, "user": {{me}}, "action": "OPENED"}"""),
+        ];
+
+        StubReply Paged(StubRequest request, IReadOnlyList<string> items)
+        {
+            var start = int.TryParse(request.Query("start") ?? "0", CultureInfo.InvariantCulture, out var value) ? value : 0;
+            var (values, more) = Page(items, start / pageSize + 1, pageSize);
+            var next = more ? FormattableString.Invariant($", \"nextPageStart\": {start + pageSize}") : "";
+            return StubReply.Json(FormattableString.Invariant(
+                $"{{\"size\": {pageSize}, \"limit\": {pageSize}, \"start\": {start}, \"isLastPage\": {(more ? "false" : "true")}, \"values\": {values}{next}}}"));
+        }
+
+        static StubReply One(string values) =>
+            StubReply.Json($"{{\"size\": 1, \"limit\": 100, \"start\": 0, \"isLastPage\": true, \"values\": {values}}}");
+        const string repo = "/rest/api/latest/projects/PROJ/repos/hello";
+        const string pr = repo + "/pull-requests/7";
+        return new PROpenHost(
+            "bbdc", new HostedRepository("bb.example.com", ["PROJ", "hello"]), 7, Head,
+            request => (request.Method, request.Path) switch
+            {
+                ("GET", "/rest/api/latest/application-properties") => StubReply.Json(
+                    """{"version": "8.19.1", "displayName": "Bitbucket"}""",
+                    headers: new Dictionary<string, string> { ["X-AUSERNAME"] = "Jane.Doe" }),
+                ("GET", "/rest/api/latest/users") => One($"[{me}]"),
+                ("GET", repo + "/pull-requests") => One($"[{pull}]"),
+                ("GET", repo + "/settings/pull-requests") => StubReply.Json(
+                    """{"mergeConfig": {"defaultStrategy": {"id": "no-ff"}, "strategies": [{"id": "no-ff", "enabled": true}, {"id": "squash", "enabled": true}]} }"""),
+                ("GET", pr) => StubReply.Json(pull),
+                ("GET", pr + "/activities") => Paged(request, activities),
+                ("GET", pr + "/blocker-comments") => One("[]"),
+                ("GET", pr + "/merge") => StubReply.Json("""{"canMerge": true, "conflicted": false, "outcome": "CLEAN", "vetoes": []}"""),
+                ("GET", pr + "/commits") => One(FormattableString.Invariant(
+                    $$"""[{"id": "{{Head}}", "displayId": "1111111", "message": "m", "author": {"name": "Jane.Doe", "emailAddress": "jane@example.com"}, "authorTimestamp": {{t0}} }]""")),
+                ("GET", repo + "/pull-requests/7.diff") => StubReply.Json(
+                    "diff --git src://a.txt dst://a.txt\n--- src://a.txt\n+++ dst://a.txt\n@@ -1 +1 @@\n-a\n+b\n",
+                    headers: new Dictionary<string, string> { ["Content-Type"] = "text/plain" }),
+                ("GET", "/rest/build-status/latest/commits/stats/" + Head) => StubReply.Json(
+                    """{"successful": 1, "failed": 0, "inProgress": 0, "cancelled": 0, "unknown": 0}"""),
+                ("POST", pr + "/comments") when writes => StubReply.Json(Comment(14), 201),
+                ("GET", pr + "/comments/12") when writes => StubReply.Json(Comment(12)),
+                ("PUT", pr + "/comments/12") when writes => StubReply.Json(Comment(12, ", \"threadResolved\": true")),
+                _ => null,
+            },
+            (client, cacheKey) => new BitbucketDCClient((_, _) => Task.FromResult(Token), "bb.example.com", client: client, cacheKey: cacheKey));
     }
 }
