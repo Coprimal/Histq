@@ -523,7 +523,9 @@ public abstract record PrCommentSuggestion
 
     /// <summary>What <paramref name="options"/> offer on <paramref name="comment"/>: Apply suggestion on its first
     /// appliable, unapplied suggestion, or Apply on &lt;host&gt; on a comment whose raw body holds a suggestion block
-    /// and that has a page; null otherwise.</summary>
+    /// and that has a page; null otherwise. Windows: Apply only on one that shows as the host will commit it
+    /// (SuggestionGate.MayApply); a comment whose appliable, unapplied suggestions all fail offers Apply on
+    /// &lt;host&gt; on its https page instead, else nothing.</summary>
     public static PrCommentSuggestion? For(HostedReviewComment comment, PrGeneralOptions options)
     {
         ArgumentNullException.ThrowIfNull(comment);
@@ -531,8 +533,19 @@ public abstract record PrCommentSuggestion
         switch (options.Suggestions)
         {
             case PrSuggestionMenu.Apply:
-                return comment.Suggestions.FirstOrDefault(suggestion => suggestion.Appliable && !suggestion.Applied) is { } first
-                    ? new Apply(first.Id)
+                var open = Enumerable.Range(0, comment.Suggestions.Count)
+                    .Where(index => comment.Suggestions[index] is { Appliable: true, Applied: false })
+                    .ToList();
+                if (open.Count == 0)
+                    return null;
+                foreach (var index in open)
+                {
+                    if (SuggestionGate.MayApply(comment, index))
+                        return new Apply(comment.Suggestions[index].Id);
+                }
+
+                return Uri.TryCreate(comment.HtmlURL, UriKind.Absolute, out var page) && page.Scheme == Uri.UriSchemeHttps
+                    ? new Open(comment.HtmlURL!)
                     : null;
             case PrSuggestionMenu.Open:
                 return comment.HtmlURL is { } url && comment.Body is { } body && MarkdownHtml.Suggestions(body).Count > 0

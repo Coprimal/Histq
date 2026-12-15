@@ -470,6 +470,8 @@ public sealed partial class PullRequestPage
         (string Body, bool Thread)? composed = null;
         (PrNewInline New, bool Pending)? inline = null;
         bool clearedReply = false, clearedDraft = false;
+        bool refused = false;
+        string? notice = null;
         PageInputs inputs;
         lock (_lock)
         {
@@ -478,6 +480,19 @@ public sealed partial class PullRequestPage
             if (api is null)
             {
                 _actionError = "No account is connected for this tab.";
+                _dirty = true;
+                inputs = null!;
+                pending = null;
+            }
+            else if (SuggestionRefusal(action, number, kind) is { } refusal)
+            {
+                // Windows: a suggestion the shown page does not show as the host will commit it is never sent; the
+                // refusal shows as a failure does.
+                refused = true;
+                if (IsShowing(number))
+                    _actionError = $"{action.FailureTitle}: {refusal}";
+                else
+                    notice = $"{action.FailureTitleOf(kind.Reference(new HostedItem.PullRequest(number)))}: {refusal}";
                 _dirty = true;
                 inputs = null!;
                 pending = null;
@@ -794,7 +809,9 @@ public sealed partial class PullRequestPage
         }
 
         RaiseIfChanged();
-        if (api is null)
+        if (notice is not null)
+            host.ShowActionNotice(notice);
+        if (api is null || refused)
             return Task.CompletedTask;
         if (needsRecut)
             RecutIfNeeded(number, api.Client);
@@ -1201,13 +1218,60 @@ public sealed partial class PullRequestPage
             return;
         lock (_lock)
         {
-            _suggestionBatch = _suggestionBatch.ContainsKey(apply.Id)
+            var batched = _suggestionBatch.ContainsKey(apply.Id);
+            // Windows: only one the shown page shows as the host will commit it goes in; any comes out.
+            if (!batched && (_number is not { } number || !ShowsAsCommitted(number, target.Id, apply.Id)))
+                return;
+            _suggestionBatch = batched
                 ? _suggestionBatch.Remove(apply.Id)
                 : _suggestionBatch.SetItem(apply.Id, target.Id);
             _dirty = true;
         }
 
         RaiseIfChanged();
+    }
+
+    /// <summary>Windows: why <paramref name="action"/> (Apply suggestion, Apply suggestions) on pull request
+    /// <paramref name="number"/> is refused before any request: one of its suggestions is not on the shown page as
+    /// appliable, unapplied and showing as the host will commit it (<see cref="ShowsAsCommitted"/>); those leave the
+    /// batch. Null for any other action, or when every one is. Under the lock.</summary>
+    private string? SuggestionRefusal(PullRequestAction action, int number, HostingKind kind)
+    {
+        (IReadOnlyList<long> Ids, IReadOnlyList<long> CommentIDs)? pairs = action switch
+        {
+            PullRequestAction.ApplySuggestion apply => ([apply.Id], [apply.CommentID]),
+            PullRequestAction.ApplySuggestions batch => (batch.Ids, batch.CommentIDs),
+            _ => null,
+        };
+        if (pairs is not var (ids, commentIDs))
+            return null;
+        var failing = ids.Count != commentIDs.Count
+            ? ids
+            : [.. ids.Zip(commentIDs).Where(pair => !ShowsAsCommitted(number, pair.Second, pair.First)).Select(pair => pair.First)];
+        if (failing.Count == 0)
+            return null;
+        _suggestionBatch = _suggestionBatch.RemoveRange(failing);
+        var host = HostingStore.KindName(kind);
+        return $"a suggestion does not show here as {host} would commit it. Apply it on {host} instead.";
+    }
+
+    /// <summary>Windows: whether the shown page (pull request <paramref name="number"/>) has review comment
+    /// <paramref name="commentID"/> with host suggestion <paramref name="id"/>, appliable, not applied, and showing as
+    /// the host will commit it (SuggestionGate.MayApply). Under the lock.</summary>
+    private bool ShowsAsCommitted(int number, long commentID, long id)
+    {
+        if (_number != number || _state.Value?.Threads.Value is not { } threads)
+            return false;
+        var comment = threads.All.SelectMany(thread => thread.Comments).FirstOrDefault(each => each.Id == commentID);
+        if (comment is null)
+            return false;
+        for (var index = 0; index < comment.Suggestions.Count; index++)
+        {
+            if (comment.Suggestions[index] is { } suggestion && suggestion.Id == id)
+                return suggestion is { Appliable: true, Applied: false } && SuggestionGate.MayApply(comment, index);
+        }
+
+        return false;
     }
 
     /// <summary>"Apply suggestions (N)": the batch, as one commit.</summary>
