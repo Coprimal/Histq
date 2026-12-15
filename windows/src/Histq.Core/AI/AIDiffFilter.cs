@@ -11,7 +11,8 @@
 // when the index tracks it as a symlink (`LoadAsync`, as `core.symlinks=false` checks one out as a plain file); a path
 // written with `\` (Windows output) is also read with `/` separators, so a Windows path form never slips past a rule;
 // `DroppingIgnoredLines` also reads C-quoted spans and the rules a word split cannot catch (`MayNameSpannedRule`),
-// with bounded work per line; and `Filtered` also reads `* Unmerged path` and `Submodule` summary entries.
+// with bounded work per line; `Filtered` also reads `* Unmerged path` and `Submodule` summary entries; and
+// `AIIgnore.Matches` bounds its work per path (a path too long, too deep or too costly to read counts as matched).
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -72,9 +73,54 @@ public sealed class AIIgnore : IEquatable<AIIgnore>
     /// matched. With <paramref name="orFolder"/>, <paramref name="path"/> itself is also read as a folder (folders-only
     /// rules apply to it), for a path that may name either. Windows: a path holding <c>\</c> is also read with
     /// <c>/</c> in its place (a name never holds <c>\</c> on Windows), which can only match more.</summary>
+    /// <remarks>Windows: bounded work, fail closed (the Mac has the same cost, unbounded): matching is quadratic in a
+    /// path's folders (every folder it may end at, every anchored rule's segments against every folder before it), so a
+    /// path over <see cref="MaxMatchCharacters"/> characters or <see cref="MaxMatchSegments"/> parts, or whose matching
+    /// would cost more than <see cref="MaxMatchWork"/> (<see cref="Cost"/>), is treated as matched.</remarks>
     public bool Matches(string path, bool orFolder = false) =>
-        MatchesSlashPath(path, orFolder)
-        || (path.Contains('\\', StringComparison.Ordinal) && MatchesSlashPath(path.Replace('\\', '/'), orFolder));
+        Matches(path, orFolder, new AIPrompts.WorkBudget(MaxMatchWork));
+
+    /// <summary><see cref="Matches(string, bool)"/> charging <paramref name="budget"/>; with a null budget, only the
+    /// length and part caps apply (for a caller that charged the work itself: <see cref="AIPrompts.NamesIgnored"/>).
+    /// True when the budget is used up (fail closed).</summary>
+    internal bool Matches(string path, bool orFolder, AIPrompts.WorkBudget? budget)
+    {
+        if (path.Length > MaxMatchCharacters)
+            return true;
+        var segments = 1 + path.Count(character => character is '/' or '\\');
+        if (segments > MaxMatchSegments || (budget is not null && !budget.Spend(Cost(1, segments, path.Length))))
+            return true;
+        return MatchesSlashPath(path, orFolder)
+               || (path.Contains('\\', StringComparison.Ordinal)
+                   && MatchesSlashPath(path.Replace('\\', '/'), orFolder));
+    }
+
+    /// <summary>Windows: the longest path <see cref="Matches(string, bool)"/> reads, in UTF-16 code units; a longer one
+    /// is treated as matched.</summary>
+    internal const int MaxMatchCharacters = 4096;
+
+    /// <summary>Windows: the most parts (cut at <c>/</c> and <c>\</c>) a path <see cref="Matches(string, bool)"/> reads
+    /// may have; one with more is treated as matched.</summary>
+    internal const int MaxMatchSegments = 512;
+
+    /// <summary>Windows: the work one <see cref="Matches(string, bool)"/> may spend, in the units of
+    /// <see cref="AIPrompts.WorkBudget"/>.</summary>
+    internal const long MaxMatchWork = 20_000_000;
+
+    /// <summary>Windows: the rule count <see cref="Cost"/> charges at most, so the cost never overflows (a 64 KB
+    /// <c>.aiignore</c> holds at most about 32 000 rules).</summary>
+    internal const int MaxChargedRules = 10_000;
+
+    /// <summary>Windows: the work of reading a path of <paramref name="segments"/> parts and
+    /// <paramref name="characters"/> characters from <paramref name="starts"/> of its folders on: the rules (at most
+    /// <see cref="MaxChargedRules"/>) times, for each start, its parts times its parts and characters (plus a little),
+    /// saturating at <see cref="long.MaxValue"/>.</summary>
+    internal long Cost(long starts, long segments, long characters)
+    {
+        var cost = (double)Math.Min(Rules.Count, MaxChargedRules)
+                   * (starts * (double)segments * (16.0 * segments + characters) + 256);
+        return cost >= long.MaxValue ? long.MaxValue : (long)cost;
+    }
 
     private bool MatchesSlashPath(string path, bool orFolder)
     {
@@ -754,9 +800,11 @@ public static partial class AIPrompts
     /// unbounded.</summary>
     internal const long MaxLineWork = 80_000_000;
 
-    /// <summary>Windows: what is left of a line's <see cref="MaxLineWork"/>: each word read costs the rules times its
-    /// folders squared times its folders and characters (plus a little), each reading for rules a word split cannot
-    /// catch the spanned rules times its length (measured, so a unit is about the same time in each).</summary>
+    /// <summary>Windows: what is left of a line's <see cref="MaxLineWork"/>: each word read costs the rules (at most
+    /// <see cref="AIIgnore.MaxChargedRules"/>) times, for each of its folders it is read from, its folders times its
+    /// folders and characters (plus a little, <see cref="AIIgnore.Cost"/>), each reading for rules a word split cannot
+    /// catch the spanned rules times its length (measured, so a unit is about the same time in each). Spending more than
+    /// is left fails and leaves it spent.</summary>
     internal sealed class WorkBudget(long units)
     {
         private long left = units;
@@ -764,8 +812,15 @@ public static partial class AIPrompts
         /// <summary>Takes <paramref name="cost"/>; false when the budget is spent (the line then goes).</summary>
         public bool Spend(long cost)
         {
+            // Never below zero, so repeated large costs can't wrap the count around.
+            if (cost > left)
+            {
+                left = -1;
+                return false;
+            }
+
             left -= cost;
-            return left >= 0;
+            return true;
         }
     }
 
@@ -817,23 +872,23 @@ public static partial class AIPrompts
 
     /// <summary>Whether <paramref name="parts"/> (a word cut at its folders), without its empty and all-dot parts,
     /// names an ignored path whole or from one of its folders on (with <paramref name="orFolder"/>, the last part also
-    /// read as a folder). Windows: with a <paramref name="budget"/>, true when the work this takes
-    /// (<see cref="WorkBudget"/>) is more than is left of it (fail closed).</summary>
+    /// read as a folder). Windows: true when the work this takes (<see cref="AIIgnore.Cost"/> for each start tried) is
+    /// more than is left of <paramref name="budget"/> (a fresh <see cref="MaxLineWork"/> when null; fail closed).</summary>
     internal static bool NamesIgnored(string[] parts, AIIgnore ignore, bool orFolder = false,
         WorkBudget? budget = null)
     {
+        budget ??= new WorkBudget(MaxLineWork);
         var kept = parts.Where(part => part.Length > 0 && part.Any(character => character != '.')).ToList();
         // A `\` in a part is a folder too (`AIIgnore.Matches` also reads it as `/`).
         long count = kept.Count + kept.Sum(part => part.Count(character => character == '\\'));
         long characters = count + kept.Sum(part => part.Length);
-        if (budget is not null
-            && !budget.Spend(ignore.Rules.Count * (count * count * (16 * count + characters) + 256)))
-        {
+        // Charged for the starts actually tried (each of `kept`), not for every folder a `\` makes.
+        if (!budget.Spend(ignore.Cost(kept.Count, count, characters)))
             return true;
-        }
 
+        // Charged above, so each start is not charged again; the length and part caps still apply.
         return Enumerable.Range(0, kept.Count)
-            .Any(start => ignore.Matches(string.Join("/", kept.Skip(start)), orFolder));
+            .Any(start => ignore.Matches(string.Join("/", kept.Skip(start)), orFolder, budget: null));
     }
 
     /// <summary>The words of <paramref name="line"/> for <see cref="DroppingIgnoredLines"/>: its runs of Characters

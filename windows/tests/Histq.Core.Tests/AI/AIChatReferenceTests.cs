@@ -377,4 +377,28 @@ public sealed class AIChatReferenceTests
         Assert.Contains("[Histq: this file is left out by .aiignore]", text, StringComparison.Ordinal);
         Split(text);
     }
+
+    /// <summary>Windows (phase 4, carried): reading a reference path from each of its folders on is charged to a work
+    /// budget; an 80-folder path under 100 rules (cheap enough for one match, too costly from every folder) is left out
+    /// at once, with no file path block (fail closed; unbounded it is cubic).</summary>
+    [Fact]
+    public async Task ACostlyReferencePathIsLeftOutWithinTheBudget()
+    {
+        using var repo = await Repo.CreateAsync();
+        var hash = await repo.CommitAsync("add", new() { ["ok.txt"] = "ok\n" });
+        var ignore = new AIIgnore(string.Join("\n",
+            Enumerable.Range(0, 100).Select(index => $"conf{index}/**/key{index}/*.pem")));
+        var path = string.Concat(Enumerable.Repeat("dd/", 79)) + "f.txt";
+        Assert.False(ignore.Matches(path));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+
+        var text = await repo.ResolveAsync([new AIChatReference.FileInCommit(hash, path)], ignore);
+
+        // Generous, so a busy machine never fails it.
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"took {watch.Elapsed}");
+        Assert.Contains("[Histq: this file is left out by .aiignore]", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("dd/dd", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("file path below", text, StringComparison.Ordinal);
+        Split(text);
+    }
 }

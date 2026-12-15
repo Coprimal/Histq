@@ -211,11 +211,13 @@ public abstract record AIChatReference
                     throw new AIChatReferenceError();
                 // The path itself is left out too, as `Filtered` drops an ignored file's header. Windows: so is a
                 // path git never writes (`\`, `./`, `/`, `.` or `..` folders, a drive), and one an ignored folder
-                // name matches from any of its folders on, as `DroppingIgnoredLines` reads one.
+                // name matches from any of its folders on, as `DroppingIgnoredLines` reads one, with the same bounded
+                // work: a path too costly to read that way is left out too (fail closed).
                 var leftOut = new Part.Ignored("[Histq: this file is left out by .aiignore]");
                 if (ignore is not null
                     && (ignore.Matches(file.Path) || !IsGitPath(file.Path)
-                        || AIPrompts.NamesIgnored(file.Path.Split('/', '\\'), ignore)))
+                        || AIPrompts.NamesIgnored(file.Path.Split('/', '\\'), ignore,
+                            budget: new AIPrompts.WorkBudget(AIPrompts.MaxLineWork))))
                 {
                     return [leftOut];
                 }

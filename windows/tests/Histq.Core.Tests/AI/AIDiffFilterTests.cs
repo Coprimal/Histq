@@ -504,4 +504,76 @@ public sealed class AIDiffFilterTests
         Assert.Equal(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData("011;7:secrets"u8)), digest);
         Assert.Equal(digest, AIIgnore.Digest(new AIIgnore("# keys\n\nsecrets/\n")));
     }
+
+    // MARK: - Bounded matching (Windows, phase 4 carried)
+
+    /// <summary>100 rules, half anchored with a <c>**</c> (the costly kind), none matching the paths below.</summary>
+    private static AIIgnore HundredRules() => new(string.Join("\n", Enumerable.Range(0, 100).Select(index =>
+        index % 2 == 0 ? $"conf{index}/**/key{index}/*.pem" : $"secret{index}.txt")));
+
+    /// <summary>A path over 4096 characters or 512 parts is treated as ignored without being read; one at the limits
+    /// is read as usual.</summary>
+    [Fact]
+    public void MatchesTreatsAPathOverTheCapsAsIgnored()
+    {
+        var ignore = new AIIgnore("secret.txt\n");
+        var atParts = string.Concat(Enumerable.Repeat("a/", 511)) + "b";
+        var overParts = string.Concat(Enumerable.Repeat("a/", 512)) + "b";
+        var overPartsBackslash = string.Concat(Enumerable.Repeat("a\\", 512)) + "b";
+        var atLength = new string('q', 4096);
+        var overLength = new string('q', 4097);
+
+        Assert.False(ignore.Matches(atParts));
+        Assert.True(ignore.Matches(overParts));
+        Assert.True(ignore.Matches(overPartsBackslash));
+        Assert.False(ignore.Matches(atLength));
+        Assert.True(ignore.Matches(overLength));
+    }
+
+    /// <summary>One match is charged to a work budget (quadratic in a path's folders; a 512-folder path under 100
+    /// rules took about 9 s unbounded): a 256- or 512-folder path is treated as ignored at once, a 25-folder one is read
+    /// as usual.</summary>
+    [Fact]
+    public void MatchesBoundsTheWorkPerPath()
+    {
+        var ignore = HundredRules();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+
+        Assert.True(ignore.Matches(string.Concat(Enumerable.Repeat("aaaaaaa/", 255)) + "f.txt"));
+        Assert.True(ignore.Matches(string.Concat(Enumerable.Repeat("aaaaaaa/", 511)) + "f.txt", orFolder: true));
+
+        // Generous, so a busy machine never fails it.
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"took {watch.Elapsed}");
+        Assert.False(ignore.Matches(string.Concat(Enumerable.Repeat("folder/", 25)) + "f.txt"));
+        Assert.True(ignore.Matches("conf4/" + string.Concat(Enumerable.Repeat("folder/", 25)) + "key4/x.pem"));
+    }
+
+    /// <summary>A word is charged for the folders it is actually read from, not for every folder a <c>\</c> makes (that
+    /// overcharged a Windows path about twice), so a 25-folder <c>C:\...</c> path under 100 rules stays.</summary>
+    [Fact]
+    public void ADeepWindowsPathUnderAHundredRulesIsKept()
+    {
+        var folders = string.Concat(Enumerable.Range(1, 25).Select(index => $"folder{index:D2}\\"));
+        var line = $"C:\\{folders}file.ts(3,1): error TS1005";
+
+        Assert.Equal(line, AIPrompts.DroppingIgnoredLines(line, HundredRules()));
+        Assert.StartsWith("(1 line naming", AIPrompts.DroppingIgnoredLines(
+            $"C:\\{folders}secret7.txt(3,1): error TS1005", HundredRules()), StringComparison.Ordinal);
+    }
+
+    /// <summary>The rule count a cost charges is clamped and the cost saturates, so it never overflows; a budget spent
+    /// past zero stays spent.</summary>
+    [Fact]
+    public void WorkCostNeverOverflows()
+    {
+        var ignore = new AIIgnore(string.Join("\n", Enumerable.Range(0, 20_000).Select(index => $"r{index}.txt")));
+
+        Assert.Equal(AIIgnore.MaxChargedRules * (1L * 1 * (16 + 1) + 256), ignore.Cost(1, 1, 1));
+        Assert.Equal(long.MaxValue, ignore.Cost(1_000_000, 1_000_000, 1_000_000));
+        var budget = new AIPrompts.WorkBudget(AIPrompts.MaxLineWork);
+        Assert.False(budget.Spend(long.MaxValue));
+        Assert.False(budget.Spend(long.MaxValue));
+        Assert.False(budget.Spend(1));
+        Assert.True(AIPrompts.NamesIgnored(Enumerable.Repeat("a", 2_000).ToArray(), ignore));
+    }
 }
