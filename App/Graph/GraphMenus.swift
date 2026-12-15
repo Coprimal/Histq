@@ -47,8 +47,10 @@ struct MenuEntry {
         MenuEntry(title: title, kind: .submenu(entries), isEnabled: !entries.isEmpty)
     }
 
-    static func lazySubmenu(_ title: String, _ entries: @escaping @MainActor () -> [MenuEntry]) -> MenuEntry {
-        MenuEntry(title: title, kind: .lazySubmenu(entries))
+    /// `enabled`: a lazy submenu cannot tell by itself that it has no entries.
+    static func lazySubmenu(_ title: String, enabled: Bool = true,
+                            _ entries: @escaping @MainActor () -> [MenuEntry]) -> MenuEntry {
+        MenuEntry(title: title, kind: .lazySubmenu(entries), isEnabled: enabled)
     }
 
     static var separator: MenuEntry { MenuEntry(kind: .separator) }
@@ -166,8 +168,9 @@ struct MenuEntriesView: View {
     }
 }
 
-/// A lazy submenu's entries, built in this view's own body: what they read never redraws the view holding the menu.
-private struct LazyMenuEntriesView: View {
+/// A lazy submenu's or context menu's entries, built in this view's own body: what they read never redraws the view
+/// holding the menu, and a context menu's are built only when it opens.
+struct LazyMenuEntriesView: View {
     let build: @MainActor () -> [MenuEntry]
 
     var body: some View {
@@ -588,11 +591,10 @@ enum RepoMenus {
     }
 
     private static func local(_ name: String, grouped: Bool = false, _ session: RepoSession) -> [MenuEntry] {
-        let refs = session.refs.value
         let current = session.currentBranch
         let isCurrent = name == current
-        let branch = refs?.localBranches.first { $0.name == name }
-        let upstream = branch?.upstream.flatMap { upstream in refs?.remoteBranches.first { $0.name == upstream } }
+        let branch = session.refIndex.local[name]
+        let upstream = branch?.upstream.flatMap { session.refIndex.remote[$0] }
         // Full refs, so a tag of the same name is never taken instead.
         let ref = "refs/heads/\(name)"
         var entries: [MenuEntry] = [
@@ -602,12 +604,16 @@ enum RepoMenus {
         entries += pull(name, isCurrent: isCurrent, upstream: upstream, session)
         entries += [
             .action("Push \(name)", enabled: session.pushTarget(of: name) != nil) { session.push(branch: name) },
-            .submenu("Set Upstream", (refs?.remoteBranches ?? []).map { remote in
-                .action(remote.name, checked: branch?.upstream == remote.name) {
-                    session.run(.setUpstream(branch: name, upstream: remote.name),
-                                title: "Set the upstream of \(name) to \(remote.name)")
+            // Lazy: one entry per remote branch, which the palette leaves out for every other branch.
+            .lazySubmenu("Set Upstream", enabled: session.refs.value?.remoteBranches.isEmpty == false) {
+                let upstream = session.refIndex.local[name]?.upstream
+                return (session.refs.value?.remoteBranches ?? []).map { remote in
+                    .action(remote.name, checked: upstream == remote.name) {
+                        session.run(.setUpstream(branch: name, upstream: remote.name),
+                                    title: "Set the upstream of \(name) to \(remote.name)")
+                    }
                 }
-            }),
+            },
             .action("Add Worktree for \(name)…") {
                 session.worktreeForm = WorktreeForm(source: .branch(name), label: name)
             },
@@ -677,7 +683,7 @@ enum RepoMenus {
 
     private static func remote(_ name: String, _ session: RepoSession) -> [MenuEntry] {
         let current = session.currentBranch
-        let branch = session.refs.value?.remoteBranches.first { $0.name == name }
+        let branch = session.refIndex.remote[name]
         let ref = "refs/remotes/\(name)"
         var entries: [MenuEntry] = [
             .action("Checkout \(branch.map { localName(of: $0) } ?? name)") { checkout(.remote(name), session) },
@@ -792,6 +798,17 @@ enum RepoMenus {
         session.worktrees.value?.first { !$0.isCurrent && $0.worktree.branch == "refs/heads/\(name)" }
     }
 
+    /// The last remote URL `webLink` parsed: the palette asks for the link of every remote branch, thousands with the
+    /// same URL. Only what the URL's text gives, so it never goes stale.
+    private static var lastParsedRemote: (url: String, remote: RemoteURL?, accountHost: String?)?
+
+    private static func parsedRemote(_ url: String) -> (url: String, remote: RemoteURL?, accountHost: String?) {
+        if let last = lastParsedRemote, last.url == url { return last }
+        let parsed = (url: url, remote: RemoteURL(url), accountHost: HostingStore.accountHost(forRemoteURL: url))
+        lastParsedRemote = parsed
+        return parsed
+    }
+
     /// The web page of `target` (a branch, a commit) of the repository `remote`'s URL names: the connected provider's
     /// page when `remote` is its remote, else in GitLab's (or Azure DevOps') URL layout when the profile has such an
     /// account on the remote's host (`HostingStore.accountHost(forRemoteURL:)`), else in GitHub's; nil when the URL
@@ -801,14 +818,15 @@ enum RepoMenus {
             return api.client.webURL(target, in: api.repository)?.absoluteString
         }
         guard let url = session.remotes.first(where: { $0.name == remote })?.url else { return nil }
-        let account = HostingStore.accountHost(forRemoteURL: url).flatMap { session.profile?.account(forHost: $0) }
+        let parsed = parsedRemote(url)
+        let account = parsed.accountHost.flatMap { session.profile?.account(forHost: $0) }
         if let account, account.kind == .azureDevOps {
             // As GitLab's below: no request, no token.
             guard let repo = AzureDevOpsClient.repository(fromRemoteURL: url) else { return nil }
             return AzureDevOpsClient(token: { _ in throw HostingError.unauthorized }).webURL(target, in: repo)?
                 .absoluteString
         }
-        if let host = RemoteURL(url)?.host, let account, account.kind == .gitlab {
+        if let host = parsed.remote?.host, let account, account.kind == .gitlab {
             // No request is made: the client only lays out the URL, so it gets no token.
             guard let repo = account.kind.repository(fromRemoteURL: url, basePath: account.basePath),
                   let client = try? GitLabClient(host: host, basePath: account.basePath, token: { _ in
@@ -817,7 +835,7 @@ enum RepoMenus {
             else { return nil }
             return client.webURL(target, in: repo)?.absoluteString
         }
-        guard let repo = RemoteURL(url),
+        guard let repo = parsed.remote,
               repo.segments.count == 2, isSafeSegment(repo.segments[0], extra: "-_"),
               isSafeSegment(repo.segments[1], extra: "-_.")
         else { return nil }
@@ -1262,16 +1280,17 @@ enum RepoMenus {
     /// a local branch's upstream on it, or else the remote branch of the same name. nil when it is not on that remote
     /// (or GitHub is not connected): GitHub opens a pull request only from a branch it has.
     static func gitHubBranch(of item: SidebarItem, _ session: RepoSession) -> String? {
-        guard let remote = session.github.api?.remote, let refs = session.refs.value else { return nil }
-        let remoteBranches = refs.remoteBranches.filter { $0.remote == remote }
+        guard let remote = session.github.api?.remote, session.refs.value != nil else { return nil }
+        let onRemote = { (name: String?) in
+            name.flatMap { session.refIndex.remote[$0] }.flatMap { $0.remote == remote ? $0 : nil }
+        }
         switch item {
         case .local(let name):
-            let upstream = refs.localBranches.first { $0.name == name }?.upstream
-            let branch = remoteBranches.first { $0.name == upstream }
-                ?? remoteBranches.first { $0.name == "\(remote)/\(name)" }
+            let upstream = session.refIndex.local[name]?.upstream
+            let branch = onRemote(upstream) ?? onRemote("\(remote)/\(name)")
             return branch.map(localName(of:))
         case .remote(let name):
-            return remoteBranches.first { $0.name == name }.map(localName(of:))
+            return onRemote(name).map(localName(of:))
         case .tag:
             return nil
         }
@@ -1311,7 +1330,7 @@ enum RepoMenus {
     /// only), or without GitHub.
     static func pushBeforePullRequest(_ name: String, _ session: RepoSession) -> RepoSession.Write? {
         guard let remote = session.github.api?.remote,
-              let branch = session.refs.value?.localBranches.first(where: { $0.name == name }) else { return nil }
+              let branch = session.refIndex.local[name] else { return nil }
         guard let gitHubName = gitHubBranch(of: .local(name), session) else {
             return .push(branch: name, remote: remote, remoteBranch: nil,
                          setUpstream: branch.upstream == nil || branch.upstreamGone, forceWithLease: nil)
@@ -1742,7 +1761,7 @@ enum RepoMenus {
         var found: MenuEntry?
         for (index, title) in titles.enumerated() {
             found = entries.first { $0.title == title }
-            if index < titles.count - 1, case .submenu(let children)? = found?.kind { entries = children }
+            if index < titles.count - 1 { entries = found?.children ?? [] }
         }
         guard let found, case .action(let perform) = found.kind, found.isEnabled else { return nil }
         return perform

@@ -1128,8 +1128,9 @@ private struct SidebarSection<Content: View, Accessory: View>: View {
                     CardSearchField(prompt: "Filter by name", isSearching: $isSearching, query: $query)
                 }
                 // Its share of the sidebar's height, scrolling inside when the rows don't fit.
+                // Lazy: only the visible rows are built (thousands of refs).
                 CardScrollView {
-                    VStack(alignment: .leading, spacing: SidebarMetrics.rowSpacing) {
+                    LazyVStack(alignment: .leading, spacing: SidebarMetrics.rowSpacing) {
                         content(isSearching ? query : "")
                     }
                 }
@@ -1368,7 +1369,15 @@ private struct BranchRow<Trailing: View>: View {
         .onHover { hovered = $0 }
         .onTapGesture { session.selectRef(item) }
         .simultaneousGesture(TapGesture(count: 2).onEnded { RepoMenus.checkout(item, session) })
-        .contextMenu { MenuEntriesView(entries: RepoMenus.ref(item, session)) }
+        // Built when the menu opens, not in every row's body (thousands of refs).
+        .contextMenu {
+            LazyMenuEntriesView {
+                let start = DispatchTime.now().uptimeNanoseconds
+                let entries = RepoMenus.ref(item, session)
+                UITiming.menuBuilt("sidebar", since: start)
+                return entries
+            }
+        }
         .help(fullName ?? name)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)

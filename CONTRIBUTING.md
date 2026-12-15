@@ -304,10 +304,12 @@ The lines they read (`timing.log`, ms):
 - `tool-load <history|blame|reflog> first=<ms> done=<ms> n=<entries>`: a panel 2 tool's read, from its open (a file
   history and a blame stream: `first` is the history's first page or the blame's lines with empty gutters, `done` the
   stream's end; a refused blame and the reflog: `first` = `done`).
-- `menu-built <row|badge> <ms>`, `shift-range <ms>` (later words are `key=value` extras), `restore-scroll <ms>
+- `menu-built <row|badge|sidebar> <ms>` (`sidebar`: a sidebar ref's menu, built when it opens), `shift-range <ms>` (later words are `key=value` extras), `restore-scroll <ms>
   misses=<n>` (the anchor lookups that missed the log's index), `find-index <ms>` (the find bar's main-actor part) and
   `find-index-build <commits> <ms>` (its build off the main actor), `scroll-page <ms> rows=<n>` (the cells one scroll
   step made).
+- `log-freed <commits> <ms>`: an old log storage let go off the main thread (a storage whose commits a newer one
+  shares logs its full count too, though only its rows are freed).
 - `index-desync <hash>`: a published log's `commitIndex` maps a sampled commit (or a ref tip) to another commit, or
   misses it; nothing when consistent.
 - `row-draw <diff|blame> <ms> len=<chars>`: a diff or blame row over 10,000 characters built and drawn.

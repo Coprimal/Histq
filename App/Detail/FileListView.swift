@@ -107,6 +107,8 @@ enum FileSearch {
     /// Whether `text` holds every word of `query`, the same way (the sidebar cards' search of names); true for an
     /// empty query.
     static func matches(_ text: String, query: String) -> Bool {
+        // Called once per ref by the sidebar's cards, mostly with no search open: no folding then.
+        guard !query.isEmpty else { return true }
         let words = fold(query).split(separator: " ")
         guard !words.isEmpty else { return true }
         let text = fold(text)

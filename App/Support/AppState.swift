@@ -567,7 +567,8 @@ enum UITiming {
         record("tool-load", "\(kind) first=\(first) done=\(done) n=\(count)")
         #endif
     }
-    /// A graph row's or badge's context menu was built (its entries, then the `NSMenu`): `menu-built <row|badge> <ms>`.
+    /// A graph row's or badge's context menu was built (its entries, then the `NSMenu`), or a sidebar ref's entries:
+    /// `menu-built <row|badge|sidebar> <ms>`.
     static func menuBuilt(_ kind: String, since start: UInt64) {
         #if DEBUG || HISTQ_PERF
         record("menu-built", "\(kind) " + ms(since: start))
