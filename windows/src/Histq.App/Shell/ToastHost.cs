@@ -461,6 +461,12 @@ public sealed partial class ToastHost : StackPanel
 
         public bool HasAction => Action is not null;
 
+#if HISTQ_QA
+        /// <summary>Its action's button, for the QA probes that press it as a click does (collapsed without an
+        /// action).</summary>
+        internal Button QaActionButton => _actionButton;
+#endif
+
         /// <summary>A small icon button of the card's right column (Copy Error, Dismiss), named and with its tooltip;
         /// a click runs <paramref name="click"/> with the button and its glyph.</summary>
         private static Button IconButton(string glyph, string name, Action<Button, FontIcon> click)

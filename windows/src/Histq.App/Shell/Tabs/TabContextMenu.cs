@@ -426,11 +426,17 @@ internal static class TabContextMenu
                 Run();
             };
 
-        public MenuFlyoutItem Item(string text, Action action, bool enabled = true, string? toolTip = null)
+        /// <summary>An item titled <paramref name="text"/> whose click runs <paramref name="action"/> once the menu has
+        /// closed; <paramref name="destructive"/> gives it the red of the Mac's destructive entries
+        /// (<see cref="MenuStyles.Destructive"/>).</summary>
+        public MenuFlyoutItem Item(
+            string text, Action action, bool enabled = true, string? toolTip = null, bool destructive = false)
         {
             var item = new MenuFlyoutItem { Text = text, IsEnabled = enabled };
             if (toolTip is not null)
                 ToolTipService.SetToolTip(item, toolTip);
+            if (destructive)
+                MenuStyles.Destructive(item);
             item.Click += (_, _) => Pick(action);
             return item;
         }

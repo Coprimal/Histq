@@ -103,9 +103,11 @@ internal sealed class ProfileMissingError(string name) : Exception(
 /// or <see cref="ToastKind.Warning"/>), its <paramref name="Title"/> as shown ("Commit failed", "Pull stopped on
 /// conflicts", "Copy Text"), its <paramref name="Detail"/> (a failure's hint, a warning's text) and, for a failure, git's
 /// whole <paramref name="Message"/> (or Histq's words), its URL userinfo removed (phase 2.1), which the toast shows the
-/// first lines of and copies whole. All raw for display: the toast sanitizes them.
+/// first lines of and copies whole, and its hint's <paramref name="Action"/> (a rejected push's Pull; null: none). All
+/// raw for display: the toast sanitizes them.
 /// </summary>
-internal sealed record WriteProblem(ToastKind Kind, string Title, string? Detail, string? Message = null);
+internal sealed record WriteProblem(
+    ToastKind Kind, string Title, string? Detail, string? Message = null, ToastAction? Action = null);
 
 /// <summary>A file drawn in Staged (<paramref name="ToStaged"/>) or back in Unstaged while write
 /// <paramref name="Write"/> runs, as it was clicked (WIPPanel.Move at fa39b0c).</summary>

@@ -502,6 +502,17 @@
 #       (M8 task 16.3: -HistqHostingStubKind azure; its Files tab diffs the fixture's real origin/main and
 #       origin/feature, so main also holds long.txt (50 lines) and gone.txt, and feature's first commit adds add.txt,
 #       removes gone.txt and changes long.txt's lines 10 and 40, the lines of the stub's file threads).
+#   windows/scripts/qa-data.sh check-sync <sync.json> <name>
+#       Grades a -HistqSyncProbe <name> output (Probes/sync.json) alone, with exit-m6's sync checks: the planned name,
+#       ok, exit 0, its preconditions, each step recorded once with an empty failed list (pull, push, push-rejected,
+#       fetch, push-lease, push-new-branch, push-hint, hint-pull), then pull ff-only, push, the rejected push's hint and
+#       its card's Pull button (M8 task 19.2), fetch, the lease push after the offer, a new branch pushed with its
+#       upstream, push-hint (the bare remote moved on, the branch even with its stale remote-tracking ref: rejected as
+#       NonFastForward, no prompt, its card shown with the action "Pull", the remote kept), hint-pull (that card's
+#       button invoked: HEAD, the branch and its remote-tracking ref at the remote's commit, only the success toast
+#       "Pull", no prompt, the card gone) and the running status in the click's turn and first frame for every step but
+#       push-new-branch. Run it on a fresh fx-ops copy with the exit-m6 sync prep (exit-m6-plan prints it). Prints PASS
+#       or FAIL per check; exits 1 on any FAIL, 2 on bad arguments.
 #   windows/scripts/qa-data.sh check-toasts <toasts.json>
 #       Grades a -HistqToastProbe <name> output (Probes/toasts.json; run the app alone with the flag on a repo tab, e.g.
 #       -HistqOpen on a fresh fx-ops copy; nothing is written to the repo). -HistqStateDir <dir> is required: the probe
@@ -515,10 +526,13 @@
 #       itself after 2.7-4.5 s, a failure or a warning after 5.7-7.5 s; the action card has its button and is still up
 #       after 6.5 s; the failure has its hint and a Copy button whose text (built by the card's own Copy builder from a
 #       seeded https://qa:<password>@host/qa.git/ stderr line) holds the title and the host, and no URL userinfo; the
-#       warning its detail and no Copy. The repo tab closed: its cards (at least one before) all gone, its layout
-#       closed, the tab gone. And no seeded password text anywhere in the file. A missing field is a FAIL. Prints PASS
-#       or FAIL per check (INFO: timings, kinds, titles, the error); FAIL when nothing was checked or the file is not a
-#       JSON object; exits 1 on any FAIL, 2 on bad arguments.
+#       warning its detail and no Copy. The menus step (M8 task 19.3): the branch, remote-branch, tag, commit, wip,
+#       stash, remote, worktree and submodule menus each built with items, red exactly on the Mac's destructive entries
+#       (Delete…, Reset › Hard…, Discard All Changes…, Drop Stash…, Push Mirror to…, Remove…, Force Remove…; never a
+#       submenu; a commit row's ref submenus' Delete… too) and each red item's automation name equal to its text. The
+#       repo tab closed: its cards (at least one before) all gone, its layout closed, the tab gone. And no seeded
+#       password text anywhere in the file. A missing field is a FAIL. Prints PASS or FAIL per check (INFO: timings, kinds, titles, the error); FAIL when nothing was
+#       checked or the file is not a JSON object; exits 1 on any FAIL, 2 on bad arguments.
 #   windows/scripts/qa-data.sh check-html <html-run.json> [--interactive]
 #       Grades a -HistqHtmlRun auto|interactive output (Probes/html-run.json; run the app alone with -HistqStateDir
 #       <dir> and -HistqWindowSize W,H, and -HistqHtmlNoBrowserArgs for the variant without the WebView2 browser
@@ -656,8 +670,9 @@
 #       clone-local (cloned, HEAD the remote's, the folder with a space, the ssh one with the QA key and no user in the
 #       URL shown), clonedialog (cloned over ssh into a tab with its submodule checked out, no URL userinfo shown from a
 #       failing clone, the cancel step when not skipped), submodules (follows with auto-update on, stays with it off,
-#       the preference restored), sync (pull ff-only, push, the rejected push's hint, fetch, the lease push, a new
-#       branch with its upstream, the running status in the click's frame), worktree (added, opened, merged and undone
+#       the preference restored), sync (pull ff-only, push, the rejected push's hint and Pull button, fetch, the lease
+#       push, a new branch with its upstream, a second rejected push whose card's Pull pulls the branch up to the remote,
+#       the running status in the click's frame), worktree (added, opened, merged and undone
 #       there, removed, its tab closed), patch (copy, save, apply as 2 commits, undo, redo, the am banner, abort), the
 #       op-runs (each planned step's result and its refs, remotes, remote refs, worktrees, files, submodules or journal
 #       before and after; op-run-am with check-oprun too) and the perf runs (check-tool 160 / 100, the recolour median
@@ -709,7 +724,7 @@ usage() {
     "| check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>] [--rescheduled <prefValue>] [--stopped]" \
     "| check-hints <op-run.json> [--expect <step>=<kind>[,trust]]... | check-trust <trust-host.json> [--trusted|--refused <kind>]" \
     "| check-push <push.json> | check-signin <signin.json> | check-avatars <avatars.json> | check-pr <pr.json> | leak-grep <file|dir>... | persist-profile | pr-stub-repo" \
-    "| check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
+    "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -4097,6 +4112,49 @@ for name in ("all", "errors"):
                   {"copyHasTitle": t.get("copyHasTitle"), "copyHasHost": t.get("copyHasHost"),
                    "copyHasUserinfo": t.get("copyHasUserinfo")})
 
+# The menus' destructive items (M8 task 19.3): red exactly where the Mac's MenuEntry is destructive (GraphMenus.swift at
+# 76522de: Discard All Changes…, Drop Stash…, Reset › Hard…, a branch's, remote branch's or tag's Delete…, a remote's
+# Push Mirror… and Remove…, a worktree's Remove… and Force Remove…, a submodule's Remove…), nothing else red (a submenu
+# never), and each red item's automation name its text. A commit row's menu holds the ref menus of the refs at it (its
+# "Branch main" and "Remote Branch origin/main" submenus), so their Delete… items are red there too.
+MAC_RED = {
+    "branch": [r"Delete .+…"],
+    "remote-branch": [r"Delete .+ from .+…"],
+    "tag": [r"Delete .+…"],
+    "commit": [r"Hard…", r"Delete .+…"],
+    "wip": [r"Discard All Changes…"],
+    "stash": [r"Drop Stash…"],
+    "remote": [r"Push Mirror to .+…", r"Remove .+…"],
+    "worktree": [r"(Force )?Remove .+…"],
+    "submodule": [r"Remove…"],
+}
+menus = probe.get("menus")
+menus = {m.get("id"): m for m in menus if isinstance(m, dict)} if isinstance(menus, list) else {}
+for menu_id, patterns in MAC_RED.items():
+    menu = menus.get(menu_id)
+    items = menu.get("items") if isinstance(menu, dict) else None
+    items = [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+    if not (isinstance(menu, dict) and menu.get("built") is True and items):
+        grade(False, f"menu {menu_id}: built with items", menu.get("built") if isinstance(menu, dict) else None)
+        continue
+
+    def expected(item):
+        text = item.get("text")
+        return item.get("isSubmenu") is False and isinstance(text, str) \
+            and any(re.fullmatch(pattern, text) for pattern in patterns)
+
+    red = [i.get("text") for i in items if i.get("red") is True]
+    want = [i.get("text") for i in items if expected(i)]
+    print(f"INFO  menu {menu_id}: {len(items)} items, red {v(json.dumps(red))}")
+    grade(bool(want) and red == want, f"menu {menu_id}: red exactly on the Mac's destructive items",
+          {"red": red, "expected": want})
+    unnamed = [i.get("text") for i in items if expected(i) and i.get("automationName") != i.get("text")]
+    grade(not unnamed, f"menu {menu_id}: each destructive item's automation name is its text", unnamed)
+    others = [(i.get("text"), i.get("automationName")) for i in items
+              if not expected(i) and i.get("automationName") != i.get("text")]
+    if others:
+        print(f"INFO  menu {menu_id}: other items whose automation name is not their text: {v(json.dumps(others))}")
+
 # A closed tab's cards close with its layout.
 close = probe.get("close") if isinstance(probe.get("close"), dict) else {}
 before, after = close.get("ownedBefore"), close.get("ownedAfter")
@@ -6339,9 +6397,11 @@ elif kind == "submodules":
     check(probe.get("prefRestored") is True, f"the preference restored: {j(probe.get('prefRestored'))}")
 elif kind == "sync":
     check_run()
-    s = steps_by_id(["pull", "push", "push-rejected", "fetch", "push-lease", "push-new-branch"])
-    pull, push, rejected, fetch, lease, first = (s[i] for i in ("pull", "push", "push-rejected", "fetch", "push-lease",
-                                                               "push-new-branch"))
+    s = steps_by_id(["pull", "push", "push-rejected", "fetch", "push-lease", "push-new-branch", "push-hint",
+                     "hint-pull"])
+    pull, push, rejected, fetch, lease, first, hint, hint_pull = (
+        s[i] for i in ("pull", "push", "push-rejected", "fetch", "push-lease", "push-new-branch", "push-hint",
+                       "hint-pull"))
     before, after = d(pull.get("before")), d(pull.get("after"))
     check(sha(before.get("remote")) and before.get("head") != before.get("remote")
           and after.get("head") == before.get("remote") and after.get("tracking") == before.get("remote")
@@ -6356,9 +6416,10 @@ elif kind == "sync":
     check(len(made2) >= 2 and d(rejected.get("after")).get("remote") == made2[0]
           and any(e.get("kind") == "GitError.NonFastForward" for e in items(rejected.get("errorKinds")))
           and not rejected.get("prompts")
-          and any(t.get("kind") == "Failure" and t.get("detail") for t in toasts(rejected)),
-          f"a rejected push: NonFastForward, its hint, no prompt, the remote unchanged:"
-          f" {j([e.get('kind') for e in items(rejected.get('errorKinds'))])}")
+          and any(t.get("kind") == "Failure" and t.get("detail") and t.get("action") == "Pull" for t in toasts(rejected)),
+          f"a rejected push: NonFastForward, its hint and Pull button, no prompt, the remote unchanged:"
+          f" {j([e.get('kind') for e in items(rejected.get('errorKinds'))])},"
+          f" actions {j([t.get('action') for t in toasts(rejected)])}")
     check(len(made2) >= 1 and d(fetch.get("after")).get("tracking") == made2[0],
           f"fetch: the tracking ref at the remote's commit: {v(d(fetch.get('after')).get('tracking'))}")
     check(len(made2) >= 2 and len(items(lease.get("prompts"))) == 1 and d(lease.get("after")).get("remote") == made2[1]
@@ -6368,7 +6429,27 @@ elif kind == "sync":
     check(len(made2) >= 2 and d(first.get("before")).get("remote") is None
           and d(first.get("after")).get("remote") == made2[1] and bool(d(first.get("after")).get("upstream")),
           f"a new branch pushed with its upstream set: {v(d(first.get('after')).get('upstream'))}")
-    for step_id in ("pull", "push", "push-rejected", "fetch", "push-lease"):
+    # The push hint's Pull button (M8 task 19.2): a rejected push whose branch is not behind what the tab knows gets the
+    # toast with Pull; pressing it pulls the checked-out branch up to the remote's commit and closes the card.
+    made3 = (hint.get("made") or [None])[0]
+    kept = d(hint.get("before")).get("branch")
+    check(sha(made3) and d(hint.get("after")).get("remote") == made3 and sha(kept)
+          and d(hint.get("after")).get("branch") == kept
+          and any(e.get("kind") == "GitError.NonFastForward" for e in items(hint.get("errorKinds")))
+          and not hint.get("prompts")
+          and any(t.get("kind") == "Failure" and t.get("detail") and t.get("cardShown") is True
+                  and t.get("action") == "Pull" for t in toasts(hint)),
+          f"push-hint: rejected, no prompt, its card shown with Pull, the remote at {v(made3)}:"
+          f" actions {j([t.get('action') for t in toasts(hint)])}")
+    after = d(hint_pull.get("after"))
+    check(sha(made3) and after.get("head") == made3 and after.get("branch") == made3 and after.get("tracking") == made3
+          and only_success(hint_pull) and any(t.get("title") == "Pull" for t in toasts(hint_pull))
+          and not hint_pull.get("prompts") and hint_pull.get("cardGone") is True
+          and d(hint_pull.get("timing")).get("enabledAtClick") is True,
+          f"hint-pull: the card's Pull pulled the branch to the remote's commit, the card closed: HEAD"
+          f" {v(after.get('head'))}, cardGone {j(hint_pull.get('cardGone'))},"
+          f" toast {j([t.get('title') for t in toasts(hint_pull)])}")
+    for step_id in ("pull", "push", "push-rejected", "fetch", "push-lease", "push-hint", "hint-pull"):
         frame(s[step_id], step_id)
 elif kind == "worktree":
     check_run()
@@ -6550,6 +6631,18 @@ if checked == 0:
     failed = True
 sys.exit(1 if failed else 0)
 PY
+}
+
+# check-sync <sync.json> <name>: exit-m6's sync checks on one -HistqSyncProbe output.
+check_sync() {
+  [ $# -eq 2 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  if exit_m6_probe sync "$1" "$2"; then
+    echo "check-sync: PASS"
+  else
+    echo "check-sync: FAIL"
+    return 1
+  fi
 }
 
 # exit_m6_check <check> <file> <spec>: one run's check (see exit_m6_runs); exits 1 on a FAIL.
@@ -7043,6 +7136,7 @@ case "$command" in
   leak-grep) leak_grep "$@" ;;
   persist-profile) persist_profile "$@" ;;
   pr-stub-repo) pr_stub_repo "$@" ;;
+  check-sync) check_sync "$@" ;;
   check-toasts) check_toasts "$@" ;;
   check-html) check_html "$@" ;;
   check-rows) check_rows "$@" ;;

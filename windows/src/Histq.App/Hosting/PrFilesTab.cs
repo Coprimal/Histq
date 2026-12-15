@@ -2054,7 +2054,7 @@ internal sealed class PrFilesTab
             if (target.CanDelete)
             {
                 MenuFlyoutItem delete = Item("Delete…", () => owner.ConfirmDelete(target, anchor.XamlRoot));
-                delete.Foreground = PaletteResources.Brush("DiffRemovedSignBrush");
+                MenuStyles.Destructive(delete);
                 menu.Items.Add(delete);
             }
 

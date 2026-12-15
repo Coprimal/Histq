@@ -180,8 +180,9 @@ internal sealed partial class RepoTabSession
 
     /// <summary>
     /// Runs <paramref name="push"/> titled <paramref name="title"/>: the Mac's push hint for a rejection
-    /// (<see cref="PushFailureHint"/>); a rejected push without a lease whose branch is behind its remote-tracking
-    /// commit offers Force Push instead of the toast (<see cref="ForcePushOfferFor"/>); once it went through the remote's
+    /// (<see cref="PushFailureHint"/>) and its Pull button (<see cref="PushFailureAction"/>); a rejected push without a
+    /// lease whose branch is behind its remote-tracking commit offers Force Push instead of the toast
+    /// (<see cref="ForcePushOfferFor"/>); once it went through the remote's
     /// tags are listed again and the success toast says what moved (<see cref="PushOutcome"/>). True when it went
     /// through (a Force Push the offer ran included).
     /// </summary>
@@ -196,6 +197,7 @@ internal sealed partial class RepoTabSession
             NeedsProfile = true,
             NotUndoable = UndoJournal.NotUndoable.Push.Reason(),
             Hint = PushFailureHint,
+            HintAction = PushFailureAction,
             Retry = new FetchRetry(push.Remote, () => RunPushAsync(push, title)),
             OffersInstead = error => (offer = AskSync is null ? null : ForcePushOfferFor(push, error)) is not null,
         };

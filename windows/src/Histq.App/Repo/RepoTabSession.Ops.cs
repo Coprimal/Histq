@@ -4,7 +4,8 @@
 // 328-413 at 52c12c9; the sign-in, host key, token and per-remote fetch ones at 24127bc, 346-397 and 419-425) and the
 // failure toast's title, hint and message (OperationToast.failure, ToastHost.swift 96-114 at 888c259); the running
 // operations the footer shows (RunningOperation and running, RepoSession.swift 534 and 1052 at 888c259); the push
-// failure hint (FailureHints.hint, RepoActionBar.swift 398-400 at 888c259) and the failure an offer answers instead of
+// failure hint (FailureHints.hint, RepoActionBar.swift 398-400 at 888c259) and its Pull action (FailureHints.Action and
+// perform, RepoActionBar.swift 298-320, 398-401 and 451-452 at 76522de), and the failure an offer answers instead of
 // a toast (offerForcePush and offerCheckoutPull in run, RepoActionBar.swift 87-161 at 888c259). The writes after which
 // the submodules follow the commits HEAD records (movesSubmodules, the gitlinks read before them and the auto-update
 // after them in run, RepoSession.swift 6572-6574, 6640-6645 and 6671-6684 at 888c259; RepoTabSession.Submodules.cs).
@@ -85,6 +86,11 @@ internal sealed record RepoOperation(string Title)
     /// <summary>Its own hint for a failure (raw: the toast sanitizes it), else null: a refused <c>branch -d</c> says the
     /// branch has commits no other branch has. Asked before the error's own hint.</summary>
     public Func<Exception, string?>? Hint { get; init; }
+
+    /// <summary>The action of its hint for a failure (FailureHints.Action, RepoActionBar.swift 298-320 at 76522de): the
+    /// failure toast's button, such as a rejected push's Pull (<see cref="RepoTabSession.PushFailureAction"/>); null
+    /// for none.</summary>
+    public Func<Exception, ToastAction?>? HintAction { get; init; }
 
     /// <summary>It makes commits or writes to a remote (the Mac's <c>Write.needsProfile</c>): a workspace tab whose
     /// profile this machine does not have refuses it (<see cref="ProfileMissingError"/>), so it never acts with the
@@ -381,7 +387,7 @@ internal sealed partial class RepoTabSession
     /// failure is a known case (<see cref="RepoOperation.Hint"/>, else <see cref="FailureHint"/>; at most
     /// <see cref="FailureHintLength"/> text elements, sanitized), as its detail; the whole message (git's stderr as it
     /// wrote it, redacted, or Histq's words, <see cref="WriteText"/>) for the card's first lines and its Copy
-    /// button.</summary>
+    /// button; the hint's action (<see cref="RepoOperation.HintAction"/>) as its button.</summary>
     private static WriteProblem Failure(RepoOperation operation, Exception error)
     {
         string title = error is GitError { Kind: GitErrorKind.Conflict }
@@ -390,7 +396,7 @@ internal sealed partial class RepoTabSession
         string? hint = (operation.Hint?.Invoke(error) ?? FailureHint(error)) is { } text
             ? DisplayText.Sanitize(text, FailureHintLength)
             : null;
-        return new WriteProblem(ToastKind.Failure, title, hint, WriteText(error));
+        return new WriteProblem(ToastKind.Failure, title, hint, WriteText(error), operation.HintAction?.Invoke(error));
     }
 
     /// <summary>A warning's toast (OperationToast.warning): <paramref name="title"/> as is, and
@@ -438,6 +444,19 @@ internal sealed partial class RepoTabSession
     internal static string? PushFailureHint(Exception error) =>
         error is GitError { Kind: GitErrorKind.NonFastForward }
             ? "The remote has commits this branch does not have. Pull first, then push again."
+            : null;
+
+    /// <summary>The action of <see cref="PushFailureHint"/>'s hint (FailureHints.hint and perform, RepoActionBar.swift
+    /// 398-401 and 451-452 at 76522de): Pull, which runs the toolbar's Pull (<see cref="PullAsync"/>: the checked-out
+    /// branch, in the preferred mode), its running status in the click's turn and git off the UI thread; the card then
+    /// closes. Null for any other failure.</summary>
+    internal ToastAction? PushFailureAction(Exception error) =>
+        error is GitError { Kind: GitErrorKind.NonFastForward }
+            ? new ToastAction("Pull", () =>
+            {
+                _ = PullAsync();
+                return true;
+            })
             : null;
 
 #if HISTQ_QA

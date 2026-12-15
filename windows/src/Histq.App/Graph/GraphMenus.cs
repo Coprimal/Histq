@@ -95,7 +95,7 @@ internal static class GraphMenus
         if (discardAll is not null)
         {
             items.Add(new MenuFlyoutSeparator());
-            items.Add(actions.Item("Discard All Changes…", discardAll));
+            items.Add(actions.Item("Discard All Changes…", discardAll, destructive: true));
         }
 
         return items;
@@ -121,7 +121,8 @@ internal static class GraphMenus
             actions.Item("Apply Stash", () => _ = session.ApplyStashAsync(hash, selector), enabled, reason),
             actions.Item("Pop Stash", () => _ = session.PopStashAsync(hash, selector), enabled, reason),
             new MenuFlyoutSeparator(),
-            actions.Item("Drop Stash…", () => _ = ConfirmDropAsync(host, hash, stash), enabled, reason),
+            actions.Item("Drop Stash…", () => _ = ConfirmDropAsync(host, hash, stash), enabled, reason,
+                destructive: true),
             new MenuFlyoutSeparator(),
             actions.Item("Copy SHA", () => host.Copy(hash, "SHA")),
         ];
@@ -459,7 +460,8 @@ internal static class GraphMenus
         foreach (GitOperations.ResetMode mode in
                  new[] { GitOperations.ResetMode.Soft, GitOperations.ResetMode.Mixed, GitOperations.ResetMode.Hard })
         {
-            reset.Items.Add(actions.Item(mode + "…", () => _ = ResetAsync(host, hash, shortHash, currentBranch, mode)));
+            reset.Items.Add(actions.Item(mode + "…", () => _ = ResetAsync(host, hash, shortHash, currentBranch, mode),
+                destructive: mode == GitOperations.ResetMode.Hard));
         }
 
         items.Add(reset);

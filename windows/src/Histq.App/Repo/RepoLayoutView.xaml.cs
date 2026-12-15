@@ -1476,9 +1476,9 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     }
 
     /// <summary>A write failed or warned (<see cref="WriteProblem"/>: its kind, title, hint and git's whole message): one
-    /// toast of that kind in this window, this layout's (closed with the tab, <see cref="Close"/>); a fetch's unknown
-    /// host key (<see cref="OnHostKeyUntrusted"/>, raised just before) gets its Trust Host… action, keyed by its
-    /// host.</summary>
+    /// toast of that kind in this window, this layout's (closed with the tab, <see cref="Close"/>), with its hint's
+    /// action (a rejected push's Pull); a fetch's unknown host key (<see cref="OnHostKeyUntrusted"/>, raised just
+    /// before) gets its Trust Host… action, keyed by its host.</summary>
     private void OnWriteFailed(WriteProblem problem)
     {
         (Func<CancellationToken, Task<HostKeyTrust.Host?>> Host, Func<Task> Retry, string Key)? untrusted =
@@ -1493,7 +1493,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         }
         else
         {
-            _window.ShowToast(problem.Kind, problem.Title, problem.Detail, problem.Message, owner: this);
+            _window.ShowToast(problem.Kind, problem.Title, problem.Detail, problem.Message, problem.Action, this);
         }
     }
 

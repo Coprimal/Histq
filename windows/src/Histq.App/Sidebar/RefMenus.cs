@@ -172,7 +172,8 @@ internal static class RefMenus
                 items.Add(actions.Item($"Rename {shown}…", () => _ = RenameAsync(host, name)));
                 var deletes = new List<MenuFlyoutItemBase>
                 {
-                    actions.Item($"Delete {shown}…", () => _ = DeleteBranchAsync(host, name), enabled: !isCurrent),
+                    actions.Item($"Delete {shown}…", () => _ = DeleteBranchAsync(host, name), enabled: !isCurrent,
+                        destructive: true),
                 };
                 if (upstream is not null)
                 {
@@ -181,7 +182,7 @@ internal static class RefMenus
                     if (string.Equals(upstream.Commit, branch?.Commit, StringComparison.Ordinal))
                     {
                         deletes.Add(actions.Item($"Delete {shown} and {DisplayText.Sanitize(upstream.Name)}…",
-                            () => _ = DeleteBothAsync(host, name, upstream), enabled: !isCurrent));
+                            () => _ = DeleteBothAsync(host, name, upstream), enabled: !isCurrent, destructive: true));
                     }
                 }
 
@@ -234,7 +235,7 @@ internal static class RefMenus
                 break;
             case SidebarRowKind.Tag:
                 items.AddRange(PushTag(name, host, actions));
-                items.Add(actions.Item($"Delete {shown}…", () => _ = DeleteTagAsync(host, name)));
+                items.Add(actions.Item($"Delete {shown}…", () => _ = DeleteTagAsync(host, name), destructive: true));
                 items.AddRange(DeleteRemoteTags(name, host, actions));
                 items.AddRange(Visibility("refs/tags/" + name, true, false, host, actions));
                 items.Add(Copy(host, actions, ("Tag Name", name)));
@@ -291,7 +292,7 @@ internal static class RefMenus
     private static MenuFlyoutItem DeleteRemoteTag(
         string name, string remote, IRepoMenuHost host, TabContextMenu.MenuActions actions) =>
         actions.Item($"Delete {DisplayText.Sanitize(name)} from {DisplayText.Sanitize(remote)}…",
-            () => _ = DeleteRemoteTagAsync(host, name, remote));
+            () => _ = DeleteRemoteTagAsync(host, name, remote), destructive: true);
 
     /// <summary>A "Pull &lt;name&gt;" submenu's choices (pull at 888c259): the item's title and the mode.</summary>
     private static readonly (string Title, GitOperations.PullMode Mode)[] PullChoices =
@@ -378,7 +379,7 @@ internal static class RefMenus
     private static MenuFlyoutItem DeleteRemote(
         RemoteBranch branch, IRepoMenuHost host, TabContextMenu.MenuActions actions) =>
         actions.Item($"Delete {DisplayText.Sanitize(branch.Name)} from {DisplayText.Sanitize(branch.Remote)}…",
-            () => _ = DeleteRemoteAsync(host, branch));
+            () => _ = DeleteRemoteAsync(host, branch), destructive: true);
 
     /// <summary>
     /// A graph badge's <paramref name="entries"/> in one <paramref name="title"/> submenu when there are several (group,

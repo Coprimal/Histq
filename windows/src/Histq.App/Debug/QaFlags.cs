@@ -69,11 +69,11 @@ namespace Histq.App
     /// &lt;folder&gt;</c> (and <c>-HistqSshKey &lt;path&gt;</c> for an ssh URL): a clone with the app's environment,
     /// see <see cref="QaCloneProbe"/>.</item>
     /// <item><c>-HistqToastProbe &lt;name&gt;</c> (with a repo tab, alone): the toast levels, kinds, titles,
-    /// durations, the Copy text's redaction, the footer's running status timing and a closed tab's cards, see
-    /// <see cref="QaToastProbe"/>.</item>
+    /// durations, the Copy text's redaction, the footer's running status timing, the menus' red destructive items and
+    /// a closed tab's cards, see <see cref="QaToastProbe"/>.</item>
     /// <item><c>-HistqSyncProbe &lt;name&gt;</c> (with a repo tab whose <c>origin</c> is a local bare repository,
-    /// alone): Pull (fast-forward only), Push, a rejected push and its Force Push offer, a first push, with the
-    /// footer's click timing, see <see cref="QaSyncProbe"/>.</item>
+    /// alone): Pull (fast-forward only), Push, a rejected push and its Force Push offer, a first push, a rejected
+    /// push's toast and its Pull button, with the footer's click timing, see <see cref="QaSyncProbe"/>.</item>
     /// <item><c>-HistqWorktreeProbe &lt;name&gt;</c> (with a repo tab that has a <c>main</c> branch, alone): a
     /// worktree added, opened in a tab, merged into from the main tab, undone in its own tab, removed, and a Checkout
     /// File, with the footer's click timing, see <see cref="QaWorktreeProbe"/>.</item>
@@ -9765,6 +9765,9 @@ namespace Histq.App
     /// <c>copyHasUserinfo</c> (a URL's userinfo or the seeded password left in it); then <c>autoDismiss</c>,
     /// <c>durationMs</c> or, for the action card, <c>stillShown</c> and <c>shownForMs</c>. <c>held</c>: the pointer
     /// held the cards' timers at some poll (the durations then run long).</item>
+    /// <item><c>menus</c>: the branch, remote branch, tag, commit row, WIP row, stash, remote, worktree and submodule
+    /// menus built by their own builders (never shown or clicked), each item with its text, automation name, whether
+    /// it is on and whether it is drawn red (DestructiveFillColor; M8 task 19.3), see <see cref="Menus"/>.</item>
     /// <item><c>close</c>: with the last action card still up, a Welcome tab is opened (the window stays) and the repo
     /// tab closed as its close button closes it: <c>ownedBefore</c>, <c>ownedAfter</c> (the cards owned by its layout,
     /// at most <see cref="CloseLimit"/> after), <c>layoutClosed</c>, <c>closeMs</c>.</item>
@@ -9940,10 +9943,113 @@ namespace Histq.App
                 session.OperationSucceeded -= OnSucceeded;
             }
 
+            _step = "menus";
+            List<ProbeMenu> menus = Menus(layout);
+            lock (_resultGate)
+                _result.Menus = menus;
+
             _step = "close";
             ProbeClose close = await CloseAsync(windows, window, layout, host, tab);
             lock (_resultGate)
                 _result.Close = close;
+        }
+
+        /// <summary>
+        /// The menus step (M8 task 19.3): each menu built by the builder its right click uses, on the tab's own data,
+        /// never shown or clicked: the checked-out branch's (<c>branch</c>), its upstream's (<c>remote-branch</c>), the
+        /// first tag's (<c>tag</c>), HEAD's row (<c>commit</c>), the WIP row (<c>wip</c>, with Discard All Changes…), a
+        /// stash row (<c>stash</c>: the first stash, else HEAD's commit standing in), the first remote's card menu
+        /// (<c>remote</c>), the first worktree's (<c>worktree</c>: the main one when it is the only one) and a submodule
+        /// row's (<c>submodule</c>: the first submodule, else the path "sub" standing in). Each item, a submenu's too
+        /// (<c>submenu</c> names it), with its <c>text</c>, its automation peer's name, whether it is on, and
+        /// <c>red</c>: its foreground is DestructiveFillColor (<see cref="Shell.MenuStyles"/>). A menu its data cannot
+        /// make is recorded with <c>built</c> false. UI thread.
+        /// </summary>
+        private static List<ProbeMenu> Menus(RepoLayoutView layout)
+        {
+            IRepoMenuHost host = layout;
+            GraphData data = layout.QaGraph.Data ?? throw new InvalidOperationException("the graph has no data");
+            Refs refs = data.Refs ?? throw new InvalidOperationException("the graph has no refs");
+            string branch = (refs.Head as Head.Branch)?.Name ?? throw new InvalidOperationException("HEAD is not on a branch");
+            string head = refs.Head?.Commit ?? throw new InvalidOperationException("HEAD has no commit");
+            string? upstream = refs.LocalBranches
+                .FirstOrDefault(local => string.Equals(local.Name, branch, StringComparison.Ordinal))?.Upstream;
+            string? tag = refs.Tags.FirstOrDefault()?.Name;
+            IReadOnlyList<Stash> stashes = data.Snapshot.Stashes;
+            string? remote = layout.QaSession.Remotes.FirstOrDefault();
+            string worktree = host.Worktrees.FirstOrDefault()?.Path ?? layout.QaSession.WorktreeRoot;
+            string submodule = layout.QaSession.Submodules?.FirstOrDefault()?.Path ?? "sub";
+            var commit = new GraphItem(GraphItemKind.Commit, head);
+            var wip = new GraphItem(GraphItemKind.Wip, "wip");
+            (string Id, Microsoft.UI.Xaml.Controls.MenuFlyout? Menu)[] built =
+            [
+                ("branch", RefMenus.Build(actions => RefMenus.Ref(SidebarRowKind.Local, branch, host, actions))),
+                ("remote-branch", upstream is null
+                    ? null
+                    : RefMenus.Build(actions => RefMenus.Ref(SidebarRowKind.Remote, upstream, host, actions))),
+                ("tag", tag is null ? null : RefMenus.Build(actions => RefMenus.Ref(SidebarRowKind.Tag, tag, host, actions))),
+                ("commit", GraphMenus.For(commit, data, host, [commit], _ => { })),
+                ("wip", GraphMenus.For(wip, data, host, [wip], _ => { }, () => { })),
+                ("stash", RefMenus.Build(actions => GraphMenus.StashRow(
+                    stashes.FirstOrDefault()?.Hash ?? head, stashes, host, actions))),
+                ("remote", remote is null
+                    ? null
+                    : RefMenus.Build(actions => SidebarView.QaRemoteMenu(remote, host, actions))),
+                ("worktree", RefMenus.Build(actions => SidebarView.QaWorktreeMenu(worktree, host, actions))),
+                ("submodule", RefMenus.Build(actions => SidebarView.QaSubmoduleMenu(submodule, host, actions))),
+            ];
+            Windows.UI.Color red = Theme.PaletteResources.Color("DestructiveFillColor");
+            var menus = new List<ProbeMenu>();
+            foreach ((string id, Microsoft.UI.Xaml.Controls.MenuFlyout? menu) in built)
+            {
+                var probed = new ProbeMenu { Id = id, Built = menu is not null };
+                if (menu is not null)
+                    MenuItems(menu.Items, null, red, probed.Items);
+                menus.Add(probed);
+            }
+
+            return menus;
+        }
+
+        /// <summary>Adds <paramref name="items"/> (in <paramref name="submenu"/>; null at the top) and their submenus'
+        /// items to <paramref name="into"/>; separators left out.</summary>
+        private static void MenuItems(
+            IEnumerable<Microsoft.UI.Xaml.Controls.MenuFlyoutItemBase> items, string? submenu, Windows.UI.Color red,
+            List<ProbeMenuItem> into)
+        {
+            foreach (Microsoft.UI.Xaml.Controls.MenuFlyoutItemBase item in items)
+            {
+                string? text = item switch
+                {
+                    Microsoft.UI.Xaml.Controls.MenuFlyoutItem entry => entry.Text,
+                    Microsoft.UI.Xaml.Controls.MenuFlyoutSubItem parent => parent.Text,
+                    _ => null,
+                };
+                if (text is null)
+                    continue;
+                string? name;
+                try
+                {
+                    name = Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(item)
+                        ?.GetName();
+                }
+                catch (Exception)
+                {
+                    name = null;
+                }
+
+                into.Add(new ProbeMenuItem
+                {
+                    Text = DisplayText.Sanitize(text, 200),
+                    AutomationName = name is null ? null : DisplayText.Sanitize(name, 200),
+                    Submenu = submenu,
+                    IsSubmenu = item is Microsoft.UI.Xaml.Controls.MenuFlyoutSubItem,
+                    Enabled = item.IsEnabled,
+                    Red = item.Foreground is SolidColorBrush brush && brush.Color.Equals(red),
+                });
+                if (item is Microsoft.UI.Xaml.Controls.MenuFlyoutSubItem sub)
+                    MenuItems(sub.Items, DisplayText.Sanitize(sub.Text, 200), red, into);
+            }
         }
 
         /// <summary>The front window and its shown repo layout once its log is complete; throws when it failed or never
@@ -10278,7 +10384,25 @@ namespace Histq.App
             public string Name { get; set; } = string.Empty;
             public List<ProbeRunning> Running { get; set; } = [];
             public List<ProbeLevel> Levels { get; set; } = [];
+            public List<ProbeMenu> Menus { get; set; } = [];
             public ProbeClose? Close { get; set; }
+        }
+
+        private sealed class ProbeMenu
+        {
+            public string Id { get; set; } = string.Empty;
+            public bool Built { get; set; }
+            public List<ProbeMenuItem> Items { get; set; } = [];
+        }
+
+        private sealed class ProbeMenuItem
+        {
+            public string Text { get; set; } = string.Empty;
+            public string? AutomationName { get; set; }
+            public string? Submenu { get; set; }
+            public bool IsSubmenu { get; set; }
+            public bool Enabled { get; set; }
+            public bool Red { get; set; }
         }
 
         private sealed class ProbeRunning
@@ -10376,7 +10500,8 @@ namespace Histq.App
     /// <item><c>push-rejected</c>: the bare repository's branch moved on by a commit of its own (<c>commit-tree</c> and
     /// <c>update-ref</c> run in the bare repository, so the fixture's remote-tracking ref stays stale) and a different
     /// local commit made: the Push button clicked, git refuses it as not a fast-forward and, the branch not behind its
-    /// stale remote-tracking ref, no offer is asked: the failure toast with the push hint; the remote unchanged.</item>
+    /// stale remote-tracking ref, no offer is asked: the failure toast with the push hint and its Pull button; the
+    /// remote unchanged.</item>
     /// <item><c>fetch</c>: Fetch All (the session call the Fetch button makes), until the tab shows the branch 1 ahead
     /// and 1 behind.</item>
     /// <item><c>push-lease</c>: the Push button clicked again, the sync prompt answered Force Push when it is the Force
@@ -10386,14 +10511,22 @@ namespace Histq.App
     /// per run) pushed as the branch menu's Push does (<see cref="RepoTabSession.PushAsync"/>), the first-push dialog
     /// answered (the request's default remote, the same name, upstream on): the remote gets the branch, its upstream is
     /// set. The branch stays, locally and on the remote.</item>
+    /// <item><c>push-hint</c>: the bare repository's branch moved on again (the branch at its now stale remote-tracking
+    /// commit): the Push button clicked, git refuses it (fetch first, a <c>NonFastForward</c>), no offer: the failure
+    /// toast with the push hint, its card up with the action "Pull" (FailureHints' pull at 76522de); the remote
+    /// unchanged.</item>
+    /// <item><c>hint-pull</c>: that card's Pull button pressed (its automation peer's invoke raises the Click a press
+    /// raises, <see cref="ToastHost.QaAction"/>): the toolbar's Pull, the running status from the click's turn, the
+    /// branch and its remote-tracking ref fast-forwarded to the remote's commit, the success toast "Pull", the card
+    /// closed (<c>cardGone</c>).</item>
     /// </list>
     /// The prompts (<see cref="RepoTabSession.AskSync"/>, <see cref="RepoTabSession.AskPushNewBranch"/>) are answered by
     /// the probe instead of their dialogs, at once (a completed task), and recorded; any other prompt is answered "no
     /// answer" (null, as Esc). The session's own delegates are put back afterwards. Each step records <c>before</c> and
     /// <c>after</c> (<c>head</c>, <c>branch</c>, <c>tracking</c>, <c>remote</c> from <c>ls-remote</c>, <c>upstream</c>),
     /// the commits the probe <c>made</c>, its <c>toasts</c> (kind, title, detail: the success outcome or the failure's
-    /// hint, git's message), the <c>errorKinds</c> each failed operation threw (also a rejection turned into an offer),
-    /// the <c>prompts</c> asked and their answers, the first-push request, and <c>timing</c>: <c>titleAtClick</c> (the
+    /// hint, git's message; for the rejected pushes also <c>cardShown</c> and its card's <c>action</c> label), the
+    /// <c>errorKinds</c> each failed operation threw (also a rejection turned into an offer), the <c>prompts</c> asked and their answers, the first-push request, and <c>timing</c>: <c>titleAtClick</c> (the
     /// footer's running status read in the click's own turn shows the operation), <c>runningChangedFrames</c> and
     /// <c>runningChangedMs</c> (frames drawn and time from the click to the session's first RunningChanged for it: 0
     /// frames when the click's handler ran in its turn), <c>titleFrame</c> and <c>titleMs</c> (the first frame showing
@@ -10545,7 +10678,7 @@ namespace Histq.App
             session.QaOperationFailed += OnOperationFailed;
             try
             {
-                await StepsAsync(windows, window, session, git, bar);
+                await StepsAsync(windows, window, layout, session, git, bar);
             }
             finally
             {
@@ -10558,7 +10691,8 @@ namespace Histq.App
         }
 
         private async Task StepsAsync(
-            WindowManager windows, MainWindow window, RepoTabSession session, SyncGit git, Shell.CommandBar bar)
+            WindowManager windows, MainWindow window, RepoLayoutView layout, RepoTabSession session, SyncGit git,
+            Shell.CommandBar bar)
         {
             _step = "preconditions";
             (string branch, string bare, (string Name, string Email) identity) =
@@ -10605,6 +10739,7 @@ namespace Histq.App
             _answer = _ => null;
             await StepAsync(rejected, window, session, git, PushTitle(session, branch), ["Push ", "Force push "],
                 await ClickWhenEnabledAsync(bar.QaPushButton, rejected));
+            ReadCards(rejected, window.QaToasts, layout);
 
             // 4. Fetch All: the branch now 1 ahead and 1 behind its remote-tracking ref.
             _step = "fetch";
@@ -10638,6 +10773,48 @@ namespace Histq.App
                 probeBranch);
             await StepAsync(first, window, session, git, $"Push {probeBranch} to {Remote}/{probeBranch}",
                 ["Push "], () => session.PushAsync(probeBranch));
+
+            // 7. The remote moved on again, the branch at its stale remote-tracking commit: rejected, no offer, the
+            // toast with the push hint and its Pull button.
+            _step = "push-hint";
+            string remoteAgain = await git.BareCommitAsync(bare, identity, diverged, $"histq sync probe {name}: remote again");
+            await git.BareUpdateRefAsync(bare, "refs/heads/" + branch, remoteAgain, diverged);
+            await WaitShownAsync(session, refs => Local(refs, branch) is { Ahead: 0, Behind: 0 } local
+                && local.Commit == diverged && Tracking(refs, upstream)?.Commit == diverged,
+                "the branch at its remote-tracking commit");
+            SyncStep hint = NewStep("push-hint", "Push button", branch);
+            hint.Made = [remoteAgain];
+            _answer = _ => null;
+            await StepAsync(hint, window, session, git, PushTitle(session, branch), ["Push ", "Force push "],
+                await ClickWhenEnabledAsync(bar.QaPushButton, hint));
+            ReadCards(hint, window.QaToasts, layout);
+
+            // 8. That toast's Pull button pressed (its automation peer's invoke raises the Click a press raises): the
+            // toolbar's Pull, the branch fast-forwarded to the remote's commit, the card closed.
+            _step = "hint-pull";
+            SyncStep hintPull = NewStep("hint-pull", "the push-hint toast's Pull button", branch);
+            SyncToast card = hint.Toasts.FirstOrDefault(toast => toast.Kind == nameof(ToastKind.Failure))
+                ?? throw new InvalidOperationException("the rejected push showed no failure toast");
+            Microsoft.UI.Xaml.Controls.Button pullButton = window.QaToasts.QaAction(
+                    ToastKind.Failure, card.RawTitle, card.RawDetail, card.RawMessage, layout).Button
+                ?? throw new InvalidOperationException("the rejected push's toast has no action button");
+            await StepAsync(hintPull, window, session, git, "Pull", ["Pull"], Click(pullButton, hintPull));
+            hintPull.CardGone = !window.QaToasts.QaFind(
+                ToastKind.Failure, card.RawTitle, card.RawDetail, card.RawMessage, layout).Shown;
+        }
+
+        /// <summary>Each of <paramref name="step"/>'s toasts as the window shows it (<paramref name="owner"/>'s card with
+        /// its texts): <c>cardShown</c> and its action's label (<c>action</c>, null for none).</summary>
+        private static void ReadCards(SyncStep step, ToastHost host, RepoLayoutView owner)
+        {
+            foreach (SyncToast toast in step.Toasts)
+            {
+                if (!Enum.TryParse(toast.Kind, out ToastKind kind))
+                    continue;
+                toast.CardShown = host.QaFind(kind, toast.RawTitle, toast.RawDetail, toast.RawMessage, owner).Shown;
+                toast.Action = host.QaAction(kind, toast.RawTitle, toast.RawDetail, toast.RawMessage, owner).Label
+                    is { } label ? Shown(label) : null;
+            }
         }
 
         /// <summary>Checks what the run needs before any write (<c>preconditions</c>); throws on the first miss after
@@ -10838,6 +11015,9 @@ namespace Histq.App
                 Detail = detail is null ? null : Shown(detail),
                 Message = message is null ? null : Shown(message),
                 Ms = step.Timing.Since(),
+                RawTitle = title,
+                RawDetail = detail,
+                RawMessage = message,
             });
             if (_endsOn is { } ends && ends.Any(prefix => title.StartsWith(prefix, StringComparison.Ordinal)))
                 _ended?.TrySetResult();
@@ -10909,15 +11089,20 @@ namespace Histq.App
                 var failed = new List<string>();
                 if (_result.Preconditions is not { Ok: true })
                     failed.Add("preconditions");
-                string hint = RepoTabSession.PushFailureHint(GitError.NonFastForward(1, string.Empty)) ?? string.Empty;
+                string hintText = RepoTabSession.PushFailureHint(GitError.NonFastForward(1, string.Empty)) ?? string.Empty;
                 SyncStep? pull = Find("pull");
                 SyncStep? push = Find("push");
                 SyncStep? rejected = Find("push-rejected");
                 SyncStep? fetch = Find("fetch");
                 SyncStep? lease = Find("push-lease");
                 SyncStep? first = Find("push-new-branch");
-                if (pull is null || push is null || rejected is null || fetch is null || lease is null || first is null)
+                SyncStep? hint = Find("push-hint");
+                SyncStep? hintPull = Find("hint-pull");
+                if (pull is null || push is null || rejected is null || fetch is null || lease is null || first is null
+                    || hint is null || hintPull is null)
+                {
                     failed.Add("steps");
+                }
 
                 if (pull is not null)
                 {
@@ -10944,7 +11129,8 @@ namespace Histq.App
                     string? remoteMoved = rejected.Made?.ElementAtOrDefault(0);
                     string? diverged = rejected.Made?.ElementAtOrDefault(1);
                     Check(rejected, "failure", rejected.Toasts.Any(toast => toast.Kind == "Failure"));
-                    Check(rejected, "hint", rejected.Toasts.Any(toast => toast.Kind == "Failure" && toast.Detail == hint));
+                    Check(rejected, "hint", rejected.Toasts.Any(toast => toast.Kind == "Failure" && toast.Detail == hintText));
+                    Check(rejected, "pullAction", rejected.Toasts.Any(toast => toast is { Kind: "Failure", Action: "Pull" }));
                     Check(rejected, "nonFastForward",
                         rejected.ErrorKinds.Any(error => error.Kind == "GitError." + GitErrorKind.NonFastForward));
                     Check(rejected, "noPrompt", rejected.Prompts.Count == 0);
@@ -10988,6 +11174,35 @@ namespace Histq.App
                     Check(first, "upstreamSet", first.Before?.Upstream is null
                         && first.After?.Upstream == Shown($"refs/remotes/{Remote}/{first.RawBranch}")
                         && first.After?.Tracking == diverged);
+                }
+
+                if (hint is not null)
+                {
+                    string? remoteAgain = hint.Made?.FirstOrDefault();
+                    Check(hint, "failure", hint.Toasts.Any(toast => toast is { Kind: "Failure", CardShown: true }));
+                    Check(hint, "hint", hint.Toasts.Any(toast => toast.Kind == "Failure" && toast.Detail == hintText));
+                    Check(hint, "pullAction", hint.Toasts.Any(toast => toast is { Kind: "Failure", Action: "Pull" }));
+                    Check(hint, "nonFastForward",
+                        hint.ErrorKinds.Any(error => error.Kind == "GitError." + GitErrorKind.NonFastForward));
+                    Check(hint, "noPrompt", hint.Prompts.Count == 0);
+                    Check(hint, "remoteKept", remoteAgain is not null && hint.After?.Remote == remoteAgain);
+                    Check(hint, "branchKept", hint.Before?.Branch is { } kept && hint.After?.Branch == kept
+                        && hint.After.Tracking == kept);
+                    CheckClickFrame(hint);
+                }
+
+                if (hintPull is not null)
+                {
+                    string? remoteAgain = hint?.Made?.FirstOrDefault();
+                    Check(hintPull, "enabledAtClick", hintPull.Timing.EnabledAtClick == true);
+                    Check(hintPull, "success", hintPull.Toasts.Any(toast => toast is { Kind: "Success", Title: "Pull" })
+                        && hintPull.Toasts.All(toast => toast.Kind == "Success"));
+                    Check(hintPull, "noPrompt", hintPull.Prompts.Count == 0);
+                    Check(hintPull, "headMoved", remoteAgain is not null && hintPull.After?.Head == remoteAgain
+                        && hintPull.After.Branch == remoteAgain);
+                    Check(hintPull, "trackingMoved", remoteAgain is not null && hintPull.After?.Tracking == remoteAgain);
+                    Check(hintPull, "cardGone", hintPull.CardGone == true);
+                    CheckClickFrame(hintPull);
                 }
 
                 failed.AddRange(_result.Steps.Where(step => step.Failed.Count > 0).Select(step => step.Id));
@@ -11272,6 +11487,7 @@ namespace Histq.App
             public bool Ended { get; set; }
             public bool? Returned { get; set; }
             public bool? Shown { get; set; }
+            public bool? CardGone { get; set; }
             public double? Ms { get; set; }
             public List<SyncToast> Toasts { get; set; } = [];
             public List<SyncError> ErrorKinds { get; set; } = [];
@@ -11301,6 +11517,22 @@ namespace Histq.App
             public string? Detail { get; set; }
             public string? Message { get; set; }
             public double? Ms { get; set; }
+
+            /// <summary>The window shows its card (read after the step; null: not read).</summary>
+            public bool? CardShown { get; set; }
+
+            /// <summary>Its card's action label ("Pull"); null for none or not read.</summary>
+            public string? Action { get; set; }
+
+            /// <summary>The event's texts, to find its card. Never written.</summary>
+            [JsonIgnore]
+            public string RawTitle { get; set; } = string.Empty;
+
+            [JsonIgnore]
+            public string? RawDetail { get; set; }
+
+            [JsonIgnore]
+            public string? RawMessage { get; set; }
         }
 
         private sealed class SyncError
@@ -19278,14 +19510,33 @@ namespace Histq.App.Shell
         internal (bool Shown, ToastKind? Look, bool HasAction, string? CopyText) QaFind(
             ToastKind kind, string title, string? detail, string? message, object? owner)
         {
+            if (QaCard(kind, ref title, ref detail, ref message, owner) is not { } found)
+                return (false, null, false, null);
+            return (true, QaLook(found), found.HasAction, message is null ? null : CopyText(title, detail, message));
+        }
+
+        /// <summary>The action of the card <see cref="QaFind"/> finds for these raw texts: its button's label as the
+        /// card shows it and the button (a probe invokes it through its automation peer: the Click a press raises);
+        /// nulls when that card is not up or has no action.</summary>
+        internal (string? Label, Microsoft.UI.Xaml.Controls.Button? Button) QaAction(
+            ToastKind kind, string title, string? detail, string? message, object? owner) =>
+            QaCard(kind, ref title, ref detail, ref message, owner) is { HasAction: true } found
+                ? (found.QaActionButton.Content as string, found.QaActionButton)
+                : (null, null);
+
+        /// <summary>The card made from these raw texts (normalized here as <see cref="Add"/> stores them), if it is up
+        /// now.</summary>
+        private Card? QaCard(ToastKind kind, ref string title, ref string? detail, ref string? message, object? owner)
+        {
             title = DisplayText.Sanitize(title, TitleLimit);
             detail = string.IsNullOrWhiteSpace(detail) ? null : SanitizeLines(DisplayText.RedactUrlCredentials(detail));
             message = kind != ToastKind.Failure || string.IsNullOrWhiteSpace(message)
                 ? null
                 : DisplayText.RedactUrlCredentials(message).Trim();
-            if (_cards.Find(card => card.Same(kind, title, detail, message, owner, null)) is not { } found)
-                return (false, null, false, null);
-            return (true, QaLook(found), found.HasAction, message is null ? null : CopyText(title, detail, message));
+            string shownTitle = title;
+            string? shownDetail = detail;
+            string? shownMessage = message;
+            return _cards.Find(card => card.Same(kind, shownTitle, shownDetail, shownMessage, owner, null));
         }
 
         /// <summary>The kind <paramref name="card"/>'s icon draws: its lane colour (the card's success, warning and
@@ -19631,6 +19882,19 @@ namespace Histq.App.Sidebar
     /// <summary>What the row click probe's sidebar mode reads and drives (<see cref="QaRowClickProbe"/>).</summary>
     public sealed partial class SidebarView
     {
+        /// <summary>The remote card's menu of <paramref name="name"/> as its right click builds it (the toast probe's
+        /// menus step).</summary>
+        internal static List<Microsoft.UI.Xaml.Controls.MenuFlyoutItemBase> QaRemoteMenu(
+            string name, IRepoMenuHost host, TabContextMenu.MenuActions actions) => RemoteMenu(name, host, actions);
+
+        /// <summary>A worktree row's menu as its right click builds it (the toast probe's menus step).</summary>
+        internal static List<Microsoft.UI.Xaml.Controls.MenuFlyoutItemBase> QaWorktreeMenu(
+            string path, IRepoMenuHost host, TabContextMenu.MenuActions actions) => WorktreeMenu(path, host, actions);
+
+        /// <summary>A submodule row's menu as its right click builds it (the toast probe's menus step).</summary>
+        internal static List<Microsoft.UI.Xaml.Controls.MenuFlyoutItemBase> QaSubmoduleMenu(
+            string path, IRepoMenuHost host, TabContextMenu.MenuActions actions) => SubmoduleMenu(path, host, actions);
+
         /// <summary><c>-HistqShowHidden YES</c>: the Local, Remote and Tags cards list their hidden rows, as their eyes do.</summary>
         internal void QaShowHidden()
         {

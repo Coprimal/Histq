@@ -182,7 +182,7 @@ internal sealed class DiffHunkActions
             // Discard and Revert ask first: their titles end with an ellipsis, as on the Mac.
             bool asks = action is PatchBuilder.Action.Discard or PatchBuilder.Action.Revert;
             menu.Items.Add(actions.Item(Verb(action) + " " + what + (asks ? "…" : ""), () => apply(action, lines, file),
-                enabled: !busy));
+                enabled: !busy, destructive: action == PatchBuilder.Action.Discard));
         }
 
         return menu;

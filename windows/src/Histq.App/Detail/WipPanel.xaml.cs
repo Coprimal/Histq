@@ -405,7 +405,7 @@ public sealed partial class WipPanel : UserControl
             {
                 actions.Item("Stage File", () => Stage([file]), enabled: !Busy(new WriteKey(WriteAction.Stage, file.Path))),
                 actions.Item(untracked ? "Delete File…" : "Discard Changes…", () => _ = ConfirmDiscardAsync(file),
-                    enabled: !Busy(new WriteKey(WriteAction.Discard, file.Path))),
+                    enabled: !Busy(new WriteKey(WriteAction.Discard, file.Path)), destructive: true),
             };
             items.AddRange(EditFile(file, staged: false, actions));
             items.AddRange(StashEntry(file.Path, actions));
@@ -420,7 +420,7 @@ public sealed partial class WipPanel : UserControl
         {
             actions.Item("Stage Folder", () => Stage(files), enabled: !AnyBusy(WriteAction.Stage, files)),
             actions.Item("Discard Changes in Folder…", () => _ = ConfirmDiscardFolderAsync(row.Path, files),
-                enabled: !AnyBusy(WriteAction.Discard, files)),
+                enabled: !AnyBusy(WriteAction.Discard, files), destructive: true),
         };
         folderItems.AddRange(StashEntry(row.Path, actions));
         if (files.Count > 0 && files.All(change => change.Kind == FileChangeKind.Untracked))

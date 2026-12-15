@@ -1856,8 +1856,8 @@ public sealed partial class SidebarView : UserControl
             actions.Item($"Rename {shown}…", () => _ = RenameRemoteAsync(host, name)),
             actions.Item("Set URL…", () => _ = SetRemoteUrlAsync(host, name, url)),
             new MenuFlyoutSeparator(),
-            actions.Item($"Push Mirror to {shown}…", () => _ = PushMirrorAsync(host, name, url)),
-            actions.Item($"Remove {shown}…", () => _ = RemoveRemoteAsync(host, name, url)),
+            actions.Item($"Push Mirror to {shown}…", () => _ = PushMirrorAsync(host, name, url), destructive: true),
+            actions.Item($"Remove {shown}…", () => _ = RemoveRemoteAsync(host, name, url), destructive: true),
             new MenuFlyoutSeparator(),
             actions.Item("Copy URL", () => host.Copy(url ?? "", "URL"), enabled: url is not null),
         ];
@@ -2043,7 +2043,8 @@ public sealed partial class SidebarView : UserControl
             copy,
             actions.Item("Reveal in File Explorer", () => RevealSubmodule(host, path), enabled: submodule is not null),
             new MenuFlyoutSeparator(),
-            actions.Item("Remove…", () => _ = RemoveSubmoduleAsync(host, path), enabled: canWrite, toolTip: nested),
+            actions.Item("Remove…", () => _ = RemoveSubmoduleAsync(host, path), enabled: canWrite, toolTip: nested,
+                destructive: true),
         ];
     }
 
@@ -2214,10 +2215,11 @@ public sealed partial class SidebarView : UserControl
             actions.Item("Open in New Tab", () => host.Manager.OpenWorktree(host.Session, path), enabled: canOpen),
             new MenuFlyoutSeparator(),
             actions.Item($"Remove {name}…", () => _ = RemoveWorktreeAsync(host, path),
-                enabled: info is not null && reason is null, toolTip: reason),
+                enabled: info is not null && reason is null, toolTip: reason, destructive: true),
         };
         if (info is { IsDirty: true } && reason is null)
-            items.Add(actions.Item($"Force Remove {name}…", () => _ = ForceRemoveWorktreeAsync(host, path)));
+            items.Add(actions.Item($"Force Remove {name}…", () => _ = ForceRemoveWorktreeAsync(host, path),
+                destructive: true));
         items.Add(new MenuFlyoutSeparator());
         // The card's menu without Add Worktree… (the Mac's dropFirst).
         items.AddRange(WorktreesMenu(host, actions).Skip(1));

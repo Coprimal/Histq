@@ -589,7 +589,7 @@ internal sealed class PrTimelineSlots
         if (target.CanDelete)
         {
             MenuFlyoutItem delete = Item("Delete…", () => ConfirmDelete(target, _layer.XamlRoot));
-            delete.Foreground = PaletteResources.Brush("DiffRemovedSignBrush");
+            MenuStyles.Destructive(delete);
             menu.Items.Add(delete);
         }
 
