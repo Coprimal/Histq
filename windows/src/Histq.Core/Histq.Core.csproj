@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Portable: no Windows-only dependency; Win32 P/Invoke only behind OperatingSystem.IsWindows(), so it builds and tests on the Mac. -->
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Histq.Core</RootNamespace>
+    <AssemblyName>Histq.Core</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Histq.Core.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Managed only (ships a net10.0 lib), no native code: the markdown parser behind MarkdownHtml. -->
+    <PackageReference Include="Markdig" />
+  </ItemGroup>
+</Project>

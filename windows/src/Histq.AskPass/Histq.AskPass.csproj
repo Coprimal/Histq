@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Exe for now: phase 4's VM run decides whether WinExe is needed so a launch from git with no console flashes none. -->
+    <OutputType>Exe</OutputType>
+    <!-- Same target and minimum as the App, so the publish into its folder carries the same .NET runtime. -->
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.22000.0</SupportedOSPlatformVersion>
+    <TargetPlatformMinVersion>10.0.22000.0</TargetPlatformMinVersion>
+    <Platforms>x64;ARM64</Platforms>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <!-- Only with a RID: a RID-less build (the Mac check) fails with NETSDK1031 when self-contained. -->
+    <SelfContained Condition="'$(RuntimeIdentifier)' != ''">true</SelfContained>
+    <AssemblyName>histq-askpass</AssemblyName>
+    <RootNamespace>Histq.AskPass</RootNamespace>
+    <!-- Never PublishTrimmed or NativeAOT: a plain self-contained publish into the App's folder. -->
+  </PropertyGroup>
+</Project>

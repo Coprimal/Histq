@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The working tree in the detail panel (ported from WIPPanel.swift at fa39b0c), each part in its own card on the sheet:
+    the conflicted files (only when there are some, as tall as their rows up to six and a half), the unstaged files and
+    the staged files (only when there are some), sharing the free height, and the commit box below them (only while
+    something is staged or Amend is on). The cards' contents (header, buttons, file rows, commit box) are made in
+    WipPanel.xaml.cs; a hidden card's row and the gap above it go to 0.
+-->
+<UserControl
+    x:Class="Histq.App.Detail.WipPanel"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <UserControl.Resources>
+        <!-- A card on the sheet (the repo layout's PanelCardStyle). -->
+        <Style x:Key="WipCardStyle" TargetType="Border">
+            <Setter Property="Background" Value="{StaticResource SheetCardBrush}" />
+            <Setter Property="BorderBrush" Value="{StaticResource SheetCardBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="{StaticResource CardCornerRadius}" />
+        </Style>
+    </UserControl.Resources>
+
+    <Grid x:Name="CardsGrid">
+        <Grid.RowDefinitions>
+            <RowDefinition x:Name="ConflictedRow" Height="0" />
+            <RowDefinition x:Name="ConflictedGap" Height="0" />
+            <RowDefinition x:Name="UnstagedRow" Height="*" />
+            <RowDefinition x:Name="StagedGap" Height="0" />
+            <RowDefinition x:Name="StagedRow" Height="0" />
+            <RowDefinition x:Name="CommitGap" Height="0" />
+            <RowDefinition x:Name="CommitRow" Height="0" />
+        </Grid.RowDefinitions>
+
+        <Border
+            x:Name="ConflictedCard"
+            AutomationProperties.Name="Conflicted"
+            Style="{StaticResource WipCardStyle}"
+            Visibility="Collapsed" />
+        <Border
+            x:Name="UnstagedCard"
+            Grid.Row="2"
+            AutomationProperties.Name="Unstaged"
+            Style="{StaticResource WipCardStyle}" />
+        <Border
+            x:Name="StagedCard"
+            Grid.Row="4"
+            AutomationProperties.Name="Staged"
+            Style="{StaticResource WipCardStyle}"
+            Visibility="Collapsed" />
+        <Border
+            x:Name="CommitCard"
+            Grid.Row="6"
+            AutomationProperties.Name="Commit"
+            Style="{StaticResource WipCardStyle}"
+            Visibility="Collapsed" />
+    </Grid>
+</UserControl>

@@ -1,0 +1,7768 @@
+#!/usr/bin/env bash
+# Data and checks for the Windows QA runs (the phase 5 spike, the M2 exit), run on the Mac.
+#
+# Usage:
+#   windows/scripts/qa-data.sh fixtures [out] [name...]
+#       With names (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts; an fx- prefix and a .zip suffix are dropped), builds and zips
+#       only those, into [out]. Without, builds scripts/make-fixtures.sh's repos (--big 200000 --portable) in a temp folder and zips the graph fixture
+#       and the 200k-commit one into [out] (default ~/Downloads/HistqQA-data): fx-graph.zip (folder graph) and
+#       fx-big-200k.zip (folder big-200k), each unzipped into C:\HistqQA\fx in the VM. The graph fixture also gets
+#       slash-named refs for the sidebar's folder tree, at existing commits outside series' own (no new rows, and
+#       hiding series still hides its 5 commits): branches topic/a and topic/b/c, tag release/1.0 (a "feature/..."
+#       folder can't sit beside its existing branch feature in git). It also builds fx-diff.zip (folder diff, made here
+#       with a fixed identity and fixed dates, so its commits are the same on every run): HEAD rewrites 2,500 lines of
+#       the 5,000-line src/Big.cs (blocks of 5 changed lines, 5 apart, one of them over 3,000 characters long for the
+#       wrap check), which git shows as one 7,499-row hunk; it also edits README.md and adds src/Small.cs. The diff
+#       scroll gate opens it with -HistqOpenFile HEAD:src/Big.cs -HistqDiffScrollProbe 10. And fx-images.zip (folder
+#       images, made the same way): HEAD changes images/logo.png, images/photo.jpg, images/icon.gif and
+#       images/badge.webp (120 x 80 px each, before and after; the bytes are embedded below, so no image tool is needed)
+#       and the binary data/blob.bin, and adds images/huge.png (4,100 x 2 px, over the 4,096 px cap) and
+#       images/photo.heic (an HEIF header only), which show "no preview". Open them with -HistqOpenFile HEAD:<path>.
+#       And fx-wip.zip (folder wip, for the write checks: stage, commit, amend, discard, ignore), made the same way, with
+#       user.name/user.email and core.autocrlf=true in its own .git/config: HEAD's message has a multi-line body with a
+#       U+202E (right-to-left override) kept raw; the working tree has unstaged changes (src/app.txt, an LF file with
+#       lines 2 and 5 changed, and crlf.txt, a CRLF file whose blob is LF through autocrlf, with lines 2 and 4 changed),
+#       staged ones (notes.txt modified, staged-new.txt added) and untracked files (untracked.txt, build.tmp,
+#       logs/debug.log). -HistqStageFileProbe src/app.txt stages one file; -HistqStageLineProbe src/app.txt:2 (or
+#       crlf.txt:2) stages one line of two, and the M3 exit run edits HEAD's subject and checks the body stays the same.
+#       And fx-limits.zip (folder limits, for the blame's size and binary notices), made the same way, with
+#       user.name/user.email in its own .git/config: HEAD commits big.txt (2,200,000 bytes of text, over the 2 MiB
+#       cap), image.png (8 x 8 px) and readme.txt; the working tree has image.png modified (another valid PNG), so it
+#       shows in the WIP row. A symlink can't travel in a zip: the VM run makes one to readme.txt itself.
+#       And fx-endings.zip (folder endings, for the editor gate's line endings), made the same way, with
+#       user.name/user.email in its own .git/config: HEAD commits README.md only; the working tree has these files
+#       untracked (so they show as WIP rows), each "first", "second", "third" with LF breaks but for its own kind:
+#       crlf-bom.txt (a UTF-8 BOM, CRLF breaks, no final newline), lf.txt (LF, a final newline), mixed.txt (one CRLF),
+#       lone-cr.txt (one lone CR), ls.txt (one U+2028), nel.txt (one U+0085), vt.txt (one VT, 0x0B) and ff.txt (one FF,
+#       0x0C). The editor gate opens each with -HistqEditorRun <file>:<steps>; its 2 MB file is fx-big-file's
+#       Sources/Big.swift (perf-fixtures).
+#       And fx-stash.zip (folder stash, for the stash checks), made the same way, with user.name/user.email and
+#       core.autocrlf=false in its own .git/config: HEAD changes line 2 of file.txt one way, its one stash (stash@{0},
+#       "Change line 2") another way, so a pop stops on file.txt's conflict and keeps the stash (checked on a copy
+#       here); the working tree is clean. The VM's -HistqOpRun "stash-pop;state" reads the toast and the state after.
+#       And fx-ops.zip (folder ops, for the local operations' UI checks), made the same way, with user.name/user.email
+#       and core.autocrlf=false in its own .git/config. HEAD is main; its one change is app.txt's line 6, unstaged.
+#       Branches: other (line 2 of app.txt changed, so checking it out is refused over the dirty app.txt and an
+#       auto-stash re-applies cleanly), unmerged (2 commits not in main: Delete Anyway), ff-target (main's first
+#       commit, 4 behind main: fast-forward), conflict (merging it into main stops on conflict.txt), feature (tracks
+#       origin/feature: 1 ahead, 2 behind) and feature-behind (tracks origin/feature: 0 ahead, 2 behind); main tracks
+#       origin/main (equal). Tags: pick-stops (a commit off main; cherry-picking it stops on pick.txt) and
+#       revert-stops (a commit in main whose line a later main commit changes; reverting it stops on revert.txt).
+#       Only other touches app.txt. The remote origin is a bare repo inside the fixture, .git/origin.git, with the
+#       relative URL .git/origin.git (git resolves it from the worktree's top), so the unzipped folder should need no
+#       fix-up (checked here on a moved copy, from the top and from a subfolder). Every case is checked here on a copy
+#       of the finished fixture (dirty app.txt included).
+#       And fx-conflicts.zip (folder conflicts, for the conflict editor's write checks), made the same way, with
+#       user.name/user.email and core.autocrlf=false in its own .git/config and the merge tool qa
+#       (mergetool.qa.cmd = cp "$REMOTE" "$MERGED": it stages side B, theirs; mergetool.qa.trustExitCode = true;
+#       mergetool.keepBackup = false, so no .orig file is left): main merging feature, stopped with MERGE_HEAD on six
+#       unmerged paths: lf.txt (a text conflict, LF breaks, two conflicts), crlf.txt (CRLF breaks), image.bin (binary:
+#       NUL bytes), deleted.txt (modified on main, deleted on feature: stages 1 and 2), latin1.txt (ISO-8859-1 bytes,
+#       not UTF-8) and big.txt (text, every stage over 2 MiB + 1 KiB, so the too large chooser shows). Checked on a copy:
+#       the six paths and their stages, and the qa tool staging stage 3 of lf.txt.
+#   windows/scripts/qa-data.sh perf-fixtures [out]
+#       The perf gates' fixtures (not part of "fixtures"; long: the 1M build takes minutes), each zip skipped when it is
+#       already in [out] (default ~/Downloads/HistqQA-data): fx-big-1m.zip (folder big-1m: scripts/make-fixtures.sh
+#       --big 1000000 --portable, src/f1.txt changed in every 97th commit, with a commit-graph written as the Mac's
+#       big-cg), and from --perf-extra fx-deep-file.zip (folder deep-file: src/Engine.swift, 20,000 lines changed by
+#       5,000 commits, renamed from src/OldEngine.swift) and fx-big-file.zip (folder big-file: Sources/Big.swift,
+#       2,000,000 bytes). The file history gate runs -HistqToolWalk history:src/f1.txt on big-1m, the blame gate
+#       -HistqToolWalk blame:src/Engine.swift on deep-file. Also from --perf-extra (the identity in the repo's own
+#       config, core.autocrlf=false added here): fx-big-conflict.zip (folder big-conflict: main merging feature, stopped
+#       with MERGE_HEAD on one unmerged path, Sources/Conflict.swift, stages 1/2/3, 200 conflict regions, under
+#       2,000,000 bytes) and fx-long-line.zip (folder long-line: data/long.json, one line of 1,000,000 bytes with its
+#       newline, one value changed in HEAD, for the diff table's and the blame's 1 MB row). And, made here (hermetic and
+#       fixed like fx-stash), fx-long-conflict.zip (folder long-conflict: main merging feature, stopped on long.txt, its
+#       one conflict region a 1,000,000-byte line (with its newline) on side A, HEAD's, and a short line on side B;
+#       under 2,000,000 bytes). Each of these three is checked on an unzipped copy (prints "OK <name>: ..." with its
+#       stages, region count or line length and size; a failing zip is deleted). An unzipped copy's index holds stale
+#       stat data: in the VM run `git update-index -q --refresh` in the fresh copy before any timing.
+#   windows/scripts/qa-data.sh check-tool <tool-walk.json> <limitMs>
+#       Checks a -HistqToolWalk output: ok, and medianFirstRowsMs <= limitMs (an integer; 160 for the file history
+#       gate). Prints each run's firstRowsMs, doneMs, chunksDoneMs (a blame) and rows, then PASS or FAIL; exits 1 on
+#       FAIL.
+#   windows/scripts/qa-data.sh check-conflict-writes <conflict-run.json> [--chooser <kind>]
+#       Grades a -HistqConflictRun output with write steps (save, chunks, take:a|b, keep, delete, mergetool[:<tool>],
+#       leave[:save|dont|cancel]) on a fresh fx-conflicts copy: ok, every step ok, at least one write step,
+#       placeholderFrame 1, wipSelected equal to the run's path, and each write step graded again from its fields:
+#       save, take, keep and mergetool resolved (unmerged false) with indexBlob = expectedBlob; chunks still unmerged
+#       on the same stages with worktreeMatches; delete resolved with no indexBlob and no file; leave prompted exactly
+#       when dirty, the editor still open only for a dirty Cancel, resolved with indexBlob = expectedBlob after a dirty
+#       Save and still unmerged otherwise. With --chooser, the run's chooser (binary, modify-delete, too-large,
+#       too-large-deleted; "text" for none) must be that kind. Prints PASS or FAIL per check; exits 1 on any FAIL or
+#       missing file, 2 on bad arguments.
+#   windows/scripts/qa-data.sh check-rebase <rebase-run.json>
+#       Grades a -HistqRebaseRun output (Probes/rebase-run.json). The run's spec is
+#       <base>:[order=<i,j,...>;]<action>,<action>,... (no spaces: PowerShell 5 passes it as one argument): the commit
+#       <base> names (HEAD~3, a branch, a hash) opens "Interactive Rebase from Here..." through the graph menu's item;
+#       order= (optional, then ";") lists the rows' 0-based positions, oldest first, in their new order; then one action
+#       per row in that order: pick, reword=<message> ("_" for spaces, no comma or semicolon), squash, fixup, drop, edit.
+#       The phase-5 VM check on a fresh fx-ops copy (reorder + reword + squash, then Undo and Redo):
+#         -HistqRebaseRun 'HEAD~3:order=1,0,2,3;reword=QA_reworded,pick,pick,squash'
+#       (subjects after: "QA reworded", "Change conflict.txt on main", "Change revert.txt to v2"). Checks: ok, no error;
+#       skeletonAtOpen and skeletonFrame <= 2 (the sheet's skeleton in the click's call and on the next frames); the
+#       rows as arranged are the rows read, in the spec's order with the spec's actions; subjects equal the subjects
+#       recomputed here from the spec (pick and edit rows keep theirs, a reword row takes its message, squash, fixup and
+#       drop rows add none) and the probe's expectedSubjects; done, outcome Done, no operation in progress; journalTitle
+#       "Interactive rebase"; undo and redo done, each restoring its state (undoRestored, redoRestored); the rebase
+#       folder removed; no failure or warning toast. Prints INFO lines (times: sheetSkeletonMs, listMs,
+#       startToRefreshMs) and PASS or FAIL per check; exits 1 on any FAIL or a missing file, 2 on bad arguments.
+#   windows/scripts/qa-data.sh check-activity <activity-log.json> [--secret <text>]... <title>...
+#       Grades a -HistqOpenActivityLog output (Probes/activity-log.json, written after the run's other probes: an
+#       -HistqOpRun's steps). <title>... are the outcomes the run should have logged, newest first, as the toasts title
+#       them (a failure "<title> failed", redacted). The phase-6 VM check on a fresh fx-ops copy:
+#         -HistqOpRun "branch-create qa-activity;checkout https://qa:qa-secret@example.invalid/x" -HistqOpenActivityLog YES
+#         check-activity activity-log.json --secret qa-secret "Checkout https://example.invalid/x failed" \
+#           "Create branch qa-activity"
+#       Checks: ok, no error, modalShown; the entries' titles are exactly <title>... in that order; every failure entry
+#       has a detail or a message; no entry's title, detail or message holds a URL's userinfo (scheme://user[:pass]@),
+#       a token's text (the leak grep's patterns, see leak-grep) or any --secret <text>.
+#       Prints INFO lines (rowsAtOpen, the entries) and PASS or FAIL per check; exits 1 on any FAIL or a missing file,
+#       2 on bad arguments.
+#   windows/scripts/qa-data.sh check-conflict <conflict-run.json> <limitMs>
+#       Grades a -HistqConflictRun output (Probes/conflict-run.json; the conflict tick gate: limitMs 6 on big-conflict,
+#       an integer): ok, every step ok, at least 10 ticks each with a tickMs, the median tickMs (computed here from the
+#       steps) <= limitMs, mismatch 0 (the probe's count and each check it counted, after the load and after every
+#       step: a missing one is a FAIL), placeholderFrame 1 (the editor's placeholder in the select's frame) and, for a
+#       run that writes output (Output's Win2D rows, since fallback C) or variants (the RichEditBox probes since
+#       outputScroll; an older file has neither and is not graded on it), Output's scroll linked and aligned after
+#       the load (outputScroll.found and outputScroll.aligned true; missing is a FAIL). Prints each step (tickMs, patch,
+#       lines, mismatch, settleMs; an edit@<region>:<text> step's editMs and region, with their median and maximum, as
+#       INFO: edit steps are never ticks and are not graded but by ok and mismatch), PASS or FAIL per check, then the
+#       median and maximum tickMs, loadMs and longRowMs (measurement only); exits 1 on any FAIL. Older files' INFO
+#       fields (variants, splitMs, typedMs, idleSettleMs) are printed when written. A tick that changed nothing is a
+#       failed step in the probe, so the steps must each change Output (e.g. never tick a side already ticked); an edit
+#       step fails when its region already has the text.
+#   windows/scripts/qa-data.sh check-longline <long-line.json> <conflict-run.json> <limitMs>
+#       Grades the 1 MB line gate (limitMs 12): the -HistqLongLineRun output on fx-long-line (ok; diffRowMs and
+#       blameRowMs each <= limitMs, each row the 1 MB line, length >= 999,999 UTF-16 units, drawn cut with the
+#       LongLine mark) and a -HistqConflictRun output on fx-long-conflict (ok; longRowMs.a <= limitMs, the same length
+#       and cut on longRowLength.a and longRowCut.a). A missing number or one that is not a number is a FAIL. Prints
+#       PASS or FAIL per check (INFO: the diff mode and wrap, pane B's and Output's draws, an older file's Output note);
+#       exits 1 on any FAIL.
+#   windows/scripts/qa-data.sh check-ssh <ssh.json> [<ssh-connect.json>]
+#       Checks a -HistqSshProbe output: ok, ssh, ssh-keygen and ssh-keyscan resolved to Windows' own OpenSSH
+#       (System32\OpenSSH) and GIT_SSH_COMMAND running that ssh, the histq-qa key generated with an ed25519 public key
+#       line, its access list owner-only (inheritance off, only the current user), a second generate refused with
+#       KeyExists, at least one scanned host key line, trusted into the probe's known_hosts, and the scan's trust into
+#       the copy with a bogus changed key refused with KeyChanged and that copy unchanged. With the
+#       -HistqSshProbeConnect output too (same name): ok and ssh's exit code 0. Prints PASS or FAIL per check (INFO: the
+#       public key, fingerprints, ssh's stderr tail); exits 1 on any FAIL.
+#   windows/scripts/qa-data.sh check-oprun <op-run.json> [--selection]
+#       Checks a -HistqOpRun output's undo and redo of each op. Its steps must start with "state", then each op
+#       (commit, amend, edit-message, stage <path>, unstage <path>, discard <path>, stash-save, stash-apply, stash-pop,
+#       stash-drop, checkout <ref> [as <local>] [stash|carry], branch-create <name> [<from>] [checkout],
+#       branch-rename <old> <new>, branch-delete <name> [force], tag-create <name> [<at> [message...]],
+#       tag-delete <name>, reset <soft|mixed|hard> <rev>, merge <rev> [ff|ff-only|no-ff], rebase <upstream> [stash],
+#       pick <rev> [<mainline>], revert <rev> [<mainline>], continue, skip, resolve <path> <ours|theirs>,
+#       rebase-i <commit> [order=<i,j,...>] <action,action,...>) followed by "state;undo;state;redo;state";
+#       rebase-i is Interactive Rebase from Here on <commit> (journaled as a rebase): its rows are <commit> and every
+#       commit after it on the first-parent line, oldest first; order=, the optional second word, lists the rows'
+#       0-based positions (oldest first) in their new order (order=1,0 swaps two rows); then one action per row in that
+#       new order: pick, reword=<subject> (the new message, _ for spaces, no comma), squash, fixup, drop or edit. A
+#       squash group (a kept row and the squash rows after it) takes the default squash message (every message, the kept
+#       row's first, fixups left out, joined by a blank line), as there is no message input. A count that does not fit
+#       the rows fails the run; a refusal (a merge in the range, an operation in progress) or a conflict is "false" with
+#       its message; "outcome" is Done or AutostashPending (git holds the local changes until the stop ends: "false"
+#       too). merge-tool <path> [<tool>] (git's mergetool on one conflicted path, the tool from git's config without a
+#       name) is not journaled, like ff and abort;
+#       the state before an op is the state step before it (the last group's final state). For each op: its three
+#       steps "ok", the op changed the state, the state after its undo equals the state before it, and the state after
+#       its redo equals the state after it: HEAD and the branch it points to (headRef), the index tree (an index with
+#       conflicts fails), the operation in progress, the worktree hashes, refs/heads and refs/tags exactly (created,
+#       renamed and deleted ones too) with each branch's upstream (an output without headRef, operation or upstream
+#       compares them as none); the stash list as a set of hashes, and refs/stash unless the stash a stash step took
+#       was not the newest (undoing a drop or a pop stores it again on top, as on the Mac). Outside a group: a merge,
+#       rebase, rebase-i (also at an edit row), pick, revert, continue or skip that stops (its next "state" has an
+#       operation in progress) has no undo pair of its own and prints STOP (read its toast, operation and conflicted
+#       paths in the json); the continue or skip group that completes it is checked against the state before the stopped
+#       op (undo takes the whole operation back), and "abort;state" after it must restore that state (PASS or FAIL). A
+#       resolve is journaled while an operation is stopped (both sides have the file): its group needs that operation
+#       and the path's stages 2 and 3 in the state before it and the path no longer conflicted after it; the state after
+#       its undo equals the one before on all of the above plus the conflicted paths and the unmerged stages (ls-files
+#       -u: path, stage, mode, blob) exactly, without the missing index tree and without the resolved file's worktree
+#       hash (checkout -m writes its markers labelled ours/theirs, not HEAD/<branch>); the state after its redo equals
+#       the one after it the same way, the file's hash too. A resolve outside a group there (followed by continue or
+#       skip, which drop it: undo then takes the whole operation back) prints INFO. A step that is false and changes
+#       nothing (next "state" equal to the one before; a conflicted index aside) is a PASS refusal (a diverged ff or
+#       ff-only merge, a rebase over a dirty tree, a continue with conflicted paths left). ff and abort are not
+#       journaled: never put them in a group (an undo there undoes the op before); a successful ff prints INFO. A
+#       merge-tool that is "ok" with a "state" after it is a PASS when its path, conflicted in the state before it, is
+#       no longer conflicted there (staged: no unmerged stage left), naming the side the file now equals (ours, theirs,
+#       or neither, from the stages in the state before it); during a stop it counts as a checked resolve. Prints
+#       PASS or FAIL per op (a continue, abort or skip with no stop before it, any other step outside a group, a stop
+#       left open without a checked resolve group, or nothing checked is a FAIL; a stop left open after one prints
+#       INFO); exits 1 on any FAIL. op-run.json's own "ok" is false whenever a step is false (an expected
+#       stop or refusal too): this check is the verdict. E.g.
+#       "state;commit;state;undo;state;redo;state;stage src/app.txt;state;undo;state;redo;state", or on fx-ops
+#       "state;merge conflict;state;continue;state;resolve conflict.txt theirs;continue;state;undo;state;redo;state",
+#       "state;merge conflict;state;resolve conflict.txt theirs;state;undo;state;redo;state" (the resolve's own undo)
+#       and "state;merge conflict;state;abort;state"; on a fresh fx-ops copy
+#       "state;rebase-i HEAD~2 pick,squash,reword=qa_reword;state;undo;state;redo;state" (HEAD~2 with HEAD~1 squashed
+#       into it, then HEAD reworded "qa reword") and
+#       "state;rebase-i HEAD~2 order=1,0,2 pick,pick,pick;state;undo;state;redo;state" (its two oldest rows swapped:
+#       they change other files); on a second fresh fx-ops copy whose .git/config sets the fake merge tool "qa"
+#       "state;merge conflict;state;merge-tool conflict.txt qa;state" (STOP, then PASS with conflict.txt = theirs; git
+#       leaves conflict.txt.orig, untracked, in the worktree hashes). Set that tool by writing the copy's .git/config,
+#       never with git config on a PowerShell line: PowerShell 5 does not escape the double quotes inside an argument it
+#       passes to a native exe, so git gets the value cut into other words. In a .ps1 file ($repo the copy's folder):
+#         [IO.File]::AppendAllText("$repo\.git\config", ('[mergetool "qa"]', '  cmd = cp \"$REMOTE\" \"$MERGED\"',
+#           '  trustExitCode = true', '') -join "`n")
+#       (single quotes keep $REMOTE and \" as they are); git config --get mergetool.qa.cmd then prints
+#       cp "$REMOTE" "$MERGED".
+#       The selection (M7 phase 6, the Mac's dropVanishedSelection): every "state" that recorded one ("selected",
+#       "dirty", "wipRow", "selectionSettled"; "dirty" is git's status --porcelain) is checked against the one before:
+#       after wip selected, HEAD's id once the tree is clean (a commit, a stash save, a discard), wip or HEAD's id while
+#       it is dirty (an autostash may clean and dirty it within the step); after a stash selected, that stash while it is
+#       listed, else HEAD's id (the Mac moves a dropped or popped stash to HEAD, not to the WIP row its pop makes); after
+#       any other row, never "none" while HEAD exists; the first state is never "none" while HEAD exists. A state that
+#       did not settle (the graph showed git's HEAD and WIP row within 10 s) prints INFO. One PASS, FAIL or INFO per
+#       state. With --selection (a fresh copy, every step through the tab): the first state must be the default row
+#       (wip when dirty, else HEAD's id), a state that did not settle is a FAIL, an op that is "ok" but not followed by
+#       an undo group prints INFO instead of FAIL (only the selection of the states around it is checked), and at
+#       least one state must have recorded a selection. The phase-6 VM checks,
+#       each on a fresh fx-ops copy (app.txt the only change):
+#         "state;stage app.txt;commit;state" (wip, then HEAD's id: check-oprun --selection), and
+#         "state;stash-save;state;stash-pop;state" (wip, then HEAD's id after the save, HEAD's id kept after the pop:
+#         check-oprun --selection).
+#   windows/scripts/qa-data.sh remote-ssh
+#       Prints the VM steps that point a fresh fx-ops copy's origin at the sshd localhost remote
+#       ssh://<user>@localhost/C:/HistqQA/remote.git (git remote set-url), make that bare remote (a remote-only tag, a
+#       branch deleted there), run -HistqOpRun's fetch steps with -HistqSshKey, and clean up (phase 1 Results: sshd on
+#       loopback, Git's bash as DefaultShell, the key in administrators_authorized_keys). Changes nothing itself.
+#   windows/scripts/qa-data.sh check-fetch <op-run.json> [--remote <name>] [--pruned <branch>] [--tag <tag>]
+#       [--expect-error <step>=<Type>]...
+#       Checks a -HistqOpRun output's fetch steps (fetch-all [prune], fetch <remote> [prune], fetch-tag <remote> <tag>,
+#       remote-tags <remote>, bg-fetch [prune]). <name> defaults to origin. --pruned: a "fetch-all prune" step had
+#       refs/remotes/<name>/<branch> before and not after (the branch the orchestrator deleted on the remote). --tag: a
+#       "fetch-tag <name> <tag>" step had no refs/tags/<tag> before and has it after (put it before every other fetch
+#       step: a plain fetch follows the remote's tags). Every bg-fetch step not expected to fail returned a non-empty
+#       tag list for <name>. --expect-error <step>=<Type> (a step's first word, an error type such as
+#       BackgroundFetchError, GitError, NetworkTokenWithheld or a RemoteFetchFailure's cause): each such step must fail
+#       with that type and leave refs/remotes and refs/tags as they were (e.g. a copy with http.proxy in its own config,
+#       not background-fetched: --expect-error bg-fetch=BackgroundFetchError). Any other step that is not "ok", or a
+#       run error, is a FAIL. Prints PASS or FAIL per check (INFO: each step's result, errors and tag counts); FAIL when
+#       nothing was checked; exits 1 on any FAIL. op-run.json's own "ok" is false whenever a step is false (an expected
+#       failure too): this check is the verdict.
+#   windows/scripts/qa-data.sh check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>]
+#       [--rescheduled <prefValue>] [--stopped]
+#       Checks a -HistqAutoFetchSeconds run's Probes/autofetch.json (a list of schedule and tick events, each with its
+#       tab's folder name and UTC time). <ref> is a full ref name (refs/remotes/origin/main, refs/tags/v1) or a
+#       remote branch's short name (origin/main). --pulled: a tick that ran had <ref> at another object (or none)
+#       before and at <hash> (full, or a prefix of 7+ characters) after. --pruned: a tick that ran had <ref> before and
+#       not after. --rescheduled: a "started" schedule event with that pref value came after an earlier schedule event
+#       of the same tab (a change of the interval, not the launch), its period the flag's seconds when given, else the
+#       minutes. --stopped: a tab's last schedule event is "stopped" and none of its ticks started after it. Every tick
+#       that ran must have no errorKind and no refsError. Prints PASS or FAIL per check (INFO: each event); FAIL when
+#       nothing was checked; exits 1 on any FAIL, 2 on bad arguments.
+#   windows/scripts/qa-data.sh check-hints <op-run.json> [--expect <step>=<kind>[,trust]]...
+#       Grades the failure hints of a -HistqOpRun output's fetch steps (the steps run on their own GitOperations, so
+#       op-run.json records, from the same exception, what the app's failure toast would show: failureKinds, hint,
+#       trustOffered, trustHost). <step> is a step's whole text ("fetch origin") or its first word ("fetch-all"); every
+#       step it matches is graded. <kind> is one of the step's failureKinds: a GitError kind (HostKey for an unknown
+#       host key, Auth, Timeout, Other, ...), HostKeyChanged (a changed key), a withheld token's reason (NoAccount,
+#       RepoNetworkConfig, SubmoduleRecursion, RemoteGroup), a RemoteFetchFailure's per-remote cause kind, or an error
+#       type without a kind (BackgroundFetchError). For each such step: it failed ("false") with that kind, its hint is
+#       present and not empty (not checked for bg-fetch, which the app only logs, or for Other and BackgroundFetchError,
+#       which have no hint), and Trust Host... is offered exactly when
+#       ",trust" is given. Every step whose kinds hold HostKeyChanged must not offer it (",trust" with HostKeyChanged is
+#       a bad argument). Prints PASS or FAIL per check (INFO: each step's result, kinds, hint, trust offer and host);
+#       FAIL when an expected step is missing, on a run error, or when nothing was checked; exits 1 on any FAIL, 2 on
+#       bad arguments.
+#       The phase 9 ssh scenario (VM; the sshd setup of "remote-ssh" steps 1-3, and step 4's key (histq-qa-p9) and
+#       its authorized_keys line only: its known_hosts append is skipped, so the loopback host's lines are NOT in the
+#       real known_hosts; step 5's BatchMode ls-remote then fails until the host is trusted, so confirm the setup only
+#       after 1's trust):
+#         1. Unknown host: run the app on a fresh fx-ops copy with
+#              -HistqSshKey C:\Users\<user>\.ssh\histq-qa-p9 -HistqOpRun "fetch origin;fetch-all"
+#            then: qa-data.sh check-hints op-run.json --expect "fetch origin=HostKey,trust" --expect fetch-all=HostKey,trust
+#            (the host-key hint, Trust Host... offered). Trust it without clicks: -HistqTrustHost localhost (or the
+#            name phase 1 recorded, [name]:port for another port) on its own state folder, then
+#              qa-data.sh check-trust trust-host.json --trusted
+#            and the op-run again: check-fetch op-run.json (the retry fetches).
+#         2. Changed key: ssh-keygen -R <host>, then add a line "<host> ssh-ed25519 <another key>" to the real
+#            known_hosts, <another key> a valid ed25519 blob that is not the host's (e.g. the second field of
+#            histq-qa-p9.pub: a made-up string may be skipped by ssh, which then reports HostKey, not a changed key);
+#            the op-run again, then
+#              qa-data.sh check-hints op-run.json --expect "fetch origin=HostKeyChanged" --expect fetch-all=HostKeyChanged
+#            (the changed-key hint, no trust offer); -HistqTrustHost <host> then
+#              qa-data.sh check-trust trust-host.json --refused KeyChanged
+#            (refused, known_hosts unchanged: nothing written).
+#         3. Sign-in refused: the host's real key trusted again (ssh-keygen -R <host>, then -HistqTrustHost <host>), the
+#            key's line removed from administrators_authorized_keys; the op-run again, then
+#              qa-data.sh check-hints op-run.json --expect fetch-all=Auth
+#            (the auth hint, no trust offer).
+#         Real clicks still check the toast's Trust Host... action and the dialog (phase 9's Phase verify). Clean up:
+#         ssh-keygen -R <host> (the real known_hosts), the key pair and its authorized_keys line, the copies, no git.exe
+#         left, (admin) Stop-Service sshd.
+#   windows/scripts/qa-data.sh check-trust <trust-host.json> [--trusted|--refused <kind>]
+#       Grades a -HistqTrustHost output (Probes/trust-host.json). --trusted (the default): ok and trusted, no
+#       errorKind, and at least one scanned key, each with a type and a SHA256: fingerprint. --refused <kind> (a
+#       HostKeyTrustErrorKind such as KeyChanged, NoKeys, ToolNotFound, InvalidHost, InvalidPort, or GitError.<kind>):
+#       not trusted, errorKind <kind>, known_hosts unchanged when the trust step failed, and for KeyChanged the scanned
+#       keys kept (with SHA256: fingerprints) and the failed step "trust". Prints PASS or FAIL per check (INFO: the host,
+#       each key's type and fingerprint, the error); exits 1 on any FAIL, 2 on bad arguments.
+#   windows/scripts/qa-data.sh check-push <push.json>
+#       Grades a -HistqPushProbe output (Probes/push.json; the probe pushes a new commit of a fresh fx-ops copy to its
+#       ssh:// origin with the seeded profile, through the hook it wrote, then a stale lease). Checks: ok and no error;
+#       the profile found and origin's push URL the one given; the seeded Histq/qa.<profile id>.localhost credential
+#       present, the gate's decision for the push exactly OtherUrl (withheld: not Attach, and not NoToken or
+#       LookupFailed, which would never compare the canary's host) while the control https://localhost URL gets Attach
+#       holding the canary; pushed (shas full hex: remoteAfterPush == pushedSha != remoteBefore); the hook ran and dumped
+#       its env, with no canary and no HISTQ_GIT_* variable; the stale lease (leaseSha == remoteBefore, rewrittenSha
+#       another commit) refused as NonFastForward with the remote ref unchanged (remoteAfterLease == pushedSha); the
+#       credential gone afterwards (no cleanup Win32 error); and no "histq-qa-canary" text anywhere in the file. A
+#       missing field is a FAIL. Prints PASS or FAIL per check (INFO: the failed step, error, kinds, the ssh key flag);
+#       FAIL when nothing was checked or the file is not a JSON object; exits 1 on any FAIL, 2 on bad arguments.
+#   windows/scripts/qa-data.sh check-signin <signin.json>
+#       Grades a -HistqSignInRun github output (Probes/signin.json; M8 phase 6: Settings > Integrations > Add Account >
+#       GitHub on the stub, then Disconnect, with a fresh random profile id). Checks: not refused (a hosting stub flag
+#       and -HistqStateDir on); ok and exit 0; the probe's id not the persistent profile's; none of its targets before;
+#       userCodeShown, openRecorded, signedIn, tokenReadable, tokenIsStubToken, ownTargetListed and paneTokenStored
+#       true; disconnectError false; its own targets gone (ownTargetsAfter 0, ownTokenAfter and ownOAuthAfter false);
+#       the persistent target untouched (persistentPresentBefore and persistentPresentAfter recorded, present after when
+#       present before, persistentUnchanged true); cleanupDeleted 0 and no cleanupWin32Error (left out when null); the
+#       stub answered (requests.answered > 0) and requests.nonStub, bypassed, refused and foreignToken 0; browserLaunched,
+#       avatarRequests and webViewRequests 0; no leak-grep pattern anywhere in the file. A missing field is a FAIL.
+#       Prints PASS or FAIL per check (values only as booleans, numbers or a type name) and INFO lines (steps with their
+#       ms, request counts, routes, recorded links by host; free text withheld when the file holds a leak); FAIL when
+#       the file is not a JSON object; exits 1 on any FAIL, 2 on bad arguments.
+#       kind "gitlab" (-HistqSignInRun gitlab -HistqGitHubStub YES -HistqHostingStubKind gitlab; M8 task 12.3: Add
+#       Account > GitLab on gitlab.com): the same checks with gitlab.com's names (Open gitlab.com/oauth/device, its
+#       gitlab.com target), plus: every answered route on gitlab.com; the device flow on the stub (POST
+#       gitlab.com/oauth/authorize_device at least once, POST gitlab.com/oauth/token at least twice: the pending poll and
+#       the token) and GET gitlab.com/api/v4/user at least twice (the dialog's and the pane's checks); the only recorded
+#       link https://gitlab.com/oauth/device (no code in it). Without that kind (github or missing) the output is as
+#       before.
+#       kind "azure" (-HistqSignInRun azure -HistqGitHubStub YES -HistqHostingStubKind azure; M8 task 16.3: Add Account >
+#       Azure DevOps, Sign in with Microsoft through the loopback on the stub): the same checks with dev.azure.com's
+#       names but no device code (userCodeShown and openRecorded are not graded), plus: every answered route on
+#       dev.azure.com or app.vssps.visualstudio.com, login.microsoftonline.com only for POST
+#       /organizations/oauth2/v2.0/token; that token route exactly twice (the code exchange and the probe's one
+#       renewal), GET app.vssps.visualstudio.com/_apis/profile/profiles/me at least twice (the dialog's and the pane's
+#       checks) and GET .../_apis/accounts at least once (the pane's organizations); authorizeRecorded true and every
+#       authorize boolean (endpoint, clientId, responseCode, loopbackRedirect, state, s256Challenge, scopes) true with
+#       callbackStatus 200 (the stub's raw GET to the listener on 127.0.0.1 answered); the only recorded link
+#       https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize, without its query; tokenBytes over 2560
+#       and tokenRecords at least 2 (the token stored in #n parts, seen by name); oauthRecord, oauthRefresh true and
+#       oauthRecords at least 1; organizations 1; renewed, refreshRotated and tokenAfterRenewIsStubToken true;
+#       ownRecordsAfter 0 (no record of the probe id left, parts included).
+#   windows/scripts/qa-data.sh check-avatars <avatars.json>
+#       Grades a -HistqAvatarRun stub output (Probes/avatars.json; M8 task 18.5: real avatars on the stub's image routes,
+#       on the graph fixture with the author-filter prep's commit by other@histq.invalid). Checks: not refused (a hosting
+#       stub flag and -HistqStateDir on); ok and exit 0; cacheEmptyAtStart true (a fresh state folder); graphPicture,
+#       detailPicture, multiplePicture and multipleMissLocal true (a loaded picture drawn in the graph, the detail and
+#       the multi-selection; the 404 author's row kept its generated avatar); coloredSet, coloredGraph, coloredDetail
+#       and coloredMultiple true; imagesArrived at least 1; avatarFetchRoutes with at least one
+#       "GET gravatar.com/avatar/:hash 200" and one "... 404", every route key a template (no hash, id, login or query)
+#       on gravatar.com, www.gravatar.com or avatars.githubusercontent.com; avatarFetches equal to avatarAnswered (every
+#       avatar request answered by the stub) and at least 2; requests.nonStub, refused, bypassed and foreignToken 0; no
+#       "@" (an email) and no "://" (a URL) anywhere in the file, and no leak-grep pattern. A missing field is a FAIL.
+#       Exact fetch counts are not graded (they follow the display scale and the views' sizes). Prints PASS or FAIL
+#       per check (values only as booleans, numbers or a type name) and INFO lines (steps with their ms, the routes);
+#       exits 1 on any FAIL, 2 on bad arguments.
+#       Its run in the Windows VM (fx-graph.zip from "qa-data.sh fixtures ~/Downloads/HistqQA-data graph"), one
+#       PowerShell line (vm-install.ps1 as the VM chain copies it; the state folder deleted first: the avatar cache
+#       lives in it and must start empty):
+#         Remove-Item -Recurse -Force C:\HistqQA\exit\avatars, C:\HistqQA\state\m8-avatars -ErrorAction SilentlyContinue;
+#         Expand-Archive -Force C:\HistqQA\data\fx-graph.zip C:\HistqQA\exit\avatars;
+#         & 'C:\Program Files\Git\cmd\git.exe' -C C:\HistqQA\exit\avatars\graph -c user.name=Other
+#           -c user.email=other@histq.invalid commit --allow-empty -q -m Other-author;
+#         & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs
+#           '-HistqStateDir','C:\HistqQA\state\m8-avatars','-HistqOpen','C:\HistqQA\exit\avatars\graph',
+#           '-HistqGitHubStub','YES','-HistqAvatarRun','stub'
+#       then copy C:\HistqQA\state\m8-avatars\Probes\avatars.json back and run check-avatars on it. No
+#       -HistqAvatarMode there: the run checks the empty cache, then sets the real mode itself (with the flag the graph's
+#       first draw would fill the cache first).
+#   windows/scripts/qa-data.sh check-pr <pr.json>
+#       Grades a -HistqPrRun output (Probes/pr.json; M8 phase 8) by its mode field (missing or another value is a FAIL).
+#       Every mode: not refused (a refused run, e.g. a stub mode without a hosting stub flag or real mode off the demo
+#       repo, FAILs here); ok and exit 0; timing.placeholderAtClick true (the detail's placeholder in the row click's own
+#       call: frame 1); timing.contentMs recorded; browserLaunched 0; no leak-grep pattern anywhere in the file. Every
+#       stub mode (M8 task 18.5): requests.avatarFetches 0 as well (avatars are drawn, never loaded, on a stub; the stub
+#       answers the image hosts, so a wrong load would not show as non-stub), graded with nonStub.
+#       stub (-HistqPrRun stub -HistqGitHubStub YES -HistqGitHubStubDelay 300, a repo tab, -HistqStateDir): stubDelayMs
+#       300 with no part delays; first content (timing.contentMs) <= 1372 ms (the Mac's 686 x 2); requests.actions
+#       reply, resolve and react each ok, written (writeStatus 2xx) and re-reading exactly 3, 4 and 2 requests after the
+#       write (rereads); the stub answered (requests.answered > 0) and requests.nonStub, bypassed, refused and
+#       foreignToken 0; then the page steps of M8 task 9.5 (pageSteps, on the repo of pr-stub-repo): pageSteps.originKind
+#       "local" or "none" (never "network": the merge's prune runs git ls-remote against origin); pageSteps.tabs commits,
+#       checks, files and conversation each atClick true (the tab's content or its part's loading card in the click's
+#       own call: frame 1); requests.actions inline, review, assignees, reviewers, labels, close, reopen and merge each
+#       ok and written (writeStatus 2xx; their re-reads are a full reload plus the PRs tab's lists, not graded);
+#       pageSteps.inline composerAtClick, optimisticThread and optimisticCard true; pageSteps.merge started and
+#       mergedBoxShown true with methodShown "squash"; then the phase-10 steps of M8 task 10.6 (phase10, run before the
+#       merge; needs the pr-stub-repo fixture made after task 10.6, whose main holds the PR template):
+#       phase10.issue placeholderAtClick true and contentMs recorded (issue #2's row click); phase10.createPr
+#       entryEnabled and templateMarker true (the description filled from the template), openedInPanel true and number
+#       recorded; phase10.chip openedAtPress and selectionUnchanged true with contentMs recorded; phase10.refresh fetchOk
+#       true and pullsAfterFetch > 0 (Fetch All, then the open pull requests read in its flow); requests.actions
+#       issueComment and createPr each ok and written (2xx); pageSteps.notRun empty (a failed phase-10 step is listed
+#       there too). A missing page-step or phase-10 field FAILs in stub mode only. real (-HistqPrRun real:2 on the persistent profile's demo repo, no stub flag): requests.perOpen
+#       10-17 (the row click until the page settled, the PRs tab's list loads left out); reply and resolve ok, written
+#       (2xx) and re-reading 2-4 requests after the write; cleanup.replyDeleted and cleanup.threadUnresolved "ok";
+#       replyId (a positive integer) and threadNodeId recorded; requests.hosts non-empty and naming only api.github.com
+#       and github.com. A missing field is a FAIL. Prints INFO lines (timings, request counts, each action's counts and
+#       routes, hosts, the error; free text withheld when the file holds a leak) and PASS or FAIL per check; exits 1 on
+#       any FAIL, 2 on bad arguments.
+#       stub with host "gitlab" (-HistqPrRun stub -HistqGitHubStub YES -HistqHostingStubKind gitlab
+#       -HistqGitHubStubDelay 300, on the pr-stub-repo fixture, without -HistqStubPageSeed; M8 task 12.3) is graded
+#       instead of the GitHub stub checks above: stubDelayMs 300 without part delays; requests.perOpen exactly 17 (the
+#       open's 17 routes once each, derived from the Core page's GitLab call set; atFirstContent shown, not graded; no
+#       first-content gate, contentMs only recorded); reply, resolve and react ok, written (2xx) and re-reading exactly
+#       3, 3 and 2 requests (the 76522de client's shared merge request read; the plan's older 4 / 5 predates it); the stub
+#       answered and requests.nonStub, bypassed, refused and foreignToken 0; requests.hosts naming only gitlab.com;
+#       pageSteps.originKind "local" or "none"; the four tabs atClick true; requests.actions approve, unapprove, award,
+#       startThread and merge each ok and written (2xx); gitLab.approveOffered, awardKept and threadKept true;
+#       gitLab.sortPressed, sortAtClick and sortRestored true with sortRequests 0 (the Activity's sort); pageSteps.merge
+#       started and mergedBoxShown true with methodShown "squash" (Squash commits ticked); pageSteps.notRun empty. GitHub
+#       stub files (host "github") are graded as before.
+#       stub with host "bitbucket" or "bbdc" (-HistqPrRun stub -HistqGitHubStub YES -HistqHostingStubKind bitbucket|bbdc
+#       -HistqGitHubStubDelay 300, on the pr-stub-repo fixture, without -HistqStubPageSeed; M8 task 14.3) is graded
+#       instead of the GitHub stub checks: stubDelayMs 300 without part delays; requests.perOpen exactly 14 (Cloud) or 10
+#       (Data Center), derived from the Core clients and page driven through the stub at delay 300 (without the delay the
+#       shared reads are not joined: 16 / 11; atFirstContent shown, not graded; no first-content gate, contentMs only
+#       recorded); reply and resolve ok, written (2xx) and re-reading exactly 1 and 3 (Cloud) or 1 and 4 (Data Center)
+#       requests (the 76522de clients' shared thread reads, as PROpenRequestTests' Bitbucket rows; the plan's older 2 / 5
+#       predates them); no react; the stub answered and requests.nonStub, bypassed, refused and foreignToken 0;
+#       requests.hosts naming only api.bitbucket.org (Cloud) or bitbucket.example.com (Data Center);
+#       pageSteps.originKind "local" or "none"; the tabs files, commits and conversation atClick true (Bitbucket has no
+#       Checks tab); requests.actions approve, requestChanges, taskCreate, taskResolve, taskDelete, decline and merge
+#       (Data Center also reopen) each ok and written (2xx); bitbucket.approveOffered, taskKept, taskResolvedKept and
+#       taskDeletedGone true; pageSteps.merge started and mergedBoxShown true with methodShown "squash",
+#       closeSourceShown and closeSourceSent true (Close source branch ticked and received by the stub);
+#       pageSteps.notRun empty.
+#       stub with host "azure" (-HistqPrRun stub -HistqGitHubStub YES -HistqHostingStubKind azure -HistqGitHubStubDelay
+#       300, on the pr-stub-repo fixture made after M8 task 16.3 (long.txt, add.txt, gone.txt), without
+#       -HistqStubPageSeed) is graded instead of the GitHub stub checks: stubDelayMs 300 without part delays;
+#       requests.perOpen exactly 9, derived from the Core client, HostingStore and page driven through the stub at delay
+#       300 (without the delay the pull request's shared read is not joined: 11, the plan's figure; atFirstContent shown,
+#       not graded; no first-content gate, contentMs only recorded); reply, resolve and react (Azure's like) ok, written
+#       (2xx) and re-reading exactly 1, 4 and 1 requests (the 76522de client's shared reads, as PROpenRequestTests'
+#       Azure row; the plan's older 2 / 6 predates them); the stub answered and requests.nonStub, bypassed, refused and
+#       foreignToken 0; requests.hosts naming only dev.azure.com and app.vssps.visualstudio.com;
+#       pageSteps.originKind "local" or "none"; the tabs files, commits and conversation atClick true; requests.actions
+#       approve, wait, abandon, reactivate and merge each ok and written (2xx); azure.likeKept true; azure
+#       localFilesLoaded true, localFiles at least 3 and threadFileListed true (the Files tab's local diff, real git);
+#       azure.threadCardsPlaced at least 2 (long.txt's new line 10 and old line 40); azure.approveOffered, approveKept
+#       and waitKept true; pageSteps.merge started and mergedBoxShown true with methodShown and strategySent "squash";
+#       pageSteps.notRun empty.
+#       Every stub host also (M8 task 17.3) grades reviewExtras: pageSeed as the run's; each expected step's write
+#       ok and written (2xx) with reviewExtras.steps.<name> atOnce (shown before the host answered) and kept (read back
+#       after the re-read) true; quote draftQuoted and focusKeySet true with requests 0; every other step in
+#       reviewExtras.skipped with a reason word (notOffered, pageSeed, needsPageSeed, coveredByDiscard) and not run. The
+#       expected steps: GitHub editDescription, quote, pendingStart (also composerAtClick), pendingEdit, pendingDelete and
+#       pendingDiscard; GitLab the same without pendingDelete (coveredByDiscard); Bitbucket Cloud, Data Center and
+#       Azure DevOps editDescription and quote.
+#       stub with stubPageSeed true on host "github" or "gitlab" (the seeded variant: the same launch with
+#       -HistqStubPageSeed YES) is graded instead of that host's checks: the stub answered and requests.nonStub,
+#       bypassed, refused and foreignToken 0 (GitLab: requests.hosts naming only gitlab.com); pageSteps.originKind
+#       "local" or "none"; stubDelayMs 300 without part delays; reviewExtras with pageSeed true and the seed's steps
+#       only: GitHub hide and unhide (written, at once, kept) and applyOnHost (recorded, https, onHost true, requests
+#       0); GitLab applySuggestion (written as PUT /api/v4/suggestions/:x/apply, atOnce and kept, busyAtClick,
+#       appliedShown, shownBeforeAnswer, buttonGoneAtShown, buttonGone and menuShown true, menuOffersApply false);
+#       pageSteps.notRun empty. No open count, re-read or merge check.
+#   windows/scripts/qa-data.sh leak-grep <file|dir>...
+#       Scans the files (a folder: every file under it) for token text: ghp_, gho_, ghu_, ghs_, ghr_ tokens,
+#       github_pat_, glpat-, x-access-token, a Bearer token (not "Bearer [redacted]"), refresh_token, the GitHub
+#       stub's fake token histq_stub_fake_token, a JWT (eyJ...) and a Bitbucket ATBB app password (UTF-8, and UTF-16
+#       when the file has a BOM or NUL bytes). The same patterns serve check-activity, check-signin and check-pr.
+#       Prints "LEAK <file>: <pattern name>" per hit, never the matched text; exits 1 on any hit, an unreadable file or no file scanned, 2 on bad arguments or a missing path.
+#   windows/scripts/qa-data.sh persist-profile
+#       Prints (changes nothing itself) the PowerShell 5 script (ASCII) that seeds the M8 persistent sign-in profile in
+#       C:\HistqQA\persist\m8-github: its own state folder (state\profiles.json: one default profile with the fixed id
+#       QaFlags.PersistentProfileIdText, read from windows/src/Histq.App/Debug/QaFlags.cs (fails when not found), signing
+#       none, ssh agent, identity "Histq QA M8" <qa-m8@histq.invalid>, and the demo repo bound to it in repoProfiles;
+#       state\preferences.json with auto-fetch off; both by [IO.File]::WriteAllText, no BOM) and the repo fixture demo
+#       (git init, user.name/user.email in its own config, origin https://github.com/Coprimal/histq-deep-demo.git; no
+#       clone, no fetch). It throws when the folder exists; -Force removes it and seeds again. It never touches
+#       Credential Manager. Its header comments hold the copy and run lines, the reseed, the launch on it (vm-install.ps1
+#       -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs) and the teardown (cmdkey.exe /delete of the profile's
+#       Histq/github.<id>.github.com target and its #oauth record, the folder removed, cmdkey /list checked).
+#   windows/scripts/qa-data.sh pr-stub-repo
+#       Prints (changes nothing itself) the PowerShell 5 script (ASCII) that makes the repo of the -HistqPrRun stub run
+#       (M8 task 9.5): C:\HistqQA\data\m8-pr-stub\origin.git, a LOCAL bare origin with main, feature and
+#       refs/pull/1/head (3 small commits; main's first one also holds .github/pull_request_template.md with the line
+#       "Histq QA pull request template marker", task 10.6's Create Pull Request prefill), and
+#       C:\HistqQA\data\m8-pr-stub\demo, its clone-like work repo (git init,
+#       user.name/user.email, commit.gpgsign and core.autocrlf false in its own config, origin = that bare repo's path, main checked out
+#       with origin/main and origin/feature fetched, no local feature branch, so origin/feature is its row's only badge
+#       and draws the stub's #1 chip whole), a local bare copy of the origin for each repository of the GitHub
+#       stub's clone picker (GET /user/repos: C:\HistqQA\data\m8-pr-stub\hosted\<owner>\<name>.git for acme/api-gateway,
+#       acme/design-system, acme/infra, stub/dotfiles and stub/stub, the stub's clone_url values, so a clone picked from
+#       the stub never reaches the network; task 10.6), plus the run's fresh state folder C:\HistqQA\state\m8-pr-stub with
+#       preferences.json (auto-fetch off; [IO.File]::WriteAllText, no BOM). The stub needs no github.com URL: with
+#       -HistqGitHubStub YES the tab's HostingStore takes the stub's client and stub/stub before it reads any remote
+#       (TryResolveLocked), through the remote named origin, so origin stays a local path and the merge's prune
+#       (git ls-remote origin) and any fetch never leave the VM. The stub's commit hashes are its own, not the fixture's.
+#       It throws when the folders exist; -Force removes them and makes them again (run it before every probe run).
+#       Its header comments hold the copy, run and launch lines, GitLab's stub run too (M8 task 12.3: the same fixture
+#       with -HistqHostingStubKind gitlab; the tab takes gitlab.com stub/stub through origin the same way),
+#       Bitbucket Cloud's and Data Center's (M8 task 14.3: -HistqHostingStubKind bitbucket or bbdc), and Azure DevOps's
+#       (M8 task 16.3: -HistqHostingStubKind azure; its Files tab diffs the fixture's real origin/main and
+#       origin/feature, so main also holds long.txt (50 lines) and gone.txt, and feature's first commit adds add.txt,
+#       removes gone.txt and changes long.txt's lines 10 and 40, the lines of the stub's file threads).
+#   windows/scripts/qa-data.sh check-sync <sync.json> <name>
+#       Grades a -HistqSyncProbe <name> output (Probes/sync.json) alone, with exit-m6's sync checks: the planned name,
+#       ok, exit 0, its preconditions, each step recorded once with an empty failed list (pull, push, push-rejected,
+#       fetch, push-lease, push-new-branch, push-hint, hint-pull), then pull ff-only, push, the rejected push's hint and
+#       its card's Pull button (M8 task 19.2), fetch, the lease push after the offer, a new branch pushed with its
+#       upstream, push-hint (the bare remote moved on, the branch even with its stale remote-tracking ref: rejected as
+#       NonFastForward, no prompt, its card shown with the action "Pull", the remote kept), hint-pull (that card's
+#       button invoked: HEAD, the branch and its remote-tracking ref at the remote's commit, only the success toast
+#       "Pull", no prompt, the card gone) and the running status in the click's turn and first frame for every step but
+#       push-new-branch. Run it on a fresh fx-ops copy with the exit-m6 sync prep (exit-m6-plan prints it). Prints PASS
+#       or FAIL per check; exits 1 on any FAIL, 2 on bad arguments.
+#   windows/scripts/qa-data.sh check-toasts <toasts.json>
+#       Grades a -HistqToastProbe <name> output (Probes/toasts.json; run the app alone with the flag on a repo tab, e.g.
+#       -HistqOpen on a fresh fx-ops copy; nothing is written to the repo). -HistqStateDir <dir> is required: the probe
+#       sets the ToastLevel preference (restoring it after) and refuses to run on the real %APPDATA%\Histq. Checks: ok
+#       and no error; exactly 3 running-status runs, each (an operation started as a click starts it): done, its title
+#       in the footer in the click's turn and in the first frame (titleFrame 1), no spinner at the click, SpinnerDelay
+#       150 ms and the spinner first drawn after 150-700 ms, the status hidden once it ended. For the levels "all" and
+#       "errors" (each applied, the pointer never holding the timers): a success, a failure, a warning and an action
+#       card, each recorded once and raised with its kind and title (the failure's "<operation> failed"); under "errors"
+#       the success has no card, every other card is shown and drawn as its kind (icon colour); a success closes by
+#       itself after 2.7-4.5 s, a failure or a warning after 5.7-7.5 s; the action card has its button and is still up
+#       after 6.5 s; the failure has its hint and a Copy button whose text (built by the card's own Copy builder from a
+#       seeded https://qa:<password>@host/qa.git/ stderr line) holds the title and the host, and no URL userinfo; the
+#       warning its detail and no Copy. The menus step (M8 task 19.3): the branch, remote-branch, tag, commit, wip,
+#       stash, remote, worktree and submodule menus each built with items, red exactly on the Mac's destructive entries
+#       (Delete…, Reset › Hard…, Discard All Changes…, Drop Stash…, Push Mirror to…, Remove…, Force Remove…; never a
+#       submenu; a commit row's ref submenus' Delete… too) and each red item's automation name equal to its text. The
+#       repo tab closed: its cards (at least one before) all gone, its layout closed, the tab gone. And no seeded
+#       password text anywhere in the file. A missing field is a FAIL. Prints PASS or FAIL per check (INFO: timings, kinds, titles, the error); FAIL when nothing was
+#       checked or the file is not a JSON object; exits 1 on any FAIL, 2 on bad arguments.
+#   windows/scripts/qa-data.sh check-html <html-run.json> [--interactive]
+#       Grades a -HistqHtmlRun auto|interactive output (Probes/html-run.json; run the app alone with -HistqStateDir
+#       <dir> and -HistqWindowSize W,H, and -HistqHtmlNoBrowserArgs for the variant without the WebView2 browser
+#       arguments; M8 hard gate 1, the locked-down WebView2 page on canned pages). The run must
+#       have ended ok (ok and finished true). One line per gate: (a) the hostile page ran no page script
+#       (pageScriptRuns 0, checked by a host script that answered: hostScriptOk), no connection reached the probe's
+#       loopback listener that every load of the hostile page names (loopbackConnections 0, a loopbackPort recorded;
+#       outboundRequests is that count), its <base href> to another host was ignored (baseUriKept: the base URL and a
+#       relative link still on the page's origin), and the logger alive: every page load served its document
+#       (documentsServed >= 1) and the hostile page had a top-level navigation cancelled (navigationsCancelled >= 1,
+#       the meta refresh; frame cancels are counted apart, frameNavigationsCancelled, INFO only); the run recorded links
+#       only (recordOnly, launched 0) and only after a real click: the file's mode decides, no recorded URL in an auto
+#       run, exactly the QA link in an interactive one; (b) the 2.5 MB page (htmlBytes > 2 MiB) loaded and measured:
+#       no measure error, height > 0, load-to-measured ms recorded, every expected slot measured;
+#       (c) after the outer ScrollViewer moved exactly 1000 DIPs, every overlay within 1 epx of its slot and a slot's
+#       paint in the captured PNG within 1 epx of its overlay (paintOffsetEpx: physical px over the capture's px per
+#       DIP), and when the probe recorded it the same slot's paint on screen (a Windows.Graphics.Capture frame of the
+#       probe window, overlays hidden) within 1 epx of its overlay, a capture error failing; when recorded
+#       (scroll.reanchor), the 2.5 MB page at exactly 50,000 DIPs after its height-bounded WebView2 re-anchored
+#       (reAnchors >= 1): a slot's overlay within 1 epx of its slot and its paint on screen within 1 epx of its
+#       overlay, a capture error failing;
+#       (d) a parked page (2 parked) revisited in <= 80 ms; (f) on screen (the window capture; a capture error
+#       fails, shown), the 2.5 MB page at its end: its last band painted #ff00ff at all 25 samples, the slot right
+#       before it painted within 1 epx of its overlay and that overlay within 1 epx of its slot (CapturePreviewAsync's
+#       clipped preview is INFO only), and the diag paint sweep (the big page over outer offsets 0 to its end): at
+#       least one row, no sweep error, every row painted with its slot within 1 epx and no row error; with
+#       --interactive (the file's mode interactive) also (e) a real wheel over the page moved the outer ScrollViewer
+#       through the view's forwarding (wheel ok, offset changed, wheelForwarded >= 1), a real click recorded the QA
+#       link exactly once, and a second
+#       real wheel over the 2.5 MB page at 50,000 DIPs did the same (wheel2: result ok, offset changed,
+#       wheelForwarded >= 1). Every on-screen paint offset graded is the settled one (the probe polls until three
+#       frames in a row over at least 300 ms agree within 0.5 px, at most 5 s); where the probe recorded "settled" it
+#       must be true, and the first painted frame's offset (firstOffsetEpx) is INFO only. INFO lines: scale, DPI,
+#       devicePixelRatio, the WebView2 browser arguments, the big page's maxViewDip, shiftMethod and reAnchors, the
+#       first painted frames' offsets, each reading's anchorTop and docShift, per-page timings and counts, errors, the
+#       hostile page's loopback connections (ms and request line), and the rest of the "diag" block (not graded:
+#       maxTextureHint, a short page below 20,000 and 190,000 DIP spacers, host-script scrolling, and diag.leak: one
+#       page per hostile element kind and a control, each with its own loopback listener, its connections and request
+#       lines); never page text, recorded URLs only by count and scheme, request lines only of the probe's own
+#       loopback paths.
+#       A missing field is a FAIL; exits 1 on any FAIL, 2 on bad arguments.
+#   windows/scripts/qa-data.sh check-rows <fixture> <rows.json>
+#       Compares the app's -HistqRowsProbe output with git log of the same fixture on the Mac (LogReader's arguments,
+#       date order): the first rows.json count of commits (50 by default), hash and parents in order, refs as an
+#       unordered set of full ref names (HEAD only when detached; the symbolic refs/remotes/*/HEAD and the refs the log
+#       excludes left out). Prints MATCH, or each difference; exits 1 on any. For the graph fixture, <fixture> must be
+#       the graph folder unzipped from the same fx-graph.zip the VM ran (an older zip lacks its folder-tree refs).
+#   windows/scripts/qa-data.sh check-scroll <scroll.json|diffscroll.json>
+#       The scroll checks of "check" on a repo tab's -HistqScrollProbe output (scroll.json), or on an open file's
+#       -HistqDiffScrollProbe output (diffscroll.json, the same fields): its run conditions and the frame-time
+#       thresholds (median 17.5, p95 33.4, max 100, draw p95 8 ms).
+#   windows/scripts/qa-data.sh dump <n> [out]
+#       Builds scripts/make-fixtures.sh's big repo with <n> commits in a temp folder (outside the checkout, deleted
+#       afterwards) and writes its history with LogReader's exact git log arguments (date order, the app's default):
+#       NUL-terminated records, to [out] or ~/Downloads/HistqQA-data/big-<n>.log (big-1m.log for 1000000).
+#       Prints the record count. The VM parses the file with LogParser, so it needs no git.
+#   windows/scripts/qa-data.sh check <spike.json> [n]
+#       Compares the harness's spike.json with the phase 5 gate thresholds (parsedCommits == n, default 1000000) and
+#       the scroll probe's run conditions (drawCount >= 0.9 * frameCount, wheelStepsSent == 200, scrollSeconds >= 10).
+#       Prints PASS/FAIL per check, then the probe's diagnostic fields (INFO, not checked); exits 1 on any FAIL.
+#       With "probes": "skipped" (an interactive -HistqScrollProbe 0 run) only the load checks run.
+#   windows/scripts/qa-data.sh exit-m4-plan [results-dir]
+#       Prints the M4 exit run's probe runs (default results-dir ~/Downloads/HistqQA-probes/m4-exit): the fixtures to
+#       build and copy, then for each run its fixture, the PowerShell text that unzips a fresh copy, empties its own
+#       -HistqStateDir (C:\HistqQA\state\m4-exit-<name>) and runs the CI build with its flags (-HistqOpen
+#       C:\HistqQA\exit\<name>\<folder>), the copy of its Probes\<probe>.json to <results-dir>/<name>.json and its
+#       crash.log check; then which run covers each journal kind (UndoJournal.Kind) and what is not checked here.
+#   windows/scripts/qa-data.sh exit-m4 <results-dir>
+#       Checks the M4 exit run's probe files in <results-dir>, named <name>.json as exit-m4-plan names them:
+#       tool-history.json (check-tool 160: the file history gate on big-1m), tool-blame.json (check-tool 100: the blame
+#       gate on deep-file), tool-reflog.json (ok, every run with entries; no gate), author-filter.json (the graph plus a
+#       commit by other@histq.invalid: ok, claims, other rows dimmed), focus-line.json (ok, the line has commits),
+#       editor-recolour.json (big-file: every key timed, median keyToColoursMs <= 350, as the phase 6 gate),
+#       editor-save-endings.json (crlf-bom.txt with "Q" typed at line 2 and saved: the file on disk is exactly the BOM,
+#       CRLF breaks and no final newline, by length and sha256, and equals the editor's text) and op-run-<name>.json
+#       (check-oprun: one undo and redo of every journal kind but am), and since M7 phase 3 perf-conflict.json
+#       (check-conflict 6 on big-conflict), perf-longline.json (check-longline 12, with perf-longline-conflict.json
+#       from the same folder) and perf-longline-conflict.json (long-conflict's "long.txt:state": ok, 1 region,
+#       mismatch 0, pane A's longest row the 1 MB line). Each file must record the planned
+#       spec (an editor run: path and steps; the focus-line file records only the resolved hash, printed as INFO). Prints each check's lines, PASS or FAIL per run and a summary; exits 1
+#       on any FAIL or missing file.
+#   windows/scripts/qa-data.sh exit-m5-plan [results-dir]
+#       Prints the M5 exit run for Windows VM 2 (default results-dir ~/Downloads/HistqQA-probes/m5-exit): the setup
+#       (admin: Start-Service sshd; a fresh bare C:\HistqQA\remote.git cloned from fx-ops' origin with tag
+#       qa-remote-only added and branch feature deleted; the key histq-qa-m5x by ssh-keygen in the VM, its .pub
+#       appended to administrators_authorized_keys on a line of its own; a real known_hosts and known_hosts.old set
+#       aside, with a marker in C:\HistqQA\exit that the cleanup restores them from), then the probe runs in the order
+#       their VM state needs (unknown host, trusted, changed key, key no longer authorized): ssh and ssh-connect
+#       (check-ssh), network (the -HistqNetEnvProbe run), credential, hints-unknown (check-hints HostKey,trust), trust-host (check-trust --trusted),
+#       fetch and fetch-proxy (check-fetch), autofetch (check-autofetch --pulled --pruned), profile-commit (a seeded
+#       profile with SSH signing), hints-changed (HostKeyChanged), trust-changed (check-trust --refused KeyChanged) and
+#       hints-auth (Auth). For each: its needs, admin line, PowerShell launch (fresh fx-ops or fx-wip copy, emptied
+#       C:\HistqQA\state\m5-exit-<name>, seeded profiles.json / preferences.json where needed), the copy of its probe
+#       file to <results-dir>/<name>.json and its crash.log check. Then the cleanup and what is checked by hand: real
+#       clicks (phase 8 fetch and Tags, phase 9 Trust Host, Generate Key), the signed commit's verify-commit, the CI
+#       probes, the exit-m4 perf gates again with auto-fetch off and with -HistqAutoFetchSeconds 20, no prompt window,
+#       credential, key or process left, du before and after, sshd stopped. A results-dir that is empty, /, $HOME
+#       or holds a single quote is refused (exit 2); its First line removes only this plan's file names.
+#   windows/scripts/qa-data.sh exit-m5 <results-dir>
+#       Checks the M5 exit run's files in <results-dir>, named as exit-m5-plan names them: ssh.json, ssh-connect.json,
+#       network.json (the net env probe's file, copied to that name in the VM: the Mac's shell guard blocks its
+#       own name), credential.json, hints-unknown.json, trust-host.json, fetch.json, fetch-proxy.json,
+#       autofetch.json with autofetch-pulled.txt, profile-commit.json, hints-changed.json, trust-changed.json and
+#       hints-auth.json. A folder holding any other file (but .DS_Store, a WARN) is refused, nothing graded: a stale
+#       file is never graded. Each file must record the planned spec (name, host or op-run steps). Prints each check's
+#       lines, PASS or FAIL per run and a summary; exits 1 on any FAIL, missing file or refused folder, 2 on bad
+#       arguments.
+#   windows/scripts/qa-data.sh exit-m6-plan [results-dir]
+#       Prints the M6 exit run for Windows VM 2 (default results-dir ~/Downloads/HistqQA-probes/m6-exit): the setup
+#       (du of C:\HistqQA; admin: Start-Service sshd; the real known_hosts and known_hosts.old set aside behind a marker
+#       in C:\HistqQA\m6-exit, the key histq-qa-m6x by ssh-keygen in the VM, localhost scanned into a fresh real
+#       known_hosts; admin: its .pub appended to administrators_authorized_keys; an ls-remote over ssh that must work and
+#       a refusal line recording git's exit code for file transport not from the user, then exit 0), then every probe
+#       run, each in its own root C:\HistqQA\m6-exit\<name> (a fresh fx-ops copy with its own bare remotes) and emptied
+#       state folder C:\HistqQA\state\m6-exit-<name> (preferences.json with auto-fetch off, profiles.json with profile
+#       QA M6 and the key where git over ssh uses the tab's profile, both by [IO.File]::WriteAllText): push
+#       (-HistqPushProbe, G1 over sshd), clone-ssh and clone-local (-HistqCloneProbe, a folder with a space),
+#       clonedialog (-HistqCloneDialogProbe over ssh with a submodule), submodules (-HistqSubmoduleProbe), the op-runs
+#       op-run-submodules (list, update over ssh, remove, a file-transport add refused by git), op-run-pull
+#       (fetch-refspec, pull fastForwardOnly, pull-branch, prune-if-deleted pruned and kept), op-run-remotes (add,
+#       rename, set URL, a bad name refused, set-upstream, remove), op-run-remote-writes (push-mirror, push-tag,
+#       delete-remote-tag, delete-remote-branch, rename-remote-branch, delete-both), op-run-tree (worktree add with a
+#       space, remove, prune, checkout-file, apply-patch) and op-run-am (am of a 2-mail series, undo, redo), sync
+#       (-HistqSyncProbe), worktree (-HistqWorktreeProbe), patch (-HistqPatchProbe), toasts (-HistqToastProbe), and
+#       exit-m4's perf gates again with -HistqAutoFetchSeconds 20 (perf-history, perf-blame, perf-recolour). For each:
+#       its needs, PowerShell launch, the copy of its probe file to <results-dir>/<name>.json and its crash.log check.
+#       Then the real-click session's launch, the cleanup (admin: the key's authorized_keys line dropped, sshd stopped;
+#       the key, known_hosts restored from the marker, roots, state folders, this run's build and Downloads copies
+#       removed; crash.log, Histq/ credentials and git, ssh, askpass processes listed; du) and what is checked by hand
+#       (CI rows, real clicks, regression, no prompt or credential left). A results-dir that is empty, /, $HOME or
+#       holds a single quote is refused (exit 2); its First line removes only this plan's file names.
+#   windows/scripts/qa-data.sh exit-m6 <results-dir>
+#       Checks the M6 exit run's files in <results-dir>, named <name>.json as exit-m6-plan names them, with the probes'
+#       own field names: push (the planned name, check-push), toasts (the name, check-toasts), clone-ssh and
+#       clone-local (cloned, HEAD the remote's, the folder with a space, the ssh one with the QA key and no user in the
+#       URL shown), clonedialog (cloned over ssh into a tab with its submodule checked out, no URL userinfo shown from a
+#       failing clone, the cancel step when not skipped), submodules (follows with auto-update on, stays with it off,
+#       the preference restored), sync (pull ff-only, push, the rejected push's hint and Pull button, fetch, the lease
+#       push, a new branch with its upstream, a second rejected push whose card's Pull pulls the branch up to the remote,
+#       the running status in the click's frame), worktree (added, opened, merged and undone
+#       there, removed, its tab closed), patch (copy, save, apply as 2 commits, undo, redo, the am banner, abort), the
+#       op-runs (each planned step's result and its refs, remotes, remote refs, worktrees, files, submodules or journal
+#       before and after; op-run-am with check-oprun too) and the perf runs (check-tool 160 / 100, the recolour median
+#       350). Each probe's own failed list must be empty and ok, exit 0 and its preconditions hold. A folder holding
+#       any other file (but .DS_Store, a WARN) is refused, nothing graded: a stale file is never graded. Prints each
+#       check's lines, PASS or FAIL per run and "exit-m6: PASS|FAIL, n of m passed"; exits 1 on any FAIL, missing file
+#       or refused folder, 2 on bad arguments.
+#   windows/scripts/qa-data.sh exit-m7-script
+#       Prints the M7 exit run's PowerShell 5 runner (ASCII), copied to C:\HistqQA\data\m7x-run.ps1 and run as
+#       powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\HistqQA\data\m7x-run.ps1 -Run <RUN> -Name <name>.
+#       It holds every run of exit-m7-plan (fixture, prep, flags, probe file), so no spec crosses a command line:
+#       setup (du; the fixture zips, git and the build checked; C:\HistqQA\m7-exit and its state folders emptied),
+#       each probe run (a fresh fixture in C:\HistqQA\m7-exit\<name>, an emptied C:\HistqQA\state\m7-exit-<name>,
+#       its prep, the index refreshed, the build run with vm-install -Wait, the probe file copied to
+#       C:\HistqQA\m7-exit\results\<name>.json, any crash.log and the git processes printed, Histq's exit code; 1
+#       when no probe file was written), the real-click sessions and cleanup (what is left listed, the run's folders,
+#       build, Downloads copies and the runner removed, sshd's state and du printed).
+#   windows/scripts/qa-data.sh exit-m7-plan [results-dir]
+#       Prints the M7 exit run for Windows VM 2 (default results-dir ~/Downloads/HistqQA-probes/m7-exit): the fixtures
+#       (fx-ops, fx-conflicts and the perf zips), the runner's copy line, the First line, Setup, then every probe run
+#       with the specs that passed in M7 phases 1-7: op-run-resolve, op-run-rebase-i and op-run-merge-tool (the qa tool
+#       appended to the copy's .git/config), the eleven fx-conflicts conflict runs (save LF and CRLF, chunks, binary
+#       take:a, modify/delete keep and delete, merge tool qa, too large take:a, leave dont/save/cancel), rebase-run,
+#       selection-commit and selection-stash (phase 6's seeds), activity (-HistqOpenActivityLog with a URL holding
+#       userinfo), and exit-m4's perf-conflict, perf-longline, perf-longline-conflict, tool-history, tool-blame and
+#       editor-recolour. Each: its run line (one "$VMPAL" --cli exec of the runner) and its fetch line to
+#       <results-dir>/<name>.json. Then the real-click sessions as each phase ran them (click-patch, click-conflicts,
+#       click-rebase, click-submodule, click-worktree; a 3-hour exec timeout), Cleanup and what is checked by hand. A results-dir that is empty, /, $HOME or holds a single quote is refused (exit 2);
+#       its First line removes only this plan's file names.
+#   windows/scripts/qa-data.sh exit-m7 <results-dir>
+#       Checks the M7 exit run's files in <results-dir>, named <name>.json as exit-m7-plan names them: each must record
+#       the planned spec (but activity.json, whose log has none), then check-oprun (op-runs; --selection for
+#       selection-commit and selection-stash), check-conflict-writes (with --chooser binary, modify-delete or too-large
+#       where the run opens a chooser), check-rebase, check-activity --secret qa-secret "Checkout
+#       https://example.invalid/x failed" "Create branch qa-activity", check-conflict 6, check-longline 12, the long
+#       conflict's load and check-tool 160 / 100 and the recolour median 350 as exit-m4 does. A folder holding any other
+#       file (but .DS_Store, a WARN) is refused, nothing graded. Prints each check's lines, PASS or FAIL per run and
+#       "exit-m7: PASS|FAIL, n of m passed"; exits 1 on any FAIL, missing file or refused folder, 2 on bad arguments.
+#   windows/scripts/qa-data.sh exit-m8-plan [results-dir]
+#       Prints the M8 exit run for WinVM2 (default results-dir ~/Downloads/HistqQA-probes/m8-exit) on the build
+#       vm-build.sh -Test publishes to C:\Build\Histq\out\arm64 (no CI artifact): the build, fixtures (fx-graph, fx-ops
+#       and the perf zips) and pr-stub-repo script to copy, the First line, Setup (du; the zips, git, the build, the
+#       pr-stub script and the persistent profile checked; the Histq/ credentials listed), then every probe run with the
+#       launch that passed in M8 phases 2-19, each a PowerShell line (its fresh fixture and emptied state folder
+#       C:\HistqQA\state\m8-exit-<name>), a fetch line to <results-dir>/<name>.json, a crash.log line and a stand-alone
+#       grader line: html and html-interactive (-HistqHtmlRun, the latter with a real wheel and click), signin-github,
+#       signin-gitlab and signin-azure (stub sign-ins), signin-refused and pr-refused (no stub flag: refused), github-pr
+#       (with the phase-10 issue, create PR, chip and refresh steps), github-seeded, gitlab-pr, gitlab-seeded,
+#       bitbucket-pr, bbdc-pr and azure-pr (-HistqPrRun stub at delay 300 on the pr-stub-repo fixture made again),
+#       avatars and avatars-gl (-HistqAvatarRun stub), sync and toasts (phase 19's -HistqSyncProbe / -HistqToastProbe
+#       m6x), and exit-m4's perf gates with -HistqGitHubStub YES -HistqAvatarMode real (perf-history, perf-blame,
+#       perf-recolour). Then the real-click sessions (click-github, click-gitlab, click-bitbucket, click-avatars,
+#       click-menus), the real GitHub check (a read-only gh pre-check of PR #2, the fresh device-flow sign-in on the
+#       persistent profile: Disconnect, then Add Account, the user typing the code; pr-real, -HistqPrRun real:2 on its
+#       demo repo; a read-only gh read-back), Cleanup (crash.log, processes and a token grep of the logs and probe
+#       files; every Credential Manager record of the persistent profile id deleted and no Histq/ target left; the
+#       run's folders, the persistent profile, the pr-stub fixture, the installed build and the phases' leftovers
+#       removed; sshd's state and du; then the build output) and what is checked by hand. A results-dir that is empty, /, $HOME or
+#       holds a single quote is refused (exit 2); its First line removes only this plan's file names.
+#   windows/scripts/qa-data.sh exit-m8 <results-dir>
+#       Checks the M8 exit run's files in <results-dir>, named <name>.json as exit-m8-plan names them: each must record
+#       the planned fields (a pr file its mode, host and stubPageSeed, a sign-in file its kind, an avatars file its
+#       kind, sync and toasts their name, a perf file its spec), then check-html (--interactive for html-interactive),
+#       check-signin, check-pr, check-avatars, check-sync, check-toasts, check-tool 160 / 100 and the recolour median
+#       350 as exit-m4 does, and for the refused runs: refused, exit 2, ok not true and every request count 0; then
+#       leak-grep over the whole folder. A folder holding any other file (but .DS_Store, a WARN) is refused, nothing
+#       graded; a missing file is a FAIL. Prints each check's lines, PASS or FAIL per run and "exit-m8: PASS|FAIL, n
+#       of m passed"; exits 1 on any FAIL, missing file or refused folder, 2 on bad arguments.
+set -euo pipefail
+
+die() { echo "qa-data: $*" >&2; exit 1; }
+usage() {
+  echo "usage: qa-data.sh fixtures [out] [name...] | perf-fixtures [out] | check-tool <tool-walk.json> <limitMs>" \
+    "| check-conflict <conflict-run.json> <limitMs> | check-conflict-writes <conflict-run.json> [--chooser <kind>]" \
+    "| check-rebase <rebase-run.json> | check-activity <activity-log.json> [--secret <text>]... <title>..." \
+    "| check-longline <long-line.json> <conflict-run.json> <limitMs>" \
+    "| check-ssh <ssh.json> [<ssh-connect.json>] | check-oprun <op-run.json> [--selection] | remote-ssh" \
+    "| check-fetch <op-run.json> [--remote <name>] [--pruned <branch>] [--tag <tag>] [--expect-error <step>=<Type>]..." \
+    "| check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>] [--rescheduled <prefValue>] [--stopped]" \
+    "| check-hints <op-run.json> [--expect <step>=<kind>[,trust]]... | check-trust <trust-host.json> [--trusted|--refused <kind>]" \
+    "| check-push <push.json> | check-signin <signin.json> | check-avatars <avatars.json> | check-pr <pr.json> | leak-grep <file|dir>... | persist-profile | pr-stub-repo" \
+    "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
+    "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
+    "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
+    "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
+    "| exit-m7 <results-dir> | exit-m7-plan [results-dir] | exit-m7-script | exit-m8 <results-dir> | exit-m8-plan [results-dir]" >&2
+  exit 2
+}
+
+repo_root="$(cd "$(dirname "$0")/../.." && pwd -P)"
+
+# The temp folder of the running command, deleted on exit; empty until a command makes one.
+qa_tmp=""
+trap 'if [ -n "$qa_tmp" ]; then rm -rf "$qa_tmp"; fi' EXIT
+
+# LogReader.Arguments (windows/src/Histq.Core/Read/LogReader.cs) with --topo-order swapped for --date-order, as
+# LogReader.ArgumentsFor does for Order.Date. Keep in sync with LogReader.cs.
+log_args=(
+  log -z --exclude=refs/stash '--exclude=refs/notes/*' '--exclude=refs/prefetch/*'
+  '--exclude=refs/remotes/*/HEAD' --all
+  --date-order
+  '--format=%H%x1f%P%x1f%at%x1f%ct%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%s%x1f%b'
+)
+
+# The leak grep's patterns, one "<name> <Python regex>" per line (a name holds no space), handed to the checkers as
+# QA_LEAK_PATTERNS (check-activity, check-signin, check-pr, leak-grep). A hit is reported by its name only, never its text.
+# Bearer needs a token character after it, so the redactor's "Bearer [redacted]" is no hit; refresh_token is matched
+# bare (no probe file or log has a reason to name it); histq_stub_fake_token is the GitHub stub's token (GitHubStub.Token);
+# jwt is a JWT's header and dot (Azure DevOps tokens), ATBB a Bitbucket app password.
+leak_patterns='ghp_ (?i)ghp_[A-Za-z0-9]{8,}
+gho_ (?i)gho_[A-Za-z0-9]{8,}
+ghu_ (?i)ghu_[A-Za-z0-9]{8,}
+ghs_ (?i)ghs_[A-Za-z0-9]{8,}
+ghr_ (?i)ghr_[A-Za-z0-9]{8,}
+github_pat_ (?i)github_pat_
+glpat- (?i)glpat-
+x-access-token (?i)x-access-token
+Bearer \bBearer\s+[A-Za-z0-9._~+/=-]
+refresh_token (?i)refresh_token
+histq_stub_fake_token histq_stub_fake_token
+jwt eyJ[A-Za-z0-9_-]{10,}\.
+ATBB ATBB[A-Za-z0-9_=-]{8,}'
+
+is_count() { case "$1" in '' | *[!0-9]*) return 1 ;; esac; [ "$1" -gt 0 ]; }
+# has_word <word> <space-separated list>
+has_word() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
+
+# zip_fixture <folder> <zip>: the folder zipped (as its own top folder) through a .partial file; prints the zip.
+zip_fixture() {
+  rm -f "$2.partial"
+  ditto -c -k --norsrc --noextattr --keepParent "$1" "$2.partial"
+  mv "$2.partial" "$2"
+  echo "$2"
+}
+
+dump() {
+  [ $# -ge 1 ] && [ $# -le 2 ] || usage
+  local n="$1"
+  is_count "$n" || die "<n> must be a positive number"
+  local name="big-$n.log"
+  [ "$n" != 1000000 ] || name="big-1m.log"
+  local out="${2:-$HOME/Downloads/HistqQA-data/$name}"
+  mkdir -p "$(dirname "$out")"
+
+  # Global, so the EXIT trap still sees it after the function returns.
+  qa_tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-data.XXXXXX")"
+  "$repo_root/scripts/make-fixtures.sh" "$qa_tmp/fixtures" --big "$n" --portable >/dev/null
+
+  # The read environment's settings that change log output: no user or system config, UTF-8 output, no signatures.
+  (
+    cd "$qa_tmp/fixtures/big"
+    env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+      GIT_CONFIG_COUNT=2 \
+      GIT_CONFIG_KEY_0=i18n.logOutputEncoding GIT_CONFIG_VALUE_0=UTF-8 \
+      GIT_CONFIG_KEY_1=log.showSignature GIT_CONFIG_VALUE_1=false \
+      git "${log_args[@]}"
+  ) >"$out.partial"
+  mv "$out.partial" "$out"
+
+  local count
+  count="$(LC_ALL=C tr -cd '\000' <"$out" | wc -c | tr -d ' ')"
+  echo "$count records in $out"
+  [ "$count" -eq "$n" ] || die "expected $n records, got $count"
+}
+
+fixtures() {
+  local out="${1:-$HOME/Downloads/HistqQA-data}"
+  [ $# -eq 0 ] || shift
+  local all="graph big-200k diff images wip limits endings stash ops conflicts" names="" name
+  for name in "$@"; do
+    name="${name#fx-}"
+    name="${name%.zip}"
+    has_word "$name" "$all" || die "unknown fixture '$name' (graph, big-200k, diff, images, wip, limits, endings, stash, ops or conflicts)"
+    names="$names $name"
+  done
+  [ -n "$names" ] || names="$all"
+  mkdir -p "$out"
+  qa_tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-fixtures.XXXXXX")"
+  if has_word big-200k "$names"; then
+    "$repo_root/scripts/make-fixtures.sh" "$qa_tmp/fx" --big 200000 --portable >/dev/null
+    mv "$qa_tmp/fx/big" "$qa_tmp/fx/big-200k"
+  elif has_word graph "$names"; then
+    "$repo_root/scripts/make-fixtures.sh" "$qa_tmp/fx" --portable >/dev/null
+  fi
+  if has_word graph "$names"; then
+    # The sidebar's folder tree (topic > a, topic > b > c; release > 1.0), at commits other refs keep anyway (none of
+    # series' own, which hiding series must still hide).
+    local graph=(env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$qa_tmp/fx/graph")
+    "${graph[@]}" branch topic/a feature~1
+    "${graph[@]}" branch topic/b/c v0.1
+    "${graph[@]}" tag release/1.0 'v1.0^{commit}'
+  fi
+  if has_word diff "$names"; then diff_fixture "$qa_tmp/fx/diff"; fi
+  if has_word images "$names"; then images_fixture "$qa_tmp/fx/images"; fi
+  if has_word wip "$names"; then wip_fixture "$qa_tmp/fx/wip"; fi
+  if has_word limits "$names"; then limits_fixture "$qa_tmp/fx/limits"; fi
+  if has_word endings "$names"; then endings_fixture "$qa_tmp/fx/endings"; fi
+  if has_word stash "$names"; then stash_fixture "$qa_tmp/fx/stash"; fi
+  if has_word ops "$names"; then ops_fixture "$qa_tmp/fx/ops"; fi
+  if has_word conflicts "$names"; then conflicts_fixture "$qa_tmp/fx/conflicts"; fi
+  for name in $all; do
+    if has_word "$name" "$names"; then zip_fixture "$qa_tmp/fx/$name" "$out/fx-$name.zip"; fi
+  done
+}
+
+perf_fixtures() {
+  [ $# -le 1 ] || usage
+  local out="${1:-$HOME/Downloads/HistqQA-data}"
+  local big=0 extra=0 long_conflict=0 names="" name
+  if [ -e "$out/fx-big-1m.zip" ]; then
+    echo "$out/fx-big-1m.zip exists: skipped"
+  else
+    big=1
+    names="big-1m"
+  fi
+  for name in deep-file big-file big-conflict long-line; do
+    if [ -e "$out/fx-$name.zip" ]; then
+      echo "$out/fx-$name.zip exists: skipped"
+    else
+      extra=1
+      names="$names $name"
+    fi
+  done
+  if [ -e "$out/fx-long-conflict.zip" ]; then
+    echo "$out/fx-long-conflict.zip exists: skipped"
+  else
+    long_conflict=1
+  fi
+  [ -n "$names" ] || [ "$long_conflict" -eq 1 ] || return 0
+  mkdir -p "$out"
+  qa_tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-perf.XXXXXX")"
+  if [ -n "$names" ]; then
+    set -- "$qa_tmp/fx" --portable
+    if [ "$big" -eq 1 ]; then set -- "$@" --big 1000000; fi
+    if [ "$extra" -eq 1 ]; then set -- "$@" --perf-extra; fi
+    "$repo_root/scripts/make-fixtures.sh" "$@" >/dev/null
+  fi
+  if [ "$big" -eq 1 ]; then
+    # As the Mac's big-cg (CONTRIBUTING.md): a commit-graph, git's own maintenance off.
+    env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$qa_tmp/fx/big" -c maintenance.auto=false -c gc.auto=0 \
+      commit-graph write --reachable
+    mv "$qa_tmp/fx/big" "$qa_tmp/fx/big-1m"
+  fi
+  # make-fixtures.sh's local_config sets the identity, not core.autocrlf: the write checks need it off in the repo.
+  for name in big-conflict long-line; do
+    if has_word "$name" "$names"; then
+      env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$qa_tmp/fx/$name" config core.autocrlf false
+    fi
+  done
+  if [ "$long_conflict" -eq 1 ]; then
+    long_conflict_fixture "$qa_tmp/fx/long-conflict"
+    names="$names long-conflict"
+  fi
+  for name in $names; do
+    zip_fixture "$qa_tmp/fx/$name" "$out/fx-$name.zip"
+    case "$name" in
+      big-conflict | long-line | long-conflict) check_perf_zip "$name" "$out/fx-$name.zip" ;;
+    esac
+  done
+}
+
+# long_conflict_fixture <dir>: the long-line conflict pane's repo (see "perf-fixtures"), hermetic and fixed like
+# stash_fixture's (own HOME, no user or system config, a fixed identity and dates), with its identity and
+# core.autocrlf=false in its own config. main (HEAD, side A) puts a 1,000,000-byte line (999,999 bytes and its newline)
+# where feature (side B) puts a short one; merging feature into main stops on long.txt with that one region.
+long_conflict_fixture() {
+  local dir="$1"
+  mkdir -p "$dir" "$dir.home"
+  (
+    cd "$dir"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+    export HOME="$dir.home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+    export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
+    export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
+    export GIT_CONFIG_COUNT=2 \
+      GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
+      GIT_CONFIG_KEY_1=gc.auto GIT_CONFIG_VALUE_1=0
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    git config user.name "Histq QA"
+    git config user.email "qa@histq.invalid"
+    git config core.autocrlf false
+    printf '# Long conflict fixture\n\nMerging feature into main stops on long.txt.\n' >README.md
+    printf 'first line\nbase line\nlast line\n' >long.txt
+    git add README.md long.txt
+    GIT_AUTHOR_DATE="1767272400 +0000" GIT_COMMITTER_DATE="1767272400 +0000" git commit -q -m "Add the long conflict fixture"
+    git switch -q -c feature
+    printf 'first line\nshort line from feature\nlast line\n' >long.txt
+    GIT_AUTHOR_DATE="1767276000 +0000" GIT_COMMITTER_DATE="1767276000 +0000" git commit -q -am "Change the middle line"
+    git switch -q main
+    # The long line: ASCII, the same bytes on every run.
+    python3 -I - long.txt <<'PY'
+import sys
+size = 1_000_000
+line = 'let data = "'
+pattern = "0123456789abcdefghijklmnopqrstuvwxyz"
+body = (pattern * (size // len(pattern) + 1))[: size - 1 - len(line) - 2]
+line = line + body + '";'
+assert len(line) == size - 1, len(line)
+with open(sys.argv[1], "wb") as f:
+    f.write(b"first line\n" + line.encode("ascii") + b"\nlast line\n")
+PY
+    GIT_AUTHOR_DATE="1767279600 +0000" GIT_COMMITTER_DATE="1767279600 +0000" \
+      git commit -q -am "Make the middle line 1,000,000 bytes"
+    if git merge --no-edit feature >/dev/null 2>&1; then die "fx-long-conflict: the merge did not stop"; fi
+    [ -f .git/MERGE_HEAD ] || die "fx-long-conflict: no MERGE_HEAD"
+  )
+  rm -rf "$dir.home"
+}
+
+# check_perf_zip <name> <zip>: big-conflict, long-line or long-conflict checked on an unzipped copy (index and object
+# reads only, which an unzipped copy's stale stat data doesn't change); prints "OK <name>: ..." or deletes the zip
+# (so the next run builds it again) and fails.
+check_perf_zip() {
+  local name="$1" zip="$2" copy="$qa_tmp/check/$1" facts
+  rm -rf "$copy"
+  mkdir -p "$qa_tmp/check"
+  ditto -x -k "$zip" "$qa_tmp/check"
+  [ -d "$copy/.git" ] || { rm -f "$zip"; die "fx-$name: the zip has no $name/.git"; }
+  if ! facts="$(perf_zip_facts "$name" "$copy")"; then
+    rm -f "$zip"
+    die "fx-$name: check failed on the unzipped copy (zip deleted)"
+  fi
+  echo "OK $name: $facts"
+}
+
+# perf_zip_facts <name> <dir>: prints the checked facts on one line; prints the failure on stderr and exits non-zero.
+perf_zip_facts() (
+  local name="$1" dir="$2"
+  local git=(env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$dir")
+  fail() { echo "qa-data: fx-$name: $*" >&2; exit 1; }
+  [ -n "$("${git[@]}" config --local user.name)" ] || fail "no user.name in the repo's config"
+  [ -n "$("${git[@]}" config --local user.email)" ] || fail "no user.email in the repo's config"
+  [ "$("${git[@]}" config --local core.autocrlf)" = false ] || fail "core.autocrlf is not false in the repo's config"
+  local path stages paths size regions
+  case "$name" in
+    big-conflict | long-conflict)
+      path=Sources/Conflict.swift
+      [ "$name" = big-conflict ] || path=long.txt
+      [ -f "$dir/.git/MERGE_HEAD" ] || fail "no MERGE_HEAD"
+      paths="$("${git[@]}" ls-files -u | cut -f2 | sort -u | tr '\n' ' ')"
+      [ "$paths" = "$path " ] || fail "unmerged paths are '$paths', not '$path'"
+      stages="$("${git[@]}" ls-files -u -- "$path" | awk '{print $3}' | sort | tr -d '\n')"
+      [ "$stages" = 123 ] || fail "$path has stages '$stages', not 1, 2 and 3"
+      size="$(wc -c <"$dir/$path" | tr -d ' ')"
+      [ "$size" -lt 2000000 ] || fail "$path is $size bytes, not under 2,000,000"
+      regions="$(grep -c '^<<<<<<<' "$dir/$path" || true)"
+      if [ "$name" = big-conflict ]; then
+        [ "$regions" = 200 ] || fail "$path has $regions conflict regions, not 200"
+        echo "MERGE_HEAD, 1 unmerged path $path (stages 1 2 3), $regions conflict regions, $size bytes"
+      else
+        [ "$regions" = 1 ] || fail "$path has $regions conflict regions, not 1"
+        local sides
+        sides="$(python3 -I - "$dir/$path" <<'PY'
+import sys
+lines = open(sys.argv[1], "rb").read().split(b"\n")
+start = next(i for i, l in enumerate(lines) if l.startswith(b"<<<<<<<"))
+mid = next(i for i, l in enumerate(lines) if l.startswith(b"======="))
+end = next(i for i, l in enumerate(lines) if l.startswith(b">>>>>>>"))
+a, b = lines[start + 1 : mid], lines[mid + 1 : end]
+print(len(a), len(a[0]) if len(a) == 1 else -1, len(b), len(b[0]) if len(b) == 1 else -1)
+PY
+)"
+        local a_lines a_len b_lines b_len
+        read -r a_lines a_len b_lines b_len <<<"$sides"
+        [ "$a_lines" = 1 ] && [ "$a_len" = 999999 ] || fail "side A is $a_lines line(s) of $a_len bytes, not 1 of 999,999"
+        [ "$b_lines" = 1 ] && [ "$b_len" -lt 100 ] || fail "side B is $b_lines line(s) of $b_len bytes, not 1 short one"
+        [ "$("${git[@]}" cat-file -s :2:"$path")" -gt 1000000 ] || fail "stage 2 (ours) is not the long side"
+        echo "MERGE_HEAD, 1 unmerged path $path (stages 1 2 3), 1 conflict region (side A 1 line of $a_len bytes" \
+          "+ newline, side B 1 line of $b_len bytes), $size bytes"
+      fi
+      ;;
+    long-line)
+      path=data/long.json
+      size="$("${git[@]}" cat-file -s "HEAD:$path")"
+      [ "$size" = 1000000 ] || fail "HEAD's $path is $size bytes, not 1,000,000"
+      [ "$("${git[@]}" cat-file -s "HEAD~1:$path")" = 1000000 ] || fail "HEAD~1's $path is not 1,000,000 bytes"
+      local lines
+      lines="$("${git[@]}" cat-file -p "HEAD:$path" | wc -l | tr -d ' ')"
+      [ "$lines" = 1 ] || fail "HEAD's $path has $lines lines, not 1"
+      local numstat
+      numstat="$("${git[@]}" diff-tree --no-commit-id --numstat HEAD -- "$path" | cut -f1,2 | tr '\t' ' ')"
+      [ "$numstat" = "1 1" ] || fail "HEAD changes '$numstat' lines of $path, not 1 1"
+      echo "tracked $path, 1 line of $((size - 1)) bytes + newline, HEAD changes it (numstat $numstat), $size bytes"
+      ;;
+    *) fail "unknown perf fixture" ;;
+  esac
+)
+
+check_tool() {
+  [ $# -eq 2 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  is_count "$2" || die "<limitMs> must be a positive number"
+  python3 -I - "$1" "$2" <<'PY'
+import json
+import sys
+
+path, limit = sys.argv[1], int(sys.argv[2])
+with open(path, encoding="utf-8-sig") as f:
+    probe = json.load(f)
+
+
+def number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+print(f"INFO  spec: {probe.get('spec')}  measure: {probe.get('measure')}")
+for index, run in enumerate(probe.get("runs") or [], 1):
+    chunks = f" chunksDoneMs={run['chunksDoneMs']}" if "chunksDoneMs" in run else ""
+    print(f"INFO  run {index}: firstRowsMs={run.get('firstRowsMs')} doneMs={run.get('doneMs')}{chunks} rows={run.get('rows')}")
+failed = False
+if probe.get("ok") is not True:
+    print(f"FAIL  ok: {json.dumps(probe.get('ok'))}  error: {probe.get('error')}")
+    failed = True
+median = number(probe.get("medianFirstRowsMs"))
+ok = median is not None and median <= limit
+print(f"{'PASS' if ok else 'FAIL'}  medianFirstRowsMs <= {limit}: {json.dumps(probe.get('medianFirstRowsMs'))}")
+sys.exit(1 if failed or not ok else 0)
+PY
+}
+
+check_conflict() {
+  [ $# -eq 2 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  is_count "$2" || die "<limitMs> must be a positive number"
+  python3 -I - "$1" "$2" <<'PY'
+import json
+import statistics
+import sys
+
+path, limit = sys.argv[1], int(sys.argv[2])
+with open(path, encoding="utf-8-sig") as f:
+    probe = json.load(f)
+failed = False
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+def number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+if not isinstance(probe, dict):
+    print("FAIL  conflict-run.json is not a JSON object")
+    sys.exit(1)
+print(f"INFO  spec: {probe.get('spec')}  regions: {probe.get('regions')}")
+if "variants" in probe:
+    print(f"INFO  variants: {json.dumps(probe.get('variants'))}")
+if "output" in probe:
+    print(f"INFO  output: {json.dumps(probe.get('output'))}")
+steps = probe.get("steps") if isinstance(probe.get("steps"), list) else []
+
+
+def parts(value):
+    return " ".join(f"{k}={v}" for k, v in value.items()) if isinstance(value, dict) else json.dumps(value)
+
+
+for step in steps:
+    tick = f" tickMs={step.get('tickMs')} patch={step.get('patch')} lines={step.get('lines')}" if "tickMs" in step else ""
+    if "editMs" in step:
+        tick += f" editMs={step.get('editMs')} region={step.get('region')} patch={step.get('patch')} lines={step.get('lines')}"
+    if "typedMs" in step:
+        tick += f" typedMs={step.get('typedMs')} patch={step.get('patch')}"
+    if "settleMs" in step and "splitMs" not in step:
+        tick += f" settleMs={step.get('settleMs')}"
+    error = f" error: {step.get('error')}" if step.get("error") else ""
+    print(f"INFO  {step.get('step')}: ok={json.dumps(step.get('ok'))}{tick} mismatch={step.get('mismatch')}{error}")
+    if "splitMs" in step or "handlers" in step:
+        print(f"INFO    splitMs: {parts(step.get('splitMs'))} | handlers: {parts(step.get('handlers'))} | "
+              f"replaces={step.get('replaces')} readOnlyToggled={json.dumps(step.get('readOnlyToggled'))} "
+              f"settleMs={step.get('settleMs')}")
+    extra = [f"{key}={step.get(key)}" for key in ("paragraphDelta", "poolSize", "poolRefills", "softBreaks",
+                                                         "scrollableHeight") if key in step]
+    if extra:
+        print(f"INFO    {' '.join(extra)}")
+for field, name in (("editMs", "edit"), ("typedMs", "typed")):
+    found = [number(step.get(field)) for step in steps if field in step]
+    if found:
+        known = [t for t in found if t is not None]
+        print(f"INFO  {name} steps: {len(found)}, median {field}: {statistics.median(known) if known else None}  "
+              f"max {field}: {max(known) if known else None} (never ticks: not graded)")
+if "idleSettleMs" in probe:
+    print(f"INFO  idleSettleMs: {probe.get('idleSettleMs')} (two frames with no edit before the first step)")
+check(probe.get("ok") is True, f"ok: {json.dumps(probe.get('ok'))}" + (f"  error: {probe.get('error')}" if probe.get("error") else ""))
+check(bool(steps) and all(step.get("ok") is True for step in steps),
+      f"every step ok: {sum(step.get('ok') is True for step in steps)} of {len(steps)}")
+ticks = [number(step.get("tickMs")) for step in steps if "tickMs" in step]
+timed = [t for t in ticks if t is not None]
+check(len(timed) >= 10 and len(timed) == len(ticks), f"at least 10 ticks timed: {len(timed)} of {len(ticks)}")
+median = statistics.median(timed) if timed else None
+check(median is not None and len(timed) >= 10 and median <= limit, f"median tickMs <= {limit} over at least 10 ticks: {median}")
+# The probe's count, and each check it counted: a missing one is a FAIL, never 0.
+mismatches = [probe.get("loadMismatch")] + [step.get("mismatch") for step in steps]
+check(number(probe.get("mismatch")) == 0 and bool(steps) and all(number(m) == 0 for m in mismatches),
+      f"mismatch 0 (Output's text = the merge's Output after the load and every step): mismatch "
+      f"{json.dumps(probe.get('mismatch'))}, loadMismatch {json.dumps(probe.get('loadMismatch'))}, steps "
+      f"{[step.get('mismatch') for step in steps]}")
+check(number(probe.get("placeholderFrame")) == 1,
+      f"placeholderFrame 1: {json.dumps(probe.get('placeholderFrame'))} "
+      f"(placeholderAtSelect {json.dumps(probe.get('placeholderAtSelect'))})")
+# Probes that write "output" (Output's rows, fallback C) or "variants" (the RichEditBox probes, [] without
+# -HistqOutputVariant) also write outputScroll: graded there, a missing one a FAIL; an older run's file has neither
+# and is not graded on it.
+scroll = probe.get("outputScroll") if isinstance(probe.get("outputScroll"), dict) else {}
+scroll_text = (f"found={json.dumps(scroll.get('found'))} settled={json.dumps(scroll.get('settled'))} "
+               f"offsetAfterLoad={scroll.get('offsetAfterLoad')} topLine={scroll.get('topLine')} "
+               f"expectedTopLine={scroll.get('expectedTopLine')} jumpTopLine={scroll.get('jumpTopLine')} paneATopLine={scroll.get('paneATopLine')} "
+               f"pitch={scroll.get('pitch')} scrollableHeight={scroll.get('scrollableHeight')} "
+               f"aligned={json.dumps(scroll.get('aligned'))}")
+if "output" in probe or "variants" in probe:
+    check(scroll.get("found") is True and scroll.get("aligned") is True,
+          f"Output scroll linked and aligned after the load: {scroll_text}")
+else:
+    print(f"INFO  Output scroll linked and aligned after the load: not graded (a run without outputScroll)")
+print(f"INFO  median tickMs: {median}  maxTickMs: {probe.get('maxTickMs')}  loadMs: {probe.get('loadMs')} (load and max: "
+      "measurement only)")
+rows = probe.get("longRowMs") if isinstance(probe.get("longRowMs"), dict) else {}
+note = f" ({probe.get('longRowNote')})" if "longRowNote" in probe else ""
+print(f"INFO  longRowMs: a={rows.get('a')} b={rows.get('b')} output={rows.get('output')}{note}")
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_conflict_writes() {
+  [ $# -ge 1 ] || usage
+  local file="$1" chooser=""
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --chooser) [ $# -ge 2 ] || usage; chooser="$2"; shift 2 ;;
+      *) usage ;;
+    esac
+  done
+  [ -f "$file" ] || die "no such file: $file"
+  python3 -I - "$file" "$chooser" <<'PY'
+import json
+import sys
+
+path, chooser = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8-sig") as f:
+    probe = json.load(f)
+failed = False
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+if not isinstance(probe, dict):
+    print("FAIL  conflict-run.json is not a JSON object")
+    sys.exit(1)
+print(f"INFO  spec: {probe.get('spec')}  chooser: {probe.get('chooser')}  regions: {probe.get('regions')}")
+steps = probe.get("steps") if isinstance(probe.get("steps"), list) else []
+writes = [step for step in steps if isinstance(step, dict) and step.get("write") is True]
+check(probe.get("ok") is True, f"ok: {json.dumps(probe.get('ok'))}" + (f"  error: {probe.get('error')}" if probe.get("error") else ""))
+check(bool(steps) and all(isinstance(step, dict) and step.get("ok") is True for step in steps),
+      f"every step ok: {sum(isinstance(step, dict) and step.get('ok') is True for step in steps)} of {len(steps)}")
+check(bool(writes), f"at least one write step: {len(writes)}")
+check(probe.get("placeholderFrame") == 1, f"placeholderFrame 1: {json.dumps(probe.get('placeholderFrame'))}")
+check(probe.get("wipSelected") == probe.get("path"),
+      f"the WIP panel shows the open conflicted path selected: wipSelected {json.dumps(probe.get('wipSelected'))}, "
+      f"path {json.dumps(probe.get('path'))}")
+if chooser:
+    check((probe.get("chooser") or "text") == chooser, f"chooser {chooser}: {json.dumps(probe.get('chooser'))}")
+
+
+def blob(value):
+    return value if isinstance(value, str) and len(value) >= 40 else None
+
+
+for step in steps:
+    if not isinstance(step, dict):
+        continue
+    name = str(step.get("step"))
+    fields = " ".join(f"{key}={json.dumps(step.get(key))}" for key in (
+        "done", "dirty", "prompted", "answer", "tool", "unmerged", "indexBlob", "expectedBlob", "indexMatches",
+        "worktreeMatches", "fileExists", "editorStillOpen", "shownFile", "shows") if key in step)
+    error = f" error: {step.get('error')}" if step.get("error") else ""
+    print(f"INFO  {name}: ok={json.dumps(step.get('ok'))} {fields}{error}")
+    if step.get("write") is not True:
+        continue
+    kind = name.split(":", 1)[0]
+    done = step.get("done") is True
+    staged = blob(step.get("indexBlob"))
+    wanted = blob(step.get("expectedBlob"))
+    if kind in ("save", "take", "keep", "mergetool"):
+        check(done and step.get("unmerged") is False and staged is not None and staged == wanted,
+              f"{name}: resolved with the expected blob staged ({staged} = {wanted})")
+    elif kind == "chunks":
+        before, after = step.get("stagesBefore"), step.get("stagesAfter")
+        check(done and step.get("unmerged") is True and step.get("worktreeMatches") is True
+              and isinstance(before, list) and bool(before) and before == after,
+              f"{name}: still unmerged on the same stages, the labelled-marker output on disk")
+    elif kind == "delete":
+        check(done and step.get("unmerged") is False and "indexBlob" not in step and step.get("fileExists") is False,
+              f"{name}: no index entry and no file left")
+    elif kind == "leave":
+        dirty = step.get("dirty") is True
+        answer = step.get("answer") or "cancel"
+        still_open = dirty and answer == "cancel"
+        ok = done and step.get("prompted") is dirty and step.get("editorStillOpen") is still_open
+        if dirty and answer == "save":
+            ok = ok and step.get("unmerged") is False and staged is not None and staged == wanted
+        else:
+            ok = ok and step.get("unmerged") is True
+        check(ok, f"{name}: prompted exactly when dirty ({dirty}), editor open {still_open}, written only by Save")
+    else:
+        check(False, f"{name}: unknown write step")
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_rebase() {
+  [ $# -eq 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  python3 -I - "$1" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8-sig") as f:
+    probe = json.load(f)
+failed = False
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+if not isinstance(probe, dict):
+    print("FAIL  rebase-run.json is not a JSON object")
+    sys.exit(1)
+print(f"INFO  spec: {probe.get('spec')}  base: {probe.get('base')}  upstream: {probe.get('upstream')}")
+print(f"INFO  sheetSkeletonMs: {probe.get('sheetSkeletonMs')}  listMs: {probe.get('listMs')}  "
+      f"startToRefreshMs: {probe.get('startToRefreshMs')}  bannerShown: {probe.get('bannerShown')}")
+check(probe.get("ok") is True and not probe.get("error"),
+      f"ok: {json.dumps(probe.get('ok'))}" + (f"  error: {probe.get('error')}" if probe.get("error") else ""))
+
+# The spec, as the probe parses it: <base>:[order=<i,j,...>;]<action>,<action>,...
+spec = probe.get("spec") if isinstance(probe.get("spec"), str) else ""
+order, actions = None, None
+if ":" in spec:
+    parts = spec.split(":", 1)[1].split(";")
+    try:
+        if len(parts) == 2 and parts[0].startswith("order="):
+            order = [int(text) for text in parts[0][len("order="):].split(",")]
+            parts = parts[1:]
+        if len(parts) == 1 and parts[0]:
+            actions = parts[0].split(",")
+    except ValueError:
+        actions = None
+check(actions is not None, f"the spec parses: {json.dumps(spec)}")
+actions = actions or []
+
+rows = probe.get("rows") if isinstance(probe.get("rows"), list) else []
+arranged = probe.get("arranged") if isinstance(probe.get("arranged"), list) else []
+commits = [row.get("commit") for row in rows if isinstance(row, dict)]
+placed = [row.get("commit") for row in arranged if isinstance(row, dict)]
+check(bool(commits) and sorted(commits) == sorted(placed), f"the rows started are the rows read: {len(placed)} of {len(commits)}")
+wanted_order = commits if order is None else [commits[i] for i in order if 0 <= i < len(commits)]
+check(placed == wanted_order and (order is None or sorted(order) == list(range(len(commits)))),
+      "the rows are in the spec's order")
+kinds = {"pick": "Pick", "squash": "Squash", "fixup": "Fixup", "drop": "Drop", "edit": "Edit"}
+expected_actions = [("Reword" if word.startswith("reword=") else kinds.get(word, "?")) for word in actions]
+started_actions = [row.get("action") for row in arranged if isinstance(row, dict)]
+check(started_actions == expected_actions, f"the rows' actions are the spec's: {started_actions}")
+
+expected = []
+for word, row in zip(actions, arranged):
+    if not isinstance(row, dict):
+        continue
+    if word in ("pick", "edit"):
+        expected.append(row.get("subject"))
+    elif word.startswith("reword="):
+        expected.append(word[len("reword="):].replace("_", " ").split("\n")[0].strip())
+subjects = probe.get("subjects")
+print(f"INFO  subjects: {json.dumps(subjects)}")
+check(subjects == expected, f"the subjects after are the spec's: expected {json.dumps(expected)}")
+check(probe.get("expectedSubjects") == expected, "the probe's expectedSubjects agree")
+check(probe.get("done") is True and probe.get("outcome") == "Done",
+      f"the rebase went through: done {json.dumps(probe.get('done'))}, outcome {json.dumps(probe.get('outcome'))}")
+check(probe.get("operation") is None, f"no operation in progress after it: {json.dumps(probe.get('operation'))}")
+check(probe.get("journalTitle") == "Interactive rebase", f"Undo names it: {json.dumps(probe.get('journalTitle'))}")
+check(probe.get("undoDone") is True and probe.get("undoRestored") is True,
+      f"Undo restores the state before it: done {json.dumps(probe.get('undoDone'))}, "
+      f"restored {json.dumps(probe.get('undoRestored'))}")
+check(probe.get("redoDone") is True and probe.get("redoRestored") is True,
+      f"Redo restores the state after it: done {json.dumps(probe.get('redoDone'))}, "
+      f"restored {json.dumps(probe.get('redoRestored'))}")
+check(probe.get("rebaseFolderLeft") is False, f"the rebase folder is removed: left {json.dumps(probe.get('rebaseFolderLeft'))}")
+frame = probe.get("skeletonFrame")
+check(probe.get("skeletonAtOpen") is True and isinstance(frame, int) and not isinstance(frame, bool) and 1 <= frame <= 2,
+      f"the sheet's skeleton at the click: skeletonAtOpen {json.dumps(probe.get('skeletonAtOpen'))}, "
+      f"skeletonFrame {json.dumps(frame)}")
+toasts = probe.get("toasts") if isinstance(probe.get("toasts"), list) else None
+check(toasts == [], f"no failure or warning toast: {json.dumps(toasts)}")
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_activity() {
+  [ $# -ge 1 ] || usage
+  local file=$1
+  shift
+  local secrets=() titles=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --secret)
+        [ $# -ge 2 ] && [ -n "$2" ] || usage
+        secrets+=("$2")
+        shift 2
+        ;;
+      *)
+        titles+=("$1")
+        shift
+        ;;
+    esac
+  done
+  [ ${#titles[@]} -ge 1 ] || usage
+  [ -f "$file" ] || die "no such file: $file"
+  QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$file" ${#secrets[@]} ${secrets[@]+"${secrets[@]}"} "${titles[@]}" <<'PY'
+import json
+import os
+import re
+import sys
+
+path = sys.argv[1]
+count = int(sys.argv[2])
+secrets = sys.argv[3:3 + count]
+titles = sys.argv[3 + count:]
+with open(path, encoding="utf-8-sig") as f:
+    probe = json.load(f)
+failed = False
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+if not isinstance(probe, dict):
+    print("FAIL  activity-log.json is not a JSON object")
+    sys.exit(1)
+entries = probe.get("entries") if isinstance(probe.get("entries"), list) else []
+entries = [entry for entry in entries if isinstance(entry, dict)]
+print(f"INFO  rowsAtOpen: {probe.get('rowsAtOpen')}  sessionEntries: {probe.get('sessionEntries')}  "
+      f"entries: {len(entries)}")
+for entry in entries:
+    print(f"INFO  {entry.get('outcome')}: {json.dumps(entry.get('title'))}")
+check(probe.get("ok") is True and not probe.get("error"),
+      f"ok: {json.dumps(probe.get('ok'))}" + (f"  error: {probe.get('error')}" if probe.get("error") else ""))
+check(probe.get("modalShown") is True, f"the Activity log opened: modalShown {json.dumps(probe.get('modalShown'))}")
+shown = [entry.get("title") for entry in entries]
+check(shown == titles, f"the outcomes, newest first, are the run's: expected {json.dumps(titles)}")
+failures = [entry for entry in entries if entry.get("outcome") == "failure"]
+check(all(entry.get("detail") or entry.get("message") for entry in failures),
+      f"every failure has its detail or message: {len(failures)} failure(s)")
+userinfo = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@]+@")
+tokens = [(name, re.compile(rx)) for name, rx in
+          (line.split(" ", 1) for line in os.environ["QA_LEAK_PATTERNS"].splitlines() if line)]
+leaks = []
+for entry in entries:
+    for field in ("title", "detail", "message"):
+        text = entry.get(field)
+        if not isinstance(text, str):
+            continue
+        if userinfo.search(text):
+            leaks.append(f"{field} holds a URL's userinfo")
+        names = [name for name, rx in tokens if rx.search(text)]
+        if names:
+            leaks.append(f"{field} holds a token's text ({', '.join(names)})")
+        if any(secret in text for secret in secrets):
+            leaks.append(f"{field} holds a --secret")
+check(not leaks, "no credential or token text in the log" + (": " + "; ".join(sorted(set(leaks))) if leaks else ""))
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_longline() {
+  [ $# -eq 3 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  [ -f "$2" ] || die "no such file: $2"
+  is_count "$3" || die "<limitMs> must be a positive number"
+  python3 -I - "$1" "$2" "$3" <<'PY'
+import json
+import sys
+
+line_path, conflict_path, limit = sys.argv[1], sys.argv[2], int(sys.argv[3])
+# The fixtures' 1 MB line: 999,999 bytes (ASCII) before its newline.
+LONG = 999_999
+failed = False
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+def number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def load(path, name):
+    with open(path, encoding="utf-8-sig") as f:
+        probe = json.load(f)
+    if not isinstance(probe, dict):
+        check(False, f"{name} is not a JSON object")
+        return {}
+    check(probe.get("ok") is True, f"{name} ok: {json.dumps(probe.get('ok'))}" + (
+        f"  error: {probe.get('error')}" if probe.get("error") else ""))
+    return probe
+
+
+def row(name, ms, length, cut):
+    """One 1 MB row's draw: timed within the limit, and the row is the long line, drawn cut with the mark."""
+    value = number(ms)
+    check(value is not None and value >= 0 and value <= limit, f"{name} draw <= {limit} ms: {json.dumps(ms)}")
+    check(number(length) is not None and length >= LONG and cut is True,
+          f"{name} is the 1 MB line, drawn cut: length {json.dumps(length)}, cut {json.dumps(cut)}")
+
+
+line = load(line_path, "long-line.json")
+print(f"INFO  long-line: spec {line.get('spec')}, diff mode {line.get('diffMode')}, wraps {json.dumps(line.get('diffWraps'))}")
+row("the diff table's row", line.get("diffRowMs"), line.get("diffRowLength"), line.get("diffRowCut"))
+row("the blame's row", line.get("blameRowMs"), line.get("blameRowLength"), line.get("blameRowCut"))
+conflict = load(conflict_path, "conflict-run.json")
+print(f"INFO  conflict-run: spec {conflict.get('spec')}, regions {conflict.get('regions')}, loadMs {conflict.get('loadMs')}")
+
+
+def side(field, key):
+    value = conflict.get(field)
+    return value.get(key) if isinstance(value, dict) else None
+
+
+row("conflict pane A's row", side("longRowMs", "a"), side("longRowLength", "a"), side("longRowCut", "a"))
+note = f" ({conflict.get('longRowNote')})" if "longRowNote" in conflict else ""
+print(f"INFO  conflict pane B: {side('longRowMs', 'b')} ms (length {side('longRowLength', 'b')}); Output: "
+      f"{json.dumps(side('longRowMs', 'output'))} ms (length {json.dumps(side('longRowLength', 'output'))}){note}")
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_ssh() {
+  [ $# -ge 1 ] && [ $# -le 2 ] || usage
+  local file
+  for file in "$@"; do
+    [ -f "$file" ] || die "no such file: $file"
+  done
+  python3 -I - "$@" <<'PY'
+import json
+import sys
+
+
+def load(path):
+    with open(path, encoding="utf-8-sig") as f:
+        return json.load(f)
+
+
+probe = load(sys.argv[1])
+connect = load(sys.argv[2]) if len(sys.argv) > 2 else None
+failed = False
+
+
+def grade(ok, label, value):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {label}: {json.dumps(value)}")
+    failed |= not ok
+
+
+def count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def system32(path, name):
+    # GIT_SSH_COMMAND names ssh with forward slashes, the tools' paths have backslashes.
+    return isinstance(path, str) and path.replace("\\", "/").lower().endswith(f"/system32/openssh/{name}")
+
+
+print(f"INFO  name: {probe.get('name')}  host: {probe.get('host')}  key: {probe.get('keyPath')}")
+grade(probe.get("ok") is True, "ok", {"ok": probe.get("ok"), "error": probe.get("error")})
+tools = probe.get("tools") if isinstance(probe.get("tools"), dict) else {}
+for field, name in (("ssh", "ssh.exe"), ("keygen", "ssh-keygen.exe"), ("keyscan", "ssh-keyscan.exe")):
+    grade(system32(tools.get(field), name), f"tools.{field} in System32\\OpenSSH", tools.get(field))
+command = probe.get("gitSshCommand")
+program = command[1:].split("'", 1)[0] if isinstance(command, str) and command.startswith("'") else None
+grade(system32(program, "ssh.exe"), "gitSshCommand runs System32 OpenSSH ssh", command)
+public = probe.get("publicKey")
+grade(probe.get("generated") is True and isinstance(public, str) and public.startswith("ssh-ed25519 "),
+      "generated (ed25519 public key)", {"generated": probe.get("generated"), "error": probe.get("generateError")})
+print(f"INFO  publicKey: {public}")
+grade(probe.get("ownerOnly") is True and probe.get("aclProtected") is True, "ownerOnly (inheritance off)",
+      {"ownerOnly": probe.get("ownerOnly"), "aclProtected": probe.get("aclProtected"), "rules": probe.get("aclRules")})
+grade(probe.get("secondGenerate") == "KeyExists", "second generate refused (KeyExists)", probe.get("secondGenerate"))
+lines = count(probe.get("scanLines"))
+grade(lines is not None and lines >= 1, "scan lines >= 1", probe.get("scanLines"))
+for key in probe.get("scanKeys") or []:
+    print(f"INFO  scanned {key.get('type')} {key.get('fingerprint')}")
+known = count(probe.get("knownHostsLines"))
+grade(probe.get("trusted") is True and known is not None and known >= 1, "trusted into the probe known_hosts",
+      {"trusted": probe.get("trusted"), "knownHostsLines": probe.get("knownHostsLines"),
+       "knownHosts": probe.get("knownHosts")})
+grade(probe.get("changedTrust") == "KeyChanged", "changed key refused (KeyChanged)", probe.get("changedTrust"))
+grade(probe.get("changedFileUnchanged") is True, "changed known_hosts unchanged", probe.get("changedFileUnchanged"))
+if connect is not None:
+    print(f"INFO  connect: {connect.get('program')} as {connect.get('user')}@{connect.get('host')}")
+    print(f"INFO  stderrTail: {connect.get('stderrTail')}")
+    grade(connect.get("name") == probe.get("name"), "connect used the same name", connect.get("name"))
+    grade(connect.get("ok") is True, "connect ok", {"ok": connect.get("ok"), "error": connect.get("error")})
+    grade(count(connect.get("exitCode")) == 0, "connect exit code 0", connect.get("exitCode"))
+print("check-ssh: FAIL" if failed else "check-ssh: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+# diff_fixture <dir>: the diff scroll gate's repo (see "fixtures"), with its own HOME, no user or system config, a fixed
+# identity and fixed dates (from 2026-01-01 00:00 UTC, as make-fixtures.sh), so it is the same on every run.
+diff_fixture() {
+  local dir="$1"
+  mkdir -p "$dir/src" "$dir.home"
+  (
+    cd "$dir"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+    export HOME="$dir.home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+    export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
+    export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
+    export GIT_CONFIG_COUNT=3 \
+      GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
+      GIT_CONFIG_KEY_1=core.autocrlf GIT_CONFIG_VALUE_1=false \
+      GIT_CONFIG_KEY_2=gc.auto GIT_CONFIG_VALUE_2=0
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    # big_file <version>: 5,000 lines of C#; version 2 rewrites lines 1-5, 11-15, ... (2,500 lines), line 3 into a
+    # 3,000-character string.
+    big_file() {
+      awk -v version="$1" 'BEGIN {
+        long = ""
+        for (k = 0; k < 300; k++) long = long "abcdefghij"
+        for (i = 1; i <= 5000; i++) {
+          changed = version == 2 && (i - 1) % 10 < 5
+          if (i % 50 == 0) {
+            printf "    // Section %d: values %d to %d\n", i / 50, i - 49, i
+          } else if (i == 3) {
+            printf "    private const string Long = \"%s%s\";\n", changed ? "v2-" : "", long
+          } else if (changed) {
+            printf "    internal static string Name%04d(int count) => \"entry-%04d\" + (count * %d + 1).ToString(); // line %d\n", i, i, i % 97, i
+          } else {
+            printf "    internal static string Name%04d(int count) => \"item-%04d\" + (count * %d).ToString(); // line %d\n", i, i, i % 97, i
+          }
+        }
+      }'
+    }
+    printf '# Diff fixture\n\nsrc/Big.cs has 5,000 lines.\n' >README.md
+    big_file 1 >src/Big.cs
+    git add README.md src/Big.cs
+    GIT_AUTHOR_DATE="1767229200 +0000" GIT_COMMITTER_DATE="1767229200 +0000" git commit -q -m "Add the big file"
+    printf '# Diff fixture\n\nsrc/Big.cs has 5,000 lines; HEAD rewrites 2,500 of them.\n' >README.md
+    big_file 2 >src/Big.cs
+    printf 'namespace Fixture;\n\ninternal static class Small\n{\n    internal const int Answer = 42;\n}\n' >src/Small.cs
+    git add README.md src/Big.cs src/Small.cs
+    GIT_AUTHOR_DATE="1767232800 +0000" GIT_COMMITTER_DATE="1767232800 +0000" \
+      git commit -q -m "Rewrite 2,500 lines of the big file"
+    [ "$(git diff-tree --no-commit-id --numstat HEAD -- src/Big.cs | cut -f1,2)" = "$(printf '2500\t2500')" ] \
+      || die "fx-diff: HEAD does not rewrite 2,500 lines of src/Big.cs"
+  )
+  rm -rf "$dir.home"
+}
+
+# images_fixture <dir>: the image diff checks' repo (see "fixtures"), hermetic and fixed like diff_fixture's (own HOME,
+# no user or system config, a fixed identity and dates), so its commits are the same on every run. The image bytes were
+# made once (PIL: shapes on a transparent background, the JPEG on white) and are embedded here as base64.
+images_fixture() {
+  local dir="$1"
+  mkdir -p "$dir" "$dir.home"
+  (
+    cd "$dir"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+    export HOME="$dir.home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+    export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
+    export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
+    export GIT_CONFIG_COUNT=3 \
+      GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
+      GIT_CONFIG_KEY_1=core.autocrlf GIT_CONFIG_VALUE_1=false \
+      GIT_CONFIG_KEY_2=gc.auto GIT_CONFIG_VALUE_2=0
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    printf '# Image fixture\n\nBefore and after versions of four image formats and a binary file.\n' >README.md
+    image_files 1 "$dir"
+    git add README.md images data
+    GIT_AUTHOR_DATE="1767236400 +0000" GIT_COMMITTER_DATE="1767236400 +0000" git commit -q -m "Add the images"
+    image_files 2 "$dir"
+    git add images data
+    GIT_AUTHOR_DATE="1767240000 +0000" GIT_COMMITTER_DATE="1767240000 +0000" \
+      git commit -q -m "Redraw the images and change the binary file"
+    [ "$(git diff-tree --no-commit-id --name-only -r HEAD | tr '\n' ' ')" = \
+      "data/blob.bin images/badge.webp images/huge.png images/icon.gif images/logo.png images/photo.heic images/photo.jpg " ] \
+      || die "fx-images: HEAD does not change the expected files"
+  )
+  rm -rf "$dir.home"
+}
+
+# wip_fixture <dir>: the write checks' repo (see "fixtures"), hermetic and fixed like diff_fixture's (own HOME, no user or
+# system config, a fixed identity and dates), so its commits are the same on every run. Unlike the others it keeps
+# core.autocrlf=true in its own config (not forced off), and its identity there too, so a commit made in the VM needs no
+# global config. The working tree changes after HEAD are checked against git status as the app reads it.
+wip_fixture() {
+  local dir="$1"
+  mkdir -p "$dir/src" "$dir.home"
+  (
+    cd "$dir"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+    export HOME="$dir.home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+    export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
+    export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
+    # core.safecrlf=false only quiets the LF-to-CRLF warnings while the fixture is made.
+    export GIT_CONFIG_COUNT=3 \
+      GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
+      GIT_CONFIG_KEY_1=gc.auto GIT_CONFIG_VALUE_1=0 \
+      GIT_CONFIG_KEY_2=core.safecrlf GIT_CONFIG_VALUE_2=false
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    git config user.name "Histq QA"
+    git config user.email "qa@histq.invalid"
+    git config core.autocrlf true
+    printf '# WIP fixture\n\nChanges to stage, commit, amend, discard and ignore.\n' >README.md
+    printf 'line 1\nline 2\nline 3\nline 4\nline 5\n' >src/app.txt
+    printf 'first\r\nsecond\r\nthird\r\nfourth\r\n' >crlf.txt
+    printf 'Notes\n\n- one\n' >notes.txt
+    git add README.md src/app.txt crlf.txt notes.txt
+    GIT_AUTHOR_DATE="1767243600 +0000" GIT_COMMITTER_DATE="1767243600 +0000" git commit -q -m "Add the WIP fixture"
+    printf 'line 1\nline 2\nline 3\nline 4\nline 5\nline 6\n' >src/app.txt
+    git add src/app.txt
+    # The body's second line holds U+202E (bytes e2 80 ae), kept raw by git and by Amend with the message untouched.
+    printf 'Extend the app file\n\nThe body has more than one line.\nA bidi override \342\200\256 stays raw here.\nLast line of the body.\n' \
+      >"$dir.home/message"
+    GIT_AUTHOR_DATE="1767247200 +0000" GIT_COMMITTER_DATE="1767247200 +0000" git commit -q -F "$dir.home/message"
+    git log -1 --format=%B | grep -q "$(printf 'override \342\200\256 stays')" \
+      || die "fx-wip: HEAD's body does not hold U+202E"
+    [ "$(git log -1 --format=%B | wc -l | tr -d ' ')" = 6 ] || die "fx-wip: HEAD's message is not 5 lines and a final newline"
+    # Unstaged: an LF file and a CRLF file (the worktree keeps CRLF, the blob is LF), each with two changed lines apart
+    # from each other, so staging exactly one of them shows.
+    printf 'line 1\nline 2 changed\nline 3\nline 4\nline 5 changed\nline 6\n' >src/app.txt
+    printf 'first\r\nsecond changed\r\nthird\r\nfourth changed\r\n' >crlf.txt
+    # Staged: a modified file and a new one.
+    printf 'Notes\n\n- one\n- two\n' >notes.txt
+    printf 'A new staged file.\n' >staged-new.txt
+    git add notes.txt staged-new.txt
+    # Untracked: a file, a file with an extension to ignore, a file in a folder to ignore.
+    mkdir -p logs
+    printf 'Not tracked yet.\n' >untracked.txt
+    printf 'temporary\n' >build.tmp
+    printf 'debug output\n' >logs/debug.log
+    [ "$(git cat-file -p HEAD:crlf.txt | od -An -c | tr -d ' \n')" = 'first\nsecond\nthird\nfourth\n' ] \
+      || die "fx-wip: crlf.txt's blob is not LF"
+    od -An -c crlf.txt | grep -q '\\r' || die "fx-wip: crlf.txt is not CRLF in the working tree"
+    [ "$(git diff --numstat | tr '\t\n' ' ;')" = "2 2 crlf.txt;2 2 src/app.txt;" ] \
+      || die "fx-wip: the unstaged files do not have two changed lines each"
+    # As the app reads it: the repo's own config only (no environment overrides).
+    local status
+    status="$(env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 -u GIT_CONFIG_KEY_1 -u GIT_CONFIG_VALUE_1 \
+      -u GIT_CONFIG_KEY_2 -u GIT_CONFIG_VALUE_2 git status --porcelain --untracked-files=normal | tr '\n' ';')"
+    [ "$status" = " M crlf.txt;M  notes.txt; M src/app.txt;A  staged-new.txt;?? build.tmp;?? logs/;?? untracked.txt;" ] \
+      || die "fx-wip: unexpected status: $status"
+  )
+  rm -rf "$dir.home"
+}
+
+# limits_fixture <dir>: the blame notices' repo (see "fixtures"), hermetic and fixed like diff_fixture's (own HOME, no
+# user or system config, a fixed identity and dates), with its identity in its own config as wip_fixture's.
+limits_fixture() {
+  local dir="$1"
+  mkdir -p "$dir" "$dir.home"
+  (
+    cd "$dir"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+    export HOME="$dir.home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+    export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
+    export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
+    export GIT_CONFIG_COUNT=3 \
+      GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
+      GIT_CONFIG_KEY_1=core.autocrlf GIT_CONFIG_VALUE_1=false \
+      GIT_CONFIG_KEY_2=gc.auto GIT_CONFIG_VALUE_2=0
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    git config user.name "Histq QA"
+    git config user.email "qa@histq.invalid"
+    printf 'The limits fixture: big.txt is over the 2 MiB cap, image.png is binary.\n' >readme.txt
+    limit_files 1 "$dir"
+    git add readme.txt big.txt image.png
+    GIT_AUTHOR_DATE="1767250800 +0000" GIT_COMMITTER_DATE="1767250800 +0000" git commit -q -m "Add the limits fixture"
+    limit_files 2 "$dir"
+    [ "$(wc -c <big.txt | tr -d ' ')" = 2200000 ] || die "fx-limits: big.txt is not 2,200,000 bytes"
+    [ "$(git cat-file -s HEAD:big.txt)" = 2200000 ] || die "fx-limits: HEAD's big.txt is not 2,200,000 bytes"
+    # As the app reads it: the repo's own config only (no environment overrides).
+    local status
+    status="$(env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 -u GIT_CONFIG_KEY_1 -u GIT_CONFIG_VALUE_1 \
+      -u GIT_CONFIG_KEY_2 -u GIT_CONFIG_VALUE_2 git status --porcelain --untracked-files=normal | tr '\n' ';')"
+    [ "$status" = " M image.png;" ] || die "fx-limits: unexpected status: $status"
+  )
+  rm -rf "$dir.home"
+}
+
+# endings_fixture <dir>: the editor gate's line endings repo (see "fixtures"), hermetic and fixed like diff_fixture's
+# (own HOME, no user or system config, a fixed identity and dates), with its identity in its own config as wip_fixture's.
+# Each ending file's bytes are written with printf and checked after.
+endings_fixture() {
+  local dir="$1"
+  mkdir -p "$dir" "$dir.home"
+  (
+    cd "$dir"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+    export HOME="$dir.home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+    export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
+    export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
+    export GIT_CONFIG_COUNT=3 \
+      GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
+      GIT_CONFIG_KEY_1=core.autocrlf GIT_CONFIG_VALUE_1=false \
+      GIT_CONFIG_KEY_2=gc.auto GIT_CONFIG_VALUE_2=0
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    git config user.name "Histq QA"
+    git config user.email "qa@histq.invalid"
+    printf '# Endings fixture\n\nThe untracked .txt files each have one kind of line break.\n' >README.md
+    git add README.md
+    GIT_AUTHOR_DATE="1767254400 +0000" GIT_COMMITTER_DATE="1767254400 +0000" git commit -q -m "Add the endings fixture"
+    printf '\357\273\277first\r\nsecond\r\nthird' >crlf-bom.txt
+    printf 'first\nsecond\nthird\n' >lf.txt
+    printf 'first\r\nsecond\nthird\n' >mixed.txt
+    printf 'first\rsecond\nthird\n' >lone-cr.txt
+    printf 'first\342\200\250second\nthird\n' >ls.txt
+    printf 'first\302\205second\nthird\n' >nel.txt
+    printf 'first\013second\nthird\n' >vt.txt
+    printf 'first\014second\nthird\n' >ff.txt
+    # file:hex of its exact bytes ("first" 6669727374, "second" 7365636f6e64, "third" 7468697264).
+    local check name hex
+    for check in \
+      crlf-bom.txt:efbbbf66697273740d0a7365636f6e640d0a7468697264 \
+      lf.txt:66697273740a7365636f6e640a74686972640a \
+      mixed.txt:66697273740d0a7365636f6e640a74686972640a \
+      lone-cr.txt:66697273740d7365636f6e640a74686972640a \
+      ls.txt:6669727374e280a87365636f6e640a74686972640a \
+      nel.txt:6669727374c2857365636f6e640a74686972640a \
+      vt.txt:66697273740b7365636f6e640a74686972640a \
+      ff.txt:66697273740c7365636f6e640a74686972640a; do
+      name="${check%%:*}"
+      hex="$(od -An -v -tx1 "$name" | tr -d ' \n')"
+      [ "$hex" = "${check#*:}" ] || die "fx-endings: $name has the bytes $hex, not ${check#*:}"
+    done
+    # As the app reads it: the repo's own config only (no environment overrides).
+    local status
+    status="$(env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 -u GIT_CONFIG_KEY_1 -u GIT_CONFIG_VALUE_1 \
+      -u GIT_CONFIG_KEY_2 -u GIT_CONFIG_VALUE_2 git status --porcelain --untracked-files=normal | tr '\n' ';')"
+    [ "$status" = "?? crlf-bom.txt;?? ff.txt;?? lf.txt;?? lone-cr.txt;?? ls.txt;?? mixed.txt;?? nel.txt;?? vt.txt;" ] \
+      || die "fx-endings: unexpected status: $status"
+  )
+  rm -rf "$dir.home"
+}
+
+# stash_fixture <dir>: the conflicting pop's repo (see "fixtures"), hermetic and fixed like wip_fixture's (own HOME, no
+# user or system config, a fixed identity and dates), with its identity and core.autocrlf=false in its own config. The
+# pop's conflict is checked in a copy, deleted after.
+stash_fixture() {
+  local dir="$1"
+  mkdir -p "$dir" "$dir.home"
+  (
+    cd "$dir"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+    export HOME="$dir.home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+    export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
+    export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
+    export GIT_CONFIG_COUNT=2 \
+      GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
+      GIT_CONFIG_KEY_1=gc.auto GIT_CONFIG_VALUE_1=0
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    git config user.name "Histq QA"
+    git config user.email "qa@histq.invalid"
+    git config core.autocrlf false
+    printf '# Stash fixture\n\nIts one stash conflicts on pop.\n' >README.md
+    printf 'line 1\nline 2\nline 3\n' >file.txt
+    git add README.md file.txt
+    GIT_AUTHOR_DATE="1767258000 +0000" GIT_COMMITTER_DATE="1767258000 +0000" git commit -q -m "Add the stash fixture"
+    printf 'line 1\nline 2 from the stash\nline 3\n' >file.txt
+    GIT_AUTHOR_DATE="1767261600 +0000" GIT_COMMITTER_DATE="1767261600 +0000" git stash push -q -m "Change line 2"
+    printf 'line 1\nline 2 from HEAD\nline 3\n' >file.txt
+    GIT_AUTHOR_DATE="1767265200 +0000" GIT_COMMITTER_DATE="1767265200 +0000" git commit -q -am "Change line 2 differently"
+    [ "$(git stash list --format=%s | tr '\n' ';')" = "On main: Change line 2;" ] || die "fx-stash: not one stash"
+    [ -z "$(git status --porcelain --untracked-files=normal)" ] || die "fx-stash: the working tree is not clean"
+    # The pop, in a copy: it stops on file.txt's conflict and keeps the stash.
+    cp -R "$dir" "$dir.home/pop"
+    cd "$dir.home/pop"
+    if git stash pop -q >/dev/null 2>&1; then die "fx-stash: the pop did not stop on a conflict"; fi
+    [ "$(git ls-files -u | cut -f2 | sort -u)" = file.txt ] || die "fx-stash: the pop left no conflict in file.txt"
+    [ "$(git stash list | wc -l | tr -d ' ')" = 1 ] || die "fx-stash: the conflicting pop did not keep the stash"
+  )
+  rm -rf "$dir.home"
+}
+
+# conflicts_fixture <dir>: the conflict editor's write checks' repo (see "fixtures"), hermetic and fixed like
+# stash_fixture's (own HOME, no user or system config, a fixed identity and dates), with its identity,
+# core.autocrlf=false and the qa merge tool in its own config. main merging feature stops on six paths; checked in a
+# copy, deleted after.
+conflicts_fixture() {
+  local dir="$1"
+  mkdir -p "$dir" "$dir.home"
+  (
+    cd "$dir"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+    export HOME="$dir.home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+    export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
+    export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
+    export GIT_CONFIG_COUNT=2 \
+      GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
+      GIT_CONFIG_KEY_1=gc.auto GIT_CONFIG_VALUE_1=0
+    local t=1767290400
+    commit() {
+      t=$((t + 3600))
+      GIT_AUTHOR_DATE="$t +0000" GIT_COMMITTER_DATE="$t +0000" git commit -q "$@"
+    }
+    # big.txt: 2,200,000 bytes of numbered text lines, its middle line <word> (over the 2 MiB + 1 KiB the editor
+    # takes, on every stage).
+    big() {
+      python3 -I - "$1" <<'PY'
+import sys
+word = sys.argv[1]
+lines = [f"line {n:07d} of the large conflict fixture, padded to a fixed width......\n" for n in range(30_000)]
+lines[15_000] = f"middle line from {word}\n"
+data = "".join(lines).encode("ascii")
+assert len(data) > 2 * 1024 * 1024 + 1024, len(data)
+with open("big.txt", "wb") as f:
+    f.write(data)
+PY
+    }
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    git config user.name "Histq QA"
+    git config user.email "qa@histq.invalid"
+    git config core.autocrlf false
+    # The qa merge tool: side B (theirs) as the result, no network, nothing to install.
+    git config mergetool.qa.cmd 'cp "$REMOTE" "$MERGED"'
+    git config mergetool.qa.trustExitCode true
+    git config mergetool.keepBackup false
+    printf '# Conflicts fixture\n\nMerging feature into main stops on six files.\n' >README.md
+    printf 'one\ntwo\nthree\nfour\nfive\nsix\nseven\n' >lf.txt
+    printf 'alpha\r\nbeta\r\ngamma\r\ndelta\r\n' >crlf.txt
+    printf 'BIN\000base\000\001\002\003' >image.bin
+    printf 'keep me\nor delete me\n' >deleted.txt
+    printf 'caf\351 base\nna\357ve\n' >latin1.txt
+    big base
+    git add README.md lf.txt crlf.txt image.bin deleted.txt latin1.txt big.txt
+    commit -m "Add the conflicts fixture"
+    git switch -q -c feature
+    printf 'one\ntwo from feature\nthree\nfour\nfive\nsix from feature\nseven\n' >lf.txt
+    printf 'alpha\r\nbeta from feature\r\ngamma\r\ndelta\r\n' >crlf.txt
+    printf 'BIN\000feature\000\004\005\006' >image.bin
+    git rm -q deleted.txt
+    printf 'caf\351 feature\nna\357ve\n' >latin1.txt
+    big feature
+    git add -A
+    commit -m "Change every file on feature"
+    git switch -q main
+    printf 'one\ntwo from main\nthree\nfour\nfive\nsix from main\nseven\n' >lf.txt
+    printf 'alpha\r\nbeta from main\r\ngamma\r\ndelta\r\n' >crlf.txt
+    printf 'BIN\000main\000\007\010\011' >image.bin
+    printf 'keep me\nor delete me, changed on main\n' >deleted.txt
+    printf 'caf\351 main\nna\357ve\n' >latin1.txt
+    big main
+    git add -A
+    commit -m "Change every file on main"
+    if git merge --no-edit feature >/dev/null 2>&1; then die "fx-conflicts: the merge did not stop"; fi
+    [ -f .git/MERGE_HEAD ] || die "fx-conflicts: no MERGE_HEAD"
+    local stages
+    stages="$(git ls-files -u -z | tr '\0' '\n' | awk -F'\t' '{ split($1, f, " "); print $2 " " f[3] }' | sort | tr '\n' ';')"
+    [ "$stages" = "big.txt 1;big.txt 2;big.txt 3;crlf.txt 1;crlf.txt 2;crlf.txt 3;deleted.txt 1;deleted.txt 2;image.bin 1;image.bin 2;image.bin 3;latin1.txt 1;latin1.txt 2;latin1.txt 3;lf.txt 1;lf.txt 2;lf.txt 3;" ] \
+      || die "fx-conflicts: unexpected unmerged stages: $stages"
+    [ "$(git cat-file -s :2:big.txt)" -gt 2098176 ] || die "fx-conflicts: big.txt is not over 2 MiB + 1 KiB"
+    grep -q $'\r' crlf.txt || die "fx-conflicts: crlf.txt lost its CRLF breaks"
+    # The qa tool, in a copy: it stages stage 3 (theirs) of lf.txt.
+    cp -R "$dir" "$dir.home/tool"
+    cd "$dir.home/tool"
+    local theirs
+    theirs="$(git rev-parse :3:lf.txt)"
+    git mergetool --no-prompt --tool=qa -- lf.txt >/dev/null 2>&1 || die "fx-conflicts: the qa merge tool failed"
+    [ -z "$(git ls-files -u -- lf.txt)" ] || die "fx-conflicts: the qa merge tool left lf.txt unmerged"
+    [ "$(git rev-parse :0:lf.txt)" = "$theirs" ] || die "fx-conflicts: the qa merge tool did not stage theirs"
+    [ ! -e lf.txt.orig ] || die "fx-conflicts: the qa merge tool kept a backup"
+  )
+  rm -rf "$dir.home"
+}
+
+# ops_fixture <dir>: the local operations' repo (see "fixtures"), hermetic and fixed like stash_fixture's (own HOME, no
+# user or system config, a fixed identity and dates), with its identity and core.autocrlf=false in its own config. Its
+# origin is a bare repo in its own .git (so the zip carries it), reached by a relative URL. Each case is checked in its
+# own copy of the finished fixture, deleted after.
+ops_fixture() {
+  local dir="$1"
+  mkdir -p "$dir" "$dir.home"
+  (
+    cd "$dir"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+    export HOME="$dir.home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+    export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
+    export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
+    export GIT_CONFIG_COUNT=2 \
+      GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
+      GIT_CONFIG_KEY_1=gc.auto GIT_CONFIG_VALUE_1=0
+    # Fixed, increasing dates: one hour per commit after the stash fixture's.
+    local t=1767268800
+    commit() {
+      t=$((t + 3600))
+      GIT_AUTHOR_DATE="$t +0000" GIT_COMMITTER_DATE="$t +0000" git commit -q "$@"
+    }
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    git config user.name "Histq QA"
+    git config user.email "qa@histq.invalid"
+    git config core.autocrlf false
+    printf '# Ops fixture\n\nBranches and tags for checkout, delete, fast-forward, merge, cherry-pick and revert.\n' >README.md
+    printf 'line 1\nline 2\nline 3\nline 4\nline 5\nline 6\n' >app.txt
+    printf 'conflict line\n' >conflict.txt
+    printf 'pick line\n' >pick.txt
+    printf 'revert line v1\n' >revert.txt
+    git add README.md app.txt conflict.txt pick.txt revert.txt
+    commit -m "Add the ops fixture"
+    local base
+    base="$(git rev-parse HEAD)"
+    git branch ff-target
+    # other: app.txt's line 2, 4 lines away from the worktree's change, so an auto-stash re-applies cleanly.
+    git switch -q -c other
+    printf 'line 1\nline 2 from other\nline 3\nline 4\nline 5\nline 6\n' >app.txt
+    commit -am "Change line 2 of app.txt on other"
+    git switch -q -c unmerged "$base"
+    printf 'Not merged yet.\n' >unmerged.txt
+    git add unmerged.txt
+    commit -m "Add unmerged.txt"
+    printf 'Not merged yet.\nStill not merged.\n' >unmerged.txt
+    commit -am "Extend unmerged.txt"
+    git switch -q -c conflict "$base"
+    printf 'conflict line from conflict\n' >conflict.txt
+    commit -am "Change conflict.txt on conflict"
+    git switch -q --detach "$base"
+    printf 'pick line from pick-stops\n' >pick.txt
+    commit -am "Change pick.txt off main"
+    git tag pick-stops
+    # feature: 3 commits pushed, then the local branch moved back to the first and given 1 of its own.
+    git switch -q -c feature "$base"
+    printf 'feature 1\n' >feature.txt
+    git add feature.txt
+    commit -m "Start the feature"
+    local feature1
+    feature1="$(git rev-parse HEAD)"
+    printf 'feature 1\nfeature 2\n' >feature.txt
+    commit -am "Extend the feature on origin"
+    printf 'feature 1\nfeature 2\nfeature 3\n' >feature.txt
+    commit -am "Extend the feature on origin again"
+    git init -q --bare .git/origin.git
+    git --git-dir=.git/origin.git symbolic-ref HEAD refs/heads/main
+    git remote add origin .git/origin.git
+    git push -q -u origin feature
+    git reset -q --hard "$feature1"
+    # No ORIG_HEAD left from this reset: an abort must not find a stale one.
+    git update-ref -d ORIG_HEAD
+    printf 'feature 1\nfeature local\n' >feature.txt
+    commit -am "Extend the feature locally"
+    git branch --no-track feature-behind "$feature1"
+    git branch -q -u origin/feature feature-behind
+    git switch -q main
+    printf 'conflict line from main\n' >conflict.txt
+    commit -am "Change conflict.txt on main"
+    printf 'pick line from main\n' >pick.txt
+    commit -am "Change pick.txt on main"
+    printf 'revert line v2\n' >revert.txt
+    commit -am "Change revert.txt to v2"
+    git tag revert-stops
+    printf 'revert line v3\n' >revert.txt
+    commit -am "Change revert.txt to v3"
+    git push -q -u origin main
+    printf 'line 1\nline 2\nline 3\nline 4\nline 5\nline 6 changed\n' >app.txt
+    # As the app reads it: the repo's own config only (no environment overrides).
+    local status
+    status="$(env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 -u GIT_CONFIG_KEY_1 -u GIT_CONFIG_VALUE_1 \
+      git status --porcelain --untracked-files=normal | tr '\n' ';')"
+    [ "$status" = " M app.txt;" ] || die "fx-ops: unexpected status: $status"
+    [ "$(git symbolic-ref HEAD)" = refs/heads/main ] || die "fx-ops: HEAD is not main"
+    [ "$(git config remote.origin.url)" = .git/origin.git ] || die "fx-ops: origin's URL is not .git/origin.git"
+    [ "$(git rev-list --count ff-target..main)" = 4 ] && [ "$(git rev-list --count main..ff-target)" = 0 ] \
+      || die "fx-ops: ff-target is not 4 behind main"
+    [ "$(git rev-list --count main..unmerged)" = 2 ] || die "fx-ops: unmerged does not have 2 commits outside main"
+    local pair
+    for pair in main:origin/main feature:origin/feature feature-behind:origin/feature; do
+      [ "$(git rev-parse --abbrev-ref "${pair%%:*}@{upstream}")" = "${pair#*:}" ] \
+        || die "fx-ops: ${pair%%:*} does not track ${pair#*:}"
+    done
+    [ "$(git rev-list --left-right --count main...origin/main | tr '\t' ' ')" = "0 0" ] \
+      || die "fx-ops: main is not even with origin/main"
+    [ "$(git rev-list --left-right --count feature...origin/feature | tr '\t' ' ')" = "1 2" ] \
+      || die "fx-ops: feature is not 1 ahead and 2 behind origin/feature"
+    [ "$(git rev-list --left-right --count feature-behind...origin/feature | tr '\t' ' ')" = "0 2" ] \
+      || die "fx-ops: feature-behind is not 2 behind origin/feature"
+    # Each case in its own copy: a moved fixture still reaches its origin, from the top and from a subfolder.
+    local copy="$dir.home/copy"
+    ops_copy() { rm -rf "$copy"; cp -R "$dir" "$copy"; cd "$copy"; }
+    ops_copy
+    mkdir sub
+    [ "$(git ls-remote origin refs/heads/feature | cut -f1)" = "$(git rev-parse origin/feature)" ] \
+      && [ "$(git -C sub ls-remote origin refs/heads/feature | cut -f1)" = "$(git rev-parse origin/feature)" ] \
+      || die "fx-ops: a copy does not reach its origin"
+    git -C sub fetch -q origin || die "fx-ops: a copy cannot fetch from its origin"
+    ops_copy
+    if git checkout -q other >/dev/null 2>&1; then die "fx-ops: checking out other was not refused"; fi
+    [ "$(git symbolic-ref HEAD)" = refs/heads/main ] || die "fx-ops: the refused checkout moved HEAD"
+    git stash push -q && git checkout -q other && git stash pop -q >/dev/null \
+      || die "fx-ops: the auto-stash checkout of other did not re-apply cleanly"
+    [ "$(sed -n '2p;6p' app.txt | tr '\n' ';')" = "line 2 from other;line 6 changed;" ] \
+      || die "fx-ops: app.txt does not hold both changes after the auto-stash checkout"
+    ops_copy
+    if git branch -q -d unmerged >/dev/null 2>&1; then die "fx-ops: deleting unmerged was not refused"; fi
+    ops_copy
+    git switch -q ff-target 2>/dev/null || die "fx-ops: checking out ff-target was refused"
+    git merge -q --ff-only main || die "fx-ops: ff-target does not fast-forward to main"
+    ops_copy
+    if git merge -q --no-edit conflict >/dev/null 2>&1; then die "fx-ops: merging conflict did not stop"; fi
+    [ -f .git/MERGE_HEAD ] && [ "$(git diff --name-only --diff-filter=U)" = conflict.txt ] \
+      || die "fx-ops: merging conflict did not stop on conflict.txt"
+    ops_copy
+    if git cherry-pick pick-stops >/dev/null 2>&1; then die "fx-ops: cherry-picking pick-stops did not stop"; fi
+    [ -f .git/CHERRY_PICK_HEAD ] && [ "$(git diff --name-only --diff-filter=U)" = pick.txt ] \
+      || die "fx-ops: cherry-picking pick-stops did not stop on pick.txt"
+    ops_copy
+    if git revert --no-edit revert-stops >/dev/null 2>&1; then die "fx-ops: reverting revert-stops did not stop"; fi
+    [ -f .git/REVERT_HEAD ] && [ "$(git diff --name-only --diff-filter=U)" = revert.txt ] \
+      || die "fx-ops: reverting revert-stops did not stop on revert.txt"
+  )
+  rm -rf "$dir.home"
+}
+
+# limit_files <version> <dir>: version 1 writes the limits fixture's big.txt (2,200,000 bytes of 100-byte lines) and
+# image.png (8 x 8 px, blue); version 2 only image.png again (orange), so the PNG differs.
+limit_files() {
+  python3 -I - "$1" "$2" <<'PY'
+import os
+import struct
+import sys
+import zlib
+
+version, root = sys.argv[1], sys.argv[2]
+
+
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+
+def png(rgb, size=8):
+    rows = b"".join(b"\x00" + bytes(rgb) * size for _ in range(size))
+    header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+with open(os.path.join(root, "image.png"), "wb") as f:
+    f.write(png((40, 110, 240) if version == "1" else (240, 150, 40)))
+if version == "1":
+    # 22,000 lines of 99 characters and a newline.
+    with open(os.path.join(root, "big.txt"), "w", encoding="ascii", newline="\n") as f:
+        for i in range(1, 22001):
+            f.write(f"line {i:06d} ".ljust(99, "x") + "\n")
+PY
+}
+
+# image_files <version> <dir>: writes version 1 or 2 of the fixture's images and binary file into <dir> (version 2
+# also adds images/huge.png and images/photo.heic).
+image_files() {
+  python3 -I - "$1" "$2" <<'PY'
+import base64
+import os
+import sys
+
+version, root = sys.argv[1], sys.argv[2]
+IMAGES = {
+    "logo1.png": (
+        "iVBORw0KGgoAAAANSUhEUgAAAHgAAABQCAYAAADSm7GJAAABPklEQVR42u3dsW3CUBSFYb8raBkkDRVNpmCeDJB52CFlqsxDAQtE"
+        "ggJkv3O/v7aE3/l9rm1Z2MsCAAAAAAAAzMCYcaeP39fbs9v+fe0HwUFCCZ9I8CvFdhU9OkntKLu6y13zd9s0eEsBp7W5yM1ucwkz"
+        "W3IJMVtyCS9bcgktW3IJK1tyCSl7/0s42euoBdGUoz57PSWM7HUZ0UY0CG72CG6m9e0c4//z8/H5eKPLaVXJh/PvWKXB6e01okEw"
+        "CMYWBTv/ajAIBsEgGAQTDIJBMAgGwdiA4O7vxNBgEAyCsaZg52ENxuyCtViDQTA2LdiYbtBgko1ozC5Yixs0mOQGI5rkpcfbZmf6"
+        "98PsB2UJLXvilPCyTyclxOxrhRJm9oXg8GKT7Cv80p7s2zffTXIf7MtnBPt2IQAAAAAAAN7NHRhriiDaSs2TAAAAAElFTkSuQmCC"
+    ),
+    "logo2.png": (
+        "iVBORw0KGgoAAAANSUhEUgAAAHgAAABQCAYAAADSm7GJAAABKklEQVR42u3dsZWCQBSG0cEK7MZmCKjCIqzCgGbshg4wNTDwyAAz"
+        "792bbLSLZ7/5OZDslgIAAAAAAAAkNWz55vH1WKP8IubbfTj6mss0rtfnvOt1L854bAKfZJnG9fOrwAjc23oFFlxgMQVOHV7gwOsV"
+        "2FM0R653j4ULbMEITLVbb+3btMAWTG+vRgInOhQCB16vwAkOh8CB1yuwp2jOXG+NnyOwBSMwuz1cbf15Alswvb0aCZzo4AgceL0C"
+        "JzhAAgder8Ceomlpvf9cS2ALRmC352avKbAF09urkcCJDpfAgdcrcIJDJnDg9QrsKZqW1/vL5xHYghHY7bnZzyWwBdPbq5HAiQ6g"
+        "wIHXW8rGP+kvcFu+/XsACw68XoE9RVtv759ZYAAAAAD68AYkUoHT6XfITQAAAABJRU5ErkJggg=="
+    ),
+    "photo1.jpg": (
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYn"
+        "KSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo"
+        "KCgoKCgoKCj/wAARCABQAHgDASIAAhEBAxEB/8QAGwABAAMBAQEBAAAAAAAAAAAAAAUGBwgEAgP/xAA+EAABAwMBBAUHCAsAAAAA"
+        "AAABAAIDBAURIQYSMUEHExY1USIyU5Ky0dIUQlRVYXOCoxckM1JxkZShpMHh/8QAGgEBAAIDAQAAAAAAAAAAAAAAAAUGAgMHBP/E"
+        "ADgRAAEDAgIIAQcNAAAAAAAAAAEAAgMEEQUxBhIUYXGRsdFRByEjUlOB4RMVMjM0NUFCcnOisvD/2gAMAwEAAhEDEQA/AOo0RERE"
+        "REREVR2n29tFildT5dWVYa7MdOWkMcNN17s+Sc501IxqOGc8ufShfarebRimomb+80xx7793XDSXZB5agDhy4KTpsIqqkazW2Hif"
+        "N8V4Z8RghNibnctxRc/fpC2o+s/8eL4VZbN0sTici9UEToTwfSZDm6H5riQ7JxzGNeK9EuAVcYuLO4HuAtUeL07zY3HH4XWuIoyw"
+        "Xy332ibU26dsg3QXxkjfiJzo5vI6H7DjTIUmoZ7HRuLXixCkWuDxrNNwiIixWSIiIiIiIiIiIiLM+knbv5F1tpskv63q2oqGH9l4"
+        "taf3vE/N/j5tx2zvDbHs3W1nWdXNuGOAjBJkcMNwDocHUjwB0K5wmkkmlfLM90kr3FznuOS4nUknmVYcDw5s7jPKLgZDxKh8VrHR"
+        "ARMzPRfKIiuSrSIiIikLFeKyx3KOtt8m5KzQg6te3m1w5g/9GCAV0DsntHR7S20VNIdyVmBNA45dE7/YPI8/sIIHOdLTy1U7YYG7"
+        "8js4GQM4GeauvR8bns/tDDLO2WO3y5ZUtY5rgRg7pIzyJByNcZxxwa1pAaHV9NK1kgFwC4AkcDn+Nt/vU1hJqQ70bHOYTY2BIB/2"
+        "e5bkiiO0dq+lflv9ydo7V9K/Lf7lR9upfat5jurTs03qHkVLoojtHavpX5b/AHL7hv8AbZpmRR1O897g1o6twyTw5IK6mJsJG8wh"
+        "p5R+Q8ipRERepaURERFmPTlVyMt9qowG9VLK+VxI1BYABj7PLP8AZZCtb6c6eV1JaKlrcwxvkjc7I0c4NLRjjwY7+SyRX3A7bEy2"
+        "/qVU8UvtLr7uiIiKWUciIiIpTZjvym/F7JV9VC2Y78pvxeyVfVxfyjfecf7Y/s5dF0R+xO/UejUREVBVpReuz97UX37PaC8i9dn7"
+        "2ovv2e0Ftg+tbxHVYSfQPBagiIunKooiIiKudIFnF62WrIQ1zp4WmogDWlxL2g6AA6kjLefnZxoudl1Ysh6T9iZIJai92prpIXuM"
+        "tVDxMZOpePFvMjlx4ebZcBxBsRNPIbA5cfD3qExakLx8swZZrMURFblXURERFKbMd+U34vZKvqoWy7JZL9SMp4JJ5XOLWxxgFxJa"
+        "RzwMcyToACVr/ZGv9NS+s74VyLygUNRPiEb4mEjUA/k7ur/orURR0jmvdY6x6BV1FYuyNf6al9Z3wp2Rr/TUvrO+FUX5qrPZlWbb"
+        "IPWCrq9dn72ovv2e0FL9ka/01L6zvhX70Gy9bT11PM+WmLY5GvIDnZwDnwWyHDKtsjSYzmFg+rhLSA4K5IiLoCrSIiIiIiIizvaf"
+        "oxorhK6os0rbfKWuLoS0uje7iMa+QOWgIxjA01zy57DbRW/eL7bLPGH7gfTkS73HUNb5QGnEgLodFMU2OVMA1SdYb8+fe6jZ8Lgl"
+        "Nx5ju7Lmjs3fPqa5f0r/AHKzWboxvdXORceqt8LeL3ObK46HzWtOOIGckcea3FF6JdIqhwsxoG/Nao8GhabuJKr2yeydu2bgHyVn"
+        "WVjmBktS/wA5+udBwaM8h4DOSMqwoig5ZXzOL5DclSkcbY2hrBYIiItazREREREREX//2Q=="
+    ),
+    "photo2.jpg": (
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYn"
+        "KSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo"
+        "KCgoKCgoKCj/wAARCABQAHgDASIAAhEBAxEB/8QAGwABAAIDAQEAAAAAAAAAAAAAAAQFBgcIAwL/xAA5EAABAwMABQcLBAMBAAAA"
+        "AAABAAIDBAURBhIVITEHExZVgrLRIjU2QVRhdJOUo9IyUXGBFCNykf/EABsBAQABBQEAAAAAAAAAAAAAAAADAQIEBQYH/8QALxEA"
+        "AgEBBQYFAwUAAAAAAAAAAAECAwQREhQxBRMhMlFSQXGBkfAWM7EGocHR8f/aAAwDAQACEQMRAD8A6jRF8yPbHG58jmsY0FznOOAA"
+        "PWSgPpFA2zbOsaL57fFNs2zrGi+e3xVL0R72HcieigbZtnWNF89vim2bZ1jRfPb4pehvYdyJ6KBtm2dY0Xz2+KbZtnWNF89vil6G"
+        "9h3InovOCaKoibLBIyWN3B7HBwP9heiqSJ38UERfEsjIonySvayNgLnOccBoHEk/sg1PtERAEREAUC/+Yrj8NJ3Sp6gX/wAxXH4a"
+        "TulUehZV5H5Gl0RFgnFBERAEREBtnQb0Wou333K+VDoN6LUXb77lfLNhyo7Gy/Zh5L8BYPyp3r/CtLbdA/FRV/rwd7Yhx4HIyd3D"
+        "BGsFnC0JphdRedIaurjc4wZ1IckkajdwIzjAO92PeVBaqmCFy1Z0GxLJmLRikuEePr4f36G3dCLqLvo5SzFznTRDmJi4lxL2gbyT"
+        "xJGHf2r5ar5IrlzVfV26R+GzMEsYc/A1m7iA31kg5/hn/m1FfQnjgmY21LNlrTKC01Xr8uCIimNeFAv/AJiuPw0ndKnqBf8AzFcf"
+        "hpO6VR6FlXkfkaXREWCcUEREAREQG2dBvRai7ffcr5UOg3otRdvvuV8s2HKjsbL9mHkvwYnyl3U27Rx8MTmiasPMAZGQwjyjg8Rj"
+        "yfdrBaXWS6f3rbN/k5p+tSU2YocHIOP1OG8jefWOIDVjS1VoqY58NEejbIsmWsyUlxfFku0Vz7bdKWtj1i6CRry1rtUuAO9uf2Iy"
+        "P7XQ0UjJYmSRPa+N4DmuachwPAg/sublujk0upuOjjIZXNM1GeYIyMlgHknA4DHk+/VKmsc7m4mu/UVmxU4114cH6/P3MsREWxOR"
+        "CgX/AMxXH4aTulT1Av8A5iuPw0ndKo9CyryPyNLoiLBOKCIiAIiIDbOg3otRdvvuX1pneNiWCepYcVD/APVB/wBnODwI3AE79xxj"
+        "1r50G9FqLt99y15yp3Rtdf20sMmtDRs1DjBHOHe7BHZBzwLSp6tTd0r1qehbBsmalTjLRJN+38mGIiLUnpAWZ8ll0bQ391LNJqw1"
+        "jNQZwBzg3tyT2gMcS4LDF6Us8lLUxVEDtWaJ4kY7AOHA5B3q+nPBJSILVQVooypPxX+HSCLwoallbQ09VEHCOeNsrQ7iA4ZGffvR"
+        "btcTzVpxdzPdedRCyogkhmbrRyNLHDOMgjBC9EQo1fwZQ9EbJ7F91/5J0RsnsX3X/kr5Fbgj0IMrR7F7IoeiNk9i+6/8k6I2T2L7"
+        "r/yV8iYI9BlaPYvZFD0RsnsX3X/knRGyexfdf+SvkTBHoMrR7F7Iqa0CxaPzbKpJJXQsPMwRtdIS4nduzkjJyd/DK0rLZL3LK+SW"
+        "2XJ8jyXOc6neS4niSccV0Aiiq0FVuvehutnbSyEXGEE7/lxz7sC8dU3D6Z/gmwLx1TcPpn+C6CRQ5KPU2P1JV7Ec+7AvHVNw+mf4"
+        "JsC8dU3D6Z/gugkTJR6j6kq9iMO5MTWw2WWiuFLVQOp5Mx89CWAsdvwM7yQ7WJ/kIsxRZcI4IqJorTW39WVW668//9k="
+    ),
+    "icon1.gif": (
+        "R0lGODdheABQAIEAAP////KwNS+G+wAAACwAAAAAeABQAEAI/wABCBxIsKDBgwgTKlzIsKHDhxAjSpxIsaLFiQIyatzIsaPHjwIu"
+        "ihxJEKTJkyhBklzJMKXLlx4DyJxJs6bNmzhrsgQAs2fPnECDBt3J06fRk0KTKpVJtOTRpxqXSgXaVCHUl1Wzat3KtavXr2ANXg1L"
+        "duBVqGVXnl3bMa1EtmenyrW5E+7VuXiZNrVrNC/ernxT+p3r1izawogTK17MuLHjxy1NQk4bOORktZVVXo6Yuedmq52ffi4Y2uVg"
+        "uURLmz4tta5qwayXun6NNLbS1LRN2r6NO3fM3UKr+v4NnKrW4VGLGwfse7TIys69noxOvbr169iza9/Ovbv3786NgoCvyHd85M7m"
+        "xdJOX3Q4eOQcucP/mH2+5ur2JVPPPz08fwHKLYcZfwHmNBuBBd50YH4JKsjSfxk1SNeDEEqoE4X/WUjTgvZpOFNvDHoYAIgdirgX"
+        "gh4KF2KKKs4n4ohZlcjicci9KB1y7OXGnlPo7XhQeT46JF6QRBZp5JFIJlldQAA7"
+    ),
+    "icon2.gif": (
+        "R0lGODdheABQAIEAAP///1zJivBgXAAAACwAAAAAeABQAEAI/wABCBxIsKDBgwgTKlzIsKHDhxAjSpxIsaJFgQEyatzIsaPHjyA7"
+        "XjQoYOTDkChTquRoUoDLly5NLlxJs6ZIijBz6pR50KbPmhJ1Ch3Kc+DPoykdDl3KtKRMpFA/KmxKlerIqFg3HqzKlWvRr2DDih1L"
+        "tqzZs2glZl3LM+fZtVkvWh0LF+vErjDD1o0KEe/SonuhMvTr1WRgpAkJK07LWLFjt4wjS55MubLly5gza97MueLho0Vfov38U6ZQ"
+        "s6R9jmRaNrVNi1XJugZ6F6/Y2TRr+9WLW2XExzEB906qFLhonsOJLzR+2nDykMuZE736HGRi6U0vVre+Ffvczqu9d74FX1E8YfLo"
+        "06tfz769+/fw48ufT7++/fvCt99sm1a/x9DBoeYfS6YdJ+CAGhWY14EIBtBSc7I1mFF409EloYNy/RWhhBmyZiGH5cV224UhFgbW"
+        "hRgGZRtvIP523okkurjYVyjKOGN+DfZlHI0xNoQdjggW9+NTPUY3pHMtTmUekUkiZJ6BFtWo5JMBelYkSVRCSZGU3WWppVpXDuTl"
+        "TlY2KdCYZG4ZJpoQ4ncmm23eB6eGbtZp55145qmnfQEBADs="
+    ),
+    "badge1.webp": (
+        "UklGRooAAABXRUJQVlA4TH0AAAAvd8ATEDU4DNi2bb7vPb3Sgya7B3ih1NcV9n8C+Gx7aTRIV0boanfd66y7bVXRUzUdVdVPdd1U"
+        "2Uu1nVTdR/Vd9MTbrmc66KmPl54b56rurj67+jGJ5xf3F48zcnF/kYtc5EKoxawQdmUwLIJlCVxvw/gmzC8j4RJyDvGxEwA="
+    ),
+    "badge2.webp": (
+        "UklGRnYAAABXRUJQVlA4TGoAAAAvd8ATEAqHbdtIUqvb7jb2Z+K5/wicC/5civ2fgP+n4tU7nrSUFrIyNCMyOOORlo2Ty+aI9MBA"
+        "dMEwpOXIOeXYZDRDfdqhOmk5dSo5ORBdUZa+KEparjmDXDUH7VGNu934SmqRlosn8IoP"
+    ),
+    "huge.png": (
+        "iVBORw0KGgoAAAANSUhEUgAAEAQAAAACCAAAAAD0NeZ0AAAAI0lEQVR42u3QAQEAAAgCoGq50xsiTGAzAAAAQINTAAAAAB0eZY4A"
+        "hGG9y8gAAAAASUVORK5CYII="
+    ),
+}
+os.makedirs(os.path.join(root, "images"), exist_ok=True)
+os.makedirs(os.path.join(root, "data"), exist_ok=True)
+
+
+def write(path, data):
+    with open(os.path.join(root, path), "wb") as f:
+        f.write(data)
+
+
+for name, ext in (("logo", "png"), ("photo", "jpg"), ("icon", "gif"), ("badge", "webp")):
+    write(f"images/{name}.{ext}", base64.b64decode("".join(IMAGES[f"{name}{version}.{ext}"])))
+# A NUL in the first 8,000 bytes: git calls it binary.
+blob = bytes(range(256)) * 4
+write("data/blob.bin", blob if version == "1" else blob[::-1])
+if version == "2":
+    write("images/huge.png", base64.b64decode("".join(IMAGES["huge.png"])))
+    # An HEIF file's ftyp box (major brand heic) and nothing an HEIC decoder could use.
+    write("images/photo.heic", b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic" + bytes(64))
+PY
+}
+
+remote_ssh() {
+  [ $# -eq 0 ] || usage
+  cat <<'NOTE'
+remote-ssh: fetch steps over the VM's sshd (PowerShell in the VM; <user> is the VM user, e.g. thi; admin steps by
+vmpal_exec_admin). Facts from phase 1 Results: sshd listens on 127.0.0.1 and ::1 only, DefaultShell is Git's bash, the
+user is an administrator, so its key goes in C:\ProgramData\ssh\administrators_authorized_keys; host name localhost.
+
+1. (admin) Start-Service sshd
+2. A fresh bare remote from the fx-ops fixture's origin (refs main, feature), with a remote-only tag and one branch
+   deleted there:
+     Remove-Item -Recurse -Force C:\HistqQA\remote.git -ErrorAction SilentlyContinue
+     git clone --bare C:\HistqQA\fx-src\ops\.git\origin.git C:\HistqQA\remote.git
+     git -C C:\HistqQA\remote.git tag qa-remote-only main
+     git -C C:\HistqQA\remote.git branch -D feature
+3. A fresh fx-ops copy (unzipped from fx-ops.zip; never the fixture source itself) whose origin is that remote:
+     git -C <copy> remote set-url origin ssh://<user>@localhost/C:/HistqQA/remote.git
+4. The key: a -HistqSshProbe <name> run's %USERPROFILE%\.ssh\histq-qa-<name>; (admin) its .pub line appended to
+   administrators_authorized_keys (ACL SYSTEM and Administrators only); that probe's scanned localhost lines
+   (<its state dir>\known_hosts) appended to the real %USERPROFILE%\.ssh\known_hosts (the op-run uses the real one).
+5. Confirm before the app runs (lists HEAD, main and qa-remote-only, no feature):
+     git -C <copy> -c core.sshCommand="C:/Windows/System32/OpenSSH/ssh.exe -o BatchMode=yes -o IdentitiesOnly=yes -i C:/Users/<user>/.ssh/histq-qa-<name>" ls-remote origin
+   If it fails, stop and fix the setup (the URL form thi@localhost:C:/HistqQA/remote.git also worked in phase 1).
+6. Run the app on the copy with
+     -HistqSshKey C:\Users\<user>\.ssh\histq-qa-<name> -HistqOpRun "remote-tags origin;fetch-tag origin qa-remote-only;fetch-all prune;bg-fetch"
+   (fetch-tag first: a plain fetch follows the remote's tags), then on the Mac:
+     qa-data.sh check-fetch op-run.json --pruned feature --tag qa-remote-only
+7. The proxy case: a second fresh copy set up as in 3, plus
+     git -C <copy2> config http.proxy http://127.0.0.1:9
+   run with -HistqSshKey ... -HistqOpRun "bg-fetch", then
+     qa-data.sh check-fetch op-run.json --expect-error bg-fetch=BackgroundFetchError
+8. Clean up: ssh-keygen -R localhost (real known_hosts), remove the key pair and its authorized_keys line, delete the
+   copies and C:\HistqQA\remote.git, check no git.exe is left, (admin) Stop-Service sshd.
+NOTE
+}
+
+check_fetch() {
+  [ $# -ge 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  python3 -I - "$@" <<'PY'
+import json
+import sys
+
+FETCH_KINDS = ("fetch-all", "fetch", "fetch-tag", "remote-tags", "bg-fetch")
+path = sys.argv[1]
+options = sys.argv[2:]
+remote = "origin"
+pruned = None
+tag = None
+expected = {}
+i = 0
+while i < len(options):
+    if options[i] not in ("--remote", "--pruned", "--tag", "--expect-error") or i + 1 >= len(options):
+        print(f"check-fetch: bad argument {options[i]!r}", file=sys.stderr)
+        sys.exit(2)
+    flag, value = options[i], options[i + 1]
+    i += 2
+    if flag == "--remote":
+        remote = value
+    elif flag == "--pruned":
+        pruned = value
+    elif flag == "--tag":
+        tag = value
+    else:
+        step, sep, kind = value.partition("=")
+        if not sep or not step or not kind:
+            print(f"check-fetch: --expect-error needs <step>=<Type>, not {value!r}", file=sys.stderr)
+            sys.exit(2)
+        expected[step] = kind
+
+with open(path, encoding="utf-8-sig") as f:
+    probe = json.load(f)
+steps = probe.get("steps") if isinstance(probe.get("steps"), list) else []
+failed = False
+checked = 0
+
+
+def grade(ok, label, value):
+    global failed, checked
+    print(f"{'PASS' if ok else 'FAIL'}  {label}: {json.dumps(value)}")
+    failed |= not ok
+    checked += 1
+
+
+def words(step):
+    return (step.get("step") or "").split()
+
+
+def refs(step, field):
+    return {entry.get("ref"): entry.get("object") for entry in step.get(field) or [] if isinstance(entry, dict)}
+
+
+def tags_of(step, name):
+    for entry in step.get("tags") or []:
+        if isinstance(entry, dict) and entry.get("remote") == name:
+            return entry.get("tags") or []
+    return None
+
+
+def error_types(step):
+    types = set()
+    for error in step.get("errors") or []:
+        if isinstance(error, dict):
+            types.update(value for value in (error.get("type"), error.get("cause")) if value)
+    return types
+
+
+print(f"INFO  spec: {probe.get('spec')}")
+if probe.get("error"):
+    grade(False, "run error", probe.get("error"))
+for step in steps:
+    w = words(step)
+    kind = w[0] if w else ""
+    listed = tags_of(step, remote)
+    print(f"INFO  [{step.get('index')}] {step.get('step')}: {step.get('result')}"
+          + (f"  {remote} tags: {len(listed)}" if listed is not None else "")
+          + (f"  message: {step.get('message')}" if step.get("message") else ""))
+    for error in step.get("errors") or []:
+        print(f"INFO      error: {json.dumps(error)}")
+    if kind in expected:
+        grade(step.get("result") == "false" and expected[kind] in error_types(step),
+              f"'{step.get('step')}' failed with {expected[kind]}",
+              {"result": step.get("result"), "errors": sorted(error_types(step))})
+        grade("refsBefore" in step and refs(step, "refsBefore") == refs(step, "refsAfter"),
+              f"'{step.get('step')}' left the refs unchanged",
+              {"before": len(refs(step, "refsBefore")), "after": len(refs(step, "refsAfter"))})
+    else:
+        grade(step.get("result") == "ok", f"'{step.get('step')}' ok",
+              {"result": step.get("result"), "errors": sorted(error_types(step))})
+
+if pruned is not None:
+    name = f"refs/remotes/{remote}/{pruned}"
+    runs = [step for step in steps if words(step) == ["fetch-all", "prune"]]
+    if not runs:
+        grade(False, "a 'fetch-all prune' step", None)
+    for step in runs:
+        before, after = refs(step, "refsBefore"), refs(step, "refsAfter")
+        grade(name in before and name not in after, f"'{step.get('step')}' pruned {name}",
+              {"before": name in before, "after": name in after})
+
+if tag is not None:
+    name = f"refs/tags/{tag}"
+    runs = [step for step in steps if words(step) == ["fetch-tag", remote, tag]]
+    if not runs:
+        grade(False, f"a 'fetch-tag {remote} {tag}' step", None)
+    for step in runs:
+        before, after = refs(step, "refsBefore"), refs(step, "refsAfter")
+        grade(name not in before and name in after, f"'{step.get('step')}' created {name}",
+              {"before": name in before, "after": after.get(name)})
+
+for step in steps:
+    w = words(step)
+    if w and w[0] == "bg-fetch" and "bg-fetch" not in expected:
+        listed = tags_of(step, remote)
+        grade(bool(listed), f"'{step.get('step')}' returned {remote}'s tags",
+              None if listed is None else [entry.get("name") for entry in listed])
+        if tag is not None and listed is not None:
+            print(f"INFO  {tag} in {remote}'s bg-fetch tags: {any(entry.get('name') == tag for entry in listed)}")
+
+for kind in expected:
+    if not any(words(step)[:1] == [kind] for step in steps):
+        grade(False, f"a '{kind}' step (expected to fail)", None)
+if not any(words(step)[:1] and words(step)[0] in FETCH_KINDS for step in steps):
+    grade(False, "a fetch step", [step.get("step") for step in steps])
+if checked == 0:
+    print("FAIL  nothing checked")
+    failed = True
+print("check-fetch: FAIL" if failed else "check-fetch: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_autofetch() {
+  [ $# -ge 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  python3 -I - "$@" <<'PY'
+import json
+import sys
+
+OFFERED = (3, 5, 10, 30)
+path = sys.argv[1]
+options = sys.argv[2:]
+pulled = []
+pruned = []
+rescheduled = []
+stopped = False
+i = 0
+
+
+def bad(message):
+    print(f"check-autofetch: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+def full_ref(name):
+    return name if name.startswith("refs/") else f"refs/remotes/{name}"
+
+
+while i < len(options):
+    flag = options[i]
+    if flag == "--stopped":
+        stopped = True
+        i += 1
+    elif flag == "--pulled" and i + 2 < len(options):
+        ref, wanted = options[i + 1], options[i + 2].lower()
+        if len(wanted) < 7 or any(c not in "0123456789abcdef" for c in wanted):
+            bad(f"--pulled needs a hash of 7+ hex characters, not {options[i + 2]!r}")
+        pulled.append((full_ref(ref), wanted))
+        i += 3
+    elif flag == "--pruned" and i + 1 < len(options):
+        pruned.append(full_ref(options[i + 1]))
+        i += 2
+    elif flag == "--rescheduled" and i + 1 < len(options):
+        try:
+            rescheduled.append(int(options[i + 1]))
+        except ValueError:
+            bad(f"--rescheduled needs a number, not {options[i + 1]!r}")
+        i += 2
+    else:
+        bad(f"bad argument {flag!r}")
+
+failed = False
+checked = 0
+
+
+def grade(ok, label, value):
+    global failed, checked
+    print(f"{'PASS' if ok else 'FAIL'}  {label}: {json.dumps(value)}")
+    failed |= not ok
+    checked += 1
+
+
+try:
+    with open(path, encoding="utf-8-sig") as f:
+        loaded = json.load(f)
+except (OSError, ValueError) as error:
+    loaded = None
+    grade(False, "autofetch.json is a JSON list", str(error))
+events = [e for e in loaded if isinstance(e, dict)] if isinstance(loaded, list) else []
+if loaded is not None and not isinstance(loaded, list):
+    grade(False, "autofetch.json is a JSON list", type(loaded).__name__)
+
+
+def time_of(event):
+    value = event.get("time")
+    return value if isinstance(value, str) else ""
+
+
+def refs(event, field):
+    return {entry.get("ref"): (entry.get("object") or "").lower()
+            for entry in event.get(field) or [] if isinstance(entry, dict)}
+
+
+schedules = [e for e in events if e.get("event") == "schedule"]
+ticks = [e for e in events if e.get("event") == "tick"]
+ran = [e for e in ticks if e.get("result") == "ran"]
+
+for e in events:
+    if e.get("event") == "schedule":
+        print(f"INFO  {time_of(e)} [{e.get('folder')}] schedule pref={e.get('prefValue')} {e.get('state')}"
+              f" period={e.get('effectivePeriodSeconds')}s override={e.get('overrideSeconds')}")
+    elif e.get("result") == "skipped":
+        print(f"INFO  {time_of(e)} [{e.get('folder')}] tick skipped: {e.get('reason')}")
+    else:
+        before, after = refs(e, "refsBefore"), refs(e, "refsAfter")
+        changed = sorted(r for r in set(before) | set(after) if before.get(r) != after.get(r))
+        print(f"INFO  {time_of(e)} [{e.get('folder')}] tick {e.get('result')}: refs {len(before)} -> {len(after)},"
+              f" changed {changed}" + (f", errorKind {e.get('errorKind')}" if e.get("errorKind") else "")
+              + (f", refsError {e.get('refsError')}" if e.get("refsError") else ""))
+
+for e in ran:
+    grade(not e.get("errorKind") and not e.get("refsError") and "refsBefore" in e and "refsAfter" in e,
+          f"tick at {time_of(e)} [{e.get('folder')}] ran clean",
+          {"errorKind": e.get("errorKind"), "refsError": e.get("refsError")})
+
+for ref, wanted in pulled:
+    hits = [e for e in ran
+            if refs(e, "refsAfter").get(ref, "").startswith(wanted)
+            and not refs(e, "refsBefore").get(ref, "").startswith(wanted)]
+    grade(bool(hits), f"a tick brought {ref} to {wanted}",
+          [time_of(e) for e in hits] or [refs(e, "refsAfter").get(ref) for e in ran])
+
+for ref in pruned:
+    hits = [e for e in ran if ref in refs(e, "refsBefore") and ref not in refs(e, "refsAfter")]
+    grade(bool(hits), f"a tick pruned {ref}", [time_of(e) for e in hits])
+
+for value in rescheduled:
+    hits = []
+    for n, e in enumerate(schedules):
+        if (e.get("state") == "started" and e.get("prefValue") == value
+                and any(s.get("folder") == e.get("folder") for s in schedules[:n])):
+            hits.append(e)
+    grade(bool(hits), f"a reschedule started at pref {value}",
+          [{"time": time_of(e), "folder": e.get("folder")} for e in hits])
+    for e in hits:
+        override = e.get("overrideSeconds")
+        expected = override if override is not None else value * 60
+        grade(value in OFFERED and e.get("effectivePeriodSeconds") == expected,
+              f"its period at {time_of(e)} is {expected}s", e.get("effectivePeriodSeconds"))
+
+if stopped:
+    hits = []
+    for folder in sorted({str(e.get("folder")) for e in schedules}):
+        mine = [e for e in schedules if str(e.get("folder")) == folder]
+        last = mine[-1]
+        later = [t for t in ticks if str(t.get("folder")) == folder and time_of(t) > time_of(last)]
+        print(f"INFO  [{folder}] last schedule: {last.get('state')} at {time_of(last)}, ticks after it: {len(later)}")
+        if last.get("state") == "stopped" and not later:
+            hits.append(folder)
+    grade(bool(hits), "a tab stopped with no tick after", hits)
+
+if checked == 0:
+    print("FAIL  nothing checked")
+    failed = True
+print("check-autofetch: FAIL" if failed else "check-autofetch: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_hints() {
+  [ $# -ge 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  python3 -I - "$@" <<'PY'
+import json
+import sys
+
+CHANGED = "HostKeyChanged"
+path = sys.argv[1]
+options = sys.argv[2:]
+expected = []
+i = 0
+
+
+def bad(message):
+    print(f"check-hints: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+while i < len(options):
+    if options[i] != "--expect" or i + 1 >= len(options):
+        bad(f"bad argument {options[i]!r}")
+    value = options[i + 1]
+    i += 2
+    step, sep, rest = value.partition("=")
+    kind, comma, flag = rest.partition(",")
+    if not sep or not step.strip() or not kind or (comma and flag != "trust"):
+        bad(f"--expect needs <step>=<kind>[,trust], not {value!r}")
+    if comma and kind == CHANGED:
+        bad(f"--expect {value!r}: a changed key never offers Trust Host")
+    expected.append((step.strip(), kind, bool(comma)))
+
+try:
+    with open(path, encoding="utf-8-sig") as f:
+        probe = json.load(f)
+except (OSError, ValueError) as error:
+    probe = str(error)
+if not isinstance(probe, dict):
+    print(f"FAIL  {path} is a JSON object: {json.dumps(probe if isinstance(probe, str) else type(probe).__name__)}")
+    print("check-hints: FAIL")
+    sys.exit(1)
+steps = [step for step in probe.get("steps") or [] if isinstance(step, dict)]
+failed = False
+checked = 0
+
+
+def grade(ok, label, value):
+    global failed, checked
+    print(f"{'PASS' if ok else 'FAIL'}  {label}: {json.dumps(value)}")
+    failed |= not ok
+    checked += 1
+
+
+def text(step):
+    return (step.get("step") or "").strip()
+
+
+def kinds(step):
+    return [kind for kind in step.get("failureKinds") or [] if isinstance(kind, str)]
+
+
+def matches(step, name):
+    words = text(step).split()
+    return text(step) == name or (bool(words) and words[0] == name)
+
+
+print(f"INFO  spec: {probe.get('spec')}")
+if probe.get("error"):
+    grade(False, "run error", probe.get("error"))
+for step in steps:
+    print(f"INFO  [{step.get('index')}] {step.get('step')}: {step.get('result')}"
+          + (f"  kinds: {kinds(step)}" if step.get("failureKinds") is not None else "")
+          + (f"  trustOffered: {step.get('trustOffered')}" if step.get("trustOffered") is not None else "")
+          + (f"  trustHost: {step.get('trustHost')}" if step.get("trustHost") else ""))
+    if step.get("hint"):
+        print(f"INFO      hint: {step.get('hint')}")
+
+for name, kind, trust in expected:
+    hits = [step for step in steps if matches(step, name)]
+    if not hits:
+        grade(False, f"a '{name}' step (expected to fail with {kind})", [text(step) for step in steps])
+    for step in hits:
+        label = f"[{step.get('index')}] '{text(step)}'"
+        grade(step.get("result") == "false" and kind in kinds(step), f"{label} failed with {kind}",
+              {"result": step.get("result"), "kinds": kinds(step)})
+        hint = step.get("hint")
+        if text(step).split()[0] != "bg-fetch" and kind not in ("Other", "BackgroundFetchError"):
+            grade(isinstance(hint, str) and hint.strip() != "", f"{label} has a hint", hint)
+        grade(step.get("trustOffered") is trust, f"{label} {'offers' if trust else 'does not offer'} Trust Host",
+              step.get("trustOffered"))
+
+for step in steps:
+    if CHANGED in kinds(step):
+        grade(step.get("trustOffered") is not True, f"[{step.get('index')}] '{text(step)}' (changed key) offers no trust",
+              step.get("trustOffered"))
+
+if checked == 0:
+    print("FAIL  nothing checked")
+    failed = True
+print("check-hints: FAIL" if failed else "check-hints: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_trust() {
+  [ $# -ge 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  python3 -I - "$@" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+options = sys.argv[2:]
+refused = None
+
+
+def bad(message):
+    print(f"check-trust: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+if options == ["--trusted"] or not options:
+    refused = None
+elif len(options) == 2 and options[0] == "--refused" and options[1]:
+    refused = options[1]
+else:
+    bad(f"bad arguments {options!r}: give --trusted or --refused <kind>")
+
+try:
+    with open(path, encoding="utf-8-sig") as f:
+        probe = json.load(f)
+except (OSError, ValueError) as error:
+    probe = str(error)
+if not isinstance(probe, dict):
+    print(f"FAIL  {path} is a JSON object: {json.dumps(probe if isinstance(probe, str) else type(probe).__name__)}")
+    print("check-trust: FAIL")
+    sys.exit(1)
+failed = False
+checked = 0
+
+
+def grade(ok, label, value):
+    global failed, checked
+    print(f"{'PASS' if ok else 'FAIL'}  {label}: {json.dumps(value)}")
+    failed |= not ok
+    checked += 1
+
+
+keys = [key for key in probe.get("keys") or [] if isinstance(key, dict)]
+print(f"INFO  host: {probe.get('host')}  knownHostsName: {probe.get('knownHostsName')}")
+for key in keys:
+    print(f"INFO  key: {key.get('type')} {key.get('fingerprint')}")
+if probe.get("error"):
+    print(f"INFO  error: {probe.get('error')}  (step {probe.get('failedStep')})")
+
+
+def fingerprinted():
+    return bool(keys) and all(key.get("type") and str(key.get("fingerprint") or "").startswith("SHA256:")
+                              for key in keys)
+
+
+if refused is None:
+    grade(probe.get("ok") is True and probe.get("trusted") is True, "trusted",
+          {"ok": probe.get("ok"), "trusted": probe.get("trusted")})
+    grade(not probe.get("errorKind"), "no errorKind", probe.get("errorKind"))
+    grade(fingerprinted(), "scanned keys with SHA256 fingerprints", len(keys))
+else:
+    grade(probe.get("trusted") is not True and probe.get("ok") is not True, "not trusted",
+          {"ok": probe.get("ok"), "trusted": probe.get("trusted")})
+    grade(probe.get("errorKind") == refused, f"refused with {refused}", probe.get("errorKind"))
+    if probe.get("failedStep") == "trust" or refused == "KeyChanged":
+        grade(probe.get("knownHostsUnchanged") is True, "known_hosts unchanged", probe.get("knownHostsUnchanged"))
+    if refused == "KeyChanged":
+        grade(probe.get("failedStep") == "trust", "refused at the trust step", probe.get("failedStep"))
+        grade(fingerprinted(), "the scanned keys kept, with SHA256 fingerprints", len(keys))
+
+if checked == 0:
+    print("FAIL  nothing checked")
+    failed = True
+print("check-trust: FAIL" if failed else "check-trust: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_push() {
+  [ $# -eq 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  python3 -I - "$1" <<'PY'
+import json
+import re
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8-sig") as f:
+        raw = f.read()
+    probe = json.loads(raw)
+except (OSError, ValueError) as error:
+    raw, probe = "", str(error)
+failed = False
+checked = 0
+
+
+def v(value):
+    """A VM value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def grade(ok, label, value):
+    global failed, checked
+    print(f"{'PASS' if ok else 'FAIL'}  {label}: {v(json.dumps(value))}")
+    failed |= not ok
+    checked += 1
+
+
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(path)} is a JSON object: {v(json.dumps(probe if isinstance(probe, str) else type(probe).__name__))}")
+    print("check-push: FAIL")
+    sys.exit(1)
+
+SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+
+
+def sha(field):
+    value = probe.get(field)
+    return value if isinstance(value, str) and SHA.match(value) else None
+
+
+print(f"INFO  name: {v(probe.get('name'))}  profileSshKey: {v(probe.get('profileSshKey'))}")
+if probe.get("error") or probe.get("failedStep"):
+    print(f"INFO  error: {v(probe.get('error'))}  (step {v(probe.get('failedStep'))}, kind {v(probe.get('errorKind'))})")
+
+grade(probe.get("ok") is True and not probe.get("error"), "ok, no error", {"ok": probe.get("ok")})
+grade(probe.get("profileFound") is True and probe.get("originMatches") is True,
+      "the profile found and origin's push URL the given one",
+      {"profileFound": probe.get("profileFound"), "originMatches": probe.get("originMatches")})
+grade(probe.get("credentialPresent") is True, "the seeded canary credential present", probe.get("credentialPresent"))
+grade(probe.get("decision") == "OtherUrl", "the gate withheld the token from the ssh push (OtherUrl)",
+      probe.get("decision"))
+grade(probe.get("controlDecision") == "Attach" and probe.get("controlHoldsCanary") is True,
+      "control: the canary attaches for https://localhost",
+      {"controlDecision": probe.get("controlDecision"), "controlHoldsCanary": probe.get("controlHoldsCanary")})
+before, pushed, after = sha("remoteBefore"), sha("pushedSha"), sha("remoteAfterPush")
+grade(probe.get("pushed") is True and None not in (before, pushed, after) and after == pushed and pushed != before,
+      "pushed: the remote ref moved to the new commit",
+      {"remoteBefore": probe.get("remoteBefore"), "pushedSha": probe.get("pushedSha"),
+       "remoteAfterPush": probe.get("remoteAfterPush")})
+grade(probe.get("hookRan") is True and probe.get("hookEnvDumped") is True, "the pre-push hook ran and dumped its env",
+      {"hookRan": probe.get("hookRan"), "hookEnvDumped": probe.get("hookEnvDumped")})
+count = probe.get("hookHistqVarCount")
+grade(probe.get("hookSawCanary") is False and isinstance(count, int) and not isinstance(count, bool) and count == 0,
+      "the hook saw no canary and no HISTQ_GIT_*",
+      {"hookSawCanary": probe.get("hookSawCanary"), "hookHistqVarCount": count})
+lease, rewritten, after_lease = sha("leaseSha"), sha("rewrittenSha"), sha("remoteAfterLease")
+grade(probe.get("leaseRefused") is True and probe.get("leaseErrorKind") == "NonFastForward"
+      and None not in (lease, rewritten, after_lease, before, pushed)
+      and lease == before and rewritten not in (pushed, before) and after_lease == pushed,
+      "the stale lease refused as NonFastForward, the remote ref unchanged",
+      {"leaseErrorKind": probe.get("leaseErrorKind"), "leaseSha": probe.get("leaseSha"),
+       "rewrittenSha": probe.get("rewrittenSha"), "remoteAfterLease": probe.get("remoteAfterLease")})
+grade(probe.get("credentialGone") is True and probe.get("cleanupWin32Error") is None,
+      "the credential deleted afterwards",
+      {"credentialGone": probe.get("credentialGone"), "cleanupWin32Error": probe.get("cleanupWin32Error")})
+grade("histq-qa-canary" not in raw, "no canary text in the file", {"canaryTextFound": "histq-qa-canary" in raw})
+
+if checked == 0:
+    print("FAIL  nothing checked")
+    failed = True
+print("check-push: FAIL" if failed else "check-push: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+# The Python both leak checkers below share (QA_LEAK_PATTERNS from leak_patterns): leak_names(text) and
+# decode(bytes), the text of a file in UTF-8, plus its UTF-16 reading when it has a UTF-16 BOM or NUL bytes.
+leak_py='
+import codecs
+import os
+import re
+
+LEAKS = [(name, re.compile(rx)) for name, rx in
+         (line.split(" ", 1) for line in os.environ["QA_LEAK_PATTERNS"].splitlines() if line)]
+
+
+def leak_names(text):
+    return sorted({name for name, rx in LEAKS if rx.search(text)})
+
+
+def decode(data):
+    if data.startswith(codecs.BOM_UTF16_LE) or data.startswith(codecs.BOM_UTF16_BE):
+        return data.decode("utf-16", errors="replace")
+    text = data.decode("utf-8-sig", errors="replace")
+    if b"\x00" in data:
+        text += "\n" + data.decode("utf-16-le", errors="replace") + "\n" + data[1:].decode("utf-16-le", errors="replace")
+    return text
+'
+
+# leak-grep <file|dir>...: the leak patterns in every file (a folder: every file under it); LEAK <file>: <name> per
+# hit, never the text; exits 1 on a hit, an unreadable file or no file scanned, 2 on bad arguments or a missing path.
+leak_grep() {
+  [ $# -ge 1 ] || usage
+  local path
+  for path in "$@"; do
+    [ -e "$path" ] || { echo "qa-data: no such file or folder: $path" >&2; exit 2; }
+  done
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$@"
+import sys
+
+
+def v(value):
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+files = []
+for arg in sys.argv[1:]:
+    if os.path.isdir(arg):
+        for root, dirs, names in os.walk(arg):
+            dirs.sort()
+            files.extend(os.path.join(root, name) for name in sorted(names))
+    else:
+        files.append(arg)
+hits = scanned = 0
+for path in files:
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as error:
+        print(f"FAIL  {v(path)}: not read ({type(error).__name__})")
+        hits += 1
+        continue
+    scanned += 1
+    for name in leak_names(decode(data)):
+        print(f"LEAK  {v(path)}: {name}")
+        hits += 1
+if scanned == 0:
+    print("FAIL  no file scanned")
+    hits += 1
+print(f"leak-grep: {'FAIL' if hits else 'clean'}, {scanned} file(s) scanned")
+sys.exit(1 if hits else 0)
+PY
+}
+
+check_signin() {
+  [ $# -eq 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$1"
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, "rb") as f:
+    raw = decode(f.read())
+try:
+    probe = json.loads(raw)
+except ValueError as error:
+    probe = error
+leaks = leak_names(raw)
+failed = False
+MISSING = object()
+
+
+def v(value):
+    """A VM value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def show(value):
+    """A value as graded: a boolean, a number or null as JSON, "missing", else only its type (never free text)."""
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return type(value).__name__
+
+
+def grade(passed, label, /, **fields):
+    global failed
+    detail = "  ".join(f"{key} {show(value)}" for key, value in fields.items())
+    print(f"{'PASS' if passed else 'FAIL'}  {label}" + (f": {detail}" if detail else ""))
+    failed |= not passed
+
+
+def count(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(path)} is a JSON object: {type(probe).__name__}")
+    grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
+    print("check-signin: FAIL")
+    sys.exit(1)
+
+get = lambda key, obj=probe: obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+requests = get("requests")
+word = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
+
+# INFO first; free text (the error, routes, links, login) only when the file holds no leak.
+print(f"INFO  kind: {v(get('kind')) if word.match(str(get('kind'))) else show(get('kind'))}  "
+      f"failedStep: {v(get('failedStep')) if word.match(str(get('failedStep'))) else show(get('failedStep'))}  "
+      f"tokenLength: {show(get('tokenLength'))}")
+steps = get("steps") if isinstance(get("steps"), list) else []
+print("INFO  steps: " + (", ".join(
+    f"{v(step.get('id')) if word.match(str(step.get('id'))) else '?'} {show(step.get('ms'))} ms"
+    for step in steps if isinstance(step, dict)) or "none"))
+print("INFO  requests: " + "  ".join(f"{key} {show(get(key, requests))}" for key in
+                                     ("answered", "notFound", "refused", "bypassed", "nonStub", "observed", "foreignToken")))
+if leaks:
+    print("INFO  error, routes, recorded links and login withheld: the file holds a leak-grep pattern")
+else:
+    if get("error") not in (MISSING, None):
+        print(f"INFO  error: {v(get('error'))}")
+    routes = get("routes", requests)
+    for route, n in sorted(routes.items()) if isinstance(routes, dict) else []:
+        print(f"INFO  route {v(route)}: {show(n)}")
+    recorded = get("browserRecorded") if isinstance(get("browserRecorded"), list) else []
+    hosts = [re.sub(r"^([a-z]+://[^/?#]*).*$", r"\1", str(url), flags=re.S) for url in recorded]
+    print(f"INFO  browserRecorded: {len(recorded)}" + (f" ({', '.join(v(h) for h in hosts)})" if hosts else ""))
+    print(f"INFO  accountLogin: {v(get('accountLogin')) if word.match(str(get('accountLogin'))) else show(get('accountLogin'))}")
+
+gitlab = get("kind") == "gitlab"
+azure = get("kind") == "azure"
+# The kind's host and verification page (GitHub's lines as before; GitLab's from M8 task 12.3; Azure DevOps has no
+# device code, M8 task 16.3).
+account_host, device_page = ("gitlab.com", "gitlab.com/oauth/device") if gitlab else ("github.com", "github.com/login/device")
+if azure:
+    account_host, device_page = "dev.azure.com", None
+grade(get("refused") is False, "not refused (a hosting stub flag and -HistqStateDir on)", refused=get("refused"))
+grade(get("ok") is True and count(get("exit")) and get("exit") == 0, "ok, exit 0", ok=get("ok"), exit=get("exit"))
+grade(get("probeIdIsPersistent") is False, "the probe seeded its own random profile id, not the persistent one",
+      probeIdIsPersistent=get("probeIdIsPersistent"))
+grade(count(get("ownTargetsBefore")) and get("ownTargetsBefore") == 0, "none of the probe id's targets before",
+      ownTargetsBefore=get("ownTargetsBefore"))
+for key, label in ((() if azure else (("userCodeShown", "the device code shown"),
+                                     ("openRecorded", f"Open {device_page} recorded by BrowserLaunch")))
+                   + (("signedIn", "signed in: the dialog closed, the account on the profile"),
+                   ("tokenReadable", "the token reads back through HostingTokens"),
+                   ("tokenIsStubToken", "the token is the stub's"),
+                   ("ownTargetListed", f"the probe's {account_host} target listed"),
+                   ("paneTokenStored", "the pane's token row says Stored"))):
+    grade(get(key) is True, label, **{key: get(key)})
+grade(get("disconnectError") is False, "Disconnect showed no error", disconnectError=get("disconnectError"))
+grade(count(get("ownTargetsAfter")) and get("ownTargetsAfter") == 0 and get("ownTokenAfter") is False
+      and get("ownOAuthAfter") is False, "the probe's own targets gone from Credential Manager",
+      ownTargetsAfter=get("ownTargetsAfter"), ownTokenAfter=get("ownTokenAfter"), ownOAuthAfter=get("ownOAuthAfter"))
+before, after = get("persistentPresentBefore"), get("persistentPresentAfter")
+grade(isinstance(before, bool) and isinstance(after, bool) and (not before or after)
+      and get("persistentUnchanged") is True, "the persistent profile's target untouched",
+      persistentPresentBefore=before, persistentPresentAfter=after, persistentUnchanged=get("persistentUnchanged"))
+# cleanupWin32Error is null on a clean exit, and null fields are left out of the file.
+grade(count(get("cleanupDeleted")) and get("cleanupDeleted") == 0 and get("cleanupWin32Error") in (MISSING, None),
+      "the final DeleteProfile found nothing left",
+      cleanupDeleted=get("cleanupDeleted"), cleanupWin32Error=None if get("cleanupWin32Error") is MISSING
+      else get("cleanupWin32Error"))
+grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
+      "the stub answered", answered=get("answered", requests))
+zero = ("nonStub", "bypassed", "refused", "foreignToken")
+grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
+      "no request outside the stub, bypassed, refused or with a foreign token",
+      **{key: get(key, requests) for key in zero})
+grade(count(get("browserLaunched")) and get("browserLaunched") == 0, "no browser launched",
+      browserLaunched=get("browserLaunched"))
+grade(all(count(get(key)) and get(key) == 0 for key in ("avatarRequests", "webViewRequests")),
+      "no avatar or WebView2 request", avatarRequests=get("avatarRequests"), webViewRequests=get("webViewRequests"))
+if gitlab:
+    # GitLab (M8 task 12.3): the device flow and the token checks on the stub's gitlab.com only.
+    routes = get("routes", requests)
+    routes = routes if isinstance(routes, dict) else {}
+    hosts = {str(route).split(" ", 1)[-1].split("/", 1)[0] for route in routes}
+    grade(len(routes) > 0 and hosts == {"gitlab.com"}, "every answered route on gitlab.com",
+          routes=len(routes), otherHosts=len(hosts - {"gitlab.com"}))
+    flow = {route: routes.get(route, 0) for route in
+            ("POST gitlab.com/oauth/authorize_device", "POST gitlab.com/oauth/token", "GET gitlab.com/api/v4/user")}
+    grade(all(count(n) for n in flow.values()) and flow["POST gitlab.com/oauth/authorize_device"] >= 1
+          and flow["POST gitlab.com/oauth/token"] >= 2 and flow["GET gitlab.com/api/v4/user"] >= 2,
+          "the device flow on the stub (a code, a pending poll, the token) and two GET /api/v4/user checks",
+          authorizeDevice=flow["POST gitlab.com/oauth/authorize_device"], token=flow["POST gitlab.com/oauth/token"],
+          user=flow["GET gitlab.com/api/v4/user"])
+    recorded = get("browserRecorded") if isinstance(get("browserRecorded"), list) else []
+    grade(len(recorded) > 0 and all(str(url) == "https://gitlab.com/oauth/device" for url in recorded),
+          "the only recorded link is https://gitlab.com/oauth/device (no code in it)", recorded=len(recorded))
+if azure:
+    # Azure DevOps (M8 task 16.3): Sign in with Microsoft through the loopback on the stub, no device code, no browser.
+    routes = get("routes", requests)
+    routes = routes if isinstance(routes, dict) else {}
+    token_route = "POST login.microsoftonline.com/organizations/oauth2/v2.0/token"
+    profile_route = "GET app.vssps.visualstudio.com/_apis/profile/profiles/me"
+    accounts_route = "GET app.vssps.visualstudio.com/_apis/accounts"
+    allowed = {"dev.azure.com", "app.vssps.visualstudio.com"}
+    hosts = {str(route).split(" ", 1)[-1].split("/", 1)[0] for route in routes}
+    grade(len(routes) > 0 and all(host in allowed or str(route) == token_route
+                                  for route, host in ((r, str(r).split(" ", 1)[-1].split("/", 1)[0]) for r in routes)),
+          "every answered route on the stub's hosts (login.microsoftonline.com: the token route alone)",
+          routes=len(routes), otherHosts=len(hosts - allowed - {"login.microsoftonline.com"}))
+    flow = {route: routes.get(route, 0) for route in (token_route, profile_route, accounts_route)}
+    grade(all(count(n) for n in flow.values()) and flow[token_route] == 2 and flow[profile_route] >= 2
+          and flow[accounts_route] >= 1,
+          "the code exchange and one renewal on the token route, the dialog's and the pane's profile reads, the "
+          "organizations read", token=flow[token_route], profile=flow[profile_route], accounts=flow[accounts_route])
+    authorize = get("authorize")
+    keys = ("endpoint", "clientId", "responseCode", "loopbackRedirect", "state", "s256Challenge", "scopes")
+    grade(get("authorizeRecorded") is True and isinstance(authorize, dict)
+          and all(get(key, authorize) is True for key in keys) and get("callbackStatus", authorize) == 200,
+          "authorize: the URL recorded (no browser), read by the stub's authorize step (Microsoft's endpoint, the "
+          "client id, a code response, a http://localhost redirect, state, S256, the scopes), the listener answered 200",
+          authorizeRecorded=get("authorizeRecorded"), callbackStatus=get("callbackStatus", authorize),
+          **{key: get(key, authorize) for key in keys})
+    recorded = get("browserRecorded") if isinstance(get("browserRecorded"), list) else []
+    grade(len(recorded) > 0 and all(str(url) == "https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize"
+                                    for url in recorded),
+          "the only recorded link is Microsoft's authorize page without its query (no state, challenge or port)",
+          recorded=len(recorded), withQuery=sum(1 for url in recorded if "?" in str(url) or "#" in str(url)))
+    token_bytes = get("tokenBytes")
+    grade(count(token_bytes) and token_bytes > 2560 and count(get("tokenRecords")) and get("tokenRecords") >= 2,
+          "the token is over one Credential Manager blob and stored in parts (its #n records seen by name)",
+          tokenBytes=token_bytes, tokenRecords=get("tokenRecords"))
+    grade(get("oauthRecord") is True and get("oauthRefresh") is True and count(get("oauthRecords"))
+          and get("oauthRecords") >= 1, "the #oauth record read back with its refresh token",
+          oauthRecord=get("oauthRecord"), oauthRefresh=get("oauthRefresh"), oauthRecords=get("oauthRecords"))
+    grade(get("organizations") == 1, "the account's row lists its organizations (the stub's one)",
+          organizations=get("organizations"))
+    grade(all(get(key) is True for key in ("renewed", "refreshRotated", "tokenAfterRenewIsStubToken")),
+          "one renewal through the refresher: the refresh token rotated, the token still the stub's",
+          renewed=get("renewed"), refreshRotated=get("refreshRotated"),
+          tokenAfterRenewIsStubToken=get("tokenAfterRenewIsStubToken"))
+    grade(count(get("ownRecordsAfter")) and get("ownRecordsAfter") == 0,
+          "no record of the probe id left after Disconnect (parts and #oauth included)",
+          ownRecordsAfter=get("ownRecordsAfter"))
+grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
+print("check-signin: FAIL" if failed else "check-signin: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+# check-avatars <avatars.json>: grades a -HistqAvatarRun stub output (QaAvatarRun in
+# windows/src/Histq.App/Debug/QaFlags.cs; M8 task 18.5).
+check_avatars() {
+  [ $# -eq 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$1"
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, "rb") as f:
+    raw = decode(f.read())
+try:
+    probe = json.loads(raw)
+except ValueError as error:
+    probe = error
+leaks = leak_names(raw)
+failed = False
+MISSING = object()
+
+
+def v(value):
+    """A VM value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def show(value):
+    """A value as graded: a boolean, a number or null as JSON, "missing", else only its type (never free text)."""
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return type(value).__name__
+
+
+def grade(passed, label, /, **fields):
+    global failed
+    detail = "  ".join(f"{key} {show(value)}" for key, value in fields.items())
+    print(f"{'PASS' if passed else 'FAIL'}  {label}" + (f": {detail}" if detail else ""))
+    failed |= not passed
+
+
+def count(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(path)} is a JSON object: {type(probe).__name__}")
+    grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
+    print("check-avatars: FAIL")
+    sys.exit(1)
+
+get = lambda key, obj=probe: obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+requests = get("requests")
+word = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
+# A route key: "GET <image host>/<template> <status>", the template never a hash, an id, a login or a query.
+route_key = re.compile(r"^GET (gravatar\.com|www\.gravatar\.com)/avatar/:hash \d{1,3}$"
+                       r"|^GET avatars\.githubusercontent\.com/(u/:id|:login) \d{1,3}$")
+
+print(f"INFO  kind: {v(get('kind')) if word.match(str(get('kind'))) else show(get('kind'))}  "
+      f"modeAtStart: {v(get('modeAtStart')) if word.match(str(get('modeAtStart'))) else show(get('modeAtStart'))}  "
+      f"failedStep: {v(get('failedStep')) if word.match(str(get('failedStep'))) else show(get('failedStep'))}")
+steps = get("steps") if isinstance(get("steps"), list) else []
+print("INFO  steps: " + (", ".join(
+    f"{v(step.get('id')) if word.match(str(step.get('id'))) else '?'} {show(step.get('ms'))} ms"
+    for step in steps if isinstance(step, dict)) or "none"))
+fetched = get("avatarFetchRoutes")
+fetched = fetched if isinstance(fetched, dict) else {}
+answered = get("avatarAnsweredRoutes")
+answered = answered if isinstance(answered, dict) else {}
+if leaks:
+    print("INFO  error and routes withheld: the file holds a leak-grep pattern")
+else:
+    if get("error") not in (MISSING, None):
+        error = str(get("error"))
+        print(f"INFO  error: {v(error) if '@' not in error and '://' not in error else '<withheld: an email or a URL>'}")
+    for name, routes in (("fetched", fetched), ("answered", answered)):
+        for route, n in sorted(routes.items()):
+            print(f"INFO  {name} {v(route) if route_key.match(str(route)) else '<not a template>'}: {show(n)}")
+
+grade(get("refused") is False, "not refused (a hosting stub flag and -HistqStateDir on)", refused=get("refused"))
+grade(get("ok") is True and count(get("exit")) and get("exit") == 0, "ok, exit 0", ok=get("ok"), exit=get("exit"))
+grade(get("cacheEmptyAtStart") is True, "the avatar cache started empty (a fresh state folder)",
+      cacheEmptyAtStart=get("cacheEmptyAtStart"))
+for key, label in (("graphPicture", "a loaded picture drawn in a graph node"),
+                   ("detailPicture", "the detail's author avatar shows the picture"),
+                   ("multiplePicture", "the multi-selection's image row shows the picture"),
+                   ("multipleMissLocal", "the 404 author's row kept its generated avatar"),
+                   ("coloredSet", "the colored mode set"),
+                   ("coloredGraph", "the graph drew colored avatars"),
+                   ("coloredDetail", "the detail's author avatar is colored"),
+                   ("coloredMultiple", "every multi-selection row is colored")):
+    grade(get(key) is True, label, **{key: get(key)})
+grade(count(get("imagesArrived")) and get("imagesArrived") >= 1, "pictures arrived (AvatarStore.Changed)",
+      imagesArrived=get("imagesArrived"))
+ok200 = fetched.get("GET gravatar.com/avatar/:hash 200", 0)
+ok404 = fetched.get("GET gravatar.com/avatar/:hash 404", 0)
+grade(count(ok200) and ok200 >= 1 and count(ok404) and ok404 >= 1,
+      "Gravatar fetched with a picture (200) and a miss (404)", fetch200=ok200, fetch404=ok404)
+keys = list(fetched) + list(answered)
+grade(len(fetched) > 0 and all(route_key.match(str(key)) for key in keys)
+      and all(count(n) and n > 0 for n in list(fetched.values()) + list(answered.values())),
+      "every avatar route a template on the stub's image hosts, with a count",
+      routes=len(keys), notTemplates=sum(1 for key in keys if not route_key.match(str(key))))
+fetches, served = get("avatarFetches"), get("avatarAnswered")
+grade(count(fetches) and count(served) and fetches == served and fetches >= 2
+      and sum(fetched.values()) == fetches and sum(answered.values()) == served,
+      "every avatar request answered by the stub (fetches = answered, the routes add up)",
+      avatarFetches=fetches, avatarAnswered=served)
+zero = ("nonStub", "refused", "bypassed", "foreignToken")
+grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
+      "no request outside the stub, refused, bypassed or with a foreign token",
+      **{key: get(key, requests) for key in zero})
+grade("@" not in raw and "://" not in raw, "no email and no URL in the file",
+      at=raw.count("@"), urls=raw.count("://"))
+grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
+print("check-avatars: FAIL" if failed else "check-avatars: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+# check-pr <pr.json>: grades a -HistqPrRun output (QaPrRun in windows/src/Histq.App/Debug/QaFlags.cs) by its mode.
+check_pr() {
+  [ $# -eq 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$1"
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, "rb") as f:
+    raw = decode(f.read())
+try:
+    probe = json.loads(raw)
+except ValueError as error:
+    probe = error
+leaks = leak_names(raw)
+failed = False
+MISSING = object()
+CONTENT_LIMIT_MS = 1372
+STUB_REREADS = (("reply", 3), ("resolve", 4), ("react", 2))
+# GitLab's stub run (M8 task 12.3), derived from the Core page's GitLab call set at -HistqGitHubStubDelay 300: the open
+# reads 17 routes once each (PROpenRequestTests' GitLab routes, the discussions in one page; the Mac's total 19 reads
+# them in 3 pages of 2), and a reply and a resolve re-read the merge request, the discussions and their GraphQL note
+# states (3 / 3: the 76522de client shares the merge request's read; the older 4 / 5 predates it), a general comment's
+# award the discussions and their note states (2).
+GITLAB_PER_OPEN = 17
+GITLAB_REREADS = (("reply", 3), ("resolve", 3), ("react", 2))
+GITLAB_WRITES = ("approve", "unapprove", "award", "startThread", "merge")
+# Bitbucket's stub runs (M8 task 14.3), derived from the Core clients and page driven through the stub at
+# -HistqGitHubStubDelay 300 (a console harness, as for GitLab): Cloud opens #1 in 14 requests, Data Center in 10 (the
+# plan's figures; without the delay 16 / 11, the shared reads not joined); a reply re-reads the threads (1), a resolve
+# also the pull request and its merge checks (Cloud 3; Data Center 4 with the settings), as PROpenRequestTests'
+# Bitbucket rows (the plan's older 2 / 5 predates the shared thread reads). Data Center also reopens.
+BITBUCKET_WRITES = ("approve", "requestChanges", "taskCreate", "taskResolve", "taskDelete", "decline", "merge")
+BITBUCKET = {
+    "bitbucket": {"host": "api.bitbucket.org", "per_open": 14, "rereads": (("reply", 1), ("resolve", 3)),
+                  "writes": BITBUCKET_WRITES},
+    "bbdc": {"host": "bitbucket.example.com", "per_open": 10, "rereads": (("reply", 1), ("resolve", 4)),
+             "writes": BITBUCKET_WRITES + ("reopen",)},
+}
+BITBUCKET_TABS = ("files", "commits", "conversation")
+# Azure DevOps's stub run (M8 task 16.3), derived from the Core client, HostingStore and page driven through the stub at
+# -HistqGitHubStubDelay 300 (a console harness, as for GitLab and Bitbucket): the open reads 9 (the pull request, its
+# commits, threads and statuses, the head's statuses, the merge strategy policies and the profile once each, the policy
+# evaluations twice; the files come from the local diff, no request; without the delay the pull request's shared read is
+# not joined: 11, the plan's figure); a reply re-reads the threads (1), a resolve also the pull request, the policies and
+# the evaluations (4; PROpenRequestTests' Azure row), a like the threads (1). The plan's reply 2 / resolve 6 predates the
+# shared reads. Its tabs are Bitbucket's (Overview, Files, Commits).
+AZURE_PER_OPEN = 9
+AZURE_REREADS = (("reply", 1), ("resolve", 4), ("react", 1))
+AZURE_WRITES = ("approve", "wait", "abandon", "reactivate", "merge")
+AZURE_HOSTS = {"dev.azure.com", "app.vssps.visualstudio.com"}
+# The review extras (M8 task 17.3), QaPrRun's ExtrasNames, ExtrasWrites and ExtrasExpected: each host's stub run grades
+# its expected steps, every other one skipped with a reason word; the seeded variant (-HistqStubPageSeed YES, GitHub and
+# GitLab) only the steps that need the seed's data.
+EXTRAS_NAMES = ("editDescription", "quote", "pendingStart", "pendingEdit", "pendingDelete", "pendingDiscard", "hide",
+                "unhide", "applyOnHost", "applySuggestion")
+EXTRAS_WRITES = ("editDescription", "pendingStart", "pendingEdit", "pendingDelete", "pendingDiscard", "hide", "unhide",
+                 "applySuggestion")
+EXTRAS_EXPECTED = {
+    ("github", False): ("editDescription", "quote", "pendingStart", "pendingEdit", "pendingDelete", "pendingDiscard"),
+    ("github", True): ("hide", "unhide", "applyOnHost"),
+    ("gitlab", False): ("editDescription", "quote", "pendingStart", "pendingEdit", "pendingDiscard"),
+    ("gitlab", True): ("applySuggestion",),
+}
+EXTRAS_DEFAULT = ("editDescription", "quote")
+EXTRAS_SKIP_WORDS = {"notOffered", "pageSeed", "needsPageSeed", "coveredByDiscard"}
+PAGE_TABS = ("commits", "checks", "files", "conversation")
+PAGE_WRITES = ("inline", "review", "assignees", "reviewers", "labels", "close", "reopen", "merge")
+PHASE10_WRITES = ("issueComment", "createPr")
+REAL_HOSTS = {"api.github.com", "github.com"}
+CLEANUP_WORDS = {"ok", "failed", "notFound", "ambiguous", "pending", "notNeeded"}
+
+
+def v(value):
+    """A VM value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def show(value):
+    """A value as graded: a boolean, a number or null as JSON, "missing", else only its type (never free text)."""
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return type(value).__name__
+
+
+def grade(passed, label, /, **fields):
+    global failed
+    detail = "  ".join(f"{key} {show(value)}" for key, value in fields.items())
+    print(f"{'PASS' if passed else 'FAIL'}  {label}" + (f": {detail}" if detail else ""))
+    failed |= not passed
+
+
+def count(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(path)} is a JSON object: {type(probe).__name__}")
+    grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
+    print("check-pr: FAIL")
+    sys.exit(1)
+
+get = lambda key, obj=probe: obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+mode = get("mode")
+gitlab = mode == "stub" and get("host") == "gitlab"
+bitbucket = BITBUCKET.get(get("host")) if mode == "stub" and isinstance(get("host"), str) else None
+azure = mode == "stub" and get("host") == "azure"
+seeded = mode == "stub" and get("stubPageSeed") is True and get("host") in ("github", "gitlab")
+timing = get("timing")
+requests = get("requests")
+actions = get("actions", requests)
+cleanups = get("cleanup", requests)
+word = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
+
+# INFO first; free text (the error, routes) only when the file holds no leak.
+print(f"INFO  mode: {v(mode) if word.match(str(mode)) else show(mode)}  number: {show(get('number'))}  "
+      f"failedStep: {v(get('failedStep')) if word.match(str(get('failedStep'))) else show(get('failedStep'))}  "
+      f"stubDelayMs: {show(get('stubDelayMs'))}  stubPartDelays: {show(get('stubPartDelays'))}")
+print("INFO  timing: " + "  ".join(f"{key} {show(get(key, timing))}" for key in
+                                   ("placeholderAtClick", "contentAtClick", "placeholderFrames", "placeholderMs",
+                                    "contentFrames", "contentMs", "settledMs")))
+print("INFO  requests: " + "  ".join(f"{key} {show(get(key, requests))}" for key in
+                                     ("perOpen", "atFirstContent", "replyLookup", "probe", "observed", "answered",
+                                      "notFound", "refused", "bypassed", "nonStub", "foreignToken")))
+print("INFO  webView: " + "  ".join(f"{key} {show(get(key, get('webView')))}" for key in
+                                    ("pages", "requestsSeen", "documentsServed", "requestsDenied", "linksHandedOff")))
+for group in (actions, cleanups):
+    for name, phase in sorted(group.items()) if isinstance(group, dict) else []:
+        label = v(name) if word.match(str(name)) else "?"
+        print(f"INFO  {label}: " + "  ".join(f"{key} {show(get(key, phase))}" for key in
+                                             ("ok", "wrote", "total", "writeStatus", "rereads", "ms")))
+steps = get("pageSteps")
+for tab in get("tabs", steps) if isinstance(get("tabs", steps), list) else []:
+    name = get("tab", tab)
+    print(f"INFO  tab {v(name) if word.match(str(name)) else show(name)}: " + "  ".join(
+        f"{key} {show(get(key, tab))}" for key in ("atClick", "ms", "partLoaded", "requests")))
+for key in ("inline", "merge"):
+    part = get(key, steps)
+    if isinstance(part, dict):
+        print(f"INFO  {key}: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())))
+if gitlab:
+    print(f"INFO  host: gitlab")
+    part = get("gitLab")
+    if isinstance(part, dict):
+        print("INFO  gitLab: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())))
+if bitbucket:
+    print(f"INFO  host: {get('host')}")
+    part = get("bitbucket")
+    if isinstance(part, dict):
+        print("INFO  bitbucket: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())))
+if azure:
+    print("INFO  host: azure")
+    part = get("azure")
+    if isinstance(part, dict):
+        print("INFO  azure: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())))
+extras = get("reviewExtras")
+if isinstance(extras, dict):
+    print(f"INFO  reviewExtras: pageSeed {show(get('pageSeed', extras))}")
+    for name, step in sorted(get("steps", extras).items()) if isinstance(get("steps", extras), dict) else []:
+        print(f"INFO  reviewExtras {v(name) if word.match(str(name)) else '?'}: " + ("  ".join(
+            f"{key} {show(value)}" for key, value in sorted(step.items())) if isinstance(step, dict) else show(step)))
+    for name, reason in sorted(get("skipped", extras).items()) if isinstance(get("skipped", extras), dict) else []:
+        print(f"INFO  reviewExtras skipped {v(name) if word.match(str(name)) else '?'}: "
+              f"{v(reason) if isinstance(reason, str) and reason in EXTRAS_SKIP_WORDS else show(reason)}")
+phase10 = get("phase10")
+for key in ("issue", "createPr", "chip", "refresh"):
+    part = get(key, phase10)
+    if isinstance(part, dict):
+        print(f"INFO  phase10 {key}: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())
+                                                  if not isinstance(value, (list, dict))))
+if leaks:
+    print("INFO  error and routes withheld: the file holds a leak-grep pattern")
+else:
+    if get("error") not in (MISSING, None):
+        print(f"INFO  error: {v(get('error'))}")
+    for route in get("openRoutes", requests) if isinstance(get("openRoutes", requests), list) else []:
+        print(f"INFO  open {v(route)}")
+    for group in (actions, cleanups):
+        for name, phase in sorted(group.items()) if isinstance(group, dict) else []:
+            for route in get("routes", phase) if isinstance(get("routes", phase), list) else []:
+                print(f"INFO  {v(name)} {v(route)}")
+    hosts = get("hosts", requests)
+    for host, n in sorted(hosts.items()) if isinstance(hosts, dict) else []:
+        print(f"INFO  host {v(host)}: {show(n)}")
+    for key in ("originKind",):
+        if get(key, steps) not in (MISSING, None):
+            print(f"INFO  pageSteps {key}: {v(get(key, steps))}")
+    not_run = get("notRun", steps)
+    for name, reason in sorted(not_run.items()) if isinstance(not_run, dict) else []:
+        print(f"INFO  not run {v(name)}: {v(reason)}")
+    merge_part = get("merge", steps)
+    if get("methodShown", merge_part) not in (MISSING, None):
+        print(f"INFO  merge method shown: {v(get('methodShown', merge_part))}")
+    for key, field in (("issue", "routes"), ("createPr", "openRoutes"), ("refresh", "routes")):
+        routes = get(field, get(key, phase10))
+        for route in routes if isinstance(routes, list) else []:
+            print(f"INFO  phase10 {key} {v(route)}")
+
+grade(mode in ("stub", "real"), "mode is stub or real", mode=mode if mode is MISSING else (mode in ("stub", "real")))
+grade(get("refused") is False, "not refused", refused=get("refused"))
+grade(get("ok") is True and count(get("exit")) and get("exit") == 0, "ok, exit 0", ok=get("ok"), exit=get("exit"))
+grade(get("placeholderAtClick", timing) is True, "the detail's placeholder shows in the click's own call (frame 1)",
+      placeholderAtClick=get("placeholderAtClick", timing))
+grade(number(get("contentMs", timing)), "the Conversation showed (contentMs)", contentMs=get("contentMs", timing))
+
+
+def action(name, low, high):
+    phase = get(name, actions)
+    rereads, status = get("rereads", phase), get("writeStatus", phase)
+    grade(get("ok", phase) is True and count(status) and 200 <= status < 300 and count(rereads) and low <= rereads <= high,
+          f"{name}: written (2xx) and {low if low == high else f'{low}-{high}'} re-read requests after the write",
+          ok=get("ok", phase), writeStatus=status, rereads=rereads)
+
+
+def review_extras(host, seeded_run):
+    """The review extras (M8 task 17.3): the host's expected steps ran, the others skipped with a reason word."""
+    part = get("reviewExtras")
+    ran, skipped = get("steps", part), get("skipped", part)
+    expected = EXTRAS_EXPECTED.get((host, seeded_run), EXTRAS_DEFAULT)
+    grade(get("pageSeed", part) is seeded_run, "review extras: recorded for this run's page seed",
+          pageSeed=get("pageSeed", part))
+    for name in expected:
+        step = get(name, ran)
+        if name in EXTRAS_WRITES:
+            phase = get(name, actions)
+            status = get("writeStatus", phase)
+            fields = {"ok": get("ok", phase), "writeStatus": status, "atOnce": get("atOnce", step),
+                      "kept": get("kept", step)}
+            if name == "pendingStart":
+                fields["composerAtClick"] = get("composerAtClick", step)
+            if name == "applySuggestion":
+                for key in ("busyAtClick", "appliedShown", "shownBeforeAnswer", "buttonGoneAtShown", "buttonGone",
+                            "menuShown"):
+                    fields[key] = get(key, step)
+            passed = (fields.pop("ok") is True and count(status) and 200 <= status < 300
+                      and all(value is True for key, value in fields.items() if key != "writeStatus"))
+            menu = get("menuOffersApply", step)
+            if name == "applySuggestion":
+                # The write is the suggestion's own apply (its id templated), not the batch's.
+                route = get("writeRoute", phase)
+                applies = isinstance(route, str) and route.startswith("PUT /api/v4/suggestions/:x/apply ")
+                passed = passed and menu is False and applies
+                fields["menuOffersApply"] = menu
+                fields["applyRoute"] = applies
+            grade(passed, f"review extras {name}: written (2xx), shown before the host answered, read back after",
+                  ok=get("ok", phase), **fields, ms=get("ms", phase))
+        elif name == "quote":
+            n = get("requests", step)
+            grade(get("draftQuoted", step) is True and get("focusKeySet", step) is True and count(n) and n == 0,
+                  "review extras quote: the box's draft quoted and its focus key set in the call, no request",
+                  draftQuoted=get("draftQuoted", step), focusKeySet=get("focusKeySet", step),
+                  focusTaken=get("focusTaken", step), requests=n)
+        else:
+            n = get("requests", step)
+            grade(all(get(key, step) is True for key in ("recorded", "https", "onHost")) and count(n) and n == 0,
+                  f"review extras {name}: one https link on the pull request's host recorded, no browser, no request",
+                  recorded=get("recorded", step), https=get("https", step), onHost=get("onHost", step), requests=n)
+    others = [name for name in EXTRAS_NAMES if name not in expected]
+    grade(isinstance(ran, dict) and isinstance(skipped, dict)
+          and all(name in skipped and name not in ran and isinstance(skipped[name], str) and skipped[name] in EXTRAS_SKIP_WORDS for name in others)
+          and not any(name in skipped for name in expected),
+          "review extras: every other step skipped with its reason",
+          skipped=len(skipped) if isinstance(skipped, dict) else skipped, others=len(others))
+
+
+if seeded:
+    # The seeded variant (M8 task 17.3, -HistqStubPageSeed YES on GitHub's or GitLab's stub): the open, then the seed's
+    # review extras only; no open count, re-read or merge check.
+    host = get("host")
+    grade(get("stubDelayMs") == 300 and get("stubPartDelays") is False,
+          "the stub's answers wait 300 ms (-HistqGitHubStubDelay 300, no part delays: atOnce needs the wait)",
+          stubDelayMs=get("stubDelayMs"), stubPartDelays=get("stubPartDelays"))
+    grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
+          "the stub answered", answered=get("answered", requests))
+    # avatarFetches (M8 task 18.5): the stub answers the image hosts, so a wrong avatar load would not be refused.
+    zero = ("nonStub", "bypassed", "refused", "foreignToken", "avatarFetches")
+    grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
+          "no request outside the stub, bypassed, refused or with a foreign token, and no avatar fetch (drawn on a stub)",
+          **{key: get(key, requests) for key in zero})
+    if host == "gitlab":
+        hosts = get("hosts", requests)
+        others = sorted(set(hosts) - {"gitlab.com"}) if isinstance(hosts, dict) else []
+        grade(isinstance(hosts, dict) and len(hosts) > 0 and not others, "every hosting request went to gitlab.com",
+              hosts=hosts if hosts is MISSING else len(hosts) if isinstance(hosts, dict) else hosts, others=len(others))
+    origin = get("originKind", steps)
+    grade(origin in ("local", "none"), "the repo's origin is a local path or none",
+          originLocal=origin if origin is MISSING else origin in ("local", "none"))
+    review_extras(host, True)
+    not_run = get("notRun", steps)
+    grade(isinstance(not_run, dict) and not not_run, "every review extra ran (pageSteps.notRun empty)",
+          notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
+elif gitlab:
+    # GitLab's stub run (M8 task 12.3): the derived counts; no first-content gate (1372 ms is GitHub's), recorded only.
+    grade(get("stubDelayMs") == 300 and get("stubPartDelays") is False,
+          "the stub's answers wait 300 ms (-HistqGitHubStubDelay 300, no part delays)",
+          stubDelayMs=get("stubDelayMs"), stubPartDelays=get("stubPartDelays"))
+    per_open = get("perOpen", requests)
+    grade(count(per_open) and per_open == GITLAB_PER_OPEN,
+          f"{GITLAB_PER_OPEN} requests per open of !1 (row click until settled, lists left out)", perOpen=per_open,
+          atFirstContent=get("atFirstContent", requests))
+    for name, n in GITLAB_REREADS:
+        action(name, n, n)
+    grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
+          "the stub answered", answered=get("answered", requests))
+    # avatarFetches (M8 task 18.5): the stub answers the image hosts, so a wrong avatar load would not be refused.
+    zero = ("nonStub", "bypassed", "refused", "foreignToken", "avatarFetches")
+    grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
+          "no request outside the stub, bypassed, refused or with a foreign token, and no avatar fetch (drawn on a stub)",
+          **{key: get(key, requests) for key in zero})
+    hosts = get("hosts", requests)
+    others = sorted(set(hosts) - {"gitlab.com"}) if isinstance(hosts, dict) else []
+    grade(isinstance(hosts, dict) and len(hosts) > 0 and not others, "every hosting request went to gitlab.com",
+          hosts=hosts if hosts is MISSING else len(hosts) if isinstance(hosts, dict) else hosts, others=len(others))
+    origin = get("originKind", steps)
+    grade(origin in ("local", "none"), "the repo's origin is a local path or none (the merge's prune stays local)",
+          originLocal=origin if origin is MISSING else origin in ("local", "none"))
+    tabs = get("tabs", steps)
+    by_tab = {get("tab", tab): tab for tab in tabs if isinstance(tab, dict)} if isinstance(tabs, list) else {}
+    for name in PAGE_TABS:
+        tab = by_tab.get(name, MISSING)
+        grade(get("atClick", tab) is True, f"tab {name}: shows in the click's own call (frame 1)",
+              atClick=get("atClick", tab), ms=get("ms", tab))
+    for name in GITLAB_WRITES:
+        phase = get(name, actions)
+        status = get("writeStatus", phase)
+        grade(get("ok", phase) is True and count(status) and 200 <= status < 300, f"{name}: written (2xx)",
+              ok=get("ok", phase), writeStatus=status, rereads=get("rereads", phase), ms=get("ms", phase))
+    part = get("gitLab")
+    grade(get("approveOffered", part) is True, "approve: the approval box offered Approve",
+          approveOffered=get("approveOffered", part))
+    grade(get("awardKept", part) is True, "award: the award bar's emoji reads toggled after the re-read",
+          awardKept=get("awardKept", part), awardAdded=get("awardAdded", part))
+    grade(get("threadKept", part) is True, "Start thread: the new thread shows after the re-read",
+          threadKept=get("threadKept", part))
+    sort_requests = get("sortRequests", part)
+    grade(get("sortPressed", part) is True and get("sortAtClick", part) is True and get("sortRestored", part) is True
+          and count(sort_requests) and sort_requests == 0,
+          "Activity sort: the new order in the click's own call, put back after, no request",
+          sortPressed=get("sortPressed", part), sortAtClick=get("sortAtClick", part),
+          sortRestored=get("sortRestored", part), sortRequests=sort_requests)
+    merge = get("merge", steps)
+    method = get("methodShown", merge)
+    grade(get("started", merge) is True and get("mergedBoxShown", merge) is True and method == "squash",
+          "merge: Squash commits ticked, Merge clicked (confirmation by the QA hook), the merged box shown",
+          started=get("started", merge), mergedBoxShown=get("mergedBoxShown", merge),
+          methodSquash=method if method is MISSING else method == "squash")
+    review_extras("gitlab", False)
+    not_run = get("notRun", steps)
+    grade(isinstance(not_run, dict) and not not_run, "every page step ran (pageSteps.notRun empty)",
+          notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
+elif bitbucket:
+    # Bitbucket's stub runs (M8 task 14.3): the derived counts; no first-content gate (1372 ms is GitHub's), recorded only.
+    grade(get("stubDelayMs") == 300 and get("stubPartDelays") is False,
+          "the stub's answers wait 300 ms (-HistqGitHubStubDelay 300, no part delays)",
+          stubDelayMs=get("stubDelayMs"), stubPartDelays=get("stubPartDelays"))
+    per_open = get("perOpen", requests)
+    grade(count(per_open) and per_open == bitbucket["per_open"],
+          f"{bitbucket['per_open']} requests per open of #1 (row click until settled, lists left out)", perOpen=per_open,
+          atFirstContent=get("atFirstContent", requests))
+    for name, n in bitbucket["rereads"]:
+        action(name, n, n)
+    grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
+          "the stub answered", answered=get("answered", requests))
+    # avatarFetches (M8 task 18.5): the stub answers the image hosts, so a wrong avatar load would not be refused.
+    zero = ("nonStub", "bypassed", "refused", "foreignToken", "avatarFetches")
+    grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
+          "no request outside the stub, bypassed, refused or with a foreign token, and no avatar fetch (drawn on a stub)",
+          **{key: get(key, requests) for key in zero})
+    hosts = get("hosts", requests)
+    others = sorted(set(hosts) - {bitbucket["host"]}) if isinstance(hosts, dict) else []
+    grade(isinstance(hosts, dict) and len(hosts) > 0 and not others, f"every hosting request went to {bitbucket['host']}",
+          hosts=hosts if hosts is MISSING else len(hosts) if isinstance(hosts, dict) else hosts, others=len(others))
+    origin = get("originKind", steps)
+    grade(origin in ("local", "none"), "the repo's origin is a local path or none (the merge's prune stays local)",
+          originLocal=origin if origin is MISSING else origin in ("local", "none"))
+    tabs = get("tabs", steps)
+    by_tab = {get("tab", tab): tab for tab in tabs if isinstance(tab, dict)} if isinstance(tabs, list) else {}
+    for name in BITBUCKET_TABS:
+        tab = by_tab.get(name, MISSING)
+        grade(get("atClick", tab) is True, f"tab {name}: shows in the click's own call (frame 1)",
+              atClick=get("atClick", tab), ms=get("ms", tab))
+    for name in bitbucket["writes"]:
+        phase = get(name, actions)
+        status = get("writeStatus", phase)
+        grade(get("ok", phase) is True and count(status) and 200 <= status < 300, f"{name}: written (2xx)",
+              ok=get("ok", phase), writeStatus=status, rereads=get("rereads", phase), ms=get("ms", phase))
+    part = get("bitbucket")
+    grade(get("approveOffered", part) is True, "approve: the header offered Approve",
+          approveOffered=get("approveOffered", part))
+    grade(all(get(key, part) is True for key in ("taskKept", "taskResolvedKept", "taskDeletedGone")),
+          "tasks: the new task shows, then reads resolved, then is gone, each after its re-read",
+          taskKept=get("taskKept", part), taskResolvedKept=get("taskResolvedKept", part),
+          taskDeletedGone=get("taskDeletedGone", part))
+    merge = get("merge", steps)
+    method = get("methodShown", merge)
+    grade(get("started", merge) is True and get("mergedBoxShown", merge) is True and method == "squash",
+          "merge: squash picked, Merge clicked (confirmation by the QA hook), the merged box shown",
+          started=get("started", merge), mergedBoxShown=get("mergedBoxShown", merge),
+          methodSquash=method if method is MISSING else method == "squash")
+    grade(get("closeSourceShown", merge) is True and get("closeSourceSent", merge) is True,
+          "merge: Close source branch ticked and the source branch closed with it (as the stub received it)",
+          closeSourceShown=get("closeSourceShown", merge), closeSourceSent=get("closeSourceSent", merge))
+    review_extras(get("host"), False)
+    not_run = get("notRun", steps)
+    grade(isinstance(not_run, dict) and not not_run, "every page step ran (pageSteps.notRun empty)",
+          notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
+elif azure:
+    # Azure DevOps's stub run (M8 task 16.3): the derived counts; no first-content gate (1372 ms is GitHub's), recorded.
+    grade(get("stubDelayMs") == 300 and get("stubPartDelays") is False,
+          "the stub's answers wait 300 ms (-HistqGitHubStubDelay 300, no part delays)",
+          stubDelayMs=get("stubDelayMs"), stubPartDelays=get("stubPartDelays"))
+    per_open = get("perOpen", requests)
+    grade(count(per_open) and per_open == AZURE_PER_OPEN,
+          f"{AZURE_PER_OPEN} requests per open of #1 (row click until settled, lists left out)", perOpen=per_open,
+          atFirstContent=get("atFirstContent", requests))
+    for name, n in AZURE_REREADS:
+        action(name, n, n)
+    grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
+          "the stub answered", answered=get("answered", requests))
+    # avatarFetches (M8 task 18.5): the stub answers the image hosts, so a wrong avatar load would not be refused.
+    zero = ("nonStub", "bypassed", "refused", "foreignToken", "avatarFetches")
+    grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
+          "no request outside the stub, bypassed, refused or with a foreign token, and no avatar fetch (drawn on a stub)",
+          **{key: get(key, requests) for key in zero})
+    hosts = get("hosts", requests)
+    others = sorted(set(hosts) - AZURE_HOSTS) if isinstance(hosts, dict) else []
+    grade(isinstance(hosts, dict) and len(hosts) > 0 and not others,
+          "every hosting request went to dev.azure.com or app.vssps.visualstudio.com",
+          hosts=hosts if hosts is MISSING else len(hosts) if isinstance(hosts, dict) else hosts, others=len(others))
+    origin = get("originKind", steps)
+    grade(origin in ("local", "none"), "the repo's origin is a local path or none (the merge's prune stays local)",
+          originLocal=origin if origin is MISSING else origin in ("local", "none"))
+    tabs = get("tabs", steps)
+    by_tab = {get("tab", tab): tab for tab in tabs if isinstance(tab, dict)} if isinstance(tabs, list) else {}
+    for name in BITBUCKET_TABS:
+        tab = by_tab.get(name, MISSING)
+        grade(get("atClick", tab) is True, f"tab {name}: shows in the click's own call (frame 1)",
+              atClick=get("atClick", tab), ms=get("ms", tab))
+    for name in AZURE_WRITES:
+        phase = get(name, actions)
+        status = get("writeStatus", phase)
+        grade(get("ok", phase) is True and count(status) and 200 <= status < 300, f"{name}: written (2xx)",
+              ok=get("ok", phase), writeStatus=status, rereads=get("rereads", phase), ms=get("ms", phase))
+    part = get("azure")
+    grade(get("likeKept", part) is True, "like: taken back and read so after the re-read (the stub keeps it)",
+          likeKept=get("likeKept", part))
+    files = get("localFiles", part)
+    grade(get("localFilesLoaded", part) is True and count(files) and files >= 3 and get("threadFileListed", part) is True,
+          "files: the local diff loaded (real git under the stub) with long.txt listed",
+          localFilesLoaded=get("localFilesLoaded", part), localFiles=files, threadFileListed=get("threadFileListed", part))
+    placed = get("threadCardsPlaced", part)
+    grade(count(placed) and placed >= 2, "files: long.txt's file threads placed under its lines (new 10, old 40)",
+          threadCardsPlaced=placed)
+    grade(all(get(key, part) is True for key in ("approveOffered", "approveKept", "waitKept")),
+          "votes: Approve offered, then approve and wait for author each read back after its re-read",
+          approveOffered=get("approveOffered", part), approveKept=get("approveKept", part),
+          waitKept=get("waitKept", part))
+    merge = get("merge", steps)
+    method = get("methodShown", merge)
+    sent = get("strategySent", merge)
+    grade(get("started", merge) is True and get("mergedBoxShown", merge) is True and method == "squash"
+          and sent == "squash",
+          "merge: squash picked, Complete clicked (confirmation by the QA hook), the completed box shown, squash sent",
+          started=get("started", merge), mergedBoxShown=get("mergedBoxShown", merge),
+          methodSquash=method if method is MISSING else method == "squash",
+          strategySquash=sent if sent is MISSING else sent == "squash")
+    review_extras("azure", False)
+    not_run = get("notRun", steps)
+    grade(isinstance(not_run, dict) and not not_run, "every page step ran (pageSteps.notRun empty)",
+          notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
+elif mode == "stub":
+    grade(get("stubDelayMs") == 300 and get("stubPartDelays") is False,
+          "the stub's answers wait 300 ms (-HistqGitHubStubDelay 300, no part delays)",
+          stubDelayMs=get("stubDelayMs"), stubPartDelays=get("stubPartDelays"))
+    content = get("contentMs", timing)
+    grade(number(content) and content <= CONTENT_LIMIT_MS, f"first content <= {CONTENT_LIMIT_MS} ms at delay 300",
+          contentMs=content)
+    for name, n in STUB_REREADS:
+        action(name, n, n)
+    grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
+          "the stub answered", answered=get("answered", requests))
+    # avatarFetches (M8 task 18.5): the stub answers the image hosts, so a wrong avatar load would not be refused.
+    zero = ("nonStub", "bypassed", "refused", "foreignToken", "avatarFetches")
+    grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
+          "no request outside the stub, bypassed, refused or with a foreign token, and no avatar fetch (drawn on a stub)",
+          **{key: get(key, requests) for key in zero})
+    # The page steps (M8 task 9.5); a missing field FAILs here, in stub mode only.
+    origin = get("originKind", steps)
+    grade(origin in ("local", "none"), "the repo's origin is a local path or none (the merge's prune stays local)",
+          originLocal=origin if origin is MISSING else origin in ("local", "none"))
+    tabs = get("tabs", steps)
+    by_tab = {get("tab", tab): tab for tab in tabs if isinstance(tab, dict)} if isinstance(tabs, list) else {}
+    for name in PAGE_TABS:
+        tab = by_tab.get(name, MISSING)
+        grade(get("atClick", tab) is True, f"tab {name}: shows in the click's own call (frame 1)",
+              atClick=get("atClick", tab), ms=get("ms", tab))
+    for name in PAGE_WRITES:
+        phase = get(name, actions)
+        status = get("writeStatus", phase)
+        grade(get("ok", phase) is True and count(status) and 200 <= status < 300, f"{name}: written (2xx)",
+              ok=get("ok", phase), writeStatus=status, rereads=get("rereads", phase), ms=get("ms", phase))
+    inline = get("inline", steps)
+    grade(all(get(key, inline) is True for key in ("composerAtClick", "optimisticThread", "optimisticCard")),
+          "inline comment: the box opened under the line at the press, its thread shown before the host answered",
+          composerAtClick=get("composerAtClick", inline), optimisticThread=get("optimisticThread", inline),
+          optimisticCard=get("optimisticCard", inline))
+    merge = get("merge", steps)
+    method = get("methodShown", merge)
+    grade(get("started", merge) is True and get("mergedBoxShown", merge) is True and method == "squash",
+          "merge: squash picked, Merge clicked (confirmation by the QA hook), the merged box shown",
+          started=get("started", merge), mergedBoxShown=get("mergedBoxShown", merge),
+          methodSquash=method if method is MISSING else method == "squash")
+    # The phase-10 steps (M8 task 10.6); a missing field FAILs here, in stub mode only.
+    issue = get("issue", phase10)
+    grade(get("placeholderAtClick", issue) is True and number(get("contentMs", issue)),
+          "issue #2: its row's click shows the issue's placeholder in the click's own call (frame 1), then its content",
+          placeholderAtClick=get("placeholderAtClick", issue), contentMs=get("contentMs", issue),
+          requests=get("requests", issue))
+    create = get("createPr", phase10)
+    grade(get("entryEnabled", create) is True and get("templateMarker", create) is True,
+          "Create Pull Request: the menu entry enabled, the form's description filled from the template",
+          entryEnabled=get("entryEnabled", create), dialogShown=get("dialogShown", create),
+          descriptionPrefilled=get("descriptionPrefilled", create), templateMarker=get("templateMarker", create))
+    grade(get("openedInPanel", create) is True and count(get("number", create)),
+          "Create Pull Request: the created pull request opens in panel 2",
+          openedInPanel=get("openedInPanel", create), number=get("number", create), openMs=get("openMs", create))
+    chip = get("chip", phase10)
+    grade(get("openedAtPress", chip) is True and get("selectionUnchanged", chip) is True and number(get("contentMs", chip)),
+          "chip: a press on #1's drawn chip opens it in the press's call, the graph's selection unchanged",
+          drawn=get("drawn", chip), cut=get("cut", chip), openedAtPress=get("openedAtPress", chip),
+          selectionUnchanged=get("selectionUnchanged", chip), contentMs=get("contentMs", chip))
+    refresh = get("refresh", phase10)
+    pulls = get("pullsAfterFetch", refresh)
+    grade(get("fetchOk", refresh) is True and count(pulls) and pulls > 0,
+          "refresh after fetch: Fetch All went through, then the open pull requests were read in its flow",
+          fetchOk=get("fetchOk", refresh), pullsAfterFetch=pulls)
+    for name in PHASE10_WRITES:
+        phase = get(name, actions)
+        status = get("writeStatus", phase)
+        grade(get("ok", phase) is True and count(status) and 200 <= status < 300, f"{name}: written (2xx)",
+              ok=get("ok", phase), writeStatus=status, rereads=get("rereads", phase), ms=get("ms", phase))
+    review_extras("github", False)
+    not_run = get("notRun", steps)
+    grade(isinstance(not_run, dict) and not not_run, "every page step ran (pageSteps.notRun empty)",
+          notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
+elif mode == "real":
+    per_open = get("perOpen", requests)
+    grade(count(per_open) and 10 <= per_open <= 17, "10-17 requests per open (row click until settled, lists left out)",
+          perOpen=per_open)
+    for name in ("reply", "resolve"):
+        action(name, 2, 4)
+    cleanup = get("cleanup")
+    replied, unresolved = get("replyDeleted", cleanup), get("threadUnresolved", cleanup)
+    grade(replied == "ok" and unresolved == "ok", "clean-up done: the reply deleted, the thread unresolved",
+          replyDeleted=replied if replied is MISSING else replied == "ok",
+          threadUnresolved=unresolved if unresolved is MISSING else unresolved == "ok")
+    for key, state in (("replyDeleted", replied), ("threadUnresolved", unresolved)):
+        if state != "ok":
+            print(f"INFO  cleanup {key}: {state if state in CLEANUP_WORDS else show(state)}")
+    reply_id, node_id = get("replyId"), get("threadNodeId")
+    grade(count(reply_id) and reply_id > 0 and isinstance(node_id, str) and node_id.strip() != "",
+          "the reply id and the thread node id recorded",
+          replyId=reply_id if reply_id is MISSING else count(reply_id),
+          threadNodeId=node_id if node_id is MISSING else isinstance(node_id, str) and node_id.strip() != "")
+    hosts = get("hosts", requests)
+    others = sorted(set(hosts) - REAL_HOSTS) if isinstance(hosts, dict) else []
+    grade(isinstance(hosts, dict) and len(hosts) > 0 and not others,
+          "no request to a host other than api.github.com or github.com",
+          hosts=hosts if hosts is MISSING else len(hosts) if isinstance(hosts, dict) else hosts, others=len(others))
+grade(count(get("browserLaunched")) and get("browserLaunched") == 0, "no browser launched",
+      browserLaunched=get("browserLaunched"))
+grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
+print("check-pr: FAIL" if failed else "check-pr: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+# persist-profile: the M8 persistent sign-in profile's seed (README "Persistent sign-in"), a PowerShell 5 script whose
+# header comments hold the reseed, launch and teardown lines. The profile id is QaFlags.PersistentProfileIdText, read
+# from the C# source so the two never drift; the Credential Manager target is CredentialStore's
+# Histq/<kind>.<PROFILEID>.<host> with HostingTokens.RawKind's "github" and the id upper case.
+persist_profile() {
+  [ $# -eq 0 ] || usage
+  local source="$repo_root/windows/src/Histq.App/Debug/QaFlags.cs" id target
+  [ -f "$source" ] || die "no $source: the persistent profile id is read from QaFlags.PersistentProfileIdText"
+  id="$(sed -n 's/.*const string PersistentProfileIdText = "\([^"]*\)";.*/\1/p' "$source")"
+  [[ "$id" =~ ^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$ ]] ||
+    die "QaFlags.PersistentProfileIdText not found once as an upper-case GUID in $source"
+  target="Histq/github.$id.github.com"
+  local exec='"$VMPAL" --cli exec "WinVM2" --timeout'
+  cat <<'HEAD'
+# Generated by windows/scripts/qa-data.sh persist-profile: the M8 persistent sign-in profile (plan
+# 2026-12-04-windows-m8-hosting-prs, README "Persistent sign-in"), seeded in C:\HistqQA\persist\m8-github: its own state
+# folder and the demo repo bound to it. It never touches Credential Manager. Copy and run (ASCII, no BOM):
+#   windows/scripts/qa-data.sh persist-profile > ~/Downloads/HistqQA-data/m8-persist.ps1 &&
+#     "$VMPAL" --cli cp ~/Downloads/HistqQA-data/m8-persist.ps1 'WinVM2:C:\HistqQA\data'
+#   "$VMPAL" --cli exec "WinVM2" --timeout 2m -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\HistqQA\data\m8-persist.ps1
+# It throws when C:\HistqQA\persist\m8-github exists. Reseed (close Histq first) with -Force: the folder is removed and
+# seeded again, the token stays in Credential Manager under the same target, and the new profiles.json has no account
+# (sign in again, which overwrites that target, or run the teardown first):
+#   "$VMPAL" --cli exec "WinVM2" --timeout 2m -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\HistqQA\data\m8-persist.ps1 -Force
+# Launch on it (vm-build's output; -AppArgs needs -Wait; a value with spaces goes as '"a b"'):
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\persist\m8-github\state','-HistqOpen','C:\HistqQA\persist\m8-github\demo'
+# Teardown (README "Token left in the VM on a stop"; the #oauth record exists only after an OAuth sign-in with a
+# refresh token, so its delete may answer "Element not found"), then check that no Histq/ target is left:
+HEAD
+  printf '#   %s 1m -- cmdkey.exe /delete:%s\n' "$exec" "$target"
+  printf '#   %s 1m -- cmdkey.exe /delete:%s#oauth\n' "$exec" "$target"
+  printf '#   %s 1m -- powershell.exe -NoProfile -Command Remove-Item -Recurse -Force C:\\HistqQA\\persist\\m8-github\n' "$exec"
+  printf '#   %s 1m -- powershell.exe -NoProfile -Command Remove-Item -Force C:\\HistqQA\\data\\m8-persist.ps1 -ErrorAction SilentlyContinue\n' "$exec"
+  printf '#   %s 1m -- powershell.exe -NoProfile -Command "cmdkey.exe /list | Select-String Histq/; '"'"'listed'"'"'"\n' "$exec"
+  cat <<'HEAD'
+#   (expect only "listed"; then tell the user to revoke the Histq grant at github.com/settings/applications: a local
+#   delete does not revoke it)
+param([switch]$Force)
+$ErrorActionPreference = 'Stop'
+$g = 'C:\Program Files\Git\cmd\git.exe'
+$p = 'C:\HistqQA\persist\m8-github'
+HEAD
+  printf '$id = %s\n' "$(ps_quote "$id")"
+  cat <<'BODY'
+$demo = "$p\demo"
+if (-not (Test-Path $g)) { throw "no git at $g" }
+if (Test-Path $p) {
+  if (-not $Force) { throw ($p + ' already exists: run with -Force to reseed (Credential Manager is never touched)') }
+  Remove-Item -Recurse -Force $p
+}
+New-Item -ItemType Directory -Force "$p\state", $demo | Out-Null
+# The repo key is RepoKeys.RepoKey's form: the real path, backslashes, upper-case drive letter, no trailing separator.
+# The profile is also the default one, so a key that misses still opens the repo on it.
+$key = $demo.Replace('\', '\\')
+[IO.File]::WriteAllText("$p\state\profiles.json", '{"profiles":[{"id":"' + $id + '","name":"QA M8 GitHub","color":"#3A8EE5","identity":{"name":"Histq QA M8","email":"qa-m8@histq.invalid"},"signing":{"none":{}},"signByDefault":false,"ssh":{"agent":{}}}],"repoProfiles":{"' + $key + '":"' + $id + '"},"defaultProfileID":"' + $id + '"}')
+[IO.File]::WriteAllText("$p\state\preferences.json", '{"autoFetchMinutes":0}')
+& $g init -q -b main $demo
+if ($LASTEXITCODE) { throw "git init failed ($LASTEXITCODE)" }
+& $g -C $demo config user.name 'Histq QA M8'
+if ($LASTEXITCODE) { throw "git config user.name failed ($LASTEXITCODE)" }
+& $g -C $demo config user.email 'qa-m8@histq.invalid'
+if ($LASTEXITCODE) { throw "git config user.email failed ($LASTEXITCODE)" }
+# Only the remote URL: no clone, no fetch (the PR pages need nothing else).
+& $g -C $demo remote add origin 'https://github.com/Coprimal/histq-deep-demo.git'
+if ($LASTEXITCODE) { throw "git remote add failed ($LASTEXITCODE)" }
+'seeded ' + $p + ': profile ' + $id + ', origin ' + (& $g -C $demo remote get-url origin)
+BODY
+}
+
+# pr-stub-repo: the repo of the -HistqPrRun stub run (M8 task 9.5), a PowerShell 5 script (ASCII) whose header
+# comments hold the copy, run and launch lines. Its origin is a local bare repo: the stub maps the tab to stub/stub
+# without reading remote URLs, and the merge step's prune (git ls-remote origin) and any fetch stay in the VM.
+pr_stub_repo() {
+  [ $# -eq 0 ] || usage
+  cat <<'PS'
+# Generated by windows/scripts/qa-data.sh pr-stub-repo: the repo of the -HistqPrRun stub run (plan
+# 2026-12-04-windows-m8-hosting-prs, task 9.5). C:\HistqQA\data\m8-pr-stub\origin.git is a LOCAL bare origin (main,
+# feature, refs/pull/1/head; main holds .github/pull_request_template.md for the Create Pull Request prefill);
+# C:\HistqQA\data\m8-pr-stub\hosted\<owner>\<name>.git are bare copies of it, the GitHub stub's clone picker URLs
+# (task 10.6); C:\HistqQA\data\m8-pr-stub\demo is the work repo whose origin is that path; the run's
+# state folder C:\HistqQA\state\m8-pr-stub is made fresh with auto-fetch off. No github.com URL is needed: with
+# -HistqGitHubStub YES the tab's HostingStore takes the stub's client and stub/stub before it reads any remote, through
+# the remote named origin, so the merge's prune (git ls-remote origin) and any fetch never leave the VM. The stub's
+# commit hashes are its own, not this repo's. Copy and run (ASCII, no BOM; -Force makes it again, before every run):
+#   windows/scripts/qa-data.sh pr-stub-repo > ~/Downloads/HistqQA-data/m8-pr-stub.ps1 &&
+#     "$VMPAL" --cli cp ~/Downloads/HistqQA-data/m8-pr-stub.ps1 'WinVM2:C:\HistqQA\data'
+#   "$VMPAL" --cli exec "WinVM2" --timeout 2m -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\HistqQA\data\m8-pr-stub.ps1 -Force
+# Launch the probe on it (vm-build's output; -AppArgs needs -Wait), then copy Probes\pr.json back and run check-pr:
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+#   "$VMPAL" --cli cp 'WinVM2:C:\HistqQA\state\m8-pr-stub\Probes\pr.json' ~/Downloads/HistqQA-probes/ &&
+#     windows/scripts/qa-data.sh check-pr ~/Downloads/HistqQA-probes/pr.json
+# GitLab's stub run (task 12.3) on the same fixture, made again first (-Force; the tab takes gitlab.com stub/stub through
+# origin before it reads any remote URL, so origin stays this local path; no -HistqStubPageSeed):
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','gitlab','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+# The seeded variants of GitHub's and GitLab's stub runs (task 17.3: the review extras that need the seed's data, GitHub's
+# hide, unhide and Apply on GitHub, GitLab's Apply suggestion), each on the fixture made again first:
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqStubPageSeed','YES','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','gitlab','-HistqStubPageSeed','YES','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+# Bitbucket Cloud's and Data Center's stub runs (task 14.3) the same way, the fixture made again before each (the tab
+# takes bitbucket.org stub/stub or bitbucket.example.com PROJ/repo through origin; no -HistqStubPageSeed):
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','bitbucket','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','bbdc','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+# Azure DevOps's stub run (task 16.3) the same way, the fixture made again first (the tab takes dev.azure.com
+# histq-demo/demo/demo through origin; the stub's #1 names this repo's real origin/main and origin/feature, so the Files
+# tab's local diff runs real git on them: main holds long.txt and gone.txt, feature adds add.txt, removes gone.txt and
+# changes long.txt's lines 10 and 40, where the stub's file threads are; no -HistqStubPageSeed):
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','azure','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+# Its sign-in run needs no fixture, only a fresh state folder (Credential Manager is per Windows user: the run seeds a
+# random profile id and deletes its records):
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-signin-azure','-HistqGitHubStub','YES','-HistqHostingStubKind','azure','-HistqSignInRun','azure'
+param([switch]$Force)
+$ErrorActionPreference = 'Stop'
+$g = 'C:\Program Files\Git\cmd\git.exe'
+$root = 'C:\HistqQA\data\m8-pr-stub'
+$state = 'C:\HistqQA\state\m8-pr-stub'
+$origin = "$root\origin.git"
+$demo = "$root\demo"
+$hosted = "$root\hosted"
+if (-not (Test-Path $g)) { throw "no git at $g" }
+function Invoke-Git {
+  & $g @args
+  if ($LASTEXITCODE) { throw ('git ' + ($args -join ' ') + " failed ($LASTEXITCODE)") }
+}
+foreach ($folder in @($root, $state)) {
+  if (Test-Path $folder) {
+    if (-not $Force) { throw ($folder + ' already exists: run with -Force to make it again') }
+    Remove-Item -Recurse -Force $folder
+  }
+}
+New-Item -ItemType Directory -Force $root, $state | Out-Null
+[IO.File]::WriteAllText("$state\preferences.json", '{"autoFetchMinutes":0}')
+Invoke-Git init -q --bare -b main $origin
+Invoke-Git init -q -b main $demo
+Invoke-Git -C $demo config user.name 'Histq QA M8'
+Invoke-Git -C $demo config user.email 'qa-m8@histq.invalid'
+Invoke-Git -C $demo config commit.gpgsign false
+# LF files as written (no CRLF warning on stderr from Git for Windows' autocrlf default).
+Invoke-Git -C $demo config core.autocrlf false
+[IO.File]::WriteAllText("$demo\README.md", "Histq QA stub pull request repo`n")
+# The Create Pull Request form's template (task 10.6): on main from the first commit, so origin/main has it after the
+# fetch below; the probe looks for its marker line.
+New-Item -ItemType Directory -Force "$demo\.github" | Out-Null
+[IO.File]::WriteAllText("$demo\.github\pull_request_template.md", "## Summary`n`nHistq QA pull request template marker`n`n- [ ] Tested`n")
+# Azure DevOps's stub (task 16.3) diffs this repo's origin/main and origin/feature: long.txt (its file threads are on
+# the new side's line 10 and the old side's line 40, each changed on feature) and gone.txt (removed on feature).
+[IO.File]::WriteAllText("$demo\long.txt", ((1..50 | ForEach-Object { "line $_" }) -join "`n") + "`n")
+[IO.File]::WriteAllText("$demo\gone.txt", "This file goes away on feature.`n")
+Invoke-Git -C $demo add README.md .github/pull_request_template.md long.txt gone.txt
+Invoke-Git -C $demo commit -q -m 'Initial commit'
+Invoke-Git -C $demo checkout -q -b feature
+[IO.File]::WriteAllText("$demo\feature.txt", ((1..10 | ForEach-Object { "line $_" }) -join "`n") + "`n")
+[IO.File]::WriteAllText("$demo\add.txt", "A new file on feature.`n")
+[IO.File]::WriteAllText("$demo\long.txt", ((1..50 | ForEach-Object { if ($_ -eq 10) { 'line 10 says feature' } elseif ($_ -eq 40) { 'line 40 reworded' } else { "line $_" } }) -join "`n") + "`n")
+Invoke-Git -C $demo rm -q gone.txt
+Invoke-Git -C $demo add feature.txt add.txt long.txt
+Invoke-Git -C $demo commit -q -m 'Add feature'
+[IO.File]::WriteAllText("$demo\feature.txt", ((1..12 | ForEach-Object { "line $_" }) -join "`n") + "`n")
+Invoke-Git -C $demo commit -q -a -m 'Polish feature'
+Invoke-Git -C $demo checkout -q main
+# The origin is the bare repo's local path: nothing of this repo's remote traffic leaves the VM.
+Invoke-Git -C $demo remote add origin $origin
+Invoke-Git -C $demo push -q -u origin main
+Invoke-Git -C $demo push -q origin feature 'feature:refs/pull/1/head'
+# No local feature (task 10.6): origin/feature is then its row's only badge, whole in the default 150 epx Branch / Tag
+# column, so it draws #1's chip (a second badge on the row would leave only the first one drawn, without the chip).
+Invoke-Git -C $demo branch -q -D feature
+Invoke-Git -C $demo fetch -q origin
+Invoke-Git -C $demo update-index -q --refresh
+# The GitHub stub's clone picker (GET /user/repos, task 10.6): each listed repository's clone_url is a local bare copy
+# of the origin under $hosted (GitHubStub.HostedClones), so a clone picked there never reaches the network.
+foreach ($repo in @('acme/api-gateway', 'acme/design-system', 'acme/infra', 'stub/dotfiles', 'stub/stub')) {
+  $owner, $name = $repo -split '/'
+  New-Item -ItemType Directory -Force "$hosted\$owner" | Out-Null
+  Invoke-Git clone -q --bare $origin "$hosted\$owner\$name.git"
+}
+'made ' + $demo + ': origin ' + (& $g -C $demo remote get-url origin) + ', origin refs ' + ((& $g -C $origin for-each-ref --format='%(refname)') -join ' ') + '; clone list ' + $hosted + '; state ' + $state
+PS
+}
+
+check_toasts() {
+  [ $# -eq 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  python3 -I - "$1" <<'PY'
+import json
+import re
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8-sig") as f:
+        raw = f.read()
+    probe = json.loads(raw)
+except (OSError, ValueError) as error:
+    raw, probe = "", str(error)
+failed = False
+checked = 0
+
+
+def v(value):
+    """A VM value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def grade(ok, label, value):
+    global failed, checked
+    print(f"{'PASS' if ok else 'FAIL'}  {label}: {v(json.dumps(value))}")
+    failed |= not ok
+    checked += 1
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def within(value, low, high):
+    return number(value) and low <= value <= high
+
+
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(path)} is a JSON object: {v(json.dumps(probe if isinstance(probe, str) else type(probe).__name__))}")
+    print("check-toasts: FAIL")
+    sys.exit(1)
+
+print(f"INFO  name: {v(probe.get('name'))}")
+if probe.get("error"):
+    print(f"INFO  error: {v(probe.get('error'))}")
+grade(probe.get("ok") is True and not probe.get("error"), "ok, no error", {"ok": probe.get("ok")})
+
+# The footer's running status: the title in the click's turn and first frame, the ring only after SpinnerDelay.
+runs = probe.get("running")
+runs = [run for run in runs if isinstance(run, dict)] if isinstance(runs, list) else []
+grade(len(runs) == 3, "running-status runs recorded (3)", len(runs))
+for i, run in enumerate(runs, 1):
+    delay = run.get("spinnerDelayMs")
+    spinner = run.get("spinnerMs")
+    print(f"INFO  running {i}: titleFrame {v(run.get('titleFrame'))} ({v(run.get('titleMs'))} ms), spinnerMs {v(spinner)}"
+          f" (frame {v(run.get('spinnerFrame'))}, delay {v(delay)}), endMs {v(run.get('endMs'))}")
+    grade(run.get("done") is True and run.get("titleAtClick") is True and run.get("titleFrame") == 1,
+          f"running {i}: the title shown in the click's frame",
+          {"done": run.get("done"), "titleAtClick": run.get("titleAtClick"), "titleFrame": run.get("titleFrame")})
+    grade(run.get("spinnerAtClick") is False and within(delay, 150, 150) and within(spinner, 150, 700),
+          f"running {i}: the spinner shown only after 150 ms (and before the operation ended)",
+          {"spinnerAtClick": run.get("spinnerAtClick"), "spinnerDelayMs": delay, "spinnerMs": spinner})
+    grade(run.get("hiddenAfter") is True, f"running {i}: the status hidden once it ended", run.get("hiddenAfter"))
+
+# The levels: each toast's kind, title, card and timing; "errors" hides the success card only.
+TIMED = {"success": (2700, 4500), "failure": (5700, 7500), "warning": (5700, 7500)}
+levels = probe.get("levels")
+levels = {level.get("level"): level for level in levels if isinstance(level, dict)} if isinstance(levels, list) else {}
+for name in ("all", "errors"):
+    level = levels.get(name)
+    if level is None:
+        grade(False, f"{name}: level recorded", None)
+        continue
+    grade(level.get("levelApplied") is True, f"{name}: the toasts followed the level", level.get("levelApplied"))
+    grade(level.get("held") is False, f"{name}: the pointer never held the timers", level.get("held"))
+    toasts = level.get("toasts")
+    toasts = [toast for toast in toasts if isinstance(toast, dict)] if isinstance(toasts, list) else []
+    for role in ("success", "failure", "warning", "action"):
+        found = [toast for toast in toasts if toast.get("role") == role]
+        if len(found) != 1:
+            grade(False, f"{name} {role}: recorded once", len(found))
+            continue
+        t = found[0]
+        operation = t.get("operation")
+        print(f"INFO  {name} {role}: kind {v(t.get('kind'))}, title {v(t.get('title'))}, shown {v(t.get('shown'))},"
+              f" durationMs {v(t.get('durationMs'))}, shownForMs {v(t.get('shownForMs'))}")
+        kind = "Failure" if role == "failure" else "Warning" if role == "warning" else "Success"
+        title = f"{operation} failed" if role == "failure" else operation
+        named = '"<operation> failed"' if role == "failure" else "its operation"
+        grade(t.get("raised") is True and isinstance(operation, str) and operation != "" and t.get("kind") == kind
+              and t.get("title") == title,
+              f"{name} {role}: raised as {kind}, titled {named}",
+              {"raised": t.get("raised"), "kind": t.get("kind"), "title": t.get("title"), "operation": operation})
+        hidden = name == "errors" and role == "success"
+        if hidden:
+            grade(t.get("shown") is False, f"{name} {role}: no card (hidden by the level)", t.get("shown"))
+            continue
+        grade(t.get("shown") is True and t.get("look") == kind, f"{name} {role}: its card shown, drawn as {kind}",
+              {"shown": t.get("shown"), "look": t.get("look")})
+        if role == "action":
+            grade(t.get("hasAction") is True and t.get("stillShown") is True and t.get("autoDismiss") is False
+                  and within(t.get("shownForMs"), 6500, 60000),
+                  f"{name} {role}: its button shown and no timer (still up after 6.5 s)",
+                  {"hasAction": t.get("hasAction"), "stillShown": t.get("stillShown"),
+                   "autoDismiss": t.get("autoDismiss"), "shownForMs": t.get("shownForMs")})
+            continue
+        low, high = TIMED[role]
+        grade(t.get("hasAction") is False and t.get("autoDismiss") is True and within(t.get("durationMs"), low, high),
+              f"{name} {role}: closed by itself after {low / 1000:g}-{high / 1000:g} s",
+              {"autoDismiss": t.get("autoDismiss"), "durationMs": t.get("durationMs")})
+        if role == "success":
+            grade(t.get("hasCopy") is False, f"{name} {role}: no Copy button", t.get("hasCopy"))
+        elif role == "warning":
+            grade(t.get("hasDetail") is True and t.get("hasCopy") is False, f"{name} {role}: its detail, no Copy button",
+                  {"hasDetail": t.get("hasDetail"), "hasCopy": t.get("hasCopy")})
+        else:
+            grade(t.get("hasDetail") is True and t.get("hasCopy") is True, f"{name} {role}: its hint and a Copy button",
+                  {"hasDetail": t.get("hasDetail"), "hasCopy": t.get("hasCopy")})
+            grade(t.get("copyHasTitle") is True and t.get("copyHasHost") is True and t.get("copyHasUserinfo") is False,
+                  f"{name} {role}: the Copy text redacted (no userinfo, the host kept)",
+                  {"copyHasTitle": t.get("copyHasTitle"), "copyHasHost": t.get("copyHasHost"),
+                   "copyHasUserinfo": t.get("copyHasUserinfo")})
+
+# The menus' destructive items (M8 task 19.3): red exactly where the Mac's MenuEntry is destructive (GraphMenus.swift at
+# 76522de: Discard All Changes…, Drop Stash…, Reset › Hard…, a branch's, remote branch's or tag's Delete…, a remote's
+# Push Mirror… and Remove…, a worktree's Remove… and Force Remove…, a submodule's Remove…), nothing else red (a submenu
+# never), and each red item's automation name its text. A commit row's menu holds the ref menus of the refs at it (its
+# "Branch main" and "Remote Branch origin/main" submenus), so their Delete… items are red there too.
+MAC_RED = {
+    "branch": [r"Delete .+…"],
+    "remote-branch": [r"Delete .+ from .+…"],
+    "tag": [r"Delete .+…"],
+    "commit": [r"Hard…", r"Delete .+…"],
+    "wip": [r"Discard All Changes…"],
+    "stash": [r"Drop Stash…"],
+    "remote": [r"Push Mirror to .+…", r"Remove .+…"],
+    "worktree": [r"(Force )?Remove .+…"],
+    "submodule": [r"Remove…"],
+}
+menus = probe.get("menus")
+menus = {m.get("id"): m for m in menus if isinstance(m, dict)} if isinstance(menus, list) else {}
+for menu_id, patterns in MAC_RED.items():
+    menu = menus.get(menu_id)
+    items = menu.get("items") if isinstance(menu, dict) else None
+    items = [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+    if not (isinstance(menu, dict) and menu.get("built") is True and items):
+        grade(False, f"menu {menu_id}: built with items", menu.get("built") if isinstance(menu, dict) else None)
+        continue
+
+    def expected(item):
+        text = item.get("text")
+        return item.get("isSubmenu") is False and isinstance(text, str) \
+            and any(re.fullmatch(pattern, text) for pattern in patterns)
+
+    red = [i.get("text") for i in items if i.get("red") is True]
+    want = [i.get("text") for i in items if expected(i)]
+    print(f"INFO  menu {menu_id}: {len(items)} items, red {v(json.dumps(red))}")
+    grade(bool(want) and red == want, f"menu {menu_id}: red exactly on the Mac's destructive items",
+          {"red": red, "expected": want})
+    unnamed = [i.get("text") for i in items if expected(i) and i.get("automationName") != i.get("text")]
+    grade(not unnamed, f"menu {menu_id}: each destructive item's automation name is its text", unnamed)
+    others = [(i.get("text"), i.get("automationName")) for i in items
+              if not expected(i) and i.get("automationName") != i.get("text")]
+    if others:
+        print(f"INFO  menu {menu_id}: other items whose automation name is not their text: {v(json.dumps(others))}")
+
+# A closed tab's cards close with its layout.
+close = probe.get("close") if isinstance(probe.get("close"), dict) else {}
+before, after = close.get("ownedBefore"), close.get("ownedAfter")
+grade(number(before) and before >= 1 and after == 0 and not isinstance(after, bool) and close.get("layoutClosed") is True
+      and close.get("tabGone") is True,
+      "the closed tab's cards gone with its layout",
+      {"ownedBefore": before, "ownedAfter": after, "layoutClosed": close.get("layoutClosed"),
+       "tabGone": close.get("tabGone"), "closeMs": close.get("closeMs")})
+
+grade("secret" not in raw, "no seeded password text in the file", {"seededTextFound": "secret" in raw})
+
+if checked == 0:
+    print("FAIL  nothing checked")
+    failed = True
+print("check-toasts: FAIL" if failed else "check-toasts: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_html() {
+  [ $# -ge 1 ] && [ $# -le 2 ] || usage
+  [ $# -eq 1 ] || [ "$2" = "--interactive" ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  python3 -I - "$1" "${2:-}" <<'PY'
+import json
+import re
+import sys
+
+path = sys.argv[1]
+interactive = sys.argv[2] == "--interactive"
+QA_LINK = "https://example.com/qa-link"
+try:
+    with open(path, encoding="utf-8-sig") as f:
+        probe = json.load(f)
+except (OSError, ValueError) as error:
+    probe = str(error)
+failed = False
+
+
+def v(value, limit=300):
+    """A VM value as printed: control characters blanked, at most <limit> characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def integer_is(value, expected):
+    return isinstance(value, int) and not isinstance(value, bool) and value == expected
+
+
+def at_most(value, limit):
+    return number(value) and value <= limit
+
+
+def obj(value):
+    return value if isinstance(value, dict) else {}
+
+
+def grade(gate, ok, label, value):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  ({gate}) {label}: {v(json.dumps(value), 700)}")
+    failed |= not ok
+
+
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(path)} is a JSON object: {v(json.dumps(probe if isinstance(probe, str) else type(probe).__name__))}")
+    print("check-html: FAIL")
+    sys.exit(1)
+
+print(f"INFO  mode: {v(probe.get('mode'))}, build: {v(probe.get('buildConfig'))}, "
+      f"WebView2 runtime: {v(probe.get('webViewRuntimeVersion'))}")
+print(f"INFO  rasterizationScale: {v(probe.get('rasterizationScale'))}, dpi: {v(probe.get('dpi'))}, "
+      f"devicePixelRatio: {v(probe.get('devicePixelRatio'))}, client: {v(probe.get('clientSize'))}, "
+      f"warmReadyMs: {v(probe.get('warmReadyMs'))}, tookOverWarmView: {v(probe.get('tookOverWarmView'))}")
+print(f"INFO  WebView2 browser arguments: {v(json.dumps(probe.get('browserArguments')))}")
+print(f"INFO  big page WebView2: maxViewDip {v(probe.get('maxViewDip'))}, shiftMethod {v(probe.get('shiftMethod'))}, "
+      f"reAnchors {v(probe.get('reAnchors'))}")
+errors = probe.get("errors") if isinstance(probe.get("errors"), list) else []
+print(f"INFO  ok: {v(probe.get('ok'))}, finished: {v(probe.get('finished'))}, lastStep: {v(probe.get('lastStep'))}, "
+      f"errors: {len(errors)}")
+for error in errors:
+    print(f"INFO  error: {v(error)}")
+
+pages = [page for page in probe.get("pages", []) if isinstance(page, dict)] \
+    if isinstance(probe.get("pages"), list) else []
+for page in pages:
+    counters = obj(page.get("counters"))
+    print(f"INFO  page {v(page.get('key'))}: bytes {v(page.get('htmlBytes'))}, loadToMeasuredMs "
+          f"{v(page.get('loadToMeasuredMs'))}, showMs {v(page.get('showMs'))}, height {v(page.get('contentHeight'))}, "
+          f"slots {v(page.get('slotCount'))}/{v(page.get('expectedSlots'))}, overlays {v(page.get('overlaysPlaced'))}, "
+          f"tookOverWarm {v(page.get('tookOverWarm'))}, served {v(counters.get('documentsServed'))}, "
+          f"denied {v(counters.get('requestsDenied'))}, measureError {v(page.get('measureError'))}")
+width = obj(probe.get("widthChange"))
+print(f"INFO  width change: {v(width.get('fromWidth'))} -> {v(width.get('shrunkWidth'))} in "
+      f"{v(width.get('shrinkMs'))} ms (height {v(width.get('heightBefore'))} -> {v(width.get('shrunkHeight'))}), back "
+      f"{v(width.get('backWidth'))} in {v(width.get('backMs'))} ms (height {v(width.get('backHeight'))})")
+
+# The run itself: ended (not a checkpoint) with no error.
+grade("run", probe.get("ok") is True and probe.get("finished") is True, "ok and finished",
+      {"ok": probe.get("ok"), "finished": probe.get("finished"), "errors": len(errors)})
+
+# (a) The locked-down page: no page script, no connection to the probe's loopback listener (every load the hostile
+# page names goes there), its <base href> ignored, links recorded only and only after a real click (the file's mode:
+# none in an auto run, the QA link once in an interactive one); the logger alive (every load served its document, the
+# hostile page's meta refresh cancelled as a top-level navigation, the host's own script answered).
+hostile = obj(probe.get("hostile"))
+hostile_counters = obj(hostile.get("counters"))
+mode = probe.get("mode")
+urls = probe.get("recordedUrls")
+url_list = [u for u in urls if isinstance(u, str)] if isinstance(urls, list) else None
+schemes = sorted({u.split(":", 1)[0].lower() for u in url_list}) if url_list is not None else None
+expected_urls = [QA_LINK] if mode == "interactive" else []
+served = [obj(page.get("counters")).get("documentsServed") for page in pages]
+cancelled = hostile_counters.get("navigationsCancelled")
+port = hostile.get("loopbackPort")
+a_ok = (integer_is(hostile.get("pageScriptRuns"), 0)
+        and hostile.get("hostScriptOk") is True
+        and integer_is(hostile.get("loopbackConnections"), 0)
+        and isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+        and integer_is(hostile.get("outboundRequests"), 0)
+        and hostile.get("baseUriKept") is True
+        and len(served) >= 4 and all(number(s) and s >= 1 for s in served)
+        and number(cancelled) and cancelled >= 1
+        and probe.get("recordOnly") is True
+        and integer_is(probe.get("launched"), 0)
+        and mode in ("auto", "interactive")
+        and urls == expected_urls)
+grade("a", a_ok, "no page script, no connection to the loopback listener, base URL kept, logger alive (the refresh "
+      "cancelled), links recorded only and only after a real click",
+      {"pageScriptRuns": hostile.get("pageScriptRuns"), "hostScriptOk": hostile.get("hostScriptOk"),
+       "loopbackConnections": hostile.get("loopbackConnections"), "loopbackPort": port,
+       "outboundRequests": hostile.get("outboundRequests"), "baseUriKept": hostile.get("baseUriKept"),
+       "documentsServedPerLoad": served,
+       "requestsSeen": hostile_counters.get("requestsSeen"), "requestsDenied": hostile_counters.get("requestsDenied"),
+       "navigationsStarted": hostile_counters.get("navigationsStarted"), "navigationsCancelled": cancelled,
+       "newWindowsCancelled": hostile_counters.get("newWindowsCancelled"),
+       "recordOnly": probe.get("recordOnly"), "launched": probe.get("launched"), "mode": mode,
+       "recordedUrls": len(url_list) if url_list is not None else None, "recordedSchemes": schemes,
+       "recordedAsExpected": urls == expected_urls,
+       "expected": "the QA link once" if mode == "interactive" else "none"})
+print(f"INFO  (a) frame navigations cancelled (not graded): {v(hostile_counters.get('frameNavigationsCancelled'))}")
+loopback_requests = hostile.get("loopbackRequests") if isinstance(hostile.get("loopbackRequests"), list) else []
+for hit in [h for h in loopback_requests if isinstance(h, dict)]:
+    print(f"INFO  (a) loopback connection at {v(hit.get('ms'))} ms: {v(hit.get('firstBytes'), 200)}")
+
+# (b) The 2.5 MB page loaded and measured.
+big = next((page for page in pages if page.get("key") == "big"), {})
+b_ok = (number(big.get("htmlBytes")) and big.get("htmlBytes") > 2 * 1024 * 1024
+        and not big.get("measureError") and number(big.get("contentHeight")) and big.get("contentHeight") > 0
+        and number(big.get("loadToMeasuredMs")) and big.get("loadToMeasuredMs") > 0
+        and number(big.get("slotCount")) and big.get("slotCount") == big.get("expectedSlots"))
+grade("b", b_ok, "the 2.5 MB page loaded and measured",
+      {"htmlBytes": big.get("htmlBytes"), "loadToMeasuredMs": big.get("loadToMeasuredMs"),
+       "contentHeight": big.get("contentHeight"), "slotCount": big.get("slotCount"),
+       "expectedSlots": big.get("expectedSlots"), "measureError": big.get("measureError")})
+
+# (c) Overlays on their slots after a 1000 DIP scroll, and a slot's paint under its overlay (epx: the capture's
+# physical px over its px per DIP).
+scroll = obj(probe.get("scroll"))
+paint = obj(scroll.get("paint"))
+scroll_window = obj(scroll.get("window"))
+# The on-screen measure (window capture) counts whenever the probe recorded one: an error there is a FAIL.
+has_window = "window" in scroll or "windowCaptureError" in scroll or "windowPaintOffsetEpx" in scroll
+# The reading after a re-anchor (the 2.5 MB page at 50,000 DIPs) counts whenever the probe recorded one.
+has_reanchor = "reanchor" in scroll
+reanchor = obj(scroll.get("reanchor"))
+reanchor_ok = (number(reanchor.get("offset")) and abs(reanchor.get("offset") - 50000) <= 0.01
+               and number(reanchor.get("reAnchors")) and reanchor.get("reAnchors") >= 1
+               and not reanchor.get("captureError") and at_most(reanchor.get("overlayOffset"), 1)
+               and at_most(reanchor.get("paintOffsetEpx"), 1) and reanchor.get("settled") is not False)
+c_ok = (number(scroll.get("offset")) and abs(scroll.get("offset") - 1000) <= 0.01
+        and number(scroll.get("placements")) and scroll.get("placements") > 0
+        and at_most(scroll.get("maxOverlayOffset"), 1)
+        and number(scroll.get("paintOffsetPx")) and at_most(scroll.get("paintOffsetEpx"), 1)
+        and (not has_window or (not scroll.get("windowCaptureError")
+                                and at_most(scroll.get("windowPaintOffsetEpx"), 1)
+                                and scroll.get("windowSettled") is not False))
+        and (not has_reanchor or reanchor_ok))
+grade("c", c_ok, "overlay and paint (preview and on screen) within 1 epx after a 1000 DIP scroll, and after a "
+      "re-anchor at 50,000 DIPs when recorded",
+      {"offset": scroll.get("offset"), "placements": scroll.get("placements"),
+       "maxOverlayOffset": scroll.get("maxOverlayOffset"), "paintSlot": scroll.get("paintSlot"),
+       "paintOffsetPx": scroll.get("paintOffsetPx"), "paintOffsetEpx": scroll.get("paintOffsetEpx"),
+       "windowPaintOffsetPx": scroll.get("windowPaintOffsetPx"),
+       "windowPaintOffsetEpx": scroll.get("windowPaintOffsetEpx") if has_window else "not recorded",
+       "windowPaintWaitMs": scroll.get("windowPaintWaitMs"), "windowSettled": scroll.get("windowSettled"),
+       "windowSettleMs": scroll.get("windowSettleMs"), "previewPaintWaitMs": paint.get("paintWaitMs"),
+       "windowCaptureError": scroll.get("windowCaptureError"), "clientOffset": scroll_window.get("clientOffset"),
+       "captureOrigin": scroll_window.get("origin"),
+       "captureScaleX": paint.get("captureScaleX"), "rasterizationScale": probe.get("rasterizationScale"),
+       "dpi": probe.get("dpi"), "captureError": paint.get("captureError"),
+       "reanchor": {"offset": reanchor.get("offset"), "reAnchors": reanchor.get("reAnchors"),
+                    "shiftMethod": reanchor.get("shiftMethod"), "anchorTop": reanchor.get("anchorTop"),
+                    "anchorWaitMs": reanchor.get("anchorWaitMs"), "anchorError": reanchor.get("anchorError"),
+                    "lastReAnchorMs": reanchor.get("lastReAnchorMs"), "slot": reanchor.get("slot"),
+                    "docShift": reanchor.get("docShift"),
+                    "overlayOffset": reanchor.get("overlayOffset"), "paintOffsetPx": reanchor.get("paintOffsetPx"),
+                    "paintOffsetEpx": reanchor.get("paintOffsetEpx"), "paintWaitMs": reanchor.get("paintWaitMs"),
+                    "settled": reanchor.get("settled"), "settleMs": reanchor.get("settleMs"),
+                    "captureError": reanchor.get("captureError")} if has_reanchor else "not recorded"})
+
+# (d) A parked revisit.
+revisit = obj(probe.get("revisit"))
+d_ok = (revisit.get("swapped") is True and integer_is(revisit.get("parkedBefore"), 2)
+        and number(revisit.get("revisitMs")) and revisit.get("revisitMs") <= 80)
+# The first painted frame of each on-screen reading: before it settled, never graded.
+print(f"INFO  (c) first painted frame (not graded): 1000 DIP {v(scroll.get('windowFirstOffsetEpx'))} epx, "
+      f"re-anchor {v(reanchor.get('firstOffsetEpx'))} epx (settled {v(reanchor.get('paintOffsetEpx'))} epx after "
+      f"{v(reanchor.get('settleMs'))} ms)")
+grade("d", d_ok, "parked revisit within 80 ms",
+      {"swapped": revisit.get("swapped"), "parkedBefore": revisit.get("parkedBefore"),
+       "revisitMs": revisit.get("revisitMs")})
+
+# (e) A real wheel and a real click (interactive only).
+if interactive:
+    inter = obj(probe.get("interactive"))
+    qa_links = url_list.count(QA_LINK) if url_list is not None else None
+    wheel2 = obj(probe.get("wheel2"))
+    e_ok = (mode == "interactive"
+            and probe.get("wheel") == "ok" and number(inter.get("offsetBefore")) and number(inter.get("offsetAfter"))
+            and inter.get("offsetAfter") != inter.get("offsetBefore")
+            and number(inter.get("wheelForwarded")) and inter.get("wheelForwarded") >= 1
+            and probe.get("linkClick") == "ok" and integer_is(inter.get("qaLinkRecorded"), 1) and qa_links == 1
+            and wheel2.get("result") == "ok" and number(wheel2.get("offsetBefore"))
+            and number(wheel2.get("offsetAfter")) and wheel2.get("offsetAfter") != wheel2.get("offsetBefore")
+            and number(wheel2.get("wheelForwarded")) and wheel2.get("wheelForwarded") >= 1)
+    grade("e", e_ok, "a real wheel scrolled the outer ScrollViewer, a real click recorded the QA link once, and a "
+          "second real wheel did so on the 2.5 MB page at 50,000 DIPs",
+          {"mode": mode, "wheel": probe.get("wheel"), "offsetBefore": inter.get("offsetBefore"),
+           "offsetAfter": inter.get("offsetAfter"), "wheelForwarded": inter.get("wheelForwarded"),
+           "linkClick": probe.get("linkClick"), "qaLinkRecorded": inter.get("qaLinkRecorded"),
+           "qaLinksInRecordedUrls": qa_links, "linksHandedOff": inter.get("linksHandedOff"),
+           "screenBox": inter.get("screenBox"),
+           "wheel2": {"result": wheel2.get("result"), "offsetBefore": wheel2.get("offsetBefore"),
+                      "offsetAfter": wheel2.get("offsetAfter"), "wheelForwarded": wheel2.get("wheelForwarded"),
+                      "reAnchors": wheel2.get("reAnchors"), "anchorTop": wheel2.get("anchorTop"),
+                      "anchorWaitMs": wheel2.get("anchorWaitMs"), "screenBox": wheel2.get("screenBox")}
+           if "wheel2" in probe else "not recorded"})
+else:
+    print(f"INFO  (e) not graded without --interactive (wheel: {v(probe.get('wheel'))}, "
+          f"linkClick: {v(probe.get('linkClick'))}, wheel2: {v(obj(probe.get('wheel2')).get('result'))})")
+
+# (f) The 2.5 MB page at its end.
+# Graded on the window capture (what is on screen); the page's own preview is info only.
+end = obj(probe.get("end"))
+end_window = obj(end.get("window"))
+# The diag paint sweep: the big page painted, its slot within 1 epx, at every outer offset swept.
+diag = obj(probe.get("diag"))
+sweep = [r for r in diag.get("sweep", []) if isinstance(r, dict)] if isinstance(diag.get("sweep"), list) else []
+sweep_ok = (isinstance(diag.get("sweep"), list) and len(sweep) >= 1 and len(sweep) == len(diag.get("sweep"))
+            and not diag.get("sweepError")
+            and all(r.get("painted") is True and at_most(r.get("slotPaintOffsetEpx"), 1) and not r.get("error")
+                    and r.get("settled") is not False for r in sweep))
+f_ok = (not end.get("captureError") and "window" in end
+        and end.get("lastBlockPainted") is True and at_most(end.get("lastSlotPaintOffsetEpx"), 1)
+        and at_most(end.get("lastOverlayOffset"), 1)
+        and number(end.get("offset")) and number(end.get("scrollableHeight")) and end.get("scrollableHeight") > 0
+        and abs(end.get("offset") - end.get("scrollableHeight")) <= 0.5
+        and end.get("settled") is not False
+        and sweep_ok)
+grade("f", f_ok, "on screen, the 2.5 MB page's last band painted at its end and the last slot within 1 epx, and "
+      "every diag sweep offset painted with its slot within 1 epx",
+      {"captureError": end.get("captureError"), "lastBlockPainted": end.get("lastBlockPainted"),
+       "sampledColor": end.get("sampledColor"), "bandMagentaSamples": end_window.get("bandMagentaSamples"),
+       "bandSamples": end_window.get("bandSamples"), "lastSlot": end.get("lastSlot"),
+       "lastSlotGapToBand": end.get("lastSlotGapToBand"), "lastSlotPaintOffsetPx": end.get("lastSlotPaintOffsetPx"),
+       "lastSlotPaintOffsetEpx": end.get("lastSlotPaintOffsetEpx"), "lastOverlayOffset": end.get("lastOverlayOffset"),
+       "paintWaitMs": end.get("paintWaitMs"), "viewportCenterColor": end_window.get("viewportCenterColor"),
+       "offset": end.get("offset"), "scrollableHeight": end.get("scrollableHeight"),
+       "captureSize": end_window.get("captureSize"), "clientOffset": end_window.get("clientOffset"),
+       "captureOrigin": end_window.get("origin"), "anchorTop": end.get("anchorTop"),
+       "docShift": end.get("docShift"), "anchorWaitMs": end.get("anchorWaitMs"),
+       "settled": end.get("settled"), "settleMs": end.get("settleMs"),
+       "sweep": {"rows": len(sweep), "sweepError": diag.get("sweepError"),
+                 "painted": sum(1 for r in sweep if r.get("painted") is True),
+                 "within1Epx": sum(1 for r in sweep if at_most(r.get("slotPaintOffsetEpx"), 1)),
+                 "notSettled": sum(1 for r in sweep if r.get("settled") is False),
+                 "rowErrors": sum(1 for r in sweep if r.get("error"))}})
+print(f"INFO  (f) first painted frame (not graded): last slot {v(end.get('firstOffsetEpx'))} epx (settled "
+      f"{v(end.get('lastSlotPaintOffsetEpx'))} epx after {v(end.get('settleMs'))} ms)")
+print(f"INFO  (f) preview (not graded): size {v(end.get('previewPngSize'))}, band {v(end.get('previewBandColor'))}, "
+      f"error {v(end.get('previewError'))}")
+
+# The diagnostics after (f): the sweep rows (graded with (f) above) and the rest, printed only.
+if not diag:
+    print("INFO  diag: not recorded")
+else:
+    if diag.get("sweepError"):
+        print(f"INFO  diag sweep: {v(diag.get('sweepError'))}")
+    for row in [r for r in diag.get("sweep", []) if isinstance(r, dict)] if isinstance(diag.get("sweep"), list) else []:
+        wanted = "end" if row.get("end") is True else row.get("wanted")
+        print(f"INFO  diag sweep {v(wanted)}: offset {v(row.get('offset'))}, anchorTop {v(row.get('anchorTop'))}, "
+              f"docShift {v(row.get('docShift'))}, anchorWaitMs {v(row.get('anchorWaitMs'))}, slot {v(row.get('slot'))}, "
+              f"painted {v(row.get('painted'))}, paintWaitMs {v(row.get('paintWaitMs'))}, "
+              f"firstOffsetEpx {v(row.get('firstOffsetEpx'))} (not graded), settled {v(row.get('settled'))} after "
+              f"{v(row.get('settleMs'))} ms, "
+              f"slotPaintOffsetEpx {v(row.get('slotPaintOffsetEpx'))}, centre {v(row.get('viewportCenterColor'))}"
+              + (f", error {v(row.get('error'))}" if row.get("error") else ""))
+    print(f"INFO  diag maxTextureHint (physical px): {v(diag.get('maxTextureHint'))}")
+    leak_rows = [r for r in diag.get("leak", []) if isinstance(r, dict)] if isinstance(diag.get("leak"), list) else []
+    if not leak_rows:
+        print("INFO  diag leak: not recorded")
+    for row in leak_rows:
+        lines = row.get("requestLines") if isinstance(row.get("requestLines"), list) else []
+        print(f"INFO  diag leak {v(row.get('kind'))}: connections {v(row.get('connections'))}, port {v(row.get('port'))}, "
+              f"request lines {v(json.dumps([v(line, 200) for line in lines]), 700)}"
+              + (f", error {v(row.get('error'))}" if row.get("error") else ""))
+    for row in [r for r in diag.get("far", []) if isinstance(r, dict)] if isinstance(diag.get("far"), list) else []:
+        print(f"INFO  diag far view below a {v(row.get('spacer'))} DIP spacer: layerTop {v(row.get('layerTop'))}, "
+              f"offset {v(row.get('offset'))}, slot {v(row.get('slot'))}, farPainted {v(row.get('farPainted'))}, "
+              f"farPaintOffsetEpx {v(row.get('farPaintOffsetEpx'))}, paintWaitMs {v(row.get('paintWaitMs'))}, "
+              f"centre {v(row.get('viewportCenterColor'))}"
+              + (f", error {v(row.get('error'))}" if row.get("error") else ""))
+    host = obj(diag.get("hostScroll"))
+    print(f"INFO  diag host scroll (prlike, overflow hidden): window.scrollTo(0, 5000) -> scrollY "
+          f"{v(host.get('scrollToY'))}, slot moved {v(host.get('scrollToMoved'))}; scrollingElement.scrollTop = 5000 -> "
+          f"{v(host.get('scrollTopY'))}, slot moved {v(host.get('scrollTopMoved'))}; reset {v(host.get('resetY'))} "
+          f"(wanted {v(host.get('wantedY'))}: anchorTop {v(host.get('anchorTop'))}, "
+          f"shiftMethod {v(host.get('shiftMethod'))})"
+          + (f", error {v(host.get('error'))}" if host.get("error") else ""))
+
+print("check-html: FAIL" if failed else "check-html: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_oprun() {
+  [ $# -ge 1 ] && [ $# -le 2 ] || usage
+  [ $# -eq 1 ] || [ "$2" = "--selection" ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  python3 -I - "$1" "${2:-}" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8-sig") as f:
+    probe = json.load(f)
+selection_mode = sys.argv[2] == "--selection"
+steps = probe.get("steps") or []
+failed = False
+if probe.get("error"):
+    print(f"FAIL  run: {probe.get('error')}")
+    failed = True
+
+
+def kind(step):
+    return (step.get("step") or "").split(" ", 1)[0]
+
+
+def refs(state, prefixes):
+    return {r.get("ref"): r.get("object") for r in state.get("refs") or [] if (r.get("ref") or "").startswith(prefixes)}
+
+
+def upstreams(state):
+    return {r.get("ref"): r.get("upstream") for r in state.get("refs") or []
+            if (r.get("ref") or "").startswith("refs/heads/")}
+
+
+def differences(want, got, stash_ref):
+    """What differs between two states: HEAD and its branch, the index tree, the operation in progress, the worktree
+    hashes, refs/heads and refs/tags exactly, the branches' upstreams, the stash list as a set, and refs/stash with
+    stash_ref."""
+    out = []
+    for name in ("head", "headRef", "indexTree", "operation"):
+        if want.get(name) != got.get(name):
+            out.append(f"{name} {want.get(name)} != {got.get(name)}")
+    for state in (want, got):
+        if state.get("indexTree") is None:
+            out.append(f"no index tree ({state.get('indexError')})")
+    files = [{f.get("path"): f.get("hash") for f in s.get("worktree") or []} for s in (want, got)]
+    changed = sorted(p for p in files[0].keys() | files[1].keys() if files[0].get(p) != files[1].get(p))
+    if changed:
+        out.append("worktree " + ", ".join(f"{p} {files[0].get(p)} != {files[1].get(p)}" for p in changed[:5])
+                   + (f" (+{len(changed) - 5})" if len(changed) > 5 else ""))
+    named = [refs(s, ("refs/heads/", "refs/tags/")) for s in (want, got)]
+    moved = sorted(r for r in named[0].keys() | named[1].keys() if named[0].get(r) != named[1].get(r))
+    if moved:
+        out.append("refs " + ", ".join(f"{r} {named[0].get(r)} != {named[1].get(r)}" for r in moved))
+    tracked = [upstreams(s) for s in (want, got)]
+    retracked = sorted(r for r in tracked[0].keys() & tracked[1].keys() if tracked[0].get(r) != tracked[1].get(r))
+    if retracked:
+        out.append("upstreams " + ", ".join(f"{r} {tracked[0].get(r)} != {tracked[1].get(r)}" for r in retracked))
+    if stash_ref:
+        stash = [refs(s, ("refs/stash",)).get("refs/stash") for s in (want, got)]
+        if stash[0] != stash[1]:
+            out.append(f"refs/stash {stash[0]} != {stash[1]}")
+    lists = [set(s.get("stashes") or []) for s in (want, got)]
+    if lists[0] != lists[1]:
+        out.append(f"stashes {sorted(lists[0])} != {sorted(lists[1])}")
+    return out
+
+
+def resolve_differences(want, got, path):
+    """A resolve's undo while an operation is stopped: differences() without the missing index tree (an index with
+    conflicts) and without the resolved file's worktree hash (checkout -m writes its conflict markers labelled
+    ours/theirs, not HEAD/<branch>), plus the conflicted paths and the unmerged stage blobs exactly."""
+    def without(state):
+        return dict(state, worktree=[f for f in state.get("worktree") or [] if f.get("path") != path])
+    out = [d for d in differences(without(want), without(got), True) if not d.startswith("no index tree")]
+    if (want.get("conflicted") or []) != (got.get("conflicted") or []):
+        out.append(f"conflicted {want.get('conflicted') or []} != {got.get('conflicted') or []}")
+    stages = [sorted((u.get("path"), u.get("stage"), u.get("mode"), u.get("blob")) for u in s.get("unmerged") or [])
+              for s in (want, got)]
+    if stages[0] != stages[1]:
+        out.append(f"unmerged {stages[0]} != {stages[1]}")
+    return out
+
+
+# Not journaled: never in an undo group (an undo after them undoes the op before).
+NOT_JOURNALED = ("ff", "abort", "merge-tool")
+# May stop on conflicts (or a rebase-i's edit row), leaving the operation in progress.
+STOPPING = ("merge", "rebase", "pick", "revert", "continue", "skip", "rebase-i")
+checked = 0
+before = None
+# The state before an op that stopped: the continue or skip that completes it is undone back to it, an abort
+# restores it.
+stopped = None
+# A resolve group was checked during the stop: a stop left open after it is no FAIL.
+resolve_checked = False
+abort_check = None
+i = 0
+while i < len(steps):
+    step = steps[i]
+    op = kind(step)
+    label = f"step {step.get('index')} '{step.get('step')}'"
+    if op == "state":
+        if abort_check is not None:
+            problems = differences(stopped.get("state") or {}, step.get("state") or {}, True)
+            print(f"{'FAIL' if problems else 'PASS'}  {abort_check}: back to the state before the stop"
+                  + (": " + "; ".join(problems) if problems else ""))
+            failed = failed or bool(problems)
+            checked += 1
+            abort_check, stopped, resolve_checked = None, None, False
+        before = step
+        i += 1
+        continue
+    group = steps[i:i + 6]
+    if op in ("undo", "redo") or op in NOT_JOURNALED or [kind(s) for s in group] != [op, "state", "undo", "state", "redo", "state"]:
+        nxt = steps[i + 1] if i + 1 < len(steps) and kind(steps[i + 1]) == "state" else None
+        after = (nxt or {}).get("state") or {}
+        why = step.get("toast") or step.get("message") or ""
+        why = f" ({why})" if why else ""
+        # A banner step needs a stop before it: without one it ran on nothing (an op that was refused, not stopped).
+        if op in ("continue", "abort", "skip") and stopped is None:
+            print(f"FAIL  {label}: no stopped op before it{why}")
+            failed = True
+            i += 1
+            continue
+        # A refusal changes nothing (an index with conflicts during a stop stays as it was).
+        refused = nxt is not None and op not in ("undo", "redo", "resolve") and step.get("result") == "false" \
+            and before is not None and not [d for d in differences(before.get("state") or {}, after, True)
+                                            if not d.startswith("no index tree")]
+        if refused:
+            print(f"PASS  {label}: refused, nothing changed{why}")
+            checked += 1
+        elif nxt is not None and op in STOPPING and after.get("operation") and step.get("result") in ("ok", "false"):
+            print(f"STOP  {label}: {after.get('operation')} in progress, conflicted {after.get('conflicted') or []}{why}")
+            if stopped is None:
+                stopped = before
+        elif nxt is not None and op == "abort" and step.get("result") == "ok" and stopped is not None:
+            abort_check = label
+        elif op == "resolve" and step.get("result") == "ok" and stopped is not None:
+            print(f"INFO  {label}: resolved (no undo pair: the continue or skip after it drops the resolve)")
+        elif nxt is not None and op == "ff" and step.get("result") == "ok":
+            print(f"INFO  {label}: done (not journaled, no undo pair)")
+        elif nxt is not None and op == "merge-tool" and step.get("result") == "ok":
+            # Not journaled: the path must be conflicted in the state before it and resolved and staged (no unmerged
+            # stage left) in the state after it.
+            words = (step.get("step") or "").split(" ")
+            path = words[1] if len(words) > 1 else None
+            sides = {u.get("stage"): u.get("blob") for u in ((before or {}).get("state") or {}).get("unmerged") or []
+                     if u.get("path") == path}
+            if not sides:
+                print(f"FAIL  {label}: {path} not conflicted in the state before it{why}")
+                failed = True
+            elif path in (after.get("conflicted") or []) or any(u.get("path") == path for u in after.get("unmerged") or []):
+                print(f"FAIL  {label}: {path} still conflicted after it{why}")
+                failed = True
+            else:
+                now = next((f.get("hash") for f in after.get("worktree") or [] if f.get("path") == path), None)
+                side = {2: "ours", 3: "theirs"}.get(next((k for k in (3, 2) if sides.get(k) == now), None), "neither side")
+                print(f"PASS  {label}: {path} resolved and staged by the tool, the file = {side} (not journaled)")
+                checked += 1
+                if stopped is not None:
+                    resolve_checked = True
+        elif selection_mode and step.get("result") == "ok":
+            print(f"INFO  {label}: done (--selection: only its state's selection is checked){why}")
+        else:
+            print(f"FAIL  {label}: not followed by state;undo;state;redo;state" + (
+                " (not journaled: check it outside a group)" if op in NOT_JOURNALED else "") + why)
+            failed = True
+        i += 1
+        continue
+    i += 6
+    checked += 1
+    problems = []
+    # A continue or skip that completes a stopped op is undone back to the state before that op.
+    if op in ("continue", "skip") and stopped is not None:
+        before, stopped, resolve_checked = stopped, None, False
+    if before is None:
+        problems.append("no state step before it")
+    for s in group[0::2]:
+        if s.get("result") != "ok":
+            why = s.get("toast") or s.get("message") or ""
+            problems.append(f"'{s.get('step')}' result {s.get('result')}" + (f" ({why})" if why else ""))
+    if not problems:
+        was, done, undone, redone = before.get("state") or {}, group[1].get("state") or {}, group[3].get("state") or {}, \
+            group[5].get("state") or {}
+        # refs/stash is compared unless the stash taken was not the newest (undoing a drop or a pop stores it on top).
+        stash = step.get("stash")
+        stash_ref = stash is None or (was.get("stashes") or [None])[0] == stash
+        if op == "resolve":
+            # Journaled only while an operation is stopped and both sides have the file (stages 2 and 3).
+            words = (step.get("step") or "").split(" ")
+            path = words[1] if len(words) > 1 else None
+            had = {u.get("stage") for u in was.get("unmerged") or [] if u.get("path") == path}
+            if not was.get("operation") or not {2, 3} <= had:
+                problems.append(f"no operation stopped with stages 2 and 3 of {path} before it")
+            elif path in (done.get("conflicted") or []) \
+                    or any(u.get("path") == path for u in done.get("unmerged") or []):
+                problems.append(f"{path} still conflicted after it")
+            problems += [f"after undo: {d}" for d in resolve_differences(was, undone, path)]
+            # Redo as usual, the file's bytes too; other paths may still be conflicted (no index tree on both sides).
+            problems += [f"after redo: {d}" for d in resolve_differences(done, redone, None)]
+            if not problems:
+                resolve_checked = True
+        else:
+            if not differences(was, done, stash_ref):
+                problems.append("the op changed nothing")
+            problems += [f"after undo: {d}" for d in differences(was, undone, stash_ref)]
+            problems += [f"after redo: {d}" for d in differences(done, redone, stash_ref)]
+    before = group[5]
+    print(f"{'FAIL' if problems else 'PASS'}  {label}" + (": " + "; ".join(problems) if problems else ""))
+    failed = failed or bool(problems)
+
+
+
+def short(selected):
+    if selected and len(selected) == 40 and all(c in "0123456789abcdef" for c in selected):
+        return selected[:7]
+    return selected
+
+
+# The selection (dropVanishedSelection): each state that recorded one, against the state before it. git's own
+# "dirty" (status --porcelain) says whether the WIP row should show; an older output's "wipRow" stands in for it.
+previous = None
+selections = 0
+for step in steps:
+    state = step.get("state") or {}
+    if kind(step) != "state" or "selected" not in state:
+        continue
+    selections += 1
+    label = f"step {step.get('index')} 'state' selection"
+    selected, head = state.get("selected"), state.get("head")
+    dirty = state.get("dirty") if isinstance(state.get("dirty"), bool) else state.get("wipRow") is True
+    first = previous is None
+    if state.get("selectionSettled") is not True:
+        # Strict for the --selection runs (fresh copies, every step through the tab); INFO for the others.
+        text = f"{label}: the graph did not show git's HEAD and WIP row within 10 s (selected {short(selected)})"
+        if selection_mode:
+            print("FAIL  " + text)
+            failed = True
+        else:
+            print("INFO  " + text)
+        previous = selected
+        continue
+    if first:
+        allowed, why = ["wip" if dirty else head], "the default row"
+    elif previous == "wip":
+        # A step that cleans and dirties the tree again (an autostash) may have moved it to HEAD meanwhile.
+        allowed, why = (["wip", head] if dirty else [head]), "after the WIP row" + ("" if dirty else ", gone")
+    elif previous.startswith("stash "):
+        listed = previous[len("stash "):] in (state.get("stashes") or [])
+        allowed, why = [previous if listed else head], "after a stash" + ("" if listed else ", gone")
+    else:
+        allowed, why = None, "after another row"
+    if first and not selection_mode:
+        # Only a fresh run's first state is the launch's default row.
+        ok = selected != "none" or not head
+        print(f"{'PASS' if ok else 'FAIL'}  {label}: {short(selected)} (the first state)")
+    elif allowed is not None:
+        ok = selected in allowed
+        print(f"{'PASS' if ok else 'FAIL'}  {label}: " + (f"{short(selected)} ({why})" if ok else
+              f"selected {short(selected)}, expected {' or '.join(short(a) or 'none' for a in allowed)} ({why})"))
+    else:
+        ok = not (selected == "none" and head)
+        print(f"{'PASS' if ok else 'FAIL'}  {label}: " + (f"{short(selected)} ({why})" if ok else
+              f"nothing selected while HEAD exists ({why})"))
+    failed = failed or not ok
+    checked += 1
+    previous = selected
+if selection_mode and selections == 0:
+    print("FAIL  --selection: no state recorded a selection")
+    failed = True
+
+if stopped is not None and not resolve_checked:
+    print("FAIL  a stopped op was neither continued, skipped nor aborted in a checked group")
+    failed = True
+elif stopped is not None:
+    print("INFO  the stopped op is left open after its resolve group")
+if checked == 0:
+    print("FAIL  no <op>;state;undo;state;redo;state group, abort or refusal to check")
+    failed = True
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_rows() {
+  [ $# -eq 2 ] || usage
+  local fixture="$1" rows="$2"
+  [ -d "$fixture" ] || die "no such folder: $fixture"
+  [ -f "$rows" ] || die "no such file: $rows"
+  qa_tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-rows.XXXXXX")"
+  # LogReader's arguments (date order, the app's default) with full ref names in %D, without the user's or the
+  # system's git config (as the read environment).
+  env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$fixture" log \
+    --exclude=refs/stash '--exclude=refs/notes/*' '--exclude=refs/prefetch/*' '--exclude=refs/remotes/*/HEAD' --all \
+    --date-order --decorate=full '--format=%H%x1f%P%x1f%D' >"$qa_tmp/log"
+  python3 -I - "$rows" "$qa_tmp/log" <<'PY'
+import json
+import re
+import sys
+
+rows_path, log_path = sys.argv[1], sys.argv[2]
+with open(rows_path, encoding="utf-8-sig") as f:
+    probe = json.load(f)
+if probe.get("error"):
+    print(f"FAIL  rows.json error: {probe['error']}")
+    sys.exit(1)
+rows = probe.get("rows")
+if not isinstance(rows, list) or not rows:
+    print("FAIL  rows.json has no rows")
+    sys.exit(1)
+
+# Refs the app never lists: symbolic remote HEADs and what the log excludes.
+EXCLUDED = re.compile(r"^refs/(stash$|notes/|prefetch/|remotes/[^/]+/HEAD$)")
+
+
+def refs_of(decoration):
+    refs = set()
+    for part in filter(None, (p.strip() for p in decoration.split(","))):
+        if part.startswith("HEAD -> "):
+            part = part[len("HEAD -> "):]
+        elif part.startswith("tag: "):
+            part = part[len("tag: "):]
+        if not EXCLUDED.match(part):
+            refs.add(part)
+    return refs
+
+
+expected = []
+with open(log_path, encoding="utf-8") as f:
+    for line in f:
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        sha, parents, decoration = (line.split("\x1f") + ["", ""])[:3]
+        expected.append({"hash": sha, "parents": parents.split() if parents else [], "refs": refs_of(decoration)})
+        if len(expected) == len(rows):
+            break
+
+differences = []
+if len(expected) < len(rows):
+    differences.append(f"git log has {len(expected)} commits, rows.json {len(rows)}")
+for index, (want, got) in enumerate(zip(expected, rows)):
+    if got.get("hash") != want["hash"]:
+        differences.append(f"row {index}: hash {got.get('hash')} != {want['hash']}")
+    if list(got.get("parents") or []) != want["parents"]:
+        differences.append(f"row {index}: parents {got.get('parents')} != {want['parents']}")
+    if set(got.get("refs") or []) != want["refs"]:
+        differences.append(f"row {index}: refs {sorted(got.get('refs') or [])} != {sorted(want['refs'])}")
+
+if differences:
+    for difference in differences:
+        print(f"DIFF  {difference}")
+    print(f"FAIL  {len(differences)} differences in the first {len(rows)} rows")
+    sys.exit(1)
+print(f"MATCH  the first {len(rows)} rows (hash, parents, refs)")
+PY
+}
+
+check() {
+  [ $# -ge 1 ] && [ $# -le 2 ] || usage
+  local file="$1" n="${2:-1000000}"
+  [ -f "$file" ] || die "no such file: $file"
+  is_count "$n" || die "[n] must be a positive number"
+  check_probe spike "$file" "$n"
+}
+
+check_scroll() {
+  [ $# -eq 1 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  check_probe scroll "$1" 0
+}
+
+# check_probe spike|scroll <file> <n>: spike.json (every gate check) or scroll.json (the scroll probe's only).
+check_probe() {
+  python3 -I - "$@" <<'PY'
+import json
+import sys
+
+mode, path, expected = sys.argv[1], sys.argv[2], int(sys.argv[3])
+with open(path, encoding="utf-8") as f:
+    probe = json.load(f)
+
+failed = False
+
+
+def check(name, ok, value):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {name}: {json.dumps(value)}")
+    failed = failed or not ok
+
+
+def number(key):
+    value = probe.get(key)
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def at_most(key, limit):
+    value = number(key)
+    check(f"{key} <= {limit}", value is not None and value <= limit, probe.get(key))
+
+
+if probe.get("error"):
+    check("error", False, probe["error"])
+
+parsed = number("parsedCommits")
+if mode == "spike":
+    check(f"parsedCommits == {expected}", parsed == expected, probe.get("parsedCommits"))
+    at_most("firstRowsMs", 1500)
+    at_most("fullLoadMs", 15000)
+
+if probe.get("probes") == "skipped":
+    print('SKIP  all probe checks: "probes": "skipped" (an interactive -HistqScrollProbe 0 run)')
+    sys.exit(1 if failed else 0)
+
+# Run conditions: the probe ran the way the gate assumes.
+frames = number("frameCount")
+draws = number("drawCount")
+check(
+    "drawCount >= 0.9 * frameCount",
+    frames is not None and draws is not None and draws >= 0.9 * frames,
+    {"drawCount": probe.get("drawCount"), "frameCount": probe.get("frameCount")},
+)
+check("wheelStepsSent == 200", number("wheelStepsSent") == 200, probe.get("wheelStepsSent"))
+seconds = number("scrollSeconds")
+check("scrollSeconds >= 10", seconds is not None and seconds >= 10, probe.get("scrollSeconds"))
+
+at_most("frameIntervalMedianMs", 17.5)
+at_most("frameIntervalP95Ms", 33.4)
+at_most("frameIntervalMaxMs", 100)
+at_most("drawMsP95", 8)
+
+if mode == "scroll":
+    rows = "diff rows" if path.endswith("diffscroll.json") else "graph rows"
+    print(f"INFO  parsedCommits ({rows}): {json.dumps(probe.get('parsedCommits'))}")
+    for key in ("scrollPacing", "pacingDrawSteps", "pacingTimerSteps", "intervalsOver33", "intervalsOver100", "topIntervalsMs"):
+        print(f"INFO  {key}: {json.dumps(probe[key]) if key in probe else '(absent)'}")
+    sys.exit(1 if failed else 0)
+
+last = number("lastRowIndex")
+check("lastRowIndex == parsedCommits - 1", parsed is not None and last == parsed - 1, probe.get("lastRowIndex"))
+check("lastRowFullyDrawn", probe.get("lastRowFullyDrawn") is True, probe.get("lastRowFullyDrawn"))
+hit = number("lastRowHitTest")
+check("lastRowHitTest == lastRowIndex", last is not None and hit == last, probe.get("lastRowHitTest"))
+
+matches = probe.get("hitTestMatches")
+if isinstance(matches, list):
+    ok = len(matches) == 5 and all(m is True for m in matches)
+else:
+    ok = isinstance(matches, int) and not isinstance(matches, bool) and matches == 5
+check("hitTestMatches (5 of 5)", ok, matches)
+at_most("rowTopErrorPx", 0.5)
+at_most("clickToHighlightFrames", 1)
+
+backdrop = probe.get("backdrop")
+mica = probe.get("micaSupported")
+check(
+    "backdrop != none, or micaSupported == false",
+    backdrop in ("mica", "acrylic") or (backdrop == "none" and mica is False),
+    {"backdrop": backdrop, "micaSupported": mica},
+)
+
+# Diagnostics, printed as they are (absent in an older spike.json).
+for key in (
+    "scrollPacing",
+    "gcLatencyMode",
+    "gcConcurrent",
+    "gcServer",
+    "pacingDrawSteps",
+    "pacingTimerSteps",
+    "firstTickAtMs",
+    "secondTickAtMs",
+    "firstIntervalMs",
+    "firstIntervalIncludesSetup",
+    "maxIntervalIndex",
+    "maxIntervalAtMs",
+    "topIntervalsMs",
+    "intervalsOver33",
+    "intervalsOver100",
+    "drawIntervalMedianMs",
+    "drawIntervalP95Ms",
+    "drawIntervalMaxMs",
+    "gcCount0Before",
+    "gcCount0After",
+    "gcCount1Before",
+    "gcCount1After",
+    "gcCount2Before",
+    "gcCount2After",
+    "gcPauseTotalMsBeforeProbe",
+    "gcPauseMs",
+    "gcTotalAllocatedBytesProbe",
+    "subjectText",
+    "probeDelaySeconds",
+    "gcLatencyModeDuringProbe",
+    "gcEventsDropped",
+    "gcEventsError",
+    "bisect",
+    "layoutUpdatedCount",
+    "sheetUpdateCount",
+    "transformToVisualCount",
+    "automationEventsCount",
+    "automationRowPeersCreated",
+):
+    print(f"INFO  {key}: {json.dumps(probe[key]) if key in probe else '(absent)'}")
+
+# GC.GetGCMemoryInfo per kind before and after the probe, one compact line each.
+for key in ("gcInfoBefore", "gcInfoAfter"):
+    info = probe.get(key)
+    if not isinstance(info, dict):
+        print(f"INFO  {key}: (absent)")
+        continue
+    for kind, value in info.items():
+        print(f"INFO  {key}.{kind}: {json.dumps(value, separators=(',', ':'))}")
+
+# The runtime's GC events (all of them are in spike.json), compactly: ms since the probe start, then GCStart (count,
+# depth, reason, type), GCEnd (count, depth), and each pause from a GCSuspendEEBegin to the next GCRestartEEEnd.
+events = probe.get("gcEvents")
+if not isinstance(events, list):
+    print("INFO  gcEvents: (absent)")
+else:
+    events = [e for e in events if isinstance(e, dict)]
+    shown = []
+    suspended = None
+    for event in events:
+        at = event.get("atMs")
+        at = at if isinstance(at, (int, float)) and not isinstance(at, bool) else None
+        event_id = event.get("id")
+        if event_id == 1:
+            # The number is the runtime's; the name only a reading of it.
+            reason = "/".join(str(v) for v in (event.get("reason"), event.get("reasonName")) if v is not None)
+            kind = "/".join(str(v) for v in (event.get("type"), event.get("typeName")) if v is not None)
+            shown.append((at, f"GCStart count={event.get('count')} depth={event.get('depth')} reason={reason} type={kind}"))
+        elif event_id == 2:
+            shown.append((at, f"GCEnd   count={event.get('count')} depth={event.get('depth')}"))
+        elif event_id == 9:
+            suspended = at
+        elif event_id == 3:
+            pause = f"{at - suspended:.1f} ms" if at is not None and suspended is not None else "?"
+            shown.append((suspended, f"pause   {pause}"))
+            suspended = None
+    print(f"INFO  gcEvents: {len(events)} events, {len(shown)} shown")
+    # A pause is shown at its start, so it sorts before the GCStart it holds.
+    for at, text in sorted(shown, key=lambda item: float("inf") if item[0] is None else item[0]):
+        print(f"INFO    {at:9.1f} ms  {text}" if at is not None else f"INFO    {'?':>9} ms  {text}")
+
+sys.exit(1 if failed else 0)
+PY
+}
+
+# The M4 exit run's probe runs, one per line, fields split at "|": the result's name (<results-dir>/<name>.json), the
+# fixture (fx-<fixture>.zip, its folder <fixture>), the probe's file in <stateDir>\Probes, the check, a prep step (- for
+# none; refresh: git update-index -q --refresh in the fresh copy, whose index holds stale stat data, before timing) and
+# the probe's flags as flag|value pairs (the first value is the spec its JSON must record). Checks: tool:<ms>
+# (check-tool), reflog, author, focus, recolour:<ms> (the median keyToColoursMs, as the phase 6 gate), save:<hex> (the
+# saved file's exact bytes: crlf-bom.txt's with "Q" at the start of line 2, BOM, CRLF and no final newline kept),
+# oprun (check-oprun), conflict:<ms> (check-conflict), longline:<ms> (check-longline with perf-longline-conflict.json
+# beside the file) and conflict-long. The op runs are the phase 10, 12 and 13 runs that passed, minus "checkout other
+# stash" (phase 12) and "rebase other;state;rebase other stash" (phase 13), whose undo is refused as on the Mac, plus
+# op-run-resolve (M7 phase 1: a resolve's own undo and redo while the merge is stopped). The perf-conflict and
+# perf-longline rows are M7 phase 3's hard gate 2 (14 ticks: every one changes Output, tick-all one side each).
+exit_m4_runs() {
+  cat <<'RUNS'
+tool-history|big-1m|tool-walk.json|tool:160|-|-HistqToolWalk|history:src/f1.txt,3
+tool-blame|deep-file|tool-walk.json|tool:100|-|-HistqToolWalk|blame:src/Engine.swift,3
+tool-reflog|graph|tool-walk.json|reflog|-|-HistqToolWalk|reflog
+author-filter|graph|author-filter.json|author|other-author|-HistqAuthorFilter|other@histq.invalid|-HistqLoadProbe|YES
+focus-line|graph|focus-line.json|focus|-|-HistqFocusLine|HEAD|-HistqLoadProbe|YES
+editor-recolour|big-file|editor-run.json|recolour:350|-|-HistqEditorRun|Sources/Big.swift:insert@10:x;insert@12:y;insert@31075:x;insert@31077:y;insert@31079:z;state
+editor-save-endings|endings|editor-run.json|save:efbbbf66697273740d0a517365636f6e640d0a7468697264|-|-HistqEditorRun|crlf-bom.txt:insert@2:Q;save;state
+op-run-wip|wip|op-run.json|oprun|-|-HistqOpRun|state;commit;state;undo;state;redo;state;stage src/app.txt;state;undo;state;redo;state;unstage src/app.txt;state;undo;state;redo;state;stage src/app.txt;state;undo;state;redo;state;amend;state;undo;state;redo;state;edit-message;state;undo;state;redo;state;discard crlf.txt;state;undo;state;redo;state
+op-run-stash|wip|op-run.json|oprun|-|-HistqOpRun|state;stash-save;state;undo;state;redo;state;stash-pop;state;undo;state;redo;state;stash-save;state;undo;state;redo;state;stash-apply;state;undo;state;redo;state;stash-drop;state;undo;state;redo;state
+op-run-checkout|ops|op-run.json|oprun|-|-HistqOpRun|state;checkout revert-stops;state;undo;state;redo;state;checkout ff-target carry;state;undo;state;redo;state
+op-run-checkout-tracking|ops|op-run.json|oprun|-|-HistqOpRun|state;checkout origin/feature as feature-2;state;undo;state;redo;state
+op-run-checkout-stash|ops|op-run.json|oprun|-|-HistqOpRun|state;checkout conflict stash;state;undo;state;redo;state
+op-run-branch-tag|ops|op-run.json|oprun|-|-HistqOpRun|state;branch-create qa-new;state;undo;state;redo;state;branch-create qa-co HEAD checkout;state;undo;state;redo;state;branch-rename ff-target ff-renamed;state;undo;state;redo;state;branch-delete unmerged force;state;undo;state;redo;state;tag-create qa-annotated HEAD QA annotated tag;state;undo;state;redo;state;tag-delete pick-stops;state;undo;state;redo;state
+op-run-reset|ops|op-run.json|oprun|-|-HistqOpRun|state;reset soft HEAD~1;state;undo;state;redo;state;reset mixed HEAD~1;state;undo;state;redo;state;reset hard HEAD~1;state;undo;state;redo;state
+op-run-merge-continue|ops|op-run.json|oprun|-|-HistqOpRun|state;merge conflict;state;continue;state;resolve conflict.txt theirs;continue;state;undo;state;redo;state
+op-run-merge-abort|ops|op-run.json|oprun|-|-HistqOpRun|state;merge conflict;state;abort;state
+op-run-resolve|ops|op-run.json|oprun|-|-HistqOpRun|state;merge conflict;state;resolve conflict.txt theirs;state;undo;state;redo;state
+op-run-merge-revert|ops|op-run.json|oprun|-|-HistqOpRun|state;merge unmerged no-ff;state;undo;state;redo;state;revert HEAD 1;state;undo;state;redo;state
+op-run-merge-ff-only|ops|op-run.json|oprun|-|-HistqOpRun|state;checkout ff-target;state;undo;state;redo;state;merge main ff-only;state;undo;state;redo;state
+op-run-ff|ops|op-run.json|oprun|-|-HistqOpRun|state;ff feature origin/feature;state;ff ff-target main;state;checkout feature;state;undo;state;redo;state;merge origin/feature ff-only;state
+op-run-pick-continue|ops|op-run.json|oprun|-|-HistqOpRun|state;pick pick-stops;state;resolve pick.txt theirs;continue;state;undo;state;redo;state
+op-run-revert-continue|ops|op-run.json|oprun|-|-HistqOpRun|state;revert revert-stops;state;resolve revert.txt theirs;continue;state;undo;state;redo;state
+op-run-pick-revert|ops|op-run.json|oprun|-|-HistqOpRun|state;pick unmerged~1;state;undo;state;redo;state;revert HEAD;state;undo;state;redo;state
+op-run-rebase-stash|ops|op-run.json|oprun|-|-HistqOpRun|state;rebase unmerged stash;state;undo;state;redo;state
+op-run-rebase-skip|ops|op-run.json|oprun|-|-HistqOpRun|state;discard app.txt;state;undo;state;redo;state;rebase conflict;state;skip;state;undo;state;redo;state
+op-run-rebase-continue|ops|op-run.json|oprun|-|-HistqOpRun|state;discard app.txt;state;undo;state;redo;state;rebase conflict;state;resolve conflict.txt theirs;continue;state;undo;state;redo;state
+perf-conflict|big-conflict|conflict-run.json|conflict:6|refresh|-HistqConflictRun|Sources/Conflict.swift:tick@0;tick@100;tick@199;state;untick@100;tick@0:b;tick@50;tick@150:b;untick@0;tick@120;untick@199;tick@10:b;tick@190;state;tick-all;tick-all:b;state
+perf-longline|long-line|long-line.json|longline:12|refresh|-HistqLongLineRun|data/long.json
+perf-longline-conflict|long-conflict|conflict-run.json|conflict-long|refresh|-HistqConflictRun|long.txt:state
+RUNS
+}
+
+# The checks exit-m4 does not do: the interactive and VM-side items of the exit list.
+exit_m4_manual() {
+  echo "Not checked here (interactive, in the VM): (4) footer and author picker (search, dim, Filter by This Author), line"
+  echo "  focus (hover 150 ms, click, Esc, reload keeps it), Shift-range, Copy File Name; (5) History, Blame and Reflog from"
+  echo "  their menus, and no git process left after closing a streaming history on big-1m; (6) no crash.log in any"
+  echo "  state folder (each run's crash line above)."
+}
+
+exit_m4_plan() {
+  [ $# -le 1 ] || usage
+  local dir="${1:-$HOME/Downloads/HistqQA-probes/m4-exit}" count index=0
+  local name fixture probe check prep rest state root args flags flag value
+  count="$(exit_m4_runs | grep -c .)"
+  echo "M4 exit run: $count probe runs in Windows VM 2 on the phase 14 CI build (README.md, VM chain), then:"
+  echo "  windows/scripts/qa-data.sh exit-m4 $dir"
+  echo "Fixtures (on the Mac): windows/scripts/qa-data.sh fixtures ~/Downloads/HistqQA-data graph wip endings ops and"
+  echo "  windows/scripts/qa-data.sh perf-fixtures ~/Downloads/HistqQA-data; copy fx-graph, fx-wip, fx-endings, fx-ops,"
+  echo "  fx-big-1m, fx-deep-file, fx-big-file, fx-big-conflict, fx-long-line and fx-long-conflict .zip to"
+  echo "  'Windows VM 2:C:\\HistqQA\\data'."
+  echo "Each run: its \"ps\" line is one PowerShell argument, given as is (no Mac shell quoting) to Windows VM 2's"
+  echo "  vmpal_exec: command powershell.exe, args -NoProfile -ExecutionPolicy Bypass -Command <ps>, timeoutSeconds 1800;"
+  echo "  replace <RUN> with the CI run id (the build unzipped in Downloads\\Histq-win-<RUN>\\<RUN>, with"
+  echo "  vm-install.ps1 beside its app folder, as the VM chain copies it). It unzips a fresh fixture"
+  echo "  and empties the run's state folder first. Then its \"fetch\" line, then its \"crash\" line (expect no output)."
+  # A fresh folder each round: a run that writes no probe file must be missing, never graded from an older round.
+  echo "  First: rm -rf '$dir' && mkdir -p '$dir/incoming'"
+  while IFS='|' read -r name fixture probe check prep rest <&3; do
+    [ -n "$name" ] || continue
+    index=$((index + 1))
+    state="C:\\HistqQA\\state\\m4-exit-$name"
+    root="C:\\HistqQA\\exit\\$name"
+    # vm-install joins -AppArgs with spaces: every probe value is quoted for Histq.exe's own command line.
+    args="'-HistqStateDir','$state','-HistqOpen','$root\\$fixture'"
+    flags="$rest"
+    while [ -n "$flags" ]; do
+      flag="${flags%%|*}"
+      flags="${flags#*|}"
+      value="${flags%%|*}"
+      if [ "$value" = "$flags" ]; then flags=""; else flags="${flags#*|}"; fi
+      args="$args,'$flag','\"$value\"'"
+    done
+    echo
+    echo "[$index/$count] $name  (fx-$fixture.zip, check $check)"
+    printf '  ps:    Remove-Item -Recurse -Force %s, %s -ErrorAction SilentlyContinue; ' "$root" "$state"
+    printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-%s.zip %s; ' "$fixture" "$root"
+    if [ "$prep" = other-author ]; then
+      # The phase 2 author check's repo: the graph fixture plus one commit by another author.
+      printf "& 'C:\\\\Program Files\\\\Git\\\\cmd\\\\git.exe' -C %s\\\\%s -c user.name=Other -c user.email=other@histq.invalid " \
+        "$root" "$fixture"
+      printf 'commit --allow-empty -q -m Other-author; '
+    fi
+    if [ "$prep" = refresh ]; then
+      # An unzipped copy's index holds stale stat data: refreshed before any timing (it exits 1 on an unmerged path,
+      # which changes nothing here).
+      printf "& 'C:\\\\Program Files\\\\Git\\\\cmd\\\\git.exe' -C %s\\\\%s update-index -q --refresh | Out-Null; " \
+        "$root" "$fixture"
+    fi
+    printf '$f="$env:USERPROFILE\\Downloads\\Histq-win-<RUN>\\<RUN>"; & $f\\vm-install.ps1 -Folder $f -Wait -AppArgs %s\n' \
+      "$args"
+    printf "  fetch: rm -f '%s/%s.json' '%s/incoming/%s' && \"\$VMPAL\" --cli cp 'Windows VM 2:%s\\\\Probes\\\\%s' '%s/incoming/' && mv '%s/incoming/%s' '%s/%s.json'\n" \
+      "$dir" "$name" "$dir" "$probe" "$state" "$probe" "$dir" "$dir" "$probe" "$dir" "$name"
+    printf '  crash: "$VMPAL" --cli exec "Windows VM 2" --timeout 1m -- powershell.exe -NoProfile -Command '
+    printf '"Get-Content %s\\Logs\\crash.log -ErrorAction SilentlyContinue"\n' "$state"
+  done 3< <(exit_m4_runs)
+  echo
+  echo "Journal kinds (UndoJournal.Kind) and the op runs that undo and redo them:"
+  echo "  commit, amend (amend, edit-message), stage, unstage: op-run-wip; discard: op-run-wip, op-run-rebase-skip,"
+  echo "    op-run-rebase-continue"
+  echo "  stashSave, stashPop, stashApply, stashDrop: op-run-stash"
+  echo "  checkout: op-run-checkout, op-run-checkout-tracking, op-run-checkout-stash, op-run-merge-ff-only, op-run-ff"
+  echo "  createBranch, renameBranch, deleteBranch, createTag, deleteTag: op-run-branch-tag; reset: op-run-reset"
+  echo "  merge: op-run-merge-continue, op-run-merge-revert, op-run-merge-ff-only (op-run-merge-abort: abort restores)"
+  echo "  rebase: op-run-rebase-stash, op-run-rebase-skip, op-run-rebase-continue"
+  echo "  cherryPick: op-run-pick-continue, op-run-pick-revert; revert: op-run-revert-continue, op-run-merge-revert,"
+  echo "    op-run-pick-revert"
+  echo "  resolve (journaled since M7): op-run-resolve"
+  echo "  not run: am (patch files and git am are M6)"
+  echo "Left out (undo refused as on the Mac): \"checkout other stash\" (phase 12), \"rebase other stash\" (phase 13)."
+  echo "Afterwards delete C:\\HistqQA\\exit and the m4-exit-* state folders in the VM."
+  exit_m4_manual
+}
+
+# exit_m4_probe <kind> <file> [args...]: the exit-m4 checks done here (spec, reflog, author, focus, recolour, save).
+exit_m4_probe() {
+  python3 -I - "$@" <<'PY'
+import hashlib
+import json
+import statistics
+import sys
+
+kind, path, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+with open(path, encoding="utf-8-sig") as f:
+    probe = json.load(f)
+failed = False
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+def number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def check_ok():
+    check(probe.get("ok") is True, f"ok: {json.dumps(probe.get('ok'))}" + (
+        f"  error: {probe.get('error')}" if probe.get("error") else ""))
+
+
+def check_editor(spec):
+    """The run is the planned one (path and steps, blank ones skipped as the app does), ok, and not refused."""
+    want_path, want_steps = spec.split(":", 1)
+    want = [s.strip() for s in want_steps.split(";") if s.strip()]
+    got = [s.get("step") for s in probe.get("steps") or []]
+    check(probe.get("path") == want_path and got == want,
+          f"the planned run: path {json.dumps(probe.get('path'))}, steps {';'.join(str(s) for s in got)}")
+    check_ok()
+    check(probe.get("refused") is None,
+          f"not refused: {json.dumps(probe.get('refused'))}" + (f" ({probe.get('message')})" if probe.get("message") else ""))
+    print(f"INFO  openToTextMs: {probe.get('openToTextMs')} (measurement only)")
+    return want
+
+
+if kind == "spec":
+    check(probe.get("spec") == args[0], f"spec is the planned one: {json.dumps(probe.get('spec'))}")
+elif kind == "reflog":
+    check(probe.get("spec") == args[0], f"spec is the planned one: {json.dumps(probe.get('spec'))}")
+    check_ok()
+    runs = probe.get("runs") or []
+    for index, run in enumerate(runs, 1):
+        print(f"INFO  run {index}: firstRowsMs={run.get('firstRowsMs')} doneMs={run.get('doneMs')} rows={run.get('rows')}")
+    print(f"INFO  medianFirstRowsMs: {probe.get('medianFirstRowsMs')} (no gate)")
+    rows = [run.get("rows") for run in runs]
+    check(bool(rows) and all((number(r) or 0) > 0 for r in rows), f"every run lists entries: rows {rows}")
+elif kind == "author":
+    check(str(probe.get("email") or "").strip().lower() == args[0].lower(),
+          f"filtered by the planned author: {json.dumps(probe.get('email'))} ({probe.get('name')})")
+    check_ok()
+    check(probe.get("claims") is True, f"claims: {json.dumps(probe.get('claims'))}")
+    rows, dimmed = number(probe.get("rows")), number(probe.get("dimmed"))
+    check(rows is not None and dimmed is not None and 0 < dimmed < rows, f"other authors' rows dimmed: {dimmed} of {rows}")
+    print(f"INFO  redrawMs: {probe.get('redrawMs')}  faded: {probe.get('faded')}")
+elif kind == "focus":
+    check_ok()
+    lines = number(probe.get("lineCommits"))
+    check(lines is not None and lines > 0, f"the focused line has commits: {probe.get('lineCommits')} (at {probe.get('hash')})")
+    print(f"INFO  redrawMs: {probe.get('redrawMs')}  rows: {probe.get('rows')}  dimmed: {probe.get('dimmed')}"
+          f"  faded: {probe.get('faded')}")
+elif kind == "recolour":
+    spec, limit = args[0], float(args[1])
+    want = check_editor(spec)
+    planned = [s for s in want if s.startswith(("insert@", "delete@"))]
+    keys = [s for s in probe.get("steps") or [] if str(s.get("step") or "").startswith(("insert@", "delete@"))]
+    times = [number(s.get("keyToColoursMs")) for s in keys]
+    for s in keys:
+        print(f"INFO  {s.get('step')}: keyToPaintMs={s.get('keyToPaintMs')} keyToColoursMs={s.get('keyToColoursMs')}"
+              f" undoDepth={s.get('undoDepth')}")
+    complete = len(keys) == len(planned) and len(keys) > 0 and all(t is not None for t in times)
+    check(complete, f"every key timed: {sum(t is not None for t in times)} of {len(planned)} keys have keyToColoursMs")
+    median = statistics.median(times) if complete else None
+    check(median is not None and median <= limit, f"median keyToColoursMs <= {limit:g}: {median}")
+elif kind == "save":
+    spec, expected = args[0], bytes.fromhex(args[1])
+    digest = hashlib.sha256(expected).hexdigest()
+    check_editor(spec)
+    steps = probe.get("steps") or []
+    saves = [i for i, s in enumerate(steps) if s.get("step") == "save"]
+    save = steps[saves[0]] if saves else {}
+    states = [s for s in steps[saves[0] + 1:] if s.get("step") == "state"] if saves else []
+    check(save.get("saved") is True and save.get("refused") is not True,
+          f"saved: {json.dumps(save.get('saved'))} refused: {json.dumps(save.get('refused'))}")
+    got = (save.get("length"), str(save.get("sha256") or "").lower())
+    check(got == (len(expected), digest), f"the file on disk is the expected {len(expected)} bytes ({args[1]}): "
+          f"length {got[0]}, sha256 {got[1] or None}" + ("" if got == (len(expected), digest) else f" != {digest}"))
+    check(save.get("bytesEqualDisk") is True, f"save: editor text equals disk: {json.dumps(save.get('bytesEqualDisk'))}")
+    state = states[-1] if states else {}
+    check(state.get("bytesEqualDisk") is True and str(state.get("sha256") or "").lower() == digest,
+          f"state after the save: bytesEqualDisk {json.dumps(state.get('bytesEqualDisk'))}, same sha256: "
+          f"{str(state.get('sha256') or '').lower() == digest}")
+elif kind == "conflict-long":
+    # The long-conflict run that perf-longline times pane A of: it loaded the one region and shows it right.
+    check_ok()
+    steps = probe.get("steps") or []
+    check(bool(steps) and all(s.get("ok") is True for s in steps), f"every step ok: {[s.get('step') for s in steps]}")
+    check(probe.get("regions") == 1, f"1 conflict region: {json.dumps(probe.get('regions'))}")
+    check(number(probe.get("mismatch")) == 0 and number(probe.get("loadMismatch")) == 0,
+          f"mismatch 0: {json.dumps(probe.get('mismatch'))} (load {json.dumps(probe.get('loadMismatch'))})")
+    length = number((probe.get("longRowLength") or {}).get("a"))
+    check(length is not None and length >= 999_999, f"pane A's longest row is the 1 MB line: {length}")
+    print(f"INFO  placeholderFrame: {probe.get('placeholderFrame')}  loadMs: {probe.get('loadMs')} (measurement only)")
+else:
+    print(f"FAIL  unknown check '{kind}'")
+    failed = True
+sys.exit(1 if failed else 0)
+PY
+}
+
+# exit_m4_check <check> <file> <spec>: one run's check (see exit_m4_runs); exits 1 on a FAIL.
+exit_m4_check() {
+  local check="$1" file="$2" spec="$3"
+  case "$check" in
+    tool:*) exit_m4_probe spec "$file" "$spec" && check_tool "$file" "${check#tool:}" ;;
+    reflog) exit_m4_probe reflog "$file" "$spec" ;;
+    author) exit_m4_probe author "$file" "$spec" ;;
+    focus) exit_m4_probe focus "$file" ;;
+    recolour:*) exit_m4_probe recolour "$file" "$spec" "${check#recolour:}" ;;
+    save:*) exit_m4_probe save "$file" "$spec" "${check#save:}" ;;
+    oprun) exit_m4_probe spec "$file" "$spec" && check_oprun "$file" ;;
+    conflict:*) exit_m4_probe spec "$file" "$spec" && check_conflict "$file" "${check#conflict:}" ;;
+    longline:*)
+      exit_m4_probe spec "$file" "$spec" \
+        && check_longline "$file" "$(dirname "$file")/perf-longline-conflict.json" "${check#longline:}" ;;
+    conflict-long) exit_m4_probe spec "$file" "$spec" && exit_m4_probe conflict-long "$file" ;;
+    *) die "unknown exit check '$check'" ;;
+  esac
+}
+
+exit_m4() {
+  [ $# -eq 1 ] || usage
+  local dir="$1" passed=0 failures="" total=0
+  local name fixture probe check prep rest spec file out
+  [ -d "$dir" ] || die "no such folder: $dir"
+  while IFS='|' read -r name fixture probe check prep rest <&3; do
+    [ -n "$name" ] || continue
+    total=$((total + 1))
+    # The first flag's value: the spec the probe's JSON records.
+    spec="${rest#*|}"
+    spec="${spec%%|*}"
+    file="$dir/$name.json"
+    echo "== $name ($name.json from fx-$fixture's $probe)"
+    if [ ! -f "$file" ]; then
+      echo "FAIL  $name: missing $file"
+      failures="$failures $name"
+      continue
+    fi
+    # A subshell: a FAIL (exit 1, or die in a checker) ends only this check.
+    if out="$( (exit_m4_check "$check" "$file" "$spec") 2>&1)"; then
+      printf '%s\n' "$out" | sed 's/^/  /'
+      echo "PASS  $name"
+      passed=$((passed + 1))
+    else
+      printf '%s\n' "$out" | sed 's/^/  /'
+      echo "FAIL  $name"
+      failures="$failures $name"
+    fi
+  done 3< <(exit_m4_runs)
+  echo
+  if [ -n "$failures" ]; then
+    echo "exit-m4: FAIL, $passed of $total passed; failed:$failures"
+  else
+    echo "exit-m4: PASS, $passed of $total passed"
+  fi
+  exit_m4_manual
+  [ -z "$failures" ]
+}
+
+# The M5 exit run (phase 10). VM facts from phases 1-9 Results: Windows VM 2's user thi is an administrator, so sshd
+# reads C:\ProgramData\ssh\administrators_authorized_keys; sshd listens on 127.0.0.1 and ::1 only, starts by hand
+# (Start-Service sshd, admin), runs Git's bash as DefaultShell; host localhost; remote URL
+# ssh://thi@localhost/C:/HistqQA/remote.git. The QA key C:\Users\thi\.ssh\histq-qa-m5x is made by ssh-keygen in the VM
+# (setup); -HistqSshProbe m5x-ssh makes its own histq-qa-m5x-ssh. The seeded profile's id, checked in profile-commit:
+m5_profile_id='3F2B6A10-4C1D-4E8F-9A7B-1C2D3E4F5A6B'
+m5_git="\$g='C:\Program Files\Git\cmd\git.exe'; "
+m5_admin_keys='C:\ProgramData\ssh\administrators_authorized_keys'
+
+# The M5 exit run's probe runs in VM order (each run's "needs" line says the state it expects), fields split at "|":
+# the result's name (<results-dir>/<name>.json), the fixture (fx-<fixture>.zip, its folder <fixture>; - for none: no
+# tab), the file copied back from <stateDir>\Probes, the check, the prep (see exit_m5_prep) and the probe's flags as
+# flag|value pairs (the first value is the spec its JSON records: a probe's name, the trusted host, op-run's steps).
+# Checks: ssh and ssh-connect (check-ssh; ssh-connect with ssh.json), netenv, credential, hints:<kind>[,trust]
+# (check-hints on "fetch origin" and fetch-all), trusted and refused:<kind> (check-trust), fetch and fetch-proxy
+# (check-fetch), autofetch (check-autofetch, the pulled hash from autofetch-pulled.txt) and commit (the seeded profile
+# bound, HEAD moved).
+exit_m5_runs() {
+  cat <<'RUNS'
+ssh|-|ssh.json|ssh|ssh-free|-HistqSshProbe|m5x-ssh
+ssh-connect|-|ssh-connect.json|ssh-connect|ssh-connect|-HistqSshProbeConnect|m5x-ssh
+network|-|network.json|netenv|netenv-copy|-HistqNetEnvProbe|m5x
+credential|-|credential.json|credential|-|-HistqCredentialProbe|m5x
+hints-unknown|ops|op-run.json|hints:HostKey,trust|origin-ssh|-HistqOpRun|fetch origin;fetch-all|-HistqSshKey|C:\Users\thi\.ssh\histq-qa-m5x
+trust-host|-|trust-host.json|trusted|-|-HistqTrustHost|localhost
+fetch|ops|op-run.json|fetch|origin-ssh|-HistqOpRun|remote-tags origin;fetch-tag origin qa-remote-only;fetch-all prune;bg-fetch|-HistqSshKey|C:\Users\thi\.ssh\histq-qa-m5x
+fetch-proxy|ops|op-run.json|fetch-proxy|proxy|-HistqOpRun|bg-fetch|-HistqSshKey|C:\Users\thi\.ssh\histq-qa-m5x
+autofetch|ops|autofetch.json|autofetch|autofetch|-HistqAutoFetchSeconds|20
+profile-commit|wip|op-run.json|commit|commit|-HistqOpRun|state;commit;state
+hints-changed|ops|op-run.json|hints:HostKeyChanged|changed-key|-HistqOpRun|fetch origin;fetch-all|-HistqSshKey|C:\Users\thi\.ssh\histq-qa-m5x
+trust-changed|-|trust-host.json|refused:KeyChanged|-|-HistqTrustHost|localhost
+hints-auth|ops|op-run.json|hints:Auth|auth|-HistqOpRun|fetch origin;fetch-all|-HistqSshKey|C:\Users\thi\.ssh\histq-qa-m5x
+RUNS
+}
+
+# The file names exit-m5 expects in its results folder, one per line: every run's <name>.json and the autofetch run's
+# autofetch-pulled.txt (the remote commit its first tick must pull, known only in the VM).
+exit_m5_expected() {
+  local name rest
+  while IFS='|' read -r name rest; do
+    [ -n "$name" ] && echo "$name.json"
+  done < <(exit_m5_runs)
+  echo autofetch-pulled.txt
+}
+
+# exit_m5_profiles <signing json> <signByDefault>: the seeded profiles.json, one default profile "QA M5" whose ssh key
+# is histq-qa-m5x (a profile needs every key, "signing" too, or the store reads nothing).
+exit_m5_profiles() {
+  printf '{"profiles":[{"id":"%s","name":"QA M5","color":"#3A8EE5","identity":{"name":"Histq QA M5","email":"qa-m5@histq.invalid"},"signing":%s,"signByDefault":%s,"ssh":{"keyFile":{"path":"C:\\\\Users\\\\thi\\\\.ssh\\\\histq-qa-m5x"}}}],"repoProfiles":{},"defaultProfileID":"%s"}' \
+    "$m5_profile_id" "$1" "$2" "$m5_profile_id"
+}
+
+# exit_m5_needs <name>: the VM state a run expects (so one run can be repeated after a fix round).
+exit_m5_needs() {
+  case "$1" in
+    ssh) echo "sshd running; no histq-qa-m5x-ssh key (the prep deletes a leftover one)" ;;
+    ssh-connect) echo "the ssh run's state folder kept (its known_hosts); histq-qa-m5x-ssh.pub authorized (admin line)" ;;
+    network) echo "sshd running; the real known_hosts has no localhost line (before trust-host)" ;;
+    credential) echo "nothing (Credential Manager in the exec session)" ;;
+    hints-unknown) echo "sshd running; histq-qa-m5x authorized (setup); no localhost line in the real known_hosts" ;;
+    trust-host) echo "sshd running; no localhost line in the real known_hosts (Trust Host writes the real one)" ;;
+    fetch | fetch-proxy) echo "sshd running; histq-qa-m5x authorized; localhost trusted (after trust-host); remote.git as set up" ;;
+    autofetch) echo "as fetch; the prep moves remote.git's main one commit on (written to pulled.txt)" ;;
+    profile-commit) echo "histq-qa-m5x (the profile's SSH signing key); no sshd needed" ;;
+    hints-changed) echo "sshd running; localhost trusted (the prep saves known_hosts, then swaps in a wrong ed25519 key)" ;;
+    trust-changed) echo "hints-changed's known_hosts (the wrong key) left as it is" ;;
+    hints-auth) echo "sshd running; the prep restores the trusted known_hosts; histq-qa-m5x NOT authorized (admin line)" ;;
+  esac
+}
+
+# exit_m5_keys_add <pub>: the admin PowerShell appending the key in <pub> to administrators_authorized_keys ($f) on a
+# line of its own: a newline first when the file does not end with one; a missing file is created with sshd's ACL
+# (SYSTEM and Administrators full control, inheritance off). A .pub without a key stops it, nothing written.
+exit_m5_keys_add() {
+  printf '%s' "\$f='$m5_admin_keys'; \$k=([string](Get-Content -TotalCount 1 '$1')).Trim(); "
+  printf '%s' "if (\$k -cnotmatch '^\S+\s+[A-Za-z0-9+/=]{20,}(\s|\$)') { throw '$1 holds no public key: $m5_admin_keys left as it is' }; "
+  printf '%s' "if (Test-Path \$f) { \$x=[IO.File]::ReadAllBytes(\$f); if (\$x.Length -gt 0 -and \$x[-1] -ne 10) { [IO.File]::AppendAllText(\$f, [string][char]10) } } "
+  printf '%s' "else { New-Item -ItemType File -ErrorAction Stop \$f | Out-Null; icacls \$f /inheritance:r /grant SYSTEM:F /grant Administrators:F | Out-Null; "
+  printf '%s' "if (\$LASTEXITCODE) { Remove-Item -Force \$f; throw \"icacls failed on \$f\" } }; Add-Content -Encoding ascii \$f \$k"
+}
+
+# exit_m5_pub_field <ps path expr>: the admin PowerShell setting $b to the base64 key field of that .pub; one that has
+# none (missing, empty, a single token) stops it before administrators_authorized_keys is touched.
+exit_m5_pub_field() {
+  printf '%s' "\$b=(([string](Get-Content -TotalCount 1 $1)).Trim() -split '\s+')[1]; "
+  printf '%s' "if ([string]\$b -cnotmatch '^[A-Za-z0-9+/=]{20,}\$') { throw ('no key field in ' + $1 + ': $m5_admin_keys left as it is') }; "
+}
+
+# exit_m5_keys_drop <condition>: the admin PowerShell dropping the lines of administrators_authorized_keys ($f) whose
+# blank-split fields $w meet <condition>; it rewrites the file only when a line matched and the kept ones are all the
+# others, after a copy to $f.m5x-bak (removed by Cleanup's admin line).
+exit_m5_keys_drop() {
+  printf '%s' "if (Test-Path \$f) { \$a=@([IO.File]::ReadAllLines(\$f)); "
+  printf '%s' "\$m=@(\$a | Where-Object { \$w=@(\$_.Trim() -split '\s+'); $1 }); "
+  printf '%s' "\$r=@(\$a | Where-Object { \$w=@(\$_.Trim() -split '\s+'); -not ($1) }); "
+  printf '%s' "if (\$m.Count -ge 1) { if (\$r.Count -ne \$a.Count - \$m.Count) { throw \"line counts disagree: \$f left as it is\" }; "
+  printf '%s' "Copy-Item -Force -ErrorAction Stop \$f \"\$f.m5x-bak\"; [IO.File]::WriteAllLines(\$f, [string[]]\$r) }; "
+  printf '%s' "\"administrators_authorized_keys: \$(\$m.Count) of \$(\$a.Count) line(s) dropped\" }; "
+}
+
+# exit_m5_admin <prep>: the admin step a run needs first (vmpal_exec_admin); nothing for most.
+exit_m5_admin() {
+  case "$1" in
+    ssh-connect)
+      exit_m5_keys_add 'C:\Users\thi\.ssh\histq-qa-m5x-ssh.pub' ;;
+    auth)
+      printf '%s' "\$f='$m5_admin_keys'; "
+      exit_m5_pub_field "'C:\Users\thi\.ssh\histq-qa-m5x.pub'"
+      exit_m5_keys_drop "\$w[1] -ceq \$b" ;;
+  esac
+}
+
+# exit_m5_prep <prep> <root> <state> <fixture>: the PowerShell a run's ps line does before the launch.
+exit_m5_prep() {
+  local prep="$1" root="$2" state="$3" repo="$2\\$4"
+  local origin="& \$g -C $repo remote set-url origin ssh://thi@localhost/C:/HistqQA/remote.git; "
+  local seed="New-Item -ItemType Directory -Force $state | Out-Null; "
+  case "$prep" in
+    -) ;;
+    ssh-free) printf '%s' "Remove-Item C:\Users\thi\.ssh\histq-qa-m5x-ssh, C:\Users\thi\.ssh\histq-qa-m5x-ssh.pub -ErrorAction SilentlyContinue; " ;;
+    ssh-connect) printf '%s' "Remove-Item -Force $state\Probes\ssh-connect.json -ErrorAction SilentlyContinue; " ;;
+    netenv-copy) ;;
+    origin-ssh) printf '%s' "$origin" ;;
+    proxy) printf '%s' "$origin& \$g -C $repo config http.proxy http://127.0.0.1:9; " ;;
+    autofetch)
+      printf '%s' "$origin$seed[IO.File]::WriteAllText('$state\profiles.json', '$(exit_m5_profiles '{"none":{}}' false)'); "
+      printf '%s' "[IO.File]::WriteAllText('$state\preferences.json', '{\"autoFetchMinutes\":3,\"pruneOnFetch\":true}'); "
+      printf '%s' "\$h=(& \$g -C C:\HistqQA\remote.git -c user.name=QA -c user.email=qa@histq.invalid commit-tree 'main^{tree}' -p main -m 'qa m5x remote commit'); "
+      printf '%s' "& \$g -C C:\HistqQA\remote.git update-ref refs/heads/main \$h; [IO.File]::WriteAllText('$root\pulled.txt', \$h); " ;;
+    commit)
+      printf '%s' "$seed[IO.File]::WriteAllText('$state\profiles.json', '$(exit_m5_profiles '{"ssh":{"keyPath":"C:\\Users\\thi\\.ssh\\histq-qa-m5x"}}' true)'); " ;;
+    changed-key)
+      printf '%s' "$origin\$k=\"\$env:USERPROFILE\.ssh\known_hosts\"; "
+      printf '%s' "if (-not (Test-Path C:\HistqQA\exit\known_hosts.trusted)) { Copy-Item \$k C:\HistqQA\exit\known_hosts.trusted }; "
+      printf '%s' "\$b=(Get-Content C:\Users\thi\.ssh\histq-qa-m5x.pub).Split(' ')[1]; [IO.File]::WriteAllText(\$k, \"localhost ssh-ed25519 \$b\" + [char]10); " ;;
+    auth)
+      printf '%s' "${origin}Copy-Item -Force C:\HistqQA\exit\known_hosts.trusted \"\$env:USERPROFILE\.ssh\known_hosts\"; " ;;
+    *) die "unknown exit prep '$prep'" ;;
+  esac
+}
+
+# The checks exit-m5 does not do: the interactive, CI and VM-side items of the M5 exit list (phase 10's Phase verify).
+exit_m5_manual() {
+  cat <<'NOTE'
+Not checked here (phase 10's Phase verify; record each in its ## Results). vm-install.ps1 stops every running Histq
+before it installs, so finish each real-click item and close its window before the next probe run:
+  (1) CI: the M5 part of NetworkTokenTests (gate/env, fetch/fetchAll) and the GitInvocation network tests green in the
+    MAC chain and on both CI archs; in the CI test log (x64 and ARM64) the WindowsGit probes (a)
+    TokenHelperAnswersItsHostOnly, (b1) BackgroundFetchHelpersFillNothingQuickly, (b2)
+    BackgroundFetchUnauthorizedFailsAsAuthQuickly, (c) PushHookSeesNoToken, (d) BackgroundFetchSshCommandRunsResolvedSsh
+    and SshCommandRunsResolvedSsh passed.
+  (1) Generate Key (UI path; after trust-host, before hints-changed): launch on an emptied state folder with
+    -HistqOpenSettings ssh, Generate Key with ~\.ssh\histq-qa-m5x-ui and comment histq-qa-m5x-ui (Cleanup's sweep finds its line by it): the dialog shows its ssh-ed25519 public key;
+    ssh-keygen -y -f matches the .pub; Get-Acl: protected, one FullControl rule for thi; (admin) its .pub appended to
+    administrators_authorized_keys (ssh-connect's admin line with histq-qa-m5x-ui.pub), then
+      & C:\Windows\System32\OpenSSH\ssh.exe -o BatchMode=yes -o IdentitiesOnly=yes -i $env:USERPROFILE\.ssh\histq-qa-m5x-ui thi@localhost exit
+    exits 0 with the known_hosts Trust Host wrote (no prompt, no host key question).
+  (3) Phase 8 by real clicks (after trust-host, before hints-changed; README VM chain 5b): a fresh fx-ops copy with the
+    ssh origin and the autofetch run's seeds (profile QA M5, autoFetchMinutes 3, pruneOnFetch on), launched with
+    -HistqAutoFetchSeconds 20 -HistqOpenSettings general on its own state folder: Settings > General, Fetch
+    automatically 3 -> 5 min, then Off; copy that Probes\autofetch.json OUTSIDE the results folder and grade it with
+      qa-data.sh check-autofetch <file> --rescheduled 5 --stopped
+    (no tick in the 2 min after Off). Sync > Fetch and origin/main's menu > Fetch origin each pull a new
+    remote commit (commit-tree + update-ref on C:\HistqQA\remote.git, as the autofetch prep does), no prompt window.
+    Tags: Tag actions > Check Remote Tags shows qa-remote-only dimmed "On origin, not in this repo" with Fetch; the
+    Remote Only / Local Only / All Tags filters; Fetch on the row creates refs/tags/qa-remote-only.
+  (3) Phase 9 by real clicks on a fresh fx-ops copy with the ssh origin (README VM chain 5b), each in the state its
+    probe run left: after hints-unknown (localhost untrusted), origin/main's menu > Fetch origin -> the toast's hint
+    and "Trust Host..." -> dialog "Unknown host", localhost, ssh-rsa / ecdsa-sha2-nistp256 / ssh-ed25519 fingerprints
+    equal to ssh-keygen -lf C:\ProgramData\ssh\ssh_host_<type>_key.pub -> Trust Host -> the retry fetches; then
+    ssh-keygen -R localhost, so trust-host starts untrusted. After trust-changed: Fetch origin -> the changed-key
+    toast, no Trust Host action, known_hosts unchanged. After hints-auth: Sync > Fetch -> the sign-in toast.
+  (4) Profile identity + SSH-signed commit, after profile-commit (in the VM, $g as in the ps lines):
+      & $g -C C:\HistqQA\exit\profile-commit\wip log -1 --format='%an <%ae>|%cn <%ce>'
+    -> Histq QA M5 <qa-m5@histq.invalid> both; then
+      [IO.File]::WriteAllText('C:\HistqQA\exit\allowed_signers', 'qa-m5@histq.invalid ' + (Get-Content C:\Users\thi\.ssh\histq-qa-m5x.pub) + [char]10)
+      & $g -C C:\HistqQA\exit\profile-commit\wip -c gpg.ssh.allowedSignersFile=C:/HistqQA/exit/allowed_signers verify-commit HEAD
+    -> Good "git" signature for qa-m5@histq.invalid with ED25519 key, exit 0.
+  (5) Regression, the M4 perf gates with auto-fetch, before Setup or after Cleanup (exit-m4-plan's last step deletes
+    C:\HistqQA\exit, which holds hints-auth's known_hosts.trusted, item (4)'s repo and the known_hosts markers
+    Cleanup restores from): repeat exit-m4-plan's runs tool-history, tool-blame and editor-recolour twice, each time
+    into its own fresh folder outside this results folder (qa-data.sh exit-m4-plan <folder> prints their fetch lines
+    for it):
+      off:  in each ps line, right before $f=..., add
+              New-Item -ItemType Directory -Force <its state folder> | Out-Null; [IO.File]::WriteAllText('<its state folder>\preferences.json', '{"autoFetchMinutes":0}');
+      on:   append ,'-HistqAutoFetchSeconds','"20"' to the ps line's -AppArgs (the default 3-minute interval is an
+            offered one, so the timer then runs every 20 s).
+    Grade each folder with qa-data.sh exit-m4 <folder>: those three runs must PASS (history <= 160 ms, blame <= 100
+    ms, recolour median <= 350 ms); it reports its other runs as missing (expected here, not a failure of this item).
+    After closing a streaming history on big-1m: no git process left apart from a running auto-fetch (Get-Process git).
+  (6) No credential prompt or GCM window on screen during and after the ssh runs (vmpal_tree); cmdkey /list lists no
+    Histq/ target; no histq-qa-* key left in %USERPROFILE%\.ssh after cleanup; no crash.log in any m5-exit-* state
+    folder (each run's crash line); no git, ssh, histq-askpass or git-credential-manager process left; du of
+    C:\HistqQA before (setup) and after (cleanup) recorded; sshd stopped (Get-Service sshd: Stopped, StartType Manual).
+NOTE
+}
+
+exit_m5_plan() {
+  [ $# -le 1 ] || usage
+  local dir="${1-$HOME/Downloads/HistqQA-probes/m5-exit}" count index=0
+  # The "First:" line's rm -rf is run as printed: no empty folder, /, $HOME or a quote that ends its quoting.
+  while [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
+  case "$dir" in
+    "" | "${HOME%/}" | *"'"*)
+      echo "qa-data: refused results folder '${1-}': empty, /, \$HOME or holding a single quote (its rm -rf line is run as printed)" >&2
+      exit 2 ;;
+  esac
+  local name fixture probe check prep rest state root args flags flag value admin
+  local du="'{0:N0} bytes' -f (Get-ChildItem C:\HistqQA -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum"
+  local ssh="\$s=\"\$env:USERPROFILE\.ssh\"; "
+  count="$(exit_m5_runs | grep -c .)"
+  echo "M5 exit run: $count probe runs in Windows VM 2 on the phase 10 CI build (README.md, VM chain), then:"
+  echo "  windows/scripts/qa-data.sh exit-m5 $dir"
+  echo "Fixtures (on the Mac): windows/scripts/qa-data.sh fixtures ~/Downloads/HistqQA-data ops wip; copy fx-ops.zip and"
+  echo "  fx-wip.zip to 'Windows VM 2:C:\\HistqQA\\data'."
+  echo "Each run: its \"admin\" line (when it has one) goes first to Windows VM 2's vmpal_exec_admin; its \"ps\" line is"
+  echo "  one PowerShell argument, given as is (no Mac shell quoting) to vmpal_exec: command powershell.exe, args"
+  echo "  -NoProfile -ExecutionPolicy Bypass -Command <ps>, timeoutSeconds 1800; replace <RUN> with the CI run id (the"
+  echo "  build unzipped in Downloads\\Histq-win-<RUN>\\<RUN>, with vm-install.ps1 beside its app folder). It empties the"
+  echo "  run's state folder (C:\\HistqQA\\state\\m5-exit-<name>; ssh-connect reuses the ssh run's) and unzips a fresh"
+  echo "  fixture first. Then its \"fetch\" line(s), then its \"crash\" line (expect no output). PowerShell 5 Start-Process"
+  echo "  splits an argument at spaces: every -AppArgs value is passed as '\"<value>\"' (\"fetch origin;fetch-all\" whole)."
+  # A fresh folder each round: a run that writes no probe file must be missing, never graded from an older round, and
+  # exit-m5 refuses a folder holding any other file (incoming copies land beside it, not in it).
+  # Only this plan's own file names are removed, never the folder: a results dir given by mistake loses nothing else.
+  local names
+  names=$(exit_m5_expected | tr '\n' ' ')
+  echo "  First: mkdir -p '$dir' '$dir-incoming' && (cd '$dir' && rm -f $names) && (cd '$dir-incoming' && rm -f $names)"
+  echo
+  echo "Setup (VM; facts from phase 1: sshd on 127.0.0.1 and ::1, Git's bash as DefaultShell, thi an administrator):"
+  echo "  du:    $du"
+  echo "  admin: Start-Service sshd"
+  printf '  ps:    %s' "$m5_git$ssh"
+  # Setup owns the real known_hosts (and known_hosts.old) only through its marker C:\HistqQA\exit\m5x-<name>.state:
+  # "saved" (moved to <name>.m5x-saved) or "none" (there was none); Cleanup acts on known_hosts only from it.
+  printf '%s' "foreach (\$n in 'known_hosts', 'known_hosts.old') { if ((Test-Path \"C:\HistqQA\exit\m5x-\$n.state\") -or (Test-Path \"\$s\\\$n.m5x-saved\")) { "
+  printf '%s' "throw \"C:\HistqQA\exit\m5x-\$n.state or \$s\\\$n.m5x-saved exists: run Cleanup before repeating Setup (a .m5x-saved copy without its marker: move it back to \$n by hand)\" } }; "
+  printf '%s' "Remove-Item -Recurse -Force C:\HistqQA\exit, C:\HistqQA\fx-src\ops, C:\HistqQA\remote.git, C:\HistqQA\state\m5-exit-*, \"\$s\histq-qa-m5x*\" -ErrorAction SilentlyContinue; "
+  printf '%s' "New-Item -ItemType Directory -Force \$s, C:\HistqQA\exit | Out-Null; "
+  printf '%s' "foreach (\$n in 'known_hosts', 'known_hosts.old') { if (Test-Path \"\$s\\\$n\") { Move-Item -ErrorAction Stop \"\$s\\\$n\" \"\$s\\\$n.m5x-saved\"; \$v='saved' } else { \$v='none' }; "
+  printf '%s' "Set-Content -Encoding ascii -ErrorAction Stop \"C:\HistqQA\exit\m5x-\$n.state\" \$v }; "
+  printf '%s' "Expand-Archive -Force C:\HistqQA\data\fx-ops.zip C:\HistqQA\fx-src; "
+  printf '%s' "& \$g clone -q --bare C:\HistqQA\fx-src\ops\.git\origin.git C:\HistqQA\remote.git; & \$g -C C:\HistqQA\remote.git tag qa-remote-only main; "
+  printf '%s' "& \$g -C C:\HistqQA\remote.git branch -D feature; "
+  printf '%s\n' "& C:\Windows\System32\OpenSSH\ssh-keygen.exe -q -t ed25519 -N '\"\"' -C histq-qa-m5x -f \"\$s\histq-qa-m5x\""
+  printf '  admin: %s\n' "$(exit_m5_keys_add 'C:\Users\thi\.ssh\histq-qa-m5x.pub')"
+  echo "  (The real known_hosts must have no localhost line until trust-host: Setup sets known_hosts and known_hosts.old"
+  echo "  aside as <name>.m5x-saved and records it in C:\\HistqQA\\exit\\m5x-<name>.state; Cleanup restores them from that"
+  echo "  marker only. Setup stops while a marker or a set-aside copy is still there: run Cleanup first.)"
+  while IFS='|' read -r name fixture probe check prep rest <&3; do
+    [ -n "$name" ] || continue
+    index=$((index + 1))
+    state="C:\\HistqQA\\state\\m5-exit-$name"
+    [ "$prep" = ssh-connect ] && state="C:\\HistqQA\\state\\m5-exit-ssh"
+    root="C:\\HistqQA\\exit\\$name"
+    # vm-install joins -AppArgs with spaces: every probe value is quoted for Histq.exe's own command line.
+    args="'-HistqStateDir','$state'"
+    [ "$fixture" = - ] || args="$args,'-HistqOpen','$root\\$fixture'"
+    flags="$rest"
+    while [ -n "$flags" ]; do
+      flag="${flags%%|*}"
+      flags="${flags#*|}"
+      value="${flags%%|*}"
+      if [ "$value" = "$flags" ]; then flags=""; else flags="${flags#*|}"; fi
+      args="$args,'$flag','\"$value\"'"
+    done
+    echo
+    if [ "$fixture" = - ]; then
+      echo "[$index/$count] $name  (no fixture, check $check)"
+    else
+      echo "[$index/$count] $name  (fx-$fixture.zip, check $check)"
+    fi
+    echo "  needs: $(exit_m5_needs "$name")"
+    admin="$(exit_m5_admin "$prep")"
+    [ -z "$admin" ] || echo "  admin: $admin"
+    printf '  ps:    '
+    if [ "$prep" != ssh-connect ]; then
+      if [ "$fixture" = - ]; then
+        printf 'Remove-Item -Recurse -Force %s -ErrorAction SilentlyContinue; ' "$state"
+      else
+        printf 'Remove-Item -Recurse -Force %s, %s -ErrorAction SilentlyContinue; ' "$root" "$state"
+        printf '%sExpand-Archive -Force C:\\HistqQA\\data\\fx-%s.zip %s; ' "$m5_git" "$fixture" "$root"
+      fi
+    fi
+    exit_m5_prep "$prep" "$root" "$state" "$fixture"
+    if [ "$check" = autofetch ]; then
+      # The app stays up (no probe quits it): a job closes its window once autofetch.json has a tick that ran (the
+      # first one does the pull and the prune), or after 5 minutes.
+      printf '%s' "\$c=Start-Job -ArgumentList '$state\Probes\autofetch.json' -ScriptBlock { param(\$p) \$end=(Get-Date).AddMinutes(5); "
+      printf '%s' "while ((Get-Date) -lt \$end) { Start-Sleep -Seconds 5; try { if (@((Get-Content -Raw -ErrorAction Stop \$p | ConvertFrom-Json) | Where-Object { \$_.result -eq 'ran' }).Count -ge 1) { break } } catch { } }; "
+      printf '%s' "Start-Sleep -Seconds 2; Get-Process Histq -ErrorAction SilentlyContinue | ForEach-Object { [void]\$_.CloseMainWindow() } }; "
+    fi
+    printf '$f="$env:USERPROFILE\\Downloads\\Histq-win-<RUN>\\<RUN>"; & $f\\vm-install.ps1 -Folder $f -Wait -AppArgs %s' "$args"
+    [ "$check" = autofetch ] && printf '; Remove-Job -Force $c'
+    # The Mac's shell guard blocks the net env probe's own file name: the VM copies it to <probe> first.
+    [ "$prep" = netenv-copy ] && printf '; Copy-Item -Force %s\\Probes\\netenv.json %s\\Probes\\%s' "$state" "$state" "$probe"
+    # A refused trust is the expected outcome and Histq exits 1 on it: the line exits 0, its probe file grades it.
+    case "$check" in refused:*) printf '; exit 0' ;; esac
+    printf '\n'
+    case "$check" in
+      refused:*) echo "         (Histq exits 1 on the refusal, as expected: the line ends with exit 0; trust-host.json grades it)" ;;
+    esac
+    if [ "$check" = autofetch ]; then
+      echo "         (if the window is still up after 6 minutes, close it with vmpal_act key alt+f4; autofetch.json is"
+      echo "         rewritten after every event, so it is whole either way)"
+    fi
+    printf "  fetch: rm -f '%s/%s.json' '%s-incoming/%s' && \"\$VMPAL\" --cli cp 'Windows VM 2:%s\\\\Probes\\\\%s' '%s-incoming/' && mv '%s-incoming/%s' '%s/%s.json'\n" \
+      "$dir" "$name" "$dir" "$probe" "$state" "$probe" "$dir" "$dir" "$probe" "$dir" "$name"
+    if [ "$check" = autofetch ]; then
+      printf "  fetch: rm -f '%s/autofetch-pulled.txt' '%s-incoming/pulled.txt' && \"\$VMPAL\" --cli cp 'Windows VM 2:%s\\\\pulled.txt' '%s-incoming/' && mv '%s-incoming/pulled.txt' '%s/autofetch-pulled.txt'\n" \
+        "$dir" "$dir" "$root" "$dir" "$dir" "$dir"
+    fi
+    printf '  crash: "$VMPAL" --cli exec "Windows VM 2" --timeout 1m -- powershell.exe -NoProfile -Command '
+    printf '"Get-Content %s\\Logs\\crash.log -ErrorAction SilentlyContinue"\n' "$state"
+  done 3< <(exit_m5_runs)
+  echo
+  echo "Cleanup (VM), after the manual items below:"
+  # The admin line first (it reads the .pub files the ps line deletes); sshd is stopped even when it throws.
+  printf '  admin: %s' "\$f='$m5_admin_keys'; try { \$d=@(); foreach (\$n in 'histq-qa-m5x', 'histq-qa-m5x-ssh', 'histq-qa-m5x-ui') { "
+  printf '%s' "\$p=\"C:\Users\thi\.ssh\\\$n.pub\"; if (Test-Path \$p) { $(exit_m5_pub_field "\$p")\$d+=\$b } }; "
+  exit_m5_keys_drop "(\$d -ccontains \$w[1]) -or (\$w[2] -clike 'histq-qa-m5x*')"
+  printf '%s\n' "Remove-Item -Force \"\$f.m5x-bak\" -ErrorAction SilentlyContinue } finally { Stop-Service sshd; Get-Service sshd | Select-Object Status, StartType }"
+  printf '  ps:    %s' "$ssh"
+  printf '%s' "Remove-Item -Force \"\$s\histq-qa-m5x*\" -ErrorAction SilentlyContinue; "
+  printf '%s' "foreach (\$n in 'known_hosts', 'known_hosts.old') { \$m=\"C:\HistqQA\exit\m5x-\$n.state\"; \$v=''; if (Test-Path \$m) { \$v=([string](Get-Content -TotalCount 1 \$m)).Trim() }; "
+  printf '%s' "if (\$v -eq 'saved' -and (Test-Path \"\$s\\\$n.m5x-saved\")) { Remove-Item -Force \"\$s\\\$n\" -ErrorAction SilentlyContinue; Move-Item -ErrorAction Stop \"\$s\\\$n.m5x-saved\" \"\$s\\\$n\"; Remove-Item \$m } "
+  printf '%s' "elseif (\$v -eq 'none') { Remove-Item -Force \"\$s\\\$n\" -ErrorAction SilentlyContinue; Remove-Item \$m } "
+  printf '%s' "elseif (Test-Path \"\$s\\\$n.m5x-saved\") { \"note: \$n left as it is (marker '\$v'); \$s\\\$n.m5x-saved is the copy Setup set aside: move it back by hand\" } "
+  printf '%s' "elseif (\$v) { \"note: \$n left as it is (marker '\$v', no set-aside copy)\" } else { \"note: no Setup marker for \$n (\$m): \$n left as it is\" } }; "
+  printf '%s' "Remove-Item -Recurse -Force C:\HistqQA\exit, C:\HistqQA\remote.git, C:\HistqQA\state\m5-exit-* -ErrorAction SilentlyContinue; "
+  printf '%s\n' "cmdkey /list | Select-String Histq/; Get-Process git, ssh, histq-askpass, git-credential-manager -ErrorAction SilentlyContinue; 'clean'"
+  echo "         (expect no cmdkey line, no process and, on the first run, no note, then clean and exit 0; safe to run again. C:\\HistqQA\\fx-src\\ops, Setup's fresh"
+  echo "         fx-ops copy, is kept: the remote-ssh steps of earlier phases clone C:\\HistqQA\\remote.git from it)"
+  echo "  du:    $du"
+  echo "  Then the VM chain's step 7 (builds, Downloads zips) and rm -rf '$dir-incoming' on the Mac."
+  echo
+  exit_m5_manual
+}
+
+# exit_m5_probe <kind> <file> [args...]: the exit-m5 checks done here (name, host, netenv, credential, commit).
+exit_m5_probe() {
+  python3 -I - "$@" <<'PY'
+import json
+import re
+import sys
+
+kind, path, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+with open(path, encoding="utf-8-sig") as f:
+    probe = json.load(f)
+failed = False
+
+
+def v(value):
+    """A VM value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def j(value):
+    return v(json.dumps(value))
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+def number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def check_ok():
+    check(probe.get("ok") is True, f"ok: {j(probe.get('ok'))}" + (
+        f"  error: {v(probe.get('error'))}" if probe.get("error") else ""))
+
+
+def run(field):
+    value = probe.get(field)
+    return value if isinstance(value, dict) else {}
+
+
+if kind == "name":
+    check(probe.get("name") == args[0], f"the planned name: {j(probe.get('name'))}")
+elif kind == "host":
+    check(probe.get("host") == args[0], f"the planned host: {j(probe.get('host'))}")
+elif kind == "netenv":
+    check(probe.get("name") == args[0], f"the planned name: {j(probe.get('name'))}")
+    check_ok()
+    print(f"INFO  git: {v(probe.get('git'))}  askPass: {v(probe.get('askPass'))}  helpers: {v(probe.get('helpers'))}")
+    check(probe.get("askPassExists") is True and probe.get("askPassNextToApp") is True,
+          f"askpass exists next to Histq.exe: {j(probe.get('askPassExists'))}, "
+          f"{j(probe.get('askPassNextToApp'))}")
+    check(probe.get("fillSeeded") is True and probe.get("answered") is True,
+          f"(a) the seeded token answered its host {v(probe.get('fillHost'))}: seeded "
+          f"{j(probe.get('fillSeeded'))}, answered {j(probe.get('answered'))}, "
+          f"exit {v(probe.get('fillExitCode'))}")
+    check(probe.get("otherHostAnswered") is False,
+          f"(a) nothing for another host: otherHostAnswered {j(probe.get('otherHostAnswered'))}")
+    host_key, auth = run("hostKey"), run("auth")
+    print(f"INFO  hostKey: {v(host_key.get('url'))} {v(host_key.get('elapsedMs'))} ms  stderrTail: {v(host_key.get('stderrTail'))}")
+    check(host_key.get("kind") == "HostKey", f"background ls-remote to the untrusted sshd: {j(host_key.get('kind'))}")
+    print(f"INFO  auth: {v(auth.get('url'))}  stderrTail: {v(auth.get('stderrTail'))}")
+    elapsed, requests = number(auth.get("elapsedMs")), number(auth.get("requests"))
+    check(auth.get("kind") == "Auth" and elapsed is not None and elapsed < 10000,
+          f"background ls-remote to the 401 responder fails as Auth within 10 s: {j(auth.get('kind'))} in "
+          f"{v(auth.get('elapsedMs'))} ms")
+    check(requests is not None and requests >= 1, f"the responder was reached: {v(auth.get('requests'))} requests")
+elif kind == "credential":
+    check(probe.get("name") == args[0], f"the planned name: {j(probe.get('name'))}")
+    check_ok()
+    length = number(probe.get("secretLength"))
+    check(probe.get("written") is True and probe.get("readEqual") is True and length is not None
+          and number(probe.get("readLength")) == length,
+          f"written and read back equal: written {j(probe.get('written'))}, readEqual "
+          f"{j(probe.get('readEqual'))}, length {v(probe.get('readLength'))} of {v(probe.get('secretLength'))}")
+    check(probe.get("found") is True, f"listed: {j(probe.get('found'))}")
+    check(probe.get("overwriteEqual") is True, f"overwritten: {j(probe.get('overwriteEqual'))}")
+    check(number(probe.get("deleted")) == 1 and probe.get("missing") is True,
+          f"the profile's credential deleted (1) and missing after: {v(probe.get('deleted'))}, "
+          f"{j(probe.get('missing'))}")
+    check(probe.get("refused") is True, f"an oversized secret refused: {j(probe.get('refused'))}")
+    check(probe.get("win32Error") is None and probe.get("cleanupWin32Error") is None,
+          f"no Win32 error: {v(probe.get('win32Error'))} at {v(probe.get('failedStep'))}, cleanup {v(probe.get('cleanupWin32Error'))}")
+elif kind == "commit":
+    check_ok()
+    steps = probe.get("steps") or []
+    check(bool(steps) and all(s.get("result") == "ok" for s in steps),
+          "every step ok: " + ", ".join(f"{v(s.get('step'))}={v(s.get('result'))}" for s in steps))
+    for s in steps:
+        if s.get("toast"):
+            print(f"INFO  {v(s.get('step'))} toast: {v(s.get('toast'))}")
+    bound = str(probe.get("profileId") or "")
+    check(bound.lower() == args[0].lower(), f"the seeded profile bound: {j(probe.get('profileId'))}")
+    check(probe.get("profileMissing") is not True, f"profile not missing: {j(probe.get('profileMissing'))}")
+    states = [s.get("state") or {} for s in steps if s.get("step") == "state"]
+    before, after = (states[0], states[-1]) if len(states) >= 2 else ({}, {})
+    check(len(states) >= 2 and after.get("head") and after.get("head") != before.get("head")
+          and after.get("headRef") == before.get("headRef"),
+          f"the commit moved {v(before.get('headRef'))}: {v(before.get('head'))} -> {v(after.get('head'))}")
+else:
+    print(f"FAIL  unknown check '{kind}'")
+    failed = True
+sys.exit(1 if failed else 0)
+PY
+}
+
+# exit_m5_check <check> <file> <spec> <dir>: one run's check (see exit_m5_runs); exits 1 on a FAIL.
+exit_m5_check() {
+  local check="$1" file="$2" spec="$3" dir="$4" kind hash
+  case "$check" in
+    ssh) exit_m5_probe name "$file" "$spec" && check_ssh "$file" ;;
+    ssh-connect) exit_m5_probe name "$file" "$spec" && check_ssh "$dir/ssh.json" "$file" ;;
+    netenv) exit_m5_probe netenv "$file" "$spec" ;;
+    credential) exit_m5_probe credential "$file" "$spec" ;;
+    hints:*)
+      kind="${check#hints:}"
+      exit_m4_probe spec "$file" "$spec" && check_hints "$file" --expect "fetch origin=$kind" --expect "fetch-all=$kind" ;;
+    trusted) exit_m5_probe host "$file" "$spec" && check_trust "$file" --trusted ;;
+    refused:*) exit_m5_probe host "$file" "$spec" && check_trust "$file" --refused "${check#refused:}" ;;
+    fetch) exit_m4_probe spec "$file" "$spec" && check_fetch "$file" --pruned feature --tag qa-remote-only ;;
+    fetch-proxy) exit_m4_probe spec "$file" "$spec" && check_fetch "$file" --expect-error bg-fetch=BackgroundFetchError ;;
+    autofetch)
+      [ -f "$dir/autofetch-pulled.txt" ] || { echo "FAIL  missing $dir/autofetch-pulled.txt (the commit to pull)"; return 1; }
+      hash="$(tr -d ' \r\n' <"$dir/autofetch-pulled.txt")"
+      case "$hash" in
+        *[!0-9a-f]*) hash="" ;;
+      esac
+      [ ${#hash} -eq 40 ] || { echo "FAIL  autofetch-pulled.txt is not one 40-hex commit hash"; return 1; }
+      echo "INFO  the remote commit to pull: $hash"
+      check_autofetch "$file" --pulled origin/main "$hash" --pruned origin/feature ;;
+    commit) exit_m4_probe spec "$file" "$spec" && exit_m5_probe commit "$file" "$m5_profile_id" ;;
+    *) die "unknown exit check '$check'" ;;
+  esac
+}
+
+exit_m5() {
+  [ $# -eq 1 ] || usage
+  local dir="$1" expected entry base unknown="" passed=0 failures="" total=0
+  local name fixture probe check prep rest spec file out
+  [ -d "$dir" ] || { echo "qa-data: no such folder: $dir" >&2; exit 2; }
+  # Only this plan's files: a stale or misnamed one is never graded (the M4 lesson), so the folder is refused.
+  expected="$(exit_m5_expected | tr '\n' ' ')"
+  while IFS= read -r entry; do
+    base="${entry##*/}"
+    if [ "$base" = .DS_Store ]; then
+      echo "WARN  ignored: $base"
+    elif [ ! -f "$entry" ] || ! has_word "$base" "$expected"; then
+      unknown="$unknown $base"
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1)
+  if [ -n "$unknown" ]; then
+    echo "FAIL  not from exit-m5-plan's list (stale or misnamed, never graded):$unknown"
+    echo "exit-m5: FAIL, $dir refused: empty it and copy the run's files again (expected: ${expected% })"
+    exit 1
+  fi
+  while IFS='|' read -r name fixture probe check prep rest <&3; do
+    [ -n "$name" ] || continue
+    total=$((total + 1))
+    # The first flag's value: the spec the probe's JSON records.
+    spec="${rest#*|}"
+    spec="${spec%%|*}"
+    file="$dir/$name.json"
+    if [ "$fixture" = - ]; then
+      echo "== $name ($name.json from $probe)"
+    else
+      echo "== $name ($name.json from fx-$fixture's $probe)"
+    fi
+    if [ ! -f "$file" ]; then
+      echo "FAIL  $name: missing $file"
+      failures="$failures $name"
+      continue
+    fi
+    # A subshell: a FAIL (exit 1, or die in a checker) ends only this check.
+    if out="$( (exit_m5_check "$check" "$file" "$spec" "$dir") 2>&1)"; then
+      printf '%s\n' "$out" | sed 's/^/  /'
+      echo "PASS  $name"
+      passed=$((passed + 1))
+    else
+      printf '%s\n' "$out" | sed 's/^/  /'
+      echo "FAIL  $name"
+      failures="$failures $name"
+    fi
+  done 3< <(exit_m5_runs)
+  echo
+  if [ -n "$failures" ]; then
+    echo "exit-m5: FAIL, $passed of $total passed; failed:$failures"
+  else
+    echo "exit-m5: PASS, $passed of $total passed"
+  fi
+  exit_m5_manual
+  [ -z "$failures" ]
+}
+
+# The M6 exit run (phase 13). VM facts from phases 1-12 Results: sshd as for M5 (loopback only, Git's bash as
+# DefaultShell, thi an administrator: keys in administrators_authorized_keys); git-receive-pack runs under that
+# DefaultShell (phase 1: push and a stale lease over ssh://thi@localhost/C:/... work, no --receive-pack fallback).
+# Every run gets its own root C:\HistqQA\m6-exit\<name> (a fresh fx-ops copy, its own bare remotes) and its own emptied
+# state folder C:\HistqQA\state\m6-exit-<name>, so one run can be repeated after a fix round. Submodules come from
+# ssh://thi@localhost/C:/... URLs (git refuses file transport for submodules; the app never sets protocol.file.allow).
+# The QA key C:\Users\thi\.ssh\histq-qa-m6x is made by ssh-keygen in the VM (setup); the seeded profile's id:
+m6_profile_id='6C2E9A41-3B7D-4E5F-8A1C-7D2E3F4A5B6C'
+m6_ssh='ssh://thi@localhost/C:/HistqQA/m6-exit'
+m6_ssh_command='core.sshCommand=C:/Windows/System32/OpenSSH/ssh.exe -o BatchMode=yes -o IdentitiesOnly=yes -i C:/Users/thi/.ssh/histq-qa-m6x'
+
+# The M6 exit run's probe runs in VM order, fields split at "|": the result's name (<results-dir>/<name>.json), the
+# fixture (fx-<fixture>.zip, unzipped into the run's root as <root>\<fixture>), "open" when the app opens that folder in
+# a tab (- when it runs without one), the file copied back from <stateDir>\Probes, the check, the prep (see
+# exit_m6_prep) and the probe's flags as flag|value pairs (the first value is the spec its JSON records: a probe's name,
+# op-run's steps, a tool walk or editor run). Checks: push (check-push), toasts (check-toasts), clone:ssh and
+# clone:local, clonedialog, submodules, sync, worktree, patch (exit_m6_probe), oprun-<name> (the op-run's steps, and
+# for oprun-am check-oprun too), and the exit-m4 perf gates tool:<ms> and recolour:<ms>, run again with
+# -HistqAutoFetchSeconds 20 (the rows are exit-m4's own, renamed perf-*).
+exit_m6_runs() {
+  cat <<'RUNS'
+push|ops|-|push.json|push|push|-HistqPushProbe|m6x|-HistqPushRepo|C:\HistqQA\m6-exit\push\ops|-HistqPushUrl|ssh://thi@localhost/C:/HistqQA/m6-exit/push/remote.git
+clone-ssh|ops|-|clone.json|clone:ssh|clone-src|-HistqCloneProbe|m6x-ssh|-HistqCloneUrl|ssh://thi@localhost/C:/HistqQA/m6-exit/clone-ssh/remote.git|-HistqCloneDest|C:\HistqQA\m6-exit\clone-ssh\clone dir|-HistqSshKey|C:\Users\thi\.ssh\histq-qa-m6x
+clone-local|ops|-|clone.json|clone:local|clone-src|-HistqCloneProbe|m6x-local|-HistqCloneUrl|C:\HistqQA\m6-exit\clone-local\remote.git|-HistqCloneDest|C:\HistqQA\m6-exit\clone-local\clone dir
+clonedialog|ops|-|clonedialog.json|clonedialog|clonedialog|-HistqCloneDialogProbe|m6x|-HistqCloneUrl|ssh://thi@localhost/C:/HistqQA/m6-exit/clonedialog/remote.git|-HistqCloneDest|C:\HistqQA\m6-exit\clonedialog\my clone|-HistqSshKey|C:\Users\thi\.ssh\histq-qa-m6x
+submodules|ops|open|submodules.json|submodules|submodule|-HistqSubmoduleProbe|m6x
+op-run-submodules|ops|open|op-run.json|oprun-submodules|submodule-moved|-HistqOpRun|submodule-list;submodule-update sub;submodule-list;submodule-remove sub;submodule-add sub-rel ../sub.git;submodule-list
+op-run-pull|ops|open|op-run.json|oprun-pull|pull|-HistqOpRun|state;fetch-refspec origin heads/main:qa-refspec;pull fastForwardOnly;state;pull-branch feature-behind fastForward;prune-if-deleted origin qa-gone;prune-if-deleted origin main;state
+op-run-remotes|ops|open|op-run.json|oprun-remotes|remotes|-HistqOpRun|state;remote-add up C:\HistqQA\m6-exit\op-run-remotes\remote.git;remote-rename up upstream;remote-url upstream C:/HistqQA/m6-exit/op-run-remotes/remote.git;remote-add -x C:\HistqQA\m6-exit\op-run-remotes\remote.git;set-upstream ff-target origin/feature;remote-remove upstream;state
+op-run-remote-writes|ops|open|op-run.json|oprun-remote-writes|remote-writes|-HistqOpRun|remote-add mirror C:\HistqQA\m6-exit\op-run-remote-writes\mirror.git;push-mirror mirror;fetch mirror;push-tag origin pick-stops;delete-remote-tag origin pick-stops;delete-remote-branch mirror other;rename-remote-branch mirror unmerged unmerged-renamed;delete-both feature-behind;state
+op-run-tree|ops|open|op-run.json|oprun-tree|tree|-HistqOpRun|state;worktree-add ff-target C:\HistqQA\m6-exit\op-run-tree\wt one;worktree-remove C:\HistqQA\m6-exit\op-run-tree\wt one;worktree-prune;checkout-file revert-stops revert.txt;apply-patch C:\HistqQA\m6-exit\op-run-tree\unmerged.diff;state
+op-run-am|ops|open|op-run.json|oprun-am|am|-HistqOpRun|state;am C:\HistqQA\m6-exit\op-run-am\unmerged-2.mbox;state;undo;state;redo;state
+sync|ops|open|sync.json|sync|sync|-HistqSyncProbe|m6x
+worktree|ops|open|worktree.json|worktree|-|-HistqWorktreeProbe|m6x
+patch|ops|open|patch.json|patch|-|-HistqPatchProbe|m6x
+toasts|ops|open|toasts.json|toasts|-|-HistqToastProbe|m6x
+RUNS
+  # The regression: exit-m4's perf gates, the same rows, with the auto-fetch timer every 20 s (the default 3-minute
+  # interval is an offered one, so -HistqAutoFetchSeconds drives it).
+  local name fixture probe check prep rest
+  while IFS='|' read -r name fixture probe check prep rest; do
+    case "$name" in
+      tool-history | tool-blame | editor-recolour)
+        echo "perf-${name#*-}|$fixture|open|$probe|$check|perf|$rest|-HistqAutoFetchSeconds|20" ;;
+    esac
+  done < <(exit_m4_runs)
+}
+
+# The file names exit-m6 expects in its results folder, one per line: every run's <name>.json.
+exit_m6_expected() {
+  local name rest
+  while IFS='|' read -r name rest; do
+    [ -n "$name" ] && echo "$name.json"
+  done < <(exit_m6_runs)
+}
+
+# exit_m6_profiles: the seeded profiles.json, one default profile "QA M6" whose ssh key is histq-qa-m6x and which does
+# not sign (a profile needs every key, "signing" too, or the store reads nothing).
+exit_m6_profiles() {
+  printf '{"profiles":[{"id":"%s","name":"QA M6","color":"#3A8EE5","identity":{"name":"Histq QA M6","email":"qa-m6@histq.invalid"},"signing":{"none":{}},"signByDefault":false,"ssh":{"keyFile":{"path":"C:\\\\Users\\\\thi\\\\.ssh\\\\histq-qa-m6x"}}}],"repoProfiles":{},"defaultProfileID":"%s"}' \
+    "$m6_profile_id" "$m6_profile_id"
+}
+
+# exit_m6_needs <name>: the VM state a run expects (so one run can be repeated after a fix round).
+exit_m6_needs() {
+  case "$1" in
+    push) echo "sshd running; histq-qa-m6x authorized and localhost in the real known_hosts (setup); the prep seeds profile QA M6" ;;
+    clone-ssh | clonedialog) echo "sshd running; histq-qa-m6x authorized; localhost in the real known_hosts (setup)" ;;
+    submodules | op-run-submodules) echo "sshd running (the prep adds the submodule over ssh); the prep seeds profile QA M6" ;;
+    clone-local | op-run-* | sync | worktree | patch | toasts) echo "nothing but the fixture (local bare remotes only)" ;;
+    perf-*) echo "the perf fixtures in C:\\HistqQA\\data (qa-data.sh perf-fixtures); auto-fetch on (default interval, -HistqAutoFetchSeconds 20)" ;;
+  esac
+}
+
+# exit_m6_sub <url>: the PowerShell that makes the run's bare $r\sub.git (from the fixture's origin) and adds it to the
+# copy $o as the submodule "sub" from <url> over ssh with raw git (histq-qa-m6x, the real known_hosts), then commits.
+exit_m6_sub() {
+  printf '%s' "\$k='$m6_ssh_command'; & \$g clone -q --bare \"\$o\\.git\\origin.git\" \"\$r\\sub.git\"; "
+  printf '%s' "& \$g -C \$o -c \$k submodule --quiet add $1 sub; & \$g -C \$o commit -q -m 'qa m6x: add submodule sub'; "
+}
+
+# exit_m6_prep <prep> <name>: the PowerShell a run's ps line does after the unzip, before the seeds and the launch
+# ($g git, $r the run's root, $o the fixture copy).
+exit_m6_prep() {
+  local prep="$1" name="$2"
+  local url="$m6_ssh/$name"
+  local bare="& \$g clone -q --bare \"\$o\\.git\\origin.git\" \"\$r\\remote.git\"; "
+  # One more commit on the bare remote's main (its tree, so no file changes).
+  local ahead="\$h=(& \$g -C \"\$r\\remote.git\" -c user.name=QA -c user.email=qa@histq.invalid commit-tree 'main^{tree}' -p main -m 'qa m6x remote commit'); & \$g -C \"\$r\\remote.git\" update-ref refs/heads/main \$h; "
+  local origin_local="& \$g -C \$o remote set-url origin \"\$r\\remote.git\"; "
+  case "$prep" in
+    - | perf) ;;
+    push) printf '%s' "$bare& \$g -C \$o remote set-url origin $url/remote.git; " ;;
+    clone-src) printf '%s' "$bare" ;;
+    clonedialog)
+      exit_m6_sub "$url/sub.git"
+      printf '%s' "& \$g clone -q --bare \$o \"\$r\\remote.git\"; " ;;
+    submodule) exit_m6_sub "$url/sub.git" ;;
+    submodule-moved)
+      # The superproject records a sub.git commit the submodule's clone has not fetched yet (submodule-update fetches
+      # it over ssh); origin's absolute URL makes ../sub.git resolve to the run's sub.git (a local path: git's file
+      # transport, refused for submodules).
+      exit_m6_sub "$url/sub.git"
+      printf '%s' "\$h=(& \$g -C \"\$r\\sub.git\" -c user.name=QA -c user.email=qa@histq.invalid commit-tree 'main^{tree}' -p main -m 'qa m6x sub c2'); "
+      printf '%s' "& \$g -C \"\$r\\sub.git\" update-ref refs/heads/main \$h; & \$g -C \$o update-index --cacheinfo \"160000,\$h,sub\"; "
+      printf '%s' "& \$g -C \$o commit -q -m 'qa m6x: record sub c2'; $bare& \$g -C \$o remote set-url origin C:/HistqQA/m6-exit/$name/remote.git; " ;;
+    pull) printf '%s' "$bare$ahead$origin_local& \$g -C \$o update-ref refs/remotes/origin/qa-gone HEAD; " ;;
+    remotes) printf '%s' "$bare" ;;
+    remote-writes) printf '%s' "$bare$origin_local& \$g init -q --bare \"\$r\\mirror.git\"; " ;;
+    tree) printf '%s' "& \$g -C \$o diff \"--output=\$r\\unmerged.diff\" main...unmerged; " ;;
+    am) printf '%s' "& \$g -C \$o format-patch -q \"--output=\$r\\unmerged-2.mbox\" main..unmerged; " ;;
+    sync) printf '%s' "$bare$ahead$origin_local& \$g -C \$o checkout -q -- app.txt; " ;;
+    *) die "unknown exit prep '$prep'" ;;
+  esac
+}
+
+# exit_m6_seed <prep> <fixture> <state>: the state folder's seeds, written without a BOM: preferences.json with
+# auto-fetch off for every fx-ops run (no fetch racing the probes; the perf runs keep the default, the timer on), and
+# profiles.json (QA M6 with the key) where the run's git over ssh uses the tab's profile.
+exit_m6_seed() {
+  local prep="$1" fixture="$2" state="$3"
+  [ "$fixture" = ops ] || return 0
+  printf '%s' "New-Item -ItemType Directory -Force $state | Out-Null; "
+  printf '%s' "[IO.File]::WriteAllText('$state\\preferences.json', '{\"autoFetchMinutes\":0}'); "
+  case "$prep" in
+    push | submodule | submodule-moved)
+      printf '%s' "[IO.File]::WriteAllText('$state\\profiles.json', '$(exit_m6_profiles)'); " ;;
+  esac
+}
+
+# The checks exit-m6 does not do: the CI, interactive and VM-side items of the M6 exit list (phase 13's Phase verify).
+exit_m6_manual() {
+  cat <<'NOTE'
+Not checked here (phase 13's Phase verify; record each in its ## Results):
+  (1) CI: the roadmap's M6 exit rows green in the MAC chain and on both CI archs (GitOperations remote and
+    force-with-lease cases, AutoStash pull, FetchRemotes pruneRemoteBranchIfDeleted / push / pushTag, NetworkTokenTests
+    azurePushHookNeverSeesToken, pushHooksNeverSeeToken, lfsStubGetsToken, pushRewriteGetsNoToken,
+    fetchRefspecGoesThroughGate, fetchRefspecRefusesInjection, the three pull cases, cloneGate and the push halves of
+    the mixed cases, WorktreeOperations, Submodule, PatchFile, PullBranch, PullRequestDiff; fake-transport rows skip on
+    Windows with their reason); in the CI test log of x64 and ARM64: G1 PublicPushKeepsTokenFromHook and G2
+    WindowsGitTempProbeTests.WrapperHandlesSpacesAndHooksPath passed. G1 over sshd is the push run above.
+  (3) Real clicks, after the probe runs and before Cleanup (vm-install stops every running Histq: finish them and close
+    the window before any other run). Start the "clicks" ps line printed above in the background (README VM chain
+    5b), check focus with vmpal_tree before every click; in this order (the first one needs app.txt still dirty):
+      - Settings > General > Notifications > Operation toasts: Errors only; Fetch -> no toast; Checkout of other ->
+        Carry Changes (app.txt is dirty) -> the red "Checkout other failed" card with its hint and Copy Error; back to
+        All.
+      - Sync capsule: Pull > Pull (fast-forward only) -> main at the remote's commit, footer status at once (answer
+        Stash & Pull if it asks about app.txt); commit app.txt's change in the WIP panel, then Push -> "Pushed 1 commit
+        to origin/main."; Fetch -> toast "Fetch".
+      - Remote card "..." > Add Remote... mirror = C:\HistqQA\m6-exit\clicks\mirror.git, then mirror > Push Mirror
+        to... -> confirm -> toast, mirror.git holds every ref.
+      - Tag pick-stops: Push pick-stops to origin -> the menu then offers Delete pick-stops from origin... -> confirm
+        -> gone from origin (git ls-remote --tags origin).
+      - Local feature-behind > "Delete feature-behind and origin/feature..." -> Delete Both -> both gone.
+      - Worktrees card > Add Worktree... (new branch from main, folder with a space) -> listed, Open in New Tab.
+      - Repository > Clone... of ssh://thi@localhost/C:/HistqQA/m6-exit/clonedialog/remote.git (after the clonedialog
+        run; sshd running) into a folder with a space, Clone submodules on -> progress, new tab, submodule sub listed.
+      - Select the two commits of unmerged > Copy 2 Commits as Patch; Repository > Apply Patch from Clipboard ->
+        "Applies cleanly" -> Apply as Commits -> two commits on main -> Undo -> gone (Redo -> back, Undo again).
+      - No prompt or credential window at any time (vmpal_tree); close the window (alt+f4); no crash.log in
+        C:\HistqQA\state\m6-exit-clicks\Logs.
+  (4) Regression: the perf-* runs above are exit-m4's gates with -HistqAutoFetchSeconds 20 (history <= 160 ms, blame
+    <= 100 ms, recolour median <= 350 ms); no git process left after the probes (Cleanup's ps line lists any).
+  (5) No credential prompt or GCM window during the ssh runs (vmpal_tree); after Cleanup: cmdkey lists no Histq/
+    target, no histq-qa-* key in %USERPROFILE%\.ssh, no histq-qa-m6x line in administrators_authorized_keys, no
+    localhost line in the real known_hosts (Setup set it aside; Cleanup restores it), no crash.log (each run's crash
+    line; Cleanup lists any left); on the Mac: git grep -n "protocol.file.allow" windows/src -> no output.
+  (6) du of C:\HistqQA before Setup and after Cleanup recorded; sshd Stopped, StartType Manual (Cleanup's admin line).
+NOTE
+}
+
+exit_m6_plan() {
+  [ $# -le 1 ] || usage
+  local dir="${1-$HOME/Downloads/HistqQA-probes/m6-exit}" count index=0
+  # The "First:" line's rm -f is run as printed: no empty folder, /, $HOME or a quote that ends its quoting.
+  while [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
+  case "$dir" in
+    "" | "${HOME%/}" | *"'"*)
+      echo "qa-data: refused results folder '${1-}': empty, /, \$HOME or holding a single quote (its rm -f line is run as printed)" >&2
+      exit 2 ;;
+  esac
+  local name fixture open probe check prep rest state root args flags flag value names probes
+  local du="'{0:N0} bytes' -f (Get-ChildItem C:\\HistqQA -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum"
+  local ssh="\$s=\"\$env:USERPROFILE\\.ssh\"; "
+  local launch="\$f=\"\$env:USERPROFILE\\Downloads\\Histq-win-<RUN>\\<RUN>\"; & \$f\\vm-install.ps1 -Folder \$f -Wait -AppArgs "
+  count="$(exit_m6_runs | grep -c .)"
+  echo "M6 exit run: $count probe runs in Windows VM 2 on the phase 13 CI build (README.md, VM chain), then:"
+  echo "  windows/scripts/qa-data.sh exit-m6 $dir"
+  echo "Fixtures (on the Mac): windows/scripts/qa-data.sh fixtures ~/Downloads/HistqQA-data ops and"
+  echo "  windows/scripts/qa-data.sh perf-fixtures ~/Downloads/HistqQA-data; copy fx-ops, fx-big-1m, fx-deep-file and"
+  echo "  fx-big-file .zip to 'Windows VM 2:C:\\HistqQA\\data'."
+  echo "Each run: its \"ps\" line is one PowerShell argument, given as is (no Mac shell quoting) to Windows VM 2's"
+  echo "  vmpal_exec: command powershell.exe, args -NoProfile -ExecutionPolicy Bypass -Command <ps>, timeoutSeconds 1800;"
+  echo "  replace <RUN> with the CI run id (the build unzipped in Downloads\\Histq-win-<RUN>\\<RUN>, with vm-install.ps1"
+  echo "  beside its app folder). It empties the run's root (C:\\HistqQA\\m6-exit\\<name>) and state folder"
+  echo "  (C:\\HistqQA\\state\\m6-exit-<name>), unzips a fresh fixture, makes the run's bare remotes, seeds the state"
+  echo "  folder, then runs the build and exits with Histq's code (0 expected; an op-run with a planned refused step"
+  echo "  exits 0 too). Then its \"fetch\" line, then its \"crash\" line (expect no output). \"admin\" lines go to"
+  echo "  vmpal_exec_admin. PowerShell 5 Start-Process splits an argument at spaces: every -AppArgs value is passed as"
+  echo "  '\"<value>\"' (an op-run's steps and a folder with a space whole)."
+  # Only this plan's own file names are removed, never the folder: a results dir given by mistake loses nothing else;
+  # exit-m6 refuses a folder holding any other file (incoming copies land beside it, not in it).
+  names=$(exit_m6_expected | tr '\n' ' ')
+  probes=$(exit_m6_runs | cut -d'|' -f4 | sort -u | tr '\n' ' ')
+  echo "  First: mkdir -p '$dir' '$dir-incoming' && (cd '$dir' && rm -f $names) && (cd '$dir-incoming' && rm -f $probes)"
+  echo
+  echo "Setup (VM; sshd facts from M5 phase 1 and M6 phase 1: loopback only, Git's bash as DefaultShell, git-receive-pack"
+  echo "found there, thi an administrator):"
+  echo "  du:    $du"
+  echo "  admin: Start-Service sshd; Get-Service sshd | Select-Object Status, StartType"
+  printf '  ps:    %s' "$m5_git$ssh"
+  # Setup owns the real known_hosts (and known_hosts.old) only through its marker C:\HistqQA\m6-exit\m6x-<name>.state:
+  # "saved" (moved to <name>.m6x-saved) or "none" (there was none); Cleanup acts on known_hosts only from it.
+  printf '%s' "foreach (\$n in 'known_hosts', 'known_hosts.old') { if ((Test-Path \"C:\\HistqQA\\m6-exit\\m6x-\$n.state\") -or (Test-Path \"\$s\\\$n.m6x-saved\")) { "
+  printf '%s' "throw \"C:\\HistqQA\\m6-exit\\m6x-\$n.state or \$s\\\$n.m6x-saved exists: run Cleanup before repeating Setup (a .m6x-saved copy without its marker: move it back to \$n by hand)\" } }; "
+  printf '%s' "Remove-Item -Recurse -Force C:\\HistqQA\\m6-exit, C:\\HistqQA\\state\\m6-exit-*, \"\$s\\histq-qa-m6x*\" -ErrorAction SilentlyContinue; "
+  printf '%s' "New-Item -ItemType Directory -Force \$s, C:\\HistqQA\\m6-exit | Out-Null; "
+  printf '%s' "foreach (\$n in 'known_hosts', 'known_hosts.old') { if (Test-Path \"\$s\\\$n\") { Move-Item -ErrorAction Stop \"\$s\\\$n\" \"\$s\\\$n.m6x-saved\"; \$v='saved' } else { \$v='none' }; "
+  printf '%s' "Set-Content -Encoding ascii -ErrorAction Stop \"C:\\HistqQA\\m6-exit\\m6x-\$n.state\" \$v }; "
+  printf '%s' "& C:\\Windows\\System32\\OpenSSH\\ssh-keygen.exe -q -t ed25519 -N '\"\"' -C histq-qa-m6x -f \"\$s\\histq-qa-m6x\"; "
+  printf '%s' "(& C:\\Windows\\System32\\OpenSSH\\ssh-keyscan.exe localhost 2>\$null) | Set-Content -Encoding ascii -ErrorAction Stop \"\$s\\known_hosts\"; "
+  printf '%s' "if (-not (Select-String -Quiet -Path \"\$s\\known_hosts\" -Pattern '^localhost ')) { throw 'ssh-keyscan found no localhost key: is sshd running?' }; "
+  printf '%s\n' "if (-not (Test-Path \"\$s\\histq-qa-m6x.pub\")) { throw 'ssh-keygen made no histq-qa-m6x.pub' }; 'setup: key and known_hosts ready'"
+  printf '  admin: %s\n' "$(exit_m5_keys_add 'C:\Users\thi\.ssh\histq-qa-m6x.pub')"
+  printf '  ps:    %s' "$m5_git"
+  printf '%s' "Expand-Archive -Force C:\\HistqQA\\data\\fx-ops.zip C:\\HistqQA\\m6-exit\\setup; "
+  printf '%s' "& \$g clone -q --bare C:\\HistqQA\\m6-exit\\setup\\ops\\.git\\origin.git C:\\HistqQA\\m6-exit\\setup\\remote.git; "
+  printf '%s\n' "& \$g -c '$m6_ssh_command' ls-remote $m6_ssh/setup/remote.git"
+  echo "         (lists HEAD, main and feature over ssh with no prompt, exit 0; if not, stop and fix the setup)"
+  printf '  ps:    %s' "$m5_git"
+  printf '%s\n' "\$env:GIT_PROTOCOL_FROM_USER='0'; & \$g ls-remote C:/HistqQA/m6-exit/setup/remote.git HEAD 2>&1 | Out-Null; \"git ls-remote over file transport, not from the user: exit \$LASTEXITCODE (expect 128)\"; exit 0"
+  echo "         (a refusal line: git's exit code recorded, then exit 0. 128 means the VM's git keeps refusing file"
+  echo "         transport for submodules, so op-run-submodules' last submodule-add is refused by git, not by its setup)"
+  echo "  (The real known_hosts must hold only Setup's scanned localhost keys during the run: Setup sets known_hosts and"
+  echo "  known_hosts.old aside as <name>.m6x-saved and records it in C:\\HistqQA\\m6-exit\\m6x-<name>.state; Cleanup"
+  echo "  restores them from that marker only. Setup stops while a marker or a set-aside copy is still there: run Cleanup"
+  echo "  first.)"
+  while IFS='|' read -r name fixture open probe check prep rest <&3; do
+    [ -n "$name" ] || continue
+    index=$((index + 1))
+    state="C:\\HistqQA\\state\\m6-exit-$name"
+    root="C:\\HistqQA\\m6-exit\\$name"
+    # vm-install joins -AppArgs with spaces: every probe value is quoted for Histq.exe's own command line.
+    args="'-HistqStateDir','$state'"
+    [ "$open" = open ] && args="$args,'-HistqOpen','$root\\$fixture'"
+    flags="$rest"
+    while [ -n "$flags" ]; do
+      flag="${flags%%|*}"
+      flags="${flags#*|}"
+      value="${flags%%|*}"
+      if [ "$value" = "$flags" ]; then flags=""; else flags="${flags#*|}"; fi
+      args="$args,'$flag','\"$value\"'"
+    done
+    echo
+    echo "[$index/$count] $name  (fx-$fixture.zip, check $check)"
+    echo "  needs: $(exit_m6_needs "$name")"
+    printf '  ps:    Remove-Item -Recurse -Force %s, %s -ErrorAction SilentlyContinue; %s' "$root" "$state" "$m5_git"
+    printf '%s' "\$r='$root'; \$o=\"\$r\\$fixture\"; Expand-Archive -Force C:\\HistqQA\\data\\fx-$fixture.zip \$r; "
+    exit_m6_prep "$prep" "$name"
+    exit_m6_seed "$prep" "$fixture" "$state"
+    printf '%s%s\n' "$launch" "$args"
+    printf "  fetch: rm -f '%s/%s.json' '%s-incoming/%s' && \"\$VMPAL\" --cli cp 'Windows VM 2:%s\\\\Probes\\\\%s' '%s-incoming/' && mv '%s-incoming/%s' '%s/%s.json'\n" \
+      "$dir" "$name" "$dir" "$probe" "$state" "$probe" "$dir" "$dir" "$probe" "$dir" "$name"
+    printf '  crash: "$VMPAL" --cli exec "Windows VM 2" --timeout 1m -- powershell.exe -NoProfile -Command '
+    printf '"Get-Content %s\\Logs\\crash.log -ErrorAction SilentlyContinue"\n' "$state"
+  done 3< <(exit_m6_runs)
+  echo
+  echo "Real clicks (item (3) below), after the runs: the \"clicks\" ps line, started in the background (it ends when the"
+  echo "  window closes): a fresh fx-ops copy whose origin is a local bare remote one commit ahead, a scratch bare"
+  echo "  mirror.git, auto-fetch off and profile QA M6 (its key for the ssh clone)."
+  printf '  ps:    Remove-Item -Recurse -Force C:\\HistqQA\\m6-exit\\clicks, C:\\HistqQA\\state\\m6-exit-clicks -ErrorAction SilentlyContinue; %s' "$m5_git"
+  printf '%s' "\$r='C:\\HistqQA\\m6-exit\\clicks'; \$o=\"\$r\\ops\"; Expand-Archive -Force C:\\HistqQA\\data\\fx-ops.zip \$r; "
+  exit_m6_prep remote-writes clicks
+  printf '%s' "\$h=(& \$g -C \"\$r\\remote.git\" -c user.name=QA -c user.email=qa@histq.invalid commit-tree 'main^{tree}' -p main -m 'qa m6x remote commit'); & \$g -C \"\$r\\remote.git\" update-ref refs/heads/main \$h; "
+  exit_m6_seed push ops 'C:\HistqQA\state\m6-exit-clicks'
+  printf '%s%s\n' "$launch" "'-HistqStateDir','C:\\HistqQA\\state\\m6-exit-clicks','-HistqOpen','C:\\HistqQA\\m6-exit\\clicks\\ops'"
+  echo
+  echo "Cleanup (VM), after the real clicks:"
+  # The admin line first (it reads the .pub file the ps line deletes); sshd is stopped even when it throws.
+  printf '  admin: %s' "\$f='$m5_admin_keys'; try { \$d=@(); \$p='C:\\Users\\thi\\.ssh\\histq-qa-m6x.pub'; if (Test-Path \$p) { "
+  printf '%s' "$(exit_m5_pub_field "\$p")\$d+=\$b }; "
+  exit_m5_keys_drop "(\$d -ccontains \$w[1]) -or (\$w[2] -clike 'histq-qa-m6x*')"
+  printf '%s\n' "Remove-Item -Force \"\$f.m5x-bak\" -ErrorAction SilentlyContinue } finally { Stop-Service sshd; Get-Service sshd | Select-Object Status, StartType }"
+  printf '  ps:    %s' "$ssh"
+  printf '%s' "Get-ChildItem C:\\HistqQA\\state\\m6-exit-*\\Logs\\crash.log -ErrorAction SilentlyContinue | ForEach-Object { \"crash.log left: \$(\$_.FullName)\" }; "
+  printf '%s' "Remove-Item -Force \"\$s\\histq-qa-m6x*\" -ErrorAction SilentlyContinue; "
+  printf '%s' "foreach (\$n in 'known_hosts', 'known_hosts.old') { \$m=\"C:\\HistqQA\\m6-exit\\m6x-\$n.state\"; \$v=''; if (Test-Path \$m) { \$v=([string](Get-Content -TotalCount 1 \$m)).Trim() }; "
+  printf '%s' "if (\$v -eq 'saved' -and (Test-Path \"\$s\\\$n.m6x-saved\")) { Remove-Item -Force \"\$s\\\$n\" -ErrorAction SilentlyContinue; Move-Item -ErrorAction Stop \"\$s\\\$n.m6x-saved\" \"\$s\\\$n\"; Remove-Item \$m } "
+  printf '%s' "elseif (\$v -eq 'none') { Remove-Item -Force \"\$s\\\$n\" -ErrorAction SilentlyContinue; Remove-Item \$m } "
+  printf '%s' "elseif (Test-Path \"\$s\\\$n.m6x-saved\") { \"note: \$n left as it is (marker '\$v'); \$s\\\$n.m6x-saved is the copy Setup set aside: move it back by hand\" } "
+  printf '%s' "elseif (\$v) { \"note: \$n left as it is (marker '\$v', no set-aside copy)\" } else { \"note: no Setup marker for \$n (\$m): \$n left as it is\" } }; "
+  printf '%s' "if (Test-Path \"\$s\\known_hosts\") { Select-String -Path \"\$s\\known_hosts\" -Pattern '^(\\[?localhost|\\[?127\\.0\\.0\\.1|\\[?::1)[]:, ]' | ForEach-Object { \"note: the real known_hosts has a loopback line: \$(\$_.Line.Split(' ')[0])\" } }; "
+  printf '%s' "Remove-Item -Recurse -Force C:\\HistqQA\\m6-exit, C:\\HistqQA\\state\\m6-exit-*, C:\\HistqQA\\builds\\<RUN>, \"\$env:USERPROFILE\\Downloads\\Histq-win-<RUN>*\" -ErrorAction SilentlyContinue; "
+  printf '%s\n' "cmdkey /list | Select-String Histq/; Get-Process Histq, git, ssh, histq-askpass, git-credential-manager -ErrorAction SilentlyContinue; 'clean'"
+  echo "         (expect no crash.log, no note on the first run, no cmdkey line and no process, then clean and exit 0;"
+  echo "         safe to run again. It removes this run's build and Downloads copies only, and every run's root and"
+  echo "         state folder)"
+  echo "  du:    $du"
+  echo "  Then rm -rf '$dir-incoming' and ~/Downloads/Histq-win/<RUN>* on the Mac."
+  echo
+  exit_m6_manual
+}
+
+# exit_m6_probe <kind> <file> <spec>: the exit-m6 checks done here (clone, clonedialog, submodules, sync, worktree,
+# patch and the op-runs' steps). Values come from the VM: printed with control characters blanked, never a secret
+# (the probes record lengths, booleans and fingerprints only).
+exit_m6_probe() {
+  python3 -I - "$@" <<'PY'
+import json
+import re
+import sys
+
+kind, path, spec = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    with open(path, encoding="utf-8-sig") as f:
+        probe = json.load(f)
+except (OSError, ValueError) as error:
+    probe = str(error)
+failed = False
+checked = 0
+
+
+def v(value):
+    """A VM value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def j(value):
+    return v(json.dumps(value))
+
+
+def check(ok, text):
+    global failed, checked
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+    checked += 1
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+
+
+def sha(value):
+    return isinstance(value, str) and SHA.match(value) is not None
+
+
+def d(value):
+    return value if isinstance(value, dict) else {}
+
+
+def items(value):
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(path)} is a JSON object: {j(probe if isinstance(probe, str) else type(probe).__name__)}")
+    sys.exit(1)
+
+
+def check_run(preconditions=True):
+    """The planned name, ok with exit 0 and no error, and the probe's own preconditions."""
+    check(probe.get("name") == spec, f"the planned name: {j(probe.get('name'))}")
+    check(probe.get("ok") is True and probe.get("exit") == 0 and not probe.get("error"),
+          f"ok, exit 0, no error: ok {j(probe.get('ok'))}, exit {j(probe.get('exit'))}"
+          + (f", error {v(probe.get('error'))} (step {v(probe.get('failedStep'))})" if probe.get("error") else ""))
+    if preconditions:
+        pre = d(probe.get("preconditions"))
+        check(pre.get("ok") is True, f"preconditions ok: {j(pre)}")
+
+
+def steps_by_id(ids, skippable=()):
+    """Each planned step once, with an empty failed list (the probe's own checks); a skipped one is printed."""
+    steps = items(probe.get("steps"))
+    found = {}
+    for step_id in ids:
+        matches = [s for s in steps if s.get("id") == step_id]
+        check(len(matches) == 1, f"step {step_id} recorded once: {len(matches)}")
+        step = matches[0] if len(matches) == 1 else {}
+        found[step_id] = step
+        if step.get("skipped") is not None:
+            word = "WARN" if step_id in skippable else "FAIL"
+            print(f"{word}  {step_id} skipped (its checks not run): {v(step.get('skipped'))}")
+            if step_id not in skippable:
+                check(False, f"{step_id} not skipped")
+            continue
+        if matches:
+            check(step.get("failed") == [], f"{step_id}: the probe's checks passed (failed {j(step.get('failed'))})")
+    extra = [s.get("id") for s in steps if s.get("id") not in ids]
+    if extra:
+        print(f"INFO  other steps: {j(extra)}")
+    return found
+
+
+def frame(step, step_id):
+    """The UI rule: the running status in the click's own turn and in the first frame drawn after it."""
+    t = d(step.get("timing"))
+    print(f"INFO  {step_id}: titleMs {v(t.get('titleMs'))}, spinnerMs {v(t.get('spinnerMs'))}"
+          f" (delay {v(t.get('spinnerDelayMs'))})")
+    check(t.get("titleAtClick") is True and t.get("runningChangedFrames") == 0 and t.get("titleFrame") == 1,
+          f"{step_id}: running status in the click's turn and first frame: titleAtClick {j(t.get('titleAtClick'))},"
+          f" runningChangedFrames {j(t.get('runningChangedFrames'))}, titleFrame {j(t.get('titleFrame'))}")
+
+
+def toasts(step):
+    return items(step.get("toasts"))
+
+
+def only_success(step):
+    shown = toasts(step)
+    return bool(shown) and all(t.get("kind") == "Success" for t in shown)
+
+
+# The op-runs: the planned steps in order, each with its expected result ("ok", or "false" for a planned refusal).
+def op_steps(refused=()):
+    parts = [p.strip() for p in spec.split(";") if p.strip()]
+    steps = items(probe.get("steps"))
+    if probe.get("error"):
+        print(f"FAIL  run error: {v(probe.get('error'))}")
+        globals()["failed"] = True
+    check(len(steps) == len(parts) and all(s.get("step") == p for s, p in zip(steps, parts)),
+          f"the planned steps in order: {len(steps)} of {len(parts)}")
+    for s in steps:
+        why = s.get("toast") or s.get("message") or ""
+        print(f"INFO  step {v(s.get('index'))} '{v(s.get('step'))}': {v(s.get('result'))}"
+              + (f", outcome {v(s.get('outcome'))}" if s.get("outcome") else "") + f", {v(s.get('ms'))} ms"
+              + (f" ({v(why)})" if why else ""))
+        for e in items(s.get("errors")):
+            print(f"INFO    error {v(e.get('type'))} {v(e.get('kind'))}: {v(e.get('message'))}")
+    for i, (s, p) in enumerate(zip(steps, parts)):
+        want = "false" if p in refused else "ok"
+        check(s.get("result") == want, f"step {i} '{v(p)}' result {want}: {j(s.get('result'))}")
+    return steps if len(steps) == len(parts) else steps + [{}] * (len(parts) - len(steps))
+
+
+def refs(step, field):
+    return {r.get("ref"): r.get("object") for r in items(step.get(field))}
+
+
+def remote_refs(step, remote, side):
+    entry = next((e for e in items(step.get("remoteRefs")) if e.get("remote") == remote), {})
+    if entry.get(side + "Error"):
+        print(f"INFO  {remote} {side}: {v(entry.get(side + 'Error'))}")
+    return {r.get("ref"): r.get("object") for r in items(entry.get(side))} if isinstance(entry.get(side), list) else None
+
+
+def remotes(step, field):
+    return {r.get("name") for r in items(step.get(field))}
+
+
+def subs(value):
+    return {s.get("path"): s for s in items(value)}
+
+
+if kind.startswith("clone:"):
+    check(probe.get("name") == spec, f"the planned name: {j(probe.get('name'))}")
+    check(probe.get("ok") is True and probe.get("exit") == 0 and not probe.get("error"),
+          f"ok, exit 0, no error: ok {j(probe.get('ok'))}, exit {j(probe.get('exit'))}"
+          + (f", error {v(probe.get('error'))} (step {v(probe.get('failedStep'))}, kind {v(probe.get('errorKind'))},"
+             f" git exit {v(probe.get('gitExitCode'))})" if probe.get("error") else ""))
+    print(f"INFO  url {v(probe.get('url'))}, dest {v(probe.get('dest'))}, profile {v(probe.get('profile'))},"
+          f" credentialCount {v(probe.get('credentialCount'))}, {v(probe.get('elapsedMs'))} ms,"
+          f" {v(probe.get('progressLines'))} progress lines, last {v(probe.get('lastProgress'))}")
+    check(probe.get("cloned") is True and probe.get("headMatches") is True and sha(probe.get("head"))
+          and probe.get("head") == probe.get("remoteHead"),
+          f"cloned, HEAD the remote's: cloned {j(probe.get('cloned'))}, head {v(probe.get('head'))},"
+          f" remoteHead {v(probe.get('remoteHead'))}")
+    check(str(probe.get("dest") or "").endswith(" dir"), f"into the folder with a space: {j(probe.get('dest'))}")
+    if kind == "clone:ssh":
+        check(probe.get("profile") == "sshKey" and str(probe.get("url") or "").startswith("ssh://")
+              and "@" not in str(probe.get("url")),
+              f"over ssh with the QA key, the URL's user not shown: profile {j(probe.get('profile'))}, url {j(probe.get('url'))}")
+    else:
+        check(str(probe.get("url") or "").endswith("remote.git") and "://" not in str(probe.get("url")),
+              f"from a local path: {j(probe.get('url'))}")
+elif kind == "clonedialog":
+    check_run(preconditions=False)
+    print(f"INFO  url {v(probe.get('url'))}, dest {v(probe.get('dest'))}, profile {v(probe.get('profile'))}")
+    s = steps_by_id(["clone", "userinfo", "cancel"], skippable=("cancel",))
+    clone, info, cancel = s["clone"], s["userinfo"], s["cancel"]
+    print(f"INFO  clone: {v(clone.get('ms'))} ms, {v(clone.get('lineCount'))} lines, loaded {v(clone.get('loadedMs'))} ms")
+    sub_list = items(clone.get("submodules"))
+    check(clone.get("outcome") == "Cloned" and clone.get("tabOpened") is True and clone.get("headMatchesOrigin") is True,
+          f"clone over ssh: outcome {j(clone.get('outcome'))}, tab opened {j(clone.get('tabOpened'))},"
+          f" head matches origin {j(clone.get('headMatchesOrigin'))}")
+    check(len(sub_list) >= 1 and clone.get("submodulesCheckedOut") is True and clone.get("submoduleWarning") is not True,
+          f"with its submodule checked out: {len(sub_list)} submodule(s), checked out"
+          f" {j(clone.get('submodulesCheckedOut'))}, warning {j(clone.get('submoduleWarning'))}")
+    check(info.get("outcome") == "Failed" and info.get("userinfoShown") is False and info.get("seededShown") is True
+          and number(info.get("rawLinesWithUserinfo")) and info.get("rawLinesWithUserinfo") >= 1
+          and info.get("shownLinesWithUserinfo") == 0 and info.get("toastUserinfoShown") is False
+          and info.get("copyUserinfoShown") is False and info.get("errorTextUserinfoShown") is False,
+          f"a failing https://qa:<password>@ clone shows no userinfo: outcome {j(info.get('outcome'))}, raw lines with it"
+          f" {j(info.get('rawLinesWithUserinfo'))}, shown {j(info.get('shownLinesWithUserinfo'))}, toast"
+          f" {j(info.get('toastUserinfoShown'))}, copy {j(info.get('copyUserinfoShown'))}, error text"
+          f" {j(info.get('errorTextUserinfoShown'))}, any {j(info.get('userinfoShown'))}")
+    check(info.get("failureToast") is True and info.get("folderLeft") is False,
+          f"the failure toast raised and the folder removed: {j(info.get('failureToast'))}, {j(info.get('folderLeft'))}")
+    if cancel and cancel.get("skipped") is None:
+        check(cancel.get("outcome") == "Stopped" and cancel.get("folderLeft") is False,
+              f"cancel: outcome {j(cancel.get('outcome'))}, folder left {j(cancel.get('folderLeft'))}")
+elif kind == "submodules":
+    check_run()
+    pre = d(probe.get("preconditions"))
+    print(f"INFO  submodule {v(pre.get('path'))} at {v(pre.get('recorded'))}, detached by the probe"
+          f" {v(pre.get('detachedByProbe'))}; made {v(probe.get('submoduleCommit'))} and {v(probe.get('commit'))}")
+    s = steps_by_id(["on-forward", "on-back", "off-forward", "off-back"])
+    moved, recorded = probe.get("submoduleCommit"), pre.get("recorded")
+    for step_id, step in s.items():
+        on = step_id.startswith("on-")
+        want = moved if step_id == "on-forward" else recorded
+        updated = any(t.get("kind") == "Success" and str(t.get("title") or "").startswith("Updated ")
+                      for t in toasts(step))
+        print(f"INFO  {step_id}: head {v(step.get('headBefore'))} -> {v(step.get('headAfter'))},"
+              f" waited {v(step.get('waitedMs'))} ms")
+        check(step.get("autoUpdate") is on and sha(want) and step.get("expected") == want
+              and step.get("headAfter") == want and step.get("followed") is True,
+              f"{step_id}: auto-update {'on' if on else 'off'}, the submodule's HEAD at"
+              f" {'the new commit' if step_id == 'on-forward' else 'the recorded commit'}: {j(step.get('headAfter'))}")
+        if step_id == "on-forward" or not on:
+            check(updated == (step_id == "on-forward"),
+                  f"{step_id}: {'the update toast' if on else 'no update with it off'}:"
+                  f" {j([t.get('title') for t in toasts(step)])}")
+        check(not step.get("errors"), f"{step_id}: no error: {j(step.get('errors'))}")
+    check(sha(moved) and moved != recorded, f"the made submodule commit is a new one: {j(moved)}")
+    check(probe.get("prefRestored") is True, f"the preference restored: {j(probe.get('prefRestored'))}")
+elif kind == "sync":
+    check_run()
+    s = steps_by_id(["pull", "push", "push-rejected", "fetch", "push-lease", "push-new-branch", "push-hint",
+                     "hint-pull"])
+    pull, push, rejected, fetch, lease, first, hint, hint_pull = (
+        s[i] for i in ("pull", "push", "push-rejected", "fetch", "push-lease", "push-new-branch", "push-hint",
+                       "hint-pull"))
+    before, after = d(pull.get("before")), d(pull.get("after"))
+    check(sha(before.get("remote")) and before.get("head") != before.get("remote")
+          and after.get("head") == before.get("remote") and after.get("tracking") == before.get("remote")
+          and any(t.get("kind") == "Success" and t.get("title") == "Pull" for t in toasts(pull)),
+          f"pull (fast-forward only): HEAD {v(before.get('head'))} -> {v(after.get('head'))}, the remote's"
+          f" {v(before.get('remote'))}, toast {j([t.get('title') for t in toasts(pull)])}")
+    made = (push.get("made") or [None])[0]
+    check(sha(made) and d(push.get("after")).get("remote") == made and d(push.get("before")).get("remote") != made
+          and d(push.get("after")).get("tracking") == made and only_success(push),
+          f"push to the local bare remote: the remote at the new commit {v(made)}: {v(d(push.get('after')).get('remote'))}")
+    made2 = rejected.get("made") or []
+    check(len(made2) >= 2 and d(rejected.get("after")).get("remote") == made2[0]
+          and any(e.get("kind") == "GitError.NonFastForward" for e in items(rejected.get("errorKinds")))
+          and not rejected.get("prompts")
+          and any(t.get("kind") == "Failure" and t.get("detail") and t.get("action") == "Pull" for t in toasts(rejected)),
+          f"a rejected push: NonFastForward, its hint and Pull button, no prompt, the remote unchanged:"
+          f" {j([e.get('kind') for e in items(rejected.get('errorKinds'))])},"
+          f" actions {j([t.get('action') for t in toasts(rejected)])}")
+    check(len(made2) >= 1 and d(fetch.get("after")).get("tracking") == made2[0],
+          f"fetch: the tracking ref at the remote's commit: {v(d(fetch.get('after')).get('tracking'))}")
+    check(len(made2) >= 2 and len(items(lease.get("prompts"))) == 1 and d(lease.get("after")).get("remote") == made2[1]
+          and only_success(lease),
+          f"push with lease after the offer: the remote at {v(made2[1] if len(made2) >= 2 else None)}:"
+          f" {v(d(lease.get('after')).get('remote'))}")
+    check(len(made2) >= 2 and d(first.get("before")).get("remote") is None
+          and d(first.get("after")).get("remote") == made2[1] and bool(d(first.get("after")).get("upstream")),
+          f"a new branch pushed with its upstream set: {v(d(first.get('after')).get('upstream'))}")
+    # The push hint's Pull button (M8 task 19.2): a rejected push whose branch is not behind what the tab knows gets the
+    # toast with Pull; pressing it pulls the checked-out branch up to the remote's commit and closes the card.
+    made3 = (hint.get("made") or [None])[0]
+    kept = d(hint.get("before")).get("branch")
+    check(sha(made3) and d(hint.get("after")).get("remote") == made3 and sha(kept)
+          and d(hint.get("after")).get("branch") == kept
+          and any(e.get("kind") == "GitError.NonFastForward" for e in items(hint.get("errorKinds")))
+          and not hint.get("prompts")
+          and any(t.get("kind") == "Failure" and t.get("detail") and t.get("cardShown") is True
+                  and t.get("action") == "Pull" for t in toasts(hint)),
+          f"push-hint: rejected, no prompt, its card shown with Pull, the remote at {v(made3)}:"
+          f" actions {j([t.get('action') for t in toasts(hint)])}")
+    after = d(hint_pull.get("after"))
+    check(sha(made3) and after.get("head") == made3 and after.get("branch") == made3 and after.get("tracking") == made3
+          and only_success(hint_pull) and any(t.get("title") == "Pull" for t in toasts(hint_pull))
+          and not hint_pull.get("prompts") and hint_pull.get("cardGone") is True
+          and d(hint_pull.get("timing")).get("enabledAtClick") is True,
+          f"hint-pull: the card's Pull pulled the branch to the remote's commit, the card closed: HEAD"
+          f" {v(after.get('head'))}, cardGone {j(hint_pull.get('cardGone'))},"
+          f" toast {j([t.get('title') for t in toasts(hint_pull)])}")
+    for step_id in ("pull", "push", "push-rejected", "fetch", "push-lease", "push-hint", "hint-pull"):
+        frame(s[step_id], step_id)
+elif kind == "worktree":
+    check_run()
+    print(f"INFO  branch {v(probe.get('branch'))}, worktree {v(probe.get('worktreePath'))}")
+    s = steps_by_id(["add", "open", "merge", "undo", "remove", "checkout-file"], skippable=("checkout-file",))
+    add, opened, merge, undo, remove, checkout = (s[i] for i in ("add", "open", "merge", "undo", "remove",
+                                                                  "checkout-file"))
+    check(add.get("listed") is True and add.get("folderExists") is True and sha(add.get("expected"))
+          and d(add.get("refsAfter")).get("branch") == add.get("expected"),
+          f"added: listed {j(add.get('listed'))}, folder {j(add.get('folderExists'))}, branch at main's commit")
+    check(opened.get("selectedAtClick") is True and number(opened.get("loadedMs")),
+          f"opened in a tab: selected at the click {j(opened.get('selectedAtClick'))}, loaded {v(opened.get('loadedMs'))} ms")
+    check(merge.get("outcome") == "Merged" and sha(merge.get("expected"))
+          and d(merge.get("refsAfter")).get("branch") == merge.get("expected")
+          and d(merge.get("refsBefore")).get("branch") != merge.get("expected") and merge.get("undoEnabled") is True,
+          f"merged in the worktree: {j(merge.get('outcome'))}, Undo there {j(merge.get('undoLabel'))}")
+    check(sha(undo.get("expected")) and d(undo.get("refsAfter")).get("branch") == undo.get("expected"),
+          f"undone in the worktree's tab: the branch back at {v(undo.get('expected'))}")
+    check(remove.get("outcome") == "Removed" and remove.get("listed") is False and remove.get("folderExists") is False
+          and remove.get("worktreeTabClosed") is True,
+          f"removed: {j(remove.get('outcome'))}, listed {j(remove.get('listed'))}, folder {j(remove.get('folderExists'))},"
+          f" tab closed {j(remove.get('worktreeTabClosed'))}")
+    framed = ["add", "merge", "undo", "remove"]
+    if checkout.get("skipped") is None:
+        check(checkout.get("fileMatches") is True, f"checkout-file: the file is the commit's: {j(checkout.get('fileMatches'))}")
+        framed.append("checkout-file")
+    for step_id in framed:
+        frame(s[step_id], step_id)
+elif kind == "patch":
+    check_run()
+    pre = d(probe.get("preconditions"))
+    ids = ["copy", "save", "reset", "preview", "apply", "undo", "redo", "conflict", "abort"]
+    s = steps_by_id(ids)
+    apply, undo, redo, conflict, abort = (s[i] for i in ("apply", "undo", "redo", "conflict", "abort"))
+    print(f"INFO  copy {v(s['copy'].get('bytes'))} B, save {v(s['save'].get('bytes'))} B, apply {v(apply.get('ms'))} ms")
+    check(apply.get("commits") == 2 and apply.get("treeMatches") is True
+          and d(apply.get("lastUndo")) == {"kind": "Am", "title": "Apply 2 patches"},
+          f"applied as 2 commits, the tree the first HEAD's, journaled Am: {j(apply.get('commits'))},"
+          f" {j(apply.get('treeMatches'))}, {j(apply.get('lastUndo'))}")
+    check(sha(pre.get("base")) and undo.get("headAfter") == pre.get("base"),
+          f"undo: HEAD back at the base {v(pre.get('base'))}: {v(undo.get('headAfter'))}")
+    check(sha(apply.get("headAfter")) and redo.get("headAfter") == apply.get("headAfter") and redo.get("treeMatches") is True,
+          f"redo: HEAD at the applied commit again: {v(redo.get('headAfter'))}")
+    check(conflict.get("operation") == "Am" and str(conflict.get("bannerText") or "").startswith("Applying patch 1/1")
+          and " onto " in str(conflict.get("bannerText") or "")
+          and conflict.get("bannerSkip") is True,
+          f"a conflicting patch stops with the am banner: {j(conflict.get('operation'))}, {j(conflict.get('bannerText'))}")
+    check(abort.get("operation") == "None" and abort.get("bannerShown") is False
+          and sha(conflict.get("headBefore")) and abort.get("headAfter") == conflict.get("headBefore"),
+          f"abort: HEAD back, no operation, banner gone: {j(abort.get('operation'))}, {j(abort.get('bannerShown'))}")
+    for step_id in ("copy", "save", "apply", "undo", "redo", "conflict", "abort"):
+        frame(s[step_id], step_id)
+elif kind == "oprun-pull":
+    st = op_steps()
+    refspec, pull, branch, pruned, kept = st[1], st[2], st[4], st[5], st[6]
+    remote_main = refs(refspec, "refsAfter").get("refs/heads/qa-refspec")
+    check("refs/heads/qa-refspec" not in refs(refspec, "refsBefore") and sha(remote_main),
+          f"fetch-refspec: the remote's main fetched into qa-refspec: {v(remote_main)}")
+    b, a = refs(pull, "refsBefore"), refs(pull, "refsAfter")
+    check(pull.get("outcome") == "Done" and sha(a.get("HEAD")) and a.get("HEAD") != b.get("HEAD")
+          and a.get("HEAD") == a.get("refs/heads/main") == a.get("refs/remotes/origin/main") == remote_main,
+          f"pull --ff-only: main {v(b.get('refs/heads/main'))} -> {v(a.get('refs/heads/main'))} (the remote's main)")
+    b, a = refs(branch, "refsBefore"), refs(branch, "refsAfter")
+    check(sha(a.get("refs/heads/feature-behind")) and a.get("refs/heads/feature-behind") != b.get("refs/heads/feature-behind")
+          and a.get("refs/heads/feature-behind") == a.get("refs/remotes/origin/feature") and a.get("HEAD") == b.get("HEAD"),
+          f"pull-branch feature-behind (not checked out): {v(b.get('refs/heads/feature-behind'))} ->"
+          f" {v(a.get('refs/heads/feature-behind'))}, HEAD unchanged")
+    check(pruned.get("outcome") == "pruned" and "refs/remotes/origin/qa-gone" in refs(pruned, "refsBefore")
+          and "refs/remotes/origin/qa-gone" not in refs(pruned, "refsAfter"),
+          f"prune-if-deleted of a branch gone from the remote: {j(pruned.get('outcome'))}")
+    check(kept.get("outcome") == "kept" and "refs/remotes/origin/main" in refs(kept, "refsAfter"),
+          f"prune-if-deleted of a branch the remote still has: {j(kept.get('outcome'))}")
+elif kind == "oprun-remotes":
+    bad = [p.strip() for p in spec.split(";") if p.strip().startswith("remote-add -x ")]
+    st = op_steps(refused=bad)
+    add, rename, url, refused, upstream, remove = st[1:7]
+    check("up" not in remotes(add, "remotesBefore") and "up" in remotes(add, "remotesAfter"),
+          f"remote-add up: {j(sorted(remotes(add, 'remotesAfter')))}")
+    check(remotes(rename, "remotesAfter") >= {"upstream"} and "up" not in remotes(rename, "remotesAfter"),
+          f"remote-rename up upstream: {j(sorted(remotes(rename, 'remotesAfter')))}")
+    urls = [r.get("url") for r in items(url.get("remotesAfter")) if r.get("name") == "upstream"]
+    check(bool(urls) and all(str(u).replace("\\", "/").endswith("op-run-remotes/remote.git") for u in urls)
+          and url.get("remotesAfter") != url.get("remotesBefore"),
+          f"remote-url upstream: {j(urls)}")
+    check(remotes(refused, "remotesAfter") == remotes(refused, "remotesBefore") and bool(refused.get("errors")),
+          f"remote-add -x refused before git, remotes unchanged: {j([e.get('kind') for e in items(refused.get('errors'))])}")
+    check(upstream.get("upstreamAfter") == "refs/remotes/origin/feature"
+          and upstream.get("upstreamBefore") != "refs/remotes/origin/feature",
+          f"set-upstream ff-target origin/feature: {j(upstream.get('upstreamBefore'))} -> {j(upstream.get('upstreamAfter'))}")
+    check(remotes(remove, "remotesAfter") == {"origin"}, f"remote-remove upstream: {j(sorted(remotes(remove, 'remotesAfter')))}")
+elif kind == "oprun-remote-writes":
+    st = op_steps()
+    mirror, tag, untag, unbranch, rename, both = st[1], st[3], st[4], st[5], st[6], st[7]
+    heads = {r: o for r, o in refs(mirror, "refsBefore").items() if str(r).startswith("refs/heads/")}
+    after = remote_refs(mirror, "mirror", "after") or {}
+    check(remote_refs(mirror, "mirror", "before") == {} and bool(heads)
+          and all(after.get(r) == o for r, o in heads.items()),
+          f"push-mirror: the empty mirror gets every local branch ({len(heads)}): {len(after)} refs after")
+    for name, step, has_before, has_after in (("push-tag", tag, False, True), ("delete-remote-tag", untag, True, False)):
+        b, a = remote_refs(step, "origin", "before"), remote_refs(step, "origin", "after")
+        check(b is not None and a is not None and ("refs/tags/pick-stops" in b) == has_before
+              and ("refs/tags/pick-stops" in a) == has_after,
+              f"{name} origin pick-stops: on origin before {j(b is not None and 'refs/tags/pick-stops' in b)},"
+              f" after {j(a is not None and 'refs/tags/pick-stops' in a)}")
+    for name, step in (("push-mirror", mirror), ("push-tag", tag), ("delete-remote-tag", untag)):
+        check(step.get("tagsRelisted") is True and step.get("guardOk") is True,
+              f"{name}: the remote's tags listed again, the generation guard kept: {j(step.get('tagsRelisted'))},"
+              f" {j(step.get('guardOk'))} (generation {v(step.get('tagsGenerationBefore'))} ->"
+              f" {v(step.get('tagsGenerationAfter'))})")
+    b, a = remote_refs(unbranch, "mirror", "before") or {}, remote_refs(unbranch, "mirror", "after")
+    check("refs/heads/other" in b and a is not None and "refs/heads/other" not in a,
+          "delete-remote-branch mirror other: gone from mirror")
+    b, a = remote_refs(rename, "mirror", "before") or {}, remote_refs(rename, "mirror", "after") or {}
+    check(sha(b.get("refs/heads/unmerged")) and "refs/heads/unmerged" not in a
+          and a.get("refs/heads/unmerged-renamed") == b.get("refs/heads/unmerged"),
+          "rename-remote-branch mirror unmerged unmerged-renamed: renamed on mirror, same commit")
+    b, a = remote_refs(both, "origin", "before") or {}, remote_refs(both, "origin", "after")
+    local = refs(both, "refsAfter")
+    check("refs/heads/feature" in b and a is not None and "refs/heads/feature" not in a
+          and "refs/heads/feature-behind" in refs(both, "refsBefore") and "refs/heads/feature-behind" not in local
+          and "refs/remotes/origin/feature" not in local,
+          "delete-both feature-behind: the local branch, origin's feature and its tracking ref gone")
+elif kind == "oprun-tree":
+    st = op_steps()
+    add, remove, prune, checkout, apply = st[1:6]
+    added = [w for w in items(add.get("worktreesAfter")) if str(w.get("path") or "").endswith("wt one")]
+    check(len(items(add.get("worktreesAfter"))) == len(items(add.get("worktreesBefore"))) + 1 and len(added) == 1
+          and added[0].get("branch") == "refs/heads/ff-target",
+          f"worktree-add ff-target into a folder with a space: {j(added)}")
+    check(len(items(remove.get("worktreesAfter"))) == len(items(remove.get("worktreesBefore"))) - 1
+          and not [w for w in items(remove.get("worktreesAfter")) if str(w.get("path") or "").endswith("wt one")]
+          and remove.get("statusAfter") == remove.get("statusBefore"),
+          "worktree-remove: gone, the main worktree's status unchanged")
+    check(prune.get("result") == "ok", "worktree-prune ran")
+    check(checkout.get("fileMatches") is True,
+          f"checkout-file revert-stops revert.txt: blob {v(checkout.get('fileBlob'))}, on disk {v(checkout.get('fileHash'))}")
+    check(apply.get("outcome") in ("Applied", "Merged") and apply.get("statusAfter") != apply.get("statusBefore")
+          and refs(apply, "refsAfter").get("HEAD") == refs(apply, "refsBefore").get("HEAD"),
+          f"apply-patch to the working tree: {j(apply.get('outcome'))}, HEAD unchanged,"
+          f" status {len(apply.get('statusBefore') or [])} -> {len(apply.get('statusAfter') or [])} lines")
+elif kind == "oprun-am":
+    st = op_steps()
+    am = st[1]
+    last = (items(d(am.get("journal")).get("undo")) or [{}])[-1]
+    check(am.get("mails") == 2 and last.get("kind") == "Am"
+          and refs(am, "refsAfter").get("HEAD") != refs(am, "refsBefore").get("HEAD"),
+          f"am of the 2-mail series: mails {j(am.get('mails'))}, journal {j(last)}")
+elif kind == "oprun-submodules":
+    bad = [p.strip() for p in spec.split(";") if p.strip().startswith("submodule-add ")]
+    st = op_steps(refused=bad)
+    listed, update, listed2, remove, add, listed3 = st[0:6]
+    first = subs(listed.get("submodules")).get("sub") or {}
+    check(first.get("state") == "CheckedOut" and first.get("moved") is True and sha(first.get("recorded")),
+          f"submodule-list: sub checked out, behind its recorded commit: {j(first)}")
+    before, after = subs(update.get("submodulesBefore")).get("sub") or {}, subs(update.get("submodulesAfter")).get("sub") or {}
+    check(before.get("moved") is True and after.get("moved") is False and sha(after.get("head"))
+          and after.get("head") == after.get("recorded") and not update.get("submoduleFailures"),
+          f"submodule-update sub over ssh: {v(before.get('head'))} -> {v(after.get('head'))}"
+          f" (recorded {v(after.get('recorded'))})")
+    check((subs(listed2.get("submodules")).get("sub") or {}).get("moved") is False, "submodule-list: sub on its recorded commit")
+    gone = [e for e in (remove.get("gitmodulesAfter") or []) + (remove.get("submoduleConfigAfter") or [])
+            if str(e).startswith("submodule.sub.")]
+    check(remove.get("folderBefore") is True and remove.get("folderAfter") is False
+          and remove.get("modulesBefore") is True and remove.get("modulesAfter") is False
+          and "sub" not in subs(remove.get("submodulesAfter")) and not gone,
+          f"submodule-remove sub: folder {j(remove.get('folderBefore'))} -> {j(remove.get('folderAfter'))},"
+          f" .git/modules {j(remove.get('modulesBefore'))} -> {j(remove.get('modulesAfter'))}, entries left {j(gone)}")
+    check(bool(add.get("errors")) and add.get("gitmodulesAfter") == add.get("gitmodulesBefore")
+          and set(subs(add.get("submodulesAfter"))) == set(subs(add.get("submodulesBefore"))),
+          f"submodule-add of ../sub.git (file transport) refused, nothing added:"
+          f" {j([e.get('kind') or e.get('type') for e in items(add.get('errors'))])}")
+    check(not subs(listed3.get("submodules")), f"submodule-list: none left: {j(sorted(subs(listed3.get('submodules'))))}")
+else:
+    print(f"FAIL  unknown check '{kind}'")
+    failed = True
+
+if checked == 0:
+    print("FAIL  nothing checked")
+    failed = True
+sys.exit(1 if failed else 0)
+PY
+}
+
+# check-sync <sync.json> <name>: exit-m6's sync checks on one -HistqSyncProbe output.
+check_sync() {
+  [ $# -eq 2 ] || usage
+  [ -f "$1" ] || die "no such file: $1"
+  if exit_m6_probe sync "$1" "$2"; then
+    echo "check-sync: PASS"
+  else
+    echo "check-sync: FAIL"
+    return 1
+  fi
+}
+
+# exit_m6_check <check> <file> <spec>: one run's check (see exit_m6_runs); exits 1 on a FAIL.
+exit_m6_check() {
+  local check="$1" file="$2" spec="$3"
+  case "$check" in
+    push) exit_m5_probe name "$file" "$spec" && check_push "$file" ;;
+    toasts) exit_m5_probe name "$file" "$spec" && check_toasts "$file" ;;
+    clone:* | clonedialog | submodules | sync | worktree | patch) exit_m6_probe "$check" "$file" "$spec" ;;
+    oprun-am) exit_m4_probe spec "$file" "$spec" && check_oprun "$file" && exit_m6_probe "$check" "$file" "$spec" ;;
+    oprun-*) exit_m4_probe spec "$file" "$spec" && exit_m6_probe "$check" "$file" "$spec" ;;
+    tool:*) exit_m4_probe spec "$file" "$spec" && check_tool "$file" "${check#tool:}" ;;
+    recolour:*) exit_m4_probe recolour "$file" "$spec" "${check#recolour:}" ;;
+    *) die "unknown exit check '$check'" ;;
+  esac
+}
+
+exit_m6() {
+  [ $# -eq 1 ] || usage
+  local dir="$1" expected entry base unknown="" passed=0 failures="" total=0
+  local name fixture open probe check prep rest spec file out
+  [ -d "$dir" ] || { echo "qa-data: no such folder: $dir" >&2; exit 2; }
+  # Only this plan's files: a stale or misnamed one is never graded (the M4 lesson), so the folder is refused.
+  expected="$(exit_m6_expected | tr '\n' ' ')"
+  while IFS= read -r entry; do
+    base="${entry##*/}"
+    if [ "$base" = .DS_Store ]; then
+      echo "WARN  ignored: $base"
+    elif [ ! -f "$entry" ] || ! has_word "$base" "$expected"; then
+      unknown="$unknown $base"
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1)
+  if [ -n "$unknown" ]; then
+    echo "FAIL  not from exit-m6-plan's list (stale or misnamed, never graded):$unknown"
+    echo "exit-m6: FAIL, $dir refused: empty it and copy the run's files again (expected: ${expected% })"
+    exit 1
+  fi
+  while IFS='|' read -r name fixture open probe check prep rest <&3; do
+    [ -n "$name" ] || continue
+    total=$((total + 1))
+    # The first flag's value: the spec the probe's JSON records.
+    spec="${rest#*|}"
+    spec="${spec%%|*}"
+    file="$dir/$name.json"
+    echo "== $name ($name.json from fx-$fixture's $probe)"
+    if [ ! -f "$file" ]; then
+      echo "FAIL  $name: missing $file"
+      failures="$failures $name"
+      continue
+    fi
+    # A subshell: a FAIL (exit 1, or die in a checker) ends only this check.
+    if out="$( (exit_m6_check "$check" "$file" "$spec") 2>&1)"; then
+      printf '%s\n' "$out" | sed 's/^/  /'
+      echo "PASS  $name"
+      passed=$((passed + 1))
+    else
+      printf '%s\n' "$out" | sed 's/^/  /'
+      echo "FAIL  $name"
+      failures="$failures $name"
+    fi
+  done 3< <(exit_m6_runs)
+  echo
+  if [ -n "$failures" ]; then
+    echo "exit-m6: FAIL, $passed of $total passed; failed:$failures"
+  else
+    echo "exit-m6: PASS, $passed of $total passed"
+  fi
+  exit_m6_manual
+  [ -z "$failures" ]
+}
+
+# The M7 exit run (phase 8). Every spec below is one that passed in the VM in M7 phases 1-7 (each phase file's
+# ## Results), on the same fixtures. One generated PowerShell runner (exit-m7-script, copied to
+# C:\HistqQA\data\m7x-run.ps1) holds every run, so a VM line is only "-File <runner> -Run <RUN> -Name <name>": no spec
+# crosses a command line (PowerShell 5 mangles quotes passed on), and no line is long.
+m7_runner='C:\HistqQA\data\m7x-run.ps1'
+m7_results='C:\HistqQA\m7-exit\results'
+# The QA seed's profile for the op-runs (an identity for the commit and stash steps; every key Profile.cs requires,
+# "ssh" too, or the profile library fails to load).
+m7_profile_id='5d2f8b1e-3c4a-4e6f-9a7b-8c9d0e1f2a34'
+
+# exit_m4_row <name>: exit-m4's run <name>, as exit_m4_runs lists it (a missing one is a bug here).
+exit_m4_row() {
+  local row
+  row="$(exit_m4_runs | grep -m1 "^$1|")" || die "exit-m4 has no run '$1'"
+  printf '%s\n' "$row"
+}
+
+# The M7 exit run's probe runs in VM order, fields split at "|" as exit_m4_runs: the result's name
+# (<results-dir>/<name>.json), the fixture (C:\HistqQA\data\fx-<fixture>.zip, its folder <fixture>), the file copied
+# from <stateDir>\Probes, the check, the prep (see the runner: - and refresh nothing more, mergetool the qa tool in
+# .git/config, profile the QA seed: auto-fetch off and profile QA M7) and the probe's flags as flag|value pairs (the
+# first value is the spec its JSON records). Checks: oprun (check-oprun), oprun-selection (check-oprun --selection),
+# writes[:<chooser>] (check-conflict-writes), rebase (check-rebase), activity (check-activity) and exit-m4's own
+# (conflict:6, longline:12, conflict-long, tool:<ms>, recolour:<ms>).
+exit_m7_runs() {
+  exit_m4_row op-run-resolve
+  cat <<'RUNS'
+op-run-rebase-i|ops|op-run.json|oprun|-|-HistqOpRun|state;rebase-i HEAD~2 pick,squash,reword=qa_reword;state;undo;state;redo;state
+op-run-merge-tool|ops|op-run.json|oprun|mergetool|-HistqOpRun|state;merge conflict;state;merge-tool conflict.txt qa;state
+conflict-lf-save|conflicts|conflict-run.json|writes|-|-HistqConflictRun|lf.txt:tick@0;tick@1:b;state;save
+conflict-crlf-save|conflicts|conflict-run.json|writes|-|-HistqConflictRun|crlf.txt:tick@0:b;state;save
+conflict-chunks|conflicts|conflict-run.json|writes|-|-HistqConflictRun|lf.txt:tick@0;chunks
+conflict-binary|conflicts|conflict-run.json|writes:binary|-|-HistqConflictRun|image.bin:state;take:a
+conflict-modify-delete-keep|conflicts|conflict-run.json|writes:modify-delete|-|-HistqConflictRun|deleted.txt:state;keep
+conflict-modify-delete-delete|conflicts|conflict-run.json|writes:modify-delete|-|-HistqConflictRun|deleted.txt:state;delete
+conflict-merge-tool|conflicts|conflict-run.json|writes|-|-HistqConflictRun|lf.txt:state;mergetool:qa
+conflict-too-large|conflicts|conflict-run.json|writes:too-large|-|-HistqConflictRun|big.txt:state;take:a
+conflict-leave-dont|conflicts|conflict-run.json|writes|-|-HistqConflictRun|lf.txt:tick@0;leave:dont
+conflict-leave-save|conflicts|conflict-run.json|writes|-|-HistqConflictRun|lf.txt:tick@0;tick@1;leave:save
+conflict-leave-cancel|conflicts|conflict-run.json|writes|-|-HistqConflictRun|lf.txt:tick@0;leave:cancel
+rebase-run|ops|rebase-run.json|rebase|-|-HistqRebaseRun|HEAD~3:order=1,0,2,3;reword=QA_reworded,pick,pick,squash
+selection-commit|ops|op-run.json|oprun-selection|profile|-HistqOpRun|state;stage app.txt;commit;state
+selection-stash|ops|op-run.json|oprun-selection|profile|-HistqOpRun|state;stash-save;state;stash-pop;state
+activity|ops|activity-log.json|activity|profile|-HistqOpRun|branch-create qa-activity;checkout https://qa:qa-secret@example.invalid/x|-HistqOpenActivityLog|YES
+RUNS
+  local name
+  for name in perf-conflict perf-longline perf-longline-conflict tool-history tool-blame editor-recolour; do
+    exit_m4_row "$name"
+  done
+}
+
+# The real-click sessions (no probe: the window stays up until it is closed), each the session that passed in its
+# phase, fields name|fixture|prep: click-patch (phase 4: fx-ops with conflict.diff, main...conflict, beside it),
+# click-conflicts (phase 4: fx-conflicts, its merge stopped on six paths, the qa tool in its config), click-rebase
+# (phase 5: a plain fx-ops copy), click-submodule (phase 6: fx-ops with a local submodule sub moved by a commit plus an
+# unstaged move, auto-fetch off and profile QA M7) and click-worktree (phase 7: fx-ops with the linked worktree ops-w2
+# on a new branch qa-wt from ff-target, auto-fetch off).
+exit_m7_clicks() {
+  cat <<'CLICKS'
+click-patch|ops|patch
+click-conflicts|conflicts|-
+click-rebase|ops|-
+click-submodule|ops|click-submodule
+click-worktree|ops|worktree
+CLICKS
+}
+
+# The fixtures every run needs (Setup checks each zip is there).
+m7_fixtures='ops conflicts big-conflict long-line long-conflict big-1m deep-file big-file'
+
+# The file names exit-m7 expects in its results folder, one per line: every run's <name>.json.
+exit_m7_expected() {
+  local name rest
+  while IFS='|' read -r name rest; do
+    [ -n "$name" ] && echo "$name.json"
+  done < <(exit_m7_runs)
+}
+
+# ps_quote <text>: <text> as a PowerShell single-quoted string.
+ps_quote() { printf "'%s'" "${1//\'/\'\'}"; }
+
+# exit-m7-script: the runner, a PowerShell 5 script (ASCII), run in the VM as
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\HistqQA\data\m7x-run.ps1 -Run <RUN> -Name <name>
+# <name> setup checks the fixtures and the build and empties C:\HistqQA\m7-exit and the m7-exit state folders; a run's
+# name unzips a fresh fixture into C:\HistqQA\m7-exit\<name>, empties its state folder C:\HistqQA\state\m7-exit-<name>,
+# does its prep, refreshes the index (an unzipped copy's stat data is stale), runs the build with -Wait (vm-install
+# stops every running Histq first), copies its probe file to C:\HistqQA\m7-exit\results\<name>.json, prints any
+# crash.log and the git processes left, and exits with Histq's code (1 when it wrote no probe file); a click session's
+# name does the same up to the launch and waits until its window closes; cleanup lists what is left, stops any Histq,
+# removes this run's folders, build, Downloads copies and the runner itself, prints sshd's state and du, then clean
+# (exit 0) only when none of those is left, else not clean: <paths> (exit 1).
+exit_m7_script() {
+  [ $# -eq 0 ] || usage
+  local name fixture probe check prep rest flags flag value first
+  cat <<'HEAD'
+# Generated by windows/scripts/qa-data.sh exit-m7-script: the M7 exit run (exit-m7-plan). Run with
+# powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\HistqQA\data\m7x-run.ps1 -Run <RUN> -Name <name>
+# -Run is digits only (a CI run id), so no value (*, ., ..) can widen a Remove-Item below.
+param([Parameter(Mandatory = $true)][ValidatePattern('^[0-9]+$')][string]$Run, [Parameter(Mandatory = $true)][string]$Name)
+$g = 'C:\Program Files\Git\cmd\git.exe'
+$f = "$env:USERPROFILE\Downloads\Histq-win-$Run\$Run"
+$results = 'C:\HistqQA\m7-exit\results'
+function Du { '{0:N0} bytes in C:\HistqQA' -f (Get-ChildItem C:\HistqQA -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum }
+$runs = @{
+HEAD
+  while IFS='|' read -r name fixture probe check prep rest <&3; do
+    [ -n "$name" ] || continue
+    printf '  %s = @{ Fixture = %s; Probe = %s; Prep = %s; Args = @(' "$(ps_quote "$name")" "$(ps_quote "$fixture")" \
+      "$(ps_quote "$probe")" "$(ps_quote "$prep")"
+    flags="$rest" first=1
+    while [ -n "$flags" ]; do
+      flag="${flags%%|*}"
+      flags="${flags#*|}"
+      value="${flags%%|*}"
+      if [ "$value" = "$flags" ]; then flags=""; else flags="${flags#*|}"; fi
+      [ "$first" = 1 ] || printf ', '
+      printf '%s, %s' "$(ps_quote "$flag")" "$(ps_quote "$value")"
+      first=0
+    done
+    printf ') }\n'
+  done 3< <(exit_m7_runs)
+  while IFS='|' read -r name fixture prep <&3; do
+    [ -n "$name" ] || continue
+    printf "  %s = @{ Fixture = %s; Probe = ''; Prep = %s; Args = @() }\n" "$(ps_quote "$name")" "$(ps_quote "$fixture")" \
+      "$(ps_quote "$prep")"
+  done 3< <(exit_m7_clicks)
+  printf '}\n'
+  printf '$fixtures = @(%s)\n' "$(for name in $m7_fixtures; do printf "'%s'," "$name"; done | sed 's/,$//')"
+  printf '$profileId = %s\n' "$(ps_quote "$m7_profile_id")"
+  cat <<'BODY'
+if ($Name -eq 'setup') {
+  Du
+  foreach ($z in $fixtures) { if (-not (Test-Path "C:\HistqQA\data\fx-$z.zip")) { throw "missing C:\HistqQA\data\fx-$z.zip (qa-data.sh fixtures / perf-fixtures)" } }
+  if (-not (Test-Path $g)) { throw "no git at $g" }
+  if (-not (Test-Path "$f\vm-install.ps1")) { throw "no build at $f (vm-install.ps1 beside its app folder)" }
+  Remove-Item -Recurse -Force C:\HistqQA\m7-exit, C:\HistqQA\state\m7-exit-* -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory -Force $results | Out-Null
+  'setup: ready'
+  exit 0
+}
+if ($Name -eq 'cleanup') {
+  Get-ChildItem C:\HistqQA\state\m7-exit-*\Logs\crash.log -ErrorAction SilentlyContinue | ForEach-Object { "crash.log left: $($_.FullName)" }
+  Get-Process Histq, git, histq-askpass, git-credential-manager -ErrorAction SilentlyContinue | ForEach-Object { "process left: $($_.ProcessName) $($_.Id)" }
+  # A Histq still running holds files in its state folder and build: stopped first, so the removal can finish.
+  Get-Process Histq -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+  $targets = @('C:\HistqQA\m7-exit', 'C:\HistqQA\state\m7-exit-*', "C:\HistqQA\builds\$Run", "$env:USERPROFILE\Downloads\Histq-win-$Run", "$env:USERPROFILE\Downloads\Histq-win-$Run.zip", $PSCommandPath)
+  Remove-Item -Recurse -Force $targets -ErrorAction SilentlyContinue
+  Get-Service sshd -ErrorAction SilentlyContinue | ForEach-Object { "sshd: $($_.Status), $($_.StartType)" }
+  Du
+  $left = @($targets | Where-Object { Test-Path $_ } | ForEach-Object { Get-Item $_ -Force -ErrorAction SilentlyContinue } | ForEach-Object { $_.FullName })
+  if ($left.Count -gt 0) { "not clean: $($left -join ', ')"; exit 1 }
+  'clean'
+  exit 0
+}
+if (-not $runs.ContainsKey($Name)) { throw "unknown run '$Name' (setup, cleanup or a name exit-m7-plan prints)" }
+$e = $runs[$Name]
+$zip = "C:\HistqQA\data\fx-$($e.Fixture).zip"
+if (-not (Test-Path $zip)) { throw "missing $zip" }
+if (-not (Test-Path "$f\vm-install.ps1")) { throw "no build at $f" }
+$r = "C:\HistqQA\m7-exit\$Name"; $st = "C:\HistqQA\state\m7-exit-$Name"; $o = "$r\$($e.Fixture)"
+Remove-Item -Recurse -Force $r, $st -ErrorAction SilentlyContinue
+Expand-Archive -Force $zip $r
+if (-not (Test-Path "$o\.git")) { throw "no repository at $o after the unzip" }
+$c = @('-c', 'user.name=QA', '-c', 'user.email=qa@histq.invalid')
+if ($e.Prep -eq 'mergetool') {
+  # PowerShell 5 mangles quotes passed to git: the tool goes into .git/config as text (single quotes keep $REMOTE).
+  [IO.File]::AppendAllText("$o\.git\config", ('[mergetool "qa"]', '  cmd = cp \"$REMOTE\" \"$MERGED\"', '  trustExitCode = true', '') -join "`n")
+  "mergetool.qa.cmd: " + (& $g -C $o config --get mergetool.qa.cmd)
+}
+if ($e.Prep -in 'profile', 'click-submodule', 'worktree') {
+  New-Item -ItemType Directory -Force $st | Out-Null
+  [IO.File]::WriteAllText("$st\preferences.json", '{"autoFetchMinutes":0}')
+}
+if ($e.Prep -in 'profile', 'click-submodule') {
+  [IO.File]::WriteAllText("$st\profiles.json", '{"profiles":[{"id":"' + $profileId + '","name":"QA M7","color":"#3A8EE5","identity":{"name":"Histq QA","email":"qa@histq.invalid"},"signing":{"none":{}},"signByDefault":false,"ssh":{"agent":{}}}],"repoProfiles":{},"defaultProfileID":"' + $profileId + '"}')
+}
+if ($e.Prep -eq 'patch') {
+  & $g -C $o diff "--output=$r\conflict.diff" main...conflict
+  "patch: $r\conflict.diff"
+}
+if ($e.Prep -eq 'worktree') {
+  & $g -C $o worktree add -q "$r\ops-w2" -b qa-wt ff-target 2>&1 | Out-Null
+  "worktrees: " + ((& $g -C $o worktree list) -join ' | ')
+}
+if ($e.Prep -eq 'click-submodule') {
+  # A local submodule sub (lib, made here), moved 2 commits by "Move sub to lib v3", then 1 more unstaged; raw git
+  # only, with file transport allowed for these lines alone.
+  $lib = "$r\lib"; $cf = $c + @('-c', 'protocol.file.allow=always')
+  & $g init -q -b main $lib
+  Set-Content "$lib\lib.txt" 'v1'; & $g -C $lib add .; & $g @c -C $lib commit -q -m 'lib v1'
+  & $g -C $o stash -q
+  & $g @cf -C $o submodule add -q "$lib" sub 2>&1 | Out-Null
+  & $g @c -C $o commit -q -m 'Add the sub submodule'
+  foreach ($n in 2, 3) { Set-Content "$lib\lib.txt" "v$n"; & $g @c -C $lib commit -qam "lib v$n" }
+  & $g @cf -C "$o\sub" pull -q origin main 2>&1 | Out-Null
+  & $g -C $o add sub; & $g @c -C $o commit -q -m 'Move sub to lib v3'
+  Set-Content "$lib\lib.txt" 'v4'; & $g @c -C $lib commit -qam 'lib v4'
+  & $g @cf -C "$o\sub" pull -q origin main 2>&1 | Out-Null
+  & $g -C $o stash pop -q
+  "log: " + ((& $g -C $o log --format=%s -3) -join ' | ')
+}
+& $g -C $o update-index -q --refresh 2>&1 | Out-Null
+"status: " + ((& $g -C $o status --porcelain) -join ' | ')
+$appArgs = @('-HistqStateDir', $st, '-HistqOpen', $o)
+for ($i = 0; $i -lt $e.Args.Count; $i += 2) { $appArgs += @($e.Args[$i], ('"' + $e.Args[$i + 1] + '"')) }
+& "$f\vm-install.ps1" -Folder $f -Wait -AppArgs $appArgs
+$code = $LASTEXITCODE
+if ($e.Probe) {
+  New-Item -ItemType Directory -Force $results | Out-Null
+  $p = "$st\Probes\$($e.Probe)"
+  if (Test-Path $p) { Copy-Item -Force $p "$results\$Name.json"; "probe: $results\$Name.json" }
+  else { "NO PROBE: $p"; if ($code -eq 0) { $code = 1 } }
+}
+Get-ChildItem "$st\Logs\crash.log" -ErrorAction SilentlyContinue | ForEach-Object { "CRASH LOG $($_.FullName):"; Get-Content $_.FullName -Tail 40 }
+"git processes: " + @(Get-Process git -ErrorAction SilentlyContinue).Count
+exit $code
+BODY
+}
+
+# The checks exit-m7 does not do: the CI, interactive and VM-side items of the M7 exit list (phase 8's Phase verify).
+exit_m7_manual() {
+  cat <<'NOTE'
+Not checked here (phase 8's Phase verify; record each in its ## Results):
+  (1) CI: ThreeWayMergeTests and RebaseTodoTests green on the Mac and both archs; the resolve undo/redo rows;
+    InteractiveRebaseThroughSequenceEditor passed on x64 and ARM64; the real-junction rows for resolve, chunks, merge
+    tool and rebase; the stored-URL refusal rows (WindowsHostAndDriveUrlsInGitmodulesNeverReachGit,
+    WindowsRelativeUrlOfAUncOriginIsRefusedBeforeTheClone) ran, none skipped, in the CI test log of both archs.
+  (2) Perf is graded above (perf-conflict median tick <= 6 ms, perf-longline <= 12 ms for the diff table, blame and
+    conflict pane rows; tool-history <= 160 ms, tool-blame <= 100 ms, editor-recolour median <= 350 ms).
+  (4) Real clicks, after the probe runs and before Cleanup, one session per line above in this order, each in the
+    order it passed in its phase (vm-install stops every running Histq: finish a session and close its window before
+    the next line). Start each click line in the background (README VM chain 5b); check focus with vmpal_tree before
+    every click:
+    click-patch (phase 4): Repository > Apply Patch... C:\HistqQA\m7-exit\click-patch\conflict.diff > Apply to
+      Working Tree -> "Applied with conflicts" and conflict.txt, the first conflicted file, selected with its editor
+      open at once; tick A, then click app.txt -> the leave prompt (Save / Don't Save / Cancel) -> Save -> resolved.
+    click-conflicts (phase 4, the merge stopped): click lf.txt's conflicted row -> the editor; tick A in conflict 1
+      only -> Save -> "You have unresolved conflicts" -> Create Conflict Chunks (stays conflicted); tick A in 1 and B
+      in 2 -> Save Output -> lf.txt staged (git ls-files -u lf.txt empty, its index blob = the Output) -> toolbar
+      Undo -> back in Conflicted -> Redo -> staged; image.bin chooser -> Take A -> resolved; deleted.txt chooser ->
+      Keep File -> resolved; Settings > General > Merge tool = qa -> crlf.txt -> Open in external merge tool ->
+      staged, editor closed.
+    click-rebase (phase 5, app.txt dirty throughout): Squash 2 Commits -> message sheet -> one commit, app.txt kept;
+      the detail panel's pencil on an older commit -> Reword -> message changed; Interactive Rebase from Here with an
+      Edit row -> the banner's Continue, with the warning toast "Interactive rebase stopped" (autostash pending) ->
+      Continue completes, app.txt back; Interactive Rebase main onto conflict -> stops on conflicts -> WIP ->
+      conflict.txt -> editor -> tick B -> Save -> Continue completes; toolbar Undo restores main from before it.
+    click-submodule (phase 6): WIP -> sub: the card "Submodule sub: <a> -> <b>, 1 commit ahead" with Open Submodule,
+      Stage New Pointer and the commit row; the commit "Move sub to lib v3" -> sub: "2 commits ahead" with its two
+      commits; Stage All and commit from the WIP panel -> the new HEAD row selected and its detail shown (no
+      skeleton); "Fast-forward conflict to main" fails -> the footer's Activity Log button -> the modal lists the
+      failure with git's text above the commit, newest first; Copy puts the failure text on the clipboard.
+    click-worktree (phase 7): Worktrees card > ops-w2 > Open in New Tab -> the ops-w2 tab wears the worktree mark at
+      its icon's lower-left; Icon Color > Orange on the ops tab -> both tabs orange; View > Move Tabs to the Left ->
+      the vertical panel shows both and the mark; the graph's worktree badges: record the badge check (100 % and
+      200 % when the VM can switch scale).
+  (5) No credential or prompt window at any time (vmpal_tree); no CRASH LOG line from any run and none listed by
+    Cleanup; "git processes: 0" after each probe run and no process listed by Cleanup.
+  (6) du of C:\HistqQA from Setup and Cleanup recorded (builds, Downloads, fixture copies and state folders of the run
+    removed); Cleanup's sshd line says Stopped, Manual.
+NOTE
+}
+
+exit_m7_plan() {
+  [ $# -le 1 ] || usage
+  local dir="${1-$HOME/Downloads/HistqQA-probes/m7-exit}" count index=0
+  # The "First:" line's rm -f is run as printed: no empty folder, /, $HOME or a quote that ends its quoting.
+  while [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
+  case "$dir" in
+    "" | "${HOME%/}" | *"'"*)
+      echo "qa-data: refused results folder '${1-}': empty, /, \$HOME or holding a single quote (its rm -f line is run as printed)" >&2
+      exit 2 ;;
+  esac
+  local name fixture probe check prep rest names zips exec
+  exec="\"\$VMPAL\" --cli exec \"Windows VM 2\" --timeout 30m -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$m7_runner' -Run \"\${RUN:?set RUN}\" -Name"
+  count="$(exit_m7_runs | grep -c .)"
+  zips="$(for name in $m7_fixtures; do printf 'fx-%s, ' "$name"; done)"
+  echo "M7 exit run: $count probe runs in Windows VM 2 on the phase 8 CI build (README.md, VM chain), then:"
+  echo "  windows/scripts/qa-data.sh exit-m7 $dir"
+  echo "Fixtures (on the Mac): windows/scripts/qa-data.sh fixtures ~/Downloads/HistqQA-data ops conflicts and"
+  echo "  windows/scripts/qa-data.sh perf-fixtures ~/Downloads/HistqQA-data; copy ${zips%, } .zip to"
+  echo "  'Windows VM 2:C:\\HistqQA\\data' (Setup checks each one)."
+  echo "Runner (on the Mac, once per build of this script): windows/scripts/qa-data.sh exit-m7-script >"
+  echo "  ~/Downloads/HistqQA-data/m7x-run.ps1 && \"\$VMPAL\" --cli cp ~/Downloads/HistqQA-data/m7x-run.ps1 'Windows VM 2:C:\\HistqQA\\data'"
+  echo "  It holds every run below (fixture, prep, flags, probe file), so each VM line is short: run it as printed on"
+  echo "  the Mac (or as vmpal_exec: command powershell.exe, args -NoProfile -ExecutionPolicy Bypass -File $m7_runner"
+  echo "  -Run <RUN> -Name <name>, timeoutSeconds 1800). Set RUN=<CI run id> in the Mac shell first (the build unzipped in"
+  echo "  Downloads\\Histq-win-<RUN>\\<RUN>, vm-install.ps1 beside its app folder). A run unzips a fresh fixture into"
+  echo "  C:\\HistqQA\\m7-exit\\<name>, empties C:\\HistqQA\\state\\m7-exit-<name>, does its prep, runs the build with"
+  echo "  -Wait, copies its probe file to $m7_results\\<name>.json, prints any CRASH LOG and the git processes"
+  echo "  left, and exits with Histq's code (0 expected; 1 when no probe file was written)."
+  # Only this plan's own file names are removed, never the folder: a results dir given by mistake loses nothing else;
+  # exit-m7 refuses a folder holding any other file.
+  names=$(exit_m7_expected | tr '\n' ' ')
+  echo "  First: mkdir -p '$dir' && (cd '$dir' && rm -f ${names% })"
+  echo
+  echo "Setup (VM): du, the fixtures, git and the build checked, C:\\HistqQA\\m7-exit and the m7-exit state folders"
+  echo "  emptied (expect setup: ready, exit 0):"
+  echo "  run:   $exec setup"
+  while IFS='|' read -r name fixture probe check prep rest <&3; do
+    [ -n "$name" ] || continue
+    index=$((index + 1))
+    echo
+    echo "[$index/$count] $name  (fx-$fixture.zip, $probe, check $check${prep:+, prep $prep})"
+    echo "  run:   $exec $name"
+    printf "  fetch: rm -f '%s/%s.json' && \"\$VMPAL\" --cli cp 'Windows VM 2:%s\\%s.json' '%s/'\n" \
+      "$dir" "$name" "$m7_results" "$name" "$dir"
+  done 3< <(exit_m7_runs)
+  echo
+  echo "Real clicks (item (4) below), after the runs, one session at a time in this order, each started in the"
+  echo "  background with a 3-hour timeout (the VM tool stops the app when its command returns; the line ends when the"
+  echo "  window closes):"
+  while IFS='|' read -r name fixture prep <&3; do
+    [ -n "$name" ] || continue
+    echo "  run:   ${exec/--timeout 30m/--timeout 180m} $name"
+  done 3< <(exit_m7_clicks)
+  echo
+  echo "Cleanup (VM), after the real clicks: lists any crash.log and process left, stops any Histq, removes"
+  echo "  C:\\HistqQA\\m7-exit, the m7-exit state folders, this run's build and Downloads copies and the runner, prints"
+  echo "  sshd's state and du, then every target still there (expect no crash.log or process line, sshd Stopped, Manual,"
+  echo "  then clean, exit 0; not clean: <paths> and exit 1 when a removal failed):"
+  echo "  run:   $exec cleanup"
+  echo "  Then rm -rf ~/Downloads/Histq-win/\"\${RUN:?set RUN}\"* on the Mac."
+  echo
+  exit_m7_manual
+}
+
+# exit_m7_check <check> <file> <spec>: one run's check (see exit_m7_runs); exits 1 on a FAIL.
+exit_m7_check() {
+  local check="$1" file="$2" spec="$3"
+  case "$check" in
+    oprun-selection) exit_m4_probe spec "$file" "$spec" && check_oprun "$file" --selection ;;
+    writes) exit_m4_probe spec "$file" "$spec" && check_conflict_writes "$file" ;;
+    writes:*) exit_m4_probe spec "$file" "$spec" && check_conflict_writes "$file" --chooser "${check#writes:}" ;;
+    rebase) exit_m4_probe spec "$file" "$spec" && check_rebase "$file" ;;
+    # The activity log records no spec (and its op-run.json the checkout's URL redacted): the log itself is graded.
+    activity)
+      check_activity "$file" --secret qa-secret "Checkout https://example.invalid/x failed" "Create branch qa-activity" ;;
+    *) exit_m4_check "$check" "$file" "$spec" ;;
+  esac
+}
+
+exit_m7() {
+  [ $# -eq 1 ] || usage
+  local dir="$1" expected entry base unknown="" passed=0 failures="" total=0
+  local name fixture probe check prep rest spec file out
+  [ -d "$dir" ] || { echo "qa-data: no such folder: $dir" >&2; exit 2; }
+  # Only this plan's files: a stale or misnamed one is never graded (the M4 lesson), so the folder is refused.
+  expected="$(exit_m7_expected | tr '\n' ' ')"
+  while IFS= read -r entry; do
+    base="${entry##*/}"
+    if [ "$base" = .DS_Store ]; then
+      echo "WARN  ignored: $base"
+    elif [ ! -f "$entry" ] || ! has_word "$base" "$expected"; then
+      unknown="$unknown $base"
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1)
+  if [ -n "$unknown" ]; then
+    echo "FAIL  not from exit-m7-plan's list (stale or misnamed, never graded):$unknown"
+    echo "exit-m7: FAIL, $dir refused: empty it and copy the run's files again (expected: ${expected% })"
+    exit 1
+  fi
+  while IFS='|' read -r name fixture probe check prep rest <&3; do
+    [ -n "$name" ] || continue
+    total=$((total + 1))
+    # The first flag's value: the spec the probe's JSON records.
+    spec="${rest#*|}"
+    spec="${spec%%|*}"
+    file="$dir/$name.json"
+    echo "== $name ($name.json from fx-$fixture's $probe)"
+    if [ ! -f "$file" ]; then
+      echo "FAIL  $name: missing $file"
+      failures="$failures $name"
+      continue
+    fi
+    # A subshell: a FAIL (exit 1, or die in a checker) ends only this check.
+    if out="$( (exit_m7_check "$check" "$file" "$spec") 2>&1)"; then
+      printf '%s\n' "$out" | sed 's/^/  /'
+      echo "PASS  $name"
+      passed=$((passed + 1))
+    else
+      printf '%s\n' "$out" | sed 's/^/  /'
+      echo "FAIL  $name"
+      failures="$failures $name"
+    fi
+  done 3< <(exit_m7_runs)
+  echo
+  if [ -n "$failures" ]; then
+    echo "exit-m7: FAIL, $passed of $total passed; failed:$failures"
+  else
+    echo "exit-m7: PASS, $passed of $total passed"
+  fi
+  exit_m7_manual
+  [ -z "$failures" ]
+}
+
+# The M8 exit run (phase 20). Every launch below is one that passed in WinVM2 in M8 phases 2-19 (each phase file's
+# ## Results), on the build windows/scripts/vm-build.sh publishes to C:\Build\Histq\out\arm64 (plan README "Build in
+# WinVM2, not on CI"; no CI artifact, no <RUN>), with fresh fixtures and state folders. Each run is one PowerShell line
+# (as exit-m6's), its probe file fetched through <results-dir>-incoming (seven runs write pr.json).
+m8_vm='WinVM2'
+m8_root='C:\HistqQA\m8-exit'
+m8_persist='C:\HistqQA\persist\m8-github'
+m8_demo='C:\HistqQA\data\m8-pr-stub\demo'
+m8_launch="\$f='C:\\Build\\Histq\\out\\arm64'; & \$f\\vm-install.ps1 -Folder \$f -Wait -AppArgs "
+m8_du="'{0:N0} bytes in C:\\HistqQA' -f (Get-ChildItem C:\\HistqQA -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum"
+
+# The M8 exit run's probe runs in VM order, fields split at "|": the result's name (<results-dir>/<name>.json), the
+# setup (none: only its emptied state folder; pr-stub: the pr-stub-repo fixture made again with -Force and its demo repo
+# opened, as phases 9-19 ran it; graph-other: a fresh fx-graph copy plus one commit by other@histq.invalid (phase 18);
+# ops-sync: a fresh fx-ops copy with exit-m6's sync prep, ops: a fresh fx-ops copy, both with auto-fetch off (phase 19);
+# zip:<fixture>: a fresh fx-<fixture> copy; persist: the persistent profile's own state folder and demo repo, never
+# emptied), the file copied from <stateDir>\Probes, the check (html, html-interactive, signin, pr, avatars, sync,
+# toasts, refused, tool:<ms>, recolour:<ms>), the fields its JSON must record (k=v,...: a file from another run is
+# never graded as this one; - for the perf runs, whose spec exit-m4's spec check compares) and the probe's flags as
+# flag|value pairs (the first value is the spec a perf run records). Issues, Create PR and the PR chips (phase 10) are
+# the github-pr run's phase10 steps; the review extras (phase 17) are every pr run's reviewExtras. The perf runs are
+# exit-m4's rows with the flags phase 18 measured them with. pr-real, the real GitHub check, is last.
+exit_m8_runs() {
+  cat <<'RUNS'
+html|none|html-run.json|html|mode=auto|-HistqHtmlRun|auto|-HistqWindowSize|1280,800
+html-interactive|none|html-run.json|html-interactive|mode=interactive|-HistqHtmlRun|interactive|-HistqWindowSize|1280,800
+signin-github|none|signin.json|signin|kind=github|-HistqGitHubStub|YES|-HistqSignInRun|github
+signin-gitlab|none|signin.json|signin|kind=gitlab|-HistqGitHubStub|YES|-HistqHostingStubKind|gitlab|-HistqSignInRun|gitlab
+signin-azure|none|signin.json|signin|kind=azure|-HistqGitHubStub|YES|-HistqHostingStubKind|azure|-HistqSignInRun|azure
+signin-refused|none|signin.json|refused|kind=github|-HistqSignInRun|github
+github-pr|pr-stub|pr.json|pr|mode=stub,host=github,stubPageSeed=false|-HistqGitHubStub|YES|-HistqGitHubStubDelay|300|-HistqPrRun|stub
+github-seeded|pr-stub|pr.json|pr|mode=stub,host=github,stubPageSeed=true|-HistqGitHubStub|YES|-HistqStubPageSeed|YES|-HistqGitHubStubDelay|300|-HistqPrRun|stub
+gitlab-pr|pr-stub|pr.json|pr|mode=stub,host=gitlab,stubPageSeed=false|-HistqGitHubStub|YES|-HistqHostingStubKind|gitlab|-HistqGitHubStubDelay|300|-HistqPrRun|stub
+gitlab-seeded|pr-stub|pr.json|pr|mode=stub,host=gitlab,stubPageSeed=true|-HistqGitHubStub|YES|-HistqHostingStubKind|gitlab|-HistqStubPageSeed|YES|-HistqGitHubStubDelay|300|-HistqPrRun|stub
+bitbucket-pr|pr-stub|pr.json|pr|mode=stub,host=bitbucket,stubPageSeed=false|-HistqGitHubStub|YES|-HistqHostingStubKind|bitbucket|-HistqGitHubStubDelay|300|-HistqPrRun|stub
+bbdc-pr|pr-stub|pr.json|pr|mode=stub,host=bbdc,stubPageSeed=false|-HistqGitHubStub|YES|-HistqHostingStubKind|bbdc|-HistqGitHubStubDelay|300|-HistqPrRun|stub
+azure-pr|pr-stub|pr.json|pr|mode=stub,host=azure,stubPageSeed=false|-HistqGitHubStub|YES|-HistqHostingStubKind|azure|-HistqGitHubStubDelay|300|-HistqPrRun|stub
+pr-refused|pr-stub|pr.json|refused|mode=stub|-HistqPrRun|stub
+avatars|graph-other|avatars.json|avatars|kind=GitHub|-HistqGitHubStub|YES|-HistqAvatarRun|stub
+avatars-gl|graph-other|avatars.json|avatars|kind=GitLab|-HistqGitHubStub|YES|-HistqHostingStubKind|gitlab|-HistqAvatarRun|stub
+sync|ops-sync|sync.json|sync|name=m6x|-HistqSyncProbe|m6x
+toasts|ops|toasts.json|toasts|name=m6x|-HistqToastProbe|m6x
+RUNS
+  local name fixture probe check prep rest
+  while IFS='|' read -r name fixture probe check prep rest; do
+    case "$name" in
+      tool-history | tool-blame | editor-recolour)
+        echo "perf-${name#*-}|zip:$fixture|$probe|$check|-|$rest|-HistqGitHubStub|YES|-HistqAvatarMode|real" ;;
+    esac
+  done < <(exit_m4_runs)
+  echo "pr-real|persist|pr.json|pr|mode=real,host=github|-HistqPrRun|real:2"
+}
+
+# The file names exit-m8 expects in its results folder, one per line: every run's <name>.json.
+exit_m8_expected() {
+  local name rest
+  while IFS='|' read -r name rest; do
+    [ -n "$name" ] && echo "$name.json"
+  done < <(exit_m8_runs)
+}
+
+# exit_m8_persist_id: QaFlags.PersistentProfileIdText, read as persist-profile reads it.
+exit_m8_persist_id() {
+  local source="$repo_root/windows/src/Histq.App/Debug/QaFlags.cs" id
+  [ -f "$source" ] || die "no $source: the persistent profile id is read from QaFlags.PersistentProfileIdText"
+  id="$(sed -n 's/.*const string PersistentProfileIdText = "\([^"]*\)";.*/\1/p' "$source")"
+  [[ "$id" =~ ^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$ ]] ||
+    die "QaFlags.PersistentProfileIdText not found once as an upper-case GUID in $source"
+  printf '%s\n' "$id"
+}
+
+# exit_m8_needs <name> <setup>: what a run expects and does, beyond Setup.
+exit_m8_needs() {
+  case "$1" in
+    html) echo "nothing (no repo tab); 1280 x 800 px client size; the WebView2 runtime" ;;
+    html-interactive)
+      echo "start the ps line in the background (README VM chain 5b), then with vmpal_tree / vmpal_act (focus checked"
+      echo "         first): at the status HTMLRUN READY a real wheel (vmpal_scroll) over the hostile page's box, then a"
+      echo "         real click on QA LINK (within 120 s); at HTMLRUN READY2 a real wheel over the 2.5 MB page (within"
+      echo "         60 s); it ends at HTMLRUN DONE" ;;
+    signin-*refused | pr-refused) echo "no hosting stub flag: refused before anything (exit 2, zero requests)" ;;
+    signin-*) echo "nothing (a fresh random profile id, Disconnect at its end; the persistent target is compared, never touched)" ;;
+    *-pr | *-seeded) echo "the pr-stub-repo fixture, made again by the line (C:\\HistqQA\\data\\m8-pr-stub.ps1 -Force)" ;;
+    avatars*) echo "an empty avatar cache (the emptied state folder); no -HistqAvatarMode (the run sets the mode)" ;;
+    sync | toasts) echo "nothing but the fixture (local bare remotes only); the name m6x as phase 19 ran it" ;;
+    perf-*) echo "the perf fixtures (qa-data.sh perf-fixtures); real avatars on the stub (phase 18's regression gates)" ;;
+    pr-real) echo "the fresh device-flow sign-in above, on the persistent profile; no hosting stub flag" ;;
+  esac
+}
+
+# exit_m8_ps <name> <setup> <state> <flags>: the run's PowerShell line (one argument for -Command).
+exit_m8_ps() {
+  local name="$1" setup="$2" state="$3" flags="$4" root="$m8_root\\$1" open="" args flag value
+  local git="\$g='C:\\Program Files\\Git\\cmd\\git.exe'; "
+  case "$setup" in
+    none) printf 'Remove-Item -Recurse -Force %s -ErrorAction SilentlyContinue; ' "$state" ;;
+    pr-stub)
+      printf '& C:\\HistqQA\\data\\m8-pr-stub.ps1 -Force | Select-Object -Last 1; '
+      printf 'Remove-Item -Recurse -Force %s -ErrorAction SilentlyContinue; ' "$state"
+      open="$m8_demo" ;;
+    graph-other)
+      printf '%s$r='"'"'%s'"'"'; Remove-Item -Recurse -Force $r, %s -ErrorAction SilentlyContinue; ' "$git" "$root" "$state"
+      printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-graph.zip $r; '
+      printf '& $g -C "$r\\graph" -c user.name=Other -c user.email=other@histq.invalid commit --allow-empty -q -m Other-author; '
+      open="$root\\graph" ;;
+    ops | ops-sync)
+      printf '%s$r='"'"'%s'"'"'; $o="$r\\ops"; Remove-Item -Recurse -Force $r, %s -ErrorAction SilentlyContinue; ' \
+        "$git" "$root" "$state"
+      printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-ops.zip $r; '
+      if [ "$setup" = ops-sync ]; then
+        exit_m6_prep sync "$name"
+        printf '& $g -C $o update-index -q --refresh; '
+      fi
+      exit_m6_seed - ops "$state"
+      open="$root\\ops" ;;
+    zip:*)
+      printf '$r='"'"'%s'"'"'; Remove-Item -Recurse -Force $r, %s -ErrorAction SilentlyContinue; ' "$root" "$state"
+      printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-%s.zip $r; ' "${setup#zip:}"
+      open="$root\\${setup#zip:}" ;;
+    persist)
+      # Never emptied: only this run's own outputs go, so an older pr.json is never fetched as this run's.
+      printf 'Remove-Item -Force %s\\Probes\\pr.json, %s\\Logs\\crash.log -ErrorAction SilentlyContinue; ' "$state" "$state"
+      open="$m8_persist\\demo" ;;
+    *) die "unknown exit-m8 setup '$setup'" ;;
+  esac
+  # vm-install joins -AppArgs with spaces: every probe value is quoted for Histq.exe's own command line.
+  args="'-HistqStateDir','$state'"
+  [ -z "$open" ] || args="$args,'-HistqOpen','$open'"
+  while [ -n "$flags" ]; do
+    flag="${flags%%|*}"
+    flags="${flags#*|}"
+    value="${flags%%|*}"
+    if [ "$value" = "$flags" ]; then flags=""; else flags="${flags#*|}"; fi
+    args="$args,'$flag','\"$value\"'"
+  done
+  printf '%s%s; "exit=$LASTEXITCODE"\n' "$m8_launch" "$args"
+}
+
+# exit_m8_grader <check> <file>: the stand-alone grader line of a run (exit-m8 also checks the planned fields), or a
+# note in parentheses for the checks only exit-m8 runs (refused, recolour).
+exit_m8_grader() {
+  case "$1" in
+    html) echo "check-html '$2'" ;;
+    html-interactive) echo "check-html '$2' --interactive" ;;
+    signin | pr | avatars | toasts) echo "check-$1 '$2'" ;;
+    sync) echo "check-sync '$2' m6x" ;;
+    tool:*) echo "check-tool '$2' ${1#tool:}" ;;
+    recolour:*) echo "(graded only by exit-m8: the recolour median <= ${1#recolour:} ms, as exit-m4 grades it)" ;;
+    refused) echo "(graded only by exit-m8: refused, exit 2, zero requests)" ;;
+  esac
+}
+
+# exit_m8_print_run <index> <count> <dir> <name> <setup> <probe> <check> <fields> <flags>: one run's lines.
+exit_m8_print_run() {
+  local index="$1" count="$2" dir="$3" name="$4" setup="$5" probe="$6" check="$7" fields="$8" flags="$9" state grader
+  if [ "$setup" = persist ]; then state="$m8_persist\\state"; else state="C:\\HistqQA\\state\\m8-exit-$name"; fi
+  echo
+  [ "$fields" = - ] && fields="its spec"
+  echo "[$index/$count] $name  ($setup, $probe, check $check, fields $fields)"
+  echo "  needs: $(exit_m8_needs "$name")"
+  printf '  ps:    '
+  exit_m8_ps "$name" "$setup" "$state" "$flags"
+  printf "  fetch: rm -f '%s/%s.json' '%s-incoming/%s' && \"\$VMPAL\" --cli cp '%s:%s\\\\Probes\\\\%s' '%s-incoming/' && mv '%s-incoming/%s' '%s/%s.json'\n" \
+    "$dir" "$name" "$dir" "$probe" "$m8_vm" "$state" "$probe" "$dir" "$dir" "$probe" "$dir" "$name"
+  printf '  crash: "$VMPAL" --cli exec "%s" --timeout 1m -- powershell.exe -NoProfile -Command ' "$m8_vm"
+  printf '"Get-Content %s\\Logs\\crash.log -ErrorAction SilentlyContinue"\n' "$state"
+  grader="$(exit_m8_grader "$check" "$dir/$name.json")"
+  case "$grader" in
+    "("*) echo "  check: $grader" ;;
+    *) echo "  check: windows/scripts/qa-data.sh $grader" ;;
+  esac
+}
+
+# The real-click sessions (no probe: the window stays up until it is closed), fields name|setup|flags as
+# exit_m8_runs: click-github (phases 8-10 on the GitHub stub), click-gitlab (phase 12, the seeded stub MR),
+# click-bitbucket (phase 14), click-avatars (phase 18, the avatars run's repo on the stub, no -HistqAvatarMode: the
+# flag would win over the Settings picker) and
+# click-menus (phase 19: a fresh fx-ops copy with a stash, a linked worktree and an untracked file, auto-fetch off).
+exit_m8_clicks() {
+  cat <<'CLICKS'
+click-github|pr-stub|-HistqGitHubStub|YES
+click-gitlab|pr-stub|-HistqGitHubStub|YES|-HistqHostingStubKind|gitlab|-HistqStubPageSeed|YES
+click-bitbucket|pr-stub|-HistqGitHubStub|YES|-HistqHostingStubKind|bitbucket
+click-avatars|graph-other|-HistqGitHubStub|YES
+click-menus|ops|-
+CLICKS
+}
+
+# The checks exit-m8 does not do: the build, Mac, interactive and VM-side items of the M8 exit list (phase 20's Phase
+# verify), and the user-run checks the phases left.
+exit_m8_manual() {
+  cat <<'NOTE'
+Not checked here (phase 20's Phase verify; record each in its ## Results):
+  (1) Build and tests: vm-build.sh -Test (Setup) published the app and ran Histq.Core.Tests and Histq.Platform.Tests
+    natively on ARM64 with 0 failed (record both counts); every hosting suite is in Histq.Core.Tests. CI runs only when
+    windows-port is pushed at the M8 exit (README "Build in WinVM2, not on CI").
+  (2) Core pr-open lines equal the Mac's for all five hosts: PROpenRequestTests (it asserts the lines recorded from
+    76522de in phase 7.1) passed in that test run and on the Mac:
+    ~/.dotnet/dotnet test windows/tests/Histq.Core.Tests/Histq.Core.Tests.csproj --filter "FullyQualifiedName~PROpenRequestTests"
+  (3) The real GitHub check above: the fresh device-flow sign-in (Disconnect, then Add Account on the same profile and
+    state folder), pr-real graded here (10-17 requests per open, 2-4 per reply and resolve, clean-up ok), the Mac
+    read-back (the reply 404, the thread unresolved).
+  (4) Real clicks, after the probe runs and before the real GitHub check, one session at a time in this order
+    (vm-install stops every running Histq: close a session's window before the next line). Check focus with vmpal_tree
+    before every click; mask on for clicks and typing:
+    click-github (phases 8-10, GitHub stub): the sidebar's PRs tab capsule, and the three capsules still whole at the
+      narrowest sidebar width; a wheel over the PR list scrolls it; the PR list and header glyphs drawn (no boxes);
+      #1 opens with its placeholder at once, then the header (back, title, #1, state pill, reload, Open on GitHub),
+      still laid out at a 480 px wide window; Conversation: the reply row grows while typing, the reaction picker
+      opens, a comment's menu lists Edit, Quote reply, Copy Markdown; the merge box (status, Checks / Comments /
+      Approvals, Merge commit picker, Checkout Locally, Close, link) and the side column; Merge -> "Merge #1?" with the
+      Mac wording -> Merge -> no error (the stub keeps no merge); Files changed -> hover shows "+" with its tooltip ->
+      "Comment on line 3" -> type -> Comment -> a thread card under line 3 with a reply box; the #1 chip on the
+      origin/feature badge; right-click it -> Create Pull Request from origin/feature... -> main <- feature, title
+      Feature, description from the template ("## Summary", the marker line) -> Create -> #3 opens in panel 2; New Tab
+      -> Clone... -> Source GitHub (the default), "5 repositories", search "dot" -> dotfiles -> location
+      C:\HistqQA\data\m8-pr-stub -> Clone -> the dotfiles tab opens from the local hosted copy.
+    click-gitlab (phase 12, GitLab stub with the page seed): MRs tab with !1 and the !1 graph chip; the MR header
+      "stub requested to merge feature into main ...", tabs Overview / Commits / Pipelines / Changes, the Review pending
+      card, the award bar, the Approve box, the merge box "Ready to merge!" with Rebase source branch, Delete source
+      branch and Squash commits, the Activity sort toggle (its arrow flips, the description stays first), the sidebar
+      rows with Edit; Squash + Merge -> "Squash and Merge !1? ..." -> Cancel.
+    click-bitbucket (phase 14, Bitbucket Cloud stub): PRs tab (My PRs #1, Review requested #2, All open); the header
+      with Approve / Request changes; the merge area (Merge commit picker, Close source branch ticked, Checkout Locally,
+      Close Pull Request); the sidebar's Builds, Reports, Merge checks, Reviewers, Tasks; Create a task "Windows QA
+      task" + Enter -> Tasks 1 with the task; Merge -> "Merge #1? ..." -> Cancel.
+    click-avatars (phase 18; no phase listed a click for it, the avatars runs grade it: a look by eye only): Settings >
+      General > Avatars > Commit avatars: Real -> the stub's picture in the graph's nodes, the selected commit's
+      detail and a Ctrl multi-selection's rows, the other@histq.invalid author still drawn generated; Colored -> the
+      graph, the detail and the rows redrawn in it; back to Generated.
+    click-menus (phase 19, the user-run follow-up): the red destructive items as drawn: readable on hover, press and
+      keyboard focus, and a disabled red item grey, in the branch, tag, stash (stash@{0}), remote (origin), worktree
+      (ops-w2), commit row, WIP row (qa-untracked.txt) and graph badge Delete menus. The submodule menu is graded by
+      the toasts run's menus step only (fx-ops has no submodule); the rejected push's Pull card by the sync run (its
+      real button).
+  (5) User-run, not part of this run (each phase's Follow-ups): gate (c) of the WebView2 page at 100 % display scale
+    (phase 2; WinVM2 runs at 200 % and its shared scale is not changed); the loopback checks of phase 5 (two Bitbucket
+    sign-ins back to back on port 47823, Azure's http://localhost redirect from a real browser, the text for a port
+    Windows refuses: real Bitbucket and Microsoft accounts, outside the Real GitHub rules); a Bitbucket sign-in (no
+    -HistqSignInRun kind for it: the run knows github, gitlab and azure); the PR chip refreshed on window activation
+    (phase 10.4: needs a pull request made elsewhere on a real host, which the Real GitHub rules forbid).
+  (6) No crash.log: every run's crash line and Cleanup's list; no token in any probe JSON (exit-m8's leak-grep) or log
+    (Cleanup's token grep); no credential or prompt window at any time (vmpal_tree).
+  (7) VM cleaned: du of C:\HistqQA from Setup and Cleanup recorded; the persistent token deleted and cmdkey /list
+    showing no Histq/ target at all; C:\HistqQA\persist removed; sshd Stopped, Manual (Cleanup's line); the build
+    output removed after the run, WinVM2's diskUsedGB before and after reported; the final report tells the user to
+    revoke the Histq grant at github.com/settings/applications (a local delete does not revoke it).
+NOTE
+}
+
+exit_m8_plan() {
+  [ $# -le 1 ] || usage
+  local dir="${1-$HOME/Downloads/HistqQA-probes/m8-exit}" count index=0
+  # The "First:" line's rm -f is run as printed: no empty folder, /, $HOME or a quote that ends its quoting.
+  while [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
+  case "$dir" in
+    "" | "${HOME%/}" | *"'"*)
+      echo "qa-data: refused results folder '${1-}': empty, /, \$HOME or holding a single quote (its rm -f line is run as printed)" >&2
+      exit 2 ;;
+  esac
+  local name setup probe check fields rest names probes id run_real=""
+  local exec="\"\$VMPAL\" --cli exec \"$m8_vm\""
+  id="$(exit_m8_persist_id)"
+  count="$(exit_m8_runs | grep -c .)"
+  echo "M8 exit run: $count probe runs in $m8_vm on the vm-build.sh build (plan README, VM chain; pr-real is the real"
+  echo "  GitHub check), then:"
+  echo "  windows/scripts/qa-data.sh exit-m8 $dir"
+  echo "Build (on the Mac; VMBUILD chain, only when no other session builds in $m8_vm): bash windows/scripts/vm-build.sh -Test"
+  echo "  -> C:\\Build\\Histq\\out\\arm64 (app\\Histq.exe, vm-install.ps1 beside it), Core and Platform tests 0 failed."
+  echo "Fixtures (on the Mac): windows/scripts/qa-data.sh fixtures ~/Downloads/HistqQA-data graph ops and"
+  echo "  windows/scripts/qa-data.sh perf-fixtures ~/Downloads/HistqQA-data; copy fx-graph, fx-ops, fx-big-1m,"
+  echo "  fx-deep-file and fx-big-file .zip to '$m8_vm:C:\\HistqQA\\data'; then"
+  echo "  windows/scripts/qa-data.sh pr-stub-repo > ~/Downloads/HistqQA-data/m8-pr-stub.ps1 &&"
+  echo "  \"\$VMPAL\" --cli cp ~/Downloads/HistqQA-data/m8-pr-stub.ps1 '$m8_vm:C:\\HistqQA\\data' (the pr runs make it again)."
+  echo "Each run: its \"ps\" line is one PowerShell argument, given as is (no Mac shell quoting) to $m8_vm's vmpal_exec:"
+  echo "  command powershell.exe, args -NoProfile -ExecutionPolicy Bypass -Command <ps>, timeoutSeconds 1800 (or saved"
+  echo "  as an ASCII .ps1 in C:\\HistqQA\\data and run with -File). It empties the run's root (C:\\HistqQA\\m8-exit\\<name>)"
+  echo "  and state folder (C:\\HistqQA\\state\\m8-exit-<name>), makes a fresh fixture, then runs the build and prints"
+  echo "  exit=<Histq's code> (0 expected; 2 for the refused runs). Then its \"fetch\" line, then its \"crash\" line (expect"
+  echo "  no output); its \"check\" line grades it alone (but the refused and recolour runs, graded only by exit-m8)."
+  echo "  PowerShell 5 Start-Process splits an argument at spaces: every -AppArgs value is passed as '\"<value>\"'."
+  # Only this plan's own file names are removed, never the folder: a results dir given by mistake loses nothing else;
+  # exit-m8 refuses a folder holding any other file (incoming copies land beside it, not in it).
+  names=$(exit_m8_expected | tr '\n' ' ')
+  probes=$(exit_m8_runs | cut -d'|' -f3 | sort -u | tr '\n' ' ')
+  echo "  First: mkdir -p '$dir' '$dir-incoming' && (cd '$dir' && rm -f ${names% }) && (cd '$dir-incoming' && rm -f ${probes% })"
+  echo
+  echo "Setup (VM): du, then the fixtures, git, the build, the pr-stub script and the persistent profile checked,"
+  echo "  C:\\HistqQA\\m8-exit and the m8-exit state folders emptied, the Histq/ credentials listed (expect only the"
+  echo "  persistent profile's Histq/github.$id.github.com, no note, then setup: ready):"
+  echo "  du:    $m8_du"
+  printf '  ps:    %s' "\$g='C:\\Program Files\\Git\\cmd\\git.exe'; \$b='C:\\Build\\Histq\\out\\arm64'; "
+  printf '%s' "foreach (\$z in 'graph', 'ops', 'big-1m', 'deep-file', 'big-file') { if (-not (Test-Path \"C:\\HistqQA\\data\\fx-\$z.zip\")) { throw \"missing C:\\HistqQA\\data\\fx-\$z.zip (qa-data.sh fixtures / perf-fixtures)\" } }; "
+  printf '%s' "if (-not (Test-Path \$g)) { throw \"no git at \$g\" }; "
+  printf '%s' "if (-not (Test-Path \"\$b\\vm-install.ps1\") -or -not (Test-Path \"\$b\\app\\Histq.exe\")) { throw \"no build at \$b (vm-build.sh)\" }; "
+  printf '%s' "if (-not (Test-Path C:\\HistqQA\\data\\m8-pr-stub.ps1)) { throw 'missing C:\\HistqQA\\data\\m8-pr-stub.ps1 (qa-data.sh pr-stub-repo)' }; "
+  printf '%s' "if (-not (Test-Path $m8_persist\\state\\profiles.json)) { 'note: no persistent profile in $m8_persist: seed it (below) before the real GitHub check' }; "
+  printf '%s' "Remove-Item -Recurse -Force $m8_root, C:\\HistqQA\\state\\m8-exit-* -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force $m8_root | Out-Null; "
+  printf '%s\n' "cmdkey.exe /list | Select-String -SimpleMatch 'Histq/' | ForEach-Object { 'credential: ' + \$_.Line.Trim() }; 'setup: ready'"
+  echo "  Seed a missing persistent profile (README \"Persistent sign-in\"; the real GitHub check's sign-in then adds the"
+  echo "  account): windows/scripts/qa-data.sh persist-profile > ~/Downloads/HistqQA-data/m8-persist.ps1 &&"
+  echo "  \"\$VMPAL\" --cli cp ~/Downloads/HistqQA-data/m8-persist.ps1 '$m8_vm:C:\\HistqQA\\data' && $exec --timeout 2m --"
+  echo "  powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m8-persist.ps1"
+  while IFS='|' read -r name setup probe check fields rest <&3; do
+    [ -n "$name" ] || continue
+    index=$((index + 1))
+    if [ "$setup" = persist ]; then
+      run_real="$index|$name|$setup|$probe|$check|$fields|$rest"
+      continue
+    fi
+    exit_m8_print_run "$index" "$count" "$dir" "$name" "$setup" "$probe" "$check" "$fields" "$rest"
+  done 3< <(exit_m8_runs)
+  echo
+  echo "Real clicks (item (4) below), after the probe runs: one \"ps\" line per session, started in the background with"
+  echo "  timeoutSeconds 10800 (the VM tool stops the app when its command returns; the line ends when the window closes):"
+  local flags
+  while IFS='|' read -r name setup flags <&3; do
+    [ -n "$name" ] || continue
+    [ "$flags" = - ] && flags=""
+    printf '  %-15s ' "$name:"
+    if [ "$name" = click-menus ]; then
+      # fx-ops plus a stash (its dirty app.txt), a linked worktree and an untracked file for the WIP row's menu.
+      local root="$m8_root\\$name" state="C:\\HistqQA\\state\\m8-exit-$name"
+      printf '%s' "\$g='C:\\Program Files\\Git\\cmd\\git.exe'; \$r='$root'; \$o=\"\$r\\ops\"; Remove-Item -Recurse -Force \$r, $state -ErrorAction SilentlyContinue; "
+      printf '%s' "Expand-Archive -Force C:\\HistqQA\\data\\fx-ops.zip \$r; & \$g -C \$o stash -q; "
+      printf '%s' "& \$g -C \$o worktree add -q \"\$r\\ops-w2\" -b qa-wt ff-target 2>&1 | Out-Null; "
+      printf '%s' "[IO.File]::WriteAllText(\"\$o\\qa-untracked.txt\", \"qa\`n\"); & \$g -C \$o update-index -q --refresh; "
+      exit_m6_seed - ops "$state"
+      printf '%s%s; "exit=$LASTEXITCODE"\n' "$m8_launch" "'-HistqStateDir','$state','-HistqOpen','$root\\ops'"
+    else
+      exit_m8_ps "$name" "$setup" "C:\\HistqQA\\state\\m8-exit-$name" "$flags"
+    fi
+  done 3< <(exit_m8_clicks)
+  echo
+  echo "Real GitHub check (plan README: Persistent sign-in, Real GitHub rules, hard gate 4). Only while the user is there"
+  echo "  to type the device code (no one there: wait and ask, never skip). Real writes only on Coprimal/histq-deep-demo"
+  echo "  PR #2 (reply, resolve, then their clean-up); never a second profile or state folder."
+  echo "  R1 (Mac, read only): no pending review of the account on PR #2 and an unresolved thread it can resolve (expect"
+  echo "     \"pending reviews 0, unresolved threads the viewer can resolve <n>\" with n >= 1; a pending review: the user"
+  echo "     submits or discards it on github.com, never this run):"
+  cat <<'GH'
+     gh api graphql -f query='query { repository(owner: "Coprimal", name: "histq-deep-demo") { pullRequest(number: 2) { reviews(states: [PENDING], first: 5) { totalCount } reviewThreads(first: 100) { nodes { isResolved viewerCanResolve } } } } }' --jq '.data.repository.pullRequest | "pending reviews \(.reviews.totalCount), unresolved threads the viewer can resolve \([.reviewThreads.nodes[] | select((.isResolved | not) and .viewerCanResolve)] | length)"'
+GH
+  echo "  R2 (VM, interactive): the sign-in session, started in the background with timeoutSeconds 10800 (phase 6 lost a"
+  echo "     device code to a 1-hour timeout):"
+  printf '     ps:    %s%s; "exit=$LASTEXITCODE"\n' "$m8_launch" "'-HistqStateDir','$m8_persist\\state','-HistqOpenSettings','\"integrations\"'"
+  echo "     Settings opens at Integrations on profile \"QA M8 GitHub\": Disconnect the GitHub account (confirm) -> its row"
+  echo "     gone; then this line prints nothing (the token deleted):"
+  printf '       %s --timeout 1m -- powershell.exe -NoProfile -Command "cmdkey.exe /list | Select-String -SimpleMatch %s"\n' \
+    "$exec" "'$id'"
+  echo "     Add Account > GitHub (github.com) > Sign In -> read the code with vmpal_tree and ask the user to type it at"
+  echo "     github.com/login/device (never type it into a browser yourself) -> the row shows \"Connected to github.com\""
+  echo "     and \"The token is in Windows Credential Manager\" -> close Settings and the window (alt+F4) -> exit=0; the"
+  echo "     same cmdkey line then prints the one target Histq/github.$id.github.com (never its value)."
+  echo "     Then its crash line (expect no output; pr-real's run deletes this crash.log):"
+  printf '       %s --timeout 1m -- powershell.exe -NoProfile -Command ' "$exec"
+  printf '"Get-Content %s\\state\\Logs\\crash.log -ErrorAction SilentlyContinue"\n' "$m8_persist"
+  local real_index real_name real_setup real_probe real_check real_fields real_rest
+  IFS='|' read -r real_index real_name real_setup real_probe real_check real_fields real_rest <<<"$run_real"
+  echo "  R3 (VM): the real:2 run on the persistent profile's demo repo, graded by exit-m8 as pr-real (10-17 requests per"
+  echo "     open, reply and resolve 2-4 each, the clean-up deleting the reply and unresolving the thread):"
+  exit_m8_print_run "$real_index" "$count" "$dir" "$real_name" "$real_setup" "$real_probe" "$real_check" "$real_fields" "$real_rest" |
+    sed '1d; s/^/   /'
+  echo "  R4 (Mac, read only): the reply gone and the thread unresolved on GitHub (ids from pr-real.json):"
+  printf "     python3 -I -c 'import json,re,sys; p=json.load(open(sys.argv[1],encoding=\"utf-8-sig\")); r=str(p.get(\"replyId\")); t=p.get(\"threadNodeId\"); t=t if isinstance(t,str) else \"\"; ok=re.fullmatch(\"[0-9]+\",r) and re.fullmatch(\"[A-Za-z0-9_=-]+\",t); print(r, t) if ok else sys.exit(\"error: replyId or threadNodeId missing or not an id\")' '%s/pr-real.json'\n" "$dir"
+  echo "     gh api repos/Coprimal/histq-deep-demo/pulls/comments/<replyId> --silent; echo \"exit \$?\"   (expect HTTP 404, exit 1)"
+  cat <<'GH'
+     gh api graphql -f query='query { node(id: "<threadNodeId>") { ... on PullRequestReviewThread { isResolved } } }' --jq .data.node.isResolved   (expect false)
+GH
+  echo
+  echo "Cleanup (VM), after the real GitHub check and every fetch, in this order:"
+  echo "  C1 crash.log, processes and a token grep of the runs' logs and probe files (prints file names only; expect"
+  echo "     only \"scanned\"):"
+  printf '     ps:    %s' "Get-ChildItem C:\\HistqQA\\state\\m8-exit-*\\Logs\\crash.log, $m8_persist\\state\\Logs\\crash.log -ErrorAction SilentlyContinue | ForEach-Object { \"crash.log left: \$(\$_.FullName)\" }; "
+  printf '%s' "Get-Process Histq, git, histq-askpass, git-credential-manager -ErrorAction SilentlyContinue | ForEach-Object { \"process left: \$(\$_.ProcessName) \$(\$_.Id)\" }; "
+  printf '%s' "\$p='(?i:gh[opusr]_[A-Za-z0-9]{8,})|(?i:github_pat_)|(?i:glpat-)|(?i:x-access-token)|\\bBearer\\s+[A-Za-z0-9._~+/=-]|(?i:refresh_token)|histq_stub_fake_token|eyJ[A-Za-z0-9_-]{10,}\\.|ATBB[A-Za-z0-9_=-]{8,}'; "
+  printf '%s' "Get-ChildItem -Recurse -File -Force C:\\HistqQA\\state\\m8-exit-*\\Logs, C:\\HistqQA\\state\\m8-exit-*\\Probes, $m8_persist\\state -ErrorAction SilentlyContinue | "
+  printf '%s\n' "Where-Object { \$_.FullName -notlike '*\\EBWebView\\*' } | Select-String -CaseSensitive -List -Pattern \$p | ForEach-Object { \"token pattern in: \$(\$_.Path)\" }; 'scanned'"
+  echo "  C2 the persistent profile's token: every Credential Manager record of its id (the target, #oauth and any #n or"
+  echo "     #oauth#n part) deleted, then no Histq/ target at all (expect deleted lines, then \"no Histq/ target\", exit 0;"
+  echo "     \"not clean\" and exit 1 lists what is left: never delete another profile's target without asking):"
+  printf '     ps:    %s' "\$id='$id'; \$t=@(cmdkey.exe /list | Select-String -Pattern 'Histq/\\S+' -AllMatches | ForEach-Object { \$_.Matches } | ForEach-Object { \$_.Value } | Where-Object { \$_ -like \"Histq/*.\$id.*\" } | Sort-Object -Unique); "
+  printf '%s' "foreach (\$x in \$t) { cmdkey.exe /delete:\$x | Out-Null; \"deleted: \$x (cmdkey exit \$LASTEXITCODE)\" }; "
+  printf '%s\n' "\$left=@(cmdkey.exe /list | Select-String -SimpleMatch 'Histq/'); if (\$left.Count -gt 0) { \"not clean: \$(\$left.Count) Histq/ line(s) left\"; \$left | ForEach-Object { \$_.Line.Trim() }; exit 1 }; 'no Histq/ target'; exit 0"
+  echo "  C3 folders: any Histq stopped, this run's roots and state folders, the persistent profile, the pr-stub fixture,"
+  echo "     the installed build and the phases' leftovers removed, C:\\HistqQA\\persist removed when empty, sshd's state"
+  echo "     and du printed (expect sshd: Stopped, Manual, the du line, then clean, exit 0):"
+  printf '     ps:    %s' "Get-Process Histq -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue; "
+  printf '%s' "\$targets=@('$m8_root', 'C:\\HistqQA\\state\\m8-*', '$m8_persist', 'C:\\HistqQA\\data\\m8-pr-stub', 'C:\\HistqQA\\data\\m8-pr-stub.ps1', 'C:\\HistqQA\\data\\m8-persist.ps1', 'C:\\HistqQA\\builds\\arm64', "
+  printf '%s' "'C:\\HistqQA\\exit\\avatars', 'C:\\HistqQA\\exit\\avatars-gl', 'C:\\HistqQA\\exit\\perf-history', 'C:\\HistqQA\\exit\\perf-blame', 'C:\\HistqQA\\exit\\perf-recolour', "
+  printf '%s' "'C:\\HistqQA\\m6-exit\\sync', 'C:\\HistqQA\\m6-exit\\toasts', 'C:\\HistqQA\\state\\m6-exit-sync', 'C:\\HistqQA\\state\\m6-exit-toasts', 'C:\\HistqQA\\data\\m19-sync.ps1', 'C:\\HistqQA\\data\\m19-toasts.ps1'); "
+  printf '%s' "Remove-Item -Recurse -Force \$targets -ErrorAction SilentlyContinue; "
+  printf '%s' "if ((Test-Path C:\\HistqQA\\persist) -and -not (Get-ChildItem -Force C:\\HistqQA\\persist)) { Remove-Item -Force C:\\HistqQA\\persist }; "
+  printf '%s' "if (Test-Path C:\\HistqQA\\persist) { 'note: C:\\HistqQA\\persist kept, it holds: ' + ((Get-ChildItem -Force C:\\HistqQA\\persist | ForEach-Object { \$_.Name }) -join ', ') }; "
+  printf '%s' "Get-Service sshd -ErrorAction SilentlyContinue | ForEach-Object { \"sshd: \$(\$_.Status), \$(\$_.StartType)\" }; $m8_du; "
+  printf '%s\n' "\$left=@(\$targets | Where-Object { Test-Path \$_ } | ForEach-Object { Get-Item \$_ -Force -ErrorAction SilentlyContinue } | ForEach-Object { \$_.FullName }); if (\$left.Count -gt 0) { \"not clean: \$(\$left -join ', ')\"; exit 1 }; 'clean'; exit 0"
+  echo "  C4 the build output (README \"Build in the QA VM\"; only after exit-m8 passed and its results are recorded, and only"
+  echo "     when no other session builds in $m8_vm): WinVM2's diskUsedGB (vmpal_get_vm) before and after; NuGet's cache"
+  echo "     C:\\Build\\Histq\\nuget stays:"
+  printf '     ps:    %s\n' "Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force C:\\Build\\Histq\\out -ErrorAction SilentlyContinue; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
+  echo "  Then rm -rf '$dir-incoming' on the Mac, and tell the user: revoke the Histq grant at"
+  echo "  github.com/settings/applications (a local delete does not revoke it); sshd stays installed, Stopped, Manual."
+  echo
+  exit_m8_manual
+}
+
+# exit_m8_probe ident <file> <k=v,...> | refused <file>: the fields a run's JSON must record (true and false as JSON
+# booleans, anything else a string), or a refused run's checks (refused true, exit 2, ok not true, every count under
+# requests, which must be there, and the top-level request counts 0). Values come from the VM: printed with control
+# characters blanked.
+exit_m8_probe() {
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$@"
+import json
+import sys
+
+kind, path = sys.argv[1], sys.argv[2]
+with open(path, "rb") as f:
+    raw = decode(f.read())
+try:
+    probe = json.loads(raw)
+except ValueError:
+    probe = None
+failed = False
+MISSING = object()
+
+
+def v(value):
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def show(value):
+    return "missing" if value is MISSING else v(json.dumps(value))
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+def number(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+if not isinstance(probe, dict):
+    check(False, "the file is a JSON object")
+    sys.exit(1)
+leaks = leak_names(raw)
+if kind == "ident":
+    for pair in sys.argv[3].split(","):
+        key, _, want = pair.partition("=")
+        expected = {"true": True, "false": False}.get(want, want)
+        got = probe.get(key, MISSING)
+        same = got is not MISSING and type(got) is type(expected) and got == expected
+        check(same, f"{key} {show(got) if not leaks else '(withheld: a leak)'} is the planned {want}")
+elif kind == "refused":
+    check(probe.get("refused") is True, "refused true (no hosting stub flag: refused before anything)")
+    check(number(probe.get("exit")) and probe.get("exit") == 2, f"exit {show(probe.get('exit', MISSING))} is 2")
+    check(probe.get("ok") is not True, "ok not true")
+    counts = []
+
+    def walk(value, where):
+        if number(value):
+            counts.append((where, value))
+        elif isinstance(value, dict):
+            for key in sorted(value):
+                walk(value[key], f"{where}.{key}")
+        elif isinstance(value, list):
+            for at, item in enumerate(value):
+                walk(item, f"{where}[{at}]")
+
+    # Both refusal paths write their requests block (its counts all 0 when nothing was sent).
+    check(isinstance(probe.get("requests"), dict), "requests block recorded")
+    walk(probe.get("requests"), "requests")
+    for key in ("avatarRequests", "webViewRequests", "browserLaunched"):
+        if key in probe:
+            walk(probe[key], key)
+    print(f"INFO  {len(counts)} count(s) recorded")
+    nonzero = [f"{v(where)} {value}" for where, value in counts if value != 0]
+    check(not nonzero, "zero requests" + (": " + ", ".join(nonzero) if nonzero else ""))
+    if not leaks and isinstance(probe.get("error"), str):
+        print(f"INFO  error: {v(probe['error'])}")
+else:
+    print(f"qa-data: unknown exit-m8 probe kind {kind}", file=sys.stderr)
+    sys.exit(2)
+check(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
+sys.exit(1 if failed else 0)
+PY
+}
+
+# exit_m8_check <check> <file> <fields> <spec>: one run's check (see exit_m8_runs); exits 1 on a FAIL.
+exit_m8_check() {
+  local check="$1" file="$2" fields="$3" spec="$4"
+  if [ "$fields" != - ]; then
+    exit_m8_probe ident "$file" "$fields" || return 1
+  fi
+  case "$check" in
+    html) check_html "$file" ;;
+    html-interactive) check_html "$file" --interactive ;;
+    signin) check_signin "$file" ;;
+    pr) check_pr "$file" ;;
+    avatars) check_avatars "$file" ;;
+    sync) check_sync "$file" "$spec" ;;
+    toasts) check_toasts "$file" ;;
+    refused) exit_m8_probe refused "$file" ;;
+    tool:* | recolour:*) exit_m4_check "$check" "$file" "$spec" ;;
+    *) die "unknown exit check '$check'" ;;
+  esac
+}
+
+exit_m8() {
+  [ $# -eq 1 ] || usage
+  local dir="$1" expected entry base unknown="" passed=0 failures="" total=0
+  local name setup probe check fields rest spec file out
+  [ -d "$dir" ] || { echo "qa-data: no such folder: $dir" >&2; exit 2; }
+  # Only this plan's files: a stale or misnamed one is never graded (the M4 lesson), so the folder is refused.
+  expected="$(exit_m8_expected | tr '\n' ' ')"
+  while IFS= read -r entry; do
+    base="${entry##*/}"
+    if [ "$base" = .DS_Store ]; then
+      echo "WARN  ignored: $base"
+    elif [ ! -f "$entry" ] || ! has_word "$base" "$expected"; then
+      unknown="$unknown $base"
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1)
+  if [ -n "$unknown" ]; then
+    echo "FAIL  not from exit-m8-plan's list (stale or misnamed, never graded):$unknown"
+    echo "exit-m8: FAIL, $dir refused: empty it and copy the run's files again (expected: ${expected% })"
+    exit 1
+  fi
+  while IFS='|' read -r name setup probe check fields rest <&3; do
+    [ -n "$name" ] || continue
+    total=$((total + 1))
+    # The first flag's value: the spec a perf run's JSON records (and sync's name).
+    spec="${rest#*|}"
+    spec="${spec%%|*}"
+    file="$dir/$name.json"
+    echo "== $name ($name.json, $setup's $probe)"
+    if [ ! -f "$file" ]; then
+      echo "FAIL  $name: missing $file"
+      failures="$failures $name"
+      continue
+    fi
+    # A subshell: a FAIL (exit 1, or die in a checker) ends only this check.
+    if out="$( (exit_m8_check "$check" "$file" "$fields" "$spec") 2>&1)"; then
+      printf '%s\n' "$out" | sed 's/^/  /'
+      echo "PASS  $name"
+      passed=$((passed + 1))
+    else
+      printf '%s\n' "$out" | sed 's/^/  /'
+      echo "FAIL  $name"
+      failures="$failures $name"
+    fi
+  done 3< <(exit_m8_runs)
+  # Every file of the folder once more: no token text anywhere (each grader also greps its own file).
+  total=$((total + 1))
+  echo "== leak-grep (every file in $dir)"
+  if out="$( (leak_grep "$dir") 2>&1)"; then
+    printf '%s\n' "$out" | sed 's/^/  /'
+    echo "PASS  leak-grep"
+    passed=$((passed + 1))
+  else
+    printf '%s\n' "$out" | sed 's/^/  /'
+    echo "FAIL  leak-grep"
+    failures="$failures leak-grep"
+  fi
+  echo
+  if [ -n "$failures" ]; then
+    echo "exit-m8: FAIL, $passed of $total passed; failed:$failures"
+  else
+    echo "exit-m8: PASS, $passed of $total passed"
+  fi
+  exit_m8_manual
+  [ -z "$failures" ]
+}
+
+[ $# -ge 1 ] || usage
+command="$1"
+shift
+case "$command" in
+  fixtures) fixtures "$@" ;;
+  perf-fixtures) perf_fixtures "$@" ;;
+  check-tool) check_tool "$@" ;;
+  check-conflict) check_conflict "$@" ;;
+  check-conflict-writes) check_conflict_writes "$@" ;;
+  check-rebase) check_rebase "$@" ;;
+  check-activity) check_activity "$@" ;;
+  check-longline) check_longline "$@" ;;
+  check-ssh) check_ssh "$@" ;;
+  check-oprun) check_oprun "$@" ;;
+  remote-ssh) remote_ssh "$@" ;;
+  check-fetch) check_fetch "$@" ;;
+  check-autofetch) check_autofetch "$@" ;;
+  check-hints) check_hints "$@" ;;
+  check-trust) check_trust "$@" ;;
+  check-push) check_push "$@" ;;
+  check-signin) check_signin "$@" ;;
+  check-avatars) check_avatars "$@" ;;
+  check-pr) check_pr "$@" ;;
+  leak-grep) leak_grep "$@" ;;
+  persist-profile) persist_profile "$@" ;;
+  pr-stub-repo) pr_stub_repo "$@" ;;
+  check-sync) check_sync "$@" ;;
+  check-toasts) check_toasts "$@" ;;
+  check-html) check_html "$@" ;;
+  check-rows) check_rows "$@" ;;
+  check-scroll) check_scroll "$@" ;;
+  dump) dump "$@" ;;
+  check) check "$@" ;;
+  exit-m4) exit_m4 "$@" ;;
+  exit-m4-plan) exit_m4_plan "$@" ;;
+  exit-m5) exit_m5 "$@" ;;
+  exit-m5-plan) exit_m5_plan "$@" ;;
+  exit-m6) exit_m6 "$@" ;;
+  exit-m6-plan) exit_m6_plan "$@" ;;
+  exit-m7) exit_m7 "$@" ;;
+  exit-m7-plan) exit_m7_plan "$@" ;;
+  exit-m7-script) exit_m7_script "$@" ;;
+  exit-m8) exit_m8 "$@" ;;
+  exit-m8-plan) exit_m8_plan "$@" ;;
+  *) usage ;;
+esac
