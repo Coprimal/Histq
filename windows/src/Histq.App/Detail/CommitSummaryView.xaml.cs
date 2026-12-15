@@ -369,11 +369,14 @@ public sealed partial class CommitSummaryView : UserControl
     }
 
     /// <summary>Puts <paramref name="avatar"/> before <paramref name="texts"/> (a person's name over their email and
-    /// date) in a line of its own, in the texts' place.</summary>
-    private static Grid PersonLine(StackPanel texts, AvatarDisc avatar)
+    /// date) in a line of its own, in the texts' place: in the summary's stack (the scroll viewer's content; a row's
+    /// <c>Parent</c> is still null while the constructor runs).</summary>
+    private Grid PersonLine(StackPanel texts, AvatarDisc avatar)
     {
-        var parent = (Panel)texts.Parent;
+        var parent = (Panel)SummaryContent.Content;
         int at = parent.Children.IndexOf(texts);
+        if (at < 0)
+            throw new InvalidOperationException("A person row is not in the summary's stack.");
         parent.Children.RemoveAt(at);
         var line = new Grid();
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
