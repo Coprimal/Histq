@@ -6,7 +6,8 @@
 //
 // Windows rows: a file-of-commit reference on an ignored file named in a Windows path form (backslashes, `./`, `..`,
 // another case) never brings the file's content in. The newline path is committed through the index
-// (`update-index --cacheinfo`), as no file system here needs to hold it.
+// (`update-index --cacheinfo`), as no file system here needs to hold it. An ignored conflicted file's
+// `* Unmerged path` line of a staged diff never reaches the text (not on the Mac at ee39bcc).
 using System.Text;
 using System.Text.Json;
 
@@ -198,6 +199,27 @@ public sealed class AIChatReferenceTests
         Assert.False(staged.HasData);
         Assert.True(staged.AllIgnored);
         Assert.DoesNotContain("secret", staged.Text, StringComparison.Ordinal);
+    }
+
+    /// <summary>Windows: the staged diff of a conflicted merge holds <c>* Unmerged path &lt;path&gt;</c> lines; an
+    /// ignored one never reaches the resolved text, a kept one does.</summary>
+    [Fact]
+    public async Task IgnoredUnmergedPathIsLeftOut()
+    {
+        using var repo = await Repo.CreateAsync();
+        Directory.CreateDirectory(System.IO.Path.Combine(repo.Path, "secrets"));
+        await repo.CommitAsync("base", new() { ["secrets/key one.txt"] = "a\n", ["notes.txt"] = "a\n" });
+        await repo.GitAsync("checkout", "-q", "-b", "other");
+        await repo.CommitAsync("other", new() { ["secrets/key one.txt"] = "b\n", ["notes.txt"] = "b\n" });
+        await repo.GitAsync("checkout", "-q", "main");
+        await repo.CommitAsync("main", new() { ["secrets/key one.txt"] = "c\n", ["notes.txt"] = "c\n" });
+        await Assert.ThrowsAsync<GitError>(() => repo.GitAsync("merge", "-q", "other"));
+
+        var staged = await repo.ResolveAsync([new AIChatReference.Wip(true)], new AIIgnore("secrets/\n"));
+
+        Assert.DoesNotContain("key one", staged, StringComparison.Ordinal);
+        Assert.Contains("* Unmerged path notes.txt", staged, StringComparison.Ordinal);
+        Assert.Contains("[Histq: 1 files left out by .aiignore]", staged, StringComparison.Ordinal);
     }
 
     // MARK: - Budget

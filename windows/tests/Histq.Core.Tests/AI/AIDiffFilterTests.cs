@@ -9,7 +9,9 @@
 // Windows rows (the Mac reads with O_NOFOLLOW, Windows checks the entry's attributes first): a junction `.aiignore` (a
 // folder link, Windows only), a symlink one (made on the Mac too, skipped where Windows refuses to make one) and an
 // over-64 KB one are refused; a file at the limit is read. A decomposed (NFD) name matches a composed pattern. A
-// UTF-16 `.aiignore` (Windows PowerShell 5.1) is read by its BOM; invalid text or a NUL throws.
+// UTF-16 `.aiignore` (Windows PowerShell 5.1) is read by its BOM; invalid text or a NUL throws. A symlink `.aiignore`
+// tracked in the index (checked out as a plain file under `core.symlinks=false`) throws, and an ignored
+// `* Unmerged path` line of a conflicted file is dropped (not on the Mac at ee39bcc).
 using System.Text;
 
 namespace Histq.Core.Tests;
@@ -371,6 +373,116 @@ public sealed class AIDiffFilterTests
                 Assert.Throws<AIIgnore.LoadError>(() => AIIgnore.Load(dir));
             }
         });
+    }
+
+    /// <summary>A temp repo (hermetic environment, no commits) for <see cref="AIIgnore.LoadAsync"/>.</summary>
+    private static async Task WithRepoAsync(
+        Func<string, GitRunner, Dictionary<string, string>, Func<string[], byte[]?, Task<string>>, Task> body)
+    {
+        var folder = Fixtures.MakeTempDirectory("histq-aiignore-repo");
+        try
+        {
+            var repo = Path.Combine(folder, "repo");
+            var home = Path.Combine(folder, "home");
+            Directory.CreateDirectory(repo);
+            Directory.CreateDirectory(home);
+            var env = Fixtures.HermeticEnvironment(home);
+            env["GIT_CEILING_DIRECTORIES"] = folder;
+            var runner = new GitRunner(await Fixtures.GitAsync());
+            async Task<string> Git(string[] args, byte[]? stdin) =>
+                (await runner.RunAsync(args, repo, env, stdin, TimeSpan.FromSeconds(30),
+                    ct: TestContext.Current.CancellationToken)).Text.Trim();
+            await body(repo, runner, env, Git);
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(folder);
+        }
+    }
+
+    /// <summary>Windows: with <c>core.symlinks=false</c> (Git for Windows' default) a committed symlink
+    /// <c>.aiignore</c> is checked out as a plain file holding the link's target path; its index entry (mode 120000, in
+    /// either case) makes <see cref="AIIgnore.LoadAsync"/> throw instead of reading that path as the rules.</summary>
+    [Theory]
+    [InlineData(".aiignore")]
+    [InlineData(".AIIGNORE")]
+    public async Task TrackedSymlinkAIIgnoreThrows(string entry)
+    {
+        await WithRepoAsync(async (repo, runner, env, git) =>
+        {
+            await git(["init", "-q"], null);
+            await git(["config", "core.symlinks", "false"], null);
+            var blob = await git(["hash-object", "-w", "--stdin"], "patterns.txt"u8.ToArray());
+            await git(["update-index", "--add", "--cacheinfo", $"120000,{blob},{entry}"], null);
+            File.WriteAllBytes(Path.Combine(repo, ".aiignore"), "patterns.txt"u8.ToArray());
+
+            Assert.NotNull(AIIgnore.Load(repo));
+            await Assert.ThrowsAsync<AIIgnore.LoadError>(() =>
+                AIIgnore.LoadAsync(repo, runner, env, TestContext.Current.CancellationToken));
+        });
+    }
+
+    /// <summary>A missing <c>.aiignore</c> is null; an untracked or tracked regular one is read; outside a repo (git
+    /// fails) one throws.</summary>
+    [Fact]
+    public async Task LoadAsyncReadsRegularAIIgnore()
+    {
+        await WithRepoAsync(async (repo, runner, env, git) =>
+        {
+            var ct = TestContext.Current.CancellationToken;
+            File.WriteAllBytes(Path.Combine(repo, ".aiignore"), "secrets/\n"u8.ToArray());
+            await Assert.ThrowsAsync<AIIgnore.LoadError>(() => AIIgnore.LoadAsync(repo, runner, env, ct));
+
+            await git(["init", "-q"], null);
+            Assert.Equal(new AIIgnore("secrets/\n"), await AIIgnore.LoadAsync(repo, runner, env, ct));
+            await git(["add", ".aiignore"], null);
+            Assert.Equal(new AIIgnore("secrets/\n"), await AIIgnore.LoadAsync(repo, runner, env, ct));
+            File.Delete(Path.Combine(repo, ".aiignore"));
+            Assert.Null(await AIIgnore.LoadAsync(repo, runner, env, ct));
+        });
+    }
+
+    /// <summary>Windows: git's diff writes <c>* Unmerged path &lt;path&gt;</c> (raw, or read C-quoted) for a conflicted
+    /// file outside any entry; an ignored one is dropped and counted, another one kept, and a diff of unmerged paths
+    /// whose one path is not ignored is not reported as all ignored.</summary>
+    [Fact]
+    public void IgnoredUnmergedPathIsDropped()
+    {
+        var ignore = new AIIgnore("secrets/\n/café/\n");
+        const string diff = "* Unmerged path secrets/key one.pem\n"
+                            + "* Unmerged path \"caf\\303\\251/x.txt\"\n"
+                            + "* Unmerged path notes/todo.txt\n"
+                            + Readme;
+
+        var result = AIPrompts.Filtered(diff, ignore);
+
+        Assert.Equal("* Unmerged path notes/todo.txt\n" + Readme + "[Histq: 2 files left out by .aiignore]\n", result);
+        Assert.Equal("* Unmerged path notes/todo.txt\n[Histq: 1 files left out by .aiignore]\n",
+            AIPrompts.FilteredUnlessAllIgnored(
+                "* Unmerged path secrets/a.txt\n* Unmerged path notes/todo.txt\n", ignore));
+        Assert.Null(AIPrompts.FilteredUnlessAllIgnored("* Unmerged path secrets/a.txt\n", ignore));
+    }
+
+    /// <summary>Windows: a <c>Submodule &lt;path&gt; ...</c> summary (<c>diff.submodule=log</c>, outside any entry) is an
+    /// entry of its own with its log lines: an ignored one (its raw path with spaces, a quoted one, or one only a
+    /// folders-only rule matches) is dropped and counted, another one kept; one whose path is all that is ignored is
+    /// reported as all ignored.</summary>
+    [Fact]
+    public void IgnoredSubmoduleSummaryIsDropped()
+    {
+        var ignore = new AIIgnore("vendor/secret/\nsecrets/\n/café/\n");
+        const string diff = "Submodule vendor/secret 1234567..89abcde:\n"
+                            + "  > Rotate the keys\n"
+                            + "Submodule secrets/key store contains modified content\n"
+                            + "Submodule \"caf\\303\\251/x y\" 1234567...89abcde (commits not present)\n"
+                            + "Submodule my sub 0000000...89abcde (new submodule)\n"
+                            + Readme;
+
+        var result = AIPrompts.Filtered(diff, ignore);
+
+        Assert.Equal("Submodule my sub 0000000...89abcde (new submodule)\n" + Readme
+                     + "[Histq: 3 files left out by .aiignore]\n", result);
+        Assert.Null(AIPrompts.FilteredUnlessAllIgnored("Submodule vendor/secret 1234567..89abcde:\n", ignore));
     }
 
     /// <summary>A decomposed (NFD) file name matches a composed (NFC) pattern, as Swift compares Characters.</summary>

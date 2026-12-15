@@ -643,6 +643,183 @@ public sealed class AIPromptsTests
                      + "(5 lines naming files excluded by .aiignore left out)", kept);
     }
 
+    /// <summary>Windows: a line naming an ignored file whose path a word split cannot catch is left out too: a name with
+    /// spaces or parentheses (also right after an ignored folder, or inside a <c>**</c>), a rule with an escaped space
+    /// and a glob, a glob spanning a space, a C-quoted path with escaped non-ASCII bytes (after a stray quote too) or
+    /// escaped quotes, and a cut quoted path that cannot be unquoted. A quoted path that is not ignored stays.</summary>
+    [Fact]
+    public void ErrorContextDropsIgnoredPathsWordsCannotSplit()
+    {
+        var ignore = new AIIgnore(
+            "my secrets/\nnotes (v2).txt\nmy\\ key*.pem\nprod*key.json\n/café/\nsecrets/\nvault/**\na/**/key.pem\n"
+            + "my \"secret\".txt\n");
+        const string message = "husky - pre-commit hook\n"
+                               + "error: open 'my secrets/key.txt' failed\n"
+                               + "fatal: NOTES (v2).txt: Permission denied\n"
+                               + "found my key (old).pem here\n"
+                               + "check prod deploy key.json\n"
+                               + "warning: \"caf\\303\\251/secret.txt\" is ignored\n"
+                               + "it is 5\" long, see \"caf\\303\\251/a b.txt\"\n"
+                               + "error: \"caf\\303\\251/sec\n"
+                               + "error: open 'secrets/(draft) key.txt' failed\n"
+                               + "error: open vault\\[prod].key failed\n"
+                               + "error: a/my dir/key.pem: bad\n"
+                               + "warning: \"my \\\"secret\\\".txt\" is staged\n"
+                               + "warning: \"docs/r\\303\\251sum\\303\\251.txt\" has CRLF\n"
+                               + "see the notes for details\n"
+                               + "src/app.ts(3,1): error TS2304: Cannot find name 'x'\n"
+                               + "hook exited with code 1";
+
+        var kept = AIPrompts.DroppingIgnoredLines(message, ignore);
+
+        Assert.Equal("husky - pre-commit hook\n"
+                     + "warning: \"docs/r\\303\\251sum\\303\\251.txt\" has CRLF\n"
+                     + "see the notes for details\n"
+                     + "src/app.ts(3,1): error TS2304: Cannot find name 'x'\n"
+                     + "hook exited with code 1\n"
+                     + "(11 lines naming files excluded by .aiignore left out)", kept);
+    }
+
+    /// <summary>Windows: a Windows path whose <c>\</c> looks like an octal escape (<c>\2025</c>, <c>\300px</c>) stays
+    /// when no quote follows it or could open a cut name (with one after it, it goes: the accepted cost of failing
+    /// closed on a quoted name cut from the left), and a word or folder that only shares a name with a rule ending in
+    /// <c>*</c> or <c>**</c> stays; a cut quoted name stays dropped, also after a stray quote or with its start cut, and
+    /// so does a name with spaces under a rule a word split cannot catch, a folders-only one ending in <c>*</c> or
+    /// <c>**</c> included.</summary>
+    [Fact]
+    public void ErrorContextKeepsWhatOnlyLooksLikeAnIgnoredPath()
+    {
+        var ignore = new AIIgnore("vault/**\nbuild/**\ndist/**\n.env*\n/café/\nx/*/key.pem\n*/top secret.txt\n"
+                                 + "backup*/\nsecrets/*/\nkeys/**/\n");
+        const string message = "C:\\work\\2025\\repo\\src\\a.ts(3,1): error TS1005: ';' expected.\n"
+                               + "C:\\site\\assets\\300px\\logo.png: warning: large image\n"
+                               + "C:\\work\\2025\\a.ts(1,1): error: cannot find \"x\" here\n"
+                               + "error: vault unavailable\n"
+                               + "npm run build failed\n"
+                               + "the distinct values\n"
+                               + "process.env.X is undefined\n"
+                               + "it is 5\" long, see \"caf\\303\\251/sec\n"
+                               + "\\303\\251/secret.txt\" is ignored\n"
+                               + "cat .env (copy)\n"
+                               + "error: build/(x) out.js failed\n"
+                               + "error: x/my dir/key.pem: bad\n"
+                               + "error: dir (1)/top secret.txt: bad\n"
+                               + "backup failed\n"
+                               + "error: open 'backup (old)/db.sql' failed\n"
+                               + "error: open secrets/my dir/key.txt failed\n"
+                               + "error: open keys/my dir/a.txt failed\n"
+                               + "hook exited with code 1";
+
+        var kept = AIPrompts.DroppingIgnoredLines(message, ignore);
+
+        Assert.Equal("C:\\work\\2025\\repo\\src\\a.ts(3,1): error TS1005: ';' expected.\n"
+                     + "C:\\site\\assets\\300px\\logo.png: warning: large image\n"
+                     // The `\2025` line with `"x"` after it went: a quote after an escape-like `\202` may close a cut
+                     // quoted name (the accepted cost of failing closed).
+                     + "error: vault unavailable\n"
+                     + "npm run build failed\n"
+                     + "the distinct values\n"
+                     + "process.env.X is undefined\n"
+                     + "backup failed\n"
+                     + "hook exited with code 1\n"
+                     + "(10 lines naming files excluded by .aiignore left out)", kept);
+    }
+
+    /// <summary>Windows: the work per line is bounded: a 200 KB line of <c>\"</c> pairs (over 16 KiB) and a shorter
+    /// one with over 256 quotes to try are dropped whole, quickly; a line of a few quoted names is still read.</summary>
+    [Fact]
+    public void ErrorContextBoundsTheWorkPerLine()
+    {
+        var ignore = new AIIgnore("secrets/\n");
+        var huge = string.Concat(Enumerable.Repeat("\\\"", 100_000));
+        var many = string.Concat(Enumerable.Repeat("\\\"", 8_000));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+
+        var kept = AIPrompts.DroppingIgnoredLines(huge + "\n" + many + "\nsee \"a b\" and \"c d\"", ignore);
+
+        // Generous, so a busy machine never fails it: the drop counts prove the caps.
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"took {watch.Elapsed}");
+        Assert.Equal("see \"a b\" and \"c d\"\n(2 lines naming files excluded by .aiignore left out)", kept);
+    }
+
+    /// <summary>Windows: a path printed with its separators doubled (JSON, Node and Python write <c>\\</c> for each
+    /// <c>\</c>), quadrupled or mixed (<c>\/</c>) is still read, under a rule a word split cannot catch and under plain
+    /// ones; the same forms naming files no rule matches stay.</summary>
+    [Fact]
+    public void ErrorContextDropsPathsWithDoubledSeparators()
+    {
+        var ignore = new AIIgnore("my dir/secret.txt\nvault/**\n/config/keys\n");
+        const string message = "{ code: 'ENOENT', path: 'C:\\\\repo\\\\my dir\\\\secret.txt' }\n"
+                               + "{ code: 'ENOENT', path: 'C:\\\\\\\\repo\\\\\\\\my dir\\\\\\\\secret.txt' }\n"
+                               + "see C:\\/repo\\/my dir//secret.txt\n"
+                               + "open C:\\\\repo\\\\vault\\\\a.key failed\n"
+                               + "open C:\\\\\\\\repo\\\\\\\\vault\\\\\\\\a.key failed\n"
+                               + "found C:\\\\\\\\repo\\\\\\\\config\\\\\\\\keys\\\\\\\\a.json\n"
+                               + "{ code: 'ENOENT', path: 'C:\\\\repo\\\\my dir\\\\other.txt' }\n"
+                               + "open C:\\\\repo\\\\src\\\\a.key failed\n"
+                               + "hook exited with code 1";
+
+        var kept = AIPrompts.DroppingIgnoredLines(message, ignore);
+
+        Assert.Equal("{ code: 'ENOENT', path: 'C:\\\\repo\\\\my dir\\\\other.txt' }\n"
+                     + "open C:\\\\repo\\\\src\\\\a.key failed\n"
+                     + "hook exited with code 1\n"
+                     + "(6 lines naming files excluded by .aiignore left out)", kept);
+    }
+
+    /// <summary>Windows: a C-quoted name cut from the left (git <c>--stat</c> shortening a rename, or a line cut
+    /// mid-name) goes when any <c>"</c> follows its escapes, even when that quote opens a span read whole; the same
+    /// escapes read inside a span, and an escape-like Windows path with no quote after it, stay.</summary>
+    [Fact]
+    public void ErrorContextDropsCutQuotedNamesFollowedByQuotes()
+    {
+        var ignore = new AIIgnore("café/\n");
+        const string message = " .../caf\\303\\251/sub/x.txt\" => \"ok\"\n"
+                               + "\\303\\251/secret.txt\" is 5\" long\n"
+                               + "warning: \"docs/r\\303\\251sum\\303\\251.txt\" has CRLF\n"
+                               + "C:\\work\\2025\\repo\\src\\a.ts(3,1): error TS1005\n"
+                               + "hook exited with code 1";
+
+        var kept = AIPrompts.DroppingIgnoredLines(message, ignore);
+
+        Assert.Equal("warning: \"docs/r\\303\\251sum\\303\\251.txt\" has CRLF\n"
+                     + "C:\\work\\2025\\repo\\src\\a.ts(3,1): error TS1005\n"
+                     + "hook exited with code 1\n"
+                     + "(2 lines naming files excluded by .aiignore left out)", kept);
+    }
+
+    /// <summary>Windows: reading a word is cubic in its folders and grows with their length, so each line has a work
+    /// budget (<see cref="AIPrompts.MaxLineWork"/>) and goes whole when it runs out (fail closed): a 16 KiB word of
+    /// <c>a/</c> or <c>a\</c>, a 128-folder word, a 2 KiB quoted <c>"a/a/..."</c> name, a 16 KiB word of 32 long
+    /// folders and a 3 KiB base64 blob (<c>/</c> and <c>+</c> are word characters) go at once, under some 20 rules; a
+    /// line with two 15-folder <c>node_modules</c> paths and a 16 KiB line of words stay.</summary>
+    [Fact]
+    public void ErrorContextBoundsTheWorkPerWord()
+    {
+        var ignore = new AIIgnore("secrets/\nvault/**\n*.pem\nid_rsa\n/config/keys\na/**/key.pem\nmy dir/secret.txt\n"
+                                  + "notes (v2).txt\nmy\\ key*.pem\nprod*key.json\n/café/\nx/*/key.pem\n"
+                                  + "*/top secret.txt\nbackup*/\nsecrets/*/\nkeys/**/\nbuild/**\ndist/**\n*.key\n"
+                                  + "/private/\n");
+        const string path = "C:\\Users\\me\\src\\proj\\node_modules\\.pnpm\\@scope+pkg@1.2.3\\node_modules\\@scope\\pkg"
+                            + "\\lib\\esm\\internal\\utils\\file.js";
+        var slashes = string.Concat(Enumerable.Repeat("a/", 8_000));
+        var backslashes = string.Concat(Enumerable.Repeat("a\\", 8_000));
+        var deep = string.Concat(Enumerable.Repeat("ab/", 128)) + "x.txt";
+        var quoted = "see \"" + string.Concat(Enumerable.Repeat("a/", 1_000)) + "\" here";
+        var longFolders = string.Join("/", Enumerable.Repeat(new string('q', 500), 32));
+        var base64 = "token " + string.Join("/", Enumerable.Repeat("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNk+2Zn", 70));
+        var realistic = $"at {path}:3:5 from {path.Replace('\\', '/')}:9:1";
+        var words = string.Concat(Enumerable.Repeat("hello world ", 1_300)).TrimEnd();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+
+        var kept = AIPrompts.DroppingIgnoredLines(
+            string.Join("\n", slashes, backslashes, deep, quoted, longFolders, base64, realistic, words), ignore);
+
+        // Generous, so a busy machine never fails it (unbounded, a 512-byte `a/a/...` word took 49 s).
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"took {watch.Elapsed}");
+        Assert.Equal($"{realistic}\n{words}\n(6 lines naming files excluded by .aiignore left out)", kept);
+    }
+
     /// <summary>The tool step note and tool output wrapper (app text, the Mac's words).</summary>
     [Fact]
     public void ToolTextsAreTheMacs()

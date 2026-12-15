@@ -2,13 +2,16 @@
 // and lock or generated files are cut to their header because their contents only waste the size budget. `.aiignore`
 // is privacy-grade, so the paths of a file are read from every line that names them (header, renames, `---`/`+++`),
 // C-quoted paths are unquoted, and a header whose split is ambiguous is checked every way it can be read (fail closed).
-// `AIPrompts.Filtered` applies both before `Budgeted`. `AIIgnore.Load` reads a worktree's `.aiignore` (throwing on
+// `AIPrompts.Filtered` applies both before `Budgeted`. `AIIgnore.LoadAsync` reads a worktree's `.aiignore` (throwing on
 // anything but a small regular file), and `FilteredUnlessAllIgnored` reports a diff that `.aiignore` emptied, so neither
 // case sends unfiltered or empty content.
 //
 // Ported from AIDiffFilter.swift at ee39bcc. Windows: `.aiignore` is read without following a link by checking its
-// attributes first (a reparse point of any kind, a folder or a device is refused) instead of O_NOFOLLOW, and a path
-// written with `\` (Windows output) is also read with `/` separators, so a Windows path form never slips past a rule.
+// attributes first (a reparse point of any kind, a folder or a device is refused) instead of O_NOFOLLOW, and refused
+// when the index tracks it as a symlink (`LoadAsync`, as `core.symlinks=false` checks one out as a plain file); a path
+// written with `\` (Windows output) is also read with `/` separators, so a Windows path form never slips past a rule;
+// `DroppingIgnoredLines` also reads C-quoted spans and the rules a word split cannot catch (`MayNameSpannedRule`),
+// with bounded work per line; and `Filtered` also reads `* Unmerged path` and `Submodule` summary entries.
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -61,6 +64,8 @@ public sealed class AIIgnore : IEquatable<AIIgnore>
         }
 
         Rules = rules;
+        // Windows: built here, once, so concurrent readers never race on a lazy cache.
+        SpannedRules = rules.Where(IsSpanned).Select(SpannedPattern).ToList();
     }
 
     /// <summary>True when <paramref name="path"/> (relative to the repo root, <c>/</c>-separated) or a folder above it is
@@ -255,10 +260,10 @@ public sealed class AIIgnore : IEquatable<AIIgnore>
     /// Characters so a decomposed (NFD) file name still matches a composed pattern (Windows: both are composed to NFC
     /// first, as Swift compares Characters by canonical equivalence). Backtracks only to the last <c>*</c>, so it stays
     /// linear-ish.</summary>
-    internal static bool Glob(string pattern, string name)
+    internal static bool Glob(string pattern, string name) => Glob(Tokens(Characters(pattern)), Characters(name));
+
+    private static bool Glob(List<Token> p, List<string> n)
     {
-        var p = Tokens(Characters(pattern));
-        var n = Characters(name);
         var pi = 0;
         var ni = 0;
         int? star = null;
@@ -313,6 +318,140 @@ public sealed class AIIgnore : IEquatable<AIIgnore>
         return characters;
     }
 
+    /// <summary>
+    /// Windows (not on the Mac at ee39bcc): true when <paramref name="text"/> (a line of git's or a hook's output) may
+    /// name a file of a rule a word split cannot catch (<see cref="IsSpanned"/>): its segments must appear in order,
+    /// joined by <c>/</c> or <c>\</c> (anything between across a middle <c>**</c>), anywhere in the text, each glob as
+    /// written but with every <c>*</c> also crossing separators (<see cref="SpannedPattern"/>). Any line naming a
+    /// matched path holds that, so it over-excludes, the safe error. Windows: the text is also read with every run of
+    /// <c>/</c> and <c>\</c> folded into one <c>/</c>, as JSON, Node and Python print a path's <c>\</c> doubled
+    /// (<c>'C:\\repo\\my dir\\secret.txt'</c>); either reading matching is enough, so the fold only adds drops.
+    /// </summary>
+    internal bool MayNameSpannedRule(string text)
+    {
+        if (SpannedRules.Count == 0)
+            return false;
+        var characters = Characters(text);
+        if (SpannedRules.Any(pattern => Glob(pattern, characters)))
+            return true;
+        var folded = FoldedSeparators(text);
+        if (folded == text)
+            return false;
+        var foldedCharacters = Characters(folded);
+        return SpannedRules.Any(pattern => Glob(pattern, foldedCharacters));
+    }
+
+    /// <summary>Windows: <paramref name="text"/> with every run of two or more <c>/</c> and <c>\</c> as one
+    /// <c>/</c>.</summary>
+    private static string FoldedSeparators(string text)
+    {
+        var folded = new StringBuilder(text.Length);
+        for (var index = 0; index < text.Length; index++)
+        {
+            var separator = text[index] is '/' or '\\';
+            if (separator && index + 1 < text.Length && text[index + 1] is '/' or '\\')
+            {
+                while (index + 1 < text.Length && text[index + 1] is '/' or '\\')
+                    index++;
+                folded.Append('/');
+                continue;
+            }
+
+            folded.Append(text[index]);
+        }
+
+        return folded.ToString();
+    }
+
+    /// <summary>The patterns, one per rule, of <see cref="MayNameSpannedRule"/> (only the rules
+    /// <see cref="IsSpanned"/> keeps).</summary>
+    private IReadOnlyList<List<Token>> SpannedRules { get; }
+
+    /// <summary>Windows: how many rules <see cref="MayNameSpannedRule"/> reads a line with (its work per
+    /// Character).</summary>
+    internal int SpannedRuleCount => SpannedRules.Count;
+
+    /// <summary>
+    /// Windows: whether <paramref name="rule"/> can match a path that a word split of a line misses, so a line must also
+    /// be read across words: a segment holds a character words split at (a space, parentheses, a quote, an escaped
+    /// <c>*</c>), a <c>?</c>, a class that may hold one (negated, with a range or with such a character), or a <c>*</c>
+    /// that is neither the rule's first token nor its last; or a whole <c>*</c> is not the last segment, or a whole
+    /// <c>**</c> sits between two segments (both may stand for folders with spaces). A leading <c>*</c> or <c>**</c>
+    /// is caught as a word is read from each of its folders on, a trailing one as the word (cut where the name has a
+    /// space) still matches with that <c>*</c> shorter, or, ending in <c>/</c> or <c>\</c>, is read as a folder with
+    /// content (<see cref="AIPrompts.DroppingIgnoredLines"/>): so <c>vault/**</c> never drops "vault unavailable" and
+    /// <c>.env*</c> never drops <c>process.env.X</c>. A folders-only rule gets no trailing exemption (its word is read
+    /// as a file: <c>backup*/</c> with <c>backup (old)/db.sql</c>).
+    /// </summary>
+    private static bool IsSpanned(Rule rule)
+    {
+        var segments = rule.Segments;
+        for (var k = 0; k < segments.Count; k++)
+        {
+            var last = k == segments.Count - 1 && !rule.FoldersOnly;
+            if (segments[k] == "**")
+            {
+                if (k > 0 && !last)
+                    return true;
+                continue;
+            }
+
+            if (segments[k] == "*")
+            {
+                if (!last)
+                    return true;
+                continue;
+            }
+
+            var tokens = Tokens(Characters(segments[k]));
+            for (var t = 0; t < tokens.Count; t++)
+            {
+                var spans = tokens[t] switch
+                {
+                    Token.Literal literal => !AIPrompts.IsPathCharacter(literal.Character),
+                    Token.Any => true,
+                    Token.Set set => set.Negated || set.Ranges.Any(range =>
+                        range.Low != range.High || !AIPrompts.IsPathCharacter(range.Low)),
+                    _ => !(k == 0 && t == 0) && !(last && t == tokens.Count - 1),
+                };
+                if (spans)
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>Windows: <paramref name="rule"/> as one pattern over a whole line: <c>*</c>, its segments joined by a
+    /// <c>/</c>-or-<c>\</c> class, <c>*</c>. A whole <c>**</c> is a <c>*</c> with no separator after it (zero or more
+    /// folders: <c>a/**/b</c> is <c>*a[/\]*b*</c>). A folders-only rule ends in a separator before the last <c>*</c>
+    /// (<c>backup*/</c> is <c>*backup*[/\]*</c>), as a file inside the folder is named after one.</summary>
+    private static List<Token> SpannedPattern(Rule rule)
+    {
+        var separator = new Token.Set([("/", "/"), ("\\", "\\")], false);
+        var pattern = new List<Token> { new Token.Star() };
+        var separate = false;
+        foreach (var segment in rule.Segments)
+        {
+            if (separate)
+                pattern.Add(separator);
+            if (segment == "**")
+            {
+                pattern.Add(new Token.Star());
+                separate = false;
+                continue;
+            }
+
+            pattern.AddRange(Tokens(Characters(segment)));
+            separate = true;
+        }
+
+        if (rule.FoldersOnly)
+            pattern.Add(separator);
+        pattern.Add(new Token.Star());
+        return pattern;
+    }
+
     /// <summary>Why a <c>.aiignore</c> could not be loaded: it exists but is a link, not a regular file, over 64 KB,
     /// not valid text or unreadable (Swift's <c>LoadError.unreadable</c>).</summary>
     public sealed class LoadError() : Exception("The .aiignore file could not be read.");
@@ -321,14 +460,58 @@ public sealed class AIIgnore : IEquatable<AIIgnore>
     internal const int LoadLimit = 64 * 1024;
 
     /// <summary>
-    /// The <c>.aiignore</c> of <paramref name="worktree"/>: only a regular file of at most 64 KB, never read through a
-    /// link; null when it is missing. One that exists but is anything else, too big or unreadable throws
-    /// <see cref="LoadError"/>, so nothing is sent unfiltered. Windows: its attributes are read first (the entry itself,
-    /// not what a link points at), and a reparse point of any kind (a symlink, a junction, a mount point), a folder or a
-    /// device is refused before the file is opened (a folder or device again from the opened handle); the read is
-    /// capped at 64 KB + 1 byte, and the text is decoded by its BOM (<see cref="Decoded"/>).
+    /// The <c>.aiignore</c> of <paramref name="worktree"/> (<see cref="Load"/>), checked against the index too: throws
+    /// <see cref="LoadError"/> when git tracks a <c>.aiignore</c> (in any case, at any stage) that is not a regular file,
+    /// or when git fails. Windows (not on the Mac at ee39bcc, where O_NOFOLLOW refuses the link itself): with Git for
+    /// Windows' default <c>core.symlinks=false</c>, a tracked symlink (mode 120000) is checked out as a regular file
+    /// holding the link's target path, which would be read as the rules (fail open), so its index entry decides. git
+    /// runs in <paramref name="worktree"/> with <paramref name="env"/>; <c>--icase-pathspecs</c> also finds a
+    /// <c>.AIIGNORE</c> entry, which Windows opens as <c>.aiignore</c>, with <c>GIT_LITERAL_PATHSPECS=0</c> (git refuses
+    /// the two together).
     /// </summary>
-    public static AIIgnore? Load(string worktree)
+    public static async Task<AIIgnore?> LoadAsync(
+        string worktree, GitRunner runner, IReadOnlyDictionary<string, string> env, CancellationToken ct = default)
+    {
+        if (Load(worktree) is not { } ignore)
+            return null;
+        var gitEnv = new Dictionary<string, string>(env, GitRunner.EnvironmentKeyComparer)
+        {
+            ["GIT_LITERAL_PATHSPECS"] = "0",
+        };
+        GitResult result;
+        try
+        {
+            result = await runner.RunAsync(["--icase-pathspecs", "ls-files", "-s", "-z", "--", ".aiignore"],
+                worktree, gitEnv, ct: ct).ConfigureAwait(false);
+        }
+        catch (GitError)
+        {
+            throw new LoadError();
+        }
+
+        // `<mode> <object> <stage>\t<path>` records: only a regular file (100644, or 100755) is read as written.
+        foreach (var entry in result.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!entry.StartsWith("100644 ", StringComparison.Ordinal)
+                && !entry.StartsWith("100755 ", StringComparison.Ordinal))
+            {
+                throw new LoadError();
+            }
+        }
+
+        return ignore;
+    }
+
+    /// <summary>
+    /// The <c>.aiignore</c> file of <paramref name="worktree"/>, without the index check of <see cref="LoadAsync"/>
+    /// (callers use that): only a regular file of at most 64 KB, never read through a link; null when it is missing. One
+    /// that exists but is anything else, too big or unreadable throws <see cref="LoadError"/>, so nothing is sent
+    /// unfiltered. Windows: its attributes are read first (the entry itself, not what a link points at), and a reparse
+    /// point of any kind (a symlink, a junction, a mount point), a folder or a device is refused before the file is
+    /// opened (a folder or device again from the opened handle); the read is capped at 64 KB + 1 byte, and the text is
+    /// decoded by its BOM (<see cref="Decoded"/>).
+    /// </summary>
+    internal static AIIgnore? Load(string worktree)
     {
         var path = Path.Combine(worktree, ".aiignore");
         FileAttributes attributes;
@@ -440,7 +623,8 @@ public static partial class AIPrompts
     public static string? FilteredUnlessAllIgnored(string diff, AIIgnore? ignore)
     {
         var kept = Filtered(diff, ignore);
-        var hasFile = kept.Split('\n', StringSplitOptions.RemoveEmptyEntries).Any(IsFileHeader);
+        // Windows: a kept unmerged path is a file left too.
+        var hasFile = kept.Split('\n', StringSplitOptions.RemoveEmptyEntries).Any(IsEntryHeader);
         return kept == diff || hasFile ? kept : null;
     }
 
@@ -453,7 +637,17 @@ public static partial class AIPrompts
     /// (so <c>/abs/repo/secrets/key</c>, <c>a/secrets/key</c> and <c>./secrets/key</c> all match <c>secrets/**</c>).
     /// Only the naming line goes: output printed under it without the path (a code frame) stays. Windows: a word's
     /// folders are cut at <c>\</c> too, so <c>C:\repo\secrets\key</c>, <c>.\secrets\key</c> and <c>..\secrets\key</c>
-    /// match as well.
+    /// match as well; and (not on the Mac at ee39bcc) a word ending in <c>/</c> or <c>\</c> is also read as a folder
+    /// and as a folder with content (<c>secrets/(draft) key.txt</c> under <c>secrets/</c> or <c>secrets/**</c>), a line
+    /// also goes when a rule a word split cannot catch may match in it (<see cref="AIIgnore.MayNameSpannedRule"/>: a
+    /// name with spaces or parentheses), when a C-quoted span in it (<c>"caf\303\251/secret.txt"</c>, tried from each
+    /// <c>"</c> not inside a span already read) names an ignored file whole or by its words, and when it cannot be read
+    /// safely: a quoted span that is not UTF-8; an octal escape of a byte git quotes outside every span read while a
+    /// <c>"</c> could open or close a name that could not be unquoted (an unclosed or cut quote: one before the escape
+    /// that no span could be read from, one no span covers, or any after the escape); a line over 16 KiB, with over
+    /// 256 span starts to try, or whose words need more than <see cref="MaxLineWork"/> to read (bounded work, so a
+    /// line of <c>\"</c> pairs or a word of <c>a/a/a/...</c> is never slow). A Windows path with an escape-like
+    /// <c>\2025</c> and no quote after it stays.
     /// </summary>
     public static string DroppingIgnoredLines(string text, AIIgnore? ignore)
     {
@@ -462,16 +656,7 @@ public static partial class AIPrompts
         var dropped = 0;
         var kept = SplitLines(text, omittingEmpty: false).Where(line =>
         {
-            var named = PathWords(line).Any(word =>
-            {
-                // As written and without a sentence's closing dots ("see certs/server.pem.").
-                var end = word.Length;
-                while (end > 1 && word[end - 1] == '.')
-                    end--;
-                // Windows: each also read with its folders cut at `\` too.
-                return new[] { word, word[..end] }.Any(candidate =>
-                    NamesIgnored(candidate.Split('/'), ignore) || NamesIgnored(candidate.Split('/', '\\'), ignore));
-            });
+            var named = LineNamesIgnored(line, ignore);
             if (named)
                 dropped++;
             return !named;
@@ -484,12 +669,171 @@ public static partial class AIPrompts
         return output + $"({dropped} line{(dropped == 1 ? "" : "s")} naming files excluded by .aiignore left out)";
     }
 
+    /// <summary>Whether <paramref name="line"/> names a file <paramref name="ignore"/> excludes, or cannot be read
+    /// safely (<see cref="DroppingIgnoredLines"/>).</summary>
+    private static bool LineNamesIgnored(string line, AIIgnore ignore)
+    {
+        // Windows: the work per line is bounded; a line too long to read within it goes (fail closed).
+        var bytes = Encoding.UTF8.GetBytes(line);
+        var budget = new WorkBudget(MaxLineWork);
+        if (bytes.Length > MaxReadLineBytes || TextNamesIgnored(line, ignore, budget))
+            return true;
+
+        // Windows: every C-quoted span, tried from each `"` (a stray one before it never hides the real one) but those
+        // strictly inside a span already read (an escaped quote), is read whole and by its words.
+        var covered = new bool[bytes.Length];
+        var closing = -1;
+        var starts = 0;
+        var firstFailed = int.MaxValue;
+        var uncoveredQuote = false;
+        for (var start = 0; start < bytes.Length; start++)
+        {
+            if (bytes[start] != (byte)'"' || start < closing)
+                continue;
+            if (++starts > MaxQuoteStarts)
+                return true;
+            if (PathQuoting.Unquote(bytes.AsSpan(start)) is not (var name, var end))
+            {
+                // A quote no span could be read from: it may open a cut name (or close one whose start was cut).
+                firstFailed = Math.Min(firstFailed, start);
+                uncoveredQuote |= !covered[start];
+                continue;
+            }
+
+            string content;
+            try
+            {
+                content = StrictUtf8.GetString(name);
+            }
+            catch (ArgumentException)
+            {
+                return true;
+            }
+
+            if (CandidateNamesIgnored(content, ignore, budget) || TextNamesIgnored(content, ignore, budget))
+            {
+                return true;
+            }
+
+            Array.Fill(covered, true, start, end);
+            closing = start + end - 1;
+        }
+
+        // Windows: an escape of a byte git quotes (a control byte or one past ASCII) that no span above read, after a
+        // quote no span could be read from, in a line with a quote no span covers, or with any quote after it (a quoted
+        // name cut from the left, `\303\251/x.txt" => "ok"`, whose closing quote a later span took): part of a name that
+        // cannot be unquoted (an unclosed quote, a cut line), so the line goes. Without such a quote it is not git's
+        // quoting (a Windows path: `C:\work\2025\a.ts`), so it stays; with a quote after it, a Windows path goes too
+        // (`C:\work\2025\a.ts(1,1): cannot find "x"`), the accepted cost of failing closed.
+        var lastQuote = Array.LastIndexOf(bytes, (byte)'"');
+        for (var index = 0; index + 3 < bytes.Length; index++)
+        {
+            if (bytes[index] == (byte)'\\' && !covered[index]
+                && (uncoveredQuote || firstFailed < index || lastQuote > index)
+                && QuotedByteEscape(bytes.AsSpan(index + 1, 3)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>Windows: the longest line <see cref="DroppingIgnoredLines"/> reads, in UTF-8 bytes; a longer one goes
+    /// whole.</summary>
+    internal const int MaxReadLineBytes = 16 * 1024;
+
+    /// <summary>Windows: the most <c>"</c> a line's C-quoted spans are tried from; a line with more goes
+    /// whole.</summary>
+    internal const int MaxQuoteStarts = 256;
+
+    /// <summary>Windows: the work <see cref="DroppingIgnoredLines"/> may spend on one line, in the units of
+    /// <see cref="WorkBudget"/> (about 2 ns each on an M-series Mac, so a line takes at most about 150 ms there); a line
+    /// that needs more goes whole. Reading a word is cubic in its folders (every folder it may start at, every folder
+    /// it may end at, every rule) and grows with their length, so a 512-byte <c>a/a/a/...</c> word took 49 s
+    /// unbounded.</summary>
+    internal const long MaxLineWork = 80_000_000;
+
+    /// <summary>Windows: what is left of a line's <see cref="MaxLineWork"/>: each word read costs the rules times its
+    /// folders squared times its folders and characters (plus a little), each reading for rules a word split cannot
+    /// catch the spanned rules times its length (measured, so a unit is about the same time in each).</summary>
+    internal sealed class WorkBudget(long units)
+    {
+        private long left = units;
+
+        /// <summary>Takes <paramref name="cost"/>; false when the budget is spent (the line then goes).</summary>
+        public bool Spend(long cost)
+        {
+            left -= cost;
+            return left >= 0;
+        }
+    }
+
+    /// <summary>Whether <paramref name="digits"/> is the octal escape (<c>ddd</c>) of a byte git C-quotes in a path: a
+    /// control byte (under 0x20, or 0x7F) or one past ASCII.</summary>
+    private static bool QuotedByteEscape(ReadOnlySpan<byte> digits)
+    {
+        if (digits[0] is < (byte)'0' or > (byte)'3' || digits[1] is < (byte)'0' or > (byte)'7'
+            || digits[2] is < (byte)'0' or > (byte)'7')
+        {
+            return false;
+        }
+
+        var value = (digits[0] - '0') * 64 + (digits[1] - '0') * 8 + (digits[2] - '0');
+        return value is < 0x20 or 0x7F or >= 0x80;
+    }
+
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    /// <summary>Whether a word of <paramref name="text"/> names an ignored file, as written and without a sentence's
+    /// closing dots, or a rule spanning word separators may match in it.</summary>
+    private static bool TextNamesIgnored(string text, AIIgnore ignore, WorkBudget budget) =>
+        PathWords(text).Any(word =>
+        {
+            // As written and without a sentence's closing dots ("see certs/server.pem."); Windows: the second only
+            // when it differs, so a word is not read twice.
+            var end = word.Length;
+            while (end > 1 && word[end - 1] == '.')
+                end--;
+            return CandidateNamesIgnored(word, ignore, budget)
+                   || (end < word.Length && CandidateNamesIgnored(word[..end], ignore, budget));
+        }) || !budget.Spend(64L * ignore.SpannedRuleCount * text.Length) || ignore.MayNameSpannedRule(text);
+
+    /// <summary>Whether <paramref name="candidate"/> (a word, or an unquoted path) names an ignored path whole or from
+    /// one of its folders on. Windows: also read with its folders cut at <c>\</c> too; and (not on the Mac at ee39bcc)
+    /// one ending in <c>/</c> or <c>\</c> is read as a folder, as the name after it was cut off at a character words
+    /// split at (<c>secrets/(draft) key.txt</c> under <c>secrets/</c>), and as a folder holding a file (named
+    /// <c>*</c> here, which a rule's trailing <c>*</c> or <c>**</c> matches: <c>secrets/**</c>).</summary>
+    private static bool CandidateNamesIgnored(string candidate, AIIgnore ignore, WorkBudget budget)
+    {
+        var orFolder = candidate.EndsWith('/') || candidate.EndsWith('\\');
+        var slashParts = candidate.Split('/');
+        var parts = candidate.Split('/', '\\');
+        // Windows: the cut at `\` too only when there is one, so a word is not read twice.
+        return NamesIgnored(slashParts, ignore, orFolder, budget)
+               || (parts.Length != slashParts.Length && NamesIgnored(parts, ignore, orFolder, budget))
+               || (orFolder && NamesIgnored([.. parts, "*"], ignore, budget: budget));
+    }
+
     /// <summary>Whether <paramref name="parts"/> (a word cut at its folders), without its empty and all-dot parts,
-    /// names an ignored path whole or from one of its folders on.</summary>
-    internal static bool NamesIgnored(string[] parts, AIIgnore ignore)
+    /// names an ignored path whole or from one of its folders on (with <paramref name="orFolder"/>, the last part also
+    /// read as a folder). Windows: with a <paramref name="budget"/>, true when the work this takes
+    /// (<see cref="WorkBudget"/>) is more than is left of it (fail closed).</summary>
+    internal static bool NamesIgnored(string[] parts, AIIgnore ignore, bool orFolder = false,
+        WorkBudget? budget = null)
     {
         var kept = parts.Where(part => part.Length > 0 && part.Any(character => character != '.')).ToList();
-        return Enumerable.Range(0, kept.Count).Any(start => ignore.Matches(string.Join("/", kept.Skip(start))));
+        // A `\` in a part is a folder too (`AIIgnore.Matches` also reads it as `/`).
+        long count = kept.Count + kept.Sum(part => part.Count(character => character == '\\'));
+        long characters = count + kept.Sum(part => part.Length);
+        if (budget is not null
+            && !budget.Spend(ignore.Rules.Count * (count * count * (16 * count + characters) + 256)))
+        {
+            return true;
+        }
+
+        return Enumerable.Range(0, kept.Count)
+            .Any(start => ignore.Matches(string.Join("/", kept.Skip(start)), orFolder));
     }
 
     /// <summary>The words of <paramref name="line"/> for <see cref="DroppingIgnoredLines"/>: its runs of Characters
@@ -518,7 +862,7 @@ public static partial class AIPrompts
 
     /// <summary>A Character a word of <see cref="DroppingIgnoredLines"/> keeps: letters, digits and
     /// <c>/ . _ - ~ @ + \</c> (Swift's <c>isLetter</c> and <c>isNumber</c> read the first scalar).</summary>
-    private static bool IsPathCharacter(string character)
+    internal static bool IsPathCharacter(string character)
     {
         Rune.DecodeFromUtf16(character, out var first, out _);
         return Rune.IsLetter(first) || Rune.IsNumber(first)
@@ -546,7 +890,12 @@ public static partial class AIPrompts
     /// Every path a file of a diff (its lines from <see cref="SplitFiles"/>) may have: the old and new names from the
     /// <c>rename</c>/<c>copy</c> and <c>---</c>/<c>+++</c> lines of its extended header (before the first <c>@@</c> or
     /// binary patch), else from its <c>diff --git</c>/<c>--cc</c>/<c>--combined</c> header. An unquoted
-    /// <c>diff --git</c> header with spaces cannot be split for sure, so every split is returned.
+    /// <c>diff --git</c> header with spaces cannot be split for sure, so every split is returned. Windows: a
+    /// <c>* Unmerged path</c> entry gives its path as written and unquoted (git writes it raw; a quoted form is read
+    /// too), and, should the path hold a line break, every line of the entry joined back (each such line is part of
+    /// it). Windows (not on the Mac at ee39bcc): a <c>Submodule &lt;path&gt; ...</c> summary gives every split of its
+    /// first line, and of its lines up to the indented log lines joined back, at a space (and the whole), as written
+    /// and unquoted: the path is raw and may hold spaces, so every reading is checked (fail closed).
     /// </summary>
     internal static List<string> FilePaths(IReadOnlyList<string> lines)
     {
@@ -555,6 +904,41 @@ public static partial class AIPrompts
         {
             if (name is not null)
                 paths.Add(Encoding.UTF8.GetString(name));
+        }
+
+        if (lines.Count > 0 && IsUnmergedPath(lines[0]))
+        {
+            var written = string.Join("\n", lines)[UnmergedPathPrefix.Length..];
+            foreach (var candidate in new[] { lines[0][UnmergedPathPrefix.Length..], written })
+            {
+                paths.Add(candidate);
+                Add(PathQuoting.Name(Encoding.UTF8.GetBytes(candidate)));
+            }
+
+            return paths;
+        }
+
+        if (lines.Count > 0 && IsSubmoduleLine(lines[0]))
+        {
+            var summary = string.Join("\n",
+                lines.TakeWhile((line, index) => index == 0 || !line.StartsWith("  ", StringComparison.Ordinal)));
+            foreach (var written in new[] { lines[0][SubmodulePrefix.Length..], summary[SubmodulePrefix.Length..] })
+            {
+                var candidates = new List<string> { written };
+                for (var index = 0; index < written.Length; index++)
+                {
+                    if (written[index] == ' ')
+                        candidates.Add(written[..index]);
+                }
+
+                foreach (var candidate in candidates)
+                {
+                    paths.Add(candidate);
+                    Add(PathQuoting.Name(Encoding.UTF8.GetBytes(candidate)));
+                }
+            }
+
+            return paths;
         }
 
         foreach (var line in lines.Skip(1))

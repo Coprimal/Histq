@@ -471,26 +471,32 @@ public static partial class AIPrompts
     /// old or new path <paramref name="ignore"/> matches is dropped whole, header included, and counted in one closing
     /// note; a lock or generated file keeps only its header line and a note, unless it is the only file left. A diff
     /// with no file header, or with nothing to drop or cut, is returned unchanged. Text before the first header is kept.
+    /// Windows (not on the Mac at ee39bcc): a <c>* Unmerged path &lt;path&gt;</c> line (git's diff of a conflicted
+    /// file, outside any file entry) is an entry of its own, and so is a <c>Submodule &lt;path&gt; ...</c> line
+    /// (<c>diff.submodule=log</c>'s summary of a submodule, with the log lines under it); each is dropped and counted
+    /// when its path (read as a file or a folder) is ignored, and never cut as a lock file.
     /// </summary>
     public static string Filtered(string diff, AIIgnore? ignore)
     {
         var files = SplitFiles(diff)
-            .Select(file => (file.Lines, Paths: IsFileHeader(file.Lines[0]) ? FilePaths(file.Lines) : null))
+            .Select(file => (file.Lines, Paths: IsEntryHeader(file.Lines[0]) ? FilePaths(file.Lines) : null,
+                Summary: !IsFileHeader(file.Lines[0])))
             .ToList();
         var kept = files
-            .Where(file => file.Paths?.Any(path => ignore?.Matches(path) == true) != true)
+            .Where(file => file.Paths?.Any(path => ignore?.Matches(path, orFolder: file.Summary) == true) != true)
             .ToList();
         var dropped = files.Count - kept.Count;
         // A lock file that is the only change is kept whole: its contents are then all there is to describe.
-        var changes = kept.Count(file => file.Paths is not null);
-        bool Cut(IReadOnlyList<string>? paths) => changes > 1 && paths?.Any(IsLockOrGenerated) == true;
-        if (dropped == 0 && !kept.Any(file => Cut(file.Paths)))
+        var changes = kept.Count(file => file.Paths is not null && !file.Summary);
+        bool Cut((List<string> Lines, List<string>? Paths, bool Summary) file) =>
+            changes > 1 && !file.Summary && file.Paths?.Any(IsLockOrGenerated) == true;
+        if (dropped == 0 && !kept.Any(Cut))
             return diff;
 
         var output = new StringBuilder();
         foreach (var file in kept)
         {
-            if (Cut(file.Paths))
+            if (Cut(file))
             {
                 output.Append(file.Lines[0]).Append("\n[Histq: contents of this generated or lock file left out]\n");
             }
@@ -590,7 +596,8 @@ public static partial class AIPrompts
     }
 
     /// <summary>The diff's files (each starting at a <c>diff --git</c>, <c>diff --cc</c> or <c>diff --combined</c>
-    /// line), as lines without their line break, and each file's size in UTF-8 bytes.</summary>
+    /// line), as lines without their line break, and each file's size in UTF-8 bytes. Windows: a
+    /// <c>* Unmerged path</c> or <c>Submodule</c> line starts an entry too (<see cref="IsEntryHeader"/>).</summary>
     internal static List<(List<string> Lines, int Size)> SplitFiles(string diff)
     {
         var files = new List<(List<string> Lines, int Size)>();
@@ -606,7 +613,7 @@ public static partial class AIPrompts
             lines.RemoveAt(lines.Count - 1);
         foreach (var line in lines)
         {
-            if (IsFileHeader(line) || files.Count == 0)
+            if (IsEntryHeader(line) || files.Count == 0)
                 files.Add(([], 0));
             files[^1].Lines.Add(line);
             files[^1] = (files[^1].Lines, files[^1].Size + Utf8(line) + 1);
@@ -618,6 +625,28 @@ public static partial class AIPrompts
     internal static bool IsFileHeader(string line) =>
         line.StartsWith("diff --git ", StringComparison.Ordinal) || line.StartsWith("diff --cc ", StringComparison.Ordinal)
         || line.StartsWith("diff --combined ", StringComparison.Ordinal);
+
+    /// <summary>Windows (not on the Mac at ee39bcc): the line git's diff writes for a conflicted file instead of an entry
+    /// (<c>* Unmerged path &lt;path&gt;</c>, the path raw, not C-quoted). A hunk or combined-diff body line starts with a
+    /// space, <c>+</c>, <c>-</c> or <c>\</c> and a binary patch line with a letter, so this one never sits inside a
+    /// hunk.</summary>
+    internal static bool IsUnmergedPath(string line) => line.StartsWith(UnmergedPathPrefix, StringComparison.Ordinal);
+
+    internal const string UnmergedPathPrefix = "* Unmerged path ";
+
+    /// <summary>Windows (not on the Mac at ee39bcc): the line git's diff writes for a submodule with
+    /// <c>diff.submodule=log</c> (or <c>diff</c>), outside any entry:
+    /// <c>Submodule &lt;path&gt; &lt;old&gt;..&lt;new&gt;:</c>, <c>... (new submodule)</c>,
+    /// <c>... contains modified content</c>, the path raw; the log lines under it are indented
+    /// (<c>  &gt; subject</c>), so this never sits inside a hunk or another summary.</summary>
+    internal static bool IsSubmoduleLine(string line) => line.StartsWith(SubmodulePrefix, StringComparison.Ordinal);
+
+    internal const string SubmodulePrefix = "Submodule ";
+
+    /// <summary>A line that starts an entry of <see cref="SplitFiles"/>: a file header, an unmerged path or a submodule
+    /// summary.</summary>
+    internal static bool IsEntryHeader(string line) =>
+        IsFileHeader(line) || IsUnmergedPath(line) || IsSubmoduleLine(line);
 
     // MARK: - Answers
 
