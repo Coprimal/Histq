@@ -19,6 +19,19 @@
   globalThis.histqTerminal = { counters, get term() { return term; } };
   document.addEventListener('securitypolicyviolation', () => { counters.csp++; });
 
+  // Clipboard and dropped text reach the shell only through the host's filtered paste (TerminalPaste.Safe):
+  // the browser's own paste (Shift+Insert and any other native trigger) and drag-and-drop are stopped here, in the
+  // capture phase, before xterm's textarea handler pastes the raw text (xterm.js 6.0.0 does not filter ESC[201~). A
+  // native paste asks the host instead, as Ctrl+V does.
+  document.addEventListener('paste', (e) => {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (term) post({ type: 'shortcut', name: 'paste' });
+  }, true);
+  for (const kind of ['drop', 'dragover']) {
+    document.addEventListener(kind, (e) => { e.preventDefault(); e.stopImmediatePropagation(); }, true);
+  }
+
   // GlassStyle.terminal*: the foreground is white 0.86 over the background, pre-blended (opaque) so both renderers
   // draw the same colour.
   const theme = {

@@ -289,10 +289,14 @@ internal sealed partial class TerminalWebView : UserControl
     /// <summary>Pastes <paramref name="text"/> (the clipboard, read by the owner) through the page's xterm, as typed
     /// input: bracketed when the program asked for it, its line endings made CR, sent in input messages under the 64 KB
     /// cap. False, sending nothing, before <see cref="ReplayDone"/> or for an empty text or one over 1 M UTF-16
-    /// units.</summary>
+    /// units, or for a text left empty once its control characters are dropped (<see cref="TerminalPaste.Safe"/>: tab, CR
+    /// and LF stay; an ESC could end bracketed paste early and run the rest as typed commands).</summary>
     public bool Paste(string text)
     {
         if (_closed || !IsReplayDone || text.Length is 0 or > MaxCopyChars)
+            return false;
+        text = TerminalPaste.Safe(text);
+        if (text.Length is 0)
             return false;
         Post(Message("paste", w => w.WriteString("data", text)));
         return true;
