@@ -1253,7 +1253,7 @@ namespace Histq.App
             {
                 if (_draws.Count >= MaxDraws)
                     return;
-                var draw = new Draw(now, entryId);
+                var draw = new Draw(now, entryId, length);
                 _draws.Add(draw);
                 _pendingDraws.Add(draw);
             }
@@ -1529,13 +1529,33 @@ namespace Histq.App
                 double windowMs = Ms(end - start);
                 long gap = 0;
                 int frames = 0;
+                List<SlowFrameProbe> slow = [];
+                int slowCount = 0;
                 for (int index = 0; index < _frames.Count; index++)
                 {
                     long at = _frames[index];
                     if (at >= start && at <= end)
                         frames++;
                     if (index > 0 && at >= start && _frames[index - 1] <= end)
-                        gap = Math.Max(gap, at - _frames[index - 1]);
+                    {
+                        long step = at - _frames[index - 1];
+                        gap = Math.Max(gap, step);
+                        // Diagnostics: the gaps over the gate's 50 ms, with the answer length drawn last before them.
+                        if (Ms(step) > 50)
+                        {
+                            slowCount++;
+                            if (slow.Count < 40)
+                            {
+                                Draw? drawn = _draws.LastOrDefault(draw => draw.At <= at && draw.Entry == _answerEntry);
+                                slow.Add(new SlowFrameProbe
+                                {
+                                    AtMs = Ms(_frames[index - 1] - start),
+                                    GapMs = Ms(step),
+                                    DrawnLength = drawn?.Length,
+                                });
+                            }
+                        }
+                    }
                 }
 
                 _result.Streaming = new StreamingProbe
@@ -1552,6 +1572,8 @@ namespace Histq.App
                     UpdatesPerSecondMean = Math.Round(updates.Count / Math.Max(1.0, windowMs / 1000), 2),
                     Frames = frames,
                     LongestFrameGapMs = frames == 0 ? null : Ms(gap),
+                    SlowFrames = slowCount,
+                    SlowFrameList = slow,
                 };
             }
 
@@ -1595,11 +1617,14 @@ namespace Histq.App
         private double? Rel(long stamp) => stamp == 0 ? null : Ms(stamp - _origin);
 
         /// <summary>An entry's text drawn (with text) and the next Rendering after it.</summary>
-        private sealed class Draw(long at, Guid entry)
+        private sealed class Draw(long at, Guid entry, int length)
         {
             public long At { get; } = at;
 
             public Guid Entry { get; } = entry;
+
+            /// <summary>The drawn text's length (UTF-16 units).</summary>
+            public int Length { get; } = length;
 
             public long FrameAt { get; set; }
         }
@@ -1673,6 +1698,22 @@ namespace Histq.App
             public double UpdatesPerSecondMean { get; set; }
             public int Frames { get; set; }
             public double? LongestFrameGapMs { get; set; }
+
+            /// <summary>Diagnostics: how many Rendering gaps were over 50 ms, and the first 40 of them.</summary>
+            public int SlowFrames { get; set; }
+
+            public List<SlowFrameProbe> SlowFrameList { get; set; } = [];
+        }
+
+        /// <summary>A Rendering gap over 50 ms: where it began in the answer stream (negative when it began before the
+        /// first answer chunk), how long, and the answer's drawn length then.</summary>
+        private sealed class SlowFrameProbe
+        {
+            public double AtMs { get; set; }
+
+            public double GapMs { get; set; }
+
+            public int? DrawnLength { get; set; }
         }
 
         private sealed class StopProbe
