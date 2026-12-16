@@ -1,0 +1,176 @@
+// The terminal page (TerminalWebView.cs): xterm.js 6.0.0 with @xterm/addon-fit 0.11.0, @xterm/addon-webgl 0.19.0
+// and @xterm/addon-web-links 0.12.0 (UMD bundles, see THIRD-PARTY-NOTICES.txt). Option and API names checked against
+// those packages' typings. Mac: SwiftTerm in App/Terminal/TerminalPanel.swift, colours from App/GlassStyle.swift
+// 259-283 at ee39bcc.
+//
+// Host -> page (JSON data only, never script): init {options, replay, buildNumber}, output {data, n, g},
+// replay-end, setOptions {options}. Page -> host: resize {cols, rows}, ready, replay-done, input {data, binary?},
+// ack {n, g} (after xterm's write callback), open-link {uri}.
+// Output from the shell is untrusted: OSC 52 is swallowed, titles (OSC 0/2) and OSC 7 have no listener, and links
+// (OSC 8 and plain-text URLs) reach the host only on Ctrl+click and only for http/https.
+'use strict';
+(() => {
+  const view = window.chrome && window.chrome.webview;
+  if (!view) return;
+
+  // Read by QA probes through the DevTools protocol; nothing here is sent to the host.
+  const counters = { osc52: 0, csp: 0, contextLoss: 0, renderer: 'none' };
+  globalThis.histqTerminal = { counters, get term() { return term; } };
+  document.addEventListener('securitypolicyviolation', () => { counters.csp++; });
+
+  // GlassStyle.terminal*: the foreground is white 0.86 over the background, pre-blended (opaque) so both renderers
+  // draw the same colour.
+  const theme = {
+    background: '#252527', foreground: '#E0E0E1', cursor: '#2F86FB', cursorAccent: '#252527',
+    selectionBackground: 'rgba(255, 255, 255, 0.22)',
+    black: '#1C1C1E', red: '#F0605C', green: '#5CC98A', yellow: '#F2B630',
+    blue: '#5E8EF0', magenta: '#E260B0', cyan: '#4FB8D6', white: '#D1D1D6',
+    brightBlack: '#636366', brightRed: '#FF7B77', brightGreen: '#7FE0A5', brightYellow: '#FFCB5C',
+    brightBlue: '#82A9FF', brightMagenta: '#F07FC4', brightCyan: '#74CFE8', brightWhite: '#FFFFFF',
+  };
+
+  // UTF-16 units per input message: at most 48 KB of UTF-8, under the host's 64 KB cap.
+  const inputUnits = 16384;
+  const container = document.getElementById('terminal');
+  let term = null;
+  let fit = null;
+  let sentCols = 0;
+  let sentRows = 0;
+  let fitQueued = false;
+
+  const post = (message) => view.postMessage(message);
+
+  const isWebLink = (text) => {
+    try {
+      const url = new URL(text);
+      return url.protocol === 'http:' || url.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  };
+
+  const openLink = (event, uri) => {
+    if (event && event.ctrlKey && typeof uri === 'string' && isWebLink(uri)) post({ type: 'open-link', uri });
+  };
+
+  // Prefs (TerminalPanel.swift 201-237): cursor without blink; bold off draws bold cells at the normal weight and
+  // normal colour.
+  const terminalOptions = (o) => {
+    const bold = o.boldText === true;
+    const size = Number(o.fontSize);
+    const scrollback = Number(o.scrollback);
+    return {
+      fontFamily: typeof o.fontFamily === 'string' && o.fontFamily ? o.fontFamily : 'Cascadia Mono, Consolas, monospace',
+      fontSize: size >= 6 && size <= 72 ? size : 12,
+      fontWeight: 'normal',
+      fontWeightBold: bold ? 'bold' : 'normal',
+      drawBoldTextInBrightColors: bold,
+      cursorStyle: o.cursorStyle === 'underline' || o.cursorStyle === 'bar' ? o.cursorStyle : 'block',
+      cursorBlink: false,
+      scrollback: Number.isInteger(scrollback) && scrollback >= 0 ? scrollback : 10000,
+    };
+  };
+
+  const postInput = (data, binary) => {
+    for (let i = 0; i < data.length;) {
+      let end = Math.min(i + inputUnits, data.length);
+      const last = data.charCodeAt(end - 1);
+      if (end < data.length && last >= 0xD800 && last <= 0xDBFF) end--;
+      const chunk = data.slice(i, end);
+      post(binary ? { type: 'input', data: chunk, binary: true } : { type: 'input', data: chunk });
+      i = end;
+    }
+  };
+
+  // A zero-size container (a collapsed drawer) keeps the last size: the fit addon's minimum would reflow the shell.
+  const fitNow = () => {
+    const box = container.getBoundingClientRect();
+    if (!term || box.width < 1 || box.height < 1) return;
+    fit.fit();
+    if (term.cols !== sentCols || term.rows !== sentRows) {
+      sentCols = term.cols;
+      sentRows = term.rows;
+      post({ type: 'resize', cols: sentCols, rows: sentRows });
+    }
+  };
+
+  const queueFit = () => {
+    if (fitQueued) return;
+    fitQueued = true;
+    requestAnimationFrame(() => {
+      fitQueued = false;
+      fitNow();
+    });
+  };
+
+  const useWebgl = () => {
+    try {
+      const webgl = new WebglAddon.WebglAddon();
+      webgl.onContextLoss(() => {
+        counters.contextLoss++;
+        counters.renderer = 'dom';
+        webgl.dispose();
+      });
+      term.loadAddon(webgl);
+      counters.renderer = 'webgl';
+    } catch {
+      counters.renderer = 'dom';
+    }
+  };
+
+  const init = (m) => {
+    if (term) return;
+    const build = Number(m.buildNumber);
+    term = new Terminal({
+      ...terminalOptions(m.options || {}),
+      theme,
+      windowsPty: Number.isInteger(build) && build > 0 ? { backend: 'conpty', buildNumber: build } : { backend: 'conpty' },
+      linkHandler: { activate: openLink, allowNonHttpProtocols: false },
+    });
+    // OSC 52 (clipboard): handled, no effect.
+    term.parser.registerOscHandler(52, () => {
+      counters.osc52++;
+      return true;
+    });
+    term.onData((data) => postInput(data, false));
+    term.onBinary((data) => postInput(data, true));
+    fit = new FitAddon.FitAddon();
+    term.loadAddon(fit);
+    term.loadAddon(new WebLinksAddon.WebLinksAddon(openLink));
+    term.open(container);
+    useWebgl();
+    fitNow();
+    new ResizeObserver(queueFit).observe(container);
+    post({ type: 'ready' });
+    // Nothing to replay: input may reach the shell at once.
+    if (m.replay !== true) post({ type: 'replay-done' });
+  };
+
+  view.addEventListener('message', (e) => {
+    const m = e.data;
+    if (!m || typeof m !== 'object') return;
+    switch (m.type) {
+      case 'init':
+        init(m);
+        break;
+      case 'output':
+        if (term && typeof m.data === 'string') {
+          const { n, g } = m;
+          term.write(m.data, () => post({ type: 'ack', n, g }));
+        }
+        break;
+      case 'replay-end':
+        // After every replayed byte is parsed (writes complete in order).
+        if (term) term.write('', () => post({ type: 'replay-done' }));
+        break;
+      case 'setOptions':
+        if (term && m.options && typeof m.options === 'object') {
+          Object.assign(term.options, terminalOptions(m.options));
+          queueFit();
+        }
+        break;
+      default:
+        break;
+    }
+  });
+})();

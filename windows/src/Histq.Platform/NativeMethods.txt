@@ -24,3 +24,17 @@ CRED_MAX_GENERIC_TARGET_NAME_LENGTH
 WIN32_ERROR
 SetErrorMode
 GetErrorMode
+CreatePseudoConsole
+ResizePseudoConsole
+ClosePseudoConsole
+CreatePipe
+InitializeProcThreadAttributeList
+UpdateProcThreadAttribute
+DeleteProcThreadAttributeList
+CreateProcessW
+STARTUPINFOEXW
+PROCESS_INFORMATION
+PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
+PROC_THREAD_ATTRIBUTE_JOB_LIST
+GetExitCodeProcess
+CloseHandle

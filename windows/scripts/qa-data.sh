@@ -3,6 +3,9 @@
 #
 # Usage:
 #   windows/scripts/qa-data.sh fixtures [out] [name...]
+#       Every run also writes [out]/terminal-5mb.txt (M10 gate T1, QaTerminalRun): 65,535 lines of 78 printable ASCII
+#       characters and CRLF, then the sentinel line QA-TERMINAL-5MB-SENTINEL-7F3A9C padded with dots to 80 bytes, 5 MiB
+#       in all, the same bytes on every run; the name terminal makes only that file.
 #       With names (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts, avatars; an fx- prefix and a .zip suffix are dropped), builds and zips
 #       only those, into [out]. Without, builds scripts/make-fixtures.sh's repos (--big 200000 --portable) in a temp folder and zips the graph fixture
 #       and the 200k-commit one into [out] (default ~/Downloads/HistqQA-data): fx-graph.zip (folder graph) and
@@ -1189,6 +1192,15 @@
 #       folder) is refused, nothing graded; a missing run or session is a FAIL. Prints each
 #       check's lines, PASS or FAIL per row and "exit-m9: PASS|FAIL, n of m passed"; exits 1 on any FAIL, missing run
 #       or refused folder, 2 on bad arguments.
+#   windows/scripts/qa-data.sh check-terminal-gate <dir>
+#       Grades gate T1 from a -HistqTerminalSpike run (QaTerminalRun in windows/src/Histq.App/Debug/QaTerminalRun.cs):
+#       <dir>/terminal-gate.json or <dir>/Probes/terminal-gate.json (or a file literally named
+#       "Probes\terminal-gate.json" from a Windows zip). One PASS/FAIL row each: echoP95Ms <= 50, echoMedianMs <= 25,
+#       firstPromptWarmMs <= 1500, firstPromptMs <= 3000, maxHostFrameGapMs <= 100, maxPageFrameGapMs <= 100,
+#       catDoneMs <= 5000, echoSamples >= 200, nonOriginRequests == 0, droppedMessages == 0, crash false; a missing,
+#       negative or non-numeric value (a boolean too) is a FAIL. INFO: the shell, the renderer, the run's ok, exit and
+#       failed step, catHostSentinelMs, replayInputDropped, osc52, exitCode. Prints "check-terminal-gate: PASS|FAIL";
+#       exits 1 on any FAIL or a missing or unreadable file, 2 on bad arguments.
 set -euo pipefail
 
 die() { echo "qa-data: $*" >&2; exit 1; }
@@ -1208,6 +1220,7 @@ usage() {
     "| check-avatars <avatars.json> [--m8] | check-pr <pr.json> [--merged] | leak-grep <file|dir>... | persist-profile" \
     "| pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
+    "| check-terminal-gate <dir>" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -1309,11 +1322,12 @@ fixtures() {
   for name in "$@"; do
     name="${name#fx-}"
     name="${name%.zip}"
-    has_word "$name" "$all" || die "unknown fixture '$name' (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts or avatars)"
+    has_word "$name" "$all terminal" || die "unknown fixture '$name' (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts, avatars or terminal)"
     names="$names $name"
   done
   [ -n "$names" ] || names="$all"
   mkdir -p "$out"
+  terminal_fixture "$out/terminal-5mb.txt"
   qa_tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-fixtures.XXXXXX")"
   if has_word big-200k "$names"; then
     "$repo_root/scripts/make-fixtures.sh" "$qa_tmp/fx" --big 200000 --portable >/dev/null
@@ -1341,6 +1355,21 @@ fixtures() {
   for name in $all; do
     if has_word "$name" "$names"; then zip_fixture "$qa_tmp/fx/$name" "$out/fx-$name.zip"; fi
   done
+}
+
+# terminal_fixture <file>: gate T1's 5 MiB print (QaTerminalRun.Sentinel; keep in sync); prints the file.
+terminal_fixture() {
+  python3 -I - "$1.partial" <<'PY'
+import sys
+
+chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" * 3
+with open(sys.argv[1], "wb") as f:
+    for i in range(65535):
+        f.write(f"{i:05d} {chars[i % 62:i % 62 + 72]}\r\n".encode("ascii"))
+    f.write(("QA-TERMINAL-5MB-SENTINEL-7F3A9C".ljust(78, ".") + "\r\n").encode("ascii"))
+PY
+  mv "$1.partial" "$1"
+  echo "$1"
 }
 
 perf_fixtures() {
@@ -7895,6 +7924,90 @@ sys.exit(1 if failed else 0)
 PY
 }
 
+check_terminal_gate() {
+  [ $# -eq 1 ] || usage
+  [ -d "$1" ] || die "no such folder: $1"
+  python3 -I - "$1" <<'PY'
+import json
+import math
+import os
+import re
+import sys
+
+folder = sys.argv[1]
+MISSING = object()
+failed = False
+
+
+def v(value, limit=300):
+    """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def show(value):
+    """A graded value: a boolean, a number or null as JSON, "missing", else only its type."""
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return type(value).__name__
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
+def integer(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+path = next((p for p in (os.path.join(folder, "terminal-gate.json"),
+                         os.path.join(folder, "Probes", "terminal-gate.json"),
+                         os.path.join(folder, "Probes\\terminal-gate.json")) if os.path.isfile(p)), None)
+probe = None
+if path is not None:
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            probe = json.load(f)
+    except (OSError, ValueError):
+        probe = None
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(folder)} holds a readable terminal-gate.json object (or Probes/terminal-gate.json)")
+    print("check-terminal-gate: FAIL")
+    sys.exit(1)
+
+print(f"INFO  shell: {v(probe.get('shell'))}, renderer: {v(probe.get('renderer'))}")
+print(f"INFO  ok: {show(probe.get('ok', MISSING))}, exit: {show(probe.get('exit', MISSING))}, "
+      f"failedStep: {v(probe.get('failedStep'))}, error: {v(probe.get('error'))}")
+rows = [
+    ("echoP95Ms", "<=", 50, number),
+    ("echoMedianMs", "<=", 25, number),
+    ("firstPromptWarmMs", "<=", 1500, number),
+    ("firstPromptMs", "<=", 3000, number),
+    ("maxHostFrameGapMs", "<=", 100, number),
+    ("maxPageFrameGapMs", "<=", 100, number),
+    ("catDoneMs", "<=", 5000, number),
+    ("echoSamples", ">=", 200, integer),
+    ("nonOriginRequests", "==", 0, integer),
+    ("droppedMessages", "==", 0, integer),
+]
+for key, op, limit, kind in rows:
+    value = probe.get(key, MISSING)
+    ok = value is not MISSING and kind(value) and (
+        value <= limit if op == "<=" else value >= limit if op == ">=" else value == limit)
+    print(f"{'PASS' if ok else 'FAIL'}  {key} {op} {limit}: {show(value)}")
+    failed |= not ok
+crash = probe.get("crash", MISSING)
+print(f"{'PASS' if crash is False else 'FAIL'}  crash false: {show(crash)}")
+failed |= crash is not False
+for key in ("catHostSentinelMs", "replayInputDropped", "osc52", "exitCode", "warm"):
+    print(f"INFO  {key}: {show(probe.get(key, MISSING))}")
+print("check-terminal-gate: FAIL" if failed else "check-terminal-gate: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
 check_html() {
   [ $# -ge 1 ] && [ $# -le 2 ] || usage
   [ $# -eq 1 ] || [ "$2" = "--interactive" ] || usage
@@ -12215,6 +12328,7 @@ case "$command" in
   check-sync) check_sync "$@" ;;
   check-toasts) check_toasts "$@" ;;
   check-html) check_html "$@" ;;
+  check-terminal-gate) check_terminal_gate "$@" ;;
   check-rows) check_rows "$@" ;;
   check-scroll) check_scroll "$@" ;;
   dump) dump "$@" ;;

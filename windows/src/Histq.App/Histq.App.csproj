@@ -58,4 +58,18 @@
     <ProjectReference Include="..\Histq.Core\Histq.Core.csproj" />
     <ProjectReference Include="..\Histq.Platform\Histq.Platform.csproj" />
   </ItemGroup>
+
+  <!-- The terminal page, served from memory by Terminal/TerminalWebView.cs under these names (Histq.Terminal.<file>).
+       xterm.js and its addons are vendored prebuilt; versions, licenses and SHA-256 in THIRD-PARTY-NOTICES.txt. -->
+  <ItemGroup>
+    <None Remove="Terminal\Assets\**" />
+    <EmbeddedResource Include="Terminal\Assets\terminal.html" LogicalName="Histq.Terminal.terminal.html" />
+    <EmbeddedResource Include="Terminal\Assets\terminal.js" LogicalName="Histq.Terminal.terminal.js" />
+    <EmbeddedResource Include="Terminal\Assets\xterm.js" LogicalName="Histq.Terminal.xterm.js" />
+    <EmbeddedResource Include="Terminal\Assets\xterm.css" LogicalName="Histq.Terminal.xterm.css" />
+    <EmbeddedResource Include="Terminal\Assets\addon-fit.js" LogicalName="Histq.Terminal.addon-fit.js" />
+    <EmbeddedResource Include="Terminal\Assets\addon-webgl.js" LogicalName="Histq.Terminal.addon-webgl.js" />
+    <EmbeddedResource Include="Terminal\Assets\addon-web-links.js" LogicalName="Histq.Terminal.addon-web-links.js" />
+    <EmbeddedResource Include="Terminal\Assets\THIRD-PARTY-NOTICES.txt" LogicalName="Histq.Terminal.THIRD-PARTY-NOTICES.txt" />
+  </ItemGroup>
 </Project>
