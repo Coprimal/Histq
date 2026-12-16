@@ -3639,6 +3639,32 @@ namespace Histq.App.Conflict
                 pair.FirstOrDefault(button => button.Visibility == Visibility.Visible) is { } shown
                     ? (shown.Seam, true, shown.Reason)
                     : (pair[0].Seam, false, pair[0].Reason))];
+
+        /// <summary>Output's header as laid out: the AI buttons icon-only, "N unresolved" shown, the AI area narrowed
+        /// (past the last fallback), whether the arrows (or the counter without them) end inside the card, and the
+        /// card's width. Null once the editor left its window (a close option's run) or the transform failed: never
+        /// throws.</summary>
+        internal (bool IconOnly, bool UnresolvedShown, bool AIClipped, bool NavigationInside, double CardWidth)?
+            QaOutputHeader()
+        {
+            if (!_outputCard.IsLoaded || XamlRoot is null)
+                return null;
+            FrameworkElement last = _next.Visibility == Visibility.Visible ? _next : _counter;
+            double right;
+            try
+            {
+                right = last.TransformToVisual(_outputCard)
+                    .TransformPoint(new Windows.Foundation.Point(last.ActualWidth, 0)).X;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+
+            return (_iconOnly, _unresolved.Visibility == Visibility.Visible,
+                !double.IsPositiveInfinity(_aiActions.MaxWidth), right <= _outputCard.ActualWidth + 0.5,
+                _outputCard.ActualWidth);
+        }
     }
 }
 
@@ -3680,7 +3706,8 @@ namespace Histq.App
     /// </list>
     /// <para>
     /// <c>&lt;stateDir&gt;\Probes\ai.json</c> (target <c>conflict</c>) holds the flags, the conflict (<c>conflictPath</c>,
-    /// <c>regions</c>, <c>unresolvedAtOpen</c>, <c>aiIgnore</c>), the buttons as drawn (<c>buttons</c>), whether the seam
+    /// <c>regions</c>, <c>unresolvedAtOpen</c>, <c>aiIgnore</c>), the buttons as drawn (<c>buttons</c>) and Output's header
+    /// as laid out (<c>outputHeader</c>, record only), whether the seam
     /// clicked, the card (<c>card</c>), the batch (<c>batch</c>: its regions' outcomes) or the chat (<c>chat</c>), the
     /// option done (<c>action</c>), what Apply landed (<c>applied</c>) and what Undo AI put back (<c>undone</c>), each as
     /// lengths, counts and booleans (the answer compared with side A then side B, the Output region with the answer as
@@ -4819,8 +4846,22 @@ namespace Histq.App
                 // The app's own reasons (fixed texts), never file text.
                 Reason = button.Reason is { } reason ? DisplayText.Sanitize(reason, 120) : null,
             })];
+            HeaderProbe? header = editor.QaOutputHeader() is { } shown
+                ? new HeaderProbe
+                {
+                    IconOnly = shown.IconOnly,
+                    UnresolvedShown = shown.UnresolvedShown,
+                    AIClipped = shown.AIClipped,
+                    NavigationInside = shown.NavigationInside,
+                    CardWidth = Math.Round(shown.CardWidth, 1),
+                }
+                : null;
             lock (_gate)
+            {
                 _result.Buttons = buttons;
+                if (header is not null)
+                    _result.OutputHeader = header;
+            }
         }
 
         /// <summary>The answer is side A then side B, with LF breaks (the stub's resolution answer, as the Mac's).</summary>
@@ -4944,6 +4985,10 @@ namespace Histq.App
             public bool? Utf8 { get; set; }
             public string? AIIgnore { get; set; }
             public List<ButtonProbe> Buttons { get; set; } = [];
+
+            /// <summary>Output's header when the buttons were read (record only: the run does not resize the
+            /// window).</summary>
+            public HeaderProbe? OutputHeader { get; set; }
             public bool ClickedBeforeOpen { get; set; }
             public bool Clicked { get; set; }
             public bool Bypassed { get; set; }
@@ -4967,6 +5012,15 @@ namespace Histq.App
             public bool Shown { get; set; }
             public bool Enabled { get; set; }
             public string? Reason { get; set; }
+        }
+
+        private sealed class HeaderProbe
+        {
+            public bool IconOnly { get; set; }
+            public bool UnresolvedShown { get; set; }
+            public bool AIClipped { get; set; }
+            public bool NavigationInside { get; set; }
+            public double CardWidth { get; set; }
         }
 
         private sealed class CardRecord

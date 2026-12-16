@@ -20,8 +20,11 @@
 //   does, so a QA launch's hook neither clicks nor logs "unavailable" before it knows.
 // - The Mac's two headers (ViewThatFits) are one: each AI button has a labelled and an icon-only instance (AIHookButton
 //   fixes it at construction), one of the two shown. Which one, and whether "N unresolved" shows, is decided from the
-//   laid-out widths when the header or its actions change size (never per frame), with the widths of the parts not
-//   shown kept from when they last were.
+//   Output card's width and the parts' natural widths when the card or the actions change size (never per frame), with
+//   the widths of the parts not shown kept from when they last were. The header itself is no measure: a header too
+//   narrow for its parts is laid out at their width and clipped, so its width never drops below theirs.
+// - Past the Mac's last fallback (icon-only, no "N unresolved") the AI buttons' area gives way, clipped at its end, so
+//   "conflict k of N" and the arrows stay in the card.
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using Histq.App.AI;
@@ -99,7 +102,12 @@ internal sealed partial class ConflictEditorView : Grid
 
     private readonly Button _reset;
     private readonly Button _undoAI;
+    private readonly Grid _outputCard;
     private readonly Grid _outputHeader;
+
+    /// <summary>The AI buttons' area in <see cref="OutputActions"/>: shown while one of them is drawn; narrowed (clipped
+    /// at its end) when even the icon-only ones leave no room for the counter and the arrows.</summary>
+    private readonly StackPanel _aiActions;
 
     /// <summary>Explain Conflict, Suggest Resolution and Suggest All, labelled ([0]) and icon-only ([1]).</summary>
     private readonly AIHookButton[] _explain;
@@ -251,6 +259,7 @@ internal sealed partial class ConflictEditorView : Grid
         sides.Children.Add(paneB);
 
         var outputCard = new Grid();
+        _outputCard = outputCard;
         outputCard.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         outputCard.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         Grid outputHeader = FilesCard.Header("", "Output", 4);
@@ -292,22 +301,35 @@ internal sealed partial class ConflictEditorView : Grid
         _next = FilesCard.HeaderButton(DownGlyph, "Next conflict", 0);
         _next.Visibility = Visibility.Collapsed;
         _next.Click += (_, _) => OnStepConflict(1);
-        OutputActions.Children.Add(_reset);
-        OutputActions.Children.Add(_undoAI);
+        _aiActions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = OutputActions.Spacing,
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed,
+        };
         foreach (AIHookButton[] pair in new[] { _explain, _resolve, _suggestAll })
         {
-            OutputActions.Children.Add(pair[0]);
-            OutputActions.Children.Add(pair[1]);
+            foreach (AIHookButton button in pair)
+            {
+                _aiActions.Children.Add(button);
+                // A button drawn or not (the host, or Settings' Show AI features): the area with it, so an empty one
+                // adds no gap.
+                button.RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => ShowAIArea());
+            }
         }
 
+        OutputActions.Children.Add(_reset);
+        OutputActions.Children.Add(_undoAI);
+        OutputActions.Children.Add(_aiActions);
         OutputActions.Children.Add(_counter);
         OutputActions.Children.Add(_unresolved);
         OutputActions.Children.Add(_previous);
         OutputActions.Children.Add(_next);
         SetColumn(OutputActions, 3);
         outputHeader.Children.Add(OutputActions);
-        // The narrowing rule follows the laid-out widths: the card's width, or the actions' own (a text, a button).
-        outputHeader.SizeChanged += (_, _) => QueueFit();
+        // The narrowing rule follows the card's width (the panel's), or the actions' own (a text, a button).
+        outputCard.SizeChanged += (_, _) => QueueFit();
         OutputActions.SizeChanged += (_, _) => QueueFit();
         outputCard.Children.Add(outputHeader);
         var outputBody = new Grid { Padding = new Thickness(1, 0, 1, 6) };
@@ -766,8 +788,15 @@ internal sealed partial class ConflictEditorView : Grid
             visible.Shown = true;
     }
 
+    /// <summary>The AI buttons' area shown while one of its buttons is drawn.</summary>
+    private void ShowAIArea()
+    {
+        bool any = _aiActions.Children.Any(button => button.Visibility == Visibility.Visible);
+        _aiActions.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
+    }
+
     /// <summary>
-    /// The narrowing rule (ConflictOutputCard's ViewThatFits), at Low priority after the header or its actions changed
+    /// The narrowing rule (ConflictOutputCard's ViewThatFits), at Low priority after the card or the actions changed
     /// size: an AI click a QA hook queued runs first, on the button it was taken on. At most once per change.
     /// </summary>
     private void QueueFit()
@@ -784,13 +813,16 @@ internal sealed partial class ConflictEditorView : Grid
 
     /// <summary>
     /// The Output header never wider than its card: the AI buttons labelled while all of it fits ("N unresolved"
-    /// included), else icon-only, and "N unresolved" shown while that fits. The widths are the laid-out ones; a part
-    /// not shown counts with its width from when it last was (one that never was is tried: shown, measured, then
-    /// kept or dropped by the next pass).
+    /// included), else icon-only, and "N unresolved" shown while that fits; past that the AI area narrows so the
+    /// counter and the arrows stay in. The room is the card's width (never the header's: a header too narrow for its
+    /// parts is laid out at their width and clipped); the parts' widths are their natural ones (a horizontal panel
+    /// measures each part unbounded), and a part not shown counts with its width from when it last was (one that never
+    /// was is tried: shown, measured, then kept or dropped by the next pass). Each decision depends only on the room
+    /// and those widths, so a pass that changes the parts leads to the same decision on the next.
     /// </summary>
     private void Fit()
     {
-        if (_released || _content.Visibility != Visibility.Visible || _outputHeader.ActualWidth <= 0)
+        if (_released || _content.Visibility != Visibility.Visible || _outputCard.ActualWidth <= 0)
             return;
         double gap = OutputActions.Spacing;
         double labelled = DrawnWidth(_explain[0], _resolve[0], _suggestAll[0]);
@@ -804,13 +836,13 @@ internal sealed partial class ConflictEditorView : Grid
         if (unresolvedShown)
             _unresolvedWidth = _unresolved.DesiredSize.Width + gap;
 
-        // The header's room for its actions: its width less the padding, the icon and title columns and the gaps.
+        // The room for the actions: the card's width less the header's padding, its icon and title columns and the
+        // gaps.
         Thickness padding = _outputHeader.Padding;
         ColumnDefinitionCollection columns = _outputHeader.ColumnDefinitions;
-        double room = _outputHeader.ActualWidth - padding.Left - padding.Right - columns[0].ActualWidth
+        double room = _outputCard.ActualWidth - padding.Left - padding.Right - columns[0].ActualWidth
             - columns[1].ActualWidth - (_outputHeader.ColumnSpacing * (columns.Count - 1));
-        // The actions without the AI buttons and "N unresolved".
-        double rest = OutputActions.DesiredSize.Width - labelled - icon - (unresolvedShown ? _unresolvedWidth : 0);
+        double rest = RestWidth();
         bool wantsUnresolved = _document?.Merge is { ConflictCount: > 0, UnresolvedCount: > 0 };
         double unresolvedWidth = wantsUnresolved ? Known(_unresolvedWidth) : 0;
 
@@ -819,6 +851,10 @@ internal sealed partial class ConflictEditorView : Grid
             iconOnly = rest + Known(_labelledWidth) + unresolvedWidth > room;
         double aiWidth = !aiShown ? 0 : iconOnly ? Known(_iconWidth) : Known(_labelledWidth);
         bool unresolvedFits = rest + aiWidth + unresolvedWidth <= room;
+        // Past the last fallback the AI area gives way (clipped at its end), never the counter and the arrows.
+        double aiMax = aiShown && rest + aiWidth > room ? Math.Max(0, room - rest - gap) : double.PositiveInfinity;
+        if (!_aiActions.MaxWidth.Equals(aiMax))
+            _aiActions.MaxWidth = aiMax;
         if (iconOnly == _iconOnly && unresolvedFits == _unresolvedFits)
             return;
         _iconOnly = iconOnly;
@@ -838,6 +874,27 @@ internal sealed partial class ConflictEditorView : Grid
         }
 
         return width;
+    }
+
+    /// <summary>The natural width of the actions shown other than the AI area and "N unresolved" (Reset, Undo AI,
+    /// "conflict k of N" or "No conflicts", the arrows), with the gaps between them.</summary>
+    private double RestWidth()
+    {
+        double width = 0;
+        int shown = 0;
+        foreach (UIElement part in OutputActions.Children)
+        {
+            if (part.Visibility != Visibility.Visible || ReferenceEquals(part, _aiActions)
+                || ReferenceEquals(part, _unresolved))
+            {
+                continue;
+            }
+
+            width += part.DesiredSize.Width;
+            shown++;
+        }
+
+        return width + (OutputActions.Spacing * Math.Max(0, shown - 1));
     }
 
     /// <summary>A kept width; 0 (tried) before the part ever showed.</summary>
