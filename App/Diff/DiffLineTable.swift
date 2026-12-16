@@ -119,6 +119,19 @@ enum DiffTableRow: Sendable {
     }
 
     var isChange: Bool { lines.contains(where: \.isChange) }
+
+    /// Whether `other` shows the same text, whatever its line numbers and band (staging a line changes both, and the
+    /// hunk headers' text: any two headers are the same).
+    func showsSame(as other: DiffTableRow) -> Bool {
+        switch (self, other) {
+        case (.single(let a), .single(let b)): a.isLine == b.isLine && (!a.isLine || a.text == b.text)
+        case (.pair(let old, let new), .pair(let otherOld, let otherNew)):
+            old?.text == otherOld?.text && new?.text == otherNew?.text
+        case (.thread(let a), .thread(let b)): a.id == b.id
+        case (.composer(let a), .composer(let b)): a == b
+        default: false
+        }
+    }
 }
 
 /// One card of a file's diff: the changes of one side, as rows for both modes.
@@ -1369,18 +1382,23 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
             // Read before the rows change: the box's row is the shown one's; so is a thread's box or editor.
             let wasTyping = composerHasFocus()
             let typingInThread = focusedThreadBox()
+            let oldRows = rows
+            // A mode change goes to the first change instead.
+            let onScreen = modeChanged ? [] : rowsOnScreen(table)
             placeRows(view)
+            let held = heldRow(of: onScreen, in: oldRows)
             layout = DiffLayout(rows: view.section.rows(view.mode),
                                 oneGutter: [.untracked, .file].contains(view.section.side))
             // The rows about to show: a mode change goes to the first change (`scrollToFirstChange`).
-            measureHeights(from: modeChanged ? rows.firstIndex(where: \.isChange).map { max(0, $0 - 3) } : nil)
+            measureHeights(from: modeChanged ? rows.firstIndex(where: \.isChange).map { max(0, $0 - 3) } : held?.row)
             (table.enclosingScrollView as? DiffScrollView)?.ruler.marks =
                 view.mode == .full ? DiffChangeRuler.marks(rows) : []
             textSelection = nil
-            // A reload after a stage keeps the scroll offset; the selection goes (its lines may be gone).
+            // A reload after a stage keeps the rows on screen in place; the selection goes (its lines may be gone).
             // `reloadData` keeps the selected row indexes, which would now point at other lines, so clear them.
             table.reloadData()
             table.deselectAll(nil)
+            if let held { scroll(table, to: placedTop(of: held.row, in: table) - held.y) }
             commentButton?.isHidden = true
             // The box closed (Esc, Cancel, Comment): give the keyboard back to the table, not the window.
             if wasTyping, composerRow == nil {
@@ -1487,6 +1505,8 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
     private func reveal(_ match: DiffSearchMatch, in table: NSTableView) {
         guard rows.indices.contains(match.row), let scroll = table.enclosingScrollView else { return }
         let clip = scroll.contentView
+        // On screen already: nothing to work out, and nothing moves.
+        if !NSLocationInRange(match.row, table.rows(in: clip.bounds)) { _ = placedTop(of: match.row, in: table) }
         let rowRect = table.rect(ofRow: match.row)
         var target = rowRect
         if let line = line(match.row, match.column),
@@ -1519,10 +1539,55 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         scroll(table, toRow: rows.firstIndex(where: \.isChange) ?? 0)
     }
 
+    /// The rows on screen and how far each is below the card's top, the ones cut at the top last; none at the top of
+    /// the file, which stays shown.
+    private func rowsOnScreen(_ table: NSTableView) -> [(row: Int, y: CGFloat)] {
+        // Not `visibleRect`, which is empty in a hidden tab.
+        guard let shown = table.enclosingScrollView?.documentVisibleRect, shown.minY > 0 else { return [] }
+        let range = table.rows(in: shown)
+        let onScreen = (range.location..<NSMaxRange(range)).map { (row: $0, y: table.rect(ofRow: $0).minY - shown.minY) }
+        return onScreen.filter { $0.y >= 0 } + onScreen.filter { $0.y < 0 }
+    }
+
+    /// Where the first of `onScreen` (rows of `oldRows`) that is still in `rows` is now. The rows before the first
+    /// change and after the last one are the same; between two changes a row is found by its text and the next two
+    /// rows' (nearest its old place when they repeat). When the rows on screen were only taken out (their hunk was
+    /// staged), the row that took their place, at the top; nil when they are gone otherwise.
+    private func heldRow(of onScreen: [(row: Int, y: CGFloat)], in oldRows: [DiffTableRow]) -> (row: Int, y: CGFloat)? {
+        guard !onScreen.isEmpty, !rows.isEmpty else { return nil }
+        let shared = min(oldRows.count, rows.count)
+        var before = 0
+        while before < shared, oldRows[before].showsSame(as: rows[before]) { before += 1 }
+        var after = 0
+        while after < shared - before,
+              oldRows[oldRows.count - 1 - after].showsSame(as: rows[rows.count - 1 - after]) { after += 1 }
+        for (row, y) in onScreen {
+            if row < before { return (row, y) }
+            if row >= oldRows.count - after { return (row + rows.count - oldRows.count, y) }
+        }
+        let changed = before..<(rows.count - after)
+        if changed.isEmpty { return (min(before, rows.count - 1), 0) }
+        // A few rows only: each one reads the whole changed part.
+        var nearest: (row: Int, y: CGFloat)?
+        for (row, y) in onScreen.prefix(8) where row + 2 < oldRows.count {
+            let found = changed.filter { index in
+                index + 2 < rows.count && (0...2).allSatisfy { oldRows[row + $0].showsSame(as: rows[index + $0]) }
+            }
+            // Text that repeats (closing braces) may be another place's.
+            if found.count == 1 { return (found[0], y) }
+            if nearest == nil { nearest = found.min { abs($0 - row) < abs($1 - row) }.map { ($0, y) } }
+        }
+        return nearest
+    }
+
     /// Scrolls so `row` sits three lines under the top.
     private func scroll(_ table: NSTableView, toRow row: Int) {
+        scroll(table, to: row < rows.count ? max(0, placedTop(of: row, in: table) - 3 * DiffLayout.lineHeight) : 0)
+    }
+
+    /// Scrolls to `y`, as far as the table goes.
+    private func scroll(_ table: NSTableView, to y: CGFloat) {
         guard let clip = table.enclosingScrollView?.contentView else { return }
-        let y = row < rows.count ? max(0, table.rect(ofRow: row).minY - 3 * DiffLayout.lineHeight) : 0
         clip.scroll(to: clip.constrainBoundsRect(NSRect(origin: NSPoint(x: clip.bounds.minX, y: y),
                                                         size: clip.bounds.size)).origin)
         table.enclosingScrollView?.reflectScrolledClipView(clip)
@@ -2027,11 +2092,12 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         guard rows.indices.contains(row) else { return DiffLayout.lineHeight }
+        // First, without reading the row: asked for every row above the screen at once (`placedTop`). A thread's is 0.
+        if heights.indices.contains(row), heights[row] > 0 { return heights[row] }
         if case .thread(let thread) = rows[row] { return threadHeight(thread) }
         if case .composer = rows[row] { return DiffComposerCellView.height }
         guard rows[row].isLine else { return DiffLayout.hunkHeight }
-        guard view?.wraps == true else { return DiffLayout.lineHeight }
-        return heights.indices.contains(row) ? heights[row] : DiffLayout.lineHeight
+        return DiffLayout.lineHeight
     }
 
     /// The column's width.
@@ -2159,10 +2225,16 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
             table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<rows.count))
         }
         guard kept >= 0 else { return }
-        let moved = table.rect(ofRow: kept).minY - before
-        guard moved != 0 else { return }
-        clip.scroll(to: clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: moved)).origin)
-        table.enclosingScrollView?.reflectScrolledClipView(clip)
+        let moved = placedTop(of: kept, in: table) - before
+        if moved != 0 { scroll(table, to: clip.bounds.minY + moved) }
+    }
+
+    /// The top of `row`, once the table knows where every row above it is. A long table (hundreds of rows) only guesses
+    /// where rows far from the screen are, and takes their real heights when something asks for one (the change ruler
+    /// does), which moves the rows on screen when it is above them. About 0.5 ms per 1,000 rows.
+    private func placedTop(of row: Int, in table: NSTableView) -> CGFloat {
+        for above in 0..<row { _ = table.rect(ofRow: above) }
+        return table.rect(ofRow: row).minY
     }
 
     /// The column got wider or narrower: wrapped rows are measured again (after this layout pass; in it for the first
