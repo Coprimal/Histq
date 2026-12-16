@@ -2000,6 +2000,7 @@ internal sealed class QaTerminalCaseRun
         {
             _result.TerminalFocused = focused;
             _result.TextareaActive = active;
+            _result.PageHasFocus = view.PageHasFocus;
         }
 
         Step("focus");
@@ -2063,6 +2064,7 @@ internal sealed class QaTerminalCaseRun
             _result.EditorToggled = file is null ? null : reopened;
             _result.ReopenedByRootKey = reopened;
             _result.TerminalFocusedAfterReopen = refocused;
+            _result.PageHasFocusAfterReopen = view.PageHasFocus;
         }
 
         Step("editor");
@@ -3139,6 +3141,11 @@ internal sealed class QaTerminalCaseRun
         public bool? ShownByRootKey { get; set; }
         public bool? TerminalFocused { get; set; }
         public bool? TextareaActive { get; set; }
+
+        /// <summary>INFO: the page's focus-state (false in a background run without focus emulation).</summary>
+        public bool? PageHasFocus { get; set; }
+
+        public bool? PageHasFocusAfterReopen { get; set; }
         public int? ToggleShortcuts { get; set; }
         public int? StateChangesOnKey { get; set; }
         public bool? HiddenByTerminalKey { get; set; }

@@ -191,6 +191,14 @@ internal sealed partial class TerminalWebView : UserControl
     /// <summary>Input messages dropped before <see cref="ReplayDone"/>.</summary>
     public int ReplayInputDropped { get; private set; }
 
+    /// <summary>
+    /// The page's own word (its last <c>focus-state</c>) that typed keys reach xterm: its textarea has the DOM focus and
+    /// the page the OS keyboard focus. XAML's focus on the control (<see cref="HasFocus"/>) can read true while the
+    /// WebView2's window does not have the Win32 focus. False until the page says so, and again after a load or while
+    /// the view is not live.
+    /// </summary>
+    public bool PageHasFocus { get; private set; }
+
     /// <summary>The page is built (once per load); output is taken while it is also shown.</summary>
     public event Action? Ready;
 
@@ -230,6 +238,7 @@ internal sealed partial class TerminalWebView : UserControl
         IsReady = false;
         IsReplayDone = false;
         PostedBytes = 0;
+        SetPageFocus(false);
         UpdateLive();
         if (!await (_started ??= StartAsync()) || _core is null || _closed)
             return;
@@ -332,12 +341,12 @@ internal sealed partial class TerminalWebView : UserControl
         return false;
     }
 
-    /// <summary>Gives the page the keyboard focus: the WebView2 control, then xterm's input (a <c>focus</c>
-    /// message). False, doing nothing, before <see cref="ReplayDone"/> or when the control cannot take it (not shown
-    /// yet).</summary>
-    public bool FocusTerminal()
+    /// <summary>Gives the page the keyboard focus: the WebView2 control (with <paramref name="state"/>), then xterm's
+    /// input (a <c>focus</c> message, which the page answers with its <c>focus-state</c>). False, doing nothing, before
+    /// <see cref="ReplayDone"/> or when the control cannot take it (not shown yet).</summary>
+    public bool FocusTerminal(FocusState state)
     {
-        if (_closed || !IsReplayDone || !_web.Focus(FocusState.Programmatic))
+        if (_closed || !IsReplayDone || !_web.Focus(state))
             return false;
         Post(Message("focus"));
         return true;
@@ -347,6 +356,7 @@ internal sealed partial class TerminalWebView : UserControl
     public void Close()
     {
         _closed = true;
+        SetPageFocus(false);
         UpdateLive();
         _started = Task.FromResult(false);
         _core = null;
@@ -514,6 +524,7 @@ internal sealed partial class TerminalWebView : UserControl
         if (kind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
             s_environment = null;
         IsReady = false;
+        SetPageFocus(false);
         UpdateLive();
         Failed?.Invoke("page process ended: " + kind.ToString());
     }
@@ -549,8 +560,11 @@ internal sealed partial class TerminalWebView : UserControl
         {
             _replayEndPending = false;
             UnhookRendering();
+            SetPageFocus(false);
         }
     }
+
+    private void SetPageFocus(bool has) => PageHasFocus = has;
 
     private void HookRendering()
     {
@@ -710,6 +724,7 @@ internal sealed partial class TerminalWebView : UserControl
                 "ack" => OnAck(m),
                 "ready" => OnReady(),
                 "replay-done" => OnReplayDone(),
+                "focus-state" => OnFocusState(m),
                 "copy" => IsReady && GetText(m, "text") is { Length: <= MaxCopyChars } text && Raise(CopyRequested, text),
                 "open-link" => IsReady && GetText(m, "uri") is { Length: <= MaxLinkChars } uri
                     && WebLink.WebUri(uri) is { } web && Raise(OpenLinkRequested, web),
@@ -800,6 +815,18 @@ internal sealed partial class TerminalWebView : UserControl
             return false;
         IsReplayDone = true;
         ReplayDone?.Invoke();
+        return true;
+    }
+
+    /// <summary>A <c>focus-state</c>: <c>has</c> a boolean. Taken while live only (a page being replaced or hidden
+    /// may still report), never refused for that.</summary>
+    private bool OnFocusState(JsonElement m)
+    {
+        if (!m.TryGetProperty("has", out JsonElement has)
+            || has.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return false;
+        if (IsReady && _live)
+            SetPageFocus(has.ValueKind == JsonValueKind.True);
         return true;
     }
 

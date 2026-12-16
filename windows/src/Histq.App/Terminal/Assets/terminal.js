@@ -7,7 +7,8 @@
 // replay-end (once per load), setOptions {options}, paste {data}, focus. Page -> host: resize {cols, rows}, ready,
 // replay-done, input {data, binary?}, ack {n, g} (after xterm's write callback), open-link {uri}, copy {text},
 // shortcut {name} ("paste": the host reads the clipboard and answers with paste; the app keys below: the host runs
-// their command).
+// their command), focus-state {has} (xterm's textarea has the focus and the page the OS focus: on the window's and the
+// textarea's focus and blur, and a frame after the host's focus).
 // Output from the shell is untrusted: OSC 52 is swallowed, titles (OSC 0/2) and OSC 7 have no listener, and links
 // (OSC 8 and plain-text URLs) reach the host only on Ctrl+click and only for http/https.
 'use strict';
@@ -57,6 +58,11 @@
   let replayEnded = false;
 
   const post = (message) => view.postMessage(message);
+
+  // Whether typed keys reach xterm: the DOM focus alone reads true while the OS focus is outside the page.
+  const postFocus = () => {
+    if (term) post({ type: 'focus-state', has: document.hasFocus() && document.activeElement === term.textarea });
+  };
 
   const isWebLink = (text) => {
     try {
@@ -211,6 +217,10 @@
     term.loadAddon(fit);
     term.loadAddon(new WebLinksAddon.WebLinksAddon(openLink));
     term.open(container);
+    for (const kind of ['focus', 'blur']) {
+      window.addEventListener(kind, postFocus);
+      term.textarea.addEventListener(kind, postFocus);
+    }
     useWebgl();
     fitNow();
     new ResizeObserver(queueFit).observe(container);
@@ -243,7 +253,10 @@
         if (term && typeof m.data === 'string') term.paste(m.data);
         break;
       case 'focus':
-        if (term) term.focus();
+        if (term) {
+          term.focus();
+          requestAnimationFrame(postFocus);
+        }
         break;
       case 'setOptions':
         if (term && m.options && typeof m.options === 'object') {

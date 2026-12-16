@@ -12,8 +12,10 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.ApplicationModel.DataTransfer;
+using VirtualKey = Windows.System.VirtualKey;
 
 namespace Histq.App.Terminal;
 
@@ -39,6 +41,21 @@ internal sealed partial class TerminalDrawer : UserControl
     /// <summary>What the graph keeps above the drawer: its column titles and a few rows.</summary>
     internal const double GraphMinHeight = 160;
 
+    /// <summary>How often a focus request checks that the focus settled in the page, and retries.</summary>
+    private static readonly TimeSpan FocusRetryInterval = TimeSpan.FromMilliseconds(50);
+
+    /// <summary>How long a focus attempt retries once the page can take the focus, before it gives up quietly and
+    /// drops the request.</summary>
+    private const long FocusRetryLimitMs = 1000;
+
+    /// <summary>How long an attempt waits for the page's answer (<see cref="TerminalWebView.PageHasFocus"/>, a round
+    /// trip to the page) before the next one.</summary>
+    private const long FocusAnswerWaitMs = 150;
+
+    /// <summary>Checks in a row that must find the page's focus confirmed before the request counts as given: closing a
+    /// menu can hand the focus back to its opener a tick after the page took it.</summary>
+    private const int FocusSettledChecks = 3;
+
     private const string TerminalGlyph = "";
     private const string CloseGlyph = "";
 
@@ -53,6 +70,32 @@ internal sealed partial class TerminalDrawer : UserControl
     private readonly Border _viewHost;
     private readonly ProgressRing _spinner;
     private readonly DispatcherQueueTimer _spinnerTimer;
+    private readonly DispatcherQueueTimer _focusTimer;
+
+    /// <summary>When the running focus attempt gives up (<see cref="Environment.TickCount64"/>); set at its first
+    /// step, once the page can take the focus.</summary>
+    private long _focusDeadline;
+
+    /// <summary>When the running focus attempt may ask again (<see cref="Environment.TickCount64"/>).</summary>
+    private long _focusNextTry;
+
+    /// <summary>Checks in a row that found the page's focus confirmed.</summary>
+    private int _focusSettled;
+
+    /// <summary>Times the running focus attempt asked the page for the focus.</summary>
+    private int _focusTries;
+
+    /// <summary>The pending focus request watches the user's input outside the drawer: set one dispatcher step after
+    /// the request is seen, so the click or key that asked for the focus, still routing, does not end it.</summary>
+    private bool _focusArmed;
+
+    /// <summary>The window's content the pending focus request watches (<see cref="WatchInput"/>), null when
+    /// none.</summary>
+    private UIElement? _inputRoot;
+
+    private readonly PointerEventHandler _outsidePointer;
+    private readonly KeyEventHandler _outsideKey;
+    private readonly RoutedEventHandler _outsideFocus;
 
     private TerminalSession? _session;
     private TerminalWebView? _view;
@@ -159,6 +202,25 @@ internal sealed partial class TerminalDrawer : UserControl
         _spinnerTimer.Interval = PaletteResources.TimeSpan("SpinnerDelay");
         _spinnerTimer.IsRepeating = false;
         _spinnerTimer.Tick += (_, _) => ShowSpinner();
+        _focusTimer = DispatcherQueue.GetForCurrentThread().CreateTimer();
+        _focusTimer.Interval = FocusRetryInterval;
+        _focusTimer.IsRepeating = true;
+        _focusTimer.Tick += (_, _) => FocusTick();
+        _outsidePointer = (_, e) => OnInput(e.OriginalSource);
+        // Tab and Shift+Tab move the focus; any other key (Shift, the command typed right after Ctrl+`) does not end
+        // the request.
+        _outsideKey = (_, e) =>
+        {
+            if (e.Key == VirtualKey.Tab && !e.KeyStatus.WasKeyDown)
+                OnInput(e.OriginalSource);
+        };
+        // The focus landing in a text field (a shortcut such as Ctrl+F opening a search box): the user typed
+        // somewhere else. A focus handed back to a button (a menu closing) does not end the request.
+        _outsideFocus = (_, e) =>
+        {
+            if (e.OriginalSource is TextBox or AutoSuggestBox or RichEditBox or PasswordBox)
+                OnInput(e.OriginalSource);
+        };
         root.Children.Add(body);
 
         Content = FilesCard.Card(root);
@@ -206,6 +268,10 @@ internal sealed partial class TerminalDrawer : UserControl
         ToolTipService.SetToolTip(
             _hide, _session is null ? "Hide the terminal" : "Hide the terminal; it keeps running until the tab closes");
         UpdateSpinner();
+        // A request made now (Ctrl+` again, a hide then show) gets a full bound, not what is left of an older one, and
+        // arms again after the input that made it.
+        StopFocusAttempt();
+        _focusArmed = false;
         FocusIfRequested();
     }
 
@@ -216,6 +282,7 @@ internal sealed partial class TerminalDrawer : UserControl
             return;
         _released = true;
         _spinnerTimer.Stop();
+        EndFocusWatch();
         DropView();
         _session = null;
     }
@@ -256,6 +323,7 @@ internal sealed partial class TerminalDrawer : UserControl
         if (_view is not { } view)
             return;
         _view = null;
+        EndFocusWatch();
         if (_session is { } session)
         {
             session.ReplayNeeded -= OnReplayNeeded;
@@ -297,6 +365,8 @@ internal sealed partial class TerminalDrawer : UserControl
 
     private void OnViewReplayDone()
     {
+        // The page can take the focus from now on: the attempt and its bound start here (a running one starts again).
+        StopFocusAttempt();
         FocusIfRequested();
         if (!_nudge || _released || _session is not { } session)
             return;
@@ -342,22 +412,173 @@ internal sealed partial class TerminalDrawer : UserControl
 
     /// <summary>
     /// An explicit open asked for the keyboard focus (<see cref="WindowTerminals.WantsFocus"/>): once the page has
-    /// replayed and shows, it takes it (TerminalPanel.swift focusIfRequested at ee39bcc). Queued, so the drawer's row
-    /// is visible first (RepoLayoutView shows it after this drawer's <see cref="Show"/>); a page not ready, hidden or
-    /// refusing the focus keeps the request for its next replay or show.
+    /// replayed and shows, it takes it (TerminalPanel.swift focusIfRequested at ee39bcc). While the request is pending
+    /// for this drawer (the page loading included), a click, a Tab or the focus landing in a text field outside the
+    /// drawer ends it (<see cref="OnInput"/>), so the page never pulls the focus from where the user put it; a request
+    /// gone (given, the attempt's bound run out, the drawer hidden, the shell ended, the page dropped) stops watching.
+    /// One dispatcher step later (the drawer's row visible first: RepoLayoutView shows it after this drawer's
+    /// <see cref="Show"/>; the input that asked has routed), it arms and, once the page has replayed, starts a bounded
+    /// attempt (<see cref="StartFocusAttempt"/>); a page not replayed yet keeps the request pending (no polling) for
+    /// its replay.
     /// </summary>
     private void FocusIfRequested()
     {
-        if (_released || _view is not { IsReplayDone: true, IsLive: true } || !_terminals.WantsFocus(_tabId))
+        if (!FocusPending)
+        {
+            EndFocusWatch();
             return;
+        }
+
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (!_released && _view is { IsReplayDone: true, IsLive: true } view && _terminals.WantsFocus(_tabId)
-                && view.FocusTerminal())
+            if (!FocusPending)
             {
+                EndFocusWatch();
+                return;
+            }
+
+            _focusArmed = true;
+            WatchInput();
+            StartFocusAttempt();
+        });
+    }
+
+    /// <summary>This drawer's page exists and its tab's shown drawer still asks for the focus.</summary>
+    private bool FocusPending => !_released && _view is not null && _terminals.WantsFocus(_tabId);
+
+    /// <summary>Starts a focus attempt (<see cref="FocusTick"/> now, then every <see cref="FocusRetryInterval"/> for
+    /// <see cref="FocusRetryLimitMs"/>) once the page has replayed, when none runs; one running keeps its
+    /// bound.</summary>
+    private void StartFocusAttempt()
+    {
+        if (_focusTimer.IsRunning || _view is not { IsReplayDone: true })
+            return;
+        _focusDeadline = Environment.TickCount64 + FocusRetryLimitMs;
+        _focusNextTry = 0;
+        _focusSettled = 0;
+        _focusTries = 0;
+        _focusTimer.Start();
+        FocusTick();
+    }
+
+    /// <summary>The running focus attempt ends (its timer stops); the request and its input watch stay.</summary>
+    private void StopFocusAttempt() => _focusTimer.Stop();
+
+    /// <summary>The focus request is gone for this drawer: the attempt stops and the window's input is no longer
+    /// watched.</summary>
+    private void EndFocusWatch()
+    {
+        StopFocusAttempt();
+        _focusArmed = false;
+        if (_inputRoot is not { } root)
+            return;
+        _inputRoot = null;
+        root.RemoveHandler(PointerPressedEvent, _outsidePointer);
+        root.RemoveHandler(KeyDownEvent, _outsideKey);
+        root.GotFocus -= _outsideFocus;
+    }
+
+    /// <summary>The pending request watches the window's content for the user's clicks and key presses, also those a
+    /// control handled, and for the focus landing in a text field (<see cref="OnInput"/>); once, when the drawer is in
+    /// a window.</summary>
+    private void WatchInput()
+    {
+        if (_inputRoot is not null || XamlRoot?.Content is not UIElement root)
+            return;
+        _inputRoot = root;
+        root.AddHandler(PointerPressedEvent, _outsidePointer, true);
+        root.AddHandler(KeyDownEvent, _outsideKey, true);
+        root.GotFocus += _outsideFocus;
+    }
+
+    /// <summary>A click, a Tab / Shift+Tab (not a repeat) or the focus landing in a text field (TextBox,
+    /// AutoSuggestBox, RichEditBox, PasswordBox: a shortcut such as Ctrl+F opening a search box) in the window while
+    /// the request is pending: outside this drawer (the graph, the commit box, a search field) the user chose where the
+    /// keys go, so the request is dropped and the page never pulls the focus back. Plain keys typed ahead do not end
+    /// it, nor a focus handed back to a button without input (a menu closing), which the attempt retries. Only this
+    /// window's XAML content is watched: clicks inside another WebView2 (a PR's HTML) and in popups (menus, flyouts,
+    /// dialogs) are not seen.</summary>
+    private void OnInput(object source)
+    {
+        if (!_focusArmed || IsInside(source as DependencyObject))
+            return;
+        EndFocusWatch();
+        _terminals.FocusGiven(_tabId);
+    }
+
+    private bool IsInside(DependencyObject? node)
+    {
+        for (; node is not null; node = VisualTreeHelper.GetParent(node))
+        {
+            if (ReferenceEquals(node, this))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// One step of a focus attempt. The request is gone (the drawer hid, the shell exited) or the page with it: it
+    /// stops watching. The page reloading: the attempt stops and the request waits for its replay. A page not shown yet
+    /// waits within the bound. Else, once asked, the page's own word is checked
+    /// (<see cref="TerminalWebView.PageHasFocus"/>: XAML's focus can sit on the WebView2 while its window lacks the
+    /// Win32 focus, so keys go nowhere): confirmed <see cref="FocusSettledChecks"/> times in a row, the request is
+    /// given. Not confirmed, it asks again every <see cref="FocusAnswerWaitMs"/>: when XAML's focus is already on the
+    /// page (a WebView2 Focus would do nothing) it goes to the hide button first, so the WebView2 moves the Win32 focus
+    /// into its window again (back where it was when the page refuses, so Space or Enter never hides the drawer);
+    /// Programmatic and Keyboard focus alternate. At the bound it gives up quietly and drops the request, even when no
+    /// focus call was taken (the window minimized, the tab switched while loading), so a later reload or show never
+    /// pulls the focus at an unrelated moment.
+    /// </summary>
+    private void FocusTick()
+    {
+        if (!_focusTimer.IsRunning)
+            return;
+        if (!FocusPending || _view is not { } view)
+        {
+            EndFocusWatch();
+            return;
+        }
+
+        if (!view.IsReplayDone)
+        {
+            StopFocusAttempt();
+            return;
+        }
+
+        bool live = view.IsLive;
+        if (live && _focusTries > 0 && view.PageHasFocus)
+        {
+            if (++_focusSettled >= FocusSettledChecks)
+            {
+                EndFocusWatch();
                 _terminals.FocusGiven(_tabId);
             }
-        });
+
+            return;
+        }
+
+        _focusSettled = 0;
+        long now = Environment.TickCount64;
+        if (now >= _focusDeadline)
+        {
+            EndFocusWatch();
+            _terminals.FocusGiven(_tabId);
+            return;
+        }
+
+        if (!live || now < _focusNextTry)
+            return;
+        _focusNextTry = now + FocusAnswerWaitMs;
+        UIElement? detour = null;
+        if (TerminalWebView.HasFocus(XamlRoot))
+        {
+            detour = FocusManager.GetFocusedElement(XamlRoot) as UIElement;
+            _hide.Focus(FocusState.Programmatic);
+        }
+
+        if (!view.FocusTerminal(_focusTries++ % 2 == 0 ? FocusState.Programmatic : FocusState.Keyboard))
+            detour?.Focus(FocusState.Programmatic);
     }
 
     /// <summary>Ctrl+V / Ctrl+Shift+V in the page: the clipboard's text goes to the page as a paste (bracketed when

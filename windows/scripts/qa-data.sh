@@ -8026,6 +8026,12 @@ PY
 #   - Ctrl+Tab twice from the terminal: each press switches the tab once
 #   - Shift+Insert pastes the clipboard through the host (no ESC reaches the shell)
 #   - drag and drop of text onto the terminal: nothing is typed into the shell
+#   - hide the drawer, re-show it with the command bar's Terminal button, then type: keys reach the shell (cursor
+#     solid); again with View > Show Terminal
+#   - click elsewhere (the graph, the commit box, a search field) right after opening: the focus stays where clicked
+#   - cold first Start: click into the commit box ~1.5 s after Start while the page loads: the focus stays there
+#   - cold first Start: press Ctrl+` and start typing at once: the terminal takes the focus when ready
+#   - cold first Start: press Ctrl+` then Ctrl+F at once and type: the graph search keeps the focus after the page loads
 check_terminal() {
   local dir="" kind=""
   while [ $# -gt 0 ]; do

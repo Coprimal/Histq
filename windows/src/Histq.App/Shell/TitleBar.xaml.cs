@@ -32,6 +32,7 @@ public sealed partial class TitleBar : UserControl
     private MenuFlyoutItem _closeWorkspaceItem = null!;
     private MenuFlyoutItem _tabPositionItem = null!;
     private MenuFlyoutItem _terminalItem = null!;
+    private bool _terminalAfterMenu;
     private MenuFlyoutItem _undoItem = null!;
     private MenuFlyoutItem _redoItem = null!;
 
@@ -150,7 +151,7 @@ public sealed partial class TitleBar : UserControl
         edit.Items.Add(_redoItem);
 
         var view = new MenuFlyoutSubItem { Text = "View" };
-        _terminalItem = Item("Show Terminal", AppCommand.ToggleTerminal);
+        _terminalItem = Item("Show Terminal", AppCommand.ToggleTerminal, ToggleTerminalAfterMenu);
         view.Items.Add(_terminalItem);
         _tabPositionItem = Plain(TabPositionTitle(), ToggleTabPosition);
         view.Items.Add(_tabPositionItem);
@@ -247,13 +248,50 @@ public sealed partial class TitleBar : UserControl
         _recentWorkspacesMenu.Items.Add(clear);
     }
 
-    /// <summary>A menu item that runs <paramref name="command"/>; it only shows the command's shortcut, which
-    /// <see cref="Accelerators"/> registers once on the window's root (so it never runs twice).</summary>
-    private MenuFlyoutItem Item(string text, AppCommand command)
+    /// <summary>A menu item that runs <paramref name="command"/> (or <paramref name="click"/> when given); it only
+    /// shows the command's shortcut, which <see cref="Accelerators"/> registers once on the window's root (so it never
+    /// runs twice).</summary>
+    private MenuFlyoutItem Item(string text, AppCommand command, Action? click = null)
     {
         var item = new MenuFlyoutItem { Text = text, KeyboardAcceleratorTextOverride = Accelerators.ShortcutText(command) };
-        item.Click += (_, _) => Accelerators.Run(command, _window);
+        item.Click += (_, _) =>
+        {
+            if (click is not null)
+                click();
+            else
+                Accelerators.Run(command, _window);
+        };
         return item;
+    }
+
+    /// <summary>
+    /// View › Show / Hide Terminal: toggles once the app menu has closed. Closing the menu hands the keyboard focus back
+    /// to its opener (the logo button), which took it from a terminal focused in the click itself, so typing never
+    /// reached the shell. Run after <see cref="FlyoutBase.Closed"/> (one queued tick later), the open's focus request
+    /// lands after that hand-back. Runs at once when the menu is not open (an automation invoke).
+    /// </summary>
+    private void ToggleTerminalAfterMenu()
+    {
+        if (!AppMenu.IsOpen)
+        {
+            Accelerators.Run(AppCommand.ToggleTerminal, _window);
+            return;
+        }
+
+        if (_terminalAfterMenu)
+            return;
+        _terminalAfterMenu = true;
+        AppMenu.Closed += OnMenuClosed;
+
+        void OnMenuClosed(object? sender, object e)
+        {
+            AppMenu.Closed -= OnMenuClosed;
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                _terminalAfterMenu = false;
+                Accelerators.Run(AppCommand.ToggleTerminal, _window);
+            });
+        }
     }
 
     /// <summary>Window: Maximize or Restore (the Mac's Zoom), then the open windows, this one checked; a pick brings
