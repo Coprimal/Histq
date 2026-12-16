@@ -4,9 +4,10 @@
 // 259-283 at ee39bcc.
 //
 // Host -> page (JSON data only, never script): init {options, replay, buildNumber}, output {data, n, g},
-// replay-end (once per load), setOptions {options}, paste {data}. Page -> host: resize {cols, rows}, ready,
+// replay-end (once per load), setOptions {options}, paste {data}, focus. Page -> host: resize {cols, rows}, ready,
 // replay-done, input {data, binary?}, ack {n, g} (after xterm's write callback), open-link {uri}, copy {text},
-// shortcut {name} ("paste": the host reads the clipboard and answers with paste).
+// shortcut {name} ("paste": the host reads the clipboard and answers with paste; the app keys below: the host runs
+// their command).
 // Output from the shell is untrusted: OSC 52 is swallowed, titles (OSC 0/2) and OSC 7 have no listener, and links
 // (OSC 8 and plain-text URLs) reach the host only on Ctrl+click and only for http/https.
 'use strict';
@@ -99,11 +100,39 @@
     }
   };
 
+  // The app keys while the terminal has the focus (README Decisions; the host's handlers leave every key to the shell
+  // then): Ctrl+` (VK_OEM_3, or the key whose character is a backtick), Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+Shift+N/T/W,
+  // Ctrl+, and Ctrl+1…9, by virtual-key code. Every other Ctrl key (Ctrl+W, Ctrl+T, Ctrl+Q, …) goes to the shell.
+  const appKey = (e) => {
+    const k = e.keyCode;
+    if (e.shiftKey) {
+      if (k === 9) return 'prev-tab';
+      if (k === 78) return 'new-window';
+      if (k === 84) return 'reopen-tab';
+      if (k === 87) return 'close-window';
+      return null;
+    }
+    if (k === 192 || e.key === '`') return 'toggle-terminal';
+    if (k === 9) return 'next-tab';
+    if (k === 188) return 'settings';
+    if (k >= 49 && k <= 57) return 'tab-' + (k - 48);
+    return null;
+  };
+
   // Copy and paste (README Decisions): Ctrl+C copies a selection (without one, ^C goes to the shell) and Ctrl+Shift+C
   // copies; Ctrl+V and Ctrl+Shift+V ask the host to paste (its clipboard, back through term.paste). The browser's own
-  // paste is prevented, so nothing is pasted twice.
+  // paste is prevented, so nothing is pasted twice. An app key goes to the host as a shortcut, once per press (a held
+  // key repeats only the tab cycling), and never to the shell or the browser.
   const onKey = (e) => {
     if (!e.ctrlKey || e.altKey || e.metaKey) return true;
+    const app = appKey(e);
+    if (app) {
+      if (e.type === 'keydown') {
+        e.preventDefault();
+        if (!e.repeat || app === 'next-tab' || app === 'prev-tab') post({ type: 'shortcut', name: app });
+      }
+      return false;
+    }
     // The key's virtual-key code: C and V on any keyboard layout.
     const paste = e.keyCode === 86;
     const copy = e.keyCode === 67 && (e.shiftKey || term.hasSelection());
@@ -212,6 +241,9 @@
         break;
       case 'paste':
         if (term && typeof m.data === 'string') term.paste(m.data);
+        break;
+      case 'focus':
+        if (term) term.focus();
         break;
       case 'setOptions':
         if (term && m.options && typeof m.options === 'object') {

@@ -467,7 +467,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// else the graph's search.</summary>
     private void OnFindInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
-        if (_closed || !_isShown)
+        // A focused terminal page keeps Ctrl+F (the shell's).
+        if (_closed || !_isShown || TerminalWebView.HasFocus(XamlRoot))
             return;
         if (IsDiffOpen)
         {
@@ -489,7 +490,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// focused line.</summary>
     private void OnLayoutKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key != VirtualKey.Escape)
+        // A focused terminal page keeps Esc (the shell's): the diff or tool above it stays.
+        if (e.Key != VirtualKey.Escape || TerminalWebView.HasFocus(XamlRoot))
             return;
         if (IsDiffOpen)
         {
@@ -2315,6 +2317,15 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         if (_closed || TabId is not { } tabId)
             return;
         TerminalDrawerState state = _window.Terminals.StateOf(tabId);
+        // The drawer hides (or its shell ended) with the focus in it: what panel 2 shows takes it, the graph unless a
+        // diff or tool is open above (TerminalPanel.swift returnFocusToGraph at ee39bcc); asked before the page closes
+        // or collapses.
+        if (!state.Shown && _isShown && _terminal is not null && _terminalArea.Visibility == Visibility.Visible
+            && HasFocusInside(_terminal))
+        {
+            FocusPanel2();
+        }
+
         if (state.Shown && _terminal is null)
         {
             _terminal = new TerminalDrawer(_window.Terminals, tabId, _path, _window.Manager.Preferences);

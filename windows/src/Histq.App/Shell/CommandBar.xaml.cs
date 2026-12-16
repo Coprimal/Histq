@@ -6,12 +6,14 @@ using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
 using Histq.App.Sidebar;
 using Histq.App.Support;
+using Histq.App.Terminal;
 using Histq.Core;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 
 namespace Histq.App.Shell;
@@ -33,8 +35,10 @@ namespace Histq.App.Shell;
 /// The Tools capsule holds AI Chat (HeaderToolbar.swift 67-68, 170-175, 548-549, 728-735 and 848-850 at ee39bcc): it
 /// shows or hides the selected repo tab's chat card (<see cref="RepoTabSession.ToggleAIChat"/>, the Mac's
 /// WindowModel.toggleAIChat) in the click's call, is greyed on a Welcome or missing repo tab and hidden while Settings ›
-/// AI "Show AI features" is off (<see cref="AISetup.Changed"/>). Windows: the Mac's Terminal, Search and Settings after it
-/// are not ported yet, so it is the capsule's only button.
+/// AI "Show AI features" is off (<see cref="AISetup.Changed"/>). Terminal after it (HeaderToolbar.swift 173 and 852-854
+/// at ee39bcc) shows or hides the selected repo tab's terminal drawer (<see cref="AppCommand.ToggleTerminal"/>) in the
+/// click's call, checked while the drawer shows, greyed on a Welcome or missing repo tab. Windows: the Mac's Search and
+/// Settings after them are not ported yet.
 /// </para>
 /// <para>
 /// The action buttons follow the selected tab's session (<see cref="MainWindow.SelectedSessionChanged"/>): its writes
@@ -108,6 +112,13 @@ public sealed partial class CommandBar : UserControl
         AIChatButton.Content = _aiChatIcon;
         // The card shows or hides in this call (the bubble's Changed handler), so in the click's frame.
         AIChatButton.Click += (_, _) => _session?.ToggleAIChat();
+        // The drawer shows or hides in this call (WindowTerminals.StateChanged); the check follows its state, also when
+        // nothing toggled.
+        TerminalButton.Click += (_, _) =>
+        {
+            Accelerators.Run(AppCommand.ToggleTerminal, _window);
+            UpdateTerminal(_session);
+        };
         Loaded += (_, _) =>
         {
             _root = XamlRoot;
@@ -145,6 +156,8 @@ public sealed partial class CommandBar : UserControl
         window.Manager.ProfileLibrary.Changed += OnProfilesChanged;
         // The app-wide AI setup too ("Show AI features").
         AISetup.Shared.Changed += OnAISetupChanged;
+        // The window's own terminals (they live as long as this bar).
+        window.Terminals.StateChanged += OnTerminalStateChanged;
         // The static gate must not keep a closed window's bar (Unloaded may not come then).
         window.Closed += (_, _) =>
         {
@@ -172,6 +185,27 @@ public sealed partial class CommandBar : UserControl
         AIChatButton.IsEnabled = enabled;
         _aiChatIcon.Opacity = enabled ? 1 : 0.45;
         SetTip(AIChatButton, AIChatTip, "AI Chat");
+    }
+
+    /// <summary>A tab's terminal drawer changed: Terminal follows when it is the selected tab's. UI thread.</summary>
+    private void OnTerminalStateChanged(Guid tabId)
+    {
+        if (tabId == _window.Tabs.SelectedTabId)
+            UpdateTerminal(_session);
+    }
+
+    /// <summary>Terminal: checked while the selected tab's drawer shows, greyed without a repo tab's session (a
+    /// Welcome or missing repo tab); its tooltip says Hide only for a started shell (a pending drawer's click starts
+    /// it, as View › Show Terminal).</summary>
+    private void UpdateTerminal(RepoTabSession? session)
+    {
+        TerminalDrawerState state = session is not null && _window.Tabs.SelectedTabId is { } tab
+            ? _window.Terminals.StateOf(tab)
+            : default;
+        TerminalButton.IsEnabled = session is not null;
+        TerminalButton.IsChecked = state.Shown;
+        SetTip(TerminalButton, TerminalTip,
+            state.Shown && !state.IsPending ? "Hide Terminal (Ctrl+`)" : "Show Terminal (Ctrl+`)");
     }
 
     /// <summary>
@@ -299,6 +333,7 @@ public sealed partial class CommandBar : UserControl
 
         UpdateSync(session);
         UpdateAIChat(session);
+        UpdateTerminal(session);
 
         // Until a stash write's data is handed out, the status and the newest stash may be older than it.
         bool stale = session?.StashesStale == true;
@@ -403,7 +438,7 @@ public sealed partial class CommandBar : UserControl
 
     /// <summary>The tooltip on the button's hit-testable wrapper (a greyed button shows none) and the button's help
     /// text in UI Automation, written only when it changed.</summary>
-    internal static void SetTip(Button button, Border tip, string text)
+    internal static void SetTip(ButtonBase button, Border tip, string text)
     {
         if (ToolTipService.GetToolTip(tip) is string shown && string.Equals(shown, text, StringComparison.Ordinal))
             return;

@@ -3,6 +3,7 @@
 // shells of a window's tabs live here, not on the tab's RepoTabSession, which the layout's keep-alive unmount disposes.
 using System.Diagnostics;
 using Histq.App.Repo;
+using Histq.App.Shell;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 
@@ -71,7 +72,9 @@ internal sealed class WindowTerminals
     /// Shows the drawer in this frame and, the first time, starts its shell once the tab's profile is known
     /// (<see cref="RepoTabSession.StartTerminalAsync"/>, off the UI thread); a refusal shows in the drawer
     /// (<see cref="TerminalDrawerState.Error"/>). Only for what the user asked: the toolbar, Ctrl+`, a click into a
-    /// pending drawer. Nothing for a tab without a mounted repo layout.
+    /// pending drawer. The terminal takes the keyboard focus once its page is ready and shows
+    /// (<see cref="WantsFocus"/>; RepoSession.openTerminal's wantsFocus at ee39bcc). Nothing for a tab without a
+    /// mounted repo layout.
     /// </summary>
     public void Open(Guid tabId)
     {
@@ -88,6 +91,7 @@ internal sealed class WindowTerminals
         }
 
         entry.Shown = true;
+        entry.WantsFocus = true;
         Update(tabId, entry);
     }
 
@@ -101,14 +105,31 @@ internal sealed class WindowTerminals
         Update(tabId, entry);
     }
 
-    /// <summary>Hides the drawer; the shell keeps running.</summary>
+    /// <summary>Hides the drawer; the shell keeps running. A focus request not taken yet is dropped.</summary>
     public void Close(Guid tabId)
     {
         if (!_tabs.TryGetValue(tabId, out Entry? entry) || !entry.Shown)
             return;
         entry.Shown = false;
+        entry.WantsFocus = false;
         Update(tabId, entry);
     }
+
+    /// <summary>An explicit <see cref="Open"/> of tab <paramref name="tabId"/>'s shown drawer still asks for the
+    /// keyboard focus; the drawer gives it once its page has replayed and shows, then calls <see cref="FocusGiven"/>
+    /// (TerminalPanel.swift focusIfRequested at ee39bcc).</summary>
+    public bool WantsFocus(Guid tabId) => _tabs.TryGetValue(tabId, out Entry? entry) && entry.WantsFocus && entry.Shown;
+
+    /// <summary>The terminal took the focus <see cref="WantsFocus"/> asked for: the request is gone.</summary>
+    public void FocusGiven(Guid tabId)
+    {
+        if (_tabs.TryGetValue(tabId, out Entry? entry))
+            entry.WantsFocus = false;
+    }
+
+    /// <summary>An app key pressed in a focused terminal page (its <c>shortcut</c> message,
+    /// <see cref="Accelerators.RunTerminalShortcut"/>): runs in this window.</summary>
+    public void RunShortcut(string name) => Accelerators.RunTerminalShortcut(_window, name);
 
     /// <summary>
     /// Brings the shells in line with the window's tabs; <see cref="Shell.TabContentHost.Sync"/> calls it after every
@@ -196,6 +217,7 @@ internal sealed class WindowTerminals
             return;
         entry.Session = null;
         entry.Shown = false;
+        entry.WantsFocus = false;
         Update(tabId, entry);
     }
 
@@ -231,6 +253,9 @@ internal sealed class WindowTerminals
         public string Folder { get; } = folder;
 
         public bool Shown { get; set; }
+
+        /// <summary>An explicit open asked for the keyboard focus, not given yet.</summary>
+        public bool WantsFocus { get; set; }
 
         public TerminalSession? Session { get; set; }
 

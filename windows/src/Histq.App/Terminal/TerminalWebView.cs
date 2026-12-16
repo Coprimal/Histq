@@ -26,6 +26,7 @@ using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.Web.WebView2.Core;
 
@@ -308,6 +309,38 @@ internal sealed partial class TerminalWebView : UserControl
         _options = options;
         if (_initPosted)
             Post(Message("setOptions", w => WriteOptions(w, options)));
+    }
+
+    /// <summary>
+    /// The keyboard focus in <paramref name="root"/> is in a terminal page (the focused element is, or is inside, a
+    /// <see cref="TerminalWebView"/>). Every app key handler (Accelerators, the title bar's lone Alt, the repo layout's
+    /// Ctrl+F and Esc) leaves the key to the shell then, whether or not the WebView2 control forwards it into XAML
+    /// routing; the app keys reach the app only as the page's <c>shortcut</c> messages (terminal.js onKey), so none
+    /// runs twice.
+    /// </summary>
+    public static bool HasFocus(XamlRoot? root)
+    {
+        if (root is null)
+            return false;
+        for (var node = FocusManager.GetFocusedElement(root) as DependencyObject; node is not null;
+             node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is TerminalWebView)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Gives the page the keyboard focus: the WebView2 control, then xterm's input (a <c>focus</c>
+    /// message). False, doing nothing, before <see cref="ReplayDone"/> or when the control cannot take it (not shown
+    /// yet).</summary>
+    public bool FocusTerminal()
+    {
+        if (_closed || !IsReplayDone || !_web.Focus(FocusState.Programmatic))
+            return false;
+        Post(Message("focus"));
+        return true;
     }
 
     /// <summary>Closes the page's WebView2 for good; a later load does nothing.</summary>

@@ -19796,6 +19796,9 @@ namespace Histq.App
         /// <summary>The window's command bar (<see cref="QaSyncProbe"/> clicks its Sync capsule).</summary>
         internal Shell.CommandBar QaCommandBar => AppCommandBar;
 
+        /// <summary>The window's title bar (<see cref="QaTerminalCaseRun"/>'s buttons case reads its View menu).</summary>
+        internal Shell.TitleBar QaTitleBar => AppTitleBar;
+
         /// <summary>The shown tabs view draws the tab <paramref name="id"/> as selected.</summary>
         internal bool QaShowsSelected(Guid id) =>
             TabPosition == TabPosition.Left ? VerticalTabs.QaShowsSelected(id) : AppTitleBar.TabStrip.QaShowsSelected(id);
@@ -19970,6 +19973,21 @@ namespace Histq.App.Shell
         internal Microsoft.UI.Xaml.Controls.Button QaPullButton => PullButton;
 
         internal Microsoft.UI.Xaml.Controls.Button QaPushButton => PushButton;
+
+        /// <summary>The Tools capsule's Terminal toggle (<see cref="QaTerminalCaseRun"/>'s buttons case).</summary>
+        internal Microsoft.UI.Xaml.Controls.Primitives.ToggleButton QaTerminalButton => TerminalButton;
+    }
+
+    /// <summary>View › Show / Hide Terminal as <see cref="QaTerminalCaseRun"/>'s buttons case reads it.</summary>
+    public sealed partial class TitleBar
+    {
+        /// <summary>The item as the View menu shows it once opened (its text and state refreshed as the menu's opening
+        /// refreshes them).</summary>
+        internal Microsoft.UI.Xaml.Controls.MenuFlyoutItem QaOpenedTerminalItem()
+        {
+            UpdateTerminalItem();
+            return _terminalItem;
+        }
     }
 
     /// <summary>The workspace commands as <see cref="QaFlags"/> drives them, through the same paths as the menus, with
@@ -21034,6 +21052,10 @@ namespace Histq.App.Editor
             selection.SetRange(selection.StartPosition, selection.StartPosition + 1);
             selection.SetText(Microsoft.UI.Text.TextSetOptions.None, string.Empty);
         }
+
+        /// <summary>The keyboard focus into the editor's text control, as a click gives it (<see cref="QaTerminalCaseRun"/>'s
+        /// keys case); false when it cannot take it.</summary>
+        internal bool QaFocusText() => _box.Focus(FocusState.Programmatic);
     }
 }
 namespace Histq.App.Shell

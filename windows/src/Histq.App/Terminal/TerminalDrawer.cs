@@ -206,6 +206,7 @@ internal sealed partial class TerminalDrawer : UserControl
         ToolTipService.SetToolTip(
             _hide, _session is null ? "Hide the terminal" : "Hide the terminal; it keeps running until the tab closes");
         UpdateSpinner();
+        FocusIfRequested();
     }
 
     /// <summary>The layout is unmounted: the page is detached and closed; the shell keeps running.</summary>
@@ -296,6 +297,7 @@ internal sealed partial class TerminalDrawer : UserControl
 
     private void OnViewReplayDone()
     {
+        FocusIfRequested();
         if (!_nudge || _released || _session is not { } session)
             return;
         _nudge = false;
@@ -328,10 +330,34 @@ internal sealed partial class TerminalDrawer : UserControl
     /// <summary>A Ctrl+clicked http(s) link: the default browser (BrowserLaunch takes http and https only).</summary>
     private void OnOpenLinkRequested(Uri uri) => BrowserLaunch.Open(uri.AbsoluteUri);
 
+    /// <summary>Ctrl+V in the page pastes; an app key pressed in it runs its command in the window
+    /// (<see cref="WindowTerminals.RunShortcut"/>: only known names).</summary>
     private void OnShortcutRequested(string name)
     {
         if (name is "paste")
             _ = PasteAsync();
+        else if (!_released)
+            _terminals.RunShortcut(name);
+    }
+
+    /// <summary>
+    /// An explicit open asked for the keyboard focus (<see cref="WindowTerminals.WantsFocus"/>): once the page has
+    /// replayed and shows, it takes it (TerminalPanel.swift focusIfRequested at ee39bcc). Queued, so the drawer's row
+    /// is visible first (RepoLayoutView shows it after this drawer's <see cref="Show"/>); a page not ready, hidden or
+    /// refusing the focus keeps the request for its next replay or show.
+    /// </summary>
+    private void FocusIfRequested()
+    {
+        if (_released || _view is not { IsReplayDone: true, IsLive: true } || !_terminals.WantsFocus(_tabId))
+            return;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_released && _view is { IsReplayDone: true, IsLive: true } view && _terminals.WantsFocus(_tabId)
+                && view.FocusTerminal())
+            {
+                _terminals.FocusGiven(_tabId);
+            }
+        });
     }
 
     /// <summary>Ctrl+V / Ctrl+Shift+V in the page: the clipboard's text goes to the page as a paste (bracketed when

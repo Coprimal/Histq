@@ -1205,7 +1205,7 @@
 #       too) is a FAIL. INFO: the shell, the renderer, the run's ok, exit and failed step, catHostSentinelMs,
 #       hostShellEchoMedianMs, hostShellEchoP95Ms, replayInputDropped, osc52, exitCode. Prints
 #       "check-terminal-gate: PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2 on bad arguments.
-#   windows/scripts/qa-data.sh check-terminal <dir> --case <env|tab-close|window-close|remount|cat5mb-hidden|osc52|osc8|cat5mb>
+#   windows/scripts/qa-data.sh check-terminal <dir> --case <env|tab-close|window-close|remount|cat5mb-hidden|osc52|osc8|cat5mb|keys|new-tab|buttons|paste>
 #       Grades one -HistqTerminal <case> run (QaTerminalCaseRun in windows/src/Histq.App/Debug/QaTerminalRun.cs, gates
 #       T2 and T3): <dir>/terminal-<case>.json or <dir>/Probes/terminal-<case>.json (or a file literally named
 #       "Probes\terminal-<case>.json"). Every case: case equals --case, controlSeen true (the app saw the runner's seeded
@@ -1219,9 +1219,21 @@
 #       sentinelDrawnAfterShow true, pausedAfterHide false, ringSentinelMs <= 10000, pausesWhileHidden == 0; osc52
 #       clipboardSet and clipboardUnchanged true, osc52Hits >= 1; osc8 linksFound == 3, linksRecorded == 1,
 #       webLinkRecorded true, browserLaunched == 0; cat5mb catDoneMs <= 5000, maxHostFrameGapMs <= 100,
-#       maxPageFrameGapMs <= 100. A missing, null, negative or wrongly typed value is a FAIL (a boolean row needs JSON
-#       true or false). INFO: shell, shellChoice, controlParts, views, steps, dsrInRing, osc52InRing, renderer,
-#       columns, rows, hostFrames, pageFrames. Prints "check-terminal: PASS|FAIL"; exits 1 on any FAIL or a missing or
+#       maxPageFrameGapMs <= 100 (task 4.4:) keys secondTab, graphFocusedBefore, shownByRootKey, terminalFocused,
+#       textareaActive, hiddenByTerminalKey, focusBackToGraph, reopenedByRootKey, terminalFocusedAfterReopen,
+#       ctrlWToShell, ctrlTToShell, ctrlNToShell, tabsUnchanged, windowsUnchanged and tabSwitched true,
+#       toggleShortcuts, stateChangesOnKey and nextTabShortcuts == 1, editorChecked a boolean (true: editorFocused and
+#       editorToggled true; false: INFO, the repo had no root-level file to edit); new-tab settingOn, openedTabFound,
+#       openedShown, openedPending, openedNoShell, placeholderMounted, restoredShowNone and startedFromPlaceholder true,
+#       restoredTabs >= 1; buttons buttonEnabledOnRepo, menuShowWhenHidden, checkedWhenPending, menuShowWhenPending,
+#       buttonShows, checkedFollowsShow, menuHideWhenStarted, menuHides, uncheckedAfterMenuHide, menuShowAfterHide,
+#       menuShows, checkedAfterMenuShow, buttonHides, buttonDisabledOnWelcome and menuDisabledOnWelcome true,
+#       buttonClicks and menuClicks == 2; paste clipboardCleared, syntheticPastePrevented, syntheticDropPrevented,
+#       clipboardSet, pasteInputFiltered and ringHasFiltered true, pasteInputInjected and ringHasEscForm false,
+#       syntheticInputBytes == 0, syntheticPasteRequests and hostPasteRequests == 1. A missing, null, negative or
+#       wrongly typed value is a FAIL (a boolean row needs JSON true or false). INFO: shell, shellChoice,
+#       controlParts, views, steps, dsrInRing, osc52InRing, renderer, columns, rows, hostFrames, pageFrames,
+#       pasteBracketed. Prints "check-terminal: PASS|FAIL"; exits 1 on any FAIL or a missing or
 #       unreadable file, 2 on bad arguments.
 #       The VM run (task 3.5): a QA build (Debug; cat5mb on a -Configuration Release build with -HistqTerminalShell cmd,
 #       as T1); a fresh fixture repo unzipped under C:\HistqQA\m10\<case>\ with the terminal-*.txt files of "fixtures"
@@ -1232,6 +1244,14 @@
 #       SSH_ASKPASS (any non-empty path), GIT_CONFIG_COUNT=1, GIT_CONFIG_KEY_0=histq.qamark and GIT_CONFIG_VALUE_0=1,
 #       with -HistqStateDir <state> -HistqOpen <repo> -HistqTerminal <case> [-HistqTerminalShell cmd|powershell|pwsh].
 #       Exit 0 PASS, 1 FAIL, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here and run leak-grep on it.
+#       Task 4.4's cases run the same way (state C:\HistqQA\state\m10-4-<case>, same env seeding and profile):
+#       keys and buttons with -HistqTerminalShell cmd; paste with -HistqTerminalShell cmd (required: the case refuses
+#       another shell) and nothing else touching the clipboard; new-tab with preferences.json
+#       {"autoFetchMinutes":0,"terminalOpenWithNewTab":true} and a session.json in the state folder restoring one
+#       window with a second fixture repo (another folder than -HistqOpen's, e.g. C:\HistqQA\m10\new-tab\restored\<repo>):
+#       {"version":1,"windows":[{"x":80,"y":80,"width":1400,"height":900,"group":0,"tabIndex":0,
+#       "isSelectedInGroup":true,"tabs":[{"path":"<restored repo>"}],"selectedTab":0}]} (a window without group,
+#       tabIndex or isSelectedInGroup is dropped whole); -HistqOpen <repo> then opens a new tab beside it.
 set -euo pipefail
 
 die() { echo "qa-data: $*" >&2; exit 1; }
@@ -7990,6 +8010,22 @@ sys.exit(1 if failed else 0)
 PY
 }
 
+# Real key presses and clicks for the M10 exit (task 4.4; phase 6's exit-m10-plan reuses this list). CDP key events
+# go to the page, not through the WebView2 accelerator path real keys take, so each of these is a vmpal_act key press
+# or click in the Windows VM on a QA build (record the keyboard layout; no crash.log after):
+#   - the command bar's Terminal toggle: shows and hides the drawer, checked while shown, greyed on a Welcome tab
+#   - View > Show Terminal / Hide Terminal (the title flips once the shell started), and the terminal's focus after it
+#   - Ctrl+` from the graph shows the drawer and focuses the terminal; Ctrl+` from the terminal hides it once (one
+#     toggle, not two) and the graph takes the focus; Ctrl+` from the file editor's text toggles too
+#   - with two tabs open, the terminal focused: Ctrl+W and Ctrl+T reach the shell (no tab closes or opens), Ctrl+Q
+#     reaches the shell (the app stays open)
+#   - Ctrl+Z, Ctrl+S and Ctrl+N reach the shell: the undo journal, the editor and the windows are unchanged
+#   - Esc with a diff open above the drawer reaches the shell and the diff stays
+#   - Ctrl+F reaches the shell and the graph's search stays closed
+#   - F10 and a lone Alt reach the shell and no app menu opens
+#   - Ctrl+Tab twice from the terminal: each press switches the tab once
+#   - Shift+Insert pastes the clipboard through the host (no ESC reaches the shell)
+#   - drag and drop of text onto the terminal: nothing is typed into the shell
 check_terminal() {
   local dir="" kind=""
   while [ $# -gt 0 ]; do
@@ -8008,7 +8044,7 @@ check_terminal() {
     esac
   done
   [ -n "$dir" ] && [ -n "$kind" ] || usage
-  has_word "$kind" "env tab-close window-close remount cat5mb-hidden osc52 osc8 cat5mb" || usage
+  has_word "$kind" "env tab-close window-close remount cat5mb-hidden osc52 osc8 cat5mb keys new-tab buttons paste" || usage
   [ -d "$dir" ] || die "no such folder: $dir"
   python3 -I - "$dir" "$kind" <<'PY'
 import json
@@ -8083,7 +8119,41 @@ CASES = {
     "osc8": [("linksFound", "==", 3), ("linksRecorded", "==", 1), ("webLinkRecorded", "true", None),
              ("browserLaunched", "==", 0)],
     "cat5mb": [("catDoneMs", "<=", 5000), ("maxHostFrameGapMs", "<=", 100), ("maxPageFrameGapMs", "<=", 100)],
+    "keys": [("secondTab", "true", None), ("graphFocusedBefore", "true", None), ("shownByRootKey", "true", None),
+             ("terminalFocused", "true", None), ("textareaActive", "true", None), ("toggleShortcuts", "==", 1),
+             ("stateChangesOnKey", "==", 1), ("hiddenByTerminalKey", "true", None), ("focusBackToGraph", "true", None),
+             ("reopenedByRootKey", "true", None), ("terminalFocusedAfterReopen", "true", None),
+             ("ctrlWToShell", "true", None), ("ctrlTToShell", "true", None), ("ctrlNToShell", "true", None),
+             ("tabsUnchanged", "true", None), ("windowsUnchanged", "true", None), ("nextTabShortcuts", "==", 1),
+             ("tabSwitched", "true", None)],
+    "new-tab": [("settingOn", "true", None), ("openedTabFound", "true", None), ("openedShown", "true", None),
+                ("openedPending", "true", None), ("openedNoShell", "true", None), ("placeholderMounted", "true", None),
+                ("restoredTabs", ">=", 1), ("restoredShowNone", "true", None),
+                ("startedFromPlaceholder", "true", None)],
+    "buttons": [("buttonEnabledOnRepo", "true", None), ("menuShowWhenHidden", "true", None),
+                ("checkedWhenPending", "true", None), ("menuShowWhenPending", "true", None),
+                ("buttonShows", "true", None), ("checkedFollowsShow", "true", None),
+                ("menuHideWhenStarted", "true", None), ("menuHides", "true", None),
+                ("uncheckedAfterMenuHide", "true", None), ("menuShowAfterHide", "true", None),
+                ("menuShows", "true", None), ("checkedAfterMenuShow", "true", None), ("buttonHides", "true", None),
+                ("buttonClicks", "==", 2), ("menuClicks", "==", 2), ("buttonDisabledOnWelcome", "true", None),
+                ("menuDisabledOnWelcome", "true", None)],
+    "paste": [("clipboardCleared", "true", None), ("syntheticPastePrevented", "true", None),
+              ("syntheticDropPrevented", "true", None), ("syntheticInputBytes", "==", 0),
+              ("syntheticPasteRequests", "==", 1), ("clipboardSet", "true", None), ("hostPasteRequests", "==", 1),
+              ("pasteInputFiltered", "true", None), ("pasteInputInjected", "false", None),
+              ("ringHasFiltered", "true", None), ("ringHasEscForm", "false", None)],
 }
+# keys: the file editor's rows only when the repo had a file to edit (editorChecked a boolean either way).
+if case == "keys":
+    checked = probe.get("editorChecked", MISSING)
+    if checked is True:
+        CASES[case] += [("editorFocused", "true", None), ("editorToggled", "true", None)]
+    elif checked is False:
+        print("INFO  editorChecked false: no root-level file to edit, the editor rows skipped")
+    else:
+        print(f"FAIL  editorChecked a boolean: {show(checked)}")
+        failed = True
 MS = {"shellGoneMs", "grandchildGoneMs", "ringSentinelMs", "catDoneMs", "maxHostFrameGapMs", "maxPageFrameGapMs"}
 
 print(f"INFO  shell: {v(probe.get('shell'))}, shellChoice: {v(probe.get('shellChoice'))}, "
@@ -8114,7 +8184,7 @@ verdict, step = probe.get("ok", MISSING), probe.get("failedStep")
 agrees = verdict is True and step is None
 print(f"{'PASS' if agrees else 'FAIL'}  runner verdict ok true, failedStep null: ok {show(verdict)}, failedStep {v(step)}")
 failed |= not agrees
-for key in ("dsrInRing", "osc52InRing", "renderer", "columns", "rows", "hostFrames", "pageFrames"):
+for key in ("dsrInRing", "osc52InRing", "renderer", "columns", "rows", "hostFrames", "pageFrames", "pasteBracketed"):
     if key in probe:
         value = probe[key]
         print(f"INFO  {key}: {v(value) if isinstance(value, str) else show(value)}")

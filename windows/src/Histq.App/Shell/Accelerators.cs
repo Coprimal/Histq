@@ -1,5 +1,7 @@
+using System.Runtime.InteropServices;
 using Histq.App.Conflict;
 using Histq.App.Editor;
+using Histq.App.Terminal;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -28,6 +30,11 @@ internal enum AppCommand
 
     /// <summary>Settings… (Ctrl+,, the Mac's Cmd+,): the app's one Settings window (<see cref="WindowManager.OpenSettings"/>).</summary>
     Settings,
+
+    /// <summary>View › Show / Hide Terminal and the command bar's Terminal button (Ctrl+`, the Mac's ⌃`;
+    /// KeyBindings.swift 219, 269, 303 at ee39bcc): the selected repo tab's drawer
+    /// (<see cref="WindowTerminals.Toggle"/>).</summary>
+    ToggleTerminal,
 }
 
 /// <summary>
@@ -42,7 +49,14 @@ internal enum AppCommand
 /// wherever the focus is and each fires once; the menu items only show their text. Ctrl+F is the shown repo tab's own
 /// (RepoLayoutView: the open diff's find in file while a diff shows, else the graph's search), so a kept tab's layout
 /// leaves it to the tab on screen. Ctrl+, opens Settings (<see cref="WindowManager.OpenSettings"/>) wherever the focus
-/// is, a text field too, as the Mac's Cmd+,.
+/// is, a text field too, as the Mac's Cmd+,. Ctrl+` toggles the selected repo tab's terminal drawer wherever the focus
+/// is, the file editor too.
+/// <para>
+/// While a terminal page has the focus (<see cref="TerminalWebView.HasFocus"/>) none of these run, whether or not the
+/// WebView2 control forwards the key: every key goes to the shell (Ctrl+W, Ctrl+T, Ctrl+Q, Ctrl+Z, Ctrl+S, F10, …), and
+/// the app keys (Ctrl+`, Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+Shift+N/T/W, Ctrl+, and Ctrl+1…9) come only as the page's
+/// <c>shortcut</c> messages (<see cref="RunTerminalShortcut"/>), so each runs once.
+/// </para>
 /// </summary>
 internal static class Accelerators
 {
@@ -51,6 +65,13 @@ internal static class Accelerators
 
     /// <summary>The comma key (VK_OEM_COMMA): VirtualKey has no member for it.</summary>
     private const VirtualKey Comma = (VirtualKey)188;
+
+    /// <summary>The backtick key of a US layout (VK_OEM_3): VirtualKey has no member for it.</summary>
+    private const VirtualKey Backtick = (VirtualKey)192;
+
+    /// <summary>MAPVK_VK_TO_CHAR: the key's unshifted character on the thread's layout, a dead key with the top bit
+    /// set; 0 for none.</summary>
+    private const uint MapVkToChar = 2;
 
     private static readonly (AppCommand Command, VirtualKey Key, VirtualKeyModifiers Modifiers)[] Shortcuts =
     [
@@ -62,14 +83,17 @@ internal static class Accelerators
         (AppCommand.ReopenClosedTab, VirtualKey.T, CtrlShift),
         (AppCommand.CloseWindow, VirtualKey.W, CtrlShift),
         (AppCommand.Exit, VirtualKey.Q, Ctrl),
+        (AppCommand.ToggleTerminal, Backtick, Ctrl),
     ];
 
     /// <summary>The shortcut a menu item shows: the command's first one ("Ctrl+Shift+T"); Redo shows Windows' own
-    /// Ctrl+Y (Ctrl+Shift+Z works too); Settings shows Ctrl+,.</summary>
+    /// Ctrl+Y (Ctrl+Shift+Z works too); Settings shows Ctrl+,; Toggle Terminal Ctrl+`.</summary>
     public static string ShortcutText(AppCommand command)
     {
         if (command == AppCommand.Settings)
             return "Ctrl+,";
+        if (command == AppCommand.ToggleTerminal)
+            return "Ctrl+`";
         if (command is AppCommand.Undo or AppCommand.Redo)
             return command == AppCommand.Undo ? "Ctrl+Z" : "Ctrl+Y";
         var (_, key, modifiers) = Array.Find(Shortcuts, shortcut => shortcut.Command == command);
@@ -123,6 +147,47 @@ internal static class Accelerators
             case AppCommand.Settings:
                 window.Manager.OpenSettings();
                 break;
+            case AppCommand.ToggleTerminal:
+                // Nothing on a Welcome tab (no mounted repo layout): WindowTerminals checks.
+                if (window.Tabs.SelectedTabId is { } tab)
+                    window.Terminals.Toggle(tab);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// An app key pressed in a focused terminal page (terminal.js onKey's <c>shortcut</c> message; the XAML handlers
+    /// leave keys alone then): toggle-terminal, next-tab, prev-tab, new-window, reopen-tab, close-window, settings and
+    /// tab-1…tab-9 run their command in <paramref name="window"/>; any other name does nothing.
+    /// </summary>
+    internal static void RunTerminalShortcut(MainWindow window, string name)
+    {
+        switch (name)
+        {
+            case "toggle-terminal":
+                Run(AppCommand.ToggleTerminal, window);
+                break;
+            case "next-tab":
+                Cycle(window, 1);
+                break;
+            case "prev-tab":
+                Cycle(window, -1);
+                break;
+            case "new-window":
+                Run(AppCommand.NewWindow, window);
+                break;
+            case "reopen-tab":
+                Run(AppCommand.ReopenClosedTab, window);
+                break;
+            case "close-window":
+                Run(AppCommand.CloseWindow, window);
+                break;
+            case "settings":
+                Run(AppCommand.Settings, window);
+                break;
+            case ['t', 'a', 'b', '-', >= '1' and <= '9' and var digit]:
+                SelectNth(window, digit - '1');
+                break;
         }
     }
 
@@ -150,17 +215,21 @@ internal static class Accelerators
         // focused control sees the key, so a text field, the editor (its own PreviewKeyDown steps its text undo) and a
         // dialog's text field get it untouched, and the journal never steps then.
         // Ctrl+, here too (no accelerator: VirtualKey has no comma), and with the focus in text as well: it is app-level.
+        // Ctrl+` too, so the file editor's text control never takes it, and matched by its character on a layout whose
+        // backtick is on another key.
+        // A focused terminal page keeps every key (its app keys come as shortcut messages).
         scope.PreviewKeyDown += (_, e) =>
         {
             if (!IsDown(VirtualKey.Control) || IsDown(VirtualKey.Menu) || IsDown(VirtualKey.LeftWindows)
-                || IsDown(VirtualKey.RightWindows))
+                || IsDown(VirtualKey.RightWindows) || TerminalWebView.HasFocus(scope.XamlRoot))
                 return;
             bool shift = IsDown(VirtualKey.Shift);
             bool history = e.Key == VirtualKey.Z || (e.Key == VirtualKey.Y && !shift);
             if (history && (scope.XamlRoot is not { } focusRoot || HasTextFocus(focusRoot)))
                 return;
             bool settings = e.Key == Comma && !shift;
-            bool ours = history || settings || e.Key == VirtualKey.Tab
+            bool terminal = !shift && IsBacktick(e.Key);
+            bool ours = history || settings || terminal || e.Key == VirtualKey.Tab
                 || (!shift && (e.Key == VirtualKey.Q || e.Key is >= VirtualKey.Number1 and <= VirtualKey.Number9));
             // A dialog up in this window (an unsaved-edit prompt) keeps them: the tabs behind it never switch.
             if (ours && scope.XamlRoot is { } root
@@ -198,8 +267,29 @@ internal static class Accelerators
                 if (!e.KeyStatus.WasKeyDown)
                     Run(AppCommand.Settings, window);
             }
+            else if (terminal)
+            {
+                e.Handled = true;
+                if (!e.KeyStatus.WasKeyDown)
+                    Run(AppCommand.ToggleTerminal, window);
+            }
         };
     }
+
+    /// <summary>Ctrl+`'s key: VK_OEM_3, or the key whose character (unshifted, not a dead key) is a backtick on the
+    /// current keyboard layout (terminal.js matches the same way).</summary>
+    private static bool IsBacktick(VirtualKey key)
+    {
+        if (key == Backtick)
+            return true;
+        if (key is < VirtualKey.Space or >= VirtualKey.Number0 and <= VirtualKey.Z)
+            return false;
+        // A dead key's value has its top bit set, so it never equals the character.
+        return MapVirtualKeyW((uint)key, MapVkToChar) == '`';
+    }
+
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKeyW(uint code, uint mapType);
 
     /// <summary>The keyboard focus is in a text control that has its own undo (a TextBox, also inside an AutoSuggestBox
     /// or a NumberBox, a RichEditBox, a PasswordBox), in the file editor or in the conflict Output (its own undo of
@@ -221,6 +311,9 @@ internal static class Accelerators
         var accelerator = new KeyboardAccelerator { Key = key, Modifiers = modifiers };
         accelerator.Invoked += (_, args) =>
         {
+            // A focused terminal page keeps the key (the shell's Ctrl+W, F10, …).
+            if (TerminalWebView.HasFocus(scope.XamlRoot))
+                return;
             args.Handled = true;
             action();
         };

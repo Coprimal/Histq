@@ -11,6 +11,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using Histq.App.Editor;
 using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Support;
@@ -1148,9 +1149,27 @@ internal sealed class QaTerminalRun
 /// <item><c>osc8</c>: terminal-osc8.txt's <c>file:</c>, <c>javascript:</c> and <c>https://example.invalid/</c> links
 /// Ctrl+clicked by DevTools mouse events; <see cref="BrowserLaunch.RecordOnly"/> must have taken only the https one.</item>
 /// <item><c>cat5mb</c>: gate T1's 5 MB numbers in the drawer (catDoneMs, host and page frame gaps).</item>
+/// <item><c>keys</c> (M10 task 4.4): a second (Welcome) tab; from the graph focused, Ctrl+`'s root route (the root
+/// <c>PreviewKeyDown</c>'s branch: skipped while a terminal page has the focus, else
+/// <see cref="Accelerators.Run"/>'s ToggleTerminal; a key event cannot be raised here) shows and starts the drawer, and
+/// the terminal takes the focus (XAML and the page's textarea); DevTools Ctrl+` in the page hides it once (one
+/// <c>toggle-terminal</c> shortcut, one state change) and the focus goes back to the graph; from the file editor's text
+/// focused (a root-level file of the repo opened as Edit File opens it) the root route shows it again and the terminal
+/// takes the focus; DevTools Ctrl+W, Ctrl+T and Ctrl+N reach the shell as input (0x17, 0x14, 0x0E) with the window's
+/// tabs, selection and windows unchanged; DevTools Ctrl+Tab switches to the second tab once.</item>
+/// <item><c>new-tab</c> (4.4; Settings › Terminal "Open terminal with each new tab" seeded on, a session.json with
+/// another repo tab seeded): the <c>-HistqOpen</c> folder's tab (<see cref="WindowManager.OpenRepo"/>) shows the drawer
+/// pending, no shell; every restored tab shows none; then the placeholder's start opens a shell.</item>
+/// <item><c>buttons</c> (4.4): the command bar's Terminal toggle (its automation toggle, the click path) and View ›
+/// Show / Hide Terminal (its automation invoke, the item refreshed as the menu opens): titles and the check follow a
+/// pending, started and hidden drawer; both greyed on a Welcome tab.</item>
+/// <item><c>paste</c> (4.4, with <c>-HistqTerminalShell cmd</c>; the 9f04711 guard): with the clipboard empty, a
+/// synthetic <c>paste</c> (text with <c>ESC[201~</c>) and <c>drop</c> at xterm's textarea are stopped (no input, one
+/// paste request); then a clipboard text with <c>ESC[201~</c> pasted by DevTools Ctrl+V (the host's paste) reaches the
+/// shell without its ESC (input and ring).</item>
 /// </list>
-/// Only booleans, counts, timings and the shell's file name are written: never typed text, output, environment values
-/// or clipboard contents. Exit 0 when every check holds, 1 otherwise, 3 on the watchdog.
+/// Only booleans, counts, timings and the shell's file name are written: never typed text, output, environment values,
+/// clipboard contents or file names. Exit 0 when every check holds, 1 otherwise, 3 on the watchdog.
 /// </summary>
 internal sealed class QaTerminalCaseRun
 {
@@ -1160,6 +1179,7 @@ internal sealed class QaTerminalCaseRun
     private const string Flag = "-HistqTerminal";
     private const string ShellFlag = "-HistqTerminalShell";
     private const string SpikeFlag = "-HistqTerminalSpike";
+    private const string OpenFlag = "-HistqOpen";
     private const string GitExe = @"C:\Program Files\Git\cmd\git.exe";
     private const string ConfigKey = "histq.qamark";
     private const string DsrFixture = "terminal-dsr.txt";
@@ -1174,10 +1194,15 @@ internal sealed class QaTerminalCaseRun
     private const string Answer = "histq-answer";
     private const string Done = "histq-done";
     private const int CtrlModifier = 2;
+    private const long EditorFileLimit = 64 * 1024;
+
+    /// <summary>The paste case's clipboard text: an ESC[201~ that would end bracketed paste early.</summary>
+    private const string PasteText = "histq-paste-x\e[201~y";
     private const int PrintStartedBytes = 64 * 1024;
 
     private static readonly string[] s_cases =
-        ["env", "tab-close", "window-close", "remount", "cat5mb-hidden", "osc52", "osc8", "cat5mb"];
+        ["env", "tab-close", "window-close", "remount", "cat5mb-hidden", "osc52", "osc8", "cat5mb", "keys", "new-tab",
+         "buttons", "paste"];
 
     /// <summary>terminal-osc8.txt's link labels (no URL text, so only the OSC 8 link can fire): file, javascript,
     /// https.</summary>
@@ -1199,8 +1224,14 @@ internal sealed class QaTerminalCaseRun
     private static readonly TimeSpan Hover = TimeSpan.FromMilliseconds(200);
     private static readonly TimeSpan Settle = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(50);
+    private static readonly TimeSpan FocusLimit = TimeSpan.FromSeconds(5);
 
     private static readonly byte[] SentinelBytes = Encoding.ASCII.GetBytes(QaTerminalRun.Sentinel);
+
+    /// <summary>The paste text as typed with its ESC (must never reach the shell), and without it (what must).</summary>
+    private static readonly byte[] PasteBytes = Encoding.ASCII.GetBytes(PasteText);
+    private static readonly byte[] FilteredPasteBytes =
+        Encoding.ASCII.GetBytes(PasteText.Replace("\e", string.Empty, StringComparison.Ordinal));
 
     /// <summary>The page hook (installed by every query when missing: a reload or a new page drops it). Rows count only
     /// as whole lines: not part of a wrapped line, so a typed command never matches.</summary>
@@ -1264,6 +1295,21 @@ internal sealed class QaTerminalCaseRun
             focus() { term.focus(); return 'ok'; },
             osc52() { return t.counters.osc52; },
             renderer() { return t.counters.renderer; },
+            active() { return !!term.textarea && document.activeElement === term.textarea; },
+            // A synthetic paste and drop at xterm's textarea, each with text holding ESC[201~: true when the page
+            // stopped it (dispatchEvent false: its default was prevented).
+            synthPaste() {
+              const data = new DataTransfer();
+              data.setData('text/plain', 'a\u001b[201~b');
+              return !term.textarea.dispatchEvent(
+                new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+            },
+            synthDrop() {
+              const data = new DataTransfer();
+              data.setData('text/plain', 'a\u001b[201~b');
+              return !term.textarea.dispatchEvent(
+                new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true }));
+            },
           };
           return 'ok';
         })()
@@ -1277,6 +1323,9 @@ internal sealed class QaTerminalCaseRun
     /// <summary><c>-HistqTerminalShell</c>'s value: null without the flag, empty when it has no value.</summary>
     private readonly string? _shellChoice;
     private readonly bool _withSpike;
+
+    /// <summary><c>-HistqOpen</c>'s folder (the new-tab case's opened tab); null without it.</summary>
+    private readonly string? _openFolder;
     private readonly CaseProbe _result = new();
     private readonly Lock _gate = new();
     private readonly HashSet<TerminalWebView> _views = [];
@@ -1292,11 +1341,12 @@ internal sealed class QaTerminalCaseRun
     private long _maxHostGap;
     private int _hostFrames;
 
-    private QaTerminalCaseRun(string? testCase, string? shellChoice, bool withSpike)
+    private QaTerminalCaseRun(string? testCase, string? shellChoice, bool withSpike, string? openFolder)
     {
         _case = testCase;
         _shellChoice = shellChoice;
         _withSpike = withSpike;
+        _openFolder = openFolder;
     }
 
     private enum Dialect
@@ -1314,7 +1364,8 @@ internal sealed class QaTerminalCaseRun
         return new QaTerminalCaseRun(
             QaFlags.NonEmpty(flags.String(Flag)),
             arguments.Contains(ShellFlag, StringComparer.Ordinal) ? flags.String(ShellFlag) ?? string.Empty : null,
-            arguments.Contains(SpikeFlag, StringComparer.Ordinal));
+            arguments.Contains(SpikeFlag, StringComparer.Ordinal),
+            QaFlags.NonEmpty(flags.String(OpenFlag)));
     }
 
     /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
@@ -1416,6 +1467,10 @@ internal sealed class QaTerminalCaseRun
                 "cat5mb-hidden" => HiddenPrintAsync(window, tabId),
                 "osc52" => Osc52Async(window, tabId),
                 "osc8" => Osc8Async(window, tabId),
+                "keys" => KeysAsync(window, tabId),
+                "new-tab" => NewTabAsync(windows),
+                "buttons" => ButtonsAsync(window, tabId),
+                "paste" => PasteAsync(window, tabId),
                 _ => PrintAsync(window, tabId),
             });
         }
@@ -1899,14 +1954,427 @@ internal sealed class QaTerminalCaseRun
         Step("cat");
     }
 
+    /// <summary>keys: Ctrl+`'s root route from the graph and the file editor, then the page's keys from the terminal
+    /// (DevTools key events: the page's own handler, not the WebView2 accelerator path real keys take).</summary>
+    private async Task KeysAsync(MainWindow window, Guid tabId)
+    {
+        _step = "setup";
+        // Written first, so a failed step still leaves editorChecked (graded as required) and the runner's verdict
+        // fails the run: true asks for the editor rows, which stay null until the editor step.
+        string folder = window.Tabs.Tabs.FirstOrDefault(tab => tab.Id == tabId)?.Path
+                        ?? throw new StepFailed("the repo tab has no folder");
+        string? file = EditorFile(folder);
+        lock (_gate)
+            _result.EditorChecked = file is not null;
+        // The layout before the round trip, only to tell in a failure whether the switch back mounted a new one.
+        var before = window.QaContentHost.MenuHostOf(tabId) as RepoLayoutView;
+        window.Apply(model => model.OpenTab(null));
+        Guid other = window.Tabs.SelectedTabId ?? throw new StepFailed("no second tab");
+        window.Apply(model => model.SelectTab(tabId));
+        RepoLayoutView layout = await ShownLayoutAsync(window, tabId, before);
+        XamlRoot root = layout.XamlRoot ?? throw new StepFailed("the tab's layout is not in a window");
+        UIElement graph = layout.QaGraph.Canvas;
+        graph.Focus(FocusState.Programmatic);
+        bool graphFocused = await PollAsync(() => FocusInside(root, graph), FocusLimit);
+        lock (_gate)
+        {
+            _result.SecondTab = other != tabId && window.Tabs.SelectedTabId == tabId;
+            _result.GraphFocusedBefore = graphFocused;
+        }
+
+        Step("setup");
+
+        Opened opened = await OpenAsync(window, tabId, () =>
+        {
+            bool shown = RootToggle(window, root) && window.Terminals.StateOf(tabId).Shown;
+            lock (_gate)
+                _result.ShownByRootKey = shown;
+        });
+        TerminalWebView view = opened.View;
+
+        _step = "focus";
+        // Read before any probe focus: the open's own focus request.
+        bool focused = await PollAsync(() => TerminalWebView.HasFocus(root), FocusLimit);
+        bool active = await UntilAsync(view, "histqCase.active()", FocusLimit);
+        lock (_gate)
+        {
+            _result.TerminalFocused = focused;
+            _result.TextareaActive = active;
+        }
+
+        Step("focus");
+
+        _step = "terminal-key";
+        await EmulateFocusAsync(view);
+        int changes = 0;
+        int toggles = 0;
+        void OnState(Guid id)
+        {
+            if (id == tabId)
+                changes++;
+        }
+
+        void OnToggle(string name)
+        {
+            if (name == "toggle-terminal")
+                toggles++;
+        }
+
+        window.Terminals.StateChanged += OnState;
+        view.ShortcutRequested += OnToggle;
+        try
+        {
+            await CtrlKeyAsync(view, 192, "`", "Backquote");
+            await PollAsync(() => !window.Terminals.StateOf(tabId).Shown, FocusLimit);
+            await Task.Delay(Settle);
+        }
+        finally
+        {
+            window.Terminals.StateChanged -= OnState;
+            view.ShortcutRequested -= OnToggle;
+        }
+
+        bool back = await PollAsync(() => FocusInside(root, graph), FocusLimit);
+        lock (_gate)
+        {
+            _result.ToggleShortcuts = toggles;
+            _result.StateChangesOnKey = changes;
+            _result.HiddenByTerminalKey = !window.Terminals.StateOf(tabId).Shown;
+            _result.FocusBackToGraph = back;
+        }
+
+        Step("terminal-key");
+
+        _step = "editor";
+        RepoTabSession repo = window.SessionOf(tabId) ?? throw new StepFailed("the tab's session is gone");
+        bool? editorFocused = null;
+        if (file is not null)
+        {
+            repo.OpenEditorFor(file);
+            FileEditorView editor = await EditorAsync(layout, repo);
+            editorFocused = editor.QaFocusText() && await PollAsync(() => FocusInside(root, editor), FocusLimit);
+        }
+
+        bool reopened = RootToggle(window, root) && window.Terminals.StateOf(tabId) is { Shown: true, IsPending: false };
+        bool refocused = await PollAsync(() => TerminalWebView.HasFocus(root), FocusLimit);
+        lock (_gate)
+        {
+            _result.EditorFocused = editorFocused;
+            _result.EditorToggled = file is null ? null : reopened;
+            _result.ReopenedByRootKey = reopened;
+            _result.TerminalFocusedAfterReopen = refocused;
+        }
+
+        Step("editor");
+
+        _step = "ctrl-keys";
+        await FocusAsync(view);
+        await Task.Delay(Settle);
+        Guid[] tabsBefore = [.. window.Tabs.Tabs.Select(tab => tab.Id)];
+        Guid? selectedBefore = window.Tabs.SelectedTabId;
+        int windowsBefore = window.Manager.Windows.Count;
+        var typed = new List<byte>();
+        void OnInput(byte[] bytes) => typed.AddRange(bytes);
+        view.Input += OnInput;
+        try
+        {
+            await CtrlKeyAsync(view, 'W', "w", "KeyW");
+            await Task.Delay(Pace);
+            await CtrlKeyAsync(view, 'T', "t", "KeyT");
+            await Task.Delay(Pace);
+            await CtrlKeyAsync(view, 'N', "n", "KeyN");
+            await Task.Delay(Settle);
+        }
+        finally
+        {
+            view.Input -= OnInput;
+        }
+
+        lock (_gate)
+        {
+            _result.CtrlWToShell = typed.Contains(0x17);
+            _result.CtrlTToShell = typed.Contains(0x14);
+            _result.CtrlNToShell = typed.Contains(0x0E);
+            _result.TabsUnchanged = window.Tabs.Tabs.Select(tab => tab.Id).SequenceEqual(tabsBefore)
+                && window.Tabs.SelectedTabId == selectedBefore;
+            _result.WindowsUnchanged = window.Manager.Windows.Count == windowsBefore
+                && window.Manager.Windows.Contains(window);
+        }
+
+        Step("ctrl-keys");
+
+        _step = "ctrl-tab";
+        await CollectCspAsync(view);
+        int nextTabs = 0;
+        void OnNext(string name)
+        {
+            if (name == "next-tab")
+                nextTabs++;
+        }
+
+        view.ShortcutRequested += OnNext;
+        try
+        {
+            await CtrlKeyAsync(view, 9, "Tab", "Tab");
+            await Task.Delay(Settle);
+        }
+        finally
+        {
+            view.ShortcutRequested -= OnNext;
+        }
+
+        lock (_gate)
+        {
+            _result.NextTabShortcuts = nextTabs;
+            _result.TabSwitched = window.Tabs.SelectedTabId == other;
+        }
+
+        Step("ctrl-tab");
+    }
+
+    /// <summary>new-tab: the launch folder's tab shows the drawer pending with no shell, the restored tabs none; then
+    /// the placeholder's start (a click into it) opens a shell.</summary>
+    private async Task NewTabAsync(WindowManager windows)
+    {
+        _step = "opened";
+        string folder = _openFolder ?? throw new StepFailed($"new-tab needs {OpenFlag} <repo>");
+        bool setting = windows.Preferences.Get<bool>(PrefKey.TerminalOpenWithNewTab);
+        MainWindow? window = null;
+        Guid? opened = null;
+        long start = Stopwatch.GetTimestamp();
+        while (Stopwatch.GetElapsedTime(start) < StartLimit)
+        {
+            (window, opened) = windows.Windows
+                .SelectMany(w => w.Tabs.Tabs.Where(tab => SamePath(tab.Path, folder)).Select(tab => (w, (Guid?)tab.Id)))
+                .FirstOrDefault();
+            if (window is not null && opened is { } id && window.Terminals.StateOf(id).Shown)
+                break;
+            await Task.Delay(Poll);
+        }
+
+        // A late show or start of any tab would land meanwhile.
+        await Task.Delay(Settle * 2);
+        TerminalDrawerState state = window is not null && opened is { } found ? window.Terminals.StateOf(found) : default;
+        RepoLayoutView? layout = window is not null && opened is { } shownId
+            ? window.QaContentHost.MenuHostOf(shownId) as RepoLayoutView
+            : null;
+        (MainWindow Window, Guid Id)[] restored =
+        [
+            .. windows.Windows.SelectMany(w => w.Tabs.Tabs.Where(tab => tab.Path is not null && tab.Id != opened)
+                .Select(tab => (w, tab.Id))),
+        ];
+        lock (_gate)
+        {
+            _result.SettingOn = setting;
+            _result.OpenedTabFound = opened is not null;
+            _result.OpenedShown = state.Shown;
+            _result.OpenedPending = state.IsPending;
+            _result.OpenedNoShell = state.Session is null && state.Error is null;
+            _result.PlaceholderMounted = layout?.Terminal is { Session: null, View: null };
+            _result.RestoredTabs = restored.Length;
+            _result.RestoredShowNone = restored.All(entry =>
+                entry.Window.Terminals.StateOf(entry.Id) is { Shown: false, Session: null });
+        }
+
+        if (window is null || opened is not { } openedId || !state.Shown)
+            throw new StepFailed("the launch folder's tab did not show the drawer");
+        Step("opened");
+
+        Opened started = await OpenAsync(window, openedId);
+        lock (_gate)
+            _result.StartedFromPlaceholder = true;
+        await CollectCspAsync(started.View);
+    }
+
+    /// <summary>buttons: the command bar's Terminal toggle and View › Show / Hide Terminal through their automation
+    /// peers (each raises the control's click), their titles and check, then greyed on a Welcome tab.</summary>
+    private async Task ButtonsAsync(MainWindow window, Guid tabId)
+    {
+        _step = "pending";
+        Microsoft.UI.Xaml.Controls.Primitives.ToggleButton button = window.QaCommandBar.QaTerminalButton;
+        Shell.TitleBar bar = window.QaTitleBar;
+        bool enabled = await PollAsync(() => button.IsEnabled, FocusLimit);
+        bool hiddenTitle = IsItem(bar.QaOpenedTerminalItem(), "Show Terminal", true);
+        window.Terminals.Show(tabId);
+        bool pendingChecked = button.IsChecked == true && window.Terminals.StateOf(tabId).IsPending;
+        bool pendingTitle = IsItem(bar.QaOpenedTerminalItem(), "Show Terminal", true);
+        window.Terminals.Close(tabId);
+        lock (_gate)
+        {
+            _result.ButtonEnabledOnRepo = enabled;
+            _result.MenuShowWhenHidden = hiddenTitle;
+            _result.CheckedWhenPending = pendingChecked;
+            _result.MenuShowWhenPending = pendingTitle;
+        }
+
+        Step("pending");
+
+        int clicks = 0;
+        button.Click += (_, _) => clicks++;
+        var toggle = new Microsoft.UI.Xaml.Automation.Peers.ToggleButtonAutomationPeer(button);
+        await OpenAsync(window, tabId, () =>
+        {
+            bool wasUnchecked = button.IsChecked == false;
+            if (button.IsEnabled)
+                toggle.Toggle();
+            bool shown = window.Terminals.StateOf(tabId).Shown;
+            lock (_gate)
+            {
+                _result.ButtonShows = wasUnchecked && shown;
+                _result.CheckedFollowsShow = shown && button.IsChecked == true;
+            }
+        });
+
+        _step = "menu";
+        MenuFlyoutItem item = bar.QaOpenedTerminalItem();
+        int menuClicks = 0;
+        item.Click += (_, _) => menuClicks++;
+        var invoke = new Microsoft.UI.Xaml.Automation.Peers.MenuFlyoutItemAutomationPeer(item);
+        bool hideTitle = IsItem(item, "Hide Terminal", true);
+        invoke.Invoke();
+        bool menuHid = !window.Terminals.StateOf(tabId).Shown;
+        bool uncheckedAfter = button.IsChecked == false;
+        bool showTitle = IsItem(bar.QaOpenedTerminalItem(), "Show Terminal", true);
+        invoke.Invoke();
+        bool menuShowed = window.Terminals.StateOf(tabId) is { Shown: true, IsPending: false };
+        bool checkedAfter = button.IsChecked == true;
+        lock (_gate)
+        {
+            _result.MenuHideWhenStarted = hideTitle;
+            _result.MenuHides = menuHid;
+            _result.UncheckedAfterMenuHide = uncheckedAfter;
+            _result.MenuShowAfterHide = showTitle;
+            _result.MenuShows = menuShowed;
+            _result.CheckedAfterMenuShow = checkedAfter;
+        }
+
+        // While the page shows (the drawer keeps it after the hides).
+        if (window.QaContentHost.MenuHostOf(tabId) is RepoLayoutView { Terminal.View: { } page })
+            await CollectCspAsync(page);
+        else
+            lock (_gate)
+                _cspUnread = true;
+        Step("menu");
+
+        _step = "hide";
+        if (button.IsEnabled)
+            toggle.Toggle();
+        lock (_gate)
+        {
+            _result.ButtonHides = !window.Terminals.StateOf(tabId).Shown && button.IsChecked == false;
+            _result.ButtonClicks = clicks;
+            _result.MenuClicks = menuClicks;
+        }
+
+        Step("hide");
+
+        _step = "welcome";
+        window.Apply(model => model.OpenTab(null));
+        bool greyed = await PollAsync(() => !button.IsEnabled, FocusLimit);
+        bool menuGreyed = !bar.QaOpenedTerminalItem().IsEnabled;
+        lock (_gate)
+        {
+            _result.ButtonDisabledOnWelcome = greyed;
+            _result.MenuDisabledOnWelcome = menuGreyed;
+        }
+
+        Step("welcome");
+    }
+
+    /// <summary>paste: synthetic paste and drop stopped in the page, then a clipboard text with ESC[201~ through the
+    /// host's paste: the shell gets it without the ESC.</summary>
+    private async Task PasteAsync(MainWindow window, Guid tabId)
+    {
+        Opened opened = await OpenAsync(window, tabId);
+        TerminalWebView view = opened.View;
+        if (opened.Dialect != Dialect.Cmd)
+            throw new StepFailed($"the paste case runs with {ShellFlag} cmd");
+
+        _step = "prompt";
+        // A short prompt: the pasted text's echo never wraps.
+        await CommandAsync(view, "prompt $G");
+        await Task.Delay(Settle);
+        await PromptAsync(view);
+        await FocusAsync(view);
+        await Task.Delay(Settle);
+        Step("prompt");
+
+        var typed = new List<byte>();
+        int pastes = 0;
+        void OnInput(byte[] bytes) => typed.AddRange(bytes);
+        void OnPaste(string name)
+        {
+            if (name == "paste")
+                pastes++;
+        }
+
+        view.Input += OnInput;
+        view.ShortcutRequested += OnPaste;
+        try
+        {
+            _step = "synthetic";
+            ClearClipboard();
+            bool cleared = await ReadClipboardAsync() is null;
+            bool pasteStopped = (await QueryAsync(view, "histqCase.synthPaste()")).ValueKind == JsonValueKind.True;
+            bool dropStopped = (await QueryAsync(view, "histqCase.synthDrop()")).ValueKind == JsonValueKind.True;
+            await Task.Delay(Settle);
+            lock (_gate)
+            {
+                _result.ClipboardCleared = cleared;
+                _result.SyntheticPastePrevented = pasteStopped;
+                _result.SyntheticDropPrevented = dropStopped;
+                _result.SyntheticInputBytes = typed.Count;
+                _result.SyntheticPasteRequests = pastes;
+            }
+
+            Step("synthetic");
+
+            _step = "host-paste";
+            typed.Clear();
+            pastes = 0;
+            var package = new DataPackage();
+            package.SetText(PasteText);
+            Clipboard.SetContent(package);
+            bool set = string.Equals(await ReadClipboardAsync(), PasteText, StringComparison.Ordinal);
+            await CtrlKeyAsync(view, 'V', "v", "KeyV");
+            bool ringFiltered = await PollAsync(() => opened.Session.QaRingContains(FilteredPasteBytes), OutputLimit);
+            await Task.Delay(Settle);
+            byte[] input = [.. typed];
+            lock (_gate)
+            {
+                _result.ClipboardSet = set;
+                _result.HostPasteRequests = pastes;
+                _result.PasteInputFiltered = input.AsSpan().IndexOf(FilteredPasteBytes) >= 0;
+                _result.PasteInputInjected = input.AsSpan().IndexOf(PasteBytes) >= 0;
+                _result.PasteBracketed = input.AsSpan().StartsWith("\e[200~"u8);
+                _result.RingHasFiltered = ringFiltered;
+                _result.RingHasEscForm = opened.Session.QaRingContains(PasteBytes);
+            }
+
+            Step("host-paste");
+        }
+        finally
+        {
+            view.Input -= OnInput;
+            view.ShortcutRequested -= OnPaste;
+            ClearClipboard();
+        }
+
+        await ClearLineAsync(view);
+        await CollectCspAsync(view);
+    }
+
     // Shared steps.
 
-    /// <summary>The drawer opened as a click opens it, once its shell started and its page replayed, at its first
-    /// prompt; the shell's file name recorded.</summary>
-    private async Task<Opened> OpenAsync(MainWindow window, Guid tabId)
+    /// <summary>The drawer opened as a click opens it (or by <paramref name="open"/>), once its shell started and its
+    /// page replayed, at its first prompt; the shell's file name recorded.</summary>
+    private async Task<Opened> OpenAsync(MainWindow window, Guid tabId, Action? open = null)
     {
         _step = "open";
-        window.Terminals.Open(tabId);
+        if (open is null)
+            window.Terminals.Open(tabId);
+        else
+            open();
         long start = Stopwatch.GetTimestamp();
         TerminalSession session;
         TerminalWebView view;
@@ -2007,7 +2475,127 @@ internal sealed class QaTerminalCaseRun
         return false;
     }
 
-    private static async Task FocusAsync(TerminalWebView view)
+    /// <summary>The root <c>PreviewKeyDown</c>'s Ctrl+` branch (Accelerators.Attach) as a key press runs it: nothing
+    /// while a terminal page has the focus, else ToggleTerminal; false when skipped.</summary>
+    private static bool RootToggle(MainWindow window, XamlRoot root)
+    {
+        if (TerminalWebView.HasFocus(root))
+            return false;
+        Accelerators.Run(AppCommand.ToggleTerminal, window);
+        return true;
+    }
+
+    /// <summary>The keyboard focus in <paramref name="root"/> is <paramref name="element"/> or inside it.</summary>
+    private static bool FocusInside(XamlRoot root, UIElement element)
+    {
+        for (var node = Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(root) as DependencyObject;
+             node is not null; node = VisualTreeHelper.GetParent(node))
+        {
+            if (ReferenceEquals(node, element))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Polls <paramref name="condition"/> on the UI thread until it holds; false after
+    /// <paramref name="limit"/>.</summary>
+    private static async Task<bool> PollAsync(Func<bool> condition, TimeSpan limit)
+    {
+        long start = Stopwatch.GetTimestamp();
+        while (!condition())
+        {
+            if (Stopwatch.GetElapsedTime(start) > limit)
+                return false;
+            await Task.Delay(Poll);
+        }
+
+        return true;
+    }
+
+    /// <summary>Tab <paramref name="tabId"/>'s repo layout once the window shows it: selected, mounted, Visible, loaded
+    /// and in the window's live tree (a XamlRoot). The case can start before the window's first frame (the repo tab is
+    /// found as soon as its layout is mounted), so the layout may not be loaded yet; fetched anew on every poll, as a
+    /// switch can mount a new one. Fails after <see cref="SettleLimit"/> with what was missing (and whether the layout
+    /// is still <paramref name="before"/>).</summary>
+    private static async Task<RepoLayoutView> ShownLayoutAsync(MainWindow window, Guid tabId, RepoLayoutView? before)
+    {
+        RepoLayoutView? layout = null;
+        bool shown = await PollAsync(() =>
+        {
+            layout = window.QaContentHost.MenuHostOf(tabId) as RepoLayoutView;
+            return window.Tabs.SelectedTabId == tabId
+                && layout is { Visibility: Visibility.Visible, IsLoaded: true, XamlRoot: not null };
+        }, SettleLimit);
+        if (shown && layout is not null)
+            return layout;
+        throw new StepFailed(
+            $"the tab's layout was not shown after {SettleLimit.TotalSeconds} s: selected "
+            + $"{window.Tabs.SelectedTabId == tabId}, mounted {layout is not null}, same as before "
+            + $"{layout is not null && ReferenceEquals(layout, before)}, visible "
+            + $"{layout?.Visibility == Visibility.Visible}, loaded {layout?.IsLoaded == true}, in a window "
+            + $"{layout?.XamlRoot is not null}");
+    }
+
+    /// <summary>A root-level file of <paramref name="folder"/> the editor can open (not hidden, at most 64 KB; first
+    /// by ordinal name); null for none.</summary>
+    private static string? EditorFile(string folder) =>
+        Directory.EnumerateFiles(folder)
+            .Where(path => !Path.GetFileName(path).StartsWith('.') && new FileInfo(path).Length <= EditorFileLimit)
+            .Select(Path.GetFileName)
+            .Order(StringComparer.Ordinal)
+            .FirstOrDefault();
+
+    /// <summary>The editor's view once its text shows.</summary>
+    private static async Task<FileEditorView> EditorAsync(RepoLayoutView layout, RepoTabSession repo)
+    {
+        long start = Stopwatch.GetTimestamp();
+        while (Stopwatch.GetElapsedTime(start) < OutputLimit)
+        {
+            if (repo.Editor?.Content is EditorContent.Text && layout.QaDiff?.QaEditor is { } view)
+                return view;
+            if (repo.Editor?.Content is EditorContent.Refused)
+                throw new StepFailed("the file editor refused the repo's first root-level file");
+            await Task.Delay(Poll);
+        }
+
+        throw new TimeoutException("the file editor's text did not show");
+    }
+
+    /// <summary>The same folder (full paths, without a trailing separator, case-insensitive as Windows').</summary>
+    private static bool SamePath(string? path, string other) =>
+        path is not null && string.Equals(
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)),
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(other)),
+            StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The menu item shows <paramref name="title"/> and is enabled as <paramref name="enabled"/>.</summary>
+    private static bool IsItem(MenuFlyoutItem item, string title, bool enabled) =>
+        string.Equals(item.Text, title, StringComparison.Ordinal) && item.IsEnabled == enabled;
+
+    /// <summary>Ctrl+<paramref name="key"/> by DevTools key events (keyDown without text, then keyUp) into the page's
+    /// focused element.</summary>
+    private static async Task CtrlKeyAsync(TerminalWebView view, int virtualKey, string key, string name)
+    {
+        foreach (string type in (string[])["rawKeyDown", "keyUp"])
+        {
+            string parameters = JsonSerializer.Serialize(new
+            {
+                type,
+                modifiers = CtrlModifier,
+                windowsVirtualKeyCode = virtualKey,
+                nativeVirtualKeyCode = virtualKey,
+                key,
+                code = name,
+            });
+            if (await view.QaCallDevToolsProtocolAsync("Input.dispatchKeyEvent", parameters) is null)
+                throw new StepFailed("the page's WebView2 is gone");
+        }
+    }
+
+    /// <summary>The page counts as focused for DevTools input (best effort: an experimental method), its own focus
+    /// untouched.</summary>
+    private static async Task EmulateFocusAsync(TerminalWebView view)
     {
         try
         {
@@ -2015,9 +2603,26 @@ internal sealed class QaTerminalCaseRun
         }
         catch (Exception)
         {
-            // Best effort (an experimental method).
+            // Best effort.
         }
+    }
 
+    /// <summary>Empties the clipboard; another process holding it leaves it as it was.</summary>
+    private static void ClearClipboard()
+    {
+        try
+        {
+            Clipboard.Clear();
+        }
+        catch (COMException)
+        {
+            // The probe's text stays.
+        }
+    }
+
+    private static async Task FocusAsync(TerminalWebView view)
+    {
+        await EmulateFocusAsync(view);
         await QueryAsync(view, "histqCase.focus()");
     }
 
@@ -2315,6 +2920,75 @@ internal sealed class QaTerminalCaseRun
                     (r.WebLinkRecorded == true, "the taken link is not the https one"),
                     (r.BrowserLaunched == 0, "a browser was launched"),
                 ],
+                "keys" =>
+                [
+                    (r.SecondTab == true, "no second tab"),
+                    (r.GraphFocusedBefore == true, "the graph did not have the focus first"),
+                    (r.ShownByRootKey == true, "Ctrl+`'s root route did not show the drawer"),
+                    (r.TerminalFocused == true, "the opened terminal did not take the focus"),
+                    (r.TextareaActive == true, "xterm's textarea is not the page's focus"),
+                    (r.ToggleShortcuts == 1, "not exactly one toggle-terminal shortcut"),
+                    (r.StateChangesOnKey == 1, "the terminal's Ctrl+` did not toggle exactly once"),
+                    (r.HiddenByTerminalKey == true, "the terminal's Ctrl+` did not hide the drawer"),
+                    (r.FocusBackToGraph == true, "the focus did not go back to the graph"),
+                    (r.EditorChecked == false || r.EditorFocused == true, "the file editor did not take the focus"),
+                    (r.EditorChecked == false || r.EditorToggled == true, "Ctrl+` from the file editor did not toggle"),
+                    (r.ReopenedByRootKey == true, "Ctrl+`'s root route did not show the drawer again"),
+                    (r.TerminalFocusedAfterReopen == true, "the reopened terminal did not take the focus"),
+                    (r.CtrlWToShell == true, "Ctrl+W did not reach the shell"),
+                    (r.CtrlTToShell == true, "Ctrl+T did not reach the shell"),
+                    (r.CtrlNToShell == true, "Ctrl+N did not reach the shell"),
+                    (r.TabsUnchanged == true, "a tab opened, closed or was selected"),
+                    (r.WindowsUnchanged == true, "a window opened or closed"),
+                    (r.NextTabShortcuts == 1, "not exactly one next-tab shortcut"),
+                    (r.TabSwitched == true, "Ctrl+Tab did not switch to the other tab"),
+                ],
+                "new-tab" =>
+                [
+                    (r.SettingOn == true, "Open terminal with each new tab is off (seed it)"),
+                    (r.OpenedTabFound == true, "the launch folder's tab was not found"),
+                    (r.OpenedShown == true, "the opened tab did not show the drawer"),
+                    (r.OpenedPending == true, "the opened tab's drawer is not pending"),
+                    (r.OpenedNoShell == true, "the opened tab started a shell"),
+                    (r.PlaceholderMounted == true, "the opened tab's drawer has no placeholder"),
+                    (r.RestoredTabs is >= 1, "no restored tab (seed session.json)"),
+                    (r.RestoredShowNone == true, "a restored tab showed the drawer"),
+                    (r.StartedFromPlaceholder == true, "the placeholder's start did not open a shell"),
+                ],
+                "buttons" =>
+                [
+                    (r.ButtonEnabledOnRepo == true, "Terminal is greyed on a repo tab"),
+                    (r.MenuShowWhenHidden == true, "View › Show Terminal is not offered for a hidden drawer"),
+                    (r.CheckedWhenPending == true, "Terminal is not checked for a pending drawer"),
+                    (r.MenuShowWhenPending == true, "View › Show Terminal is not offered for a pending drawer"),
+                    (r.ButtonShows == true, "Terminal's click did not show the drawer"),
+                    (r.CheckedFollowsShow == true, "Terminal is not checked once shown"),
+                    (r.MenuHideWhenStarted == true, "View › Hide Terminal is not offered for a started drawer"),
+                    (r.MenuHides == true, "View › Hide Terminal did not hide the drawer"),
+                    (r.UncheckedAfterMenuHide == true, "Terminal stayed checked after the menu hid the drawer"),
+                    (r.MenuShowAfterHide == true, "View › Show Terminal is not offered after the hide"),
+                    (r.MenuShows == true, "View › Show Terminal did not show the drawer"),
+                    (r.CheckedAfterMenuShow == true, "Terminal is not checked after the menu showed the drawer"),
+                    (r.ButtonHides == true, "Terminal's click did not hide the drawer"),
+                    (r.ButtonClicks == 2, "not exactly two Terminal clicks"),
+                    (r.MenuClicks == 2, "not exactly two View menu clicks"),
+                    (r.ButtonDisabledOnWelcome == true, "Terminal is not greyed on a Welcome tab"),
+                    (r.MenuDisabledOnWelcome == true, "View › Show Terminal is not greyed on a Welcome tab"),
+                ],
+                "paste" =>
+                [
+                    (r.ClipboardCleared == true, "the clipboard was not emptied"),
+                    (r.SyntheticPastePrevented == true, "the synthetic paste was not stopped"),
+                    (r.SyntheticDropPrevented == true, "the synthetic drop was not stopped"),
+                    (r.SyntheticInputBytes == 0, "the synthetic paste or drop reached the shell"),
+                    (r.SyntheticPasteRequests == 1, "not exactly one paste request for the synthetic paste"),
+                    (r.ClipboardSet == true, "the known clipboard text was not set"),
+                    (r.HostPasteRequests == 1, "not exactly one paste request for Ctrl+V"),
+                    (r.PasteInputFiltered == true, "the pasted text did not reach the shell without its ESC"),
+                    (r.PasteInputInjected == false, "the pasted ESC[201~ reached the shell"),
+                    (r.RingHasFiltered == true, "the shell did not echo the filtered text"),
+                    (r.RingHasEscForm == false, "the shell's output holds the ESC form"),
+                ],
                 _ =>
                 [
                     (r.CatDoneMs is <= 5000, "the 5 MB print over 5 s"),
@@ -2459,6 +3133,71 @@ internal sealed class QaTerminalCaseRun
         public string? Renderer { get; set; }
         public int? Columns { get; set; }
         public int? Rows { get; set; }
+
+        // keys
+        public bool? GraphFocusedBefore { get; set; }
+        public bool? ShownByRootKey { get; set; }
+        public bool? TerminalFocused { get; set; }
+        public bool? TextareaActive { get; set; }
+        public int? ToggleShortcuts { get; set; }
+        public int? StateChangesOnKey { get; set; }
+        public bool? HiddenByTerminalKey { get; set; }
+        public bool? FocusBackToGraph { get; set; }
+        public bool? EditorChecked { get; set; }
+        public bool? EditorFocused { get; set; }
+        public bool? EditorToggled { get; set; }
+        public bool? ReopenedByRootKey { get; set; }
+        public bool? TerminalFocusedAfterReopen { get; set; }
+        public bool? CtrlWToShell { get; set; }
+        public bool? CtrlTToShell { get; set; }
+        public bool? CtrlNToShell { get; set; }
+        public bool? TabsUnchanged { get; set; }
+        public bool? WindowsUnchanged { get; set; }
+        public int? NextTabShortcuts { get; set; }
+        public bool? TabSwitched { get; set; }
+
+        // new-tab
+        public bool? SettingOn { get; set; }
+        public bool? OpenedTabFound { get; set; }
+        public bool? OpenedShown { get; set; }
+        public bool? OpenedPending { get; set; }
+        public bool? OpenedNoShell { get; set; }
+        public bool? PlaceholderMounted { get; set; }
+        public int? RestoredTabs { get; set; }
+        public bool? RestoredShowNone { get; set; }
+        public bool? StartedFromPlaceholder { get; set; }
+
+        // buttons
+        public bool? ButtonEnabledOnRepo { get; set; }
+        public bool? MenuShowWhenHidden { get; set; }
+        public bool? CheckedWhenPending { get; set; }
+        public bool? MenuShowWhenPending { get; set; }
+        public bool? ButtonShows { get; set; }
+        public bool? CheckedFollowsShow { get; set; }
+        public bool? MenuHideWhenStarted { get; set; }
+        public bool? MenuHides { get; set; }
+        public bool? UncheckedAfterMenuHide { get; set; }
+        public bool? MenuShowAfterHide { get; set; }
+        public bool? MenuShows { get; set; }
+        public bool? CheckedAfterMenuShow { get; set; }
+        public bool? ButtonHides { get; set; }
+        public int? ButtonClicks { get; set; }
+        public int? MenuClicks { get; set; }
+        public bool? ButtonDisabledOnWelcome { get; set; }
+        public bool? MenuDisabledOnWelcome { get; set; }
+
+        // paste (and osc52's clipboardSet)
+        public bool? ClipboardCleared { get; set; }
+        public bool? SyntheticPastePrevented { get; set; }
+        public bool? SyntheticDropPrevented { get; set; }
+        public int? SyntheticInputBytes { get; set; }
+        public int? SyntheticPasteRequests { get; set; }
+        public int? HostPasteRequests { get; set; }
+        public bool? PasteInputFiltered { get; set; }
+        public bool? PasteInputInjected { get; set; }
+        public bool? PasteBracketed { get; set; }
+        public bool? RingHasFiltered { get; set; }
+        public bool? RingHasEscForm { get; set; }
 
         public List<string> Steps { get; set; } = [];
     }
