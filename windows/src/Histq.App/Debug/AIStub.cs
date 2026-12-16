@@ -61,7 +61,15 @@
 //   Windows-only, `chat stopped ai <logName> chars <n>`; `-HistqAIChatSend <text>` is sent as a follow-up once the first
 //   answer finishes (`chat-send "<text>"`). `-HistqAIChatAsk <text>` is taken by the chat run (QaAIChatRun in
 //   QaAIRun.cs), which clicks the first tab's bubble and asks once the AI is ready (`chat-ask "<text>"`).
-//   `-HistqAIChatCard` comes with its phase.
+// - The setting card seams (M9 task 12.4, Mac 49-55 and 164-178, AIChatModel.swift 457-473): every settings entry a stub
+//   run's chat adds (`AIChatModel.SettingEntryAdded`, raised as the turn inserts it) logs `setting proposed <id>
+//   <value>` while it is a proposal, and Apply, Cancel and Open / Show in Settings log `setting applied <id>
+//   <old>-><new>` (raw tool values), `setting apply refused <id>`, `setting cancelled <id>` and `setting reveal <path>`
+//   (the catalog's ids, values and paths only, never the model's text). `-HistqAIChatCard apply|cancel|show` acts once
+//   per launch on the first entry it can take (a proposal takes any action, another entry only `show`), on the next
+//   dispatcher turn (the entry is added mid-drain), as the card's buttons do. Windows-only: `apply` also takes a
+//   locked row's proposal (saved as `shown`, its card has no Apply), so the refusal path is logged. With
+//   `-HistqAIChatAsk`, the setting card run (QaAISettingCardRun in QaAIRun.cs) records it.
 // - The Explain hooks `explain` and `explain-wip` (Mac 21-49) are clicked by their buttons' seam (AIHookButton) once
 //   shown and enabled; the explain run (QaAIExplainRun in QaAIRun.cs) selects HEAD or the WIP row so they show, and
 //   does `cancel` (once the answer's first words show), `close-tab` and `close-window` (as on the Mac: right after the
@@ -123,6 +131,7 @@ internal static partial class AIStub
     private static long s_lastChunkAt;
     private static string? s_chatAsk;
     private static string? s_chatSend;
+    private static string? s_chatCard;
 
     private const int MaxStreams = 256;
 
@@ -185,8 +194,14 @@ internal static partial class AIStub
             AIHttp.Client = Client;
             s_chatAsk = QaAIFlags.ChatAsk;
             s_chatSend = QaAIFlags.ChatSend;
+            s_chatCard = QaAIFlags.ChatCard;
             // Before any window: every chat of the run logs its turns (the layouts make the chats).
             AIChatModel.Created += OnChatCreated;
+            AIChatModel.SettingEntryAdded += OnSettingEntryAdded;
+            AIChatModel.SettingApplied += (id, old, value) => Log($"setting applied {id} {old}->{value}");
+            AIChatModel.SettingApplyRefused += (id, _) => Log($"setting apply refused {id}");
+            AIChatModel.SettingCancelled += id => Log($"setting cancelled {id}");
+            AIChatModel.SettingRevealRequested += path => Log($"setting reveal {path}");
         }
 
         // Before the runs' own exit handlers (they register later): every line and capture is written first.
@@ -280,6 +295,59 @@ internal static partial class AIStub
         string? text = s_chatSend;
         s_chatSend = null;
         return text;
+    }
+
+    /// <summary>What <c>-HistqAIChatCard</c> was taken for: the action and its entry; null until then. UI
+    /// thread.</summary>
+    internal static (string Action, Guid Entry)? ChatCardTaken { get; private set; }
+
+    /// <summary>The <c>-HistqAIChatCard</c> action, once per launch, for a settings entry: a <paramref name="proposal"/>
+    /// takes any action, another entry only <c>show</c>; Windows-only, a <paramref name="lockedProposal"/> (a locked
+    /// row's proposal, saved as shown) <c>show</c> or <c>apply</c>. UI thread.</summary>
+    internal static string? TakeChatCard(bool proposal, bool lockedProposal)
+    {
+        if (s_chatCard is not { } action
+            || !(proposal || action == "show" || (lockedProposal && action == "apply")))
+        {
+            return null;
+        }
+
+        s_chatCard = null;
+        return action;
+    }
+
+    /// <summary>A settings entry was added (UI thread, mid-drain): its <c>setting proposed</c> line while it waits for
+    /// Apply, then the <c>-HistqAIChatCard</c> action on the next dispatcher turn, through the card's own model
+    /// calls.</summary>
+    private static void OnSettingEntryAdded(AIChatModel model, AIChatEntry entry, string id, string value)
+    {
+        bool proposal = entry.SettingState == AIChatSettingState.Proposed;
+        if (proposal)
+            Log($"setting proposed {id} {value}");
+        bool lockedProposal = !proposal && !entry.IsError
+            && string.Equals(entry.ToolCall?.Name, "propose_setting_change", StringComparison.Ordinal)
+            && AISettingsCatalog.RowOf(id) is { Descriptor.Locked: true };
+        if (TakeChatCard(proposal, lockedProposal) is not { } action)
+            return;
+        Guid entryId = entry.Id;
+        ChatCardTaken = (action, entryId);
+        bool queued = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread()?.TryEnqueue(() =>
+        {
+            switch (action)
+            {
+                case "apply":
+                    model.ApplySetting(entryId);
+                    break;
+                case "cancel":
+                    model.CancelSetting(entryId);
+                    break;
+                default:
+                    model.RevealSetting(entryId);
+                    break;
+            }
+        }) == true;
+        if (!queued)
+            Log($"chat card {action} not queued");
     }
 
     private static void OnChatCreated(AIChatModel model) => model.TurnEnded += end => OnChatTurnEnded(model, end);

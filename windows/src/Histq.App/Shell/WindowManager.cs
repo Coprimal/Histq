@@ -135,6 +135,11 @@ internal sealed partial class WindowManager
         // preferences now, as the rest of this constructor does.
         AIKeys.Configure(ProfileLibrary.Credentials);
         AISetup.Start(this);
+        // The AI chat's settings catalog: its values are read off the UI thread. A card's Open / Show in Settings
+        // opens the row's page, scrolled to the row and flashed.
+        AISettingsCatalog.Start(this);
+        AISettingsCatalog.RevealRequested += location =>
+            RevealSetting(location.PaneId, location.RowId, location.Group);
         _store.WriteResult = OnWorkspaceWritten;
     }
 
@@ -259,17 +264,29 @@ internal sealed partial class WindowManager
     /// and it closes with the last main window (<see cref="OnClosed"/>), so the process can exit. None while quitting
     /// or with no main window. UI thread.
     /// </summary>
-    public void OpenSettings(string? pane = null)
+    public void OpenSettings(string? pane = null) => ShowSettings(pane)?.Select(pane);
+
+    /// <summary>
+    /// The AI chat's Show / Open in Settings (and M11's settings search): the Settings window opened or brought forward
+    /// as <see cref="OpenSettings"/> does, on <paramref name="pane"/>, in this call; then its row
+    /// <paramref name="row"/> (else the group <paramref name="group"/>, else the page) is scrolled to and flashed once
+    /// the page shows it (<see cref="SettingsWindow.Reveal"/>). UI thread.
+    /// </summary>
+    internal void RevealSetting(string pane, string? row, string? group) =>
+        ShowSettings(pane)?.Reveal(pane, row, group);
+
+    /// <summary>The Settings window, opened on <paramref name="pane"/> or brought forward (restored when minimized);
+    /// the caller selects its pane. Null while quitting or with no main window.</summary>
+    private SettingsWindow? ShowSettings(string? pane)
     {
         if (_quitting || _windows.Count == 0)
-            return;
+            return null;
         if (_settings is { } open)
         {
-            open.Select(pane);
             if (open.AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
                 presenter.Restore();
             open.Activate();
-            return;
+            return open;
         }
 
         var window = new SettingsWindow(this, pane, _windows[0]);
@@ -280,6 +297,7 @@ internal sealed partial class WindowManager
         };
         _settings = window;
         window.Activate();
+        return window;
     }
 
     /// <summary>Closes the Settings window, if open: the last main window closed.</summary>

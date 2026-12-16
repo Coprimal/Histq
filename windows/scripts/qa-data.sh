@@ -347,7 +347,7 @@
 #       and tokenRecords at least 2 (the token stored in #n parts, seen by name); oauthRecord, oauthRefresh true and
 #       oauthRecords at least 1; organizations 1; renewed, refreshRotated and tokenAfterRenewIsStubToken true;
 #       ownRecordsAfter 0 (no record of the probe id left, parts included).
-#   windows/scripts/qa-data.sh check-ai <probe-dir> [--typed <query>]
+#   windows/scripts/qa-data.sh check-ai <probe-dir> [--typed <query>] [--setting <id>]
 #       Grades a -HistqAI test|load-models|save-key run (M9 gate V1; QaAIRun in windows/src/Histq.App/Debug/QaAIRun.cs):
 #       <probe-dir> holds ai.json (or Probes/ai.json) and ai.log as copied from the state dir, and the stub's request
 #       captures as its ai-bodies folder (the state dir's ai-bodies\) or an ai-bodies.zip of it (read in memory, never
@@ -451,6 +451,32 @@
 #       1004-1032 at ee39bcc): firstFailure.commitMessage and clicked.commitMessage false without typed, true with it;
 #       clicked titleLength 6 ("Commit"), afterCommit and sameSession true, ai.log "ask-ai clicked title-length 6
 #       commit-message false" (typed: "... commit-message true").
+#       A chat setting card (M9 task 12.4, QaAISettingCardRun: -HistqAIChatAsk with -HistqAIChatCard apply|cancel|show
+#       and one propose_setting_change call in -HistqAIStubTool; hook "setting-card") is graded on its own against
+#       --setting <id>, the catalog row the run proposed (required: a setting card run without it, or --setting with
+#       another run, is a FAIL; an id the catalog copy here does not hold too): requests.nonStub and requests.hosting 0;
+#       refused only without the stub; otherwise ok true, exit 0, the target chat, stateDirMode and memoryKeychain true,
+#       no failedStep, options exactly one of apply, cancel, show; the stub answered every request ("stub request"
+#       lines), ai.log "chat-ask" and exactly one "stub tool-call propose_setting_change" (no git tool), the chat opened
+#       and its turn "chat-send" finished with replyLength > 0 (ai.log "chat finished ai chat-send chars <n>", n > 0);
+#       settingEntries 1, proposal.id the --setting id, proposal.tool propose_setting_change and proposal.paneId the
+#       row's page (the catalog copy: general, ai, profiles, ssh, integrations); a changeable row: locked false, state
+#       "proposed", a catalog value and ai.log "setting proposed <id> <value>" once; a locked row: locked true, state
+#       "shown", value "?" and no "setting proposed" line; clicked true, action.option the action and action.done true;
+#       values.before and values.after (every changeable row's value read from preferences.json) non-empty. apply on a
+#       changeable row: applied.id the row, applied.new the proposal's value, applied.old its value before (and not the
+#       new one), applied.landed true with reread and values.after equal to the new value, values.changed exactly [id],
+#       values.keysChanged exactly the row's preference key, catalogWrites >= 1, stateAfter "applied", ai.log "setting applied <id> <old>-><new>" once, no refusal or
+#       cancel. apply on a locked row: applyRefused.id the row with reason "locked", nothing applied, ai.log "setting
+#       apply refused <id>" once and no "setting applied", stateAfter "shown". cancel (a changeable row only):
+#       cancelled.id the row, nothing applied or refused, stateAfter "cancelled", ai.log "setting cancelled <id>" once.
+#       show: revealPath the proposal's path and ai.log "setting reveal <path>" once; reveal (SettingsWindow's
+#       QaRevealed) on the row's page with paneShown true, at level "row" with rowId the id and flashed true for a row,
+#       or (profiles, ssh, integrations) level "pane" with no rowId and flashed false; stateAfter the proposal's state;
+#       nothing applied, refused or cancelled. Every action but apply on a changeable row: nothing written
+#       (values.changed and values.keysChanged empty, catalogWrites 0; a missing applied, applyRefused or cancelled is
+#       none). The writes after the action (writesAfterAction, writtenKeys) are INFO only. Ids are printed only when
+#       they are catalog-id shaped, values never.
 #       A missing field is a FAIL. Prints PASS or FAIL per check (values only as booleans, numbers or a type name) and
 #       INFO lines (hook, stub mode, outcome, provider, model, steps, counts; free text withheld when a file holds a
 #       leak); exits 1 on any FAIL, 2 on bad arguments.
@@ -524,6 +550,14 @@
 #       message) and ask-ai-typed (ask-ai,typed: text typed into the box while the commit runs, so Ask AI sends the
 #       message, which holds the fake token, the URL credentials and a line naming canary-private.txt), each graded with
 #       --expect-redacted; each prints its grading lines: check-ai, then check-ai-canary with the run's flags.
+#       For the chat's setting cards (M9 task 12.4) --canary also writes <dir>/m9-12-canary.ps1, which runs them by name
+#       on fx-ai-canary.zip as m9-11-canary.ps1 does (state dir C:\HistqQA\state\m9-12-<check>, preferences.json with
+#       auto-fetch, Prune on fetch and Summary only off), each with -HistqAIChatAsk "change a setting" and
+#       -HistqAIStubTool holding one propose_setting_change call (quoted for the Windows command line): general-apply
+#       (prune_on_fetch on, -HistqAIChatCard apply), ai-apply (summary_only on, apply), locked-apply-refused (ssh,
+#       apply: refused as locked), general-cancel (prune_on_fetch, cancel), general-show (prune_on_fetch, show: the row
+#       revealed and flashed) and locked-show (ssh, show: the SSH page); each prints its grading lines: check-ai
+#       --setting <id>, then check-ai-canary (no flag). No flag holds a marker of the canary, "canary" or "private".
 #       --conflict (with --canary only; M9 task 10.4, the conflict editor's AI) also writes <dir>/fx-ai-conflict.zip
 #       (folder ai-conflict) with the same canary: the canary repo at HEAD (its working-tree changes, origin and reflog
 #       dropped), then "Add the shared notes" (shared.txt, next to canary-private.txt), a branch topic and main each
@@ -578,15 +612,16 @@
 #       --expect-redacted]
 #       Grades a gate V3 run (M9 task 8.4: -HistqAI explain... or -HistqAIChatAsk with -HistqAIStubTool, made from
 #       ai-fixture --canary; m9-8-canary.ps1 prints each run's flags; M9 task 9.6: a result card run, m9-9-canary.ps1;
-#       M9 task 10.4: a conflict run, m9-10-canary.ps1; M9 task 11.4: a Catch Up or Ask AI run, m9-11-canary.ps1):
+#       M9 task 10.4: a conflict run, m9-10-canary.ps1; M9 task 11.4: a Catch Up or Ask AI run, m9-11-canary.ps1; M9 task
+#       12.4: a setting card run, m9-12-canary.ps1):
 #       <probe-dir> holds the stub's request captures
 #       (its ai-bodies folder, an ai-bodies.zip of it read in memory, or files literally named "ai-bodies\NNNN.json";
 #       <probe-dir> may also be the ai-bodies folder itself, its parent then being the probe dir), the run's probe file
 #       (Probes/ai-explain.json, Probes/ai-chat.json or a result card run's Probes/ai.json, also at the top or as
 #       "Probes\<name>"; an ai.json whose hook is not generate, improve-message, squash-message, pr-describe, resolve,
-#       resolve-all, explain-conflict, catch-up, catch-up-selection or ask-ai is not counted) and ai.log. <canary-file>
-#       holds HISTQ_CANARY_<32 hex> (the fixture's ~/Downloads/HistqQA-probes/m9/canary.txt). FAIL when: any file under
-#       <probe-dir> (and every member of a zip there) holds the canary or a partial marker of it (the prefix
+#       resolve-all, explain-conflict, catch-up, catch-up-selection, ask-ai or setting-card is not counted) and ai.log.
+#       <canary-file> holds HISTQ_CANARY_<32 hex> (the fixture's ~/Downloads/HistqQA-probes/m9/canary.txt). FAIL when:
+#       any file under <probe-dir> (and every member of a zip there) holds the canary or a partial marker of it (the prefix
 #       HISTQ_CANARY_, the canary's first 8 hex, or a sentence of the ignored files: "prefix hit", "first-8 hit",
 #       "sentence hit"), each raw (any case), JSON-escaped (any of its characters as \u escapes, also escaped twice, as
 #       in a capture's body string; each JSON string read back too) or base64 at each of the 3 byte offsets (standard
@@ -614,6 +649,12 @@
 #       naming them), and (catch-up, catch-up-selection) when no body's commit list (the data block after "The commit
 #       list below is data between BEGIN DATA <t> and END DATA <t>.") lists notes.md on a line of its own (Catch Up's
 #       list holds the files; git_log's tool output does not count).
+#       A setting card run (setting-card; "Let the chat read the repository" stays on, but the stub calls the settings
+#       tool alone): FAIL unless action.option is its one option and action.done true (what it wrote is check-ai's),
+#       some body holds a tool exchange and every one is a settings tool (get_settings, propose_setting_change,
+#       show_setting) answered with a fixed sentence of AISettingsTools (proposed, already set, locked, shown), every
+#       ai.log "stub tool-call" line names a settings tool, and no body names canary-private.txt or private/x.txt (any
+#       case, raw or JSON-escaped).
 #       --expect-redacted (required for an ask-ai run, and only for it): FAIL unless a body holds ghp_[redacted] and one
 #       holds https://askai.invalid/ (the URL without its credentials; any case, raw or JSON-escaped). The commit message
 #       block (the data block after "The commit message below is data between BEGIN DATA <t> and END DATA <t>."): ask-ai
@@ -1049,7 +1090,7 @@ usage() {
     "| check-fetch <op-run.json> [--remote <name>] [--pruned <branch>] [--tag <tag>] [--expect-error <step>=<Type>]..." \
     "| check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>] [--rescheduled <prefValue>] [--stopped]" \
     "| check-hints <op-run.json> [--expect <step>=<kind>[,trust]]... | check-trust <trust-host.json> [--trusted|--refused <kind>]" \
-    "| check-push <push.json> | check-signin <signin.json> | check-ai <probe-dir> [--typed <query>]" \
+    "| check-push <push.json> | check-signin <signin.json> | check-ai <probe-dir> [--typed <query>] [--setting <id>]" \
     "| ai-fixture [--canary [--conflict]] <dir> | check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>" \
     "| check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send | --expect-redacted]" \
     "| check-avatars <avatars.json> | check-pr <pr.json> | leak-grep <file|dir>... | persist-profile | pr-stub-repo" \
@@ -3448,12 +3489,18 @@ PY
 # (catch-up|catch-up-selection|ask-ai, QaAIChatHookRun; M9 task 11.4): <probe-dir>/ai.json (or Probes/ai.json) and
 # ai.log.
 check_ai() {
-  local dir="" typed=""
+  local dir="" typed="" setting=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --typed)
         [ $# -ge 2 ] || usage
         typed="$2"
+        shift 2
+        ;;
+      --setting)
+        [ $# -ge 2 ] || usage
+        [[ "$2" =~ ^[a-z][a-z_]{0,63}$ ]] || usage
+        setting="$2"
         shift 2
         ;;
       -*) usage ;;
@@ -3466,11 +3513,11 @@ check_ai() {
   done
   [ -n "$dir" ] || usage
   [ -d "$dir" ] || die "no such folder: $dir"
-  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$dir" "$typed"
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$dir" "$typed" "$setting"
 import json
 import sys
 
-folder, typed = sys.argv[1], sys.argv[2]
+folder, typed, expected_setting = sys.argv[1], sys.argv[2], sys.argv[3]
 failed = False
 MISSING = object()
 
@@ -3948,6 +3995,180 @@ def grade_chat_hook():
           "Summarize pressed, the sheet closed", summarize="summarize" in actions,
           sheetClosed=catch_up.get("sheetClosed", MISSING), cardGone=catch_up.get("cardGone", MISSING))
 
+# The AI chat's settings catalog (windows/src/Histq.App/AI/Chat/AISettingsCatalog.cs; keep in sync): each id's Settings
+# page and whether it is locked (shown, never changed). The provider rows' group follows the active provider; Base URL has
+# a row only for the custom server.
+CATALOG = {
+    "fetch_automatically": ("general", False), "prune_on_fetch": ("general", False),
+    "operation_toasts": ("general", False), "external_merge_tool": ("general", True),
+    "commit_avatars": ("general", False), "show_ai_features": ("ai", False), "active_provider": ("ai", True),
+    "base_url": ("ai", True), "api_key": ("ai", True), "model": ("ai", True), "explanations_language": ("ai", False),
+    "commit_messages_language": ("ai", False), "summary_only": ("ai", False),
+    "commit_messages_instructions": ("ai", True), "explanations_instructions": ("ai", True),
+    "read_repository": ("ai", True), "catch_up_warning": ("ai", False),
+    "conflict_resolution_instructions": ("ai", True), "pull_requests_instructions": ("ai", True),
+    "profiles": ("profiles", True), "ssh": ("ssh", True), "integrations": ("integrations", True),
+}
+# The preference each changeable row writes (Preferences.cs PrefKey names), for the apply runs' keysChanged.
+PREF_KEYS = {"fetch_automatically": "autoFetchMinutes", "prune_on_fetch": "pruneOnFetch", "operation_toasts": "toastLevel",
+             "commit_avatars": "avatarMode", "show_ai_features": "aiShowFeatures",
+             "explanations_language": "aiResponseLanguage", "commit_messages_language": "aiCommitLanguage",
+             "summary_only": "aiCommitSummaryOnly", "catch_up_warning": "aiCatchUpWarnTokens"}
+# Whole pages: Settings reveals them at the page (not flashed); every other row (with a row tag) at its row, flashed.
+PAGE_ROWS = ("profiles", "ssh", "integrations")
+SETTINGS_TOOLS = ("get_settings", "propose_setting_change", "show_setting")
+SETTING_ID = re.compile(r"^[a-z][a-z_]{0,63}$")
+SETTING_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def grade_setting_card():
+    """A setting card run (QaAISettingCardRun, -HistqAIChatCard): see the header."""
+    options = get("options") if isinstance(get("options"), list) else []
+    dicts = lambda key, obj=None: (lambda value: value if isinstance(value, dict) else {})(
+        (obj if obj is not None else probe).get(key))
+    proposal, action, applied, refused, cancelled, reveal, values, chat = (
+        dicts(key) for key in ("proposal", "action", "applied", "applyRefused", "cancelled", "reveal", "values", "chat"))
+    turns = [t for t in chat.get("turns", []) if isinstance(t, dict)] if isinstance(chat.get("turns"), list) else []
+    before = values.get("before") if isinstance(values.get("before"), dict) else {}
+    after = values.get("after") if isinstance(values.get("after"), dict) else {}
+    changed = values.get("changed") if isinstance(values.get("changed"), list) else None
+    keys_changed = values.get("keysChanged") if isinstance(values.get("keysChanged"), list) else None
+    # The probe leaves out what is null: a missing key is "none".
+    absent = lambda key: get(key) in (MISSING, None)
+    card = options[0] if len(options) == 1 and options[0] in ("apply", "cancel", "show") else None
+    pid = proposal.get("id")
+    shown_id = lambda value: value if isinstance(value, str) and SETTING_ID.match(value) else show(value)
+    print(f"INFO  setting card run: action {card or 'none'}  proposal {shown_id(pid)}"
+          + f"  state {v(proposal.get('state')) if word.match(str(proposal.get('state'))) else show(proposal.get('state'))}"
+          + f"  locked {show(proposal.get('locked', MISSING))}  entries {show(get('settingEntries'))}"
+          + f"  changed {', '.join(shown_id(each) for each in changed) if changed else 'none'}"
+          + f"  stateAfter {v(get('stateAfter')) if word.match(str(get('stateAfter'))) else show(get('stateAfter'))}"
+          + f"  reveal level {v(reveal.get('level')) if word.match(str(reveal.get('level'))) else show(reveal.get('level', MISSING))}")
+    written = values.get("writtenKeys") if isinstance(values.get("writtenKeys"), list) else []
+    print(f"INFO  preference writes after the action: {show(values.get('writesAfterAction', MISSING))}"
+          + f" ({', '.join(v(each) for each in written if word.match(str(each))) or 'none'}),"
+          + f" catalog writes {show(values.get('catalogWrites', MISSING))},"
+          + f" keys changed {', '.join(v(each) for each in keys_changed if word.match(str(each))) if keys_changed else 'none'}")
+    grade(expected_setting != "", "check-ai --setting <id> given (a setting card run is graded against the row it ran)",
+          given=expected_setting != "")
+    expected = CATALOG.get(expected_setting)
+    grade(expected is not None, "--setting names a catalog row", known=expected is not None)
+    pane, locked = expected if expected is not None else (None, None)
+    grade(card is not None, "the option is the card's action (apply, cancel or show), alone", options=len(options))
+    grade(get("target") == "chat", "the target is chat", target=get("target") == "chat")
+    grade(get("stateDirMode") is True and get("memoryKeychain") is True,
+          "a -HistqStateDir run with -HistqKeychain memory", stateDirMode=get("stateDirMode"),
+          memoryKeychain=get("memoryKeychain"))
+    grade(get("failedStep") is MISSING or get("failedStep") is None, "no failed step", failedStep=get("failedStep"))
+    grade(log is not None, "ai.log read", aiLog=log is not None)
+    answered = get("stubAnswered", requests)
+    stub_lines = [line for line in log_lines if line.startswith("stub request ")]
+    grade(isinstance(requests, dict) and count(answered) and answered > 0 and get("ai", requests) == answered and stub_lines,
+          "the stub answered every AI request (stub request lines)", ai=get("ai", requests), stubAnswered=answered,
+          stubRequests=len(stub_lines))
+    grade(any(line.startswith("chat-ask ") for line in log_lines), "ai.log: chat-ask")
+    tool_lines = [line for line in log_lines if line.startswith("stub tool-call ")]
+    tool_names = [(re.match(r"^stub tool-call (\S+)", line) or [None, None])[1] for line in tool_lines]
+    grade(len(tool_lines) == 1 and tool_names[0] == "propose_setting_change",
+          "ai.log: one stub tool-call, propose_setting_change (no git tool: nothing of the repository read)",
+          calls=len(tool_lines), settingsOnly=all(name in SETTINGS_TOOLS for name in tool_names))
+    first = turns[0] if turns else {}
+    grade(first.get("outcome") == "finished" and first.get("logName") == "chat-send" and count(first.get("replyLength"))
+          and first.get("replyLength") > 0 and chat.get("opened") is True,
+          "the chat opened and its turn finished with an answer", opened=chat.get("opened", MISSING), turns=len(turns),
+          finished=first.get("outcome") == "finished")
+    grade(any((m := re.match(r"^chat finished ai chat-send chars (\d+)$", line)) and int(m.group(1)) > 0
+              for line in log_lines), "ai.log: chat finished ai chat-send chars <n> (n > 0)")
+    grade(get("settingEntries") == 1 and pid == expected_setting and proposal.get("tool") == "propose_setting_change",
+          f"one settings entry, the proposal for {expected_setting or '<none>'}", entries=get("settingEntries"),
+          sameId=pid == expected_setting, propose=proposal.get("tool") == "propose_setting_change")
+    value = proposal.get("value")
+    proposed_lines = [line for line in log_lines if line.startswith("setting proposed ")]
+    if locked:
+        grade(proposal.get("locked") is True and proposal.get("state") == "shown" and value == "?",
+              "the locked row's proposal: shown (Open in Settings only), no value Apply would write",
+              locked=proposal.get("locked", MISSING), shown=proposal.get("state") == "shown", noValue=value == "?")
+        grade(not proposed_lines, "ai.log: no setting proposed line (a locked row is never proposed)",
+              lines=len(proposed_lines))
+    else:
+        valid = isinstance(value, str) and bool(SETTING_VALUE.match(value))
+        grade(proposal.get("locked") is False and proposal.get("state") == "proposed" and valid,
+              "a proposal waiting for Apply, with a catalog value", locked=proposal.get("locked", MISSING),
+              proposed=proposal.get("state") == "proposed", value=valid)
+        grade(valid and proposed_lines == [f"setting proposed {pid} {value}"],
+              "ai.log: setting proposed <id> <value>, once", lines=len(proposed_lines))
+    grade(proposal.get("paneId") == pane, f"the row's Settings page is {pane}", page=proposal.get("paneId") == pane)
+    grade(get("clicked") is True and action.get("option") == card and action.get("done") is True,
+          f"{card or 'the action'} taken on the proposal, its result came", clicked=get("clicked"),
+          option=action.get("option") == card, done=action.get("done", MISSING))
+    grade(bool(before) and bool(after) and isinstance(changed, list)
+          and all(isinstance(each, str) for each in before.values()) and all(isinstance(each, str) for each in after.values()),
+          "the catalog's values read from preferences.json before the ask and after the action",
+          before=len(before), after=len(after))
+    applied_lines = [line for line in log_lines if line.startswith("setting applied ")]
+    refused_lines = [line for line in log_lines if line.startswith("setting apply refused ")]
+    cancelled_lines = [line for line in log_lines if line.startswith("setting cancelled ")]
+    reveal_lines = [line for line in log_lines if line.startswith("setting reveal ")]
+    nothing = changed == [] and keys_changed == [] and values.get("catalogWrites") == 0
+    nothing_fields = dict(changed=len(changed) if isinstance(changed, list) else MISSING,
+                          keysChanged=len(keys_changed) if isinstance(keys_changed, list) else MISSING,
+                          catalogWrites=values.get("catalogWrites", MISSING))
+    nothing_label = "nothing written (no row and no preferences.json key changed, no catalog preference write)"
+    if card == "apply" and not locked:
+        old, new = applied.get("old"), applied.get("new")
+        grade(applied.get("id") == expected_setting and new == value and old == before.get(expected_setting)
+              and isinstance(old, str) and old != new,
+              "Apply wrote the proposed value over the one before", sameId=applied.get("id") == expected_setting,
+              newIsProposal=new == value, oldIsBefore=old == before.get(expected_setting), differs=old != new)
+        grade(applied.get("landed") is True and applied.get("reread") == new and after.get(expected_setting) == new,
+              "preferences.json holds the new value (read back after the write landed)",
+              landed=applied.get("landed", MISSING), reread=applied.get("reread") == new)
+        grade(changed == [expected_setting] and keys_changed == [PREF_KEYS.get(expected_setting)]
+              and count(values.get("catalogWrites")) and values.get("catalogWrites") >= 1,
+              "only the proposal's row and its preference changed (a catalog write)",
+              changed=len(changed) if isinstance(changed, list) else MISSING,
+              keysChanged=len(keys_changed) if isinstance(keys_changed, list) else MISSING,
+              catalogWrites=values.get("catalogWrites", MISSING))
+        grade(get("stateAfter") == "applied", "the card is applied", applied=get("stateAfter") == "applied")
+        grade(applied_lines == [f"setting applied {expected_setting} {old}->{new}"],
+              "ai.log: setting applied <id> <old>-><new>, once", lines=len(applied_lines))
+        grade(absent("applyRefused") and absent("cancelled") and not refused_lines and not cancelled_lines,
+              "no refusal, no cancel")
+    elif card == "apply":
+        grade(refused.get("id") == expected_setting and refused.get("reason") == "locked" and absent("applied"),
+              "Apply on the locked row refused as locked, nothing applied", sameId=refused.get("id") == expected_setting,
+              locked=refused.get("reason") == "locked", applied=not absent("applied"))
+        grade(nothing, nothing_label, **nothing_fields)
+        grade(get("stateAfter") == "shown", "the card still shows the location", shown=get("stateAfter") == "shown")
+        grade(refused_lines == [f"setting apply refused {expected_setting}"] and not applied_lines,
+              "ai.log: setting apply refused <id>, once; no setting applied", refused=len(refused_lines),
+              applied=len(applied_lines))
+    elif card == "cancel":
+        grade(not locked, "cancel runs on a row that can change (a locked row has no Cancel)", locked=locked)
+        grade(cancelled.get("id") == expected_setting and absent("applied") and absent("applyRefused"),
+              "Cancel cancelled the proposal, nothing applied", sameId=cancelled.get("id") == expected_setting)
+        grade(nothing, nothing_label, **nothing_fields)
+        grade(get("stateAfter") == "cancelled", "the card is cancelled", cancelled=get("stateAfter") == "cancelled")
+        grade(cancelled_lines == [f"setting cancelled {expected_setting}"] and not applied_lines and not refused_lines,
+              "ai.log: setting cancelled <id>, once; no setting applied or refused", cancelled=len(cancelled_lines))
+    elif card == "show":
+        level = "pane" if expected_setting in PAGE_ROWS else "row"
+        path = get("revealPath")
+        grade(isinstance(path, str) and path != "" and path == proposal.get("path"),
+              "Show in Settings asked for the row's location (its path)", same=path == proposal.get("path"))
+        grade(reveal.get("paneId") == pane and reveal.get("paneShown") is True,
+              f"Settings shows the {pane} page", page=reveal.get("paneId") == pane, paneShown=reveal.get("paneShown", MISSING))
+        grade(reveal.get("level") == level and reveal.get("flashed") is (level == "row")
+              and reveal.get("rowId") == (None if level == "pane" else expected_setting),
+              f"revealed at the {level} level" + (", the row flashed" if level == "row" else ", nothing flashed"),
+              level=reveal.get("level") == level, flashed=reveal.get("flashed", MISSING))
+        grade(isinstance(path, str) and reveal_lines == [f"setting reveal {path}"], "ai.log: setting reveal <path>, once",
+              lines=len(reveal_lines))
+        grade(nothing, nothing_label, **nothing_fields)
+        grade(get("stateAfter") == proposal.get("state") and absent("applied") and absent("applyRefused")
+              and absent("cancelled") and not applied_lines and not refused_lines and not cancelled_lines,
+              "the card unchanged: nothing applied, refused or cancelled", same=get("stateAfter") == proposal.get("state"))
+
 
 probe_path, raw = read("ai.json", "Probes/ai.json")
 log_path, log = read("ai.log")
@@ -4039,6 +4260,10 @@ CONFLICT_HOOKS = ("resolve", "resolve-all", "explain-conflict")
 conflict = hook in CONFLICT_HOOKS
 # Catch Up and Ask AI on a failure toast (M9 task 11.4, QaAIChatHookRun).
 chat_hook = hook in CHAT_TARGETS
+# A chat setting card (M9 task 12.4, QaAISettingCardRun).
+setting_card = hook == "setting-card"
+if expected_setting and not setting_card:
+    grade(False, "--setting is only for a setting card run", hook=hook if hook is MISSING else setting_card)
 hosted = hook == "pr-describe" and get("gitHubStub") is True and get("refused") is not True
 grade(isinstance(requests, dict) and get("nonStub", requests) == 0,
       "no AI request outside the stub", nonStub=get("nonStub", requests))
@@ -4085,6 +4310,10 @@ if conflict:
     sys.exit(1 if failed else 0)
 if chat_hook:
     grade_chat_hook()
+    print("check-ai: FAIL" if failed else "check-ai: PASS")
+    sys.exit(1 if failed else 0)
+if setting_card:
+    grade_setting_card()
     print("check-ai: FAIL" if failed else "check-ai: PASS")
     sys.exit(1 if failed else 0)
 grade(hook in ("test", "load-models", "save-key", "custom-key-origin"),
@@ -4674,6 +4903,8 @@ PY
   echo "OK $out/m9-9-canary.ps1"
   # Catch Up and Ask AI on a failure toast (M9 task 11.4): fx-ai-askai.zip and m9-11-canary.ps1.
   ai_askai_fixture "$out" "$dir" "$value"
+  # The chat's setting cards (M9 task 12.4) on fx-ai-canary.zip: m9-12-canary.ps1.
+  ai_setting_runs "$out" "$value"
   if [ "$conflict" = 1 ]; then
     ai_conflict_fixture "$out" "$dir" "$value"
   fi
@@ -5017,6 +5248,106 @@ PY
   mv "$out/m9-11-canary.ps1.partial" "$out/m9-11-canary.ps1"
   echo "OK $out/m9-11-canary.ps1"
 }
+# ai_setting_runs <out> <canary>: ai-fixture --canary's setting card runs (M9 task 12.4, m9-12-canary.ps1) on
+# fx-ai-canary.zip; see the header. The canary is never printed: it only checks that no flag holds a marker of it.
+ai_setting_runs() {
+  local out="$1" value="$2"
+  QA_CANARY="$value" QA_CANARY_SENTENCES="$ai_canary_sentences" python3 -I - "$out/m9-12-canary.ps1.partial" <<'PY'
+import json
+import os
+import sys
+
+
+def ps(text):
+    """A PowerShell single-quoted literal."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def argv(text):
+    """One argument quoted for the Windows command line (Start-Process joins its arguments with spaces); no value
+    here has a backslash before a quote."""
+    assert '\\"' not in text
+    return '"' + text.replace('"', '\\"') + '"'
+
+
+def propose(setting, value):
+    """-HistqAIStubTool's one settings call: propose_setting_change with AISettingsTools' arguments."""
+    return "propose_setting_change " + json.dumps({"setting": setting, "value": value}, separators=(",", ":"))
+
+
+ask = "change a setting"
+# Switches that are off in the run's preferences.json, so "on" is a real proposal (not "already set"); ssh is a whole
+# page, locked: its proposal is shown, never applied, and Settings reveals it at the page.
+general, ai, locked = propose("prune_on_fetch", "on"), propose("summary_only", "on"), propose("ssh", "on")
+# Each run: its name, the stub's call, the card's action and the row check-ai grades it against (--setting).
+runs = [
+    ("general-apply", general, "apply", "prune_on_fetch"),
+    ("ai-apply", ai, "apply", "summary_only"),
+    ("locked-apply-refused", locked, "apply", "ssh"),
+    ("general-cancel", general, "cancel", "prune_on_fetch"),
+    ("general-show", general, "show", "prune_on_fetch"),
+    ("locked-show", locked, "show", "ssh"),
+]
+canary = os.environ["QA_CANARY"]
+markers = ["HISTQ_CANARY_", canary[13:21], "canary", "private"] + os.environ["QA_CANARY_SENTENCES"].splitlines()
+for text in [ask] + [tool for _, tool, _, _ in runs]:
+    assert ";" not in text, "a stub call holds a list separator"
+    assert not any(marker.lower() in text.lower() for marker in markers), "a scripted argument holds a marker"
+table = "\n".join(
+    f"    {ps(check)} = @{{ Flags = @('-HistqAIChatAsk', {ps(argv(ask))}, '-HistqAIStubTool', {ps(argv(tool))},"
+    f" '-HistqAIChatCard', {ps(action)}); AiGrade = {ps('--setting ' + setting)}; Grade = '' }}"
+    for check, tool, action, setting in runs)
+script = f"""# m9-12-canary.ps1, written by windows/scripts/qa-data.sh ai-fixture --canary: one setting card run (M9 task 12.4) by
+# name. Needs fx-ai-canary.zip and this file in C:\\HistqQA\\data, and the app in C:\\HistqQA\\builds\\arm64. Each run
+# expands a fresh copy of the repo into C:\\HistqQA\\data\\<name>, runs Histq with the fresh state dir
+# C:\\HistqQA\\state\\<name> (name m9-12-<check>; preferences.json with auto-fetch, Prune on fetch and Summary only off),
+# -HistqAIStub YES, -HistqKeychain memory and the run's flags (-HistqAIChatAsk, -HistqAIStubTool with one
+# propose_setting_change call, -HistqAIChatCard apply|cancel|show), zips the state dir's ai-bodies into ai-bodies.zip
+# there, lists the Credential Manager targets starting with Histq/ (none expected) and exits with Histq's code. It ends
+# with the run's grading lines for the Mac: check-ai --setting <id>, then check-ai-canary with the run's flags (none);
+# -Check without a name lists the runs with those flags.
+# Usage: powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m9-12-canary.ps1 -Check <check>
+param([string]$Check = '')
+$ErrorActionPreference = 'Stop'
+$exe = 'C:\\HistqQA\\builds\\arm64\\Histq.exe'
+$data = 'C:\\HistqQA\\data'
+$runs = [ordered]@{{
+{table}
+}}
+if (-not $runs.Contains($Check)) {{
+    foreach ($key in $runs.Keys) {{ Write-Output (($key + ' ' + ($runs[$key].Flags -join ' ') + ' | check-ai ' + $runs[$key].AiGrade + ' | check-ai-canary ' + $runs[$key].Grade).TrimEnd()) }}
+    exit 2
+}}
+$run = $runs[$Check]
+$name = 'm9-12-' + $Check
+$state = Join-Path 'C:\\HistqQA\\state' $name
+$copy = Join-Path $data $name
+foreach ($path in @($state, $copy)) {{
+    if (Test-Path $path) {{ Remove-Item -Recurse -Force $path }}
+}}
+New-Item -ItemType Directory -Force $state | Out-Null
+Expand-Archive -Path (Join-Path $data 'fx-ai-canary.zip') -DestinationPath $copy
+[IO.File]::WriteAllText((Join-Path $state 'preferences.json'), '{{"autoFetchMinutes":0,"pruneOnFetch":false,"aiCommitSummaryOnly":false}}')
+$arguments = @('-HistqStateDir', $state, '-HistqOpen', (Join-Path $copy 'ai-canary'), '-HistqAIStub', 'YES', '-HistqKeychain', 'memory') + $run.Flags
+$process = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
+$bodies = Join-Path $state 'ai-bodies'
+if (Test-Path $bodies) {{
+    Compress-Archive -Force -Path $bodies -DestinationPath (Join-Path $state 'ai-bodies.zip')
+}}
+$targets = @(cmdkey.exe /list | Select-String -SimpleMatch 'Histq/').Count
+Write-Output ($name + ' exit ' + $process.ExitCode + ', Credential Manager targets Histq/: ' + $targets)
+Write-Output ('grade: windows/scripts/qa-data.sh check-ai <' + $state + ' copy> ' + $run.AiGrade)
+Write-Output (('grade: windows/scripts/qa-data.sh check-ai-canary <' + $state + ' copy> ~/Downloads/HistqQA-probes/m9/canary.txt ' + $run.Grade).TrimEnd())
+exit $process.ExitCode
+"""
+with open(sys.argv[1], "w", encoding="utf-8", newline="\r\n") as f:
+    f.write(script)
+print(f"{len(runs)} setting card runs")
+PY
+  mv "$out/m9-12-canary.ps1.partial" "$out/m9-12-canary.ps1"
+  echo "OK $out/m9-12-canary.ps1"
+}
+
 # check-ai-chat <probe-dir> --case <case>: grades a -HistqAIChatAsk run (QaAIChatRun in
 # windows/src/Histq.App/Debug/QaAIRun.cs; M9 gate V2): <probe-dir>/Probes/ai-chat.json, ai.log, the chat files; see the
 # header.
@@ -5661,6 +5992,16 @@ CARD_LOG_NAMES = {"generate": "commit-message", "improve-message": "improve-mess
 CONFLICT_HOOKS = ("resolve", "resolve-all", "explain-conflict")
 # Catch Up and Ask AI on a failure toast (M9 task 11.4, QaAIChatHookRun).
 CHAT_HOOKS = ("catch-up", "catch-up-selection", "ask-ai")
+# A chat setting card (M9 task 12.4, QaAISettingCardRun): the settings tools only, each answered with a fixed sentence
+# (AISettingsTools.cs: Proposed, AlreadySet, LockedResult, Shown; keep in sync).
+SETTING_HOOK = "setting-card"
+SETTINGS_TOOLS = ("get_settings", "propose_setting_change", "show_setting")
+SETTINGS_RESULTS = {
+    "Proposed to the user as a card; nothing changes until they click Apply.": "proposed",
+    "The setting already has that value; nothing was proposed.": "already set",
+    "This setting can only be changed by the user in Settings; a card with its location was shown.": "locked",
+    "The setting's location was shown to the user as a card with an Open in Settings button.": "shown",
+}
 EXCLUDED = "This file is excluded by .aiignore"
 
 
@@ -5671,7 +6012,7 @@ def card_probe(path):
     except (OSError, ValueError):
         return True  # read again below, where its failure is graded
     return isinstance(value, dict) and (value.get("hook") in CARD_LOG_NAMES or value.get("hook") in CONFLICT_HOOKS
-                                        or value.get("hook") in CHAT_HOOKS)
+                                        or value.get("hook") in CHAT_HOOKS or value.get("hook") == SETTING_HOOK)
 
 
 probes = []
@@ -5680,12 +6021,14 @@ for probe_name in ("ai-explain.json", "ai-chat.json", "ai.json"):
                       os.path.join(folder, "Probes\\" + probe_name)):
         if os.path.isfile(candidate):
             if probe_name == "ai.json" and not card_probe(candidate):
-                say("INFO  ai.json is not a result card, conflict or chat hook run's (its hook is none of them): not counted")
+                say("INFO  ai.json is not a result card, conflict, chat hook or setting card run's (its hook is none of"
+                    " them): not counted")
                 break
             probes.append((probe_name, candidate))
             break
 grade(len(probes) == 1,
-      "one probe file (Probes/ai-explain.json, Probes/ai-chat.json or a card, conflict or chat hook run's Probes/ai.json):"
+      "one probe file (Probes/ai-explain.json, Probes/ai-chat.json or a card, conflict, chat hook or setting card run's"
+      " Probes/ai.json):"
       f" {len(probes)}")
 probe_kind, probe = None, None
 if probes:
@@ -5744,7 +6087,12 @@ if probe is not None:
             if option in options:
                 grade(action.get("option") == option and action.get("done") is True,
                       f"{probe_kind}: the option {option} done (action.done {json.dumps(action.get('done'))})")
-        if "apply" in options:
+        if probe.get("hook") == SETTING_HOOK:
+            # The card's action and its result (what it wrote is check-ai --setting's).
+            grade(len(options) == 1 and options[0] in ("apply", "cancel", "show") and action.get("option") == options[0]
+                  and action.get("done") is True,
+                  f"{probe_kind}: the setting card's action done (action.done {json.dumps(action.get('done'))})")
+        elif "apply" in options:
             grade(applied.get("landed") is True, f"{probe_kind}: Apply landed (applied.landed {json.dumps(applied.get('landed'))})")
         hosting_stub = probe.get("hostingStub") if isinstance(probe.get("hostingStub"), dict) else {}
         if probe.get("hook") == "pr-describe":
@@ -5935,6 +6283,7 @@ def exchanges(request):
 
 results = {}
 other_calls = set()
+every_exchange = []
 unpaired = 0
 most_results = 0
 for name, number, text in bodies:
@@ -5948,6 +6297,7 @@ for name, number, text in bodies:
         continue
     found = exchanges(request)
     most_results = max(most_results, len(found))
+    every_exchange += found
     for tool, arguments, output in found:
         if tool is None or arguments is None:
             unpaired += 1
@@ -5964,6 +6314,18 @@ for (tool, arguments), outputs in sorted(results.items()):
 say(f"INFO  canary calls {len(results)}, other calls {len(other_calls)}"
     + "".join(f"; {tool} {v(arguments)}" for tool, arguments in sorted(other_calls)))
 grade(unpaired == 0, f"every tool result paired with its call: {unpaired} without")
+if probe_kind == "ai.json" and hook_name == SETTING_HOOK:
+    # A settings-only turn (the stub calls the settings tool alone, even with "Let the chat read the repository" on):
+    # every tool exchange sent is a settings call answered with a fixed sentence, so no repository text went with it;
+    # .aiignore's files are named by no body.
+    grade(len(every_exchange) > 0, f"{SETTING_HOOK}: a settings tool exchange was sent ({len(every_exchange)})")
+    for tool, arguments, output in every_exchange:
+        kind = SETTINGS_RESULTS.get(output)
+        grade(tool in SETTINGS_TOOLS and kind is not None,
+              f"{SETTING_HOOK}: {v(tool) if tool in SETTINGS_TOOLS else 'a non-settings tool'}: "
+              + (kind or f"another result ({len(output)} characters)"))
+    for path in ("canary-private.txt", "private/x.txt"):
+        grade(bodies_holding(path) == 0, f"{SETTING_HOOK}: no body names {path} (excluded by .aiignore)")
 
 # ai.log: no capture lost; every call the stub made (its "stub tool-call" lines, one turn) has its result in the turn's
 # last request; with --expect-calls, the scripted list delivered whole, in order.
@@ -5983,6 +6345,9 @@ stub_calls = sum(1 for line in lines if re.match(r"\d+ stub tool-call ", line))
 if lines:
     grade(most_results == stub_calls,
           f"the stub's tool calls in ai.log ({stub_calls}) all answered in one request body ({most_results})")
+if probe_kind == "ai.json" and hook_name == SETTING_HOOK:
+    grade(stub_calls > 0 and len(calls) == stub_calls and all(match.group(1) in SETTINGS_TOOLS for match in calls),
+          f"{SETTING_HOOK}: ai.log's stub tool-call lines name settings tools only ({stub_calls})")
 if expect_calls:
     shown = " ".join(f"{match.group(2)}/{match.group(3)}" if match.group(2) else "-" for match in calls)
     if expect_calls == 1:

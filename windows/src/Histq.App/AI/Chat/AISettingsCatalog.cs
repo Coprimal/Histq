@@ -1,0 +1,476 @@
+// The AI chat's settings catalog: one row per switch and choice of Settings › General and AI (the AI may propose a value
+// for it), and one locked row per setting only the user may change (a key, a binary Histq runs, a prompt, a privacy
+// switch, the Profiles / SSH / Integrations pages), which the AI can only point to. Each row has a stable id (saved in
+// chats), its Settings location (the page, the row Open in Settings reveals, and the path a card shows), its
+// `AISettingDescriptor` for `AISettingsTools`, and for a changeable row its read and write of the preference the page
+// uses. Values are the strings the tools pass: "on"/"off", a choice's stored value, numbers as their digits ("3",
+// "30000"). Nothing is written until Apply, which decodes the call again through `AISettingsTools.Decode` against the
+// rows of that moment and refuses a locked row or a value no longer allowed. Ported from AISettingsCatalog.swift at
+// ee39bcc (reading 52-153, rows 154-283, row builders 284-476; 75c71c7, fcbd257, 33aa404).
+//
+// Windows:
+// - Only the rows Windows' Settings has: General's fetch, notification, merge tool and avatar rows (GeneralFetchPane),
+//   the AI page (AIPane), and the Profiles, SSH and Integrations pages. Appearance (M11) and Terminal (M10) rows are
+//   absent, not stubbed, as are the General rows Windows has no control for yet (default profile, pull, uncommitted
+//   changes, submodules, git executable).
+// - "Commit avatars" keeps the Mac id but sits on the General page (General › Avatars), where Windows shows it until
+//   M11, and is written through WindowManager.SetAvatarMode, so every graph draws it again; "Show AI features" through
+//   AISetup.SetShowFeatures; the others through WindowManager.SetPreference.
+// - The rows are fixed but for the provider rows' group (the active provider's); the values they show live in one
+//   snapshot, read off the UI thread at startup and again on the preference write worker after each write of a catalog
+//   key (WindowManager.PreferenceChanged, as AISetup follows its switches), then swapped in one step: the UI thread
+//   never waits on a preference write. Each swap bumps `Revision` and raises `Changed` on the UI thread, so a card
+//   showing a current value draws it again, and a proposal is checked again against the rows of now.
+// - A row's location is its Settings page id and its row tag (the catalog id; null for a whole page or a group),
+//   which Open in Settings reveals through `RevealRequested` (WindowManager.RevealSetting, SettingsWindow.Reveal).
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.Json;
+using Histq.App.Settings;
+using Histq.App.Shell;
+using Histq.Core;
+using Microsoft.UI.Dispatching;
+
+namespace Histq.App.AI.Chat;
+
+/// <summary>The settings the AI chat may talk about. The rows and values are read from any thread (one snapshot);
+/// <see cref="Apply"/>, <see cref="Reveal"/> and <see cref="Changed"/> are the UI thread's.</summary>
+internal static class AISettingsCatalog
+{
+    /// <summary>Where Settings shows a row: the page (<see cref="SettingsPanes"/> id), the row's tag (the catalog id;
+    /// null for a whole page or a group), the path a card shows ("AI › Chat › Catch Up warning above") and the title of
+    /// the group it is in as the page shows it (null for none), which a reveal falls back to.</summary>
+    internal sealed record Location(string PaneId, string? RowId, string Path, string? Group = null);
+
+    /// <summary>What <see cref="Apply"/> changed: the tool values and their labels, before and after.</summary>
+    internal sealed record Change(string Old, string New, string OldLabel, string NewLabel);
+
+    /// <summary>Why a proposal can't be applied.</summary>
+    internal enum Refusal
+    {
+        /// <summary>The row is gone, or its value is no longer allowed.</summary>
+        NotAllowed,
+
+        /// <summary>The row is locked: only the user changes it, in Settings.</summary>
+        Locked,
+    }
+
+    /// <summary>One catalog row. <see cref="Read"/> (off the UI thread) and <see cref="Write"/> (UI thread) take and
+    /// give tool values; a locked row has neither.</summary>
+    internal sealed class Row(
+        AISettingDescriptor descriptor, Location location, Func<Preferences, string>? read,
+        Action<WindowManager, string>? write, Func<string, string>? label = null)
+    {
+        internal AISettingDescriptor Descriptor { get; } = descriptor;
+
+        internal Location Location { get; } = location;
+
+        internal Func<Preferences, string>? Read { get; } = read;
+
+        internal Action<WindowManager, string>? Write { get; } = write;
+
+        /// <summary>The value as Settings names it ("Errors only", "10k tokens", "On").</summary>
+        internal Func<string, string> Label { get; } = label ?? (value => value);
+
+        internal string Id => Descriptor.Id;
+    }
+
+    /// <summary>The rows of one moment and their values by id (changeable rows only, once read).</summary>
+    private sealed record Snapshot(int Revision, IReadOnlyList<Row> Rows, IReadOnlyDictionary<string, string> Values,
+        bool Loaded)
+    {
+        internal IReadOnlyList<AISettingDescriptor> Descriptors { get; } = [.. Rows.Select(row => row.Descriptor)];
+
+        internal Row? RowOf(string id) => Rows.FirstOrDefault(row => string.Equals(row.Id, id, StringComparison.Ordinal));
+    }
+
+    private sealed record Pane(string Id, string Title);
+
+    private static readonly Pane General = new("general", "General");
+    private static readonly Pane AI = new("ai", "AI");
+    private static readonly Pane Profiles = new("profiles", "Profiles");
+    private static readonly Pane Ssh = new("ssh", "SSH");
+    private static readonly Pane Integrations = new("integrations", "Integrations");
+
+    /// <summary>The preferences the rows read (and the active provider, whose group the provider rows point at): a write
+    /// of one reads the values again.</summary>
+    private static readonly HashSet<PrefKey> Keys =
+    [
+        PrefKey.AutoFetchMinutes, PrefKey.PruneOnFetch, PrefKey.ToastLevel, PrefKey.AvatarMode, PrefKey.AiShowFeatures,
+        PrefKey.AiProvider, PrefKey.AiResponseLanguage, PrefKey.AiCommitLanguage, PrefKey.AiCommitSummaryOnly,
+        PrefKey.AiCatchUpWarnTokens,
+    ];
+
+    /// <summary>Taken by the workers that read the values (never by the UI thread: a read may wait for a preference
+    /// write).</summary>
+    private static readonly Lock s_gate = new();
+    private static readonly TaskCompletionSource s_loaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private static Snapshot s_snapshot = new(0, Build(AIProvider.OpenAI), new Dictionary<string, string>(), false);
+    private static int s_revision;
+    private static WindowManager? s_manager;
+    private static DispatcherQueue? s_dispatcher;
+
+    /// <summary>Every row's id, in the pages' order (the ids never depend on a preference).</summary>
+    internal static IReadOnlyList<string> Ids { get; } = [.. Build(AIProvider.OpenAI).Select(row => row.Id)];
+
+    /// <summary>Bumped by every new snapshot (a catalog preference written, Apply): a card checks its proposal
+    /// again.</summary>
+    internal static int Revision => Volatile.Read(ref s_snapshot).Revision;
+
+    /// <summary>The values were read once.</summary>
+    internal static bool IsLoaded => Volatile.Read(ref s_snapshot).Loaded;
+
+    /// <summary>A new snapshot (values or rows) is in place. UI thread.</summary>
+    internal static event Action? Changed;
+
+    /// <summary>A card's Open / Show in Settings, in the click's frame (the location of now). UI thread.
+    /// WindowManager follows it (SettingsWindow.Reveal).</summary>
+    internal static event Action<Location>? RevealRequested;
+
+    /// <summary>Once, at startup, on the UI thread, after <see cref="AISetup.Start"/>: the rows for the active provider at
+    /// once (no preference read), the values read on a worker, then followed on the preference write worker.</summary>
+    internal static void Start(WindowManager manager)
+    {
+        if (s_manager is not null)
+            return;
+        s_manager = manager;
+        s_dispatcher = DispatcherQueue.GetForCurrentThread();
+        Volatile.Write(ref s_snapshot, new Snapshot(
+            Interlocked.Increment(ref s_revision), Build(AISetup.Shared.Provider), new Dictionary<string, string>(),
+            false));
+        Preferences preferences = manager.Preferences;
+        // Raised for every key, on the write worker (read there, off the UI thread).
+        WindowManager.PreferenceChanged += key =>
+        {
+            if (Keys.Contains(key))
+                Reload(preferences);
+        };
+        _ = Task.Run(() => Reload(preferences));
+    }
+
+    /// <summary>Reads every changeable row's value (and the active provider) and swaps the snapshot in; the first read
+    /// marks the catalog loaded, even when it failed (the values then stay unknown). A worker.</summary>
+    private static void Reload(Preferences preferences)
+    {
+        try
+        {
+            lock (s_gate)
+            {
+                AIProvider provider = AIProviders.FromRawValue(preferences.Get<string>(PrefKey.AiProvider))
+                                      ?? AIProvider.OpenAI;
+                List<Row> rows = Build(provider);
+                var values = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (Row row in rows)
+                {
+                    if (row.Read is { } read)
+                        values[row.Id] = read(preferences);
+                }
+
+                Volatile.Write(ref s_snapshot,
+                    new Snapshot(Interlocked.Increment(ref s_revision), rows, values, true));
+            }
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("AISettingsCatalog (values not read)", error);
+        }
+        finally
+        {
+            s_loaded.TrySetResult();
+        }
+
+        s_dispatcher?.TryEnqueue(() => Changed?.Invoke());
+    }
+
+    // MARK: Reading the catalog (any thread)
+
+    /// <summary>The row <paramref name="id"/> of now; null for an id the catalog does not have.</summary>
+    internal static Row? RowOf(string? id) => id is null ? null : Volatile.Read(ref s_snapshot).RowOf(id);
+
+    /// <summary>The row's Settings location of now (the provider rows follow the active provider); null for an unknown
+    /// id.</summary>
+    internal static Location? LocationOf(string? id) => RowOf(id)?.Location;
+
+    /// <summary>The row's current value as Settings shows it; null for a locked or unknown row, or before the values
+    /// were read.</summary>
+    internal static string? CurrentLabel(string id)
+    {
+        Snapshot snapshot = Volatile.Read(ref s_snapshot);
+        return snapshot.RowOf(id) is { Read: not null } row && snapshot.Values.TryGetValue(id, out string? value)
+            ? row.Label(value)
+            : null;
+    }
+
+    /// <summary><paramref name="value"/> as Settings shows it for row <paramref name="id"/> (the card's "→ new"); null
+    /// when it can't be applied, so model text never reaches the card.</summary>
+    internal static string? Label(string id, string value) =>
+        Validated(Volatile.Read(ref s_snapshot), id, value) is { Row: { } row, Value: { } allowed }
+            ? row.Label(allowed)
+            : null;
+
+    /// <summary>The value Apply would write for <paramref name="value"/>; null when it can't be applied.</summary>
+    internal static string? Check(string id, string value) =>
+        Validated(Volatile.Read(ref s_snapshot), id, value).Value;
+
+    // MARK: Tools
+
+    /// <summary>One settings tool call of the chat (<see cref="AISettingsTools"/>) against the rows of now, once the
+    /// values were read: lists the rows, or answers a proposal or a show with the fixed result its card goes with.
+    /// Writes nothing (Apply does). Off the UI thread. Ported from RepoSession+AIChat.swift at ee39bcc
+    /// (runSettingsTool, 418-445).</summary>
+    internal static async Task<AIToolResult> RunToolAsync(AIToolCall call, CancellationToken ct)
+    {
+        if (s_manager is null)
+            return AISettingsTools.Refusal.UnknownTool.ResultFor(call);
+        await s_loaded.Task.WaitAsync(ct).ConfigureAwait(false);
+        Snapshot snapshot = Volatile.Read(ref s_snapshot);
+        (AISettingsTools.Request? request, AISettingsTools.Refusal? refusal) =
+            AISettingsTools.Decode(call, snapshot.Descriptors);
+        string content;
+        switch (request)
+        {
+            case AISettingsTools.Request.List list:
+                content = AISettingsTools.ListOutput(
+                    list.Row is { } row ? [row] : snapshot.Descriptors, snapshot.Values);
+                break;
+            case AISettingsTools.Request.Propose propose:
+                if (Validated(snapshot, propose.Row.Id, propose.Value).Value is not { } allowed)
+                    return AISettingsTools.Refusal.InvalidValue.ResultFor(call);
+                content = snapshot.Values.TryGetValue(propose.Row.Id, out string? current)
+                          && string.Equals(current, allowed, StringComparison.Ordinal)
+                    ? AISettingsTools.AlreadySet
+                    : AISettingsTools.Proposed;
+                break;
+            case AISettingsTools.Request.Locked:
+                content = AISettingsTools.LockedResult;
+                break;
+            case AISettingsTools.Request.Show:
+                content = AISettingsTools.Shown;
+                break;
+            default:
+                return (refusal ?? AISettingsTools.Refusal.BadArguments).ResultFor(call);
+        }
+
+        return new AIToolResult(call.Id, content, false);
+    }
+
+    // MARK: Apply and reveal (UI thread)
+
+    /// <summary>Writes <paramref name="value"/> to row <paramref name="id"/> after decoding the proposal again
+    /// (<see cref="AISettingsTools.Decode"/>) against the rows and values of now, in this call (the write itself is
+    /// queued on the preference worker); the change, or why nothing was written. A value equal to the current one
+    /// writes nothing, as the page's control would. The snapshot takes the new value at once, so another card of the
+    /// row shows it before the write lands.</summary>
+    internal static (Change? Change, Refusal? Refusal) Apply(string id, string value)
+    {
+        Snapshot snapshot = Volatile.Read(ref s_snapshot);
+        (Row? row, string? allowed, Refusal? refusal) = Validated(snapshot, id, value);
+        if (row is not { Write: { } write } || allowed is null || s_manager is not { } manager)
+            return (null, refusal ?? Refusal.NotAllowed);
+        if (!snapshot.Loaded || !snapshot.Values.TryGetValue(id, out string? old))
+            return (null, Refusal.NotAllowed);
+        if (!string.Equals(old, allowed, StringComparison.Ordinal))
+        {
+            write(manager, allowed);
+            Remember(id, allowed);
+        }
+
+        return (new Change(old, allowed, row.Label(old), row.Label(allowed)), null);
+    }
+
+    /// <summary>Open / Show in Settings: the Settings window on <paramref name="location"/>'s page, its row revealed (the
+    /// handlers of <see cref="RevealRequested"/>), in the click's frame.</summary>
+    internal static void Reveal(Location location) => RevealRequested?.Invoke(location);
+
+    /// <summary>The snapshot with <paramref name="id"/> at <paramref name="value"/> (the write just queued), swapped in
+    /// without the workers' gate, then <see cref="Changed"/>. A reload already running may put the old value back until
+    /// the write's own reload.</summary>
+    private static void Remember(string id, string value)
+    {
+        Snapshot old, updated;
+        do
+        {
+            old = Volatile.Read(ref s_snapshot);
+            var values = new Dictionary<string, string>(old.Values, StringComparer.Ordinal) { [id] = value };
+            updated = old with { Revision = Interlocked.Increment(ref s_revision), Values = values };
+        }
+        while (!ReferenceEquals(Interlocked.CompareExchange(ref s_snapshot, updated, old), old));
+
+        Changed?.Invoke();
+    }
+
+    /// <summary>The changeable row and the allowed value of a <c>propose_setting_change</c> for <paramref name="id"/> and
+    /// <paramref name="value"/>, decoded as the model's call is (<see cref="AISettingsTools.Decode"/>); else why
+    /// not.</summary>
+    private static (Row? Row, string? Value, Refusal? Refusal) Validated(Snapshot snapshot, string id, string value)
+    {
+        string json = JsonSerializer.Serialize(new Dictionary<string, string> { ["setting"] = id, ["value"] = value });
+        (AISettingsTools.Request? request, _) = AISettingsTools.Decode(
+            new AIToolCall("apply", "propose_setting_change", json), snapshot.Descriptors);
+        return request switch
+        {
+            AISettingsTools.Request.Propose propose when snapshot.RowOf(propose.Row.Id) is { Write: not null } row =>
+                (row, propose.Value, null),
+            AISettingsTools.Request.Locked => (null, null, Refusal.Locked),
+            _ => (null, null, Refusal.NotAllowed),
+        };
+    }
+
+    // MARK: Rows
+
+    /// <summary>Every row, in the pages' order (General, AI, then the locked pages); the provider rows point at
+    /// <paramref name="provider"/>'s group.</summary>
+    private static List<Row> Build(AIProvider provider)
+    {
+        List<Row> rows =
+        [
+            // General
+            IntChoice("fetch_automatically", "Fetch Automatically", General, "Pull and fetch", "Fetch automatically",
+                PrefKey.AutoFetchMinutes, GeneralFetchPane.Intervals,
+                minutes => minutes == 0 ? "Off" : $"{minutes} min"),
+            Toggle("prune_on_fetch", "Prune on Fetch", General, "Pull and fetch", "Prune on fetch",
+                PrefKey.PruneOnFetch),
+            // As the page reads it: anything but "errors" is All (ToastLevel.current).
+            Choice("operation_toasts", "Operation Toasts", General, "Notifications", "Operation toasts",
+                PrefKey.ToastLevel, [.. GeneralFetchPane.ToastLevels.Select(level => level.Value)],
+                value => GeneralFetchPane.ToastLevels.Where(
+                        level => string.Equals(level.Value, value, StringComparison.Ordinal))
+                    .Select(level => level.Title).FirstOrDefault() ?? value,
+                read: preferences => string.Equals(
+                    preferences.Get<string>(PrefKey.ToastLevel), "errors", StringComparison.Ordinal)
+                    ? "errors"
+                    : "all"),
+            Locked("external_merge_tool", "External Merge Tool", General, "Merge tool", "External merge tool"),
+            // Windows: on the General page until M11 (the Mac's Appearance › Avatars); an unknown stored mode reads as
+            // Generated, as the page shows it.
+            Choice("commit_avatars", "Commit Avatars", General, "Avatars", "Commit avatars", PrefKey.AvatarMode,
+                [.. AvatarModes.Offered.Select(AvatarModes.Name)],
+                value => GeneralFetchPane.AvatarTitle(AvatarModes.Parse(value)),
+                read: preferences => AvatarModes.Name(AvatarModes.Parse(preferences.Get<string>(PrefKey.AvatarMode))),
+                write: (manager, value) => manager.SetAvatarMode(value)),
+
+            // AI
+            Toggle("show_ai_features", "Show AI Features", AI, null, "Show AI features", PrefKey.AiShowFeatures,
+                (_, on) => AISetup.Shared.SetShowFeatures(on)),
+            Locked("active_provider", "Active Provider", AI, "Provider", "Active provider"),
+            ProviderRow("base_url", "Base URL", "Base URL", provider),
+            ProviderRow("api_key", "API Key", "API key", provider),
+            ProviderRow("model", "Model", "Model", provider),
+            Language("explanations_language", "Explanations Language", "Explanations", PrefKey.AiResponseLanguage),
+            Language("commit_messages_language", "Commit Messages Language", "Commit messages",
+                PrefKey.AiCommitLanguage),
+            Toggle("summary_only", "Summary-Only Commit Messages", AI, "Commit messages", "Summary only",
+                PrefKey.AiCommitSummaryOnly),
+            Locked("commit_messages_instructions", "Commit Message Custom Instructions", AI, "Commit messages",
+                "Custom instructions"),
+            Locked("explanations_instructions", "Explanation Custom Instructions", AI, "Explanations",
+                "Custom instructions"),
+            Locked("read_repository", "Repository Reading in Chat", AI, "Chat", "Let the chat read the repository"),
+            IntChoice("catch_up_warning", "Catch Up Warning", AI, "Chat", "Catch Up warning above",
+                PrefKey.AiCatchUpWarnTokens, AIPane.OfferedCatchUpWarnTokens, tokens => $"{tokens / 1_000}k tokens"),
+            Locked("conflict_resolution_instructions", "Conflict Resolution Custom Instructions", AI,
+                "Conflict resolution", "Custom instructions"),
+            Locked("pull_requests_instructions", "Pull Request Custom Instructions", AI, "Pull requests",
+                "Custom instructions"),
+
+            // Whole pages
+            Locked("profiles", "Profiles", Profiles, "Profiles", null),
+            Locked("ssh", "SSH", Ssh, "SSH", null),
+            Locked("integrations", "Integrations", Integrations, "Accounts", null),
+        ];
+        Debug.Assert(rows.Select(row => row.Id).Distinct(StringComparer.Ordinal).Count() == rows.Count,
+            "AISettingsCatalog: an id is used twice");
+        return rows;
+    }
+
+    // MARK: Row builders
+
+    /// <summary>"AI › Chat › Catch Up warning above": the page, then the group and the row when they have a title; the
+    /// row's tag is its id when it has a title (else the page or the group is revealed).</summary>
+    private static Location Place(string id, Pane pane, string? group, string? title) =>
+        new(pane.Id, title is null ? null : id,
+            string.Join(" › ", new[] { pane.Title, group, title }.OfType<string>()), group);
+
+    private static Row Locked(string id, string title, Pane pane, string? group, string? rowTitle)
+    {
+        Location location = Place(id, pane, group, rowTitle);
+        return new Row(AISettingDescriptor.LockedRow(id, title, location.Path), location, null, null);
+    }
+
+    /// <summary>A switch stored as a bool under <paramref name="key"/>: "on" / "off"; <paramref name="write"/> replaces
+    /// the plain write.</summary>
+    private static Row Toggle(string id, string title, Pane pane, string? group, string rowTitle, PrefKey key,
+        Action<WindowManager, bool>? write = null)
+    {
+        Location location = Place(id, pane, group, rowTitle);
+        return new Row(
+            new AISettingDescriptor(id, title, location.Path, new AISettingDescriptor.SettingKind.Toggle()), location,
+            preferences => preferences.Get<bool>(key) ? "on" : "off",
+            (manager, value) =>
+            {
+                bool on = string.Equals(value, "on", StringComparison.Ordinal);
+                if (write is not null)
+                    write(manager, on);
+                else
+                    _ = manager.SetPreference(key, on);
+            },
+            value => string.Equals(value, "on", StringComparison.Ordinal) ? "On" : "Off");
+    }
+
+    /// <summary>A choice of <paramref name="values"/>, stored as a string under <paramref name="key"/> unless
+    /// <paramref name="read"/> / <paramref name="write"/> replace the plain read and write.</summary>
+    private static Row Choice(string id, string title, Pane pane, string? group, string rowTitle, PrefKey key,
+        IReadOnlyList<string> values, Func<string, string> label, Func<Preferences, string>? read = null,
+        Action<WindowManager, string>? write = null)
+    {
+        Location location = Place(id, pane, group, rowTitle);
+        var kind = new AISettingDescriptor.SettingKind.Choice(
+            [.. values.Select(value => new AISettingOption(value, label(value)))]);
+        return new Row(
+            new AISettingDescriptor(id, title, location.Path, kind), location,
+            read ?? (preferences => preferences.Get<string>(key)),
+            write ?? ((manager, value) => _ = manager.SetPreference(key, value)),
+            label);
+    }
+
+    /// <summary>A choice of whole numbers, stored as an int; a stored number not offered reads as itself (its card
+    /// can't be applied to it, only from it).</summary>
+    private static Row IntChoice(string id, string title, Pane pane, string group, string rowTitle, PrefKey key,
+        IReadOnlyList<int> values, Func<int, string> label) =>
+        Choice(id, title, pane, group, rowTitle, key,
+            [.. values.Select(value => value.ToString(CultureInfo.InvariantCulture))],
+            value => int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int number)
+                ? label(number)
+                : value,
+            read: preferences => preferences.Get<int>(key).ToString(CultureInfo.InvariantCulture),
+            write: (manager, value) =>
+            {
+                if (int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int number))
+                    _ = manager.SetPreference(key, number);
+            });
+
+    /// <summary>Settings › AI › Language: a fixed list; an unknown stored value reads as English, as the page shows
+    /// it.</summary>
+    private static Row Language(string id, string title, string rowTitle, PrefKey key)
+    {
+        AIResponseLanguage[] all = Enum.GetValues<AIResponseLanguage>();
+        return Choice(id, title, AI, "Language", rowTitle, key, [.. all.Select(language => language.RawValue)],
+            value => all.Where(language => string.Equals(language.RawValue, value, StringComparison.Ordinal))
+                .Select(language => language.DisplayName).FirstOrDefault() ?? value,
+            read: preferences =>
+            {
+                string stored = preferences.Get<string>(key);
+                return all.Any(language => string.Equals(language.RawValue, stored, StringComparison.Ordinal))
+                    ? stored
+                    : AIResponseLanguage.English.RawValue;
+            });
+    }
+
+    /// <summary>A row of the active provider's group (named after it), locked: a provider without that row (Base URL
+    /// is the custom server's only) points at its group.</summary>
+    private static Row ProviderRow(string id, string title, string rowTitle, AIProvider provider)
+    {
+        bool hasRow = !string.Equals(id, "base_url", StringComparison.Ordinal) || provider == AIProvider.Custom;
+        return Locked(id, title, AI, provider.DisplayName, hasRow ? rowTitle : null);
+    }
+}

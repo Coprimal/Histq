@@ -19413,6 +19413,7 @@ namespace Histq.App
     /// <item><c>-HistqAIStubAnswer &lt;file.json&gt;</c>: <see cref="StubAnswer"/>.</item>
     /// <item><c>-HistqAIChatAsk &lt;text&gt;</c>: <see cref="ChatAsk"/>; <c>-HistqAIChatSend &lt;text&gt;</c>:
     /// <see cref="ChatSend"/>; Windows-only <c>-HistqAIChatStop &lt;n&gt;</c>: <see cref="ChatStop"/>.</item>
+    /// <item><c>-HistqAIChatCard apply|cancel|show</c> (M9 task 12.4): <see cref="ChatCard"/>.</item>
     /// <item>The result card's openers (M9 task 9.6): <c>-HistqRewordRow &lt;n&gt;</c> (<see cref="RewordRow"/>),
     /// <c>-HistqOpenSquash ["&lt;rev&gt;,&lt;rev&gt;…"]</c> (<see cref="OpenSquash"/>) and <c>-HistqOpenCreatePR
     /// &lt;branch&gt;</c> (<see cref="OpenCreatePr"/>), taken by the card run.</item>
@@ -19488,6 +19489,22 @@ namespace Histq.App
         /// <summary>Windows-only <c>-HistqAIChatStop &lt;n&gt;</c>: the chat run clicks Stop after the answer's
         /// <c>n</c>th text update (1-10000); null without it or for another value.</summary>
         internal static int? ChatStop { get; } = Flags.Int(ChatStopFlag) is { } n and >= 1 and <= 10_000 ? n : null;
+
+        internal const string ChatCardFlag = "-HistqAIChatCard";
+
+        /// <summary>The Mac's actions of <c>-HistqAIChatCard</c> (AIStub.swift 49-55 and 164-178 at ee39bcc).</summary>
+        internal static readonly string[] ChatCardActions = ["apply", "cancel", "show"];
+
+        /// <summary><c>-HistqAIChatCard</c> is among the arguments, with or without a value: the chat run hands over to
+        /// the setting card run (<see cref="QaAISettingCardRun"/>).</summary>
+        internal static bool ChatCardGiven { get; } = Arguments.Contains(ChatCardFlag, StringComparer.Ordinal);
+
+        /// <summary><c>-HistqAIChatCard apply|cancel|show</c>: what <see cref="AIStub"/> does with the chat's first
+        /// proposed setting (<c>show</c>: the first settings entry); null without it or for another value.</summary>
+        internal static string? ChatCard { get; } = Flags.String(ChatCardFlag) is { } action
+            && ChatCardActions.Contains(action, StringComparer.Ordinal)
+                ? action
+                : null;
 
         internal const string RewordRowFlag = "-HistqRewordRow";
         internal const string OpenSquashFlag = "-HistqOpenSquash";

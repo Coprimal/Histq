@@ -286,6 +286,7 @@ internal sealed partial class AIChatPanel : Grid
         _model.TextUpdated += OnTextUpdated;
         _setup.Changed += OnSetupChanged;
         WindowManager.PreferenceChanged += OnPreferenceChanged;
+        AISettingsCatalog.Changed += OnCatalogChanged;
         _ = ReadReadsRepositoryAsync();
         ShowSuggestions();
         ShowState();
@@ -327,7 +328,18 @@ internal sealed partial class AIChatPanel : Grid
         _model.TextUpdated -= OnTextUpdated;
         _setup.Changed -= OnSetupChanged;
         WindowManager.PreferenceChanged -= OnPreferenceChanged;
+        AISettingsCatalog.Changed -= OnCatalogChanged;
         PrUi.SetSpinner(_placeholderSpinner, false);
+    }
+
+    /// <summary>A new settings catalog snapshot (a preference written, the values read): the setting cards check their
+    /// status again.</summary>
+    private void OnCatalogChanged()
+    {
+        if (_released || !_built)
+            return;
+        foreach (AIChatMessageView view in _views.Values)
+            view.RefreshSettingCard();
     }
 
     // MARK: Layout helpers
@@ -467,7 +479,7 @@ internal sealed partial class AIChatPanel : Grid
             }
             else
             {
-                view = new AIChatMessageView(entry);
+                view = new AIChatMessageView(entry, _model);
                 _views[entry.Id] = view;
             }
 

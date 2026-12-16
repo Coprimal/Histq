@@ -6,12 +6,15 @@
 // partial answer in its own conversation. The store is called one call after another, in call order, off the UI
 // thread, and its errors are logged, never shown in the chat.
 //
-// A turn may call the read-only git tools (`AIGitTools`) while Settings › AI's "Let the chat read the repository" is
-// on; each call becomes a tool entry before the answer ("Ran git_log · 3 commits", drawn as
-// "Ran git log -n 3 · 3 commits" by `ToolRowTitle`), saved with its output cut to 4 KB and replayed on later turns as
-// data blocks (`AIChatHistory`), never re-run. Only the last step's text is the answer: a tool call clears what its
-// step wrote. The tools run with the read environment only (`RunGitToolAsync`), never a profile's write identity.
-// Ported from AIChatModel.swift at ee39bcc (structure from Dblore's `AIAssistantViewModel`).
+// A turn may always call the settings tools (`AISettingsTools`: list the settings, propose a change, show where one is),
+// and the read-only git tools (`AIGitTools`) while Settings › AI's "Let the chat read the repository" is on; each call
+// becomes a tool entry before the answer ("Ran git_log · 3 commits", drawn as "Ran git log -n 3 · 3 commits" by
+// `ToolRowTitle`), saved with its output cut to 4 KB and replayed on later turns as data blocks (`AIChatHistory`), never
+// re-run. Only the last step's text is the answer: a tool call clears what its step wrote. The git tools run with the
+// read environment only (`RunGitToolAsync`), never a profile's write identity. A proposal changes nothing: its entry
+// waits in `SettingState` Proposed until the user clicks Apply (`ApplySetting`, which decodes it again against the
+// catalog) or Cancel, even while a turn streams. Ported from AIChatModel.swift at ee39bcc (structure from Dblore's
+// `AIAssistantViewModel`; the setting cards 154-202 and 456-483).
 //
 // Windows:
 // - Changes are told by events on the UI thread (`Changed`, `TextUpdated`, `TurnEnded`) where the Mac observes the
@@ -20,9 +23,11 @@
 //   tool calls and results kept in order) and at most one drain is queued at a time, at once for the first words (and
 //   any tool row), then at most every 50 ms, so a fast stream cannot flood the dispatcher. Stop and the turn's end
 //   drain what is left first.
-// - The settings tools are not offered yet (they need the settings catalog, task 12.1 of M9); with no tool offered
-//   the loop runs without the text-tool section. Catch Up comes with its task of M9 (`StartExplain` already takes
-//   its budget). Continue in Chat seeds a new chat (`Seed`) from the result card (AIResultSheet.cs).
+// - The settings tools run against `AISettingsCatalog` off the UI thread (its snapshot), never through the tab's
+//   `runTool`, so they never wait for git. Catch Up comes with its task of M9 (`StartExplain` already takes its
+//   budget). Continue in Chat seeds a new chat (`Seed`) from the result card (AIResultSheet.cs).
+// - A refused Apply is kept for the session (`IsSettingFailed`), as the Mac's `failedSettings`; Open in Settings goes
+//   through `AISettingsCatalog.Reveal` with the row's location of now.
 // - Attached references (chips) are kept until a send, an Explain or a quick action resolves them off the UI thread
 //   (the `resolve` delegate); the user entry keeps them, and their resolved text as its hidden context. An Explain's
 //   and a reference's user line holds repository text (a subject, a path, a branch name): it is made safe to show
@@ -128,6 +133,10 @@ internal sealed class AIChatModel : IDisposable
     /// it.</summary>
     private AIConversationStore? _store;
 
+    /// <summary>The proposals whose Apply was refused (the catalog no longer allows them): their cards can't be applied
+    /// any more.</summary>
+    private readonly HashSet<Guid> _failedSettings = [];
+
     private bool _isExpanded;
     private bool _disposed;
 
@@ -170,6 +179,25 @@ internal sealed class AIChatModel : IDisposable
     /// <summary>QA: a tab's chat was made (on the UI thread, at the end of its constructor). The chat hooks and the
     /// chat probe attach to its events here.</summary>
     internal static event Action<AIChatModel>? Created;
+
+    /// <summary>QA (task 12.4): a settings tool entry with a card was added (UI thread, as it is inserted): the chat,
+    /// the entry, and for a proposal its catalog id and allowed value (<see cref="QaProposal"/>; "?" for anything the
+    /// catalog does not know). <c>-HistqAIChatCard apply|cancel|show</c> acts on it through
+    /// <see cref="ApplySetting"/>, <see cref="CancelSetting"/> or <see cref="RevealSetting"/>.</summary>
+    internal static event Action<AIChatModel, AIChatEntry, string, string>? SettingEntryAdded;
+
+    /// <summary>QA: Apply wrote a proposal: its catalog id and the tool values before and after.</summary>
+    internal static event Action<string, string, string>? SettingApplied;
+
+    /// <summary>QA: Apply refused a proposal: its catalog id ("?" for an unknown one) and why (<c>locked</c>,
+    /// <c>not-allowed</c>).</summary>
+    internal static event Action<string, string>? SettingApplyRefused;
+
+    /// <summary>QA: Cancel on a proposal: its catalog id ("?" for an unknown one).</summary>
+    internal static event Action<string>? SettingCancelled;
+
+    /// <summary>QA: Open / Show in Settings on a card: the row's Settings path (catalog text).</summary>
+    internal static event Action<string>? SettingRevealRequested;
 #endif
 
     /// <summary>Anything but the streamed text changed: the entries (added, removed, a tool row, a conversation
@@ -244,10 +272,14 @@ internal sealed class AIChatModel : IDisposable
     internal static string FileFor(string stateRoot, string worktree) =>
         Path.Combine(stateRoot, "ai-chat", RepoKeys.StateKey(worktree) + ".json");
 
-    /// <summary>The tools a turn offers: the read-only git tools while "Let the chat read the repository" is on, else
-    /// none. Windows: the settings tools join with the settings catalog (task 12.1 of M9).</summary>
+    /// <summary>The tools a turn offers: the settings tools read no repository, so always; the read-only git tools only
+    /// while "Let the chat read the repository" is on. Also counted by Catch Up's estimate. Off the UI thread (the
+    /// preference read may wait for a write).</summary>
     internal static IReadOnlyList<AIToolSpec> OfferedTools(Preferences preferences) =>
-        preferences.Get<bool>(PrefKey.AiChatReadsRepository) ? AIGitTools.Specs : [];
+    [
+        .. AISettingsTools.Specs(AISettingsCatalog.Ids),
+        .. preferences.Get<bool>(PrefKey.AiChatReadsRepository) ? AIGitTools.Specs : [],
+    ];
 
     // MARK: Actions
 
@@ -487,6 +519,143 @@ internal sealed class AIChatModel : IDisposable
     /// conversation.</summary>
     private void LeaveConversation() => Stop();
 
+    // MARK: Setting cards (UI thread)
+
+    /// <summary>Apply on the proposal card <paramref name="entryId"/>: its saved call is decoded again against the
+    /// catalog of now and written (<see cref="AISettingsCatalog.Apply"/>), in this call. A call the catalog no longer
+    /// allows writes nothing: the entry stays proposed and its card can't be applied any more. Windows: a proposal for
+    /// a locked row (its card shows Open in Settings, no Apply) is refused here too, writing nothing, so the QA seam
+    /// that applies it logs the refusal.</summary>
+    internal void ApplySetting(Guid entryId)
+    {
+        if (ProposalIndex(entryId) is not (var index and >= 0))
+        {
+            RefuseLocked(entryId);
+            return;
+        }
+
+        var proposal = Proposal(_entries[index].ToolCall);
+        (AISettingsCatalog.Change? change, AISettingsCatalog.Refusal? refusal) = proposal is { } p
+            ? AISettingsCatalog.Apply(p.Id, p.Value)
+            : (null, AISettingsCatalog.Refusal.NotAllowed);
+        if (change is null)
+        {
+#if HISTQ_QA
+            SettingApplyRefused?.Invoke(
+                CatalogId(proposal?.Id), refusal == AISettingsCatalog.Refusal.Locked ? "locked" : "not-allowed");
+#endif
+            _failedSettings.Add(entryId);
+            RaiseChanged();
+            return;
+        }
+
+#if HISTQ_QA
+        SettingApplied?.Invoke(CatalogId(proposal?.Id), change.Old, change.New);
+#endif
+        _failedSettings.Remove(entryId);
+        _entries[index] = _entries[index] with { SettingState = AIChatSettingState.Applied };
+        Save();
+        RaiseChanged();
+    }
+
+    /// <summary>Apply on a card that is not a pending proposal: nothing is written; for a locked row's proposal the QA
+    /// refusal is told.</summary>
+    private void RefuseLocked(Guid entryId)
+    {
+#if HISTQ_QA
+        var entry = _entries.Find(each => each.Id == entryId
+            && string.Equals(each.ToolCall?.Name, "propose_setting_change", StringComparison.Ordinal));
+        if (entry is { IsError: false }
+            && AISettingsCatalog.RowOf(SettingId(entry.ToolCall)) is { Descriptor.Locked: true } row)
+            SettingApplyRefused?.Invoke(row.Id, "locked");
+#else
+        _ = entryId;
+#endif
+    }
+
+    /// <summary>Cancel on the proposal card <paramref name="entryId"/>: nothing is written.</summary>
+    internal void CancelSetting(Guid entryId)
+    {
+        if (ProposalIndex(entryId) is not (var index and >= 0))
+            return;
+#if HISTQ_QA
+        SettingCancelled?.Invoke(CatalogId(Proposal(_entries[index].ToolCall)?.Id));
+#endif
+        _failedSettings.Remove(entryId);
+        _entries[index] = _entries[index] with { SettingState = AIChatSettingState.Cancelled };
+        Save();
+        RaiseChanged();
+    }
+
+    /// <summary>Open / Show in Settings on the card <paramref name="entryId"/>: the Settings window on its row's
+    /// location of now (the provider rows follow the active provider), in the click's frame. Nothing for a row the
+    /// catalog does not have.</summary>
+    internal void RevealSetting(Guid entryId)
+    {
+        var entry = _entries.Find(each => each.Id == entryId);
+        if (AISettingsCatalog.LocationOf(SettingId(entry?.ToolCall)) is not { } location)
+            return;
+#if HISTQ_QA
+        SettingRevealRequested?.Invoke(location.Path);
+#endif
+        AISettingsCatalog.Reveal(location);
+    }
+
+    /// <summary>Apply was refused for the proposal <paramref name="entryId"/>.</summary>
+    internal bool IsSettingFailed(Guid entryId) => _failedSettings.Contains(entryId);
+
+    /// <summary>The index of <paramref name="entryId"/> while it is a <c>propose_setting_change</c> entry waiting for
+    /// Apply or Cancel; -1 otherwise.</summary>
+    private int ProposalIndex(Guid entryId) => _entries.FindIndex(entry =>
+        entry.Id == entryId && entry.SettingState == AIChatSettingState.Proposed
+        && string.Equals(entry.ToolCall?.Name, "propose_setting_change", StringComparison.Ordinal));
+
+    /// <summary>The <c>setting</c> and <c>value</c> strings of a saved call's arguments (model output: only used to look
+    /// up the catalog row and check the value, never shown); null unless both are strings.</summary>
+    internal static (string Id, string Value)? Proposal(AIToolCall? call) =>
+        Argument(call, "setting") is { } id && Argument(call, "value") is { } value ? (id, value) : null;
+
+    /// <summary>The <c>setting</c> string of a saved call's arguments; null when there is none.</summary>
+    internal static string? SettingId(AIToolCall? call) => Argument(call, "setting");
+
+    /// <summary>A string argument of a saved call (its <c>inputJSON</c> an object); null otherwise, never
+    /// throws.</summary>
+    private static string? Argument(AIToolCall? call, string key)
+    {
+        if (call is null)
+            return null;
+        try
+        {
+            using var document = JsonDocument.Parse(call.InputJSON);
+            return document.RootElement.ValueKind == JsonValueKind.Object
+                   && document.RootElement.TryGetProperty(key, out var value)
+                   && value.ValueKind == JsonValueKind.String
+                ? value.GetString()
+                : null;
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+#if HISTQ_QA
+    /// <summary>QA: <paramref name="id"/> when it is a catalog id, else "?": a chat file's or the model's text never
+    /// reaches a log line.</summary>
+    private static string CatalogId(string? id) => AISettingsCatalog.RowOf(id)?.Id ?? "?";
+
+    /// <summary>QA: a settings entry's catalog id and, for a proposal, the value Apply would write ("?" for anything the
+    /// catalog does not know or allow).</summary>
+    internal static (string Id, string Value) QaProposal(AIChatEntry entry)
+    {
+        var id = CatalogId(SettingId(entry.ToolCall));
+        var value = Proposal(entry.ToolCall) is { } proposal && id != "?"
+            ? AISettingsCatalog.Check(id, proposal.Value) ?? "?"
+            : "?";
+        return (id, value);
+    }
+#endif
+
     // MARK: Turn
 
     /// <summary>Starts the turn answering the user entry <paramref name="userId"/> into the empty assistant entry
@@ -517,8 +686,7 @@ internal sealed class AIChatModel : IDisposable
         try
         {
             var (system, tools) = await Task.Run(() => (_system(), OfferedTools(_preferences)), ct);
-            // Windows: with no tool offered, no text-tool section either (the Mac always offers the settings tools).
-            var loop = new AIToolLoop(tools, nativeTools: provider.SupportsNativeTools || tools.Count == 0);
+            var loop = new AIToolLoop(tools, nativeTools: provider.SupportsNativeTools);
             AIChatContext? hidden = context is null ? null : await Task.Run(() => context(ct), ct);
             // Read after the context, so a `.aiignore` changed meanwhile omits that context too.
             var digest = await Task.Run(() => _ignoreDigest(ct), ct);
@@ -545,7 +713,10 @@ internal sealed class AIChatModel : IDisposable
                     },
                     async (call, toolCt) =>
                     {
-                        var run = await _runTool(call, toolCt).ConfigureAwait(false);
+                        var run = AISettingsTools.IsSettingsTool(call.Name)
+                            ? new AIChatToolRun(
+                                await AISettingsCatalog.RunToolAsync(call, toolCt).ConfigureAwait(false), null, null)
+                            : await _runTool(call, toolCt).ConfigureAwait(false);
                         lock (turn.Gate)
                             turn.ToolRuns[call.Id] = run;
                         return run.Result;
@@ -767,6 +938,13 @@ internal sealed class AIChatModel : IDisposable
             call, result.Content, row, run?.IgnoreDigest, result.IsError, SettingState(call, result));
         var index = _entries.FindIndex(each => each.Id == turn.ReplyId);
         _entries.Insert(index < 0 ? _entries.Count : index, entry);
+#if HISTQ_QA
+        if (entry.SettingState is not null)
+        {
+            var (id, value) = QaProposal(entry);
+            SettingEntryAdded?.Invoke(this, entry, id, value);
+        }
+#endif
     }
 
     /// <summary>A settings tool entry's card: a real proposal waits for Apply; a shown location, a locked row or a

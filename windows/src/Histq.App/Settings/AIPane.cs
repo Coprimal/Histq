@@ -19,7 +19,12 @@
 //   the ids; the model in use is the selected row.
 // - The DEBUG `-HistqAI test|load-models|save-key` seams are driven by QaAIRun (Debug/QaAIRun.cs) through this pane's
 //   own handlers.
+// - Its rows are tagged with the AI chat's catalog ids for SettingsWindow.Reveal (task 12.3), and the rows a chat's
+//   Apply can change (languages, summary only, Catch Up warning; Show AI features through AISetup) follow their
+//   preference while the window is open.
+using System.Diagnostics;
 using Histq.App.AI;
+using Histq.App.AI.Chat;
 using Histq.App.Hosting;
 using Histq.App.Shell;
 using Histq.App.Support;
@@ -62,9 +67,10 @@ internal enum AIModelListState
 /// <summary>
 /// Settings › AI. Built once; follows <see cref="AISetup.Changed"/>. The keys' presence is read again each time the
 /// pane is selected (a key removed outside Histq shows). Test connection and Load models stop, and the key box is
-/// cleared, when the provider changes, another pane is selected or the window closes. UI thread.
+/// cleared, when the provider changes, another pane is selected or the window closes. A value written elsewhere (the AI
+/// chat's Apply) shows while the window is open, set without being written back. UI thread.
 /// </summary>
-internal sealed partial class AIPane : StackPanel
+internal sealed partial class AIPane : StackPanel, ISettingsRevealPane
 {
     /// <summary>The Catch Up warning thresholds, in estimated tokens (offeredCatchUpWarnTokens).</summary>
     internal static readonly IReadOnlyList<int> OfferedCatchUpWarnTokens = [10_000, 20_000, 30_000, 40_000];
@@ -123,6 +129,13 @@ internal sealed partial class AIPane : StackPanel
     private readonly ToggleSwitch _chatReadsRepository = SettingsRows.Switch("Let the chat read the repository");
     private readonly List<(int Tokens, ToggleButton Tab)> _warnTabs = [];
     private readonly List<(PrefKey Key, TextBox Box, Button Reset)> _instructions = [];
+    private readonly Dictionary<string, FrameworkElement> _revealRows = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, FrameworkElement> _revealGroups = new(StringComparer.Ordinal);
+    private readonly StackPanel _detailsGroup;
+    private readonly DispatcherQueue _ui = DispatcherQueue.GetForCurrentThread();
+
+    /// <summary>A control is being set from its preference: its change handler writes nothing.</summary>
+    private bool _showing;
 
     private string _keyError = string.Empty;
     private bool _keyBusy;
@@ -153,19 +166,22 @@ internal sealed partial class AIPane : StackPanel
 
         _statusHint = SettingsRows.Caption(string.Empty);
         _content.Children.Add(ProviderGroup());
-        _content.Children.Add(DetailsGroup(out _detailsTitle, out _baseUrlRow, out _baseUrlDivider, out _baseUrlCaption,
-            out _keyCaption, out _modelCaption, out _testCaption));
+        _detailsGroup = DetailsGroup(out _detailsTitle, out _baseUrlRow, out _baseUrlDivider, out _baseUrlCaption,
+            out _keyCaption, out _modelCaption, out _testCaption);
+        _content.Children.Add(_detailsGroup);
         _content.Children.Add(ShowFeaturesGroup());
         _content.Children.Add(LanguageGroup());
         _content.Children.Add(CommitMessageGroup());
-        _content.Children.Add(InstructionsGroup("Explanations", PrefKey.AiExplainInstructions,
+        _content.Children.Add(InstructionsGroup("Explanations", "explanations_instructions", PrefKey.AiExplainInstructions,
             "Added to Histq's prompt for Explain, for a commit and for your changes. Sent to the provider with the diff.",
             "Point out changes to the public API first"));
         _content.Children.Add(ChatGroup());
-        _content.Children.Add(InstructionsGroup("Conflict resolution", PrefKey.AiConflictInstructions,
+        _content.Children.Add(InstructionsGroup("Conflict resolution", "conflict_resolution_instructions",
+            PrefKey.AiConflictInstructions,
             "Added to Histq's prompt for Suggest Resolution. Sent to the provider with the conflict region.",
             "Prefer the current branch's naming"));
-        _content.Children.Add(InstructionsGroup("Pull requests", PrefKey.AiPullRequestInstructions,
+        _content.Children.Add(InstructionsGroup("Pull requests", "pull_requests_instructions",
+            PrefKey.AiPullRequestInstructions,
             "Added to Histq's prompt for Generate in Create Pull Request. Sent to the provider with the branch's "
             + "commits, diff and template.",
             "Keep the description to a few short bullet points"));
@@ -173,12 +189,18 @@ internal sealed partial class AIPane : StackPanel
 
         Children.Add(_skeleton);
         Children.Add(_content);
+        AssertTagged();
 
+        // Values written elsewhere (the AI chat's Apply), followed until the window closes.
+        Preferences preferences = _manager.Preferences;
+        Action<PrefKey> follow = key => OnPreferenceChanged(preferences, key);
+        WindowManager.PreferenceChanged += follow;
         _setup.Changed += OnSetupChanged;
         window.PaneShown += OnPaneShown;
         window.Closed += (_, _) =>
         {
             _closed = true;
+            WindowManager.PreferenceChanged -= follow;
             _setup.Changed -= OnSetupChanged;
             window.PaneShown -= OnPaneShown;
             CancelTest();
@@ -246,6 +268,7 @@ internal sealed partial class AIPane : StackPanel
             "Histq sends a diff, a commit or one conflict to the provider only when you click Generate Message, Explain, "
             + "Suggest Resolution or Test Connection. Nothing is saved, staged or committed until you apply it.",
             out StackPanel rows);
+        _revealGroups["Provider"] = group;
         foreach (AIProvider provider in AIProviders.All)
             _provider.Items.Add(provider.DisplayName);
         AutomationProperties.SetName(_provider, "AI provider");
@@ -255,8 +278,8 @@ internal sealed partial class AIPane : StackPanel
             if (_provider.SelectedIndex is int index and >= 0 && index < AIProviders.All.Count)
                 _setup.SetProvider(AIProviders.All[index]);
         };
-        rows.Children.Add(SettingsRows.Row("Active provider",
-            "The AI buttons in the commit box, the commit details and the conflict editor use it.", _provider));
+        rows.Children.Add(Tagged("active_provider", SettingsRows.Row("Active provider",
+            "The AI buttons in the commit box, the commit details and the conflict editor use it.", _provider)));
         rows.Children.Add(SettingsRows.Divider());
         var label = new StackPanel { Spacing = 4 };
         label.Children.Add(new TextBlock { Text = "Status", FontSize = 13 });
@@ -281,7 +304,7 @@ internal sealed partial class AIPane : StackPanel
         StackPanel baseUrlLabel = SettingsRows.Label("Base URL", null, out baseUrlCaption);
         _baseUrl.Text = _setup.CustomBaseUrl;
         _baseUrl.TextChanged += (_, _) => _setup.SetCustomBaseUrl(_baseUrl.Text);
-        baseUrlRow = SettingsRows.Row(baseUrlLabel, _baseUrl);
+        baseUrlRow = Tagged("base_url", SettingsRows.Row(baseUrlLabel, _baseUrl));
         rows.Children.Add(baseUrlRow);
         baseUrlDivider = SettingsRows.Divider();
         rows.Children.Add(baseUrlDivider);
@@ -301,7 +324,7 @@ internal sealed partial class AIPane : StackPanel
         keyControls.Children.Add(_removeKey);
         keyControls.Children.Add(_keyBox);
         keyControls.Children.Add(_saveKey);
-        rows.Children.Add(SettingsRows.Row(keyLabel, keyControls));
+        rows.Children.Add(Tagged("api_key", SettingsRows.Row(keyLabel, keyControls)));
         rows.Children.Add(SettingsRows.Divider());
 
         // Model.
@@ -327,7 +350,7 @@ internal sealed partial class AIPane : StackPanel
         modelControls.Children.Add(_model);
         modelControls.Children.Add(_modelsButton);
         modelControls.Children.Add(_loadModels);
-        rows.Children.Add(SettingsRows.Row(modelLabel, modelControls));
+        rows.Children.Add(Tagged("model", SettingsRows.Row(modelLabel, modelControls)));
         rows.Children.Add(SettingsRows.Divider());
 
         // Test connection.
@@ -378,8 +401,8 @@ internal sealed partial class AIPane : StackPanel
         StackPanel group = SettingsRows.Group(null, null, out StackPanel rows);
         _showFeatures.IsOn = _setup.ShowFeatures;
         _showFeatures.Toggled += (_, _) => _setup.SetShowFeatures(_showFeatures.IsOn);
-        rows.Children.Add(SettingsRows.Row("Show AI features",
-            "Off hides every AI button. Nothing is sent until you click one.", _showFeatures));
+        rows.Children.Add(Tagged("show_ai_features", SettingsRows.Row("Show AI features",
+            "Off hides every AI button. Nothing is sent until you click one.", _showFeatures)));
         return group;
     }
 
@@ -394,20 +417,23 @@ internal sealed partial class AIPane : StackPanel
             _commitLanguage.Items.Add(language.DisplayName);
         }
 
-        rows.Children.Add(SettingsRows.Row("Explanations", "Explain, for a commit and for your changes.", _responseLanguage));
+        rows.Children.Add(Tagged("explanations_language",
+            SettingsRows.Row("Explanations", "Explain, for a commit and for your changes.", _responseLanguage)));
         rows.Children.Add(SettingsRows.Divider());
-        rows.Children.Add(SettingsRows.Row("Commit messages",
-            "Generate Message. Suggest Resolution keeps the code as it is.", _commitLanguage));
+        rows.Children.Add(Tagged("commit_messages_language", SettingsRows.Row("Commit messages",
+            "Generate Message. Suggest Resolution keeps the code as it is.", _commitLanguage)));
+        _revealGroups["Language"] = group;
         return group;
     }
 
     private StackPanel CommitMessageGroup()
     {
         StackPanel group = SettingsRows.Group("Commit messages", null, out StackPanel rows);
-        rows.Children.Add(SettingsRows.Row("Summary only",
-            "Generate Message writes the summary line only and keeps your description.", _summaryOnly));
+        rows.Children.Add(Tagged("summary_only", SettingsRows.Row("Summary only",
+            "Generate Message writes the summary line only and keeps your description.", _summaryOnly)));
         rows.Children.Add(SettingsRows.Divider());
-        rows.Children.Add(InstructionsEditor(PrefKey.AiCommitInstructions,
+        _revealGroups["Commit messages"] = group;
+        rows.Children.Add(InstructionsEditor("commit_messages_instructions", PrefKey.AiCommitInstructions,
             "Added to Histq's prompt for Generate Message and followed over its default style. Sent to the provider "
             + "with the staged diff.",
             "Use Conventional Commits: type(scope): summary"));
@@ -417,9 +443,9 @@ internal sealed partial class AIPane : StackPanel
     private StackPanel ChatGroup()
     {
         StackPanel group = SettingsRows.Group("Chat", null, out StackPanel rows);
-        rows.Children.Add(SettingsRows.Row("Let the chat read the repository",
+        rows.Children.Add(Tagged("read_repository", SettingsRows.Row("Let the chat read the repository",
             "Read-only git commands: log, show, diff, blame, grep and files at a commit. Files in .aiignore are never "
-            + "read.", _chatReadsRepository));
+            + "read.", _chatReadsRepository)));
         rows.Children.Add(SettingsRows.Divider());
         var tabs = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 };
         foreach (int tokens in OfferedCatchUpWarnTokens)
@@ -433,23 +459,26 @@ internal sealed partial class AIPane : StackPanel
 
         Border track = PrUi.CapsuleTrack(tabs, small: true);
         AutomationProperties.SetName(track, "Catch Up warning above");
-        rows.Children.Add(SettingsRows.Row("Catch Up warning above",
-            "The Catch Up sheet asks before sending a list above this many estimated tokens.", track));
+        rows.Children.Add(Tagged("catch_up_warning", SettingsRows.Row("Catch Up warning above",
+            "The Catch Up sheet asks before sending a list above this many estimated tokens.", track)));
+        _revealGroups["Chat"] = group;
         return group;
     }
 
-    private StackPanel InstructionsGroup(string title, PrefKey key, string hint, string placeholder)
+    /// <param name="id">The catalog id its editor is tagged with.</param>
+    private StackPanel InstructionsGroup(string title, string id, PrefKey key, string hint, string placeholder)
     {
         StackPanel group = SettingsRows.Group(title, null, out StackPanel rows);
-        rows.Children.Add(InstructionsEditor(key, hint, placeholder));
+        rows.Children.Add(InstructionsEditor(id, key, hint, placeholder));
+        _revealGroups[title] = group;
         return group;
     }
 
     /// <summary>A "Custom instructions" box (one per AI action) with Reset to Default, which empties it (Histq's prompt
     /// alone).</summary>
-    private StackPanel InstructionsEditor(PrefKey key, string hint, string placeholder)
+    private StackPanel InstructionsEditor(string id, PrefKey key, string hint, string placeholder)
     {
-        var editor = new StackPanel { Spacing = 8 };
+        var editor = Tagged(id, new StackPanel { Spacing = 8 });
         Button reset = SettingsRows.Button("Reset to Default");
         editor.Children.Add(SettingsRows.Row("Custom instructions", hint, reset));
         var box = new TextBox
@@ -521,7 +550,11 @@ internal sealed partial class AIPane : StackPanel
 
         _responseLanguage.SelectionChanged += (_, _) => SaveLanguage(_responseLanguage, PrefKey.AiResponseLanguage);
         _commitLanguage.SelectionChanged += (_, _) => SaveLanguage(_commitLanguage, PrefKey.AiCommitLanguage);
-        _summaryOnly.Toggled += (_, _) => _ = _manager.SetPreference(PrefKey.AiCommitSummaryOnly, _summaryOnly.IsOn);
+        _summaryOnly.Toggled += (_, _) =>
+        {
+            if (!_showing)
+                _ = _manager.SetPreference(PrefKey.AiCommitSummaryOnly, _summaryOnly.IsOn);
+        };
         _chatReadsRepository.Toggled += (_, _) =>
             _ = _manager.SetPreference(PrefKey.AiChatReadsRepository, _chatReadsRepository.IsOn);
         _preferencesLoaded = true;
@@ -539,7 +572,7 @@ internal sealed partial class AIPane : StackPanel
     private void SaveLanguage(ComboBox box, PrefKey key)
     {
         AIResponseLanguage[] all = Enum.GetValues<AIResponseLanguage>();
-        if (box.SelectedIndex is int index and >= 0 && index < all.Length)
+        if (!_showing && box.SelectedIndex is int index and >= 0 && index < all.Length)
             _ = _manager.SetPreference(key, all[index].RawValue);
     }
 
@@ -556,6 +589,98 @@ internal sealed partial class AIPane : StackPanel
             tab.IsChecked = each == tokens;
     }
 
+    /// <summary>A preference was written (the write worker): a row the AI chat's Apply can change reads its new value
+    /// here, then shows it on the UI thread. The instruction boxes are not followed (no Apply writes them; typing would
+    /// race their own writes).</summary>
+    private void OnPreferenceChanged(Preferences preferences, PrefKey key)
+    {
+        if (_closed)
+            return;
+        try
+        {
+            Follow(preferences, key);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("AIPane (a changed preference not shown)", error);
+        }
+    }
+
+    /// <summary>Reads the row's new value (the write worker) and shows it on the UI thread.</summary>
+    private void Follow(Preferences preferences, PrefKey key)
+    {
+        switch (key)
+        {
+            case PrefKey.AiResponseLanguage:
+                int response = LanguageIndex(preferences.Get<string>(key));
+                _ui.TryEnqueue(() => Show(() => _responseLanguage.SelectedIndex = response));
+                break;
+            case PrefKey.AiCommitLanguage:
+                int commit = LanguageIndex(preferences.Get<string>(key));
+                _ui.TryEnqueue(() => Show(() => _commitLanguage.SelectedIndex = commit));
+                break;
+            case PrefKey.AiCommitSummaryOnly:
+                bool summary = preferences.Get<bool>(key);
+                _ui.TryEnqueue(() => Show(() => _summaryOnly.IsOn = summary));
+                break;
+            case PrefKey.AiCatchUpWarnTokens:
+                int tokens = preferences.Get<int>(key);
+                _ui.TryEnqueue(() => Show(() => ShowWarnTokens(tokens)));
+                break;
+        }
+    }
+
+    /// <summary>Sets a control from its preference without its handler writing it back. UI thread.</summary>
+    private void Show(Action set)
+    {
+        if (_closed)
+            return;
+        _showing = true;
+        try
+        {
+            set();
+        }
+        finally
+        {
+            _showing = false;
+        }
+    }
+
+    // Reveal.
+
+    public bool IsContentShown => _content.Visibility == Visibility.Visible;
+
+    public event EventHandler? ContentShown;
+
+    public FrameworkElement? RevealRow(string rowId) => _revealRows.GetValueOrDefault(rowId);
+
+    /// <summary>The provider's group goes by the active provider's name, as the page titles it.</summary>
+    public FrameworkElement? RevealGroup(string title) =>
+        string.Equals(title, _detailsTitle.Text, StringComparison.Ordinal)
+            ? _detailsGroup
+            : _revealGroups.GetValueOrDefault(title);
+
+    /// <summary><paramref name="row"/>, tagged with the catalog id <paramref name="id"/>.</summary>
+    private T Tagged<T>(string id, T row)
+        where T : FrameworkElement
+    {
+        _revealRows[id] = row;
+        return row;
+    }
+
+    /// <summary>Every AI row of the AI chat's catalog has its tag here (Base URL's too: the custom server's).</summary>
+    [Conditional("DEBUG")]
+    private void AssertTagged()
+    {
+        foreach (string id in AISettingsCatalog.Ids)
+        {
+            if (AISettingsCatalog.LocationOf(id) is { PaneId: "ai", RowId: { } rowId })
+                Debug.Assert(_revealRows.ContainsKey(rowId), $"AIPane: no row tagged {rowId}");
+        }
+
+        Debug.Assert(_revealRows.ContainsKey("base_url"), "AIPane: no row tagged base_url");
+    }
+
     // State.
 
     /// <summary>Every row from the setup and the pane's state. UI thread.</summary>
@@ -564,6 +689,7 @@ internal sealed partial class AIPane : StackPanel
         if (_closed)
             return;
         bool loaded = _setup.KeysLoaded && _preferencesLoaded;
+        bool wasShown = IsContentShown;
         _skeleton.Visibility = loaded ? Visibility.Collapsed : Visibility.Visible;
         _content.Visibility = loaded ? Visibility.Visible : Visibility.Collapsed;
 
@@ -610,6 +736,8 @@ internal sealed partial class AIPane : StackPanel
         _model.PlaceholderText = provider.DefaultModel.Length == 0 ? "model id" : provider.DefaultModel;
         RefreshModelRow(provider);
         RefreshTestRow(provider);
+        if (loaded && !wasShown)
+            ContentShown?.Invoke(this, EventArgs.Empty);
     }
 
     private void RefreshKeyButtons()

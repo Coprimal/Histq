@@ -28,6 +28,11 @@
 // and the failure toast's Ask AI seam clicks (`typed`: text typed into the box while the commit runs); Summarize is pressed once it can send (`catch-up commits=<n> bytes=<b> tokens=<t>`, the Mac's line),
 // `escape` presses Escape as the sheet shows; into `<stateDir>\Probes\ai.json`, graded by `qa-data.sh check-ai` and its
 // request bodies by `qa-data.sh check-ai-canary`.
+// `-HistqAIChatAsk <text> -HistqAIChatCard apply|cancel|show` (M9 task 12.4): the setting card run (QaAISettingCardRun
+// at the end of this file, which the chat run hands over to) asks once the AI is ready, lets AIStub's seam act on the
+// turn's first settings entry, and records the proposal, the action's result, the values read back from
+// preferences.json and the Settings reveal into `<stateDir>\Probes\ai.json`, graded by `qa-data.sh check-ai --setting`
+// and its request bodies by `qa-data.sh check-ai-canary`.
 // `-HistqAIChatAsk <text>` (M9 task 7.5, gate V2): the chat run (QaAIChatRun below) clicks the first tab's AI bubble,
 // asks once the AI is ready and times the stream against the stub's chunk stamps into `<stateDir>\Probes\ai-chat.json`,
 // graded by `qa-data.sh check-ai-chat`. The chat views' QA hooks (AIChatBubble, AIChatPanel, AIChatMessageView) are
@@ -36,6 +41,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Histq.App.AI;
 using Histq.App.AI.Chat;
 using Histq.App.Graph;
@@ -999,6 +1005,13 @@ namespace Histq.App
         /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
         public void Start(WindowManager windows, Task ready, StatePaths paths)
         {
+            if (QaAIFlags.ChatCardGiven)
+            {
+                // A setting card (M9 task 12.4): its own run and probe file (Probes\ai.json), never ai-chat.json.
+                new QaAISettingCardRun().Start(windows, ready, paths);
+                return;
+            }
+
             _file = Path.Combine(paths.Root, "Probes", "ai-chat.json");
             _dispatcher = DispatcherQueue.GetForCurrentThread();
             lock (_gate)
@@ -6097,6 +6110,856 @@ namespace Histq.App
             public bool Started { get; set; }
             public bool Opened { get; set; }
             public double StartedMs { get; set; }
+            public List<TurnProbe> Turns { get; set; } = [];
+        }
+
+        private sealed class TurnProbe
+        {
+            public string LogName { get; set; } = string.Empty;
+            public string Outcome { get; set; } = string.Empty;
+            public int ReplyLength { get; set; }
+            public string? Error { get; set; }
+            public double Ms { get; set; }
+        }
+
+        private sealed class RequestCounts
+        {
+            public long Ai { get; set; }
+            public long StubAnswered { get; set; }
+            public long NonStub { get; set; }
+            public long Hosting { get; set; }
+        }
+
+        private sealed class StepProbe
+        {
+            public string Id { get; set; } = string.Empty;
+            public double Ms { get; set; }
+        }
+    }
+}
+
+namespace Histq.App
+{
+    /// <summary>
+    /// <c>-HistqAIChatAsk &lt;text&gt;</c> with <c>-HistqAIChatCard apply|cancel|show</c> and a settings call in
+    /// <c>-HistqAIStubTool</c> (M9 task 12.4; the Mac's seams, AIStub.swift 49-55 and 164-178 at ee39bcc): the setting
+    /// card run, which the chat run hands over to. It opens the first tab's chat, reads every catalog row's value from
+    /// <c>preferences.json</c> (on disk, through a copy, so nothing is written), asks once the AI is ready, and lets
+    /// <see cref="AIStub"/>'s seam act on the first settings entry the turn adds (Apply, Cancel, Open / Show in
+    /// Settings, through the card's own model calls). It records into <c>&lt;stateDir&gt;\Probes\ai.json</c> (hook
+    /// <c>setting-card</c>, graded by <c>qa-data.sh check-ai --setting</c> and its request bodies by
+    /// <c>qa-data.sh check-ai-canary</c>):
+    /// <list type="bullet">
+    /// <item><c>proposal</c>: the first settings entry (its catalog id, the value Apply would write, "?" for anything the
+    /// catalog does not know, its state, whether the row is locked, and the row's Settings location);</item>
+    /// <item><c>action</c>: what the seam took (<c>clicked</c>) and whether its result came (<c>done</c>);</item>
+    /// <item><c>applied</c> (with <c>landed</c> and <c>reread</c>: the value read back from <c>preferences.json</c> once
+    /// the write landed), <c>applyRefused</c> (its reason: <c>locked</c> or <c>not-allowed</c>), <c>cancelled</c>,
+    /// <c>revealPath</c> and <c>reveal</c> (SettingsWindow's <see cref="SettingsWindow.QaRevealResult"/>);</item>
+    /// <item><c>values</c>: every changeable row's value before the ask and after the action (once its write landed, or
+    /// after <see cref="WriteWatch"/>), the rows that changed, the top-level <c>preferences.json</c> keys whose value
+    /// changed (<c>keysChanged</c>) and the preference writes from the action to then (<c>catalogWrites</c> of the
+    /// catalog's keys, all of them in <c>writesAfterAction</c> and <c>writtenKeys</c>); <c>stateAfter</c>: the entry's
+    /// state at the end.</item>
+    /// </list>
+    /// The values are the catalog's tool values of non-secret preferences ("on", "off", a choice's value); a locked row
+    /// (a key, a page) has none, and no key or model text is ever recorded. The verdict (<see cref="Check"/>) is decided
+    /// at the end from what was recorded; the process then quits as File › Exit saves and exits 0, or 1 when a step
+    /// failed or a check did not hold (3 when not done in 3 minutes). Without the stub or a state dir, without an action
+    /// or an ask, it refuses before anything is asked: <c>refused</c> true and exit 2.
+    /// </summary>
+    internal sealed class QaAISettingCardRun
+    {
+        /// <summary>The run's hook name in ai.json.</summary>
+        internal const string Hook = "setting-card";
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(3);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan StepLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan TurnLimit = TimeSpan.FromMinutes(2);
+
+        /// <summary>How long an applied value may take to land in <c>preferences.json</c>.</summary>
+        private static readonly TimeSpan LandLimit = TimeSpan.FromSeconds(10);
+
+        /// <summary>How long a run without a write watches for one after its action.</summary>
+        private static readonly TimeSpan WriteWatch = TimeSpan.FromSeconds(2);
+
+        private static readonly TimeSpan LandPoll = TimeSpan.FromMilliseconds(100);
+
+        private const int MaxTurns = 20;
+        private const int MaxKeys = 20;
+
+        /// <summary>The preferences the catalog's rows read and write (AISettingsCatalog.Keys; keep in sync): a write of
+        /// one after the action is a catalog write.</summary>
+        private static readonly HashSet<PrefKey> CatalogKeys =
+        [
+            PrefKey.AutoFetchMinutes, PrefKey.PruneOnFetch, PrefKey.ToastLevel, PrefKey.AvatarMode, PrefKey.AiShowFeatures,
+            PrefKey.AiProvider, PrefKey.AiResponseLanguage, PrefKey.AiCommitLanguage, PrefKey.AiCommitSummaryOnly,
+            PrefKey.AiCatchUpWarnTokens,
+        ];
+
+        private readonly string? _action = QaAIFlags.ChatCard;
+        private readonly SettingCardProbe _result = new();
+        private readonly Lock _gate = new();
+        private readonly Stopwatch _clock = new();
+        private string _file = string.Empty;
+        private string _step = "load";
+        private int _finished;
+
+        /// <summary>Preference writes are counted while this is 1: from the action's taking to the end of the settle
+        /// step (2), never at the quit.</summary>
+        private int _acted;
+        private AIChatModel? _model;
+        private Guid? _entryId;
+
+        /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "ai.json");
+            lock (_gate)
+            {
+                _result.Hook = Hook;
+                _result.Options = _action is null ? [] : [_action];
+                _result.Target = "chat";
+                _result.StubFlag = QaAIFlags.StubGiven;
+                _result.StubMode = AIStub.Mode;
+                _result.StateDirMode = paths.IsStateDirMode;
+                _result.MemoryKeychain = AIKeys.IsInMemory;
+            }
+
+            string? refusal = !paths.IsStateDirMode
+                ? $"refused: {StatePaths.StateDirFlag} <dir> is required: the setting card run works only in state-dir runs"
+                : !AIStub.IsEnabled
+                    ? $"refused: {QaAIFlags.StubFlag} YES|error is required: without it the chat would reach a real provider"
+                : _action is null
+                    ? $"refused: {QaAIFlags.ChatCardFlag} apply|cancel|show is required"
+                : QaAIFlags.ChatAsk is not { } ask || ask.Trim().Length == 0
+                    ? $"refused: {QaAIFlags.ChatAskFlag} <text> is required: the run asks once"
+                    : null;
+            if (refusal is not null)
+            {
+                _ = RefuseAsync(ready, refusal);
+                return;
+            }
+
+            // Before any await: the entry, the action's result and the reveal can come in any order after the ask.
+            AIChatModel.SettingEntryAdded += OnEntryAdded;
+            AIChatModel.SettingApplied += OnApplied;
+            AIChatModel.SettingApplyRefused += OnApplyRefused;
+            AIChatModel.SettingCancelled += OnCancelled;
+            AIChatModel.SettingRevealRequested += OnRevealRequested;
+            SettingsWindow.QaRevealed += OnRevealed;
+            WindowManager.PreferenceChanged += OnPreferenceChanged;
+            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3, "watchdog"),
+                TaskScheduler.Default);
+            Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1, "crash");
+            _ = RunAsync(windows, ready);
+        }
+
+        /// <summary>A refused run: nothing opens or is asked; the counts are taken once the launch's windows are up,
+        /// then the file is written and the process exits 2.</summary>
+        private async Task RefuseAsync(Task ready, string reason)
+        {
+            await ready;
+            AIStub.Log($"refused {Hook}: {reason}");
+            lock (_gate)
+            {
+                _result.Refused = true;
+                _result.Outcome = "refused";
+                _result.Refusal = reason;
+            }
+
+            RecordCounts();
+            await AIStub.FlushLogAsync();
+            await Task.Run(() => Finish(reason, 2, "refused"));
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready)
+        {
+            string? failure = null;
+            try
+            {
+                // Resumes on the UI thread (its SynchronizationContext), as every await below.
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                _clock.Start();
+
+                _step = "layout";
+                RepoLayoutView layout = await QaAIExplainRun.LayoutAsync(windows);
+                AIChatBubble bubble = layout.ChatBubble;
+                AIChatModel model = bubble.Model;
+                _model = model;
+                model.TurnEnded += OnTurnEnded;
+                Step("layout");
+
+                _step = "open";
+                // The card is drawn as a user sees it (the seam acts through the model, as its buttons do).
+                if (!await QaAIExplainRun.UntilAsync(() => bubble.QaLogoShown, StepLimit))
+                    throw new InvalidOperationException("the tab's AI bubble did not show (AI features off or the bubble hidden)");
+                if (!model.IsExpanded)
+                    bubble.QaClickLogo();
+                lock (_gate)
+                    _result.Chat.Opened = model.IsExpanded;
+                Step("open");
+
+                _step = "ready";
+                AISetup setup = AISetup.Shared;
+                setup.LoadKeysIfNeeded();
+                if (!await QaAIExplainRun.UntilAsync(() => setup.IsReady, StepLimit))
+                {
+                    string problem = setup.SetupProblem(setup.Provider) ?? "not ready";
+                    AIStub.Log($"unavailable chat-ask: {problem}");
+                    throw new InvalidOperationException($"the AI is not ready: {problem}");
+                }
+
+                lock (_gate)
+                    _result.Provider = setup.Provider.RawValue;
+                Step("ready");
+
+                _step = "before";
+                string preferences = windows.Preferences.File;
+                string scratch = Path.Combine(Path.GetDirectoryName(_file)!, "preferences-read.partial");
+                (Dictionary<string, string> before, byte[] beforeBytes) = await ReadValuesAsync(preferences, scratch);
+                lock (_gate)
+                    _result.Values.Before = before;
+                Step("before");
+
+                _step = "ask";
+                string text = AIStub.TakeChatAsk() ?? throw new InvalidOperationException("the chat-ask text was taken already");
+                AIStub.Log($"chat-ask {AIStub.Quoted(text)}");
+                model.Ask(text);
+                if (!model.IsGenerating)
+                    throw new InvalidOperationException("the ask started no turn");
+                Step("ask");
+
+                _step = "turn";
+                if (!await QaAIExplainRun.UntilAsync(() => TurnCount() > 0 && !model.IsGenerating, TurnLimit))
+                    throw new TimeoutException($"the chat turn did not end within {TurnLimit.TotalSeconds} s");
+                Step("turn");
+
+                _step = "entry";
+                if (_entryId is null)
+                    throw new InvalidOperationException("the turn added no settings entry (no settings call in -HistqAIStubTool?)");
+                if (!Clicked())
+                    throw new InvalidOperationException($"{QaAIFlags.ChatCardFlag} {_action} took no entry (ai.log's lines say which)");
+                Step("entry");
+
+                _step = "action";
+                if (!await QaAIExplainRun.UntilAsync(ActionEnded, StepLimit))
+                    throw new TimeoutException($"the {_action} action's result did not come within {StepLimit.TotalSeconds} s");
+                Step("action");
+
+                _step = "settle";
+                string? applied;
+                lock (_gate)
+                    applied = _result.Applied is { } change ? change.Id : null;
+                Dictionary<string, string> after;
+                byte[] afterBytes;
+                if (applied is not null)
+                {
+                    // The write is queued on the preference worker (PreferenceChanged comes once it is on disk): read
+                    // the file again until the value is there.
+                    string expected;
+                    lock (_gate)
+                        expected = _result.Applied!.New;
+                    var clock = Stopwatch.StartNew();
+                    await QaAIExplainRun.UntilAsync(() => CatalogWrites() > 0, LandLimit);
+                    while (true)
+                    {
+                        (after, afterBytes) = await ReadValuesAsync(preferences, scratch);
+                        bool landed = after.TryGetValue(applied, out string? now)
+                                      && string.Equals(now, expected, StringComparison.Ordinal);
+                        if (landed || clock.Elapsed >= LandLimit)
+                        {
+                            lock (_gate)
+                            {
+                                _result.Applied!.Landed = landed;
+                                _result.Applied.Reread = now;
+                                _result.Applied.LandedMs = landed ? Ms() : null;
+                            }
+
+                            break;
+                        }
+
+                        await Task.Delay(LandPoll);
+                    }
+                }
+                else
+                {
+                    await Task.Delay(WriteWatch);
+                    (after, afterBytes) = await ReadValuesAsync(preferences, scratch);
+                }
+
+                // The writes counted are the action's; the quit's own are not.
+                Interlocked.Exchange(ref _acted, 2);
+                lock (_gate)
+                {
+                    _result.Values.After = after;
+                    _result.Values.Changed = [.. after.Keys.Union(before.Keys, StringComparer.Ordinal)
+                        .Where(id => !string.Equals(
+                            before.GetValueOrDefault(id), after.GetValueOrDefault(id), StringComparison.Ordinal))
+                        .Order(StringComparer.Ordinal)];
+                    _result.Values.KeysChanged = KeysChanged(beforeBytes, afterBytes);
+                }
+
+                Step("settle");
+
+                _step = "store";
+                lock (_gate)
+                {
+                    _result.StateAfter = model.Entries.FirstOrDefault(entry => entry.Id == _entryId) is { SettingState: { } state }
+                        ? StateName(state)
+                        : null;
+                }
+
+                // On the UI thread, never blocked on: the chat file (the card's state) is written before the quit.
+                await model.PendingStore;
+                Step("store");
+            }
+            catch (Exception error)
+            {
+                failure = $"{_step}: {error.GetType().Name}: {DisplayText.Sanitize(error.Message, 300)}";
+                lock (_gate)
+                    _result.FailedStep = _step;
+            }
+
+            RecordCounts();
+            failure ??= Check();
+            await AIStub.FlushLogAsync();
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1, "finished"));
+        }
+
+        /// <summary><see cref="ReadValues"/> on a worker, tried again (at most 5 times, 100 ms apart) while the file is
+        /// busy.</summary>
+        private static async Task<(Dictionary<string, string> Values, byte[] Bytes)> ReadValuesAsync(
+            string file, string scratch)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    return await Task.Run(() => ReadValues(file, scratch));
+                }
+                catch (IOException) when (attempt < 5)
+                {
+                    await Task.Delay(LandPoll);
+                }
+            }
+        }
+
+        /// <summary>The top-level keys of the preferences JSON whose value differs between <paramref name="before"/> and
+        /// <paramref name="after"/> (missing on one side counts), in order; a file that is not a JSON object reads as
+        /// none.</summary>
+        private static List<string> KeysChanged(byte[] before, byte[] after)
+        {
+            static JsonObject Parse(byte[] bytes)
+            {
+                try
+                {
+                    return bytes.Length > 0 && JsonNode.Parse(bytes) is JsonObject json ? json : [];
+                }
+                catch (JsonException)
+                {
+                    return [];
+                }
+            }
+
+            JsonObject old = Parse(before), now = Parse(after);
+            return [.. old.Select(pair => pair.Key).Union(now.Select(pair => pair.Key), StringComparer.Ordinal)
+                .Where(key => !JsonNode.DeepEquals(old[key], now[key]))
+                .Order(StringComparer.Ordinal)];
+        }
+
+        /// <summary>Every changeable catalog row's value as <paramref name="file"/> holds it now, read through a copy
+        /// (<paramref name="scratch"/>, deleted after) so the read never writes the state dir's preferences, and the
+        /// file's bytes (none when it is missing). A worker.</summary>
+        private static (Dictionary<string, string> Values, byte[] Bytes) ReadValues(string file, string scratch)
+        {
+            byte[] bytes;
+            try
+            {
+                bytes = File.ReadAllBytes(file);
+            }
+            catch (FileNotFoundException)
+            {
+                bytes = [];
+            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(scratch)!);
+            File.WriteAllBytes(scratch, bytes);
+            try
+            {
+                Preferences read = Preferences.Load(scratch);
+                var values = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (string id in AISettingsCatalog.Ids)
+                {
+                    if (AISettingsCatalog.RowOf(id)?.Read is { } value)
+                        values[id] = value(read);
+                }
+
+                return (values, bytes);
+            }
+            finally
+            {
+                File.Delete(scratch);
+            }
+        }
+
+        private bool ActionEnded()
+        {
+            lock (_gate)
+            {
+                return _action switch
+                {
+                    "apply" => _result.Applied is not null || _result.ApplyRefused is not null,
+                    "cancel" => _result.Cancelled is not null,
+                    _ => _result.Reveal is not null,
+                };
+            }
+        }
+
+        private bool Clicked()
+        {
+            lock (_gate)
+                return _result.Clicked;
+        }
+
+        private int CatalogWrites()
+        {
+            lock (_gate)
+                return _result.Values.CatalogWrites;
+        }
+
+        // Hooks (UI thread, but PreferenceChanged).
+
+        /// <summary>A settings entry was added (mid-drain, after AIStub's seam took or left it): the first one of the
+        /// run's chat is the proposal.</summary>
+        private void OnEntryAdded(AIChatModel model, AIChatEntry entry, string id, string value)
+        {
+            if (!ReferenceEquals(model, _model))
+                return;
+            AISettingsCatalog.Row? row = AISettingsCatalog.RowOf(id);
+            lock (_gate)
+            {
+                _result.SettingEntries++;
+                if (_result.Proposal is not null)
+                    return;
+                string? tool = entry.ToolCall?.Name;
+                _result.Proposal = new ProposalProbe
+                {
+                    Id = id,
+                    Value = value,
+                    Tool = tool is not null && AISettingsTools.IsSettingsTool(tool) ? tool : "?",
+                    State = entry.SettingState is { } state ? StateName(state) : null,
+                    Locked = row?.Descriptor.Locked,
+                    PaneId = row?.Location.PaneId,
+                    RowId = row?.Location.RowId,
+                    Group = row?.Location.Group,
+                    Path = row?.Location.Path,
+                    Ms = Ms(),
+                };
+                _entryId = entry.Id;
+                if (AIStub.ChatCardTaken is { } taken && taken.Entry == entry.Id)
+                {
+                    // From here on (the action runs on the next dispatcher turn): a write queued by Apply may land
+                    // before its SettingApplied comes.
+                    Interlocked.CompareExchange(ref _acted, 1, 0);
+                    _result.Clicked = true;
+                    _result.Action = new ActionProbe { Option = taken.Action, Ms = Ms() };
+                }
+            }
+        }
+
+        private void OnApplied(string id, string old, string value)
+        {
+            Interlocked.CompareExchange(ref _acted, 1, 0);
+            lock (_gate)
+            {
+                _result.Applied ??= new AppliedProbe { Id = id, Old = old, New = value, Ms = Ms() };
+                Done();
+            }
+        }
+
+        private void OnApplyRefused(string id, string reason)
+        {
+            Interlocked.CompareExchange(ref _acted, 1, 0);
+            lock (_gate)
+            {
+                _result.ApplyRefused ??= new RefusedProbe { Id = id, Reason = reason, Ms = Ms() };
+                Done();
+            }
+        }
+
+        private void OnCancelled(string id)
+        {
+            Interlocked.CompareExchange(ref _acted, 1, 0);
+            lock (_gate)
+            {
+                _result.Cancelled ??= new CancelledProbe { Id = id, Ms = Ms() };
+                Done();
+            }
+        }
+
+        private void OnRevealRequested(string path)
+        {
+            Interlocked.CompareExchange(ref _acted, 1, 0);
+            lock (_gate)
+            {
+                _result.RevealPath ??= path;
+                Done();
+            }
+        }
+
+        /// <summary>SettingsWindow's reveal ended (once its page showed the row, or how it fell back).</summary>
+        private void OnRevealed(SettingsWindow.QaRevealResult reveal)
+        {
+            lock (_gate)
+            {
+                _result.Reveal ??= new RevealProbe
+                {
+                    PaneId = reveal.PaneId,
+                    RowId = reveal.RowId,
+                    Group = reveal.Group,
+                    PaneShown = reveal.PaneShown,
+                    Level = reveal.Level,
+                    Flashed = reveal.Flashed,
+                    Ms = Ms(),
+                };
+            }
+        }
+
+        /// <summary>The action's result came. Under the gate.</summary>
+        private void Done()
+        {
+            if (_result.Action is { } action)
+                action.Done = true;
+        }
+
+        /// <summary>A preference was written (on the write worker): counted from the action to the end of the settle
+        /// step.</summary>
+        private void OnPreferenceChanged(PrefKey key)
+        {
+            if (Volatile.Read(ref _acted) != 1)
+                return;
+            lock (_gate)
+            {
+                _result.Values.WritesAfterAction++;
+                if (CatalogKeys.Contains(key))
+                    _result.Values.CatalogWrites++;
+                if (_result.Values.WrittenKeys.Count < MaxKeys)
+                    _result.Values.WrittenKeys.Add(key.Name);
+            }
+        }
+
+        private void OnTurnEnded(AIChatTurnEnd end)
+        {
+            lock (_gate)
+            {
+                if (_result.Chat.Turns.Count >= MaxTurns)
+                    return;
+                _result.Chat.Turns.Add(new TurnProbe
+                {
+                    LogName = DisplayText.Sanitize(end.LogName, 64),
+                    Outcome = end.Outcome switch
+                    {
+                        AIChatTurnOutcome.Finished => "finished",
+                        AIChatTurnOutcome.Failed => "failed",
+                        _ => "stopped",
+                    },
+                    ReplyLength = end.ReplyLength,
+                    Error = end.Error is { } error ? DisplayText.Sanitize(error, 300) : null,
+                    Ms = Ms(),
+                });
+            }
+        }
+
+        /// <summary>The process ends: ai.log flushed (at most a second), then the file written for the last time with
+        /// the verdict and the process's exit code, unless the run finished already.</summary>
+        private void OnProcessExit(object? sender, EventArgs e)
+        {
+            if (Volatile.Read(ref _finished) == 1)
+                return;
+            try
+            {
+                AIStub.FlushLogAsync().Wait(TimeSpan.FromSeconds(1));
+            }
+            catch (AggregateException)
+            {
+                // The log's own failures are traced by AIStub.
+            }
+
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            RecordCounts();
+            Record(Check() ?? "the process ended before the run finished", Environment.ExitCode, "process-exit");
+        }
+
+        // Verdict.
+
+        /// <summary>Why the run failed, from what it recorded; null when every check holds.</summary>
+        private string? Check()
+        {
+            lock (_gate)
+            {
+                if (_result.FailedStep is { } step)
+                    return $"{step}: the step failed";
+                if (_result.Requests is not { } requests)
+                    return "the request counts were not recorded";
+                if (requests.NonStub != 0 || requests.Hosting != 0)
+                    return requests.NonStub != 0 ? "an AI request went outside the stub" : "a hosting request was sent";
+                if (requests.StubAnswered <= 0 || requests.Ai != requests.StubAnswered)
+                    return "the stub did not answer every AI request";
+                if (_result.Chat.Turns is not [{ Outcome: "finished", LogName: "chat-send", ReplyLength: > 0 }, ..])
+                    return "the chat's turn did not finish with an answer";
+                if (_result.Proposal is not { Id: not "?" } proposal || _result.SettingEntries != 1)
+                    return "the turn did not add exactly one settings entry for a catalog row";
+                if (!_result.Clicked || _result.Action is not { Done: true } action || action.Option != _action)
+                    return $"{QaAIFlags.ChatCardFlag} {_action} did not act on the entry, or its result did not come";
+                if (_result.Values is not { Before: { Count: > 0 } before, After: { Count: > 0 } } values)
+                    return "the catalog's values were not read before and after";
+                bool locked = proposal.Locked == true;
+                if (locked ? proposal.State != "shown" || proposal.Value != "?" : proposal.State != "proposed")
+                    return locked ? "a locked row's proposal was not shown (Open in Settings only)" : "the entry is not a proposal";
+                if (_action != "apply" && (_result.Applied is not null || _result.ApplyRefused is not null))
+                    return $"{_action} applied or refused a value";
+                if (_action != "cancel" && _result.Cancelled is not null)
+                    return $"{_action} cancelled the proposal";
+                bool nothingWritten = values.Changed.Count == 0 && values.KeysChanged.Count == 0 && values.CatalogWrites == 0;
+                switch (_action)
+                {
+                    case "apply" when locked:
+                        if (_result.Applied is not null || _result.ApplyRefused is not { Reason: "locked" } refused
+                            || refused.Id != proposal.Id)
+                        {
+                            return "Apply on the locked row was not refused as locked";
+                        }
+
+                        if (!nothingWritten || _result.StateAfter != "shown")
+                            return "Apply on the locked row wrote a preference or changed the card";
+                        return null;
+                    case "apply":
+                        if (_result.ApplyRefused is not null || _result.Applied is not { } applied || applied.Id != proposal.Id
+                            || applied.New != proposal.Value || before.GetValueOrDefault(proposal.Id) != applied.Old
+                            || applied.Old == applied.New)
+                        {
+                            return "Apply did not write the proposed value over the one before";
+                        }
+
+                        if (applied.Landed != true || applied.Reread != applied.New)
+                            return "the applied value did not land in preferences.json";
+                        if (values.Changed is not [var changed] || changed != proposal.Id || values.KeysChanged.Count != 1
+                            || values.CatalogWrites < 1)
+                        {
+                            return "Apply changed another row or preference than the proposal's";
+                        }
+
+                        return _result.StateAfter == "applied" ? null : "the card is not applied";
+                    case "cancel":
+                        if (locked || _result.Cancelled is not { } cancelled || cancelled.Id != proposal.Id)
+                            return "Cancel did not cancel the proposal";
+                        if (!nothingWritten)
+                            return "Cancel wrote a preference";
+                        return _result.StateAfter == "cancelled" ? null : "the card is not cancelled";
+                    default:
+                        // A row Settings tags reveals at its row, flashed; a whole page (Profiles, SSH, Integrations) at
+                        // the page, not flashed.
+                        string level = proposal.RowId is null ? "pane" : "row";
+                        if (_result.RevealPath != proposal.Path)
+                            return "Show in Settings was not asked for the row's location";
+                        if (_result.Reveal is not { PaneShown: true } reveal || reveal.PaneId != proposal.PaneId
+                            || reveal.RowId != proposal.RowId || reveal.Level != level || reveal.Flashed != (level == "row"))
+                        {
+                            return $"Settings did not show the row's page at the {level} level";
+                        }
+
+                        if (!nothingWritten)
+                            return "Show in Settings wrote a preference";
+                        return _result.StateAfter == proposal.State ? null : "Show in Settings changed the card";
+                }
+            }
+        }
+
+        // Record.
+
+        private int TurnCount()
+        {
+            lock (_gate)
+                return _result.Chat.Turns.Count;
+        }
+
+        private static string StateName(AIChatSettingState state) => state switch
+        {
+            AIChatSettingState.Proposed => "proposed",
+            AIChatSettingState.Applied => "applied",
+            AIChatSettingState.Cancelled => "cancelled",
+            _ => "shown",
+        };
+
+        private double Ms() => Math.Round(_clock.Elapsed.TotalMilliseconds, 1);
+
+        private void Step(string id)
+        {
+            lock (_gate)
+                _result.Steps.Add(new StepProbe { Id = id, Ms = Ms() });
+        }
+
+        private void RecordCounts()
+        {
+            IReadOnlyList<AIStub.StreamRecord> streams = AIStub.Streams();
+            lock (_gate)
+            {
+                _result.AnswerStreams = streams.Count(stream => stream.Chat && stream.Kind == "answer");
+                _result.Requests = new RequestCounts
+                {
+                    Ai = AIHttp.RequestCount,
+                    StubAnswered = AIStub.Answered,
+                    NonStub = AIStub.NonStub,
+                    Hosting = AIStub.HostingRequests,
+                };
+            }
+        }
+
+        /// <summary><see cref="Record"/> as the run's end, then exits with <paramref name="code"/>; only the first call
+        /// (any thread).</summary>
+        private void Finish(string? error, int code, string? endedBy)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            Record(error, code, endedBy);
+            Environment.Exit(code);
+        }
+
+        /// <summary>Writes ai.json (<c>ok</c> without <paramref name="error"/>). A failed write is only traced. Any
+        /// thread.</summary>
+        private void Record(string? error, int? code, string? endedBy)
+        {
+            try
+            {
+                lock (_gate)
+                {
+                    _result.Ok = code is null ? null : error is null;
+                    _result.Error = error;
+                    _result.Exit = code;
+                    _result.EndedBy = endedBy;
+                    Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                    File.WriteAllText(_file, JsonSerializer.Serialize(_result, QaFlags.JsonOptions));
+                }
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                Trace.WriteLine($"Histq: ai.json not written: {failure.GetType().Name}");
+            }
+        }
+
+        /// <summary>Probes\ai.json of a setting card run.</summary>
+        private sealed class SettingCardProbe
+        {
+            public string Hook { get; set; } = string.Empty;
+            public List<string> Options { get; set; } = [];
+            public string Target { get; set; } = string.Empty;
+            public bool StubFlag { get; set; }
+            public string? StubMode { get; set; }
+            public bool StateDirMode { get; set; }
+            public bool MemoryKeychain { get; set; }
+            public bool Refused { get; set; }
+            public string? Outcome { get; set; }
+            public string? Refusal { get; set; }
+            public bool? Ok { get; set; }
+            public string? Error { get; set; }
+            public int? Exit { get; set; }
+            public string? EndedBy { get; set; }
+            public string? FailedStep { get; set; }
+            public string? Provider { get; set; }
+            public bool Clicked { get; set; }
+            public int SettingEntries { get; set; }
+            public ProposalProbe? Proposal { get; set; }
+            public ActionProbe? Action { get; set; }
+            public AppliedProbe? Applied { get; set; }
+            public RefusedProbe? ApplyRefused { get; set; }
+            public CancelledProbe? Cancelled { get; set; }
+            public string? RevealPath { get; set; }
+            public RevealProbe? Reveal { get; set; }
+            public ValuesProbe Values { get; set; } = new();
+            public string? StateAfter { get; set; }
+            public ChatRecord Chat { get; set; } = new();
+            public int AnswerStreams { get; set; }
+            public RequestCounts? Requests { get; set; }
+            public List<StepProbe> Steps { get; set; } = [];
+        }
+
+        private sealed class ProposalProbe
+        {
+            public string Id { get; set; } = string.Empty;
+            public string Value { get; set; } = string.Empty;
+            public string Tool { get; set; } = string.Empty;
+            public string? State { get; set; }
+            public bool? Locked { get; set; }
+            public string? PaneId { get; set; }
+            public string? RowId { get; set; }
+            public string? Group { get; set; }
+            public string? Path { get; set; }
+            public double Ms { get; set; }
+        }
+
+        private sealed class ActionProbe
+        {
+            public string Option { get; set; } = string.Empty;
+            public bool Done { get; set; }
+            public double Ms { get; set; }
+        }
+
+        private sealed class AppliedProbe
+        {
+            public string Id { get; set; } = string.Empty;
+            public string Old { get; set; } = string.Empty;
+            public string New { get; set; } = string.Empty;
+            public bool? Landed { get; set; }
+            public string? Reread { get; set; }
+            public double? LandedMs { get; set; }
+            public double Ms { get; set; }
+        }
+
+        private sealed class RefusedProbe
+        {
+            public string Id { get; set; } = string.Empty;
+            public string Reason { get; set; } = string.Empty;
+            public double Ms { get; set; }
+        }
+
+        private sealed class CancelledProbe
+        {
+            public string Id { get; set; } = string.Empty;
+            public double Ms { get; set; }
+        }
+
+        private sealed class RevealProbe
+        {
+            public string PaneId { get; set; } = string.Empty;
+            public string? RowId { get; set; }
+            public string? Group { get; set; }
+            public bool PaneShown { get; set; }
+            public string Level { get; set; } = string.Empty;
+            public bool Flashed { get; set; }
+            public double Ms { get; set; }
+        }
+
+        private sealed class ValuesProbe
+        {
+            public Dictionary<string, string>? Before { get; set; }
+            public Dictionary<string, string>? After { get; set; }
+            public List<string> Changed { get; set; } = [];
+            public List<string> KeysChanged { get; set; } = [];
+            public int CatalogWrites { get; set; }
+            public int WritesAfterAction { get; set; }
+            public List<string> WrittenKeys { get; set; } = [];
+        }
+
+        private sealed class ChatRecord
+        {
+            public bool Opened { get; set; }
             public List<TurnProbe> Turns { get; set; } = [];
         }
 

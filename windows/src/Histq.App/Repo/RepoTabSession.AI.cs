@@ -15,7 +15,7 @@
 //   chat's turn too; on the Mac only closing the tab or the window does.
 // - Its git tools run in the worktree's root (the resolved folders' worktree, the Mac's directories.worktree) with
 //   that folder's read environment, as the other reads of the tab do; the Mac runs them in the tab's folder.
-// - The settings tools come with the settings catalog (task 12.1 of M9): every call goes to the git tools until then.
+// - The settings tools never reach `RunAIChatToolAsync`: the chat runs them against AISettingsCatalog itself.
 //
 // Explain and Add to AI Chat (RepoSession+AIChat.swift 64-87 explainInChat, 207-276 addToAIChat / explainInChat(refs:) /
 // branchReference, 305-353 aiChatContext / aiChatFiltered at ee39bcc): the card opens in the click's call and the new
