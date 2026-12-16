@@ -307,12 +307,13 @@ public sealed partial class MainWindow : Window
     internal void ShowToast(string title, string? detail) => Toasts.Show(title, detail);
 
     /// <summary>Shows a toast of <paramref name="kind"/> (<see cref="ToastHost.Show(ToastKind, string, string?, string?,
-    /// ToastAction?, object?, string?)"/>): a failure's hint as <paramref name="detail"/> and git's whole redacted
+    /// ToastAction?, object?, string?, ToastAskAI?)"/>): a failure's hint as <paramref name="detail"/> and git's whole redacted
     /// <paramref name="message"/> behind its Copy button; <paramref name="owner"/>'s cards close with
-    /// <see cref="DismissToasts"/>.</summary>
+    /// <see cref="DismissToasts"/>; a failure's <paramref name="askAI"/> is its Ask AI.</summary>
     internal void ShowToast(
-        ToastKind kind, string title, string? detail, string? message, ToastAction? action = null, object? owner = null) =>
-        Toasts.Show(kind, title, detail, message, action, owner);
+        ToastKind kind, string title, string? detail, string? message, ToastAction? action = null, object? owner = null,
+        ToastAskAI? askAI = null) =>
+        Toasts.Show(kind, title, detail, message, action, owner, askAI: askAI);
 
     /// <summary>Closes the toasts of <paramref name="owner"/> (a tab's layout that closed). UI thread.</summary>
     internal void DismissToasts(object owner) => Toasts.DismissOwned(owner);
@@ -323,20 +324,20 @@ public sealed partial class MainWindow : Window
     /// <see cref="TrustHostDialog"/> over this window (the card stays while another dialog is up here) with
     /// <paramref name="host"/>, <paramref name="scan"/> and <see cref="RepoTabSession.TrustHostKeyAsync"/>; once the host
     /// is trusted and the dialog closed, <paramref name="retry"/> runs (once). The card is <paramref name="owner"/>'s and
-    /// keyed by <paramref name="hostKey"/>: two tabs failing on one host get a card each, each with its own retry. UI
-    /// thread.
+    /// keyed by <paramref name="hostKey"/>: two tabs failing on one host get a card each, each with its own retry.
+    /// <paramref name="askAI"/>: its Ask AI. UI thread.
     /// </summary>
     internal void ShowHostKeyToast(
         string title, string? detail, string? message, Func<CancellationToken, Task<HostKeyTrust.Host?>> host,
         Func<HostKeyTrust.Host, CancellationToken, Task<HostKeyTrust.Scan>> scan, Func<Task> retry, object owner,
-        string hostKey) =>
+        string hostKey, ToastAskAI? askAI = null) =>
         Toasts.Show(ToastKind.Failure, title, detail, message, new ToastAction("Trust Host…", () =>
         {
             if (Content?.XamlRoot is not { } root || DialogGate.IsShowing(root))
                 return false;
             _ = TrustHostAsync(root, host, scan, retry);
             return true;
-        }), owner, hostKey);
+        }), owner, hostKey, askAI);
 
     /// <summary>The Trust Host dialog, then the retry when the host was trusted. Never throws (logged).</summary>
     private static async Task TrustHostAsync(

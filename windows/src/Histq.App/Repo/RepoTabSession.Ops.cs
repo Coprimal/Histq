@@ -116,6 +116,11 @@ internal sealed record RepoOperation(string Title)
     /// read before it, and once it went through (no operation in progress, no conflict) the submodules still on their
     /// old commit follow, when <see cref="PrefKey.AutoUpdateSubmodules"/> is on.</summary>
     public bool MovesSubmodules { get; init; }
+
+    /// <summary>Asked with a failure's Ask AI (the operation's title and git's message) on the UI thread before its toast:
+    /// what Ask AI sends instead. The commit box adds the message it sent when it can't put it back (the box changed
+    /// meanwhile; WIPPanel.swift 1004-1032 at ee39bcc). Null: the failure's own.</summary>
+    public Func<AIFailure, AIFailure>? AskAI { get; init; }
 }
 
 /// <summary>What <see cref="RepoTabSession.RunAsync{T}"/> did: whether the operation went through, and its value then
@@ -387,16 +392,24 @@ internal sealed partial class RepoTabSession
     /// failure is a known case (<see cref="RepoOperation.Hint"/>, else <see cref="FailureHint"/>; at most
     /// <see cref="FailureHintLength"/> text elements, sanitized), as its detail; the whole message (git's stderr as it
     /// wrote it, redacted, or Histq's words, <see cref="WriteText"/>) for the card's first lines and its Copy
-    /// button; the hint's action (<see cref="RepoOperation.HintAction"/>) as its button.</summary>
+    /// button; the hint's action (<see cref="RepoOperation.HintAction"/>) as its button; and, but for a stop on conflicts
+    /// (Explain Conflict covers it), what its Ask AI sends (<see cref="WriteProblem.AskAI"/>: the operation's title and
+    /// that whole message, RepoSession.report at ee39bcc; or what <see cref="RepoOperation.AskAI"/> makes of them).</summary>
     private static WriteProblem Failure(RepoOperation operation, Exception error)
     {
-        string title = error is GitError { Kind: GitErrorKind.Conflict }
-            ? operation.Title + " stopped on conflicts"
-            : operation.Title + " failed";
+        bool conflict = error is GitError { Kind: GitErrorKind.Conflict };
+        string title = conflict ? operation.Title + " stopped on conflicts" : operation.Title + " failed";
         string? hint = (operation.Hint?.Invoke(error) ?? FailureHint(error)) is { } text
             ? DisplayText.Sanitize(text, FailureHintLength)
             : null;
-        return new WriteProblem(ToastKind.Failure, title, hint, WriteText(error), operation.HintAction?.Invoke(error));
+        string message = WriteText(error);
+        AIFailure? askAI = conflict ? null : new AIFailure(operation.Title, message);
+        if (askAI is not null && operation.AskAI is { } decide)
+            askAI = decide(askAI);
+        return new WriteProblem(ToastKind.Failure, title, hint, message, operation.HintAction?.Invoke(error))
+        {
+            AskAI = askAI,
+        };
     }
 
     /// <summary>A warning's toast (OperationToast.warning): <paramref name="title"/> as is, and
@@ -1023,8 +1036,12 @@ internal sealed partial class RepoTabSession
 
         if (!_disposed)
         {
-            WriteFailed?.Invoke(new WriteProblem(ToastKind.Failure, $"Merge {name} into {into} failed", null,
-                new GitOperationError(GitOperationErrorKind.HeadMoved).Message));
+            string moved = new GitOperationError(GitOperationErrorKind.HeadMoved).Message;
+            // As the Mac's report: Ask AI too.
+            WriteFailed?.Invoke(new WriteProblem(ToastKind.Failure, $"Merge {name} into {into} failed", null, moved)
+            {
+                AskAI = new AIFailure($"Merge {name} into {into}", moved),
+            });
         }
 
         return Task.FromResult(false);

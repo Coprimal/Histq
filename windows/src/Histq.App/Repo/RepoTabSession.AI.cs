@@ -59,9 +59,32 @@
 //   counts as resolved.
 // - The region's path in the titles and chat labels is made safe to show (DisplayText.Sanitize); the prompts get it
 //   raw, in a data block.
+//
+// Catch Up (RepoSession.swift 5210-5237 openCatchUp(above:) / openCatchUp(commits:) / closeCatchUp, and
+// RepoSession+AIChat.swift 44-63 catchUpOverheadBytes / catchUpStats and 218-229 catchUpInChat at ee39bcc): the click
+// opens the sheet (CatchUpSheet.cs) in its own call on the log and refs shown then, the clicked commit's index looked
+// up at once, so a reload never shifts the range; its builds (CatchUpRequest.cs) read the numstat, `.aiignore` and
+// the context off the UI thread. Summarize closes the sheet and sends the prebuilt list as a new chat, stamped with
+// the digest of the `.aiignore` it was filtered with. CloseAI closes the sheet too, so Cancel, Escape, a tab change,
+// closing the tab or the window stop the build in flight.
+// Windows:
+// - The numstat and `.aiignore` are read in the worktree's root (as the chat's), the Mac's in the tab's folder.
+// - The overhead counts the text-tool section only while a tool is offered (the Windows chat sends none without one).
+//
+// Ask AI on a failure toast (RepoSession+AIChat.swift 103-127 askAIAboutFailure, RepoSession.swift 7034-7050 report at
+// ee39bcc): an operation's failure toast (not a stop on conflicts) carries its title and git's whole message, and a
+// failed commit's message only when the commit box could not put it back because the box changed meanwhile
+// (WriteProblem.AskAI, RepoOperation.AskAI; WIPPanel.swift 1004-1032); nothing about it is sent before the click. The
+// click opens a new chat in its own call; off the UI thread the text is filtered with the worktree's `.aiignore`,
+// redacted and cut (AIPrompts.ChatErrorContext), then sent as data blocks.
+// Windows:
+// - `.aiignore` is read in the worktree's root (as the chat's), the Mac's in the tab's folder.
+// - The commit message's lines naming an excluded file are left out too (the Mac's filter takes git's message only).
+using System.Text;
 using Histq.App.AI;
 using Histq.App.AI.Chat;
 using Histq.App.Shell;
+using Histq.App.Shell.Dialogs;
 using Histq.Core;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -327,6 +350,7 @@ internal sealed partial class RepoTabSession
         run?.Cancel();
         sheet?.Dismiss();
         CloseAIBatch();
+        CloseCatchUp();
     }
 
     /// <summary>
@@ -471,6 +495,43 @@ internal sealed partial class RepoTabSession
                 },
                 ct));
     }
+
+    /// <summary>
+    /// Ask AI on a failure toast (askAIAboutFailure, RepoSession+AIChat.swift 103-127 at ee39bcc): a new chat shown as
+    /// "Why did &lt;title&gt; fail?" opens in this call and the card expands; <paramref name="failure"/> (the operation's
+    /// title, git's whole message with hook output, a failed commit's message the box could not put back), captured when
+    /// the toast was made and taken at the click, is filtered with the worktree's <c>.aiignore</c> (lines naming a file
+    /// it excludes are left out), redacted (<see cref="DisplayText.RedactSecrets"/>, URL credentials included) and cut
+    /// (<see cref="AIPrompts.ErrorTail"/>) off the UI thread by <see cref="AIPrompts.ChatErrorContext"/>, stamped with
+    /// that <c>.aiignore</c>'s digest, then sent as data blocks. One that can't be read fails the turn: nothing is sent.
+    /// Nothing happens once the tab closed. UI thread.
+    /// </summary>
+    internal void AskAIAboutFailure(AIFailure failure)
+    {
+        ArgumentNullException.ThrowIfNull(failure);
+        if (_disposed)
+            return;
+        string shown = DisplayText.Sanitize(DisplayText.RedactSecrets(failure.Title), 200);
+        QaAskAIClicked(shown.Length, failure.CommitMessage is not null);
+        AIChatModel chat = AIChat;
+        chat.IsExpanded = true;
+        chat.StartExplain(
+            $"Why did {shown} fail?", "Explain why this git operation failed and how to fix it.", "ask-ai", null,
+            ct => WithAIRepoAsync(
+                async (runner, root, env, token) =>
+                {
+                    AIIgnore? ignore = await AIIgnore.LoadAsync(root, runner, env, token).ConfigureAwait(false);
+                    string text = AIPrompts.ChatErrorContext(
+                        failure.Title, failure.Message, failure.CommitMessage, ignore);
+                    return new AIChatContext(text, AIIgnore.Digest(ignore));
+                },
+                ct));
+    }
+
+    /// <summary>QA: Ask AI on a failure toast was clicked: the length of the title in its chat line (redacted and
+    /// sanitized, in UTF-16 units) and whether a failed commit's message goes with it. Never the
+    /// text.</summary>
+    partial void QaAskAIClicked(int titleLength, bool commitMessage);
 
     /// <summary>
     /// Continue in Chat on Suggest All's card (continueInChat(batch:)): the card closes, then a new chat is seeded in this
@@ -715,6 +776,159 @@ internal sealed partial class RepoTabSession
             return [];
         }
     }
+
+    // MARK: Catch Up (UI thread, but for its build)
+
+    /// <summary>Catch Up's request while its sheet shows; null while none does.</summary>
+    private CatchUpRequest? _catchUp;
+
+    /// <summary>Catch Up's sheet while it shows.</summary>
+    private CatchUpSheet? _catchUpSheet;
+
+    /// <summary>Catch Up's request while its sheet shows; null while none does. UI thread.</summary>
+    internal CatchUpRequest? ShownCatchUp => _catchUp;
+
+    /// <summary>Catch Up's sheet while it shows; null while none does. UI thread.</summary>
+    internal CatchUpSheet? CatchUpCard => _catchUpSheet;
+
+    /// <summary>Catch Up From Here (openCatchUp(above:)): every commit above <paramref name="above"/> in the log shown
+    /// now, its sheet over <paramref name="root"/>'s window. The index is looked up at the click, so a log reload while
+    /// the menu was open never shifts the range. Nothing happens before the log loaded, for a commit not in it or
+    /// without a newer one. UI thread.</summary>
+    internal void OpenCatchUp(XamlRoot root, string above)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+        if (ShownSnapshot is not { } snapshot || !snapshot.CommitIndex.TryGetValue(above, out int index))
+            return;
+        OpenCatchUp(root, snapshot, [.. Enumerable.Range(0, Math.Min(index, snapshot.Commits.Count))]);
+    }
+
+    /// <summary>Catch Up on these commits (openCatchUp(commits:), the selection): the ones found in the log shown now,
+    /// its sheet over <paramref name="root"/>'s window. UI thread.</summary>
+    internal void OpenCatchUp(XamlRoot root, IReadOnlyList<string> commits)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+        ArgumentNullException.ThrowIfNull(commits);
+        if (ShownSnapshot is not { } snapshot)
+            return;
+        List<int> candidates = [];
+        foreach (string hash in commits)
+        {
+            if (snapshot.CommitIndex.TryGetValue(hash, out int index))
+                candidates.Add(index);
+        }
+
+        candidates.Sort();
+        OpenCatchUp(root, snapshot, candidates);
+    }
+
+    /// <summary>Catch Up's click: the sheet opens in this call on <paramref name="snapshot"/> (the log shown now) and
+    /// the refs shown now, a sheet already open closing first; <paramref name="candidates"/> are indices into its
+    /// commits. Nothing happens without candidates, once the tab closed, or while another dialog holds the window's
+    /// <see cref="DialogGate"/> (the sheet holds it while it shows).</summary>
+    private void OpenCatchUp(XamlRoot root, RepoSnapshot snapshot, IReadOnlyList<int> candidates)
+    {
+        if (_disposed || candidates.Count == 0)
+            return;
+        CloseCatchUp();
+        if (DialogGate.IsShowing(root))
+            return;
+        var request = new CatchUpRequest(snapshot, ShownRefs, candidates, this);
+        _catchUp = request;
+        CatchUpSheet sheet = CatchUpSheet.Show(root, this, request);
+        _catchUpSheet = sheet;
+        request.Start();
+        // Last: its QA hook may close the sheet, the tab or the window here (CloseCatchUp then cancels the build).
+        sheet.AnnounceShown();
+    }
+
+    /// <summary>Catch Up's Cancel, Escape or Summarize, and <see cref="CloseAI"/> (closeCatchUp): stops the build in
+    /// flight and closes the sheet. UI thread.</summary>
+    internal void CloseCatchUp()
+    {
+        CatchUpRequest? request = _catchUp;
+        CatchUpSheet? sheet = _catchUpSheet;
+        _catchUp = null;
+        _catchUpSheet = null;
+        request?.Cancel();
+        sheet?.Dismiss();
+    }
+
+    /// <summary>Catch Up's Summarize (or Send Anyway, catchUpInChat): closes the sheet and sends its prebuilt list
+    /// (<see cref="CatchUpRequest.Prebuilt"/>, stamped with the digest of the <c>.aiignore</c> it was filtered with) as
+    /// a new chat in the expanded card, its budget raised to <see cref="AIPrompts.CatchUpCeiling"/>. Nothing happens
+    /// while the sheet can't send (a build pending, an error, no commit kept). UI thread.</summary>
+    internal void CatchUpInChat()
+    {
+        if (_disposed || _catchUp is not { } request || request.Prebuilt is not { } prebuilt)
+            return;
+        int included = request.Included;
+        CloseCatchUp();
+        AIChatModel chat = AIChat;
+        chat.IsExpanded = true;
+        chat.StartExplain(
+            $"Catch up on {included} commit{(included == 1 ? "" : "s")}", CatchUpRequest.ModelText, "catch-up", null,
+            _ => Task.FromResult(prebuilt), AIPrompts.CatchUpCeiling);
+    }
+
+    /// <summary>What a Catch Up build reads from Settings › AI: the estimate's overhead (catchUpOverheadBytes: the
+    /// UTF-8 bytes every chat request sends besides the turn, the system prompt plus, while a tool is offered, the
+    /// text-tool section after the 2-byte "\n\n" the tool loop joins it with), the warning level and "Let the chat
+    /// read the repository". Off the UI thread.</summary>
+    internal (int OverheadBytes, int WarnTokens, bool ReadsRepository) CatchUpSettings()
+    {
+        IReadOnlyList<AIToolSpec> tools = AIChatModel.OfferedTools(_preferences);
+        int overhead = Encoding.UTF8.GetByteCount(AIChatSystem(_preferences))
+            + (tools.Count == 0 ? 0 : 2 + Encoding.UTF8.GetByteCount(AITextToolProtocol.SystemSection(tools)));
+        return (overhead, _preferences.Get<int>(PrefKey.AiCatchUpWarnTokens),
+            _preferences.Get<bool>(PrefKey.AiChatReadsRepository));
+    }
+
+    /// <summary>
+    /// A Catch Up build's context (catchUpStats, CatchUpRequest.context): the numstat of <paramref name="selection"/>'s
+    /// commits not in <paramref name="known"/> (<see cref="CommitStatsReader"/>, a hash whose object is gone left out),
+    /// merged into a copy of it, then the hidden context filtered with the worktree's <c>.aiignore</c>
+    /// (<see cref="AIPrompts.ChatCatchUpContext"/>, <paramref name="refs"/> the ref names at each commit), its UTF-8
+    /// bytes and the digest of that same <c>.aiignore</c>. Read with the read environment in the worktree's root, never
+    /// a profile. Throws <see cref="AIIgnore.LoadError"/> when <c>.aiignore</c> can't be read, so nothing unfiltered is
+    /// built, and <see cref="AIJobError.Kind.RepositoryUnreadable"/> while git or the repo's folders are not resolved.
+    /// Runs on a worker.
+    /// </summary>
+    internal Task<(IReadOnlyDictionary<string, CommitStats> Stats, AIPrompts.CatchUpContext Context, int Bytes,
+        string Digest)> CatchUpContextAsync(
+        CatchUp.Selection selection, IReadOnlyDictionary<string, CommitStats> known,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> refs, CancellationToken ct) =>
+        Task.Run(() => WithAIRepoAsync(async (runner, root, env, token) =>
+        {
+            var stats = new Dictionary<string, CommitStats>(known, StringComparer.Ordinal);
+            List<string> missing =
+                [.. selection.Commits.Select(commit => commit.Hash).Where(hash => !stats.ContainsKey(hash))];
+            if (missing.Count > 0)
+            {
+                IReadOnlyDictionary<string, CommitStats> read =
+                    await CommitStatsReader.ReadAsync(missing, runner, root, env, token).ConfigureAwait(false);
+                foreach (KeyValuePair<string, CommitStats> each in read)
+                    stats[each.Key] = each.Value;
+            }
+
+            AIIgnore? ignore = await AIIgnore.LoadAsync(root, runner, env, token).ConfigureAwait(false);
+            AIPrompts.CatchUpContext context = AIPrompts.ChatCatchUpContext(
+                selection.Commits, selection.Legend, stats, selection.Branches, refs, ignore, selection.Total);
+            return ((IReadOnlyDictionary<string, CommitStats>)stats, context, Encoding.UTF8.GetByteCount(context.Text),
+                AIIgnore.Digest(ignore));
+        }, ct), ct);
+
+    /// <summary>Why a Catch Up build failed, safe to show: an <c>.aiignore</c> that can't be read and the jobs' own
+    /// reasons with the Mac's texts (<see cref="AIChatModel.ErrorText"/>), a read stopped by something else than the
+    /// sheet as "can't be read", else what the graph says for a failed read (git's message, sanitized). UI
+    /// thread.</summary>
+    internal static string CatchUpErrorText(Exception error) => error switch
+    {
+        AIIgnore.LoadError or AIJobError => AIChatModel.ErrorText(error),
+        OperationCanceledException or ObjectDisposedException =>
+            AIJobError.Describe(AIJobError.Kind.RepositoryUnreadable),
+        _ => Message(error),
+    };
 
     // MARK: Hidden contexts (off the UI thread)
 

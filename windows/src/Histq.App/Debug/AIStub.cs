@@ -36,8 +36,14 @@
 // Undo AI and `unresolved <a>-><b>`) and `explain-conflict` (the tab's chat), each with `close-tab` / `close-window`
 // (as the card shows, before the send) and Windows-only `excluded`, on the conflict `-HistqConflictRun <path>:state`
 // opens, are clicked by their buttons' seam once the file's `.aiignore` check landed and driven by the conflict run
-// (QaAIConflictRun in QaAIRun.cs); the other hooks come with the phases that port their buttons. Evidence goes to
-// `<stateDir>\ai.log` (never a key).
+// (QaAIConflictRun in QaAIRun.cs); Catch Up's hooks (M9 task 11.4, Mac 38-40) `catch-up-selection` (the selection
+// panel's Catch Up, 2+ selected commits; its seam) and `catch-up` (Summarize, or Send Anyway, pressed once it can send,
+// after logging `catch-up commits=<n> bytes=<context UTF-8 bytes> tokens=<estimate>`) and Windows-only `ask-ai` (a
+// failure toast's Ask AI, the first one whose button is shown and enabled; its seam) are driven by the chat hook run
+// (QaAIChatHookRun in QaAIRun.cs), which opens Catch Up From Here itself (the Mac's sheet is opened by a click), selects
+// the two rows, or commits from the commit box into the fixture's failing pre-commit hook (`ask-ai,typed`: with text
+// typed into the box meanwhile, so the message goes with Ask AI); the other hooks come with the phases that port their
+// buttons. Evidence goes to `<stateDir>\ai.log` (never a key).
 //
 // Ported from AIStub.swift at ee39bcc (header 1-55, mode 57-90, seams 91-188 without the chat seams, log 189-213,
 // replies 214-337, tool call 338-443, AIStubProtocol 444-547). Windows:

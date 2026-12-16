@@ -19537,6 +19537,11 @@ namespace Histq.App
         /// <c>-HistqConflictRun</c> conflict itself and ends the process, so the repo probes neither run that flag's
         /// steps nor quit on it.</summary>
         internal static bool ConflictRunTaken { get; } = Hook is { } hook && ConflictHooks.Contains(hook, StringComparer.Ordinal);
+
+        /// <summary>The hooks that send to the tab's chat outside the Explain buttons (M9 task 11.4): Catch Up's
+        /// <c>catch-up</c> and <c>catch-up-selection</c> and a failure toast's <c>ask-ai</c> (the Mac's first two,
+        /// AIStub.swift 38-40 at ee39bcc; <c>ask-ai</c> is Windows-only), run by <see cref="QaAIChatHookRun"/>.</summary>
+        internal static readonly string[] ChatHooks = ["catch-up", "catch-up-selection", "ask-ai"];
     }
 }
 

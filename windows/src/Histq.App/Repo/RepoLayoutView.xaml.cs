@@ -1499,7 +1499,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// <summary>A write failed or warned (<see cref="WriteProblem"/>: its kind, title, hint and git's whole message): one
     /// toast of that kind in this window, this layout's (closed with the tab, <see cref="Close"/>), with its hint's
     /// action (a rejected push's Pull); a fetch's unknown host key (<see cref="OnHostKeyUntrusted"/>, raised just
-    /// before) gets its Trust Host… action, keyed by its host.</summary>
+    /// before) gets its Trust Host… action, keyed by its host. An operation's failure gets Ask AI
+    /// (<see cref="AskAIAction"/>).</summary>
     private void OnWriteFailed(WriteProblem problem)
     {
         (Func<CancellationToken, Task<HostKeyTrust.Host?>> Host, Func<Task> Retry, string Key)? untrusted =
@@ -1507,15 +1508,35 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _untrustedHost = null;
         if (_closed)
             return;
+        ToastAskAI? askAI = AskAIAction(problem);
         if (untrusted is { } offer)
         {
             _window.ShowHostKeyToast(problem.Title, problem.Detail, problem.Message, offer.Host,
-                _session.ScanHostKeyAsync, offer.Retry, this, offer.Key);
+                _session.ScanHostKeyAsync, offer.Retry, this, offer.Key, askAI);
         }
         else
         {
-            _window.ShowToast(problem.Kind, problem.Title, problem.Detail, problem.Message, problem.Action, this);
+            _window.ShowToast(
+                problem.Kind, problem.Title, problem.Detail, problem.Message, problem.Action, this, askAI);
         }
+    }
+
+    /// <summary>A failure toast's Ask AI (<see cref="WriteProblem.AskAI"/>; null without one): this tab is selected
+    /// first when another one shows (WindowModel.showToast, WindowModel.swift 255-275 at ee39bcc), then its chat opens on
+    /// the failure in the same call (<see cref="RepoTabSession.AskAIAboutFailure"/>); its tooltip says when a commit's
+    /// message goes with it. Nothing once the tab closed. UI thread.</summary>
+    private ToastAskAI? AskAIAction(WriteProblem problem)
+    {
+        if (problem.Kind != ToastKind.Failure || problem.AskAI is not { } failure)
+            return null;
+        return new ToastAskAI(() =>
+        {
+            if (_closed)
+                return;
+            if (ProfileTab() is { } tab && _window.Tabs.SelectedTabId != tab.Id)
+                _window.Apply(model => model.SelectTab(tab.Id));
+            _session.AskAIAboutFailure(failure);
+        }, failure.CommitMessage is not null);
     }
 
     /// <summary>The session's <see cref="RepoTabSession.HostKeyUntrusted"/>: kept for the failure it comes with (the
@@ -2079,7 +2100,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             return;
         string? hash = item.Kind == GraphItemKind.Commit ? item.Id : null;
         MenuFlyout? menu = badge is not null && RefMenus.RefOf(badge) is { } target
-            ? RefMenus.Build(actions => RefMenus.Badge(target.Kind, target.Name, hash, this, actions, SelectCompare))
+            ? RefMenus.Build(actions =>
+                RefMenus.Badge(target.Kind, target.Name, hash, this, actions, SelectCompare, _graph.SelectedItems))
             : GraphMenus.For(item, data, this, _graph.SelectedItems, SelectCompare,
                 () => _ = ConfirmDiscardAllChangesAsync());
         if (menu is null)

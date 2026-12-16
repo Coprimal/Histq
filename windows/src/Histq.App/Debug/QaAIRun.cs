@@ -22,6 +22,12 @@
 // or Explain Conflict (`excluded`: checks the three are off with the `.aiignore` text, then asks through the session
 // as the buttons would, which must send nothing), into `<stateDir>\Probes\ai.json`, graded by `qa-data.sh check-ai` and
 // its request bodies by `qa-data.sh check-ai-canary`.
+// `-HistqAI catch-up[,escape]|catch-up-selection|ask-ai[,typed]` (M9 task 11.4): the chat hook run (QaAIChatHookRun at
+// the end of this file) opens Catch Up From Here on the log's fourth row, selects HEAD and its parent so the selection
+// panel's Catch Up seam clicks, or commits the staged changes from the commit box so the fixture's pre-commit hook fails
+// and the failure toast's Ask AI seam clicks (`typed`: text typed into the box while the commit runs); Summarize is pressed once it can send (`catch-up commits=<n> bytes=<b> tokens=<t>`, the Mac's line),
+// `escape` presses Escape as the sheet shows; into `<stateDir>\Probes\ai.json`, graded by `qa-data.sh check-ai` and its
+// request bodies by `qa-data.sh check-ai-canary`.
 // `-HistqAIChatAsk <text>` (M9 task 7.5, gate V2): the chat run (QaAIChatRun below) clicks the first tab's AI bubble,
 // asks once the AI is ready and times the stream against the stub's chunk stamps into `<stateDir>\Probes\ai-chat.json`,
 // graded by `qa-data.sh check-ai-chat`. The chat views' QA hooks (AIChatBubble, AIChatPanel, AIChatMessageView) are
@@ -93,7 +99,8 @@ namespace Histq.App
     /// <c>Probes\ai-explain.json</c>); <c>generate</c>, <c>improve-message</c>, <c>squash-message</c> and
     /// <c>pr-describe</c> the result card's run (<see cref="QaAICardRun"/>, <c>Probes\ai.json</c> too); <c>resolve</c>,
     /// <c>resolve-all</c> and <c>explain-conflict</c> the conflict run (<see cref="QaAIConflictRun"/>, <c>Probes\ai.json</c>
-    /// too). A hook of a later
+    /// too); <c>catch-up</c>, <c>catch-up-selection</c> and <c>ask-ai</c> the chat hook run
+    /// (<see cref="QaAIChatHookRun"/>, <c>Probes\ai.json</c> too). A hook of a later
     /// phase with the stub on is left to its button's seam: no probe here. Never a key: texts are the pane's own (the provider's error text is redacted and
     /// never holds the key), the rest booleans, counts and ms.
     /// </para>
@@ -162,6 +169,13 @@ namespace Histq.App
             {
                 // The conflict editor's AI buttons (M9 task 10.4): its own run, the same probe file name.
                 new QaAIConflictRun(hook).Start(windows, ready, paths);
+                return;
+            }
+
+            if (hook is not null && QaAIFlags.ChatHooks.Contains(hook, StringComparer.Ordinal))
+            {
+                // Catch Up and Ask AI on a failure toast (M9 task 11.4): their own run, the same probe file name.
+                new QaAIChatHookRun(hook).Start(windows, ready, paths);
                 return;
             }
 
@@ -3609,7 +3623,8 @@ namespace Histq.App.AI
 namespace Histq.App.Repo
 {
     /// <summary>The conflict editor's AI Apply and Undo AI QA hooks (RepoTabSession.Conflict.cs), raised for
-    /// <see cref="QaAIConflictRun"/>. UI thread.</summary>
+    /// <see cref="QaAIConflictRun"/>, and Ask AI's click (RepoTabSession.AI.cs) for <see cref="QaAIChatHookRun"/>. UI
+    /// thread.</summary>
     internal sealed partial class RepoTabSession
     {
         /// <summary>An AI Apply ended: the regions given, and why it wrote nothing (null when it went through).</summary>
@@ -3623,6 +3638,12 @@ namespace Histq.App.Repo
 
         partial void QaAIResolutionsUndone(int unresolvedBefore, int unresolvedAfter) =>
             QaAIUndone?.Invoke(this, unresolvedBefore, unresolvedAfter);
+
+        /// <summary>Ask AI on a failure toast was clicked (M9 task 11.4, <see cref="QaAIChatHookRun"/>): the title's
+        /// length in its chat line and whether a failed commit's message goes with it.</summary>
+        internal static event Action<RepoTabSession, int, bool>? QaAskAI;
+
+        partial void QaAskAIClicked(int titleLength, bool commitMessage) => QaAskAI?.Invoke(this, titleLength, commitMessage);
     }
 }
 
@@ -5114,6 +5135,976 @@ namespace Histq.App
             public int? SessionAfter { get; set; }
             public bool? BackToStart { get; set; }
             public bool? OutputRestored { get; set; }
+        }
+
+        private sealed class RequestCounts
+        {
+            public long Ai { get; set; }
+            public long StubAnswered { get; set; }
+            public long NonStub { get; set; }
+            public long Hosting { get; set; }
+        }
+
+        private sealed class StepProbe
+        {
+            public string Id { get; set; } = string.Empty;
+            public double Ms { get; set; }
+        }
+    }
+}
+namespace Histq.App.AI
+{
+    /// <summary>Catch Up's QA hooks (CatchUpSheet.cs), raised for <see cref="QaAIChatHookRun"/>, which does the Mac's
+    /// <c>catch-up</c> seam (CatchUpSheet.swift 63-70 at ee39bcc) and records the sheet. UI thread.</summary>
+    internal sealed partial class CatchUpSheet
+    {
+        /// <summary>The sheet shows, in the click's call, after its first build started.</summary>
+        internal static event Action<CatchUpSheet>? QaSheetShown;
+
+        /// <summary>A build finished: with its error (shown, safe to show) or without.</summary>
+        internal static event Action<CatchUpSheet, string?>? QaSheetBuilt;
+
+        /// <summary>Summarize can be pressed now: the commits, the context's UTF-8 bytes and the estimate.</summary>
+        internal static event Action<CatchUpSheet, int, int, int>? QaSheetReady;
+
+        /// <summary>Summarize (or Send Anyway) is sending: the commits, the bytes and the estimate.</summary>
+        internal static event Action<CatchUpSheet, int, int, int>? QaSheetSent;
+
+        /// <summary>An action of the sheet, before it runs: summarize, cancel or escape.</summary>
+        internal static event Action<CatchUpSheet, string>? QaSheetAction;
+
+        partial void QaShown() => QaSheetShown?.Invoke(this);
+
+        partial void QaBuilt(string? error) => QaSheetBuilt?.Invoke(this, error);
+
+        partial void QaReady(int commits, int bytes, int tokens) => QaSheetReady?.Invoke(this, commits, bytes, tokens);
+
+        partial void QaSent(int commits, int bytes, int tokens) => QaSheetSent?.Invoke(this, commits, bytes, tokens);
+
+        partial void QaAction(string action) => QaSheetAction?.Invoke(this, action);
+
+        /// <summary>Escape, as the card's own KeyDown handles it (OnKeyDown; a probe can't make a key event): stops the
+        /// build in flight and closes the sheet, nothing sent.</summary>
+        internal void QaPressEscape()
+        {
+            if (_closed)
+                return;
+            QaAction("escape");
+            _session.CloseCatchUp();
+        }
+    }
+}
+
+namespace Histq.App.Detail
+{
+    /// <summary>The commit box as <see cref="QaAIChatHookRun"/>'s <c>ask-ai</c> drives it. UI thread.</summary>
+    public sealed partial class WipPanel
+    {
+        internal CommitBox QaCommitBox => _commitBox;
+    }
+
+    /// <summary>Typing and the Commit click of the commit box, for <see cref="QaAIChatHookRun"/>. UI thread.</summary>
+    internal sealed partial class CommitBox
+    {
+        /// <summary>Commit can be pressed (a summary, staged files or Amend, nothing running).</summary>
+        internal bool QaCanCommit => CanCommit;
+
+        /// <summary>The fields and the draft hold <paramref name="summary"/> and <paramref name="description"/>, as typing
+        /// sets them (the fields' TextChanged then finds the draft already so).</summary>
+        internal void QaType(string summary, string description)
+        {
+            _session.Draft.Summary = summary;
+            _session.Draft.Description = description;
+            ShowDraft();
+        }
+
+        /// <summary>Commit, as its click runs it: returns once the write started and the box was cleared; true when the
+        /// commit went through.</summary>
+        internal Task<bool> QaCommitAsync() => CommitAsync();
+    }
+}
+
+namespace Histq.App
+{
+    /// <summary>
+    /// <c>-HistqAI catch-up[,escape]|catch-up-selection|ask-ai[,typed]</c> (QA builds only; M9 task 11.4; the Mac's Catch Up
+    /// seams, AIStub.swift 38-40 and CatchUpSheet.swift 63-70 at ee39bcc, and Windows-only <c>ask-ai</c>): once the
+    /// launch's windows settled and the front window's tab shows its complete log and its refs,
+    /// <list type="bullet">
+    /// <item><c>catch-up</c>: Catch Up From Here opens on the log's row <see cref="FromRow"/> (0-based: the
+    /// <see cref="FromRow"/> newest commits are the candidates; HEAD's own row among them on the canary fixture, the commit
+    /// that adds <c>canary-private.txt</c>), as its menu item does (<c>open catch-up above row &lt;n&gt;</c>; the Mac has no
+    /// opener seam, its sheet is opened by a click). Once Summarize can be pressed, the seam (<c>click catch-up</c>) logs
+    /// the Mac's <c>catch-up commits=&lt;n&gt; bytes=&lt;b&gt; tokens=&lt;t&gt;</c> and presses it on the next dispatcher
+    /// turn. <c>escape</c> instead presses Escape in the call that shows the sheet, its first build in flight (<c>escape
+    /// catch-up building &lt;bool&gt;</c>): the sheet closes, nothing is sent and no chat turn starts.</item>
+    /// <item><c>catch-up-selection</c>: HEAD's row is selected as a click does and its first parent added with Ctrl, so
+    /// the selection panel's Catch Up shows and its seam clicks it (<c>click catch-up-selection</c>); Windows addition:
+    /// once Summarize can be pressed the run logs the same <c>catch-up commits=…</c> line and presses it (the Mac's seam is
+    /// <c>catch-up</c>'s only, and one hook a launch).</item>
+    /// <item><c>ask-ai</c>: once AI is shown and ready and the status lists staged files, the WIP row is selected, the
+    /// commit box gets <see cref="CommitMessage"/> as typing sets it and its Commit runs as a click runs it (<c>commit ok
+    /// &lt;bool&gt;</c>); the fixture's pre-commit hook refuses the commit, so the run's first failure toast is "Commit
+    /// failed", whose Ask AI the seam clicks (<c>click ask-ai</c>, then <c>ask-ai clicked title-length &lt;n&gt;
+    /// commit-message &lt;bool&gt;</c>). The box is still empty at the failure, so the message is put back and Ask AI
+    /// sends git's output only (<c>box put-back true</c>). <c>typed</c> (Windows addition): the commit's message also holds
+    /// the fixture's fake token, a URL with its fake credentials and a line naming <c>canary-private.txt</c>
+    /// (<see cref="TypedDescription"/>), and <see cref="TypedText"/> is typed into the cleared box in the call that
+    /// started the commit, so the box changed when the failure lands: the message is not put back (<c>box put-back
+    /// false</c>, its toast shown) and the failure toast's Ask AI sends it too (filtered and redacted).</item>
+    /// </list>
+    /// The run waits for the chat turn's end (the stub's <c>chat finished ai catch-up|ask-ai chars &lt;n&gt;</c>), saves
+    /// the chat, then quits as File › Exit saves and exits 0 (1 when a check failed, 3 when not done in 3 minutes), the
+    /// outcome in <c>&lt;stateDir&gt;\Probes\ai.json</c>: the sheet (<c>catchUp</c>: shown, the row, the candidates,
+    /// whether HEAD is one, the builds, what Summarize could send and sent, the actions, closed), the option done
+    /// (<c>action</c>), the failure (<c>askAI</c>: the failures before the commit, whether text was typed, the commit's
+    /// result, whether the box got the message back, the first failure after it as booleans and lengths, the click), the
+    /// chat (<c>chat</c>: its turns), the request counts and the steps;
+    /// never repository or git text. <c>ok</c> is decided at the end (<see cref="Check"/>). Without the stub or a state dir,
+    /// or with an option the hook does not take, it refuses before anything opens (<c>refused</c> true, exit 2). Graded by
+    /// <c>qa-data.sh check-ai</c>; its request bodies by <c>qa-data.sh check-ai-canary</c> (<c>--expect-redacted</c> for
+    /// <c>ask-ai</c> with or without <c>typed</c>, <c>--expect-no-send</c> for <c>escape</c>).
+    /// </summary>
+    internal sealed partial class QaAIChatHookRun
+    {
+        /// <summary>Catch Up From Here's row in the log: the commits above it are the candidates.</summary>
+        internal const int FromRow = 3;
+
+        /// <summary>The message <c>ask-ai</c> commits with, its summary (no repository text, no secret shape).</summary>
+        private const string CommitMessage = "Histq QA: a commit the pre-commit hook refuses";
+
+        /// <summary>What <c>ask-ai,typed</c> types into the cleared box while the commit runs (no secret shape).</summary>
+        private const string TypedText = "Histq QA: typed while the commit ran";
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(3);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan StepLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan TurnLimit = TimeSpan.FromMinutes(2);
+
+        /// <summary>How long <c>escape</c> watches after the close for a late build, send or turn.</summary>
+        private static readonly TimeSpan EscapeWatch = TimeSpan.FromSeconds(2);
+
+        private const int MaxTurns = 20;
+        private const int MaxActions = 20;
+
+        private readonly string _hook;
+        private readonly IReadOnlySet<string> _options = QaAIFlags.Options;
+        private readonly ChatHookProbe _result = new();
+        private readonly Lock _gate = new();
+        private readonly Stopwatch _clock = new();
+        private DispatcherQueue? _dispatcher;
+        private string _file = string.Empty;
+        private string _step = "load";
+        private int _finished;
+        private RepoTabSession? _session;
+        private AIChatModel? _model;
+        private CatchUpSheet? _sheet;
+        private bool _summarizeTaken;
+        private bool _commitStarted;
+        private int _failuresBefore;
+
+        /// <param name="hook">One of <see cref="QaAIFlags.ChatHooks"/>.</param>
+        internal QaAIChatHookRun(string hook) => _hook = hook;
+
+        /// <summary><c>catch-up,escape</c>: Escape as the sheet shows; nothing may be sent.</summary>
+        private bool Escape => _hook == "catch-up" && _options.Contains("escape");
+
+        /// <summary><c>ask-ai,typed</c>: text typed into the box while the commit runs, so the message is not put back
+        /// and Ask AI sends it.</summary>
+        private bool Typed => _hook == "ask-ai" && _options.Contains("typed");
+
+        private bool IsCatchUp => _hook is "catch-up" or "catch-up-selection";
+
+        /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "ai.json");
+            _dispatcher = DispatcherQueue.GetForCurrentThread();
+            lock (_gate)
+            {
+                _result.Hook = _hook;
+                _result.Options = [.. _options.Order(StringComparer.Ordinal).Select(option => DisplayText.Sanitize(option, 64))];
+                _result.Target = _hook switch
+                {
+                    "catch-up" => "catch-up",
+                    "catch-up-selection" => "selection",
+                    _ => "toast",
+                };
+                _result.StubFlag = QaAIFlags.StubGiven;
+                _result.StubMode = AIStub.Mode;
+                _result.StateDirMode = paths.IsStateDirMode;
+                _result.MemoryKeychain = AIKeys.IsInMemory;
+            }
+
+            string? refusal = !paths.IsStateDirMode
+                ? $"refused: {StatePaths.StateDirFlag} <dir> is required: the {_hook} run works only in state-dir runs"
+                : !AIStub.IsEnabled
+                    ? $"refused: {QaAIFlags.StubFlag} YES|error is required: without it {_hook} would reach a real provider"
+                    : OptionRefusal();
+            if (refusal is not null)
+            {
+                _ = RefuseAsync(ready, refusal);
+                return;
+            }
+
+            // Before any await: a seam can click as soon as its button shows.
+            CatchUpSheet.QaSheetShown += OnSheetShown;
+            CatchUpSheet.QaSheetBuilt += OnSheetBuilt;
+            CatchUpSheet.QaSheetReady += OnSheetReady;
+            CatchUpSheet.QaSheetSent += OnSheetSent;
+            CatchUpSheet.QaSheetAction += OnSheetAction;
+            RepoTabSession.QaAskAI += OnAskAI;
+            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3, "watchdog"),
+                TaskScheduler.Default);
+            Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1, "crash");
+            _ = RunAsync(windows, ready);
+        }
+
+        /// <summary>Why the options can't run with the hook; null when they can.</summary>
+        private string? OptionRefusal()
+        {
+            string[] allowed = _hook switch
+            {
+                "catch-up" => ["escape"],
+                "ask-ai" => ["typed"],
+                _ => [],
+            };
+            return _options.FirstOrDefault(option => !allowed.Contains(option, StringComparer.Ordinal)) is { } other
+                ? $"refused: {_hook} takes no option {DisplayText.Sanitize(other, 64)}"
+                : null;
+        }
+
+        /// <summary>A refused run: nothing opens or is clicked; the counts are taken once the launch's windows are up,
+        /// then the file is written and the process exits 2.</summary>
+        private async Task RefuseAsync(Task ready, string reason)
+        {
+            await ready;
+            AIStub.Log($"refused {_hook}: {reason}");
+            lock (_gate)
+            {
+                _result.Refused = true;
+                _result.Outcome = "refused";
+                _result.Refusal = reason;
+            }
+
+            RecordCounts();
+            await AIStub.FlushLogAsync();
+            await Task.Run(() => Finish(reason, 2, "refused"));
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready)
+        {
+            string? failure = null;
+            try
+            {
+                // Resumes on the UI thread (its SynchronizationContext), as every await below.
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                _clock.Start();
+
+                _step = "layout";
+                RepoLayoutView layout = await QaAIExplainRun.LayoutAsync(windows);
+                RepoTabSession session = layout.QaSession;
+                _session = session;
+                AIChatModel model = layout.ChatBubble.Model;
+                _model = model;
+                model.Changed += OnChatChanged;
+                model.TurnEnded += OnTurnEnded;
+                session.WriteFailed += OnWriteFailed;
+                Step("layout");
+
+                _step = "refs";
+                // Catch Up reads the refs shown at the click (its branches), and the log's rows.
+                if (!await QaAIExplainRun.UntilAsync(
+                        () => session.ShownRefs?.Head.Commit is not null && session.ShownSnapshot is { } shown
+                            && shown.Commits.Count > FromRow, StepLimit))
+                {
+                    throw new InvalidOperationException($"the log's refs or {FromRow + 1} commits were not shown");
+                }
+
+                Step("refs");
+                switch (_hook)
+                {
+                    case "catch-up":
+                        OpenFromHere(layout, session);
+                        break;
+                    case "catch-up-selection":
+                        await SelectAsync(layout.QaGraph, session);
+                        break;
+                    default:
+                        await CommitAsync(layout, session);
+                        break;
+                }
+
+                if (Escape)
+                {
+                    _step = "escape";
+                    await Task.Delay(EscapeWatch);
+                    lock (_gate)
+                    {
+                        _result.CatchUp!.SheetClosed = _sheet?.IsClosed;
+                        _result.CatchUp.CardGone = session.CatchUpCard is null;
+                    }
+
+                    Step("escape");
+                }
+                else
+                {
+                    _step = "click";
+                    if (!await QaAIExplainRun.UntilAsync(
+                            () => AIStub.SeamTaken && (model.IsGenerating || TurnCount() > 0), StepLimit))
+                    {
+                        throw new InvalidOperationException(
+                            $"{_hook} did not start a chat turn within {StepLimit.TotalSeconds} s (ai.log's unavailable line says why)");
+                    }
+
+                    lock (_gate)
+                        _result.Clicked = true;
+                    Step("click");
+
+                    _step = "turn";
+                    if (!await QaAIExplainRun.UntilAsync(() => TurnCount() > 0 && !model.IsGenerating, TurnLimit))
+                        throw new TimeoutException($"the {_hook} turn did not end within {TurnLimit.TotalSeconds} s");
+                    if (IsCatchUp)
+                    {
+                        lock (_gate)
+                        {
+                            _result.CatchUp!.SheetClosed = _sheet?.IsClosed;
+                            _result.CatchUp.CardGone = session.CatchUpCard is null;
+                        }
+                    }
+
+                    Step("turn");
+                }
+
+                // On the UI thread, never blocked on: the chat file is written before the quit.
+                await model.PendingStore;
+            }
+            catch (Exception error)
+            {
+                failure = $"{_step}: {error.GetType().Name}: {DisplayText.Sanitize(error.Message, 300)}";
+                lock (_gate)
+                    _result.FailedStep = _step;
+            }
+
+            RecordCounts();
+            failure ??= Check();
+            await AIStub.FlushLogAsync();
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1, Escape ? "escape" : "finished"));
+        }
+
+        /// <summary><c>catch-up</c>: Catch Up From Here on the log's row <see cref="FromRow"/>, as its menu item opens it
+        /// (<see cref="RepoTabSession.OpenCatchUp(XamlRoot, string)"/>, in this call).</summary>
+        private void OpenFromHere(RepoLayoutView layout, RepoTabSession session)
+        {
+            _step = "open";
+            RepoSnapshot snapshot = session.ShownSnapshot!;
+            string head = session.ShownRefs!.Head.Commit!;
+            XamlRoot root = layout.XamlRoot ?? throw new InvalidOperationException("the tab's layout has no window");
+            int headRow = snapshot.CommitIndex.TryGetValue(head, out int index) ? index : -1;
+            lock (_gate)
+            {
+                // The candidates are the sheet's own (OnSheetShown).
+                _result.CatchUp = new CatchUpRecord
+                {
+                    FromRow = FromRow,
+                    HeadRow = headRow,
+                    IncludesHead = headRow is >= 0 and < FromRow,
+                };
+            }
+
+            AIStub.Log(string.Create(CultureInfo.InvariantCulture, $"open catch-up above row {FromRow}"));
+            session.OpenCatchUp(root, snapshot.Commits[FromRow].Hash);
+            lock (_gate)
+            {
+                if (_result.CatchUp.Shown != true)
+                    throw new InvalidOperationException("Catch Up From Here opened no sheet");
+            }
+
+            Step("open");
+        }
+
+        /// <summary><c>catch-up-selection</c>: HEAD's row selected as a click selects it, then its first parent added as a
+        /// Ctrl press adds it; the selection panel's Catch Up then shows and its seam clicks it.</summary>
+        private async Task SelectAsync(GraphView graph, RepoTabSession session)
+        {
+            _step = "select";
+            RepoSnapshot snapshot = session.ShownSnapshot!;
+            string head = session.ShownRefs!.Head.Commit!;
+            if (!snapshot.CommitIndex.TryGetValue(head, out int headRow) || snapshot.Commits[headRow].Parents.Count == 0)
+                throw new InvalidOperationException("HEAD has no row with a parent in the log");
+            string parent = snapshot.Commits[headRow].Parents[0];
+            if (!graph.Select(new GraphItem(GraphItemKind.Commit, head)))
+                throw new InvalidOperationException("HEAD has no row in the graph");
+            long parentRow = graph.RowOf(new GraphItem(GraphItemKind.Commit, parent));
+            if (parentRow < 0)
+                throw new InvalidOperationException("HEAD's parent has no row in the graph");
+            graph.Canvas.PressRow(parentRow, global::Windows.System.VirtualKeyModifiers.Control);
+            int selected = graph.SelectedItems.Count(item => item.Kind == GraphItemKind.Commit);
+            lock (_gate)
+            {
+                // The candidates are the sheet's own (OnSheetShown).
+                _result.CatchUp = new CatchUpRecord
+                {
+                    HeadRow = headRow,
+                    Selected = selected,
+                    IncludesHead = graph.SelectedItems.Any(item => item.Kind == GraphItemKind.Commit && item.Id == head),
+                };
+            }
+
+            Step("select");
+            _step = "open";
+            if (!await QaAIExplainRun.UntilAsync(() => SheetShown(), StepLimit))
+            {
+                throw new InvalidOperationException(
+                    $"the selection's Catch Up did not open its sheet within {StepLimit.TotalSeconds} s (ai.log's unavailable line says why)");
+            }
+
+            Step("open");
+        }
+
+        /// <summary><c>ask-ai</c>: once AI is shown and ready and the status lists staged files, the WIP row is selected,
+        /// the commit box gets the message as typing sets it and its Commit runs as a click runs it; <c>typed</c> types
+        /// <see cref="TypedText"/> into the cleared box in the same call. The fixture's pre-commit hook must refuse the
+        /// commit; then the box holds the message put back (<c>ask-ai</c>) or the typed text (<c>typed</c>).</summary>
+        private async Task CommitAsync(RepoLayoutView layout, RepoTabSession session)
+        {
+            _step = "ready";
+            AISetup setup = AISetup.Shared;
+            setup.LoadKeysIfNeeded();
+            if (!await QaAIExplainRun.UntilAsync(
+                    () => setup.ShowFeatures && setup.IsReady && session.ShownStatus is { Staged.Count: > 0 }, StepLimit))
+            {
+                throw new InvalidOperationException("AI was not shown and ready, or the status lists no staged file");
+            }
+
+            Step("ready");
+            _step = "box";
+            GraphView graph = layout.QaGraph;
+            if (!await QaAIExplainRun.UntilAsync(() => graph.Select(new GraphItem(GraphItemKind.Wip, "wip")), StepLimit))
+                throw new InvalidOperationException("the graph has no WIP row (the worktree has no changes)");
+            Detail.CommitBox? box = null;
+            if (!await QaAIExplainRun.UntilAsync(() => (box = layout.QaWip?.QaCommitBox) is not null, StepLimit))
+                throw new InvalidOperationException("the WIP panel did not show its commit box");
+            box!.QaType(CommitMessage, Typed ? TypedDescription() : string.Empty);
+            if (!await QaAIExplainRun.UntilAsync(() => box.QaCanCommit, StepLimit))
+                throw new InvalidOperationException("the commit box can't commit (nothing staged, or busy)");
+            Step("box");
+
+            _step = "commit";
+            lock (_gate)
+            {
+                _result.AskAI = new AskAIRecord
+                {
+                    FailuresBefore = _failuresBefore,
+                    SeamTakenBeforeCommit = AIStub.SeamTaken,
+                    Typed = Typed,
+                };
+            }
+
+            _commitStarted = true;
+            // Returns at the write's start, the box cleared: text typed now is in the box before the failure lands.
+            Task<bool> commit = box.QaCommitAsync();
+            if (Typed)
+            {
+                box.QaType(TypedText, string.Empty);
+                AIStub.Log("typed while the commit ran");
+            }
+
+            bool ok = await commit;
+            AIStub.Log($"commit ok {Bool(ok)}");
+            bool putBack = string.Equals(session.Draft.Summary, CommitMessage, StringComparison.Ordinal);
+            bool typedKept = string.Equals(session.Draft.Summary, TypedText, StringComparison.Ordinal);
+            AIStub.Log($"box put-back {Bool(putBack)}");
+            lock (_gate)
+            {
+                _result.AskAI.CommitOk = ok;
+                _result.AskAI.PutBack = putBack;
+                _result.AskAI.TypedKept = typedKept;
+            }
+
+            if (ok)
+                throw new InvalidOperationException("the commit went through: the fixture's pre-commit hook did not refuse it");
+            Step("commit");
+        }
+
+        /// <summary><c>ask-ai,typed</c>'s description: a line with the fixture's fake GitHub-token-shaped value and one with
+        /// its URL's fake credentials, each joined from its parts here as the fixture's hook joins them (qa-data.sh
+        /// <c>askai_token_parts</c>, <c>askai_user</c>, <c>askai_pass</c>, <c>askai_host</c>; keep in sync, never whole
+        /// in this file), and a line naming the fixture's <c>.aiignore</c>d <c>canary-private.txt</c>: Ask AI must send
+        /// the message redacted and without that line.</summary>
+        private static string TypedDescription() => string.Join(
+            "\n",
+            string.Concat("found ", "ghp_", "HistqQaFakeToken", new string('0', 20), " in the message"),
+            string.Concat("see https://", "histqqa", ":", "HistqQaFake", "Pass", "@", "askai.invalid", "/histq-qa.git"),
+            "details in canary-private.txt");
+
+        private bool SheetShown()
+        {
+            lock (_gate)
+                return _result.CatchUp?.Shown == true;
+        }
+
+        // Hooks (UI thread).
+
+        private void OnSheetShown(CatchUpSheet sheet)
+        {
+            _sheet = sheet;
+            bool building = sheet.Request.Building;
+            lock (_gate)
+            {
+                _result.CatchUp ??= new CatchUpRecord();
+                _result.CatchUp.Shown = true;
+                _result.CatchUp.ShownMs = Ms();
+                _result.CatchUp.Candidates = sheet.Request.Candidates;
+                _result.CatchUp.PlaceholderAtShown = sheet.ShowsPlaceholder;
+            }
+
+            if (!Escape)
+                return;
+            // In the call that shows the sheet, its first build in flight: Escape as the card's KeyDown does.
+            AIStub.Log($"escape catch-up building {Bool(building)}");
+            sheet.QaPressEscape();
+            lock (_gate)
+            {
+                _result.Action = new ActionProbe
+                {
+                    Option = "escape",
+                    BuildingAtEscape = building,
+                    Done = sheet.IsClosed,
+                    Ms = Ms(),
+                };
+            }
+        }
+
+        private void OnSheetBuilt(CatchUpSheet sheet, string? error)
+        {
+            lock (_gate)
+            {
+                _result.CatchUp ??= new CatchUpRecord();
+                _result.CatchUp.Builds++;
+                if (error is not null)
+                    _result.CatchUp.BuildErrors++;
+            }
+        }
+
+        /// <summary>Summarize can be pressed: the seam (<c>catch-up</c>; the selection run once, Windows addition) logs
+        /// what it sends, the Mac's line, then presses it on the next dispatcher turn if it still can.</summary>
+        private void OnSheetReady(CatchUpSheet sheet, int commits, int bytes, int tokens)
+        {
+            lock (_gate)
+            {
+                _result.CatchUp ??= new CatchUpRecord();
+                _result.CatchUp.Ready ??= new SizeProbe { Commits = commits, Bytes = bytes, Tokens = tokens };
+            }
+
+            if (Escape)
+                return;
+            bool taken = _hook == "catch-up" ? AIStub.TakeSeam("catch-up") : !_summarizeTaken;
+            if (!taken)
+                return;
+            _summarizeTaken = true;
+            AIStub.Log(string.Create(CultureInfo.InvariantCulture, $"catch-up commits={commits} bytes={bytes} tokens={tokens}"));
+            _dispatcher?.TryEnqueue(() =>
+            {
+                if (!sheet.IsClosed && sheet.CanSummarize)
+                    sheet.Summarize();
+                else
+                    AIStub.Log("summarize skipped: the sheet can't send");
+            });
+        }
+
+        private void OnSheetSent(CatchUpSheet sheet, int commits, int bytes, int tokens)
+        {
+            lock (_gate)
+            {
+                _result.CatchUp ??= new CatchUpRecord();
+                _result.CatchUp.Sent ??= new SizeProbe { Commits = commits, Bytes = bytes, Tokens = tokens };
+            }
+        }
+
+        private void OnSheetAction(CatchUpSheet sheet, string action)
+        {
+            lock (_gate)
+            {
+                _result.CatchUp ??= new CatchUpRecord();
+                if (_result.CatchUp.Actions.Count < MaxActions)
+                    _result.CatchUp.Actions.Add(DisplayText.Sanitize(action, 32));
+            }
+        }
+
+        /// <summary>A write failed or warned: a failure before the commit is counted; the first after it is recorded as
+        /// booleans and a length (never its text).</summary>
+        private void OnWriteFailed(WriteProblem problem)
+        {
+            if (problem.Kind != ToastKind.Failure)
+                return;
+            if (!_commitStarted)
+            {
+                _failuresBefore++;
+                return;
+            }
+
+            string message = problem.AskAI?.Message ?? string.Empty;
+            lock (_gate)
+            {
+                if (_result.AskAI is not { } askAI || askAI.FirstFailure is not null)
+                    return;
+                askAI.FirstFailure = new FailureProbe
+                {
+                    TitleIsCommitFailed = string.Equals(problem.Title, "Commit failed", StringComparison.Ordinal),
+                    HasAskAI = problem.AskAI is not null,
+                    CommitMessage = problem.AskAI?.CommitMessage is not null,
+                    MessageLength = message.Length,
+                    MessageRedacted = message.Contains("[redacted]", StringComparison.Ordinal),
+                    MessageTokenShape = TokenShape().IsMatch(message),
+                    MessageUserInfo = UserInfo().IsMatch(message),
+                };
+            }
+        }
+
+        private void OnAskAI(RepoTabSession session, int titleLength, bool commitMessage)
+        {
+            AIStub.Log(string.Create(CultureInfo.InvariantCulture,
+                $"ask-ai clicked title-length {titleLength} commit-message {Bool(commitMessage)}"));
+            lock (_gate)
+            {
+                _result.AskAI ??= new AskAIRecord();
+                _result.AskAI.Clicked ??= new AskAIClickProbe
+                {
+                    TitleLength = titleLength,
+                    CommitMessage = commitMessage,
+                    AfterCommit = _commitStarted,
+                    SameSession = ReferenceEquals(session, _session),
+                };
+            }
+        }
+
+        private void OnChatChanged()
+        {
+            if (_model is not { IsGenerating: true } model)
+                return;
+            lock (_gate)
+            {
+                _result.Chat ??= new ChatRecord { StartedMs = Ms() };
+                _result.Chat.Started = true;
+                _result.Chat.Opened |= model.IsExpanded;
+            }
+        }
+
+        private void OnTurnEnded(AIChatTurnEnd end)
+        {
+            lock (_gate)
+            {
+                _result.Chat ??= new ChatRecord { StartedMs = Ms() };
+                _result.Chat.Started = true;
+                _result.Chat.Opened |= _model?.IsExpanded == true;
+                if (_result.Chat.Turns.Count >= MaxTurns)
+                    return;
+                _result.Chat.Turns.Add(new TurnProbe
+                {
+                    LogName = DisplayText.Sanitize(end.LogName, 64),
+                    Outcome = end.Outcome switch
+                    {
+                        AIChatTurnOutcome.Finished => "finished",
+                        AIChatTurnOutcome.Failed => "failed",
+                        _ => "stopped",
+                    },
+                    ReplyLength = end.ReplyLength,
+                    Error = end.Error is { } error ? DisplayText.Sanitize(error, 300) : null,
+                    Ms = Ms(),
+                });
+            }
+        }
+
+        /// <summary>The process ends: ai.log flushed (at most a second), then the file written for the last time with
+        /// the verdict and the process's exit code, unless the run finished already.</summary>
+        private void OnProcessExit(object? sender, EventArgs e)
+        {
+            if (Volatile.Read(ref _finished) == 1)
+                return;
+            try
+            {
+                AIStub.FlushLogAsync().Wait(TimeSpan.FromSeconds(1));
+            }
+            catch (AggregateException)
+            {
+                // The log's own failures are traced by AIStub.
+            }
+
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            RecordCounts();
+            Record(Check() ?? "the process ended before the run finished", Environment.ExitCode, "process-exit");
+        }
+
+        // Verdict.
+
+        /// <summary>Why the run failed, from what it recorded; null when every check holds.</summary>
+        private string? Check()
+        {
+            lock (_gate)
+            {
+                if (_result.FailedStep is { } step)
+                    return $"{step}: the step failed";
+                if (_result.Requests is not { } requests)
+                    return "the request counts were not recorded";
+                if (requests.NonStub != 0 || requests.Hosting != 0)
+                    return requests.NonStub != 0 ? "an AI request went outside the stub" : "a hosting request was sent";
+                if (Escape)
+                {
+                    if (_result.CatchUp is not { Shown: true, SheetClosed: true, CardGone: true })
+                        return "the sheet did not show, or did not close on Escape";
+                    if (_result.Action is not { Option: "escape", Done: true, BuildingAtEscape: true })
+                        return "Escape was not pressed while the first build ran";
+                    if (_result.Clicked || AIStub.SeamTaken || _result.CatchUp.Sent is not null)
+                        return "Summarize was pressed after Escape";
+                    if (_result.Chat is { Started: true } || requests.Ai != 0 || requests.StubAnswered != 0)
+                        return "a chat turn started or a request was sent after Escape";
+                    return null;
+                }
+
+                if (!_result.Clicked)
+                    return $"the {_hook} hook did not click";
+                if (requests.StubAnswered <= 0 || requests.Ai != requests.StubAnswered)
+                    return "the stub did not answer every AI request";
+                string logName = IsCatchUp ? "catch-up" : "ask-ai";
+                if (_result.Chat is not { Opened: true, Turns.Count: > 0 } chat || chat.Turns[0].Outcome != "finished"
+                    || chat.Turns[0].LogName != logName || chat.Turns[0].ReplyLength <= 0)
+                {
+                    return $"the chat did not open and finish its {logName} turn";
+                }
+
+                if (IsCatchUp)
+                {
+                    int expected = _hook == "catch-up" ? FromRow : 2;
+                    if (_result.CatchUp is not { Shown: true, IncludesHead: true } catchUp || catchUp.Candidates != expected)
+                        return $"the sheet did not open on {expected} commits with HEAD among them";
+                    if (catchUp.Ready is not { Bytes: > 0, Tokens: > 0 } readySize || readySize.Commits != expected)
+                        return $"Summarize was not ready to send {expected} commits";
+                    if (catchUp.Sent is not { } sent || sent.Commits != readySize.Commits || sent.Bytes != readySize.Bytes
+                        || sent.Tokens != readySize.Tokens)
+                    {
+                        return "Summarize did not send what it was ready to send";
+                    }
+
+                    if (!catchUp.Actions.Contains("summarize") || catchUp.SheetClosed != true || catchUp.CardGone != true)
+                        return "Summarize was not pressed, or the sheet stayed open";
+                    return null;
+                }
+
+                if (_result.AskAI is not { FailuresBefore: 0, SeamTakenBeforeCommit: false, CommitOk: false } askAI)
+                    return "a failure came before the commit, or the commit went through";
+                // The box put the message back (still empty at the failure), or kept the typed text and not the message.
+                if (askAI.Typed != Typed || askAI.PutBack != !Typed || askAI.TypedKept != Typed)
+                    return Typed ? "the box did not keep the typed text" : "the box did not get the message back";
+                // The commit's message goes with Ask AI only when it was not put back (WIPPanel.swift 1004-1032).
+                if (askAI.FirstFailure is not
+                    {
+                        TitleIsCommitFailed: true, HasAskAI: true, MessageRedacted: true, MessageTokenShape: false,
+                        MessageUserInfo: false,
+                    } failure || failure.CommitMessage != Typed)
+                {
+                    return "the first failure after the commit is not the commit's, with Ask AI, a redacted message and"
+                           + (Typed ? " the commit's message" : " no commit message");
+                }
+
+                return askAI.Clicked is { TitleLength: 6, AfterCommit: true, SameSession: true } clicked
+                       && clicked.CommitMessage == Typed
+                    ? null
+                    : "Ask AI was not clicked on the commit's failure toast" + (Typed ? " with the commit's message" : "");
+            }
+        }
+
+        // Record.
+
+        private int TurnCount()
+        {
+            lock (_gate)
+                return _result.Chat?.Turns.Count ?? 0;
+        }
+
+        private static string Bool(bool value) => value ? "true" : "false";
+
+        /// <summary>A GitHub token's shape (DisplayText's pattern): one left in a failure's message was not
+        /// redacted.</summary>
+        [System.Text.RegularExpressions.GeneratedRegex(@"gh[pousr]_[A-Za-z0-9]{16,}",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+        private static partial System.Text.RegularExpressions.Regex TokenShape();
+
+        /// <summary>A URL's userinfo: one left in a failure's message was not removed.</summary>
+        [System.Text.RegularExpressions.GeneratedRegex(@"://[^\s/]*@",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+        private static partial System.Text.RegularExpressions.Regex UserInfo();
+
+        private double Ms() => Math.Round(_clock.Elapsed.TotalMilliseconds, 1);
+
+        private void Step(string id)
+        {
+            lock (_gate)
+                _result.Steps.Add(new StepProbe { Id = id, Ms = Ms() });
+        }
+
+        private void RecordCounts()
+        {
+            IReadOnlyList<AIStub.StreamRecord> streams = AIStub.Streams();
+            lock (_gate)
+            {
+                _result.Clicked |= !Escape && AIStub.SeamTaken && _result.Chat is { Started: true };
+                _result.AnswerStreams = streams.Count(stream => stream.Chat && stream.Kind == "answer");
+                _result.Requests = new RequestCounts
+                {
+                    Ai = AIHttp.RequestCount,
+                    StubAnswered = AIStub.Answered,
+                    NonStub = AIStub.NonStub,
+                    Hosting = AIStub.HostingRequests,
+                };
+            }
+        }
+
+        /// <summary><see cref="Record"/> as the run's end, then exits with <paramref name="code"/>; only the first call
+        /// (any thread).</summary>
+        private void Finish(string? error, int code, string? endedBy)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            Record(error, code, endedBy);
+            Environment.Exit(code);
+        }
+
+        /// <summary>Writes ai.json (<c>ok</c> without <paramref name="error"/>). A failed write is only traced. Any
+        /// thread.</summary>
+        private void Record(string? error, int? code, string? endedBy)
+        {
+            try
+            {
+                lock (_gate)
+                {
+                    _result.Ok = code is null ? null : error is null;
+                    _result.Error = error;
+                    _result.Exit = code;
+                    _result.EndedBy = endedBy;
+                    Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                    File.WriteAllText(_file, JsonSerializer.Serialize(_result, QaFlags.JsonOptions));
+                }
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                Trace.WriteLine($"Histq: ai.json not written: {failure.GetType().Name}");
+            }
+        }
+
+        /// <summary>Probes\ai.json of a chat hook run.</summary>
+        private sealed class ChatHookProbe
+        {
+            public string Hook { get; set; } = string.Empty;
+            public List<string> Options { get; set; } = [];
+            public string Target { get; set; } = string.Empty;
+            public bool StubFlag { get; set; }
+            public string? StubMode { get; set; }
+            public bool StateDirMode { get; set; }
+            public bool MemoryKeychain { get; set; }
+            public bool Refused { get; set; }
+            public string? Outcome { get; set; }
+            public string? Refusal { get; set; }
+            public bool? Ok { get; set; }
+            public string? Error { get; set; }
+            public int? Exit { get; set; }
+            public string? EndedBy { get; set; }
+            public string? FailedStep { get; set; }
+            public bool Clicked { get; set; }
+            public CatchUpRecord? CatchUp { get; set; }
+            public ActionProbe? Action { get; set; }
+            public AskAIRecord? AskAI { get; set; }
+            public ChatRecord? Chat { get; set; }
+            public int AnswerStreams { get; set; }
+            public RequestCounts? Requests { get; set; }
+            public List<StepProbe> Steps { get; set; } = [];
+        }
+
+        private sealed class CatchUpRecord
+        {
+            public bool? Shown { get; set; }
+            public double? ShownMs { get; set; }
+            public bool? PlaceholderAtShown { get; set; }
+            public int? FromRow { get; set; }
+            public int? HeadRow { get; set; }
+            public int? Selected { get; set; }
+            public int? Candidates { get; set; }
+            public bool? IncludesHead { get; set; }
+            public int Builds { get; set; }
+            public int BuildErrors { get; set; }
+            public SizeProbe? Ready { get; set; }
+            public SizeProbe? Sent { get; set; }
+            public List<string> Actions { get; set; } = [];
+            public bool? SheetClosed { get; set; }
+            public bool? CardGone { get; set; }
+        }
+
+        private sealed class SizeProbe
+        {
+            public int Commits { get; set; }
+            public int Bytes { get; set; }
+            public int Tokens { get; set; }
+        }
+
+        private sealed class ActionProbe
+        {
+            public string? Option { get; set; }
+            public bool? BuildingAtEscape { get; set; }
+            public bool? Done { get; set; }
+            public double Ms { get; set; }
+        }
+
+        private sealed class AskAIRecord
+        {
+            public int? FailuresBefore { get; set; }
+            public bool? SeamTakenBeforeCommit { get; set; }
+            public bool? Typed { get; set; }
+            public bool? CommitOk { get; set; }
+            public bool? PutBack { get; set; }
+            public bool? TypedKept { get; set; }
+            public FailureProbe? FirstFailure { get; set; }
+            public AskAIClickProbe? Clicked { get; set; }
+        }
+
+        private sealed class FailureProbe
+        {
+            public bool TitleIsCommitFailed { get; set; }
+            public bool HasAskAI { get; set; }
+            public bool CommitMessage { get; set; }
+            public int MessageLength { get; set; }
+            public bool MessageRedacted { get; set; }
+            public bool MessageTokenShape { get; set; }
+            public bool MessageUserInfo { get; set; }
+        }
+
+        private sealed class AskAIClickProbe
+        {
+            public int TitleLength { get; set; }
+            public bool CommitMessage { get; set; }
+            public bool AfterCommit { get; set; }
+            public bool SameSession { get; set; }
+        }
+
+        private sealed class ChatRecord
+        {
+            public bool Started { get; set; }
+            public bool Opened { get; set; }
+            public double StartedMs { get; set; }
+            public List<TurnProbe> Turns { get; set; } = [];
+        }
+
+        private sealed class TurnProbe
+        {
+            public string LogName { get; set; } = string.Empty;
+            public string Outcome { get; set; } = string.Empty;
+            public int ReplyLength { get; set; }
+            public string? Error { get; set; }
+            public double Ms { get; set; }
         }
 
         private sealed class RequestCounts

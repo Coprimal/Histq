@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
+using Histq.App.AI;
 using Histq.App.Settings;
 using Histq.App.Shell.Tabs;
 using Histq.App.Theme;
@@ -37,7 +38,12 @@ public enum ToastKind
 /// A card may have an owner (a tab's layout: <see cref="DismissOwned"/> closes its cards when the layout closes) and a
 /// key (the host of a Trust Host card): the same kind, title, detail, message, owner and key again restarts that card
 /// instead of stacking a copy, so two tabs never share one; a new card with an owner's key replaces that owner's card
-/// with the key, so a tab has one Trust Host card per host. Settings › General › Notifications
+/// with the key, so a tab has one Trust Host card per host. A failure card may carry Ask AI (an operation's failure,
+/// ToastHost.swift 6, 33-34, 233-249 at ee39bcc): a sparkles button before Copy, drawn only while Settings › AI's "Show
+/// AI features" is on and disabled with the set-up hint until a provider is ready (<see cref="AIHookButton"/>, QA seam
+/// <c>ask-ai</c>; <see cref="ToastAskAI"/>, its tooltip naming a failed commit's message when that goes too); a click
+/// opens the tab's chat on it and the card stays, its own action still usable. Settings ›
+/// General › Notifications
 /// (<see cref="PrefKey.ToastLevel"/>, <see cref="FollowLevel"/>): "errors" hides the success cards, in one place
 /// (<see cref="Add"/>), never a failure, a warning or a card with an action. Every text is sanitized
 /// (<see cref="DisplayText"/>): it reaches UI Automation's live region too. Only the cards take clicks. Call on the UI
@@ -149,7 +155,7 @@ public sealed partial class ToastHost : StackPanel
     /// it (its lines kept). With <paramref name="action"/>, its button shows under the detail and the card stays until
     /// dismissed or the action runs; the same card shown again takes the new action.</summary>
     public void Show(string title, string? detail, ToastAction? action = null) =>
-        Add(ToastKind.Failure, title, detail, null, action, null, null);
+        Add(ToastKind.Failure, title, detail, null, action, null, null, null);
 
     /// <summary>
     /// Shows a card of <paramref name="kind"/>: <paramref name="title"/> as given (a failed operation's raiser names it
@@ -157,16 +163,17 @@ public sealed partial class ToastHost : StackPanel
     /// <paramref name="message"/> (already redacted: its first lines on the card, all of it behind Copy). With
     /// <paramref name="action"/> it has no timer. <paramref name="owner"/>: whose cards
     /// <see cref="DismissOwned"/> closes; <paramref name="key"/>: what tells two cards of one owner apart beside their
-    /// texts (a Trust Host card's host).
+    /// texts (a Trust Host card's host). <paramref name="askAI"/>: a failure's Ask AI (its click never closes the card);
+    /// the same card shown again takes the new one.
     /// </summary>
     public void Show(
         ToastKind kind, string title, string? detail, string? message, ToastAction? action = null,
-        object? owner = null, string? key = null) =>
-        Add(kind, title, detail, message, action, owner, key);
+        object? owner = null, string? key = null, ToastAskAI? askAI = null) =>
+        Add(kind, title, detail, message, action, owner, key, askAI);
 
     /// <summary>Shows a success card: <paramref name="title"/> alone (<c>Undo Commit "Fix login"</c>, "Edit Message").
     /// The Mac's success card says "Done" under it; this one has no detail.</summary>
-    public void ShowSuccess(string title) => Add(ToastKind.Success, title, null, null, null, null, null);
+    public void ShowSuccess(string title) => Add(ToastKind.Success, title, null, null, null, null, null, null);
 
     /// <summary>Closes every card of <paramref name="owner"/> (a tab that closed).</summary>
     public void DismissOwned(object owner)
@@ -176,7 +183,8 @@ public sealed partial class ToastHost : StackPanel
     }
 
     private void Add(
-        ToastKind kind, string title, string? detail, string? message, ToastAction? action, object? owner, string? key)
+        ToastKind kind, string title, string? detail, string? message, ToastAction? action, object? owner, string? key,
+        ToastAskAI? askAI)
     {
         // The one place the level filters: a success only, never a card with an action.
         if (kind == ToastKind.Success && action is null && s_errorsOnly)
@@ -193,6 +201,9 @@ public sealed partial class ToastHost : StackPanel
             // The newest action wins: an older one may run a stale retry.
             if (action is not null)
                 shown.SetAction(action);
+            // The newest Ask AI wins too: a failed commit's message is not part of the card's texts.
+            if (askAI is not null && kind == ToastKind.Failure)
+                shown.SetAskAI(askAI);
             shown.Restart(_held);
             return;
         }
@@ -204,6 +215,8 @@ public sealed partial class ToastHost : StackPanel
         var card = new Card(this, kind, title, detail, message, owner, key);
         if (action is not null)
             card.SetAction(action);
+        if (askAI is not null && kind == ToastKind.Failure)
+            card.SetAskAI(askAI);
         _cards.Add(card);
         Children.Add(card.View);
         while (_cards.Count > Limit)
@@ -331,6 +344,14 @@ public sealed partial class ToastHost : StackPanel
     /// <summary>One card and its timer.</summary>
     private sealed class Card
     {
+        /// <summary>Ask AI's tooltip while it is enabled (after "Ask AI: "): what the click sends.</summary>
+        private const string AskAIHelp =
+            "Explain why it failed and how to fix it (sends git's output, with credentials removed)";
+
+        /// <summary>Ask AI's tooltip when the click sends a failed commit's message too.</summary>
+        private const string AskAIWithMessageHelp =
+            "Explain why it failed and how to fix it (sends git's output and your commit message, with credentials removed)";
+
         /// <summary>Segoe Fluent Icons Copy and CheckMark.</summary>
         private const string CopyGlyph = "";
 
@@ -344,6 +365,9 @@ public sealed partial class ToastHost : StackPanel
         private readonly string? _key;
         private readonly DispatcherQueueTimer _timer;
         private readonly Button _actionButton;
+        private readonly StackPanel _buttons;
+        private AIHookButton? _askAIButton;
+        private Action? _askAI;
         private DateTime _started;
         private TimeSpan _left;
 
@@ -433,6 +457,7 @@ public sealed partial class ToastHost : StackPanel
             buttons.Children.Add(IconButton("", "Dismiss", (_, _) => _host.Dismiss(this)));
             Grid.SetColumn(buttons, 2);
             grid.Children.Add(buttons);
+            _buttons = buttons;
 
             View = new Border
             {
@@ -465,6 +490,9 @@ public sealed partial class ToastHost : StackPanel
         /// <summary>Its action's button, for the QA probes that press it as a click does (collapsed without an
         /// action).</summary>
         internal Button QaActionButton => _actionButton;
+
+        /// <summary>Its Ask AI button, for the QA probes (null without Ask AI).</summary>
+        internal AIHookButton? QaAskAIButton => _askAIButton;
 #endif
 
         /// <summary>A small icon button of the card's right column (Copy Error, Dismiss), named and with its tooltip;
@@ -519,6 +547,28 @@ public sealed partial class ToastHost : StackPanel
             }
         }
 
+        /// <summary>Shows Ask AI before Copy (once), its click running <paramref name="askAI"/> from now on, replacing any
+        /// earlier one, its tooltip saying what that one sends. The click never closes the card nor touches its timer.
+        /// The button draws only while "Show AI features" is on, disabled with the set-up hint until a provider is ready
+        /// (<see cref="AIHookButton"/>).</summary>
+        public void SetAskAI(ToastAskAI askAI)
+        {
+            _askAI = askAI.Click;
+            string help = askAI.SendsCommitMessage ? AskAIWithMessageHelp : AskAIHelp;
+            if (_askAIButton is not null)
+            {
+                _askAIButton.Help = help;
+                return;
+            }
+
+            _askAIButton = new AIHookButton(
+                "Ask AI", help, "ask-ai", () => _askAI?.Invoke(), small: true, iconOnly: true)
+            {
+                VerticalAlignment = VerticalAlignment.Top,
+            };
+            _buttons.Children.Insert(0, _askAIButton);
+        }
+
         /// <summary>Shows <paramref name="action"/>'s button (its label sanitized), replacing any earlier action; the
         /// card has no timer from now on.</summary>
         public void SetAction(ToastAction action)
@@ -570,7 +620,12 @@ public sealed partial class ToastHost : StackPanel
             _timer.Start();
         }
 
-        public void Stop() => _timer.Stop();
+        /// <summary>The card is gone: its timer stops and its Ask AI follows the AI setup no more.</summary>
+        public void Stop()
+        {
+            _timer.Stop();
+            _askAIButton?.Release();
+        }
 
         /// <summary>Screen readers read the new card (its live region changed).</summary>
         public void Announce()
@@ -589,3 +644,8 @@ public sealed partial class ToastHost : StackPanel
 /// returns true when it ran (the card closes), false when it could not run now (the card stays, its button still
 /// there).</summary>
 public sealed record ToastAction(string Label, Func<bool> Run);
+
+/// <summary>A failure card's Ask AI (<see cref="ToastHost.Show(ToastKind, string, string?, string?, ToastAction?, object?,
+/// string?, ToastAskAI?)"/>): what a click runs, on the UI thread, and whether it sends a failed commit's message besides
+/// git's output (<paramref name="SendsCommitMessage"/>; its tooltip says so).</summary>
+public sealed record ToastAskAI(Action Click, bool SendsCommitMessage = false);

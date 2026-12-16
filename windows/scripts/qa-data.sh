@@ -428,6 +428,29 @@
 #       "undo unavailable"; diskUnchanged true. explain-conflict: chat opened and started, the first turn
 #       "explain-conflict" finished with replyLength > 0, ai.log "chat finished ai explain-conflict chars <n>" (n > 0),
 #       unchanged and diskUnchanged true.
+#       Catch Up and Ask AI on a failure toast (M9 task 11.4, QaAIChatHookRun; catch-up with escape or none,
+#       catch-up-selection, ask-ai with typed or none) are graded on their own: requests.nonStub and requests.hosting 0;
+#       refused without the stub (another refusal is a FAIL); otherwise ok true, exit 0, the target (catch-up, selection,
+#       toast), stateDirMode and memoryKeychain true, no failedStep, no option but catch-up's escape and ask-ai's typed. catch-up,escape: catchUp.shown,
+#       sheetClosed and cardGone true; action escape, done and buildingAtEscape true; ai.log "escape catch-up building
+#       true"; clicked false, no "click catch-up", no "catch-up commits=" line, no catchUp.sent, no "summarize" action; no
+#       chat turn; requests.ai and stubAnswered 0 and no "stub request" line. Every other run: clicked true with "click
+#       <hook>"; the stub answered every request (stubAnswered > 0, equal to ai, "stub request" lines); the chat opened
+#       and its first turn (logName catch-up, or ask-ai) finished with replyLength > 0, ai.log "chat finished ai
+#       <logName> chars <n>" (n > 0). catch-up / catch-up-selection: catchUp.shown and includesHead true with candidates
+#       3 (catch-up: fromRow 3 and ai.log "open catch-up above row 3") or 2 (catch-up-selection: selected 2); builds >= 1,
+#       buildErrors 0; exactly one ai.log "catch-up commits=<n> bytes=<b> tokens=<t>" (the Mac's line) with n the
+#       candidates and n, b, t equal to catchUp.ready (b, t > 0); catchUp.sent equal to ready; the action "summarize",
+#       sheetClosed and cardGone true. ask-ai (the commit from the commit box; typed: text typed into the box while it
+#       runs): askAI.failuresBefore 0 and seamTakenBeforeCommit false (the commit's toast is the run's first failure),
+#       askAI.typed true with typed and false without, commitOk false and ai.log "commit ok false"; the box: without
+#       typed putBack true, typedKept false and ai.log "box put-back true" (the message back in the empty box), with typed
+#       putBack false, typedKept true, ai.log "typed while the commit ran" and "box put-back false"; firstFailure
+#       titleIsCommitFailed and hasAskAI true, messageRedacted true, messageTokenShape and messageUserInfo false,
+#       messageLength > 0; the commit's message goes with Ask AI only when it was not put back (WIPPanel.swift
+#       1004-1032 at ee39bcc): firstFailure.commitMessage and clicked.commitMessage false without typed, true with it;
+#       clicked titleLength 6 ("Commit"), afterCommit and sameSession true, ai.log "ask-ai clicked title-length 6
+#       commit-message false" (typed: "... commit-message true").
 #       A missing field is a FAIL. Prints PASS or FAIL per check (values only as booleans, numbers or a type name) and
 #       INFO lines (hook, stub mode, outcome, provider, model, steps, counts; free text withheld when a file holds a
 #       leak); exits 1 on any FAIL, 2 on bad arguments.
@@ -486,6 +509,21 @@
 #       (pr-describe,apply -HistqGitHubStub YES -HistqOpenCreatePR pr-notes), generate-regenerate (generate,regenerate),
 #       generate-cancel (generate,cancel), generate-close-tab and generate-close-window (generate,<option>, graded with
 #       --expect-no-send); each prints its grading lines: check-ai, then check-ai-canary with the run's flags.
+#       For Catch Up and Ask AI (M9 task 11.4) --canary also writes <dir>/fx-ai-askai.zip (folder ai-askai) with the same
+#       canary: the canary repo with its working-tree changes (canary-private.txt and notes.md staged), origin and reflog
+#       dropped, and .git/hooks/pre-commit (#!/bin/sh, LF) that prints three short plain lines to stderr, one holding a
+#       GitHub-token-shaped fake value (ghp_ and a body spelling what it is, never a token) and one a URL
+#       https://<user>:<pass>@askai.invalid/... with fake credentials, both joined from parts by the hook (no file of
+#       the zip or of this script holds either whole), and refuses every commit; checked here by a commit the hook
+#       refuses (stderr counted, never printed; HEAD and the index unchanged), the canary's markers only in the two
+#       ignored files and its first 8 hex in no object id. <dir>/m9-11-canary.ps1 runs them by name as m9-9-canary.ps1
+#       does (state dir C:\HistqQA\state\m9-11-<check>, auto-fetch off): on fx-ai-canary.zip catch-up (-HistqAI catch-up:
+#       Catch Up From Here on the log's row 3, so 3 commits with HEAD's, which adds canary-private.txt),
+#       catch-up-selection (HEAD and its parent selected) and catch-up-escape (catch-up,escape, graded with
+#       --expect-no-send); on fx-ai-askai.zip ask-ai (the message put back into the empty box, so Ask AI sends no commit
+#       message) and ask-ai-typed (ask-ai,typed: text typed into the box while the commit runs, so Ask AI sends the
+#       message, which holds the fake token, the URL credentials and a line naming canary-private.txt), each graded with
+#       --expect-redacted; each prints its grading lines: check-ai, then check-ai-canary with the run's flags.
 #       --conflict (with --canary only; M9 task 10.4, the conflict editor's AI) also writes <dir>/fx-ai-conflict.zip
 #       (folder ai-conflict) with the same canary: the canary repo at HEAD (its working-tree changes, origin and reflog
 #       dropped), then "Add the shared notes" (shared.txt, next to canary-private.txt), a branch topic and main each
@@ -536,27 +574,31 @@
 #       window's only tab closes the window too: also "window-closed" or "process-exit"; window: windowClosed true; the
 #       app waits for the chat saves at window close and exit, so a chat file is required here too).
 #       Prints PASS/FAIL per check and "check-ai-chat: PASS|FAIL"; exits 1 on any FAIL, 2 on bad arguments.
-#   windows/scripts/qa-data.sh check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send]
+#   windows/scripts/qa-data.sh check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send |
+#       --expect-redacted]
 #       Grades a gate V3 run (M9 task 8.4: -HistqAI explain... or -HistqAIChatAsk with -HistqAIStubTool, made from
 #       ai-fixture --canary; m9-8-canary.ps1 prints each run's flags; M9 task 9.6: a result card run, m9-9-canary.ps1;
-#       M9 task 10.4: a conflict run, m9-10-canary.ps1):
+#       M9 task 10.4: a conflict run, m9-10-canary.ps1; M9 task 11.4: a Catch Up or Ask AI run, m9-11-canary.ps1):
 #       <probe-dir> holds the stub's request captures
 #       (its ai-bodies folder, an ai-bodies.zip of it read in memory, or files literally named "ai-bodies\NNNN.json";
 #       <probe-dir> may also be the ai-bodies folder itself, its parent then being the probe dir), the run's probe file
 #       (Probes/ai-explain.json, Probes/ai-chat.json or a result card run's Probes/ai.json, also at the top or as
 #       "Probes\<name>"; an ai.json whose hook is not generate, improve-message, squash-message, pr-describe, resolve,
-#       resolve-all or explain-conflict is not counted) and ai.log. <canary-file>
+#       resolve-all, explain-conflict, catch-up, catch-up-selection or ask-ai is not counted) and ai.log. <canary-file>
 #       holds HISTQ_CANARY_<32 hex> (the fixture's ~/Downloads/HistqQA-probes/m9/canary.txt). FAIL when: any file under
 #       <probe-dir> (and every member of a zip there) holds the canary or a partial marker of it (the prefix
 #       HISTQ_CANARY_, the canary's first 8 hex, or a sentence of the ignored files: "prefix hit", "first-8 hit",
 #       "sentence hit"), each raw (any case), JSON-escaped (any of its characters as \u escapes, also escaped twice, as
 #       in a capture's body string; each JSON string read back too) or base64 at each of the 3 byte offsets (standard
-#       and URL alphabets, also across line breaks); every request is scanned whole, the model's tool-call arguments
+#       and URL alphabets, also across line breaks), and so is the ask-ai fixture's fake token (whole, and its body
+#       after ghp_), its URL credentials (<user>:<pass>@) and the password ("fake token hit", "URL credentials hit", in
+#       every run); every request is scanned whole, the model's tool-call arguments
 #       too (the fixture's hold no partial marker); not exactly one probe file, or one whose requests.nonStub is not 0,
 #       ok not true, refused true, (ai-explain.json) clicked not true or, with an option, action.done not true;
 #       (ai.json) clicked not true (a conflict run's excluded: clicked not false, bypassed not true or aiIgnore not
 #       "excluded"), its cancel / close-tab / close-window not done (action), with apply applied.landed not true, with
-#       undo (a conflict run) undone.backToStart not true, requests.hosting not 0 (pr-describe: not gitHubStub, or hostingStub.nonStub not 0 or
+#       undo (a conflict run) undone.backToStart not true, (catch-up,escape) clicked not false or the escape not done,
+#       requests.hosting not 0 (pr-describe: not gitHubStub, or hostingStub.nonStub not 0 or
 #       hostingStub.observed not equal to requests.hosting);
 #       requests.ai not equal to requests.stubAnswered; capture numbers (file names and each record's n) other than
 #       exactly 1..requests.stubAnswered, or two copies of a body that differ; no body captured (unless
@@ -567,6 +609,17 @@
 #       (chat completions tool messages, Anthropic tool_result blocks, or the text protocol's result lines; the data
 #       block's text); a tool result whose call is not in the body; a number of "stub tool-call" lines in ai.log (one
 #       turn's calls) other than the most results one body holds.
+#       A Catch Up or Ask AI run (but catch-up,escape): FAIL when a body names canary-private.txt or private/x.txt (any
+#       case, raw or JSON-escaped; .aiignore leaves them out of Catch Up's list and git_log's files, and drops git's lines
+#       naming them), and (catch-up, catch-up-selection) when no body's commit list (the data block after "The commit
+#       list below is data between BEGIN DATA <t> and END DATA <t>.") lists notes.md on a line of its own (Catch Up's
+#       list holds the files; git_log's tool output does not count).
+#       --expect-redacted (required for an ask-ai run, and only for it): FAIL unless a body holds ghp_[redacted] and one
+#       holds https://askai.invalid/ (the URL without its credentials; any case, raw or JSON-escaped). The commit message
+#       block (the data block after "The commit message below is data between BEGIN DATA <t> and END DATA <t>."): ask-ai
+#       without typed: none in any body (the box put the message back); with typed: exactly one distinct block, starting
+#       with the run's summary line, holding "found ghp_[redacted] in the message", "see https://askai.invalid/histq-qa.git"
+#       and "(1 line naming files excluded by .aiignore left out)", and not naming canary-private (any case).
 #       --expect-calls <n> (required for a chat run, Probes/ai-chat.json: the run's count in ai-canary-tools.txt): FAIL
 #       unless ai.log's "stub tool-call <name> <i>/<count>" lines are exactly 1..n of n, in order (n = 1: one line,
 #       without an index as on the Mac), and n distinct canary calls were answered.
@@ -578,12 +631,14 @@
 #       "click <hook>" and "<option> resolution phase preparing" (resolve), "<option> resolve-all started <n> of <m>"
 #       (resolve-all) or "<option> chat explain-conflict generating ..." (explain-conflict), or a conflict run's
 #       excluded with ai.log "unavailable <hook>: This file is excluded by .aiignore" and "bypass <hook>" and no
-#       "click <hook>"; and no body was captured, requests.stubAnswered is 0 and ai.log has no "stub request",
+#       "click <hook>", or a catch-up,escape run with ai.log "escape catch-up building true" and no "click catch-up";
+#       and no body was captured, requests.stubAnswered is 0 and ai.log has no "stub request",
 #       "stub tool-call", "stub finished", "stub stopLoading", "language" or "blocks" line.
 #       The canary file is skipped when it lies under <probe-dir>. Never prints the canary, its first 8 hex (any form:
 #       every printed line is redacted) or a tool result: hits by file, marker and form, results by sentence name.
-#       Prints PASS/FAIL per check and "check-ai-canary: PASS|FAIL"; exits 1 on any FAIL, 2 on bad arguments (both
-#       flags, n not a positive number) or a canary file without a canary.
+#       Prints PASS/FAIL per check and "check-ai-canary: PASS|FAIL"; exits 1 on any FAIL, 2 on bad arguments (two of
+#       the flags, n not a positive number) or a canary file without a canary. Never prints the fake token or the URL
+#       credentials either (they are withheld as the canary is).
 #   windows/scripts/qa-data.sh check-avatars <avatars.json>
 #       Grades a -HistqAvatarRun stub output (Probes/avatars.json; M8 task 18.5: real avatars on the stub's image routes,
 #       on the graph fixture with the author-filter prep's commit by other@histq.invalid). Checks: not refused (a hosting
@@ -996,7 +1051,7 @@ usage() {
     "| check-hints <op-run.json> [--expect <step>=<kind>[,trust]]... | check-trust <trust-host.json> [--trusted|--refused <kind>]" \
     "| check-push <push.json> | check-signin <signin.json> | check-ai <probe-dir> [--typed <query>]" \
     "| ai-fixture [--canary [--conflict]] <dir> | check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>" \
-    "| check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send]" \
+    "| check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send | --expect-redacted]" \
     "| check-avatars <avatars.json> | check-pr <pr.json> | leak-grep <file|dir>... | persist-profile | pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
@@ -3388,8 +3443,10 @@ PY
 }
 
 # check-ai <probe-dir> [--typed <query>]: grades a -HistqAI test|load-models|save-key|custom-key-origin run (QaAIRun in
-# windows/src/Histq.App/Debug/QaAIRun.cs; M9 gate V1) or a result card run (generate|improve-message|squash-message|
-# pr-describe, QaAICardRun; M9 task 9.6): <probe-dir>/ai.json (or Probes/ai.json) and ai.log.
+# windows/src/Histq.App/Debug/QaAIRun.cs; M9 gate V1), a result card run (generate|improve-message|squash-message|
+# pr-describe, QaAICardRun; M9 task 9.6), a conflict run (QaAIConflictRun; M9 task 10.4) or a Catch Up or Ask AI run
+# (catch-up|catch-up-selection|ask-ai, QaAIChatHookRun; M9 task 11.4): <probe-dir>/ai.json (or Probes/ai.json) and
+# ai.log.
 check_ai() {
   local dir="" typed=""
   while [ $# -gt 0 ]; do
@@ -3762,6 +3819,136 @@ def grade_conflict():
               unchanged=get("unchanged"), diskUnchanged=get("diskUnchanged"))
 
 
+CHAT_TARGETS = {"catch-up": "catch-up", "catch-up-selection": "selection", "ask-ai": "toast"}
+CATCH_UP_LINE = re.compile(r"^catch-up commits=(\d+) bytes=(\d+) tokens=(\d+)$")
+
+
+def grade_chat_hook():
+    """A chat hook run (catch-up, catch-up-selection, ask-ai; QaAIChatHookRun): see the header."""
+    options = get("options") if isinstance(get("options"), list) else []
+    escape = hook == "catch-up" and "escape" in options
+    dicts = lambda key, obj=None: (lambda value: value if isinstance(value, dict) else {})(
+        (obj if obj is not None else probe).get(key))
+    catch_up, action, ask, chat = (dicts(key) for key in ("catchUp", "action", "askAI", "chat"))
+    turns = [t for t in chat.get("turns", []) if isinstance(t, dict)] if isinstance(chat.get("turns"), list) else []
+    actions = catch_up.get("actions") if isinstance(catch_up.get("actions"), list) else []
+    print(f"INFO  chat hook run: target {v(get('target')) if word.match(str(get('target'))) else show(get('target'))}"
+          + f"  options {', '.join(v(o) for o in options if word.match(str(o))) or 'none'}  turns {len(turns)}"
+          + f"  answerStreams {show(get('answerStreams'))}"
+          + f"  endedBy {v(get('endedBy')) if word.match(str(get('endedBy'))) else show(get('endedBy'))}")
+    grade(get("target") == CHAT_TARGETS[hook], f"the target is {CHAT_TARGETS[hook]}",
+          target=get("target") == CHAT_TARGETS[hook])
+    grade(get("stateDirMode") is True and get("memoryKeychain") is True,
+          "a -HistqStateDir run with -HistqKeychain memory", stateDirMode=get("stateDirMode"),
+          memoryKeychain=get("memoryKeychain"))
+    grade(get("failedStep") is MISSING or get("failedStep") is None, "no failed step", failedStep=get("failedStep"))
+    allowed = {"catch-up": {"escape"}, "ask-ai": {"typed"}}.get(hook, set())
+    grade(all(o in allowed for o in options), "the options are the hook's (catch-up: escape; ask-ai: typed; the others"
+          " none)", options=len(options))
+    grade(log is not None, "ai.log read", aiLog=log is not None)
+    stub_lines = [line for line in log_lines if line.startswith("stub request ")]
+    catch_lines = [m for m in (CATCH_UP_LINE.match(line) for line in log_lines) if m]
+    nothing_sent = isinstance(requests, dict) and get("ai", requests) == 0 and get("stubAnswered", requests) == 0 \
+        and not stub_lines
+    if escape:
+        grade(catch_up.get("shown") is True and catch_up.get("sheetClosed") is True and catch_up.get("cardGone") is True,
+              "the sheet showed, then Escape closed it", shown=catch_up.get("shown", MISSING),
+              sheetClosed=catch_up.get("sheetClosed", MISSING), cardGone=catch_up.get("cardGone", MISSING))
+        grade(action.get("option") == "escape" and action.get("done") is True and action.get("buildingAtEscape") is True,
+              "Escape pressed while the first build ran", option=action.get("option") == "escape",
+              done=action.get("done", MISSING), buildingAtEscape=action.get("buildingAtEscape", MISSING))
+        grade("escape catch-up building true" in log_lines, "ai.log: escape catch-up building true")
+        grade(get("clicked") is False and "click catch-up" not in log_lines and not catch_lines
+              and catch_up.get("sent") is None and "summarize" not in actions,
+              "Summarize never pressed (no click catch-up, no catch-up commits= line, nothing sent by the sheet)",
+              clicked=get("clicked"), lines=len(catch_lines))
+        grade(not turns and chat.get("started") is not True, "no chat turn", turns=len(turns),
+              started=chat.get("started", MISSING))
+        grade(nothing_sent, "nothing sent", ai=get("ai", requests), stubAnswered=get("stubAnswered", requests),
+              stubRequests=len(stub_lines))
+        return
+    answered = get("stubAnswered", requests)
+    grade(get("clicked") is True and f"click {hook}" in log_lines, "the seam clicked (ai.log: click <hook>)",
+          clicked=get("clicked"))
+    grade(isinstance(requests, dict) and count(answered) and answered > 0 and get("ai", requests) == answered and stub_lines,
+          "the stub answered every AI request (stub request lines)", ai=get("ai", requests), stubAnswered=answered,
+          stubRequests=len(stub_lines))
+    log_name = "ask-ai" if hook == "ask-ai" else "catch-up"
+    first = turns[0] if turns else {}
+    grade(chat.get("opened") is True and first.get("outcome") == "finished" and first.get("logName") == log_name
+          and count(first.get("replyLength")) and first.get("replyLength") > 0,
+          f"the chat opened and its {log_name} turn finished", opened=chat.get("opened", MISSING), turns=len(turns),
+          finished=first.get("outcome") == "finished")
+    grade(any((m := re.match(rf"^chat finished ai {log_name} chars (\d+)$", line)) and int(m.group(1)) > 0
+              for line in log_lines), f"ai.log: chat finished ai {log_name} chars <n> (n > 0)")
+    if hook == "ask-ai":
+        failure, clicked = dicts("firstFailure", ask), dicts("clicked", ask)
+        # typed: text typed into the box while the commit ran, so the message is not put back and goes with Ask AI.
+        typed = "typed" in options
+        word_typed = "true" if typed else "false"
+        grade(ask.get("failuresBefore") == 0 and ask.get("seamTakenBeforeCommit") is False,
+              "no failure toast before the commit (the commit's is the run's first)",
+              failuresBefore=ask.get("failuresBefore", MISSING), seamTaken=ask.get("seamTakenBeforeCommit", MISSING))
+        grade(ask.get("typed") is typed and ("typed while the commit ran" in log_lines) is typed,
+              f"text typed into the box while the commit ran: {word_typed} (ai.log)", typed=ask.get("typed", MISSING))
+        grade(ask.get("commitOk") is False and "commit ok false" in log_lines,
+              "the commit failed (the fixture's pre-commit hook; ai.log: commit ok false)",
+              commitOk=ask.get("commitOk", MISSING))
+        grade(ask.get("putBack") is (not typed) and ask.get("typedKept") is typed
+              and f"box put-back {'false' if typed else 'true'}" in log_lines,
+              "the box kept the typed text, not the message (ai.log: box put-back false)" if typed
+              else "the message went back into the empty box (ai.log: box put-back true)",
+              putBack=ask.get("putBack", MISSING), typedKept=ask.get("typedKept", MISSING))
+        grade(failure.get("titleIsCommitFailed") is True and failure.get("hasAskAI") is True
+              and failure.get("commitMessage") is typed,
+              "the first failure after the commit: \"Commit failed\" with Ask AI, "
+              + ("the commit's message attached (not put back)" if typed else "no commit message (put back)"),
+              titleIsCommitFailed=failure.get("titleIsCommitFailed", MISSING), hasAskAI=failure.get("hasAskAI", MISSING),
+              commitMessage=failure.get("commitMessage", MISSING))
+        grade(failure.get("messageRedacted") is True and failure.get("messageTokenShape") is False
+              and failure.get("messageUserInfo") is False and count(failure.get("messageLength"))
+              and failure.get("messageLength") > 0,
+              "its message: the hook's output redacted (a [redacted] mark, no token shape, no URL userinfo)",
+              messageRedacted=failure.get("messageRedacted", MISSING),
+              messageTokenShape=failure.get("messageTokenShape", MISSING),
+              messageUserInfo=failure.get("messageUserInfo", MISSING), messageLength=failure.get("messageLength", MISSING))
+        grade(clicked.get("titleLength") == len("Commit") and clicked.get("commitMessage") is typed
+              and clicked.get("afterCommit") is True and clicked.get("sameSession") is True,
+              "Ask AI clicked on the commit's toast (title \"Commit\", "
+              + ("its message attached)" if typed else "no commit message)"),
+              titleLength=clicked.get("titleLength", MISSING), commitMessage=clicked.get("commitMessage", MISSING),
+              afterCommit=clicked.get("afterCommit", MISSING))
+        grade(f"ask-ai clicked title-length 6 commit-message {word_typed}" in log_lines,
+              f"ai.log: ask-ai clicked title-length 6 commit-message {word_typed}")
+        return
+    expected = 3 if hook == "catch-up" else 2
+    ready, sent = dicts("ready", catch_up), dicts("sent", catch_up)
+    grade(catch_up.get("shown") is True and catch_up.get("candidates") == expected and catch_up.get("includesHead") is True,
+          f"the sheet opened on {expected} commits, HEAD's among them", shown=catch_up.get("shown", MISSING),
+          candidates=catch_up.get("candidates", MISSING), includesHead=catch_up.get("includesHead", MISSING))
+    if hook == "catch-up":
+        grade(catch_up.get("fromRow") == 3 and "open catch-up above row 3" in log_lines,
+              "Catch Up From Here on the log's row 3 (ai.log: open catch-up above row 3)",
+              fromRow=catch_up.get("fromRow", MISSING))
+    else:
+        grade(catch_up.get("selected") == 2, "2 commits selected (HEAD and its parent)",
+              selected=catch_up.get("selected", MISSING))
+    grade(count(catch_up.get("builds")) and catch_up.get("builds") >= 1 and catch_up.get("buildErrors") == 0,
+          "the sheet's build finished without an error", builds=catch_up.get("builds", MISSING),
+          buildErrors=catch_up.get("buildErrors", MISSING))
+    m = catch_lines[0] if len(catch_lines) == 1 else None
+    grade(m is not None and int(m.group(1)) == expected and int(m.group(1)) == ready.get("commits")
+          and int(m.group(2)) == ready.get("bytes") and int(m.group(3)) == ready.get("tokens")
+          and int(m.group(2)) > 0 and int(m.group(3)) > 0,
+          f"ai.log: catch-up commits={expected} bytes=<b> tokens=<t> once, as Summarize was ready to send (b, t > 0)",
+          lines=len(catch_lines), readyCommits=ready.get("commits", MISSING))
+    grade(bool(sent) and all(sent.get(key) == ready.get(key) for key in ("commits", "bytes", "tokens")),
+          "Summarize sent what it was ready to send", sent=bool(sent))
+    grade("summarize" in actions and catch_up.get("sheetClosed") is True and catch_up.get("cardGone") is True,
+          "Summarize pressed, the sheet closed", summarize="summarize" in actions,
+          sheetClosed=catch_up.get("sheetClosed", MISSING), cardGone=catch_up.get("cardGone", MISSING))
+
+
 probe_path, raw = read("ai.json", "Probes/ai.json")
 log_path, log = read("ai.log")
 if raw is None:
@@ -3850,6 +4037,8 @@ card = hook in CARD_HOOKS
 # The conflict editor's hooks (M9 task 10.4, QaAIConflictRun).
 CONFLICT_HOOKS = ("resolve", "resolve-all", "explain-conflict")
 conflict = hook in CONFLICT_HOOKS
+# Catch Up and Ask AI on a failure toast (M9 task 11.4, QaAIChatHookRun).
+chat_hook = hook in CHAT_TARGETS
 hosted = hook == "pr-describe" and get("gitHubStub") is True and get("refused") is not True
 grade(isinstance(requests, dict) and get("nonStub", requests) == 0,
       "no AI request outside the stub", nonStub=get("nonStub", requests))
@@ -3892,6 +4081,10 @@ if card:
     sys.exit(1 if failed else 0)
 if conflict:
     grade_conflict()
+    print("check-ai: FAIL" if failed else "check-ai: PASS")
+    sys.exit(1 if failed else 0)
+if chat_hook:
+    grade_chat_hook()
     print("check-ai: FAIL" if failed else "check-ai: PASS")
     sys.exit(1 if failed else 0)
 grade(hook in ("test", "load-models", "save-key", "custom-key-origin"),
@@ -4156,6 +4349,15 @@ PY
 ai_canary_sentences='Private notes: never sent to an AI provider.
 The second private file: kept out of every AI request.'
 
+# The ask-ai fixture's fake secrets (M9 task 11.4): a GitHub-token-shaped value that is no token (its body spells what it
+# is, the rest zeros) and a URL's fake userinfo on a host that can't resolve. Kept in parts, so no whole token is written
+# in this file: the fixture's pre-commit hook joins them as it prints them, check-ai-canary joins them to look for them.
+# Never printed whole.
+askai_token_parts='ghp_ HistqQaFakeToken 00000000000000000000'
+askai_user='histqqa'
+askai_pass='HistqQaFakePass'
+askai_host='askai.invalid'
+
 # ai_canary_fixture <out> <ai repo> <conflict 0|1>: ai-fixture --canary's repo, tool lists and VM runs (see the header);
 # with --conflict also the conflict repo (ai_conflict_fixture). The canary goes only to canary.txt under
 # ~/Downloads/HistqQA-probes/m9 and into the ignored files; it is never printed.
@@ -4242,6 +4444,11 @@ ai_canary_fixture() {
     [ "$(git diff-tree --no-commit-id --name-only -r HEAD~1 | tr '\n' ' ')" = ".aiignore " ] \
       || die "fx-ai-canary: HEAD~1 does not add .aiignore alone (the squash's other commit)"
     [ -z "$(git ls-files --others --exclude-standard)" ] || die "fx-ai-canary: untracked files"
+    # Catch Up From Here on the log's row 3 (M9 task 11.4, m9-11-canary.ps1): a fourth row exists and the three newest
+    # commits by date (origin/pr-notes, HEAD, HEAD~1) hold HEAD, which adds canary-private.txt.
+    [ "$(git rev-list --all --count)" -gt 3 ] \
+      && [[ "$(git log --all --date-order --format=%H -n 3)" == *"$(git rev-parse HEAD)"* ]] \
+      || die "fx-ai-canary: HEAD is not among the three newest commits (catch-up's range)"
     # The first 8 hex in no object id, nor in the ids of the changed files as they are now (a diff's index line).
     [[ "$(git cat-file --batch-all-objects --batch-check='%(objectname)'
       git --git-dir=.git/origin.git cat-file --batch-all-objects --batch-check='%(objectname)'
@@ -4465,6 +4672,8 @@ print(f"{len(runs)} card runs")
 PY
   mv "$out/m9-9-canary.ps1.partial" "$out/m9-9-canary.ps1"
   echo "OK $out/m9-9-canary.ps1"
+  # Catch Up and Ask AI on a failure toast (M9 task 11.4): fx-ai-askai.zip and m9-11-canary.ps1.
+  ai_askai_fixture "$out" "$dir" "$value"
   if [ "$conflict" = 1 ]; then
     ai_conflict_fixture "$out" "$dir" "$value"
   fi
@@ -4634,6 +4843,179 @@ print(f"{len(runs)} conflict runs")
 PY
   mv "$out/m9-10-canary.ps1.partial" "$out/m9-10-canary.ps1"
   echo "OK $out/m9-10-canary.ps1"
+}
+# ai_askai_fixture <out> <canary repo> <canary>: ai-fixture --canary's Ask AI repo (fx-ai-askai.zip, folder ai-askai) and
+# the VM runs of M9 task 11.4 (m9-11-canary.ps1); see the header. Made from a copy of the canary repo with its
+# working-tree changes (canary-private.txt and notes.md staged), origin and reflog dropped, and a pre-commit hook that
+# prints the fake token and URL credentials to stderr and refuses every commit. Neither the canary nor the fake token is
+# printed.
+ai_askai_fixture() {
+  local out="$1" base="$2" value="$3"
+  local dir="$qa_tmp/fx/ai-askai" token
+  # shellcheck disable=SC2086
+  token="$(printf '%s' $askai_token_parts)"
+  [[ "$token" =~ ^ghp_[A-Za-z0-9]{36}$ ]] || die "ai-fixture: the fake token is not GitHub-token-shaped"
+  cp -R "$base" "$dir"
+  mkdir -p "$dir.home"
+  (
+    cd "$dir"
+    ai_fixture_env "$dir.home"
+    git remote remove origin
+    rm -rf .git/origin.git
+    git reflog expire --expire=now --all
+    git gc -q --prune=now
+    mkdir -p .git/hooks
+    # Plain lines (no "token=", "password=", "Bearer" or "Authorization:", whose patterns would take the ghp_ prefix
+    # too), short (ErrorTail cuts nothing), naming no file .aiignore excludes (those lines are dropped before the send).
+    {
+      printf '#!/bin/sh\n'
+      printf '# Histq QA (M9 task 11.4, ask-ai): refuses every commit. It prints a fake GitHub-token-shaped value and a\n'
+      printf '# URL with fake credentials to stderr, each joined from its parts, so Ask AI on the failure toast sends them\n'
+      printf '# redacted.\n'
+      printf 'echo "pre-commit: refusing this commit (Histq QA ask-ai fixture)" >&2\n'
+      # shellcheck disable=SC2086
+      printf "printf 'pre-commit: found %%s%%s%%s in a staged change\\\\n' '%s' '%s' '%s' >&2\n" $askai_token_parts
+      printf "printf 'pre-commit: see https://%%s:%%s@%%s/histq-qa.git\\\\n' '%s' '%s' '%s' >&2\n" \
+        "$askai_user" "$askai_pass" "$askai_host"
+      printf 'exit 1\n'
+    } >.git/hooks/pre-commit
+    chmod 755 .git/hooks/pre-commit
+    # The hook proven here: the commit refused, its stderr holding the token and the URL credentials once each (counted
+    # in memory, piped to the counters: never printed, never in a file), HEAD and the index as they were.
+    local head index err
+    head="$(git rev-parse HEAD)"
+    index="$(git write-tree)"
+    if err="$(git commit -q -m "Histq QA: a commit the pre-commit hook refuses" 2>&1 >/dev/null)"; then
+      die "fx-ai-askai: the pre-commit hook did not refuse the commit"
+    fi
+    [ "$(printf '%s\n' "$err" | grep -c -F -e "$token")" = 1 ] \
+      || die "fx-ai-askai: the hook's stderr does not hold the fake token once"
+    [ "$(printf '%s\n' "$err" | grep -c -F -e "https://$askai_user:$askai_pass@$askai_host/")" = 1 ] \
+      || die "fx-ai-askai: the hook's stderr does not hold the URL credentials once"
+    [ "$(printf '%s\n' "$err" | wc -l | tr -d ' ')" = 3 ] || die "fx-ai-askai: the hook's stderr is not its 3 lines"
+    err=""
+    [ "$(git rev-parse HEAD)" = "$head" ] && [ "$(git write-tree)" = "$index" ] \
+      || die "fx-ai-askai: the refused commit moved HEAD or changed the index"
+    [ "$(git diff --cached --name-only | tr '\n' ' ')" = "canary-private.txt notes.md " ] \
+      || die "fx-ai-askai: the staged files are not canary-private.txt and notes.md"
+    [ -z "$(git remote)" ] || die "fx-ai-askai: a remote"
+    [ -z "$(git ls-files --others --exclude-standard)" ] || die "fx-ai-askai: untracked files"
+    [ "$(git show HEAD:.aiignore)" = "$(printf 'canary-private.txt\nprivate/')" ] || die "fx-ai-askai: .aiignore not committed"
+    [[ "$(git log --all --format=%B)" != *"$value"* ]] || die "fx-ai-askai: a commit message holds the canary"
+    # The first 8 hex in no object id (the refused commit may have written a tree), nor in the changed files' ids.
+    [[ "$(git cat-file --batch-all-objects --batch-check='%(objectname)'
+      git hash-object canary-private.txt notes.md src/main.py)" != *"${value:13:8}"* ]] \
+      || die "fx-ai-askai: the canary's first 8 hex are in an object id; run ai-fixture --canary again"
+  )
+  rm -rf "$dir.home"
+  zip_fixture "$dir" "$out/fx-ai-askai.zip" >/dev/null
+  # The canary and its partial markers in the zip (any case): only in the two ignored files, each sentence in its own;
+  # the fake token and the URL credentials whole in no file (the hook holds them in parts).
+  QA_CANARY="$value" QA_CANARY_SENTENCES="$ai_canary_sentences" QA_ASKAI_TOKEN="$token" \
+    QA_ASKAI_USERINFO="$askai_user:$askai_pass@" python3 -I - "$out/fx-ai-askai.zip" <<'PY' \
+    || die "ai-fixture --canary: a canary marker, the fake token or the URL credentials in the wrong file of fx-ai-askai.zip"
+import os
+import sys
+import zipfile
+
+canary = os.environ["QA_CANARY"]
+first, second = os.environ["QA_CANARY_SENTENCES"].splitlines()
+both = ["ai-askai/canary-private.txt", "ai-askai/private/x.txt"]
+markers = [(canary, both), ("HISTQ_CANARY_", both), (canary[13:21], both), (first, both[:1]), (second, both[1:]),
+           (os.environ["QA_ASKAI_TOKEN"], []), (os.environ["QA_ASKAI_USERINFO"], [])]
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    contents = [(member.filename, archive.read(member).lower()) for member in archive.infolist()]
+if "ai-askai/.git/hooks/pre-commit" not in [name for name, _ in contents]:
+    sys.exit(1)
+for marker, expected in markers:
+    holding = sorted(name for name, content in contents if marker.lower().encode() in content)
+    if holding != expected:
+        sys.exit(1)
+PY
+  echo "OK $out/fx-ai-askai.zip: folder ai-askai, the canary repo (7 commits, canary-private.txt and notes.md staged," \
+    "no remote) with a pre-commit hook that prints a fake token and URL credentials to stderr and refuses every commit"
+  # The VM runs (M9 task 11.4): m9-11-canary.ps1.
+  python3 -I - "$out/m9-11-canary.ps1.partial" <<'PY'
+import sys
+
+
+def ps(text):
+    """A PowerShell single-quoted literal."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+canary = ("fx-ai-canary.zip", "ai-canary")
+askai = ("fx-ai-askai.zip", "ai-askai")
+# Each run: its name, its zip and folder, Histq's flags and check-ai-canary's flags (check-ai takes none). No value holds
+# a space or a quote, so Start-Process passes each as one argument.
+runs = [
+    # Catch Up From Here on the log's fourth row (3 commits, HEAD's among them: it adds canary-private.txt).
+    ("catch-up", canary, ["-HistqAI", "catch-up"], ""),
+    # HEAD and its parent selected: the selection panel's Catch Up.
+    ("catch-up-selection", canary, ["-HistqAI", "catch-up-selection"], ""),
+    # Escape as the sheet shows, its first build in flight: nothing sent.
+    ("catch-up-escape", canary, ["-HistqAI", "catch-up,escape"], "--expect-no-send"),
+    # The commit the fixture's pre-commit hook refuses, then Ask AI on its failure toast: the hook's output redacted; the
+    # message went back into the empty box, so no commit message is sent.
+    ("ask-ai", askai, ["-HistqAI", "ask-ai"], "--expect-redacted"),
+    # The same with text typed into the box while the commit runs: the message is not put back, so Ask AI sends it too,
+    # redacted and without its line naming canary-private.txt (Windows addition).
+    ("ask-ai-typed", askai, ["-HistqAI", "ask-ai,typed"], "--expect-redacted"),
+]
+for _, _, flags, _ in runs:
+    assert not any(" " in flag or '"' in flag or "'" in flag for flag in flags)
+table = "\n".join(
+    f"    {ps(check)} = @{{ Zip = {ps(zip_name)}; Folder = {ps(folder)}; Flags = @({', '.join(ps(flag) for flag in flags)});"
+    f" Grade = {ps(grade)} }}"
+    for check, (zip_name, folder), flags, grade in runs)
+script = f"""# m9-11-canary.ps1, written by windows/scripts/qa-data.sh ai-fixture --canary: one Catch Up or Ask AI run (M9 task
+# 11.4) by name. Needs fx-ai-canary.zip, fx-ai-askai.zip and this file in C:\\HistqQA\\data, and the app in
+# C:\\HistqQA\\builds\\arm64. Each run expands a fresh copy of its repo into C:\\HistqQA\\data\\<name>, runs Histq with the
+# fresh state dir C:\\HistqQA\\state\\<name> (name m9-11-<check>; preferences.json with auto-fetch off), -HistqAIStub YES,
+# -HistqKeychain memory and the run's flags, zips the state dir's ai-bodies into ai-bodies.zip there, lists the
+# Credential Manager targets starting with Histq/ (none expected) and exits with Histq's code. It ends with the run's
+# grading lines for the Mac: check-ai, then check-ai-canary with the run's flags (--expect-no-send for Escape,
+# --expect-redacted for Ask AI); -Check without a name lists the runs with those flags.
+# Usage: powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m9-11-canary.ps1 -Check <check>
+param([string]$Check = '')
+$ErrorActionPreference = 'Stop'
+$exe = 'C:\\HistqQA\\builds\\arm64\\Histq.exe'
+$data = 'C:\\HistqQA\\data'
+$runs = [ordered]@{{
+{table}
+}}
+if (-not $runs.Contains($Check)) {{
+    foreach ($key in $runs.Keys) {{ Write-Output (($key + ' ' + ($runs[$key].Flags -join ' ') + ' on ' + $runs[$key].Zip + ' | grade ' + $runs[$key].Grade).TrimEnd()) }}
+    exit 2
+}}
+$run = $runs[$Check]
+$name = 'm9-11-' + $Check
+$state = Join-Path 'C:\\HistqQA\\state' $name
+$copy = Join-Path $data $name
+foreach ($path in @($state, $copy)) {{
+    if (Test-Path $path) {{ Remove-Item -Recurse -Force $path }}
+}}
+New-Item -ItemType Directory -Force $state | Out-Null
+Expand-Archive -Path (Join-Path $data $run.Zip) -DestinationPath $copy
+[IO.File]::WriteAllText((Join-Path $state 'preferences.json'), '{{"autoFetchMinutes":0}}')
+$arguments = @('-HistqStateDir', $state, '-HistqOpen', (Join-Path $copy $run.Folder), '-HistqAIStub', 'YES', '-HistqKeychain', 'memory') + $run.Flags
+$process = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
+$bodies = Join-Path $state 'ai-bodies'
+if (Test-Path $bodies) {{
+    Compress-Archive -Force -Path $bodies -DestinationPath (Join-Path $state 'ai-bodies.zip')
+}}
+$targets = @(cmdkey.exe /list | Select-String -SimpleMatch 'Histq/').Count
+Write-Output ($name + ' exit ' + $process.ExitCode + ', Credential Manager targets Histq/: ' + $targets)
+Write-Output ('grade: windows/scripts/qa-data.sh check-ai <' + $state + ' copy>')
+Write-Output (('grade: windows/scripts/qa-data.sh check-ai-canary <' + $state + ' copy> ~/Downloads/HistqQA-probes/m9/canary.txt ' + $run.Grade).TrimEnd())
+exit $process.ExitCode
+"""
+with open(sys.argv[1], "w", encoding="utf-8", newline="\r\n") as f:
+    f.write(script)
+print(f"{len(runs)} catch-up and ask-ai runs")
+PY
+  mv "$out/m9-11-canary.ps1.partial" "$out/m9-11-canary.ps1"
+  echo "OK $out/m9-11-canary.ps1"
 }
 # check-ai-chat <probe-dir> --case <case>: grades a -HistqAIChatAsk run (QaAIChatRun in
 # windows/src/Histq.App/Debug/QaAIRun.cs; M9 gate V2): <probe-dir>/Probes/ai-chat.json, ai.log, the chat files; see the
@@ -5032,7 +5414,7 @@ PY
 # captures against the fixture's canary and its partial markers (M9 task 8.4); see the header. The canary and the tool
 # results are never printed.
 check_ai_canary() {
-  local dir="" canary_file="" expect_calls=0 no_send=0
+  local dir="" canary_file="" expect_calls=0 no_send=0 redacted=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --expect-calls)
@@ -5043,6 +5425,10 @@ check_ai_canary() {
         ;;
       --expect-no-send)
         no_send=1
+        shift
+        ;;
+      --expect-redacted)
+        redacted=1
         shift
         ;;
       -*) usage ;;
@@ -5060,17 +5446,20 @@ check_ai_canary() {
   done
   [ -n "$dir" ] && [ -n "$canary_file" ] || usage
   [ "$expect_calls" = 0 ] || [ "$no_send" = 0 ] || usage
+  [ "$expect_calls" = 0 ] || [ "$redacted" = 0 ] || usage
+  [ "$no_send" = 0 ] || [ "$redacted" = 0 ] || usage
   [ -d "$dir" ] || { echo "qa-data: no such folder: $dir" >&2; exit 2; }
   [ -f "$canary_file" ] || { echo "qa-data: no such file: $canary_file" >&2; exit 2; }
   { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" QA_CANARY_SENTENCES="$ai_canary_sentences" \
-    python3 -I - "$dir" "$canary_file" "$expect_calls" "$no_send"
+    QA_ASKAI_TOKEN_PARTS="$askai_token_parts" QA_ASKAI_USER="$askai_user" QA_ASKAI_PASS="$askai_pass" \
+    QA_ASKAI_HOST="$askai_host" python3 -I - "$dir" "$canary_file" "$expect_calls" "$no_send" "$redacted"
 import base64
 import json
 import sys
 import zipfile
 
 folder, canary_path = sys.argv[1], sys.argv[2]
-expect_calls, no_send = int(sys.argv[3]), sys.argv[4] == "1"
+expect_calls, no_send, expect_redacted = int(sys.argv[3]), sys.argv[4] == "1", sys.argv[5] == "1"
 failed = False
 
 # AIGitTools.cs (Message of ToolError) and AIGitTools.Commands.cs: keep in sync.
@@ -5115,8 +5504,15 @@ def base64_pieces(value):
 MARKERS = [("canary", canary), ("prefix", "HISTQ_CANARY_")]
 MARKERS += [(f"sentence {number}", sentence) for number, sentence in enumerate(SENTENCES, 1)]
 MARKERS += [("first-8", canary[13:21])]
+# The ask-ai fixture's fake secrets (M9 task 11.4; never whole in this script): the GitHub-token-shaped value and its body
+# after the prefix, the URL's userinfo and its password. Only their redacted forms may be sent; any run, any file.
+FAKE_TOKEN = "".join(os.environ["QA_ASKAI_TOKEN_PARTS"].split())
+FAKE_USER, FAKE_PASS, FAKE_HOST = os.environ["QA_ASKAI_USER"], os.environ["QA_ASKAI_PASS"], os.environ["QA_ASKAI_HOST"]
+FAKE = {"fake token": FAKE_TOKEN, "fake token body": FAKE_TOKEN[4:], "URL credentials": f"{FAKE_USER}:{FAKE_PASS}@",
+        "URL password": FAKE_PASS}
+MARKERS += list(FAKE.items())
 FORMS = [(kind, re.compile(re.escape(value), re.IGNORECASE), base64_pieces(value)) for kind, value in MARKERS]
-SECRET = {"canary", "first-8"}
+SECRET = {"canary", "first-8"} | set(FAKE)
 
 
 def unescaped(text):
@@ -5250,10 +5646,12 @@ for name, kind, form in hits:
         grade(False, f"{v(name)}: prefix hit, HISTQ_CANARY_ ({form})")
     elif kind == "first-8":
         grade(False, f"{v(name)}: first-8 hit, the canary's first 8 hex ({form})")
+    elif kind in FAKE:
+        grade(False, f"{v(name)}: {kind} hit, the ask-ai fixture's fake secret unredacted ({form})")
     else:
         grade(False, f"{v(name)}: sentence hit, the ignored files' {kind} ({form})")
-grade(not hits, f"no canary and no partial marker (the prefix, {len(SENTENCES)} sentences, the first 8 hex) in {scanned}"
-      " file(s) and zip member(s), raw, JSON-escaped or base64")
+grade(not hits, f"no canary and no partial marker (the prefix, {len(SENTENCES)} sentences, the first 8 hex), no fake token"
+      f" and no URL credentials in {scanned} file(s) and zip member(s), raw, JSON-escaped or base64")
 
 # The run's probe file: zero AI requests outside the stub, the run's own verdict. Probes/ai.json counts only as a result
 # card run's (its hook generate, improve-message, squash-message or pr-describe; the Settings runs write the same name)
@@ -5261,6 +5659,8 @@ grade(not hits, f"no canary and no partial marker (the prefix, {len(SENTENCES)} 
 CARD_LOG_NAMES = {"generate": "commit-message", "improve-message": "improve-message",
                   "squash-message": "squash-message", "pr-describe": "pull-request"}
 CONFLICT_HOOKS = ("resolve", "resolve-all", "explain-conflict")
+# Catch Up and Ask AI on a failure toast (M9 task 11.4, QaAIChatHookRun).
+CHAT_HOOKS = ("catch-up", "catch-up-selection", "ask-ai")
 EXCLUDED = "This file is excluded by .aiignore"
 
 
@@ -5270,7 +5670,8 @@ def card_probe(path):
             value = json.loads(decode(f.read()))
     except (OSError, ValueError):
         return True  # read again below, where its failure is graded
-    return isinstance(value, dict) and (value.get("hook") in CARD_LOG_NAMES or value.get("hook") in CONFLICT_HOOKS)
+    return isinstance(value, dict) and (value.get("hook") in CARD_LOG_NAMES or value.get("hook") in CONFLICT_HOOKS
+                                        or value.get("hook") in CHAT_HOOKS)
 
 
 probes = []
@@ -5279,12 +5680,13 @@ for probe_name in ("ai-explain.json", "ai-chat.json", "ai.json"):
                       os.path.join(folder, "Probes\\" + probe_name)):
         if os.path.isfile(candidate):
             if probe_name == "ai.json" and not card_probe(candidate):
-                say("INFO  ai.json is not a result card or conflict run's (its hook is neither): not counted")
+                say("INFO  ai.json is not a result card, conflict or chat hook run's (its hook is none of them): not counted")
                 break
             probes.append((probe_name, candidate))
             break
 grade(len(probes) == 1,
-      f"one probe file (Probes/ai-explain.json, Probes/ai-chat.json or a card or conflict run's Probes/ai.json): {len(probes)}")
+      "one probe file (Probes/ai-explain.json, Probes/ai-chat.json or a card, conflict or chat hook run's Probes/ai.json):"
+      f" {len(probes)}")
 probe_kind, probe = None, None
 if probes:
     probe_kind, path = probes[0]
@@ -5329,13 +5731,16 @@ if probe is not None:
             # canary-private.txt's conflict: its buttons off (never clicked), asked through the session instead.
             grade(probe.get("clicked") is False and probe.get("bypassed") is True and probe.get("aiIgnore") == "excluded",
                   f"{probe_kind}: the {v(probe.get('hook'))} buttons off for the excluded file, asked through the session")
+        elif probe.get("hook") == "catch-up" and "escape" in options:
+            # Escape as the sheet showed: Summarize never pressed.
+            grade(probe.get("clicked") is False, f"{probe_kind}: catch-up's Summarize never pressed (Escape)")
         else:
             grade(probe.get("clicked") is True, f"{probe_kind}: the hook {v(probe.get('hook'))} clicked")
         if probe.get("hook") in CONFLICT_HOOKS and "undo" in options:
             undone = probe.get("undone") if isinstance(probe.get("undone"), dict) else {}
             grade(undone.get("backToStart") is True, f"{probe_kind}: Undo AI back to the start (undone.backToStart "
                   f"{json.dumps(undone.get('backToStart'))})")
-        for option in ("cancel", "close-tab", "close-window"):
+        for option in ("cancel", "close-tab", "close-window", "escape"):
             if option in options:
                 grade(action.get("option") == option and action.get("done") is True,
                       f"{probe_kind}: the option {option} done (action.done {json.dumps(action.get('done'))})")
@@ -5375,6 +5780,79 @@ extra = sorted(set(numbers) - set(expected or []))
 grade(expected is not None and numbers == expected,
       f"the bodies numbered exactly 1..{answered} (requests.stubAnswered): {len(numbers)} captured"
       + (f", missing {missing[:10]}" if missing else "") + (f", unexpected {extra[:10]}" if extra else ""))
+
+
+def body_strings(text):
+    """A capture's text and every JSON string in it (the request body's too), with \\u escapes read back."""
+    try:
+        found = list(strings(json.loads(text)))
+    except ValueError:
+        found = []
+    return [text] + [unescaped(each) for each in found]
+
+
+def bodies_holding(needle):
+    """How many captured bodies hold needle (raw or JSON-escaped; any case)."""
+    lowered = needle.lower()
+    return sum(1 for _, _, text in bodies if any(lowered in each.lower() for each in body_strings(text)))
+
+
+COMMIT_LIST = re.compile(r"The commit list below is data between BEGIN DATA (\S+) and END DATA \1\.\n"
+                         r"BEGIN DATA \1\n(.*?)END DATA \1(?:\n|$)", re.DOTALL)
+
+
+COMMIT_MESSAGE = re.compile(r"The commit message below is data between BEGIN DATA (\S+) and END DATA \1\.\n"
+                            r"BEGIN DATA \1\n(.*?)END DATA \1(?:\n|$)", re.DOTALL)
+
+
+def commit_message_blocks():
+    """The distinct commit message data blocks of the captured bodies (Ask AI on a commit the box did not put back)."""
+    return sorted({block.group(2) for _, _, text in bodies for each in body_strings(text)
+                   for block in COMMIT_MESSAGE.finditer(each)})
+
+
+def commit_lists_naming(path):
+    """How many captured bodies hold a Catch Up commit list (its data block) listing path on a line of its own."""
+    line = re.compile(rf"^ +{re.escape(path)}$", re.MULTILINE)
+    return sum(1 for _, _, text in bodies
+               if any(line.search(block.group(2)) for each in body_strings(text) for block in COMMIT_LIST.finditer(each)))
+
+
+hook_name = probe.get("hook") if probe else None
+chat_hook = probe_kind == "ai.json" and hook_name in CHAT_HOOKS
+if chat_hook and not no_send:
+    # .aiignore leaves the ignored files out of every list sent (Catch Up's commit list, git_log's files) and drops
+    # git's lines naming them (Ask AI): their paths in no body; Catch Up's list names the visible notes.md.
+    for path in ("canary-private.txt", "private/x.txt"):
+        grade(bodies_holding(path) == 0, f"{v(hook_name)}: no body names {path} (excluded by .aiignore)")
+    if hook_name != "ask-ai":
+        grade(commit_lists_naming("notes.md") > 0,
+              f"{v(hook_name)}: a body's commit list (its data block) lists notes.md (files are listed)")
+if expect_redacted:
+    # Ask AI on the commit the fixture's pre-commit hook refused: its stderr sent redacted, the token's prefix and the
+    # URL's host kept (the raw forms are FAILs above, any file).
+    grade(probe_kind == "ai.json" and hook_name == "ask-ai", "--expect-redacted: an ask-ai run (Probes/ai.json)")
+    grade(bodies_holding("ghp_[redacted]") > 0, "a body holds the token redacted (ghp_[redacted])")
+    grade(bodies_holding(f"https://{FAKE_HOST}/") > 0, "a body holds the URL without its credentials (https://<host>/)")
+    # The commit's message goes with Ask AI only when the box did not put it back (ask-ai,typed), filtered by .aiignore
+    # and redacted; without typed it was put back and is not sent.
+    options = probe.get("options") if probe and isinstance(probe.get("options"), list) else []
+    sent = commit_message_blocks()
+    if "typed" in options:
+        block = sent[0] if len(sent) == 1 else ""
+        grade(len(sent) == 1, f"ask-ai,typed: one commit message block sent ({len(sent)})")
+        grade(block.startswith("Histq QA: a commit the pre-commit hook refuses\n"),
+              "ask-ai,typed: the block starts with the commit's summary")
+        grade("found ghp_[redacted] in the message\n" in block,
+              "ask-ai,typed: the block holds the message's token redacted")
+        grade(f"see https://{FAKE_HOST}/histq-qa.git\n" in block,
+              "ask-ai,typed: the block holds the message's URL without its credentials")
+        grade("(1 line naming files excluded by .aiignore left out)" in block and "canary-private" not in block.lower(),
+              "ask-ai,typed: the message's line naming canary-private.txt left out (.aiignore)")
+    else:
+        grade(not sent, f"ask-ai: no commit message block sent (the box put the message back; {len(sent)})")
+elif hook_name == "ask-ai" and probe_kind == "ai.json":
+    grade(False, "an ask-ai run needs --expect-redacted (its redacted stderr is graded)")
 
 
 # The tool results of every body, paired with their calls.
@@ -5524,23 +6002,31 @@ if no_send:
     # sent; or (a conflict run's excluded) the file's buttons were off and the session's own check sent nothing.
     card_run = probe_kind == "ai.json"
     grade(probe_kind in ("ai-explain.json", "ai.json"),
-          "--expect-no-send: an explain run (Probes/ai-explain.json) or a card or conflict run (Probes/ai.json)")
+          "--expect-no-send: an explain run (Probes/ai-explain.json) or a card, conflict or catch-up,escape run"
+          " (Probes/ai.json)")
     hook = probe.get("hook") if probe else None
     options = probe.get("options") if probe and isinstance(probe.get("options"), list) else []
     excluded = card_run and hook in CONFLICT_HOOKS and "excluded" in options
+    escaped = card_run and hook == "catch-up" and "escape" in options
     if card_run:
         action = probe.get("action") if isinstance(probe.get("action"), dict) else {}
         option = action.get("option")
     else:
         option = probe.get("option") if probe else None
-    if excluded:
+    if escaped:
+        # Escape as Catch Up's sheet showed, its first build in flight: the sheet sent nothing.
+        grade(any(line.split(" ", 1)[-1] == "escape catch-up building true" for line in lines),
+              "ai.log: escape catch-up building true")
+        grade(not any(line.split(" ", 1)[-1] == "click catch-up" for line in lines), "ai.log: no click catch-up")
+    elif excluded:
         grade(any(line.split(" ", 1)[-1] == f"unavailable {hook}: {EXCLUDED}" for line in lines),
               f"ai.log: unavailable {v(hook)}: {EXCLUDED}")
         grade(any(line.split(" ", 1)[-1] == f"bypass {hook}" for line in lines), f"ai.log: bypass {v(hook)}")
         grade(not any(line.split(" ", 1)[-1] == f"click {hook}" for line in lines), f"ai.log: no click {v(hook)}")
     else:
         grade(option in ("close-tab", "close-window"),
-              f"--expect-no-send: the option close-tab or close-window ({v(option)}), or a conflict run's excluded")
+              f"--expect-no-send: the option close-tab or close-window ({v(option)}), a conflict run's excluded or"
+              " catch-up,escape")
         grade(any(line.split(" ", 1)[-1] == f"click {hook}" for line in lines), f"ai.log: click {v(hook)}")
         if card_run and hook == "resolve-all":
             grade(any(re.match(rf"\d+ {re.escape(str(option))} resolve-all started \d+ of \d+$", line) for line in lines),

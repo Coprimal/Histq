@@ -628,6 +628,26 @@ public sealed class AIPromptsTests
 
     // MARK: - Windows rows
 
+    /// <summary>Windows: a failed commit's message loses its lines naming an ignored file too (the Mac filters only git's
+    /// message), before its secrets are masked and it is cut.</summary>
+    [Fact]
+    public void ErrorContextDropsIgnoredLinesOfTheCommitMessage()
+    {
+        var ignore = new AIIgnore("secrets/**\n");
+        var token = "ghp_" + string.Concat(Enumerable.Repeat("Ab1", 12));
+        var commitMessage = "Fix the login\n\nmoved secrets/prod.yml aside\nkey " + token;
+        var context = AIPrompts.ChatErrorContext("Commit", "hook exited with code 1", commitMessage, ignore, One);
+
+        Assert.DoesNotContain("secrets/", context, StringComparison.Ordinal);
+        Assert.DoesNotContain(token, context, StringComparison.Ordinal);
+        Assert.Contains("BEGIN DATA histq-1\n"
+                        + "Fix the login\n\nkey ghp_[redacted]\n"
+                        + "(1 line naming files excluded by .aiignore left out)\n"
+                        + "END DATA histq-1", context, StringComparison.Ordinal);
+        Assert.Contains(commitMessage, AIPrompts.ChatErrorContext("Commit", "x", commitMessage, null, One)
+            .Replace("ghp_[redacted]", token, StringComparison.Ordinal), StringComparison.Ordinal);
+    }
+
     /// <summary>Windows: hook and git output names files in Windows path forms (a drive letter, backslashes, <c>.\</c>,
     /// <c>..\</c>, another case); each such line naming an ignored file is left out too.</summary>
     [Fact]

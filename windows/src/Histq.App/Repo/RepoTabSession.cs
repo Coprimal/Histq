@@ -303,6 +303,10 @@ internal sealed partial class RepoTabSession : IDisposable
     /// before. The command bar's branch capsule reads them when its tab is selected again. UI thread.</summary>
     internal Refs? ShownRefs { get; private set; }
 
+    /// <summary>The log of the last data handed out (<see cref="Loaded"/>); null before. Catch Up looks the clicked
+    /// commit up in it at the click (the Mac's <c>log.value</c>). UI thread.</summary>
+    internal RepoSnapshot? ShownSnapshot { get; private set; }
+
     /// <summary>The first rows were handed out (git is resolved then): the tools may be selected
     /// (<see cref="SelectTool"/>). UI thread.</summary>
     internal bool HasRows { get; private set; }
@@ -1148,6 +1152,7 @@ internal sealed partial class RepoTabSession : IDisposable
                 ShownStatus = data.Snapshot.Status;
                 NewestStash = data.Snapshot.Stashes.Count > 0 ? data.Snapshot.Stashes[0] : null;
                 ShownRefs = data.Refs ?? ShownRefs;
+                ShownSnapshot = data.Snapshot;
                 if (data.Refs is not null)
                     ListRemoteTagsOnOpen();
                 LoadSubmodulesAfter(data);

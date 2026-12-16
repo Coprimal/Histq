@@ -30,6 +30,7 @@
 // opens the form (CreatePrDialog) only once that push went through (RepoTabSession.PushForPullRequestAsync); each
 // disabled with the Mac's reason ("GitHub is not connected for this tab: …", no remote, no other branch). Copy ›
 // "Link to <remote branch>" (copyLink 845-851, webLink 798-832) on a local branch with an upstream and a remote branch.
+using Histq.App.AI;
 using Histq.App.Graph;
 using Histq.App.Hosting;
 using Histq.App.Rebase;
@@ -558,16 +559,21 @@ internal static class RefMenus
     };
 
     /// <summary>
-    /// A graph badge's menu (the Mac's RepoMenus.badge at 52c12c9 keeps its ref part): <see cref="Ref"/> (grouped), then for a
-    /// branch other than the checked-out one at <paramref name="hash"/> (null: no compare), "Compare with Current
-    /// Branch" (<paramref name="compare"/>, as the commit menu's ref submenu has it). The commit's own items stay on the
-    /// row's menu.
+    /// A graph badge's menu (the Mac's RepoMenus.badge at 52c12c9 keeps its ref part): <see cref="Ref"/> (grouped),
+    /// with Catch Up for the commit at <paramref name="hash"/> (<see cref="GraphMenus.CatchUpEntries"/>, the selected
+    /// commits of <paramref name="selection"/> for "Catch Up on N Commits…") ending its AI submenu (RepoMenus.badge at
+    /// ee39bcc; a badge without one gets an AI submenu for it at the end of the ref's part), then for a branch other
+    /// than the checked-out one at <paramref name="hash"/> (null: no compare), "Compare with Current Branch"
+    /// (<paramref name="compare"/>, as the commit menu's ref submenu has it). The commit's own items stay on the row's
+    /// menu.
     /// </summary>
     public static List<MenuFlyoutItemBase> Badge(
         SidebarRowKind kind, string name, string? hash, IRepoMenuHost host, TabContextMenu.MenuActions actions,
-        Action<CompareTarget> compare)
+        Action<CompareTarget> compare, IReadOnlyList<GraphItem>? selection = null)
     {
         List<MenuFlyoutItemBase> items = Ref(kind, name, host, actions, grouped: true);
+        if (hash is not null)
+            AddCatchUp(items, hash, selection ?? [], host, actions);
         if (kind == SidebarRowKind.Tag || hash is null || host.Refs is not { } refs)
             return items;
         LocalBranch? current = refs.Head is Head.Branch head
@@ -581,6 +587,30 @@ internal static class RefMenus
         }
 
         return items;
+    }
+
+    /// <summary>A badge's Catch Up (<see cref="GraphMenus.CatchUpEntries"/>): after a separator at the end of the ref's
+    /// AI submenu, or in an AI submenu of its own appended to <paramref name="items"/> when the ref has none (a remote
+    /// branch, a tag). Nothing while Show AI features is off.</summary>
+    private static void AddCatchUp(
+        List<MenuFlyoutItemBase> items, string hash, IReadOnlyList<GraphItem> selection, IRepoMenuHost host,
+        TabContextMenu.MenuActions actions)
+    {
+        if (!AISetup.Shared.ShowFeatures)
+            return;
+        List<string> selected = [.. selection.Where(item => item.Kind == GraphItemKind.Commit).Select(item => item.Id)];
+        List<GraphMenus.CatchUpEntry> entries = GraphMenus.CatchUpEntries(hash, selected, host);
+        if (items.OfType<MenuFlyoutSubItem>()
+                .FirstOrDefault(item => string.Equals(item.Text, "AI", StringComparison.Ordinal)) is not { } ai)
+        {
+            items.AddRange(GraphMenus.AIMenu([], actions, entries));
+            return;
+        }
+
+        // The ref's own AI submenu: its items, then Catch Up after a separator.
+        ai.Items.Add(new MenuFlyoutSeparator());
+        foreach (MenuFlyoutItemBase item in GraphMenus.CatchUpItems(entries, actions))
+            ai.Items.Add(item);
     }
 
     // Pull requests (GraphMenus.swift 1258-1365 at 76522de) and the web links (796-857).

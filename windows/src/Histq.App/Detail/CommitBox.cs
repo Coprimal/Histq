@@ -26,7 +26,8 @@ namespace Histq.App.Detail;
 /// thread: <c>git log -1 --format=%B</c>, never the sanitized display text) into the fields: its first line, then the
 /// rest; a commit whose fields still read so amends with the message as it is (<c>--no-edit</c>, byte for byte). Amend
 /// off puts the typed text back. Commit clears the box at once (text typed meanwhile is kept); a failure puts the draft
-/// back only into an empty box, else names the lost message in a toast (<see cref="ToastRequested"/>). Code only.
+/// back only into an empty box, else names the lost message in a toast (<see cref="ToastRequested"/>) and its failure
+/// toast's Ask AI sends that message too (WIPPanel.swift 1004-1032 at ee39bcc). Code only.
 /// </para>
 /// <para>
 /// Explain (an <see cref="AIHookButton"/> in the header; WIPPanel.swift 745-800 at ee39bcc, seam <c>explain-wip</c>)
@@ -420,12 +421,14 @@ internal sealed partial class CommitBox : Grid
         _ = CommitAsync();
     }
 
-    /// <summary>Commit or Amend: the box cleared at once, then the write; on failure the draft comes back into an
-    /// empty box, else the lost message goes into a toast.</summary>
-    private async Task CommitAsync()
+    /// <summary>Commit or Amend: the box cleared at once, then the write; true when it went through. On failure the draft
+    /// comes back into an empty box, else the lost message goes into a toast and, decided at the failure before its toast
+    /// shows (<see cref="RepoOperation.AskAI"/>), into what the failure toast's Ask AI sends (the Mac's
+    /// <c>askAIAboutFailure(commitMessage:)</c>); an Ask AI on a failure put back sends git's output only.</summary>
+    private async Task<bool> CommitAsync()
     {
         if (!CanCommit)
-            return;
+            return false;
         CommitDraft draft = _session.Draft.Copy();
         string message = Message();
         bool amend = draft.Amend;
@@ -436,11 +439,22 @@ internal sealed partial class CommitBox : Grid
         _load++;
         _session.Draft = new CommitDraft();
         ShowDraft();
-        Task<bool> write = amend ? _session.AmendAsync(unchanged ? null : message) : _session.CommitAsync(message);
+        // Decided at the failure, before its toast: the box changed meanwhile (text typed, or Amend on), so the message
+        // is not put back and goes with Ask AI. Final: a message Ask AI sends is never put back as well.
+        bool attached = false;
+        AIFailure WithLostMessage(AIFailure failure)
+        {
+            attached = !_session.Draft.IsEmpty;
+            return attached ? failure with { CommitMessage = message } : failure;
+        }
+
+        Task<bool> write = amend
+            ? _session.AmendAsync(unchanged ? null : message, WithLostMessage)
+            : _session.CommitAsync(message, WithLostMessage);
         ShowState();
         if (await write)
-            return;
-        if (_session.Draft.IsEmpty)
+            return true;
+        if (!attached && _session.Draft.IsEmpty)
         {
             _session.Draft = draft;
             ShowDraft();
@@ -449,5 +463,7 @@ internal sealed partial class CommitBox : Grid
         {
             ToastRequested?.Invoke(amend ? "Amend" : "Commit", "The box has new text, so the message was not put back: " + message);
         }
+
+        return false;
     }
 }

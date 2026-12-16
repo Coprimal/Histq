@@ -527,6 +527,8 @@ public static partial class AIPrompts
     /// are left out first (<see cref="DroppingIgnoredLines"/>). A failed commit's <paramref name="commitMessage"/> goes in
     /// its own block, cut to its first <see cref="MaxErrorCommitMessageCharacters"/> characters, which the message's
     /// share gives up, so the two together stay within <see cref="MaxErrorCharacters"/>.
+    /// Windows: the commit message's lines that name an excluded file are left out too, before it is redacted and cut (the
+    /// Mac filters only git's message).
     /// </summary>
     public static string ChatErrorContext(
         string title, string message, string? commitMessage = null, AIIgnore? ignore = null, Func<string>? token = null)
@@ -539,7 +541,8 @@ public static partial class AIPrompts
         message = DroppingIgnoredLines(message, ignore);
         if (commitMessage is not null)
         {
-            var kept = CharacterPrefix(DisplayText.RedactSecrets(commitMessage), MaxErrorCommitMessageCharacters);
+            var kept = CharacterPrefix(
+                DisplayText.RedactSecrets(DroppingIgnoredLines(commitMessage, ignore)), MaxErrorCommitMessageCharacters);
             limit -= CharacterCount(kept);
             blocks.Add(new AIDataBlock(AIDataLabel.ErrorMessage, ErrorTail(message, limit)));
             blocks.Add(new AIDataBlock(AIDataLabel.CommitMessage, kept));
