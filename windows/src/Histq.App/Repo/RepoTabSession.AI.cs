@@ -29,10 +29,28 @@
 //   Windows text); once the tab closed it ends quietly, as the Mac's builder throws CancellationError when its session
 //   is gone.
 // - An Explain's user line holds the commit's subject: it is made safe to show (DisplayText.Sanitize).
+//
+// The result card (Generate Message, Improve, the squash's and Create Pull Request's Generate; RepoSession.swift
+// 5140-5190 startAI / aiPrompt(for:) / closeAI and 5238-5365 aiLanguages / aiPrompt / aiIgnore at ee39bcc, and
+// RepoSession+AIChat.swift 122-148 continueInChat(run:) / openAIChatAfterForm): `StartAI` opens the card in the click's
+// call and starts its run (AIResultSheet.cs); the job's content is read off the UI thread with the read environment in
+// the worktree's root, filtered with its `.aiignore` (read once, so the digest agrees) and budgeted, then the answer
+// streams in. Cancel, Escape, Close, Apply, the tab hidden (another tab selected), the tab closed or its layout
+// unmounted, and the window closed stop the run and close the card (`CloseAI`).
+// Windows:
+// - Settings › AI's languages and the job's instructions are read as the job starts, off the UI thread (a preferences
+//   write holds them while it saves the file), not at the click; the branch is taken at the click.
+// - The diffs and logs are read in the worktree's root (as the chat's), the Mac's in the tab's folder; the squash job
+//   needs the repo's folders too (for its digest), so while they are not resolved it fails as "can't be read".
+// - The Mac's page change (Settings or onboarding over the window) has no Windows twin: Settings is its own window.
+// - Continue in Chat over a form (the card was opened with the form's ContentDialog) opens the chat once that dialog
+//   closed, as the Mac's openAIChatAfterForm does when the form's request is cleared.
 using Histq.App.AI;
 using Histq.App.AI.Chat;
 using Histq.App.Shell;
 using Histq.Core;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 
 namespace Histq.App.Repo;
 
@@ -244,6 +262,226 @@ internal sealed partial class RepoTabSession
         }
     }
 
+    // MARK: The result card (UI thread, but for the prompt builders)
+
+    /// <summary>The result card's run while the card shows; null while none does.</summary>
+    private AIRun? _aiRun;
+
+    /// <summary>The result card while it shows.</summary>
+    private AIResultSheet? _aiSheet;
+
+    /// <summary>The result card's run while the card shows (running or finished); null while none does. A form under
+    /// the card (Create Pull Request) never runs its own action while this is set. UI thread.</summary>
+    internal AIRun? AIResultRun => _aiRun;
+
+    /// <summary>The result card while it shows; null while none does. UI thread.</summary>
+    internal AIResultSheet? AIResultCard => _aiSheet;
+
+    /// <summary>
+    /// An AI button's click (Generate Message, Improve, the squash's or Create Pull Request's Generate): the result card
+    /// opens over <paramref name="root"/>'s window in this call (its skeleton shows in the click's frame), and a card
+    /// already open closes first; the job's content is read and its prompt built off the UI thread, then the answer
+    /// streams in. Apply hands the answer (<see cref="AIPrompt.Answer"/>) to <paramref name="apply"/> on the UI thread,
+    /// then the card closes. <paramref name="form"/>: the ContentDialog the card opens over (the rebase sheet, the Create
+    /// Pull Request form), which stays open under it; Continue in Chat then opens the chat once it closed. Only a click
+    /// gets here. Nothing happens once the tab closed. UI thread.
+    /// </summary>
+    internal void StartAI(AIJob job, XamlRoot root, Action<string> apply, ContentDialog? form = null)
+    {
+        if (_disposed)
+            return;
+        CloseAI();
+        AISetup setup = AISetup.Shared;
+        var run = new AIRun(job, setup.Provider, setup.Model(setup.Provider), apply);
+        _aiRun = run;
+        AIResultSheet sheet = AIResultSheet.Show(root, this, run, form);
+        _aiSheet = sheet;
+        run.Start(AIPromptFor(job));
+        // Last: its QA hook may close the card, the tab or the window here (CloseAI then cancels the run).
+        sheet.AnnounceShown();
+    }
+
+    /// <summary>Cancel, Escape, Close, Apply, the tab hidden, closed or unmounted, the window closed, a new job: stops
+    /// the result card's job (its stream, if any) and closes the card. UI thread.</summary>
+    internal void CloseAI()
+    {
+        AIRun? run = _aiRun;
+        AIResultSheet? sheet = _aiSheet;
+        _aiRun = null;
+        _aiSheet = null;
+        run?.Cancel();
+        sheet?.Dismiss();
+    }
+
+    /// <summary>
+    /// Continue in Chat on a finished card: closes only the card (a <paramref name="form"/> under it stays, with its
+    /// input), then a new chat is seeded in this call with the job's title as the user's line, a fixed sentence for the
+    /// model, the job's data blocks (<see cref="AIPrompt.Data"/>, never <see cref="AIPrompt.User"/>) as the hidden
+    /// context, stamped with the digest of the <c>.aiignore</c> they were filtered with
+    /// (<see cref="AIRun.IgnoreDigest"/>), and the answer as the assistant's entry. Nothing is sent until the user
+    /// follows up. The chat card opens at once, or once <paramref name="form"/> closed. UI thread.
+    /// </summary>
+    internal void ContinueInChat(AIRun run, ContentDialog? form)
+    {
+        if (_disposed || run.Prompt is not { } prompt || run.Answer is not { } answer)
+            return;
+        CloseAI();
+        AIChatModel chat = AIChat;
+        chat.Seed(
+            run.Job.Title, run.Job.SeedModelText, AIPrompts.ChatSeedContext(prompt.Data), answer, run.IgnoreDigest);
+        if (form is null)
+        {
+            chat.IsExpanded = true;
+            return;
+        }
+
+        void OpenAfterForm(ContentDialog dialog, ContentDialogClosedEventArgs args)
+        {
+            dialog.Closed -= OpenAfterForm;
+            if (!_disposed)
+                AIChat.IsExpanded = true;
+        }
+
+        form.Closed += OpenAfterForm;
+    }
+
+    /// <summary>What a run of <paramref name="job"/> builds its prompt with: the branch is taken now (at the click),
+    /// the rest is read off the UI thread with the read environment in the worktree's root (<see cref="WithAIRepoAsync"/>:
+    /// "can't be read" while git or the repo's folders are not resolved; cancelled once the tab closed). UI
+    /// thread.</summary>
+    private Func<CancellationToken, Task<(AIPrompt Prompt, string? IgnoreDigest)>> AIPromptFor(AIJob job)
+    {
+        string? branch = ShownRefs?.Head switch
+        {
+            Head.Branch head => head.Name,
+            Head.Unborn unborn => unborn.Name,
+            _ => null,
+        };
+        Preferences preferences = _preferences;
+        return ct => WithAIRepoAsync(
+            (runner, root, env, token) => AIPromptAsync(job, preferences, branch, runner, root, env, token), ct);
+    }
+
+    /// <summary>
+    /// The prompt of <paramref name="job"/> and the <see cref="AIIgnore.Digest"/> of the <c>.aiignore</c> it was
+    /// filtered with, in the commit messages' language with the job's own instructions (Settings › AI, read now):
+    /// <list type="bullet">
+    /// <item>A commit message: the staged diff, or with Amend the whole amended commit's
+    /// (<see cref="DiffReader.PatchSource.StagedAgainstParent"/>), without what <c>.aiignore</c> and the skip list leave
+    /// out; <see cref="AIJobError.Kind.NothingStaged"/> for nothing staged (not when amending). The branch (taken at the
+    /// click) and the last 5 subjects (before the amended commit; none when they can't be read) go with it, and the
+    /// current message only when amending.</item>
+    /// <item>Improve: the commit's diff, filtered, never summary only (Apply replaces the whole message);
+    /// <see cref="AIJobError.Kind.NoChanges"/> for a hash that is not an object id.</item>
+    /// <item>A squash: the messages only (no diff, so nothing for <c>.aiignore</c> to leave out); an unreadable
+    /// <c>.aiignore</c> only leaves the digest out.</item>
+    /// <item>A pull request: the full messages of its last 50 commits (<see cref="AIJobError.Kind.NoCommits"/>
+    /// without one), the branch diff filtered (<see cref="AIJobError.Kind.AllIgnored"/> when nothing is left) and the
+    /// template at its ref, a template file <c>.aiignore</c> matches skipped.</item>
+    /// </list>
+    /// An <c>.aiignore</c> that can't be read throws <see cref="AIIgnore.LoadError"/> (but for a squash), so nothing is
+    /// sent unfiltered. Off the UI thread.
+    /// </summary>
+    private static async Task<(AIPrompt Prompt, string? IgnoreDigest)> AIPromptAsync(
+        AIJob job, Preferences preferences, string? branch, GitRunner runner, string root,
+        Dictionary<string, string> env, CancellationToken ct)
+    {
+        AIResponseLanguage language = AILanguage(preferences, PrefKey.AiCommitLanguage);
+        string instructions = preferences.Get<string>(
+            job is AIJob.PullRequest ? PrefKey.AiPullRequestInstructions : PrefKey.AiCommitInstructions);
+        switch (job)
+        {
+            case AIJob.CommitMessage commit:
+            {
+                string diff = await DiffReader.PatchTextAsync(
+                    commit.Amend ? DiffReader.PatchSource.StagedAgainstParent : DiffReader.PatchSource.Staged,
+                    runner, root, env, ct).ConfigureAwait(false);
+                if (!commit.Amend && diff.Length == 0)
+                    throw new AIJobError(AIJobError.Kind.NothingStaged);
+                (string kept, string digest) = await AIFilteredAsync(diff, runner, root, env, ct).ConfigureAwait(false);
+                IReadOnlyList<string> subjects = await RecentSubjectsAsync(
+                    runner, root, env, commit.Amend ? "HEAD^" : "HEAD", ct).ConfigureAwait(false);
+                bool current = commit.Amend && commit.CurrentMessage.Trim().Length > 0;
+                AIPrompt prompt = AIPrompts.CommitMessage(
+                    kept, language, commit.SummaryOnly, instructions, branch, subjects,
+                    current ? commit.CurrentMessage : null);
+                return (prompt, digest);
+            }
+
+            case AIJob.ImproveMessage improve:
+            {
+                if (!GitOperations.IsObjectID(improve.Hash))
+                    throw new AIJobError(AIJobError.Kind.NoChanges);
+                string diff = await DiffReader.PatchTextAsync(
+                    DiffReader.PatchSource.Commit(improve.Hash), runner, root, env, ct).ConfigureAwait(false);
+                (string kept, string digest) = await AIFilteredAsync(diff, runner, root, env, ct).ConfigureAwait(false);
+                AIPrompt prompt = AIPrompts.CommitMessage(
+                    kept, language, summaryOnly: false, instructions, currentMessage: improve.Message);
+                return (prompt, digest);
+            }
+
+            case AIJob.SquashMessage squash:
+            {
+                AIPrompt prompt = AIPrompts.SquashMessage(squash.Messages, language, instructions);
+                string? digest;
+                try
+                {
+                    digest = AIIgnore.Digest(await AIIgnore.LoadAsync(root, runner, env, ct).ConfigureAwait(false));
+                }
+                catch (AIIgnore.LoadError)
+                {
+                    digest = null;
+                }
+
+                return (prompt, digest);
+            }
+
+            case AIJob.PullRequest pullRequest:
+            {
+                GitResult log = await runner.RunAsync(
+                    ["log", "-z", "--no-show-signature", "--format=%B", "--max-count=50", "--end-of-options",
+                        $"{pullRequest.Base}..{pullRequest.Head}", "--"],
+                    root, env, ct: ct).ConfigureAwait(false);
+                List<string> messages = [.. log.Text.Split('\0').Where(message => message.Trim().Length > 0)];
+                if (messages.Count == 0)
+                    throw new AIJobError(AIJobError.Kind.NoCommits);
+                string diff = await DiffReader.PatchTextAsync(
+                    DiffReader.PatchSource.Branch(pullRequest.Base, pullRequest.Head), runner, root, env, ct)
+                    .ConfigureAwait(false);
+                AIIgnore? ignore = await AIIgnore.LoadAsync(root, runner, env, ct).ConfigureAwait(false);
+                if (AIPrompts.FilteredUnlessAllIgnored(diff, ignore) is not { } kept)
+                    throw new AIJobError(AIJobError.Kind.AllIgnored);
+                Func<string, bool>? skip = ignore is null ? null : path => ignore.Matches(path);
+                string? template = await PullRequestTemplate.ReadAsync(
+                    pullRequest.TemplateRef, runner, root, env, skip, pullRequest.Kind, ct: ct).ConfigureAwait(false);
+                AIPrompt prompt = AIPrompts.PullRequest(messages, kept, template, language, instructions);
+                return (prompt, AIIgnore.Digest(ignore));
+            }
+
+            default:
+                throw new AIJobError(AIJobError.Kind.NoChanges);
+        }
+    }
+
+    /// <summary>The subjects of the last 5 commits of <paramref name="range"/>, newest first (the Mac's
+    /// <c>readSubjects</c>); none when they can't be read (an unborn branch, the root commit's parent). Off the UI
+    /// thread.</summary>
+    private static async Task<IReadOnlyList<string>> RecentSubjectsAsync(
+        GitRunner runner, string root, Dictionary<string, string> env, string range, CancellationToken ct)
+    {
+        try
+        {
+            GitResult output = await runner.RunAsync(
+                ["log", "-z", "--no-show-signature", "--format=%s", "--max-count=5", "--end-of-options", range, "--"],
+                root, env, ct: ct).ConfigureAwait(false);
+            return [.. output.Text.Split('\0').Where(subject => subject.Length > 0)];
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            return [];
+        }
+    }
+
     // MARK: Hidden contexts (off the UI thread)
 
     /// <summary>Runs <paramref name="read"/> with the tab's runner, the worktree's root and its read environment (never a
@@ -328,21 +566,36 @@ internal sealed partial class RepoTabSession
         return (kept, AIIgnore.Digest(ignore));
     }
 
-    /// <summary>The tab's window closed: stops the running turn (its partial answer is saved); nothing more is sent
-    /// once the window is gone. A chat never made is not made. UI thread.</summary>
-    internal void StopAIChat() => _aiChat?.Stop();
+    /// <summary>The tab's window closed: the result card's job stops and the card closes, and the chat's running turn
+    /// stops (its partial answer is saved); nothing more is sent once the window is gone. A chat never made is not made.
+    /// UI thread.</summary>
+    internal void StopAIChat()
+    {
+        CloseAI();
+        _aiChat?.Stop();
+    }
 
-    /// <summary>The tab closed (<see cref="Dispose"/>): the turn stops and the chat refuses later sends.</summary>
-    private void DisposeAIChat() => _aiChat?.Dispose();
+    /// <summary>The tab closed (<see cref="Dispose"/>): the result card's job stops and the card closes, the turn stops
+    /// and the chat refuses later sends.</summary>
+    private void DisposeAIChat()
+    {
+        CloseAI();
+        _aiChat?.Dispose();
+    }
 
     /// <summary>The chat's system prompt with Settings › AI's response language and Explain instructions as they are now
     /// (English for a missing or unknown language). Off the UI thread.</summary>
-    internal static string AIChatSystem(Preferences preferences)
+    internal static string AIChatSystem(Preferences preferences) =>
+        AIPrompts.ChatSystem(
+            AILanguage(preferences, PrefKey.AiResponseLanguage), preferences.Get<string>(PrefKey.AiExplainInstructions));
+
+    /// <summary>A language of Settings › AI (<paramref name="key"/>: explanations' or commit messages'); English for a
+    /// missing or unknown value (the Mac's <c>aiLanguages</c>). Off the UI thread.</summary>
+    private static AIResponseLanguage AILanguage(Preferences preferences, PrefKey key)
     {
-        string raw = preferences.Get<string>(PrefKey.AiResponseLanguage);
-        AIResponseLanguage language = Enum.GetValues<AIResponseLanguage>()
+        string raw = preferences.Get<string>(key);
+        return Enum.GetValues<AIResponseLanguage>()
             .FirstOrDefault(each => string.Equals(each.RawValue, raw, StringComparison.Ordinal), AIResponseLanguage.English);
-        return AIPrompts.ChatSystem(language, preferences.Get<string>(PrefKey.AiExplainInstructions));
     }
 
     /// <summary>The worktree's current <c>.aiignore</c> digest, with the read environment; null while git or the

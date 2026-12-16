@@ -128,7 +128,9 @@ namespace Histq.App
     /// (<see cref="AIStub"/>), the in-memory AI key store (<see cref="Support.AIKeys"/>), the Settings › AI hooks
     /// <c>test</c>, <c>load-models</c> and <c>save-key</c> (see <see cref="QaAIRun"/>), the explain run of the hooks
     /// <c>explain</c>, <c>explain-wip</c> and <c>explain-unstaged</c> with its <c>Probes\ai-explain.json</c> (see
-    /// <see cref="QaAIExplainRun"/>)
+    /// <see cref="QaAIExplainRun"/>), the result card's run of the hooks <c>generate</c>, <c>improve-message</c>,
+    /// <c>squash-message</c> and <c>pr-describe</c> with its <c>Probes\ai.json</c> and the openers
+    /// <c>-HistqRewordRow</c>, <c>-HistqOpenSquash</c> and <c>-HistqOpenCreatePR</c> (see <see cref="QaAICardRun"/>)
     /// and the chat run with its <c>Probes\ai-chat.json</c> (see <see cref="QaAIChatRun"/>).</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
@@ -19384,6 +19386,9 @@ namespace Histq.App
     /// <item><c>-HistqAIStubAnswer &lt;file.json&gt;</c>: <see cref="StubAnswer"/>.</item>
     /// <item><c>-HistqAIChatAsk &lt;text&gt;</c>: <see cref="ChatAsk"/>; <c>-HistqAIChatSend &lt;text&gt;</c>:
     /// <see cref="ChatSend"/>; Windows-only <c>-HistqAIChatStop &lt;n&gt;</c>: <see cref="ChatStop"/>.</item>
+    /// <item>The result card's openers (M9 task 9.6): <c>-HistqRewordRow &lt;n&gt;</c> (<see cref="RewordRow"/>),
+    /// <c>-HistqOpenSquash ["&lt;rev&gt;,&lt;rev&gt;…"]</c> (<see cref="OpenSquash"/>) and <c>-HistqOpenCreatePR
+    /// &lt;branch&gt;</c> (<see cref="OpenCreatePr"/>), taken by the card run.</item>
     /// </list>
     /// </summary>
     internal static class QaAIFlags
@@ -19453,6 +19458,40 @@ namespace Histq.App
         /// <summary>Windows-only <c>-HistqAIChatStop &lt;n&gt;</c>: the chat run clicks Stop after the answer's
         /// <c>n</c>th text update (1-10000); null without it or for another value.</summary>
         internal static int? ChatStop { get; } = Flags.Int(ChatStopFlag) is { } n and >= 1 and <= 10_000 ? n : null;
+
+        internal const string RewordRowFlag = "-HistqRewordRow";
+        internal const string OpenSquashFlag = "-HistqOpenSquash";
+        internal const string OpenCreatePrFlag = "-HistqOpenCreatePR";
+
+        /// <summary>The squash <c>-HistqOpenSquash</c> opens without revisions (no value, <c>YES</c>, or another Histq
+        /// flag after it): HEAD and its parent.</summary>
+        internal const string DefaultSquash = "HEAD~1,HEAD";
+
+        /// <summary>The Mac's <c>-HistqRewordRow &lt;n&gt;</c> (1-based, 1-100; InteractiveRebaseView.swift 227-232 at
+        /// ee39bcc): the card run (<see cref="QaAICardRun"/>, hook <c>improve-message</c>) opens "Interactive Rebase from
+        /// Here…" on <c>HEAD~&lt;n-1&gt;</c> (Windows has no <c>-HistqOpenRebase</c>: row n is then HEAD) and turns row n
+        /// to Reword as its action menu does; null without it or for another value.</summary>
+        internal static int? RewordRow { get; } = Flags.Int(RewordRowFlag) is { } row and >= 1 and <= 100 ? row : null;
+
+        /// <summary>The Mac's <c>-HistqOpenSquash "&lt;rev&gt;,&lt;rev&gt;…"</c> (RepoSession.swift 1585-1589 and
+        /// 5907-5930 at ee39bcc): the card run (hook <c>squash-message</c>) resolves the revisions and opens the squash
+        /// sheet on them as "Squash N Commits…" does; <see cref="DefaultSquash"/> when the flag has no revisions; null
+        /// without the flag.</summary>
+        internal static string? OpenSquash { get; } = !Arguments.Contains(OpenSquashFlag, StringComparer.Ordinal)
+            ? null
+            : Flags.String(OpenSquashFlag) is { } revisions && revisions.Trim().Length > 0
+                && !revisions.StartsWith("-Histq", StringComparison.Ordinal)
+                && !string.Equals(revisions, "YES", StringComparison.Ordinal)
+                    ? revisions
+                    : DefaultSquash;
+
+        /// <summary>The Mac's <c>-HistqOpenCreatePR &lt;branch&gt;</c> (RepoSession.swift 1532-1545 at ee39bcc): the card
+        /// run (hook <c>pr-describe</c>, with <c>-HistqGitHubStub YES</c>) opens the Create Pull Request form from the
+        /// hosting remote's <c>&lt;remote&gt;/&lt;branch&gt;</c> once the tab is connected; null without it.</summary>
+        internal static string? OpenCreatePr { get; } = Flags.String(OpenCreatePrFlag) is { } branch
+            && branch.Trim().Length > 0 && !branch.StartsWith("-Histq", StringComparison.Ordinal)
+                ? branch.Trim()
+                : null;
     }
 }
 

@@ -4,7 +4,7 @@
     the window. Leading: the repo dropdown, the branch dropdown and the profile chip (repo tabs only), then the workspace
     dropdown (workspace windows only). The other trailing capsules come with the milestone that implements each action
     (absent until then). Trailing: History (Undo, Redo), Sync (Pull ▾, Push ▾, Fetch), Stash and Pop, Row Height (the
-    graphs' row density).
+    graphs' row density), then Tools (AI Chat; Terminal, Search and Settings come with their milestones).
 -->
 <UserControl
     x:Class="Histq.App.Shell.CommandBar"
@@ -34,6 +34,7 @@
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
@@ -334,5 +335,24 @@
                 <MenuFlyout x:Name="RowHeightMenu" Placement="BottomEdgeAlignedRight" />
             </DropDownButton.Flyout>
         </DropDownButton>
+
+        <!-- Tools (HeaderToolbar.swift's aiChatItem at ee39bcc, before Terminal, Search and Settings, which are not
+             ported yet): AI Chat shows or hides the selected repo tab's chat card. Hidden while Settings › AI "Show AI
+             features" is off, greyed on a Welcome tab; its sparkles (a path) and its tooltip are set in code, the
+             tooltip on a hit-testable wrapper so a greyed button still says why. -->
+        <Border
+            x:Name="AIChatTip"
+            Grid.Column="9"
+            VerticalAlignment="Center"
+            Background="Transparent">
+            <Button
+                x:Name="AIChatButton"
+                Width="32"
+                Height="{StaticResource CommandButtonHeight}"
+                Padding="0"
+                AutomationProperties.Name="AI Chat"
+                CornerRadius="14"
+                IsEnabled="False" />
+        </Border>
     </Grid>
 </UserControl>

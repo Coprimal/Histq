@@ -1,5 +1,5 @@
 // The AI settings the AI buttons and Settings › AI share: the active provider, each provider's model, the custom base
-// URL and "Show AI features" (preferences), and whether each provider's key is stored (read off the UI thread once,
+// URL, "Show AI features" and "Summary only" (preferences), and whether each provider's key is stored (read off the UI thread once,
 // then updated by Save and Remove). The buttons are enabled only while IsReady. Ported from AISettings.swift at ee39bcc
 // (AISetup, 62-222). Windows:
 // - One instance for the app (Shared), made by WindowManager at startup from its preferences (read there, on the UI
@@ -50,10 +50,18 @@ internal sealed class AISetup
         CustomKeyOrigin = preferences.Get<string>(PrefKey.AiCustomKeyOrigin);
         ShowFeatures = preferences.Get<bool>(PrefKey.AiShowFeatures);
         ChatBubbleHidden = preferences.Get<bool>(PrefKey.AiChatBubbleHidden);
-        // Raised for every key, on the write worker (read there, off the UI thread); only a change of the switch is
+        CommitSummaryOnly = preferences.Get<bool>(PrefKey.AiCommitSummaryOnly);
+        // Raised for every key, on the write worker (read there, off the UI thread); only a change of the switches is
         // taken.
         WindowManager.PreferenceChanged += key =>
         {
+            if (key == PrefKey.AiCommitSummaryOnly)
+            {
+                bool summaryOnly = preferences.Get<bool>(PrefKey.AiCommitSummaryOnly);
+                _dispatcher.TryEnqueue(() => CommitSummaryOnly = summaryOnly);
+                return;
+            }
+
             if (key != PrefKey.AiShowFeatures)
                 return;
             bool shown = preferences.Get<bool>(PrefKey.AiShowFeatures);
@@ -102,6 +110,10 @@ internal sealed class AISetup
 
     /// <summary>The AI chat's bubble is hidden in every tab (aiChatBubbleHidden): read once, then kept here.</summary>
     internal bool ChatBubbleHidden { get; private set; }
+
+    /// <summary>Settings › AI › Summary only (aiCommitSummaryOnly), as last written: Generate Message takes it at the
+    /// click (the Mac reads UserDefaults there) without waiting on a preference write.</summary>
+    internal bool CommitSummaryOnly { get; private set; }
 
     internal void SetChatBubbleHidden(bool hidden)
     {

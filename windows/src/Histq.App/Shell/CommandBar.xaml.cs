@@ -1,3 +1,5 @@
+using Histq.App.AI;
+using Histq.App.AI.Chat;
 using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Shell.Dialogs;
@@ -27,6 +29,13 @@ namespace Histq.App.Shell;
 /// checked out in the followed tab), then the profile chip (HeaderToolbar.swift's profileItem: the selected tab's
 /// profile, its picker <see cref="ProfilePicker"/>). The other action capsules are absent until the milestone that
 /// implements each action. A ToolBar named "Command bar" in UI Automation.
+/// <para>
+/// The Tools capsule holds AI Chat (HeaderToolbar.swift 67-68, 170-175, 548-549, 728-735 and 848-850 at ee39bcc): it
+/// shows or hides the selected repo tab's chat card (<see cref="RepoTabSession.ToggleAIChat"/>, the Mac's
+/// WindowModel.toggleAIChat) in the click's call, is greyed on a Welcome or missing repo tab and hidden while Settings ›
+/// AI "Show AI features" is off (<see cref="AISetup.Changed"/>). Windows: the Mac's Terminal, Search and Settings after it
+/// are not ported yet, so it is the capsule's only button.
+/// </para>
 /// <para>
 /// The action buttons follow the selected tab's session (<see cref="MainWindow.SelectedSessionChanged"/>): its writes
 /// starting and ending, its journal's titles, its data (the status and the stashes), and a dialog coming up or leaving
@@ -68,6 +77,10 @@ public sealed partial class CommandBar : UserControl
     private ProfileChip? _profileShown;
     private bool _profileUpdated;
 
+    /// <summary>AI Chat's sparkles: a path, dimmed by hand while the button is greyed (a path's fill does not follow
+    /// the button's disabled state).</summary>
+    private readonly FrameworkElement _aiChatIcon;
+
     public CommandBar()
     {
         InitializeComponent();
@@ -91,6 +104,10 @@ public sealed partial class CommandBar : UserControl
                 _ = session.PushAsync(branch);
         };
         FetchButton.Click += (_, _) => _ = _session?.FetchAllAsync();
+        _aiChatIcon = AIChatBubble.Sparkles(14, new SolidColorBrush(Colors.White));
+        AIChatButton.Content = _aiChatIcon;
+        // The card shows or hides in this call (the bubble's Changed handler), so in the click's frame.
+        AIChatButton.Click += (_, _) => _session?.ToggleAIChat();
         Loaded += (_, _) =>
         {
             _root = XamlRoot;
@@ -126,11 +143,14 @@ public sealed partial class CommandBar : UserControl
         window.SelectedSessionChanged += Follow;
         // The library outlives the window: a closed window's bar is let go.
         window.Manager.ProfileLibrary.Changed += OnProfilesChanged;
+        // The app-wide AI setup too ("Show AI features").
+        AISetup.Shared.Changed += OnAISetupChanged;
         // The static gate must not keep a closed window's bar (Unloaded may not come then).
         window.Closed += (_, _) =>
         {
             StopDialogs();
             window.Manager.ProfileLibrary.Changed -= OnProfilesChanged;
+            AISetup.Shared.Changed -= OnAISetupChanged;
         };
         Follow(window.SelectedSession);
         UpdateProfile();
@@ -139,6 +159,20 @@ public sealed partial class CommandBar : UserControl
     /// <summary>The profiles were read or changed (an edit, a delete, a new default): the chip shows them. UI
     /// thread.</summary>
     private void OnProfilesChanged(object? sender, EventArgs e) => UpdateProfile();
+
+    /// <summary>The AI setup changed ("Show AI features" among it): AI Chat shows or hides. UI thread.</summary>
+    private void OnAISetupChanged(object? sender, EventArgs e) => UpdateAIChat(_session);
+
+    /// <summary>AI Chat: hidden while "Show AI features" is off, greyed without a repo tab's session (a Welcome or
+    /// missing repo tab; HeaderToolbar.swift 548-549 at ee39bcc).</summary>
+    private void UpdateAIChat(RepoTabSession? session)
+    {
+        AIChatTip.Visibility = AISetup.Shared.ShowFeatures ? Visibility.Visible : Visibility.Collapsed;
+        bool enabled = session is not null;
+        AIChatButton.IsEnabled = enabled;
+        _aiChatIcon.Opacity = enabled ? 1 : 0.45;
+        SetTip(AIChatButton, AIChatTip, "AI Chat");
+    }
 
     /// <summary>
     /// The profile chip from the selected tab (<see cref="ProfilePicker.ChipOf"/>): its profile's dot and name, a
@@ -264,6 +298,7 @@ public sealed partial class CommandBar : UserControl
         }
 
         UpdateSync(session);
+        UpdateAIChat(session);
 
         // Until a stash write's data is handed out, the status and the newest stash may be older than it.
         bool stale = session?.StashesStale == true;

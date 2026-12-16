@@ -22,8 +22,15 @@
 //
 // `-HistqAI <hook>[,options]` (stub runs only): the Settings › AI hooks `test` (Test Connection), `load-models` (Load
 // models) and `save-key` (`-HistqKeychain memory` only: removes the key, then saves the fake one; logs `key saved` or
-// `key not saved: <why>`) are run by QaAIRun; the other hooks come with the phases that port their buttons. Evidence
-// goes to `<stateDir>\ai.log` (never a key).
+// `key not saved: <why>`) are run by QaAIRun; the result card's hooks (M9 task 9.6, Mac 21-49) `generate` (the commit
+// box's Generate Message; `generate,amend` turns Amend on first and clicks once HEAD's message is in), `improve-message`
+// (a reword row's Improve, with `-HistqRewordRow <n>`; its prompt is a commit message's, so it gets the same answer),
+// `squash-message` (the squash's Generate, with `-HistqOpenSquash`; a commit message's answer too) and `pr-describe`
+// (Create Pull Request's Generate, with `-HistqOpenCreatePR <branch>` and `-HistqGitHubStub YES`; a title line, a blank
+// line and a short Markdown body) are clicked by their buttons' seam (AIHookButton) and driven by the card run
+// (QaAICardRun in QaAIRun.cs) with `apply`, `cancel` (once the first words show), `regenerate` (once, on the first
+// finish: `regenerate`), `close-tab` and `close-window` (as the card shows, before the send); the other hooks come with
+// the phases that port their buttons. Evidence goes to `<stateDir>\ai.log` (never a key).
 //
 // Ported from AIStub.swift at ee39bcc (header 1-55, mode 57-90, seams 91-188 without the chat seams, log 189-213,
 // replies 214-337, tool call 338-443, AIStubProtocol 444-547). Windows:

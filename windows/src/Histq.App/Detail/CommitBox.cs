@@ -15,8 +15,8 @@ using VirtualKey = Windows.System.VirtualKey;
 namespace Histq.App.Detail;
 
 /// <summary>
-/// The WIP panel's commit box (ported from CommitBox in App/Detail/WIPPanel.swift at fa39b0c; the AI buttons come with
-/// M9): "Commit", the summary and the description (each one line tall, growing to 3 and 8 lines, then it scrolls), the
+/// The WIP panel's commit box (ported from CommitBox in App/Detail/WIPPanel.swift at fa39b0c; the AI buttons from
+/// ee39bcc): "Commit", the summary and the description (each one line tall, growing to 3 and 8 lines, then it scrolls), the
 /// Amend switch, the characters left of the summary's 72 (below 0 in the warning colour) and the Commit button ("Commit N Files", "Amend Commit"; Ctrl+Enter anywhere in the box). The text is the
 /// session's draft (<see cref="RepoTabSession.Draft"/>), kept while another row is selected; both fields go through
 /// <see cref="RepoTabSession.NormalizeMessage"/> (a multi-line box stores <c>\r</c>) before the message is built and
@@ -34,6 +34,19 @@ namespace Histq.App.Detail;
 /// explain" while there are none. Nothing is sent before the click. Windows: the change count is the panel's own lists
 /// (<see cref="WipPanel.Lists"/>), handed with its staged count.
 /// </para>
+/// <para>
+/// Generate Message (beside Explain; WIPPanel.swift 794-900 at ee39bcc, seam <c>generate</c>) opens the result card in
+/// the click's call (<see cref="RepoTabSession.StartAI"/>): the message is written from the staged diff, or with Amend
+/// on from the whole amended commit (the box's message at the click goes with it); the session takes the branch at the
+/// click and the recent subjects as the job starts. Settings › AI › Summary only is taken at the click too. Apply fills
+/// the summary and the description (<see cref="AIJob.MessageParts"/>), or with summary only the summary alone, the
+/// description the user typed kept. It is off with "Loading the last commit message" while Amend loads HEAD's message
+/// (a click never takes a stale one), and with "Stage changes first" while nothing is staged and Amend is off. In a QA
+/// build <c>-HistqAI generate,amend</c> turns Amend on as the switch does, once, and the hook waits for the branches and
+/// for Amend (the Mac's DEBUG reasons). Windows: the summary-only switch is AISetup's copy
+/// (<see cref="AISetup.CommitSummaryOnly"/>, which follows the preference's writes), so the click never waits on a
+/// preference write.
+/// </para>
 /// </summary>
 internal sealed partial class CommitBox : Grid
 {
@@ -50,6 +63,7 @@ internal sealed partial class CommitBox : Grid
 
     private readonly RepoTabSession _session;
     private readonly AIHookButton _explain;
+    private readonly AIHookButton _generate;
     private readonly TextBox _summary;
     private readonly TextBlock _counter;
     private readonly TextBox _description;
@@ -73,14 +87,19 @@ internal sealed partial class CommitBox : Grid
         _session = session;
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        Grid header = FilesCard.Header(CommitGlyph, "Commit", 4);
+        Grid header = FilesCard.Header(CommitGlyph, "Commit", 5);
         Children.Add(header);
-        // AI: Explain opens the tab's AI chat; nothing is sent before the click.
+        // AI: Explain opens the tab's AI chat, Generate Message the result card; nothing is sent before the click.
         _explain = new AIHookButton(
             "Explain", "Explain the uncommitted changes with AI", "explain-wip", session.ExplainWorkingChangesInChat,
             small: true);
         Grid.SetColumn(_explain, 3);
         header.Children.Add(_explain);
+        _generate = new AIHookButton(
+            "Generate Message", "Write a commit message for the staged changes with AI", "generate", Generate,
+            AIHookButton.SparklesGlyph, small: true);
+        Grid.SetColumn(_generate, 4);
+        header.Children.Add(_generate);
 
         var body = new StackPanel { Spacing = 8, Padding = new Thickness(12, 0, 12, 12) };
         Grid.SetRow(body, 1);
@@ -182,6 +201,9 @@ internal sealed partial class CommitBox : Grid
         _staged = staged;
         ShowChanges(changes);
         ShowDraft();
+#if HISTQ_QA
+        AmendForSeam();
+#endif
     }
 
     /// <summary>The counts changed (a write, a refresh): only the buttons follow. UI thread.</summary>
@@ -210,7 +232,75 @@ internal sealed partial class CommitBox : Grid
         _amend.IsEnabled = !busy;
         _loading.IsActive = _loadingMessage;
         _loading.Visibility = _loadingMessage ? Visibility.Visible : Visibility.Collapsed;
+        _generate.Unavailable = GenerateUnavailable();
     }
+
+    /// <summary>Why Generate Message cannot run (WIPPanel.generateUnavailable at ee39bcc): the amended message still
+    /// loading, so a click never takes a stale one, or nothing staged (Amend covers the last commit); null when it
+    /// can.</summary>
+    private string? GenerateUnavailable()
+    {
+        if (_loadingMessage)
+            return "Loading the last commit message";
+        if (_staged == 0 && !_session.Draft.Amend)
+            return "Stage changes first";
+#if HISTQ_QA
+        // `-HistqAI generate[,amend]`: the seam clicks once the branch is read and, with `amend`, the message is in.
+        if (string.Equals(AIStub.SeamHook, "generate", StringComparison.Ordinal))
+        {
+            if (_session.ShownRefs is null)
+                return "Reading the branches";
+            if (AIStub.SeamOptions.Contains("amend") && !_session.Draft.Amend)
+                return "Turning Amend on";
+        }
+#endif
+        return null;
+    }
+
+    /// <summary>Generate Message's click: the result card opens in this call with the commit message job (summary only
+    /// and Amend as they are now, the box's message when amending); Apply fills the fields.</summary>
+    private void Generate()
+    {
+        if (XamlRoot is not { } root || GenerateUnavailable() is not null)
+            return;
+        bool summaryOnly = AISetup.Shared.CommitSummaryOnly;
+        var job = new AIJob.CommitMessage(summaryOnly, _session.Draft.Amend, Message());
+        _session.StartAI(job, root, answer => ApplyMessage(answer, summaryOnly));
+    }
+
+    /// <summary>Apply of a generated message (RepoSession.applyAICommitMessage at ee39bcc): its first line into the
+    /// summary and the rest into the description; with <paramref name="summaryOnly"/> the description the user typed
+    /// stays. UI thread.</summary>
+    private void ApplyMessage(string answer, bool summaryOnly)
+    {
+        (string summary, string description) = AIJob.MessageParts(answer);
+        CommitDraft draft = _session.Draft;
+        draft.Summary = summary;
+        if (!summaryOnly)
+            draft.Description = description;
+        ShowDraft();
+    }
+
+#if HISTQ_QA
+    /// <summary><c>-HistqAI generate,amend</c> turned Amend on (once per launch).</summary>
+    private static bool s_seamAmendTaken;
+
+    /// <summary><c>-HistqAI generate,amend</c>: Amend on as the switch does, once, so the last message loads before the
+    /// hook clicks (WIPPanel.swift's DEBUG task at ee39bcc).</summary>
+    private void AmendForSeam()
+    {
+        if (s_seamAmendTaken || !string.Equals(AIStub.SeamHook, "generate", StringComparison.Ordinal)
+            || !AIStub.SeamOptions.Contains("amend") || _session.Draft.Amend)
+        {
+            return;
+        }
+
+        s_seamAmendTaken = true;
+        AIStub.Log("amend on");
+        SetAmend(true);
+        ShowDraft();
+    }
+#endif
 
     /// <summary>The characters left of the summary's <see cref="SummaryLimit"/>, below 0 in <paramref name="over"/>
     /// (also the Edit Message editor's counter).</summary>

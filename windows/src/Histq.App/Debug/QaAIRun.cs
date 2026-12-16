@@ -10,6 +10,12 @@
 // closes the tab or the window right after the click (as on the Mac), or stops the turn or closes them once the
 // answer's first words show, into `<stateDir>\Probes\ai-explain.json`; its request bodies are graded by
 // `qa-data.sh check-ai-canary`.
+// `-HistqAI generate|improve-message|squash-message|pr-describe[,amend][,apply][,cancel][,regenerate][,close-tab|
+// ,close-window]` (M9 task 9.6): the result card's run (QaAICardRun at the end of this file) selects the WIP row, opens
+// the rebase sheet (`-HistqRewordRow <n>`), the squash sheet (`-HistqOpenSquash`) or the Create Pull Request form
+// (`-HistqOpenCreatePR <branch>`, `-HistqGitHubStub YES`) so the button's seam clicks it, does the Mac's card seams
+// (AIResultSheet.swift 431-497 at ee39bcc) through the card's QA hooks, and writes `<stateDir>\Probes\ai.json`, graded by
+// `qa-data.sh check-ai` and its request bodies by `qa-data.sh check-ai-canary`.
 // `-HistqAIChatAsk <text>` (M9 task 7.5, gate V2): the chat run (QaAIChatRun below) clicks the first tab's AI bubble,
 // asks once the AI is ready and times the stream against the stub's chunk stamps into `<stateDir>\Probes\ai-chat.json`,
 // graded by `qa-data.sh check-ai-chat`. The chat views' QA hooks (AIChatBubble, AIChatPanel, AIChatMessageView) are
@@ -77,8 +83,9 @@ namespace Histq.App
     /// memory</c>, the run refuses before Settings opens or any key is read: <c>refused</c> true, its reason, the counts
     /// (all 0) and exit 2. <c>explain</c>, <c>explain-wip</c> and <c>explain-unstaged</c> are the explain run's
     /// (<see cref="QaAIExplainRun"/>,
-    /// <c>Probes\ai-explain.json</c>). A hook of a later phase (<c>generate</c>, ...) with the stub on is left to its
-    /// button's seam: no probe here. Never a key: texts are the pane's own (the provider's error text is redacted and
+    /// <c>Probes\ai-explain.json</c>); <c>generate</c>, <c>improve-message</c>, <c>squash-message</c> and
+    /// <c>pr-describe</c> the result card's run (<see cref="QaAICardRun"/>, <c>Probes\ai.json</c> too). A hook of a later
+    /// phase with the stub on is left to its button's seam: no probe here. Never a key: texts are the pane's own (the provider's error text is redacted and
     /// never holds the key), the rest booleans, counts and ms.
     /// </para>
     /// </summary>
@@ -132,6 +139,13 @@ namespace Histq.App
             {
                 // The Explain buttons' run (gate V3): its own probe file.
                 new QaAIExplainRun(hook).Start(windows, ready, paths);
+                return;
+            }
+
+            if (hook is not null && QaAICardRun.Hooks.Contains(hook, StringComparer.Ordinal))
+            {
+                // The result card's buttons (M9 task 9.6): its own run, the same probe file name.
+                new QaAICardRun(hook).Start(windows, ready, paths);
                 return;
             }
 
@@ -2055,8 +2069,8 @@ namespace Histq.App
             await Task.Run(() => Finish(failure, failure is null ? 0 : 1, _acted ? _option! : "finished"));
         }
 
-        /// <summary>The front window's shown repo layout once its log is complete.</summary>
-        private static async Task<RepoLayoutView> LayoutAsync(WindowManager windows)
+        /// <summary>The front window's shown repo layout once its log is complete (also the card run's).</summary>
+        internal static async Task<RepoLayoutView> LayoutAsync(WindowManager windows)
         {
             var clock = Stopwatch.StartNew();
             while (clock.Elapsed < LoadLimit)
@@ -2326,7 +2340,9 @@ namespace Histq.App
             }
         }
 
-        private static async Task<bool> UntilAsync(Func<bool> done, TimeSpan limit)
+        /// <summary>Polls <paramref name="done"/> on the calling thread until it holds (true) or
+        /// <paramref name="limit"/> passed (false); also the card run's.</summary>
+        internal static async Task<bool> UntilAsync(Func<bool> done, TimeSpan limit)
         {
             var clock = Stopwatch.StartNew();
             while (!done())
@@ -2426,6 +2442,1103 @@ namespace Histq.App
             public long StubAnswered { get; set; }
             public long NonStub { get; set; }
             public long Hosting { get; set; }
+        }
+
+        private sealed class StepProbe
+        {
+            public string Id { get; set; } = string.Empty;
+            public double Ms { get; set; }
+        }
+    }
+}
+
+namespace Histq.App.AI
+{
+    /// <summary>The result card's QA hooks (AIResultSheet.cs), raised for <see cref="QaAICardRun"/>, which does the Mac's
+    /// card seams and records the card. UI thread.</summary>
+    internal sealed partial class AIResultSheet
+    {
+        /// <summary>The card shows, in the click's call (after its run started).</summary>
+        internal static event Action<AIResultSheet>? QaCardShown;
+
+        /// <summary>The answer's first words were drawn: the preview's length.</summary>
+        internal static event Action<AIResultSheet, int>? QaCardFirstWords;
+
+        /// <summary>The run ended (finished or failed) and its outcome was drawn.</summary>
+        internal static event Action<AIResultSheet>? QaCardEnded;
+
+        /// <summary>An action of the card, before it runs: apply, cancel, close, regenerate, continue or escape.</summary>
+        internal static event Action<AIResultSheet, string>? QaCardAction;
+
+        partial void QaShown() => QaCardShown?.Invoke(this);
+
+        partial void QaFirstWords(int length) => QaCardFirstWords?.Invoke(this, length);
+
+        partial void QaEnded() => QaCardEnded?.Invoke(this);
+
+        partial void QaAction(string action) => QaCardAction?.Invoke(this, action);
+
+        /// <summary>The tab whose card this is.</summary>
+        internal RepoTabSession QaSession => _session;
+    }
+}
+
+namespace Histq.App.Rebase
+{
+    /// <summary>What <see cref="QaAICardRun"/> reads of the squash's Message card.</summary>
+    internal sealed partial class InteractiveRebaseView
+    {
+        /// <summary>The squash's summary field as shown.</summary>
+        internal string QaSquashSummary => _summary.Text;
+
+        /// <summary>The squash's description field as shown (a multi-line box: <c>\r</c> line breaks).</summary>
+        internal string QaSquashDescription => _description.Text;
+    }
+}
+
+namespace Histq.App
+{
+    /// <summary>
+    /// <c>-HistqAI generate|improve-message|squash-message|pr-describe[,option...]</c> (QA builds only; M9 task 9.6; the
+    /// Mac's result card seams, AIStub.swift 21-49, AIResultSheet.swift 431-497, WIPPanel.swift 830-845 and
+    /// InteractiveRebaseView.swift 227-232 at ee39bcc): once the launch's windows settled and the front window's tab shows
+    /// its complete log, the run makes the hook's button show, and the button's own seam
+    /// (<see cref="AI.AIHookButton"/>) clicks it once it is enabled:
+    /// <list type="bullet">
+    /// <item><c>generate</c> (the commit box's Generate Message): the WIP row selected as a click selects it; with
+    /// <c>amend</c> the commit box turns Amend on first and clicks once HEAD's message is in (CommitBox.cs).</item>
+    /// <item><c>improve-message</c> (a reword row's Improve; <c>-HistqRewordRow &lt;n&gt;</c> required): "Interactive
+    /// Rebase from Here…" on <c>HEAD~&lt;n-1&gt;</c> (its menu reason checked first), then row n (HEAD) turned to Reword
+    /// as its action menu does, once the rows show.</item>
+    /// <item><c>squash-message</c> (the squash's Generate; <c>-HistqOpenSquash ["&lt;rev&gt;,&lt;rev&gt;…"]</c>,
+    /// HEAD~1,HEAD without revisions): the revisions resolved, checked as "Squash N Commits…" checks a selection, and the
+    /// squash sheet opened on them in graph order.</item>
+    /// <item><c>pr-describe</c> (Create Pull Request's Generate; <c>-HistqOpenCreatePR &lt;branch&gt;</c> and
+    /// <c>-HistqGitHubStub YES</c> required): once the tab is connected to the stub and the menu entry would be
+    /// enabled, the form opened from <c>&lt;remote&gt;/&lt;branch&gt;</c> as the entry's click opens it.</item>
+    /// </list>
+    /// <para>
+    /// The options act as on the Mac, through the card's QA hooks (AIResultSheet.cs): <c>close-tab</c> and
+    /// <c>close-window</c> close the card's tab (as Ctrl+W: its window too when it was the last tab) or its window in
+    /// the call that shows the card, before the job's content is sent (<c>close-tab|close-window &lt;logName&gt; phase
+    /// &lt;phase&gt;</c>); <c>cancel</c> presses Cancel on the dispatcher turn after the answer's first words show
+    /// (<c>cancel &lt;logName&gt; after reply chars &lt;n&gt;</c>); at the run's end (<c>finished &lt;logName&gt; chars
+    /// &lt;n&gt; first-line "…"</c> or <c>failed &lt;logName&gt;: …</c>) <c>regenerate</c> presses Regenerate once (the
+    /// stub's <c>regenerate</c> line) and <c>apply</c> presses Apply on the card that finishes after it, then logs
+    /// <c>apply &lt;logName&gt; error none card-open &lt;bool&gt;</c>, <c>form-open &lt;logName&gt; &lt;bool&gt;</c> and
+    /// for a commit message <c>commit-box summary "…" description "…"</c> (the stub's text). The run never starts the
+    /// rebase or presses Create: it closes what is still open, then quits as File › Exit saves and exits 0, 1 when a check
+    /// failed, 3 when not done in 3 minutes; a close option ends the process (or the run 5 s after the close).
+    /// </para>
+    /// <para>
+    /// <c>&lt;stateDir&gt;\Probes\ai.json</c> holds the flags, the target (<c>commit-box</c>, <c>reword-row</c>,
+    /// <c>squash</c>, <c>pull-request</c>), whether the seam clicked, each card (<c>cards</c>: its job, the click's call
+    /// showing the skeleton, <c>skeletonFrame</c> (the 1-based CompositionTarget.Rendering frame after the click whose
+    /// card is loaded) with <c>clickToFrameMs</c> and <c>skeletonAtFrame</c>, the first words' ms and length, its
+    /// outcome (<c>finished</c>, <c>failed</c> with its redacted error, <c>cancelled</c>, <c>closed</c>), the answer's
+    /// length and its actions), the option done (<c>action</c>), <c>regenerated</c>, what Apply landed (<c>applied</c>:
+    /// lengths and booleans of the commit box's summary and description, the reword row's new message, the squash's
+    /// fields or the form's title and description, each compared with the answer as Apply splits it; never their text),
+    /// the stub's answer streams, the request counts (<c>requests</c>: <c>ai</c>, <c>stubAnswered</c>, <c>nonStub</c>,
+    /// <c>hosting</c>; <c>hostingStub</c>: the GitHub stub's <c>answered</c>, <c>nonStub</c> and <c>observed</c>) and
+    /// the steps. <c>ok</c> is decided at the end: the click, the card's skeleton in the click's call and by the next 2
+    /// frames, the option done, every card finished (a cancelled one for <c>cancel</c>), what Apply landed, no AI request
+    /// outside the stub and no hosting request but the GitHub stub's for <c>pr-describe</c>; the file is written interim
+    /// (<c>ok</c> and <c>exit</c> left out) when a window closes. Without the stub (no flag, another value, or no state
+    /// dir), or <c>pr-describe</c> without <c>-HistqGitHubStub YES</c>, it refuses before anything opens: <c>refused</c>
+    /// true, <c>outcome</c> <c>refused</c>, its reason, the counts and exit 2. Graded by <c>qa-data.sh check-ai</c>; its request bodies by
+    /// <c>qa-data.sh check-ai-canary</c>.
+    /// </para>
+    /// </summary>
+    internal sealed class QaAICardRun
+    {
+        /// <summary>The result card's hooks.</summary>
+        internal static readonly string[] Hooks = ["generate", "improve-message", "squash-message", "pr-describe"];
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(3);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan StepLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan CardLimit = TimeSpan.FromMinutes(1);
+        private static readonly TimeSpan CloseFallback = TimeSpan.FromSeconds(5);
+
+        private const int MaxCards = 10;
+        private const int MaxActions = 20;
+        private const int MaxFrames = 300;
+
+        private readonly string _hook;
+        private readonly IReadOnlySet<string> _options = QaAIFlags.Options;
+        private readonly CardProbe _result = new();
+        private readonly Lock _gate = new();
+        private readonly Stopwatch _clock = new();
+        private readonly List<(AI.AIResultSheet Sheet, CardRecord Record)> _cards = [];
+        private DispatcherQueue? _dispatcher;
+        private WindowManager? _windows;
+        private string _file = string.Empty;
+        private string _step = "load";
+        private int _finished;
+        private MainWindow? _window;
+        private Guid _tabId;
+        private RepoTabSession? _session;
+        private Rebase.InteractiveRebaseView? _view;
+        private bool _viewClosed;
+        private bool _closeTaken;
+
+        /// <summary>The card a close option closed (its tab or window): read again when the window or the process
+        /// ends, in case the close disposed the tab after its call.</summary>
+        private AI.AIResultSheet? _closedSheet;
+        private bool _cancelTaken;
+        private bool _applyTaken;
+
+        /// <param name="hook">One of <see cref="Hooks"/>.</param>
+        internal QaAICardRun(string hook) => _hook = hook;
+
+        /// <summary>The close option: <c>close-tab</c> or <c>close-window</c>; null without one.</summary>
+        private string? CloseOption =>
+            _options.Contains("close-tab") ? "close-tab" : _options.Contains("close-window") ? "close-window" : null;
+
+        /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "ai.json");
+            _dispatcher = DispatcherQueue.GetForCurrentThread();
+            _windows = windows;
+            lock (_gate)
+            {
+                _result.Hook = _hook;
+                _result.Options = [.. _options.Order(StringComparer.Ordinal).Select(option => DisplayText.Sanitize(option, 64))];
+                _result.StubFlag = QaAIFlags.StubGiven;
+                _result.StubMode = AIStub.Mode;
+                _result.StateDirMode = paths.IsStateDirMode;
+                _result.MemoryKeychain = AIKeys.IsInMemory;
+                _result.GitHubStub = GitHubStub.IsEnabled;
+                _result.Target = _hook switch
+                {
+                    "generate" => "commit-box",
+                    "improve-message" => "reword-row",
+                    "squash-message" => "squash",
+                    _ => "pull-request",
+                };
+                _result.RewordRow = QaAIFlags.RewordRow;
+                _result.SquashRevisions = QaAIFlags.OpenSquash is { } squash ? DisplayText.Sanitize(squash, 200) : null;
+                _result.CreatePrBranch = QaAIFlags.OpenCreatePr is { } branch ? DisplayText.Sanitize(branch, 200) : null;
+            }
+
+            string? refusal = !paths.IsStateDirMode
+                ? $"refused: {StatePaths.StateDirFlag} <dir> is required: the card run works only in state-dir runs"
+                : !AIStub.IsEnabled
+                    ? $"refused: {QaAIFlags.StubFlag} YES|error is required: without it the card would reach a real provider"
+                : _hook == "pr-describe" && !GitHubStub.IsEnabled
+                    ? "refused: pr-describe needs -HistqGitHubStub YES: without it the form would reach a real host"
+                : null;
+            if (refusal is not null)
+            {
+                _ = RefuseAsync(ready, refusal);
+                return;
+            }
+
+            // Before any await: a seam can click as soon as its button shows.
+            AI.AIResultSheet.QaCardShown += OnShown;
+            AI.AIResultSheet.QaCardFirstWords += OnFirstWords;
+            AI.AIResultSheet.QaCardEnded += OnEnded;
+            AI.AIResultSheet.QaCardAction += OnAction;
+            Rebase.InteractiveRebaseView.QaOpened += OnRebaseOpened;
+            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3, "watchdog"),
+                TaskScheduler.Default);
+            Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1, "crash");
+            _ = RunAsync(windows, ready);
+        }
+
+        /// <summary>A refused run: nothing opens or is clicked; the counts are taken once the launch's windows are up,
+        /// then the file is written and the process exits 2.</summary>
+        private async Task RefuseAsync(Task ready, string reason)
+        {
+            await ready;
+            AIStub.Log($"refused {_hook}: {reason}");
+            lock (_gate)
+            {
+                _result.Refused = true;
+                _result.Outcome = "refused";
+                _result.Refusal = reason;
+            }
+
+            RecordCounts();
+            await AIStub.FlushLogAsync();
+            await Task.Run(() => Finish(reason, 2, "refused"));
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready)
+        {
+            string? failure = null;
+            try
+            {
+                // Resumes on the UI thread (its SynchronizationContext), as every await below.
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                _clock.Start();
+
+                _step = "layout";
+                RepoLayoutView layout = await QaAIExplainRun.LayoutAsync(windows);
+                TakeWindow(windows);
+                _session = layout.QaSession;
+                lock (_gate)
+                    _result.ClickedBeforeOpen = AIStub.SeamTaken;
+                Step("layout");
+
+                _step = "open";
+                await OpenAsync(layout);
+                Step("open");
+
+                _step = "click";
+                if (!await QaAIExplainRun.UntilAsync(() => AIStub.SeamTaken, StepLimit))
+                {
+                    throw new InvalidOperationException(
+                        $"the {_hook} button was not clicked within {StepLimit.TotalSeconds} s (ai.log's unavailable line says why)");
+                }
+
+                if (!await QaAIExplainRun.UntilAsync(() => CardCount() > 0, StepLimit))
+                    throw new InvalidOperationException($"the {_hook} seam clicked but no result card opened");
+                lock (_gate)
+                    _result.Clicked = true;
+                Step("click");
+
+                if (CloseOption is not null)
+                {
+                    // The close was done in the card's shown call: the window or the process ends the run (else the
+                    // fallback after 5 s).
+                    StartCloseFallback();
+                    return;
+                }
+
+                _step = "card";
+                if (!await QaAIExplainRun.UntilAsync(Settled, CardLimit))
+                    throw new TimeoutException($"the card's run did not end within {CardLimit.TotalSeconds} s");
+                // The dispatcher turns queued by the last hook (an apply's log lines) ran.
+                await Task.Delay(50);
+                Step("card");
+            }
+            catch (Exception error)
+            {
+                failure = $"{_step}: {error.GetType().Name}: {DisplayText.Sanitize(error.Message, 300)}";
+                lock (_gate)
+                    _result.FailedStep = _step;
+            }
+
+            // The counts before the clean-up: closing the Create form cancels a list read still on its way, which the
+            // GitHub stub's ledger would count as bypassed.
+            RecordCounts();
+            failure ??= Check();
+            // What is still open goes (never started, never created).
+            _session?.CloseAI();
+            if (_view is { } view && !_viewClosed)
+                view.Hide();
+            Hosting.CreatePrDialog.QaShown?.Dialog.Hide();
+            await AIStub.FlushLogAsync();
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1, EndedBy()));
+        }
+
+        /// <summary>The front window and its selected tab, the card's (once).</summary>
+        private void TakeWindow(WindowManager windows)
+        {
+            if (_window is not null || windows.Windows.Count == 0)
+                return;
+            MainWindow window = windows.Windows[0];
+            _window = window;
+            _tabId = window.Tabs.SelectedTabId ?? Guid.Empty;
+            window.Closed += (_, _) => OnWindowClosed();
+        }
+
+        /// <summary>Makes the hook's button show (see the class summary).</summary>
+        private async Task OpenAsync(RepoLayoutView layout)
+        {
+            RepoTabSession session = layout.QaSession;
+            GraphView graph = layout.QaGraph;
+            switch (_hook)
+            {
+                case "generate":
+                    if (!await QaAIExplainRun.UntilAsync(() => graph.Select(new GraphItem(GraphItemKind.Wip, "wip")), StepLimit))
+                        throw new InvalidOperationException("the graph has no WIP row (the worktree has no changes)");
+                    break;
+
+                case "improve-message":
+                {
+                    int row = QaAIFlags.RewordRow
+                        ?? throw new InvalidOperationException($"improve-message needs {QaAIFlags.RewordRowFlag} <n> (1-100)");
+                    string hash = await ResolveAsync(session, row == 1 ? "HEAD" : $"HEAD~{row - 1}");
+                    GraphData data = graph.Data ?? throw new InvalidOperationException("the graph has no data");
+                    if (session.RebaseUnavailableReason(hash, data) is { } reason)
+                        throw new InvalidOperationException($"Interactive Rebase from Here is off: {reason}");
+                    graph.Select(new GraphItem(GraphItemKind.Commit, hash));
+                    GraphMenus.OpenRebaseFromHere(layout, hash);
+                    Rebase.InteractiveRebaseView view = await SheetAsync();
+                    if (view.QaRows.Count < row)
+                        throw new InvalidOperationException($"the sheet has {view.QaRows.Count} rows, not row {row}");
+                    // As the row's action menu sets it: its editor and Improve show, then the seam clicks.
+                    view.QaSetAction(row - 1, RebaseTodo.Action.Reword);
+                    break;
+                }
+
+                case "squash-message":
+                {
+                    string spec = QaAIFlags.OpenSquash ?? QaAIFlags.DefaultSquash;
+                    string[] revisions = spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    if (revisions.Length < 2)
+                        throw new InvalidOperationException($"{QaAIFlags.OpenSquashFlag} needs 2 revisions or more");
+                    var hashes = new List<string>();
+                    foreach (string revision in revisions)
+                        hashes.Add(await ResolveAsync(session, revision));
+                    GraphData data = graph.Data ?? throw new InvalidOperationException("the graph has no data");
+                    if (hashes.Any(hash => !data.Snapshot.CommitIndex.ContainsKey(hash)))
+                        throw new InvalidOperationException("a squash revision has no row in the graph");
+                    List<GraphItem> items = [.. hashes.Distinct(StringComparer.Ordinal)
+                        .OrderBy(hash => data.Snapshot.CommitIndex[hash])
+                        .Select(hash => new GraphItem(GraphItemKind.Commit, hash))];
+                    (IReadOnlyList<string> commits, string? reason) = session.SquashSelection(items, data);
+                    if (reason is not null)
+                        throw new InvalidOperationException($"Squash N Commits is off: {reason}");
+                    _ = Rebase.InteractiveRebaseView.OpenAsync(layout.XamlRoot, session, new Rebase.RebaseRequest.Squash(commits));
+                    await SheetAsync();
+                    break;
+                }
+
+                default:
+                {
+                    string branch = QaAIFlags.OpenCreatePr
+                        ?? throw new InvalidOperationException($"pr-describe needs {QaAIFlags.OpenCreatePrFlag} <branch>");
+                    string? last = null;
+                    Sidebar.RefMenus.MenuRef head = default;
+                    bool ready = await QaAIExplainRun.UntilAsync(() =>
+                    {
+                        if (session.Hosting.Api is not { Remote: var remote })
+                        {
+                            last = "the tab is not connected to the hosting stub";
+                            return false;
+                        }
+
+                        head = new Sidebar.RefMenus.MenuRef(Sidebar.SidebarRowKind.Remote, $"{remote}/{branch}");
+                        last = Sidebar.RefMenus.CreatePullRequestUnavailableReason(head, null, layout);
+                        return last is null;
+                    }, StepLimit);
+                    if (!ready)
+                        throw new InvalidOperationException($"Create Pull Request is off: {last}");
+                    if (Hosting.CreatePrDialog.QaShown is not null)
+                        throw new InvalidOperationException("a Create form is up already");
+                    Sidebar.RefMenus.QaOpenCreatePullRequest(head, null, layout);
+                    if (!await QaAIExplainRun.UntilAsync(
+                            () => Hosting.CreatePrDialog.QaShown is { } form && form.Opened(), StepLimit))
+                    {
+                        throw new InvalidOperationException("the Create Pull Request form did not open");
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        /// <summary>The rebase sheet opened by this run, once its rows show.</summary>
+        private async Task<Rebase.InteractiveRebaseView> SheetAsync()
+        {
+            Rebase.InteractiveRebaseView view = _view
+                ?? throw new InvalidOperationException("the rebase sheet did not open (another dialog is up?)");
+            if (await Task.WhenAny(view.QaLoaded, Task.Delay(StepLimit)) != view.QaLoaded)
+                throw new TimeoutException($"the sheet's rows did not show within {StepLimit.TotalSeconds} s");
+            if (view.QaLoadError is { } error)
+                throw new InvalidOperationException($"the sheet could not read the commits: {error}");
+            if (_viewClosed)
+                throw new InvalidOperationException("the sheet closed");
+            return view;
+        }
+
+        /// <summary><paramref name="revision"/>'s commit id, read off the UI thread with the tab's read environment.</summary>
+        private static async Task<string> ResolveAsync(RepoTabSession session, string revision)
+        {
+            if (session.QaGit is not ({ } runner, { } environment))
+                throw new InvalidOperationException("the session has no git runner");
+            string root = session.WorktreeRoot;
+            GitResult resolved = await Task.Run(() => runner.RunAsync(
+                ["rev-parse", "-q", "--verify", "--end-of-options", revision + "^{commit}"], root, environment, null,
+                timeout: StepLimit, allowedExitCodes: [0, 1]));
+            string commit = resolved.Text.Trim();
+            if (resolved.ExitCode != 0 || !GitOperations.IsObjectID(commit))
+                throw new InvalidOperationException($"{DisplayText.Sanitize(revision, 100)} is not a commit");
+            return commit;
+        }
+
+        // Hooks (UI thread).
+
+        private void OnRebaseOpened(Rebase.InteractiveRebaseView view)
+        {
+            if (_view is not null)
+                return;
+            _view = view;
+            view.Closed += (_, _) => _viewClosed = true;
+        }
+
+        /// <summary>A card shows, in the click's call: its record, its frames watched, and a close option done here (the
+        /// Mac's <c>debugClose</c> at the card's appearance), before the job's content is sent.</summary>
+        private void OnShown(AI.AIResultSheet sheet)
+        {
+            if (_windows is { } windows)
+                TakeWindow(windows);
+            _session ??= sheet.QaSession;
+            var record = new CardRecord
+            {
+                LogName = sheet.Run.Job.LogName,
+                ShownMs = Ms(),
+                SkeletonAtShown = sheet.ShowsSkeleton,
+            };
+            lock (_gate)
+            {
+                if (_cards.Count >= MaxCards)
+                    return;
+                _cards.Add((sheet, record));
+                _result.Cards.Add(record);
+                // In this call: a close option may end the process before the run's own path resumes.
+                _result.Clicked = AIStub.SeamTaken;
+            }
+
+            WatchFrames(sheet, record, Stopwatch.GetTimestamp());
+            if (CloseOption is { } option && !_closeTaken)
+            {
+                _closeTaken = true;
+                Close(sheet, record, option);
+            }
+        }
+
+        /// <summary>Counts the frames after the click until the card is loaded (its skeleton drawn in that frame).</summary>
+        private void WatchFrames(AI.AIResultSheet sheet, CardRecord record, long shownAt)
+        {
+            int frame = 0;
+            void OnRendering(object? sender, object e)
+            {
+                frame++;
+                if (!sheet.IsLoaded && !sheet.IsClosed && frame < MaxFrames)
+                    return;
+                CompositionTarget.Rendering -= OnRendering;
+                if (sheet.IsClosed || !sheet.IsLoaded)
+                    return;
+                double ms = Math.Round(Stopwatch.GetElapsedTime(shownAt).TotalMilliseconds, 2);
+                lock (_gate)
+                {
+                    record.SkeletonFrame = frame;
+                    record.ClickToFrameMs = ms;
+                    record.SkeletonAtFrame = sheet.ShowsSkeleton;
+                }
+            }
+
+            CompositionTarget.Rendering += OnRendering;
+        }
+
+        /// <summary><c>close-tab</c> / <c>close-window</c>: the card's tab (as Ctrl+W) or window closed in the shown call;
+        /// the card's job is cancelled with it (RepoTabSession.CloseAI), before anything is sent.</summary>
+        private void Close(AI.AIResultSheet sheet, CardRecord record, string option)
+        {
+            AIStub.Log($"{option} {sheet.Run.Job.LogName} phase {PhaseName(sheet.Run.Phase)}");
+            var action = new ActionProbe
+            {
+                Option = option, Phase = PhaseName(sheet.Run.Phase), ReplyChars = sheet.Run.ReplyLength, Ms = Ms(),
+            };
+            lock (_gate)
+                _result.Action = action;
+            _closedSheet = sheet;
+            if (_window is not { } window)
+            {
+                AIStub.Log($"{option} skipped: no window");
+                lock (_gate)
+                    action.Done = false;
+                return;
+            }
+
+            try
+            {
+                if (option == "close-tab")
+                    _ = window.Manager.CloseTabsAsync(window, [_tabId], tabs => tabs.CloseTab(_tabId));
+                else
+                    _ = window.Manager.TryCloseWindowAsync(window);
+            }
+            catch (Exception error)
+            {
+                lock (_gate)
+                {
+                    _result.FailedStep = "close";
+                    action.Done = false;
+                }
+
+                Trace.WriteLine($"Histq: card run {option} failed: {error.GetType().Name}");
+                return;
+            }
+
+            lock (_gate)
+            {
+                action.Done = true;
+                action.CardClosed = sheet.IsClosed;
+                if (sheet.IsClosed)
+                {
+                    record.Outcome = "closed";
+                    record.EndedMs = Ms();
+                }
+            }
+        }
+
+        /// <summary>The first words show: <c>cancel</c> presses Cancel on the next dispatcher turn (the Mac's
+        /// <c>debugCancel</c>), while the answer still streams.</summary>
+        private void OnFirstWords(AI.AIResultSheet sheet, int length)
+        {
+            CardRecord? record = RecordOf(sheet);
+            if (record is null)
+                return;
+            lock (_gate)
+            {
+                record.FirstWordsMs = Math.Round(Ms() - record.ShownMs, 1);
+                record.FirstWordsLength = length;
+            }
+
+            if (!_options.Contains("cancel") || _cancelTaken || !sheet.Run.IsRunning)
+                return;
+            _cancelTaken = true;
+            var action = new ActionProbe { Option = "cancel", ReplyChars = sheet.Run.ReplyLength, Ms = Ms() };
+            lock (_gate)
+                _result.Action = action;
+            _dispatcher?.TryEnqueue(() =>
+            {
+                if (sheet.IsClosed || !sheet.Run.IsRunning)
+                {
+                    AIStub.Log("cancel skipped: the card's run had ended");
+                    lock (_gate)
+                        action.Done = false;
+                    return;
+                }
+
+                int chars = sheet.Run.ReplyLength;
+                AIStub.Log(string.Create(CultureInfo.InvariantCulture, $"cancel {sheet.Run.Job.LogName} after reply chars {chars}"));
+                sheet.Close();
+                lock (_gate)
+                {
+                    action.Done = true;
+                    action.ReplyChars = chars;
+                    action.CardClosed = sheet.IsClosed;
+                    record.Outcome = "cancelled";
+                    record.EndedMs = Ms();
+                }
+            });
+        }
+
+        /// <summary>The card's run ended: the Mac's <c>debugFinished</c>: its line, then <c>regenerate</c> (once) or
+        /// <c>apply</c> on the next dispatcher turn.</summary>
+        private void OnEnded(AI.AIResultSheet sheet)
+        {
+            CardRecord? record = RecordOf(sheet);
+            if (record is null)
+                return;
+            AI.AIRun run = sheet.Run;
+            string logName = run.Job.LogName;
+            lock (_gate)
+            {
+                record.Outcome = run.Answer is null ? "failed" : "finished";
+                record.EndedMs = Ms();
+                record.AnswerLength = run.Answer?.Length;
+                record.Error = run.Error is { } error ? DisplayText.Sanitize(error, 300) : null;
+            }
+
+            if (run.Answer is not { } answer)
+            {
+                AIStub.Log($"failed {logName}: {DisplayText.Sanitize(run.Error ?? "", 300)}");
+                return;
+            }
+
+            string firstLine = answer.Split('\n').FirstOrDefault(line => line.Length > 0) ?? "";
+            AIStub.Log(string.Create(CultureInfo.InvariantCulture,
+                $"finished {logName} chars {answer.Length} first-line {AIStub.Quoted(firstLine)}"));
+            if (AIStub.TakeRegenerate())
+            {
+                lock (_gate)
+                    _result.Regenerated = true;
+                _dispatcher?.TryEnqueue(() =>
+                {
+                    if (!sheet.IsClosed)
+                        sheet.Regenerate();
+                });
+                return;
+            }
+
+            if (_options.Contains("apply") && !_applyTaken)
+            {
+                _applyTaken = true;
+                _dispatcher?.TryEnqueue(() => Apply(sheet));
+            }
+        }
+
+        private void OnAction(AI.AIResultSheet sheet, string action)
+        {
+            CardRecord? record = RecordOf(sheet);
+            if (record is null)
+                return;
+            lock (_gate)
+            {
+                if (record.Actions.Count < MaxActions)
+                    record.Actions.Add(DisplayText.Sanitize(action, 32));
+            }
+        }
+
+        /// <summary>Apply as its button does, then the Mac's lines and what landed in the job's target (lengths and
+        /// booleans only).</summary>
+        private void Apply(AI.AIResultSheet sheet)
+        {
+            AI.AIRun run = sheet.Run;
+            string logName = run.Job.LogName;
+            if (sheet.IsClosed || run.Answer is not { } answer || _session is not { } session)
+            {
+                AIStub.Log($"apply {logName} skipped: the card closed");
+                lock (_gate)
+                    _result.Applied = new ApplyProbe { Done = false };
+                return;
+            }
+
+            string descriptionBefore = session.Draft.Description;
+            sheet.Apply();
+            bool cardOpen = session.AIResultRun is not null;
+            bool formOpen = FormOpen();
+            AIStub.Log($"apply {logName} error none card-open {Bool(cardOpen)}");
+            AIStub.Log($"form-open {logName} {Bool(formOpen)}");
+            if (run.Job is AI.AIJob.CommitMessage)
+            {
+                AIStub.Log($"commit-box summary {AIStub.Quoted(session.Draft.Summary)} description "
+                    + AIStub.Quoted(session.Draft.Description));
+            }
+
+            ApplyProbe applied = Landed(run.Job, answer, session, descriptionBefore);
+            applied.Done = true;
+            applied.CardClosed = sheet.IsClosed && !cardOpen;
+            applied.FormOpen = formOpen;
+            lock (_gate)
+                _result.Applied = applied;
+        }
+
+        /// <summary>What Apply put in the job's target, compared with the answer as Apply splits it.</summary>
+        private ApplyProbe Landed(AI.AIJob job, string answer, RepoTabSession session, string descriptionBefore)
+        {
+            static string Norm(string? text) => RepoTabSession.NormalizeMessage(text ?? "");
+            (string summary, string description) = AI.AIJob.MessageParts(answer);
+            var probe = new ApplyProbe();
+            switch (job)
+            {
+                case AI.AIJob.CommitMessage commit:
+                {
+                    CommitDraft draft = session.Draft;
+                    probe.SummaryOnly = commit.SummaryOnly;
+                    probe.Amend = commit.Amend;
+                    probe.SummaryLength = draft.Summary.Length;
+                    probe.DescriptionLength = draft.Description.Length;
+                    probe.SummaryMatches = Norm(draft.Summary) == Norm(summary);
+                    probe.DescriptionMatches = commit.SummaryOnly
+                        ? Norm(draft.Description) == Norm(descriptionBefore)
+                        : Norm(draft.Description) == Norm(description);
+                    probe.Landed = summary.Length > 0 && probe.SummaryMatches == true && probe.DescriptionMatches == true;
+                    break;
+                }
+
+                case AI.AIJob.ImproveMessage:
+                {
+                    int index = (QaAIFlags.RewordRow ?? 0) - 1;
+                    RebaseTodo.Item? row = _view is { } view && index >= 0 && index < view.QaRows.Count ? view.QaRows[index] : null;
+                    probe.RowIsReword = row?.Action == RebaseTodo.Action.Reword;
+                    probe.MessageLength = row?.NewMessage?.Length ?? 0;
+                    probe.MessageMatches = row?.NewMessage is { } message && message == Norm(answer);
+                    probe.Landed = probe.RowIsReword == true && probe.MessageMatches == true && answer.Length > 0;
+                    break;
+                }
+
+                case AI.AIJob.SquashMessage:
+                {
+                    string shownSummary = _view?.QaSquashSummary ?? "";
+                    string shownDescription = _view?.QaSquashDescription ?? "";
+                    probe.SummaryLength = shownSummary.Length;
+                    probe.DescriptionLength = shownDescription.Length;
+                    probe.SummaryMatches = _view is not null && Norm(shownSummary) == Norm(summary);
+                    probe.DescriptionMatches = _view is not null && Norm(shownDescription) == Norm(description);
+                    probe.Landed = summary.Length > 0 && probe.SummaryMatches == true && probe.DescriptionMatches == true;
+                    break;
+                }
+
+                default:
+                {
+                    Hosting.CreatePrDialog.QaForm? form = Hosting.CreatePrDialog.QaShown;
+                    string title = form?.Dialog.NameBox?.Text ?? "";
+                    string body = form?.Description() ?? "";
+                    probe.SummaryLength = title.Length;
+                    probe.DescriptionLength = body.Length;
+                    probe.SummaryMatches = form is not null && Norm(title) == Norm(summary);
+                    probe.DescriptionMatches = form is not null && Norm(body) == Norm(description);
+                    probe.Landed = summary.Length > 0 && description.Length > 0
+                        && probe.SummaryMatches == true && probe.DescriptionMatches == true;
+                    break;
+                }
+            }
+
+            return probe;
+        }
+
+        /// <summary>The form the card opens over (the rebase sheet, the Create Pull Request form) is still shown.</summary>
+        private bool FormOpen() => _hook switch
+        {
+            "improve-message" or "squash-message" => _view is not null && !_viewClosed,
+            "pr-describe" => Hosting.CreatePrDialog.QaShown is not null,
+            _ => false,
+        };
+
+        private void OnWindowClosed()
+        {
+            lock (_gate)
+                _result.WindowClosed = true;
+            RefreshClose();
+            RecordCounts();
+            if (Volatile.Read(ref _finished) == 0)
+                Record(null, null, "window-closed");
+        }
+
+        /// <summary>A close option ends the run 5 s after the close at the latest (when the process lives on).</summary>
+        private void StartCloseFallback()
+        {
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(CloseFallback).ConfigureAwait(false);
+                try
+                {
+                    RefreshClose();
+                    RecordCounts();
+                    await AIStub.FlushLogAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    string? verdict = ExitVerdict();
+                    Finish(verdict, verdict is null ? 0 : 1, CloseOption);
+                }
+            });
+        }
+
+        /// <summary>The process ends: ai.log flushed (at most a second), then the file written for the last time with the
+        /// verdict and the process's exit code, unless the run finished already.</summary>
+        private void OnProcessExit(object? sender, EventArgs e)
+        {
+            if (Volatile.Read(ref _finished) == 1)
+                return;
+            try
+            {
+                AIStub.FlushLogAsync().Wait(TimeSpan.FromSeconds(1));
+            }
+            catch (AggregateException)
+            {
+                // The log's own failures are traced by AIStub.
+            }
+
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            RefreshClose();
+            RecordCounts();
+            bool closed;
+            lock (_gate)
+                closed = _result.WindowClosed;
+            Record(ExitVerdict(), Environment.ExitCode, closed ? "window-closed" : "process-exit");
+        }
+
+        /// <summary>A close option's card closed after the close's own call (its tab disposed later): recorded so. Any
+        /// thread (the card's closed flag is a plain field).</summary>
+        private void RefreshClose()
+        {
+            if (_closedSheet is not { IsClosed: true } sheet)
+                return;
+            lock (_gate)
+            {
+                if (_result.Action is not { Done: true, CardClosed: not true } action)
+                    return;
+                action.CardClosed = true;
+                if (_cards.FirstOrDefault(card => ReferenceEquals(card.Sheet, sheet)).Record is { Outcome: "running" } record)
+                {
+                    record.Outcome = "closed";
+                    record.EndedMs = Ms();
+                }
+            }
+        }
+
+        // Verdict.
+
+        /// <summary>The run's end can be judged: the option done and the cards ended (UI thread).</summary>
+        private bool Settled()
+        {
+            lock (_gate)
+            {
+                if (_result.Cards.Count == 0)
+                    return false;
+                if (_result.Cards.Any(card => card.Outcome == "failed"))
+                    return true;
+                CardRecord last = _result.Cards[^1];
+                if (_options.Contains("cancel") && _result.Action is { Option: "cancel" } cancel)
+                    return cancel.Done is not null;
+                if (last.Outcome == "running")
+                    return false;
+                if (_options.Contains("regenerate") && !_result.Regenerated)
+                    return true;
+                if (_result.Regenerated && _result.Cards.Count < 2)
+                    return false;
+                return !_options.Contains("apply") || _result.Applied is not null;
+            }
+        }
+
+        /// <summary>Why a run that ended its own way failed, from what it recorded; null when every check holds.</summary>
+        private string? Check()
+        {
+            if (Verdict() is { } common)
+                return common;
+            lock (_gate)
+            {
+                CardRecord first = _result.Cards[0];
+                if (first.SkeletonAtShown != true)
+                    return "the card did not show its skeleton in the click's call";
+                if (first.SkeletonFrame is not (>= 1 and <= 2) || first.SkeletonAtFrame != true)
+                    return "the card's skeleton was not drawn by the click's second frame";
+                if (_result.Cards.FirstOrDefault(card => card.Outcome == "failed") is { } failed)
+                    return $"the {failed.LogName} card failed: {failed.Error}";
+                if (_options.Contains("cancel"))
+                {
+                    if (_result.Action is not { Option: "cancel", Done: true, CardClosed: true })
+                        return "cancel was not done while the answer streamed";
+                    return first.Outcome == "cancelled" ? null : "the card was not cancelled";
+                }
+
+                if (_result.Cards.Any(card => card.Outcome != "finished"))
+                    return "a card did not finish";
+                if (_options.Contains("regenerate") && (!_result.Regenerated || _result.Cards.Count < 2))
+                    return "regenerate did not run the job again in a new card";
+                if (_options.Contains("apply") && _result.Applied is not { Done: true, Landed: true, CardClosed: true })
+                    return "the applied text did not land in the target (or the card stayed open)";
+                return null;
+            }
+        }
+
+        /// <summary>What every run's end requires (a close option's too): no failed step, the click and a card, the close
+        /// done before the send, and no request outside the stubs; null when they hold.</summary>
+        private string? Verdict()
+        {
+            lock (_gate)
+            {
+                if (_result.FailedStep is { } step)
+                    return $"{step}: the step failed";
+                if (!_result.Clicked && !AIStub.SeamTaken)
+                    return $"the {_hook} button was not clicked";
+                if (_result.Cards.Count == 0)
+                    return "no result card opened";
+                if (CloseOption is { } option && _result.Action is not { Done: true, CardClosed: true })
+                    return $"{option} was not done in the card's shown call";
+                if (_result.Requests is { } requests)
+                {
+                    if (requests.NonStub != 0)
+                        return "an AI request went outside the stub";
+                    if (_hook != "pr-describe" && requests.Hosting != 0)
+                        return "a hosting request was sent";
+                    if (_hook == "pr-describe" && _result.HostingStub is { } hosting
+                        && (hosting.NonStub != 0 || hosting.Observed != requests.Hosting))
+                    {
+                        return "a hosting request went outside the GitHub stub";
+                    }
+                }
+
+                return null;
+            }
+        }
+
+        /// <summary>The verdict of a run that ended by a close or the process's exit: <see cref="Verdict"/>, and without a
+        /// close option an end the run's own path did not reach.</summary>
+        private string? ExitVerdict() =>
+            Verdict() ?? (CloseOption is null ? "the process ended before the run finished" : null);
+
+        private string EndedBy()
+        {
+            lock (_gate)
+            {
+                if (_result.Action is { Option: "cancel", Done: true })
+                    return "cancel";
+                return _result.Applied is { Done: true } ? "applied" : "finished";
+            }
+        }
+
+        // Record.
+
+        private CardRecord? RecordOf(AI.AIResultSheet sheet)
+        {
+            lock (_gate)
+                return _cards.FirstOrDefault(card => ReferenceEquals(card.Sheet, sheet)).Record;
+        }
+
+        private int CardCount()
+        {
+            lock (_gate)
+                return _result.Cards.Count;
+        }
+
+        private static string PhaseName(AI.AIRun.RunPhase phase) => phase.ToString().ToLowerInvariant();
+
+        private static string Bool(bool value) => value ? "true" : "false";
+
+        private double Ms() => Math.Round(_clock.Elapsed.TotalMilliseconds, 1);
+
+        private void Step(string id)
+        {
+            lock (_gate)
+                _result.Steps.Add(new StepProbe { Id = id, Ms = Ms() });
+        }
+
+        private void RecordCounts()
+        {
+            IReadOnlyList<AIStub.StreamRecord> streams = AIStub.Streams();
+            lock (_gate)
+            {
+                _result.AnswerStreams = streams.Count(stream => !stream.Chat && stream.Kind == "answer");
+                _result.StoppedStreams = streams.Count(stream => !stream.Chat && stream.Kind == "answer" && stream.StoppedAt > 0);
+                _result.Requests = new RequestCounts
+                {
+                    Ai = AIHttp.RequestCount,
+                    StubAnswered = AIStub.Answered,
+                    NonStub = AIStub.NonStub,
+                    Hosting = AIStub.HostingRequests,
+                };
+                _result.HostingStub = new HostingStubCounts
+                {
+                    Answered = GitHubStub.Ledger.Answered,
+                    NonStub = GitHubStub.Ledger.NonStub,
+                    Observed = GitHubStub.Ledger.Observed,
+                };
+            }
+        }
+
+        /// <summary><see cref="Record"/> as the run's end, then exits with <paramref name="code"/>; only the first call
+        /// (any thread).</summary>
+        private void Finish(string? error, int code, string? endedBy)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            Record(error, code, endedBy);
+            Environment.Exit(code);
+        }
+
+        /// <summary>Writes ai.json (<c>ok</c> without <paramref name="error"/>; <paramref name="code"/> and
+        /// <paramref name="endedBy"/> null while the run goes on). A failed write is only traced. Any thread.</summary>
+        private void Record(string? error, int? code, string? endedBy)
+        {
+            try
+            {
+                lock (_gate)
+                {
+                    _result.Ok = code is null ? null : error is null;
+                    _result.Error = error;
+                    _result.Exit = code;
+                    _result.EndedBy = endedBy;
+                    Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                    File.WriteAllText(_file, JsonSerializer.Serialize(_result, QaFlags.JsonOptions));
+                }
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                Trace.WriteLine($"Histq: ai.json not written: {failure.GetType().Name}");
+            }
+        }
+
+        /// <summary>Probes\ai.json of a card run.</summary>
+        private sealed class CardProbe
+        {
+            public string Hook { get; set; } = string.Empty;
+            public List<string> Options { get; set; } = [];
+            public bool StubFlag { get; set; }
+            public string? StubMode { get; set; }
+            public bool StateDirMode { get; set; }
+            public bool MemoryKeychain { get; set; }
+            public bool GitHubStub { get; set; }
+            public string Target { get; set; } = string.Empty;
+            public int? RewordRow { get; set; }
+            public string? SquashRevisions { get; set; }
+            public string? CreatePrBranch { get; set; }
+            public bool Refused { get; set; }
+
+            /// <summary><c>refused</c> for a refused run (as the Settings runs'); none otherwise.</summary>
+            public string? Outcome { get; set; }
+            public string? Refusal { get; set; }
+            public bool? Ok { get; set; }
+            public string? Error { get; set; }
+            public int? Exit { get; set; }
+            public string? EndedBy { get; set; }
+            public string? FailedStep { get; set; }
+            public bool ClickedBeforeOpen { get; set; }
+            public bool Clicked { get; set; }
+            public List<CardRecord> Cards { get; set; } = [];
+            public ActionProbe? Action { get; set; }
+            public bool Regenerated { get; set; }
+            public ApplyProbe? Applied { get; set; }
+            public bool WindowClosed { get; set; }
+            public int AnswerStreams { get; set; }
+            public int StoppedStreams { get; set; }
+            public RequestCounts? Requests { get; set; }
+            public HostingStubCounts? HostingStub { get; set; }
+            public List<StepProbe> Steps { get; set; } = [];
+        }
+
+        private sealed class CardRecord
+        {
+            public string LogName { get; set; } = string.Empty;
+            public double ShownMs { get; set; }
+            public bool SkeletonAtShown { get; set; }
+            public int? SkeletonFrame { get; set; }
+            public double? ClickToFrameMs { get; set; }
+            public bool? SkeletonAtFrame { get; set; }
+            public double? FirstWordsMs { get; set; }
+            public int? FirstWordsLength { get; set; }
+            public string Outcome { get; set; } = "running";
+            public double? EndedMs { get; set; }
+            public int? AnswerLength { get; set; }
+            public string? Error { get; set; }
+            public List<string> Actions { get; set; } = [];
+        }
+
+        private sealed class ActionProbe
+        {
+            public string? Option { get; set; }
+            public string? Phase { get; set; }
+            public int ReplyChars { get; set; }
+            public double Ms { get; set; }
+            public bool? Done { get; set; }
+            public bool? CardClosed { get; set; }
+        }
+
+        private sealed class ApplyProbe
+        {
+            public bool Done { get; set; }
+            public bool? Landed { get; set; }
+            public bool? CardClosed { get; set; }
+            public bool? FormOpen { get; set; }
+            public bool? SummaryOnly { get; set; }
+            public bool? Amend { get; set; }
+            public int? SummaryLength { get; set; }
+            public int? DescriptionLength { get; set; }
+            public bool? SummaryMatches { get; set; }
+            public bool? DescriptionMatches { get; set; }
+            public bool? RowIsReword { get; set; }
+            public int? MessageLength { get; set; }
+            public bool? MessageMatches { get; set; }
+        }
+
+        private sealed class RequestCounts
+        {
+            public long Ai { get; set; }
+            public long StubAnswered { get; set; }
+            public long NonStub { get; set; }
+            public long Hosting { get; set; }
+        }
+
+        private sealed class HostingStubCounts
+        {
+            public int Answered { get; set; }
+            public int NonStub { get; set; }
+            public int Observed { get; set; }
         }
 
         private sealed class StepProbe

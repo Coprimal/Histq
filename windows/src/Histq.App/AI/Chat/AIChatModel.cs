@@ -21,14 +21,14 @@
 //   any tool row), then at most every 50 ms, so a fast stream cannot flood the dispatcher. Stop and the turn's end
 //   drain what is left first.
 // - The settings tools are not offered yet (they need the settings catalog, task 12.1 of M9); with no tool offered
-//   the loop runs without the text-tool section. Continue in Chat and Catch Up come with their tasks of M9
-//   (`StartExplain` already takes Catch Up's budget).
+//   the loop runs without the text-tool section. Catch Up comes with its task of M9 (`StartExplain` already takes
+//   its budget). Continue in Chat seeds a new chat (`Seed`) from the result card (AIResultSheet.cs).
 // - Attached references (chips) are kept until a send, an Explain or a quick action resolves them off the UI thread
 //   (the `resolve` delegate); the user entry keeps them, and their resolved text as its hidden context. An Explain's
 //   and a reference's user line holds repository text (a subject, a path, a branch name): it is made safe to show
 //   (`DisplayText.Sanitize`) when the entry is made; the Mac keeps it raw.
-// - `AIJobError` (the Mac's, AIResultSheet.swift 91-110 at ee39bcc) lives here until the result sheet comes (phase 9);
-//   an `.aiignore` that can't be read fails a turn with its Mac text.
+// - `AIJobError` (the Mac's, AIResultSheet.swift 91-110 at ee39bcc) is the result card's (AIResultSheet.cs); an
+//   `.aiignore` that can't be read fails a turn with its Mac text.
 // - The chat file's path (`ai-chat\<stateKey>.json` under the state root) is worked out on the store's worker, as the
 //   state key reads the disk. A store failure is written to the trace with its type only.
 // - The store calls are chained on the thread pool (never through the UI thread), and every chain still running is
@@ -50,42 +50,6 @@ internal sealed record AIChatSummary(Guid Id, string Title, DateTimeOffset Updat
 /// <summary>A turn's hidden context and the <see cref="AIIgnore.Digest"/> of the <c>.aiignore</c> it was filtered
 /// with.</summary>
 internal readonly record struct AIChatContext(string Text, string IgnoreDigest);
-
-/// <summary>Why a job could not start (the Mac's <c>AIJobError</c>, AIResultSheet.swift 91-110 at ee39bcc): its
-/// message is the Mac's description, shown in the chat as the turn's error.</summary>
-internal sealed class AIJobError : Exception
-{
-    internal enum Kind
-    {
-        NothingStaged,
-        NoChanges,
-        AllIgnored,
-        FileIgnored,
-        AIIgnoreUnreadable,
-        NoCommits,
-
-        /// <summary>Windows: git or the repo's folders are not resolved for the tab (a bare or network repo, or still
-        /// not after 10 s), so nothing could be read.</summary>
-        RepositoryUnreadable,
-    }
-
-    internal AIJobError(Kind kind)
-        : base(Describe(kind)) => Reason = kind;
-
-    internal Kind Reason { get; }
-
-    internal static string Describe(Kind kind) => kind switch
-    {
-        Kind.NothingStaged => "Nothing is staged. Stage the changes the message should describe.",
-        Kind.NoChanges => "There are no changes to explain (new untracked files are not included).",
-        Kind.AllIgnored => "Every changed file is excluded by .aiignore; nothing was sent.",
-        Kind.FileIgnored => "This file is excluded by .aiignore; nothing was sent.",
-        Kind.AIIgnoreUnreadable =>
-            "The .aiignore file can't be read (symlink, not a file, or over 64 KB); nothing was sent.",
-        Kind.NoCommits => "The head branch has no commits past the base.",
-        _ => "The repository can't be read; nothing was sent.",
-    };
-}
 
 /// <summary>A tool call's answer, its tool row count (<see cref="AIGitToolOutput.Summary"/>; null for a settings tool)
 /// and the <see cref="AIIgnore.Digest"/> of the <c>.aiignore</c> it was filtered with (null when none was
@@ -409,6 +373,29 @@ internal sealed class AIChatModel : IDisposable
         _entries.Add(user);
         _entries.Add(assistant);
         StartTurn(user.Id, assistant.Id, logName, context);
+    }
+
+    /// <summary>
+    /// Continue in Chat (the result card): a new conversation with <paramref name="label"/> as the user's line,
+    /// <paramref name="modelText"/> (a fixed sentence) for the model, <paramref name="context"/> (the job's data blocks,
+    /// <see cref="AIPrompts.ChatSeedContext(IReadOnlyList{AIDataBlock}, Func{string}?)"/>) as its hidden context
+    /// stamped with <paramref name="ignoreDigest"/> (the <c>.aiignore</c> they were filtered with; null: omitted from
+    /// every request) and <paramref name="answer"/> as the assistant's entry. Nothing is sent until the user follows up;
+    /// the chat is saved. Nothing happens once the tab closed. Ported from AIChatModel.swift at ee39bcc (seed, 281-288).
+    /// </summary>
+    internal void Seed(string label, string modelText, string context, string answer, string? ignoreDigest)
+    {
+        if (_disposed)
+            return;
+        LeaveConversation();
+        ConversationId = Guid.NewGuid();
+        var user = new AIChatEntry(
+            AIChatEntryRole.User, label, modelText: modelText, hiddenContext: context, ignoreDigest: ignoreDigest);
+        _entries.Clear();
+        _entries.Add(user);
+        _entries.Add(new AIChatEntry(AIChatEntryRole.Assistant, answer));
+        Save();
+        RaiseChanged();
     }
 
     /// <summary>Stops the turn (its partial answer stays) and saves the conversation.</summary>

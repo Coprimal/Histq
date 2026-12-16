@@ -375,6 +375,27 @@
 #       Save), ai.log "key saved <provider>" after a "list models" line (the key checked first).
 #       save-key (error): outcome "notSaved", errorText holding 401, keyGoneBeforeSave true, keyStoredAfter false,
 #       ai.log "key not saved".
+#       The result card's hooks (M9 task 9.6, QaAICardRun; generate, improve-message, squash-message, pr-describe with
+#       apply, amend, cancel, regenerate, close-tab or close-window) are graded on their own: requests.nonStub 0, and
+#       requests.hosting 0 but for pr-describe on the GitHub stub (gitHubStub true), where every HostingHttp request
+#       reached the stub instead (hostingStub.nonStub 0, hostingStub.observed equal to requests.hosting); refused
+#       without the stub, or pr-describe without -HistqGitHubStub YES (gitHubStub false), as above (and no card);
+#       otherwise ok true, exit 0, the hook's target (commit-box, reword-row, squash, pull-request), stateDirMode and
+#       memoryKeychain true, no failedStep, clicked true with a card, every card the hook's job (commit-message,
+#       improve-message, squash-message, pull-request), ai.log "click <hook>", the first card's skeletonAtShown true.
+#       close-tab / close-window: action (option, done, cardClosed, phase "preparing"), ai.log "<option> <logName> phase
+#       preparing", requests.ai and stubAnswered 0 and no "stub request" line (close-window: windowClosed true). Every
+#       other run: the stub answered every AI request (stubAnswered > 0, equal to ai) with "stub request" lines;
+#       skeletonFrame 1 or 2 with skeletonAtFrame true and clickToFrameMs (the click's frame); firstWordsMs and
+#       firstWordsLength > 0. cancel: action cancel done with cardClosed, the card "cancelled", ai.log "cancel <logName>
+#       after reply chars <n>" (n > 0). Else every card "finished" with one "finished <logName> chars <n> first-line"
+#       line each; regenerate: regenerated true, 2 cards or more, ai.log "regenerate", stubAnswered >= 2;
+#       generate,amend: ai.log "amend on"; apply: applied.done, landed and cardClosed true, applied.formOpen true over
+#       the rebase sheet or the Create form (false for the commit box), the target's text as Apply splits the answer
+#       (summaryMatches and descriptionMatches with summaryLength > 0 and descriptionLength > 0 unless summaryOnly;
+#       reword-row: rowIsReword, messageMatches, messageLength > 0; generate: applied.amend as asked), ai.log "apply
+#       <logName> error none card-open false", "form-open <logName> <true|false>" and for the commit box
+#       "commit-box summary ...".
 #       A missing field is a FAIL. Prints PASS or FAIL per check (values only as booleans, numbers or a type name) and
 #       INFO lines (hook, stub mode, outcome, provider, model, steps, counts; free text withheld when a file holds a
 #       leak); exits 1 on any FAIL, 2 on bad arguments.
@@ -421,6 +442,18 @@
 #       --expect-calls <calls>), zips the state dir's ai-bodies into ai-bodies.zip there, prints the run's exit code and
 #       its grading line (check-ai-canary with the run's flags) and exits with Histq's code; -Text seeds the custom
 #       provider (text tools) into a state dir ending in -text.
+#       For the result card's runs (M9 task 9.6) the repo also has origin = .git/origin.git (a bare repo inside .git, its
+#       relative path the remote, so it unzips anywhere and nothing leaves the machine) with main (= HEAD) and pr-notes,
+#       one commit "Extend the notes" past it that adds a canary line to canary-private.txt and a line to notes.md (no
+#       local pr-notes branch); the reword row (HEAD from HEAD~1) and the squash (HEAD~1 "Add an .aiignore" and HEAD)
+#       take HEAD, which adds both ignored files; no commit message holds the canary. <dir>/m9-9-canary.ps1 runs them by
+#       name as m9-8-canary.ps1 does (state dir C:\HistqQA\state\m9-9-<check> with preferences.json auto-fetch off; it
+#       also prints the count of Credential Manager targets starting with Histq/, none expected): generate
+#       (-HistqAI generate,apply), generate-amend (generate,amend,apply), improve-message (improve-message,apply
+#       -HistqRewordRow 2), squash-message (squash-message,apply -HistqOpenSquash HEAD~1,HEAD), pr-describe
+#       (pr-describe,apply -HistqGitHubStub YES -HistqOpenCreatePR pr-notes), generate-regenerate (generate,regenerate),
+#       generate-cancel (generate,cancel), generate-close-tab and generate-close-window (generate,<option>, graded with
+#       --expect-no-send); each prints its grading lines: check-ai, then check-ai-canary with the run's flags.
 #   windows/scripts/qa-data.sh check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>
 #       Grades a -HistqAIChatAsk run (M9 gate V2; QaAIChatRun in windows/src/Histq.App/Debug/QaAIRun.cs): <probe-dir>
 #       holds the state dir's Probes\ai-chat.json (as Probes/ai-chat.json, ai-chat.json, or a file literally named
@@ -459,10 +492,13 @@
 #       Prints PASS/FAIL per check and "check-ai-chat: PASS|FAIL"; exits 1 on any FAIL, 2 on bad arguments.
 #   windows/scripts/qa-data.sh check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send]
 #       Grades a gate V3 run (M9 task 8.4: -HistqAI explain... or -HistqAIChatAsk with -HistqAIStubTool, made from
-#       ai-fixture --canary; m9-8-canary.ps1 prints each run's flags): <probe-dir> holds the stub's request captures
+#       ai-fixture --canary; m9-8-canary.ps1 prints each run's flags; M9 task 9.6: a result card run, m9-9-canary.ps1):
+#       <probe-dir> holds the stub's request captures
 #       (its ai-bodies folder, an ai-bodies.zip of it read in memory, or files literally named "ai-bodies\NNNN.json";
 #       <probe-dir> may also be the ai-bodies folder itself, its parent then being the probe dir), the run's probe file
-#       (Probes/ai-explain.json or Probes/ai-chat.json, also at the top or as "Probes\<name>") and ai.log. <canary-file>
+#       (Probes/ai-explain.json, Probes/ai-chat.json or a result card run's Probes/ai.json, also at the top or as
+#       "Probes\<name>"; an ai.json whose hook is not generate, improve-message, squash-message or pr-describe is not
+#       counted) and ai.log. <canary-file>
 #       holds HISTQ_CANARY_<32 hex> (the fixture's ~/Downloads/HistqQA-probes/m9/canary.txt). FAIL when: any file under
 #       <probe-dir> (and every member of a zip there) holds the canary or a partial marker of it (the prefix
 #       HISTQ_CANARY_, the canary's first 8 hex, or a sentence of the ignored files: "prefix hit", "first-8 hit",
@@ -471,6 +507,9 @@
 #       and URL alphabets, also across line breaks); every request is scanned whole, the model's tool-call arguments
 #       too (the fixture's hold no partial marker); not exactly one probe file, or one whose requests.nonStub is not 0,
 #       ok not true, refused true, (ai-explain.json) clicked not true or, with an option, action.done not true;
+#       (ai.json) clicked not true, its cancel / close-tab / close-window not done (action), with apply applied.landed
+#       not true, requests.hosting not 0 (pr-describe: not gitHubStub, or hostingStub.nonStub not 0 or
+#       hostingStub.observed not equal to requests.hosting);
 #       requests.ai not equal to requests.stubAnswered; capture numbers (file names and each record's n) other than
 #       exactly 1..requests.stubAnswered, or two copies of a body that differ; no body captured (unless
 #       --expect-no-send); ai.log missing or holding "body <n> not captured"; a tool call whose arguments name the
@@ -483,9 +522,11 @@
 #       --expect-calls <n> (required for a chat run, Probes/ai-chat.json: the run's count in ai-canary-tools.txt): FAIL
 #       unless ai.log's "stub tool-call <name> <i>/<count>" lines are exactly 1..n of n, in order (n = 1: one line,
 #       without an index as on the Mac), and n distinct canary calls were answered.
-#       --expect-no-send (the Mac-style explain-close-tab and explain-close-window): FAIL unless the probe is
-#       ai-explain.json with the option close-tab or close-window, ai.log has "click <hook>" and "<option> chat <hook>
-#       generating ..." lines, no body was captured, requests.stubAnswered is 0 and ai.log has no "stub request",
+#       --expect-no-send (the Mac-style explain-close-tab and explain-close-window, and the card runs generate-close-tab
+#       and generate-close-window): FAIL unless the probe is ai-explain.json with the option close-tab or close-window
+#       and ai.log has "click <hook>" and "<option> chat <hook> generating ..." lines, or a card run's ai.json whose
+#       action.option is close-tab or close-window and ai.log has "click <hook>" and "<option> <logName> phase
+#       preparing" lines; and no body was captured, requests.stubAnswered is 0 and ai.log has no "stub request",
 #       "stub tool-call", "stub finished", "stub stopLoading", "language" or "blocks" line.
 #       The canary file is skipped when it lies under <probe-dir>. Never prints the canary, its first 8 hex (any form:
 #       every printed line is redacted) or a tool result: hits by file, marker and form, results by sentence name.
@@ -3295,7 +3336,8 @@ PY
 }
 
 # check-ai <probe-dir> [--typed <query>]: grades a -HistqAI test|load-models|save-key|custom-key-origin run (QaAIRun in
-# windows/src/Histq.App/Debug/QaAIRun.cs; M9 gate V1): <probe-dir>/ai.json (or Probes/ai.json) and ai.log.
+# windows/src/Histq.App/Debug/QaAIRun.cs; M9 gate V1) or a result card run (generate|improve-message|squash-message|
+# pr-describe, QaAICardRun; M9 task 9.6): <probe-dir>/ai.json (or Probes/ai.json) and ai.log.
 check_ai() {
   local dir="" typed=""
   while [ $# -gt 0 ]; do
@@ -3357,6 +3399,121 @@ def read(*names):
             with open(path, "rb") as f:
                 return path, decode(f.read())
     return None, None
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def grade_card():
+    """A result card run (generate, improve-message, squash-message, pr-describe; QaAICardRun): see the header."""
+    target, log_name = CARD_HOOKS[hook]
+    options = get("options") if isinstance(get("options"), list) else []
+    close = next((o for o in ("close-tab", "close-window") if o in options), None)
+    cards = [c for c in get("cards") if isinstance(c, dict)] if isinstance(get("cards"), list) else []
+    action, applied = get("action"), get("applied")
+    print("INFO  card run: target " + (v(get("target")) if word.match(str(get("target"))) else show(get("target")))
+          + f"  options {', '.join(v(o) for o in options if word.match(str(o))) or 'none'}  cards {len(cards)}"
+          + f"  answerStreams {show(get('answerStreams'))}  stoppedStreams {show(get('stoppedStreams'))}"
+          + f"  endedBy {v(get('endedBy')) if word.match(str(get('endedBy'))) else show(get('endedBy'))}")
+    for index, c in enumerate(cards, 1):
+        print(f"INFO  card {index}: " + "  ".join(f"{key} {show(c.get(key, MISSING)) if key != 'outcome' else v(c.get(key))}"
+              for key in ("skeletonAtShown", "skeletonFrame", "clickToFrameMs", "skeletonAtFrame", "firstWordsMs",
+                          "outcome", "answerLength")))
+    grade(get("target") == target, f"the target is {target}", target=get("target") == target)
+    grade(get("stateDirMode") is True and get("memoryKeychain") is True,
+          "a -HistqStateDir run with -HistqKeychain memory", stateDirMode=get("stateDirMode"),
+          memoryKeychain=get("memoryKeychain"))
+    grade(get("failedStep") is MISSING or get("failedStep") is None, "no failed step", failedStep=get("failedStep"))
+    grade(get("clicked") is True and len(cards) >= 1, "the seam clicked and the card opened",
+          clicked=get("clicked"), cards=len(cards))
+    grade(all(c.get("logName") == log_name for c in cards) and len(cards) >= 1, f"every card is the {log_name} job",
+          same=all(c.get("logName") == log_name for c in cards))
+    grade(log is not None, "ai.log read", aiLog=log is not None)
+    grade(f"click {hook}" in log_lines, "ai.log: click <hook>", click=f"click {hook}" in log_lines)
+    first = cards[0] if cards else {}
+    grade(first.get("skeletonAtShown") is True, "the card's skeleton in the click's call",
+          skeletonAtShown=first.get("skeletonAtShown", MISSING))
+    stub_lines = [line for line in log_lines if line.startswith("stub request ")]
+    if close:
+        grade(isinstance(action, dict) and action.get("option") == close and action.get("done") is True
+              and action.get("cardClosed") is True and action.get("phase") == "preparing",
+              f"{close} done in the card's shown call, the card closed with its job still preparing",
+              option=isinstance(action, dict) and action.get("option") == close,
+              done=action.get("done", MISSING) if isinstance(action, dict) else MISSING,
+              cardClosed=action.get("cardClosed", MISSING) if isinstance(action, dict) else MISSING,
+              preparing=isinstance(action, dict) and action.get("phase") == "preparing")
+        grade(f"{close} {log_name} phase preparing" in log_lines, f"ai.log: {close} {log_name} phase preparing")
+        grade(isinstance(requests, dict) and get("ai", requests) == 0 and get("stubAnswered", requests) == 0
+              and not stub_lines, "nothing sent (as on the Mac: no stub request after the close)",
+              ai=get("ai", requests), stubAnswered=get("stubAnswered", requests), stubRequests=len(stub_lines))
+        if close == "close-window":
+            grade(get("windowClosed") is True, "the window closed", windowClosed=get("windowClosed"))
+        return
+    grade(isinstance(requests, dict) and count(get("stubAnswered", requests)) and get("stubAnswered", requests) > 0
+          and get("ai", requests) == get("stubAnswered", requests),
+          "the stub answered every AI request", ai=get("ai", requests), stubAnswered=get("stubAnswered", requests))
+    grade(bool(stub_lines), "ai.log: the stub answered (stub request)", stubRequest=len(stub_lines))
+    grade(count(first.get("skeletonFrame")) and 1 <= first.get("skeletonFrame") <= 2
+          and first.get("skeletonAtFrame") is True and number(first.get("clickToFrameMs")),
+          "the card's skeleton drawn by the click's second frame (skeletonFrame <= 2, skeletonAtFrame, clickToFrameMs)",
+          skeletonFrame=first.get("skeletonFrame", MISSING), skeletonAtFrame=first.get("skeletonAtFrame", MISSING),
+          clickToFrameMs=first.get("clickToFrameMs", MISSING))
+    grade(number(first.get("firstWordsMs")) and count(first.get("firstWordsLength")) and first.get("firstWordsLength") > 0,
+          "the first words timed", firstWordsMs=first.get("firstWordsMs", MISSING),
+          firstWordsLength=first.get("firstWordsLength", MISSING))
+    if "cancel" in options:
+        grade(isinstance(action, dict) and action.get("option") == "cancel" and action.get("done") is True
+              and action.get("cardClosed") is True, "cancel pressed while the answer streamed, the card closed",
+              done=action.get("done", MISSING) if isinstance(action, dict) else MISSING,
+              cardClosed=action.get("cardClosed", MISSING) if isinstance(action, dict) else MISSING)
+        grade(first.get("outcome") == "cancelled", "the card cancelled", cancelled=first.get("outcome") == "cancelled")
+        chars = [re.match(rf"^cancel {re.escape(log_name)} after reply chars (\d+)$", line) for line in log_lines]
+        grade(any(m and int(m.group(1)) > 0 for m in chars), f"ai.log: cancel {log_name} after reply chars n (n > 0)",
+              logged=any(bool(m) for m in chars))
+        return
+    grade(len(cards) >= 1 and all(c.get("outcome") == "finished" for c in cards), "every card finished",
+          finished=sum(1 for c in cards if c.get("outcome") == "finished"), cards=len(cards))
+    finished = [line for line in log_lines if re.match(rf"^finished {re.escape(log_name)} chars \d+ first-line ", line)]
+    grade(len(finished) == len(cards) and len(cards) >= 1, f"ai.log: finished {log_name} once per card",
+          lines=len(finished), cards=len(cards))
+    if "regenerate" in options:
+        grade(get("regenerated") is True and len(cards) >= 2, "regenerate ran the job again in a new card",
+              regenerated=get("regenerated"), cards=len(cards))
+        grade("regenerate" in log_lines, "ai.log: regenerate", logged="regenerate" in log_lines)
+        grade(isinstance(requests, dict) and count(get("stubAnswered", requests)) and get("stubAnswered", requests) >= 2,
+              "a request per card", stubAnswered=get("stubAnswered", requests))
+    if hook == "generate" and "amend" in options:
+        grade("amend on" in log_lines, "ai.log: amend on (Amend turned on before the click)")
+    if "apply" in options:
+        a = applied if isinstance(applied, dict) else {}
+        form = target != "commit-box"
+        grade(a.get("done") is True and a.get("landed") is True and a.get("cardClosed") is True,
+              "Apply landed in the target and closed the card", done=a.get("done", MISSING),
+              landed=a.get("landed", MISSING), cardClosed=a.get("cardClosed", MISSING))
+        grade(a.get("formOpen") is form, "the form under the card " + ("stays open" if form else "(none)"),
+              formOpen=a.get("formOpen", MISSING))
+        if target == "reword-row":
+            grade(a.get("rowIsReword") is True and a.get("messageMatches") is True
+                  and count(a.get("messageLength")) and a.get("messageLength") > 0,
+                  "the reword row's new message is the answer", rowIsReword=a.get("rowIsReword", MISSING),
+                  messageMatches=a.get("messageMatches", MISSING), messageLength=a.get("messageLength", MISSING))
+        else:
+            grade(a.get("summaryMatches") is True and a.get("descriptionMatches") is True
+                  and count(a.get("summaryLength")) and a.get("summaryLength") > 0 and count(a.get("descriptionLength"))
+                  and (a.get("descriptionLength") > 0 or a.get("summaryOnly") is True),
+                  "the summary (title) and the description are the answer's, as Apply splits it",
+                  summaryMatches=a.get("summaryMatches", MISSING), descriptionMatches=a.get("descriptionMatches", MISSING),
+                  summaryLength=a.get("summaryLength", MISSING), descriptionLength=a.get("descriptionLength", MISSING))
+        if hook == "generate":
+            grade(a.get("amend") is ("amend" in options), "the job's Amend as the run asked",
+                  amend=a.get("amend", MISSING))
+        grade(f"apply {log_name} error none card-open false" in log_lines,
+              f"ai.log: apply {log_name} error none card-open false")
+        grade(f"form-open {log_name} {'true' if form else 'false'}" in log_lines,
+              f"ai.log: form-open {log_name} {'true' if form else 'false'}")
+        if target == "commit-box":
+            grade(any(line.startswith("commit-box summary ") for line in log_lines), "ai.log: commit-box summary ...")
 
 
 probe_path, raw = read("ai.json", "Probes/ai.json")
@@ -3440,14 +3597,30 @@ if body_count is not None:
           files=body_count, **({"unreadable": body_error} if body_error else {}))
 grade(isinstance(requests, dict) and all(count(get(key, requests)) for key in ("ai", "stubAnswered", "nonStub", "hosting")),
       "the request counts recorded", **{key: get(key, requests) for key in ("ai", "stubAnswered", "nonStub", "hosting")})
-grade(isinstance(requests, dict) and get("nonStub", requests) == 0 and get("hosting", requests) == 0,
-      "no AI request outside the stub and no HostingHttp request",
-      nonStub=get("nonStub", requests), hosting=get("hosting", requests))
+# The result card's hooks (M9 task 9.6, QaAICardRun): pr-describe runs on the GitHub stub, the only hosting allowed.
+CARD_HOOKS = {"generate": ("commit-box", "commit-message"), "improve-message": ("reword-row", "improve-message"),
+              "squash-message": ("squash", "squash-message"), "pr-describe": ("pull-request", "pull-request")}
+card = hook in CARD_HOOKS
+hosted = hook == "pr-describe" and get("gitHubStub") is True and get("refused") is not True
+grade(isinstance(requests, dict) and get("nonStub", requests) == 0,
+      "no AI request outside the stub", nonStub=get("nonStub", requests))
+if hosted:
+    # Every HostingHttp request reached the GitHub stub (none refused or bypassed, each observed load matched).
+    hosting_stub = get("hostingStub")
+    grade(isinstance(hosting_stub, dict) and get("nonStub", hosting_stub) == 0
+          and count(get("observed", hosting_stub)) and get("observed", hosting_stub) == get("hosting", requests),
+          "HostingHttp requests only to the GitHub stub (pr-describe)", hosting=get("hosting", requests),
+          stubNonStub=get("nonStub", hosting_stub), stubObserved=get("observed", hosting_stub),
+          stubAnswered=get("answered", hosting_stub))
+else:
+    grade(isinstance(requests, dict) and get("hosting", requests) == 0, "no HostingHttp request",
+          hosting=get("hosting", requests))
 
 stub_on = stub in ("YES", "error")
 refused = get("refused")
 if not stub_on or refused is True:
-    allowed = not stub_on or (hook in ("save-key", "custom-key-origin") and get("memoryKeychain") is False)
+    allowed = not stub_on or (hook in ("save-key", "custom-key-origin") and get("memoryKeychain") is False) \
+        or (hook == "pr-describe" and get("gitHubStub") is False)
     grade(allowed and refused is True and outcome == "refused",
           "refused" + ("" if stub_on else " (no stub: no -HistqAIStub YES|error in a -HistqStateDir run)"),
           stubOn=stub_on, refused=refused, outcomeRefused=outcome == "refused")
@@ -3455,13 +3628,18 @@ if not stub_on or refused is True:
     grade(count(get("exit")) and get("exit") == 2 and get("ok") is not True, "exit 2, not ok", exit=get("exit"), ok=get("ok"))
     grade(isinstance(requests, dict) and get("ai", requests) == 0 and get("stubAnswered", requests) == 0,
           "zero AI requests", ai=get("ai", requests), stubAnswered=get("stubAnswered", requests))
-    grade(get("ids") is MISSING and get("testText") is MISSING and get("runningAtClick") is MISSING,
-          "nothing ran (no click, no test text, no model list)")
+    grade(get("ids") is MISSING and get("testText") is MISSING and get("runningAtClick") is MISSING
+          and get("clicked") is not True and get("cards") in (MISSING, None, []),
+          "nothing ran (no click, no card, no test text, no model list)")
     print("check-ai: FAIL" if failed else "check-ai: PASS")
     sys.exit(1 if failed else 0)
 
 grade(refused is False, "not refused", refused=refused)
 grade(get("ok") is True and count(get("exit")) and get("exit") == 0, "ok, exit 0", ok=get("ok"), exit=get("exit"))
+if card:
+    grade_card()
+    print("check-ai: FAIL" if failed else "check-ai: PASS")
+    sys.exit(1 if failed else 0)
 grade(hook in ("test", "load-models", "save-key", "custom-key-origin"),
       "the hook is test, load-models, save-key or custom-key-origin",
       hook=hook if hook is MISSING else (hook in ("test", "load-models", "save-key", "custom-key-origin")))
@@ -3753,6 +3931,21 @@ ai_canary_fixture() {
     printf '%s\n%s\n' "$second_sentence" "$value" >private/x.txt
     printf '# Notes\n\nPublic notes, next to the private ones.\n' >notes.md
     commit "Add the notes"
+    # The pull request run (pr-describe, M9 task 9.6): a bare origin inside .git (its relative path is the remote, so it
+    # unzips anywhere and nothing leaves the machine) with main and pr-notes, one commit past main that adds a canary
+    # line to canary-private.txt next to a visible change of notes.md; no local pr-notes branch (the form's head is
+    # origin/pr-notes, its base origin/main). The squash (HEAD~1, HEAD) and the reword row (HEAD from HEAD~1) take HEAD,
+    # which adds both ignored files.
+    git init -q --bare .git/origin.git
+    git --git-dir=.git/origin.git symbolic-ref HEAD refs/heads/main
+    git remote add origin .git/origin.git
+    git switch -q -c pr-notes
+    printf 'pr %s\n' "$value" >>canary-private.txt
+    printf '\nA pull request line.\n' >>notes.md
+    commit "Extend the notes"
+    git switch -q main
+    git push -q origin main pr-notes
+    git branch -q -D pr-notes
     # The working tree: the canary in a staged and in an unstaged change of canary-private.txt, each next to a visible
     # change (Explain sends nothing when .aiignore leaves out every file).
     printf 'staged %s\n' "$value" >>canary-private.txt
@@ -3772,10 +3965,25 @@ ai_canary_fixture() {
       || die "fx-ai-canary: the canary is not in exactly the two ignored files at HEAD"
     [[ "$(git diff --cached)" == *"+staged $value"* ]] || die "fx-ai-canary: the staged change holds no canary"
     [[ "$(git diff)" == *"+unstaged $value"* ]] || die "fx-ai-canary: the unstaged change holds no canary"
-    [[ "$(git log --format=%B)" != *"$value"* ]] || die "fx-ai-canary: a commit message holds the canary"
+    [[ "$(git log --all --format=%B)" != *"$value"* ]] || die "fx-ai-canary: a commit message holds the canary"
+    [ "$(git rev-parse origin/main)" = "$(git rev-parse HEAD)" ] || die "fx-ai-canary: origin/main is not main"
+    [ "$(git rev-list --count origin/main..origin/pr-notes)" = 1 ] \
+      && [ "$(git rev-list --count origin/pr-notes..origin/main)" = 0 ] \
+      || die "fx-ai-canary: origin/pr-notes is not one commit past origin/main"
+    [ -z "$(git branch --list pr-notes)" ] || die "fx-ai-canary: a local pr-notes branch"
+    [ "$(git diff --name-only origin/main origin/pr-notes | tr '\n' ' ')" = "canary-private.txt notes.md " ] \
+      || die "fx-ai-canary: origin/pr-notes does not change canary-private.txt and notes.md"
+    [[ "$(git diff origin/main origin/pr-notes -- canary-private.txt)" == *"+pr $value"* ]] \
+      || die "fx-ai-canary: the pull request's change holds no canary"
+    [ "$(git grep -l -F -e "$value" origin/pr-notes -- | tr '\n' ' ')" \
+      = "origin/pr-notes:canary-private.txt origin/pr-notes:private/x.txt " ] \
+      || die "fx-ai-canary: the canary is not in exactly the two ignored files on origin/pr-notes"
+    [ "$(git diff-tree --no-commit-id --name-only -r HEAD~1 | tr '\n' ' ')" = ".aiignore " ] \
+      || die "fx-ai-canary: HEAD~1 does not add .aiignore alone (the squash's other commit)"
     [ -z "$(git ls-files --others --exclude-standard)" ] || die "fx-ai-canary: untracked files"
     # The first 8 hex in no object id, nor in the ids of the changed files as they are now (a diff's index line).
     [[ "$(git cat-file --batch-all-objects --batch-check='%(objectname)'
+      git --git-dir=.git/origin.git cat-file --batch-all-objects --batch-check='%(objectname)'
       git hash-object canary-private.txt notes.md src/main.py)" != *"${value:13:8}"* ]] \
       || die "fx-ai-canary: the canary's first 8 hex are in an object id; run ai-fixture --canary again"
   )
@@ -3801,7 +4009,8 @@ for marker, expected in markers:
         sys.exit(1)
 PY
   echo "OK $out/fx-ai-canary.zip: folder ai-canary, 7 commits on main (HEAD adds canary-private.txt, private/x.txt and" \
-    "notes.md), .aiignore committed, canary-private.txt staged and unstaged, notes.md staged, src/main.py unstaged"
+    "notes.md), .aiignore committed, canary-private.txt staged and unstaged, notes.md staged, src/main.py unstaged;" \
+    "origin .git/origin.git with main and pr-notes (one commit changing canary-private.txt and notes.md)"
   mkdir -p "$probes"
   chmod 700 "$HOME/Downloads/HistqQA-probes" "$probes"
   (
@@ -3920,6 +4129,81 @@ PY
   mv "$out/m9-8-canary.ps1.partial" "$out/m9-8-canary.ps1"
   echo "OK $out/ai-canary-tools.txt"
   echo "OK $out/m9-8-canary.ps1"
+  # The result card's runs (M9 task 9.6) on the same repo: m9-9-canary.ps1.
+  python3 -I - "$out/m9-9-canary.ps1.partial" <<'PY'
+import sys
+
+
+def ps(text):
+    """A PowerShell single-quoted literal."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+# Each run: its name, Histq's flags and check-ai-canary's flags (check-ai takes none). No value holds a space or a
+# quote, so Start-Process passes each as one argument.
+runs = [
+    ("generate", ["-HistqAI", "generate,apply"], ""),
+    ("generate-amend", ["-HistqAI", "generate,amend,apply"], ""),
+    ("improve-message", ["-HistqAI", "improve-message,apply", "-HistqRewordRow", "2"], ""),
+    ("squash-message", ["-HistqAI", "squash-message,apply", "-HistqOpenSquash", "HEAD~1,HEAD"], ""),
+    ("pr-describe", ["-HistqAI", "pr-describe,apply", "-HistqGitHubStub", "YES", "-HistqOpenCreatePR", "pr-notes"], ""),
+    ("generate-regenerate", ["-HistqAI", "generate,regenerate"], ""),
+    ("generate-cancel", ["-HistqAI", "generate,cancel"], ""),
+    # As on the Mac: closed as the card shows, before the job's content is sent.
+    ("generate-close-tab", ["-HistqAI", "generate,close-tab"], "--expect-no-send"),
+    ("generate-close-window", ["-HistqAI", "generate,close-window"], "--expect-no-send"),
+]
+for _, flags, _ in runs:
+    assert not any(" " in flag or '"' in flag or "'" in flag for flag in flags)
+table = "\n".join(f"    {ps(check)} = @{{ Flags = @({', '.join(ps(flag) for flag in flags)}); Grade = {ps(grade)} }}"
+                  for check, flags, grade in runs)
+script = f"""# m9-9-canary.ps1, written by windows/scripts/qa-data.sh ai-fixture --canary: one result card run (M9 task 9.6) by name.
+# Needs fx-ai-canary.zip and this file in C:\\HistqQA\\data, and the app in C:\\HistqQA\\builds\\arm64. Each run expands a fresh
+# copy of the repo into C:\\HistqQA\\data\\<name>, runs Histq with the fresh state dir C:\\HistqQA\\state\\<name> (name
+# m9-9-<check>; preferences.json with auto-fetch off), -HistqAIStub YES, -HistqKeychain memory and the run's flags, zips
+# the state dir's ai-bodies into ai-bodies.zip there, lists the Credential Manager targets starting with Histq/ (none
+# expected) and exits with Histq's code. It ends with the run's grading lines for the Mac: check-ai, then
+# check-ai-canary with the run's flags (--expect-no-send for a close as the card shows); -Check without a name lists the
+# runs with those flags.
+# Usage: powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m9-9-canary.ps1 -Check <check>
+param([string]$Check = '')
+$ErrorActionPreference = 'Stop'
+$exe = 'C:\\HistqQA\\builds\\arm64\\Histq.exe'
+$data = 'C:\\HistqQA\\data'
+$runs = [ordered]@{{
+{table}
+}}
+if (-not $runs.Contains($Check)) {{
+    foreach ($key in $runs.Keys) {{ Write-Output (($key + ' ' + ($runs[$key].Flags -join ' ') + ' | grade ' + $runs[$key].Grade).TrimEnd()) }}
+    exit 2
+}}
+$name = 'm9-9-' + $Check
+$state = Join-Path 'C:\\HistqQA\\state' $name
+$copy = Join-Path $data $name
+foreach ($path in @($state, $copy)) {{
+    if (Test-Path $path) {{ Remove-Item -Recurse -Force $path }}
+}}
+New-Item -ItemType Directory -Force $state | Out-Null
+Expand-Archive -Path (Join-Path $data 'fx-ai-canary.zip') -DestinationPath $copy
+[IO.File]::WriteAllText((Join-Path $state 'preferences.json'), '{{"autoFetchMinutes":0}}')
+$arguments = @('-HistqStateDir', $state, '-HistqOpen', (Join-Path $copy 'ai-canary'), '-HistqAIStub', 'YES', '-HistqKeychain', 'memory') + $runs[$Check].Flags
+$process = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
+$bodies = Join-Path $state 'ai-bodies'
+if (Test-Path $bodies) {{
+    Compress-Archive -Force -Path $bodies -DestinationPath (Join-Path $state 'ai-bodies.zip')
+}}
+$targets = @(cmdkey.exe /list | Select-String -SimpleMatch 'Histq/').Count
+Write-Output ($name + ' exit ' + $process.ExitCode + ', Credential Manager targets Histq/: ' + $targets)
+Write-Output ('grade: windows/scripts/qa-data.sh check-ai <' + $state + ' copy>')
+Write-Output (('grade: windows/scripts/qa-data.sh check-ai-canary <' + $state + ' copy> ~/Downloads/HistqQA-probes/m9/canary.txt ' + $runs[$Check].Grade).TrimEnd())
+exit $process.ExitCode
+"""
+with open(sys.argv[1], "w", encoding="utf-8", newline="\r\n") as f:
+    f.write(script)
+print(f"{len(runs)} card runs")
+PY
+  mv "$out/m9-9-canary.ps1.partial" "$out/m9-9-canary.ps1"
+  echo "OK $out/m9-9-canary.ps1"
 }
 # check-ai-chat <probe-dir> --case <case>: grades a -HistqAIChatAsk run (QaAIChatRun in
 # windows/src/Histq.App/Debug/QaAIRun.cs; M9 gate V2): <probe-dir>/Probes/ai-chat.json, ai.log, the chat files; see the
@@ -4541,15 +4825,33 @@ for name, kind, form in hits:
 grade(not hits, f"no canary and no partial marker (the prefix, {len(SENTENCES)} sentences, the first 8 hex) in {scanned}"
       " file(s) and zip member(s), raw, JSON-escaped or base64")
 
-# The run's probe file: zero AI requests outside the stub, the run's own verdict.
+# The run's probe file: zero AI requests outside the stub, the run's own verdict. Probes/ai.json counts only as a result
+# card run's (its hook generate, improve-message, squash-message or pr-describe; the Settings runs write the same name).
+CARD_LOG_NAMES = {"generate": "commit-message", "improve-message": "improve-message",
+                  "squash-message": "squash-message", "pr-describe": "pull-request"}
+
+
+def card_probe(path):
+    try:
+        with open(path, "rb") as f:
+            value = json.loads(decode(f.read()))
+    except (OSError, ValueError):
+        return True  # read again below, where its failure is graded
+    return isinstance(value, dict) and value.get("hook") in CARD_LOG_NAMES
+
+
 probes = []
-for probe_name in ("ai-explain.json", "ai-chat.json"):
+for probe_name in ("ai-explain.json", "ai-chat.json", "ai.json"):
     for candidate in (os.path.join(folder, "Probes", probe_name), os.path.join(folder, probe_name),
                       os.path.join(folder, "Probes\\" + probe_name)):
         if os.path.isfile(candidate):
+            if probe_name == "ai.json" and not card_probe(candidate):
+                say("INFO  ai.json is not a result card run's (its hook is not a card hook): not counted")
+                break
             probes.append((probe_name, candidate))
             break
-grade(len(probes) == 1, f"one probe file (Probes/ai-explain.json or Probes/ai-chat.json): {len(probes)}")
+grade(len(probes) == 1,
+      f"one probe file (Probes/ai-explain.json, Probes/ai-chat.json or a card run's Probes/ai.json): {len(probes)}")
 probe_kind, probe = None, None
 if probes:
     probe_kind, path = probes[0]
@@ -4585,6 +4887,25 @@ if probe is not None:
         grade(done is True, f"{probe_kind}: the option {v(option)} done (action.done {json.dumps(done)})")
     if probe_kind == "ai-explain.json":
         grade(probe.get("clicked") is True, f"{probe_kind}: the hook {v(probe.get('hook'))} clicked")
+    if probe_kind == "ai.json":
+        # A result card run: the click, its option done, what Apply landed, the GitHub stub its only host.
+        options = probe.get("options") if isinstance(probe.get("options"), list) else []
+        action = probe.get("action") if isinstance(probe.get("action"), dict) else {}
+        applied = probe.get("applied") if isinstance(probe.get("applied"), dict) else {}
+        grade(probe.get("clicked") is True, f"{probe_kind}: the hook {v(probe.get('hook'))} clicked")
+        for option in ("cancel", "close-tab", "close-window"):
+            if option in options:
+                grade(action.get("option") == option and action.get("done") is True,
+                      f"{probe_kind}: the option {option} done (action.done {json.dumps(action.get('done'))})")
+        if "apply" in options:
+            grade(applied.get("landed") is True, f"{probe_kind}: Apply landed (applied.landed {json.dumps(applied.get('landed'))})")
+        hosting_stub = probe.get("hostingStub") if isinstance(probe.get("hostingStub"), dict) else {}
+        if probe.get("hook") == "pr-describe":
+            grade(probe.get("gitHubStub") is True and hosting_stub.get("nonStub") == 0
+                  and hosting_stub.get("observed") == requests.get("hosting"),
+                  f"{probe_kind}: HostingHttp requests only to the GitHub stub")
+        else:
+            grade(requests.get("hosting") == 0, f"{probe_kind}: requests.hosting 0 (got {json.dumps(requests.get('hosting'))})")
 
 # The captures: one per request the stub answered, numbered 1..stubAnswered, none lost.
 answered = count("stubAnswered")
@@ -4757,14 +5078,26 @@ if expect_calls:
 elif probe_kind == "ai-chat.json":
     grade(False, "a chat tool run needs --expect-calls <n> (its count in ai-canary-tools.txt and m9-8-canary.ps1)")
 if no_send:
-    # As on the Mac: the close came right after the click, before the context was sent.
-    grade(probe_kind == "ai-explain.json", "--expect-no-send: an explain run (Probes/ai-explain.json)")
-    option = probe.get("option") if probe else None
+    # As on the Mac: the close came right after the click (a result card: as the card showed), before the context was
+    # sent.
+    card_run = probe_kind == "ai.json"
+    grade(probe_kind in ("ai-explain.json", "ai.json"),
+          "--expect-no-send: an explain run (Probes/ai-explain.json) or a result card run (Probes/ai.json)")
+    if card_run:
+        action = probe.get("action") if isinstance(probe.get("action"), dict) else {}
+        option = action.get("option")
+    else:
+        option = probe.get("option") if probe else None
     grade(option in ("close-tab", "close-window"), f"--expect-no-send: the option close-tab or close-window ({v(option)})")
     hook = probe.get("hook") if probe else None
     grade(any(line.split(" ", 1)[-1] == f"click {hook}" for line in lines), f"ai.log: click {v(hook)}")
-    grade(any(re.match(rf"\d+ {re.escape(str(option))} chat {re.escape(str(hook))} generating ", line) for line in lines),
-          f"ai.log: {v(option)} chat {v(hook)}")
+    if card_run:
+        log_name = CARD_LOG_NAMES.get(hook, "?")
+        grade(any(re.match(rf"\d+ {re.escape(str(option))} {re.escape(log_name)} phase preparing$", line) for line in lines),
+              f"ai.log: {v(option)} {v(log_name)} phase preparing")
+    else:
+        grade(any(re.match(rf"\d+ {re.escape(str(option))} chat {re.escape(str(hook))} generating ", line) for line in lines),
+              f"ai.log: {v(option)} chat {v(hook)}")
     grade(answered == 0, f"requests.stubAnswered 0 ({json.dumps(requests.get('stubAnswered'))})")
     sent = [line for line in lines
             if re.match(r"\d+ (?:stub request|stub tool-call|stub finished|stub stopLoading|language |blocks \[)", line)]

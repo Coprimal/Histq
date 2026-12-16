@@ -370,10 +370,13 @@ internal sealed partial class RepoTabSession : IDisposable
     }
 
     /// <summary>The tab is shown (true) or hidden: while hidden, the watcher's refreshes are held, as on the Mac, and
-    /// run once <see cref="RefreshOnShow"/> comes; the code host's lists follow it too (RepoTabSession.Hosting.cs). UI
-    /// thread.</summary>
+    /// run once <see cref="RefreshOnShow"/> comes; the code host's lists follow it too (RepoTabSession.Hosting.cs). A
+    /// hidden tab's AI result card closes and its job stops (<see cref="CloseAI"/>; the card is over the window, not in
+    /// the tab). UI thread.</summary>
     public void SetShown(bool shown)
     {
+        if (!shown)
+            CloseAI();
         lock (_gate)
             _hidden = !shown;
         HostingShownChanged(shown);
