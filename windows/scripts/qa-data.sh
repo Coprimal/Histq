@@ -5,7 +5,10 @@
 #   windows/scripts/qa-data.sh fixtures [out] [name...]
 #       Every run also writes [out]/terminal-5mb.txt (M10 gate T1, QaTerminalRun): 65,535 lines of 78 printable ASCII
 #       characters and CRLF, then the sentinel line QA-TERMINAL-5MB-SENTINEL-7F3A9C padded with dots to 80 bytes, 5 MiB
-#       in all, the same bytes on every run; the name terminal makes only that file.
+#       in all, the same bytes on every run; the name terminal makes only that file. Also (M10 task 3.5, QaTerminalCaseRun)
+#       terminal-dsr.txt (the line QA-TERMINAL-REPLAY-MARK-5B21, then ESC[6n), terminal-osc52.txt (an OSC 52 clipboard
+#       write, then QA-TERMINAL-OSC52-DONE) and terminal-osc8.txt (OSC 8 links to file:, javascript: and
+#       https://example.invalid/ labelled histq-link-file, histq-link-js and histq-link-web, then QA-TERMINAL-OSC8-DONE).
 #       With names (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts, avatars; an fx- prefix and a .zip suffix are dropped), builds and zips
 #       only those, into [out]. Without, builds scripts/make-fixtures.sh's repos (--big 200000 --portable) in a temp folder and zips the graph fixture
 #       and the 200k-commit one into [out] (default ~/Downloads/HistqQA-data): fx-graph.zip (folder graph) and
@@ -1202,6 +1205,33 @@
 #       too) is a FAIL. INFO: the shell, the renderer, the run's ok, exit and failed step, catHostSentinelMs,
 #       hostShellEchoMedianMs, hostShellEchoP95Ms, replayInputDropped, osc52, exitCode. Prints
 #       "check-terminal-gate: PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2 on bad arguments.
+#   windows/scripts/qa-data.sh check-terminal <dir> --case <env|tab-close|window-close|remount|cat5mb-hidden|osc52|osc8|cat5mb>
+#       Grades one -HistqTerminal <case> run (QaTerminalCaseRun in windows/src/Histq.App/Debug/QaTerminalRun.cs, gates
+#       T2 and T3): <dir>/terminal-<case>.json or <dir>/Probes/terminal-<case>.json (or a file literally named
+#       "Probes\terminal-<case>.json"). Every case: case equals --case, controlSeen true (the app saw the runner's seeded
+#       variables), nonOriginRequests == 0, droppedMessages == 0, cspViolations == 0, crash false and the runner's own
+#       verdict (ok true, failedStep null). Then the case's rows: env profileBound, profileIsSeeded, nameMatchesProfile,
+#       shellSeesPath, absentMark, absentGitHelper, absentSshHelper and absentConfigPair true; tab-close secondTab and
+#       window-close secondWindow true, then shellAliveBeforeClose, grandchildAliveBeforeClose and closed true,
+#       shellGoneMs and grandchildGoneMs <= 2000; remount markerShownLive, evicted, shellSurvivedUnmount,
+#       subscribedBeforeReady, markerReplayed and answeredAfterRemount true, inputBeforeReplayDone == 0,
+#       replayInputDropped >= 1; cat5mb-hidden secondTab, switchedBeforeEnd, hiddenUntilSentinel and
+#       sentinelDrawnAfterShow true, pausedAfterHide false, ringSentinelMs <= 10000, pausesWhileHidden == 0; osc52
+#       clipboardSet and clipboardUnchanged true, osc52Hits >= 1; osc8 linksFound == 3, linksRecorded == 1,
+#       webLinkRecorded true, browserLaunched == 0; cat5mb catDoneMs <= 5000, maxHostFrameGapMs <= 100,
+#       maxPageFrameGapMs <= 100. A missing, null, negative or wrongly typed value is a FAIL (a boolean row needs JSON
+#       true or false). INFO: shell, shellChoice, controlParts, views, steps, dsrInRing, osc52InRing, renderer,
+#       columns, rows, hostFrames, pageFrames. Prints "check-terminal: PASS|FAIL"; exits 1 on any FAIL or a missing or
+#       unreadable file, 2 on bad arguments.
+#       The VM run (task 3.5): a QA build (Debug; cat5mb on a -Configuration Release build with -HistqTerminalShell cmd,
+#       as T1); a fresh fixture repo unzipped under C:\HistqQA\m10\<case>\ with the terminal-*.txt files of "fixtures"
+#       copied beside it (its parent); a fresh state folder C:\HistqQA\state\m10-3-<case> holding preferences.json
+#       {"autoFetchMinutes":0} and profiles.json with one default profile whose identity name is
+#       "Histq QA M10 Terminal" (signing none, ssh agent, defaultProfileID its id, so the new tab binds it); Histq
+#       launched (vm-install.ps1 -Wait) from a PowerShell that first sets HISTQ_QA_ENV_MARK=1, GIT_ASKPASS and
+#       SSH_ASKPASS (any non-empty path), GIT_CONFIG_COUNT=1, GIT_CONFIG_KEY_0=histq.qamark and GIT_CONFIG_VALUE_0=1,
+#       with -HistqStateDir <state> -HistqOpen <repo> -HistqTerminal <case> [-HistqTerminalShell cmd|powershell|pwsh].
+#       Exit 0 PASS, 1 FAIL, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here and run leak-grep on it.
 set -euo pipefail
 
 die() { echo "qa-data: $*" >&2; exit 1; }
@@ -1221,7 +1251,7 @@ usage() {
     "| check-avatars <avatars.json> [--m8] | check-pr <pr.json> [--merged] | leak-grep <file|dir>... | persist-profile" \
     "| pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
-    "| check-terminal-gate <dir>" \
+    "| check-terminal-gate <dir> | check-terminal <dir> --case <case>" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -1329,6 +1359,7 @@ fixtures() {
   [ -n "$names" ] || names="$all"
   mkdir -p "$out"
   terminal_fixture "$out/terminal-5mb.txt"
+  terminal_escape_fixtures "$out"
   qa_tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-fixtures.XXXXXX")"
   if has_word big-200k "$names"; then
     "$repo_root/scripts/make-fixtures.sh" "$qa_tmp/fx" --big 200000 --portable >/dev/null
@@ -1371,6 +1402,40 @@ with open(sys.argv[1], "wb") as f:
 PY
   mv "$1.partial" "$1"
   echo "$1"
+}
+
+# terminal_escape_fixtures <out>: M10 task 3.5's escape fixtures (QaTerminalCaseRun's markers and link labels; keep in
+# sync), printed by the shell's type / Get-Content so no shell has to emit ESC; prints each file.
+terminal_escape_fixtures() {
+  python3 -I - "$1" <<'PY'
+import base64
+import os
+import sys
+
+out = sys.argv[1]
+esc, bel, st = "\x1b", "\x07", "\x1b\\"
+payload = base64.b64encode(b"histq-osc52-payload").decode("ascii")
+
+
+def link(uri, label):
+    return f"{esc}]8;;{uri}{st}{label}{esc}]8;;{st}\r\n"
+
+
+files = {
+    "terminal-dsr.txt": "QA-TERMINAL-REPLAY-MARK-5B21\r\n" + esc + "[6n\r\n",
+    "terminal-osc52.txt": f"{esc}]52;c;{payload}{bel}QA-TERMINAL-OSC52-DONE\r\n",
+    "terminal-osc8.txt": link("file:///C:/Windows/win.ini", "histq-link-file")
+    + link("javascript:alert(1)", "histq-link-js")
+    + link("https://example.invalid/", "histq-link-web")
+    + "QA-TERMINAL-OSC8-DONE\r\n",
+}
+for name, text in files.items():
+    path = os.path.join(out, name)
+    with open(path + ".partial", "wb") as f:
+        f.write(text.encode("ascii"))
+    os.replace(path + ".partial", path)
+    print(path)
+PY
 }
 
 perf_fixtures() {
@@ -7925,6 +7990,139 @@ sys.exit(1 if failed else 0)
 PY
 }
 
+check_terminal() {
+  local dir="" kind=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --case)
+        [ $# -ge 2 ] || usage
+        kind="$2"
+        shift 2
+        ;;
+      -*) usage ;;
+      *)
+        [ -z "$dir" ] || usage
+        dir="$1"
+        shift
+        ;;
+    esac
+  done
+  [ -n "$dir" ] && [ -n "$kind" ] || usage
+  has_word "$kind" "env tab-close window-close remount cat5mb-hidden osc52 osc8 cat5mb" || usage
+  [ -d "$dir" ] || die "no such folder: $dir"
+  python3 -I - "$dir" "$kind" <<'PY'
+import json
+import math
+import os
+import re
+import sys
+
+folder, case = sys.argv[1:3]
+MISSING = object()
+failed = False
+
+
+def v(value, limit=300):
+    """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def show(value):
+    """A graded value: a boolean, a number or null as JSON, "missing", else only its type."""
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return type(value).__name__
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
+def integer(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+name = f"terminal-{case}.json"
+path = next((p for p in (os.path.join(folder, name), os.path.join(folder, "Probes", name),
+                         os.path.join(folder, "Probes\\" + name)) if os.path.isfile(p)), None)
+probe = None
+if path is not None:
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            probe = json.load(f)
+    except (OSError, ValueError):
+        probe = None
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(folder)} holds a readable {name} object (or Probes/{name})")
+    print("check-terminal: FAIL")
+    sys.exit(1)
+
+# (key, test, limit): "true" / "false" a JSON boolean, "==" / "<=" / ">=" a non-negative integer or number.
+COMMON = [("controlSeen", "true", None), ("nonOriginRequests", "==", 0), ("droppedMessages", "==", 0),
+          ("cspViolations", "==", 0)]
+CLOSE = [("shellAliveBeforeClose", "true", None), ("grandchildAliveBeforeClose", "true", None),
+         ("closed", "true", None), ("shellGoneMs", "<=", 2000), ("grandchildGoneMs", "<=", 2000)]
+CASES = {
+    "env": [("profileBound", "true", None), ("profileIsSeeded", "true", None), ("nameMatchesProfile", "true", None),
+            ("shellSeesPath", "true", None), ("absentMark", "true", None), ("absentGitHelper", "true", None),
+            ("absentSshHelper", "true", None), ("absentConfigPair", "true", None)],
+    "tab-close": [("secondTab", "true", None)] + CLOSE,
+    "window-close": [("secondWindow", "true", None)] + CLOSE,
+    "remount": [("markerShownLive", "true", None), ("evicted", "true", None), ("shellSurvivedUnmount", "true", None),
+                ("subscribedBeforeReady", "true", None), ("markerReplayed", "true", None),
+                ("inputBeforeReplayDone", "==", 0), ("replayInputDropped", ">=", 1),
+                ("answeredAfterRemount", "true", None)],
+    "cat5mb-hidden": [("secondTab", "true", None), ("switchedBeforeEnd", "true", None),
+                      ("hiddenUntilSentinel", "true", None), ("ringSentinelMs", "<=", 10000),
+                      ("pausesWhileHidden", "==", 0), ("pausedAfterHide", "false", None),
+                      ("sentinelDrawnAfterShow", "true", None)],
+    "osc52": [("clipboardSet", "true", None), ("osc52Hits", ">=", 1), ("clipboardUnchanged", "true", None)],
+    "osc8": [("linksFound", "==", 3), ("linksRecorded", "==", 1), ("webLinkRecorded", "true", None),
+             ("browserLaunched", "==", 0)],
+    "cat5mb": [("catDoneMs", "<=", 5000), ("maxHostFrameGapMs", "<=", 100), ("maxPageFrameGapMs", "<=", 100)],
+}
+MS = {"shellGoneMs", "grandchildGoneMs", "ringSentinelMs", "catDoneMs", "maxHostFrameGapMs", "maxPageFrameGapMs"}
+
+print(f"INFO  shell: {v(probe.get('shell'))}, shellChoice: {v(probe.get('shellChoice'))}, "
+      f"controlParts: {show(probe.get('controlParts', MISSING))}, views: {show(probe.get('views', MISSING))}")
+print(f"INFO  ok: {show(probe.get('ok', MISSING))}, exit: {show(probe.get('exit', MISSING))}, "
+      f"failedStep: {v(probe.get('failedStep'))}, error: {v(probe.get('error'))}")
+steps = probe.get("steps")
+print(f"INFO  steps: {v(','.join(s for s in steps if isinstance(s, str)) if isinstance(steps, list) else None)}")
+same = probe.get("case", MISSING) == case
+print(f"{'PASS' if same else 'FAIL'}  case {case}: {v(probe.get('case'))}")
+failed |= not same
+for key, test, limit in COMMON + CASES[case]:
+    value = probe.get(key, MISSING)
+    if test in ("true", "false"):
+        ok = value is (test == "true")
+        label = f"{key} {test}"
+    else:
+        kind = number if key in MS else integer
+        ok = value is not MISSING and kind(value) and (
+            value <= limit if test == "<=" else value >= limit if test == ">=" else value == limit)
+        label = f"{key} {test} {limit}"
+    print(f"{'PASS' if ok else 'FAIL'}  {label}: {show(value)}")
+    failed |= not ok
+crash = probe.get("crash", MISSING)
+print(f"{'PASS' if crash is False else 'FAIL'}  crash false: {show(crash)}")
+failed |= crash is not False
+verdict, step = probe.get("ok", MISSING), probe.get("failedStep")
+agrees = verdict is True and step is None
+print(f"{'PASS' if agrees else 'FAIL'}  runner verdict ok true, failedStep null: ok {show(verdict)}, failedStep {v(step)}")
+failed |= not agrees
+for key in ("dsrInRing", "osc52InRing", "renderer", "columns", "rows", "hostFrames", "pageFrames"):
+    if key in probe:
+        value = probe[key]
+        print(f"INFO  {key}: {v(value) if isinstance(value, str) else show(value)}")
+print("check-terminal: FAIL" if failed else "check-terminal: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
 check_terminal_gate() {
   [ $# -eq 1 ] || usage
   [ -d "$1" ] || die "no such folder: $1"
@@ -12335,6 +12533,7 @@ case "$command" in
   check-toasts) check_toasts "$@" ;;
   check-html) check_html "$@" ;;
   check-terminal-gate) check_terminal_gate "$@" ;;
+  check-terminal) check_terminal "$@" ;;
   check-rows) check_rows "$@" ;;
   check-scroll) check_scroll "$@" ;;
   dump) dump "$@" ;;

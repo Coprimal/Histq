@@ -349,6 +349,9 @@ internal sealed partial class WindowManager
         }
 
         _quitting = true;
+        // No Cancel can come now: every shell ends first, off the UI thread, and the quit does not wait for them.
+        foreach (MainWindow window in _windows)
+            EndTerminals(window);
         try
         {
             _store.Flush();
@@ -1555,6 +1558,7 @@ internal sealed partial class WindowManager
         {
             // Before the session's own close steps: every tab's AI chat turn stops, so nothing more is sent.
             StopAIChats(window);
+            EndTerminals(window);
             OnClosed(window);
         };
         _windows.Insert(0, window);
@@ -1579,6 +1583,20 @@ internal sealed partial class WindowManager
             {
                 CrashLog.Recovered("AI chat stop (window closed)", error);
             }
+        }
+    }
+
+    /// <summary>A window closed: its tabs' shells end (off the UI thread, not waited for), as the Mac's windowWillClose
+    /// ends its sessions' terminals (HistqApp.swift at ee39bcc, 1063-1064). UI thread; never throws.</summary>
+    private static void EndTerminals(MainWindow window)
+    {
+        try
+        {
+            window.Terminals.EndAll();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Terminals end (window closed)", error);
         }
     }
 

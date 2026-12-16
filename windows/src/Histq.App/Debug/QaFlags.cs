@@ -134,6 +134,10 @@ namespace Histq.App
     /// and the chat run with its <c>Probes\ai-chat.json</c> (see <see cref="QaAIChatRun"/>).</item>
     /// <item><c>-HistqTerminalSpike &lt;repoFolder&gt;</c> (with <c>-HistqStateDir</c>, M10 gate T1): two terminals over
     /// the first window, timed into <c>Probes\terminal-gate.json</c>, then exit; see <see cref="QaTerminalRun"/>.</item>
+    /// <item><c>-HistqTerminal &lt;case&gt;</c> (with <c>-HistqStateDir</c> and a repo tab, e.g. <c>-HistqOpen
+    /// &lt;repo&gt;</c>, alone; M10 gates T2 and T3): the drawer's lifetime and isolation cases into
+    /// <c>Probes\terminal-&lt;case&gt;.json</c>, then exit; see <see cref="QaTerminalCaseRun"/>. Both take
+    /// <c>-HistqTerminalShell &lt;cmd|powershell|pwsh&gt;</c> (without it: the login shell).</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -246,6 +250,9 @@ namespace Histq.App
         /// <summary>The terminal gate run (<see cref="QaTerminalRun"/>); null without <c>-HistqTerminalSpike</c>.</summary>
         private readonly QaTerminalRun? _terminalRun;
 
+        /// <summary>The terminal case run (<see cref="QaTerminalCaseRun"/>); null without <c>-HistqTerminal</c>.</summary>
+        private readonly QaTerminalCaseRun? _terminalCaseRun;
+
         private QaFlags(
             string? openWorkspace, string? saveWorkspace, QaTabProbes? tabProbes, QaRowClickProbe? rowProbe,
             QaRepoProbes? repoProbes, QaSshProbe? sshProbe, QaNetEnvProbe? netEnvProbe,
@@ -253,11 +260,12 @@ namespace Histq.App
             QaToastProbe? toastProbe, QaCloneProbe? cloneProbe, QaSyncProbe? syncProbe, QaWorktreeProbe? worktreeProbe,
             QaSubmoduleProbe? submoduleProbe, QaCloneDialogProbe? cloneDialogProbe, QaPatchProbe? patchProbe,
             QaHtmlRun? htmlRun, QaSignInRun? signInRun, QaPrRun? prRun, QaAvatarRun? avatarRun, string? openSettings,
-            QaAIRun? aiRun, QaAIChatRun? aiChatRun, QaTerminalRun? terminalRun)
+            QaAIRun? aiRun, QaAIChatRun? aiChatRun, QaTerminalRun? terminalRun, QaTerminalCaseRun? terminalCaseRun)
         {
             _aiRun = aiRun;
             _aiChatRun = aiChatRun;
             _terminalRun = terminalRun;
+            _terminalCaseRun = terminalCaseRun;
             _htmlRun = htmlRun;
             _avatarRun = avatarRun;
             _signInRun = signInRun;
@@ -318,7 +326,7 @@ namespace Histq.App
                 QaSubmoduleProbe.Read(arguments), QaCloneDialogProbe.Read(arguments), QaPatchProbe.Read(arguments),
                 QaHtmlRun.Read(arguments), QaSignInRun.Read(arguments), QaPrRun.Read(arguments),
                 QaAvatarRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)), QaAIRun.Read(arguments),
-                QaAIChatRun.Read(arguments), QaTerminalRun.Read(arguments));
+                QaAIChatRun.Read(arguments), QaTerminalRun.Read(arguments), QaTerminalCaseRun.Read(arguments));
         }
 
         /// <summary>
@@ -346,6 +354,7 @@ namespace Histq.App
             _aiRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _aiChatRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _terminalRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _terminalCaseRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);

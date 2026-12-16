@@ -43,23 +43,25 @@
             <ColumnDefinition x:Name="DetailColumn" Width="360" />
         </Grid.ColumnDefinitions>
         <!-- Row 0: the operation banner over panel 2 (OperationBanner, put here in RepoLayoutView.xaml.cs; collapsed while
-             no operation is in progress); panel 2's cards (the graph, a diff, a tool) are in row 1, the other panels
-             span both rows. -->
+             no operation is in progress); panel 2's cards (the graph, a diff, a tool) are in row 1; row 2: the tab's
+             terminal drawer under them (TerminalDrawer with its drag handle, put here in RepoLayoutView.xaml.cs;
+             collapsed while the drawer is hidden). The other panels span all three rows. -->
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
         <!-- Panel 1: the sidebar (SidebarView, put here in RepoLayoutView.xaml.cs): its tab picker and its section
              cards, each a card of its own on the sheet, with skeleton rows until the refs come. -->
         <repo:RepoPanel
             x:Name="SidebarPanel"
-            Grid.RowSpan="2"
+            Grid.RowSpan="3"
             AutomationProperties.Name="Sidebar" />
 
         <repo:PanelDivider
             x:Name="SidebarDivider"
-            Grid.RowSpan="2"
+            Grid.RowSpan="3"
             Grid.Column="1" />
 
         <!-- Panel 2: the commit graph. -->
@@ -116,14 +118,14 @@
 
         <repo:PanelDivider
             x:Name="DetailDivider"
-            Grid.RowSpan="2"
+            Grid.RowSpan="3"
             Grid.Column="3" />
 
         <!-- Panel 3: the detail. This skeleton card shows while no row is selected; RepoLayoutView.xaml.cs adds the
              selected row's detail panel (CommitDetailPanel: the info card and the Files card) beside it. -->
         <repo:RepoPanel
             x:Name="DetailPanel"
-            Grid.RowSpan="2"
+            Grid.RowSpan="3"
             Grid.Column="4"
             AutomationProperties.Name="Detail">
             <Border Style="{StaticResource PanelCardStyle}">

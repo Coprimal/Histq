@@ -113,6 +113,10 @@ internal sealed partial class TerminalWebView : UserControl
 
     private bool _renderingHooked;
     private bool _replayEndPending;
+
+    /// <summary>This page load's <c>replay-end</c> was posted: never again, since the page would answer a second
+    /// <c>replay-done</c>, refused and counted as dropped.</summary>
+    private bool _replayEndPosted;
     private Task<bool>? _started;
     private CoreWebView2? _core;
     private TerminalViewOptions _options = TerminalViewOptions.Default;
@@ -221,6 +225,7 @@ internal sealed partial class TerminalWebView : UserControl
         _options = options;
         _replay = replay;
         _initPosted = false;
+        _replayEndPosted = false;
         IsReady = false;
         IsReplayDone = false;
         PostedBytes = 0;
@@ -269,15 +274,28 @@ internal sealed partial class TerminalWebView : UserControl
     }
 
     /// <summary>Ends the replay: once the output queued before it is parsed, the page answers with
-    /// <see cref="ReplayDone"/>. Dropped if the view stops being live first (the owner replays again).</summary>
+    /// <see cref="ReplayDone"/>. Dropped if the view stops being live first (the owner replays again); posted at most
+    /// once per page load.</summary>
     public void EndReplay()
     {
-        if (!_live || IsReplayDone)
+        if (!_live || IsReplayDone || _replayEndPosted)
             return;
         _replayEndPending = true;
         lock (_gate)
             _flushQueued = true;
         HookRendering();
+    }
+
+    /// <summary>Pastes <paramref name="text"/> (the clipboard, read by the owner) through the page's xterm, as typed
+    /// input: bracketed when the program asked for it, its line endings made CR, sent in input messages under the 64 KB
+    /// cap. False, sending nothing, before <see cref="ReplayDone"/> or for an empty text or one over 1 M UTF-16
+    /// units.</summary>
+    public bool Paste(string text)
+    {
+        if (_closed || !IsReplayDone || text.Length is 0 or > MaxCopyChars)
+            return false;
+        Post(Message("paste", w => w.WriteString("data", text)));
+        return true;
     }
 
     /// <summary>Applies changed preferences to the loaded page (no reload, the shell keeps running).</summary>
@@ -547,9 +565,10 @@ internal sealed partial class TerminalWebView : UserControl
         if (!drained)
             return;
         UnhookRendering();
-        if (_replayEndPending && _live)
+        if (_replayEndPending && _live && !_replayEndPosted)
         {
             _replayEndPending = false;
+            _replayEndPosted = true;
             Post(Message("replay-end"));
         }
     }

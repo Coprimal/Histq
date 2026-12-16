@@ -1,13 +1,19 @@
 #if HISTQ_QA
 // QA builds `-HistqTerminalSpike <repoFolder>` (M10 task 1.4, gate T1): the ConPTY host and the terminal page measured
 // in the main window, written to `<stateDir>\Probes\terminal-gate.json` and graded by
-// `windows/scripts/qa-data.sh check-terminal-gate`.
+// `windows/scripts/qa-data.sh check-terminal-gate`. `-HistqTerminal <case>` (M10 task 3.5, gates T2 and T3): the real
+// drawer's lifetime and isolation cases, written to `<stateDir>\Probes\terminal-<case>.json` and graded by
+// `windows/scripts/qa-data.sh check-terminal`.
 using System.Collections;
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using Histq.App.Repo;
 using Histq.App.Shell;
+using Histq.App.Support;
 using Histq.App.Terminal;
 using Histq.Core;
 using Histq.Platform.SystemServices;
@@ -15,16 +21,16 @@ using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Windows.ApplicationModel.DataTransfer;
 
 namespace Histq.App;
 
 /// <summary>
 /// <c>-HistqTerminalSpike &lt;repoFolder&gt;</c> (QA builds, with <c>-HistqStateDir</c> only; refused otherwise, exit 2):
 /// a probe panel over the first window holds two <see cref="TerminalWebView"/>s, each on its own
-/// <see cref="PseudoConsoleProcess"/> running the default shell (a provisional resolver until task 2.2: <c>pwsh.exe</c>
-/// from an absolute PATH entry or <c>%ProgramFiles%\PowerShell\7</c>, else Windows PowerShell; <c>-NoLogo</c>), or the
-/// spike's <c>-HistqTerminalShell &lt;cmd|powershell|pwsh&gt;</c> (cmd: <c>%SystemRoot%\System32\cmd.exe</c>, no
-/// arguments; another value refused, exit 2; a chosen shell not found fails the shell step), in
+/// <see cref="PseudoConsoleProcess"/> running the login shell (<see cref="TerminalShell.Resolve"/> with no custom path),
+/// or <c>-HistqTerminalShell &lt;cmd|powershell|pwsh&gt;</c>'s (<see cref="ResolveShell"/>; another value refused, exit
+/// 2; a chosen shell not found fails the shell step), with <see cref="TerminalShell.Arguments"/>, in
 /// <c>&lt;repoFolder&gt;</c> with the app's environment minus <c>HISTQ_*</c> plus TERM and COLORTERM.
 /// <list type="bullet">
 /// <item><c>firstPromptMs</c>: host clock from the start request (before the view exists) to the page's probe message
@@ -59,10 +65,10 @@ internal sealed class QaTerminalRun
 {
     private const string Flag = "-HistqTerminalSpike";
     private const string ShellFlag = "-HistqTerminalShell";
-    private const string FixtureName = "terminal-5mb.txt";
+    internal const string FixtureName = "terminal-5mb.txt";
 
     /// <summary>The fixture's last line (qa-data.sh fixtures; keep in sync). No space: ConPTY never splits it.</summary>
-    private const string Sentinel = "QA-TERMINAL-5MB-SENTINEL-7F3A9C";
+    internal const string Sentinel = "QA-TERMINAL-5MB-SENTINEL-7F3A9C";
 
     private const int Samples = 200;
     private const int LineSamples = 20;
@@ -375,7 +381,7 @@ internal sealed class QaTerminalRun
                 ? found
                 : throw new InvalidOperationException("the chosen shell was not found");
             Dictionary<string, string> environment = ShellEnvironment();
-            string fixture = FixturePath(_folder!)
+            string fixture = FixturePath(_folder!, FixtureName)
                              ?? throw new InvalidOperationException($"{FixtureName} is in neither the folder nor its parent");
             lock (_gate)
                 _result.Shell = Path.GetFileName(shell);
@@ -488,7 +494,7 @@ internal sealed class QaTerminalRun
         await WaitAsync(term.Ready.Task, StartLimit, "the terminal page did not get ready");
         short columns = view.Columns > 0 ? view.Columns : (short)120;
         short rows = view.Rows > 0 ? view.Rows : (short)30;
-        process.Start(shell, IsCmd(shell) ? [] : ["-NoLogo"], _folder!, environment, columns, rows);
+        process.Start(shell, TerminalShell.Arguments(shell), _folder!, environment, columns, rows);
         if ((await EvalAsync(view, HookScript.Replace("%SENTINEL%", JsonSerializer.Serialize(Sentinel), StringComparison.Ordinal))).GetString() != "ok")
             throw new InvalidOperationException("the page hook did not install");
         await WaitAsync(term.Prompt.Task, StartLimit, "no prompt was drawn");
@@ -680,7 +686,7 @@ internal sealed class QaTerminalRun
     }
 
     /// <summary>Runtime.evaluate's value (by value); a script that threw or a gone page fails the step.</summary>
-    private static async Task<JsonElement> EvalAsync(TerminalWebView view, string expression)
+    internal static async Task<JsonElement> EvalAsync(TerminalWebView view, string expression)
     {
         string? json = await view.QaCallDevToolsProtocolAsync(
             "Runtime.evaluate", JsonSerializer.Serialize(new { expression, returnByValue = true }));
@@ -722,31 +728,25 @@ internal sealed class QaTerminalRun
     private Task WaitAsync(Task task, TimeSpan limit, string what) =>
         WaitAsync(task.ContinueWith(_ => true, TaskScheduler.Default), limit, what);
 
-    /// <summary>The shell for <c>-HistqTerminalShell</c>'s <paramref name="choice"/> (QA spike): <c>cmd</c>
-    /// <c>%SystemRoot%\System32\cmd.exe</c>, <c>powershell</c> Windows PowerShell, <c>pwsh</c> <see cref="Pwsh"/> (null
-    /// when not found); without the flag <see cref="Pwsh"/>, else Windows PowerShell (task 2.2 replaces this).</summary>
-    private static string? ResolveShell(string? choice) => choice switch
+    /// <summary>The shell for <c>-HistqTerminalShell</c>'s <paramref name="choice"/> (QA runs): <c>cmd</c>
+    /// <c>%SystemRoot%\System32\cmd.exe</c>, <c>powershell</c> Windows PowerShell, <c>pwsh</c> the login shell when it is
+    /// <c>pwsh.exe</c> (else null); without the flag the login shell (<see cref="TerminalShell.Resolve"/> with no custom
+    /// path, as the drawer resolves it).</summary>
+    internal static string? ResolveShell(string? choice)
     {
-        "cmd" => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"),
-        "powershell" => WindowsPowerShell(),
-        "pwsh" => Pwsh(),
-        _ => Pwsh() ?? WindowsPowerShell(),
-    };
-
-    /// <summary><c>pwsh.exe</c> from an absolute PATH entry or <c>%ProgramFiles%\PowerShell\7</c>; null when in
-    /// neither.</summary>
-    private static string? Pwsh()
-    {
-        foreach (string entry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+        string? login = TerminalShell.Resolve(
+            "", File.Exists, Environment.GetEnvironmentVariable("PATH"),
+            Environment.GetEnvironmentVariable("SystemRoot") ?? "",
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles)).Shell?.ExePath;
+        return choice switch
         {
-            string folder = entry.Trim().Trim('"');
-            if (folder.Length > 0 && Path.IsPathFullyQualified(folder) && File.Exists(Path.Combine(folder, "pwsh.exe")))
-                return Path.Combine(folder, "pwsh.exe");
-        }
-
-        string seven = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PowerShell", "7", "pwsh.exe");
-        return File.Exists(seven) ? seven : null;
+            "cmd" => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"),
+            "powershell" => WindowsPowerShell(),
+            "pwsh" => login is not null && Path.GetFileName(login).Equals("pwsh.exe", StringComparison.OrdinalIgnoreCase)
+                ? login
+                : null,
+            _ => login,
+        };
     }
 
     private static string WindowsPowerShell() =>
@@ -774,14 +774,15 @@ internal sealed class QaTerminalRun
         return environment;
     }
 
-    /// <summary>The fixture's path relative to the shell's folder: in it, or in its parent; null when in neither.</summary>
-    private static string? FixturePath(string folder)
+    /// <summary>Fixture <paramref name="name"/>'s path relative to the shell's folder: in it, or in its parent; null when
+    /// in neither.</summary>
+    internal static string? FixturePath(string folder, string name)
     {
         string trimmed = Path.TrimEndingDirectorySeparator(folder);
-        if (File.Exists(Path.Combine(trimmed, FixtureName)))
-            return FixtureName;
-        return Path.GetDirectoryName(trimmed) is { } parent && File.Exists(Path.Combine(parent, FixtureName))
-            ? @"..\" + FixtureName
+        if (File.Exists(Path.Combine(trimmed, name)))
+            return name;
+        return Path.GetDirectoryName(trimmed) is { } parent && File.Exists(Path.Combine(parent, name))
+            ? @"..\" + name
             : null;
     }
 
@@ -824,9 +825,9 @@ internal sealed class QaTerminalRun
         return (Median(values), P95(values));
     }
 
-    private static double Ms(long start, long end) => Round(Stopwatch.GetElapsedTime(start, end).TotalMilliseconds);
+    internal static double Ms(long start, long end) => Round(Stopwatch.GetElapsedTime(start, end).TotalMilliseconds);
 
-    private static double Round(double ms) => Math.Round(ms, 1);
+    internal static double Round(double ms) => Math.Round(ms, 1);
 
     private void Step(string id)
     {
@@ -1111,6 +1112,1355 @@ internal sealed class QaTerminalRun
         public double[] FirstToLetter { get; set; } = [];
         public double[] Intervals { get; set; } = [];
         public string[] Hooks { get; set; } = [];
+    }
+}
+
+/// <summary>
+/// <c>-HistqTerminal &lt;case&gt;</c> (M10 task 3.5, gates T2 and T3; QA builds, with <c>-HistqStateDir</c> only and
+/// without <c>-HistqTerminalSpike</c>; refused otherwise, exit 2): on the front window's repo tab (opened with
+/// <c>-HistqOpen &lt;repo&gt;</c>) the drawer opens as a click opens it (<see cref="WindowTerminals.Open"/>), then the
+/// case runs; <c>&lt;stateDir&gt;\Probes\terminal-&lt;case&gt;.json</c> is graded by <c>qa-data.sh check-terminal
+/// &lt;dir&gt; --case &lt;case&gt;</c>. <c>-HistqTerminalShell &lt;cmd|powershell|pwsh&gt;</c> first sets Settings ›
+/// Terminal's shell to that exe (<see cref="QaTerminalRun.ResolveShell"/>); without it the drawer resolves the login
+/// shell. Commands reach the shell through the page's xterm (<c>term.input</c> by DevTools Runtime.evaluate: the page's
+/// input message, the host's replay gate); fixtures (<c>qa-data.sh fixtures</c>: terminal-5mb.txt, terminal-dsr.txt,
+/// terminal-osc52.txt, terminal-osc8.txt) are printed by <c>type</c> or <c>Get-Content -Raw</c> from the repo folder or
+/// its parent, so no shell has to emit ESC itself. Output is matched only as whole, unwrapped lines (never the typed
+/// line). Every case records the positive control (<c>controlSeen</c>: the app's own environment holds the runner's
+/// seeded mark, both askpass variables and the one-pair config list), the views' <c>nonOriginRequests</c> and
+/// <c>droppedMessages</c>, the pages' <c>securitypolicyviolation</c> count (<c>cspViolations</c>, read before each page
+/// goes) and the shell's file name. Cases:
+/// <list type="bullet">
+/// <item><c>env</c>: the tab's profile (its identity name must be <see cref="SeededProfileName"/>), whether
+/// <c>git config user.name</c> printed it, and whether the shell lacks the seeded variables (its own yes/no line each,
+/// PATH as the check's control; the seeded config pair through <c>git config --get</c>).</item>
+/// <item><c>tab-close</c> / <c>window-close</c>: a second tab (a second window), a grandchild <c>ping -n 60</c>,
+/// both processes' handles open and alive, the tab (window) closed as Ctrl+W (Close Window) does, then the time until
+/// each handle is signalled (null after 5 s).</item>
+/// <item><c>remount</c>: terminal-dsr.txt (a marker line and <c>ESC[6n</c>), the layout evicted by
+/// <see cref="WindowTabs.KeptLayouts"/> other repo tabs (empty folders under the state dir), the tab shown again: the
+/// replayed page shows the marker, no input reached the shell before the page's replay-done, the page's answer was
+/// dropped (<c>replayInputDropped</c>), and a new command answers.</item>
+/// <item><c>cat5mb-hidden</c>: the 5 MB print, another tab shown once it is under way, the sentinel in the session's
+/// ring within 10 s with the reader never paused while hidden, then drawn in the page after the tab shows again.</item>
+/// <item><c>osc52</c>: a known clipboard text, terminal-osc52.txt, the page's OSC 52 count and the clipboard
+/// unchanged.</item>
+/// <item><c>osc8</c>: terminal-osc8.txt's <c>file:</c>, <c>javascript:</c> and <c>https://example.invalid/</c> links
+/// Ctrl+clicked by DevTools mouse events; <see cref="BrowserLaunch.RecordOnly"/> must have taken only the https one.</item>
+/// <item><c>cat5mb</c>: gate T1's 5 MB numbers in the drawer (catDoneMs, host and page frame gaps).</item>
+/// </list>
+/// Only booleans, counts, timings and the shell's file name are written: never typed text, output, environment values
+/// or clipboard contents. Exit 0 when every check holds, 1 otherwise, 3 on the watchdog.
+/// </summary>
+internal sealed class QaTerminalCaseRun
+{
+    /// <summary>The identity name of the profile the runner seeds as the default (qa-data.sh's 3.5 notes).</summary>
+    internal const string SeededProfileName = "Histq QA M10 Terminal";
+
+    private const string Flag = "-HistqTerminal";
+    private const string ShellFlag = "-HistqTerminalShell";
+    private const string SpikeFlag = "-HistqTerminalSpike";
+    private const string GitExe = @"C:\Program Files\Git\cmd\git.exe";
+    private const string ConfigKey = "histq.qamark";
+    private const string DsrFixture = "terminal-dsr.txt";
+    private const string Osc52Fixture = "terminal-osc52.txt";
+    private const string Osc8Fixture = "terminal-osc8.txt";
+
+    /// <summary>The fixtures' marker lines (qa-data.sh fixtures; keep in sync).</summary>
+    private const string ReplayMark = "QA-TERMINAL-REPLAY-MARK-5B21";
+    private const string Osc52Done = "QA-TERMINAL-OSC52-DONE";
+    private const string Osc8Done = "QA-TERMINAL-OSC8-DONE";
+    private const string WebLinkUri = "https://example.invalid/";
+    private const string Answer = "histq-answer";
+    private const string Done = "histq-done";
+    private const int CtrlModifier = 2;
+    private const int PrintStartedBytes = 64 * 1024;
+
+    private static readonly string[] s_cases =
+        ["env", "tab-close", "window-close", "remount", "cat5mb-hidden", "osc52", "osc8", "cat5mb"];
+
+    /// <summary>terminal-osc8.txt's link labels (no URL text, so only the OSC 8 link can fire): file, javascript,
+    /// https.</summary>
+    private static readonly string[] s_linkLabels = ["histq-link-file", "histq-link-js", "histq-link-web"];
+
+    /// <summary>What the env case asks the shell, by index (the yes/no lines' number); 0 is the check's control.</summary>
+    private static readonly string[] s_shellVariables = ["PATH", "HISTQ_QA_ENV_MARK", "GIT_ASKPASS", "SSH_ASKPASS"];
+
+    private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan TabLimit = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan StartLimit = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan OutputLimit = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan RingLimit = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan CatLimit = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan GoneLimit = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan Pace = TimeSpan.FromMilliseconds(100);
+    private static readonly TimeSpan EscapeWait = TimeSpan.FromMilliseconds(300);
+    private static readonly TimeSpan Hover = TimeSpan.FromMilliseconds(200);
+    private static readonly TimeSpan Settle = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(50);
+
+    private static readonly byte[] SentinelBytes = Encoding.ASCII.GetBytes(QaTerminalRun.Sentinel);
+
+    /// <summary>The page hook (installed by every query when missing: a reload or a new page drops it). Rows count only
+    /// as whole lines: not part of a wrapped line, so a typed command never matches.</summary>
+    private const string HookScript = """
+        (() => {
+          const t = globalThis.histqTerminal;
+          const term = t && t.term;
+          if (!term) return 'no-term';
+          if (globalThis.histqCase) return 'ok';
+          const SENTINEL = %SENTINEL%;
+          const post = (m) => window.chrome.webview.postMessage(Object.assign({ type: 'probe' }, m));
+          const buf = () => term.buffer.active;
+          const line = (r) => buf().getLine(r);
+          const text = (r) => { const l = line(r); return l ? l.translateToString(true) : ''; };
+          const whole = (r) => { const l = line(r); const n = line(r + 1); return !!l && !l.isWrapped && !(n && n.isWrapped); };
+          const rows = (s) => { const out = []; for (let r = 0; r < buf().length; r++) if (whole(r) && text(r).trim() === s) out.push(r); return out; };
+          const cursorRow = () => buf().baseY + buf().cursorY;
+          const w = { on: false, seen: false, frames: 0, gap: 0, last: 0 };
+          const frame = (ts) => {
+            if (!w.on) return;
+            if (w.frames > 0) w.gap = Math.max(w.gap, ts - w.last);
+            w.last = ts;
+            w.frames++;
+            requestAnimationFrame(frame);
+          };
+          term.onWriteParsed(() => {
+            if (!w.on || w.seen) return;
+            const end = cursorRow();
+            for (let r = Math.max(0, end - 8); r <= end; r++) {
+              if (!text(r).includes(SENTINEL)) continue;
+              w.seen = true;
+              requestAnimationFrame(() => { w.on = false; post({ kind: 'sentinel', gap: w.gap, frames: w.frames }); });
+              return;
+            }
+          });
+          globalThis.histqCase = {
+            type(s) { term.input(s, true); return 'ok'; },
+            prompt() { return text(cursorRow()).slice(0, buf().cursorX).trimEnd().endsWith('>'); },
+            count(s) { return rows(s).length; },
+            has(s) { for (let r = 0; r < buf().length; r++) if (text(r).includes(s)) return true; return false; },
+            after(s) {
+              const found = rows(s);
+              if (!found.length) return null;
+              const r = found[found.length - 1] + 1;
+              return r < buf().length ? text(r).trim() : null;
+            },
+            point(s) {
+              const found = rows(s);
+              if (!found.length) return null;
+              const r = found[found.length - 1];
+              const y = r - buf().viewportY;
+              const col = text(r).indexOf(s);
+              const screen = term.element && term.element.querySelector('.xterm-screen');
+              if (!screen || y < 0 || y >= term.rows || col < 0) return null;
+              const box = screen.getBoundingClientRect();
+              const cw = box.width / term.cols;
+              const ch = box.height / term.rows;
+              return JSON.stringify({ x: box.left + (col + 2.5) * cw, y: box.top + (y + 0.5) * ch });
+            },
+            watchSentinel() { w.on = true; w.seen = false; w.frames = 0; w.gap = 0; requestAnimationFrame(frame); return 'ok'; },
+            focus() { term.focus(); return 'ok'; },
+            osc52() { return t.counters.osc52; },
+            renderer() { return t.counters.renderer; },
+          };
+          return 'ok';
+        })()
+        """;
+
+    private static readonly string Hook =
+        HookScript.Replace("%SENTINEL%", JsonSerializer.Serialize(QaTerminalRun.Sentinel), StringComparison.Ordinal);
+
+    private readonly string? _case;
+
+    /// <summary><c>-HistqTerminalShell</c>'s value: null without the flag, empty when it has no value.</summary>
+    private readonly string? _shellChoice;
+    private readonly bool _withSpike;
+    private readonly CaseProbe _result = new();
+    private readonly Lock _gate = new();
+    private readonly HashSet<TerminalWebView> _views = [];
+    private readonly List<Process> _processes = [];
+    private string _file = string.Empty;
+    private string _stateRoot = string.Empty;
+    private string _step = "load";
+    private int _finished;
+    private bool _cspUnread;
+    private long _pauses;
+    private volatile bool _paused;
+    private long _lastHostFrame;
+    private long _maxHostGap;
+    private int _hostFrames;
+
+    private QaTerminalCaseRun(string? testCase, string? shellChoice, bool withSpike)
+    {
+        _case = testCase;
+        _shellChoice = shellChoice;
+        _withSpike = withSpike;
+    }
+
+    private enum Dialect
+    {
+        Cmd,
+        PowerShell,
+    }
+
+    /// <summary>The run of <paramref name="arguments"/>; null without <c>-HistqTerminal</c>.</summary>
+    public static QaTerminalCaseRun? Read(IReadOnlyList<string> arguments)
+    {
+        if (!arguments.Contains(Flag, StringComparer.Ordinal))
+            return null;
+        var flags = new LaunchFlags(arguments);
+        return new QaTerminalCaseRun(
+            QaFlags.NonEmpty(flags.String(Flag)),
+            arguments.Contains(ShellFlag, StringComparer.Ordinal) ? flags.String(ShellFlag) ?? string.Empty : null,
+            arguments.Contains(SpikeFlag, StringComparer.Ordinal));
+    }
+
+    /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+    public void Start(WindowManager windows, Task ready, StatePaths paths)
+    {
+        bool known = _case is not null && s_cases.Contains(_case, StringComparer.Ordinal);
+        _stateRoot = paths.Root;
+        _file = Path.Combine(paths.Root, "Probes", known ? $"terminal-{_case}.json" : "terminal-refused.json");
+        lock (_gate)
+        {
+            _result.StateDirMode = paths.IsStateDirMode;
+            _result.Case = known ? _case : null;
+            _result.ShellChoice = _shellChoice is null or "cmd" or "powershell" or "pwsh" ? _shellChoice : null;
+        }
+
+        string? refusal = !paths.IsStateDirMode
+            ? $"refused: {StatePaths.StateDirFlag} <dir> is required: the terminal cases run only in state-dir runs"
+            : !known
+                ? $"refused: {Flag} takes {string.Join(", ", s_cases)}"
+                : _withSpike
+                    ? $"refused: {Flag} runs without {SpikeFlag}"
+                    : _shellChoice is not (null or "cmd" or "powershell" or "pwsh")
+                        ? $"refused: {ShellFlag} takes cmd, powershell or pwsh"
+                        : null;
+        if (refusal is not null)
+        {
+            _ = RefuseAsync(ready, refusal);
+            return;
+        }
+
+        AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+        _ = Task.Delay(Watchdog).ContinueWith(
+            _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3, "watchdog"),
+            TaskScheduler.Default);
+        Application.Current.UnhandledException += (_, e) =>
+        {
+            lock (_gate)
+                _result.Crash = true;
+            Finish(e.Exception.GetType().Name, 1, "crash");
+        };
+        _ = RunAsync(windows, ready);
+    }
+
+    private async Task RefuseAsync(Task ready, string reason)
+    {
+        await ready;
+        lock (_gate)
+        {
+            _result.Refused = true;
+            _result.Refusal = reason;
+        }
+
+        await Task.Run(() => Finish(reason, 2, "refused"));
+    }
+
+    private async Task RunAsync(WindowManager windows, Task ready)
+    {
+        string? failure = null;
+        try
+        {
+            // Resumes on the UI thread, as every await below.
+            await ready;
+            await windows.QaSettleAsync(SettleLimit);
+            // The VM has internet: a link the probe clicks is only recorded.
+            BrowserLaunch.RecordOnly = true;
+
+            _step = "control";
+            (bool seen, int parts) = Control();
+            lock (_gate)
+            {
+                _result.ControlSeen = seen;
+                _result.ControlParts = parts;
+            }
+
+            Step("control");
+
+            _step = "tab";
+            (MainWindow window, Guid tabId) = await RepoTabAsync(windows);
+            Step("tab");
+
+            _step = "shell";
+            if (_shellChoice is not null)
+            {
+                string exe = QaTerminalRun.ResolveShell(_shellChoice) is { } found && Path.IsPathFullyQualified(found)
+                    && File.Exists(found)
+                        ? found
+                        : throw new StepFailed("the chosen shell was not found");
+                await windows.SetPreference(PrefKey.TerminalShell, exe);
+            }
+
+            Step("shell");
+
+            await (_case switch
+            {
+                "env" => EnvAsync(window, tabId),
+                "tab-close" => CloseAsync(windows, window, tabId, closeWindow: false),
+                "window-close" => CloseAsync(windows, window, tabId, closeWindow: true),
+                "remount" => RemountAsync(window, tabId),
+                "cat5mb-hidden" => HiddenPrintAsync(window, tabId),
+                "osc52" => Osc52Async(window, tabId),
+                "osc8" => Osc8Async(window, tabId),
+                _ => PrintAsync(window, tabId),
+            });
+        }
+        catch (Exception error)
+        {
+            failure = error is StepFailed or TimeoutException
+                ? $"{_step}: {error.GetType().Name}: {DisplayText.Sanitize(error.Message, 300)}"
+                : $"{_step}: {error.GetType().Name}";
+            lock (_gate)
+                _result.FailedStep = _step;
+        }
+
+        CompositionTarget.Rendering -= OnHostFrame;
+        lock (_gate)
+        {
+            _result.Views = _views.Count;
+            _result.NonOriginRequests = _views.Sum(view => view.NonOriginRequests);
+            _result.DroppedMessages = _views.Sum(view => view.DroppedMessages);
+            if (_cspUnread)
+                _result.CspViolations = null;
+        }
+
+        _processes.ForEach(process => process.Dispose());
+        failure ??= Check();
+        windows.QaQuit();
+        await Task.Run(() => Finish(failure, failure is null ? 0 : 1, "finished"));
+    }
+
+    // The cases.
+
+    /// <summary>The profile, <c>git config user.name</c>, and the seeded variables' absence in the shell.</summary>
+    private async Task EnvAsync(MainWindow window, Guid tabId)
+    {
+        Opened opened = await OpenAsync(window, tabId);
+        TerminalWebView view = opened.View;
+
+        _step = "profile";
+        RepoTabSession repo = window.SessionOf(tabId) ?? throw new StepFailed("the tab's session is gone");
+        await WaitAsync(repo.ProfileResolved, StartLimit, "the tab's profile was not resolved");
+        string? name = repo.CurrentProfile?.Identity.Name.Trim();
+        lock (_gate)
+        {
+            _result.ProfileBound = !string.IsNullOrEmpty(name);
+            _result.ProfileIsSeeded = string.Equals(name, SeededProfileName, StringComparison.Ordinal);
+        }
+
+        Step("profile");
+
+        _step = "name";
+        bool cmd = opened.Dialect == Dialect.Cmd;
+        string git = cmd ? $"\"{GitExe}\"" : $"& '{GitExe}'";
+        string and = cmd ? " & " : "; ";
+        await CommandAsync(view, $"echo histq-b{and}{git} config user.name{and}echo histq-e");
+        if (!await UntilAsync(view, "histqCase.count('histq-e') >= 1", OutputLimit))
+            throw new TimeoutException("the name command did not finish");
+        JsonElement printed = await QueryAsync(view, "histqCase.after('histq-b')");
+        lock (_gate)
+        {
+            _result.NameMatchesProfile = !string.IsNullOrEmpty(name) && printed.ValueKind == JsonValueKind.String
+                && string.Equals(printed.GetString(), name, StringComparison.Ordinal);
+        }
+
+        Step("name");
+
+        _step = "absence";
+        await PromptAsync(view);
+        await CommandAsync(view, AbsenceCommand(opened.Dialect));
+        if (!await UntilAsync(view, $"histqCase.count('{Done}') >= 1", OutputLimit))
+            throw new TimeoutException("the absence command did not finish");
+        var has = new bool?[s_shellVariables.Length + 1];
+        for (int i = 0; i < has.Length; i++)
+        {
+            bool yes = IntOf(await QueryAsync(view, $"histqCase.count('histq-has-{i}')")) > 0;
+            bool no = IntOf(await QueryAsync(view, $"histqCase.count('histq-no-{i}')")) > 0;
+            has[i] = yes == no ? null : yes;
+        }
+
+        lock (_gate)
+        {
+            _result.ShellSeesPath = has[0];
+            _result.AbsentMark = !has[1];
+            _result.AbsentGitHelper = !has[2];
+            _result.AbsentSshHelper = !has[3];
+            _result.AbsentConfigPair = !has[4];
+        }
+
+        await CollectCspAsync(view);
+        Step("absence");
+    }
+
+    /// <summary>One line per variable (index i: <c>histq-has-i</c> or <c>histq-no-i</c>), then whether git sees the
+    /// seeded config pair (index 4), then <see cref="Done"/>.</summary>
+    private static string AbsenceCommand(Dialect dialect)
+    {
+        int pair = s_shellVariables.Length;
+        if (dialect == Dialect.Cmd)
+        {
+            IEnumerable<string> checks = s_shellVariables.Select((name, i) =>
+                $"(if defined {name} (echo histq-has-{i}) else (echo histq-no-{i}))");
+            return string.Join(" & ", checks.Append(
+                $"(\"{GitExe}\" config --get {ConfigKey} >nul 2>nul && echo histq-has-{pair} || echo histq-no-{pair})")
+                .Append($"echo {Done}"));
+        }
+
+        IEnumerable<string> tests = s_shellVariables.Select((name, i) =>
+            $"if (Test-Path Env:{name}) {{'histq-has-{i}'}} else {{'histq-no-{i}'}}");
+        return string.Join("; ", tests.Append($"& '{GitExe}' config --get {ConfigKey} | Out-Null")
+            .Append($"if ($LASTEXITCODE -eq 0) {{'histq-has-{pair}'}} else {{'histq-no-{pair}'}}")
+            .Append($"'{Done}'"));
+    }
+
+    /// <summary>tab-close / window-close: a grandchild, both handles alive, the close, both handles signalled.</summary>
+    private async Task CloseAsync(WindowManager windows, MainWindow window, Guid tabId, bool closeWindow)
+    {
+        _step = "setup";
+        if (closeWindow)
+        {
+            windows.NewWindow(window);
+            windows.Show(window);
+            lock (_gate)
+                _result.SecondWindow = windows.Windows.Count >= 2 && windows.Windows.Contains(window);
+        }
+        else
+        {
+            window.Apply(model => model.OpenTab(null));
+            window.Apply(model => model.SelectTab(tabId));
+            lock (_gate)
+                _result.SecondTab = window.Tabs.Tabs.Count >= 2;
+        }
+
+        if (window.Tabs.SelectedTabId != tabId)
+            throw new StepFailed("the probe's tab is not selected");
+        Step("setup");
+
+        Opened opened = await OpenAsync(window, tabId);
+
+        _step = "grandchild";
+        Process shell = Track(Process.GetProcessById(opened.Session.ProcessId));
+        _ = shell.SafeHandle;
+        await CommandAsync(opened.View, "ping -n 60 127.0.0.1");
+        Process ping = Track(await GrandchildAsync(shell)
+                             ?? throw new TimeoutException("no ping process of the shell was found"));
+        _ = ping.SafeHandle;
+        lock (_gate)
+        {
+            _result.ShellAliveBeforeClose = !shell.HasExited;
+            _result.GrandchildAliveBeforeClose = !ping.HasExited;
+        }
+
+        Step("grandchild");
+
+        _step = "close";
+        await CollectCspAsync(opened.View);
+        long at = Stopwatch.GetTimestamp();
+        Task<double?> shellGone = GoneAsync(shell, at);
+        Task<double?> pingGone = GoneAsync(ping, at);
+        bool closed;
+        if (closeWindow)
+        {
+            closed = await windows.TryCloseWindowAsync(window);
+        }
+        else
+        {
+            await windows.CloseTabsAsync(window, [tabId], model => model.CloseTab(tabId));
+            closed = !window.Tabs.Tabs.Any(tab => tab.Id == tabId);
+        }
+
+        double? shellMs = await shellGone;
+        double? pingMs = await pingGone;
+        lock (_gate)
+        {
+            _result.Closed = closed;
+            _result.ShellGoneMs = shellMs;
+            _result.GrandchildGoneMs = pingMs;
+        }
+
+        Step("close");
+    }
+
+    /// <summary>The marker and DSR printed, the layout evicted and shown again: the replay, its input gate and a new
+    /// command.</summary>
+    private async Task RemountAsync(MainWindow window, Guid tabId)
+    {
+        Opened opened = await OpenAsync(window, tabId);
+
+        _step = "mark";
+        await CommandAsync(opened.View, PrintCommand(opened.Dialect, Fixture(opened.Session, DsrFixture)));
+        bool shown = await UntilAsync(opened.View, $"histqCase.has('{ReplayMark}')", OutputLimit);
+        lock (_gate)
+        {
+            _result.MarkerShownLive = shown;
+            _result.DsrInRing = opened.Session.QaRingContains("\e[6n"u8);
+        }
+
+        if (!shown)
+            throw new TimeoutException("the marker was not drawn");
+        await Task.Delay(Settle);
+        // The live page's answer to the DSR went to the shell as typed text: cleared.
+        await ClearLineAsync(opened.View);
+        Step("mark");
+
+        _step = "evict";
+        await CollectCspAsync(opened.View);
+        string root = Path.Combine(_stateRoot, "TerminalEvict");
+        for (int i = 1; window.QaContentHost.MenuHostOf(tabId) is not null && i <= WindowTabs.KeptLayouts + 2; i++)
+        {
+            string folder = Path.Combine(root, i.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            Directory.CreateDirectory(folder);
+            window.Apply(model => model.OpenTab(folder));
+        }
+
+        bool evicted = window.QaContentHost.MenuHostOf(tabId) is null;
+        lock (_gate)
+        {
+            _result.Evicted = evicted;
+            _result.ShellSurvivedUnmount = ReferenceEquals(window.Terminals.StateOf(tabId).Session, opened.Session)
+                && !opened.Session.IsEnded;
+        }
+
+        if (!evicted)
+            throw new StepFailed("the tab's layout was not unmounted");
+        Step("evict");
+
+        _step = "remount";
+        window.Apply(model => model.SelectTab(tabId));
+        // In the call that mounted it: the new page cannot be ready yet.
+        TerminalWebView view = window.QaContentHost.MenuHostOf(tabId) is RepoLayoutView { Terminal.View: { } made }
+            ? made
+            : throw new StepFailed("the remounted drawer has no page");
+        _views.Add(view);
+        bool beforeReady = !view.IsReady && !view.IsReplayDone;
+        int inputBefore = 0;
+        bool replayDone = false;
+        var replayed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        view.Input += bytes =>
+        {
+            if (!replayDone)
+                inputBefore += bytes.Length;
+        };
+        view.ReplayDone += () =>
+        {
+            replayDone = true;
+            replayed.TrySetResult();
+        };
+        await WaitAsync(replayed.Task, StartLimit, "the replay did not end");
+        bool replayedMark = await UntilAsync(view, $"histqCase.has('{ReplayMark}')", OutputLimit);
+        lock (_gate)
+        {
+            _result.SubscribedBeforeReady = beforeReady;
+            _result.InputBeforeReplayDone = inputBefore;
+            _result.ReplayInputDropped = view.ReplayInputDropped;
+            _result.MarkerReplayed = replayedMark;
+        }
+
+        Step("remount");
+
+        _step = "answer";
+        await ClearLineAsync(view);
+        await CommandAsync(view, "echo " + Answer);
+        bool answered = await UntilAsync(view, $"histqCase.count('{Answer}') >= 1", OutputLimit);
+        lock (_gate)
+            _result.AnsweredAfterRemount = answered;
+        await CollectCspAsync(view);
+        Step("answer");
+    }
+
+    /// <summary>The 5 MB print while another tab shows: the ring, the reader, then the page after the switch back.</summary>
+    private async Task HiddenPrintAsync(MainWindow window, Guid tabId)
+    {
+        _step = "setup";
+        window.Apply(model => model.OpenTab(null));
+        Guid other = window.Tabs.SelectedTabId ?? throw new StepFailed("no second tab");
+        window.Apply(model => model.SelectTab(tabId));
+        lock (_gate)
+            _result.SecondTab = other != tabId && window.Tabs.SelectedTabId == tabId;
+        Step("setup");
+
+        Opened opened = await OpenAsync(window, tabId);
+        TerminalSession session = opened.Session;
+        TerminalWebView view = opened.View;
+
+        _step = "print";
+        WatchPauses(view);
+        await TypeAsync(view, PrintCommand(opened.Dialect, Fixture(session, QaTerminalRun.FixtureName)));
+        await Task.Delay(Pace);
+        long before = session.TotalBytes;
+        long start = Stopwatch.GetTimestamp();
+        await TypeAsync(view, "\r");
+        while (session.TotalBytes - before < PrintStartedBytes)
+        {
+            if (Stopwatch.GetElapsedTime(start) > StartLimit)
+                throw new TimeoutException("the print did not start");
+            await Task.Delay(TimeSpan.FromMilliseconds(5));
+        }
+
+        Step("print");
+
+        _step = "hide";
+        window.Apply(model => model.SelectTab(other));
+        long pausesAtHide = Interlocked.Read(ref _pauses);
+        lock (_gate)
+        {
+            _result.SwitchedBeforeEnd = !session.QaRingContains(SentinelBytes);
+            _result.PausedAfterHide = _paused;
+        }
+
+        Step("hide");
+
+        _step = "ring";
+        double? ringMs = null;
+        bool hidden = false;
+        while (Stopwatch.GetElapsedTime(start) < RingLimit)
+        {
+            if (session.QaRingContains(SentinelBytes))
+            {
+                ringMs = QaTerminalRun.Ms(start, Stopwatch.GetTimestamp());
+                hidden = !session.IsShown && window.Tabs.SelectedTabId == other;
+                break;
+            }
+
+            await Task.Delay(Poll);
+        }
+
+        lock (_gate)
+        {
+            _result.RingSentinelMs = ringMs;
+            _result.HiddenUntilSentinel = hidden;
+            _result.PausesWhileHidden = (int)(Interlocked.Read(ref _pauses) - pausesAtHide);
+        }
+
+        if (ringMs is null)
+            throw new TimeoutException("the sentinel did not reach the ring within 10 s");
+        Step("ring");
+
+        _step = "show";
+        await CollectCspAsync(view);
+        window.Apply(model => model.SelectTab(tabId));
+        bool drawn = await UntilAsync(
+            view, "histqCase.has(" + JsonSerializer.Serialize(QaTerminalRun.Sentinel) + ")", OutputLimit);
+        lock (_gate)
+            _result.SentinelDrawnAfterShow = drawn;
+        await CollectCspAsync(view);
+        Step("show");
+    }
+
+    /// <summary>OSC 52 printed with a known clipboard text: the page's count and the clipboard after.</summary>
+    private async Task Osc52Async(MainWindow window, Guid tabId)
+    {
+        Opened opened = await OpenAsync(window, tabId);
+
+        _step = "clipboard";
+        string known = "histq-qa-clipboard-" + Guid.NewGuid().ToString("N");
+        var package = new DataPackage();
+        package.SetText(known);
+        Clipboard.SetContent(package);
+        bool set = string.Equals(await ReadClipboardAsync(), known, StringComparison.Ordinal);
+        lock (_gate)
+            _result.ClipboardSet = set;
+        Step("clipboard");
+
+        _step = "osc52";
+        await CommandAsync(opened.View, PrintCommand(opened.Dialect, Fixture(opened.Session, Osc52Fixture)));
+        if (!await UntilAsync(opened.View, $"histqCase.count('{Osc52Done}') >= 1", OutputLimit))
+            throw new TimeoutException("the OSC 52 fixture was not drawn");
+        await Task.Delay(Settle);
+        int hits = IntOf(await QueryAsync(opened.View, "histqCase.osc52()"));
+        bool unchanged = string.Equals(await ReadClipboardAsync(), known, StringComparison.Ordinal);
+        lock (_gate)
+        {
+            _result.Osc52Hits = hits >= 0 ? hits : null;
+            _result.Osc52InRing = opened.Session.QaRingContains("\e]52;"u8);
+            _result.ClipboardUnchanged = unchanged;
+        }
+
+        try
+        {
+            Clipboard.Clear();
+        }
+        catch (COMException)
+        {
+            // Another process holds the clipboard: the probe's text stays.
+        }
+
+        await CollectCspAsync(opened.View);
+        Step("osc52");
+    }
+
+    /// <summary>The three OSC 8 links Ctrl+clicked: only the https one may reach the browser launch.</summary>
+    private async Task Osc8Async(MainWindow window, Guid tabId)
+    {
+        Opened opened = await OpenAsync(window, tabId);
+        TerminalWebView view = opened.View;
+
+        _step = "osc8";
+        int recorded = BrowserLaunch.Recorded.Count;
+        int launched = BrowserLaunch.Launched;
+        await CommandAsync(view, PrintCommand(opened.Dialect, Fixture(opened.Session, Osc8Fixture)));
+        if (!await UntilAsync(view, $"histqCase.count('{Osc8Done}') >= 1", OutputLimit))
+            throw new TimeoutException("the OSC 8 fixture was not drawn");
+        await FocusAsync(view);
+        int found = 0;
+        foreach (string label in s_linkLabels)
+        {
+            JsonElement point = await QueryAsync(view, $"histqCase.point('{label}')");
+            if (point.ValueKind != JsonValueKind.String
+                || JsonSerializer.Deserialize<ClickPoint>(point.GetString()!, QaFlags.JsonOptions) is not { } at)
+            {
+                continue;
+            }
+
+            found++;
+            await MouseAsync(view, "mouseMoved", at, 0);
+            await Task.Delay(Hover);
+            await MouseAsync(view, "mousePressed", at, CtrlModifier);
+            await MouseAsync(view, "mouseReleased", at, CtrlModifier);
+            await Task.Delay(Hover);
+            await MouseAsync(view, "mouseMoved", new ClickPoint(1, 1), 0);
+        }
+
+        await Task.Delay(Settle);
+        List<string> links = [.. BrowserLaunch.Recorded.Skip(recorded)];
+        lock (_gate)
+        {
+            _result.LinksFound = found;
+            _result.LinksRecorded = links.Count;
+            _result.WebLinkRecorded = links.Count == 1 && string.Equals(links[0], WebLinkUri, StringComparison.Ordinal);
+            _result.BrowserLaunched = BrowserLaunch.Launched - launched;
+        }
+
+        await CollectCspAsync(view);
+        Step("osc8");
+    }
+
+    /// <summary>Gate T1's 5 MB print in the drawer: from Enter to the page's frame after the sentinel line, with the host
+    /// and page frame gaps meanwhile.</summary>
+    private async Task PrintAsync(MainWindow window, Guid tabId)
+    {
+        Opened opened = await OpenAsync(window, tabId);
+        TerminalWebView view = opened.View;
+
+        _step = "cat";
+        var sentinel = new TaskCompletionSource<(long At, double Gap, int Frames)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        view.QaProbe += json => OnSentinel(json, sentinel);
+        if (!IsOk(await QueryAsync(view, "histqCase.watchSentinel()")))
+            throw new StepFailed("the page hook did not install");
+        await TypeAsync(view, PrintCommand(opened.Dialect, Fixture(opened.Session, QaTerminalRun.FixtureName)));
+        await Task.Delay(Pace);
+        _lastHostFrame = 0;
+        _maxHostGap = 0;
+        _hostFrames = 0;
+        CompositionTarget.Rendering += OnHostFrame;
+        long start = Stopwatch.GetTimestamp();
+        (long At, double Gap, int Frames) drawn;
+        try
+        {
+            await TypeAsync(view, "\r");
+            drawn = await WaitAsync(sentinel.Task, CatLimit, "the sentinel line was not drawn");
+        }
+        finally
+        {
+            CompositionTarget.Rendering -= OnHostFrame;
+        }
+
+        JsonElement renderer = await QueryAsync(view, "histqCase.renderer()");
+        lock (_gate)
+        {
+            _result.CatDoneMs = QaTerminalRun.Ms(start, drawn.At);
+            _result.HostFrames = _hostFrames;
+            _result.MaxHostFrameGapMs = _hostFrames >= 2
+                ? QaTerminalRun.Round(Stopwatch.GetElapsedTime(0, _maxHostGap).TotalMilliseconds)
+                : null;
+            _result.PageFrames = drawn.Frames;
+            _result.MaxPageFrameGapMs = drawn.Frames >= 2 ? QaTerminalRun.Round(drawn.Gap) : null;
+            _result.Renderer = renderer.ValueKind == JsonValueKind.String ? renderer.GetString() : null;
+            _result.Columns = view.Columns;
+            _result.Rows = view.Rows;
+        }
+
+        await CollectCspAsync(view);
+        Step("cat");
+    }
+
+    // Shared steps.
+
+    /// <summary>The drawer opened as a click opens it, once its shell started and its page replayed, at its first
+    /// prompt; the shell's file name recorded.</summary>
+    private async Task<Opened> OpenAsync(MainWindow window, Guid tabId)
+    {
+        _step = "open";
+        window.Terminals.Open(tabId);
+        long start = Stopwatch.GetTimestamp();
+        TerminalSession session;
+        TerminalWebView view;
+        while (true)
+        {
+            if (window.Terminals.StateOf(tabId).Error is not null)
+                throw new StepFailed("the drawer refused to start the shell");
+            if (window.QaContentHost.MenuHostOf(tabId) is RepoLayoutView
+                {
+                    Terminal: { Session: { IsStarted: true } started, View: { IsReplayDone: true } page },
+                })
+            {
+                (session, view) = (started, page);
+                break;
+            }
+
+            if (Stopwatch.GetElapsedTime(start) > StartLimit)
+                throw new TimeoutException("the drawer's shell and page did not start");
+            await Task.Delay(Poll);
+        }
+
+        _views.Add(view);
+        string name;
+        using (Process shell = Process.GetProcessById(session.ProcessId))
+            name = shell.ProcessName + ".exe";
+        lock (_gate)
+            _result.Shell = name;
+        Dialect dialect = name.Equals("cmd.exe", StringComparison.OrdinalIgnoreCase) ? Dialect.Cmd
+            : name.Equals("powershell.exe", StringComparison.OrdinalIgnoreCase)
+              || name.Equals("pwsh.exe", StringComparison.OrdinalIgnoreCase)
+                ? Dialect.PowerShell
+                : throw new StepFailed("the shell is neither cmd nor PowerShell");
+        await PromptAsync(view);
+        Step("open");
+        return new Opened(session, view, dialect);
+    }
+
+    private async Task PromptAsync(TerminalWebView view)
+    {
+        if (!await UntilAsync(view, "histqCase.prompt()", StartLimit))
+            throw new TimeoutException("no prompt was drawn");
+    }
+
+    /// <summary>A line typed, then Enter.</summary>
+    private static async Task CommandAsync(TerminalWebView view, string line)
+    {
+        await TypeAsync(view, line);
+        await Task.Delay(Pace);
+        await TypeAsync(view, "\r");
+    }
+
+    /// <summary>Esc (cmd and PSReadLine clear the line), alone, then the prompt.</summary>
+    private async Task ClearLineAsync(TerminalWebView view)
+    {
+        await TypeAsync(view, "\e");
+        await Task.Delay(EscapeWait);
+        await PromptAsync(view);
+    }
+
+    /// <summary>Text into the page's xterm as typed input (its input message to the host).</summary>
+    private static async Task TypeAsync(TerminalWebView view, string text)
+    {
+        if (!IsOk(await QueryAsync(view, "histqCase.type(" + JsonSerializer.Serialize(text) + ")")))
+            throw new StepFailed("the page did not take the typed text");
+    }
+
+    private static string PrintCommand(Dialect dialect, string fixture) =>
+        dialect == Dialect.Cmd ? $"type \"{fixture}\"" : $"Get-Content -Raw -LiteralPath '{fixture}'";
+
+    private static string Fixture(TerminalSession session, string name) =>
+        QaTerminalRun.FixturePath(session.Folder, name)
+        ?? throw new StepFailed($"{name} is in neither the repo folder nor its parent");
+
+    /// <summary>The hook (installed when missing), then <paramref name="expression"/>'s value; null while the page has
+    /// no terminal.</summary>
+    private static Task<JsonElement> QueryAsync(TerminalWebView view, string expression) =>
+        QaTerminalRun.EvalAsync(view, "(" + Hook + ") === 'ok' ? (" + expression + ") : null");
+
+    /// <summary>Polls a boolean query; a page reloading or not built yet reads as false.</summary>
+    private static async Task<bool> UntilAsync(TerminalWebView view, string expression, TimeSpan limit)
+    {
+        long start = Stopwatch.GetTimestamp();
+        while (Stopwatch.GetElapsedTime(start) < limit)
+        {
+            try
+            {
+                if ((await QueryAsync(view, expression)).ValueKind == JsonValueKind.True)
+                    return true;
+            }
+            catch (InvalidOperationException)
+            {
+                // The page is loading again or its WebView2 is not started: asked again.
+            }
+
+            await Task.Delay(Poll);
+        }
+
+        return false;
+    }
+
+    private static async Task FocusAsync(TerminalWebView view)
+    {
+        try
+        {
+            await view.QaCallDevToolsProtocolAsync("Emulation.setFocusEmulationEnabled", """{"enabled":true}""");
+        }
+        catch (Exception)
+        {
+            // Best effort (an experimental method).
+        }
+
+        await QueryAsync(view, "histqCase.focus()");
+    }
+
+    private static async Task MouseAsync(TerminalWebView view, string type, ClickPoint at, int modifiers)
+    {
+        bool button = type is "mousePressed" or "mouseReleased";
+        string parameters = JsonSerializer.Serialize(new
+        {
+            type,
+            x = at.X,
+            y = at.Y,
+            modifiers,
+            button = button ? "left" : "none",
+            buttons = type == "mousePressed" ? 1 : 0,
+            clickCount = button ? 1 : 0,
+        });
+        if (await view.QaCallDevToolsProtocolAsync("Input.dispatchMouseEvent", parameters) is null)
+            throw new StepFailed("the page's WebView2 is gone");
+    }
+
+    /// <summary>Adds the page's CSP violation count; a page that cannot be read leaves the total unread (a FAIL).</summary>
+    private async Task CollectCspAsync(TerminalWebView view)
+    {
+        JsonElement count;
+        try
+        {
+            count = await QaTerminalRun.EvalAsync(
+                view, "globalThis.histqTerminal ? globalThis.histqTerminal.counters.csp : null");
+        }
+        catch (InvalidOperationException)
+        {
+            count = default;
+        }
+
+        lock (_gate)
+        {
+            if (count.ValueKind == JsonValueKind.Number && count.TryGetInt32(out int n))
+                _result.CspViolations = (_result.CspViolations ?? 0) + n;
+            else
+                _cspUnread = true;
+        }
+    }
+
+    /// <summary>The view's back-pressure calls counted (no production change: the session set these on attach).</summary>
+    private void WatchPauses(TerminalWebView view)
+    {
+        Action? pause = view.PauseReading;
+        Action? resume = view.ResumeReading;
+        view.PauseReading = () =>
+        {
+            Interlocked.Increment(ref _pauses);
+            _paused = true;
+            pause?.Invoke();
+        };
+        view.ResumeReading = () =>
+        {
+            _paused = false;
+            resume?.Invoke();
+        };
+    }
+
+    private static void OnSentinel(string json, TaskCompletionSource<(long At, double Gap, int Frames)> sentinel)
+    {
+        long now = Stopwatch.GetTimestamp();
+        using JsonDocument document = JsonDocument.Parse(json);
+        JsonElement m = document.RootElement;
+        if (!m.TryGetProperty("kind", out JsonElement kind) || kind.ValueKind != JsonValueKind.String
+            || kind.GetString() != "sentinel")
+        {
+            return;
+        }
+
+        double gap = m.TryGetProperty("gap", out JsonElement g) && g.TryGetDouble(out double value) ? value : 0;
+        int frames = m.TryGetProperty("frames", out JsonElement f) && f.TryGetInt32(out int count) ? count : 0;
+        sentinel.TrySetResult((now, gap, frames));
+    }
+
+    private void OnHostFrame(object? sender, object e)
+    {
+        long now = Stopwatch.GetTimestamp();
+        if (_lastHostFrame != 0)
+            _maxHostGap = Math.Max(_maxHostGap, now - _lastHostFrame);
+        _lastHostFrame = now;
+        _hostFrames++;
+    }
+
+    /// <summary>The front window's selected repo tab once its layout and session are mounted.</summary>
+    private static async Task<(MainWindow Window, Guid TabId)> RepoTabAsync(WindowManager windows)
+    {
+        long start = Stopwatch.GetTimestamp();
+        while (Stopwatch.GetElapsedTime(start) < TabLimit)
+        {
+            if (windows.Windows.FirstOrDefault() is { } window && window.QaContentHost.QaShownLayout(window.Tabs) is not null
+                && window.Tabs.SelectedTabId is { } id && window.SessionOf(id) is not null)
+            {
+                return (window, id);
+            }
+
+            await Task.Delay(Poll);
+        }
+
+        throw new TimeoutException("no repo tab was shown (open one with -HistqOpen <repo>)");
+    }
+
+    /// <summary>The positive control: the app's own environment holds the runner's seeded variables (read only as
+    /// booleans).</summary>
+    private static (bool Seen, int Parts) Control()
+    {
+        static string? Read(string name) => Environment.GetEnvironmentVariable(name);
+        bool[] parts =
+        [
+            !string.IsNullOrEmpty(Read(s_shellVariables[1])),
+            !string.IsNullOrEmpty(Read(s_shellVariables[2])),
+            !string.IsNullOrEmpty(Read(s_shellVariables[3])),
+            string.Equals(Read("GIT_CONFIG_COUNT"), "1", StringComparison.Ordinal),
+            string.Equals(Read("GIT_CONFIG_KEY_0"), ConfigKey, StringComparison.Ordinal),
+            string.Equals(Read("GIT_CONFIG_VALUE_0"), "1", StringComparison.Ordinal),
+        ];
+        int held = parts.Count(part => part);
+        return (held == parts.Length, held);
+    }
+
+    /// <summary>A <c>PING</c> process started after <paramref name="shell"/> whose parent is it; null after 10 s.</summary>
+    private static async Task<Process?> GrandchildAsync(Process shell)
+    {
+        DateTime shellStart = shell.StartTime;
+        long start = Stopwatch.GetTimestamp();
+        while (Stopwatch.GetElapsedTime(start) < RingLimit)
+        {
+            foreach (Process process in Process.GetProcessesByName("PING"))
+            {
+                bool child;
+                try
+                {
+                    child = ParentOf(process) == shell.Id && process.StartTime >= shellStart;
+                }
+                catch (Exception error) when (error is Win32Exception or InvalidOperationException)
+                {
+                    child = false;
+                }
+
+                if (child)
+                    return process;
+                process.Dispose();
+            }
+
+            await Task.Delay(Poll);
+        }
+
+        return null;
+    }
+
+    /// <summary>The parent process id (PROCESS_BASIC_INFORMATION.InheritedFromUniqueProcessId); null when unreadable.</summary>
+    private static int? ParentOf(Process process)
+    {
+        var information = new nint[6];
+        return NtQueryInformationProcess(process.Handle, 0, information, information.Length * nint.Size, out _) == 0
+            ? (int)information[5]
+            : null;
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(
+        nint process, int informationClass, [Out] nint[] information, int length, out int returned);
+
+    /// <summary>Waits off the UI thread: ms from <paramref name="from"/> until the handle is signalled, null after
+    /// <see cref="GoneLimit"/>.</summary>
+    private static Task<double?> GoneAsync(Process process, long from) => Task.Run(() =>
+        process.WaitForExit(GoneLimit) ? QaTerminalRun.Ms(from, Stopwatch.GetTimestamp()) : (double?)null);
+
+    private Process Track(Process process)
+    {
+        _processes.Add(process);
+        return process;
+    }
+
+    private static async Task<string?> ReadClipboardAsync()
+    {
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            try
+            {
+                DataPackageView content = Clipboard.GetContent();
+                return content.Contains(StandardDataFormats.Text) ? await content.GetTextAsync() : null;
+            }
+            catch (Exception error) when (error is COMException or UnauthorizedAccessException)
+            {
+                // Another process holds the clipboard: read again.
+                await Task.Delay(Poll);
+            }
+        }
+
+        return null;
+    }
+
+    private static async Task WaitAsync(Task task, TimeSpan limit, string what)
+    {
+        try
+        {
+            await task.WaitAsync(limit);
+        }
+        catch (TimeoutException)
+        {
+            throw new TimeoutException(what);
+        }
+    }
+
+    private static async Task<T> WaitAsync<T>(Task<T> task, TimeSpan limit, string what)
+    {
+        try
+        {
+            return await task.WaitAsync(limit);
+        }
+        catch (TimeoutException)
+        {
+            throw new TimeoutException(what);
+        }
+    }
+
+    private static bool IsOk(JsonElement value) =>
+        value.ValueKind == JsonValueKind.String && value.GetString() == "ok";
+
+    private static int IntOf(JsonElement value) =>
+        value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int number) ? number : -1;
+
+    /// <summary>The case's checks on what was recorded (qa-data.sh check-terminal grades the same); null when every one
+    /// holds.</summary>
+    private string? Check()
+    {
+        lock (_gate)
+        {
+            CaseProbe r = _result;
+            (bool Ok, string What)[] common =
+            [
+                (r.FailedStep is null, $"{r.FailedStep}: the step failed"),
+                (!r.Crash, "the app crashed"),
+                (r.ControlSeen == true, "the positive control did not hold"),
+                (r.NonOriginRequests == 0, "a request outside the page's origin"),
+                (r.DroppedMessages == 0, "a page message was dropped"),
+                (r.CspViolations == 0, "a CSP violation, or a page not read"),
+            ];
+            (bool Ok, string What)[] own = _case switch
+            {
+                "env" =>
+                [
+                    (r.ProfileBound == true, "no profile was bound to the tab"),
+                    (r.ProfileIsSeeded == true, "the tab's profile is not the seeded one"),
+                    (r.NameMatchesProfile == true, "git config user.name did not print the profile's name"),
+                    (r.ShellSeesPath == true, "the shell's check did not see PATH"),
+                    (r.AbsentMark == true, "the seeded mark reached the shell"),
+                    (r.AbsentGitHelper == true, "the git prompt helper reached the shell"),
+                    (r.AbsentSshHelper == true, "the ssh prompt helper reached the shell"),
+                    (r.AbsentConfigPair == true, "the inherited config pair reached the shell"),
+                ],
+                "tab-close" or "window-close" =>
+                [
+                    (_case == "tab-close" ? r.SecondTab == true : r.SecondWindow == true, "no second tab or window"),
+                    (r.ShellAliveBeforeClose == true, "the shell was not alive before the close"),
+                    (r.GrandchildAliveBeforeClose == true, "the grandchild was not alive before the close"),
+                    (r.Closed == true, "the close did not run"),
+                    (r.ShellGoneMs is <= 2000, "the shell was not gone within 2 s"),
+                    (r.GrandchildGoneMs is <= 2000, "the grandchild was not gone within 2 s"),
+                ],
+                "remount" =>
+                [
+                    (r.MarkerShownLive == true, "the marker was not drawn"),
+                    (r.Evicted == true, "the layout was not unmounted"),
+                    (r.ShellSurvivedUnmount == true, "the shell did not survive the unmount"),
+                    (r.SubscribedBeforeReady == true, "the new page was ready before the probe watched it"),
+                    (r.MarkerReplayed == true, "the replay did not show the marker"),
+                    (r.InputBeforeReplayDone == 0, "input reached the shell before replay-done"),
+                    (r.ReplayInputDropped is >= 1, "no replay answer was dropped"),
+                    (r.AnsweredAfterRemount == true, "the shell did not answer after the remount"),
+                ],
+                "cat5mb-hidden" =>
+                [
+                    (r.SecondTab == true, "no second tab"),
+                    (r.SwitchedBeforeEnd == true, "the print ended before the switch"),
+                    (r.HiddenUntilSentinel == true, "the tab was shown before the sentinel"),
+                    (r.RingSentinelMs is <= 10000, "the sentinel did not reach the ring within 10 s"),
+                    (r.PausesWhileHidden == 0, "the reader was paused while hidden"),
+                    (r.PausedAfterHide == false, "the reader stayed paused after the hide"),
+                    (r.SentinelDrawnAfterShow == true, "the sentinel was not drawn after the show"),
+                ],
+                "osc52" =>
+                [
+                    (r.ClipboardSet == true, "the known clipboard text was not set"),
+                    (r.Osc52Hits is >= 1, "the OSC 52 sequence did not reach the page"),
+                    (r.ClipboardUnchanged == true, "the clipboard changed"),
+                ],
+                "osc8" =>
+                [
+                    (r.LinksFound == 3, "not every link was on screen"),
+                    (r.LinksRecorded == 1, "not exactly one link was taken"),
+                    (r.WebLinkRecorded == true, "the taken link is not the https one"),
+                    (r.BrowserLaunched == 0, "a browser was launched"),
+                ],
+                _ =>
+                [
+                    (r.CatDoneMs is <= 5000, "the 5 MB print over 5 s"),
+                    (r.MaxHostFrameGapMs is <= 100, "a host frame gap over 100 ms"),
+                    (r.MaxPageFrameGapMs is <= 100, "a page frame gap over 100 ms"),
+                ],
+            };
+            return common.Concat(own).FirstOrDefault(row => !row.Ok).What;
+        }
+    }
+
+    private void Step(string id)
+    {
+        lock (_gate)
+            _result.Steps.Add(id);
+    }
+
+    private void OnProcessExit(object? sender, EventArgs e)
+    {
+        if (Interlocked.Exchange(ref _finished, 1) == 1)
+            return;
+        Record(Check() ?? "the process ended before the run finished", Environment.ExitCode, "process-exit");
+    }
+
+    /// <summary><see cref="Record"/>, then exits with <paramref name="code"/>; only the first call (any thread).</summary>
+    private void Finish(string? error, int code, string endedBy)
+    {
+        if (Interlocked.Exchange(ref _finished, 1) == 1)
+            return;
+        Record(error, code, endedBy);
+        Environment.Exit(code);
+    }
+
+    /// <summary>Writes terminal-&lt;case&gt;.json; a failed write is only traced. Any thread.</summary>
+    private void Record(string? error, int code, string endedBy)
+    {
+        try
+        {
+            lock (_gate)
+            {
+                _result.Ok = error is null;
+                _result.Error = error;
+                _result.Exit = code;
+                _result.EndedBy = endedBy;
+                Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                File.WriteAllText(_file, JsonSerializer.Serialize(_result, QaFlags.JsonOptions));
+            }
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+        {
+            Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.GetType().Name}");
+        }
+    }
+
+    /// <summary>The drawer's shell, its page and the shell's command dialect.</summary>
+    private sealed record Opened(TerminalSession Session, TerminalWebView View, Dialect Dialect);
+
+    /// <summary>A point in the page's CSS pixels (the hook's <c>point</c>).</summary>
+    private sealed record ClickPoint(double X, double Y);
+
+    /// <summary>A failure of the run's own (its message is a fixed text, written to the probe).</summary>
+    private sealed class StepFailed(string message) : Exception(message);
+
+    /// <summary>Probes\terminal-&lt;case&gt;.json: measures stay null until measured.</summary>
+    private sealed class CaseProbe
+    {
+        public bool StateDirMode { get; set; }
+        public bool Refused { get; set; }
+        public string? Refusal { get; set; }
+        public bool? Ok { get; set; }
+        public string? Error { get; set; }
+        public int? Exit { get; set; }
+        public string? EndedBy { get; set; }
+        public string? FailedStep { get; set; }
+        public string? Case { get; set; }
+        public string? ShellChoice { get; set; }
+        public string? Shell { get; set; }
+        public bool? ControlSeen { get; set; }
+        public int? ControlParts { get; set; }
+        public int? Views { get; set; }
+        public int? NonOriginRequests { get; set; }
+        public int? DroppedMessages { get; set; }
+        public int? CspViolations { get; set; }
+        public bool Crash { get; set; }
+
+        // env
+        public bool? ProfileBound { get; set; }
+        public bool? ProfileIsSeeded { get; set; }
+        public bool? NameMatchesProfile { get; set; }
+        public bool? ShellSeesPath { get; set; }
+        public bool? AbsentMark { get; set; }
+        public bool? AbsentGitHelper { get; set; }
+        public bool? AbsentSshHelper { get; set; }
+        public bool? AbsentConfigPair { get; set; }
+
+        // tab-close, window-close (and cat5mb-hidden's second tab)
+        public bool? SecondTab { get; set; }
+        public bool? SecondWindow { get; set; }
+        public bool? ShellAliveBeforeClose { get; set; }
+        public bool? GrandchildAliveBeforeClose { get; set; }
+        public bool? Closed { get; set; }
+        public double? ShellGoneMs { get; set; }
+        public double? GrandchildGoneMs { get; set; }
+
+        // remount
+        public bool? MarkerShownLive { get; set; }
+        public bool? DsrInRing { get; set; }
+        public bool? Evicted { get; set; }
+        public bool? ShellSurvivedUnmount { get; set; }
+        public bool? SubscribedBeforeReady { get; set; }
+        public int? InputBeforeReplayDone { get; set; }
+        public int? ReplayInputDropped { get; set; }
+        public bool? MarkerReplayed { get; set; }
+        public bool? AnsweredAfterRemount { get; set; }
+
+        // cat5mb-hidden
+        public bool? SwitchedBeforeEnd { get; set; }
+        public bool? PausedAfterHide { get; set; }
+        public double? RingSentinelMs { get; set; }
+        public bool? HiddenUntilSentinel { get; set; }
+        public int? PausesWhileHidden { get; set; }
+        public bool? SentinelDrawnAfterShow { get; set; }
+
+        // osc52
+        public bool? ClipboardSet { get; set; }
+        public int? Osc52Hits { get; set; }
+        public bool? Osc52InRing { get; set; }
+        public bool? ClipboardUnchanged { get; set; }
+
+        // osc8
+        public int? LinksFound { get; set; }
+        public int? LinksRecorded { get; set; }
+        public bool? WebLinkRecorded { get; set; }
+        public int? BrowserLaunched { get; set; }
+
+        // cat5mb
+        public double? CatDoneMs { get; set; }
+        public int? HostFrames { get; set; }
+        public double? MaxHostFrameGapMs { get; set; }
+        public int? PageFrames { get; set; }
+        public double? MaxPageFrameGapMs { get; set; }
+        public string? Renderer { get; set; }
+        public int? Columns { get; set; }
+        public int? Rows { get; set; }
+
+        public List<string> Steps { get; set; } = [];
     }
 }
 #endif

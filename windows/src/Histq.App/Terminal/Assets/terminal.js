@@ -4,8 +4,9 @@
 // 259-283 at ee39bcc.
 //
 // Host -> page (JSON data only, never script): init {options, replay, buildNumber}, output {data, n, g},
-// replay-end, setOptions {options}. Page -> host: resize {cols, rows}, ready, replay-done, input {data, binary?},
-// ack {n, g} (after xterm's write callback), open-link {uri}.
+// replay-end (once per load), setOptions {options}, paste {data}. Page -> host: resize {cols, rows}, ready,
+// replay-done, input {data, binary?}, ack {n, g} (after xterm's write callback), open-link {uri}, copy {text},
+// shortcut {name} ("paste": the host reads the clipboard and answers with paste).
 // Output from the shell is untrusted: OSC 52 is swallowed, titles (OSC 0/2) and OSC 7 have no listener, and links
 // (OSC 8 and plain-text URLs) reach the host only on Ctrl+click and only for http/https.
 'use strict';
@@ -31,12 +32,15 @@
 
   // UTF-16 units per input message: at most 48 KB of UTF-8, under the host's 64 KB cap.
   const inputUnits = 16384;
+  // The host's cap on a copy message's text (UTF-16 units).
+  const copyUnits = 1024 * 1024;
   const container = document.getElementById('terminal');
   let term = null;
   let fit = null;
   let sentCols = 0;
   let sentRows = 0;
   let fitQueued = false;
+  let replayEnded = false;
 
   const post = (message) => view.postMessage(message);
 
@@ -80,6 +84,32 @@
       post(binary ? { type: 'input', data: chunk, binary: true } : { type: 'input', data: chunk });
       i = end;
     }
+  };
+
+  // Copy and paste (README Decisions): Ctrl+C copies a selection (without one, ^C goes to the shell) and Ctrl+Shift+C
+  // copies; Ctrl+V and Ctrl+Shift+V ask the host to paste (its clipboard, back through term.paste). The browser's own
+  // paste is prevented, so nothing is pasted twice.
+  const onKey = (e) => {
+    if (!e.ctrlKey || e.altKey || e.metaKey) return true;
+    // The key's virtual-key code: C and V on any keyboard layout.
+    const paste = e.keyCode === 86;
+    const copy = e.keyCode === 67 && (e.shiftKey || term.hasSelection());
+    if (!paste && !copy) return true;
+    if (e.type === 'keydown') {
+      e.preventDefault();
+      if (paste) {
+        post({ type: 'shortcut', name: 'paste' });
+      } else if (term.hasSelection()) {
+        let text = term.getSelection();
+        if (text.length > copyUnits) {
+          const last = text.charCodeAt(copyUnits - 1);
+          text = text.slice(0, last >= 0xD800 && last <= 0xDBFF ? copyUnits - 1 : copyUnits);
+        }
+        post({ type: 'copy', text });
+        term.clearSelection();
+      }
+    }
+    return false;
   };
 
   // A zero-size container (a collapsed drawer) keeps the last size: the fit addon's minimum would reflow the shell.
@@ -132,6 +162,7 @@
       counters.osc52++;
       return true;
     });
+    term.attachCustomKeyEventHandler(onKey);
     term.onData((data) => postInput(data, false));
     term.onBinary((data) => postInput(data, true));
     fit = new FitAddon.FitAddon();
@@ -160,8 +191,14 @@
         }
         break;
       case 'replay-end':
-        // After every replayed byte is parsed (writes complete in order).
-        if (term) term.write('', () => post({ type: 'replay-done' }));
+        // After every replayed byte is parsed (writes complete in order); once per page.
+        if (term && !replayEnded) {
+          replayEnded = true;
+          term.write('', () => post({ type: 'replay-done' }));
+        }
+        break;
+      case 'paste':
+        if (term && typeof m.data === 'string') term.paste(m.data);
         break;
       case 'setOptions':
         if (term && m.options && typeof m.options === 'object') {
