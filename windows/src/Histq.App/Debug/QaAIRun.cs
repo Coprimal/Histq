@@ -4,14 +4,22 @@
 // handlers, written to `<stateDir>\Probes\ai.json` and graded by `windows/scripts/qa-data.sh check-ai`. Windows-only:
 // the probe file, the `refused` probe and the request counts (the Mac's evidence is ai.log alone, which the stub and the
 // pane write here too).
+// `-HistqAI explain|explain-wip|explain-unstaged[,cancel|,close-tab|,close-window|,close-tab-streaming|
+// ,close-window-streaming]` (M9 task 8.4, gate V3): the explain run (QaAIExplainRun at the end of this file) selects
+// HEAD or the WIP row so the button's seam clicks Explain (explain-unstaged: the WIP row's AI › Explain Unstaged), then
+// closes the tab or the window right after the click (as on the Mac), or stops the turn or closes them once the
+// answer's first words show, into `<stateDir>\Probes\ai-explain.json`; its request bodies are graded by
+// `qa-data.sh check-ai-canary`.
 // `-HistqAIChatAsk <text>` (M9 task 7.5, gate V2): the chat run (QaAIChatRun below) clicks the first tab's AI bubble,
 // asks once the AI is ready and times the stream against the stub's chunk stamps into `<stateDir>\Probes\ai-chat.json`,
 // graded by `qa-data.sh check-ai-chat`. The chat views' QA hooks (AIChatBubble, AIChatPanel, AIChatMessageView) are
 // implemented at the end of this file.
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using Histq.App.AI;
 using Histq.App.AI.Chat;
+using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Settings;
 using Histq.App.Shell;
@@ -67,7 +75,9 @@ namespace Histq.App
     /// <para>
     /// Without the stub (no flag, another value, or no state dir), or <c>save-key</c> without <c>-HistqKeychain
     /// memory</c>, the run refuses before Settings opens or any key is read: <c>refused</c> true, its reason, the counts
-    /// (all 0) and exit 2. A hook of a later phase (<c>generate</c>, <c>explain</c>, ...) with the stub on is left to its
+    /// (all 0) and exit 2. <c>explain</c>, <c>explain-wip</c> and <c>explain-unstaged</c> are the explain run's
+    /// (<see cref="QaAIExplainRun"/>,
+    /// <c>Probes\ai-explain.json</c>). A hook of a later phase (<c>generate</c>, ...) with the stub on is left to its
     /// button's seam: no probe here. Never a key: texts are the pane's own (the provider's error text is redacted and
     /// never holds the key), the rest booleans, counts and ms.
     /// </para>
@@ -117,8 +127,15 @@ namespace Histq.App
         /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
         public void Start(WindowManager windows, Task ready, StatePaths paths)
         {
-            _file = Path.Combine(paths.Root, "Probes", "ai.json");
             string? hook = QaAIFlags.Hook;
+            if (hook is "explain" or "explain-wip" or "explain-unstaged")
+            {
+                // The Explain buttons' run (gate V3): its own probe file.
+                new QaAIExplainRun(hook).Start(windows, ready, paths);
+                return;
+            }
+
+            _file = Path.Combine(paths.Root, "Probes", "ai.json");
             _result.Hook = hook is null ? null : DisplayText.Sanitize(hook, 64);
             _result.Options = [.. QaAIFlags.Options.Order(StringComparer.Ordinal).Select(option => DisplayText.Sanitize(option, 64))];
             _result.StubFlag = QaAIFlags.StubGiven;
@@ -1829,6 +1846,593 @@ namespace Histq.App.AI.Chat
             _kind == Kind.ToolRow && Children.Count > 0 && Children[0] is ToolRow { Children.Count: > 0 } row
                 ? AutomationProperties.GetName(row.Children[0])
                 : null;
+    }
+}
+
+namespace Histq.App
+{
+    /// <summary>
+    /// <c>-HistqAI explain|explain-wip|explain-unstaged[,option]</c> (QA builds only; M9 task 8.4, gate V3; the Mac's
+    /// Explain seams, AIStub.swift 21-49 and RepoLayoutView.swift 270-285 at ee39bcc): once the launch's windows settled
+    /// and the front window's tab shows its complete log, HEAD's row (<c>explain</c>, the commit card's Explain) or the
+    /// WIP row (<c>explain-wip</c>, the commit box's Explain, shown only with staged files) is selected as a click
+    /// selects it; the button's own seam (<see cref="AI.AIHookButton"/>) then clicks it once it shows enabled.
+    /// Windows-only <c>explain-unstaged</c> selects the WIP row and does its AI › Explain Unstaged (GraphMenus'
+    /// working-tree target: <c>ExplainInChat</c> of the unstaged changes) once that item would be enabled (AI shown and
+    /// set up, unstaged files listed). The run waits for the turn's end, saves the chat, then quits as File › Exit saves
+    /// and exits 0 (1 when a step failed, 3 when not done in 3 minutes), the outcome in
+    /// <c>&lt;stateDir&gt;\Probes\ai-explain.json</c>.
+    /// <para>
+    /// The options: <c>close-tab</c> closes the tab as Ctrl+W does (its window too when it was the last tab) and
+    /// <c>close-window</c> the window as Ctrl+Shift+W does, as on the Mac: on the dispatcher turn after the click started
+    /// the turn (the chat's first change with it generating), before anything is sent
+    /// (<c>close-tab|close-window chat &lt;hook&gt; generating true</c>, the Mac's line); ai.log then shows no stub
+    /// request. On the dispatcher turn after the answer's first words show (mid-stream): <c>cancel</c> stops the turn
+    /// (<c>cancel &lt;logName&gt; after reply chars &lt;n&gt;</c>, the Mac's line), and the Windows additions
+    /// <c>close-tab-streaming</c> and <c>close-window-streaming</c> close the tab or the window
+    /// (<c>close-tab-streaming|close-window-streaming chat &lt;hook&gt; generating true after reply chars &lt;n&gt;</c>):
+    /// stop on close during a stream. The file is written at the turn's stop and when the window closes (both interim:
+    /// <c>ok</c> and <c>exit</c> null), in that call, and once more as the process exits, with the run's verdict (the
+    /// button clicked, the option done, no failed step), so a closed window keeps it; a closed run then ends after 5 s
+    /// at the latest. Give a long answer (<c>-HistqAIStubAnswer</c>) so <c>cancel</c> and the streaming closes land
+    /// mid-stream.
+    /// </para>
+    /// <para>
+    /// It records the selected row, whether the seam clicked (<c>clicked</c>, and <c>clickedBeforeSelect</c>), the
+    /// option done (<c>action</c>: the reply's length then), the turns (<c>turns</c>: log name, outcome, reply length,
+    /// error), the stub's chat streams (<c>toolCallStreams</c>, <c>answerStreams</c>) and the request counts
+    /// (<c>requests</c>, as the chat run's). Without the stub (no flag, another value, or no state dir) it refuses before
+    /// anything is selected: <c>refused</c> true, its reason, the counts and exit 2. Never a key or repository text but
+    /// the commit id: the rest are the chat's own texts (sanitized), booleans, counts and ms.
+    /// </para>
+    /// </summary>
+    internal sealed class QaAIExplainRun
+    {
+        private static readonly string[] Options =
+            ["cancel", "close-tab", "close-window", "close-tab-streaming", "close-window-streaming"];
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(3);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan LoadLimit = TimeSpan.FromMinutes(1);
+        private static readonly TimeSpan StepLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan TurnLimit = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan CloseFallback = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(25);
+
+        private const int MaxTurns = 20;
+
+        private readonly string _hook;
+        private readonly string? _option;
+        private readonly ExplainProbe _result = new();
+        private readonly Lock _gate = new();
+        private readonly Stopwatch _clock = new();
+        private DispatcherQueue? _dispatcher;
+        private string _file = string.Empty;
+        private string _step = "load";
+        private int _finished;
+        private bool _acted;
+        private MainWindow? _window;
+        private Guid _tabId;
+        private AIChatModel? _model;
+
+        /// <param name="hook"><c>explain</c>, <c>explain-wip</c> or <c>explain-unstaged</c>.</param>
+        internal QaAIExplainRun(string hook)
+        {
+            _hook = hook;
+            _option = Options.FirstOrDefault(option => QaAIFlags.Options.Contains(option));
+        }
+
+        /// <summary>The turn's log name (the chat's <c>ai &lt;logName&gt;</c>).</summary>
+        private string LogName => _hook switch
+        {
+            "explain" => "explain-commit",
+            "explain-unstaged" => "explain-refs",
+            _ => "explain-wip",
+        };
+
+        /// <summary>The option closes right after the click, before anything is sent (the Mac's).</summary>
+        private bool ClosesAtClick => _option is "close-tab" or "close-window";
+
+        /// <summary>The option closes the tab or the window (at the click or mid-stream).</summary>
+        private bool Closes => _option is not (null or "cancel");
+
+        /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "ai-explain.json");
+            _dispatcher = DispatcherQueue.GetForCurrentThread();
+            lock (_gate)
+            {
+                _result.Hook = _hook;
+                _result.Options = [.. QaAIFlags.Options.Order(StringComparer.Ordinal).Select(option => DisplayText.Sanitize(option, 64))];
+                _result.Option = _option;
+                _result.StubFlag = QaAIFlags.StubGiven;
+                _result.StubMode = AIStub.Mode;
+                _result.StateDirMode = paths.IsStateDirMode;
+                _result.MemoryKeychain = AIKeys.IsInMemory;
+                _result.AnswerFileGiven = QaAIFlags.StubAnswer is not null;
+                _result.StubToolGiven = QaAIFlags.StubTool is not null;
+            }
+
+            string? refusal = !paths.IsStateDirMode
+                ? $"refused: {StatePaths.StateDirFlag} <dir> is required: the explain run works only in state-dir runs"
+                : !AIStub.IsEnabled
+                    ? $"refused: {QaAIFlags.StubFlag} YES|error is required: without it Explain would reach a real provider"
+                    : null;
+            if (refusal is not null)
+            {
+                _ = RefuseAsync(ready, refusal);
+                return;
+            }
+
+            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3, "watchdog"),
+                TaskScheduler.Default);
+            Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1, "crash");
+            _ = RunAsync(windows, ready);
+        }
+
+        /// <summary>A refused run: nothing is selected or clicked; the counts are taken once the launch's windows are up,
+        /// then the file is written and the process exits 2.</summary>
+        private async Task RefuseAsync(Task ready, string reason)
+        {
+            await ready;
+            AIStub.Log($"refused {_hook}: {reason}");
+            lock (_gate)
+            {
+                _result.Refused = true;
+                _result.Refusal = reason;
+            }
+
+            RecordCounts();
+            await AIStub.FlushLogAsync();
+            await Task.Run(() => Finish(reason, 2, "refused"));
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready)
+        {
+            string? failure = null;
+            try
+            {
+                // Resumes on the UI thread (its SynchronizationContext), as every await below.
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                _clock.Start();
+
+                _step = "layout";
+                RepoLayoutView layout = await LayoutAsync(windows);
+                MainWindow window = windows.Windows[0];
+                _window = window;
+                _tabId = window.Tabs.SelectedTabId ?? throw new InvalidOperationException("no tab is selected");
+                window.Closed += (_, _) => OnWindowClosed();
+                // Before the select: the seam clicks as soon as the button shows.
+                AIChatModel model = layout.ChatBubble.Model;
+                _model = model;
+                model.Changed += OnChanged;
+                model.TextUpdated += OnTextUpdated;
+                model.TurnEnded += OnTurnEnded;
+                lock (_gate)
+                    _result.ClickedBeforeSelect = AIStub.SeamTaken;
+                Step("layout");
+
+                _step = "select";
+                await SelectAsync(layout.QaGraph);
+                Step("select");
+
+                _step = "click";
+                if (_hook == "explain-unstaged")
+                    await ExplainUnstagedAsync(layout.QaSession);
+                if (!await UntilAsync(() => AIStub.SeamTaken && (model.IsGenerating || TurnCount() > 0), StepLimit))
+                {
+                    throw new InvalidOperationException(
+                        $"the {_hook} button was not clicked within {StepLimit.TotalSeconds} s (ai.log's unavailable line says why)");
+                }
+
+                lock (_gate)
+                    _result.Clicked = true;
+                Step("click");
+
+                _step = "turn";
+                if (!await UntilAsync(() => TurnCount() > 0 && !model.IsGenerating, TurnLimit))
+                    throw new TimeoutException($"the explain turn did not end within {TurnLimit.TotalSeconds} s");
+                Step("turn");
+                if (_option is not null && !_acted)
+                    throw new InvalidOperationException($"{_option} was not done: the turn ended before its answer's first words");
+
+                // On the UI thread, never blocked on: the chat file is written before the quit.
+                await model.PendingStore;
+            }
+            catch (Exception error)
+            {
+                failure = $"{_step}: {error.GetType().Name}: {DisplayText.Sanitize(error.Message, 300)}";
+                lock (_gate)
+                    _result.FailedStep = _step;
+            }
+
+            RecordCounts();
+            await AIStub.FlushLogAsync();
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1, _acted ? _option! : "finished"));
+        }
+
+        /// <summary>The front window's shown repo layout once its log is complete.</summary>
+        private static async Task<RepoLayoutView> LayoutAsync(WindowManager windows)
+        {
+            var clock = Stopwatch.StartNew();
+            while (clock.Elapsed < LoadLimit)
+            {
+                if (windows.Windows.Count > 0 && windows.Windows[0] is { } window
+                    && window.QaContentHost.QaShownLayout(window.Tabs) is { } layout)
+                {
+                    if (layout.QaLoadFailed)
+                        throw new InvalidOperationException("the repo tab's graph load failed");
+                    if (layout.QaGraph.Data?.Snapshot.IsComplete == true)
+                        return layout;
+                }
+
+                await Task.Delay(Poll);
+            }
+
+            throw new TimeoutException($"no repo tab with a complete log was shown within {LoadLimit.TotalSeconds} s");
+        }
+
+        /// <summary>HEAD's row (<c>explain</c>) or the WIP row (<c>explain-wip</c>) selected as a click selects it, once
+        /// it has a row (the refs and the status are read after the log).</summary>
+        private async Task SelectAsync(GraphView graph)
+        {
+            string? hash = null;
+            bool wip = _hook != "explain";
+            bool selected = await UntilAsync(() =>
+            {
+                if (wip)
+                    return graph.Select(new GraphItem(GraphItemKind.Wip, "wip"));
+                if (graph.Data is not { } data)
+                    return false;
+                hash = data.Refs?.Head?.Commit ?? data.Snapshot.Status?.Branch.Commit;
+                return hash is not null && graph.Select(new GraphItem(GraphItemKind.Commit, hash));
+            }, StepLimit);
+            if (!selected)
+            {
+                throw new InvalidOperationException(wip
+                    ? "the graph has no WIP row (the worktree has no changes)"
+                    : "HEAD has no row in the graph");
+            }
+
+            lock (_gate)
+            {
+                _result.SelectedKind = wip ? "wip" : "commit";
+                _result.SelectedHash = hash;
+            }
+        }
+
+        /// <summary><c>explain-unstaged</c>: the WIP row's AI › Explain Unstaged (GraphMenus' working-tree target), once
+        /// that item would be enabled: AI shown and set up, and the shown status lists unstaged files.</summary>
+        private async Task ExplainUnstagedAsync(RepoTabSession session)
+        {
+            AISetup setup = AISetup.Shared;
+            setup.LoadKeysIfNeeded();
+            if (!await UntilAsync(
+                    () => setup.ShowFeatures && setup.IsReady && session.ShownStatus is { Unstaged.Count: > 0 }, StepLimit))
+            {
+                throw new InvalidOperationException(
+                    "Explain Unstaged was not enabled: AI hidden or not set up, or no unstaged files");
+            }
+
+            if (AIStub.TakeSeam(_hook))
+                session.ExplainInChat([RepoTabSession.WipReference(staged: false)]);
+        }
+
+        // Hooks (UI thread).
+
+        /// <summary>The chat changed: its first change with the turn generating after the click (the Mac's
+        /// <c>onChange(of: isGenerating)</c>) records the click, and <c>close-tab</c> / <c>close-window</c> are done on
+        /// the next dispatcher turn, queued before the turn's first step resumes there, so before anything is sent (the
+        /// context read may already have started; the cancelled turn checks its token before sending).</summary>
+        private void OnChanged()
+        {
+            if (_model is not { IsGenerating: true } || !AIStub.SeamTaken)
+                return;
+            lock (_gate)
+                _result.Clicked = true;
+            if (!ClosesAtClick || _acted)
+                return;
+            _acted = true;
+            lock (_gate)
+                _result.Action = new ActionProbe { Option = _option, ReplyChars = 0, Ms = Ms() };
+            _dispatcher?.TryEnqueue(() => Act(0));
+        }
+
+        /// <summary>The answer's first words show (an answer stream of the stub wrote a chunk): <c>cancel</c> and the
+        /// streaming closes are done on the next dispatcher turn, as a click would be.</summary>
+        private void OnTextUpdated(Guid entryId)
+        {
+            if (_option is null || ClosesAtClick || _acted || _model is not { IsGenerating: true } model
+                || !AIStub.Streams().Any(stream => stream.Chat && stream.Kind == "answer" && stream.FirstChunkAt > 0))
+            {
+                return;
+            }
+
+            _acted = true;
+            int chars = model.Entries.FirstOrDefault(entry => entry.Id == entryId)?.Text.Length ?? 0;
+            lock (_gate)
+                _result.Action = new ActionProbe { Option = _option, ReplyChars = chars, Ms = Ms() };
+            _dispatcher?.TryEnqueue(() => Act(chars));
+        }
+
+        /// <summary>ai.log's line of a close: the Mac's, then the reply's length for a streaming one.</summary>
+        private string CloseLine(AIChatModel model, int chars) =>
+            $"{_option} chat {_hook} generating {(model.IsGenerating ? "true" : "false")}"
+            + (ClosesAtClick ? "" : string.Create(CultureInfo.InvariantCulture, $" after reply chars {chars}"));
+
+        private void Act(int chars)
+        {
+            if (_model is not { IsGenerating: true } model || _window is not { } window)
+            {
+                AIStub.Log($"{_option} skipped: the turn had ended");
+                lock (_gate)
+                    _result.Action!.Done = false;
+                return;
+            }
+
+            lock (_gate)
+                _result.Action!.Done = true;
+            switch (_option)
+            {
+                case "cancel":
+                    AIStub.Log(string.Create(CultureInfo.InvariantCulture, $"cancel {LogName} after reply chars {chars}"));
+                    model.Stop();
+                    break;
+                case "close-tab" or "close-tab-streaming":
+                    AIStub.Log(CloseLine(model, chars));
+                    // As Ctrl+W: the window closes with its last tab.
+                    _ = window.Manager.CloseTabsAsync(window, [_tabId], tabs => tabs.CloseTab(_tabId));
+                    break;
+                default:
+                    AIStub.Log(CloseLine(model, chars));
+                    _ = window.Manager.TryCloseWindowAsync(window);
+                    break;
+            }
+        }
+
+        private void OnTurnEnded(AIChatTurnEnd end)
+        {
+            bool stopped = end.Outcome == AIChatTurnOutcome.Stopped;
+            lock (_gate)
+            {
+                if (_result.Turns.Count < MaxTurns)
+                {
+                    _result.Turns.Add(new TurnProbe
+                    {
+                        LogName = DisplayText.Sanitize(end.LogName, 64),
+                        Outcome = end.Outcome switch
+                        {
+                            AIChatTurnOutcome.Finished => "finished",
+                            AIChatTurnOutcome.Failed => "failed",
+                            _ => "stopped",
+                        },
+                        ReplyLength = end.ReplyLength,
+                        Error = end.Error is { } error ? DisplayText.Sanitize(error, 300) : null,
+                        Ms = Ms(),
+                    });
+                }
+            }
+
+            RecordCounts();
+            if (!stopped || !Closes)
+                return;
+            // In this call (interim): the closing window may end the process next. The UI path ends the run when its
+            // thread goes on (a tab closed beside others); this ends one whose UI thread is gone.
+            Record(null, null, null);
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(CloseFallback).ConfigureAwait(false);
+                try
+                {
+                    RecordCounts();
+                    await AIStub.FlushLogAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    string? verdict = Verdict();
+                    Finish(verdict, verdict is null ? 0 : 1, _option);
+                }
+            });
+        }
+
+        /// <summary>A window closed (UI thread): the file is written in this call, as the process may end next; interim
+        /// (<c>ok</c> and <c>exit</c> null): the run's verdict comes at its end.</summary>
+        private void OnWindowClosed()
+        {
+            lock (_gate)
+                _result.WindowClosed = true;
+            RecordCounts();
+            if (Volatile.Read(ref _finished) == 0)
+                Record(null, null, "window-closed");
+        }
+
+        /// <summary>What a run that ended by a close or the process's exit failed, from what it recorded: a failed step,
+        /// no click, an end that no close option explains (the run's own path finishes it otherwise), or its option not
+        /// done; null when none.</summary>
+        private string? Verdict()
+        {
+            lock (_gate)
+            {
+                if (_result.FailedStep is { } step)
+                    return $"{step}: the step failed";
+                if (!_result.Clicked)
+                    return $"the {_hook} button was not clicked";
+                if (!Closes)
+                    return "the process ended before the run finished";
+                if (_option is not null && _result.Action?.Done != true)
+                    return $"{_option} was not done";
+                return null;
+            }
+        }
+
+        /// <summary>The process ends: ai.log flushed (at most a second), then the file written for the last time with
+        /// the run's verdict and the process's exit code, unless the run finished already.</summary>
+        private void OnProcessExit(object? sender, EventArgs e)
+        {
+            if (Volatile.Read(ref _finished) == 1)
+                return;
+            try
+            {
+                AIStub.FlushLogAsync().Wait(TimeSpan.FromSeconds(1));
+            }
+            catch (AggregateException)
+            {
+                // The log's own failures are traced by AIStub.
+            }
+
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            RecordCounts();
+            bool closed;
+            lock (_gate)
+                closed = _result.WindowClosed;
+            Record(Verdict(), Environment.ExitCode, closed ? "window-closed" : "process-exit");
+        }
+
+        // Record.
+
+        private int TurnCount()
+        {
+            lock (_gate)
+                return _result.Turns.Count;
+        }
+
+        private double Ms() => Math.Round(_clock.Elapsed.TotalMilliseconds, 1);
+
+        private void Step(string id)
+        {
+            lock (_gate)
+                _result.Steps.Add(new StepProbe { Id = id, Ms = Ms() });
+        }
+
+        private void RecordCounts()
+        {
+            IReadOnlyList<AIStub.StreamRecord> streams = AIStub.Streams();
+            lock (_gate)
+            {
+                _result.ToolCallStreams = streams.Count(stream => stream.Chat && stream.Kind == "tool-call");
+                _result.AnswerStreams = streams.Count(stream => stream.Chat && stream.Kind == "answer");
+                _result.Requests = new RequestCounts
+                {
+                    Ai = AIHttp.RequestCount,
+                    StubAnswered = AIStub.Answered,
+                    NonStub = AIStub.NonStub,
+                    Hosting = AIStub.HostingRequests,
+                };
+            }
+        }
+
+        private static async Task<bool> UntilAsync(Func<bool> done, TimeSpan limit)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!done())
+            {
+                if (clock.Elapsed >= limit)
+                    return false;
+                await Task.Delay(Poll);
+            }
+
+            return true;
+        }
+
+        /// <summary><see cref="Record"/> as the run's end, then exits with <paramref name="code"/>; only the first call
+        /// (any thread).</summary>
+        private void Finish(string? error, int code, string? endedBy)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            Record(error, code, endedBy);
+            Environment.Exit(code);
+        }
+
+        /// <summary>Writes ai-explain.json (<c>ok</c> without <paramref name="error"/>; <paramref name="code"/> and
+        /// <paramref name="endedBy"/> null while the run goes on). A failed write is only traced. Any thread.</summary>
+        private void Record(string? error, int? code, string? endedBy)
+        {
+            try
+            {
+                lock (_gate)
+                {
+                    _result.Ok = code is null ? null : error is null;
+                    _result.Error = error;
+                    _result.Exit = code;
+                    _result.EndedBy = endedBy;
+                    Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                    File.WriteAllText(_file, JsonSerializer.Serialize(_result, QaFlags.JsonOptions));
+                }
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                Trace.WriteLine($"Histq: ai-explain.json not written: {failure.GetType().Name}");
+            }
+        }
+
+        /// <summary>Probes\ai-explain.json.</summary>
+        private sealed class ExplainProbe
+        {
+            public string Hook { get; set; } = string.Empty;
+            public List<string> Options { get; set; } = [];
+            public string? Option { get; set; }
+            public bool StubFlag { get; set; }
+            public string? StubMode { get; set; }
+            public bool StateDirMode { get; set; }
+            public bool MemoryKeychain { get; set; }
+            public bool AnswerFileGiven { get; set; }
+            public bool StubToolGiven { get; set; }
+            public bool Refused { get; set; }
+            public string? Refusal { get; set; }
+            public bool? Ok { get; set; }
+            public string? Error { get; set; }
+            public int? Exit { get; set; }
+            public string? EndedBy { get; set; }
+            public string? FailedStep { get; set; }
+            public string? SelectedKind { get; set; }
+            public string? SelectedHash { get; set; }
+            public bool ClickedBeforeSelect { get; set; }
+            public bool Clicked { get; set; }
+            public ActionProbe? Action { get; set; }
+            public List<TurnProbe> Turns { get; set; } = [];
+            public bool WindowClosed { get; set; }
+            public int ToolCallStreams { get; set; }
+            public int AnswerStreams { get; set; }
+            public RequestCounts? Requests { get; set; }
+            public List<StepProbe> Steps { get; set; } = [];
+        }
+
+        private sealed class ActionProbe
+        {
+            public string? Option { get; set; }
+            public int ReplyChars { get; set; }
+            public double Ms { get; set; }
+            public bool? Done { get; set; }
+        }
+
+        private sealed class TurnProbe
+        {
+            public string LogName { get; set; } = string.Empty;
+            public string Outcome { get; set; } = string.Empty;
+            public int ReplyLength { get; set; }
+            public string? Error { get; set; }
+            public double Ms { get; set; }
+        }
+
+        private sealed class RequestCounts
+        {
+            public long Ai { get; set; }
+            public long StubAnswered { get; set; }
+            public long NonStub { get; set; }
+            public long Hosting { get; set; }
+        }
+
+        private sealed class StepProbe
+        {
+            public string Id { get; set; } = string.Empty;
+            public double Ms { get; set; }
+        }
     }
 }
 #endif

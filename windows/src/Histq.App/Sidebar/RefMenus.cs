@@ -123,8 +123,8 @@ internal static class RefMenus
     /// "Delete &lt;remote&gt;/&lt;name&gt; from &lt;remote&gt;…"; a tag's "Push &lt;name&gt; to &lt;remote&gt;" (a
     /// "Push &lt;name&gt; to" submenu with several remotes) where the remote is not known to have it, "Delete
     /// &lt;name&gt;…" and "Delete &lt;name&gt; from &lt;remote&gt;…" where the remote is not known to lack it
-    /// (<see cref="PushTag"/>, <see cref="DeleteRemoteTags"/>; never grouped, as on the Mac); then its visibility, then
-    /// Copy › Branch Name or Tag Name.
+    /// (<see cref="PushTag"/>, <see cref="DeleteRemoteTags"/>; never grouped, as on the Mac); then its visibility, a
+    /// local branch's AI submenu (<see cref="GraphMenus.AIMenu"/>), then Copy › Branch Name or Tag Name.
     /// </summary>
     public static List<MenuFlyoutItemBase> Ref(
         SidebarRowKind kind, string name, IRepoMenuHost host, TabContextMenu.MenuActions actions, bool grouped = false)
@@ -188,6 +188,14 @@ internal static class RefMenus
 
                 items.AddRange(grouped ? Group("Delete", deletes) : deletes);
                 items.AddRange(Visibility("refs/heads/" + name, !isCurrent, true, host, actions));
+                // GraphMenus.swift 661 at ee39bcc: the AI submenu, then Copy after a separator.
+                List<MenuFlyoutItemBase> ai = GraphMenus.AIMenu([GraphMenus.AIBranch(name, host.Session)], actions);
+                if (ai.Count > 0)
+                {
+                    items.AddRange(ai);
+                    items.Add(new MenuFlyoutSeparator());
+                }
+
                 MenuFlyoutSubItem localCopy = Copy(host, actions, ("Branch Name", name));
                 if (upstream is not null)
                     localCopy.Items.Add(CopyLink(upstream, host, actions));

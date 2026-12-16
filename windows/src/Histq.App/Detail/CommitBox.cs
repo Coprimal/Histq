@@ -1,4 +1,5 @@
 using System.Globalization;
+using Histq.App.AI;
 using Histq.App.Repo;
 using Histq.App.Theme;
 using Histq.Core;
@@ -27,6 +28,12 @@ namespace Histq.App.Detail;
 /// off puts the typed text back. Commit clears the box at once (text typed meanwhile is kept); a failure puts the draft
 /// back only into an empty box, else names the lost message in a toast (<see cref="ToastRequested"/>). Code only.
 /// </para>
+/// <para>
+/// Explain (an <see cref="AIHookButton"/> in the header; WIPPanel.swift 745-800 at ee39bcc, seam <c>explain-wip</c>)
+/// opens the tab's chat in the click's call and explains the staged and unstaged changes; it is off with "No changes to
+/// explain" while there are none. Nothing is sent before the click. Windows: the change count is the panel's own lists
+/// (<see cref="WipPanel.Lists"/>), handed with its staged count.
+/// </para>
 /// </summary>
 internal sealed partial class CommitBox : Grid
 {
@@ -42,6 +49,7 @@ internal sealed partial class CommitBox : Grid
     private const string CommitGlyph = "";
 
     private readonly RepoTabSession _session;
+    private readonly AIHookButton _explain;
     private readonly TextBox _summary;
     private readonly TextBlock _counter;
     private readonly TextBox _description;
@@ -65,7 +73,14 @@ internal sealed partial class CommitBox : Grid
         _session = session;
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        Children.Add(FilesCard.Header(CommitGlyph, "Commit", 3));
+        Grid header = FilesCard.Header(CommitGlyph, "Commit", 4);
+        Children.Add(header);
+        // AI: Explain opens the tab's AI chat; nothing is sent before the click.
+        _explain = new AIHookButton(
+            "Explain", "Explain the uncommitted changes with AI", "explain-wip", session.ExplainWorkingChangesInChat,
+            small: true);
+        Grid.SetColumn(_explain, 3);
+        header.Children.Add(_explain);
 
         var body = new StackPanel { Spacing = 8, Padding = new Thickness(12, 0, 12, 12) };
         Grid.SetRow(body, 1);
@@ -160,19 +175,27 @@ internal sealed partial class CommitBox : Grid
     /// <summary>Amend is on (the box stays shown with nothing staged, so an edited message is not lost).</summary>
     internal bool IsAmending => _session.Draft.Amend;
 
-    /// <summary>The draft into the fields and <paramref name="staged"/> files to commit. UI thread.</summary>
-    internal void Show(int staged)
+    /// <summary>The draft into the fields, <paramref name="staged"/> files to commit and <paramref name="changes"/>
+    /// staged and unstaged files in all (Explain's). UI thread.</summary>
+    internal void Show(int staged, int changes)
     {
         _staged = staged;
+        ShowChanges(changes);
         ShowDraft();
     }
 
-    /// <summary>The staged count changed (a write, a refresh): only the button follows. UI thread.</summary>
-    internal void SetStaged(int staged)
+    /// <summary>The counts changed (a write, a refresh): only the buttons follow. UI thread.</summary>
+    internal void SetStaged(int staged, int changes)
     {
         _staged = staged;
+        ShowChanges(changes);
         ShowState();
     }
+
+    /// <summary>Explain is off while the panel lists no staged or unstaged file (<paramref name="changes"/>, the Mac's
+    /// changeCount).</summary>
+    private void ShowChanges(int changes) =>
+        _explain.Unavailable = changes == 0 ? "No changes to explain" : null;
 
     /// <summary>A write started or ended: the Commit button's ring and state follow. UI thread.</summary>
     internal void ShowState()

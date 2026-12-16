@@ -41,7 +41,20 @@
 //   Windows-only, `chat stopped ai <logName> chars <n>`; `-HistqAIChatSend <text>` is sent as a follow-up once the first
 //   answer finishes (`chat-send "<text>"`). `-HistqAIChatAsk <text>` is taken by the chat run (QaAIChatRun in
 //   QaAIRun.cs), which clicks the first tab's bubble and asks once the AI is ready (`chat-ask "<text>"`).
-//   `-HistqAIChatCard` and the chat options of the Explain hooks come with their phases.
+//   `-HistqAIChatCard` comes with its phase.
+// - The Explain hooks `explain` and `explain-wip` (Mac 21-49) are clicked by their buttons' seam (AIHookButton) once
+//   shown and enabled; the explain run (QaAIExplainRun in QaAIRun.cs) selects HEAD or the WIP row so they show, and
+//   does `cancel` (once the answer's first words show), `close-tab` and `close-window` (as on the Mac: right after the
+//   click, before anything is sent). Windows additions: `close-tab-streaming` and `close-window-streaming` close once the
+//   answer's first words show (stop on close mid-stream), and the hook `explain-unstaged` (no button: the explain run
+//   does the WIP row's AI › Explain Unstaged itself).
+// - Every line and capture queued is written before the process exits (at most 2 s), so a run that closes its window
+//   keeps all of its bodies.
+// - `-HistqAIStubTool` takes a `;`-separated list of `<name> <json>` calls (Windows addition, so one run tries every
+//   path variant; a call's JSON holds no `;`): a chat request that offers tools and already holds n tool results gets
+//   the list's call n + 1 (`stub tool-call <name> <n + 1>/<count>`), and once the list is used up the answer. The chat's
+//   tool loop runs at most 9 calls in a turn (10 steps, the last step's calls are not run), so a list holds at most 9
+//   calls for every one to run. One call alone behaves as on the Mac.
 // - `-HistqAIStubAnswer <file.json>` is read once, on the first reply that needs it, only while the stub is on (a
 //   state-dir run), and only a file of at most 256 KiB whose answer has at most 100,000 UTF-16 units; anything else is
 //   ignored (`stub answer ignored: <why>`). Windows-only optional pacing, as strings (the Mac's string-to-string
@@ -92,6 +105,9 @@ internal static partial class AIStub
     private static string? s_chatSend;
 
     private const int MaxStreams = 256;
+
+    /// <summary>How long the process's exit waits for ai.log and the captures (<see cref="FlushAtExit"/>).</summary>
+    private static readonly TimeSpan ExitFlushLimit = TimeSpan.FromSeconds(2);
 
     /// <summary>The <c>-HistqAIStubAnswer</c> file's limits.</summary>
     private const long MaxAnswerFileBytes = 256 * 1024;
@@ -152,6 +168,10 @@ internal static partial class AIStub
             // Before any window: every chat of the run logs its turns (the layouts make the chats).
             AIChatModel.Created += OnChatCreated;
         }
+
+        // Before the runs' own exit handlers (they register later): every line and capture is written first.
+        if (paths.IsStateDirMode)
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => FlushAtExit();
     }
 
     /// <summary>Saves the fake key for every built-in provider, once, only in the in-memory key store of a state-dir
@@ -200,6 +220,9 @@ internal static partial class AIStub
         Log($"click {hook}");
         return true;
     }
+
+    /// <summary>The <c>-HistqAI</c> hook's button was clicked (<see cref="TakeSeam"/>). UI thread.</summary>
+    internal static bool SeamTaken => s_seamTaken;
 
     /// <summary>The hook <c>-HistqAI</c> names is disabled for a reason of its own: logged once per distinct reason.
     /// UI thread.</summary>
@@ -368,6 +391,35 @@ internal static partial class AIStub
     {
         lock (LogGate)
             return s_logTail;
+    }
+
+    /// <summary>The process ends: waits (at most <see cref="ExitFlushLimit"/>) until every line logged and every
+    /// request body captured is written, again while those writes queue more (a capture that failed logs its line), so
+    /// no capture queued before the exit is lost. Any thread.</summary>
+    private static void FlushAtExit()
+    {
+        long deadline = Environment.TickCount64 + (long)ExitFlushLimit.TotalMilliseconds;
+        Task tail = FlushLogAsync();
+        while (true)
+        {
+            long left = deadline - Environment.TickCount64;
+            if (left <= 0)
+                return;
+            try
+            {
+                if (!tail.Wait(TimeSpan.FromMilliseconds(left)))
+                    return;
+            }
+            catch (AggregateException)
+            {
+                // A write's own failures are traced or logged; the chain goes on.
+            }
+
+            Task next = FlushLogAsync();
+            if (ReferenceEquals(next, tail))
+                return;
+            tail = next;
+        }
     }
 
     /// <summary><paramref name="text"/> on one line, its line breaks escaped, in quotes.</summary>
@@ -660,29 +712,44 @@ internal static partial class AIStub
     /// <summary>The text-tool section's call rule, present only when the chat offers tools as text.</summary>
     private static readonly string TextToolMarker = $"reply with ONLY one ```{AITextToolProtocol.FenceLanguage} block";
 
-    /// <summary><c>-HistqAIStubTool '&lt;name&gt; &lt;json&gt;'</c>: the call the stub makes instead of
-    /// <c>git_log</c> (arguments <c>{}</c> when none).</summary>
-    private static readonly (string Name, string Arguments)? ScriptedTool = ReadScriptedTool();
+    /// <summary><c>-HistqAIStubTool '&lt;name&gt; &lt;json&gt;[;&lt;name&gt; &lt;json&gt;...]'</c>: the calls the stub
+    /// makes instead of <c>git_log</c>, in order (arguments <c>{}</c> when none); empty without the flag.</summary>
+    private static readonly IReadOnlyList<(string Name, string Arguments)> ScriptedTools = ReadScriptedTools();
 
-    private static (string Name, string Arguments)? ReadScriptedTool()
+    private static List<(string Name, string Arguments)> ReadScriptedTools()
     {
         if (QaAIFlags.StubTool is not { } value)
-            return null;
-        string[] parts = value.Trim(' ').Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
-        return parts.Length == 0 ? null : (parts[0], parts.Length > 1 ? parts[1] : "{}");
+            return [];
+        var calls = new List<(string Name, string Arguments)>();
+        foreach (string entry in value.Split(';'))
+        {
+            string[] parts = entry.Trim(' ').Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length > 0)
+                calls.Add((parts[0], parts.Length > 1 ? parts[1] : "{}"));
+        }
+
+        return calls;
     }
 
-    /// <summary>The tool call the stub answers a chat request with: the scripted one, else <c>git_log</c> when the
-    /// request offers it; null when it offers no tools, already holds a tool result, or offers neither.</summary>
-    internal static (string Name, string Arguments, bool Native)? ToolCall(byte[] body)
+    /// <summary>The tool call the stub answers a chat request with: the scripted list's next one (by the tool results
+    /// the request already holds; <c>Index</c> counts from 1, 0 for <c>git_log</c>), else <c>git_log</c> when the
+    /// request offers it and holds no tool result yet; null when it offers no tools, the list is used up, or it offers
+    /// neither.</summary>
+    internal static (string Name, string Arguments, bool Native, int Index)? ToolCall(byte[] body)
     {
-        if (ToolOffer(body) is not { } native)
+        if (ToolState(body) is not { } state)
             return null;
-        if (ScriptedTool is { } scripted)
-            return (scripted.Name, scripted.Arguments, native);
-        if (!Offers("git_log", body))
+        if (ScriptedTools.Count > 0)
+        {
+            if (state.Results >= ScriptedTools.Count)
+                return null;
+            (string name, string arguments) = ScriptedTools[state.Results];
+            return (name, arguments, state.Native, state.Results + 1);
+        }
+
+        if (state.Results > 0 || !Offers("git_log", body))
             return null;
-        return ("git_log", """{"max_count":3}""", native);
+        return ("git_log", """{"max_count":3}""", state.Native, 0);
     }
 
     /// <summary>The request offers the tool <paramref name="name"/>: in its <c>tools</c> array (Anthropic
@@ -700,9 +767,11 @@ internal static partial class AIStub
         return Prompt(body)?.System.Contains($"\n- {name}: ", StringComparison.Ordinal) == true;
     }
 
-    /// <summary>A chat request that offers tools and holds no tool result yet: true for native tools, false for the
-    /// text protocol. Null for any other request.</summary>
-    internal static bool? ToolOffer(byte[] body)
+    /// <summary>A chat request that offers tools: true for native tools, false for the text protocol, and the tool
+    /// results it already holds (native: <c>tool</c> messages and <c>tool_result</c> blocks; text: messages holding a
+    /// result's or an error's line). Null for any other request. The Mac's <c>toolOffer</c> is this with no result
+    /// yet.</summary>
+    private static (bool Native, int Results)? ToolState(byte[] body)
     {
         if (Object(body) is not { } json || Prompt(body)?.System is not { } system
             || !system.StartsWith(ChatOpening, StringComparison.Ordinal))
@@ -713,26 +782,32 @@ internal static partial class AIStub
         List<JsonObject> messages = Messages(json);
         if (json["tools"] is JsonArray tools && tools.Count > 0)
         {
-            bool answered = messages.Any(message =>
+            int results = messages.Sum(message =>
                 Str(message, "role") == "tool"
-                || (message["content"] is JsonArray content
-                    && content.OfType<JsonObject>().Any(block => Str(block, "type") == "tool_result")));
-            return answered ? null : true;
+                    ? 1
+                    : message["content"] is JsonArray content
+                        ? content.OfType<JsonObject>().Count(block => Str(block, "type") == "tool_result")
+                        : 0);
+            return (true, results);
         }
 
         if (!system.Contains(TextToolMarker, StringComparison.Ordinal))
             return null;
-        bool textAnswered = messages.Any(message => Str(message, "content") is { } content
-            && (content.Contains("Result of the tool ", StringComparison.Ordinal)
-                || content.Contains("Error from the tool ", StringComparison.Ordinal)
-                || content.Contains("Result of a tool call:", StringComparison.Ordinal)
-                || content.Contains("Error from a tool call:", StringComparison.Ordinal)));
-        return textAnswered ? null : false;
+        // Windows: counted per line that opens a result, as merged messages may hold several.
+        int textResults = messages.Sum(message => Str(message, "content") is { } content
+            ? content.Split('\n').Count(line => TextResultLines.Any(start => line.StartsWith(start, StringComparison.Ordinal)))
+            : 0);
+        return (false, textResults);
     }
 
+    /// <summary>How a text-protocol tool result's line starts (AITextToolProtocol.ResultText).</summary>
+    private static readonly string[] TextResultLines =
+        ["Result of the tool ", "Error from the tool ", "Result of a tool call:", "Error from a tool call:"];
+
     /// <summary>One streamed call of <paramref name="name"/> with <paramref name="arguments"/> (JSON) as an SSE body of
-    /// <paramref name="wire"/>: native pieces, or the text protocol's fenced block.</summary>
-    internal static string ToolCallSse(string name, string arguments, bool native, AIWire wire)
+    /// <paramref name="wire"/>: native pieces, or the text protocol's fenced block. Windows: a native call's id ends in
+    /// <paramref name="number"/> (a list's call number; the Mac's 1 otherwise), so the calls of a turn differ.</summary>
+    internal static string ToolCallSse(string name, string arguments, bool native, AIWire wire, int number = 1)
     {
         if (!native)
             return Sse(AITextToolProtocol.CallText(new AIToolCall("stub", name, arguments)), wire);
@@ -745,7 +820,7 @@ internal static partial class AIStub
                 var first = new JsonObject
                 {
                     ["index"] = 0,
-                    ["id"] = "call_stub_1",
+                    ["id"] = "call_stub_" + number.ToString(CultureInfo.InvariantCulture),
                     ["type"] = "function",
                     ["function"] = new JsonObject { ["name"] = name, ["arguments"] = "" },
                 };
@@ -763,7 +838,7 @@ internal static partial class AIStub
                 var block = new JsonObject
                 {
                     ["type"] = "tool_use",
-                    ["id"] = "toolu_stub_1",
+                    ["id"] = "toolu_stub_" + number.ToString(CultureInfo.InvariantCulture),
                     ["name"] = name,
                     ["input"] = new JsonObject(),
                 };
@@ -897,8 +972,10 @@ internal static partial class AIStub
             string kind;
             if (ToolCall(body) is { } call)
             {
-                Log($"stub tool-call {call.Name}");
-                sse = ToolCallSse(call.Name, call.Arguments, call.Native, wire);
+                Log(call.Index == 0 || ScriptedTools.Count <= 1
+                    ? $"stub tool-call {call.Name}"
+                    : string.Create(CultureInfo.InvariantCulture, $"stub tool-call {call.Name} {call.Index}/{ScriptedTools.Count}"));
+                sse = ToolCallSse(call.Name, call.Arguments, call.Native, wire, Math.Max(1, call.Index));
                 kind = "tool-call";
             }
             else

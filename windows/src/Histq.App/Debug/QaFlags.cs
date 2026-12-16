@@ -126,8 +126,10 @@ namespace Histq.App
     /// &lt;hook&gt;[,options]</c>, <c>-HistqAIStubTool</c>, <c>-HistqAIStubAnswer</c>, <c>-HistqAIChatAsk</c>,
     /// <c>-HistqAIChatSend</c> and <c>-HistqAIChatStop</c> (M9; parsed by <see cref="QaAIFlags"/>): the AI stub
     /// (<see cref="AIStub"/>), the in-memory AI key store (<see cref="Support.AIKeys"/>), the Settings › AI hooks
-    /// <c>test</c>, <c>load-models</c> and <c>save-key</c> (see <see cref="QaAIRun"/>) and the chat run with its
-    /// <c>Probes\ai-chat.json</c> (see <see cref="QaAIChatRun"/>).</item>
+    /// <c>test</c>, <c>load-models</c> and <c>save-key</c> (see <see cref="QaAIRun"/>), the explain run of the hooks
+    /// <c>explain</c>, <c>explain-wip</c> and <c>explain-unstaged</c> with its <c>Probes\ai-explain.json</c> (see
+    /// <see cref="QaAIExplainRun"/>)
+    /// and the chat run with its <c>Probes\ai-chat.json</c> (see <see cref="QaAIChatRun"/>).</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -19378,7 +19380,7 @@ namespace Histq.App
     /// <item><c>-HistqAIStub YES|error</c>: <see cref="Stub"/>.</item>
     /// <item><c>-HistqKeychain memory</c>: <see cref="MemoryKeychain"/>.</item>
     /// <item><c>-HistqAI &lt;hook&gt;[,option...]</c>: <see cref="Hook"/> and <see cref="Options"/>.</item>
-    /// <item><c>-HistqAIStubTool '&lt;name&gt; &lt;json&gt;'</c>: <see cref="StubTool"/>.</item>
+    /// <item><c>-HistqAIStubTool '&lt;name&gt; &lt;json&gt;[;...]'</c>: <see cref="StubTool"/>.</item>
     /// <item><c>-HistqAIStubAnswer &lt;file.json&gt;</c>: <see cref="StubAnswer"/>.</item>
     /// <item><c>-HistqAIChatAsk &lt;text&gt;</c>: <see cref="ChatAsk"/>; <c>-HistqAIChatSend &lt;text&gt;</c>:
     /// <see cref="ChatSend"/>; Windows-only <c>-HistqAIChatStop &lt;n&gt;</c>: <see cref="ChatStop"/>.</item>
@@ -19420,7 +19422,8 @@ namespace Histq.App
         /// <summary>The options after the hook (<c>apply</c>, <c>cancel</c>, <c>regenerate</c>, <c>undo</c>, ...).</summary>
         internal static IReadOnlySet<string> Options { get; } = new HashSet<string>(HookParts.Skip(1), StringComparer.Ordinal);
 
-        /// <summary>The <c>-HistqAIStubTool</c> value (<c>&lt;name&gt; &lt;json&gt;</c>); null without one.</summary>
+        /// <summary>The <c>-HistqAIStubTool</c> value (<c>&lt;name&gt; &lt;json&gt;</c>, or Windows-only a
+        /// <c>;</c>-separated list of them, one per chat request: see <see cref="AIStub"/>); null without one.</summary>
         internal static string? StubTool { get; } = Flags.String(StubToolFlag);
 
         /// <summary>The <c>-HistqAIStubAnswer</c> file; null without one.</summary>

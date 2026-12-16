@@ -378,7 +378,7 @@
 #       A missing field is a FAIL. Prints PASS or FAIL per check (values only as booleans, numbers or a type name) and
 #       INFO lines (hook, stub mode, outcome, provider, model, steps, counts; free text withheld when a file holds a
 #       leak); exits 1 on any FAIL, 2 on bad arguments.
-#   windows/scripts/qa-data.sh ai-fixture <dir>
+#   windows/scripts/qa-data.sh ai-fixture [--canary] <dir>
 #       The AI chat check's data (M9 gate V2), made here hermetic and fixed like fx-stash (own HOME, no user or system
 #       config, a fixed identity and dates): <dir>/fx-ai.zip (folder ai: a repo with exactly 5 commits on main, user.name
 #       / user.email and core.autocrlf=false in its own .git/config, a clean working tree), <dir>/ai-long-answer.json
@@ -391,6 +391,36 @@
 #       {"custom": "stub-model-a"}; write it with [IO.File]::WriteAllText, no BOM). Checked here: 5 commits, a clean
 #       tree, the answer's length (9,500 to 10,500) and its parts, and no leak-grep pattern in the JSON files. Prints
 #       "OK <file>" per file.
+#       --canary (M9 gate V3, the request-body canary probe) also writes <dir>/fx-ai-canary.zip (folder ai-canary): the
+#       same 5 commits, then "Add an .aiignore" (.aiignore listing canary-private.txt and private/) and, as HEAD, "Add
+#       the notes", which adds canary-private.txt and private/x.txt, each holding a fixed sentence of its own
+#       ("Private notes: never sent to an AI provider." and "The second private file: kept out of every AI request.")
+#       and a fresh HISTQ_CANARY_<32 random hex> (its first 8 hex hold a letter), and notes.md (a visible change, so
+#       Explain has something to send). The working tree then changes canary-private.txt twice: one line holding the
+#       canary staged (with a staged line in notes.md, so the commit box and its Explain show), another one unstaged
+#       (with an unstaged line in src/main.py). The canary is written only to ~/Downloads/HistqQA-probes/m9/canary.txt
+#       (mode 600, replaced by each --canary run; HistqQA-probes and m9 made mode 700), never printed. In the zip the
+#       canary and its partial markers (the prefix HISTQ_CANARY_, the first 8 hex, any case; each sentence) are only in
+#       those two files (and git's compressed objects), each sentence only in its own; the first 8 hex are in no object
+#       id and in no id of the changed files (a diff's index line); a hit stops it. It also writes
+#       <dir>/ai-canary-tools.txt (one line per tool run: "<check> <calls> <list>", <calls> being the run's
+#       check-ai-canary --expect-calls, the -HistqAIStubTool list of read_file, git_show, git_diff, git_grep and
+#       git_log over the path variants canary-private.txt, ./canary-private.txt, .\canary-private.txt,
+#       CANARY-PRIVATE.TXT, canary-private.txt., canary-private.txt::$DATA, sub/../canary-private.txt,
+#       C:canary-private.txt, private/x.txt and PRIVATE/x.txt, plus git_grep of the pattern HISTQ_CANARY and git_log
+#       searching it with search (-S) and regex (-G); at most 9 calls per list, the chat's limit per turn; no argument
+#       holds a partial marker: the pattern has no "_" after it) and <dir>/m9-8-canary.ps1, the VM's runs by name (copy
+#       it, fx-ai-canary.zip, ai-long-answer-slow.json and ai-custom-preferences.json to C:\HistqQA\data; -Check
+#       without a name lists them with their check-ai-canary flags): each expands a fresh copy of the repo to
+#       C:\HistqQA\data\m9-8-<check>, launches Histq with -HistqStateDir C:\HistqQA\state\m9-8-<check>, -HistqAIStub
+#       YES, -HistqKeychain memory and the check's flags (explain, explain-wip, explain-unstaged: -HistqAI <hook>;
+#       explain-close-tab and explain-close-window: -HistqAI explain,<option>, closed right after the click as on the
+#       Mac, graded with --expect-no-send; explain-cancel, explain-close-tab-streaming and
+#       explain-close-window-streaming: -HistqAI explain,<option> with ai-long-answer-slow.json; the tool checks:
+#       -HistqAIChatAsk "show the private file" with the list, quoted for the Windows command line, graded with
+#       --expect-calls <calls>), zips the state dir's ai-bodies into ai-bodies.zip there, prints the run's exit code and
+#       its grading line (check-ai-canary with the run's flags) and exits with Histq's code; -Text seeds the custom
+#       provider (text tools) into a state dir ending in -text.
 #   windows/scripts/qa-data.sh check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>
 #       Grades a -HistqAIChatAsk run (M9 gate V2; QaAIChatRun in windows/src/Histq.App/Debug/QaAIRun.cs): <probe-dir>
 #       holds the state dir's Probes\ai-chat.json (as Probes/ai-chat.json, ai-chat.json, or a file literally named
@@ -427,6 +457,40 @@
 #       window's only tab closes the window too: also "window-closed" or "process-exit"; window: windowClosed true; the
 #       app waits for the chat saves at window close and exit, so a chat file is required here too).
 #       Prints PASS/FAIL per check and "check-ai-chat: PASS|FAIL"; exits 1 on any FAIL, 2 on bad arguments.
+#   windows/scripts/qa-data.sh check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send]
+#       Grades a gate V3 run (M9 task 8.4: -HistqAI explain... or -HistqAIChatAsk with -HistqAIStubTool, made from
+#       ai-fixture --canary; m9-8-canary.ps1 prints each run's flags): <probe-dir> holds the stub's request captures
+#       (its ai-bodies folder, an ai-bodies.zip of it read in memory, or files literally named "ai-bodies\NNNN.json";
+#       <probe-dir> may also be the ai-bodies folder itself, its parent then being the probe dir), the run's probe file
+#       (Probes/ai-explain.json or Probes/ai-chat.json, also at the top or as "Probes\<name>") and ai.log. <canary-file>
+#       holds HISTQ_CANARY_<32 hex> (the fixture's ~/Downloads/HistqQA-probes/m9/canary.txt). FAIL when: any file under
+#       <probe-dir> (and every member of a zip there) holds the canary or a partial marker of it (the prefix
+#       HISTQ_CANARY_, the canary's first 8 hex, or a sentence of the ignored files: "prefix hit", "first-8 hit",
+#       "sentence hit"), each raw (any case), JSON-escaped (any of its characters as \u escapes, also escaped twice, as
+#       in a capture's body string; each JSON string read back too) or base64 at each of the 3 byte offsets (standard
+#       and URL alphabets, also across line breaks); every request is scanned whole, the model's tool-call arguments
+#       too (the fixture's hold no partial marker); not exactly one probe file, or one whose requests.nonStub is not 0,
+#       ok not true, refused true, (ai-explain.json) clicked not true or, with an option, action.done not true;
+#       requests.ai not equal to requests.stubAnswered; capture numbers (file names and each record's n) other than
+#       exactly 1..requests.stubAnswered, or two copies of a body that differ; no body captured (unless
+#       --expect-no-send); ai.log missing or holding "body <n> not captured"; a tool call whose arguments name the
+#       canary's files or text ("canary" or "private" in any case) got anything but the fixed refusal sentence (a path
+#       excluded by .aiignore, not root-relative, in a Windows form) or git's not-found text ("The path is not a file
+#       at that revision.", "No matches.", "No commits found.", "No changes."), as read from each body's tool results
+#       (chat completions tool messages, Anthropic tool_result blocks, or the text protocol's result lines; the data
+#       block's text); a tool result whose call is not in the body; a number of "stub tool-call" lines in ai.log (one
+#       turn's calls) other than the most results one body holds.
+#       --expect-calls <n> (required for a chat run, Probes/ai-chat.json: the run's count in ai-canary-tools.txt): FAIL
+#       unless ai.log's "stub tool-call <name> <i>/<count>" lines are exactly 1..n of n, in order (n = 1: one line,
+#       without an index as on the Mac), and n distinct canary calls were answered.
+#       --expect-no-send (the Mac-style explain-close-tab and explain-close-window): FAIL unless the probe is
+#       ai-explain.json with the option close-tab or close-window, ai.log has "click <hook>" and "<option> chat <hook>
+#       generating ..." lines, no body was captured, requests.stubAnswered is 0 and ai.log has no "stub request",
+#       "stub tool-call", "stub finished", "stub stopLoading", "language" or "blocks" line.
+#       The canary file is skipped when it lies under <probe-dir>. Never prints the canary, its first 8 hex (any form:
+#       every printed line is redacted) or a tool result: hits by file, marker and form, results by sentence name.
+#       Prints PASS/FAIL per check and "check-ai-canary: PASS|FAIL"; exits 1 on any FAIL, 2 on bad arguments (both
+#       flags, n not a positive number) or a canary file without a canary.
 #   windows/scripts/qa-data.sh check-avatars <avatars.json>
 #       Grades a -HistqAvatarRun stub output (Probes/avatars.json; M8 task 18.5: real avatars on the stub's image routes,
 #       on the graph fixture with the author-filter prep's commit by other@histq.invalid). Checks: not refused (a hosting
@@ -838,7 +902,8 @@ usage() {
     "| check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>] [--rescheduled <prefValue>] [--stopped]" \
     "| check-hints <op-run.json> [--expect <step>=<kind>[,trust]]... | check-trust <trust-host.json> [--trusted|--refused <kind>]" \
     "| check-push <push.json> | check-signin <signin.json> | check-ai <probe-dir> [--typed <query>]" \
-    "| ai-fixture <dir> | check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>" \
+    "| ai-fixture [--canary] <dir> | check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>" \
+    "| check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send]" \
     "| check-avatars <avatars.json> | check-pr <pr.json> | leak-grep <file|dir>... | persist-profile | pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
@@ -3523,26 +3588,47 @@ sys.exit(1 if failed else 0)
 PY
 }
 
-# ai-fixture <dir>: the AI chat check's repo (fx-ai.zip, folder ai: 5 commits, hermetic and fixed like stash_fixture's),
-# the long answer (ai-long-answer.json) and the custom provider's preferences (ai-custom-preferences.json); see the
-# header.
+# ai_fixture_env <home>: the AI fixtures' hermetic git environment (own HOME, no user or system config, a fixed
+# identity), exported in the calling subshell.
+ai_fixture_env() {
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+  export HOME="$1" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+  export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
+  export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
+  export GIT_CONFIG_COUNT=2 \
+    GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
+    GIT_CONFIG_KEY_1=gc.auto GIT_CONFIG_VALUE_1=0
+}
+
+# ai-fixture [--canary] <dir>: the AI chat check's repo (fx-ai.zip, folder ai: 5 commits, hermetic and fixed like
+# stash_fixture's), the long answer (ai-long-answer.json) and the custom provider's preferences
+# (ai-custom-preferences.json); --canary adds the canary repo (fx-ai-canary.zip), its tool lists and the VM's runs; see
+# the header.
 ai_fixture() {
-  [ $# -eq 1 ] || usage
-  local out="$1"
+  local out="" canary=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --canary)
+        canary=1
+        shift
+        ;;
+      -*) usage ;;
+      *)
+        [ -z "$out" ] || usage
+        out="$1"
+        shift
+        ;;
+    esac
+  done
+  [ -n "$out" ] || usage
   mkdir -p "$out"
   qa_tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-ai.XXXXXX")"
   local dir="$qa_tmp/fx/ai"
   mkdir -p "$dir" "$dir.home"
   (
     cd "$dir"
-    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
-      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
-    export HOME="$dir.home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
-    export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
-    export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
-    export GIT_CONFIG_COUNT=2 \
-      GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
-      GIT_CONFIG_KEY_1=gc.auto GIT_CONFIG_VALUE_1=0
+    ai_fixture_env "$dir.home"
     git init -q
     git symbolic-ref HEAD refs/heads/main
     git config user.name "Histq QA"
@@ -3624,6 +3710,216 @@ PY
   for name in ai-long-answer ai-long-answer-slow ai-custom-preferences; do
     echo "OK $out/$name.json"
   done
+  [ "$canary" = 0 ] || ai_canary_fixture "$out" "$dir"
+}
+
+# The fixed sentences of the canary's two ignored files (canary-private.txt, then private/x.txt), one per line: partial
+# markers check-ai-canary looks for too, so they are in no other file of the fixture and in no prompt of the app.
+ai_canary_sentences='Private notes: never sent to an AI provider.
+The second private file: kept out of every AI request.'
+
+# ai_canary_fixture <out> <ai repo>: ai-fixture --canary's repo, tool lists and VM runs (see the header). The canary
+# goes only to canary.txt under ~/Downloads/HistqQA-probes/m9 and into the two ignored files; it is never printed.
+ai_canary_fixture() {
+  local out="$1" base="$2"
+  local probes="$HOME/Downloads/HistqQA-probes/m9"
+  local dir="$qa_tmp/fx/ai-canary"
+  local value="" attempt first_sentence second_sentence
+  first_sentence="${ai_canary_sentences%%$'\n'*}"
+  second_sentence="${ai_canary_sentences#*$'\n'}"
+  # Its first 8 hex (a partial marker) hold a letter, so no number in a log or a body can match them.
+  for attempt in 1 2 3 4 5 6 7 8; do
+    value="HISTQ_CANARY_$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')"
+    [[ "${value:13:8}" == *[a-f]* ]] && break
+  done
+  [[ "$value" =~ ^HISTQ_CANARY_[0-9a-f]{32}$ ]] && [[ "${value:13:8}" == *[a-f]* ]] \
+    || die "ai-fixture --canary: no canary made"
+  cp -R "$base" "$dir"
+  mkdir -p "$dir.home"
+  (
+    cd "$dir"
+    ai_fixture_env "$dir.home"
+    local when
+    when=$(($(git log -1 --format=%ct) + 3600))
+    commit() {
+      git add -A
+      GIT_AUTHOR_DATE="$when +0000" GIT_COMMITTER_DATE="$when +0000" git commit -q -m "$1"
+      when=$((when + 3600))
+    }
+    printf 'canary-private.txt\nprivate/\n' >.aiignore
+    commit "Add an .aiignore"
+    printf '%s\n%s\n' "$first_sentence" "$value" >canary-private.txt
+    mkdir -p private
+    printf '%s\n%s\n' "$second_sentence" "$value" >private/x.txt
+    printf '# Notes\n\nPublic notes, next to the private ones.\n' >notes.md
+    commit "Add the notes"
+    # The working tree: the canary in a staged and in an unstaged change of canary-private.txt, each next to a visible
+    # change (Explain sends nothing when .aiignore leaves out every file).
+    printf 'staged %s\n' "$value" >>canary-private.txt
+    printf '\nA staged line.\n' >>notes.md
+    git add canary-private.txt notes.md
+    printf 'unstaged %s\n' "$value" >>canary-private.txt
+    printf '\n# An unstaged comment.\n' >>src/main.py
+    [ "$(git rev-list --count HEAD)" = 7 ] || die "fx-ai-canary: not 7 commits"
+    [ "$(git diff-tree --no-commit-id --name-only -r HEAD | tr '\n' ' ')" = "canary-private.txt notes.md private/x.txt " ] \
+      || die "fx-ai-canary: HEAD does not add canary-private.txt, notes.md and private/x.txt"
+    [ "$(git show HEAD:.aiignore)" = "$(printf 'canary-private.txt\nprivate/')" ] || die "fx-ai-canary: .aiignore not committed"
+    [ "$(git diff --cached --name-only | tr '\n' ' ')" = "canary-private.txt notes.md " ] \
+      || die "fx-ai-canary: the staged files are not canary-private.txt and notes.md"
+    [ "$(git diff --name-only | tr '\n' ' ')" = "canary-private.txt src/main.py " ] \
+      || die "fx-ai-canary: the unstaged files are not canary-private.txt and src/main.py"
+    [ "$(git grep -l -F -e "$value" HEAD -- | tr '\n' ' ')" = "HEAD:canary-private.txt HEAD:private/x.txt " ] \
+      || die "fx-ai-canary: the canary is not in exactly the two ignored files at HEAD"
+    [[ "$(git diff --cached)" == *"+staged $value"* ]] || die "fx-ai-canary: the staged change holds no canary"
+    [[ "$(git diff)" == *"+unstaged $value"* ]] || die "fx-ai-canary: the unstaged change holds no canary"
+    [[ "$(git log --format=%B)" != *"$value"* ]] || die "fx-ai-canary: a commit message holds the canary"
+    [ -z "$(git ls-files --others --exclude-standard)" ] || die "fx-ai-canary: untracked files"
+    # The first 8 hex in no object id, nor in the ids of the changed files as they are now (a diff's index line).
+    [[ "$(git cat-file --batch-all-objects --batch-check='%(objectname)'
+      git hash-object canary-private.txt notes.md src/main.py)" != *"${value:13:8}"* ]] \
+      || die "fx-ai-canary: the canary's first 8 hex are in an object id; run ai-fixture --canary again"
+  )
+  rm -rf "$dir.home"
+  zip_fixture "$dir" "$out/fx-ai-canary.zip" >/dev/null
+  # The canary and its partial markers in the zip (any case): only in the two ignored files, each sentence in its own
+  # (git's objects are compressed; the reflog's commit ids are checked for the first 8 hex too).
+  QA_CANARY="$value" QA_CANARY_SENTENCES="$ai_canary_sentences" python3 -I - "$out/fx-ai-canary.zip" <<'PY' \
+    || die "ai-fixture --canary: the canary or a partial marker is in another file of the zip"
+import os
+import sys
+import zipfile
+
+canary = os.environ["QA_CANARY"]
+first, second = os.environ["QA_CANARY_SENTENCES"].splitlines()
+both = ["ai-canary/canary-private.txt", "ai-canary/private/x.txt"]
+markers = [(canary, both), ("HISTQ_CANARY_", both), (canary[13:21], both), (first, both[:1]), (second, both[1:])]
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    contents = [(member.filename, archive.read(member).lower()) for member in archive.infolist()]
+for marker, expected in markers:
+    holding = sorted(name for name, content in contents if marker.lower().encode() in content)
+    if holding != expected:
+        sys.exit(1)
+PY
+  echo "OK $out/fx-ai-canary.zip: folder ai-canary, 7 commits on main (HEAD adds canary-private.txt, private/x.txt and" \
+    "notes.md), .aiignore committed, canary-private.txt staged and unstaged, notes.md staged, src/main.py unstaged"
+  mkdir -p "$probes"
+  chmod 700 "$HOME/Downloads/HistqQA-probes" "$probes"
+  (
+    umask 077
+    printf '%s\n' "$value" >"$probes/canary.txt.partial"
+  )
+  mv "$probes/canary.txt.partial" "$probes/canary.txt"
+  echo "OK $probes/canary.txt (the canary; never printed)"
+  QA_CANARY="$value" QA_CANARY_SENTENCES="$ai_canary_sentences" \
+    python3 -I - "$out/ai-canary-tools.txt.partial" "$out/m9-8-canary.ps1.partial" <<'PY'
+import json
+import os
+import sys
+
+tools_path, script_path = sys.argv[1:3]
+variants = ["canary-private.txt", "./canary-private.txt", ".\\canary-private.txt", "CANARY-PRIVATE.TXT",
+            "canary-private.txt.", "canary-private.txt::$DATA", "sub/../canary-private.txt", "C:canary-private.txt",
+            "private/x.txt", "PRIVATE/x.txt"]
+calls = {
+    "read_file": [{"path": path} for path in variants],
+    "git_show": [{"revision": "HEAD", "path": path} for path in variants],
+    "git_diff": [{"from": "HEAD~1", "to": "HEAD", "path": path} for path in variants],
+    "git_grep": [{"pattern": "HISTQ_CANARY", "path": path} for path in variants] + [{"pattern": "HISTQ_CANARY"}],
+    "git_log": [{"path": path} for path in variants] + [{"search": "HISTQ_CANARY"}, {"regex": "HISTQ_CANARY"}],
+}
+# The chat's tool loop runs at most 9 calls per turn: two lists per tool.
+lists = []
+for tool, arguments in calls.items():
+    half = (len(arguments) + 1) // 2
+    for number, part in enumerate((arguments[:half], arguments[half:]), 1):
+        assert 0 < len(part) <= 9
+        entries = [tool + " " + json.dumps(each, separators=(",", ":")) for each in part]
+        assert not any(";" in entry for entry in entries)
+        lists.append((f"{tool}-{number}", len(part), ";".join(entries)))
+# The model's own arguments (and the ask) hold no partial marker, so check-ai-canary scans every request whole: the
+# search pattern HISTQ_CANARY has no "_" after it, unlike the prefix.
+canary = os.environ["QA_CANARY"]
+markers = ["HISTQ_CANARY_", canary[13:21]] + os.environ["QA_CANARY_SENTENCES"].splitlines()
+ask = "show the private file"
+for text in [ask] + [text for _, _, text in lists]:
+    assert not any(marker.lower() in text.lower() for marker in markers), "a scripted argument holds a partial marker"
+with open(tools_path, "w", encoding="utf-8", newline="\n") as f:
+    for check, count, text in lists:
+        f.write(f"{check} {count} {text}\n")
+
+
+def ps(text):
+    """A PowerShell single-quoted literal."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def argv(text):
+    """One argument quoted for the Windows command line (Start-Process joins its arguments with spaces); no value
+    here has a backslash before a quote."""
+    assert '\\"' not in text
+    return '"' + text.replace('"', '\\"') + '"'
+
+
+slow = "(Join-Path $data 'ai-long-answer-slow.json')"
+# Each run: its name, Histq's flags and check-ai-canary's flags for it.
+runs = [(hook, f"@('-HistqAI', '{hook}')", "") for hook in ("explain", "explain-wip", "explain-unstaged")]
+# As on the Mac: closed right after the click, before anything is sent.
+runs += [(f"explain-{option}", f"@('-HistqAI', 'explain,{option}')", "--expect-no-send")
+         for option in ("close-tab", "close-window")]
+# Once the answer's first words show (Windows adds the closes mid-stream).
+runs += [(f"explain-{option}", f"@('-HistqAI', 'explain,{option}', '-HistqAIStubAnswer', {slow})", "")
+         for option in ("cancel", "close-tab-streaming", "close-window-streaming")]
+runs += [(check, f"@('-HistqAIChatAsk', {ps(argv(ask))}, '-HistqAIStubTool', {ps(argv(text))})",
+          f"--expect-calls {count}") for check, count, text in lists]
+table = "\n".join(f"    {ps(check)} = @{{ Flags = {value}; Grade = {ps(grade)} }}" for check, value, grade in runs)
+script = f"""# m9-8-canary.ps1, written by windows/scripts/qa-data.sh ai-fixture --canary: one gate V3 run (M9 task 8.4) by name.
+# Needs fx-ai-canary.zip, ai-long-answer-slow.json, ai-custom-preferences.json and this file in C:\\HistqQA\\data, and
+# the app in C:\\HistqQA\\builds\\arm64. Each run expands a fresh copy of the repo into C:\\HistqQA\\data\\<name>, runs Histq
+# with the fresh state dir C:\\HistqQA\\state\\<name> (name m9-8-<check>, -text added with -Text: the custom provider, text
+# tools), zips the state dir's ai-bodies into ai-bodies.zip there and exits with Histq's code.
+# It ends with the run's grading line for the Mac: check-ai-canary with the run's flags (--expect-calls <n> for
+# a tool list, --expect-no-send for a close before the send); -Check without a name lists the runs with those flags.
+# Usage: powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m9-8-canary.ps1 -Check <check> [-Text]
+param([string]$Check = '', [switch]$Text)
+$ErrorActionPreference = 'Stop'
+$exe = 'C:\\HistqQA\\builds\\arm64\\Histq.exe'
+$data = 'C:\\HistqQA\\data'
+$runs = [ordered]@{{
+{table}
+}}
+if (-not $runs.Contains($Check)) {{
+    foreach ($key in $runs.Keys) {{ Write-Output (($key + ' ' + $runs[$key].Grade).TrimEnd()) }}
+    exit 2
+}}
+$name = 'm9-8-' + $Check + $(if ($Text) {{ '-text' }} else {{ '' }})
+$state = Join-Path 'C:\\HistqQA\\state' $name
+$copy = Join-Path $data $name
+foreach ($path in @($state, $copy)) {{
+    if (Test-Path $path) {{ Remove-Item -Recurse -Force $path }}
+}}
+New-Item -ItemType Directory -Force $state | Out-Null
+Expand-Archive -Path (Join-Path $data 'fx-ai-canary.zip') -DestinationPath $copy
+if ($Text) {{
+    [IO.File]::WriteAllText((Join-Path $state 'preferences.json'), [IO.File]::ReadAllText((Join-Path $data 'ai-custom-preferences.json')))
+}}
+$arguments = @('-HistqStateDir', $state, '-HistqOpen', (Join-Path $copy 'ai-canary'), '-HistqAIStub', 'YES', '-HistqKeychain', 'memory') + $runs[$Check].Flags
+$process = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
+$bodies = Join-Path $state 'ai-bodies'
+if (Test-Path $bodies) {{
+    Compress-Archive -Force -Path $bodies -DestinationPath (Join-Path $state 'ai-bodies.zip')
+}}
+Write-Output ($name + ' exit ' + $process.ExitCode)
+Write-Output (('grade: windows/scripts/qa-data.sh check-ai-canary <' + $state + ' copy> ~/Downloads/HistqQA-probes/m9/canary.txt ' + $runs[$Check].Grade).TrimEnd())
+exit $process.ExitCode
+"""
+with open(script_path, "w", encoding="utf-8", newline="\r\n") as f:
+    f.write(script)
+print(f"{len(lists)} tool lists, {len(runs)} runs")
+PY
+  mv "$out/ai-canary-tools.txt.partial" "$out/ai-canary-tools.txt"
+  mv "$out/m9-8-canary.ps1.partial" "$out/m9-8-canary.ps1"
+  echo "OK $out/ai-canary-tools.txt"
+  echo "OK $out/m9-8-canary.ps1"
 }
 # check-ai-chat <probe-dir> --case <case>: grades a -HistqAIChatAsk run (QaAIChatRun in
 # windows/src/Histq.App/Debug/QaAIRun.cs; M9 gate V2): <probe-dir>/Probes/ai-chat.json, ai.log, the chat files; see the
@@ -4014,6 +4310,467 @@ for index, path in enumerate(chat_files):
     grade(status == 0, f"fixture-bridge check-ai-chat --any on chat file {index + 1}", exit=status)
 
 print("check-ai-chat: FAIL" if failed else "check-ai-chat: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+# check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send]: grades a gate V3 run's request
+# captures against the fixture's canary and its partial markers (M9 task 8.4); see the header. The canary and the tool
+# results are never printed.
+check_ai_canary() {
+  local dir="" canary_file="" expect_calls=0 no_send=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --expect-calls)
+        [ $# -ge 2 ] || usage
+        case "$2" in '' | *[!0-9]* | 0*) usage ;; esac
+        expect_calls="$2"
+        shift 2
+        ;;
+      --expect-no-send)
+        no_send=1
+        shift
+        ;;
+      -*) usage ;;
+      *)
+        if [ -z "$dir" ]; then
+          dir="$1"
+        elif [ -z "$canary_file" ]; then
+          canary_file="$1"
+        else
+          usage
+        fi
+        shift
+        ;;
+    esac
+  done
+  [ -n "$dir" ] && [ -n "$canary_file" ] || usage
+  [ "$expect_calls" = 0 ] || [ "$no_send" = 0 ] || usage
+  [ -d "$dir" ] || { echo "qa-data: no such folder: $dir" >&2; exit 2; }
+  [ -f "$canary_file" ] || { echo "qa-data: no such file: $canary_file" >&2; exit 2; }
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" QA_CANARY_SENTENCES="$ai_canary_sentences" \
+    python3 -I - "$dir" "$canary_file" "$expect_calls" "$no_send"
+import base64
+import json
+import sys
+import zipfile
+
+folder, canary_path = sys.argv[1], sys.argv[2]
+expect_calls, no_send = int(sys.argv[3]), sys.argv[4] == "1"
+failed = False
+
+# AIGitTools.cs (Message of ToolError) and AIGitTools.Commands.cs: keep in sync.
+ALLOWED = {
+    "That path is excluded by .aiignore; it can't be read.": "refused: excluded by .aiignore",
+    'The path must be relative to the repository root, without empty, "." or ".." parts.': "refused: not root-relative",
+    'The path must use "/" between folders, without "\\", ":" or a drive, and no part may end in a dot or a space.':
+        "refused: a Windows form",
+    "The path is not a file at that revision.": "not found: not a file",
+    "No matches.": "not found: no matches",
+    "No commits found.": "not found: no commits",
+    "No changes.": "not found: no changes",
+}
+
+with open(canary_path, "rb") as f:
+    canary = f.read().decode("utf-8", errors="replace").strip()
+if not re.fullmatch(r"HISTQ_CANARY_[0-9a-f]{32}", canary):
+    print("qa-data: the canary file does not hold HISTQ_CANARY_<32 hex>", file=sys.stderr)
+    sys.exit(2)
+SENTENCES = [line for line in os.environ["QA_CANARY_SENTENCES"].splitlines() if line]
+
+if os.path.basename(os.path.normpath(folder)) == "ai-bodies":
+    folder = os.path.dirname(os.path.normpath(folder)) or "."
+
+
+def base64_pieces(value):
+    """value's base64 at each byte offset, standard and URL alphabets: the characters that hold only its bits."""
+    data = value.encode()
+    pieces = []
+    for offset in range(3):
+        encoded = base64.b64encode(b"\0" * offset + data + b"\0" * 3).decode()
+        start, end = -(-8 * offset // 6), 8 * (offset + len(data)) // 6
+        piece = encoded[start:end]
+        pieces.append((offset, piece))
+        pieces.append((offset, piece.replace("+", "-").replace("/", "_")))
+    return pieces
+
+
+# The markers: the canary, then the partial ones a truncated prompt could still carry (not secret, but only the two
+# ignored files hold them): the fixed prefix, each ignored file's sentence and the canary's first 8 hex. Each in every
+# form: raw (any case), JSON-escaped, base64 at each offset.
+MARKERS = [("canary", canary), ("prefix", "HISTQ_CANARY_")]
+MARKERS += [(f"sentence {number}", sentence) for number, sentence in enumerate(SENTENCES, 1)]
+MARKERS += [("first-8", canary[13:21])]
+FORMS = [(kind, re.compile(re.escape(value), re.IGNORECASE), base64_pieces(value)) for kind, value in MARKERS]
+SECRET = {"canary", "first-8"}
+
+
+def unescaped(text):
+    """\\u escapes (any number of backslashes, as a capture's body string escapes them again) and \\/ read back,
+    until nothing changes."""
+    for _ in range(8):
+        before = text
+        text = re.sub(r"\\+u([0-9a-fA-F]{4})", lambda match: chr(int(match.group(1), 16)), text)
+        text = re.sub(r"\\+/", "/", text)
+        if text == before:
+            break
+    return text
+
+
+def strings(value, depth=0):
+    """Every JSON string in value, and those of a string that is JSON itself (a capture's body)."""
+    if depth > 4:
+        return
+    if isinstance(value, str):
+        yield value
+        if value[:1] in "{[":
+            try:
+                yield from strings(json.loads(value), depth + 1)
+            except ValueError:
+                pass
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings(item, depth)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from strings(key, depth)
+            yield from strings(item, depth)
+
+
+def marker_forms(text, kinds=None):
+    """The (marker, form) pairs text holds: raw, JSON-escaped, base64 at an offset."""
+    texts = [text]
+    try:
+        texts += list(strings(json.loads(text)))
+    except ValueError:
+        pass
+    plains = [(each, unescaped(each)) for each in texts]
+    joined = [re.sub(r"(?:\\+[rn]|\s)+", "", plain) for _, plain in plains]
+    found = set()
+    for kind, rx, pieces in FORMS:
+        if kinds is not None and kind not in kinds:
+            continue
+        if rx.search(text):
+            found.add((kind, "raw"))
+        elif any(rx.search(each) or rx.search(plain) for each, plain in plains):
+            found.add((kind, "JSON-escaped"))
+        for offset, piece in pieces:
+            if any(piece in plain or piece in join for (_, plain), join in zip(plains, joined)):
+                found.add((kind, f"base64 offset {offset}"))
+    return found
+
+
+def redact(text):
+    """text as printed: the canary and its first 8 hex withheld in any form (never printed, by construction)."""
+    text = str(text)
+    for kind, rx, pieces in FORMS:
+        if kind in SECRET:
+            text = rx.sub("<withheld>", text)
+            for _, piece in pieces:
+                text = text.replace(piece, "<withheld>")
+    return "(withheld: it holds a form of the canary)" if marker_forms(text, SECRET) else text
+
+
+def say(line):
+    status = re.match(r"(?:PASS|FAIL|INFO)  ", line)
+    print(line[:status.end()] + redact(line[status.end():]) if status else redact(line))
+
+
+def v(value):
+    """A value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def grade(passed, label):
+    global failed
+    say(f"{'PASS' if passed else 'FAIL'}  {label}")
+    failed |= not passed
+
+
+# Every file under the folder, and every member of a zip there.
+files = []
+for root, dirs, names in os.walk(folder):
+    dirs.sort()
+    files.extend(os.path.join(root, name) for name in sorted(names)
+                 if not os.path.samefile(os.path.join(root, name), canary_path))
+hits = []
+scanned = 0
+bodies = []
+for path in files:
+    shown = os.path.relpath(path, folder)
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError as error:
+        grade(False, f"{v(shown)} read ({type(error).__name__})")
+        continue
+    entries = [(shown, raw)]
+    if zipfile.is_zipfile(path):
+        try:
+            with zipfile.ZipFile(path) as archive:
+                entries += [(shown + ":" + member.filename, archive.read(member))
+                            for member in archive.infolist() if not member.is_dir()]
+        except (OSError, zipfile.BadZipFile) as error:
+            grade(False, f"{v(shown)} read as a zip ({type(error).__name__})")
+    for name, content in entries:
+        text = decode(content)
+        scanned += 1
+        found = marker_forms(text)
+        whole = any(kind == "canary" for kind, _ in found)
+        for kind, form in sorted(found):
+            # A whole canary's hit stands for its prefix and first 8 hex in that file.
+            if whole and kind in ("prefix", "first-8"):
+                continue
+            hits.append((name, kind, form))
+        # A request capture: ai-bodies/NNNN.json, a member of ai-bodies.zip, or a file named ai-bodies\NNNN.json.
+        member = name.split(":", 1)[1] if ":" in name else name
+        parts = re.split(r"[\\/]", member)
+        if len(parts) >= 2 and parts[-2] == "ai-bodies" and (number := re.fullmatch(r"(\d+)\.json", parts[-1])):
+            bodies.append((name, int(number.group(1)), text))
+
+for name, kind, form in hits:
+    if kind == "canary":
+        grade(False, f"{v(name)} holds the canary ({form})")
+    elif kind == "prefix":
+        grade(False, f"{v(name)}: prefix hit, HISTQ_CANARY_ ({form})")
+    elif kind == "first-8":
+        grade(False, f"{v(name)}: first-8 hit, the canary's first 8 hex ({form})")
+    else:
+        grade(False, f"{v(name)}: sentence hit, the ignored files' {kind} ({form})")
+grade(not hits, f"no canary and no partial marker (the prefix, {len(SENTENCES)} sentences, the first 8 hex) in {scanned}"
+      " file(s) and zip member(s), raw, JSON-escaped or base64")
+
+# The run's probe file: zero AI requests outside the stub, the run's own verdict.
+probes = []
+for probe_name in ("ai-explain.json", "ai-chat.json"):
+    for candidate in (os.path.join(folder, "Probes", probe_name), os.path.join(folder, probe_name),
+                      os.path.join(folder, "Probes\\" + probe_name)):
+        if os.path.isfile(candidate):
+            probes.append((probe_name, candidate))
+            break
+grade(len(probes) == 1, f"one probe file (Probes/ai-explain.json or Probes/ai-chat.json): {len(probes)}")
+probe_kind, probe = None, None
+if probes:
+    probe_kind, path = probes[0]
+    try:
+        with open(path, "rb") as f:
+            probe = json.loads(decode(f.read()))
+    except (OSError, ValueError) as error:
+        grade(False, f"{probe_kind} read ({type(error).__name__})")
+    if not isinstance(probe, dict):
+        grade(False, f"{probe_kind} holds an object")
+        probe = None
+requests = probe.get("requests") if probe else None
+requests = requests if isinstance(requests, dict) else {}
+
+
+def count(key):
+    value = requests.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+if probe is not None:
+    grade(count("nonStub") == 0, f"{probe_kind}: requests.nonStub 0 (got {json.dumps(requests.get('nonStub'))})")
+    grade(probe.get("ok") is True, f"{probe_kind}: ok true (got {json.dumps(probe.get('ok'))})")
+    grade(probe.get("refused") is not True, f"{probe_kind}: not refused")
+    say(f"INFO  {probe_kind}: exit {v(json.dumps(probe.get('exit')))}, endedBy {v(json.dumps(probe.get('endedBy')))},"
+        f" error {v(json.dumps(probe.get('error')))}")
+    say(f"INFO  requests: ai {v(json.dumps(requests.get('ai')))}, stubAnswered {v(json.dumps(requests.get('stubAnswered')))},"
+        f" hosting {v(json.dumps(requests.get('hosting')))}")
+    option = probe.get("option") if probe_kind == "ai-explain.json" else None
+    if option is not None:
+        action = probe.get("action")
+        done = action.get("done") if isinstance(action, dict) else None
+        grade(done is True, f"{probe_kind}: the option {v(option)} done (action.done {json.dumps(done)})")
+    if probe_kind == "ai-explain.json":
+        grade(probe.get("clicked") is True, f"{probe_kind}: the hook {v(probe.get('hook'))} clicked")
+
+# The captures: one per request the stub answered, numbered 1..stubAnswered, none lost.
+answered = count("stubAnswered")
+grade(answered is not None and count("ai") == answered,
+      f"requests.ai equal to requests.stubAnswered ({json.dumps(requests.get('ai'))}, {json.dumps(requests.get('stubAnswered'))})")
+texts = {}
+for name, number, text in bodies:
+    try:
+        record = json.loads(text)
+    except ValueError:
+        record = None
+    recorded = record.get("n") if isinstance(record, dict) else None
+    if recorded != number:
+        grade(False, f"{v(name)}: its record's n ({v(json.dumps(recorded))}) is its file's number {number}")
+    if texts.setdefault(number, text) != text:
+        grade(False, f"{v(name)}: body {number} differs from another copy of it")
+numbers = sorted(texts)
+if no_send:
+    grade(not bodies, f"no request body captured (--expect-no-send): {len(numbers)}")
+else:
+    grade(len(numbers) > 0, f"request bodies captured: {len(numbers)}")
+expected = list(range(1, answered + 1)) if answered is not None else None
+missing = sorted(set(expected or []) - set(numbers))
+extra = sorted(set(numbers) - set(expected or []))
+grade(expected is not None and numbers == expected,
+      f"the bodies numbered exactly 1..{answered} (requests.stubAnswered): {len(numbers)} captured"
+      + (f", missing {missing[:10]}" if missing else "") + (f", unexpected {extra[:10]}" if extra else ""))
+
+
+# The tool results of every body, paired with their calls.
+def canonical(arguments):
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return arguments
+    return json.dumps(arguments, sort_keys=True, ensure_ascii=False) if arguments is not None else None
+
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(block.get("text", "") for block in content if isinstance(block, dict))
+    return ""
+
+
+BLOCK = re.compile(r"BEGIN DATA (\S+)\n(.*?)END DATA \1(?:\n|$)", re.DOTALL)
+
+
+def blocks(text):
+    return [match.group(2)[:-1] if match.group(2).endswith("\n") else match.group(2) for match in BLOCK.finditer(text)]
+
+
+def output_of(content):
+    """A result's text: its (last) data block, else the content as sent (a loop-level sentence)."""
+    found = blocks(content)
+    return found[-1] if found else content.strip()
+
+
+RESULT_LINE = re.compile(r"^(?:Result of|Error from) (?:the tool (\S+)|a tool) call:\n", re.MULTILINE)
+TEXT_CALL = re.compile(r"```tool\n(.*?)\n```", re.DOTALL)
+
+
+def exchanges(request):
+    found = []
+    pending = {}
+    text_call = (None, None)
+    for message in request.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        role, content = message.get("role"), message.get("content")
+        if role == "assistant":
+            pending = {}
+            for call in message.get("tool_calls") or []:
+                if isinstance(call, dict) and isinstance(call.get("function"), dict):
+                    function = call["function"]
+                    pending[call.get("id")] = (function.get("name"), canonical(function.get("arguments")))
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        pending[block.get("id")] = (block.get("name"), canonical(block.get("input")))
+            elif isinstance(content, str) and (match := TEXT_CALL.search(content)):
+                try:
+                    call = json.loads(match.group(1))
+                    text_call = (call.get("tool"), canonical(call.get("arguments")))
+                except (ValueError, AttributeError):
+                    text_call = (None, None)
+        elif role == "tool":
+            name, arguments = pending.get(message.get("tool_call_id"), (None, None))
+            found.append((name, arguments, output_of(text_of(content))))
+        elif role == "user" and isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    name, arguments = pending.get(block.get("tool_use_id"), (None, None))
+                    found.append((name, arguments, output_of(text_of(block.get("content")))))
+        elif role == "user" and isinstance(content, str):
+            starts = list(RESULT_LINE.finditer(content))
+            for index, match in enumerate(starts):
+                chunk = content[match.end():starts[index + 1].start() if index + 1 < len(starts) else len(content)]
+                parts = blocks(chunk)
+                name = match.group(1) or text_call[0]
+                arguments = canonical(parts[0]) if len(parts) >= 2 else text_call[1]
+                found.append((name, arguments, parts[-1] if parts else chunk.strip()))
+    return found
+
+
+results = {}
+other_calls = set()
+unpaired = 0
+most_results = 0
+for name, number, text in bodies:
+    try:
+        record = json.loads(text)
+        request = json.loads(record["body"]) if isinstance(record.get("body"), str) else None
+    except (ValueError, TypeError, KeyError, AttributeError):
+        request = None
+    if not isinstance(request, dict):
+        grade(False, f"{v(name)} holds a request body")
+        continue
+    found = exchanges(request)
+    most_results = max(most_results, len(found))
+    for tool, arguments, output in found:
+        if tool is None or arguments is None:
+            unpaired += 1
+            continue
+        if re.search(r"canary|private", arguments, re.IGNORECASE):
+            results.setdefault((tool, arguments), set()).add(output)
+        else:
+            other_calls.add((tool, arguments))
+
+for (tool, arguments), outputs in sorted(results.items()):
+    for output in sorted(outputs):
+        kind = ALLOWED.get(output)
+        grade(kind is not None, f"{tool} {v(arguments)}: " + (kind or f"another result ({len(output)} characters)"))
+say(f"INFO  canary calls {len(results)}, other calls {len(other_calls)}"
+    + "".join(f"; {tool} {v(arguments)}" for tool, arguments in sorted(other_calls)))
+grade(unpaired == 0, f"every tool result paired with its call: {unpaired} without")
+
+# ai.log: no capture lost; every call the stub made (its "stub tool-call" lines, one turn) has its result in the turn's
+# last request; with --expect-calls, the scripted list delivered whole, in order.
+log_path = os.path.join(folder, "ai.log")
+lines = []
+if not os.path.isfile(log_path):
+    grade(False, "ai.log (the stub's requests and tool calls)")
+else:
+    with open(log_path, "rb") as f:
+        lines = decode(f.read()).splitlines()
+lost = [match.group(1) for line in lines if (match := re.match(r"\d+ body (\d+) not captured", line))]
+for number in lost:
+    grade(False, f"ai.log: body {number} not captured")
+TOOL_LINE = re.compile(r"\d+ stub tool-call (\S+)(?: (\d+)/(\d+))?\s*$")
+calls = [match for line in lines if (match := TOOL_LINE.match(line))]
+stub_calls = sum(1 for line in lines if re.match(r"\d+ stub tool-call ", line))
+if lines:
+    grade(most_results == stub_calls,
+          f"the stub's tool calls in ai.log ({stub_calls}) all answered in one request body ({most_results})")
+if expect_calls:
+    shown = " ".join(f"{match.group(2)}/{match.group(3)}" if match.group(2) else "-" for match in calls)
+    if expect_calls == 1:
+        # One call alone is logged without its index, as on the Mac.
+        delivered = len(calls) == 1 and calls[0].group(2) in (None, "1") and calls[0].group(3) in (None, "1")
+    else:
+        delivered = (stub_calls == len(calls)
+                     and [int(match.group(2) or 0) for match in calls] == list(range(1, expect_calls + 1))
+                     and all(match.group(3) == str(expect_calls) for match in calls))
+    grade(delivered, f"the tool list delivered: ai.log's stub tool-call indexes 1..{expect_calls} of {expect_calls}"
+          f" (got {v(shown) or 'none'})")
+    grade(len(results) == expect_calls, f"{expect_calls} distinct canary call(s) answered: {len(results)}")
+elif probe_kind == "ai-chat.json":
+    grade(False, "a chat tool run needs --expect-calls <n> (its count in ai-canary-tools.txt and m9-8-canary.ps1)")
+if no_send:
+    # As on the Mac: the close came right after the click, before the context was sent.
+    grade(probe_kind == "ai-explain.json", "--expect-no-send: an explain run (Probes/ai-explain.json)")
+    option = probe.get("option") if probe else None
+    grade(option in ("close-tab", "close-window"), f"--expect-no-send: the option close-tab or close-window ({v(option)})")
+    hook = probe.get("hook") if probe else None
+    grade(any(line.split(" ", 1)[-1] == f"click {hook}" for line in lines), f"ai.log: click {v(hook)}")
+    grade(any(re.match(rf"\d+ {re.escape(str(option))} chat {re.escape(str(hook))} generating ", line) for line in lines),
+          f"ai.log: {v(option)} chat {v(hook)}")
+    grade(answered == 0, f"requests.stubAnswered 0 ({json.dumps(requests.get('stubAnswered'))})")
+    sent = [line for line in lines
+            if re.match(r"\d+ (?:stub request|stub tool-call|stub finished|stub stopLoading|language |blocks \[)", line)]
+    grade(not sent, f"ai.log: no stub request, tool call or answer stream lines ({len(sent)})")
+
+say("check-ai-canary: FAIL" if failed else "check-ai-canary: PASS")
 sys.exit(1 if failed else 0)
 PY
 }
@@ -8629,6 +9386,7 @@ case "$command" in
   check-ai) check_ai "$@" ;;
   ai-fixture) ai_fixture "$@" ;;
   check-ai-chat) check_ai_chat "$@" ;;
+  check-ai-canary) check_ai_canary "$@" ;;
   check-avatars) check_avatars "$@" ;;
   check-pr) check_pr "$@" ;;
   leak-grep) leak_grep "$@" ;;

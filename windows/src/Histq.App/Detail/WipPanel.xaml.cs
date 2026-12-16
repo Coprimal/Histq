@@ -134,8 +134,8 @@ public sealed partial class WipPanel : UserControl
     internal void Show(GraphData data)
     {
         _status = data.Snapshot.Status;
-        (_, _, List<FileChange> staged) = Lists(_status, _session.Moves);
-        _commitBox.Show(staged.Count);
+        (_, List<FileChange> unstaged, List<FileChange> staged) = Lists(_status, _session.Moves);
+        _commitBox.Show(staged.Count, unstaged.Count + staged.Count);
         Draw();
     }
 
@@ -319,7 +319,7 @@ public sealed partial class WipPanel : UserControl
         _stageAll.Show(staging, hasUnstaged && !staging);
         bool unstaging = Busy(new WriteKey(WriteAction.UnstageAll));
         _unstageAll.Show(unstaging, hasStaged && !unstaging);
-        _commitBox.SetStaged(_stagedFiles.Count);
+        _commitBox.SetStaged(_stagedFiles.Count, _unstagedFiles.Count + _stagedFiles.Count);
     }
 
     private static void SetRow(RowDefinition row, GridLength height)

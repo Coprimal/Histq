@@ -21,8 +21,14 @@
 //   any tool row), then at most every 50 ms, so a fast stream cannot flood the dispatcher. Stop and the turn's end
 //   drain what is left first.
 // - The settings tools are not offered yet (they need the settings catalog, task 12.1 of M9); with no tool offered
-//   the loop runs without the text-tool section. Attachments, Explain, quick actions, Continue in Chat and Catch Up
-//   come with their tasks of M9; a turn already takes a hidden context builder for them.
+//   the loop runs without the text-tool section. Continue in Chat and Catch Up come with their tasks of M9
+//   (`StartExplain` already takes Catch Up's budget).
+// - Attached references (chips) are kept until a send, an Explain or a quick action resolves them off the UI thread
+//   (the `resolve` delegate); the user entry keeps them, and their resolved text as its hidden context. An Explain's
+//   and a reference's user line holds repository text (a subject, a path, a branch name): it is made safe to show
+//   (`DisplayText.Sanitize`) when the entry is made; the Mac keeps it raw.
+// - `AIJobError` (the Mac's, AIResultSheet.swift 91-110 at ee39bcc) lives here until the result sheet comes (phase 9);
+//   an `.aiignore` that can't be read fails a turn with its Mac text.
 // - The chat file's path (`ai-chat\<stateKey>.json` under the state root) is worked out on the store's worker, as the
 //   state key reads the disk. A store failure is written to the trace with its type only.
 // - The store calls are chained on the thread pool (never through the UI thread), and every chain still running is
@@ -44,6 +50,42 @@ internal sealed record AIChatSummary(Guid Id, string Title, DateTimeOffset Updat
 /// <summary>A turn's hidden context and the <see cref="AIIgnore.Digest"/> of the <c>.aiignore</c> it was filtered
 /// with.</summary>
 internal readonly record struct AIChatContext(string Text, string IgnoreDigest);
+
+/// <summary>Why a job could not start (the Mac's <c>AIJobError</c>, AIResultSheet.swift 91-110 at ee39bcc): its
+/// message is the Mac's description, shown in the chat as the turn's error.</summary>
+internal sealed class AIJobError : Exception
+{
+    internal enum Kind
+    {
+        NothingStaged,
+        NoChanges,
+        AllIgnored,
+        FileIgnored,
+        AIIgnoreUnreadable,
+        NoCommits,
+
+        /// <summary>Windows: git or the repo's folders are not resolved for the tab (a bare or network repo, or still
+        /// not after 10 s), so nothing could be read.</summary>
+        RepositoryUnreadable,
+    }
+
+    internal AIJobError(Kind kind)
+        : base(Describe(kind)) => Reason = kind;
+
+    internal Kind Reason { get; }
+
+    internal static string Describe(Kind kind) => kind switch
+    {
+        Kind.NothingStaged => "Nothing is staged. Stage the changes the message should describe.",
+        Kind.NoChanges => "There are no changes to explain (new untracked files are not included).",
+        Kind.AllIgnored => "Every changed file is excluded by .aiignore; nothing was sent.",
+        Kind.FileIgnored => "This file is excluded by .aiignore; nothing was sent.",
+        Kind.AIIgnoreUnreadable =>
+            "The .aiignore file can't be read (symlink, not a file, or over 64 KB); nothing was sent.",
+        Kind.NoCommits => "The head branch has no commits past the base.",
+        _ => "The repository can't be read; nothing was sent.",
+    };
+}
 
 /// <summary>A tool call's answer, its tool row count (<see cref="AIGitToolOutput.Summary"/>; null for a settings tool)
 /// and the <see cref="AIIgnore.Digest"/> of the <c>.aiignore</c> it was filtered with (null when none was
@@ -89,8 +131,13 @@ internal sealed class AIChatModel : IDisposable
     private readonly string _worktree;
     private readonly Func<string> _system;
     private readonly Func<CancellationToken, Task<string?>> _ignoreDigest;
+    private readonly Func<IReadOnlyList<AIChatReference>, CancellationToken, Task<AIChatContext>> _resolve;
     private readonly Func<AIToolCall, CancellationToken, Task<AIChatToolRun>> _runTool;
     private readonly List<AIChatEntry> _entries = [];
+
+    /// <summary>The references attached to the next message (chips above the composer); nothing is read until it is
+    /// sent.</summary>
+    private readonly List<AIChatReference> _attachments = [];
 
     /// <summary>The saved chats by id, so opening one needs no read.</summary>
     private Dictionary<Guid, AIConversation> _saved = [];
@@ -131,11 +178,15 @@ internal sealed class AIChatModel : IDisposable
     /// thread (<see cref="IgnoreDigestAsync"/>): throws when <c>.aiignore</c> can't be read, so the turn fails and
     /// sends nothing; null without a repository. A saved hidden context filtered with other rules is never sent
     /// again.</param>
+    /// <param name="resolve">The hidden context of attached references (data blocks, <see cref="AIChatReference"/>
+    /// resolved with the read environment and the worktree's <c>.aiignore</c>), with the digest of that
+    /// <c>.aiignore</c>; called at send, off the UI thread. Throws when nothing may be sent.</param>
     /// <param name="runTool">Runs one tool call off the UI thread (<see cref="RunGitToolAsync"/> with the read
     /// environment); the token is the turn's, cancelled by Stop.</param>
     internal AIChatModel(
         Preferences preferences, string? stateRoot, string worktree, Func<string> system,
         Func<CancellationToken, Task<string?>> ignoreDigest,
+        Func<IReadOnlyList<AIChatReference>, CancellationToken, Task<AIChatContext>> resolve,
         Func<AIToolCall, CancellationToken, Task<AIChatToolRun>> runTool)
     {
         _dispatcher = DispatcherQueue.GetForCurrentThread();
@@ -144,6 +195,7 @@ internal sealed class AIChatModel : IDisposable
         _worktree = worktree;
         _system = system;
         _ignoreDigest = ignoreDigest;
+        _resolve = resolve;
         _runTool = runTool;
 #if HISTQ_QA
         Created?.Invoke(this);
@@ -157,7 +209,8 @@ internal sealed class AIChatModel : IDisposable
 #endif
 
     /// <summary>Anything but the streamed text changed: the entries (added, removed, a tool row, a conversation
-    /// opened), <see cref="IsGenerating"/>, <see cref="IsExpanded"/> or the saved chats. UI thread.</summary>
+    /// opened), the attachments, <see cref="IsGenerating"/>, <see cref="IsExpanded"/> or the saved chats. UI
+    /// thread.</summary>
     internal event Action? Changed;
 
     /// <summary>The streamed answer of the entry with this id was written (the first words at once, then at most every
@@ -173,6 +226,12 @@ internal sealed class AIChatModel : IDisposable
 
     /// <summary>The composer's text.</summary>
     internal string Draft { get; set; } = "";
+
+    /// <summary>The references attached to the next message (the composer's chips), in the order added.</summary>
+    internal IReadOnlyList<AIChatReference> Attachments => _attachments;
+
+    /// <summary>The quick actions the attachments offer (none without one).</summary>
+    internal IReadOnlyList<AIQuickAction> QuickActions => AIQuickAction.Actions(_attachments);
 
     internal bool IsGenerating { get; private set; }
 
@@ -228,24 +287,128 @@ internal sealed class AIChatModel : IDisposable
 
     // MARK: Actions
 
-    /// <summary>Sends the draft as a follow-up in the current conversation.</summary>
+    /// <summary>Sends the draft as a follow-up in the current conversation, with the attachments (resolved off the UI
+    /// thread).</summary>
     internal void Send()
     {
         var text = Draft.Trim();
         if (_disposed || IsGenerating || text.Length == 0)
             return;
         Draft = "";
-        SendText(text);
+        List<AIChatReference> references = [.. _attachments];
+        _attachments.Clear();
+        SendText(text, references);
     }
 
     /// <summary>Sends <paramref name="text"/> (a suggestion chip) as a follow-up in the current conversation; the draft
-    /// stays.</summary>
+    /// and the attachments stay.</summary>
     internal void Ask(string text)
     {
         text = text.Trim();
         if (_disposed || IsGenerating || text.Length == 0)
             return;
-        SendText(text);
+        SendText(text, []);
+    }
+
+    /// <summary>Add to AI Chat: <paramref name="references"/> become chips of the next message (each once); nothing is
+    /// read or sent.</summary>
+    internal void Attach(IReadOnlyList<AIChatReference> references)
+    {
+        var added = false;
+        foreach (var reference in references)
+        {
+            if (_attachments.Contains(reference))
+                continue;
+            _attachments.Add(reference);
+            added = true;
+        }
+
+        if (added)
+            RaiseChanged();
+    }
+
+    /// <summary>A chip's x: <paramref name="reference"/> is no longer attached.</summary>
+    internal void Detach(AIChatReference reference)
+    {
+        if (_attachments.RemoveAll(each => each.Equals(reference)) > 0)
+            RaiseChanged();
+    }
+
+    /// <summary>Explain on references: a new conversation that sends at once, the Explain rules before the resolved
+    /// blocks.</summary>
+    internal void Explain(IReadOnlyList<AIChatReference> references)
+    {
+        if (references.Count == 0)
+            return;
+        List<AIChatReference> kept = [.. references];
+        var resolve = _resolve;
+        StartExplain(
+            ExplainLabel(kept), "Explain the changes in the data blocks.", "explain-refs", kept,
+            async ct =>
+            {
+                var resolved = await resolve(kept, ct).ConfigureAwait(false);
+                return resolved with { Text = AIPrompts.ChatExplainReferencesContext(resolved.Text) };
+            });
+    }
+
+    /// <summary>A quick action chip: a new conversation that sends at once with the action's label as the user's line,
+    /// its fixed instruction for the model and the attachments (which it uses up) as the hidden context.</summary>
+    internal void RunQuickAction(AIQuickAction action)
+    {
+        if (_disposed || _attachments.Count == 0)
+            return;
+        List<AIChatReference> references = [.. _attachments];
+        _attachments.Clear();
+        var resolve = _resolve;
+        StartExplain(
+            action.Label, action.Instruction, "quick-" + action.RawValue, references,
+            ct => resolve(references, ct));
+    }
+
+    /// <summary>The user's line of an Explain on references (UI only), made safe to show.</summary>
+    private static string ExplainLabel(IReadOnlyList<AIChatReference> references)
+    {
+        if (references.Count != 1)
+            return $"Explain these {references.Count} references";
+        var reference = references[0];
+        var label = reference switch
+        {
+            AIChatReference.Commits { Hashes.Count: > 1 } commits => $"Explain these {commits.Hashes.Count} commits",
+            AIChatReference.Commits commits => "Explain commit " + ShortHash(commits.Hashes.FirstOrDefault() ?? ""),
+            AIChatReference.Wip wip => wip.Staged ? "Explain staged changes" : "Explain unstaged changes",
+            _ => "Explain " + reference.Label,
+        };
+        return DisplayText.Sanitize(label);
+    }
+
+    /// <summary>The first 7 characters of an object id (the Mac's <c>prefix(7)</c>).</summary>
+    internal static string ShortHash(string hash) => hash.Length > 7 ? hash[..7] : hash;
+
+    /// <summary>
+    /// An Explain (or any action that starts its own chat): a new conversation with <paramref name="label"/> shown as
+    /// the user's line and the empty answer, in this call. <paramref name="modelText"/> is the fixed sentence the model
+    /// gets in place of the label; <paramref name="context"/> builds the hidden context (data blocks) off the UI thread,
+    /// with the digest of the <c>.aiignore</c> it was filtered with, and throws when nothing may be sent;
+    /// <paramref name="references"/> are kept on the user entry. <paramref name="logName"/> names the turn
+    /// (<c>ai &lt;logName&gt;</c>). <paramref name="budget"/> (Catch Up only) is the user entry's
+    /// <see cref="AIChatEntry.ContextBudget"/>. <paramref name="label"/> is shown as given: the caller makes it safe to
+    /// show. Nothing happens once the tab closed.
+    /// </summary>
+    internal void StartExplain(
+        string label, string modelText, string logName, IReadOnlyList<AIChatReference>? references,
+        Func<CancellationToken, Task<AIChatContext>> context, int? budget = null)
+    {
+        if (_disposed)
+            return;
+        LeaveConversation();
+        ConversationId = Guid.NewGuid();
+        var user = new AIChatEntry(
+            AIChatEntryRole.User, label, modelText: modelText, references: references, contextBudget: budget);
+        var assistant = new AIChatEntry(AIChatEntryRole.Assistant, "");
+        _entries.Clear();
+        _entries.Add(user);
+        _entries.Add(assistant);
+        StartTurn(user.Id, assistant.Id, logName, context);
     }
 
     /// <summary>Stops the turn (its partial answer stays) and saves the conversation.</summary>
@@ -316,13 +479,21 @@ internal sealed class AIChatModel : IDisposable
         Stop();
     }
 
-    private void SendText(string text)
+    private void SendText(string text, List<AIChatReference> references)
     {
-        var user = new AIChatEntry(AIChatEntryRole.User, text);
+        var user = new AIChatEntry(
+            AIChatEntryRole.User, text, references: references.Count == 0 ? null : references);
         var assistant = new AIChatEntry(AIChatEntryRole.Assistant, "");
         _entries.Add(user);
         _entries.Add(assistant);
-        StartTurn(user.Id, assistant.Id, "chat-send", context: null);
+        Func<CancellationToken, Task<AIChatContext>>? context = null;
+        if (references.Count > 0)
+        {
+            var resolve = _resolve;
+            context = ct => resolve(references, ct);
+        }
+
+        StartTurn(user.Id, assistant.Id, "chat-send", context);
     }
 
     /// <summary>Before a new or another conversation: a running turn stops and is saved in its own
@@ -683,11 +854,15 @@ internal sealed class AIChatModel : IDisposable
         RaiseChanged();
     }
 
-    /// <summary>A failed turn's text: a Core AI error's own message (made without the key; redacted again here), else
-    /// <see cref="AISetup.Describe"/> (a Credential Manager code or the error's type).</summary>
+    /// <summary>A failed turn's text: a job's Mac text (<see cref="AIJobError"/>; an <c>.aiignore</c> that can't be
+    /// read is the Mac's <c>aiIgnoreUnreadable</c>), a Core AI error's own message (made without the key; redacted again
+    /// here), else <see cref="AISetup.Describe"/> (a Credential Manager code or the error's type).</summary>
     internal static string ErrorText(Exception error) => error switch
     {
-        AIClientError or AIToolLoopError or AIStreamError or AIEndpointError or AIIgnore.LoadError
+        // The Mac's text for an `.aiignore` that can't be read safely (its `aiIgnoreUnreadable`).
+        AIIgnore.LoadError => AIJobError.Describe(AIJobError.Kind.AIIgnoreUnreadable),
+        AIJobError => error.Message,
+        AIClientError or AIToolLoopError or AIStreamError or AIEndpointError
             or AIChatReferenceError or AIAnswerError => DisplayText.RedactSecrets(error.Message),
         _ => AISetup.Describe(error),
     };

@@ -1,3 +1,4 @@
+using Histq.App.AI;
 using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Shell;
@@ -137,6 +138,12 @@ internal sealed record CommitSummary(
 /// Message shows too and raises <see cref="RewordRequested"/>: the detail panel opens the rebase sheet with that row on
 /// reword (or says why it cannot). HEAD's message still edits in place.
 /// </para>
+/// <para>
+/// Explain (an <see cref="AIHookButton"/> after Edit Message; CommitDetailPanel.swift 628-636 at ee39bcc) shows on a
+/// commit's and a stash's card ("Explain this stash with AI"). Its click raises <see cref="ExplainRequested"/> with the
+/// raw SHA and message; the detail panel opens the tab's chat in that call. Nothing is sent before the click. Windows: its
+/// column is added to the XAML's kind row here, in code.
+/// </para>
 /// </summary>
 public sealed partial class CommitSummaryView : UserControl
 {
@@ -152,6 +159,7 @@ public sealed partial class CommitSummaryView : UserControl
     private readonly Button _copyMessage;
     private readonly Button _copyHash;
     private readonly Button _edit;
+    private readonly AIHookButton _explain;
     private readonly Brush _editBrush;
     private readonly Brush _editingBrush;
     private readonly Brush _overBrush;
@@ -224,6 +232,16 @@ public sealed partial class CommitSummaryView : UserControl
         _edit.Click += (_, _) => EditTapped();
         Grid.SetColumn(_edit, 2);
         KindRow.Children.Add(_edit);
+        // AI: Explain opens the tab's AI chat; nothing is sent before the click.
+        KindRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        _explain = new AIHookButton(
+            "Explain", "Explain this commit with AI", "explain", RequestExplain, AIHookButton.SparklesGlyph,
+            small: true)
+        {
+            Shown = false,
+        };
+        Grid.SetColumn(_explain, 3);
+        KindRow.Children.Add(_explain);
         // A selectable text block may take the double tap for itself: the handler hears handled ones too.
         MessagePanel.AddHandler(DoubleTappedEvent, new DoubleTappedEventHandler((_, _) =>
         {
@@ -251,6 +269,10 @@ public sealed partial class CommitSummaryView : UserControl
 
     /// <summary>A copy button was clicked: the raw text, and what it is ("Message", "SHA").</summary>
     internal event Action<string, string>? CopyRequested;
+
+    /// <summary>Explain was clicked on a commit's or a stash's card: its full SHA and its raw message (a commit's subject,
+    /// a blank line and its body; a stash's message).</summary>
+    internal event Action<string, string>? ExplainRequested;
 
     /// <summary>
     /// Shows <paramref name="item"/> of <paramref name="data"/>: the placeholder now, the summary once made off the UI
@@ -306,6 +328,7 @@ public sealed partial class CommitSummaryView : UserControl
         _released = true;
         _spinnerTimer.Stop();
         _copiedTimer.Stop();
+        _explain.Release();
         _authorAvatar.Release();
         _committerAvatar.Release();
     }
@@ -419,6 +442,8 @@ public sealed partial class CommitSummaryView : UserControl
         ShowEditButton();
         _copyMessage.Visibility = Shown(summary.RawMessage is not null);
         _copyHash.Visibility = Shown(summary.RawHash is not null);
+        _explain.Help = summary.Kind == "STASH" ? "Explain this stash with AI" : "Explain this commit with AI";
+        _explain.Shown = summary.RawHash is not null && summary.RawMessage is not null;
         KindText.Text = summary.Kind;
         SubjectText.Text = summary.Subject;
         SetText(BodyText, summary.Body);
@@ -453,6 +478,13 @@ public sealed partial class CommitSummaryView : UserControl
         Placeholder.Visibility = Visibility.Collapsed;
         SummaryContent.Visibility = Visibility.Visible;
         SummaryContent.ChangeView(null, 0, null, disableAnimation: true);
+    }
+
+    /// <summary>Explain on the shown commit or stash: its raw SHA and message to <see cref="ExplainRequested"/>.</summary>
+    private void RequestExplain()
+    {
+        if (!_released && _shown is { RawHash: { } hash, RawMessage: { } message })
+            ExplainRequested?.Invoke(hash, message);
     }
 
     // Message editor

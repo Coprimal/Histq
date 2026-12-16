@@ -120,6 +120,7 @@ internal sealed partial class CommitDetailPanel : Grid
         Summary.SaveMessage = SaveMessageAsync;
         Summary.RewordRequested += RewordOlder;
         Summary.CopyRequested += (text, what) => CopyRequested?.Invoke(text, what);
+        Summary.ExplainRequested += session.ExplainCommitInChat;
         Summary.ParentClicked += hash => ParentClicked?.Invoke(hash);
         _files.CopyRequested += (text, what) => CopyRequested?.Invoke(text, what);
         _files.RevealRequested += relative => RevealRequested?.Invoke(relative);

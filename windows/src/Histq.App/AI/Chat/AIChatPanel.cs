@@ -1,6 +1,7 @@
 // The AI chat card (structure from Dblore's `AIAssistantPanel`): a header (title, Settings › AI, the saved chats, New
 // Chat, Collapse), the body (set up a provider, the empty chat with its suggestions, or the messages, kept scrolled to
-// the bottom) and the composer (Enter sends, Shift+Enter adds a line, an input method's composition never sends; Stop
+// the bottom), the attached references (removable chips) with the quick actions they offer (each sends at once in a
+// new chat), and the composer (Enter sends, Shift+Enter adds a line, an input method's composition never sends; Stop
 // while an answer streams). It fills the frame its bubble gives it. Ported from AIChatPanel.swift at ee39bcc.
 //
 // Windows:
@@ -12,7 +13,8 @@
 //   entry when it changes (`AIChatMessageView.SetEntry`), so a streamed piece redraws only the answer's last part.
 // - "Let the chat read the repository" (the first suggestion's condition) is read off the UI thread at first, then
 //   followed through `WindowManager.PreferenceChanged`.
-// - Attachments and their quick actions come with Explain and the references (later tasks of M9).
+// - A chip's label holds repository text (a path, a branch name): it is made safe to show (DisplayText.Sanitize) and
+//   cut to one line with an ellipsis. The chips are made again only when the attachments change.
 using Histq.App.Graph;
 using Histq.App.Hosting;
 using Histq.App.Shell;
@@ -68,6 +70,15 @@ internal sealed partial class AIChatPanel : Grid
     private readonly Button _send;
     private readonly Button _stop;
 
+    // The attachments: the chips' row and the quick actions' row.
+    private readonly StackPanel _attachments;
+    private readonly StackPanel _chips;
+    private readonly StackPanel _actions;
+    private readonly ScrollViewer _actionsRow;
+
+    /// <summary>The attachments the chips show (made again only when they change).</summary>
+    private List<AIChatReference> _shownAttachments = [];
+
     /// <summary>Each entry's view by id, the ones in <see cref="_list"/>.</summary>
     private readonly Dictionary<Guid, AIChatMessageView> _views = [];
 
@@ -109,6 +120,7 @@ internal sealed partial class AIChatPanel : Grid
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
@@ -205,9 +217,25 @@ internal sealed partial class AIChatPanel : Grid
         root.Children.Add(body);
         AddDivider(root, 3);
 
+        // Attachments: each row scrolls sideways, so many chips never grow the card.
+        _chips = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        _actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        _attachments = new StackPanel
+        {
+            Spacing = 6,
+            Padding = new Thickness(10, 8, 10, 0),
+            Visibility = Visibility.Collapsed,
+        };
+        AutomationProperties.SetName(_attachments, "Attached");
+        _attachments.Children.Add(SidewaysRow(_chips));
+        _actionsRow = SidewaysRow(_actions);
+        _attachments.Children.Add(_actionsRow);
+        SetRowOf(_attachments, 4);
+        root.Children.Add(_attachments);
+
         // Composer.
         var composer = new Grid { Padding = new Thickness(10), ColumnSpacing = 8 };
-        SetRowOf(composer, 4);
+        SetRowOf(composer, 5);
         composer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         composer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         _box = new TextBox
@@ -262,6 +290,7 @@ internal sealed partial class AIChatPanel : Grid
         ShowSuggestions();
         ShowState();
         ShowComposer();
+        ShowAttachments();
         QaCreatedHook();
     }
 
@@ -409,6 +438,7 @@ internal sealed partial class AIChatPanel : Grid
         ShowState();
         ShowComposer();
         ShowSuggestions();
+        ShowAttachments();
         if (_historyFlyout.IsOpen)
             ShowHistory();
     }
@@ -478,6 +508,90 @@ internal sealed partial class AIChatPanel : Grid
         ShowState();
         ShowComposer();
         ShowSuggestions();
+        ShowAttachments();
+    }
+
+    // MARK: Attachments
+
+    private static ScrollViewer SidewaysRow(StackPanel row) => new()
+    {
+        Content = row,
+        HorizontalScrollMode = ScrollMode.Enabled,
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+        VerticalScrollMode = ScrollMode.Disabled,
+        VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+    };
+
+    /// <summary>The chips of the attached references, each with an x, and the quick actions they offer (enabled while
+    /// the AI is ready); nothing shows without an attachment.</summary>
+    private void ShowAttachments()
+    {
+        IReadOnlyList<AIChatReference> attachments = _model.Attachments;
+        _attachments.Visibility = Show(attachments.Count > 0);
+        if (!_shownAttachments.SequenceEqual(attachments))
+        {
+            _shownAttachments = [.. attachments];
+            _chips.Children.Clear();
+            foreach (AIChatReference reference in attachments)
+                _chips.Children.Add(Chip(reference));
+            _actions.Children.Clear();
+            foreach (AIQuickAction action in _model.QuickActions)
+            {
+                var button = new Button
+                {
+                    Content = action.Label,
+                    FontSize = 12,
+                    MinHeight = 0,
+                    Height = 22,
+                    Padding = new Thickness(10, 0, 10, 1),
+                    CornerRadius = new CornerRadius(11),
+                };
+                ToolTipService.SetToolTip(button, "Ask in a new chat about the attached changes");
+                AutomationProperties.SetName(button, action.Label);
+                button.Click += (_, _) =>
+                {
+                    if (!_setup.IsReady)
+                        return;
+                    _model.RunQuickAction(action);
+                    FocusComposer();
+                };
+                _actions.Children.Add(button);
+            }
+        }
+
+        _actionsRow.Visibility = Show(_actions.Children.Count > 0);
+        bool ready = _setup.IsReady;
+        foreach (UIElement child in _actions.Children)
+            ((Button)child).IsEnabled = ready;
+    }
+
+    /// <summary>One attached reference: its label (UI only, made safe to show) and an x that removes it.</summary>
+    private Border Chip(AIChatReference reference)
+    {
+        string label = DisplayText.Sanitize(reference.Label);
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+        row.Children.Add(new TextBlock
+        {
+            Text = label,
+            FontSize = 12,
+            MaxWidth = 200,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.NoWrap,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        Button remove = PrUi.IconButton("", "Remove", "Remove " + label, 8);
+        remove.Click += (_, _) => _model.Detach(reference);
+        row.Children.Add(remove);
+        var chip = new Border
+        {
+            Child = row,
+            Height = 22,
+            Padding = new Thickness(9, 0, 3, 0),
+            CornerRadius = new CornerRadius(11),
+            Background = PaletteResources.Brush("TabFillBrush"),
+        };
+        ToolTipService.SetToolTip(chip, label);
+        return chip;
     }
 
     // MARK: Suggestions

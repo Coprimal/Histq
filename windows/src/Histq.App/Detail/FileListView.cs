@@ -61,8 +61,8 @@ internal sealed record FileRowAction(string Glyph, string Name, bool Busy, Actio
 /// Copy Relative Path, Copy Full Path (with Windows' separators) and Reveal in Explorer, after a tracked file's File
 /// History and Blame (none for a deleted file) when the list is given <see cref="HistoryRevision"/> (a stash's file adds
 /// Apply This File first, <see cref="StashHash"/>; a commit's file Checkout File from This Commit,
-/// <see cref="CommitHash"/>, then Copy as Patch and Save as Patch… when it is not a merge, <see cref="PatchCommit"/>); a
-/// folder's: Reveal in Explorer.
+/// <see cref="CommitHash"/>, then Copy as Patch, Save as Patch… and the AI submenu when it is not a merge,
+/// <see cref="PatchCommit"/>); a folder's: Reveal in Explorer.
 /// A WIP card gives its rows action buttons (<see cref="RowActions"/>, at the row's end) and menu entries before those
 /// (<see cref="RowMenu"/>), and lists new files in place (<see cref="Update"/>: the scroll position kept).
 /// <para>
@@ -437,11 +437,16 @@ internal sealed partial class FileListView : Grid
     private List<MenuFlyoutItemBase> Entries(FileListRow row, TabContextMenu.MenuActions actions)
     {
         var items = new List<MenuFlyoutItemBase>();
-        // A commit's file: Copy as Patch and Save as Patch…, after Checkout File from This Commit (or alone: a submodule).
+        // A commit's file: Copy as Patch and Save as Patch…, after Checkout File from This Commit (or alone: a submodule);
+        // then the AI submenu, only where the patch has a change to read (CommitDetailPanel.swift 87-90 at ee39bcc).
         List<MenuFlyoutItemBase> patch = row.File is { Kind: not FileChangeKind.Unchanged } changed
             && PatchCommit?.Invoke() is { } patchCommit && GitOperations.IsObjectID(patchCommit) && MenuHost() is { } patchHost
-                ? GraphMenus.FilePatch(changed.Path, changed.OriginalPath, new PatchFile.FileSource.Commit(patchCommit),
-                    patchHost, actions)
+                ?
+                [
+                    .. GraphMenus.FilePatch(changed.Path, changed.OriginalPath,
+                        new PatchFile.FileSource.Commit(patchCommit), patchHost, actions),
+                    .. GraphMenus.AIFile(changed.Path, patchCommit, patchHost, actions),
+                ]
                 : [];
         if (RowMenu is { } own)
         {
