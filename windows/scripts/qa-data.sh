@@ -1197,10 +1197,11 @@
 #       <dir>/terminal-gate.json or <dir>/Probes/terminal-gate.json (or a file literally named
 #       "Probes\terminal-gate.json" from a Windows zip). One PASS/FAIL row each: echoP95Ms <= 50, echoMedianMs <= 25,
 #       firstPromptWarmMs <= 1500, firstPromptMs <= 3000, maxHostFrameGapMs <= 100, maxPageFrameGapMs <= 100,
-#       catDoneMs <= 5000, echoSamples >= 200, nonOriginRequests == 0, droppedMessages == 0, crash false; a missing,
-#       negative or non-numeric value (a boolean too) is a FAIL. INFO: the shell, the renderer, the run's ok, exit and
-#       failed step, catHostSentinelMs, replayInputDropped, osc52, exitCode. Prints "check-terminal-gate: PASS|FAIL";
-#       exits 1 on any FAIL or a missing or unreadable file, 2 on bad arguments.
+#       catDoneMs <= 5000, echoSamples >= 200, nonOriginRequests == 0, droppedMessages == 0, crash false, and the
+#       runner's own verdict (ok true, failedStep null or absent); a missing, negative or non-numeric value (a boolean
+#       too) is a FAIL. INFO: the shell, the renderer, the run's ok, exit and failed step, catHostSentinelMs,
+#       hostShellEchoMedianMs, hostShellEchoP95Ms, replayInputDropped, osc52, exitCode. Prints
+#       "check-terminal-gate: PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2 on bad arguments.
 set -euo pipefail
 
 die() { echo "qa-data: $*" >&2; exit 1; }
@@ -8001,7 +8002,12 @@ for key, op, limit, kind in rows:
 crash = probe.get("crash", MISSING)
 print(f"{'PASS' if crash is False else 'FAIL'}  crash false: {show(crash)}")
 failed |= crash is not False
-for key in ("catHostSentinelMs", "replayInputDropped", "osc52", "exitCode", "warm"):
+verdict, step = probe.get("ok", MISSING), probe.get("failedStep")
+agrees = verdict is True and step is None
+print(f"{'PASS' if agrees else 'FAIL'}  runner verdict ok true, failedStep null: ok {show(verdict)}, failedStep {v(step)}")
+failed |= not agrees
+for key in ("catHostSentinelMs", "hostShellEchoMedianMs", "hostShellEchoP95Ms", "replayInputDropped", "osc52",
+            "exitCode", "warm"):
     print(f"INFO  {key}: {show(probe.get(key, MISSING))}")
 print("check-terminal-gate: FAIL" if failed else "check-terminal-gate: PASS")
 sys.exit(1 if failed else 0)

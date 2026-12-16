@@ -3,6 +3,7 @@
 // in the main window, written to `<stateDir>\Probes\terminal-gate.json` and graded by
 // `windows/scripts/qa-data.sh check-terminal-gate`.
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -21,15 +22,30 @@ namespace Histq.App;
 /// <c>-HistqTerminalSpike &lt;repoFolder&gt;</c> (QA builds, with <c>-HistqStateDir</c> only; refused otherwise, exit 2):
 /// a probe panel over the first window holds two <see cref="TerminalWebView"/>s, each on its own
 /// <see cref="PseudoConsoleProcess"/> running the default shell (a provisional resolver until task 2.2: <c>pwsh.exe</c>
-/// from an absolute PATH entry or <c>%ProgramFiles%\PowerShell\7</c>, else Windows PowerShell; <c>-NoLogo</c>) in
+/// from an absolute PATH entry or <c>%ProgramFiles%\PowerShell\7</c>, else Windows PowerShell; <c>-NoLogo</c>), or the
+/// spike's <c>-HistqTerminalShell &lt;cmd|powershell|pwsh&gt;</c> (cmd: <c>%SystemRoot%\System32\cmd.exe</c>, no
+/// arguments; another value refused, exit 2; a chosen shell not found fails the shell step), in
 /// <c>&lt;repoFolder&gt;</c> with the app's environment minus <c>HISTQ_*</c> plus TERM and COLORTERM.
 /// <list type="bullet">
 /// <item><c>firstPromptMs</c>: host clock from the start request (before the view exists) to the page's probe message
 /// sent in the animation frame after a parsed write left text ending in <c>&gt;</c> before the cursor;
 /// <c>firstPromptWarmMs</c> the same for the second terminal, the first still open.</item>
-/// <item><c>echo*</c>: 200 letters through <c>Input.dispatchKeyEvent</c> (rawKeyDown, char, keyUp), one at a time, 20 per
+/// <item><c>echo*</c>: 200 letters through <c>Input.dispatchKeyEvent</c> (keyDown with text, keyUp), one at a time, 20 per
 /// line then Esc; each timed on the page clock from its <c>keydown</c>'s timeStamp to the animation frame after the parse
-/// that put that letter at its own cell with the cursor past it.</item>
+/// that put that letter at its own cell with the cursor past it. <c>hostShellEcho*</c>: per letter on the host clock,
+/// from the page's <c>input</c> message reaching the host to the first output bytes from the process after it (shell
+/// and ConPTY round trip); the rest of <c>echo*</c> is the page and the host's output post. <c>echoBreakdown</c>: per
+/// sample on the page clock, median and p95 of keydown to the page's <c>input</c> post (<c>keyToPost</c>), to the first
+/// <c>output</c> message or write after it (<c>roundTrip</c>), to the parse that drew the letter (<c>parse</c>) and to the
+/// sample's animation frame (<c>frameWait</c>), a part null when its stamp never fired; plus the medians from the first
+/// write after the input post whose text outside escape sequences holds the letter, to that parse
+/// (<c>writeToParseMedianMs</c>) and from the first write after the post (<c>firstWriteToLetterWriteMedianMs</c>).
+/// <c>hostLetterEcho*</c>: per letter on the host clock, from its input to the first output chunk holding it outside
+/// escape sequences; <c>hostChunksBeforeLetterMedian</c> the chunks before that one (0: the first chunk held it); the
+/// sample counts in <c>hostLetterEchoSamples</c> and <c>writeToParseSamples</c> (a letter never matched is left out).
+/// <c>breakdownHooks</c> the page
+/// hooks that attached (postMessage, write, onData, outputListener); <c>pageFrameIntervalMs</c> the median
+/// animation-frame interval in a 400 ms burst before the letters (a frame loop while typing would change the echo).</item>
 /// <item><c>cat*</c>: the shell prints <c>terminal-5mb.txt</c> (in the folder or its parent; <c>qa-data.sh
 /// fixtures</c>): <c>catDoneMs</c> host clock from the command's write to the page's message in the frame after its
 /// sentinel line was parsed, <c>catHostSentinelMs</c> to the sentinel's bytes in the host's output, and the largest
@@ -42,6 +58,7 @@ namespace Histq.App;
 internal sealed class QaTerminalRun
 {
     private const string Flag = "-HistqTerminalSpike";
+    private const string ShellFlag = "-HistqTerminalShell";
     private const string FixtureName = "terminal-5mb.txt";
 
     /// <summary>The fixture's last line (qa-data.sh fixtures; keep in sync). No space: ConPTY never splits it.</summary>
@@ -50,6 +67,9 @@ internal sealed class QaTerminalRun
     private const int Samples = 200;
     private const int LineSamples = 20;
     private const string Letters = "abcdefghijklmnopqrstuvwxyz";
+
+    /// <summary>The page's animation-frame burst before the letters (<c>pageFrameIntervalMs</c>), under <see cref="Idle"/>.</summary>
+    private const string FrameBurstMs = "400";
 
     private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
@@ -85,7 +105,73 @@ internal sealed class QaTerminalRun
           };
           const atPrompt = () => text(cursorRow()).slice(0, buf().cursorX).trimEnd().endsWith('>');
           const p = { prompted: false, start: -1, typed: 0, pending: [], samples: [], watch: false, seen: false,
-            frames: 0, gap: 0, last: 0 };
+            frames: 0, gap: 0, last: 0, keyToPost: [], roundTrip: [], parse: [], frameWait: [], intervals: [],
+            writeToParse: [], firstToLetter: [], hooks: [], posted: false, wrote: false };
+          // Echo breakdown stamps on each pending sample: t1 its input post, t2 the first output after it. Each hook
+          // fails soft; breakdown() names the ones that attached. A post stamped by the postMessage wrap is not stamped
+          // again by the onData backstop, nor a write by the output listener.
+          const stampInput = (now) => { const s = p.pending.find((x) => x.t1 < 0); if (s) s.t1 = now; };
+          const stampOutput = (now) => { const s = p.pending.find((x) => x.t1 >= 0 && x.t2 < 0); if (s) s.t2 = now; };
+          // t2L: the first write after t1 whose text outside escape sequences holds the sample's letter (CSI and OSC
+          // end in letters too: ESC[?25l). The sample's scanner state (sc.s: 0 ground, 1 ESC, 2 CSI, 3 OSC, 4 OSC's
+          // ESC) carries across writes; nothing is scanned while no sample waits for its letter (the 5 MB print).
+          const holds = (d, ch, sc) => {
+            const code = ch.charCodeAt(0);
+            const n = typeof d === 'string' || d instanceof Uint8Array ? d.length : 0;
+            for (let i = 0; i < n; i++) {
+              const c = typeof d === 'string' ? d.charCodeAt(i) : d[i];
+              switch (sc.s) {
+                case 0: if (c === 0x1b) sc.s = 1; else if (c === code) return true; break;
+                case 1: sc.s = c === 0x5b ? 2 : c === 0x5d ? 3 : c >= 0x20 && c <= 0x2f ? 1 : 0; break;
+                case 2: if (c >= 0x40 && c <= 0x7e) sc.s = 0; break;
+                case 3: if (c === 0x07) sc.s = 0; else if (c === 0x1b) sc.s = 4; break;
+                default: sc.s = c === 0x5c ? 0 : 3; break;
+              }
+            }
+            return false;
+          };
+          const stampLetter = (d, now) => {
+            const s = p.pending.find((x) => x.t1 >= 0 && x.t2L < 0);
+            if (s && holds(d, s.ch, s.sc)) s.t2L = now;
+          };
+          const wv = window.chrome.webview;
+          try {
+            const send = wv.postMessage;
+            const wrapped = function (m) {
+              if (m && m.type === 'input') { stampInput(performance.now()); p.posted = true; }
+              return send.apply(this || wv, arguments);
+            };
+            wv.postMessage = wrapped;
+            if (window.chrome.webview.postMessage === wrapped) p.hooks.push('postMessage');
+          } catch (e) { /* non-writable: the onData backstop stamps t1 */ }
+          try {
+            const write = term.write;
+            const wrapped = function (data) {
+              const now = performance.now();
+              stampOutput(now);
+              stampLetter(data, now);
+              p.wrote = true;
+              return write.apply(this, arguments);
+            };
+            term.write = wrapped;
+            if (term.write === wrapped) p.hooks.push('write');
+          } catch (e) { /* the output listener stamps t2 */ }
+          // Runs after the page's own onData handler (its input post) and message listener (its term.write).
+          try {
+            term.onData(() => { if (!p.posted) stampInput(performance.now()); p.posted = false; });
+            p.hooks.push('onData');
+          } catch (e) { /* t1 stays unset */ }
+          try {
+            wv.addEventListener('message', (e) => {
+              if (e.data && e.data.type === 'output' && !p.wrote) {
+                const now = performance.now();
+                stampOutput(now);
+                stampLetter(e.data.data, now);
+              }
+              p.wrote = false;
+            });
+            p.hooks.push('outputListener');
+          } catch (e) { /* t2 stays unset */ }
           const checkPrompt = () => {
             if (p.prompted || !atPrompt()) return;
             p.prompted = true;
@@ -99,9 +185,18 @@ internal sealed class QaTerminalRun
               done.push(p.pending.shift());
             }
             if (!done.length) return;
+            const parsed = performance.now();
             requestAnimationFrame(() => {
               const now = performance.now();
-              for (const s of done) p.samples.push(now - s.t);
+              for (const s of done) {
+                p.samples.push(now - s.t);
+                if (s.t1 >= 0) p.keyToPost.push(s.t1 - s.t);
+                if (s.t1 >= 0 && s.t2 >= 0) p.roundTrip.push(s.t2 - s.t1);
+                if (s.t2 >= 0) p.parse.push(parsed - s.t2);
+                if (s.t2L >= 0) p.writeToParse.push(parsed - s.t2L);
+                if (s.t2 >= 0 && s.t2L >= 0) p.firstToLetter.push(s.t2L - s.t2);
+                p.frameWait.push(now - parsed);
+              }
               post({ kind: 'echo', n: p.samples.length });
             });
           };
@@ -125,8 +220,11 @@ internal sealed class QaTerminalRun
               return;
             }
           };
-          term.textarea.addEventListener('keydown', (e) => {
-            if (p.start >= 0 && e.key.length === 1) p.pending.push({ t: e.timeStamp, ch: e.key, k: p.typed++ });
+          // On the window in capture: before xterm's own capture listener on the textarea, which sends a letter
+          // (onData, the input post) inside the keydown.
+          window.addEventListener('keydown', (e) => {
+            if (e.target === term.textarea && p.start >= 0 && e.key.length === 1)
+              p.pending.push({ t: e.timeStamp, ch: e.key, k: p.typed++, t1: -1, t2: -1, t2L: -1, sc: { s: 0 } });
           }, true);
           term.onWriteParsed(() => { checkPrompt(); checkEcho(); checkSentinel(); });
           globalThis.histqProbe = {
@@ -135,6 +233,23 @@ internal sealed class QaTerminalRun
             cleared() { return linear() === p.start && cellAt(p.start).trim() === ''; },
             newPrompt() { return Math.floor(p.start / term.cols) < cursorRow() && atPrompt(); },
             samples() { return JSON.stringify(p.samples); },
+            breakdown() {
+              return JSON.stringify({ keyToPost: p.keyToPost, roundTrip: p.roundTrip, parse: p.parse,
+                frameWait: p.frameWait, writeToParse: p.writeToParse, firstToLetter: p.firstToLetter,
+                intervals: p.intervals, hooks: p.hooks });
+            },
+            frameIntervals(ms) {
+              p.intervals = [];
+              const start = performance.now();
+              let last = -1;
+              const step = (ts) => {
+                if (last >= 0) p.intervals.push(ts - last);
+                last = ts;
+                if (ts - start < ms) requestAnimationFrame(step);
+              };
+              requestAnimationFrame(step);
+              return 'ok';
+            },
             watchSentinel() { p.watch = true; p.seen = false; p.frames = 0; p.gap = 0; requestAnimationFrame(frame); return 'ok'; },
             focus() { term.focus(); return 'ok'; },
             osc52() { return t.counters.osc52; },
@@ -157,6 +272,9 @@ internal sealed class QaTerminalRun
         """;
 
     private readonly string? _folder;
+
+    /// <summary><c>-HistqTerminalShell</c>'s value: null without the flag, empty when it has no value.</summary>
+    private readonly string? _shellChoice;
     private readonly TerminalProbe _result = new();
     private readonly Lock _gate = new();
     private readonly List<Term> _terminals = [];
@@ -168,13 +286,22 @@ internal sealed class QaTerminalRun
     private long _maxHostGap;
     private int _hostFrames;
 
-    private QaTerminalRun(string? folder) => _folder = folder;
+    private QaTerminalRun(string? folder, string? shellChoice)
+    {
+        _folder = folder;
+        _shellChoice = shellChoice;
+    }
 
     /// <summary>The run of <paramref name="arguments"/>; null without <c>-HistqTerminalSpike</c>.</summary>
-    public static QaTerminalRun? Read(IReadOnlyList<string> arguments) =>
-        arguments.Contains(Flag, StringComparer.Ordinal)
-            ? new QaTerminalRun(QaFlags.NonEmpty(new LaunchFlags(arguments).String(Flag)))
-            : null;
+    public static QaTerminalRun? Read(IReadOnlyList<string> arguments)
+    {
+        if (!arguments.Contains(Flag, StringComparer.Ordinal))
+            return null;
+        var flags = new LaunchFlags(arguments);
+        return new QaTerminalRun(
+            QaFlags.NonEmpty(flags.String(Flag)),
+            arguments.Contains(ShellFlag, StringComparer.Ordinal) ? flags.String(ShellFlag) ?? string.Empty : null);
+    }
 
     /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
     public void Start(WindowManager windows, Task ready, StatePaths paths)
@@ -186,7 +313,9 @@ internal sealed class QaTerminalRun
             ? $"refused: {StatePaths.StateDirFlag} <dir> is required: the terminal run works only in state-dir runs"
             : _folder is null || !Path.IsPathFullyQualified(_folder) || !Directory.Exists(_folder)
                 ? $"refused: {Flag} needs an existing, fully qualified folder"
-                : null;
+                : _shellChoice is not (null or "cmd" or "powershell" or "pwsh")
+                    ? $"refused: {ShellFlag} takes cmd, powershell or pwsh"
+                    : null;
         if (refusal is not null)
         {
             _ = RefuseAsync(ready, refusal);
@@ -242,7 +371,9 @@ internal sealed class QaTerminalRun
             Step("window");
 
             _step = "shell";
-            string shell = ResolveShell();
+            string shell = ResolveShell(_shellChoice) is { } found && Path.IsPathFullyQualified(found) && File.Exists(found)
+                ? found
+                : throw new InvalidOperationException("the chosen shell was not found");
             Dictionary<string, string> environment = ShellEnvironment();
             string fixture = FixturePath(_folder!)
                              ?? throw new InvalidOperationException($"{FixtureName} is in neither the folder nor its parent");
@@ -343,7 +474,7 @@ internal sealed class QaTerminalRun
         process.Exited += code => term.Exited.TrySetResult(code);
         view.Input += bytes =>
         {
-            term.CountLetters(bytes);
+            term.CountLetters(bytes, Stopwatch.GetTimestamp());
             process.Write(bytes);
         };
         view.Resized += (columns, rows) => Resize(process, columns, rows);
@@ -357,7 +488,7 @@ internal sealed class QaTerminalRun
         await WaitAsync(term.Ready.Task, StartLimit, "the terminal page did not get ready");
         short columns = view.Columns > 0 ? view.Columns : (short)120;
         short rows = view.Rows > 0 ? view.Rows : (short)30;
-        process.Start(shell, ["-NoLogo"], _folder!, environment, columns, rows);
+        process.Start(shell, IsCmd(shell) ? [] : ["-NoLogo"], _folder!, environment, columns, rows);
         if ((await EvalAsync(view, HookScript.Replace("%SENTINEL%", JsonSerializer.Serialize(Sentinel), StringComparison.Ordinal))).GetString() != "ok")
             throw new InvalidOperationException("the page hook did not install");
         await WaitAsync(term.Prompt.Task, StartLimit, "no prompt was drawn");
@@ -381,6 +512,8 @@ internal sealed class QaTerminalRun
         }
 
         await EvalAsync(view, "histqProbe.focus()");
+        // The display's frame interval, in a burst before the letters: a rAF loop while typing would change the echo.
+        await EvalAsync(view, "histqProbe.frameIntervals(" + FrameBurstMs + ")");
         await Task.Delay(Idle);
         term.Counting = true;
         for (int line = 0; line < Samples / LineSamples; line++)
@@ -402,17 +535,55 @@ internal sealed class QaTerminalRun
         double[] samples = JsonSerializer.Deserialize<double[]>(
             (await EvalAsync(view, "histqProbe.samples()")).GetString() ?? "[]") ?? [];
         Array.Sort(samples);
+        double[] shell = term.ShellEchoes();
+        Array.Sort(shell);
         lock (_gate)
         {
             _result.EchoSamples = samples.Length;
             _result.EchoInputLetters = term.TypedLetters;
             if (samples.Length > 0)
             {
-                int middle = samples.Length / 2;
-                _result.EchoMedianMs = Round(samples.Length % 2 == 1 ? samples[middle] : (samples[middle - 1] + samples[middle]) / 2);
-                _result.EchoP95Ms = Round(samples[(int)Math.Ceiling(samples.Length * 0.95) - 1]);
+                _result.EchoMedianMs = Median(samples);
+                _result.EchoP95Ms = P95(samples);
                 _result.EchoMaxMs = Round(samples[^1]);
             }
+
+            if (shell.Length > 0)
+            {
+                _result.HostShellEchoMedianMs = Median(shell);
+                _result.HostShellEchoP95Ms = P95(shell);
+            }
+        }
+
+        // Diagnostics only, after the gated numbers are recorded.
+        PageBreakdown page = JsonSerializer.Deserialize<PageBreakdown>(
+            (await EvalAsync(view, "histqProbe.breakdown()")).GetString() ?? "{}", QaFlags.JsonOptions) ?? new();
+        lock (_gate)
+        {
+            (double? keyToPostMedian, double? keyToPostP95) = Stats(page.KeyToPost);
+            (double? roundTripMedian, double? roundTripP95) = Stats(page.RoundTrip);
+            (double? parseMedian, double? parseP95) = Stats(page.Parse);
+            (double? frameWaitMedian, double? frameWaitP95) = Stats(page.FrameWait);
+            _result.EchoBreakdown = new EchoBreakdown
+            {
+                KeyToPostMedianMs = keyToPostMedian,
+                KeyToPostP95Ms = keyToPostP95,
+                RoundTripMedianMs = roundTripMedian,
+                RoundTripP95Ms = roundTripP95,
+                ParseMedianMs = parseMedian,
+                ParseP95Ms = parseP95,
+                FrameWaitMedianMs = frameWaitMedian,
+                FrameWaitP95Ms = frameWaitP95,
+                WriteToParseMedianMs = Stats(page.WriteToParse).Median,
+                FirstWriteToLetterWriteMedianMs = Stats(page.FirstToLetter).Median,
+                WriteToParseSamples = page.WriteToParse.Length,
+            };
+            _result.PageFrameIntervalMs = Stats(page.Intervals).Median;
+            _result.BreakdownHooks = [.. page.Hooks];
+            (double[] letterEchoes, double[] chunksBefore) = term.LetterEchoes();
+            (_result.HostLetterEchoMedianMs, _result.HostLetterEchoP95Ms) = Stats(letterEchoes);
+            _result.HostChunksBeforeLetterMedian = Stats(chunksBefore).Median;
+            _result.HostLetterEchoSamples = letterEchoes.Length;
         }
 
         if (term.TypedLetters != Samples)
@@ -436,8 +607,7 @@ internal sealed class QaTerminalRun
     /// <summary>The 5 MB print: page sentinel, host sentinel, host and page frame gaps.</summary>
     private async Task CatAsync(Term term, string shell, string fixture)
     {
-        bool cmd = Path.GetFileName(shell).Equals("cmd.exe", StringComparison.OrdinalIgnoreCase);
-        string command = cmd ? $"type \"{fixture}\"\r" : $"Get-Content -Raw -LiteralPath '{fixture}'\r";
+        string command = IsCmd(shell) ? $"type \"{fixture}\"\r" : $"Get-Content -Raw -LiteralPath '{fixture}'\r";
         await EvalAsync(term.View, "histqProbe.watchSentinel()");
         _lastHostFrame = 0;
         _maxHostGap = 0;
@@ -487,16 +657,19 @@ internal sealed class QaTerminalRun
         }
     }
 
-    /// <summary>A printable letter (rawKeyDown, char, keyUp: a keyDown with text would type it twice) or Esc.</summary>
+    /// <summary>A printable letter as one keyDown with its text (Chromium's keydown and keypress of one keystroke; xterm
+    /// sends the letter in the keydown and cancels it, so the keypress never types it again), then keyUp; Esc as
+    /// rawKeyDown and keyUp.</summary>
     private static async Task KeyAsync(TerminalWebView view, char key)
     {
         bool escape = key == '\x1b';
         string name = escape ? "Escape" : key.ToString();
         string code = escape ? "Escape" : "Key" + char.ToUpperInvariant(key);
         int virtualKey = escape ? 27 : char.ToUpperInvariant(key);
-        await DispatchAsync(view, new { type = "rawKeyDown", key = name, code, windowsVirtualKeyCode = virtualKey, nativeVirtualKeyCode = virtualKey });
-        if (!escape)
-            await DispatchAsync(view, new { type = "char", text = name, unmodifiedText = name, key = name, code });
+        if (escape)
+            await DispatchAsync(view, new { type = "rawKeyDown", key = name, code, windowsVirtualKeyCode = virtualKey, nativeVirtualKeyCode = virtualKey });
+        else
+            await DispatchAsync(view, new { type = "keyDown", text = name, unmodifiedText = name, key = name, code, windowsVirtualKeyCode = virtualKey, nativeVirtualKeyCode = virtualKey });
         await DispatchAsync(view, new { type = "keyUp", key = name, code, windowsVirtualKeyCode = virtualKey, nativeVirtualKeyCode = virtualKey });
     }
 
@@ -549,9 +722,20 @@ internal sealed class QaTerminalRun
     private Task WaitAsync(Task task, TimeSpan limit, string what) =>
         WaitAsync(task.ContinueWith(_ => true, TaskScheduler.Default), limit, what);
 
-    /// <summary><c>pwsh.exe</c> from an absolute PATH entry or <c>%ProgramFiles%\PowerShell\7</c>, else Windows
-    /// PowerShell (task 2.2 replaces this).</summary>
-    private static string ResolveShell()
+    /// <summary>The shell for <c>-HistqTerminalShell</c>'s <paramref name="choice"/> (QA spike): <c>cmd</c>
+    /// <c>%SystemRoot%\System32\cmd.exe</c>, <c>powershell</c> Windows PowerShell, <c>pwsh</c> <see cref="Pwsh"/> (null
+    /// when not found); without the flag <see cref="Pwsh"/>, else Windows PowerShell (task 2.2 replaces this).</summary>
+    private static string? ResolveShell(string? choice) => choice switch
+    {
+        "cmd" => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"),
+        "powershell" => WindowsPowerShell(),
+        "pwsh" => Pwsh(),
+        _ => Pwsh() ?? WindowsPowerShell(),
+    };
+
+    /// <summary><c>pwsh.exe</c> from an absolute PATH entry or <c>%ProgramFiles%\PowerShell\7</c>; null when in
+    /// neither.</summary>
+    private static string? Pwsh()
     {
         foreach (string entry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
         {
@@ -562,10 +746,14 @@ internal sealed class QaTerminalRun
 
         string seven = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PowerShell", "7", "pwsh.exe");
-        return File.Exists(seven)
-            ? seven
-            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe");
+        return File.Exists(seven) ? seven : null;
     }
+
+    private static string WindowsPowerShell() =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe");
+
+    /// <summary>cmd takes no arguments and prints with <c>type</c>; PowerShell gets <c>-NoLogo</c>.</summary>
+    private static bool IsCmd(string shell) => Path.GetFileName(shell).Equals("cmd.exe", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The app's environment minus <c>HISTQ_*</c> and <c>=</c> names, plus TERM and COLORTERM.</summary>
     private static Dictionary<string, string> ShellEnvironment()
@@ -619,6 +807,23 @@ internal sealed class QaTerminalRun
         }
     }
 
+    private static double Median(double[] sorted)
+    {
+        int middle = sorted.Length / 2;
+        return Round(sorted.Length % 2 == 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2);
+    }
+
+    private static double P95(double[] sorted) => Round(sorted[(int)Math.Ceiling(sorted.Length * 0.95) - 1]);
+
+    /// <summary>Median and p95 of <paramref name="values"/> (sorted in place); nulls when empty.</summary>
+    private static (double? Median, double? P95) Stats(double[] values)
+    {
+        if (values.Length == 0)
+            return (null, null);
+        Array.Sort(values);
+        return (Median(values), P95(values));
+    }
+
     private static double Ms(long start, long end) => Round(Stopwatch.GetElapsedTime(start, end).TotalMilliseconds);
 
     private static double Round(double ms) => Math.Round(ms, 1);
@@ -669,10 +874,21 @@ internal sealed class QaTerminalRun
     /// <summary>One terminal: its view, its process and what its probe messages and output said.</summary>
     private sealed class Term(TerminalWebView view, PseudoConsoleProcess process)
     {
+        private readonly ConcurrentQueue<double> _shellEchoes = new();
         private byte[] _tail = [];
         private volatile bool _scanning;
         private int _echoes;
         private long _hostSentinelAt;
+        private long _inputAt;
+
+        // The letter scan (UI thread arms, reader thread scans): under _letterGate.
+        private readonly Lock _letterGate = new();
+        private readonly List<double> _letterEchoes = [];
+        private readonly List<double> _chunksBefore = [];
+        private byte _letter;
+        private long _letterAt;
+        private int _chunks;
+        private int _escape;
 
         public TerminalWebView View { get; } = view;
         public PseudoConsoleProcess Process { get; } = process;
@@ -693,11 +909,77 @@ internal sealed class QaTerminalRun
         public bool Counting { get; set; }
         public int TypedLetters { get; private set; }
 
-        public void CountLetters(byte[] bytes)
+        /// <summary>While counting, a page input holding letters also arms the shell-echo clock at
+        /// <paramref name="at"/> (UI thread, before the write).</summary>
+        public void CountLetters(byte[] bytes, long at)
         {
-            if (Counting)
-                TypedLetters += bytes.Count(b => b is >= (byte)'a' and <= (byte)'z');
+            if (!Counting)
+                return;
+            int letters = bytes.Count(b => b is >= (byte)'a' and <= (byte)'z');
+            TypedLetters += letters;
+            if (letters > 0)
+                Interlocked.Exchange(ref _inputAt, at);
+            lock (_letterGate)
+            {
+                // One letter arms the letter scan; any other input (Esc's clear) disarms it.
+                _letter = letters == 1 ? bytes.First(b => b is >= (byte)'a' and <= (byte)'z') : (byte)0;
+                _letterAt = at;
+                _chunks = 0;
+                _escape = 0;
+            }
         }
+
+        /// <summary>The letter-echo samples (ms) and, per sample, the output chunks before the letter's.</summary>
+        public (double[] Echoes, double[] ChunksBefore) LetterEchoes()
+        {
+            lock (_letterGate)
+                return ([.. _letterEchoes], [.. _chunksBefore]);
+        }
+
+        /// <summary>Reader thread, while a letter is armed: the first chunk holding it outside escape sequences
+        /// (CSI and OSC end in letters too) ends the sample; the scanner state carries across chunks.</summary>
+        private void ScanLetter(ReadOnlySpan<byte> chunk, long now)
+        {
+            lock (_letterGate)
+            {
+                if (_letter == 0)
+                    return;
+                foreach (byte c in chunk)
+                {
+                    switch (_escape)
+                    {
+                        case 0 when c == 0x1b:
+                            _escape = 1;
+                            break;
+                        case 0 when c == _letter:
+                            _letterEchoes.Add(Stopwatch.GetElapsedTime(_letterAt, now).TotalMilliseconds);
+                            _chunksBefore.Add(_chunks);
+                            _letter = 0;
+                            return;
+                        case 0:
+                            break;
+                        case 1:
+                            _escape = c == 0x5b ? 2 : c == 0x5d ? 3 : c is >= 0x20 and <= 0x2f ? 1 : 0;
+                            break;
+                        case 2:
+                            if (c is >= 0x40 and <= 0x7e)
+                                _escape = 0;
+                            break;
+                        case 3:
+                            _escape = c == 0x07 ? 0 : c == 0x1b ? 4 : 3;
+                            break;
+                        default:
+                            _escape = c == 0x5c ? 0 : 3;
+                            break;
+                    }
+                }
+
+                _chunks++;
+            }
+        }
+
+        /// <summary>The shell-echo samples (ms) so far.</summary>
+        public double[] ShellEchoes() => [.. _shellEchoes];
 
         public void ArmScan()
         {
@@ -709,6 +991,10 @@ internal sealed class QaTerminalRun
         /// <summary>Reader thread: to the page, and the sentinel searched across chunk ends while armed.</summary>
         public void OnOutput(ReadOnlyMemory<byte> chunk)
         {
+            long now = Stopwatch.GetTimestamp();
+            if (Interlocked.Exchange(ref _inputAt, 0) is not 0 and var at)
+                _shellEchoes.Enqueue(Stopwatch.GetElapsedTime(at, now).TotalMilliseconds);
+            ScanLetter(chunk.Span, now);
             View.AppendOutput(chunk.Span);
             if (!_scanning)
                 return;
@@ -774,6 +1060,15 @@ internal sealed class QaTerminalRun
         public double? EchoMedianMs { get; set; }
         public double? EchoP95Ms { get; set; }
         public double? EchoMaxMs { get; set; }
+        public double? HostShellEchoMedianMs { get; set; }
+        public double? HostShellEchoP95Ms { get; set; }
+        public double? HostLetterEchoMedianMs { get; set; }
+        public double? HostLetterEchoP95Ms { get; set; }
+        public double? HostChunksBeforeLetterMedian { get; set; }
+        public int? HostLetterEchoSamples { get; set; }
+        public EchoBreakdown? EchoBreakdown { get; set; }
+        public List<string>? BreakdownHooks { get; set; }
+        public double? PageFrameIntervalMs { get; set; }
         public double? CatDoneMs { get; set; }
         public double? CatHostSentinelMs { get; set; }
         public int? HostFrames { get; set; }
@@ -787,6 +1082,35 @@ internal sealed class QaTerminalRun
         public int? ExitCode { get; set; }
         public bool Crash { get; set; }
         public List<string> Steps { get; set; } = [];
+    }
+
+    /// <summary>terminal-gate.json's <c>echoBreakdown</c>: each part over the samples that have both of its stamps.</summary>
+    private sealed class EchoBreakdown
+    {
+        public double? KeyToPostMedianMs { get; set; }
+        public double? KeyToPostP95Ms { get; set; }
+        public double? RoundTripMedianMs { get; set; }
+        public double? RoundTripP95Ms { get; set; }
+        public double? ParseMedianMs { get; set; }
+        public double? ParseP95Ms { get; set; }
+        public double? FrameWaitMedianMs { get; set; }
+        public double? FrameWaitP95Ms { get; set; }
+        public double? WriteToParseMedianMs { get; set; }
+        public double? FirstWriteToLetterWriteMedianMs { get; set; }
+        public int? WriteToParseSamples { get; set; }
+    }
+
+    /// <summary>The page's <c>histqProbe.breakdown()</c>: per-sample parts (ms) and the frame burst's intervals.</summary>
+    private sealed class PageBreakdown
+    {
+        public double[] KeyToPost { get; set; } = [];
+        public double[] RoundTrip { get; set; } = [];
+        public double[] Parse { get; set; } = [];
+        public double[] FrameWait { get; set; } = [];
+        public double[] WriteToParse { get; set; } = [];
+        public double[] FirstToLetter { get; set; } = [];
+        public double[] Intervals { get; set; } = [];
+        public string[] Hooks { get; set; } = [];
     }
 }
 #endif

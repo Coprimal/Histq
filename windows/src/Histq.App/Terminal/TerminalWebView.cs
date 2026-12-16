@@ -10,8 +10,10 @@
 // needs no DevTools UI). Host -> page messages are JSON data only (output as plain string chunks), never script; page
 // -> host messages pass an allow-list with size caps and an origin check, anything else is dropped and counted.
 //
-// Output path: AppendOutput (any thread) queues bytes; the UI thread posts at most one chunk per frame
-// (CompositionTarget.Rendering, hooked only while output waits), at most 64 KB, decoded by one stateful UTF-8 decoder.
+// Output path: AppendOutput (any thread) queues bytes; the UI thread (reached at High priority) posts a chunk at once
+// when the view is idle (CompositionTarget.Rendering not hooked), then hooks Rendering and posts at most one chunk per
+// frame while output waits (so at most one extra post per frame), at most 64 KB each, decoded by one stateful UTF-8
+// decoder.
 // The page acks each chunk after xterm's write callback; above 1 MB not acked the owner's reader is paused, below
 // 256 KB resumed. A view that is not live (not ready, not shown, unloaded or closed) takes no output, sends nothing,
 // never pauses the reader and resumes a paused one: the owner keeps the bytes and replays them.
@@ -257,8 +259,8 @@ internal sealed partial class TerminalWebView : UserControl
         if (schedule)
         {
             if (_dispatcher.HasThreadAccess)
-                HookRendering();
-            else if (!_dispatcher.TryEnqueue(HookRendering))
+                Flush();
+            else if (!_dispatcher.TryEnqueue(DispatcherQueuePriority.High, Flush))
                 lock (_gate)
                     _flushQueued = false;
         }
@@ -511,41 +513,37 @@ internal sealed partial class TerminalWebView : UserControl
         CompositionTarget.Rendering -= OnRendering;
     }
 
+    /// <summary>Queued output on an idle view (Rendering not hooked): one chunk posted at once, then the frame hooked,
+    /// which posts the rest and marks the frame's end. A view already hooked waits for its frame. UI thread.</summary>
+    private void Flush()
+    {
+        if (!_renderingHooked)
+        {
+            string? chunk;
+            lock (_gate)
+                chunk = TakeChunkLocked(out _);
+            if (chunk is not null)
+                Post(chunk);
+        }
+
+        HookRendering();
+    }
+
     /// <summary>A frame: posts one chunk of at most 64 KB; once the queue is empty, the replay's end if asked, and
     /// unhooks.</summary>
     private void OnRendering(object? sender, object e)
     {
-        byte[]? bytes = null;
-        char[]? chars = null;
-        int take = 0, count = 0, generation = 0;
         bool drained;
+        string? chunk;
         lock (_gate)
         {
-            if (_live && _pendingBytes > 0)
-            {
-                take = (int)Math.Min(MaxPostBytes, _pendingBytes);
-                bytes = ArrayPool<byte>.Shared.Rent(take);
-                TakeLocked(bytes.AsSpan(0, take));
-                chars = ArrayPool<char>.Shared.Rent(_decoder.GetCharCount(bytes, 0, take, flush: false));
-                count = _decoder.GetChars(bytes, 0, take, chars, 0, flush: false);
-                _postedUnacked += take;
-                generation = _generation;
-            }
-
-            drained = !_live || _pendingBytes == 0;
+            chunk = TakeChunkLocked(out drained);
             if (drained)
                 _flushQueued = false;
         }
 
-        if (bytes is not null && chars is not null)
-        {
-            string message = OutputMessage(chars.AsSpan(0, count), take, generation);
-            ArrayPool<byte>.Shared.Return(bytes);
-            ArrayPool<char>.Shared.Return(chars);
-            PostedBytes += take;
-            Post(message);
-        }
-
+        if (chunk is not null)
+            Post(chunk);
         if (!drained)
             return;
         UnhookRendering();
@@ -554,6 +552,28 @@ internal sealed partial class TerminalWebView : UserControl
             _replayEndPending = false;
             Post(Message("replay-end"));
         }
+    }
+
+    /// <summary>The next output message of at most 64 KB (counted as posted; null when not live or nothing waits),
+    /// under the lock on the UI thread, which posts it next; <paramref name="drained"/> when nothing waits after it or
+    /// the view is not live.</summary>
+    private string? TakeChunkLocked(out bool drained)
+    {
+        drained = !_live || _pendingBytes == 0;
+        if (drained)
+            return null;
+        int take = (int)Math.Min(MaxPostBytes, _pendingBytes);
+        byte[] bytes = ArrayPool<byte>.Shared.Rent(take);
+        TakeLocked(bytes.AsSpan(0, take));
+        char[] chars = ArrayPool<char>.Shared.Rent(_decoder.GetCharCount(bytes, 0, take, flush: false));
+        int count = _decoder.GetChars(bytes, 0, take, chars, 0, flush: false);
+        _postedUnacked += take;
+        string message = OutputMessage(chars.AsSpan(0, count), take, _generation);
+        ArrayPool<byte>.Shared.Return(bytes);
+        ArrayPool<char>.Shared.Return(chars);
+        PostedBytes += take;
+        drained = _pendingBytes == 0;
+        return message;
     }
 
     private void TakeLocked(Span<byte> target)
