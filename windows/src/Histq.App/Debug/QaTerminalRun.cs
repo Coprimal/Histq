@@ -1503,6 +1503,10 @@ internal sealed class QaTerminalCaseRun
             _result.Views = _views.Count;
             _result.NonOriginRequests = _views.Sum(view => view.NonOriginRequests);
             _result.DroppedMessages = _views.Sum(view => view.DroppedMessages);
+            var reasons = new SortedDictionary<string, int>(StringComparer.Ordinal);
+            foreach ((string reason, int count) in _views.SelectMany(view => view.QaDroppedReasons))
+                reasons[reason] = reasons.GetValueOrDefault(reason) + count;
+            _result.DroppedReasons = reasons;
             if (_cspUnread)
                 _result.CspViolations = null;
         }
@@ -3260,6 +3264,11 @@ internal sealed class QaTerminalCaseRun
         public int? Views { get; set; }
         public int? NonOriginRequests { get; set; }
         public int? DroppedMessages { get; set; }
+
+        /// <summary>INFO: <see cref="DroppedMessages"/> by reason (<see cref="TerminalWebView.QaDroppedReasons"/>,
+        /// summed over the views); empty when none was dropped.</summary>
+        public SortedDictionary<string, int> DroppedReasons { get; set; } = new(StringComparer.Ordinal);
+
         public int? CspViolations { get; set; }
         public bool Crash { get; set; }
 

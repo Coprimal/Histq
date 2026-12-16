@@ -125,6 +125,7 @@ internal sealed partial class TerminalWebView : UserControl
     private int _expectedLoads;
     private ulong _pageNavigationId;
     private bool _initPosted;
+    private bool _replacing;
     private bool _shown = true;
     private bool _inTree;
     private bool _closed;
@@ -233,6 +234,9 @@ internal sealed partial class TerminalWebView : UserControl
     {
         _options = options;
         _replay = replay;
+        // A loaded page being replaced can still post (a focus report) until the new one commits: ignored, as a
+        // closed view's. A first load's page is not old, so its refused messages are still counted.
+        _replacing |= _initPosted;
         _initPosted = false;
         _replayEndPosted = false;
         IsReady = false;
@@ -502,10 +506,16 @@ internal sealed partial class TerminalWebView : UserControl
         {
             // A load replaced by a newer one of the host's own ends cancelled: the newer one carries on.
             if (_expectedLoads == 0)
+            {
+                _replacing = false;
                 Failed?.Invoke("load failed: " + e.WebErrorStatus.ToString());
+            }
+
             return;
         }
 
+        // The new page sends nothing before init (every send in terminal.js waits for its terminal).
+        _replacing = false;
         _initPosted = true;
         TerminalViewOptions options = _options;
         bool replay = _replay;
@@ -685,7 +695,7 @@ internal sealed partial class TerminalWebView : UserControl
 
     private void OnWebMessageReceived(CoreWebView2 sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
-        if (_closed)
+        if (_closed || _replacing)
             return;
         string? json = null;
         try
@@ -699,7 +709,12 @@ internal sealed partial class TerminalWebView : UserControl
         }
 
         if (json is null || json.Length > MaxMessageChars || !Handle(json))
+        {
             DroppedMessages++;
+#if HISTQ_QA
+            QaCountDrop(json is null ? "source" : json.Length > MaxMessageChars ? "size" : QaDropReason(json));
+#endif
+        }
     }
 
     /// <summary>One page message through the allow-list; false when refused.</summary>
@@ -907,5 +922,55 @@ internal sealed partial class TerminalWebView : UserControl
     /// WebView2 started or after <see cref="Close"/>.</summary>
     internal async Task<string?> QaCallDevToolsProtocolAsync(string method, string parametersJson) =>
         _core is { } core ? await core.CallDevToolsProtocolMethodAsync(method, parametersJson) : null;
+
+    /// <summary>At most this many distinct reasons; any further one counts under <c>other</c>.</summary>
+    private const int QaMaxDropReasons = 32;
+
+    private readonly Dictionary<string, int> _qaDroppedReasons = new(StringComparer.Ordinal);
+
+    /// <summary>QA: <see cref="DroppedMessages"/> by reason (their counts add up to it): <c>source</c> (another origin
+    /// or unreadable), <c>size</c>, <c>parse</c> (not JSON, not an object, no type), <c>&lt;type&gt;:&lt;why&gt;</c>
+    /// (<c>input:before-ready</c>, <c>resize:before-init</c>, <c>ready:already-ready</c>,
+    /// <c>replay-done:already-done</c>, <c>replay-done:not-ready</c>, <c>…:malformed</c>, …) and
+    /// <c>unknown:&lt;type&gt;</c> (its first 16 characters, ASCII letters, digits and <c>-</c>).</summary>
+    internal IReadOnlyDictionary<string, int> QaDroppedReasons => _qaDroppedReasons;
+
+    private void QaCountDrop(string reason)
+    {
+        if (!_qaDroppedReasons.ContainsKey(reason) && _qaDroppedReasons.Count >= QaMaxDropReasons)
+            reason = "other";
+        _qaDroppedReasons[reason] = _qaDroppedReasons.GetValueOrDefault(reason) + 1;
+    }
+
+    /// <summary>Why <see cref="Handle"/> refused <paramref name="json"/>, read right after it did (a refusing handler
+    /// changes no state, so the conditions are those it saw), in the handlers' own order.</summary>
+    private string QaDropReason(string json)
+    {
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(json, s_readerOptions);
+            JsonElement m = document.RootElement;
+            if (m.ValueKind != JsonValueKind.Object || GetText(m, "type") is not { } type)
+                return "parse";
+            return type switch
+            {
+                "input" => IsReady ? "input:malformed" : "input:before-ready",
+                "resize" => _initPosted ? "resize:malformed" : "resize:before-init",
+                "ack" => "ack:malformed",
+                "ready" => !_initPosted ? "ready:before-init" : IsReady ? "ready:already-ready" : "ready:refused",
+                "replay-done" => !IsReady ? "replay-done:not-ready"
+                    : IsReplayDone ? "replay-done:already-done" : "replay-done:refused",
+                "focus-state" => "focus-state:malformed",
+                "copy" or "open-link" or "shortcut" => type + (IsReady ? ":malformed" : ":before-ready"),
+                "probe" => "probe:refused",
+                _ => "unknown:" + new string(
+                    [.. type.Take(16).Select(c => char.IsAsciiLetterOrDigit(c) || c == '-' ? c : '_')]),
+            };
+        }
+        catch (JsonException)
+        {
+            return "parse";
+        }
+    }
 #endif
 }
