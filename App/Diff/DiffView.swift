@@ -710,7 +710,8 @@ private struct DiffContent: View {
                 .padding(.bottom, 10)
         } else {
             DiffLineTable(
-                section: section, mode: session.diffMode, loadID: detail.loadID, repo: session.url.lastPathComponent,
+                section: section, mode: session.diffMode, loadID: detail.loadID, file: target.path,
+                repo: session.url.lastPathComponent,
                 reverts: session.revertsCommitHunks, readOnly: detail.ignoresWhitespace, wraps: wrapLines,
                 jump: session.diffJump, isFirst: isFirst, search: session.diffSearch.tableSearch(for: section.side),
                 onTable: { [session] table in

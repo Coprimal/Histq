@@ -363,6 +363,9 @@ struct DiffLineTable: NSViewRepresentable {
     let section: DiffSection
     let mode: DiffMode
     let loadID: Int
+    /// The file it shows (its path): another file starts at its top, as a new table does. The same file read again (a
+    /// stage, another commit's version) keeps the rows on screen in place.
+    var file = ""
     /// The tab's repo folder name, for the `focus` timing line.
     let repo: String
     /// A commit's diff (file history or graph): its hunks (or selected lines) can be reverted in the working tree.
@@ -1322,6 +1325,7 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         let side: DiffSide
         let wraps: Bool
         let fontSize: Double
+        let file: String
     }
 
     private var shown: Shown?
@@ -1346,7 +1350,7 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         self.view = view
         guard let table else { return }
         let key = Shown(loadID: view.loadID, mode: view.mode, side: view.section.side, wraps: view.wraps,
-                        fontSize: view.fontSize)
+                        fontSize: view.fontSize, file: view.file)
         // Before the rows reload, so the cells they make mark the new matches.
         let searchChanged = adoptSearch(view)
         DiffLayout.use(view.fontSize)
@@ -1368,6 +1372,7 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
             && zip(threads, shownThreads).allSatisfy { $0.id == $1.id && $0.line == $1.line && $0.newSide == $1.newSide }
         if !samePlaces, key != shown || threads != shownThreads || newComments?.composer != shownComposer {
             let modeChanged = shown.map { $0.mode != key.mode } ?? false
+            let fileChanged = shown.map { $0.file != key.file } ?? false
             // A table that just appeared takes the press (and the move to a match) before it as seen.
             if shown == nil {
                 jumpSerial = view.jump?.serial
@@ -1383,14 +1388,16 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
             let wasTyping = composerHasFocus()
             let typingInThread = focusedThreadBox()
             let oldRows = rows
-            // A mode change goes to the first change instead.
-            let onScreen = modeChanged ? [] : rowsOnScreen(table)
+            // A mode change goes to the first change instead, another file to its top.
+            let onScreen = modeChanged || fileChanged ? [] : rowsOnScreen(table)
             placeRows(view)
             let held = heldRow(of: onScreen, in: oldRows)
             layout = DiffLayout(rows: view.section.rows(view.mode),
                                 oneGutter: [.untracked, .file].contains(view.section.side))
-            // The rows about to show: a mode change goes to the first change (`scrollToFirstChange`).
-            measureHeights(from: modeChanged ? rows.firstIndex(where: \.isChange).map { max(0, $0 - 3) } : held?.row)
+            // The rows about to show: a mode change goes to the first change (`scrollToFirstChange`), another file to
+            // its top.
+            measureHeights(from: modeChanged ? rows.firstIndex(where: \.isChange).map { max(0, $0 - 3) }
+                : fileChanged ? 0 : held?.row)
             (table.enclosingScrollView as? DiffScrollView)?.ruler.marks =
                 view.mode == .full ? DiffChangeRuler.marks(rows) : []
             textSelection = nil
@@ -1399,6 +1406,10 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
             table.reloadData()
             table.deselectAll(nil)
             if let held { scroll(table, to: placedTop(of: held.row, in: table) - held.y) }
+            if fileChanged, let clip = table.enclosingScrollView?.contentView {
+                clip.scroll(to: .zero)
+                table.enclosingScrollView?.reflectScrolledClipView(clip)
+            }
             commentButton?.isHidden = true
             // The box closed (Esc, Cancel, Comment): give the keyboard back to the table, not the window.
             if wasTyping, composerRow == nil {
@@ -2030,11 +2041,16 @@ final class DiffTableController: NSObject, NSTableViewDataSource, NSTableViewDel
     private func showComposer(_ composer: DiffInlineComposer) {
         guard let view, let table else { return }
         shownComposer = composer
+        let oldRows = rows
+        let onScreen = rowsOnScreen(table)
         placeRows(view)
-        measureHeights()
+        let held = heldRow(of: onScreen, in: oldRows)
+        measureHeights(from: held?.row)
         textSelection = nil
         table.reloadData()
         table.deselectAll(nil)
+        // The rows on screen stay; the box then scrolls into view if it is not.
+        if let held { scroll(table, to: placedTop(of: held.row, in: table) - held.y) }
         commentButton?.isHidden = true
         focusComposer()
         #if DEBUG
