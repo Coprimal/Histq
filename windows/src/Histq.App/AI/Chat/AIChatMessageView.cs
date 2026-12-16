@@ -454,8 +454,8 @@ internal sealed partial class AIChatMessageView : Grid
     /// and Settings path, and for a proposal waiting for the user the change "3 min → 10 min" with Apply / Cancel. Every
     /// text comes from <see cref="AISettingsCatalog"/> (the call's arguments only pick the row; a value the catalog no
     /// longer allows makes the card "Can't be applied any more"), so no model text reaches it. A locked row shows a lock
-    /// and Open in Settings. A saved chat's row the catalog does not have (a Mac row, an Appearance or Terminal one)
-    /// shows "Setting" and "Can't be applied any more", without buttons.
+    /// and Open in Settings. A saved chat's row the catalog does not have (a Mac row, an Appearance one) shows
+    /// "Setting" and "Can't be applied any more", without buttons.
     /// </summary>
     private sealed class SettingCard : Grid
     {

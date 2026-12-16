@@ -34,9 +34,10 @@ internal sealed record SettingsPane(string Id, string Title, string Glyph, Func<
 
 /// <summary>
 /// The panes, in the Mac's order (general, appearance, profiles, ssh, integrations, ai, terminal); General, Profiles,
-/// SSH and Integrations (M8) and AI (M9) for now; M11 adds the others at their places (a row in <see cref="All"/> and its hook
-/// declared here). A declared pane's file builds it by implementing its hook (one implementation per hook) in this
-/// partial class, so filling General, Profiles, SSH or Integrations never touches the shell:
+/// SSH and Integrations (M8), AI (M9) and Terminal (M10) for now; M11 adds the others at their places (a row in
+/// <see cref="All"/> and its hook declared here). A declared pane's file builds it by implementing its hook (one
+/// implementation per hook) in this partial class, so filling General, Profiles, SSH or Integrations never touches the
+/// shell:
 /// <code>
 /// internal static partial class SettingsPanes
 /// {
@@ -81,6 +82,14 @@ internal static partial class SettingsPanes
             CreateAI(window, ref pane);
             return pane;
         }),
+        // M10 task 5.2: Settings › Terminal (TerminalPane.cs), after AI as on the Mac; its glyph is CommandPrompt, the
+        // command bar's Terminal toggle's.
+        new("terminal", "Terminal", "\uE756", window =>
+        {
+            UIElement? pane = null;
+            CreateTerminal(window, ref pane);
+            return pane;
+        }),
     ];
 
     /// <summary>The pane with <paramref name="id"/> (ordinal, ignoring case); null when there is none.</summary>
@@ -96,6 +105,8 @@ internal static partial class SettingsPanes
     static partial void CreateIntegrations(SettingsWindow window, ref UIElement? pane);
 
     static partial void CreateAI(SettingsWindow window, ref UIElement? pane);
+
+    static partial void CreateTerminal(SettingsWindow window, ref UIElement? pane);
 }
 
 /// <summary>A pane whose rows <see cref="SettingsWindow.Reveal"/> scrolls to and flashes: its rows tagged with ids (the
@@ -471,6 +482,13 @@ internal sealed class SettingsWindow : Window
     }
 
 #if HISTQ_QA
+    /// <summary>QA: pane <paramref name="id"/> is selected and shows, built (its page visible) or as the
+    /// skeleton.</summary>
+    internal bool QaShowsPane(string id) =>
+        string.Equals(SelectedPane, id, StringComparison.Ordinal)
+        && (_built.TryGetValue(id, out BuiltPane? page) ? page.Scroll.Visibility == Visibility.Visible
+            : _skeleton.Visibility == Visibility.Visible);
+
     /// <summary>How a reveal ended, once per <see cref="Reveal"/>: its page shown, the level it landed at ("row",
     /// "group", "pane"; "none" for an unknown pane, "dropped" when another select or the close came first) and whether
     /// the fill showed.</summary>

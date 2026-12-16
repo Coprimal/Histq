@@ -4,7 +4,7 @@
     the window. Leading: the repo dropdown, the branch dropdown and the profile chip (repo tabs only), then the workspace
     dropdown (workspace windows only). The other trailing capsules come with the milestone that implements each action
     (absent until then). Trailing: History (Undo, Redo), Sync (Pull ▾, Push ▾, Fetch), Stash and Pop, Row Height (the
-    graphs' row density), then Tools (AI Chat; Terminal, Search and Settings come with their milestones).
+    graphs' row density), then Tools (AI Chat and Terminal; Search and Settings come with their milestones).
 -->
 <UserControl
     x:Class="Histq.App.Shell.CommandBar"
@@ -23,6 +23,15 @@
         <!-- A greyed button keeps its capsule: only its icon dims. -->
         <StaticResource x:Key="ButtonBackgroundDisabled" ResourceKey="TabFillBrush" />
         <SolidColorBrush x:Key="ButtonBorderBrushDisabled" Color="Transparent" />
+        <!-- The Terminal toggle: the same capsule unchecked; checked (the drawer shows) in the accent fill. -->
+        <StaticResource x:Key="ToggleButtonBackground" ResourceKey="TabFillBrush" />
+        <StaticResource x:Key="ToggleButtonBackgroundPointerOver" ResourceKey="HoverFillBrush" />
+        <StaticResource x:Key="ToggleButtonBackgroundPressed" ResourceKey="PressedFillBrush" />
+        <StaticResource x:Key="ToggleButtonBackgroundDisabled" ResourceKey="TabFillBrush" />
+        <SolidColorBrush x:Key="ToggleButtonBorderBrush" Color="Transparent" />
+        <SolidColorBrush x:Key="ToggleButtonBorderBrushPointerOver" Color="Transparent" />
+        <SolidColorBrush x:Key="ToggleButtonBorderBrushPressed" Color="Transparent" />
+        <SolidColorBrush x:Key="ToggleButtonBorderBrushDisabled" Color="Transparent" />
         <!-- A read-only or unsaved workspace's triangle: the orange accent (lane 1), as the Mac's. -->
         <SolidColorBrush x:Key="WorkspaceWarningBrush" Color="{StaticResource Lane1Color}" />
     </UserControl.Resources>
@@ -336,23 +345,38 @@
             </DropDownButton.Flyout>
         </DropDownButton>
 
-        <!-- Tools (HeaderToolbar.swift's aiChatItem at ee39bcc, before Terminal, Search and Settings, which are not
-             ported yet): AI Chat shows or hides the selected repo tab's chat card. Hidden while Settings › AI "Show AI
-             features" is off, greyed on a Welcome tab; its sparkles (a path) and its tooltip are set in code, the
-             tooltip on a hit-testable wrapper so a greyed button still says why. -->
-        <Border
-            x:Name="AIChatTip"
+        <!-- Tools (HeaderToolbar.swift's aiChatItem and terminalItem at ee39bcc, before Search and Settings, which are
+             not ported yet): AI Chat shows or hides the selected repo tab's chat card, Terminal its terminal drawer
+             (checked while it shows). AI Chat is hidden while Settings › AI "Show AI features" is off; both are greyed
+             on a Welcome tab. AI Chat's sparkles (a path) and the tooltips are set in code, each tooltip on a
+             hit-testable wrapper so a greyed button still says why. -->
+        <StackPanel
             Grid.Column="9"
             VerticalAlignment="Center"
-            Background="Transparent">
-            <Button
-                x:Name="AIChatButton"
-                Width="32"
-                Height="{StaticResource CommandButtonHeight}"
-                Padding="0"
-                AutomationProperties.Name="AI Chat"
-                CornerRadius="14"
-                IsEnabled="False" />
-        </Border>
+            Orientation="Horizontal"
+            Spacing="8">
+            <Border x:Name="AIChatTip" Background="Transparent">
+                <Button
+                    x:Name="AIChatButton"
+                    Width="32"
+                    Height="{StaticResource CommandButtonHeight}"
+                    Padding="0"
+                    AutomationProperties.Name="AI Chat"
+                    CornerRadius="14"
+                    IsEnabled="False" />
+            </Border>
+            <Border x:Name="TerminalTip" Background="Transparent">
+                <ToggleButton
+                    x:Name="TerminalButton"
+                    Width="32"
+                    Height="{StaticResource CommandButtonHeight}"
+                    Padding="0"
+                    AutomationProperties.Name="Terminal"
+                    CornerRadius="14"
+                    IsEnabled="False">
+                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE756;" />
+                </ToggleButton>
+            </Border>
+        </StackPanel>
     </Grid>
 </UserControl>

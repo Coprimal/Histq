@@ -9,6 +9,7 @@ using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
 using Histq.App.Sidebar;
 using Histq.App.Support;
+using Histq.App.Terminal;
 using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.UI;
@@ -112,6 +113,24 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     /// <summary>The AI chat's bubble and card over panel 2 (row 1 of column 2), above what panel 2 shows.</summary>
     private readonly AIChatBubble _aiBubble;
+
+    /// <summary>Row 2 of panel 2 (ported from RepoLayoutView.swift at ee39bcc, 343-350): the drag handle (the 8 epx gap
+    /// under panel 2's cards) over the tab's terminal drawer; collapsed while the drawer is hidden, the graph taking
+    /// the room.</summary>
+    private readonly Grid _terminalArea;
+
+    /// <summary>The tab's terminal drawer, made the first time it shows and kept (collapsed) while it is hidden; null
+    /// until then.</summary>
+    private TerminalDrawer? _terminal;
+
+    /// <summary>The tab's id in the window (found by its folder), once known.</summary>
+    private Guid? _tabId;
+
+    /// <summary>The handle's drag: the pointer's Y in the layout and the drawer's height when it began.</summary>
+    private (double StartY, double StartHeight)? _terminalDrag;
+
+    /// <summary>The drawer's height while its handle is dragged; written to the window when the drag ends.</summary>
+    private double? _terminalDragHeight;
 
     /// <summary>The bubble's z-index: over the graph, a diff, the conflict editor, a tool and a pull request, which are
     /// added to the grid after it.</summary>
@@ -241,7 +260,11 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _spinnerTimer.Tick += (_, _) => ShowSpinner();
         _spinnerTimer.Start();
 
-        SizeChanged += (_, _) => ApplyWidths();
+        SizeChanged += (_, _) =>
+        {
+            ApplyWidths();
+            ApplyTerminalHeight();
+        };
         _window.Manager.PanelWidthsChanged += OnPanelWidthsChanged;
         foreach (PanelDivider divider in new[] { SidebarDivider, DetailDivider })
         {
@@ -313,6 +336,10 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         Grid.SetRow(_aiBubble, 1);
         Canvas.SetZIndex(_aiBubble, AIBubbleZIndex);
         PanelsGrid.Children.Add(_aiBubble);
+        _terminalArea = TerminalArea();
+        _banner.SizeChanged += (_, _) => ApplyTerminalHeight();
+        _window.Terminals.StateChanged += OnTerminalStateChanged;
+        ShowTerminal();
         _graph.HeadReach = () => _session.Reach;
         _session.Attach(DispatcherQueue.GetForCurrentThread());
         _session.Start();
@@ -391,6 +418,9 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             return;
         _closed = true;
         _window.Manager.ProfileLibrary.Changed -= OnProfilesChanged;
+        // The page goes; the shell keeps running (the window's, until its tab leaves).
+        _window.Terminals.StateChanged -= OnTerminalStateChanged;
+        _terminal?.Release();
         // The bubble first: the chat's turn, stopped by the session's Dispose, then redraws nothing in a closing layout.
         _aiBubble.Release();
         _session.Dispose();
@@ -437,7 +467,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// else the graph's search.</summary>
     private void OnFindInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
-        if (_closed || !_isShown)
+        // A focused terminal page keeps Ctrl+F (the shell's).
+        if (_closed || !_isShown || TerminalWebView.HasFocus(XamlRoot))
             return;
         if (IsDiffOpen)
         {
@@ -459,7 +490,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// focused line.</summary>
     private void OnLayoutKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key != VirtualKey.Escape)
+        // A focused terminal page keeps Esc (the shell's): the diff or tool above it stays.
+        if (e.Key != VirtualKey.Escape || TerminalWebView.HasFocus(XamlRoot))
             return;
         if (IsDiffOpen)
         {
@@ -978,6 +1010,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         int span = isPull ? 3 : 1;
         Grid.SetColumnSpan(card.Card, span);
         Grid.SetColumnSpan(_banner, span);
+        Grid.SetColumnSpan(_terminalArea, span);
         SetShown(DetailPanel, !isPull);
         SetShown(DetailDivider, !isPull);
         AutomationProperties.SetName(card.Card, isPull ? _session.Hosting.Kind.PullRequestNoun : "Issue");
@@ -1098,6 +1131,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _issueView?.Hide();
         card.Hide();
         Grid.SetColumnSpan(_banner, 1);
+        Grid.SetColumnSpan(_terminalArea, 1);
         SetShown(DetailPanel, true);
         SetShown(DetailDivider, true);
         if (SetShown(card.Card, false) is not false || IsFileOpen || IsToolOpen)
@@ -2147,7 +2181,11 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             return;
         _session.SetShown(shown);
         if (shown)
+        {
             _session.RefreshOnShow();
+            // Another tab's drag may have changed the window's drawer height meanwhile.
+            ApplyTerminalHeight();
+        }
     }
 
     private void HidePlaceholder()
@@ -2235,6 +2273,129 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             _window.Manager.SetPanelWidths(ended);
         ApplyWidths();
     }
+
+    // Terminal drawer
+
+    /// <summary>The tab's terminal drawer, for probes; null until it first shows.</summary>
+    internal TerminalDrawer? Terminal => _terminal;
+
+    /// <summary>This layout's tab id (<see cref="ProfileTab"/>), kept once found.</summary>
+    private Guid? TabId => _tabId ??= ProfileTab()?.Id;
+
+    /// <summary>Row 2 of panel 2: the handle over the drawer's place. Constructor only.</summary>
+    private Grid TerminalArea()
+    {
+        var area = new Grid { Visibility = Visibility.Collapsed };
+        area.RowDefinitions.Add(new RowDefinition { Height = new GridLength(RepoLayoutMetrics.Gap) });
+        area.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        var handle = new DrawerHandle();
+        handle.PointerPressed += OnTerminalHandlePressed;
+        handle.PointerMoved += OnTerminalHandleMoved;
+        handle.PointerReleased += OnTerminalHandleReleased;
+        handle.PointerCaptureLost += (_, _) =>
+        {
+            if (_terminalDrag is not null)
+                EndTerminalDrag();
+        };
+        area.Children.Add(handle);
+        Grid.SetRow(area, 2);
+        Grid.SetColumn(area, 2);
+        PanelsGrid.Children.Add(area);
+        return area;
+    }
+
+    private void OnTerminalStateChanged(Guid tabId)
+    {
+        if (!_closed && tabId == TabId)
+            ShowTerminal();
+    }
+
+    /// <summary>The tab's drawer as <see cref="WindowTerminals"/> has it, in the call (the click's frame): made the
+    /// first time it shows, then shown or collapsed with its row.</summary>
+    private void ShowTerminal()
+    {
+        if (_closed || TabId is not { } tabId)
+            return;
+        TerminalDrawerState state = _window.Terminals.StateOf(tabId);
+        // The drawer hides (or its shell ended) with the focus in it: what panel 2 shows takes it, the graph unless a
+        // diff or tool is open above (TerminalPanel.swift returnFocusToGraph at ee39bcc); asked before the page closes
+        // or collapses.
+        if (!state.Shown && _isShown && _terminal is not null && _terminalArea.Visibility == Visibility.Visible
+            && HasFocusInside(_terminal))
+        {
+            FocusPanel2();
+        }
+
+        if (state.Shown && _terminal is null)
+        {
+            _terminal = new TerminalDrawer(_window.Terminals, tabId, _path, _window.Manager.Preferences);
+            Grid.SetRow(_terminal, 1);
+            _terminalArea.Children.Add(_terminal);
+        }
+
+        _terminal?.Show(state);
+        _terminalArea.Visibility = state.Shown ? Visibility.Visible : Visibility.Collapsed;
+        ApplyTerminalHeight();
+    }
+
+    /// <summary>The height panel 2's cards, the handle and the drawer share (the layout's, less the banner).</summary>
+    private double TerminalAvailable => PanelsGrid.ActualHeight - PanelsGrid.RowDefinitions[0].ActualHeight;
+
+    /// <summary>Sets the drawer to the drag's or the window's height, clamped to the panel; never from a layout
+    /// pass.</summary>
+    private void ApplyTerminalHeight()
+    {
+        if (_closed || _terminal is null)
+            return;
+        double height = TerminalDrawer.Clamped(
+            _terminalDragHeight ?? _window.Terminals.DrawerHeight, TerminalAvailable);
+        if (_terminal.Height != height)
+            _terminal.Height = height;
+    }
+
+    private void OnTerminalHandlePressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (sender is not DrawerHandle handle || _terminal is null || _terminalDrag is not null
+            || !e.GetCurrentPoint(handle).Properties.IsLeftButtonPressed || !handle.CapturePointer(e.Pointer))
+            return;
+        double start = double.IsFinite(_terminal.Height) ? _terminal.Height : _terminal.ActualHeight;
+        _terminalDrag = (e.GetCurrentPoint(this).Position.Y, start);
+        e.Handled = true;
+    }
+
+    /// <summary>Up makes the drawer taller.</summary>
+    private void OnTerminalHandleMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (_terminalDrag is not { } drag)
+            return;
+        double dy = e.GetCurrentPoint(this).Position.Y - drag.StartY;
+        if (!double.IsFinite(dy))
+            return;
+        _terminalDragHeight = TerminalDrawer.Clamped(drag.StartHeight - dy, TerminalAvailable);
+        ApplyTerminalHeight();
+        e.Handled = true;
+    }
+
+    private void OnTerminalHandleReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (_terminalDrag is null)
+            return;
+        EndTerminalDrag();
+        ((UIElement)sender).ReleasePointerCapture(e.Pointer);
+        e.Handled = true;
+    }
+
+    /// <summary>The drag ended: its height becomes the window's (every drawer of this window takes it; no
+    /// preference, as on the Mac).</summary>
+    private void EndTerminalDrag()
+    {
+        double? height = _terminalDragHeight;
+        _terminalDrag = null;
+        _terminalDragHeight = null;
+        if (height is { } ended && !_closed)
+            _window.Terminals.DrawerHeight = ended;
+        ApplyTerminalHeight();
+    }
 }
 
 /// <summary>
@@ -2263,6 +2424,18 @@ public sealed partial class PanelDivider : Grid
     {
         Background = new SolidColorBrush(Colors.Transparent);
         ProtectedCursor = InputSystemCursor.Create(InputSystemCursorShape.SizeWestEast);
+    }
+}
+
+/// <summary>The gap above the terminal drawer that drags its height (TerminalPanel.swift's handle at ee39bcc,
+/// 393-414): hit-testable across its whole area, with the row-resize pointer; hidden from UI Automation.</summary>
+internal sealed partial class DrawerHandle : Grid
+{
+    public DrawerHandle()
+    {
+        Background = new SolidColorBrush(Colors.Transparent);
+        ProtectedCursor = InputSystemCursor.Create(InputSystemCursorShape.SizeNorthSouth);
+        AutomationProperties.SetAccessibilityView(this, AccessibilityView.Raw);
     }
 }
 

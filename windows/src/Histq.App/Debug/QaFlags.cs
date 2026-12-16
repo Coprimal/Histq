@@ -18,6 +18,7 @@ using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
 using Histq.App.Sidebar;
+using Histq.App.Terminal;
 using Histq.Core;
 using Histq.Platform.SystemServices;
 using Microsoft.UI.Xaml;
@@ -132,6 +133,14 @@ namespace Histq.App
     /// <c>squash-message</c> and <c>pr-describe</c> with its <c>Probes\ai.json</c> and the openers
     /// <c>-HistqRewordRow</c>, <c>-HistqOpenSquash</c> and <c>-HistqOpenCreatePR</c> (see <see cref="QaAICardRun"/>)
     /// and the chat run with its <c>Probes\ai-chat.json</c> (see <see cref="QaAIChatRun"/>).</item>
+    /// <item><c>-HistqTerminalSpike &lt;repoFolder&gt;</c> (with <c>-HistqStateDir</c>, M10 gate T1): two terminals over
+    /// the first window, timed into <c>Probes\terminal-gate.json</c>, then exit; see <see cref="QaTerminalRun"/>.</item>
+    /// <item><c>-HistqTerminal &lt;case&gt;</c> (with <c>-HistqStateDir</c> and a repo tab, e.g. <c>-HistqOpen
+    /// &lt;repo&gt;</c>, alone; M10 gates T2 and T3): the drawer's lifetime and isolation cases into
+    /// <c>Probes\terminal-&lt;case&gt;.json</c>, then exit; see <see cref="QaTerminalCaseRun"/>. Both take
+    /// <c>-HistqTerminalShell &lt;cmd|powershell|pwsh&gt;</c> (without it: the login shell).</item>
+    /// <item><c>-HistqTerminalOpen YES</c> (with a repo tab; M10 exit): the drawer opened and its shell idle before the
+    /// repo probes, see <see cref="QaRepoProbes"/>.</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -241,6 +250,12 @@ namespace Histq.App
         /// <summary>The AI chat run (<see cref="QaAIChatRun"/>); null without <c>-HistqAIChatAsk</c>.</summary>
         private readonly QaAIChatRun? _aiChatRun;
 
+        /// <summary>The terminal gate run (<see cref="QaTerminalRun"/>); null without <c>-HistqTerminalSpike</c>.</summary>
+        private readonly QaTerminalRun? _terminalRun;
+
+        /// <summary>The terminal case run (<see cref="QaTerminalCaseRun"/>); null without <c>-HistqTerminal</c>.</summary>
+        private readonly QaTerminalCaseRun? _terminalCaseRun;
+
         private QaFlags(
             string? openWorkspace, string? saveWorkspace, QaTabProbes? tabProbes, QaRowClickProbe? rowProbe,
             QaRepoProbes? repoProbes, QaSshProbe? sshProbe, QaNetEnvProbe? netEnvProbe,
@@ -248,10 +263,12 @@ namespace Histq.App
             QaToastProbe? toastProbe, QaCloneProbe? cloneProbe, QaSyncProbe? syncProbe, QaWorktreeProbe? worktreeProbe,
             QaSubmoduleProbe? submoduleProbe, QaCloneDialogProbe? cloneDialogProbe, QaPatchProbe? patchProbe,
             QaHtmlRun? htmlRun, QaSignInRun? signInRun, QaPrRun? prRun, QaAvatarRun? avatarRun, string? openSettings,
-            QaAIRun? aiRun, QaAIChatRun? aiChatRun)
+            QaAIRun? aiRun, QaAIChatRun? aiChatRun, QaTerminalRun? terminalRun, QaTerminalCaseRun? terminalCaseRun)
         {
             _aiRun = aiRun;
             _aiChatRun = aiChatRun;
+            _terminalRun = terminalRun;
+            _terminalCaseRun = terminalCaseRun;
             _htmlRun = htmlRun;
             _avatarRun = avatarRun;
             _signInRun = signInRun;
@@ -312,7 +329,7 @@ namespace Histq.App
                 QaSubmoduleProbe.Read(arguments), QaCloneDialogProbe.Read(arguments), QaPatchProbe.Read(arguments),
                 QaHtmlRun.Read(arguments), QaSignInRun.Read(arguments), QaPrRun.Read(arguments),
                 QaAvatarRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)), QaAIRun.Read(arguments),
-                QaAIChatRun.Read(arguments));
+                QaAIChatRun.Read(arguments), QaTerminalRun.Read(arguments), QaTerminalCaseRun.Read(arguments));
         }
 
         /// <summary>
@@ -339,6 +356,8 @@ namespace Histq.App
             _avatarRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _aiRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _aiChatRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _terminalRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _terminalCaseRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);
@@ -2518,6 +2537,13 @@ namespace Histq.App
     /// closes it before the quit. E.g. <c>-HistqOpRun "branch-create qa-activity;checkout
     /// https://qa:qa-secret@example.invalid/x" -HistqOpenActivityLog YES</c> on a fresh fx-ops copy, checked by
     /// <c>qa-data.sh check-activity</c>.</item>
+    /// <item><c>-HistqTerminalOpen YES</c> (M10 exit: the M4 perf gates with a drawer open and its shell idle): once
+    /// the log is complete, before the other probes, the shown repo tab's drawer opens as Ctrl+` opens it
+    /// (<see cref="WindowTerminals.Open"/>), then waits until its shell started, its page replayed and the
+    /// shell's output was quiet for 1 s (at most 60 s); <c>Probes\terminal-open.json</c>: <c>ok</c>, <c>shell</c>
+    /// (the shell's file name), <c>openToIdleMs</c> and <c>error</c>. tool-walk.json and editor-run.json then also
+    /// record <c>terminalOpen</c> (read with <c>aiBubbleShown</c>) and <c>terminalStillOpen</c> (after the runs or
+    /// steps): the drawer shown with that same shell running. Alone, the app stays up with the drawer open.</item>
     /// </list>
     /// The probes run in that order (load, rows, scroll, open file, diff scroll, watch, stage file, stage line, tool
     /// walk, editor run, conflict run, long-line run, op run, rebase run, activity log) once the
@@ -2550,6 +2576,7 @@ namespace Histq.App
         private const string LongLineRunFlag = "-HistqLongLineRun";
         private const string RebaseRunFlag = "-HistqRebaseRun";
         private const string ActivityLogFlag = "-HistqOpenActivityLog";
+        private const string TerminalOpenFlag = "-HistqTerminalOpen";
         private const string SshKeyFlag = "-HistqSshKey";
         private const string OpCommitMessage = "QA commit";
         private const string OpAmendMessage = "QA amend";
@@ -2567,6 +2594,10 @@ namespace Histq.App
         /// <see cref="StepLimit"/>, so git is stopped before the run gives up.</summary>
         private static readonly TimeSpan NetLimit = TimeSpan.FromSeconds(45);
         private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(15);
+
+        /// <summary><c>-HistqTerminalOpen</c>'s bound, and the quiet output that counts as the shell idle.</summary>
+        private static readonly TimeSpan TerminalOpenLimit = TimeSpan.FromSeconds(60);
+        private static readonly TimeSpan TerminalQuiet = TimeSpan.FromSeconds(1);
 
         private readonly string? _find;
         private readonly bool _showHidden;
@@ -2614,6 +2645,12 @@ namespace Histq.App
 
         /// <summary><c>-HistqOpenActivityLog YES</c>: the Activity log opens after the other probes.</summary>
         private bool _openActivityLog;
+
+        /// <summary><c>-HistqTerminalOpen YES</c>: the drawer opens, its shell idle, before the other probes.</summary>
+        private bool _terminalOpen;
+
+        /// <summary>The drawer <c>-HistqTerminalOpen</c> opened: its window, tab and shell; null until then.</summary>
+        private (MainWindow Window, Guid TabId, TerminalSession Session)? _openedTerminal;
 
         /// <summary><c>-HistqSshKey</c>'s key path (the op-run fetch steps' QA profile); null without it.</summary>
         private string? _sshKey;
@@ -2679,10 +2716,12 @@ namespace Histq.App
                 _longLineRun = QaFlags.NonEmpty(flags.String(LongLineRunFlag)),
                 _rebaseRun = QaFlags.NonEmpty(flags.String(RebaseRunFlag)),
                 _openActivityLog = Yes(flags.String(ActivityLogFlag)),
+                _terminalOpen = Yes(flags.String(TerminalOpenFlag)),
                 _sshKey = QaFlags.NonEmpty(flags.String(SshKeyFlag)),
             };
             return find is null && !probes._showHidden && !probes.Exits && probes._openFile is null
                 && probes._authorFilter is null && probes._focusLine is null && !probes._openActivityLog
+                && !probes._terminalOpen
                 ? null
                 : probes;
         }
@@ -2721,6 +2760,8 @@ namespace Histq.App
                 _pending.Add("rebase-run.json");
             if (_openActivityLog && Exits)
                 _pending.Add("activity-log.json");
+            if (_terminalOpen)
+                _pending.Add("terminal-open.json");
             if (Exits)
             {
                 _ = Task.Delay(Watchdog).ContinueWith(
@@ -2792,6 +2833,8 @@ namespace Histq.App
                 await ready;
                 await windows.QaSettleAsync(SettleLimit);
                 RepoLayoutView layout = await CompleteLayoutAsync(windows);
+                if (_terminalOpen)
+                    await OpenTerminalAsync(windows);
                 if (_showHidden)
                     layout.QaSidebar.QaShowHidden();
                 // With an open file the find goes to its diff, once it shows (below).
@@ -2801,7 +2844,8 @@ namespace Histq.App
                     await ShadeProbeAsync("author-filter.json", () => AuthorFilterAsync(layout, email));
                 if (_focusLine is { } line)
                     await ShadeProbeAsync("focus-line.json", () => FocusLineAsync(layout, line));
-                // -HistqOpenFile alone (no probe) still opens its file, then the app stays up; so does the Activity log.
+                // -HistqOpenFile alone (no probe) still opens its file, then the app stays up; so do the Activity log and
+                // -HistqTerminalOpen's drawer.
                 if (!Exits && _openFile is null && !_openActivityLog)
                     return;
                 if (_load)
@@ -3394,6 +3438,7 @@ namespace Histq.App
                 ReadAIChat(layout, out bool bubbleShown, out bool chatGenerating);
                 result.AiBubbleShown = bubbleShown;
                 result.AiChatGenerating = chatGenerating;
+                result.TerminalOpen = TerminalStillOpen();
                 for (int run = 0; run < runs; run++)
                 {
                     result.Runs.Add(await MeasureToolAsync(layout, tool));
@@ -3401,6 +3446,8 @@ namespace Histq.App
                     await QaTabProbes.FramesAsync(QuietFrames);
                     await Task.Delay(300);
                 }
+
+                result.TerminalStillOpen = TerminalStillOpen();
 
                 List<double> first = [.. result.Runs.Select(r => r.FirstRowsMs).Order()];
                 int middle = first.Count / 2;
@@ -3427,6 +3474,67 @@ namespace Histq.App
             bubbleShown = layout.ChatBubble.QaLogoShown;
             chatGenerating = layout.QaSession.AIChat.IsGenerating;
         }
+
+        /// <summary><c>-HistqTerminalOpen</c>: the front window's selected repo tab's drawer opened as Ctrl+` opens it,
+        /// then awaited until its shell started, its page replayed and the shell's output was quiet for
+        /// <see cref="TerminalQuiet"/> (idle at its prompt), written to terminal-open.json (with the error when it does
+        /// not come, then thrown on). UI thread.</summary>
+        private async Task OpenTerminalAsync(WindowManager windows)
+        {
+            var result = new TerminalOpenResult();
+            try
+            {
+                MainWindow window = windows.Windows[0];
+                Guid tabId = window.Tabs.SelectedTabId
+                    ?? throw new InvalidOperationException($"{TerminalOpenFlag}: no tab is selected");
+                long start = Stopwatch.GetTimestamp();
+                window.Terminals.Open(tabId);
+                TerminalSession? idle = null;
+                long seenBytes = -1, quietSince = 0;
+                while (idle is null)
+                {
+                    if (Stopwatch.GetElapsedTime(start) > TerminalOpenLimit)
+                        throw new TimeoutException($"{TerminalOpenFlag}: the shell was not idle within {TerminalOpenLimit.TotalSeconds} s");
+                    TerminalDrawerState state = window.Terminals.StateOf(tabId);
+                    if (state.Error is not null)
+                        throw new InvalidOperationException($"{TerminalOpenFlag}: the drawer refused to start the shell");
+                    if (state.Session is { IsStarted: true, IsEnded: false } session
+                        && window.QaContentHost.MenuHostOf(tabId) is RepoLayoutView { Terminal.View.IsReplayDone: true })
+                    {
+                        long bytes = session.TotalBytes;
+                        if (bytes != seenBytes)
+                            (seenBytes, quietSince) = (bytes, Stopwatch.GetTimestamp());
+                        else if (bytes > 0 && Stopwatch.GetElapsedTime(quietSince) >= TerminalQuiet)
+                            idle = session;
+                    }
+
+                    if (idle is null)
+                        await Task.Delay(50);
+                }
+
+                _openedTerminal = (window, tabId, idle);
+                result.OpenToIdleMs = Math.Round(Stopwatch.GetElapsedTime(start).TotalMilliseconds, 1);
+                using (Process shell = Process.GetProcessById(idle.ProcessId))
+                    result.Shell = shell.ProcessName + ".exe";
+                result.Ok = true;
+            }
+            catch (Exception error)
+            {
+                result.Error = error.Message;
+                Write("terminal-open.json", result);
+                throw;
+            }
+
+            Write("terminal-open.json", result);
+        }
+
+        /// <summary>The drawer <c>-HistqTerminalOpen</c> opened is shown with that same shell running; null without the
+        /// flag. UI thread.</summary>
+        private bool? TerminalStillOpen() =>
+            _openedTerminal is { } opened
+                ? opened.Window.Terminals.StateOf(opened.TabId) is { Shown: true, Session: { IsEnded: false } now }
+                    && ReferenceEquals(now, opened.Session)
+                : null;
 
         /// <summary><c>-HistqToolWalk</c>'s tool and run count: <c>&lt;kind&gt;[:&lt;path&gt;][,&lt;runs&gt;]</c>, the runs
         /// after the last comma.</summary>
@@ -3615,6 +3723,7 @@ namespace Histq.App
                 ReadAIChat(layout, out bool bubbleShown, out bool chatGenerating);
                 result.AiBubbleShown = bubbleShown;
                 result.AiChatGenerating = chatGenerating;
+                result.TerminalOpen = TerminalStillOpen();
 
                 // The open: the view is taken in the change that made it (after the diff's own handler), so its load's
                 // colours are not missed; plain text has them at once, in the view's SetText.
@@ -3678,6 +3787,7 @@ namespace Histq.App
                 result.OpenToTextMs = openMs;
                 if (result.Refused is not null || view is not { } editorView)
                 {
+                    result.TerminalStillOpen = TerminalStillOpen();
                     result.Ok = true;
                     Write("editor-run.json", result);
                     return;
@@ -3778,6 +3888,7 @@ namespace Histq.App
 
                 // Edits not saved by a save or keepmine step stay in the editor; the last one's colours are awaited.
                 await ColoursAsync();
+                result.TerminalStillOpen = TerminalStillOpen();
                 result.Ok = true;
 
                 async Task KeyAsync(EditorStep entry, int line, Action key)
@@ -7339,8 +7450,18 @@ namespace Histq.App
             public string? Measure { get; set; }
             public bool? AiBubbleShown { get; set; }
             public bool? AiChatGenerating { get; set; }
+            public bool? TerminalOpen { get; set; }
+            public bool? TerminalStillOpen { get; set; }
             public List<ToolRun> Runs { get; set; } = [];
             public double? MedianFirstRowsMs { get; set; }
+            public string? Error { get; set; }
+        }
+
+        private sealed class TerminalOpenResult
+        {
+            public bool Ok { get; set; }
+            public string? Shell { get; set; }
+            public double? OpenToIdleMs { get; set; }
             public string? Error { get; set; }
         }
 
@@ -7360,6 +7481,8 @@ namespace Histq.App
             public string? Message { get; set; }
             public bool? AiBubbleShown { get; set; }
             public bool? AiChatGenerating { get; set; }
+            public bool? TerminalOpen { get; set; }
+            public bool? TerminalStillOpen { get; set; }
             public double? OpenToTextMs { get; set; }
             public List<EditorStep> Steps { get; set; } = [];
             public string? Error { get; set; }
@@ -19780,6 +19903,9 @@ namespace Histq.App
         /// <summary>The window's command bar (<see cref="QaSyncProbe"/> clicks its Sync capsule).</summary>
         internal Shell.CommandBar QaCommandBar => AppCommandBar;
 
+        /// <summary>The window's title bar (<see cref="QaTerminalCaseRun"/>'s buttons case reads its View menu).</summary>
+        internal Shell.TitleBar QaTitleBar => AppTitleBar;
+
         /// <summary>The shown tabs view draws the tab <paramref name="id"/> as selected.</summary>
         internal bool QaShowsSelected(Guid id) =>
             TabPosition == TabPosition.Left ? VerticalTabs.QaShowsSelected(id) : AppTitleBar.TabStrip.QaShowsSelected(id);
@@ -19954,6 +20080,21 @@ namespace Histq.App.Shell
         internal Microsoft.UI.Xaml.Controls.Button QaPullButton => PullButton;
 
         internal Microsoft.UI.Xaml.Controls.Button QaPushButton => PushButton;
+
+        /// <summary>The Tools capsule's Terminal toggle (<see cref="QaTerminalCaseRun"/>'s buttons case).</summary>
+        internal Microsoft.UI.Xaml.Controls.Primitives.ToggleButton QaTerminalButton => TerminalButton;
+    }
+
+    /// <summary>View › Show / Hide Terminal as <see cref="QaTerminalCaseRun"/>'s buttons case reads it.</summary>
+    public sealed partial class TitleBar
+    {
+        /// <summary>The item as the View menu shows it once opened (its text and state refreshed as the menu's opening
+        /// refreshes them).</summary>
+        internal Microsoft.UI.Xaml.Controls.MenuFlyoutItem QaOpenedTerminalItem()
+        {
+            UpdateTerminalItem();
+            return _terminalItem;
+        }
     }
 
     /// <summary>The workspace commands as <see cref="QaFlags"/> drives them, through the same paths as the menus, with
@@ -21018,6 +21159,10 @@ namespace Histq.App.Editor
             selection.SetRange(selection.StartPosition, selection.StartPosition + 1);
             selection.SetText(Microsoft.UI.Text.TextSetOptions.None, string.Empty);
         }
+
+        /// <summary>The keyboard focus into the editor's text control, as a click gives it (<see cref="QaTerminalCaseRun"/>'s
+        /// keys case); false when it cannot take it.</summary>
+        internal bool QaFocusText() => _box.Focus(FocusState.Programmatic);
     }
 }
 namespace Histq.App.Shell

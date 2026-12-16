@@ -206,6 +206,93 @@ public sealed class GitInvocationTests
         Assert.Contains("commit.gpgSign=true", config);
     }
 
+    // Terminal environment.
+
+    // The terminal's shell gets none of Histq's variables, git config list, askpass programs or per-drive folders, but
+    // gets the profile's identity and key, its type and the user's own variables.
+    [Fact]
+    public void TerminalEnvironmentDropsHistqVariables()
+    {
+        GitInvocation.SshToolsOverride.Value = new SshTools(null, null, null);
+        var inherited = new Dictionary<string, string>
+        {
+            ["PATH"] = @"C:\Windows\System32", ["TERM"] = "dumb",
+            ["HISTQ_X"] = "histq", ["histq_git_token_0"] = "token-value",
+            ["GIT_CONFIG_COUNT"] = "41", ["GIT_CONFIG_KEY_0"] = "core.fsmonitor", ["GIT_CONFIG_VALUE_0"] = "evil-0",
+            ["GIT_CONFIG_KEY_40"] = "core.pager", ["GIT_CONFIG_VALUE_40"] = "evil-40",
+            ["GIT_CONFIG_PARAMETERS"] = "'alias.st'='!evil'",
+            ["GIT_ASKPASS"] = "evil-askpass", ["SSH_ASKPASS"] = "evil-askpass", ["SSH_ASKPASS_REQUIRE"] = "never",
+            ["=C:"] = @"C:\evil",
+        };
+        var profile = TestProfile with { Ssh = new ProfileSshKey.KeyFile("/keys/id_ed25519") };
+
+        var env = GitInvocation.TerminalEnvironment(profile, inherited);
+
+        Assert.DoesNotContain(env, entry => entry.Key.StartsWith("HISTQ_", StringComparison.OrdinalIgnoreCase)
+                                            || entry.Key.StartsWith('=') || entry.Value.Contains("evil", StringComparison.Ordinal)
+                                            || entry.Value.Contains("token-value", StringComparison.Ordinal));
+        foreach (var key in new[] { "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_KEY_40", "GIT_ASKPASS", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE" })
+        {
+            Assert.False(env.ContainsKey(key), key);
+        }
+
+        Assert.Equal(
+            [
+                "user.name=Profile Person", "user.email=profile@histq.invalid",
+                "author.name=Profile Person", "author.email=profile@histq.invalid",
+                "committer.name=Profile Person", "committer.email=profile@histq.invalid", "commit.gpgSign=false",
+            ],
+            ConfigEntries(env));
+        Assert.Equal("ssh -i '/keys/id_ed25519' -o IdentitiesOnly=yes", env["GIT_SSH_COMMAND"]);
+        Assert.Equal("xterm-256color", env["TERM"]);
+        Assert.Equal("truecolor", env["COLORTERM"]);
+        Assert.Equal(@"C:\Windows\System32", env["path"]);
+        Assert.False(env.ContainsKey("GIT_TERMINAL_PROMPT"));
+        Assert.False(env.ContainsKey("LC_ALL"));
+    }
+
+    // Without a profile the terminal adds only its type; a profile with no identity and the SSH agent adds only its
+    // "no signing" and keeps the user's own ssh command. The user's variables stay either way.
+    [Fact]
+    public void TerminalEnvironmentKeepsUserVariables()
+    {
+        var inherited = new Dictionary<string, string>
+        {
+            ["PATH"] = @"C:\Windows\System32", ["HOME"] = @"C:\Users\someone", ["GIT_SSH_COMMAND"] = "ssh -v",
+        };
+
+        var plain = GitInvocation.TerminalEnvironment(null, inherited);
+        Assert.Equal(
+            ["COLORTERM", "GIT_SSH_COMMAND", "HOME", "PATH", "TERM"], plain.Keys.Order(StringComparer.Ordinal).ToArray());
+        Assert.Equal(@"C:\Users\someone", plain["HOME"]);
+
+        var blank = TestProfile with { Identity = new ProfileIdentity(" ", "") };
+        var env = GitInvocation.TerminalEnvironment(blank, inherited);
+        Assert.Equal(["commit.gpgSign=false"], ConfigEntries(env));
+        Assert.Equal("ssh -v", env["GIT_SSH_COMMAND"]);
+        Assert.Equal(@"C:\Windows\System32", env["PATH"]);
+        Assert.Equal(@"C:\Users\someone", env["HOME"]);
+    }
+
+    // The terminal's key-file ssh command stays interactive (no BatchMode), and a key path holding `$(` and a backtick
+    // reaches ssh as one literal -i argument: git's sh expands nothing in it.
+    [Fact]
+    public async Task TerminalSshCommandIsInteractiveAndQuoted()
+    {
+        GitInvocation.SshToolsOverride.Value = new SshTools(null, null, null);
+        using var sandbox = await Sandbox.CreateAsync();
+        var keyPath = Path.Combine(sandbox.Root, "k $(echo x) `echo y`", "id_ed25519");
+        var profile = TestProfile with { Ssh = new ProfileSshKey.KeyFile(keyPath) };
+        var command = GitInvocation.TerminalEnvironment(profile, sandbox.Base)["GIT_SSH_COMMAND"];
+        Assert.DoesNotContain("BatchMode", command, StringComparison.Ordinal);
+
+        var shell = new GitRunner(OperatingSystem.IsWindows() ? await Fixtures.BashAsync() : "/bin/sh");
+        var output = await shell.RunAsync(
+            ["-c", "ssh() { printf '%s\\0' \"$@\"; }\n" + command], sandbox.Root, sandbox.Base,
+            timeout: TimeSpan.FromSeconds(10), ct: Token);
+        Assert.Equal(["-i", Fixtures.ShellPath(keyPath), "-o", "IdentitiesOnly=yes"], output.Text.Split('\0')[..^1]);
+    }
+
     public static TheoryData<string, string> BlankSigningKeys => new()
     {
         { "gpg", "" }, { "gpg", "  " }, { "ssh", "" }, { "ssh", " \n" },

@@ -6,6 +6,7 @@ using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
+using Histq.App.Terminal;
 using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.UI;
@@ -54,6 +55,9 @@ public sealed partial class MainWindow : Window
 
     /// <summary>This window's tabs; change them only through <see cref="Apply"/>.</summary>
     internal WindowTabs Tabs { get; }
+
+    /// <summary>This window's tabs' terminals (their shells and drawers); its close ends them.</summary>
+    internal WindowTerminals Terminals { get; }
 
     /// <summary>The window in the Window menu: its selected tab's title.</summary>
     internal string MenuTitle => Tabs.SelectedIndex is { } index ? DisplayText.Sanitize(Tabs.Tabs[index].Title) : "Histq";
@@ -148,6 +152,8 @@ public sealed partial class MainWindow : Window
         Manager = manager;
         Tabs = tabs;
         InitializeComponent();
+        // Before the first Apply, whose Sync reconciles it.
+        Terminals = new WindowTerminals(this);
         Title = "Histq";
         // Settings › General › Notifications, read off the UI thread (once for every window).
         ToastHost.FollowLevel(manager.Preferences);

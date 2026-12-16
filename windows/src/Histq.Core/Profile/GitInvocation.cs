@@ -405,18 +405,79 @@ public static partial class GitInvocation
     /// fails as Auth instead of logging in with an agent or default key of another account. Ported from
     /// GitInvocation.swift at 24127bc (sshCommand).
     /// </summary>
-    internal static string SshCommand(ProfileSshKey key)
+    internal static string SshCommand(ProfileSshKey key) => SshCommand(key, " -o BatchMode=yes");
+
+    /// <summary><see cref="SshCommand(ProfileSshKey)"/> with <paramref name="batch"/> after the program (empty in a terminal).</summary>
+    private static string SshCommand(ProfileSshKey key, string batch)
     {
         var program = SshProgram;
-        var ssh = program == PlainSsh ? program : ShellQuoted(ShellPath(program));
+        var ssh = (program == PlainSsh ? program : ShellQuoted(ShellPath(program))) + batch;
         return key switch
         {
             ProfileSshKey.KeyFile file when SshKeyGenerator.IsUncOrDevicePath(file.Path) =>
-                $"{ssh} -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o PubkeyAuthentication=no",
+                $"{ssh} -o IdentitiesOnly=yes -o IdentityAgent=none -o PubkeyAuthentication=no",
             ProfileSshKey.KeyFile file =>
-                $"{ssh} -o BatchMode=yes -i {ShellQuoted(ShellPath(file.Path))} -o IdentitiesOnly=yes",
-            _ => $"{ssh} -o BatchMode=yes",
+                $"{ssh} -i {ShellQuoted(ShellPath(file.Path))} -o IdentitiesOnly=yes",
+            _ => ssh,
         };
+    }
+
+    /// <summary>
+    /// The whole environment of a terminal's shell: <paramref name="baseEnvironment"/> (Histq's own) without what
+    /// belongs to Histq or to a git command it runs (<see cref="IsTerminalStripped"/>), then the terminal's type, then
+    /// the profile's identity and signing as command-scope config (from 0: they replace an inherited list) and, for a
+    /// key file, the ssh command. Unlike <see cref="Environment"/> git and ssh stay interactive (no <c>BatchMode</c>,
+    /// no <c>GIT_TERMINAL_PROMPT=0</c>, no <c>LC_ALL</c>), since the user can answer a prompt there; with the SSH agent
+    /// it sets no ssh command, so the user's own <c>GIT_SSH_COMMAND</c>, <c>core.sshCommand</c> and ssh config apply.
+    /// No token, credential helper or askpass program ever reaches it. Keys are case-insensitive (Windows). Ported from
+    /// GitInvocation.swift at ee39bcc (terminalProcessEnvironment).
+    /// </summary>
+    public static Dictionary<string, string> TerminalEnvironment(
+        Profile? profile, IReadOnlyDictionary<string, string> baseEnvironment)
+    {
+        var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, value) in baseEnvironment)
+        {
+            if (!IsTerminalStripped(key))
+            {
+                env[key] = value;
+            }
+        }
+
+        env["TERM"] = "xterm-256color";
+        env["COLORTERM"] = "truecolor";
+        if (profile is not null)
+        {
+            if (profile.Ssh is ProfileSshKey.KeyFile file)
+            {
+                env["GIT_SSH_COMMAND"] = SshCommand(file, "");
+            }
+
+            Append([.. IdentityConfig(profile), .. SigningConfig(profile)], env);
+        }
+
+        foreach (var key in env.Keys.Where(key => key.StartsWith("HISTQ_", StringComparison.OrdinalIgnoreCase)).ToList())
+        {
+            env.Remove(key);
+        }
+
+        return env;
+    }
+
+    /// <summary>
+    /// Variables of Histq's process, not the user's: <c>HISTQ_*</c> (its token helper's <c>HISTQ_GIT_TOKEN*</c> and
+    /// <c>HISTQ_GIT_USER_*</c> among them), a git command's config list (the profile's replaces it from 0), the askpass
+    /// programs a network git command gets (which would make every prompt in the shell fail), and the per-drive
+    /// current folders (<c>=C:</c>), whose names ConPTY's host refuses. Case-insensitive, as Windows names are.
+    /// </summary>
+    private static bool IsTerminalStripped(string key)
+    {
+        const StringComparison ignoreCase = StringComparison.OrdinalIgnoreCase;
+        return key.StartsWith('=') || key.StartsWith("HISTQ_", ignoreCase)
+            || key.StartsWith("GIT_CONFIG_KEY_", ignoreCase) || key.StartsWith("GIT_CONFIG_VALUE_", ignoreCase)
+            || key.Equals("GIT_CONFIG_COUNT", ignoreCase) || key.Equals("GIT_CONFIG_PARAMETERS", ignoreCase)
+            || key.Equals("GIT_ASKPASS", ignoreCase) || key.Equals("SSH_ASKPASS", ignoreCase)
+            || key.Equals("SSH_ASKPASS_REQUIRE", ignoreCase);
     }
 
     /// <summary><paramref name="path"/> as git's sh takes it: <c>C:/...</c> on Windows, unchanged elsewhere.</summary>

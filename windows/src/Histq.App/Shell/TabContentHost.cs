@@ -126,6 +126,11 @@ public sealed partial class TabContentHost : Grid
             mounted.Element.IsHitTestVisible = isShown;
         }
 
+        // The tab model's ids, not the mounted layouts: a layout unmounted to keep fewer alive keeps its tab's shell.
+        var paths = tabs.Tabs.ToDictionary(tab => tab.Id, tab => tab.Path);
+        _window.Terminals.Reconcile(
+            paths.Keys, ShowsQaContent ? null : selected, id => paths.GetValueOrDefault(id));
+
         RepoTabSession? session = selected is { } shown ? SessionOf(shown) : null;
         if (ReferenceEquals(session, _selectedSession))
             return;

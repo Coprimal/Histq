@@ -349,6 +349,9 @@ internal sealed partial class WindowManager
         }
 
         _quitting = true;
+        // No Cancel can come now: every shell ends first, off the UI thread, and the quit does not wait for them.
+        foreach (MainWindow window in _windows)
+            EndTerminals(window);
         try
         {
             _store.Flush();
@@ -401,13 +404,53 @@ internal sealed partial class WindowManager
     /// recent repos on the write worker, as the Mac's openTab: a pick from a recent list is never probed first. Its
     /// archive entry popping out asks first about the popped-out tab's unsaved editor text
     /// (<see cref="TryOpenArchivedAsync(MainWindow, Func{WindowTabs, bool}, Action{WindowTabs})"/>); a Cancel opens
-    /// nothing.
+    /// nothing. A new tab or a filled Welcome tab shows its terminal drawer when the user wants one with each new tab
+    /// (<see cref="ShowTerminalOnceOpenedAsync"/>).
     /// </summary>
     public void OpenRepo(MainWindow window, string path)
     {
         // Not async here: with nothing to ask, a failure is thrown in this call, as before.
-        _ = AddRecentOnceOpenedAsync(
-            TryOpenArchivedAsync(window, model => model.OpensArchived(path), model => model.OpenTab(path)), path);
+        Guid? opened = null;
+        Task<bool> open = TryOpenArchivedAsync(window, model => model.OpensArchived(path), model =>
+        {
+            Dictionary<Guid, string?> before = model.Tabs.ToDictionary(tab => tab.Id, tab => tab.Path);
+            model.OpenTab(path);
+            opened = NewlyOpened(model, before);
+        });
+        _ = ShowTerminalOnceOpenedAsync(window, open, () => opened);
+        _ = AddRecentOnceOpenedAsync(open, path);
+    }
+
+    /// <summary>The tab an open selected when it is new or a Welcome tab it filled (<paramref name="before"/>: each
+    /// tab's folder before the open); null for a tab that already had the folder or an archived tab popped
+    /// out.</summary>
+    private static Guid? NewlyOpened(WindowTabs model, Dictionary<Guid, string?> before) =>
+        model.SelectedTabId is { } selected && (!before.TryGetValue(selected, out string? path) || path is null)
+        && model.Tabs.FirstOrDefault(tab => tab.Id == selected) is { Archived: false }
+            ? selected
+            : null;
+
+    /// <summary>
+    /// Settings › Terminal "Open terminal with each new tab" (WindowModel.swift 621-623 at ee39bcc): once
+    /// <paramref name="opened"/> ran, the tab the user opened (<paramref name="tab"/>: new, or a Welcome tab filled)
+    /// shows its drawer with the placeholder, its shell not started
+    /// (<see cref="Terminal.WindowTerminals.Show"/>), and the graph keeps the keyboard. Restored tabs never come here.
+    /// UI thread.
+    /// </summary>
+    private async Task ShowTerminalOnceOpenedAsync(MainWindow window, Task<bool> opened, Func<Guid?> tab)
+    {
+        try
+        {
+            if (await opened && tab() is { } id && _windows.Contains(window)
+                && Preferences.Get<bool>(PrefKey.TerminalOpenWithNewTab))
+            {
+                window.Terminals.Show(id);
+            }
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Open terminal with the new tab (not shown)", error);
+        }
     }
 
     /// <summary>
@@ -987,11 +1030,14 @@ internal sealed partial class WindowManager
             return;
         (MainWindow window, Guid id) = found;
         (Guid Id, Guid? Profile)? inherits = null;
+        Guid? shown = null;
         Task<bool> opened = TryOpenArchivedAsync(window, model => model.OpensArchived(path), model =>
         {
             HashSet<Guid> before = [.. model.Tabs.Select(tab => tab.Id)];
             bool opener = before.Contains(id);
+            Dictionary<Guid, string?> paths = model.Tabs.ToDictionary(tab => tab.Id, tab => tab.Path);
             model.OpenTab(path, opener: id);
+            shown = NewlyOpened(model, paths);
             // Only the opener's new tab (the Mac's opener branch): not a tab that had the folder, a filled Welcome tab
             // or an archived tab popped out (it keeps its own profile).
             if (opener && session.ProfileResolved.IsCompleted && model.SelectedTabId is { } selected
@@ -1002,6 +1048,7 @@ internal sealed partial class WindowManager
             }
         });
         _ = InheritProfileOnceOpenedAsync(window, opened, () => inherits);
+        _ = ShowTerminalOnceOpenedAsync(window, opened, () => shown);
         _ = AddRecentOnceOpenedAsync(opened, path);
     }
 
@@ -1555,6 +1602,7 @@ internal sealed partial class WindowManager
         {
             // Before the session's own close steps: every tab's AI chat turn stops, so nothing more is sent.
             StopAIChats(window);
+            EndTerminals(window);
             OnClosed(window);
         };
         _windows.Insert(0, window);
@@ -1579,6 +1627,20 @@ internal sealed partial class WindowManager
             {
                 CrashLog.Recovered("AI chat stop (window closed)", error);
             }
+        }
+    }
+
+    /// <summary>A window closed: its tabs' shells end (off the UI thread, not waited for), as the Mac's windowWillClose
+    /// ends its sessions' terminals (HistqApp.swift at ee39bcc, 1063-1064). UI thread; never throws.</summary>
+    private static void EndTerminals(MainWindow window)
+    {
+        try
+        {
+            window.Terminals.EndAll();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Terminals end (window closed)", error);
         }
     }
 

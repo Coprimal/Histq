@@ -1,5 +1,6 @@
 using Histq.App.Repo;
 using Histq.App.Shell.Tabs;
+using Histq.App.Terminal;
 using Histq.Core;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
@@ -30,6 +31,8 @@ public sealed partial class TitleBar : UserControl
     private MenuFlyoutSubItem _recentWorkspacesMenu = null!;
     private MenuFlyoutItem _closeWorkspaceItem = null!;
     private MenuFlyoutItem _tabPositionItem = null!;
+    private MenuFlyoutItem _terminalItem = null!;
+    private bool _terminalAfterMenu;
     private MenuFlyoutItem _undoItem = null!;
     private MenuFlyoutItem _redoItem = null!;
 
@@ -112,11 +115,12 @@ public sealed partial class TitleBar : UserControl
     /// <summary>
     /// The app menu (HistqApp.swift makeMainMenu): File has New Window, New Tab, Open…, the workspace items (New
     /// Workspace, Open Workspace…, Recent Workspaces ›, Save Workspace As…, Close Workspace; WorkspaceCommands.cs), Close
-    /// Tab, Reopen Closed Tab, Close Window and Exit (the app menu's Quit); View has Move Tabs to the Left (Move Tabs to
-    /// the Top while they are there; HistqApp.swift:1674-1700); Window has Maximize / Restore (Zoom) and the open
-    /// windows. Edit has Undo and Redo (HistqApp.swift 1799-1800 at 52c12c9): the selected tab's operation journal,
-    /// named after its next entry. Help keeps its place but stays disabled until the phase that brings its items (the
-    /// onboarding).
+    /// Tab, Reopen Closed Tab, Close Window and Exit (the app menu's Quit); View has Show Terminal (Hide Terminal while
+    /// the selected tab's started drawer shows; HistqApp.swift 1911-1915 and 2014 at ee39bcc) and Move Tabs to the Left
+    /// (Move Tabs to the Top while they are there; HistqApp.swift:1674-1700); Window has Maximize / Restore (Zoom) and
+    /// the open windows. Edit has Undo and Redo (HistqApp.swift 1799-1800 at 52c12c9): the selected tab's operation
+    /// journal, named after its next entry. Help keeps its place but stays disabled until the phase that brings its
+    /// items (the onboarding).
     /// </summary>
     private void BuildAppMenu()
     {
@@ -147,6 +151,8 @@ public sealed partial class TitleBar : UserControl
         edit.Items.Add(_redoItem);
 
         var view = new MenuFlyoutSubItem { Text = "View" };
+        _terminalItem = Item("Show Terminal", AppCommand.ToggleTerminal, ToggleTerminalAfterMenu);
+        view.Items.Add(_terminalItem);
         _tabPositionItem = Plain(TabPositionTitle(), ToggleTabPosition);
         view.Items.Add(_tabPositionItem);
 
@@ -161,6 +167,7 @@ public sealed partial class TitleBar : UserControl
             _reopenItem.IsEnabled = _window.Tabs.CanReopenClosedTab;
             _closeWorkspaceItem.IsEnabled = _window.Workspace is { IsClosing: false };
             _tabPositionItem.Text = TabPositionTitle();
+            UpdateTerminalItem();
             UpdateHistoryItems();
             FillRecentWorkspaces();
             FillWindowMenu();
@@ -185,6 +192,16 @@ public sealed partial class TitleBar : UserControl
             item.IsEnabled = availability.IsEnabled;
             item.Text = availability.IsEnabled ? DisplayText.Sanitize(availability.ToolTip, 80) : verb;
         }
+    }
+
+    /// <summary>View › Show / Hide Terminal as the menu opens: "Hide Terminal" while the selected tab's drawer shows a
+    /// started shell (a pending drawer's item starts it), greyed without a repo tab's session (a Welcome
+    /// tab).</summary>
+    private void UpdateTerminalItem()
+    {
+        TerminalDrawerState state = _window.Tabs.SelectedTabId is { } tab ? _window.Terminals.StateOf(tab) : default;
+        _terminalItem.Text = state.Shown && !state.IsPending ? "Hide Terminal" : "Show Terminal";
+        _terminalItem.IsEnabled = _window.SelectedSession is not null;
     }
 
     /// <summary>The View menu's tab position item: where the tabs would go.</summary>
@@ -231,13 +248,50 @@ public sealed partial class TitleBar : UserControl
         _recentWorkspacesMenu.Items.Add(clear);
     }
 
-    /// <summary>A menu item that runs <paramref name="command"/>; it only shows the command's shortcut, which
-    /// <see cref="Accelerators"/> registers once on the window's root (so it never runs twice).</summary>
-    private MenuFlyoutItem Item(string text, AppCommand command)
+    /// <summary>A menu item that runs <paramref name="command"/> (or <paramref name="click"/> when given); it only
+    /// shows the command's shortcut, which <see cref="Accelerators"/> registers once on the window's root (so it never
+    /// runs twice).</summary>
+    private MenuFlyoutItem Item(string text, AppCommand command, Action? click = null)
     {
         var item = new MenuFlyoutItem { Text = text, KeyboardAcceleratorTextOverride = Accelerators.ShortcutText(command) };
-        item.Click += (_, _) => Accelerators.Run(command, _window);
+        item.Click += (_, _) =>
+        {
+            if (click is not null)
+                click();
+            else
+                Accelerators.Run(command, _window);
+        };
         return item;
+    }
+
+    /// <summary>
+    /// View › Show / Hide Terminal: toggles once the app menu has closed. Closing the menu hands the keyboard focus back
+    /// to its opener (the logo button), which took it from a terminal focused in the click itself, so typing never
+    /// reached the shell. Run after <see cref="FlyoutBase.Closed"/> (one queued tick later), the open's focus request
+    /// lands after that hand-back. Runs at once when the menu is not open (an automation invoke).
+    /// </summary>
+    private void ToggleTerminalAfterMenu()
+    {
+        if (!AppMenu.IsOpen)
+        {
+            Accelerators.Run(AppCommand.ToggleTerminal, _window);
+            return;
+        }
+
+        if (_terminalAfterMenu)
+            return;
+        _terminalAfterMenu = true;
+        AppMenu.Closed += OnMenuClosed;
+
+        void OnMenuClosed(object? sender, object e)
+        {
+            AppMenu.Closed -= OnMenuClosed;
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                _terminalAfterMenu = false;
+                Accelerators.Run(AppCommand.ToggleTerminal, _window);
+            });
+        }
     }
 
     /// <summary>Window: Maximize or Restore (the Mac's Zoom), then the open windows, this one checked; a pick brings
@@ -269,11 +323,11 @@ public sealed partial class TitleBar : UserControl
 
     // A lone Alt press opens the app menu on its release, as a menu bar would; Alt with another key or a click (Alt+Tab,
     // Alt+F4, a shortcut), AltGr (Ctrl+Alt), or Alt pressed with Shift (the input-language switch) or Windows held
-    // does not.
+    // does not. Nor does a lone Alt while a terminal page has the focus (TerminalWebView.HasFocus): the shell keeps it.
 
     private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (!IsAlt(e.Key))
+        if (!IsAlt(e.Key) || TerminalWebView.HasFocus(XamlRoot))
         {
             _altAlone = false;
             return;
@@ -294,6 +348,8 @@ public sealed partial class TitleBar : UserControl
         if (!IsAlt(e.Key) || !_altAlone)
             return;
         _altAlone = false;
+        if (TerminalWebView.HasFocus(XamlRoot))
+            return;
         e.Handled = true;
         OpenAppMenu();
     }

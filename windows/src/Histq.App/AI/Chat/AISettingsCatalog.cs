@@ -10,9 +10,13 @@
 //
 // Windows:
 // - Only the rows Windows' Settings has: General's fetch, notification, merge tool and avatar rows (GeneralFetchPane),
-//   the AI page (AIPane), and the Profiles, SSH and Integrations pages. Appearance (M11) and Terminal (M10) rows are
-//   absent, not stubbed, as are the General rows Windows has no control for yet (default profile, pull, uncommitted
-//   changes, submodules, git executable).
+//   the AI page (AIPane), the Terminal page (TerminalPane; its shell locked), and the Profiles, SSH and Integrations
+//   pages. Appearance (M11) rows are absent, not stubbed, as are the General rows Windows has no control for yet
+//   (default profile, pull, uncommitted changes, submodules, git executable).
+// - The terminal font's choices are "" (the default) and the installed monospaced families, listed once off the UI
+//   thread (MonospaceFonts) at the first settings tool call or the first check of a font proposal, then the rows are
+//   built again; until then only "" is allowed, so a font proposal is refused rather than checked against nothing. As
+//   for the other numbers, a font, size or scrollback set by hand reads as itself but is not offered.
 // - "Commit avatars" keeps the Mac id but sits on the General page (General › Avatars), where Windows shows it until
 //   M11, and is written through WindowManager.SetAvatarMode, so every graph draws it again; "Show AI features" through
 //   AISetup.SetShowFeatures; the others through WindowManager.SetPreference.
@@ -28,6 +32,7 @@ using System.Globalization;
 using System.Text.Json;
 using Histq.App.Settings;
 using Histq.App.Shell;
+using Histq.App.Terminal;
 using Histq.Core;
 using Microsoft.UI.Dispatching;
 
@@ -88,30 +93,46 @@ internal static class AISettingsCatalog
 
     private static readonly Pane General = new("general", "General");
     private static readonly Pane AI = new("ai", "AI");
+    private static readonly Pane Terminal = new("terminal", "Terminal");
     private static readonly Pane Profiles = new("profiles", "Profiles");
     private static readonly Pane Ssh = new("ssh", "SSH");
     private static readonly Pane Integrations = new("integrations", "Integrations");
 
     /// <summary>The preferences the rows read (and the active provider, whose group the provider rows point at): a write
-    /// of one reads the values again.</summary>
-    private static readonly HashSet<PrefKey> Keys =
+    /// of one reads the values again. Not to be changed (QaAISettingCardRun counts its writes by it).</summary>
+    internal static readonly HashSet<PrefKey> Keys =
     [
         PrefKey.AutoFetchMinutes, PrefKey.PruneOnFetch, PrefKey.ToastLevel, PrefKey.AvatarMode, PrefKey.AiShowFeatures,
         PrefKey.AiProvider, PrefKey.AiResponseLanguage, PrefKey.AiCommitLanguage, PrefKey.AiCommitSummaryOnly,
-        PrefKey.AiCatchUpWarnTokens,
+        PrefKey.AiCatchUpWarnTokens, PrefKey.TerminalFontName, PrefKey.TerminalFontSize, PrefKey.TerminalCursor,
+        PrefKey.TerminalScrollback, PrefKey.TerminalBoldText, PrefKey.TerminalOpenWithNewTab,
     ];
+
+    private const string TerminalFontId = "terminal_font";
+
+    /// <summary>The installed monospaced families, listed once (<see cref="FontsListed"/>); empty until then.</summary>
+    private static IReadOnlyList<string> s_fonts = [];
+
+    /// <summary>Lists the fonts on a worker, once, then builds the rows again with them. Started by the first settings
+    /// tool call or font check; never faults (MonospaceFonts never throws, Reload catches).</summary>
+    private static readonly Lazy<Task> FontsListed = new(() => Task.Run(async () =>
+    {
+        Volatile.Write(ref s_fonts, await MonospaceFonts.ListAsync().ConfigureAwait(false));
+        if (s_manager is { } manager)
+            Reload(manager.Preferences);
+    }));
 
     /// <summary>Taken by the workers that read the values (never by the UI thread: a read may wait for a preference
     /// write).</summary>
     private static readonly Lock s_gate = new();
     private static readonly TaskCompletionSource s_loaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private static Snapshot s_snapshot = new(0, Build(AIProvider.OpenAI), new Dictionary<string, string>(), false);
+    private static Snapshot s_snapshot = new(0, Build(AIProvider.OpenAI, []), new Dictionary<string, string>(), false);
     private static int s_revision;
     private static WindowManager? s_manager;
     private static DispatcherQueue? s_dispatcher;
 
     /// <summary>Every row's id, in the pages' order (the ids never depend on a preference).</summary>
-    internal static IReadOnlyList<string> Ids { get; } = [.. Build(AIProvider.OpenAI).Select(row => row.Id)];
+    internal static IReadOnlyList<string> Ids { get; } = [.. Build(AIProvider.OpenAI, []).Select(row => row.Id)];
 
     /// <summary>Bumped by every new snapshot (a catalog preference written, Apply): a card checks its proposal
     /// again.</summary>
@@ -136,8 +157,8 @@ internal static class AISettingsCatalog
         s_manager = manager;
         s_dispatcher = DispatcherQueue.GetForCurrentThread();
         Volatile.Write(ref s_snapshot, new Snapshot(
-            Interlocked.Increment(ref s_revision), Build(AISetup.Shared.Provider), new Dictionary<string, string>(),
-            false));
+            Interlocked.Increment(ref s_revision), Build(AISetup.Shared.Provider, Volatile.Read(ref s_fonts)),
+            new Dictionary<string, string>(), false));
         Preferences preferences = manager.Preferences;
         // Raised for every key, on the write worker (read there, off the UI thread).
         WindowManager.PreferenceChanged += key =>
@@ -158,7 +179,7 @@ internal static class AISettingsCatalog
             {
                 AIProvider provider = AIProviders.FromRawValue(preferences.Get<string>(PrefKey.AiProvider))
                                       ?? AIProvider.OpenAI;
-                List<Row> rows = Build(provider);
+                List<Row> rows = Build(provider, Volatile.Read(ref s_fonts));
                 var values = new Dictionary<string, string>(StringComparer.Ordinal);
                 foreach (Row row in rows)
                 {
@@ -223,6 +244,7 @@ internal static class AISettingsCatalog
         if (s_manager is null)
             return AISettingsTools.Refusal.UnknownTool.ResultFor(call);
         await s_loaded.Task.WaitAsync(ct).ConfigureAwait(false);
+        await FontsListed.Value.WaitAsync(ct).ConfigureAwait(false);
         Snapshot snapshot = Volatile.Read(ref s_snapshot);
         (AISettingsTools.Request? request, AISettingsTools.Refusal? refusal) =
             AISettingsTools.Decode(call, snapshot.Descriptors);
@@ -304,6 +326,9 @@ internal static class AISettingsCatalog
     /// not.</summary>
     private static (Row? Row, string? Value, Refusal? Refusal) Validated(Snapshot snapshot, string id, string value)
     {
+        // A saved card's font proposal: the fonts listed, then Changed draws it again.
+        if (string.Equals(id, TerminalFontId, StringComparison.Ordinal))
+            _ = FontsListed.Value;
         string json = JsonSerializer.Serialize(new Dictionary<string, string> { ["setting"] = id, ["value"] = value });
         (AISettingsTools.Request? request, _) = AISettingsTools.Decode(
             new AIToolCall("apply", "propose_setting_change", json), snapshot.Descriptors);
@@ -318,9 +343,9 @@ internal static class AISettingsCatalog
 
     // MARK: Rows
 
-    /// <summary>Every row, in the pages' order (General, AI, then the locked pages); the provider rows point at
-    /// <paramref name="provider"/>'s group.</summary>
-    private static List<Row> Build(AIProvider provider)
+    /// <summary>Every row, in the pages' order (General, AI, Terminal, then the locked pages); the provider rows point at
+    /// <paramref name="provider"/>'s group, the terminal font offers <paramref name="fonts"/>.</summary>
+    private static List<Row> Build(AIProvider provider, IReadOnlyList<string> fonts)
     {
         List<Row> rows =
         [
@@ -372,6 +397,31 @@ internal static class AISettingsCatalog
                 "Conflict resolution", "Custom instructions"),
             Locked("pull_requests_instructions", "Pull Request Custom Instructions", AI, "Pull requests",
                 "Custom instructions"),
+
+            // Terminal
+            Choice(TerminalFontId, "Terminal Font", Terminal, "Display", "Font", PrefKey.TerminalFontName,
+                ["", .. fonts], name => name.Length == 0 ? TerminalPane.DefaultFontTitle : name),
+            DoubleChoice("terminal_font_size", "Terminal Font Size", Terminal, "Display", "Font size",
+                PrefKey.TerminalFontSize, TerminalPane.OfferedSizes),
+            // As the page reads it: an unknown cursor is Block.
+            Choice("terminal_cursor", "Terminal Cursor", Terminal, "Display", "Cursor", PrefKey.TerminalCursor,
+                [.. TerminalPane.Cursors.Select(cursor => cursor.Value)],
+                value => TerminalPane.Cursors.Where(cursor => string.Equals(cursor.Value, value, StringComparison.Ordinal))
+                    .Select(cursor => cursor.Title).FirstOrDefault() ?? value,
+                read: preferences =>
+                {
+                    string stored = preferences.Get<string>(PrefKey.TerminalCursor);
+                    return TerminalPane.Cursors.Any(cursor => string.Equals(cursor.Value, stored, StringComparison.Ordinal))
+                        ? stored
+                        : "block";
+                }),
+            IntChoice("terminal_scrollback", "Terminal Scrollback", Terminal, "Display", "Scrollback",
+                PrefKey.TerminalScrollback, TerminalPane.OfferedScrollbacks,
+                lines => lines.ToString("N0", CultureInfo.CurrentCulture) + " lines"),
+            Toggle("terminal_bold_text", "Terminal Bold Text", Terminal, "Display", "Bold text", PrefKey.TerminalBoldText),
+            Toggle("open_terminal_with_each_new_tab", "Open Terminal with Each New Tab", Terminal, "New tabs",
+                "Open terminal with each new tab", PrefKey.TerminalOpenWithNewTab),
+            Locked("terminal_shell", "Terminal Shell", Terminal, "Shell", "Shell"),
 
             // Whole pages
             Locked("profiles", "Profiles", Profiles, "Profiles", null),
@@ -448,6 +498,21 @@ internal static class AISettingsCatalog
                 if (int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int number))
                     _ = manager.SetPreference(key, number);
             });
+
+    /// <summary>A choice of point sizes, stored as a double, named "12 pt"; a stored size not offered reads as itself
+    /// (as <see cref="IntChoice"/>).</summary>
+    private static Row DoubleChoice(string id, string title, Pane pane, string group, string rowTitle, PrefKey key,
+        IReadOnlyList<double> values) =>
+        Choice(id, title, pane, group, rowTitle, key, [.. values.Select(Number)], value => value + " pt",
+            read: preferences => Number(preferences.Get<double>(key)),
+            write: (manager, value) =>
+            {
+                if (double.TryParse(value, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out double size))
+                    _ = manager.SetPreference(key, size);
+            });
+
+    /// <summary>"12" for 12.0, "12.5" for 12.5: culture-free, so a read matches its option.</summary>
+    private static string Number(double value) => value.ToString("0.###", CultureInfo.InvariantCulture);
 
     /// <summary>Settings › AI › Language: a fixed list; an unknown stored value reads as English, as the page shows
     /// it.</summary>

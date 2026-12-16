@@ -6189,15 +6189,6 @@ namespace Histq.App
         private const int MaxTurns = 20;
         private const int MaxKeys = 20;
 
-        /// <summary>The preferences the catalog's rows read and write (AISettingsCatalog.Keys; keep in sync): a write of
-        /// one after the action is a catalog write.</summary>
-        private static readonly HashSet<PrefKey> CatalogKeys =
-        [
-            PrefKey.AutoFetchMinutes, PrefKey.PruneOnFetch, PrefKey.ToastLevel, PrefKey.AvatarMode, PrefKey.AiShowFeatures,
-            PrefKey.AiProvider, PrefKey.AiResponseLanguage, PrefKey.AiCommitLanguage, PrefKey.AiCommitSummaryOnly,
-            PrefKey.AiCatchUpWarnTokens,
-        ];
-
         private readonly string? _action = QaAIFlags.ChatCard;
         private readonly SettingCardProbe _result = new();
         private readonly Lock _gate = new();
@@ -6647,7 +6638,8 @@ namespace Histq.App
             lock (_gate)
             {
                 _result.Values.WritesAfterAction++;
-                if (CatalogKeys.Contains(key))
+                // The preferences the catalog's rows read and write: a write of one after the action is a catalog write.
+                if (AISettingsCatalog.Keys.Contains(key))
                     _result.Values.CatalogWrites++;
                 if (_result.Values.WrittenKeys.Count < MaxKeys)
                     _result.Values.WrittenKeys.Add(key.Name);
