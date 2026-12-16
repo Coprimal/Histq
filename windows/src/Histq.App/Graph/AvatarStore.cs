@@ -15,9 +15,13 @@
 // - At most four loads run at once (the Mac session's httpMaximumConnectionsPerHost).
 // - The disk cache is `%LOCALAPPDATA%\Histq\Avatars`, `<stateDir>\Avatars` under `-HistqStateDir` (or
 //   HISTQ_DATA_ROOT), as HostedHtmlView's WebView2 folder, so a QA run never reads or writes the real profile's.
+// - An AI coding agent's address (CodingAgent: Claude, Codex, Cursor, Copilot, ...) shows the agent's bundled logo in
+//   every mode, its GitHub bot account included, and is never loaded (AvatarStore.avatar and agentAvatar at ee39bcc):
+//   AgentAvatar draws it once per agent and size (AgentLogos).
 using Histq.App.Shell;
 using Histq.App.Support;
 using Histq.Core;
+using Microsoft.Graphics.Canvas;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 
@@ -43,7 +47,17 @@ internal sealed class AvatarStore
     /// bytes from the network.</summary>
     private static readonly ImageKind[] AvatarKinds = [ImageKind.Png, ImageKind.Jpeg, ImageKind.Gif, ImageKind.WebP];
 
+    /// <summary>The agents' avatars kept at most (20 agents at a few sizes); past it they start over.</summary>
+    private const int AgentLimit = 256;
+
     private static AvatarStore? s_shared;
+
+    /// <summary>The agents' drawn avatars, by <c>raw value|pixels</c>; null: it could not be drawn (not tried again this
+    /// session, but after a lost device: tried again once Win2D recovered).</summary>
+    private static readonly Dictionary<string, DecodedImage?> s_agents = new(StringComparer.Ordinal);
+
+    /// <summary>The agents whose logo drew nothing, logged once each (crash.log).</summary>
+    private static readonly HashSet<CodingAgent> s_agentsBlank = [];
 
     private readonly DispatcherQueue _dispatcher;
     private readonly AvatarDiskCache _disk;
@@ -105,10 +119,71 @@ internal sealed class AvatarStore
     internal DecodedImage? Author(string email, string name, int pixels, AvatarMode mode)
     {
         string identity = AvatarSources.Identity(email, name);
-        if (!AvatarSources.IsAuthorLoadable(identity))
+        // An agent shows its logo (AgentAvatar), its bot account too: nothing is loaded for it.
+        if (!AvatarSources.IsAuthorLoadable(identity) || CodingAgent.Of(identity) is not null)
             return null;
         // A bot's avatar sends only the bot's login to GitHub.
         return mode == AvatarMode.Real || AvatarSources.IsGitHubBot(identity) ? Picture(identity, pixels) : null;
+    }
+
+    /// <summary>The AI coding agent the author (<paramref name="email"/>, <paramref name="name"/>, raw) is, by email only
+    /// (<see cref="CodingAgents"/>); null for anyone else. Its avatar is <see cref="AgentAvatar"/> in every mode, before
+    /// an emoji or the mode's (AvatarStore.avatar at ee39bcc).</summary>
+    internal static CodingAgent? AgentOf(string email, string name) =>
+        CodingAgent.Of(AvatarSources.Identity(email, name));
+
+    /// <summary>
+    /// The avatar of <paramref name="agent"/> at <paramref name="pixels"/> a side (agentAvatar at ee39bcc: its logo in its
+    /// color on the dark disc, <see cref="AgentLogos.Render"/>), drawn on first use and kept by agent and size; null when it
+    /// could not be drawn (the caller shows the plain dark disc, never a generated or initials avatar). UI thread.
+    /// </summary>
+    internal static DecodedImage? AgentAvatar(CodingAgent agent, int pixels)
+    {
+        pixels = Math.Clamp(pixels, 1, 512);
+        string key = agent.RawValue + "|" + pixels.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (s_agents.TryGetValue(key, out DecodedImage? made))
+            return made;
+        DecodedImage? image = null;
+        CanvasDevice? device = null;
+        try
+        {
+            // The device Render draws on (the shared one), kept to ask after a failure: a lost one is replaced.
+            device = CanvasDevice.GetSharedDevice();
+            image = AgentLogos.Render(agent, pixels);
+            // A document that parses but draws nothing (or is not read back) is logged once per agent.
+            if (image is null && s_agentsBlank.Add(agent))
+                CrashLog.Recovered("Agent avatar (not drawn)",
+                    new InvalidOperationException($"the {agent.RawValue} logo drew nothing"));
+        }
+        catch (Exception error)
+        {
+            // A lost device is not the logo's fault: neither kept nor logged (each frame would), so it is drawn again
+            // once Win2D recovered.
+            if (IsDeviceLost(device, error))
+                return null;
+            CrashLog.Recovered("Agent avatar (not drawn)", error);
+        }
+
+        if (s_agents.Count >= AgentLimit)
+            s_agents.Clear();
+        s_agents[key] = image;
+        return image;
+    }
+
+    /// <summary>Whether <paramref name="error"/> is <paramref name="device"/> lost (no device, or its check throwing:
+    /// not).</summary>
+    private static bool IsDeviceLost(CanvasDevice? device, Exception error)
+    {
+        if (device is null)
+            return false;
+        try
+        {
+            return device.IsDeviceLost(error.HResult);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     /// <summary>The GitHub avatar of the account <paramref name="login"/> of github.com (<paramref name="id"/>: its user

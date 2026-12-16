@@ -282,6 +282,10 @@ internal sealed partial class MultipleSelectionPanel : Grid
 #if HISTQ_QA
     /// <summary>What the shown commit rows' avatars show (the avatar probe).</summary>
     internal IReadOnlyList<AvatarLook> QaAvatars => [.. ShownRows().Select(view => view.QaAvatar)];
+
+    /// <summary>Whether each shown commit row's avatar is an agent's logo, not the plain disc standing in (the avatar
+    /// probe).</summary>
+    internal IReadOnlyList<bool> QaAgentLogos => [.. ShownRows().Select(view => view.QaAgentLogo)];
 #endif
 
     /// <summary>The open file's path when it is one of this diff's files; null otherwise.</summary>
@@ -497,5 +501,8 @@ internal sealed partial class SelectedRowView : Grid
 #if HISTQ_QA
     /// <summary>What the row's avatar shows; none for a row without one (the avatar probe).</summary>
     internal AvatarLook QaAvatar => _author is null ? AvatarLook.None : _avatar.Look;
+
+    /// <summary>The row's avatar is an agent's logo, not the plain disc standing in (the avatar probe).</summary>
+    internal bool QaAgentLogo => _author is not null && _avatar.ShowsAgentLogo;
 #endif
 }

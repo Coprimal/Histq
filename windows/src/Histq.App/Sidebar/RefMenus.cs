@@ -2,12 +2,13 @@
 // branchView; at 52c12c9: local 589-657, remote 677-704, tag 891-917): a local branch's Checkout, Rename… and Delete…
 // (confirmed; a refused -d offers Delete Anyway, FailureHints in RepoActionBar.swift 298-330 and 452 at 52c12c9), a
 // remote branch's Checkout of its local branch, a tag's Delete… (confirmed), a branch's or tag's Hide / Show, a branch's
-// Solo / Unsolo and Pin to Left / Unpin, Copy › Branch Name or Tag Name, and the Local and Remote cards' Hide Stale
-// Branches and Show All Branches; a graph badge's menu is its ref's, with Compare with Current Branch on a branch other
-// than the checked-out one (GraphMenus.swift 527-562 at 52c12c9, its ref part). A branch other than the checked-out one
-// also gets Merge <it> into <current> (Fast-forward if possible, Fast-forward only, Always create a merge commit),
-// Rebase <current> onto <it>, Interactive Rebase <current> onto <it>… (the rebase sheet; GraphMenus.swift 747 at
-// d4011a0), and on a local branch Merge <current> into <it> and Fast-forward <it> to <current>
+// Solo / Unsolo and Pin to Left / Unpin, Copy › Branch Name (a remote branch's without its remote, 0f65ae0) or Tag
+// Name, and the Local and Remote cards' Hide Stale Branches and Show All Branches; a graph badge's menu is its ref's,
+// with Compare with Current Branch on a branch other than the checked-out one (GraphMenus.swift 527-562 at
+// 52c12c9, its ref part). A branch other than the checked-out one also gets Merge <it> into <current>
+// (Fast-forward if possible, Fast-forward only, Always create a merge commit), Rebase <current> onto <it>,
+// Interactive Rebase <current> onto <it>… (the rebase sheet; GraphMenus.swift 747 at d4011a0), and on a local
+// branch Merge <current> into <it> and Fast-forward <it> to <current>
 // (RepoMenus.integrate, GraphMenus.swift 706-750 at 52c12c9; run inside another worktree that has <it> checked out,
 // GraphMenus.swift 712-742, 782-792 and 1190-1196 at 888c259). A local branch's "Pull <name>" (each pull mode) and "Push
 // <name>" (RepoMenus.local and pull, GraphMenus.swift 590-603 and 663-677 at 888c259; a branch without an upstream
@@ -237,7 +238,9 @@ internal static class RefMenus
                 }
 
                 items.AddRange(Visibility("refs/remotes/" + name, true, true, host, actions));
-                MenuFlyoutSubItem remoteCopy = Copy(host, actions, ("Branch Name", name));
+                // The branch's name without its remote (0f65ae0): feature/x, not origin/feature/x.
+                MenuFlyoutSubItem remoteCopy = Copy(
+                    host, actions, ("Branch Name", remote is null ? name : CheckoutFlow.LocalName(remote)));
                 if (remote is not null)
                     remoteCopy.Items.Add(CopyLink(remote, host, actions));
                 items.Add(remoteCopy);

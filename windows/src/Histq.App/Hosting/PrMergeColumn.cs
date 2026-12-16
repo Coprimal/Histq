@@ -7,8 +7,9 @@
 // the post-merge prune is RepoActionBar.swift pruneMergedBranch 177-196 (RepoTabSession.PruneMergedBranch). The
 // GitHub store's merge methods are GitHubStore.swift mergeMethods 388-390. Differences from the Mac:
 // - GitHub's layout gets GitHub's merge box (a card without a title: the merge state, the Checks / Comments /
-//   Approvals columns with their details, the merge row; the merged box with Delete branch / Restore branch); every
-//   other layout gets the Actions card's merge part. GitLab's layout (PrPageLayout.MergeBoxes) gets GitLab's merge box
+//   Approvals columns with their details, the merge row; the merged box with the Delete branch menu, on the host or on
+//   the host and locally, / Restore branch and Revert: PRDetailView.swift 5430-5605 at ee39bcc, 0b17218); every other
+//   layout gets the Actions card's merge part. GitLab's layout (PrPageLayout.MergeBoxes) gets GitLab's merge box
 //   (mergeBoxCard 5509, gitLabStatus, gitLabDetails, rebaseButton, isSquashing, deletesSourceBranch, gitLabOptions,
 //   gitLabMergeButton): a card without a title, the headline in the tinted status box with its chevron and details
 //   (behind with Rebase source branch, the last merge error, what the merge adds, whether the source branch goes), the
@@ -25,8 +26,8 @@
 //   controls and the other buttons under it.
 // - The merge row's other buttons (Checkout Locally, Close or Reopen) are PrActionsCard's, in PrMergeBox.Trailing (with
 //   its RowNote for an unavailable checkout). The conflicts box has no Resolve buttons (no Windows entry point for
-//   resolving a pull request's conflicts yet; Resolve with AI is M9). The DEBUG -HistqMergeColumn launch flag is not
-//   ported.
+//   resolving a pull request's conflicts yet; Resolve with AI and Resolve manually are M11). The DEBUG
+//   -HistqMergeColumn launch flag is not ported.
 // - The check rows of the Checks column's details are a small copy of PrChecksTab's rows.
 // - Every host string shown natively (logins, branches, paths, check names, excerpts) goes through
 //   DisplayText.Sanitize; dialogs take them through DialogText. A click shows at once; writes go through
@@ -133,6 +134,9 @@ internal sealed class PrMergeBox
     private int _controlsForm = -1;
     private bool _mergeFirst;
     private bool _released;
+
+    /// <summary>The merged pull request whose Revert waits for the host's new one; null while none does.</summary>
+    private int? _reverting;
 
     /// <param name="selectTab">Shows a tab of the page at once (a conversation row's click goes to Files
     /// changed).</param>
@@ -675,8 +679,8 @@ internal sealed class PrMergeBox
             : new();
 
     /// <summary>GitHub's merged box: "Merged", "&lt;who&gt; merged commit &lt;short sha&gt; into &lt;base&gt;
-    /// &lt;time&gt;", then Delete branch while the head branch exists or Restore branch once it is gone, only where
-    /// the head branch was read (gitHubMergedBox).</summary>
+    /// &lt;time&gt;", then the Delete branch menu while the head branch exists or Restore branch once it is gone, only
+    /// where the head branch was read, and Revert where it is offered (gitHubMergedBox at ee39bcc).</summary>
     private Border GitHubMergedBox(PullRequestDetail detail, PullRequestAction? busy)
     {
         HostedPullRequest pull = detail.Pull;
@@ -695,33 +699,205 @@ internal sealed class PrMergeBox
         var column = new StackPanel { Spacing = 8 };
         column.Children.Add(text);
 
-        if (detail.HeadBranchExists is { } exists)
+        bool? exists = detail.HeadBranchExists;
+        bool revert = CanRevert(pull);
+        if (exists is not null || revert)
         {
             var row = new Grid { ColumnSpacing = 8 };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            row.Children.Add(new TextBlock
+            if (exists is { } known)
             {
-                Text = exists ? $"Delete the {head} branch to tidy up." : $"The {head} branch was deleted.",
-                TextWrapping = TextWrapping.Wrap,
-                VerticalAlignment = VerticalAlignment.Center,
-            });
-            Button button = PrUi.TextButton(exists ? "Delete branch" : "Restore branch");
-            button.IsEnabled = busy is null;
+                row.Children.Add(new TextBlock
+                {
+                    Text = known ? $"Delete the {head} branch to tidy up." : $"The {head} branch was deleted.",
+                    TextWrapping = TextWrapping.Wrap,
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+            }
+
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             int number = pull.Number;
             string branch = pull.Head.Ref;
             string headSha = pull.Head.Sha;
-            if (exists)
-                button.Click += (_, _) => ConfirmDeleteBranch(number, branch);
-            else
-                button.Click += (_, _) =>
+            if (exists == true)
+            {
+                buttons.Children.Add(DeleteBranchMenu(pull, busy));
+            }
+            else if (exists == false)
+            {
+                Button restore = PrUi.TextButton("Restore branch");
+                restore.IsEnabled = busy is null;
+                restore.Click += (_, _) =>
                     _ = _session.PullDetail.Perform(new PullRequestAction.RestoreBranch(branch, headSha), number, _session.PageHost);
-            Grid.SetColumn(button, 1);
-            row.Children.Add(button);
+                buttons.Children.Add(restore);
+            }
+
+            if (revert)
+                buttons.Children.Add(RevertButton(pull, busy));
+            Grid.SetColumn(buttons, 1);
+            row.Children.Add(buttons);
             column.Children.Add(row);
         }
 
         return TintedBox(new SolidColorBrush(PaletteResources.Color("MergedToneColor")), MergedGlyph, column);
+    }
+
+    /// <summary>Delete branch, as a menu (deleteBranchMenu, 0b17218): "Delete on &lt;host&gt;…" alone, or "Delete on
+    /// &lt;host&gt; and Locally…" (the local branch of the same name first), which is off, with why, while no local
+    /// branch has that name or it is checked out. The local branch is looked up in the refs shown each time the menu
+    /// opens.</summary>
+    private DropDownButton DeleteBranchMenu(HostedPullRequest pull, PullRequestAction? busy)
+    {
+        string host = HostingStore.KindName(_session.Hosting.Kind);
+        int number = pull.Number;
+        string branch = pull.Head.Ref;
+        bool sameRepository = pull.IsFromSameRepository;
+        var onHost = new MenuFlyoutItem { Text = $"Delete on {host}…" };
+        onHost.Click += (_, _) => ConfirmDeleteBranch(number, branch, locally: false, sameRepository);
+        var both = new MenuFlyoutItem();
+        both.Click += (_, _) => ConfirmDeleteBranch(number, branch, locally: true, sameRepository);
+        void UpdateBoth()
+        {
+            (both.Text, both.IsEnabled) = DeleteBothEntry(host, branch);
+        }
+
+        UpdateBoth();
+        var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
+        menu.Items.Add(onHost);
+        menu.Items.Add(both);
+        menu.Opening += (_, _) => UpdateBoth();
+        var button = new DropDownButton
+        {
+            Content = "Delete branch",
+            Flyout = menu,
+            CornerRadius = new CornerRadius(14),
+            MinHeight = 28,
+            IsEnabled = busy is null,
+        };
+        AutomationProperties.SetName(button, "Delete branch");
+        string shown = DisplayText.Sanitize(branch);
+        ToolTipService.SetToolTip(button, $"Delete {shown} on {host}, or on {host} and in this repository");
+        return button;
+    }
+
+    /// <summary>"Delete on &lt;host&gt; and Locally…" and whether it can run: only while a local branch named
+    /// <paramref name="branch"/> exists and is not the checked-out one ("(checked out)", "(no local branch)"
+    /// otherwise).</summary>
+    private (string Text, bool Enabled) DeleteBothEntry(string host, string branch)
+    {
+        Refs? refs = _session.ShownRefs;
+        bool hasLocal = refs?.LocalBranches.Any(
+            local => string.Equals(local.Name, branch, StringComparison.Ordinal)) == true;
+        bool isCurrent = refs?.Head is Head.Branch head && string.Equals(head.Name, branch, StringComparison.Ordinal);
+        string both = $"Delete on {host} and Locally…";
+        string text = isCurrent ? $"{both} (checked out)" : hasLocal ? both : $"{both} (no local branch)";
+        return (text, hasLocal && !isCurrent);
+    }
+
+    /// <summary>Whether the merged box offers Revert (canRevert, 0b17218): the host opens a revert pull request
+    /// (<see cref="HostingCapabilities.RevertPullRequest"/>), and the viewer may push.</summary>
+    private bool CanRevert(HostedPullRequest pull) =>
+        _session.Hosting.Offers(HostingCapabilities.RevertPullRequest) && pull.ViewerCanPush == true;
+
+    /// <summary>Revert (revertButton): off while an action runs, and waiting (its spinner, off) from the confirmation
+    /// until the host's new pull request is in; off too while another pull request's Revert waits (the box runs one at a
+    /// time), its holder then carrying the reason (a disabled button shows no tooltip).</summary>
+    private FrameworkElement RevertButton(HostedPullRequest pull, PullRequestAction? busy)
+    {
+        HostingKind kind = _session.Hosting.Kind;
+        ProgressRing spinner = PrUi.Spinner();
+        Button button = PrUi.TextButton("Revert", spinner: spinner);
+        bool waiting = _reverting == pull.Number;
+        bool other = _reverting is not null && !waiting;
+        button.IsEnabled = busy is null && _reverting is null;
+        PrUi.SetSpinner(spinner, waiting);
+        if (waiting)
+            AutomationProperties.SetName(button, $"Revert, waiting for {HostingStore.KindName(kind)}");
+        const string OtherTip = "Another revert is running";
+        string tip = other ? OtherTip : $"Open a {kind.PullRequestNoun.ToLowerInvariant()} that reverts this one";
+        ToolTipService.SetToolTip(button, tip);
+        if (other)
+            AutomationProperties.SetHelpText(button, OtherTip);
+        int number = pull.Number;
+        string @base = pull.Base.Ref;
+        button.Click += (_, _) => ConfirmRevert(number, @base);
+        var holder = new Grid { Background = _clear, Children = { button } };
+        ToolTipService.SetToolTip(holder, other ? OtherTip : null);
+        return holder;
+    }
+
+    private async void ConfirmRevert(int number, string @base)
+    {
+        try
+        {
+            await RevertAsync(number, @base);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("PrMergeBox.ConfirmRevert", error);
+        }
+    }
+
+    /// <summary>
+    /// Revert's click (confirmRevert and revert, 0b17218): asks first (not destructive: Revert is Enter's), then the
+    /// box waits while the host opens the pull request that reverts <paramref name="number"/>
+    /// (<see cref="RepoTabSession.RevertPullRequestAsync"/>, off the UI thread), which then opens; a failure is a
+    /// toast. The new pull request's number, null when none was opened.
+    /// </summary>
+    private async Task<int?> RevertAsync(int number, string @base)
+    {
+        if (_host.XamlRoot is not { } root || _reverting is not null)
+            return null;
+        HostingKind kind = _session.Hosting.Kind;
+        string host = HostingStore.KindName(kind);
+        string reference = kind.Reference(new HostedItem.PullRequest(number));
+        string noun = kind.PullRequestNoun.ToLowerInvariant();
+        var title = new DialogText($"Revert {reference}?");
+        DialogText message = new DialogText(
+                $"{host} makes a branch that reverts the changes of {reference} and opens a {noun} of it into ")
+            .Code(@base).Text(". Nothing changes on ").Code(@base).Text(" until that one is merged.");
+#if HISTQ_QA
+        (ConfirmChoice? choice, _) = _qaAcceptsConfirm
+            ? ((ConfirmChoice?)ConfirmChoice.Primary, false)
+            : await ConfirmDialog.ChooseAsync(
+                root, title, message, "Revert", secondary: null, cancel: "Cancel", isDestructive: false,
+                asksAlways: false);
+#else
+        (ConfirmChoice? choice, _) = await ConfirmDialog.ChooseAsync(
+            root, title, message, "Revert", secondary: null, cancel: "Cancel", isDestructive: false, asksAlways: false);
+#endif
+        if (choice != ConfirmChoice.Primary || _released || _number != number || _reverting is not null)
+            return null;
+        _reverting = number;
+        Redraw();
+#if HISTQ_QA
+        QaRevertStarted = number;
+#endif
+        int? created;
+        try
+        {
+            created = await _session.RevertPullRequestAsync(number);
+        }
+        finally
+        {
+            _reverting = null;
+            Redraw();
+        }
+
+#if HISTQ_QA
+        QaRevertCreated = created;
+#endif
+        return created;
+    }
+
+    /// <summary>The state shown again with the detail in place (Revert's wait began or ended).</summary>
+    private void Redraw()
+    {
+        if (_released || _detail is not { } detail)
+            return;
+        _stateOf = null;
+        Show(detail, _number);
     }
 
     /// <summary>Update branch: the host merges the base into the head, pinned to the shown one; busy from the click
@@ -743,25 +919,69 @@ internal sealed class PrMergeBox
         return button;
     }
 
-    /// <summary>Delete branch asks first (destructive: Cancel is Enter's), then deletes the head branch on the host
-    /// (shown gone at once).</summary>
-    private async void ConfirmDeleteBranch(int number, string branch)
+    private async void ConfirmDeleteBranch(int number, string branch, bool locally, bool sameRepository)
     {
         try
         {
-            if (_host.XamlRoot is not { } root)
-                return;
-            string host = HostingStore.KindName(_session.Hosting.Kind);
-            bool confirmed = await ConfirmDialog.AskAsync(root, new DialogText("Delete branch ").Code(branch).Text("?"),
-                $"The branch is deleted on {host}. Restore branch brings it back at its last commit.", "Delete Branch");
-            if (!confirmed || _released || _number != number)
-                return;
-            _ = _session.PullDetail.Perform(new PullRequestAction.DeleteBranch(branch), number, _session.PageHost);
+            await DeleteBranchAsync(number, branch, locally, sameRepository);
         }
         catch (Exception error)
         {
             CrashLog.Recovered("PrMergeBox.ConfirmDeleteBranch", error);
         }
+    }
+
+    /// <summary>
+    /// Delete branch's entries (confirmDeleteBranch, 0b17218): ask first (destructive: Cancel is Enter's), then delete
+    /// the head branch on the host (shown gone at once) and, for a branch of this repository, prune its
+    /// remote-tracking branch (<see cref="RepoTabSession.PruneMergedBranch"/>). <paramref name="locally"/>: the local
+    /// branch of the same name goes first, through the local delete (<c>branch -d</c>, which refuses commits no other
+    /// branch has; never <c>-D</c>, and no Delete Anyway here); the host's branch is deleted only once it went.
+    /// </summary>
+    private async Task DeleteBranchAsync(int number, string branch, bool locally, bool sameRepository)
+    {
+        if (_host.XamlRoot is not { } root)
+            return;
+        string host = HostingStore.KindName(_session.Hosting.Kind);
+        DialogText title = locally
+            ? new DialogText("Delete branch ").Code(branch).Text($" on {host} and locally?")
+            : new DialogText("Delete branch ").Code(branch).Text("?");
+        string message = locally
+            ? "The local branch is deleted first (git refuses if it has commits no other branch has), then the "
+                + $"branch on {host}. Restore branch brings back only the one on {host}."
+            : $"The branch is deleted on {host}. Restore branch brings it back at its last commit.";
+#if HISTQ_QA
+        bool confirmed = _qaAcceptsConfirm || await ConfirmDialog.AskAsync(root, title, message, "Delete Branch");
+#else
+        bool confirmed = await ConfirmDialog.AskAsync(root, title, message, "Delete Branch");
+#endif
+        if (!confirmed || _released || _number != number)
+            return;
+#if HISTQ_QA
+        QaDeleteChoice = locally ? "hostAndLocal" : "host";
+#endif
+        RepoTabSession session = _session;
+        if (locally)
+        {
+            RepoTabSession.DeleteBranchOutcome outcome = await session.DeleteBranchAsync(branch, force: false);
+#if HISTQ_QA
+            QaLocalDelete = outcome.ToString();
+#endif
+            // Refused or failed (its toast says why): the host's branch stays.
+            if (outcome != RepoTabSession.DeleteBranchOutcome.Deleted)
+                return;
+        }
+
+        DispatcherQueue dispatcher = _host.DispatcherQueue;
+        await session.PullDetail.Perform(new PullRequestAction.DeleteBranch(branch), number, session.PageHost, () =>
+        {
+            // Off the UI thread. A fork's branch is not on this remote.
+            if (sameRepository)
+                dispatcher.TryEnqueue(() => session.PruneMergedBranch(branch));
+#if HISTQ_QA
+            Volatile.Write(ref _qaHostDeleted, 1);
+#endif
+        });
     }
 
     // GitHub's columns
@@ -1655,6 +1875,93 @@ internal sealed class PrMergeBox
         }
 
         return _qaMergeRun;
+    }
+
+    private bool _qaAcceptsConfirm;
+    private int _qaHostDeleted;
+
+    /// <summary>QA (task 13.5): the merged box's last Delete branch choice that was confirmed ("host" or
+    /// "hostAndLocal"); null before one. UI thread.</summary>
+    internal string? QaDeleteChoice { get; private set; }
+
+    /// <summary>QA: what the last "and Locally" delete's <c>branch -d</c> did (a
+    /// <see cref="RepoTabSession.DeleteBranchOutcome"/> name); null before one. UI thread.</summary>
+    internal string? QaLocalDelete { get; private set; }
+
+    /// <summary>QA: the host's delete of the head branch went through (its success callback ran) since the last
+    /// <see cref="QaDeleteBranch"/>. Any thread.</summary>
+    internal bool QaHostDeleteDone => Volatile.Read(ref _qaHostDeleted) == 1;
+
+    /// <summary>QA: the pull request whose Revert last started waiting; null before one. UI thread.</summary>
+    internal int? QaRevertStarted { get; private set; }
+
+    /// <summary>QA: the number of the pull request the last Revert opened; null before one or when it failed. UI
+    /// thread.</summary>
+    internal int? QaRevertCreated { get; private set; }
+
+    /// <summary>
+    /// QA (<c>-HistqPrRun stub</c> on the GitHub stub only, task 13.5): Delete branch's entry ("Delete on GitHub…", or
+    /// "… and Locally…" with <paramref name="locally"/>) on the shown merged pull request as its click runs it, its
+    /// confirmation answered Delete Branch without the dialog. The flow's task (it ends once the host's delete and its
+    /// re-read are in, or the local delete refused it); null when it started none (no merged detail shown on GitHub's
+    /// box or not in a window, its head branch not read as there, "and Locally" off as its menu shows it, another
+    /// action running, or no GitHub stub: nothing confirms a delete on a real host). It clears the records first. The
+    /// prune after it runs <c>git ls-remote</c> against the remote, as the merge's does. UI thread.
+    /// </summary>
+    internal Task? QaDeleteBranch(bool locally)
+    {
+        QaDeleteChoice = null;
+        QaLocalDelete = null;
+        Volatile.Write(ref _qaHostDeleted, 0);
+        if (!GitHubStub.IsEnabled || GitHubStub.Kind != HostingKind.GitHub || _released || _host.XamlRoot is null
+            || _detail is not { IsMerged: true, HeadBranchExists: true } detail || !detail.Layout.GitHubMergeBox
+            || _session.PullDetail.Busy.ContainsKey(_number))
+        {
+            return null;
+        }
+
+        HostedPullRequest pull = detail.Pull;
+        if (locally && !DeleteBothEntry(HostingStore.KindName(_session.Hosting.Kind), pull.Head.Ref).Enabled)
+            return null;
+        _qaAcceptsConfirm = true;
+        try
+        {
+            // Everything up to the first await (the local delete or the host's) runs in this call.
+            return DeleteBranchAsync(pull.Number, pull.Head.Ref, locally, pull.IsFromSameRepository);
+        }
+        finally
+        {
+            _qaAcceptsConfirm = false;
+        }
+    }
+
+    /// <summary>
+    /// QA (<c>-HistqPrRun stub</c> on the GitHub stub only, task 13.5): Revert's click on the shown merged pull
+    /// request, its confirmation answered Revert without the dialog. The flow's task, which ends with the new pull
+    /// request's number (opened in panel 2 by then) or null when it failed; null when it started none (no merged detail
+    /// shown on GitHub's box or not in a window, Revert not offered, one already waiting, or no GitHub stub). It clears
+    /// the records first. UI thread.
+    /// </summary>
+    internal Task<int?>? QaRevert()
+    {
+        QaRevertStarted = null;
+        QaRevertCreated = null;
+        if (!GitHubStub.IsEnabled || GitHubStub.Kind != HostingKind.GitHub || _released || _host.XamlRoot is null
+            || _detail is not { IsMerged: true } detail || !detail.Layout.GitHubMergeBox || !CanRevert(detail.Pull)
+            || _reverting is not null)
+        {
+            return null;
+        }
+
+        _qaAcceptsConfirm = true;
+        try
+        {
+            return RevertAsync(detail.Pull.Number, detail.Pull.Base.Ref);
+        }
+        finally
+        {
+            _qaAcceptsConfirm = false;
+        }
     }
 
 #endif

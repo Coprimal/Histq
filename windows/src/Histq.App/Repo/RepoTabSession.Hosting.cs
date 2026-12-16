@@ -298,6 +298,45 @@ internal sealed partial class RepoTabSession
             WriteFailed?.Invoke(Warning(title, detail));
     }
 
+    /// <summary>
+    /// The merged box's Revert (PRDetailView.swift revert() at ee39bcc, 0b17218): the host opens a pull request that
+    /// reverts merged pull request <paramref name="number"/> (<see cref="IHostingProvider.RevertPullRequestAsync"/>,
+    /// run off the UI thread). Once it is in, the lists refresh, the new pull request opens in panel 2 and a success toast
+    /// names it ("Opened #3", "It reverts #1."); a failure is a failure toast in the host's words
+    /// (<see cref="PullRequestPage.Message"/>: a token never shows in it). Returns the new pull request's number, null
+    /// when it failed, no account is connected or the tab closed. UI thread; returns there; never throws.
+    /// </summary>
+    internal async Task<int?> RevertPullRequestAsync(int number)
+    {
+        if (_disposed || Hosting.Api is not { } api)
+            return null;
+        HostingKind kind = api.Client.Kind;
+        string reverted = kind.Reference(new HostedItem.PullRequest(number));
+        CancellationToken token = _cancel.Token;
+        try
+        {
+            int created = await Task.Run(
+                () => api.Client.RevertPullRequestAsync(number, api.Repository, token), CancellationToken.None);
+            if (_disposed)
+                return null;
+            _ = Hosting.RefreshNow();
+            SelectHosted(new HostedItem.PullRequest(created), PullDetail.DateFormat);
+            OperationSucceeded?.Invoke(
+                $"Opened {kind.Reference(new HostedItem.PullRequest(created))}", $"It reverts {reverted}.");
+            return created;
+        }
+        catch (Exception error)
+        {
+            if (!_disposed)
+            {
+                WriteFailed?.Invoke(new WriteProblem(
+                    ToastKind.Failure, $"Revert {reverted} failed", null, PullRequestPage.Message(error, kind)));
+            }
+
+            return null;
+        }
+    }
+
     /// <summary>Runs the git read <paramref name="read"/> on a thread-pool thread with the runner and the read
     /// environment; null when git is not resolved yet, the read fails or the tab closed (another failure is recorded as
     /// <paramref name="what"/>).</summary>

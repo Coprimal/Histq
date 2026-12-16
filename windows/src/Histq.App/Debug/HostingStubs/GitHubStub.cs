@@ -18,7 +18,8 @@
 // collaborators, default branch `main`, the clone picker's `/user/repos`, and the writes of PR #1 and issue #2 (merge,
 // a 409 when not pinned to the head, review, comments, close/reopen, a reply to a thread's root, edits and deletes of
 // seeded comments, new inline comments, the pending review, reactions, hide/unhide, resolve/unresolve, a create that
-// always makes PR #3) kept in memory for the next load; 404 for anything else on api.github.com. The flags
+// always makes PR #3) kept in memory for the next load, the merged box's Revert of #1 (it opens #3, nothing kept); 404
+// for anything else on api.github.com. The flags
 // `-HistqStubFailWrites YES`, `-HistqPRDraft YES`, `-HistqStubPageSeed YES`, `-HistqGitHubStubPageSize <n>`,
 // `-HistqGitHubStubFiles <n>`, `-HistqPRStubComments <n>` and `-HistqGitHubStubDelay "<ms>[,<path part>=<ms>...]"`
 // work as on the Mac.
@@ -1368,6 +1369,12 @@ internal static class GitHubStub
             return (200, $$"""{"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"nodes": [{{nodes}}]} } } } }""");
         }
 
+        // The merged box's Revert of #1 (`-HistqPRMergeable merged`, the Mac's route): #1's node id, then GitHub opens
+        // #3, the create form's pull request. Nothing is kept.
+        if (query.Contains("PullRequestNodeID", StringComparison.Ordinal))
+            return (200, """{"data": {"repository": {"pullRequest": {"id": "PR_stub1"}}}}""");
+        if (query.Contains("RevertPullRequest", StringComparison.Ordinal))
+            return (200, """{"data": {"revertPullRequest": {"revertPullRequest": {"number": 3}}}}""");
         if (query.Contains("ItemProjects", StringComparison.Ordinal))
             return (200, """{"errors": [{"type": "INSUFFICIENT_SCOPES", "message": "needs read:project"}]}""");
         if (query.Contains("ItemProjectCount", StringComparison.Ordinal))

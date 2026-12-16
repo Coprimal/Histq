@@ -977,16 +977,50 @@ internal sealed partial class WindowManager
     /// A worktree's Open in New Tab (another worktree of <paramref name="session"/>'s repo): it opens in that tab's
     /// window beside the tab's group and is selected at once (<see cref="WindowTabs.OpenTab"/> with the tab as the
     /// opener; its tab when one has it, its archive entry popped out, asking first about the popped-out tab's unsaved
-    /// text), then goes first in the recent repos, as <see cref="OpenRepo"/>. UI thread.
+    /// text), then goes first in the recent repos, as <see cref="OpenRepo"/>. A new tab made beside the opener starts
+    /// with the opener's profile once that one is resolved, unless the worktree remembers its own
+    /// (<see cref="RepoTabSession.InheritProfile"/>; WindowModel.openTab(_:opener:) 450-456 at ee39bcc). UI thread.
     /// </summary>
     internal void OpenWorktree(RepoTabSession session, string path)
     {
         if (TabOf(session) is not { } found)
             return;
         (MainWindow window, Guid id) = found;
-        _ = AddRecentOnceOpenedAsync(
-            TryOpenArchivedAsync(window, model => model.OpensArchived(path), model => model.OpenTab(path, opener: id)),
-            path);
+        (Guid Id, Guid? Profile)? inherits = null;
+        Task<bool> opened = TryOpenArchivedAsync(window, model => model.OpensArchived(path), model =>
+        {
+            HashSet<Guid> before = [.. model.Tabs.Select(tab => tab.Id)];
+            bool opener = before.Contains(id);
+            model.OpenTab(path, opener: id);
+            // Only the opener's new tab (the Mac's opener branch): not a tab that had the folder, a filled Welcome tab
+            // or an archived tab popped out (it keeps its own profile).
+            if (opener && session.ProfileResolved.IsCompleted && model.SelectedTabId is { } selected
+                && !before.Contains(selected)
+                && model.Tabs.FirstOrDefault(tab => tab.Id == selected) is { Archived: false })
+            {
+                inherits = (selected, session.ProfileId);
+            }
+        });
+        _ = InheritProfileOnceOpenedAsync(window, opened, () => inherits);
+        _ = AddRecentOnceOpenedAsync(opened, path);
+    }
+
+    /// <summary>Once <paramref name="opened"/> ran, the new tab's session (mounted by the open) takes the opener's
+    /// profile; a choice swapped in at once is saved on the tab. UI thread.</summary>
+    private static async Task InheritProfileOnceOpenedAsync(
+        MainWindow window, Task<bool> opened, Func<(Guid Id, Guid? Profile)?> inherits)
+    {
+        try
+        {
+            if (!await opened || inherits() is not { } tab || window.SessionOf(tab.Id) is not { } session)
+                return;
+            if (session.InheritProfile(tab.Profile) is { } choice)
+                window.Apply(model => model.SetProfile(tab.Id, choice));
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("OpenWorktree profile (not inherited)", error);
+        }
     }
 
     /// <summary>

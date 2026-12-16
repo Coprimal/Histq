@@ -1321,6 +1321,13 @@ internal sealed partial class RepoTabSession : IDisposable
     private bool _profileChosen;
     private Guid? _profileChoice;
 
+    // UI thread: the opener's profile a worktree opened from a tab takes (InheritProfile) while the bind has not read
+    // the repo's yet; whether the choice in place is the bind's own (not a saved one or a pick); and, once the bind
+    // read the library, whether the repo has a profile remembered (null: not read).
+    private (Guid? Id, bool Set) _inheritedProfile;
+    private bool _profileFromRepo;
+    private bool? _repoProfileRemembered;
+
     // Under _gate: the library (set by BindProfileAsync), then what the writes use now (swapped under _gate, never in
     // the write lane): the choice it came from, the id, the profile, the id of a missing workspace profile, and a
     // generation that tells OperationsWithProfile its operations are stale.
@@ -1389,12 +1396,19 @@ internal sealed partial class RepoTabSession : IDisposable
             request = ++_profileRequests;
         Guid? id = null;
         bool known = false;
+        bool remembered = true;
         try
         {
             if (await library.LoadedAsync() is not null)
             {
                 string path = _path;
-                id = await Task.Run(() => library.Store?.ProfileForRepo(path)?.Id);
+                (id, remembered) = await Task.Run(() =>
+                {
+                    ProfileStore? store = library.Store;
+                    // Whether the repo remembers a profile at all (a deleted one too: the Mac's inheritProfile).
+                    bool has = store is null || store.RepoProfiles.ContainsKey(ProfileStore.RepoKey(path));
+                    return (store?.ProfileForRepo(path)?.Id, has);
+                });
                 known = true;
             }
         }
@@ -1413,10 +1427,42 @@ internal sealed partial class RepoTabSession : IDisposable
         // A pick (or a restore) while the repo's profile was read wins (the Mac's `guard !profileResolved`).
         if (!IsNewestProfileRequest(request) || _profileChosen)
             return null;
+        // A worktree opened from a tab takes the opener's profile unless it remembers one (InheritProfile).
+        if (known && !remembered && _inheritedProfile.Set)
+            id = _inheritedProfile.Id;
+        _inheritedProfile = default;
+        _repoProfileRemembered = known ? remembered : null;
         _profileChosen = true;
         _profileChoice = id;
+        _profileFromRepo = true;
         await ApplyProfileAsync(request, id, library, workspace);
         return known ? new SavedProfile(id) : null;
+    }
+
+    /// <summary>
+    /// A worktree opened from another tab (<see cref="WindowManager.OpenWorktree"/>, the Mac's
+    /// <c>inheritProfile</c> called from <c>WindowModel.openTab(_:opener:)</c> at ee39bcc) takes that tab's profile
+    /// <paramref name="id"/> (null: none), unless the repo remembers a profile of its own; the repo's remembered
+    /// profile is left as it is (nothing is remembered for the worktree). While <see cref="BindProfileAsync"/> has not read the
+    /// repo's profile yet, it takes this one in its place (and returns it for the tab to save); when it already put the
+    /// repo's in place (and no pick came since), the swap runs now and the choice is returned for the caller to save on
+    /// the tab (<see cref="WindowTabs.SetProfile"/>). Null otherwise: the tab's own saved choice or a pick wins. UI
+    /// thread.
+    /// </summary>
+    internal SavedProfile? InheritProfile(Guid? id)
+    {
+        if (_disposed)
+            return null;
+        if (!_profileChosen)
+        {
+            _inheritedProfile = (id, true);
+            return null;
+        }
+
+        if (!_profileFromRepo || _repoProfileRemembered != false)
+            return null;
+        _ = SetProfileAsync(id);
+        return new SavedProfile(id);
     }
 
     /// <summary>
@@ -1440,6 +1486,7 @@ internal sealed partial class RepoTabSession : IDisposable
 
         _profileChosen = true;
         _profileChoice = id;
+        _profileFromRepo = false;
         return ApplyProfileAsync(request, id, library, _workspaceProfiles);
     }
 

@@ -37,11 +37,14 @@ namespace Histq.App.Detail;
 /// <param name="AuthorPerson">A commit's author as git wrote them (email, name), raw: their avatar's identity; null for
 /// other rows.</param>
 /// <param name="CommitterPerson">A commit's committer when shown (another person), raw; null otherwise.</param>
+/// <param name="CoAuthorLines">A commit's <c>Co-authored-by</c> co-authors (<see cref="CoAuthors.Parse"/> of its body,
+/// without its author), in order; null for other rows.</param>
 internal sealed record CommitSummary(
     string Kind, string Subject, string Body, string Author, string AuthorDetail, string Committer,
     string CommitterDetail, string? Hash, string ParentsLabel, IReadOnlyList<string> Parents,
     string? RawMessage = null, string? RawHash = null, string? RawSubject = null, string? RawBody = null,
-    (string Email, string Name)? AuthorPerson = null, (string Email, string Name)? CommitterPerson = null)
+    (string Email, string Name)? AuthorPerson = null, (string Email, string Name)? CommitterPerson = null,
+    IReadOnlyList<CoAuthorLine>? CoAuthorLines = null)
 {
     /// <summary>The most body lines shown: a hostile repository's huge message stays cheap.</summary>
     private const int MaxBodyLines = 200;
@@ -71,7 +74,11 @@ internal sealed record CommitSummary(
                     [.. commit.Parents.Select(parent => DisplayText.Sanitize(parent))],
                     commit.Body.Length == 0 ? commit.Subject : commit.Subject + "\n\n" + commit.Body, commit.Hash,
                     commit.Subject, commit.Body, (commit.AuthorEmail, commit.AuthorName),
-                    hasCommitter ? (commit.CommitterEmail, commit.CommitterName) : null);
+                    hasCommitter ? (commit.CommitterEmail, commit.CommitterName) : null,
+                    // Parsed here, with the rest of the commit's load, never per frame.
+                    [.. CoAuthors.Parse(commit.Body, commit.AuthorEmail).Select(coAuthor => new CoAuthorLine(
+                        DisplayText.Sanitize(coAuthor.Name), DisplayText.Sanitize(coAuthor.Email), coAuthor.Email,
+                        coAuthor.Name))]);
             case GraphItemKind.Stash:
                 if (snapshot.Stashes.FirstOrDefault(s => string.Equals(s.Hash, item.Id, StringComparison.Ordinal))
                     is not { } stash)
@@ -116,6 +123,10 @@ internal sealed record CommitSummary(
         changes is { KindSummary: { Length: > 0 } summary } ? summary : "No changes";
 }
 
+/// <summary>A co-author of a commit's card: the name and email shown (made safe to show: a commit message's text is the
+/// repo's, untrusted) and the raw ones their avatar's identity is made of.</summary>
+internal sealed record CoAuthorLine(string Name, string Email, string RawEmail, string RawName);
+
 /// <summary>
 /// The detail panel's info card of the selected graph row. <see cref="Show"/> switches to the placeholder in the same
 /// frame (the click's), starts the spinner's delay (SpinnerDelay; a summary in by then never shows it) and makes the
@@ -144,6 +155,13 @@ internal sealed record CommitSummary(
 /// raw SHA and message; the detail panel opens the tab's chat in that call. Nothing is sent before the click. Windows: its
 /// column is added to the XAML's kind row here, in code.
 /// </para>
+/// <para>
+/// Co-authors (coAuthorRows and MoreCoAuthorsRow in CommitDetailPanel.swift at ee39bcc): under the author and the
+/// committer, a row per <c>Co-authored-by</c> co-author of a commit (parsed off the UI thread with its summary), its
+/// avatar beside "name · co-author" over the email, up to <see cref="MaxCoAuthorRows"/>; past that, the last row gathers
+/// the rest: their first <see cref="MoreAvatars"/> avatars overlapping, then "+N more co-authors", their names and
+/// emails in the tooltip. Windows: the rows are a fixed pool made once here, shown or collapsed per commit.
+/// </para>
 /// </summary>
 public sealed partial class CommitSummaryView : UserControl
 {
@@ -153,6 +171,17 @@ public sealed partial class CommitSummaryView : UserControl
 
     /// <summary>A person's avatar beside their name (InfoMetrics.avatar at 76522de).</summary>
     private const double AvatarSize = 24;
+
+    /// <summary>The most co-author rows; the last one gathers the rest when there are more (InfoMetrics.coAuthorRows at
+    /// ee39bcc).</summary>
+    private const int MaxCoAuthorRows = 3;
+
+    /// <summary>The overlapping avatars of the row gathering the rest (MoreCoAuthorsRow's <c>prefix(4)</c>).</summary>
+    private const int MoreAvatars = 4;
+
+    /// <summary>The co-authors the gathering row's tooltip and accessible name list at most (a message can name
+    /// thousands).</summary>
+    private const int MoreListed = 20;
 
     private readonly DispatcherQueueTimer _spinnerTimer;
     private readonly DispatcherQueueTimer _copiedTimer;
@@ -169,6 +198,14 @@ public sealed partial class CommitSummaryView : UserControl
     /// <summary>The author's and the committer's lines: the avatar, then the name over the email and the date.</summary>
     private readonly Grid _authorLine;
     private readonly Grid _committerLine;
+
+    /// <summary>The co-author rows (<see cref="MaxCoAuthorRows"/>), in <c>CoAuthorRows</c>.</summary>
+    private readonly CoAuthorRow[] _coAuthorRows;
+
+    /// <summary>The row gathering the co-authors past the rows: its overlapping avatars, then its text.</summary>
+    private readonly StackPanel _moreLine;
+    private readonly AvatarDisc[] _moreAvatars;
+    private readonly TextBlock _moreText;
 
     /// <summary>The avatars' mode and the authors' emojis (the graphs' look); none: the defaults.</summary>
     private GraphLook? _look;
@@ -228,6 +265,11 @@ public sealed partial class CommitSummaryView : UserControl
         // The avatars are made here, beside the rows of the XAML (PersonRow at 76522de).
         _authorLine = PersonLine(AuthorRow, _authorAvatar);
         _committerLine = PersonLine(CommitterRow, _committerAvatar);
+        _coAuthorRows = [.. Enumerable.Range(0, MaxCoAuthorRows).Select(_ => new CoAuthorRow())];
+        foreach (CoAuthorRow row in _coAuthorRows)
+            CoAuthorRows.Children.Add(row.Line);
+        (_moreLine, _moreAvatars, _moreText) = MoreLine();
+        CoAuthorRows.Children.Add(_moreLine);
         _edit = IconButton("Edit message", EditGlyph);
         _edit.Click += (_, _) => EditTapped();
         Grid.SetColumn(_edit, 2);
@@ -331,6 +373,10 @@ public sealed partial class CommitSummaryView : UserControl
         _explain.Release();
         _authorAvatar.Release();
         _committerAvatar.Release();
+        foreach (CoAuthorRow row in _coAuthorRows)
+            row.Avatar.Release();
+        foreach (AvatarDisc avatar in _moreAvatars)
+            avatar.Release();
     }
 
 #if HISTQ_QA
@@ -345,6 +391,33 @@ public sealed partial class CommitSummaryView : UserControl
         _authorLine.Visibility == Visibility.Visible && _authorAvatar.Visibility == Visibility.Visible
             ? _authorAvatar.Look
             : AvatarLook.None;
+
+    /// <summary>The author's avatar shows an agent's logo, not the plain disc standing in when it could not be drawn
+    /// (the avatar probe).</summary>
+    internal bool QaAuthorAgentLogo => QaAuthorAvatar == AvatarLook.Agent && _authorAvatar.ShowsAgentLogo;
+
+    /// <summary>The co-author rows shown, in order: each row's avatar kind (<c>agent:&lt;raw value&gt;</c> for an agent's
+    /// logo, <c>agent-missing:&lt;raw value&gt;</c> when it could not be drawn, else the look's name, as
+    /// <c>generated</c>), then <c>more:&lt;N&gt;</c> for the row gathering the rest (the avatar probe).</summary>
+    internal IReadOnlyList<string> QaCoAuthors
+    {
+        get
+        {
+            if (CoAuthorRows.Visibility != Visibility.Visible)
+                return [];
+            var rows = new List<string>();
+            foreach (CoAuthorRow row in _coAuthorRows.Where(row => row.Line.Visibility == Visibility.Visible))
+            {
+                rows.Add(row.Avatar.Agent is { } agent
+                    ? (row.Avatar.ShowsAgentLogo ? "agent:" : "agent-missing:") + agent.RawValue
+                    : row.Avatar.Look.ToString().ToLowerInvariant());
+            }
+
+            if (_moreLine.Visibility == Visibility.Visible && _shown?.CoAuthorLines is { } all)
+                rows.Add("more:" + (all.Count - (MaxCoAuthorRows - 1)).ToString(System.Globalization.CultureInfo.InvariantCulture));
+            return rows;
+        }
+    }
 #endif
 
     private void ShowPlaceholder()
@@ -414,21 +487,91 @@ public sealed partial class CommitSummaryView : UserControl
         return line;
     }
 
-    /// <summary>The author's and the committer's avatars (a commit's; none for other rows): the local avatar now, the
-    /// real one once loaded (AvatarImage at 76522de).</summary>
+    /// <summary>The author's, the committer's and the co-authors' avatars (a commit's; none for other rows): the local
+    /// avatar now, the real one once loaded (AvatarImage at 76522de); an agent's logo (agentAvatar at ee39bcc).</summary>
     private void ShowAvatars(CommitSummary summary)
     {
         AvatarMode mode = AvatarModes.Parse(_look?.AvatarMode);
         IReadOnlyDictionary<string, string> emojis = _look?.AuthorEmojis ?? new Dictionary<string, string>();
-        foreach ((AvatarDisc avatar, (string Email, string Name)? person) in new[]
+        IReadOnlyList<CoAuthorLine> coAuthors = summary.CoAuthorLines ?? [];
+        int rows = CoAuthorRowCount(coAuthors.Count);
+        var people = new List<(AvatarDisc Avatar, (string Email, string Name)? Person)>
         {
             (_authorAvatar, summary.AuthorPerson), (_committerAvatar, summary.CommitterPerson),
-        })
+        };
+        for (int index = 0; index < _coAuthorRows.Length; index++)
+            people.Add((_coAuthorRows[index].Avatar, index < rows ? Person(coAuthors[index]) : null));
+        for (int index = 0; index < _moreAvatars.Length; index++)
+            people.Add((_moreAvatars[index], rows + index < coAuthors.Count ? Person(coAuthors[rows + index]) : null));
+        foreach ((AvatarDisc avatar, (string Email, string Name)? person) in people)
         {
             avatar.Visibility = Shown(person is not null);
             if (person is { } shown)
                 avatar.ShowAuthor(shown.Email, shown.Name, mode, emojis);
+            else
+                avatar.Release(); // An unused one stops following the store.
         }
+
+        static (string Email, string Name) Person(CoAuthorLine coAuthor) => (coAuthor.RawEmail, coAuthor.RawName);
+    }
+
+    /// <summary>The co-authors that get a row of their own: all up to <see cref="MaxCoAuthorRows"/>, else one fewer (the
+    /// last row gathers the rest).</summary>
+    private static int CoAuthorRowCount(int coAuthors) => coAuthors > MaxCoAuthorRows ? MaxCoAuthorRows - 1 : coAuthors;
+
+    /// <summary>The co-author rows' texts (their avatars: <see cref="ShowAvatars"/>).</summary>
+    private void ShowCoAuthors(IReadOnlyList<CoAuthorLine> coAuthors)
+    {
+        int rows = CoAuthorRowCount(coAuthors.Count);
+        for (int index = 0; index < _coAuthorRows.Length; index++)
+        {
+            CoAuthorRow row = _coAuthorRows[index];
+            row.Line.Visibility = Shown(index < rows);
+            if (index >= rows)
+                continue;
+            row.Name.Text = coAuthors[index].Name + " · co-author";
+            SetText(row.Detail, coAuthors[index].Email);
+        }
+
+        int more = coAuthors.Count - rows;
+        _moreLine.Visibility = Shown(more > 0);
+        if (more > 0)
+        {
+            IEnumerable<CoAuthorLine> rest = coAuthors.Skip(rows);
+            string listed = more > MoreListed ? $"\n… and {more - MoreListed} more" : "";
+            _moreText.Text = $"+{more} more co-author{(more == 1 ? "" : "s")}";
+            ToolTipService.SetToolTip(_moreLine, string.Join("\n",
+                rest.Take(MoreListed).Select(coAuthor => $"{coAuthor.Name} <{coAuthor.Email}>")) + listed);
+            AutomationProperties.SetName(_moreText, "More co-authors: "
+                + string.Join(", ", rest.Take(MoreListed).Select(coAuthor => coAuthor.Name))
+                + (more > MoreListed ? $", and {more - MoreListed} more" : ""));
+        }
+
+        CoAuthorRows.Visibility = Shown(coAuthors.Count > 0);
+    }
+
+    /// <summary>The row gathering the rest (MoreCoAuthorsRow at ee39bcc): the avatars overlapping by half, then the
+    /// count in the caption's style.</summary>
+    private static (StackPanel Line, AvatarDisc[] Avatars, TextBlock Text) MoreLine()
+    {
+        var avatars = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        AvatarDisc[] discs = [.. Enumerable.Range(0, MoreAvatars).Select(index => new AvatarDisc(AvatarSize)
+        {
+            Margin = new Thickness(index == 0 ? 0 : -AvatarSize / 2, 0, 0, 0),
+        })];
+        foreach (AvatarDisc disc in discs)
+            avatars.Children.Add(disc);
+        var text = new TextBlock
+        {
+            FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = PaletteResources.Brush("GraphSecondaryTextBrush"),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Visibility = Visibility.Collapsed };
+        line.Children.Add(avatars);
+        line.Children.Add(text);
+        return (line, discs, text);
     }
 
     private void Fill(CommitSummary summary)
@@ -453,6 +596,7 @@ public sealed partial class CommitSummaryView : UserControl
         SetText(CommitterText, summary.Committer);
         SetText(CommitterDetailText, summary.CommitterDetail);
         _committerLine.Visibility = Shown(summary.Committer.Length > 0);
+        ShowCoAuthors(summary.CoAuthorLines ?? []);
         ShowAvatars(summary);
         HashText.Text = summary.Hash ?? "";
         HashRow.Visibility = Shown(summary.Hash is not null);
@@ -717,4 +861,49 @@ public sealed partial class CommitSummaryView : UserControl
     }
 
     private static Visibility Shown(bool shown) => shown ? Visibility.Visible : Visibility.Collapsed;
+
+    /// <summary>A co-author's row (PersonRow at ee39bcc, without a date): the avatar, then "name · co-author" over the
+    /// email, as the author's and the committer's lines. Made once; collapsed until shown.</summary>
+    private sealed class CoAuthorRow
+    {
+        internal CoAuthorRow()
+        {
+            Avatar = new AvatarDisc(AvatarSize)
+            {
+                Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            Name = new TextBlock
+            {
+                FontSize = 13,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                IsTextSelectionEnabled = true,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            };
+            Detail = new TextBlock
+            {
+                FontSize = 12,
+                Foreground = PaletteResources.Brush("GraphSecondaryTextBrush"),
+                IsTextSelectionEnabled = true,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            };
+            var texts = new StackPanel { Spacing = 2 };
+            texts.Children.Add(Name);
+            texts.Children.Add(Detail);
+            Grid.SetColumn(texts, 1);
+            Line = new Grid { Visibility = Visibility.Collapsed };
+            Line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            Line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            Line.Children.Add(Avatar);
+            Line.Children.Add(texts);
+        }
+
+        internal Grid Line { get; }
+
+        internal AvatarDisc Avatar { get; }
+
+        internal TextBlock Name { get; }
+
+        internal TextBlock Detail { get; }
+    }
 }

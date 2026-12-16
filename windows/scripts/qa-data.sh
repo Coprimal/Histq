@@ -3,7 +3,7 @@
 #
 # Usage:
 #   windows/scripts/qa-data.sh fixtures [out] [name...]
-#       With names (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts; an fx- prefix and a .zip suffix are dropped), builds and zips
+#       With names (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts, avatars; an fx- prefix and a .zip suffix are dropped), builds and zips
 #       only those, into [out]. Without, builds scripts/make-fixtures.sh's repos (--big 200000 --portable) in a temp folder and zips the graph fixture
 #       and the 200k-commit one into [out] (default ~/Downloads/HistqQA-data): fx-graph.zip (folder graph) and
 #       fx-big-200k.zip (folder big-200k), each unzipped into C:\HistqQA\fx in the VM. The graph fixture also gets
@@ -60,6 +60,14 @@
 #       NUL bytes), deleted.txt (modified on main, deleted on feature: stages 1 and 2), latin1.txt (ISO-8859-1 bytes,
 #       not UTF-8) and big.txt (text, every stage over 2 MiB + 1 KiB, so the too large chooser shows). Checked on a copy:
 #       the six paths and their stages, and the qa tool staging stage 3 of lf.txt.
+#       And fx-avatars.zip (folder avatars, for -HistqAvatarRun stub; M9 task 13.5): a copy of the graph fixture (its
+#       folder-tree refs, working tree and index kept as they are) with four empty commits on main, made with
+#       commit-tree (the index's staged changes stay staged), fixed dates after the graph's: "Other-author" by
+#       other@histq.invalid (the author-filter prep's commit, which the M8 runs made in the VM), "Authored by Copilot"
+#       by Copilot's GitHub no-reply address (an agent author), "Four co-authors" (Co-authored-by trailers: Claude
+#       <noreply@anthropic.com>, then Ann, Bob and Cy at histq.invalid: two rows and "more:2") and newest "Co-authored
+#       by Claude" (one trailer, Claude <noreply@anthropic.com>), both by fixture@histq.invalid. Checked here: the
+#       four subjects, authors and trailers, and the same index and working tree as the graph fixture.
 #   windows/scripts/qa-data.sh perf-fixtures [out]
 #       The perf gates' fixtures (not part of "fixtures"; long: the 1M build takes minutes), each zip skipped when it is
 #       already in [out] (default ~/Downloads/HistqQA-data): fx-big-1m.zip (folder big-1m: scripts/make-fixtures.sh
@@ -680,35 +688,50 @@
 #       Prints PASS/FAIL per check and "check-ai-canary: PASS|FAIL"; exits 1 on any FAIL, 2 on bad arguments (two of
 #       the flags, n not a positive number) or a canary file without a canary. Never prints the fake token or the URL
 #       credentials either (they are withheld as the canary is).
-#   windows/scripts/qa-data.sh check-avatars <avatars.json>
+#   windows/scripts/qa-data.sh check-avatars <avatars.json> [--m8]
 #       Grades a -HistqAvatarRun stub output (Probes/avatars.json; M8 task 18.5: real avatars on the stub's image routes,
-#       on the graph fixture with the author-filter prep's commit by other@histq.invalid). Checks: not refused (a hosting
+#       on the graph fixture with the author-filter prep's commit by other@histq.invalid; since M9 task 13.5 the avatars
+#       fixture, which also holds the agent commits). Checks: not refused (a hosting
 #       stub flag and -HistqStateDir on); ok and exit 0; cacheEmptyAtStart true (a fresh state folder); graphPicture,
 #       detailPicture, multiplePicture and multipleMissLocal true (a loaded picture drawn in the graph, the detail and
 #       the multi-selection; the 404 author's row kept its generated avatar); coloredSet, coloredGraph, coloredDetail
 #       and coloredMultiple true; imagesArrived at least 1; avatarFetchRoutes with at least one
 #       "GET gravatar.com/avatar/:hash 200" and one "... 404", every route key a template (no hash, id, login or query)
 #       on gravatar.com, www.gravatar.com or avatars.githubusercontent.com; avatarFetches equal to avatarAnswered (every
-#       avatar request answered by the stub) and at least 2; requests.nonStub, refused, bypassed and foreignToken 0; no
-#       "@" (an email) and no "://" (a URL) anywhere in the file, and no leak-grep pattern. A missing field is a FAIL.
+#       avatar request answered by the stub) and at least 2; requests.nonStub, refused, bypassed and foreignToken 0; the
+#       co-authors and agents of M9 task 13.5 (the avatars fixture's commits, the colored mode): coAuthors exactly
+#       ["agent:claude"] (the "Co-authored by Claude" commit: one row, Claude's logo), coAuthorsMore exactly
+#       ["agent:claude", "colored", "more:2"] ("Four co-authors": two rows, then the row gathering the rest),
+#       detailAgent and detailAgentLogo true (the "Authored by Copilot" commit's detail author avatar is the agent's,
+#       its logo drawn), agentLogos holding "agent:copilot" (the graph drew its logo), multipleAgent and
+#       multipleAgentLogo true (a multi-selection row shows it, its logo drawn) and no "agent-missing:<agent>" anywhere
+#       (the plain disc standing in for a logo that could not be drawn; detailAgentLogo / multipleAgentLogo false for
+#       the same); no "@" (an email) and no "://" (a URL) anywhere in the file, and no leak-grep pattern. A missing
+#       field is a FAIL. --m8 (only for exit-m8, which re-grades M8 results recorded before M9 task 13.5): the co-author
+#       and agent checks (coAuthors, coAuthorsMore, detailAgent, detailAgentLogo, agentLogos, multipleAgent,
+#       multipleAgentLogo) run only when the file records any of those fields, and then all of them are required; an
+#       INFO line says which way it was graded. Without --m8 (stand-alone, task 13.5's run and the M9 exit's avatars
+#       rows) they always run, so a file without them FAILs: the M9 exit must grade its avatars runs without --m8.
 #       Exact fetch counts are not graded (they follow the display scale and the views' sizes). Prints PASS or FAIL
 #       per check (values only as booleans, numbers or a type name) and INFO lines (steps with their ms, the routes);
 #       exits 1 on any FAIL, 2 on bad arguments.
-#       Its run in the Windows VM (fx-graph.zip from "qa-data.sh fixtures ~/Downloads/HistqQA-data graph"), one
-#       PowerShell line (vm-install.ps1 as the VM chain copies it; the state folder deleted first: the avatar cache
+#       Its run in the Windows VM (fx-avatars.zip from "qa-data.sh fixtures ~/Downloads/HistqQA-data avatars": the
+#       graph fixture with the Other-author commit, which the M8 runs made in the VM, and the agent commits built in),
+#       one PowerShell line (vm-install.ps1 as the VM chain copies it; the state folder deleted first: the avatar cache
 #       lives in it and must start empty):
-#         Remove-Item -Recurse -Force C:\HistqQA\exit\avatars, C:\HistqQA\state\m8-avatars -ErrorAction SilentlyContinue;
-#         Expand-Archive -Force C:\HistqQA\data\fx-graph.zip C:\HistqQA\exit\avatars;
-#         & 'C:\Program Files\Git\cmd\git.exe' -C C:\HistqQA\exit\avatars\graph -c user.name=Other
-#           -c user.email=other@histq.invalid commit --allow-empty -q -m Other-author;
+#         Remove-Item -Recurse -Force C:\HistqQA\exit\avatars, C:\HistqQA\state\m9-13-avatars -ErrorAction SilentlyContinue;
+#         Expand-Archive -Force C:\HistqQA\data\fx-avatars.zip C:\HistqQA\exit\avatars;
 #         & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs
-#           '-HistqStateDir','C:\HistqQA\state\m8-avatars','-HistqOpen','C:\HistqQA\exit\avatars\graph',
+#           '-HistqStateDir','C:\HistqQA\state\m9-13-avatars','-HistqOpen','C:\HistqQA\exit\avatars\avatars',
 #           '-HistqGitHubStub','YES','-HistqAvatarRun','stub'
-#       then copy C:\HistqQA\state\m8-avatars\Probes\avatars.json back and run check-avatars on it. No
+#       then copy C:\HistqQA\state\m9-13-avatars\Probes\avatars.json back and run check-avatars on it. The graph
+#       fixture with the M8 VM prep's commit alone now FAILs (no agent commits: the run itself stops, its commits are
+#       found by subject), and exit-m8's avatars runs now open fx-avatars too. No
 #       -HistqAvatarMode there: the run checks the empty cache, then sets the real mode itself (with the flag the graph's
 #       first draw would fill the cache first).
-#   windows/scripts/qa-data.sh check-pr <pr.json>
-#       Grades a -HistqPrRun output (Probes/pr.json; M8 phase 8) by its mode field (missing or another value is a FAIL).
+#   windows/scripts/qa-data.sh check-pr <pr.json> [--merged]
+#       Grades a -HistqPrRun output (Probes/pr.json; M8 phase 8) by its mode field (missing or another value is a FAIL);
+#       --merged grades GitHub's merged variant (below), which only the caller picks: never the file.
 #       Every mode: not refused (a refused run, e.g. a stub mode without a hosting stub flag or real mode off the demo
 #       repo, FAILs here); ok and exit 0; timing.placeholderAtClick true (the detail's placeholder in the row click's own
 #       call: frame 1); timing.contentMs recorded; browserLaunched 0; no leak-grep pattern anywhere in the file. Every
@@ -795,6 +818,32 @@
 #       0); GitLab applySuggestion (written as PUT /api/v4/suggestions/:x/apply, atOnce and kept, busyAtClick,
 #       appliedShown, shownBeforeAnswer, buttonGoneAtShown, buttonGone and menuShown true, menuOffersApply false);
 #       pageSteps.notRun empty. No open count, re-read or merge check.
+#       With --merged, GitHub's merged variant (M9 task 13.5: -HistqPrRun stub -HistqGitHubStub YES -HistqPRMergeable
+#       merged -HistqGitHubStubDelay 300 on the pr-stub-repo fixture made again with its own state folder, without
+#       -HistqStubPageSeed) is graded instead of the GitHub stub checks, whatever the file holds: the file is the
+#       variant (mode "stub", host "github", stubMerged true, stubPageSeed not true; else a FAIL); the stub answered and
+#       requests.nonStub, bypassed, refused, foreignToken and avatarFetches 0; pageSteps.originKind "local" or "none";
+#       mergedPr.mergedShown true, localBranch false and hostAndLocalOff true (the fixture has no local feature, so
+#       "Delete on GitHub and Locally" is off); requests.actions.deleteHost ok with its write "DELETE
+#       /repos/:x/:x/git/refs/heads/:x 2xx"; mergedPr.deleteChoice "host", hostDeleteDone and branchGoneShown true;
+#       requests.actions.revert ok with at least two "POST /graphql 2xx" routes (#1's node id, then the mutation);
+#       mergedPr.revertStarted 1, revertCreated 3 and revertOpenedInPanel true; pageSteps.notRun empty. No open count,
+#       first-content gate, re-read or merge check.
+#       Without --merged a GitHub merged file (stub, stubMerged true, no page seed) FAILs (so exit-m8's github-pr row
+#       never passes a merged run; another host's file keeps its own checks), and with it a normal GitHub file FAILs (it
+#       never passes without the merged steps). Its run in the Windows VM, on its own state folder (never
+#       C:\HistqQA\state\m8-pr-stub, the other pr runs' one), the fixture made again first (pr-stub-repo's script with
+#       -State makes that folder fresh, auto-fetch off; an older copy in the VM has no -State: copy it again):
+#         & C:\HistqQA\data\m8-pr-stub.ps1 -Force -State C:\HistqQA\state\m9-13-pr-merged | Select-Object -Last 1;
+#         & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs
+#           '-HistqStateDir','C:\HistqQA\state\m9-13-pr-merged','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo',
+#           '-HistqGitHubStub','YES','-HistqPRMergeable','merged','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+#       then copy C:\HistqQA\state\m9-13-pr-merged\Probes\pr.json back and run check-pr <pr.json> --merged. The M9 exit
+#       (no exit-m9 table yet) must add it as its own row, in exit_m8_runs' format:
+#         github-merged|pr-stub|pr.json|pr-merged|mode=stub,host=github,stubMerged=true,stubPageSeed=false|-HistqGitHubStub|YES|-HistqPRMergeable|merged|-HistqGitHubStubDelay|300|-HistqPrRun|stub
+#       with a check pr-merged that runs check-pr <file> --merged (exit_m8_check's pr runs it without), its own state
+#       folder as every exit run's, and its avatars rows graded by check-avatars without --m8; exit-m8 gets no merged
+#       row (its run count stays M8's; its github-pr row, without --merged, FAILs a merged file).
 #   windows/scripts/qa-data.sh leak-grep <file|dir>...
 #       Scans the files (a folder: every file under it) for token text: ghp_, gho_, ghu_, ghs_, ghr_ tokens,
 #       github_pat_, glpat-, x-access-token, a Bearer token (not "Bearer [redacted]"), refresh_token, the GitHub
@@ -1050,30 +1099,32 @@
 #       "exit-m7: PASS|FAIL, n of m passed"; exits 1 on any FAIL, missing file or refused folder, 2 on bad arguments.
 #   windows/scripts/qa-data.sh exit-m8-plan [results-dir]
 #       Prints the M8 exit run for WinVM2 (default results-dir ~/Downloads/HistqQA-probes/m8-exit) on the build
-#       vm-build.sh -Test publishes to C:\Build\Histq\out\arm64 (no CI artifact): the build, fixtures (fx-graph, fx-ops
-#       and the perf zips) and pr-stub-repo script to copy, the First line, Setup (du; the zips, git, the build, the
-#       pr-stub script and the persistent profile checked; the Histq/ credentials listed), then every probe run with the
-#       launch that passed in M8 phases 2-19, each a PowerShell line (its fresh fixture and emptied state folder
+#       vm-build.sh -Test publishes to C:\Build\Histq\out\arm64 (no CI artifact): the build, fixtures (fx-avatars,
+#       fx-ops and the perf zips) and pr-stub-repo script to copy, the First line, Setup (du; the zips, git, the build,
+#       the pr-stub script and the persistent profile checked; the Histq/ credentials listed), then every probe run with
+#       the launch that passed in M8 phases 2-19, each a PowerShell line (its fresh fixture and emptied state folder
 #       C:\HistqQA\state\m8-exit-<name>), a fetch line to <results-dir>/<name>.json, a crash.log line and a stand-alone
 #       grader line: html and html-interactive (-HistqHtmlRun, the latter with a real wheel and click), signin-github,
 #       signin-gitlab and signin-azure (stub sign-ins), signin-refused and pr-refused (no stub flag: refused), github-pr
 #       (with the phase-10 issue, create PR, chip and refresh steps), github-seeded, gitlab-pr, gitlab-seeded,
 #       bitbucket-pr, bbdc-pr and azure-pr (-HistqPrRun stub at delay 300 on the pr-stub-repo fixture made again),
-#       avatars and avatars-gl (-HistqAvatarRun stub), sync and toasts (phase 19's -HistqSyncProbe / -HistqToastProbe
-#       m6x), and exit-m4's perf gates with -HistqGitHubStub YES -HistqAvatarMode real (perf-history, perf-blame,
-#       perf-recolour). Then the real-click sessions (click-github, click-gitlab, click-bitbucket, click-avatars,
-#       click-menus), the real GitHub check (a read-only gh pre-check of PR #2, the fresh device-flow sign-in on the
-#       persistent profile: Disconnect, then Add Account, the user typing the code; pr-real, -HistqPrRun real:2 on its
-#       demo repo; a read-only gh read-back), Cleanup (crash.log, processes and a token grep of the logs and probe
-#       files; every Credential Manager record of the persistent profile id deleted and no Histq/ target left; the
-#       run's folders, the persistent profile, the pr-stub fixture, the installed build and the phases' leftovers
-#       removed; sshd's state and du; then the build output) and what is checked by hand. A results-dir that is empty, /, $HOME or
-#       holds a single quote is refused (exit 2); its First line removes only this plan's file names.
+#       avatars and avatars-gl (-HistqAvatarRun stub on fx-avatars since M9 task 13.5: the run needs its agent commits;
+#       graded with check-avatars --m8), sync and toasts (phase 19's -HistqSyncProbe / -HistqToastProbe m6x), and
+#       exit-m4's perf gates with -HistqGitHubStub YES -HistqAvatarMode real (perf-history, perf-blame, perf-recolour).
+#       Then the real-click sessions (click-github, click-gitlab, click-bitbucket, click-avatars, click-menus), the real
+#       GitHub check (a read-only gh pre-check of PR #2, the fresh device-flow sign-in on the persistent profile:
+#       Disconnect, then Add Account, the user typing the code; pr-real, -HistqPrRun real:2 on its demo repo; a
+#       read-only gh read-back), Cleanup (crash.log, processes and a token grep of the logs and probe files; every
+#       Credential Manager record of the persistent profile id deleted and no Histq/ target left; the run's folders, the
+#       persistent profile, the pr-stub fixture, the installed build and the phases' leftovers removed; sshd's state and
+#       du; then the build output) and what is checked by hand. A results-dir that is empty, /, $HOME or holds a single
+#       quote is refused (exit 2); its First line removes only this plan's file names.
 #   windows/scripts/qa-data.sh exit-m8 <results-dir>
 #       Checks the M8 exit run's files in <results-dir>, named <name>.json as exit-m8-plan names them: each must record
 #       the planned fields (a pr file its mode, host and stubPageSeed, a sign-in file its kind, an avatars file its
 #       kind, sync and toasts their name, a perf file its spec), then check-html (--interactive for html-interactive),
-#       check-signin, check-pr, check-avatars, check-sync, check-toasts, check-tool 160 / 100 and the recolour median
+#       check-signin, check-pr, check-avatars --m8 (an M8 result, without M9 task 13.5's agent fields, is graded on
+#       M8's checks; a newer one on all of them), check-sync, check-toasts, check-tool 160 / 100 and the recolour median
 #       350 as exit-m4 does, and for the refused runs: refused, exit 2, ok not true and every request count 0; then
 #       leak-grep over the whole folder. A folder holding any other file (but .DS_Store, a WARN) is refused, nothing
 #       graded; a missing file is a FAIL. Prints each check's lines, PASS or FAIL per run and "exit-m8: PASS|FAIL, n
@@ -1093,7 +1144,8 @@ usage() {
     "| check-push <push.json> | check-signin <signin.json> | check-ai <probe-dir> [--typed <query>] [--setting <id>]" \
     "| ai-fixture [--canary [--conflict]] <dir> | check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>" \
     "| check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send | --expect-redacted]" \
-    "| check-avatars <avatars.json> | check-pr <pr.json> | leak-grep <file|dir>... | persist-profile | pr-stub-repo" \
+    "| check-avatars <avatars.json> [--m8] | check-pr <pr.json> [--merged] | leak-grep <file|dir>... | persist-profile" \
+    "| pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
@@ -1191,11 +1243,11 @@ dump() {
 fixtures() {
   local out="${1:-$HOME/Downloads/HistqQA-data}"
   [ $# -eq 0 ] || shift
-  local all="graph big-200k diff images wip limits endings stash ops conflicts" names="" name
+  local all="graph big-200k diff images wip limits endings stash ops conflicts avatars" names="" name
   for name in "$@"; do
     name="${name#fx-}"
     name="${name%.zip}"
-    has_word "$name" "$all" || die "unknown fixture '$name' (graph, big-200k, diff, images, wip, limits, endings, stash, ops or conflicts)"
+    has_word "$name" "$all" || die "unknown fixture '$name' (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts or avatars)"
     names="$names $name"
   done
   [ -n "$names" ] || names="$all"
@@ -1204,10 +1256,10 @@ fixtures() {
   if has_word big-200k "$names"; then
     "$repo_root/scripts/make-fixtures.sh" "$qa_tmp/fx" --big 200000 --portable >/dev/null
     mv "$qa_tmp/fx/big" "$qa_tmp/fx/big-200k"
-  elif has_word graph "$names"; then
+  elif has_word graph "$names" || has_word avatars "$names"; then
     "$repo_root/scripts/make-fixtures.sh" "$qa_tmp/fx" --portable >/dev/null
   fi
-  if has_word graph "$names"; then
+  if has_word graph "$names" || has_word avatars "$names"; then
     # The sidebar's folder tree (topic > a, topic > b > c; release > 1.0), at commits other refs keep anyway (none of
     # series' own, which hiding series must still hide).
     local graph=(env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$qa_tmp/fx/graph")
@@ -1223,6 +1275,7 @@ fixtures() {
   if has_word stash "$names"; then stash_fixture "$qa_tmp/fx/stash"; fi
   if has_word ops "$names"; then ops_fixture "$qa_tmp/fx/ops"; fi
   if has_word conflicts "$names"; then conflicts_fixture "$qa_tmp/fx/conflicts"; fi
+  if has_word avatars "$names"; then avatars_fixture "$qa_tmp/fx/graph" "$qa_tmp/fx/avatars"; fi
   for name in $all; do
     if has_word "$name" "$names"; then zip_fixture "$qa_tmp/fx/$name" "$out/fx-$name.zip"; fi
   done
@@ -1998,6 +2051,50 @@ diff_fixture() {
       git commit -q -m "Rewrite 2,500 lines of the big file"
     [ "$(git diff-tree --no-commit-id --numstat HEAD -- src/Big.cs | cut -f1,2)" = "$(printf '2500\t2500')" ] \
       || die "fx-diff: HEAD does not rewrite 2,500 lines of src/Big.cs"
+  )
+  rm -rf "$dir.home"
+}
+
+# avatars_fixture <graph> <dir>: the avatar probe's repo (see "fixtures"; M9 task 13.5): a copy of the graph fixture
+# <graph> with four empty commits on main, made with commit-tree and update-ref so the copy's index and working tree
+# stay the graph's (a commit --allow-empty would take its staged changes), with fixed identities and dates.
+avatars_fixture() {
+  local graph="$1" dir="$2"
+  cp -Rp "$graph" "$dir"
+  mkdir -p "$dir.home"
+  (
+    cd "$dir"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+    export HOME="$dir.home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=gc.auto GIT_CONFIG_VALUE_0=0
+    [ "$(git symbolic-ref HEAD)" = refs/heads/main ] || die "fx-avatars: the graph fixture's HEAD is not main"
+    local status tree n=0 when name email subject message head
+    status="$(git status --porcelain=v1 --untracked-files=all)"
+    tree="$(git rev-parse 'HEAD^{tree}')"
+    # Each line: author name|author email|subject|body (\n escapes). After the graph's newest date (2026-01-01 21:00 UTC).
+    while IFS='|' read -r name email subject message; do
+      n=$((n + 1))
+      when="$((1767301200 + n * 3600)) +0000"
+      head="$(printf '%s%b' "$subject" "$message" | GIT_AUTHOR_NAME="$name" GIT_AUTHOR_EMAIL="$email" \
+        GIT_COMMITTER_NAME="$name" GIT_COMMITTER_EMAIL="$email" GIT_AUTHOR_DATE="$when" GIT_COMMITTER_DATE="$when" \
+        git commit-tree "$tree" -p HEAD -F -)"
+      git update-ref -m "fx-avatars: $subject" refs/heads/main "$head"
+    done <<'COMMITS'
+Other|other@histq.invalid|Other-author|
+Copilot|198982749+Copilot@users.noreply.github.com|Authored by Copilot|
+Histq Fixture|fixture@histq.invalid|Four co-authors|\n\nCo-authored-by: Claude <noreply@anthropic.com>\nCo-authored-by: Ann <ann@histq.invalid>\nCo-authored-by: Bob <bob@histq.invalid>\nCo-authored-by: Cy <cy@histq.invalid>\n
+Histq Fixture|fixture@histq.invalid|Co-authored by Claude|\n\nCo-authored-by: Claude <noreply@anthropic.com>\n
+COMMITS
+    [ "$(git log -4 --format='%s|%ae|%(trailers:key=Co-authored-by,valueonly,separator=%x2C)')" = \
+      "Co-authored by Claude|fixture@histq.invalid|Claude <noreply@anthropic.com>
+Four co-authors|fixture@histq.invalid|Claude <noreply@anthropic.com>,Ann <ann@histq.invalid>,Bob <bob@histq.invalid>,Cy <cy@histq.invalid>
+Authored by Copilot|198982749+Copilot@users.noreply.github.com|
+Other-author|other@histq.invalid|" ] || die "fx-avatars: the four commits are not as expected"
+    [ "$(git status --porcelain=v1 --untracked-files=all)" = "$status" ] \
+      || die "fx-avatars: the index or working tree changed"
+    [ "$(git rev-list --count HEAD~4..HEAD)" = 4 ] && [ "$(git rev-parse 'HEAD^{tree}')" = "$tree" ] \
+      || die "fx-avatars: HEAD is not four empty commits on the graph's main"
   )
   rm -rf "$dir.home"
 }
@@ -6413,16 +6510,19 @@ sys.exit(1 if failed else 0)
 PY
 }
 
-# check-avatars <avatars.json>: grades a -HistqAvatarRun stub output (QaAvatarRun in
-# windows/src/Histq.App/Debug/QaFlags.cs; M8 task 18.5).
+# check-avatars <avatars.json> [--m8]: grades a -HistqAvatarRun stub output (QaAvatarRun in
+# windows/src/Histq.App/Debug/QaFlags.cs; M8 task 18.5). --m8 (exit-m8 only): M9 task 13.5's co-author and agent
+# checks apply only when the file records one of their fields (an M8 result has none); without it they always apply.
 check_avatars() {
-  [ $# -eq 1 ] || usage
+  [ $# -ge 1 ] && [ $# -le 2 ] || usage
+  [ $# -eq 1 ] || [ "$2" = "--m8" ] || usage
   [ -f "$1" ] || die "no such file: $1"
-  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$1"
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$1" "${2:-}"
 import json
 import sys
 
 path = sys.argv[1]
+m8 = sys.argv[2] == "--m8"
 with open(path, "rb") as f:
     raw = decode(f.read())
 try:
@@ -6527,6 +6627,42 @@ zero = ("nonStub", "refused", "bypassed", "foreignToken")
 grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
       "no request outside the stub, refused, bypassed or with a foreign token",
       **{key: get(key, requests) for key in zero})
+# The co-authors and the coding agents' logos (M9 task 13.5, on the avatars fixture): exact rows; any agent drawn as the
+# plain disc (agent-missing, or detailAgentLogo / multipleAgentLogo false) fails. Always graded, but with --m8 (exit-m8
+# re-grading an M8 result, which records none of these fields): then graded when any of them is recorded, all required.
+AGENT_FIELDS = ("coAuthors", "coAuthorsMore", "detailAgent", "detailAgentLogo", "agentLogos", "multipleAgent",
+                "multipleAgentLogo")
+agents = not m8 or any(key in probe for key in AGENT_FIELDS)
+if not agents:
+    print("INFO  graded as M8 (--m8): no co-author or agent field recorded, M9 task 13.5's agent checks not run")
+elif m8:
+    print("INFO  graded with --m8: a co-author or agent field recorded, so M9 task 13.5's agent checks run")
+co_authors, co_more, logos = get("coAuthors"), get("coAuthorsMore"), get("agentLogos")
+row_word = re.compile(r"^(agent|agent-missing):[a-z]{1,20}$|^more:\d{1,4}$|^[a-z]{1,20}$")
+if agents:
+    for name, rows in (("coAuthors", co_authors), ("coAuthorsMore", co_more), ("agentLogos", logos)):
+        print(f"INFO  {name}: " + (", ".join(v(row) if isinstance(row, str) and row_word.match(row) else "<not a row>"
+                                             for row in rows) or "none" if isinstance(rows, list) else show(rows)))
+    missing = [row for rows in (co_authors, co_more, logos) if isinstance(rows, list)
+               for row in rows if isinstance(row, str) and row.startswith("agent-missing:")]
+    grade(co_authors == ["agent:claude"], "co-authors: the Claude commit shows one row, with Claude's logo",
+          rows=len(co_authors) if isinstance(co_authors, list) else co_authors, claudeLogo=isinstance(co_authors, list)
+          and "agent:claude" in co_authors)
+    grade(co_more == ["agent:claude", "colored", "more:2"],
+          "co-authors: four co-authors show two rows (Claude's logo, a colored avatar), then \"more:2\"",
+          rows=len(co_more) if isinstance(co_more, list) else co_more,
+          more2=isinstance(co_more, list) and "more:2" in co_more)
+    grade(get("detailAgent") is True and get("detailAgentLogo") is True,
+          "the Copilot-authored commit's detail author avatar is the agent's logo (not the plain disc)",
+          detailAgent=get("detailAgent"), detailAgentLogo=get("detailAgentLogo"))
+    grade(isinstance(logos, list) and "agent:copilot" in logos, "the graph drew Copilot's logo for its commit",
+          agentLogos=len(logos) if isinstance(logos, list) else logos,
+          copilot=isinstance(logos, list) and "agent:copilot" in logos)
+    grade(get("multipleAgent") is True and get("multipleAgentLogo") is True,
+          "a multi-selection row shows the agent's logo (not the plain disc)",
+          multipleAgent=get("multipleAgent"), multipleAgentLogo=get("multipleAgentLogo"))
+    grade(not missing and all(isinstance(rows, list) for rows in (co_authors, co_more, logos)),
+          "no agent drawn as the plain disc (agent-missing)", agentMissing=len(missing))
 grade("@" not in raw and "://" not in raw, "no email and no URL in the file",
       at=raw.count("@"), urls=raw.count("://"))
 grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
@@ -6535,15 +6671,19 @@ sys.exit(1 if failed else 0)
 PY
 }
 
-# check-pr <pr.json>: grades a -HistqPrRun output (QaPrRun in windows/src/Histq.App/Debug/QaFlags.cs) by its mode.
+# check-pr <pr.json> [--merged]: grades a -HistqPrRun output (QaPrRun in windows/src/Histq.App/Debug/QaFlags.cs) by its
+# mode; --merged: as GitHub's merged variant (M9 task 13.5), which a file never picks itself (a GitHub merged file
+# without it FAILs).
 check_pr() {
-  [ $# -eq 1 ] || usage
+  [ $# -ge 1 ] && [ $# -le 2 ] || usage
+  [ $# -eq 1 ] || [ "$2" = "--merged" ] || usage
   [ -f "$1" ] || die "no such file: $1"
-  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$1"
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$1" "${2:-}"
 import json
 import sys
 
 path = sys.argv[1]
+merged_asked = sys.argv[2] == "--merged"
 with open(path, "rb") as f:
     raw = decode(f.read())
 try:
@@ -6651,6 +6791,14 @@ gitlab = mode == "stub" and get("host") == "gitlab"
 bitbucket = BITBUCKET.get(get("host")) if mode == "stub" and isinstance(get("host"), str) else None
 azure = mode == "stub" and get("host") == "azure"
 seeded = mode == "stub" and get("stubPageSeed") is True and get("host") in ("github", "gitlab")
+# GitHub's merged variant (M9 task 13.5): -HistqPRMergeable merged on GitHub's stub, without the page seed. The caller
+# picks it (--merged), never the file: with --merged its checks run whatever the file says (and a file that is not the
+# variant FAILs), without it GitHub's merged file FAILs (exit-m8's github-pr row would pass it without the merged
+# steps).
+merged_file = mode == "stub" and get("stubMerged") is True and get("host") == "github" \
+    and get("stubPageSeed") is not True
+merged = merged_asked
+seeded = seeded and not merged
 timing = get("timing")
 requests = get("requests")
 actions = get("actions", requests)
@@ -6698,6 +6846,12 @@ if azure:
     part = get("azure")
     if isinstance(part, dict):
         print("INFO  azure: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())))
+if merged:
+    part = get("mergedPr")
+    if isinstance(part, dict):
+        print("INFO  mergedPr: " + "  ".join(
+            f"{name} {v(value) if name == 'deleteChoice' and value in ('host', 'hostAndLocal') else show(value)}"
+            for name, value in sorted(part.items())))
 extras = get("reviewExtras")
 if isinstance(extras, dict):
     print(f"INFO  reviewExtras: pageSeed {show(get('pageSeed', extras))}")
@@ -6808,6 +6962,13 @@ def review_extras(host, seeded_run):
           skipped=len(skipped) if isinstance(skipped, dict) else skipped, others=len(others))
 
 
+if merged:
+    grade(merged_file,
+          "--merged: the file is GitHub's merged variant (stub mode, host github, stubMerged true, no page seed)",
+          stubMerged=get("stubMerged"), github=get("host") == "github", stub=mode == "stub",
+          stubPageSeed=get("stubPageSeed"))
+elif merged_file:
+    grade(False, "stubMerged true: GitHub's merged variant is graded only with --merged", stubMerged=get("stubMerged"))
 if seeded:
     # The seeded variant (M8 task 17.3, -HistqStubPageSeed YES on GitHub's or GitLab's stub): the open, then the seed's
     # review extras only; no open count, re-read or merge check.
@@ -6833,6 +6994,49 @@ if seeded:
     review_extras(host, True)
     not_run = get("notRun", steps)
     grade(isinstance(not_run, dict) and not not_run, "every review extra ran (pageSteps.notRun empty)",
+          notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
+elif merged:
+    # GitHub's merged variant (M9 task 13.5, -HistqPRMergeable merged on GitHub's stub): the open, then the merged box's
+    # Delete branch on the host and Revert; no open count, re-read, page step or merge check.
+    grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
+          "the stub answered", answered=get("answered", requests))
+    # avatarFetches (M8 task 18.5): the stub answers the image hosts, so a wrong avatar load would not be refused.
+    zero = ("nonStub", "bypassed", "refused", "foreignToken", "avatarFetches")
+    grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
+          "no request outside the stub, bypassed, refused or with a foreign token, and no avatar fetch (drawn on a stub)",
+          **{key: get(key, requests) for key in zero})
+    origin = get("originKind", steps)
+    grade(origin in ("local", "none"), "the repo's origin is a local path or none (the delete's prune stays local)",
+          originLocal=origin if origin is MISSING else origin in ("local", "none"))
+    part = get("mergedPr")
+    grade(get("mergedShown", part) is True and get("localBranch", part) is False and get("hostAndLocalOff", part) is True,
+          "merged box: #1 merged with its head branch; no local branch, so \"Delete on GitHub and Locally\" is off",
+          mergedShown=get("mergedShown", part), localBranch=get("localBranch", part),
+          hostAndLocalOff=get("hostAndLocalOff", part))
+    phase = get("deleteHost", actions)
+    status, route = get("writeStatus", phase), get("writeRoute", phase)
+    routed = isinstance(route, str) and re.match(r"^DELETE /repos/:x/:x/git/refs/heads/:x 2\d\d$", route) is not None
+    grade(get("ok", phase) is True and count(status) and 200 <= status < 300 and routed,
+          "deleteHost: the head branch deleted on the host (DELETE git/refs/heads, 2xx)",
+          ok=get("ok", phase), writeStatus=status, deleteRoute=routed, ms=get("ms", phase))
+    choice = get("deleteChoice", part)
+    grade(choice == "host" and get("hostDeleteDone", part) is True and get("branchGoneShown", part) is True,
+          "deleteHost: \"Delete on GitHub\" confirmed, the delete went through, the re-read shows the branch gone",
+          choiceHost=choice if choice is MISSING else choice == "host", hostDeleteDone=get("hostDeleteDone", part),
+          branchGoneShown=get("branchGoneShown", part))
+    phase = get("revert", actions)
+    routes = get("routes", phase)
+    graphql = sum(1 for route in routes if isinstance(route, str) and re.match(r"^POST /graphql 2\d\d$", route)) \
+        if isinstance(routes, list) else 0
+    grade(get("ok", phase) is True and graphql >= 2,
+          "revert: written through GraphQL (#1's node id, then the revert mutation), 2xx",
+          ok=get("ok", phase), graphql=graphql, ms=get("ms", phase))
+    started, created = get("revertStarted", part), get("revertCreated", part)
+    grade(count(started) and started == 1 and count(created) and created == 3 and get("revertOpenedInPanel", part) is True,
+          "revert: #1's revert opened the stub's #3, shown in panel 2",
+          revertStarted=started, revertCreated=created, revertOpenedInPanel=get("revertOpenedInPanel", part))
+    not_run = get("notRun", steps)
+    grade(isinstance(not_run, dict) and not not_run, "every merged step ran (pageSteps.notRun empty)",
           notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
 elif gitlab:
     # GitLab's stub run (M8 task 12.3): the derived counts; no first-content gate (1372 ms is GitHub's), recorded only.
@@ -7200,9 +7404,10 @@ pr_stub_repo() {
 # feature, refs/pull/1/head; main holds .github/pull_request_template.md for the Create Pull Request prefill);
 # C:\HistqQA\data\m8-pr-stub\hosted\<owner>\<name>.git are bare copies of it, the GitHub stub's clone picker URLs
 # (task 10.6); C:\HistqQA\data\m8-pr-stub\demo is the work repo whose origin is that path; the run's
-# state folder C:\HistqQA\state\m8-pr-stub is made fresh with auto-fetch off. No github.com URL is needed: with
-# -HistqGitHubStub YES the tab's HostingStore takes the stub's client and stub/stub before it reads any remote, through
-# the remote named origin, so the merge's prune (git ls-remote origin) and any fetch never leave the VM. The stub's
+# state folder C:\HistqQA\state\m8-pr-stub (-State: another one under C:\HistqQA\state) is made fresh with auto-fetch
+# off. No github.com URL is needed: with -HistqGitHubStub YES the tab's HostingStore takes the stub's client and
+# stub/stub before it reads any remote, through the remote named origin, so the merge's prune (git ls-remote origin)
+# and any fetch never leave the VM. The stub's
 # commit hashes are its own, not this repo's. Copy and run (ASCII, no BOM; -Force makes it again, before every run):
 #   windows/scripts/qa-data.sh pr-stub-repo > ~/Downloads/HistqQA-data/m8-pr-stub.ps1 &&
 #     "$VMPAL" --cli cp ~/Downloads/HistqQA-data/m8-pr-stub.ps1 'WinVM2:C:\HistqQA\data'
@@ -7227,14 +7432,22 @@ pr_stub_repo() {
 # tab's local diff runs real git on them: main holds long.txt and gone.txt, feature adds add.txt, removes gone.txt and
 # changes long.txt's lines 10 and 40, where the stub's file threads are; no -HistqStubPageSeed):
 #   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','azure','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+# GitHub's merged variant (M9 task 13.5: #1 served merged; the merged box's Delete branch on the host and Revert, on the
+# stub only), the fixture made again first with its own state folder (-State; no local feature, so "Delete on GitHub and
+# Locally" is off), graded by check-pr <pr.json> --merged:
+#   & C:\HistqQA\data\m8-pr-stub.ps1 -Force -State C:\HistqQA\state\m9-13-pr-merged | Select-Object -Last 1
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m9-13-pr-merged','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqPRMergeable','merged','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+#   "$VMPAL" --cli cp 'WinVM2:C:\HistqQA\state\m9-13-pr-merged\Probes\pr.json' ~/Downloads/HistqQA-probes/ &&
+#     windows/scripts/qa-data.sh check-pr ~/Downloads/HistqQA-probes/pr.json --merged
 # Its sign-in run needs no fixture, only a fresh state folder (Credential Manager is per Windows user: the run seeds a
 # random profile id and deletes its records):
 #   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-signin-azure','-HistqGitHubStub','YES','-HistqHostingStubKind','azure','-HistqSignInRun','azure'
-param([switch]$Force)
+# -State: the run's state folder (PowerShell's $State is $state below), made fresh too; the merged variant's own.
+param([switch]$Force, [string]$State = 'C:\HistqQA\state\m8-pr-stub')
 $ErrorActionPreference = 'Stop'
 $g = 'C:\Program Files\Git\cmd\git.exe'
 $root = 'C:\HistqQA\data\m8-pr-stub'
-$state = 'C:\HistqQA\state\m8-pr-stub'
+if ($State -notmatch '^C:\\HistqQA\\state\\[A-Za-z0-9-]+$') { throw ('-State ' + $State + ' is not a folder C:\HistqQA\state\<name>') }
 $origin = "$root\origin.git"
 $demo = "$root\demo"
 $hosted = "$root\hosted"
@@ -10436,7 +10649,8 @@ m8_du="'{0:N0} bytes in C:\\HistqQA' -f (Get-ChildItem C:\\HistqQA -Recurse -For
 
 # The M8 exit run's probe runs in VM order, fields split at "|": the result's name (<results-dir>/<name>.json), the
 # setup (none: only its emptied state folder; pr-stub: the pr-stub-repo fixture made again with -Force and its demo repo
-# opened, as phases 9-19 ran it; graph-other: a fresh fx-graph copy plus one commit by other@histq.invalid (phase 18);
+# opened, as phases 9-19 ran it; graph-other: a fresh fx-avatars copy, the graph fixture with phase 18's commit by
+# other@histq.invalid built in (since M9 task 13.5, whose agent commits the avatar run now needs: it fails on fx-graph);
 # ops-sync: a fresh fx-ops copy with exit-m6's sync prep, ops: a fresh fx-ops copy, both with auto-fetch off (phase 19);
 # zip:<fixture>: a fresh fx-<fixture> copy; persist: the persistent profile's own state folder and demo repo, never
 # emptied), the file copied from <stateDir>\Probes, the check (html, html-interactive, signin, pr, avatars, sync,
@@ -10524,10 +10738,10 @@ exit_m8_ps() {
       printf 'Remove-Item -Recurse -Force %s -ErrorAction SilentlyContinue; ' "$state"
       open="$m8_demo" ;;
     graph-other)
-      printf '%s$r='"'"'%s'"'"'; Remove-Item -Recurse -Force $r, %s -ErrorAction SilentlyContinue; ' "$git" "$root" "$state"
-      printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-graph.zip $r; '
-      printf '& $g -C "$r\\graph" -c user.name=Other -c user.email=other@histq.invalid commit --allow-empty -q -m Other-author; '
-      open="$root\\graph" ;;
+      # fx-avatars already holds the Other-author commit (and M9 task 13.5's agent commits): no commit made here.
+      printf '$r='"'"'%s'"'"'; Remove-Item -Recurse -Force $r, %s -ErrorAction SilentlyContinue; ' "$root" "$state"
+      printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-avatars.zip $r; '
+      open="$root\\avatars" ;;
     ops | ops-sync)
       printf '%s$r='"'"'%s'"'"'; $o="$r\\ops"; Remove-Item -Recurse -Force $r, %s -ErrorAction SilentlyContinue; ' \
         "$git" "$root" "$state"
@@ -10567,7 +10781,8 @@ exit_m8_grader() {
   case "$1" in
     html) echo "check-html '$2'" ;;
     html-interactive) echo "check-html '$2' --interactive" ;;
-    signin | pr | avatars | toasts) echo "check-$1 '$2'" ;;
+    signin | pr | toasts) echo "check-$1 '$2'" ;;
+    avatars) echo "check-avatars '$2' --m8" ;;
     sync) echo "check-sync '$2' m6x" ;;
     tool:*) echo "check-tool '$2' ${1#tool:}" ;;
     recolour:*) echo "(graded only by exit-m8: the recolour median <= ${1#recolour:} ms, as exit-m4 grades it)" ;;
@@ -10692,8 +10907,8 @@ exit_m8_plan() {
   echo "  windows/scripts/qa-data.sh exit-m8 $dir"
   echo "Build (on the Mac; VMBUILD chain, only when no other session builds in $m8_vm): bash windows/scripts/vm-build.sh -Test"
   echo "  -> C:\\Build\\Histq\\out\\arm64 (app\\Histq.exe, vm-install.ps1 beside it), Core and Platform tests 0 failed."
-  echo "Fixtures (on the Mac): windows/scripts/qa-data.sh fixtures ~/Downloads/HistqQA-data graph ops and"
-  echo "  windows/scripts/qa-data.sh perf-fixtures ~/Downloads/HistqQA-data; copy fx-graph, fx-ops, fx-big-1m,"
+  echo "Fixtures (on the Mac): windows/scripts/qa-data.sh fixtures ~/Downloads/HistqQA-data avatars ops and"
+  echo "  windows/scripts/qa-data.sh perf-fixtures ~/Downloads/HistqQA-data; copy fx-avatars, fx-ops, fx-big-1m,"
   echo "  fx-deep-file and fx-big-file .zip to '$m8_vm:C:\\HistqQA\\data'; then"
   echo "  windows/scripts/qa-data.sh pr-stub-repo > ~/Downloads/HistqQA-data/m8-pr-stub.ps1 &&"
   echo "  \"\$VMPAL\" --cli cp ~/Downloads/HistqQA-data/m8-pr-stub.ps1 '$m8_vm:C:\\HistqQA\\data' (the pr runs make it again)."
@@ -10715,7 +10930,7 @@ exit_m8_plan() {
   echo "  persistent profile's Histq/github.$id.github.com, no note, then setup: ready):"
   echo "  du:    $m8_du"
   printf '  ps:    %s' "\$g='C:\\Program Files\\Git\\cmd\\git.exe'; \$b='C:\\Build\\Histq\\out\\arm64'; "
-  printf '%s' "foreach (\$z in 'graph', 'ops', 'big-1m', 'deep-file', 'big-file') { if (-not (Test-Path \"C:\\HistqQA\\data\\fx-\$z.zip\")) { throw \"missing C:\\HistqQA\\data\\fx-\$z.zip (qa-data.sh fixtures / perf-fixtures)\" } }; "
+  printf '%s' "foreach (\$z in 'avatars', 'ops', 'big-1m', 'deep-file', 'big-file') { if (-not (Test-Path \"C:\\HistqQA\\data\\fx-\$z.zip\")) { throw \"missing C:\\HistqQA\\data\\fx-\$z.zip (qa-data.sh fixtures / perf-fixtures)\" } }; "
   printf '%s' "if (-not (Test-Path \$g)) { throw \"no git at \$g\" }; "
   printf '%s' "if (-not (Test-Path \"\$b\\vm-install.ps1\") -or -not (Test-Path \"\$b\\app\\Histq.exe\")) { throw \"no build at \$b (vm-build.sh)\" }; "
   printf '%s' "if (-not (Test-Path C:\\HistqQA\\data\\m8-pr-stub.ps1)) { throw 'missing C:\\HistqQA\\data\\m8-pr-stub.ps1 (qa-data.sh pr-stub-repo)' }; "
@@ -10925,7 +11140,7 @@ exit_m8_check() {
     html-interactive) check_html "$file" --interactive ;;
     signin) check_signin "$file" ;;
     pr) check_pr "$file" ;;
-    avatars) check_avatars "$file" ;;
+    avatars) check_avatars "$file" --m8 ;;
     sync) check_sync "$file" "$spec" ;;
     toasts) check_toasts "$file" ;;
     refused) exit_m8_probe refused "$file" ;;

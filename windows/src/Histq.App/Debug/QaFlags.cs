@@ -15477,7 +15477,8 @@ namespace Histq.App
     /// <summary>
     /// <c>-HistqAvatarRun stub</c> (QA builds only, M8 task 18.5; with a hosting stub flag, a fresh
     /// <c>-HistqStateDir</c> and a repo tab whose log has a commit by <c>fixture@histq.invalid</c> and one by
-    /// <c>other@histq.invalid</c>: the graph fixture with the author-filter prep's commit; alone): the real avatars on
+    /// <c>other@histq.invalid</c>, and the agent commits of M9 task 13.5: the avatars fixture, <c>qa-data.sh fixtures
+    /// &lt;out&gt; avatars</c>; alone): the real avatars on
     /// the stub's image routes, written to <c>&lt;stateDir&gt;\Probes\avatars.json</c>; the process then quits as File ›
     /// Exit saves and exits (0 when every check passes, 1 otherwise or when a step threw, 2 for a bad value or a
     /// refusal, 3 when not done in 3 minutes). <c>qa-data.sh check-avatars</c> on the file is the verdict.
@@ -15498,7 +15499,18 @@ namespace Histq.App
     /// Ctrl, as a Ctrl press does: the multi-selection's image row shows the picture, <c>multiplePicture</c>, and once
     /// the miss's 404 came, the other row still shows its generated avatar, <c>multipleMissLocal</c>), <c>colored</c>
     /// (the mode set to colored: <c>coloredSet</c>, and the graph, the detail and every multi-selection row drawn in
-    /// it: <c>coloredGraph</c>, <c>coloredDetail</c>, <c>coloredMultiple</c>). Then, after a quiet second, the counts:
+    /// it: <c>coloredGraph</c>, <c>coloredDetail</c>, <c>coloredMultiple</c>). Then the co-authors and the coding agents'
+    /// logos (M9 task 13.5, still colored: an agent's logo shows in every mode), each commit found by its subject:
+    /// <c>coAuthorsMore</c> ("Four co-authors" selected: the detail's co-author rows as
+    /// <see cref="Histq.App.Detail.CommitSummaryView.QaCoAuthors"/> lists them, two rows, then <c>more:2</c>),
+    /// <c>coAuthors</c> ("Co-authored by Claude": its one row, <c>agent:claude</c> for the logo,
+    /// <c>agent-missing:claude</c> for the plain disc standing in), <c>agentAuthor</c> ("Authored by Copilot": the
+    /// detail's author avatar an agent's, <c>detailAgent</c>, its logo drawn rather than the plain disc,
+    /// <c>detailAgentLogo</c>, and the graph's drawn agent avatars, <c>agentLogos</c>, as
+    /// <see cref="AvatarRenderer.QaAgentLogos"/> lists them) and <c>multipleAgent</c> (the Claude commit added with
+    /// Ctrl: a multi-selection row shows the agent's avatar; <c>multipleAgentLogo</c>: its logo, not the plain disc).
+    /// Each waits for its commit's state, then records what shows.
+    /// Then, after a quiet second, the counts:
     /// <c>imagesArrived</c> (identities AvatarStore.Changed told), <c>avatarFetches</c> and <c>avatarFetchRoutes</c>
     /// (AvatarSources.FetchObserver, by route template and status), <c>avatarAnswered</c> and
     /// <c>avatarAnsweredRoutes</c> (the stub's image answers), and <c>requests</c> (the stub's ledger: answered,
@@ -15514,6 +15526,15 @@ namespace Histq.App
 
         /// <summary>The author-filter prep's author, whose Gravatar the stub answers 404.</summary>
         private const string MissAuthor = "other@histq.invalid";
+
+        /// <summary>The avatars fixture's commit with one co-author, Claude (task 13.5).</summary>
+        private const string ClaudeSubject = "Co-authored by Claude";
+
+        /// <summary>The avatars fixture's commit with four co-authors, Claude first.</summary>
+        private const string FourSubject = "Four co-authors";
+
+        /// <summary>The avatars fixture's commit authored by Copilot's GitHub no-reply address.</summary>
+        private const string CopilotSubject = "Authored by Copilot";
 
         private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(3);
         private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
@@ -15701,6 +15722,8 @@ namespace Histq.App
 
             Step("colored");
 
+            await AgentsAsync(layout, graph, data);
+
             // The loads still running end before the counts are read.
             _step = "quiet";
             int last = -1;
@@ -15711,12 +15734,94 @@ namespace Histq.App
             }
         }
 
+        /// <summary>
+        /// The co-author rows and the agents' avatars (task 13.5), in the colored mode: each step selects its commit as a
+        /// click selects it, waits for that commit's state (or <see cref="StepLimit"/>), then records what shows, so a
+        /// wrong state is recorded for the grader rather than thrown. UI thread.
+        /// </summary>
+        private async Task AgentsAsync(RepoLayoutView layout, GraphView graph, GraphData data)
+        {
+            // The four co-author commit first: the Claude one is the image author's newest, in the multi-selection
+            // the colored step left, so each step's selection is another commit than the one before.
+            _step = "coAuthorsMore";
+            Commit claude = BySubject(data, ClaudeSubject);
+            Commit four = BySubject(data, FourSubject);
+            Commit copilot = BySubject(data, CopilotSubject);
+            CommitSummaryView summary = layout.QaSummary;
+            SelectOnly(graph, four);
+            await SettleAsync(() => summary.QaShowsSummary
+                && summary.QaCoAuthors.Any(row => row.StartsWith("more:", StringComparison.Ordinal)));
+            lock (_resultGate)
+                _result.CoAuthorsMore = [.. summary.QaCoAuthors];
+            Step("coAuthorsMore");
+
+            _step = "coAuthors";
+            SelectOnly(graph, claude);
+            await SettleAsync(() => summary.QaShowsSummary && summary.QaCoAuthors is [var only]
+                && only.EndsWith(":claude", StringComparison.Ordinal));
+            lock (_resultGate)
+                _result.CoAuthors = [.. summary.QaCoAuthors];
+            Step("coAuthors");
+
+            _step = "agentAuthor";
+            SelectOnly(graph, copilot);
+            await SettleAsync(() => summary.QaShowsSummary && summary.QaAuthorAvatar == AvatarLook.Agent);
+            await SettleAsync(() => graph.Canvas.Avatars?.QaAgentLogos.Any(
+                logo => logo.EndsWith(":copilot", StringComparison.Ordinal)) == true);
+            lock (_resultGate)
+            {
+                _result.DetailAgent = summary.QaShowsSummary && summary.QaAuthorAvatar == AvatarLook.Agent;
+                _result.DetailAgentLogo = summary.QaShowsSummary && summary.QaAuthorAgentLogo;
+                _result.AgentLogos = [.. (graph.Canvas.Avatars?.QaAgentLogos ?? []).Order(StringComparer.Ordinal)];
+            }
+
+            Step("agentAuthor");
+
+            _step = "multipleAgent";
+            long claudeRow = graph.RowOf(new GraphItem(GraphItemKind.Commit, claude.Hash));
+            if (claudeRow < 0)
+                throw new InvalidOperationException("the Claude co-author commit has no row in the graph");
+            graph.Canvas.PressRow(claudeRow, global::Windows.System.VirtualKeyModifiers.Control);
+            await SettleAsync(() => layout.QaMultiple?.QaAvatars is { Count: 2 } shown && shown.Contains(AvatarLook.Agent));
+            lock (_resultGate)
+            {
+                _result.MultipleAgent = layout.QaMultiple?.QaAvatars is { Count: 2 } rows && rows.Contains(AvatarLook.Agent);
+                _result.MultipleAgentLogo =
+                    layout.QaMultiple?.QaAgentLogos is { Count: 2 } logos && logos.Contains(true);
+            }
+
+            Step("multipleAgent");
+        }
+
+        /// <summary>Selects <paramref name="commit"/> alone, as a click selects it.</summary>
+        private static void SelectOnly(GraphView graph, Commit commit)
+        {
+            if (!graph.Select(new GraphItem(GraphItemKind.Commit, commit.Hash)))
+                throw new InvalidOperationException($"the commit \"{commit.Subject}\" has no row in the graph");
+        }
+
+        /// <summary>Waits until <paramref name="done"/> holds or <see cref="StepLimit"/> passed, then a few frames more
+        /// (the views drawn); never throws: the caller records what shows.</summary>
+        private static async Task SettleAsync(Func<bool> done)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!done() && clock.Elapsed < StepLimit)
+                await Task.Delay(50);
+            await QaTabProbes.FramesAsync(5);
+        }
+
+        /// <summary>The newest loaded commit whose subject is <paramref name="subject"/> (the avatars fixture's).</summary>
+        private static Commit BySubject(GraphData data, string subject) =>
+            data.Snapshot.Commits.FirstOrDefault(commit => string.Equals(commit.Subject, subject, StringComparison.Ordinal))
+            ?? throw new InvalidOperationException(
+                $"no loaded commit \"{subject}\" (the avatars fixture is needed: qa-data.sh fixtures <out> avatars)");
+
         /// <summary>The newest loaded commit of <paramref name="email"/> (any case).</summary>
         private static Commit Newest(GraphData data, string email) =>
             data.Snapshot.Commits.FirstOrDefault(
                 commit => string.Equals(commit.AuthorEmail.Trim(), email, StringComparison.OrdinalIgnoreCase))
             ?? throw new InvalidOperationException(
-                $"no loaded commit by the {(email == ImageAuthor ? "image" : "miss")} author (the graph fixture with the author-filter prep's commit is needed)");
+                $"no loaded commit by the {(email == ImageAuthor ? "image" : "miss")} author (the avatars fixture is needed: qa-data.sh fixtures <out> avatars)");
 
         private async Task WaitAsync(Func<bool> done, string failure)
         {
@@ -15761,6 +15866,17 @@ namespace Histq.App
                 Need(_result.Requests.NonStub == 0 && _result.Requests.Refused == 0 && _result.Requests.Bypassed == 0,
                     "nonStubRequests");
                 Need(_result.Requests.ForeignToken == 0, "foreignTokenRequests");
+
+                // The co-authors and the agents' logos (task 13.5): exact rows; a plain disc standing in for a logo
+                // (agent-missing) fails.
+                Need(_result.CoAuthors is ["agent:claude"], "coAuthors");
+                Need(_result.CoAuthorsMore is ["agent:claude", "colored", "more:2"], "coAuthorsMore");
+                Need(_result.DetailAgent == true, "detailAgent");
+                Need(_result.DetailAgentLogo == true, "detailAgentLogo");
+                Need(_result.AgentLogos is { } logos && logos.Contains("agent:copilot")
+                    && !logos.Any(logo => logo.StartsWith("agent-missing:", StringComparison.Ordinal)), "agentLogos");
+                Need(_result.MultipleAgent == true, "multipleAgent");
+                Need(_result.MultipleAgentLogo == true, "multipleAgentLogo");
                 return failed;
             }
         }
@@ -15835,6 +15951,30 @@ namespace Histq.App
             public bool? ColoredGraph { get; set; }
             public bool? ColoredDetail { get; set; }
             public bool? ColoredMultiple { get; set; }
+
+            /// <summary>The Claude co-author commit's co-author rows (task 13.5): <c>agent:claude</c>,
+            /// <c>agent-missing:claude</c> or a look's name, then <c>more:&lt;N&gt;</c>.</summary>
+            public List<string>? CoAuthors { get; set; }
+
+            /// <summary>The four co-author commit's rows (two, then <c>more:2</c>).</summary>
+            public List<string>? CoAuthorsMore { get; set; }
+
+            /// <summary>The Copilot-authored commit's detail author avatar is an agent's.</summary>
+            public bool? DetailAgent { get; set; }
+
+            /// <summary>The graph's drawn agent avatars, sorted: <c>agent:&lt;raw&gt;</c> or
+            /// <c>agent-missing:&lt;raw&gt;</c>.</summary>
+            public List<string>? AgentLogos { get; set; }
+
+            /// <summary>The Copilot-authored commit's detail author avatar is the agent's logo, not the plain disc
+            /// standing in when it could not be drawn.</summary>
+            public bool? DetailAgentLogo { get; set; }
+
+            /// <summary>A multi-selection row shows an agent's avatar.</summary>
+            public bool? MultipleAgent { get; set; }
+
+            /// <summary>A multi-selection row shows an agent's logo, not the plain disc standing in.</summary>
+            public bool? MultipleAgentLogo { get; set; }
             public int ImagesArrived { get; set; }
             public int AvatarFetches { get; set; }
             public SortedDictionary<string, int> AvatarFetchRoutes { get; set; } = new(StringComparer.Ordinal);
@@ -15975,6 +16115,21 @@ namespace Histq.App
     /// <c>-HistqStubPageSeed YES</c> (the seed's rejected blocking policy blocks the completion).
     /// </para>
     /// <para>
+    /// The merged variant (M9 task 13.5): <c>stub</c> on GitHub's stub under <c>-HistqPRMergeable merged</c> (without
+    /// <c>-HistqStubPageSeed</c>; <c>stubMerged</c> true), whose #1 reads merged (the stub keeps no merge, so the normal
+    /// run's #1 reads open again after its merge). The same open of #1, then only the merged box's steps
+    /// (<c>mergedPr</c>, each write in <c>requests.actions</c>, a failed step in <c>pageSteps.notRun</c>), refused like the
+    /// merge (nothing deleted) when the repo's <c>origin</c> is not a local path, since the delete's prune runs
+    /// <c>git ls-remote</c> against it: <c>deleteHost</c> (the merged box shown with the head branch read as there;
+    /// whether a local branch of that name exists, <c>localBranch</c>: the pr-stub-repo fixture has none, so "Delete on
+    /// GitHub and Locally…" is off and its hook starts nothing, <c>hostAndLocalOff</c>; then "Delete on GitHub…" through
+    /// the box's QA hook, its confirmation answered by the hook: the choice, the host's delete gone through, the re-read
+    /// showing the branch gone; then the prune's two asks waited out, <c>pruneWaitMs</c>) and <c>revert</c> (Revert
+    /// through the box's QA hook: the pull request whose revert started, the number of the one the stub opened, #3, and
+    /// that one shown in panel 2, its load ended and the requests quiet). No reply, resolve, react, page step or
+    /// merge; the open is not graded by its count here.
+    /// </para>
+    /// <para>
     /// <c>real:2</c>: the only QA path that writes to a real host. Refused (as above) when any hosting stub flag is on
     /// (the modes stay apart), when the value is not exactly <c>real:2</c>, without <c>-HistqStateDir</c>, when the
     /// tab's <c>origin</c> fetch URL is not exactly (ordinal) <c>https://github.com/Coprimal/histq-deep-demo</c> or the
@@ -16038,6 +16193,14 @@ namespace Histq.App
 
         /// <summary>The body of GitLab's Start thread step (task 12.3).</summary>
         private const string StubThreadBody = "QA thread";
+
+        /// <summary>The pull request the GitHub stub opens for the merged box's Revert of #1 (task 13.5).</summary>
+        private const int StubRevertNumber = 3;
+
+        /// <summary>How long the merged variant waits after the host's delete: the prune it queues asks the local origin
+        /// (which still has the branch), then once more 3 s later (RepoTabSession.PruneMergedBranchAsync), and nothing
+        /// tracks it, so it is waited out before the next step.</summary>
+        private static readonly TimeSpan PruneWait = TimeSpan.FromSeconds(5);
 
         /// <summary>The stub's other user (GitHubStub.Reviewer), whom the sidebar steps assign and ask to review.</summary>
         private static readonly HostedUser StubReviewer = new(1002, "reviewer");
@@ -16419,6 +16582,16 @@ namespace Histq.App
                 // review).
                 await OpenAsync(layout, session, StubNumber);
                 await SeededExtrasAsync(layout, session, page, host);
+                return;
+            }
+
+            if (GitHubStub.IsMerged && GitHubStub.Kind == HostingKind.GitHub)
+            {
+                // GitHub's merged variant (task 13.5): the open of the merged #1, then only the merged box's steps.
+                lock (_resultGate)
+                    _result.StubMerged = true;
+                await OpenAsync(layout, session, StubNumber);
+                await MergedStepsAsync(layout, session, page);
                 return;
             }
 
@@ -17474,6 +17647,134 @@ namespace Histq.App
                 if (IsAzure)
                     merge.StrategySent = AzureDevOpsStub.LastMergeStrategy;
             }
+        }
+
+        // The stub run's merged variant (task 13.5).
+
+        /// <summary>The merged variant's steps after the open (GitHub's stub under <c>-HistqPRMergeable merged</c>):
+        /// Delete branch on the host, then Revert, each a page step. UI thread.</summary>
+        private async Task MergedStepsAsync(RepoLayoutView layout, RepoTabSession session, PullRequestPage page)
+        {
+            var steps = new PrPageSteps { OriginKind = OriginKind(session.RemoteUrlOf(Remote)) };
+            var merged = new PrMergedSteps();
+            lock (_resultGate)
+            {
+                _result.PageSteps = steps;
+                _result.MergedPr = merged;
+            }
+
+            if (layout.QaPullView is not Histq.App.Hosting.PrDetailView view)
+            {
+                lock (_resultGate)
+                    steps.NotRun["all"] = "the pull request view is not shown";
+                return;
+            }
+
+            await PageStepAsync(steps, "deleteHost", () => DeleteHostAsync(view, session, page, steps, merged));
+            await PageStepAsync(steps, "revert", () => RevertAsync(layout, view, session, page, merged));
+        }
+
+        /// <summary>The merged box's Delete branch on the host (its confirmation answered by the box's QA hook), after
+        /// "… and Locally" was found off; then the prune it queues waited out. UI thread.</summary>
+        private async Task DeleteHostAsync(
+            Histq.App.Hosting.PrDetailView view, RepoTabSession session, PullRequestPage page, PrPageSteps steps,
+            PrMergedSteps merged)
+        {
+            if (steps.OriginKind == "network")
+                throw new InvalidOperationException("the repo's origin is not a local path: the delete's prune would run git ls-remote against it; nothing deleted");
+            view.QaSelectTab(PrTab.Conversation);
+            await WaitAsync(() => view.QaShowsTab(PrTab.Conversation)
+                    && page.State.Value is { IsMerged: true, HeadBranchExists: true } shown && shown.Pull.Number == StubNumber
+                    && !page.IsBusy(StubNumber),
+                PageLimit, "#1 does not show merged with its head branch in the Conversation");
+            await QaTabProbes.FramesAsync(2);
+            Histq.App.Hosting.PrMergeBox box = view.QaMerge;
+            bool local = session.ShownRefs?.LocalBranches.Any(
+                each => string.Equals(each.Name, StubHead, StringComparison.Ordinal)) == true;
+            lock (_resultGate)
+            {
+                merged.MergedShown = box.QaMergedBoxShown;
+                merged.LocalBranch = local;
+            }
+
+            if (local)
+                throw new InvalidOperationException($"the repo has a local {StubHead} branch: make the pr-stub-repo fixture again (-Force)");
+
+            // Without a local branch of that name "Delete on GitHub and Locally…" is off: its hook starts nothing.
+            Task? both = box.QaDeleteBranch(locally: true);
+            lock (_resultGate)
+                merged.HostAndLocalOff = both is null;
+            if (both is not null)
+            {
+                await both.WaitAsync(ActionLimit);
+                throw new InvalidOperationException("\"Delete on GitHub and Locally…\" ran without a local branch");
+            }
+
+            await PhaseAsync("deleteHost", page, StubNumber, wrote => box.QaDeleteBranch(locally: false)?.ContinueWith(
+                _ =>
+                {
+                    if (box.QaHostDeleteDone)
+                        wrote();
+                },
+                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default));
+            lock (_resultGate)
+            {
+                merged.DeleteChoice = box.QaDeleteChoice;
+                merged.HostDeleteDone = box.QaHostDeleteDone;
+                merged.BranchGoneShown = page.State.Value is { HeadBranchExists: false } after
+                    && after.Pull.Number == StubNumber;
+            }
+
+            var prune = Stopwatch.StartNew();
+            await Task.Delay(PruneWait);
+            lock (_resultGate)
+                merged.PruneWaitMs = Math.Round(prune.Elapsed.TotalMilliseconds, 1);
+            Step("deleteHost-pruned");
+        }
+
+        /// <summary>The merged box's Revert (its confirmation answered by the box's QA hook): the stub's new pull request
+        /// shown in panel 2 and its load ended. UI thread.</summary>
+        private async Task RevertAsync(
+            RepoLayoutView layout, Histq.App.Hosting.PrDetailView view, RepoTabSession session, PullRequestPage page,
+            PrMergedSteps merged)
+        {
+            view.QaSelectTab(PrTab.Conversation);
+            await WaitAsync(() => view.QaShowsTab(PrTab.Conversation)
+                    && page.State.Value is { IsMerged: true } shown && shown.Pull.Number == StubNumber
+                    && !page.IsBusy(StubNumber),
+                PageLimit, "#1 does not show merged in the Conversation");
+            await QaTabProbes.FramesAsync(2);
+            Histq.App.Hosting.PrMergeBox box = view.QaMerge;
+            PrLoadRun? before = session.QaLastPullRun;
+            await PhaseAsync("revert", page, StubNumber, wrote => box.QaRevert()?.ContinueWith(
+                task =>
+                {
+                    if (task.IsCompletedSuccessfully && task.Result is not null)
+                        wrote();
+                },
+                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default));
+            int? created = box.QaRevertCreated;
+            lock (_resultGate)
+            {
+                merged.RevertStarted = box.QaRevertStarted;
+                merged.RevertCreated = created;
+            }
+
+            if (created is not { } number)
+                throw new InvalidOperationException("Revert opened no pull request");
+            var item = new HostedItem.PullRequest(number);
+            Histq.App.Hosting.PrDetailView? View() => layout.QaPullView as Histq.App.Hosting.PrDetailView;
+            await WaitAsync(() => Equals(session.OpenHosted, item) && View() is { ShowsPlaceholder: false }
+                    && page.State is { State: LoadableState.Loaded, Value: { } detail } && detail.Pull.Number == number,
+                PageLimit, $"#{number} did not open in panel 2");
+            if (!ReferenceEquals(session.QaLastPullRun, before) && session.QaLastPullRun is { } run)
+                await run.Completed.WaitAsync(PageLimit);
+            lock (_resultGate)
+                merged.RevertOpenedInPanel = true;
+            // The lists' refresh the revert started ends before the counts are read (a load cut by the quit would count
+            // as bypassed).
+            await QuietAsync(all: true);
+            Step("revert-opened");
         }
 
         // The stub run's phase-10 steps (task 10.6).
@@ -18696,6 +18997,27 @@ namespace Histq.App
                     NeedExtras();
                     Need(_result.PageSteps is { NotRun.Count: 0 }, "pageSteps.notRun");
                 }
+                else if (_result.StubMerged == true)
+                {
+                    // GitHub's merged variant (task 13.5): the open, then the merged box's Delete branch on the host and
+                    // Revert; the open's count, the re-reads and the other steps are not this variant's.
+                    Need(requests.NonStub == 0 && requests.Bypassed == 0 && requests.Refused == 0
+                        && requests.ForeignToken == 0, "nonStubRequests");
+                    PrPageSteps? steps = _result.PageSteps;
+                    PrMergedSteps? merged = _result.MergedPr;
+                    Need(steps is not null && steps.OriginKind != "network", "pageSteps.originKind");
+                    Need(merged is { MergedShown: true, LocalBranch: false, HostAndLocalOff: true }, "merged box");
+                    Need(requests.Actions.GetValueOrDefault("deleteHost") is
+                        { Ok: true, WriteStatus: >= 200 and < 300, WriteRoute: { } route }
+                        && route.StartsWith("DELETE /repos/:x/:x/git/refs/heads/:x ", StringComparison.Ordinal), "deleteHost");
+                    Need(merged is { DeleteChoice: "host", HostDeleteDone: true, BranchGoneShown: true }, "deleteHost shown");
+                    Need(requests.Actions.GetValueOrDefault("revert") is { Ok: true } revert
+                        && revert.Routes.Count(each => each.StartsWith("POST /graphql 2", StringComparison.Ordinal)) >= 2,
+                        "revert");
+                    Need(merged is { RevertStarted: StubNumber, RevertCreated: StubRevertNumber, RevertOpenedInPanel: true },
+                        "revert opened");
+                    Need(steps is { NotRun.Count: 0 }, "pageSteps.notRun");
+                }
                 else if (IsGitLab)
                 {
                     // No first-content gate: the 1372 ms one is GitHub's (the Mac's pr-open 686 ms x 2); GitLab's is
@@ -19017,6 +19339,10 @@ namespace Histq.App
 
             /// <summary>The run's <c>-HistqStubPageSeed YES</c> (task 17.3: GitHub's and GitLab's seeded variant).</summary>
             public bool? StubPageSeed { get; set; }
+
+            /// <summary>True in GitHub's merged variant (task 13.5, <c>-HistqPRMergeable merged</c>); null (left out)
+            /// otherwise.</summary>
+            public bool? StubMerged { get; set; }
             public PrTiming Timing { get; set; } = new();
             public PrRequests Requests { get; set; } = new();
             public string? ThreadNodeId { get; set; }
@@ -19031,6 +19357,9 @@ namespace Histq.App
             public PrBitbucketSteps? Bitbucket { get; set; }
             public PrAzureSteps? Azure { get; set; }
             public PrReviewExtras? ReviewExtras { get; set; }
+
+            /// <summary>The merged variant's steps (task 13.5); null (left out) in every other run.</summary>
+            public PrMergedSteps? MergedPr { get; set; }
             public List<string> BrowserRecorded { get; set; } = [];
             public int BrowserLaunched { get; set; }
             public List<PrStep> Steps { get; set; } = [];
@@ -19082,6 +19411,40 @@ namespace Histq.App
             public List<string> Routes { get; set; } = [];
             public string? Error { get; set; }
             public double? Ms { get; set; }
+        }
+
+        /// <summary>The merged variant's steps (task 13.5); the writes themselves are in <c>requests.actions</c>
+        /// (<c>deleteHost</c>, <c>revert</c>).</summary>
+        private sealed class PrMergedSteps
+        {
+            /// <summary>The merged box showed (GitHub's) with #1 merged and its head branch read as there.</summary>
+            public bool? MergedShown { get; set; }
+
+            /// <summary>A local branch named as the head branch existed (the pr-stub-repo fixture has none).</summary>
+            public bool? LocalBranch { get; set; }
+
+            /// <summary>"Delete on GitHub and Locally…" was off: its hook started nothing.</summary>
+            public bool? HostAndLocalOff { get; set; }
+
+            /// <summary>The confirmed Delete branch choice ("host").</summary>
+            public string? DeleteChoice { get; set; }
+
+            /// <summary>The host's delete went through (its success callback ran).</summary>
+            public bool? HostDeleteDone { get; set; }
+
+            /// <summary>The re-read after it shows the head branch gone.</summary>
+            public bool? BranchGoneShown { get; set; }
+
+            public double? PruneWaitMs { get; set; }
+
+            /// <summary>The pull request whose Revert started waiting.</summary>
+            public int? RevertStarted { get; set; }
+
+            /// <summary>The number of the pull request the Revert opened (3 on the stub); null when it failed.</summary>
+            public int? RevertCreated { get; set; }
+
+            /// <summary>That pull request showed in panel 2 and its load ended.</summary>
+            public bool? RevertOpenedInPanel { get; set; }
         }
 
         /// <summary>The stub run's page steps (task 9.5); the writes themselves are in <c>requests.actions</c>.</summary>
