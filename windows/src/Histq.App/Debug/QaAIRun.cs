@@ -5416,12 +5416,14 @@ namespace Histq.App
                 Step("layout");
 
                 _step = "refs";
-                // Catch Up reads the refs shown at the click (its branches), and the log's rows.
+                // Catch Up reads the refs shown at the click (its branches), and the log's rows; its sheet opens on the
+                // layout's window, which a launch's first layout may not be in yet when the log is shown.
                 if (!await QaAIExplainRun.UntilAsync(
                         () => session.ShownRefs?.Head.Commit is not null && session.ShownSnapshot is { } shown
-                            && shown.Commits.Count > FromRow, StepLimit))
+                            && shown.Commits.Count > FromRow && layout.XamlRoot is not null, StepLimit))
                 {
-                    throw new InvalidOperationException($"the log's refs or {FromRow + 1} commits were not shown");
+                    throw new InvalidOperationException(
+                        $"the log's refs or {FromRow + 1} commits were not shown, or the tab's layout has no window");
                 }
 
                 Step("refs");
