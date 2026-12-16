@@ -22,11 +22,20 @@
 // fa39b0c): "Compare" on a row of a two-row selection comparePair accepts (the WIP row's menu too), "Compare with
 // Working Tree" on a commit, "Compare with Current Branch" in the submenu of a branch other than the checked-out one.
 // Every compare is between full object ids (a branch at the commit the refs gave it), labelled with the names. The WIP
-// row's menu has "Stash All Changes", the patch submenus and ends with "Discard All Changes…" (RepoMenus.wip at 52c12c9;
-// AI comes later), which the repo layout confirms and runs through its session. A stash row's menu, in the graph and the
-// sidebar's Stashes card (RepoMenus.stash at 52c12c9): Apply Stash, Pop Stash, Drop Stash… (confirmed), Copy SHA, each
-// on that row's stash by its hash; a stash file's Apply This File (RepoMenus.stashFile at 52c12c9). A reflog row's menu
-// (RepoMenus.reflog at 52c12c9): Checkout This Commit (Detached)… (confirmed), Create Branch Here…, Copy SHA.
+// row's menu has "Stash All Changes", the patch submenus, the AI submenu and ends with "Discard All Changes…"
+// (RepoMenus.wip at 52c12c9), which the repo layout confirms and runs through its session. The "AI" submenu
+// (GraphMenus.swift 1596-1702 at ee39bcc: Explain and Add to AI Chat) follows the commit menu's patch items (the
+// selected commits when the clicked row is one of several), the WIP row's patch submenus (Staged and Unstaged, each off
+// when empty), a local branch's visibility (RefMenus) and a commit's file row's patch items (AIFile); hidden while Show
+// AI features is off. Catch Up (GraphMenus.swift 1636-1659 catchUpEntries at ee39bcc): "Catch Up From Here…" and, on
+// a row of a multi-selection, "Catch Up on N Commits…" end the commit row's AI submenu after a separator, and a graph
+// badge's (RefMenus.Badge; Windows: its AI submenu holds the local branch's items, never the commit's, and a remote
+// branch's or tag's badge has one for Catch Up only); each opens the Catch Up sheet. A stash row's menu, in the graph
+// and the sidebar's Stashes card (RepoMenus.stash at 52c12c9): Apply Stash, Pop Stash, Drop Stash… (confirmed), Copy
+// SHA, each on that row's stash by its hash; a stash file's Apply This File (RepoMenus.stashFile at 52c12c9). A
+// reflog row's menu (RepoMenus.reflog at 52c12c9): Checkout This Commit (Detached)… (confirmed), Create Branch Here…,
+// Copy SHA.
+using Histq.App.AI;
 using Histq.App.Rebase;
 using Histq.App.Repo;
 using Histq.App.Shell;
@@ -79,7 +88,8 @@ internal static class GraphMenus
     internal const string StashesStaleReason = "Reading the stashes again…";
 
     /// <summary>The WIP row's menu: Compare (a two-row selection), Stash All Changes (titled "Stash", as the command
-    /// bar's), Copy as Patch ▸ and Save as Patch ▸ (<see cref="WipPatch"/>), then Discard All Changes….</summary>
+    /// bar's), Copy as Patch ▸ and Save as Patch ▸ (<see cref="WipPatch"/>), AI ▸ (<see cref="AIWorkingTree"/>), then
+    /// Discard All Changes….</summary>
     private static List<MenuFlyoutItemBase> Wip(
         GraphItem item, GraphData data, IReadOnlyList<GraphItem> selection, Action<CompareTarget> compare,
         Action? discardAll, IRepoMenuHost host, TabContextMenu.MenuActions actions)
@@ -92,6 +102,7 @@ internal static class GraphMenus
             enabled: !stale && !session.IsBusy(new WriteKey(WriteAction.Stash)), toolTip: stale ? StashesStaleReason : null));
         items.Add(new MenuFlyoutSeparator());
         items.AddRange(WipPatch(host, actions));
+        items.AddRange(AIMenu(AIWorkingTree(session), actions));
         if (discardAll is not null)
         {
             items.Add(new MenuFlyoutSeparator());
@@ -302,6 +313,157 @@ internal static class GraphMenus
         ];
     }
 
+    // AI (GraphMenus.swift 1596-1702 at ee39bcc: AITarget, aiMenu, aiCommit, aiBranch, aiWorkingTree, aiFile).
+
+    /// <summary>What one pair of "AI" items acts on. <paramref name="Noun"/> names it in a submenu of several ("Explain
+    /// Staged", "Add Unstaged to AI Chat"); <paramref name="Reason"/> disables both items (nothing to explain).</summary>
+    internal sealed record AITarget(string Noun, Action Explain, Action Add, string? Reason = null);
+
+    /// <summary>
+    /// The "AI" submenu, after a separator (aiMenu): each target's Explain (a new chat that sends at once; disabled with
+    /// <see cref="AISetup.SetUpHint"/> until a provider is set up), then each one's Add to AI Chat (it only attaches, so
+    /// it stays enabled), then <paramref name="extra"/> after a separator (Catch Up; an enabled one disabled with the
+    /// set-up hint until a provider is set up). One target: "Explain" and "Add to AI Chat". Nothing while Settings ›
+    /// AI › Show AI features is off, or without a target or an extra. Reads only what is in memory; the keys' presence
+    /// is read off the UI thread once (<see cref="AISetup.LoadKeysIfNeeded"/>).
+    /// </summary>
+    internal static List<MenuFlyoutItemBase> AIMenu(
+        IReadOnlyList<AITarget> targets, TabContextMenu.MenuActions actions, IReadOnlyList<CatchUpEntry>? extra = null)
+    {
+        AISetup setup = AISetup.Shared;
+        extra ??= [];
+        if (!setup.ShowFeatures || (targets.Count == 0 && extra.Count == 0))
+            return [];
+        setup.LoadKeysIfNeeded();
+        string? hint = setup.IsReady ? null : AISetup.SetUpHint;
+        bool several = targets.Count > 1;
+        var submenu = new MenuFlyoutSubItem { Text = "AI" };
+        foreach (AITarget target in targets)
+        {
+            string? reason = target.Reason ?? hint;
+            submenu.Items.Add(actions.Item(several ? $"Explain {target.Noun}" : "Explain", target.Explain,
+                enabled: reason is null, toolTip: reason));
+        }
+
+        foreach (AITarget target in targets)
+        {
+            submenu.Items.Add(actions.Item(several ? $"Add {target.Noun} to AI Chat" : "Add to AI Chat", target.Add,
+                enabled: target.Reason is null, toolTip: target.Reason));
+        }
+
+        if (extra.Count > 0 && targets.Count > 0)
+            submenu.Items.Add(new MenuFlyoutSeparator());
+        foreach (MenuFlyoutItemBase item in CatchUpItems(extra, actions))
+            submenu.Items.Add(item);
+        return [new MenuFlyoutSeparator(), submenu];
+    }
+
+    /// <summary>The items of <paramref name="entries"/>, each off with its reason, an enabled one with
+    /// <see cref="AISetup.SetUpHint"/> until a provider is set up. The caller checks Show AI features.</summary>
+    internal static List<MenuFlyoutItemBase> CatchUpItems(
+        IReadOnlyList<CatchUpEntry> entries, TabContextMenu.MenuActions actions)
+    {
+        AISetup setup = AISetup.Shared;
+        setup.LoadKeysIfNeeded();
+        string? hint = setup.IsReady ? null : AISetup.SetUpHint;
+        return
+        [
+            .. entries.Select(entry =>
+            {
+                string? reason = entry.Reason ?? hint;
+                return actions.Item(entry.Title, entry.Open, enabled: reason is null, toolTip: reason);
+            }),
+        ];
+    }
+
+    /// <summary>A Catch Up item of the AI submenu: its title, its click, and why it is off (null: it is not).</summary>
+    internal sealed record CatchUpEntry(string Title, Action Open, string? Reason = null);
+
+    /// <summary>
+    /// "Catch Up From Here…" (the commits above <paramref name="hash"/>) and, when it is one of 2 or more selected
+    /// commits (<paramref name="selected"/>: only commits, graph order), "Catch Up on N Commits…" (those found in the
+    /// log shown now): the Catch Up sheet over <paramref name="host"/>'s window, from a commit row or a graph badge
+    /// (catchUpEntries). From Here is off with the Mac's reasons: the graph still loading, a commit not in the loaded
+    /// graph, no newer commit. Reads only the session's log in memory (<see cref="RepoTabSession.ShownSnapshot"/>, the
+    /// one the click looks the commit up in).
+    /// </summary>
+    internal static List<CatchUpEntry> CatchUpEntries(string hash, IReadOnlyList<string> selected, IRepoMenuHost host)
+    {
+        RepoTabSession session = host.Session;
+        IReadOnlyDictionary<string, int>? commitIndex = session.ShownSnapshot?.CommitIndex;
+        int index = -1;
+        string? reason = commitIndex is null ? "The graph is still loading."
+            : !commitIndex.TryGetValue(hash, out index) ? "This commit is not in the loaded graph."
+            : index == 0 ? "No newer commits above this one."
+            : null;
+        List<CatchUpEntry> entries =
+        [
+            new("Catch Up From Here…", () =>
+            {
+                if (host.XamlRoot is { } root)
+                    session.OpenCatchUp(root, hash);
+            }, reason),
+        ];
+        if (selected.Count >= 2 && selected.Contains(hash, StringComparer.Ordinal) && commitIndex is not null)
+        {
+            List<string> found = [.. selected.Where(commitIndex.ContainsKey)];
+            if (found.Count >= 2)
+            {
+                string count = found.Count.ToString(System.Globalization.CultureInfo.CurrentCulture);
+                entries.Add(new CatchUpEntry($"Catch Up on {count} Commits…", () =>
+                {
+                    if (host.XamlRoot is { } root)
+                        session.OpenCatchUp(root, found);
+                }));
+            }
+        }
+
+        return entries;
+    }
+
+    /// <summary>The clicked commit, or the selected commits (<paramref name="selected"/>: only commits, graph order; as
+    /// one reference) when it is one of several (aiCommit).</summary>
+    private static AITarget AICommit(string hash, IReadOnlyList<string> selected, RepoTabSession session)
+    {
+        AIChatReference reference = RepoTabSession.CommitReference(hash, selected);
+        return new AITarget("Commit", () => session.ExplainInChat([reference]), () => session.AddToAIChat([reference]));
+    }
+
+    /// <summary>Local branch <paramref name="name"/> (raw) against its base (aiBranch): the card opens in the click; the
+    /// base is read off the UI thread, and a branch without one gets a warning toast.</summary>
+    internal static AITarget AIBranch(string name, RepoTabSession session) =>
+        new("Branch", () => session.ExplainBranchInChat(name), () => session.AddBranchToAIChat(name));
+
+    /// <summary>The WIP row's staged and unstaged changes, each off when that part is empty in the status handed out
+    /// (an unread status leaves both on) (aiWorkingTree).</summary>
+    private static List<AITarget> AIWorkingTree(RepoTabSession session)
+    {
+        WorkingStatus? status = session.ShownStatus;
+        return
+        [
+            WorkingTreeTarget(session, staged: true, "Staged", status is null ? null : status.Staged.Count == 0),
+            WorkingTreeTarget(session, staged: false, "Unstaged", status is null ? null : status.Unstaged.Count == 0),
+        ];
+    }
+
+    private static AITarget WorkingTreeTarget(RepoTabSession session, bool staged, string noun, bool? isEmpty)
+    {
+        AIChatReference reference = RepoTabSession.WipReference(staged);
+        return new AITarget(noun, () => session.ExplainInChat([reference]), () => session.AddToAIChat([reference]),
+            isEmpty == true ? $"No {noun.ToLowerInvariant()} changes." : null);
+    }
+
+    /// <summary>A commit's file row (the commit details): the change of <paramref name="path"/> (root-relative, raw) in
+    /// commit <paramref name="hash"/> (aiFile).</summary>
+    public static List<MenuFlyoutItemBase> AIFile(
+        string path, string hash, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        RepoTabSession session = host.Session;
+        AIChatReference reference = RepoTabSession.FileReference(hash, path);
+        return AIMenu([new AITarget("File", () => session.ExplainInChat([reference]), () => session.AddToAIChat([reference]))],
+            actions);
+    }
+
     /// <summary>Save as Patch…: the save picker owned by the window that shows <paramref name="host"/>'s tab, then the
     /// export (<see cref="RepoTabSession.SavePatchAsync"/>; <paramref name="subject"/>: one commit's subject).</summary>
     public static void SavePatch(IRepoMenuHost host, PatchExport target, string? subject = null) =>
@@ -493,6 +655,7 @@ internal static class GraphMenus
             enabled: patchReason is null, toolTip: patchReason));
         items.Add(actions.Item($"Save{what} as Patch…", () => SavePatch(host, patch, subject),
             enabled: patchReason is null, toolTip: patchReason));
+        items.AddRange(AIMenu([AICommit(hash, selected, host.Session)], actions, CatchUpEntries(hash, selected, host)));
         items.Add(new MenuFlyoutSeparator());
 
         // Filter by This Author (RepoMenus.authorFilter at 52c12c9), then the author's emoji (AvatarStore.canSetEmoji: an

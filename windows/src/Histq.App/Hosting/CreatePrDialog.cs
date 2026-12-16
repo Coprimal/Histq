@@ -9,6 +9,12 @@
 // from the API off the UI thread; a list the token may not read (403, 404) only leaves its reason. Create opens the
 // pull request off the UI thread, then asks for the reviewers, labels and assignees; a refused create stays in the form
 // with the host's reason. A follow-up that failed shows in a warning toast.
+// Generate (AI; CreatePRView.swift 175-190 and 368-400 at ee39bcc, seam `pr-describe`) opens the result card over the
+// form in the click's call with the pull request job: the base and the head as the remote-tracking refs the host
+// compares (`refs/remotes/<remote>/<branch>`) and the template at the default branch's (else the base's); the session
+// reads the last 50 commit messages, the branch diff and the template off the UI thread. Its Apply puts the answer's
+// first line in the title and the rest in the description, as plain text. Create never runs while the card is open
+// (the Mac's rule: Enter in a field that kept the focus must not create the pull request).
 // Differences from the Mac:
 // - A ContentDialog (OperationFormDialog: Cancel is Esc, Enter in the title presses Create, the button is off while the
 //   create runs) in place of the in-window ModalCard; the description is a plain multi-line box with no Write / Preview
@@ -16,11 +22,13 @@
 //   under the fields (the Mac's button tooltip: a disabled WinUI button shows none).
 // - On success the new pull request opens in panel 2 (RepoTabSession.SelectHosted) besides the lists' refresh; the Mac
 //   only refreshes them (the head's badge then shows it).
-// - Generate (AI) is M9: not shown. In place of the Mac's DEBUG `-HistqCreatePRSubmit`, `-HistqPrRun stub` (task 10.6)
-//   reads and submits the shown form through the HISTQ_QA hook QaShown.
+// - Generate sits on the right of the description's own "Description" caption (the box's header is that caption, so
+//   the button has a row of its own above the box). In place of the Mac's DEBUG `-HistqCreatePRSubmit`,
+//   `-HistqPrRun stub` (task 10.6) reads and submits the shown form through the HISTQ_QA hook QaShown.
 // - The Mac reads one template (the host's default) and has no template picker: neither has this form.
 // Every host string shown (repository, remote, branch names, logins, labels, the host's error) goes through
 // DisplayText.Sanitize; the body stays raw (the user's text, sent as typed). UI thread.
+using Histq.App.AI;
 using Histq.App.Repo;
 using Histq.App.Settings;
 using Histq.App.Shell;
@@ -170,7 +178,6 @@ internal static class CreatePrDialog
         private readonly ComboBox _head = new() { Header = "Head (compare)", PlaceholderText = "Head", MinWidth = 200 };
         private readonly TextBox _body = new()
         {
-            Header = "Description",
             PlaceholderText = "Describe the change (markdown)",
             AcceptsReturn = true,
             TextWrapping = TextWrapping.Wrap,
@@ -184,6 +191,16 @@ internal static class CreatePrDialog
         private readonly TextBlock _error = SettingsRows.ErrorText();
 
         private OperationFormDialog? _dialog;
+
+        /// <summary>Generate (AI): off with <see cref="GenerateUnavailable"/>'s reason.</summary>
+        private readonly AIHookButton _generate;
+
+        /// <summary>The repository's default branch once read (the template's ref); null before, or when it could not
+        /// be read.</summary>
+        private string? _defaultBranch;
+
+        /// <summary>Generate opened a result card over this form (closed with the form).</summary>
+        private bool _openedAI;
 
         /// <summary>Why Create is off (<see cref="UpdateHelp"/>), under the fields.</summary>
         private readonly TextBlock _help = new() { FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap, MaxWidth = 480 };
@@ -249,9 +266,13 @@ internal static class CreatePrDialog
             AutomationProperties.SetName(_body, "Description");
             AutomationProperties.SetName(_draft, "Draft");
             ScrollViewer.SetVerticalScrollBarVisibility(_body, ScrollBarVisibility.Auto);
+            _generate = new AIHookButton(
+                "Generate", "Write the title and description with AI", "pr-describe", Generate,
+                AIHookButton.SparklesGlyph, small: true);
             _error.Visibility = Visibility.Collapsed;
             _error.MaxWidth = 480;
             Prefill();
+            _generate.Unavailable = GenerateUnavailable();
         }
 
         /// <summary>The title box: focused when the form opens; Enter in it presses Create.</summary>
@@ -298,7 +319,18 @@ internal static class CreatePrDialog
             Grid.SetColumn(_head, 2);
             branches.Children.Add(_head);
 
-            var fields = new List<UIElement> { subtitle, branches, Title, _body };
+            // The description's caption with Generate on its right, then the box.
+            var bodyHeader = new Grid { ColumnSpacing = 8 };
+            bodyHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            bodyHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            bodyHeader.Children.Add(new TextBlock { Text = "Description", VerticalAlignment = VerticalAlignment.Center });
+            Grid.SetColumn(_generate, 1);
+            bodyHeader.Children.Add(_generate);
+            var body = new StackPanel { Spacing = 4 };
+            body.Children.Add(bodyHeader);
+            body.Children.Add(_body);
+
+            var fields = new List<UIElement> { subtitle, branches, Title, body };
             if (_session.Hosting.Offers(HostingCapabilities.Draft))
             {
                 var draft = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -363,11 +395,14 @@ internal static class CreatePrDialog
             _ = ProposeTitleAsync();
         }
 
-        /// <summary>The form closed: a load still on its way is dropped.</summary>
+        /// <summary>The form closed: a load still on its way is dropped, and a result card over it closes.</summary>
         public void Close()
         {
             if (!_closing.IsCancellationRequested)
                 _closing.Cancel();
+            // Only a card this form opened: a refused open (another dialog held the window) leaves another's card.
+            if (_openedAI && _session.AIResultRun is not null)
+                _session.CloseAI();
         }
 
         /// <summary>
@@ -378,7 +413,8 @@ internal static class CreatePrDialog
         /// </summary>
         public async Task<bool> SubmitAsync()
         {
-            if (!CanSubmit() || _api is not { } api)
+            // Never while the AI card is over the form: Enter in a field that kept the focus must not create it.
+            if (_session.AIResultRun is not null || !CanSubmit() || _api is not { } api)
                 return false;
             Show(null);
             string body = _body.Text.Trim();
@@ -418,11 +454,50 @@ internal static class CreatePrDialog
             _baseTouched = _form.Base is not null;
         }
 
-        /// <summary>A new head or base proposes a new title; Create follows.</summary>
+        /// <summary>A new head or base proposes a new title; Create and Generate follow.</summary>
         private void PickersChanged()
         {
             _ = ProposeTitleAsync();
             Refresh();
+        }
+
+        /// <summary>Why Generate can't run now (CreatePRView.generateUnavailable at ee39bcc); null when it can.</summary>
+        private string? GenerateUnavailable()
+        {
+            if (HeadName.Length == 0 || BaseName.Length == 0)
+                return "Pick a head and a base branch.";
+            if (string.Equals(HeadName, BaseName, StringComparison.Ordinal))
+                return "The head and the base are the same branch.";
+            return null;
+        }
+
+        /// <summary>
+        /// Generate's click (CreatePRView.generate at ee39bcc): the result card opens over the form in this call with the
+        /// pull request job (the base and the head as the hosting remote's tracking refs, the template at the default
+        /// branch's, else the base's). Apply puts the answer's first line in the title and the rest in the description,
+        /// as plain text; nothing once the form closed.
+        /// </summary>
+        private void Generate()
+        {
+            if (GenerateUnavailable() is not null || _api is not { Remote: var remote } || _dialog is not { } dialog
+                || dialog.XamlRoot is not { } root || _closing.IsCancellationRequested)
+            {
+                return;
+            }
+
+            string baseRef = $"refs/remotes/{remote}/{BaseName}";
+            string templateRef = _defaultBranch is { } branch ? $"refs/remotes/{remote}/{branch}" : baseRef;
+            var job = new AIJob.PullRequest(baseRef, $"refs/remotes/{remote}/{HeadName}", templateRef, _kind);
+            _openedAI = true;
+            _session.StartAI(job, root, answer =>
+            {
+                if (_closing.IsCancellationRequested)
+                    return;
+                (string title, string description) = AIJob.MessageParts(answer);
+                Title.Text = title;
+                _body.Text = description;
+                Refresh();
+            }, dialog);
         }
 
         /// <summary>The head's name made readable, then (when the head has exactly one commit past the base, read off
@@ -475,6 +550,7 @@ internal static class CreatePrDialog
             }, CancellationToken.None);
             if (ct.IsCancellationRequested)
                 return;
+            _defaultBranch = defaultBranch;
             if (!_baseTouched && defaultBranch is { } found && _branches.Contains(found, StringComparer.Ordinal)
                 && !string.Equals(found, HeadName, StringComparison.Ordinal))
             {
@@ -520,11 +596,12 @@ internal static class CreatePrDialog
             Refresh();
         }
 
-        /// <summary>Create's state, then why it is off.</summary>
+        /// <summary>Create's state, then why it is off, and Generate's.</summary>
         private void Refresh()
         {
             _dialog?.Refresh();
             UpdateHelp();
+            _generate.Unavailable = GenerateUnavailable();
         }
 
         /// <summary>Why Create is off (CreatePRView.submitHelp), as a line under the fields: the Mac's button tooltip,

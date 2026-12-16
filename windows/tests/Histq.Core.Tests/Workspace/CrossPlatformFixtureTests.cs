@@ -4,6 +4,13 @@
 // relative `path`s and `~` homes (PathFlavor.Windows, so it builds the same on the Mac); `fixture-bridge check` reads it
 // with HistqCore. With HISTQ_WRITE_FIXTURES=1 the test writes that file first; it always checks the file against the
 // writer, so a stale file fails. Every id is fixed and the formats hold no dates, so the file is the same on every run.
+//
+// The AI chat file (gate C4) both ways: Fixtures/macos-ai-chat.json is written by HistqCore (`fixture-bridge
+// export-ai-chat`) and must decode to the same chats this test builds, with the Mac's ids, and encode back to the same
+// JSON; Fixtures/windows-ai-chat.json is what this port's chat store writes for the same chats with the Windows ids
+// (`fixture-bridge check-ai-chat` reads it with HistqCore and requires those values). Both hold fixed dates, written as
+// seconds since 2001-01-01 (Swift's reference date), which the tests pin as absolute instants.
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -20,6 +27,15 @@ public sealed class CrossPlatformFixtureTests
     private static readonly Guid WindowA = Guid.Parse("B2C3D4E5-0000-4000-8000-000000000021");
     private static readonly Guid WindowB = Guid.Parse("B2C3D4E5-0000-4000-8000-000000000022");
     private static readonly string IconName = string.Concat(Enumerable.Repeat("0123456789abcdef", 4)) + ".png";
+
+    /// <summary>The chat fixtures' ids: the Mac's file and this port's differ only in this prefix, so a file copied from
+    /// one side never passes for the other's (FixtureBridge has the same two).</summary>
+    private const string MacChatPrefix = "3F2A1B0C-0000-4000-8000-0000000001";
+
+    private const string WindowsChatPrefix = "4B3C2D1E-0000-4000-8000-0000000001";
+
+    /// <summary>Swift's reference date, 2001-01-01 00:00 UTC, in seconds after the Unix epoch.</summary>
+    private const long ReferenceEpochUnixSeconds = 978_307_200;
 
     [Fact]
     public void MacFixturesDecodeAndEncodeBackToTheSameJson()
@@ -76,6 +92,119 @@ public sealed class CrossPlatformFixtureTests
         Assert.True(
             JsonElement.DeepEquals(written.RootElement, built.RootElement),
             "Fixtures/windows-fixtures.json is stale: regenerate it with HISTQ_WRITE_FIXTURES=1 (windows/README.md).");
+    }
+
+    [Fact]
+    public void MacAIChatDecodesAndEncodesBackToTheSameJson()
+    {
+        var bytes = File.ReadAllBytes(FixturePath("macos-ai-chat.json"));
+        using var document = JsonDocument.Parse(bytes);
+        var chats = SwiftJson.Deserialize<IReadOnlyList<AIConversation>>(bytes);
+        AssertSameJson(document.RootElement, chats);
+        Assert.Equal(FixtureChats(MacChatPrefix), chats);
+
+        // Seconds since 2001-01-01, not since 1970: the raw numbers, and the instants they decode to.
+        Assert.Equal(787_654_321, document.RootElement[0].GetProperty("updatedAt").GetDouble());
+        Assert.Equal(786_000_000.5, document.RootElement[1].GetProperty("updatedAt").GetDouble());
+        Assert.Equal(DateTimeOffset.FromUnixTimeSeconds(ReferenceEpochUnixSeconds + 787_654_321), chats[0].UpdatedAt);
+        Assert.Equal(
+            DateTimeOffset.FromUnixTimeMilliseconds((ReferenceEpochUnixSeconds + 786_000_000) * 1000 + 500),
+            chats[1].UpdatedAt);
+        var tool = chats[0].Entries[2];
+        Assert.True(AIPrompts.Utf8(tool.ToolOutput!) <= AIChatEntry.ToolOutputLimit);
+        Assert.EndsWith(AIChatEntry.ToolOutputCutNote, tool.ToolOutput!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task WindowsAIChatMatchesTheStoreWriter()
+    {
+        // The chat store itself writes the chats; the fixture must hold the same JSON.
+        var folder = Fixtures.MakeTempDirectory("HistqChatFixture");
+        byte[] bytes;
+        try
+        {
+            var store = new AIConversationStore(Path.Combine(folder, "chats.json"));
+            foreach (var chat in FixtureChats(WindowsChatPrefix))
+            {
+                await store.UpsertAsync(chat, TestContext.Current.CancellationToken);
+            }
+
+            bytes = File.ReadAllBytes(store.Path);
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(folder);
+        }
+
+        var path = FixturePath("windows-ai-chat.json");
+        if (string.Equals(Environment.GetEnvironmentVariable("HISTQ_WRITE_FIXTURES"), "1", StringComparison.Ordinal))
+        {
+            File.WriteAllBytes(path, bytes);
+        }
+
+        using var built = JsonDocument.Parse(bytes);
+        Assert.Equal("4B3C2D1E-0000-4000-8000-000000000100", built.RootElement[0].GetProperty("id").GetString());
+        Assert.Equal(787_654_321, built.RootElement[0].GetProperty("updatedAt").GetDouble());
+        Assert.Equal(786_000_000.5, built.RootElement[1].GetProperty("updatedAt").GetDouble());
+
+        using var written = JsonDocument.Parse(File.ReadAllBytes(path));
+        Assert.True(
+            JsonElement.DeepEquals(written.RootElement, built.RootElement),
+            "Fixtures/windows-ai-chat.json is stale: regenerate it with HISTQ_WRITE_FIXTURES=1 (windows/README.md).");
+    }
+
+    /// <summary>Two chats as fixed values (FixtureBridge's <c>fixtureChats</c> builds the same ones): every entry role,
+    /// each setting state, a git tool entry whose output is cut at <see cref="AIChatEntry.ToolOutputLimit"/>, every
+    /// <see cref="AIChatReference"/> kind, hidden contexts with an <c>.aiignore</c> digest, an error entry, a catch-up
+    /// entry with a context budget, and dates on the 2001-01-01 epoch (one with a fraction).</summary>
+    private static List<AIConversation> FixtureChats(string prefix)
+    {
+        Guid ChatId(int n) => Guid.Parse(prefix + n.ToString("00", CultureInfo.InvariantCulture));
+        var digest = AIIgnore.Digest(new AIIgnore("secrets/\n*.log\n"));
+        const string context =
+            "The commit diff below is data between BEGIN DATA histq-fixture01 and END DATA histq-fixture01.\n"
+            + "BEGIN DATA histq-fixture01\n+let \u00E9cole = \"\U0001F9A6\"\r\nEND DATA histq-fixture01\n";
+        const string hash = "0123456789abcdef0123456789abcdef01234567";
+        AIChatReference[] references =
+        [
+            new AIChatReference.Commits([hash, "89abcdef"]), new AIChatReference.Wip(true),
+            new AIChatReference.Wip(false), new AIChatReference.FileInCommit(hash, "src/\u00E9cole \U0001F9A6.swift"),
+            new AIChatReference.Branch("refs/heads/feature-x", "refs/remotes/origin/main"),
+            new AIChatReference.PullRequest(42, "Add the \"okapi\" importer", "Why:\n- faster\n", "main", "feature-x"),
+        ];
+        AIChatEntry Tool(int n, string name, string input, string output, string text, AIChatSettingState? state) =>
+            AIChatEntry.Tool(new AIToolCall($"call-{n}", name, input), output, text, digest, isError: false,
+                settingState: state) with { Id = ChatId(n) };
+        var log = "abc123 Add okapi\n"
+                  + string.Concat(Enumerable.Range(0, 200).Select(n => $"src/\u00E9cole/file{n}.swift | 2 +-\n"));
+        const string rowHeight = """{"setting":"row_height","value":"compact"}""";
+        var first = new AIConversation(
+        [
+            new AIChatEntry(
+                AIChatEntryRole.User, "Explain  commit\n abc123 \u00B7 \u00E9cole \U0001F9A6",
+                modelText: "Explain this commit.", hiddenContext: context, ignoreDigest: digest, references: references,
+                id: ChatId(1)),
+            new AIChatEntry(AIChatEntryRole.Assistant, "## Summary\n- one `code`\n", id: ChatId(2)),
+            Tool(3, "git_log", """{"n":3}""", log, "Ran git log -n 3 \u00B7 3 commits", null),
+            Tool(4, "propose_setting_change", rowHeight, AISettingsTools.Proposed, "Row Height: Compact",
+                AIChatSettingState.Proposed),
+            Tool(5, "propose_setting_change", rowHeight, AISettingsTools.Proposed, "Row Height: Compact",
+                AIChatSettingState.Applied),
+            Tool(6, "propose_setting_change", rowHeight, AISettingsTools.Proposed, "Row Height: Compact",
+                AIChatSettingState.Cancelled),
+            Tool(7, "show_setting", """{"setting":"ai_provider"}""", AISettingsTools.Shown, "AI Provider",
+                AIChatSettingState.Shown),
+            new AIChatEntry(AIChatEntryRole.Assistant, "The provider failed.", isError: true, id: ChatId(8)),
+            new AIChatEntry(
+                AIChatEntryRole.User, "Catch up on 120 commits", modelText: "Summarize these commits.",
+                hiddenContext: context, ignoreDigest: digest, contextBudget: 120_000, id: ChatId(9)),
+        ], SwiftReferenceDateConverter.ReferenceDate.AddSeconds(787_654_321), ChatId(0));
+        var second = new AIConversation(
+        [
+            new AIChatEntry(AIChatEntryRole.User, "Who changed the importer?", id: ChatId(11)),
+            new AIChatEntry(AIChatEntryRole.Assistant, "Ann, in abc123.", id: ChatId(12)),
+        ], SwiftReferenceDateConverter.ReferenceDate.AddSeconds(786_000_000.5), ChatId(10));
+        return [first, second];
     }
 
     /// <summary>The four state formats as this port writes them, for a workspace at C:\Users\qa\Work\team.histqws.</summary>

@@ -8,12 +8,19 @@
 // "Squash N Commits…" lists the squashed commits read only and the message the squashed commit gets, as the commit box's
 // two fields. The sheet opens in the click's frame with skeleton rows (the spinner only after SpinnerDelay); the session
 // builds the todo off the UI thread. Start runs it as the session's write and closes the sheet: a conflict or an edit
-// stop leaves the rebase in progress for the operation banner and the conflict editor. Windows deviations: the reword
-// row's editor keeps the Improve button's top-right slot (8945f59) empty and the squash message has no Generate (both
-// are the AI milestone's, M9); ContentDialog buttons have no tooltip, so the reason Start is off shows as a line under
-// the rows (as the Mac's ErrorText). Every text from the repository (subjects, the branch name, git's refusal) is shown
-// sanitized as plain text; a reword editor holds the raw message (a TextBox, never markup).
+// stop leaves the rebase in progress for the operation banner and the conflict editor. AI (InteractiveRebaseView.swift
+// 160-170, 227-260 and 279-320 at ee39bcc): a reword row's Improve floats in its editor's top-right corner, the text kept
+// clear of it, and sends the edited message (the original while the editor is blank); the squash's Message card has
+// Generate, which sends the squashed commits' original messages (never the fields). Both open the result card over the
+// sheet in the click's call (RepoTabSession.StartAI with the sheet as its form); Apply replaces the row's new message
+// (nothing when the row is gone or no longer reword), or fills the squash's summary and description. Windows
+// deviations: ContentDialog buttons have no tooltip, so the reason Start is off shows as a line under the rows (as the
+// Mac's ErrorText); each row's view owns an Improve button that shows only while its row is reword (the views are
+// reused for other rows), and the squash's Generate shows once its commits are read. Every text from the repository
+// (subjects, the branch name, git's refusal) is shown sanitized as plain text; a reword editor holds the raw message (a
+// TextBox, never markup).
 using System.Collections.ObjectModel;
+using Histq.App.AI;
 using Histq.App.Detail;
 using Histq.App.Repo;
 using Histq.App.Settings;
@@ -97,6 +104,9 @@ internal sealed partial class InteractiveRebaseView : ContentDialog
         TextAlignment = TextAlignment.Right,
     };
     private readonly TextBox _description;
+
+    /// <summary>The squash Message card's Generate: shown once the squashed commits are read.</summary>
+    private readonly AIHookButton _generate;
     private readonly TextBlock _failure = SettingsRows.ErrorText();
     private readonly TextBlock _problem = SettingsRows.ErrorText();
     private readonly Brush _counterBrush = SettingsRows.Secondary;
@@ -196,7 +206,17 @@ internal sealed partial class InteractiveRebaseView : ContentDialog
         ToolTipService.SetToolTip(_summaryCounter, $"Keep the summary within {SummaryLimit} characters");
         summaryLine.Children.Add(_summary);
         summaryLine.Children.Add(_summaryCounter);
-        _messageCard.Children.Add(Heading("Message", null));
+        _generate = new AIHookButton(
+            "Generate", "Write the squash's message from the squashed commits' messages with AI", "squash-message",
+            GenerateSquash, AIHookButton.SparklesGlyph, small: true)
+        {
+            Shown = false,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+        var messageHeading = new Grid();
+        messageHeading.Children.Add(Heading("Message", null));
+        messageHeading.Children.Add(_generate);
+        _messageCard.Children.Add(messageHeading);
         _messageCard.Children.Add(summaryLine);
         _messageCard.Children.Add(_description);
 
@@ -227,6 +247,9 @@ internal sealed partial class InteractiveRebaseView : ContentDialog
             _spinnerTimer.Stop();
             _cancel.Cancel();
             _loadEnded.TrySetResult();
+            // A result card over the sheet goes with it (its Apply would land nowhere).
+            if (_session.AIResultRun is not null)
+                _session.CloseAI();
         };
         SetLoading(true);
     }
@@ -377,6 +400,7 @@ internal sealed partial class InteractiveRebaseView : ContentDialog
         _description.Text = SquashDescription(_rows.Take(count).Select(row => row.Item));
         _squashRows.Visibility = Visibility.Visible;
         _messageCard.Visibility = Visibility.Visible;
+        _generate.Shown = true;
         DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
             if (!_closed)
@@ -445,6 +469,49 @@ internal sealed partial class InteractiveRebaseView : ContentDialog
         string summary = RepoTabSession.NormalizeMessage(_summary.Text).Trim();
         string description = RepoTabSession.NormalizeMessage(_description.Text).Trim();
         return description.Length == 0 ? summary : summary + "\n\n" + description;
+    }
+
+    // AI.
+
+    /// <summary>A reword row's Improve (InteractiveRebaseView.improve at ee39bcc): the result card opens over the sheet
+    /// in this call with the row's edited message, or its original one while the editor is blank; Apply replaces the
+    /// row's new message, nothing when the row is gone or no longer reword.</summary>
+    private void Improve(RebaseRowModel row)
+    {
+        if (_closed || XamlRoot is not { } root || row.Item.Action != RebaseTodo.Action.Reword)
+            return;
+        string edited = row.Item.NewMessage ?? "";
+        string message = edited.Trim().Length == 0 ? row.Item.Message : edited;
+        _session.StartAI(new AIJob.ImproveMessage(row.Item.Commit, message), root, answer =>
+        {
+            int index = _rows.IndexOf(row);
+            if (_closed || index < 0 || row.Item.Action != RebaseTodo.Action.Reword)
+                return;
+            row.SetNewMessage(answer);
+            if (_list.ContainerFromIndex(index) is ListViewItem { Tag: RebaseRowView view } container)
+                view.Show(row, container);
+            Refresh();
+        }, this);
+    }
+
+    /// <summary>The squash Message card's Generate (InteractiveRebaseView.generate at ee39bcc): the result card opens
+    /// over the sheet in this call with the squashed commits' original messages, oldest first (never the fields, whose
+    /// default summary would only be echoed); Apply puts the answer's first line in the summary and the rest in the
+    /// description.</summary>
+    private void GenerateSquash()
+    {
+        if (_closed || XamlRoot is not { } root || _todo is null)
+            return;
+        List<string> messages = [.. _rows.Take(SquashCount).Select(row => row.Item.Message)];
+        _session.StartAI(new AIJob.SquashMessage(messages), root, answer =>
+        {
+            if (_closed)
+                return;
+            (string summary, string description) = AIJob.MessageParts(answer);
+            _summary.Text = summary;
+            _description.Text = description;
+            Refresh();
+        }, this);
     }
 
     /// <summary>Start when it can run now: the rows (and a squash's message on its first row) go into the todo and the
@@ -518,7 +585,7 @@ internal sealed partial class InteractiveRebaseView : ContentDialog
     {
         if (args.ItemContainer is not ListViewItem { Tag: RebaseRowView })
         {
-            var row = new RebaseRowView(Refresh);
+            var row = new RebaseRowView(Refresh, Improve);
             args.ItemContainer = new ListViewItem
             {
                 Content = row,
@@ -538,7 +605,7 @@ internal sealed partial class InteractiveRebaseView : ContentDialog
             return;
         if (container.Tag is not RebaseRowView row)
         {
-            row = new RebaseRowView(Refresh);
+            row = new RebaseRowView(Refresh, Improve);
             container.Tag = row;
         }
 
@@ -695,13 +762,14 @@ internal sealed partial class InteractiveRebaseView : ContentDialog
     }
 
     /// <summary>One commit of the todo (RebaseRow): the drag grip, its action (a menu), short id and subject (struck
-    /// through when dropped); a reword row shows its message editor under it, which keeps the top-right slot of the
-    /// Improve button (M9) clear.</summary>
+    /// through when dropped); a reword row shows its message editor under it, with Improve floating in the editor's
+    /// top-right corner (RebaseRow at ee39bcc), the text kept clear of it.</summary>
     private sealed partial class RebaseRowView : Grid
     {
         private static readonly string[] Titles = ["Pick", "Reword", "Edit", "Squash", "Fixup", "Drop"];
 
         private readonly Action _changed;
+        private readonly Action<RebaseRowModel> _improveRow;
         private readonly ComboBox _action = new() { MinWidth = 104, VerticalAlignment = VerticalAlignment.Center };
         private readonly TextBlock _id = IdText("");
         private readonly TextBlock _subject = new()
@@ -718,8 +786,8 @@ internal sealed partial class InteractiveRebaseView : ContentDialog
             Height = 64,
         };
 
-        /// <summary>The Improve button's slot (the editor's top-right corner, 8945f59): empty until the AI milestone;
-        /// the editor's text keeps clear of its width.</summary>
+        /// <summary>The Improve button's slot (the editor's top-right corner, 8945f59): the editor's text keeps clear of
+        /// its width (none while the button is hidden, with "Show AI features" off).</summary>
         private readonly Border _improveSlot = new()
         {
             HorizontalAlignment = HorizontalAlignment.Right,
@@ -727,13 +795,24 @@ internal sealed partial class InteractiveRebaseView : ContentDialog
             Margin = new Thickness(6),
         };
 
+        /// <summary>Improve: shown only while the row shown is reword.</summary>
+        private readonly AIHookButton _improve;
+
         private RebaseRowModel? _model;
         private ListViewItem? _container;
         private bool _showing;
 
-        public RebaseRowView(Action changed)
+        public RebaseRowView(Action changed, Action<RebaseRowModel> improve)
         {
             _changed = changed;
+            _improveRow = improve;
+            _improve = new AIHookButton(
+                "Improve", "Improve this commit message with AI", "improve-message", OnImprove,
+                AIHookButton.SparklesGlyph, small: true)
+            {
+                Shown = false,
+            };
+            _improveSlot.Child = _improve;
             RowSpacing = 6;
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -799,6 +878,7 @@ internal sealed partial class InteractiveRebaseView : ContentDialog
                     _subject.ClearValue(TextBlock.ForegroundProperty);
                 bool reword = item.Action == RebaseTodo.Action.Reword;
                 _editor.Visibility = reword ? Visibility.Visible : Visibility.Collapsed;
+                _improve.Shown = reword;
                 string text = item.NewMessage ?? "";
                 if (reword && !string.Equals(RepoTabSession.NormalizeMessage(_message.Text), text, StringComparison.Ordinal))
                     _message.Text = text;
@@ -809,6 +889,13 @@ internal sealed partial class InteractiveRebaseView : ContentDialog
             {
                 _showing = false;
             }
+        }
+
+        /// <summary>Improve's click: the row shown now (a reused view's model is read at the click).</summary>
+        private void OnImprove()
+        {
+            if (_model is { Item.Action: RebaseTodo.Action.Reword } model)
+                _improveRow(model);
         }
 
         private void OnActionChanged()

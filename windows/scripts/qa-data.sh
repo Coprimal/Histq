@@ -3,7 +3,7 @@
 #
 # Usage:
 #   windows/scripts/qa-data.sh fixtures [out] [name...]
-#       With names (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts; an fx- prefix and a .zip suffix are dropped), builds and zips
+#       With names (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts, avatars; an fx- prefix and a .zip suffix are dropped), builds and zips
 #       only those, into [out]. Without, builds scripts/make-fixtures.sh's repos (--big 200000 --portable) in a temp folder and zips the graph fixture
 #       and the 200k-commit one into [out] (default ~/Downloads/HistqQA-data): fx-graph.zip (folder graph) and
 #       fx-big-200k.zip (folder big-200k), each unzipped into C:\HistqQA\fx in the VM. The graph fixture also gets
@@ -60,6 +60,14 @@
 #       NUL bytes), deleted.txt (modified on main, deleted on feature: stages 1 and 2), latin1.txt (ISO-8859-1 bytes,
 #       not UTF-8) and big.txt (text, every stage over 2 MiB + 1 KiB, so the too large chooser shows). Checked on a copy:
 #       the six paths and their stages, and the qa tool staging stage 3 of lf.txt.
+#       And fx-avatars.zip (folder avatars, for -HistqAvatarRun stub; M9 task 13.5): a copy of the graph fixture (its
+#       folder-tree refs, working tree and index kept as they are) with four empty commits on main, made with
+#       commit-tree (the index's staged changes stay staged), fixed dates after the graph's: "Other-author" by
+#       other@histq.invalid (the author-filter prep's commit, which the M8 runs made in the VM), "Authored by Copilot"
+#       by Copilot's GitHub no-reply address (an agent author), "Four co-authors" (Co-authored-by trailers: Claude
+#       <noreply@anthropic.com>, then Ann, Bob and Cy at histq.invalid: two rows and "more:2") and newest "Co-authored
+#       by Claude" (one trailer, Claude <noreply@anthropic.com>), both by fixture@histq.invalid. Checked here: the
+#       four subjects, authors and trailers, and the same index and working tree as the graph fixture.
 #   windows/scripts/qa-data.sh perf-fixtures [out]
 #       The perf gates' fixtures (not part of "fixtures"; long: the 1M build takes minutes), each zip skipped when it is
 #       already in [out] (default ~/Downloads/HistqQA-data): fx-big-1m.zip (folder big-1m: scripts/make-fixtures.sh
@@ -347,35 +355,398 @@
 #       and tokenRecords at least 2 (the token stored in #n parts, seen by name); oauthRecord, oauthRefresh true and
 #       oauthRecords at least 1; organizations 1; renewed, refreshRotated and tokenAfterRenewIsStubToken true;
 #       ownRecordsAfter 0 (no record of the probe id left, parts included).
-#   windows/scripts/qa-data.sh check-avatars <avatars.json>
+#   windows/scripts/qa-data.sh check-ai <probe-dir> [--typed <query>] [--setting <id>]
+#       Grades a -HistqAI test|load-models|save-key run (M9 gate V1; QaAIRun in windows/src/Histq.App/Debug/QaAIRun.cs):
+#       <probe-dir> holds ai.json (or Probes/ai.json) and ai.log as copied from the state dir, and the stub's request
+#       captures as its ai-bodies folder (the state dir's ai-bodies\) or an ai-bodies.zip of it (read in memory, never
+#       extracted); without either the bodies are not scanned (an INFO line says so, no FAIL). Checks, for every run:
+#       ai.json a JSON object with its requests counts; requests.nonStub and requests.hosting 0 (no AI request outside
+#       the stub, no HostingHttp request); no leak-grep pattern (the AI key shapes and the stub's fake key included) in
+#       ai.json, ai.log or any captured body. A run without the stub (stubMode missing: no -HistqAIStub, another value, or no
+#       -HistqStateDir) must be refused: refused true, outcome "refused", a refusal text, exit 2, and requests.ai and
+#       stubAnswered 0; a stub run is refused only for save-key without -HistqKeychain memory (memoryKeychain false).
+#       A stub run (stubMode "YES" or "error", not refused): ok true, exit 0, stateDirMode and memoryKeychain true,
+#       requests.stubAnswered > 0 and requests.ai equal to it, runningAtClick true (the click's state set in its own
+#       call), clickToFrameMs a number, the steps "settings" and the hook's own, ai.log's "click <hook>" and "stub
+#       request" lines, and per hook:
+#       test (YES): outcome "ok", testText "<provider> answered with <model>.", ai.log "test-connection ok <provider>
+#       pieces <n>" (n >= 1). test (error): outcome "failed", errorText holding 401 (the stub's 401 text), ai.log
+#       "test-connection failed".
+#       load-models (YES): outcome "loaded", ids exactly stub-model-a and stub-model-b (AIModelList strips the stub's
+#       "models/"), the filter "b" keeps both with stub-model-b first and "model-b" keeps stub-model-b alone,
+#       pickerShown true and pickerTitle "2 models", ai.log "models loaded <provider> 2: stub-model-a,stub-model-b";
+#       --typed <query>: typedFilters holds that query keeping stub-model-b (the filter typed in the VM by vmpal_act),
+#       with the same ids as the probe's own filter on it when the query is b or model-b.
+#       load-models (error): outcome "failed", errorText holding 401.
+#       save-key (YES): outcome "saved", keyStoredBeforeSave false and keyGoneBeforeSave true (the memory store read
+#       after the remove), keyFieldClearedAtClick true, keyStoredAfter and keyIsFakeKey true (the store read after
+#       Save), ai.log "key saved <provider>" after a "list models" line (the key checked first).
+#       save-key (error): outcome "notSaved", errorText holding 401, keyGoneBeforeSave true, keyStoredAfter false,
+#       ai.log "key not saved".
+#       The result card's hooks (M9 task 9.6, QaAICardRun; generate, improve-message, squash-message, pr-describe with
+#       apply, amend, cancel, regenerate, close-tab or close-window) are graded on their own: requests.nonStub 0, and
+#       requests.hosting 0 but for pr-describe on the GitHub stub (gitHubStub true), where every HostingHttp request
+#       reached the stub instead (hostingStub.nonStub 0, hostingStub.observed equal to requests.hosting); refused
+#       without the stub, or pr-describe without -HistqGitHubStub YES (gitHubStub false), as above (and no card);
+#       otherwise ok true, exit 0, the hook's target (commit-box, reword-row, squash, pull-request), stateDirMode and
+#       memoryKeychain true, no failedStep, clicked true with a card, every card the hook's job (commit-message,
+#       improve-message, squash-message, pull-request), ai.log "click <hook>", the first card's skeletonAtShown true.
+#       close-tab / close-window: action (option, done, cardClosed, phase "preparing"), ai.log "<option> <logName> phase
+#       preparing", requests.ai and stubAnswered 0 and no "stub request" line (close-window: windowClosed true). Every
+#       other run: the stub answered every AI request (stubAnswered > 0, equal to ai) with "stub request" lines;
+#       skeletonFrame 1 or 2 with skeletonAtFrame true and clickToFrameMs (the click's frame); firstWordsMs and
+#       firstWordsLength > 0. cancel: action cancel done with cardClosed, the card "cancelled", ai.log "cancel <logName>
+#       after reply chars <n>" (n > 0). Else every card "finished" with one "finished <logName> chars <n> first-line"
+#       line each; regenerate: regenerated true, 2 cards or more, ai.log "regenerate", stubAnswered >= 2;
+#       generate,amend: ai.log "amend on"; apply: applied.done, landed and cardClosed true, applied.formOpen true over
+#       the rebase sheet or the Create form (false for the commit box), the target's text as Apply splits the answer
+#       (summaryMatches and descriptionMatches with summaryLength > 0 and descriptionLength > 0 unless summaryOnly;
+#       reword-row: rowIsReword, messageMatches, messageLength > 0; generate: applied.amend as asked), ai.log "apply
+#       <logName> error none card-open false", "form-open <logName> <true|false>" and for the commit box
+#       "commit-box summary ...".
+#       The conflict editor's hooks (M9 task 10.4, QaAIConflictRun; resolve, resolve-all, explain-conflict on the
+#       -HistqConflictRun conflict, with apply, undo, close-tab, close-window or excluded) are graded on their own:
+#       requests.nonStub and requests.hosting 0; refused without the stub or without -HistqConflictRun
+#       (conflictRunGiven false; another refusal is a FAIL); otherwise ok true, exit 0, target "conflict", stateDirMode and
+#       memoryKeychain true, no failedStep, conflictRunGiven, conflictOpened and utf8 true with regions > 0 and
+#       0 < unresolvedAtOpen <= regions, excluded matching the option. excluded: aiIgnore "excluded"; the three buttons
+#       (explain-conflict, resolve, resolve-all) shown, not enabled, reason "This file is excluded by .aiignore"; clicked
+#       false and no "click <hook>"; ai.log "unavailable <hook>: This file is excluded by .aiignore" and "bypass <hook>"
+#       (bypassed true); requests.ai and stubAnswered 0 and no "stub request" line; resolve: the card failed with that
+#       error and ai.log "failed resolution: ..."; resolve-all: the batch finished with ok 0 and failed = targets > 0,
+#       every region failed with it, ai.log "batch finished ok=0 failed=<targets>"; explain-conflict: every chat turn
+#       failed with it, ai.log "chat failed ai explain-conflict: ..."; unchanged and diskUnchanged true. Every other run:
+#       aiIgnore "allowed", clicked true with "click <hook>", no "bypass" line. close-tab / close-window: ai.log
+#       "<option> resolution phase preparing" (resolve), exactly one "<option> resolve-all started <n> of <m>" with m =
+#       unresolvedAtOpen and n <= m (resolve-all) or "<option> chat explain-conflict generating true" (explain-conflict);
+#       action option, done and closed true; requests.ai and stubAnswered 0 and no "stub request" line (close-window:
+#       windowClosed true). Else the stub answered every request (stubAnswered > 0, equal to ai, "stub request" lines),
+#       and resolve: the card finished with answerIsSides (side A then side B, LF breaks) and reasonLength > 0, one
+#       "finished resolution chars <n> first-line "..." reason "..."" line, stubAnswered 1; apply: applied done, landed,
+#       cardClosed and outputMatches true, regions = sessionRegions = changedRegions (one region), sessionRefused false,
+#       unresolvedBefore = unresolvedAtOpen and unresolvedAfter one less, dirty and diskUnchanged true, ai.log "apply
+#       resolution error none card-open false", "form-open resolution false" and one "resolution conflict <k> region <r>
+#       manual-regions [...] changed-regions [<r>] unresolved <a>-><a - 1> line-break ... output ..." line. resolve-all:
+#       batch.targets = unresolvedAtOpen (a region record each), finished with ok = targets and failed 0, every region
+#       finished with answerIsSides and reasonLength > 0, ai.log "batch finished ok=<targets> failed=0", stubAnswered =
+#       targets; apply: applied done, landed, cardClosed, outputMatches, regions = every region record's (sorted) =
+#       sessionRegions, sessionRefused false, unresolvedBefore = unresolvedAtOpen, unresolvedAfter 0, ai.log "apply-batch
+#       regions [<r>, <r>] error none"; undo: undone available, done, backToStart and outputRestored true, unresolved
+#       0 -> unresolvedAtOpen (also sessionBefore / sessionAfter), ai.log "unresolved 0-><unresolvedAtOpen>" and no
+#       "undo unavailable"; diskUnchanged true. explain-conflict: chat opened and started, the first turn
+#       "explain-conflict" finished with replyLength > 0, ai.log "chat finished ai explain-conflict chars <n>" (n > 0),
+#       unchanged and diskUnchanged true.
+#       Catch Up and Ask AI on a failure toast (M9 task 11.4, QaAIChatHookRun; catch-up with escape or none,
+#       catch-up-selection, ask-ai with typed or none) are graded on their own: requests.nonStub and requests.hosting 0;
+#       refused without the stub (another refusal is a FAIL); otherwise ok true, exit 0, the target (catch-up, selection,
+#       toast), stateDirMode and memoryKeychain true, no failedStep, no option but catch-up's escape and ask-ai's typed. catch-up,escape: catchUp.shown,
+#       sheetClosed and cardGone true; action escape, done and buildingAtEscape true; ai.log "escape catch-up building
+#       true"; clicked false, no "click catch-up", no "catch-up commits=" line, no catchUp.sent, no "summarize" action; no
+#       chat turn; requests.ai and stubAnswered 0 and no "stub request" line. Every other run: clicked true with "click
+#       <hook>"; the stub answered every request (stubAnswered > 0, equal to ai, "stub request" lines); the chat opened
+#       and its first turn (logName catch-up, or ask-ai) finished with replyLength > 0, ai.log "chat finished ai
+#       <logName> chars <n>" (n > 0). catch-up / catch-up-selection: catchUp.shown and includesHead true with candidates
+#       3 (catch-up: fromRow 3 and ai.log "open catch-up above row 3") or 2 (catch-up-selection: selected 2); builds >= 1,
+#       buildErrors 0; exactly one ai.log "catch-up commits=<n> bytes=<b> tokens=<t>" (the Mac's line) with n the
+#       candidates and n, b, t equal to catchUp.ready (b, t > 0); catchUp.sent equal to ready; the action "summarize",
+#       sheetClosed and cardGone true. ask-ai (the commit from the commit box; typed: text typed into the box while it
+#       runs): askAI.failuresBefore 0 and seamTakenBeforeCommit false (the commit's toast is the run's first failure),
+#       askAI.typed true with typed and false without, commitOk false and ai.log "commit ok false"; the box: without
+#       typed putBack true, typedKept false and ai.log "box put-back true" (the message back in the empty box), with typed
+#       putBack false, typedKept true, ai.log "typed while the commit ran" and "box put-back false"; firstFailure
+#       titleIsCommitFailed and hasAskAI true, messageRedacted true, messageTokenShape and messageUserInfo false,
+#       messageLength > 0; the commit's message goes with Ask AI only when it was not put back (WIPPanel.swift
+#       1004-1032 at ee39bcc): firstFailure.commitMessage and clicked.commitMessage false without typed, true with it;
+#       clicked titleLength 6 ("Commit"), afterCommit and sameSession true, ai.log "ask-ai clicked title-length 6
+#       commit-message false" (typed: "... commit-message true").
+#       A chat setting card (M9 task 12.4, QaAISettingCardRun: -HistqAIChatAsk with -HistqAIChatCard apply|cancel|show
+#       and one propose_setting_change call in -HistqAIStubTool; hook "setting-card") is graded on its own against
+#       --setting <id>, the catalog row the run proposed (required: a setting card run without it, or --setting with
+#       another run, is a FAIL; an id the catalog copy here does not hold too): requests.nonStub and requests.hosting 0;
+#       refused only without the stub; otherwise ok true, exit 0, the target chat, stateDirMode and memoryKeychain true,
+#       no failedStep, options exactly one of apply, cancel, show; the stub answered every request ("stub request"
+#       lines), ai.log "chat-ask" and exactly one "stub tool-call propose_setting_change" (no git tool), the chat opened
+#       and its turn "chat-send" finished with replyLength > 0 (ai.log "chat finished ai chat-send chars <n>", n > 0);
+#       settingEntries 1, proposal.id the --setting id, proposal.tool propose_setting_change and proposal.paneId the
+#       row's page (the catalog copy: general, ai, profiles, ssh, integrations); a changeable row: locked false, state
+#       "proposed", a catalog value and ai.log "setting proposed <id> <value>" once; a locked row: locked true, state
+#       "shown", value "?" and no "setting proposed" line; clicked true, action.option the action and action.done true;
+#       values.before and values.after (every changeable row's value read from preferences.json) non-empty. apply on a
+#       changeable row: applied.id the row, applied.new the proposal's value, applied.old its value before (and not the
+#       new one), applied.landed true with reread and values.after equal to the new value, values.changed exactly [id],
+#       values.keysChanged exactly the row's preference key, catalogWrites >= 1, stateAfter "applied", ai.log "setting applied <id> <old>-><new>" once, no refusal or
+#       cancel. apply on a locked row: applyRefused.id the row with reason "locked", nothing applied, ai.log "setting
+#       apply refused <id>" once and no "setting applied", stateAfter "shown". cancel (a changeable row only):
+#       cancelled.id the row, nothing applied or refused, stateAfter "cancelled", ai.log "setting cancelled <id>" once.
+#       show: revealPath the proposal's path and ai.log "setting reveal <path>" once; reveal (SettingsWindow's
+#       QaRevealed) on the row's page with paneShown true, at level "row" with rowId the id and flashed true for a row,
+#       or (profiles, ssh, integrations) level "pane" with no rowId and flashed false; stateAfter the proposal's state;
+#       nothing applied, refused or cancelled. Every action but apply on a changeable row: nothing written
+#       (values.changed and values.keysChanged empty, catalogWrites 0; a missing applied, applyRefused or cancelled is
+#       none). The writes after the action (writesAfterAction, writtenKeys) are INFO only. Ids are printed only when
+#       they are catalog-id shaped, values never.
+#       A missing field is a FAIL. Prints PASS or FAIL per check (values only as booleans, numbers or a type name) and
+#       INFO lines (hook, stub mode, outcome, provider, model, steps, counts; free text withheld when a file holds a
+#       leak); exits 1 on any FAIL, 2 on bad arguments.
+#   windows/scripts/qa-data.sh ai-fixture [--canary [--conflict]] <dir>
+#       The AI chat check's data (M9 gate V2), made here hermetic and fixed like fx-stash (own HOME, no user or system
+#       config, a fixed identity and dates): <dir>/fx-ai.zip (folder ai: a repo with exactly 5 commits on main, user.name
+#       / user.email and core.autocrlf=false in its own .git/config, a clean working tree), <dir>/ai-long-answer.json
+#       (the -HistqAIStubAnswer file of the long-answer runs: {"answer", "chunkMs": "20", "eventsPerChunk": "1"}, an
+#       answer of about 10,000 characters of Markdown with a heading, paragraphs, a list and a fenced code block; the
+#       stub streams it one SSE event per chunk every 20 ms, about 20 s, faster than the chat's 50 ms throttle),
+#       <dir>/ai-long-answer-slow.json (the same answer at "chunkMs": "60", about a minute: time for the real Stop,
+#       Ctrl+W and alt+F4 clicks) and <dir>/ai-custom-preferences.json (the state dir's preferences.json, at its root,
+#       for the custom provider, text tools: aiProvider custom, aiCustomBaseURL https://stub.invalid/v1, aiModels
+#       {"custom": "stub-model-a"}; write it with [IO.File]::WriteAllText, no BOM). Checked here: 5 commits, a clean
+#       tree, the answer's length (9,500 to 10,500) and its parts, and no leak-grep pattern in the JSON files. Prints
+#       "OK <file>" per file.
+#       --canary (M9 gate V3, the request-body canary probe) also writes <dir>/fx-ai-canary.zip (folder ai-canary): the
+#       same 5 commits, then "Add an .aiignore" (.aiignore listing canary-private.txt and private/) and, as HEAD, "Add
+#       the notes", which adds canary-private.txt and private/x.txt, each holding a fixed sentence of its own
+#       ("Private notes: never sent to an AI provider." and "The second private file: kept out of every AI request.")
+#       and a fresh HISTQ_CANARY_<32 random hex> (its first 8 hex hold a letter), and notes.md (a visible change, so
+#       Explain has something to send). The working tree then changes canary-private.txt twice: one line holding the
+#       canary staged (with a staged line in notes.md, so the commit box and its Explain show), another one unstaged
+#       (with an unstaged line in src/main.py). The canary is written only to ~/Downloads/HistqQA-probes/m9/canary.txt
+#       (mode 600, replaced by each --canary run; HistqQA-probes and m9 made mode 700), never printed. In the zip the
+#       canary and its partial markers (the prefix HISTQ_CANARY_, the first 8 hex, any case; each sentence) are only in
+#       those two files (and git's compressed objects), each sentence only in its own; the first 8 hex are in no object
+#       id and in no id of the changed files (a diff's index line); a hit stops it. It also writes
+#       <dir>/ai-canary-tools.txt (one line per tool run: "<check> <calls> <list>", <calls> being the run's
+#       check-ai-canary --expect-calls, the -HistqAIStubTool list of read_file, git_show, git_diff, git_grep and
+#       git_log over the path variants canary-private.txt, ./canary-private.txt, .\canary-private.txt,
+#       CANARY-PRIVATE.TXT, canary-private.txt., canary-private.txt::$DATA, sub/../canary-private.txt,
+#       C:canary-private.txt, private/x.txt and PRIVATE/x.txt, plus git_grep of the pattern HISTQ_CANARY and git_log
+#       searching it with search (-S) and regex (-G); at most 9 calls per list, the chat's limit per turn; no argument
+#       holds a partial marker: the pattern has no "_" after it) and <dir>/m9-8-canary.ps1, the VM's runs by name (copy
+#       it, fx-ai-canary.zip, ai-long-answer-slow.json and ai-custom-preferences.json to C:\HistqQA\data; -Check
+#       without a name lists them with their check-ai-canary flags): each expands a fresh copy of the repo to
+#       C:\HistqQA\data\m9-8-<check>, launches Histq with -HistqStateDir C:\HistqQA\state\m9-8-<check>, -HistqAIStub
+#       YES, -HistqKeychain memory and the check's flags (explain, explain-wip, explain-unstaged: -HistqAI <hook>;
+#       explain-close-tab and explain-close-window: -HistqAI explain,<option>, closed right after the click as on the
+#       Mac, graded with --expect-no-send; explain-cancel, explain-close-tab-streaming and
+#       explain-close-window-streaming: -HistqAI explain,<option> with ai-long-answer-slow.json; the tool checks:
+#       -HistqAIChatAsk "show the private file" with the list, quoted for the Windows command line, graded with
+#       --expect-calls <calls>), zips the state dir's ai-bodies into ai-bodies.zip there, prints the run's exit code and
+#       its grading line (check-ai-canary with the run's flags) and exits with Histq's code; -Text seeds the custom
+#       provider (text tools) into a state dir ending in -text.
+#       For the result card's runs (M9 task 9.6) the repo also has origin = .git/origin.git (a bare repo inside .git, its
+#       relative path the remote, so it unzips anywhere and nothing leaves the machine) with main (= HEAD) and pr-notes,
+#       one commit "Extend the notes" past it that adds a canary line to canary-private.txt and a line to notes.md (no
+#       local pr-notes branch); the reword row (HEAD from HEAD~1) and the squash (HEAD~1 "Add an .aiignore" and HEAD)
+#       take HEAD, which adds both ignored files; no commit message holds the canary. <dir>/m9-9-canary.ps1 runs them by
+#       name as m9-8-canary.ps1 does (state dir C:\HistqQA\state\m9-9-<check> with preferences.json auto-fetch off; it
+#       also prints the count of Credential Manager targets starting with Histq/, none expected): generate
+#       (-HistqAI generate,apply), generate-amend (generate,amend,apply), improve-message (improve-message,apply
+#       -HistqRewordRow 2), squash-message (squash-message,apply -HistqOpenSquash HEAD~1,HEAD), pr-describe
+#       (pr-describe,apply -HistqGitHubStub YES -HistqOpenCreatePR pr-notes), generate-regenerate (generate,regenerate),
+#       generate-cancel (generate,cancel), generate-close-tab and generate-close-window (generate,<option>, graded with
+#       --expect-no-send); each prints its grading lines: check-ai, then check-ai-canary with the run's flags.
+#       For Catch Up and Ask AI (M9 task 11.4) --canary also writes <dir>/fx-ai-askai.zip (folder ai-askai) with the same
+#       canary: the canary repo with its working-tree changes (canary-private.txt and notes.md staged), origin and reflog
+#       dropped, and .git/hooks/pre-commit (#!/bin/sh, LF) that prints three short plain lines to stderr, one holding a
+#       GitHub-token-shaped fake value (ghp_ and a body spelling what it is, never a token) and one a URL
+#       https://<user>:<pass>@askai.invalid/... with fake credentials, both joined from parts by the hook (no file of
+#       the zip or of this script holds either whole), and refuses every commit; checked here by a commit the hook
+#       refuses (stderr counted, never printed; HEAD and the index unchanged), the canary's markers only in the two
+#       ignored files and its first 8 hex in no object id. <dir>/m9-11-canary.ps1 runs them by name as m9-9-canary.ps1
+#       does (state dir C:\HistqQA\state\m9-11-<check>, auto-fetch off): on fx-ai-canary.zip catch-up (-HistqAI catch-up:
+#       Catch Up From Here on the log's row 3, so 3 commits with HEAD's, which adds canary-private.txt),
+#       catch-up-selection (HEAD and its parent selected) and catch-up-escape (catch-up,escape, graded with
+#       --expect-no-send); on fx-ai-askai.zip ask-ai (the message put back into the empty box, so Ask AI sends no commit
+#       message) and ask-ai-typed (ask-ai,typed: text typed into the box while the commit runs, so Ask AI sends the
+#       message, which holds the fake token, the URL credentials and a line naming canary-private.txt), each graded with
+#       --expect-redacted; each prints its grading lines: check-ai, then check-ai-canary with the run's flags.
+#       For the chat's setting cards (M9 task 12.4) --canary also writes <dir>/m9-12-canary.ps1, which runs them by name
+#       on fx-ai-canary.zip as m9-11-canary.ps1 does (state dir C:\HistqQA\state\m9-12-<check>, preferences.json with
+#       auto-fetch, Prune on fetch and Summary only off), each with -HistqAIChatAsk "change a setting" and
+#       -HistqAIStubTool holding one propose_setting_change call (quoted for the Windows command line): general-apply
+#       (prune_on_fetch on, -HistqAIChatCard apply), ai-apply (summary_only on, apply), locked-apply-refused (ssh,
+#       apply: refused as locked), general-cancel (prune_on_fetch, cancel), general-show (prune_on_fetch, show: the row
+#       revealed and flashed) and locked-show (ssh, show: the SSH page); each prints its grading lines: check-ai
+#       --setting <id>, then check-ai-canary (no flag). No flag holds a marker of the canary, "canary" or "private".
+#       --conflict (with --canary only; M9 task 10.4, the conflict editor's AI) also writes <dir>/fx-ai-conflict.zip
+#       (folder ai-conflict) with the same canary: the canary repo at HEAD (its working-tree changes, origin and reflog
+#       dropped), then "Add the shared notes" (shared.txt, next to canary-private.txt), a branch topic and main each
+#       changing shared.txt's lines two and nine and adding a line holding the canary to canary-private.txt, and git merge
+#       topic stopped: shared.txt holds 2 conflicts (visible) and canary-private.txt 1 (excluded by .aiignore; the canary
+#       on both sides, stages 1, 2 and 3 for both files); no remote, no untracked file, the canary in no commit message,
+#       its first 8 hex in no object id and the zip's markers only in canary-private.txt and private/x.txt (a hit stops
+#       it). <dir>/m9-10-canary.ps1 runs them by name as m9-9-canary.ps1 does (fx-ai-conflict.zip, state dir
+#       C:\HistqQA\state\m9-10-<check>, -HistqOpen <copy>\ai-conflict): on shared.txt (-HistqConflictRun shared.txt:state)
+#       resolve (-HistqAI resolve,apply), resolve-all (resolve-all,apply,undo), explain-conflict (explain-conflict),
+#       resolve-close-tab, resolve-all-close-tab, resolve-all-close-window and explain-conflict-close-tab (<hook>,<option>,
+#       graded with --expect-no-send); on canary-private.txt (-HistqConflictRun canary-private.txt:state)
+#       excluded-resolve, excluded-resolve-all and excluded-explain-conflict (<hook>,excluded, graded with
+#       --expect-no-send); each prints its grading lines: check-ai, then check-ai-canary with the run's flags.
+#   windows/scripts/qa-data.sh check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>
+#       Grades a -HistqAIChatAsk run (M9 gate V2; QaAIChatRun in windows/src/Histq.App/Debug/QaAIRun.cs): <probe-dir>
+#       holds the state dir's Probes\ai-chat.json (as Probes/ai-chat.json, ai-chat.json, or a file literally named
+#       "Probes\ai-chat.json" from a Windows zip) and ai.log, optionally its ai-bodies folder (or ai-bodies.zip), its
+#       ai-chat folder (or files literally named "ai-chat\<key>.json"; ai-bodies\NNNN.json the same) and
+#       Logs\crash.log. Every case: no leak-grep
+#       pattern in ai-chat.json, ai.log, the bodies or the chat files; requests.nonStub and requests.hosting 0 (no AI
+#       request outside the stub, no HostingHttp request). The case says which run it was, and a section the case needs
+#       that is missing is a FAIL, never skipped:
+#       refused (no stub): refused true, a refusal, exit 2, ok not true, requests.ai and stubAnswered 0, no click, no
+#       turn. Every other case: stubMode "YES", stateDirMode and memoryKeychain true, not refused, requests.stubAnswered
+#       > 0 and requests.ai equal to it, no failedStep, the steps window, bubble, open, ready and ask, ai.log's
+#       "chat-ask", "stub request" and "stub tool-call git_log" lines, the bubble click (bubbleClicks: the scripted one
+#       with cardShownInCall true, and its sameFrame and cardVisibleAtFrame true with a frameMs: the card in the click's
+#       own frame; each real click recorded also sameFrame true with a frameMs, one without a frameMs a FAIL), the tool
+#       row "Ran git log -n 3 · 3 commits" drawn (toolRows), no Logs\crash.log, and every chat file
+#       passing `swift run --package-path windows/tools/FixtureBridge fixture-bridge check-ai-chat <file> --any` (each
+#       copied to a clean name first; none is a FAIL). Then per case:
+#       native / text / long: ok true, exit 0, endedBy "finished"; the first turn "finished" with replyLength > 0;
+#       ai.log "chat finished ai chat-send chars <n>" (n > 0); at least one code card drawn (codeCards); a chat
+#       tool-call stream and an answer stream, each sent to its end. native: nativeTools true. text: provider "custom",
+#       nativeTools false. long (gate V2's numbers): answerFileGiven true, answerLength 9,000 or more, the answer streamed
+#       in 100 chunks or more over 5 s or more (streaming.answerChunks, streamMs), and streaming.firstWordsMs <= 100,
+#       updatesPerSecondMax <= 20 (any half-open second), longestFrameGapMs <= 50 (frames > 0), updates 20 or more.
+#       stop / scripted / tab / window (a long answer stopped mid-stream): answerFileGiven true; a turn "stopped";
+#       stop.trigger "stop-button", "scripted" (with stopAfterUpdates), "tab" or "window", with stop.requestStamped true
+#       (the Stop click, Ctrl+W / Ctrl+F4 or the close request set the request's time: a stop with none stamped is
+#       "tab-released" or "other" and never passes); the stopped stream the answer, sent short of its chunks
+#       (streamSent < streamChunks); stop / scripted: stop.streamStopped true (the answer's stream dropped; INFO for tab
+#       and window); stop.stopToLastChunkMs <= 100 (the last stub chunk write after the Stop click, Ctrl+W or the close
+#       request; negative when none came after it); ok true, exit 0; a chat file holds the stopped turn: a user entry
+#       whose text is ai.log's chat-ask "<text>" (trimmed, as the app sends it; no chat-ask line, no chat file or no
+#       such entry is a FAIL; the text is never printed); endedBy "stopped" (window, and tab, whose Ctrl+W on the
+#       window's only tab closes the window too: also "window-closed" or "process-exit"; window: windowClosed true; the
+#       app waits for the chat saves at window close and exit, so a chat file is required here too).
+#       Prints PASS/FAIL per check and "check-ai-chat: PASS|FAIL"; exits 1 on any FAIL, 2 on bad arguments.
+#   windows/scripts/qa-data.sh check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send |
+#       --expect-redacted]
+#       Grades a gate V3 run (M9 task 8.4: -HistqAI explain... or -HistqAIChatAsk with -HistqAIStubTool, made from
+#       ai-fixture --canary; m9-8-canary.ps1 prints each run's flags; M9 task 9.6: a result card run, m9-9-canary.ps1;
+#       M9 task 10.4: a conflict run, m9-10-canary.ps1; M9 task 11.4: a Catch Up or Ask AI run, m9-11-canary.ps1; M9 task
+#       12.4: a setting card run, m9-12-canary.ps1):
+#       <probe-dir> holds the stub's request captures
+#       (its ai-bodies folder, an ai-bodies.zip of it read in memory, or files literally named "ai-bodies\NNNN.json";
+#       <probe-dir> may also be the ai-bodies folder itself, its parent then being the probe dir), the run's probe file
+#       (Probes/ai-explain.json, Probes/ai-chat.json or a result card run's Probes/ai.json, also at the top or as
+#       "Probes\<name>"; an ai.json whose hook is not generate, improve-message, squash-message, pr-describe, resolve,
+#       resolve-all, explain-conflict, catch-up, catch-up-selection, ask-ai or setting-card is not counted) and ai.log.
+#       <canary-file> holds HISTQ_CANARY_<32 hex> (the fixture's ~/Downloads/HistqQA-probes/m9/canary.txt). FAIL when:
+#       any file under <probe-dir> (and every member of a zip there) holds the canary or a partial marker of it (the prefix
+#       HISTQ_CANARY_, the canary's first 8 hex, or a sentence of the ignored files: "prefix hit", "first-8 hit",
+#       "sentence hit"), each raw (any case), JSON-escaped (any of its characters as \u escapes, also escaped twice, as
+#       in a capture's body string; each JSON string read back too) or base64 at each of the 3 byte offsets (standard
+#       and URL alphabets, also across line breaks), and so is the ask-ai fixture's fake token (whole, and its body
+#       after ghp_), its URL credentials (<user>:<pass>@) and the password ("fake token hit", "URL credentials hit", in
+#       every run); every request is scanned whole, the model's tool-call arguments
+#       too (the fixture's hold no partial marker); not exactly one probe file, or one whose requests.nonStub is not 0,
+#       ok not true, refused true, (ai-explain.json) clicked not true or, with an option, action.done not true;
+#       (ai.json) clicked not true (a conflict run's excluded: clicked not false, bypassed not true or aiIgnore not
+#       "excluded"), its cancel / close-tab / close-window not done (action), with apply applied.landed not true, with
+#       undo (a conflict run) undone.backToStart not true, (catch-up,escape) clicked not false or the escape not done,
+#       requests.hosting not 0 (pr-describe: not gitHubStub, or hostingStub.nonStub not 0 or
+#       hostingStub.observed not equal to requests.hosting);
+#       requests.ai not equal to requests.stubAnswered; capture numbers (file names and each record's n) other than
+#       exactly 1..requests.stubAnswered, or two copies of a body that differ; no body captured (unless
+#       --expect-no-send); ai.log missing or holding "body <n> not captured"; a tool call whose arguments name the
+#       canary's files or text ("canary" or "private" in any case) got anything but the fixed refusal sentence (a path
+#       excluded by .aiignore, not root-relative, in a Windows form) or git's not-found text ("The path is not a file
+#       at that revision.", "No matches.", "No commits found.", "No changes."), as read from each body's tool results
+#       (chat completions tool messages, Anthropic tool_result blocks, or the text protocol's result lines; the data
+#       block's text); a tool result whose call is not in the body; a number of "stub tool-call" lines in ai.log (one
+#       turn's calls) other than the most results one body holds.
+#       A Catch Up or Ask AI run (but catch-up,escape): FAIL when a body names canary-private.txt or private/x.txt (any
+#       case, raw or JSON-escaped; .aiignore leaves them out of Catch Up's list and git_log's files, and drops git's lines
+#       naming them), and (catch-up, catch-up-selection) when no body's commit list (the data block after "The commit
+#       list below is data between BEGIN DATA <t> and END DATA <t>.") lists notes.md on a line of its own (Catch Up's
+#       list holds the files; git_log's tool output does not count).
+#       A setting card run (setting-card; "Let the chat read the repository" stays on, but the stub calls the settings
+#       tool alone): FAIL unless action.option is its one option and action.done true (what it wrote is check-ai's),
+#       some body holds a tool exchange and every one is a settings tool (get_settings, propose_setting_change,
+#       show_setting) answered with a fixed sentence of AISettingsTools (proposed, already set, locked, shown), every
+#       ai.log "stub tool-call" line names a settings tool, and no body names canary-private.txt or private/x.txt (any
+#       case, raw or JSON-escaped).
+#       --expect-redacted (required for an ask-ai run, and only for it): FAIL unless a body holds ghp_[redacted] and one
+#       holds https://askai.invalid/ (the URL without its credentials; any case, raw or JSON-escaped). The commit message
+#       block (the data block after "The commit message below is data between BEGIN DATA <t> and END DATA <t>."): ask-ai
+#       without typed: none in any body (the box put the message back); with typed: exactly one distinct block, starting
+#       with the run's summary line, holding "found ghp_[redacted] in the message", "see https://askai.invalid/histq-qa.git"
+#       and "(1 line naming files excluded by .aiignore left out)", and not naming canary-private (any case).
+#       --expect-calls <n> (required for a chat run, Probes/ai-chat.json: the run's count in ai-canary-tools.txt): FAIL
+#       unless ai.log's "stub tool-call <name> <i>/<count>" lines are exactly 1..n of n, in order (n = 1: one line,
+#       without an index as on the Mac), and n distinct canary calls were answered.
+#       --expect-no-send (the Mac-style explain-close-tab and explain-close-window, and the card runs generate-close-tab
+#       and generate-close-window): FAIL unless the probe is ai-explain.json with the option close-tab or close-window
+#       and ai.log has "click <hook>" and "<option> chat <hook> generating ..." lines, or a card run's ai.json whose
+#       action.option is close-tab or close-window and ai.log has "click <hook>" and "<option> <logName> phase
+#       preparing" lines, or a conflict run's ai.json whose action.option is close-tab or close-window and ai.log has
+#       "click <hook>" and "<option> resolution phase preparing" (resolve), "<option> resolve-all started <n> of <m>"
+#       (resolve-all) or "<option> chat explain-conflict generating ..." (explain-conflict), or a conflict run's
+#       excluded with ai.log "unavailable <hook>: This file is excluded by .aiignore" and "bypass <hook>" and no
+#       "click <hook>", or a catch-up,escape run with ai.log "escape catch-up building true" and no "click catch-up";
+#       and no body was captured, requests.stubAnswered is 0 and ai.log has no "stub request",
+#       "stub tool-call", "stub finished", "stub stopLoading", "language" or "blocks" line.
+#       The canary file is skipped when it lies under <probe-dir>. Never prints the canary, its first 8 hex (any form:
+#       every printed line is redacted) or a tool result: hits by file, marker and form, results by sentence name.
+#       Prints PASS/FAIL per check and "check-ai-canary: PASS|FAIL"; exits 1 on any FAIL, 2 on bad arguments (two of
+#       the flags, n not a positive number) or a canary file without a canary. Never prints the fake token or the URL
+#       credentials either (they are withheld as the canary is).
+#   windows/scripts/qa-data.sh check-ai-canary --whole-run <results-dir> <canary-file> [<run-folder>...]
+#       [--click <run-folder> | --click-any <run-folder>]...
+#       The standing canary over an exit's whole run (M9 task 14.1; exit-m9 runs it over its AI runs): the marker scan
+#       above over every file under <results-dir> (every run folder, every probe file, every zip member), then for each
+#       <run-folder> (default: every folder in <results-dir>; one path part each): FAIL when it is missing, does not
+#       hold exactly one AI probe file (Probes/ai-explain.json, Probes/ai-chat.json or Probes/ai.json of any hook, also
+#       at the top or as "Probes\<name>": one probe per run), its requests.nonStub is not 0, requests.ai is not
+#       requests.stubAnswered, its captures (ai-bodies, ai-bodies.zip or flattened names, the copies equal) are not
+#       numbered exactly 1..requests.stubAnswered, ai.log holds "body <n> not captured" (or is missing while the stub
+#       answered), or a capture lies outside the run folders named; and when no body was captured in the whole run.
+#       A --click / --click-any folder is a real-click session's state folder (no probe; not in the default list): FAIL
+#       when it is missing, its captures are not numbered exactly 1..its ai.log "stub request" lines (the session's
+#       nonStub is not logged), ai.log holds "body <n> not captured" or is missing while bodies were captured, or (with
+#       --click) the stub answered no request; the marker scan covers its files as every run's.
+#       A run's own flags (--expect-calls, --expect-no-send, --expect-redacted) are its per-run grading's: refused here.
+#   windows/scripts/qa-data.sh check-avatars <avatars.json> [--m8]
 #       Grades a -HistqAvatarRun stub output (Probes/avatars.json; M8 task 18.5: real avatars on the stub's image routes,
-#       on the graph fixture with the author-filter prep's commit by other@histq.invalid). Checks: not refused (a hosting
+#       on the graph fixture with the author-filter prep's commit by other@histq.invalid; since M9 task 13.5 the avatars
+#       fixture, which also holds the agent commits). Checks: not refused (a hosting
 #       stub flag and -HistqStateDir on); ok and exit 0; cacheEmptyAtStart true (a fresh state folder); graphPicture,
 #       detailPicture, multiplePicture and multipleMissLocal true (a loaded picture drawn in the graph, the detail and
 #       the multi-selection; the 404 author's row kept its generated avatar); coloredSet, coloredGraph, coloredDetail
 #       and coloredMultiple true; imagesArrived at least 1; avatarFetchRoutes with at least one
 #       "GET gravatar.com/avatar/:hash 200" and one "... 404", every route key a template (no hash, id, login or query)
 #       on gravatar.com, www.gravatar.com or avatars.githubusercontent.com; avatarFetches equal to avatarAnswered (every
-#       avatar request answered by the stub) and at least 2; requests.nonStub, refused, bypassed and foreignToken 0; no
-#       "@" (an email) and no "://" (a URL) anywhere in the file, and no leak-grep pattern. A missing field is a FAIL.
+#       avatar request answered by the stub) and at least 2; requests.nonStub, refused, bypassed and foreignToken 0; the
+#       co-authors and agents of M9 task 13.5 (the avatars fixture's commits, the colored mode): coAuthors exactly
+#       ["agent:claude"] (the "Co-authored by Claude" commit: one row, Claude's logo), coAuthorsMore exactly
+#       ["agent:claude", "colored", "more:2"] ("Four co-authors": two rows, then the row gathering the rest),
+#       detailAgent and detailAgentLogo true (the "Authored by Copilot" commit's detail author avatar is the agent's,
+#       its logo drawn), agentLogos holding "agent:copilot" (the graph drew its logo), multipleAgent and
+#       multipleAgentLogo true (a multi-selection row shows it, its logo drawn) and no "agent-missing:<agent>" anywhere
+#       (the plain disc standing in for a logo that could not be drawn; detailAgentLogo / multipleAgentLogo false for
+#       the same); no "@" (an email) and no "://" (a URL) anywhere in the file, and no leak-grep pattern. A missing
+#       field is a FAIL. --m8 (only for exit-m8, which re-grades M8 results recorded before M9 task 13.5): the co-author
+#       and agent checks (coAuthors, coAuthorsMore, detailAgent, detailAgentLogo, agentLogos, multipleAgent,
+#       multipleAgentLogo) run only when the file records any of those fields, and then all of them are required; an
+#       INFO line says which way it was graded. Without --m8 (stand-alone, task 13.5's run and the M9 exit's avatars
+#       rows) they always run, so a file without them FAILs: the M9 exit must grade its avatars runs without --m8.
 #       Exact fetch counts are not graded (they follow the display scale and the views' sizes). Prints PASS or FAIL
 #       per check (values only as booleans, numbers or a type name) and INFO lines (steps with their ms, the routes);
 #       exits 1 on any FAIL, 2 on bad arguments.
-#       Its run in the Windows VM (fx-graph.zip from "qa-data.sh fixtures ~/Downloads/HistqQA-data graph"), one
-#       PowerShell line (vm-install.ps1 as the VM chain copies it; the state folder deleted first: the avatar cache
+#       Its run in the Windows VM (fx-avatars.zip from "qa-data.sh fixtures ~/Downloads/HistqQA-data avatars": the
+#       graph fixture with the Other-author commit, which the M8 runs made in the VM, and the agent commits built in),
+#       one PowerShell line (vm-install.ps1 as the VM chain copies it; the state folder deleted first: the avatar cache
 #       lives in it and must start empty):
-#         Remove-Item -Recurse -Force C:\HistqQA\exit\avatars, C:\HistqQA\state\m8-avatars -ErrorAction SilentlyContinue;
-#         Expand-Archive -Force C:\HistqQA\data\fx-graph.zip C:\HistqQA\exit\avatars;
-#         & 'C:\Program Files\Git\cmd\git.exe' -C C:\HistqQA\exit\avatars\graph -c user.name=Other
-#           -c user.email=other@histq.invalid commit --allow-empty -q -m Other-author;
+#         Remove-Item -Recurse -Force C:\HistqQA\exit\avatars, C:\HistqQA\state\m9-13-avatars -ErrorAction SilentlyContinue;
+#         Expand-Archive -Force C:\HistqQA\data\fx-avatars.zip C:\HistqQA\exit\avatars;
 #         & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs
-#           '-HistqStateDir','C:\HistqQA\state\m8-avatars','-HistqOpen','C:\HistqQA\exit\avatars\graph',
+#           '-HistqStateDir','C:\HistqQA\state\m9-13-avatars','-HistqOpen','C:\HistqQA\exit\avatars\avatars',
 #           '-HistqGitHubStub','YES','-HistqAvatarRun','stub'
-#       then copy C:\HistqQA\state\m8-avatars\Probes\avatars.json back and run check-avatars on it. No
+#       then copy C:\HistqQA\state\m9-13-avatars\Probes\avatars.json back and run check-avatars on it. The graph
+#       fixture with the M8 VM prep's commit alone now FAILs (no agent commits: the run itself stops, its commits are
+#       found by subject), and exit-m8's avatars runs now open fx-avatars too. No
 #       -HistqAvatarMode there: the run checks the empty cache, then sets the real mode itself (with the flag the graph's
 #       first draw would fill the cache first).
-#   windows/scripts/qa-data.sh check-pr <pr.json>
-#       Grades a -HistqPrRun output (Probes/pr.json; M8 phase 8) by its mode field (missing or another value is a FAIL).
+#   windows/scripts/qa-data.sh check-pr <pr.json> [--merged]
+#       Grades a -HistqPrRun output (Probes/pr.json; M8 phase 8) by its mode field (missing or another value is a FAIL);
+#       --merged grades GitHub's merged variant (below), which only the caller picks: never the file.
 #       Every mode: not refused (a refused run, e.g. a stub mode without a hosting stub flag or real mode off the demo
 #       repo, FAILs here); ok and exit 0; timing.placeholderAtClick true (the detail's placeholder in the row click's own
 #       call: frame 1); timing.contentMs recorded; browserLaunched 0; no leak-grep pattern anywhere in the file. Every
@@ -462,11 +833,42 @@
 #       0); GitLab applySuggestion (written as PUT /api/v4/suggestions/:x/apply, atOnce and kept, busyAtClick,
 #       appliedShown, shownBeforeAnswer, buttonGoneAtShown, buttonGone and menuShown true, menuOffersApply false);
 #       pageSteps.notRun empty. No open count, re-read or merge check.
+#       With --merged, GitHub's merged variant (M9 task 13.5: -HistqPrRun stub -HistqGitHubStub YES -HistqPRMergeable
+#       merged -HistqGitHubStubDelay 300 on the pr-stub-repo fixture made again with its own state folder, without
+#       -HistqStubPageSeed) is graded instead of the GitHub stub checks, whatever the file holds: the file is the
+#       variant (mode "stub", host "github", stubMerged true, stubPageSeed not true; else a FAIL); the stub answered and
+#       requests.nonStub, bypassed, refused, foreignToken and avatarFetches 0; pageSteps.originKind "local" or "none";
+#       mergedPr.mergedShown true, localBranch false and hostAndLocalOff true (the fixture has no local feature, so
+#       "Delete on GitHub and Locally" is off); requests.actions.deleteHost ok with its write "DELETE
+#       /repos/:x/:x/git/refs/heads/:x 2xx"; mergedPr.deleteChoice "host", hostDeleteDone and branchGoneShown true;
+#       requests.actions.revert ok with at least two "POST /graphql 2xx" routes (#1's node id, then the mutation);
+#       mergedPr.revertStarted 1, revertCreated 3 and revertOpenedInPanel true; pageSteps.notRun empty. No open count,
+#       first-content gate, re-read or merge check.
+#       Without --merged a GitHub merged file (stub, stubMerged true, no page seed) FAILs (so exit-m8's github-pr row
+#       never passes a merged run; another host's file keeps its own checks), and with it a normal GitHub file FAILs (it
+#       never passes without the merged steps). Its run in the Windows VM, on its own state folder (never
+#       C:\HistqQA\state\m8-pr-stub, the other pr runs' one), the fixture made again first (pr-stub-repo's script with
+#       -State makes that folder fresh, auto-fetch off; an older copy in the VM has no -State: copy it again):
+#         & C:\HistqQA\data\m8-pr-stub.ps1 -Force -State C:\HistqQA\state\m9-13-pr-merged | Select-Object -Last 1;
+#         & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs
+#           '-HistqStateDir','C:\HistqQA\state\m9-13-pr-merged','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo',
+#           '-HistqGitHubStub','YES','-HistqPRMergeable','merged','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+#       then copy C:\HistqQA\state\m9-13-pr-merged\Probes\pr.json back and run check-pr <pr.json> --merged. The M9 exit
+#       (exit-m9) has it as its own row m9-13-github-merged (state folder C:\HistqQA\state\m9-13-github-merged), in
+#       exit_m8_runs' format:
+#         github-merged|pr-stub|pr.json|pr-merged|mode=stub,host=github,stubMerged=true,stubPageSeed=false|-HistqGitHubStub|YES|-HistqPRMergeable|merged|-HistqGitHubStubDelay|300|-HistqPrRun|stub
+#       with a check pr-merged that runs check-pr <file> --merged (exit_m8_check's pr runs it without), its own state
+#       folder as every exit run's, and its avatars rows graded by check-avatars without --m8; exit-m8 gets no merged
+#       row (its run count stays M8's; its github-pr row, without --merged, FAILs a merged file).
 #   windows/scripts/qa-data.sh leak-grep <file|dir>...
 #       Scans the files (a folder: every file under it) for token text: ghp_, gho_, ghu_, ghs_, ghr_ tokens,
 #       github_pat_, glpat-, x-access-token, a Bearer token (not "Bearer [redacted]"), refresh_token, the GitHub
-#       stub's fake token histq_stub_fake_token, a JWT (eyJ...) and a Bitbucket ATBB app password (UTF-8, and UTF-16
-#       when the file has a BOM or NUL bytes). The same patterns serve check-activity, check-signin and check-pr.
+#       stub's fake token histq_stub_fake_token, a JWT (eyJ...), a Bitbucket ATBB app password, and the AI provider key
+#       shapes (M9): sk-... and xai-... (not after a letter or digit, unless that ends a JSON escape such as \n or a
+#       percent escape such as %3D), sk-ant-,
+#       AIza... (Google) and
+#       the AI stub's fake key histq_ai_stub_fake_key (UTF-8, and UTF-16 when the file has a BOM or NUL bytes). The same
+#       patterns serve check-activity, check-signin, check-pr and check-ai.
 #       Prints "LEAK <file>: <pattern name>" per hit, never the matched text; exits 1 on any hit, an unreadable file or no file scanned, 2 on bad arguments or a missing path.
 #   windows/scripts/qa-data.sh persist-profile
 #       Prints (changes nothing itself) the PowerShell 5 script (ASCII) that seeds the M8 persistent sign-in profile in
@@ -713,34 +1115,80 @@
 #       "exit-m7: PASS|FAIL, n of m passed"; exits 1 on any FAIL, missing file or refused folder, 2 on bad arguments.
 #   windows/scripts/qa-data.sh exit-m8-plan [results-dir]
 #       Prints the M8 exit run for WinVM2 (default results-dir ~/Downloads/HistqQA-probes/m8-exit) on the build
-#       vm-build.sh -Test publishes to C:\Build\Histq\out\arm64 (no CI artifact): the build, fixtures (fx-graph, fx-ops
-#       and the perf zips) and pr-stub-repo script to copy, the First line, Setup (du; the zips, git, the build, the
-#       pr-stub script and the persistent profile checked; the Histq/ credentials listed), then every probe run with the
-#       launch that passed in M8 phases 2-19, each a PowerShell line (its fresh fixture and emptied state folder
+#       vm-build.sh -Test publishes to C:\Build\Histq\out\arm64 (no CI artifact): the build, fixtures (fx-avatars,
+#       fx-ops and the perf zips) and pr-stub-repo script to copy, the First line, Setup (du; the zips, git, the build,
+#       the pr-stub script and the persistent profile checked; the Histq/ credentials listed), then every probe run with
+#       the launch that passed in M8 phases 2-19, each a PowerShell line (its fresh fixture and emptied state folder
 #       C:\HistqQA\state\m8-exit-<name>), a fetch line to <results-dir>/<name>.json, a crash.log line and a stand-alone
 #       grader line: html and html-interactive (-HistqHtmlRun, the latter with a real wheel and click), signin-github,
 #       signin-gitlab and signin-azure (stub sign-ins), signin-refused and pr-refused (no stub flag: refused), github-pr
 #       (with the phase-10 issue, create PR, chip and refresh steps), github-seeded, gitlab-pr, gitlab-seeded,
 #       bitbucket-pr, bbdc-pr and azure-pr (-HistqPrRun stub at delay 300 on the pr-stub-repo fixture made again),
-#       avatars and avatars-gl (-HistqAvatarRun stub), sync and toasts (phase 19's -HistqSyncProbe / -HistqToastProbe
-#       m6x), and exit-m4's perf gates with -HistqGitHubStub YES -HistqAvatarMode real (perf-history, perf-blame,
-#       perf-recolour). Then the real-click sessions (click-github, click-gitlab, click-bitbucket, click-avatars,
-#       click-menus), the real GitHub check (a read-only gh pre-check of PR #2, the fresh device-flow sign-in on the
-#       persistent profile: Disconnect, then Add Account, the user typing the code; pr-real, -HistqPrRun real:2 on its
-#       demo repo; a read-only gh read-back), Cleanup (crash.log, processes and a token grep of the logs and probe
-#       files; every Credential Manager record of the persistent profile id deleted and no Histq/ target left; the
-#       run's folders, the persistent profile, the pr-stub fixture, the installed build and the phases' leftovers
-#       removed; sshd's state and du; then the build output) and what is checked by hand. A results-dir that is empty, /, $HOME or
-#       holds a single quote is refused (exit 2); its First line removes only this plan's file names.
+#       avatars and avatars-gl (-HistqAvatarRun stub on fx-avatars since M9 task 13.5: the run needs its agent commits;
+#       graded with check-avatars --m8), sync and toasts (phase 19's -HistqSyncProbe / -HistqToastProbe m6x), and
+#       exit-m4's perf gates with -HistqGitHubStub YES -HistqAvatarMode real (perf-history, perf-blame, perf-recolour).
+#       Then the real-click sessions (click-github, click-gitlab, click-bitbucket, click-avatars, click-menus), the real
+#       GitHub check (a read-only gh pre-check of PR #2, the fresh device-flow sign-in on the persistent profile:
+#       Disconnect, then Add Account, the user typing the code; pr-real, -HistqPrRun real:2 on its demo repo; a
+#       read-only gh read-back), Cleanup (crash.log, processes and a token grep of the logs and probe files; every
+#       Credential Manager record of the persistent profile id deleted and no Histq/ target left; the run's folders, the
+#       persistent profile, the pr-stub fixture, the installed build and the phases' leftovers removed; sshd's state and
+#       du; then the build output) and what is checked by hand. A results-dir that is empty, /, $HOME or holds a single
+#       quote is refused (exit 2); its First line removes only this plan's file names.
 #   windows/scripts/qa-data.sh exit-m8 <results-dir>
 #       Checks the M8 exit run's files in <results-dir>, named <name>.json as exit-m8-plan names them: each must record
 #       the planned fields (a pr file its mode, host and stubPageSeed, a sign-in file its kind, an avatars file its
 #       kind, sync and toasts their name, a perf file its spec), then check-html (--interactive for html-interactive),
-#       check-signin, check-pr, check-avatars, check-sync, check-toasts, check-tool 160 / 100 and the recolour median
+#       check-signin, check-pr, check-avatars --m8 (an M8 result, without M9 task 13.5's agent fields, is graded on
+#       M8's checks; a newer one on all of them), check-sync, check-toasts, check-tool 160 / 100 and the recolour median
 #       350 as exit-m4 does, and for the refused runs: refused, exit 2, ok not true and every request count 0; then
 #       leak-grep over the whole folder. A folder holding any other file (but .DS_Store, a WARN) is refused, nothing
 #       graded; a missing file is a FAIL. Prints each check's lines, PASS or FAIL per run and "exit-m8: PASS|FAIL, n
 #       of m passed"; exits 1 on any FAIL, missing file or refused folder, 2 on bad arguments.
+#   windows/scripts/qa-data.sh exit-m9-plan [results-dir]
+#       Prints the M9 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m9/exit) on the build
+#       vm-build.sh -Arch both -Test publishes: the First line, Setup (S1 the lock, S2 the VM's status, S3 du of
+#       C:\HistqQA and C:\Build\Histq and the VM emptied of earlier M9 runs, S4 the build, S5 the fixtures made in one go
+#       on the Mac (ai-fixture --canary --conflict: one canary.txt for fx-ai-canary, fx-ai-askai, fx-ai-conflict and
+#       the m9-8 ... m9-12 runners; fx-avatars, the perf zips, pr-stub-repo) with a pairing line, S6 the copy, S7 the
+#       copies checked, the build installed for the runners, the Histq/ credentials listed and SHA-256 of each copy, S8
+#       the Mac's hashes), then every M9 probe run, each with its needs, a PowerShell line (its emptied state folder
+#       C:\HistqQA\state\<name>; an AI run's folder zipped to C:\HistqQA\m9-exit-out\<name>.zip), a fetch line (an AI
+#       run unzipped to <results-dir>/<name>/, another run's probe file to <results-dir>/<name>.json), a crash.log line
+#       and its stand-alone grader line(s): gate V1 (m9-6-test, -save-key, -test-error with -HistqAIStub error,
+#       -refused without the stub, -load-models interactive with phase 6's real clicks, -custom-key-origin and its
+#       error mode; check-ai), gate V2 (m9-7-native, -text with the custom provider, -long, -scripted with
+#       -HistqAIChatStop 40, and -stop, -tab, -window by real clicks on the slow answer; check-ai-chat --case), gate V3
+#       and the senders of phases 9-12 (the runners' runs by their names m9-<n>-<check>, -text for -Text; check-ai and
+#       check-ai-canary with each run's flags, check-ai --setting for the setting cards), phase 13 (m9-13-github-merged
+#       graded --merged, the five hosts' PR stub runs, m9-13-avatars without --m8) and the M4 perf gates with the AI
+#       bubble shown and no chat running (m9-14-perf-history, -blame, -recolour: exit-m8's rows plus the AI stub and
+#       memory keys; tool-walk.json and editor-run.json record aiBubbleShown and aiChatGenerating). Then the real-click
+#       sessions (click-explain, click-conflict, click-catch-up, click-ask-ai, click-settings, click-pr; each state
+#       folder's ai.log, ai-bodies, ai-chat, Probes, Logs and settings zipped and fetched as <results-dir>/<name>/),
+#       Cleanup (C1 crash.log, processes and a key and token grep; C2 no Histq/ target in Credential Manager, cmdkey's
+#       own list checked first; C3 the run's folders, fixtures and installed build removed, sshd Stopped and Manual or
+#       exit 1, both du lines; C4 the build output with diskUsedGB; C5 the lock, the incoming folder and the fetched
+#       captures) and what is checked by hand. Every recursive delete it prints goes through Remove-QaTree (rd /s /q,
+#       never into a junction or symlink); S7 writes the copies' hashes for S8's diff, and S5's pairing line refuses a
+#       canary file that is not one HISTQ_CANARY_<32 hex> line. A results-dir that is empty, /, $HOME or holds a single
+#       quote is refused (exit 2).
+#   windows/scripts/qa-data.sh exit-m9 <results-dir> [--canary <file>] [--fixtures <dir>]
+#       Grades the M9 exit run's results, named as exit-m9-plan names them: canary-pairing (the canary file, default
+#       ~/Downloads/HistqQA-probes/m9/canary.txt, is in canary-private.txt of fx-ai-canary.zip, fx-ai-askai.zip and
+#       fx-ai-conflict.zip in --fixtures, default ~/Downloads/HistqQA-data/m9-exit: the runs paired with that canary),
+#       then one row per run: an AI run's folder must be the planned run (its ident: the probe's hook and options, a
+#       chat's protocol, stop trigger and first tool row, a Setting card's setting) and hold no Logs/crash.log, then each
+#       of its graders (check-ai with its flags, m9-6-load-models with --typed b, check-ai-chat --case, check-ai-canary
+#       with its flags against the one canary file); each real-click session's folder no Logs/crash.log; a file run its
+#       planned fields (as exit-m8's; the perf runs aiBubbleShown true and aiChatGenerating false), then check-pr
+#       (--merged for m9-13-github-merged), check-avatars (without --m8) or exit-m4's perf gates (check-tool 160 / 100,
+#       the recolour median 350); then canary-whole-run (check-ai-canary --whole-run over the folder, every AI run and
+#       every real-click session: --click, click-pr --click-any) and leak-grep over the whole folder. A folder holding
+#       any other entry (but .DS_Store, a WARN; an AI run or a real-click session as a file or a link, a file run as a
+#       folder) is refused, nothing graded; a missing run or session is a FAIL. Prints each
+#       check's lines, PASS or FAIL per row and "exit-m9: PASS|FAIL, n of m passed"; exits 1 on any FAIL, missing run
+#       or refused folder, 2 on bad arguments.
 set -euo pipefail
 
 die() { echo "qa-data: $*" >&2; exit 1; }
@@ -753,12 +1201,18 @@ usage() {
     "| check-fetch <op-run.json> [--remote <name>] [--pruned <branch>] [--tag <tag>] [--expect-error <step>=<Type>]..." \
     "| check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>] [--rescheduled <prefValue>] [--stopped]" \
     "| check-hints <op-run.json> [--expect <step>=<kind>[,trust]]... | check-trust <trust-host.json> [--trusted|--refused <kind>]" \
-    "| check-push <push.json> | check-signin <signin.json> | check-avatars <avatars.json> | check-pr <pr.json> | leak-grep <file|dir>... | persist-profile | pr-stub-repo" \
+    "| check-push <push.json> | check-signin <signin.json> | check-ai <probe-dir> [--typed <query>] [--setting <id>]" \
+    "| ai-fixture [--canary [--conflict]] <dir> | check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>" \
+    "| check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send | --expect-redacted]" \
+    "| check-ai-canary --whole-run <results-dir> <canary-file> [<run-folder>...] [--click|--click-any <run-folder>]..." \
+    "| check-avatars <avatars.json> [--m8] | check-pr <pr.json> [--merged] | leak-grep <file|dir>... | persist-profile" \
+    "| pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
-    "| exit-m7 <results-dir> | exit-m7-plan [results-dir] | exit-m7-script | exit-m8 <results-dir> | exit-m8-plan [results-dir]" >&2
+    "| exit-m7 <results-dir> | exit-m7-plan [results-dir] | exit-m7-script | exit-m8 <results-dir> | exit-m8-plan [results-dir]" \
+    "| exit-m9 <results-dir> [--canary <file>] [--fixtures <dir>] | exit-m9-plan [results-dir]" >&2
   exit 2
 }
 
@@ -778,10 +1232,15 @@ log_args=(
 )
 
 # The leak grep's patterns, one "<name> <Python regex>" per line (a name holds no space), handed to the checkers as
-# QA_LEAK_PATTERNS (check-activity, check-signin, check-pr, leak-grep). A hit is reported by its name only, never its text.
+# QA_LEAK_PATTERNS (check-activity, check-signin, check-pr, check-ai, leak-grep). A hit is reported by its name only, never its text.
 # Bearer needs a token character after it, so the redactor's "Bearer [redacted]" is no hit; refresh_token is matched
 # bare (no probe file or log has a reason to name it); histq_stub_fake_token is the GitHub stub's token (GitHubStub.Token);
-# jwt is a JWT's header and dot (Azure DevOps tokens), ATBB a Bitbucket app password.
+# jwt is a JWT's header and dot (Azure DevOps tokens), ATBB a Bitbucket app password. The AI key shapes (M9): sk- and
+# xai- only where no letter or digit comes before, or after a JSON escape such as \n or \u0022 or a percent escape
+# such as %3D (so "disk-cache-..." or "task-..." in a branch name is no hit, but a key at a line start inside an
+# escaped JSON string, or after "key%3D" in a URL-encoded body, is), sk-ant-
+# bare, AIza with Google's 35-character tail (30 or more here), and histq_ai_stub_fake_key, the AI stub's key
+# (AIStub.FakeKey).
 leak_patterns='ghp_ (?i)ghp_[A-Za-z0-9]{8,}
 gho_ (?i)gho_[A-Za-z0-9]{8,}
 ghu_ (?i)ghu_[A-Za-z0-9]{8,}
@@ -794,7 +1253,12 @@ Bearer \bBearer\s+[A-Za-z0-9._~+/=-]
 refresh_token (?i)refresh_token
 histq_stub_fake_token histq_stub_fake_token
 jwt eyJ[A-Za-z0-9_-]{10,}\.
-ATBB ATBB[A-Za-z0-9_=-]{8,}'
+ATBB ATBB[A-Za-z0-9_=-]{8,}
+sk- (?:(?<![A-Za-z0-9])|(?<=\\[nrtbf])|(?<=\\u[0-9A-Fa-f]{4})|(?<=%[0-9A-Fa-f]{2}))sk-[A-Za-z0-9_-]{16,}
+sk-ant- sk-ant-
+xai- (?:(?<![A-Za-z0-9])|(?<=\\[nrtbf])|(?<=\\u[0-9A-Fa-f]{4})|(?<=%[0-9A-Fa-f]{2}))xai-[A-Za-z0-9]{16,}
+AIza AIza[0-9A-Za-z_-]{30,}
+histq_ai_stub_fake_key histq_ai_stub_fake_key'
 
 is_count() { case "$1" in '' | *[!0-9]*) return 1 ;; esac; [ "$1" -gt 0 ]; }
 # has_word <word> <space-separated list>
@@ -841,11 +1305,11 @@ dump() {
 fixtures() {
   local out="${1:-$HOME/Downloads/HistqQA-data}"
   [ $# -eq 0 ] || shift
-  local all="graph big-200k diff images wip limits endings stash ops conflicts" names="" name
+  local all="graph big-200k diff images wip limits endings stash ops conflicts avatars" names="" name
   for name in "$@"; do
     name="${name#fx-}"
     name="${name%.zip}"
-    has_word "$name" "$all" || die "unknown fixture '$name' (graph, big-200k, diff, images, wip, limits, endings, stash, ops or conflicts)"
+    has_word "$name" "$all" || die "unknown fixture '$name' (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts or avatars)"
     names="$names $name"
   done
   [ -n "$names" ] || names="$all"
@@ -854,10 +1318,10 @@ fixtures() {
   if has_word big-200k "$names"; then
     "$repo_root/scripts/make-fixtures.sh" "$qa_tmp/fx" --big 200000 --portable >/dev/null
     mv "$qa_tmp/fx/big" "$qa_tmp/fx/big-200k"
-  elif has_word graph "$names"; then
+  elif has_word graph "$names" || has_word avatars "$names"; then
     "$repo_root/scripts/make-fixtures.sh" "$qa_tmp/fx" --portable >/dev/null
   fi
-  if has_word graph "$names"; then
+  if has_word graph "$names" || has_word avatars "$names"; then
     # The sidebar's folder tree (topic > a, topic > b > c; release > 1.0), at commits other refs keep anyway (none of
     # series' own, which hiding series must still hide).
     local graph=(env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$qa_tmp/fx/graph")
@@ -873,6 +1337,7 @@ fixtures() {
   if has_word stash "$names"; then stash_fixture "$qa_tmp/fx/stash"; fi
   if has_word ops "$names"; then ops_fixture "$qa_tmp/fx/ops"; fi
   if has_word conflicts "$names"; then conflicts_fixture "$qa_tmp/fx/conflicts"; fi
+  if has_word avatars "$names"; then avatars_fixture "$qa_tmp/fx/graph" "$qa_tmp/fx/avatars"; fi
   for name in $all; do
     if has_word "$name" "$names"; then zip_fixture "$qa_tmp/fx/$name" "$out/fx-$name.zip"; fi
   done
@@ -1648,6 +2113,50 @@ diff_fixture() {
       git commit -q -m "Rewrite 2,500 lines of the big file"
     [ "$(git diff-tree --no-commit-id --numstat HEAD -- src/Big.cs | cut -f1,2)" = "$(printf '2500\t2500')" ] \
       || die "fx-diff: HEAD does not rewrite 2,500 lines of src/Big.cs"
+  )
+  rm -rf "$dir.home"
+}
+
+# avatars_fixture <graph> <dir>: the avatar probe's repo (see "fixtures"; M9 task 13.5): a copy of the graph fixture
+# <graph> with four empty commits on main, made with commit-tree and update-ref so the copy's index and working tree
+# stay the graph's (a commit --allow-empty would take its staged changes), with fixed identities and dates.
+avatars_fixture() {
+  local graph="$1" dir="$2"
+  cp -Rp "$graph" "$dir"
+  mkdir -p "$dir.home"
+  (
+    cd "$dir"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+    export HOME="$dir.home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=gc.auto GIT_CONFIG_VALUE_0=0
+    [ "$(git symbolic-ref HEAD)" = refs/heads/main ] || die "fx-avatars: the graph fixture's HEAD is not main"
+    local status tree n=0 when name email subject message head
+    status="$(git status --porcelain=v1 --untracked-files=all)"
+    tree="$(git rev-parse 'HEAD^{tree}')"
+    # Each line: author name|author email|subject|body (\n escapes). After the graph's newest date (2026-01-01 21:00 UTC).
+    while IFS='|' read -r name email subject message; do
+      n=$((n + 1))
+      when="$((1767301200 + n * 3600)) +0000"
+      head="$(printf '%s%b' "$subject" "$message" | GIT_AUTHOR_NAME="$name" GIT_AUTHOR_EMAIL="$email" \
+        GIT_COMMITTER_NAME="$name" GIT_COMMITTER_EMAIL="$email" GIT_AUTHOR_DATE="$when" GIT_COMMITTER_DATE="$when" \
+        git commit-tree "$tree" -p HEAD -F -)"
+      git update-ref -m "fx-avatars: $subject" refs/heads/main "$head"
+    done <<'COMMITS'
+Other|other@histq.invalid|Other-author|
+Copilot|198982749+Copilot@users.noreply.github.com|Authored by Copilot|
+Histq Fixture|fixture@histq.invalid|Four co-authors|\n\nCo-authored-by: Claude <noreply@anthropic.com>\nCo-authored-by: Ann <ann@histq.invalid>\nCo-authored-by: Bob <bob@histq.invalid>\nCo-authored-by: Cy <cy@histq.invalid>\n
+Histq Fixture|fixture@histq.invalid|Co-authored by Claude|\n\nCo-authored-by: Claude <noreply@anthropic.com>\n
+COMMITS
+    [ "$(git log -4 --format='%s|%ae|%(trailers:key=Co-authored-by,valueonly,separator=%x2C)')" = \
+      "Co-authored by Claude|fixture@histq.invalid|Claude <noreply@anthropic.com>
+Four co-authors|fixture@histq.invalid|Claude <noreply@anthropic.com>,Ann <ann@histq.invalid>,Bob <bob@histq.invalid>,Cy <cy@histq.invalid>
+Authored by Copilot|198982749+Copilot@users.noreply.github.com|
+Other-author|other@histq.invalid|" ] || die "fx-avatars: the four commits are not as expected"
+    [ "$(git status --porcelain=v1 --untracked-files=all)" = "$status" ] \
+      || die "fx-avatars: the index or working tree changed"
+    [ "$(git rev-list --count HEAD~4..HEAD)" = 4 ] && [ "$(git rev-parse 'HEAD^{tree}')" = "$tree" ] \
+      || die "fx-avatars: HEAD is not four empty commits on the graph's main"
   )
   rm -rf "$dir.home"
 }
@@ -3133,16 +3642,3082 @@ sys.exit(1 if failed else 0)
 PY
 }
 
-# check-avatars <avatars.json>: grades a -HistqAvatarRun stub output (QaAvatarRun in
-# windows/src/Histq.App/Debug/QaFlags.cs; M8 task 18.5).
+# check-ai <probe-dir> [--typed <query>]: grades a -HistqAI test|load-models|save-key|custom-key-origin run (QaAIRun in
+# windows/src/Histq.App/Debug/QaAIRun.cs; M9 gate V1), a result card run (generate|improve-message|squash-message|
+# pr-describe, QaAICardRun; M9 task 9.6), a conflict run (QaAIConflictRun; M9 task 10.4) or a Catch Up or Ask AI run
+# (catch-up|catch-up-selection|ask-ai, QaAIChatHookRun; M9 task 11.4): <probe-dir>/ai.json (or Probes/ai.json) and
+# ai.log.
+check_ai() {
+  local dir="" typed="" setting=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --typed)
+        [ $# -ge 2 ] || usage
+        typed="$2"
+        shift 2
+        ;;
+      --setting)
+        [ $# -ge 2 ] || usage
+        [[ "$2" =~ ^[a-z][a-z_]{0,63}$ ]] || usage
+        setting="$2"
+        shift 2
+        ;;
+      -*) usage ;;
+      *)
+        [ -z "$dir" ] || usage
+        dir="$1"
+        shift
+        ;;
+    esac
+  done
+  [ -n "$dir" ] || usage
+  [ -d "$dir" ] || die "no such folder: $dir"
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$dir" "$typed" "$setting"
+import json
+import sys
+
+folder, typed, expected_setting = sys.argv[1], sys.argv[2], sys.argv[3]
+failed = False
+MISSING = object()
+
+
+def v(value):
+    """A VM value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def show(value):
+    """A value as graded: a boolean, a number or null as JSON, "missing", else only its type (never free text)."""
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return type(value).__name__
+
+
+def grade(passed, label, /, **fields):
+    global failed
+    detail = "  ".join(f"{key} {show(value)}" for key, value in fields.items())
+    print(f"{'PASS' if passed else 'FAIL'}  {label}" + (f": {detail}" if detail else ""))
+    failed |= not passed
+
+
+def count(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def read(*names):
+    for name in names:
+        path = os.path.join(folder, *name.split("/"))
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                return path, decode(f.read())
+    return None, None
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def grade_card():
+    """A result card run (generate, improve-message, squash-message, pr-describe; QaAICardRun): see the header."""
+    target, log_name = CARD_HOOKS[hook]
+    options = get("options") if isinstance(get("options"), list) else []
+    close = next((o for o in ("close-tab", "close-window") if o in options), None)
+    cards = [c for c in get("cards") if isinstance(c, dict)] if isinstance(get("cards"), list) else []
+    action, applied = get("action"), get("applied")
+    print("INFO  card run: target " + (v(get("target")) if word.match(str(get("target"))) else show(get("target")))
+          + f"  options {', '.join(v(o) for o in options if word.match(str(o))) or 'none'}  cards {len(cards)}"
+          + f"  answerStreams {show(get('answerStreams'))}  stoppedStreams {show(get('stoppedStreams'))}"
+          + f"  endedBy {v(get('endedBy')) if word.match(str(get('endedBy'))) else show(get('endedBy'))}")
+    for index, c in enumerate(cards, 1):
+        print(f"INFO  card {index}: " + "  ".join(f"{key} {show(c.get(key, MISSING)) if key != 'outcome' else v(c.get(key))}"
+              for key in ("skeletonAtShown", "skeletonFrame", "clickToFrameMs", "skeletonAtFrame", "firstWordsMs",
+                          "outcome", "answerLength")))
+    grade(get("target") == target, f"the target is {target}", target=get("target") == target)
+    grade(get("stateDirMode") is True and get("memoryKeychain") is True,
+          "a -HistqStateDir run with -HistqKeychain memory", stateDirMode=get("stateDirMode"),
+          memoryKeychain=get("memoryKeychain"))
+    grade(get("failedStep") is MISSING or get("failedStep") is None, "no failed step", failedStep=get("failedStep"))
+    grade(get("clicked") is True and len(cards) >= 1, "the seam clicked and the card opened",
+          clicked=get("clicked"), cards=len(cards))
+    grade(all(c.get("logName") == log_name for c in cards) and len(cards) >= 1, f"every card is the {log_name} job",
+          same=all(c.get("logName") == log_name for c in cards))
+    grade(log is not None, "ai.log read", aiLog=log is not None)
+    grade(f"click {hook}" in log_lines, "ai.log: click <hook>", click=f"click {hook}" in log_lines)
+    first = cards[0] if cards else {}
+    grade(first.get("skeletonAtShown") is True, "the card's skeleton in the click's call",
+          skeletonAtShown=first.get("skeletonAtShown", MISSING))
+    stub_lines = [line for line in log_lines if line.startswith("stub request ")]
+    if close:
+        grade(isinstance(action, dict) and action.get("option") == close and action.get("done") is True
+              and action.get("cardClosed") is True and action.get("phase") == "preparing",
+              f"{close} done in the card's shown call, the card closed with its job still preparing",
+              option=isinstance(action, dict) and action.get("option") == close,
+              done=action.get("done", MISSING) if isinstance(action, dict) else MISSING,
+              cardClosed=action.get("cardClosed", MISSING) if isinstance(action, dict) else MISSING,
+              preparing=isinstance(action, dict) and action.get("phase") == "preparing")
+        grade(f"{close} {log_name} phase preparing" in log_lines, f"ai.log: {close} {log_name} phase preparing")
+        grade(isinstance(requests, dict) and get("ai", requests) == 0 and get("stubAnswered", requests) == 0
+              and not stub_lines, "nothing sent (as on the Mac: no stub request after the close)",
+              ai=get("ai", requests), stubAnswered=get("stubAnswered", requests), stubRequests=len(stub_lines))
+        if close == "close-window":
+            grade(get("windowClosed") is True, "the window closed", windowClosed=get("windowClosed"))
+        return
+    grade(isinstance(requests, dict) and count(get("stubAnswered", requests)) and get("stubAnswered", requests) > 0
+          and get("ai", requests) == get("stubAnswered", requests),
+          "the stub answered every AI request", ai=get("ai", requests), stubAnswered=get("stubAnswered", requests))
+    grade(bool(stub_lines), "ai.log: the stub answered (stub request)", stubRequest=len(stub_lines))
+    grade(count(first.get("skeletonFrame")) and 1 <= first.get("skeletonFrame") <= 2
+          and first.get("skeletonAtFrame") is True and number(first.get("clickToFrameMs")),
+          "the card's skeleton drawn by the click's second frame (skeletonFrame <= 2, skeletonAtFrame, clickToFrameMs)",
+          skeletonFrame=first.get("skeletonFrame", MISSING), skeletonAtFrame=first.get("skeletonAtFrame", MISSING),
+          clickToFrameMs=first.get("clickToFrameMs", MISSING))
+    grade(number(first.get("firstWordsMs")) and count(first.get("firstWordsLength")) and first.get("firstWordsLength") > 0,
+          "the first words timed", firstWordsMs=first.get("firstWordsMs", MISSING),
+          firstWordsLength=first.get("firstWordsLength", MISSING))
+    if "cancel" in options:
+        grade(isinstance(action, dict) and action.get("option") == "cancel" and action.get("done") is True
+              and action.get("cardClosed") is True, "cancel pressed while the answer streamed, the card closed",
+              done=action.get("done", MISSING) if isinstance(action, dict) else MISSING,
+              cardClosed=action.get("cardClosed", MISSING) if isinstance(action, dict) else MISSING)
+        grade(first.get("outcome") == "cancelled", "the card cancelled", cancelled=first.get("outcome") == "cancelled")
+        chars = [re.match(rf"^cancel {re.escape(log_name)} after reply chars (\d+)$", line) for line in log_lines]
+        grade(any(m and int(m.group(1)) > 0 for m in chars), f"ai.log: cancel {log_name} after reply chars n (n > 0)",
+              logged=any(bool(m) for m in chars))
+        return
+    grade(len(cards) >= 1 and all(c.get("outcome") == "finished" for c in cards), "every card finished",
+          finished=sum(1 for c in cards if c.get("outcome") == "finished"), cards=len(cards))
+    finished = [line for line in log_lines if re.match(rf"^finished {re.escape(log_name)} chars \d+ first-line ", line)]
+    grade(len(finished) == len(cards) and len(cards) >= 1, f"ai.log: finished {log_name} once per card",
+          lines=len(finished), cards=len(cards))
+    if "regenerate" in options:
+        grade(get("regenerated") is True and len(cards) >= 2, "regenerate ran the job again in a new card",
+              regenerated=get("regenerated"), cards=len(cards))
+        grade("regenerate" in log_lines, "ai.log: regenerate", logged="regenerate" in log_lines)
+        grade(isinstance(requests, dict) and count(get("stubAnswered", requests)) and get("stubAnswered", requests) >= 2,
+              "a request per card", stubAnswered=get("stubAnswered", requests))
+    if hook == "generate" and "amend" in options:
+        grade("amend on" in log_lines, "ai.log: amend on (Amend turned on before the click)")
+    if "apply" in options:
+        a = applied if isinstance(applied, dict) else {}
+        form = target != "commit-box"
+        grade(a.get("done") is True and a.get("landed") is True and a.get("cardClosed") is True,
+              "Apply landed in the target and closed the card", done=a.get("done", MISSING),
+              landed=a.get("landed", MISSING), cardClosed=a.get("cardClosed", MISSING))
+        grade(a.get("formOpen") is form, "the form under the card " + ("stays open" if form else "(none)"),
+              formOpen=a.get("formOpen", MISSING))
+        if target == "reword-row":
+            grade(a.get("rowIsReword") is True and a.get("messageMatches") is True
+                  and count(a.get("messageLength")) and a.get("messageLength") > 0,
+                  "the reword row's new message is the answer", rowIsReword=a.get("rowIsReword", MISSING),
+                  messageMatches=a.get("messageMatches", MISSING), messageLength=a.get("messageLength", MISSING))
+        else:
+            grade(a.get("summaryMatches") is True and a.get("descriptionMatches") is True
+                  and count(a.get("summaryLength")) and a.get("summaryLength") > 0 and count(a.get("descriptionLength"))
+                  and (a.get("descriptionLength") > 0 or a.get("summaryOnly") is True),
+                  "the summary (title) and the description are the answer's, as Apply splits it",
+                  summaryMatches=a.get("summaryMatches", MISSING), descriptionMatches=a.get("descriptionMatches", MISSING),
+                  summaryLength=a.get("summaryLength", MISSING), descriptionLength=a.get("descriptionLength", MISSING))
+        if hook == "generate":
+            grade(a.get("amend") is ("amend" in options), "the job's Amend as the run asked",
+                  amend=a.get("amend", MISSING))
+        grade(f"apply {log_name} error none card-open false" in log_lines,
+              f"ai.log: apply {log_name} error none card-open false")
+        grade(f"form-open {log_name} {'true' if form else 'false'}" in log_lines,
+              f"ai.log: form-open {log_name} {'true' if form else 'false'}")
+        if target == "commit-box":
+            grade(any(line.startswith("commit-box summary ") for line in log_lines), "ai.log: commit-box summary ...")
+
+
+EXCLUDED = "This file is excluded by .aiignore"
+
+
+def ints(value):
+    return isinstance(value, list) and all(count(item) for item in value)
+
+
+def swift_list(values):
+    """A list of numbers as Swift prints an array: [1, 3]."""
+    return "[" + ", ".join(str(value) for value in values) + "]"
+
+
+def grade_conflict():
+    """A conflict editor run (resolve, resolve-all, explain-conflict; QaAIConflictRun): see the header."""
+    options = get("options") if isinstance(get("options"), list) else []
+    close = next((o for o in ("close-tab", "close-window") if o in options), None)
+    excluded = "excluded" in options
+    dicts = lambda key: get(key) if isinstance(get(key), dict) else {}
+    card, batch, chat, applied, undone, action = (dicts(key) for key in ("card", "batch", "chat", "applied", "undone", "action"))
+    buttons = [b for b in get("buttons") if isinstance(b, dict)] if isinstance(get("buttons"), list) else []
+    region_records = [r for r in batch.get("regionRecords", []) if isinstance(r, dict)] \
+        if isinstance(batch.get("regionRecords"), list) else []
+    turns = [t for t in chat.get("turns", []) if isinstance(t, dict)] if isinstance(chat.get("turns"), list) else []
+    at_open = get("unresolvedAtOpen")
+    print(f"INFO  conflict run: options {', '.join(v(o) for o in options if word.match(str(o))) or 'none'}"
+          + f"  aiIgnore {v(get('aiIgnore')) if word.match(str(get('aiIgnore'))) else show(get('aiIgnore'))}"
+          + f"  regions {show(get('regions'))}  unresolvedAtOpen {show(at_open)}  loadMs {show(get('loadMs'))}"
+          + f"  endedBy {v(get('endedBy')) if word.match(str(get('endedBy'))) else show(get('endedBy'))}")
+    grade(get("target") == "conflict", "the target is conflict", target=get("target") == "conflict")
+    grade(get("stateDirMode") is True and get("memoryKeychain") is True,
+          "a -HistqStateDir run with -HistqKeychain memory", stateDirMode=get("stateDirMode"),
+          memoryKeychain=get("memoryKeychain"))
+    grade(get("failedStep") is MISSING or get("failedStep") is None, "no failed step", failedStep=get("failedStep"))
+    grade(get("conflictRunGiven") is True and get("conflictOpened") is True and get("utf8") is True
+          and count(get("regions")) and get("regions") > 0 and count(at_open) and 0 < at_open <= get("regions"),
+          "the -HistqConflictRun conflict opened (a UTF-8 line merge with unresolved conflicts)",
+          conflictOpened=get("conflictOpened"), regions=get("regions"), unresolvedAtOpen=at_open)
+    grade(get("excluded") is excluded, "the probe's excluded flag is the run's option", excluded=get("excluded"))
+    grade(log is not None, "ai.log read", aiLog=log is not None)
+    stub_lines = [line for line in log_lines if line.startswith("stub request ")]
+    nothing_sent = isinstance(requests, dict) and get("ai", requests) == 0 and get("stubAnswered", requests) == 0 \
+        and not stub_lines
+    if excluded:
+        grade(get("aiIgnore") == "excluded", "the file's .aiignore state: excluded", excluded=get("aiIgnore") == "excluded")
+        seams = sorted(str(b.get("seam")) for b in buttons)
+        grade(seams == ["explain-conflict", "resolve", "resolve-all"]
+              and all(b.get("shown") is True and b.get("enabled") is False and b.get("reason") == EXCLUDED for b in buttons),
+              f"the three AI buttons shown off with \"{EXCLUDED}\"", buttons=len(buttons),
+              off=sum(1 for b in buttons if b.get("shown") is True and b.get("enabled") is False),
+              reason=sum(1 for b in buttons if b.get("reason") == EXCLUDED))
+        grade(get("clicked") is False and f"click {hook}" not in log_lines, "the seam never clicked (no click <hook>)",
+              clicked=get("clicked"))
+        grade(f"unavailable {hook}: {EXCLUDED}" in log_lines, f"ai.log: unavailable <hook>: {EXCLUDED}")
+        grade(get("bypassed") is True and f"bypass {hook}" in log_lines, "asked through the session (ai.log: bypass <hook>)",
+              bypassed=get("bypassed"))
+        grade(nothing_sent, "nothing sent", ai=get("ai", requests), stubAnswered=get("stubAnswered", requests),
+              stubRequests=len(stub_lines))
+        if hook == "resolve":
+            grade(card.get("outcome") == "failed" and EXCLUDED in str(card.get("error")),
+                  "the card failed with the .aiignore error", failed=card.get("outcome") == "failed")
+            grade(any(line.startswith("failed resolution: ") and EXCLUDED in line for line in log_lines),
+                  "ai.log: failed resolution: <the .aiignore error>")
+        elif hook == "resolve-all":
+            targets = batch.get("targets")
+            grade(batch.get("finished") is True and count(targets) and targets > 0 and batch.get("ok") == 0
+                  and batch.get("failed") == targets and len(region_records) == targets
+                  and all(r.get("outcome") == "failed" and EXCLUDED in str(r.get("error")) for r in region_records),
+                  "every region failed with the .aiignore error", finished=batch.get("finished", MISSING),
+                  targets=batch.get("targets", MISSING), ok=batch.get("ok", MISSING), failed=batch.get("failed", MISSING))
+            grade(f"batch finished ok=0 failed={targets}" in log_lines, "ai.log: batch finished ok=0 failed=<targets>")
+        else:
+            grade(len(turns) >= 1 and all(t.get("outcome") == "failed" and EXCLUDED in str(t.get("error")) for t in turns),
+                  "the chat turn failed with the .aiignore error", turns=len(turns))
+            grade(any(line.startswith("chat failed ai explain-conflict: ") and EXCLUDED in line for line in log_lines),
+                  "ai.log: chat failed ai explain-conflict: <the .aiignore error>")
+        grade(get("unchanged") is True and get("diskUnchanged") is True,
+              "the conflict unchanged (Output, its unresolved count, the file on disk)", unchanged=get("unchanged"),
+              diskUnchanged=get("diskUnchanged"))
+        return
+    grade(get("aiIgnore") == "allowed", "the file's .aiignore state: allowed", allowed=get("aiIgnore") == "allowed")
+    grade(get("clicked") is True and f"click {hook}" in log_lines, "the seam clicked (ai.log: click <hook>)",
+          clicked=get("clicked"))
+    grade(not any(line.startswith("bypass ") for line in log_lines), "no bypass")
+    if close:
+        if hook == "resolve":
+            line_ok = f"{close} resolution phase preparing" in log_lines
+            label = f"{close} resolution phase preparing"
+        elif hook == "resolve-all":
+            started = [re.match(rf"^{close} resolve-all started (\d+) of (\d+)$", line) for line in log_lines]
+            started = [m for m in started if m]
+            line_ok = len(started) == 1 and int(started[0].group(2)) == at_open and int(started[0].group(1)) <= at_open
+            label = f"{close} resolve-all started <n> of <unresolvedAtOpen>"
+        else:
+            line_ok = f"{close} chat explain-conflict generating true" in log_lines
+            label = f"{close} chat explain-conflict generating true"
+        grade(line_ok, f"ai.log: {label}")
+        grade(action.get("option") == close and action.get("done") is True and action.get("closed") is True,
+              f"{close} done, what it closed gone", option=action.get("option") == close,
+              done=action.get("done", MISSING), closed=action.get("closed", MISSING))
+        grade(nothing_sent, f"nothing sent (as on the Mac: no stub request after the close)",
+              ai=get("ai", requests), stubAnswered=get("stubAnswered", requests), stubRequests=len(stub_lines))
+        if close == "close-window":
+            grade(get("windowClosed") is True, "the window closed", windowClosed=get("windowClosed"))
+        return
+    answered = get("stubAnswered", requests)
+    grade(isinstance(requests, dict) and count(answered) and answered > 0 and get("ai", requests) == answered and stub_lines,
+          "the stub answered every AI request (stub request lines)", ai=get("ai", requests), stubAnswered=answered,
+          stubRequests=len(stub_lines))
+    if hook == "resolve":
+        grade(card.get("outcome") == "finished" and card.get("answerIsSides") is True and count(card.get("reasonLength"))
+              and card.get("reasonLength") > 0 and count(card.get("answerLength")) and card.get("answerLength") > 0,
+              "the card finished: a reason, then side A then side B with LF breaks",
+              finished=card.get("outcome") == "finished", answerIsSides=card.get("answerIsSides", MISSING),
+              reasonLength=card.get("reasonLength", MISSING))
+        finished = [line for line in log_lines
+                    if re.match(r'^finished resolution chars \d+ first-line ".*" reason ".+"$', line)]
+        grade(len(finished) == 1, "ai.log: finished resolution chars <n> first-line \"...\" reason \"...\" (once)",
+              lines=len(finished))
+        grade(answered == 1, "one request (the region)", stubAnswered=answered)
+        if "apply" in options:
+            regions = applied.get("regions")
+            grade(applied.get("done") is True and applied.get("landed") is True and applied.get("cardClosed") is True
+                  and applied.get("outputMatches") is True and ints(regions) and len(regions) == 1
+                  and applied.get("sessionRegions") == regions and applied.get("sessionRefused") is False
+                  and applied.get("changedRegions") == regions and applied.get("unresolvedBefore") == at_open
+                  and count(at_open) and applied.get("unresolvedAfter") == at_open - 1,
+                  "Apply replaced the region's Output only (one region resolved), the card closed",
+                  done=applied.get("done", MISSING), landed=applied.get("landed", MISSING),
+                  cardClosed=applied.get("cardClosed", MISSING), outputMatches=applied.get("outputMatches", MISSING),
+                  unresolvedBefore=applied.get("unresolvedBefore", MISSING),
+                  unresolvedAfter=applied.get("unresolvedAfter", MISSING))
+            grade(applied.get("dirty") is True and get("diskUnchanged") is True,
+                  "not saved: the editor dirty, the file on disk as at open", dirty=applied.get("dirty", MISSING),
+                  diskUnchanged=get("diskUnchanged"))
+            grade("apply resolution error none card-open false" in log_lines,
+                  "ai.log: apply resolution error none card-open false")
+            grade("form-open resolution false" in log_lines, "ai.log: form-open resolution false")
+            lines = [re.match(r'^resolution conflict (\d+) region (\d+) manual-regions \[([\d, ]*)\] '
+                              r'changed-regions \[([\d, ]*)\] unresolved (\d+)->(\d+) line-break ".*" output ".*"$', line)
+                     for line in log_lines]
+            lines = [m for m in lines if m]
+            m = lines[0] if len(lines) == 1 else None
+            grade(m is not None and ints(regions) and len(regions) == 1 and int(m.group(2)) == regions[0]
+                  and m.group(4) == str(regions[0]) and str(regions[0]) in m.group(3).split(", ")
+                  and count(at_open) and int(m.group(5)) == at_open and int(m.group(6)) == at_open - 1,
+                  "ai.log: resolution conflict <k> region <r> manual-regions [...] changed-regions [<r>] unresolved "
+                  "<a>-><a - 1> line-break ... output ...", lines=len(lines))
+    elif hook == "resolve-all":
+        targets = batch.get("targets")
+        grade(count(targets) and targets == at_open and len(region_records) == targets,
+              "the batch asks every unresolved region", targets=targets, unresolvedAtOpen=at_open)
+        grade(batch.get("finished") is True and batch.get("ok") == targets and batch.get("failed") == 0
+              and all(r.get("outcome") == "finished" and r.get("answerIsSides") is True and count(r.get("reasonLength"))
+                      and r.get("reasonLength") > 0 for r in region_records),
+              "every region finished: a reason, then side A then side B with LF breaks",
+              finished=batch.get("finished", MISSING), ok=batch.get("ok", MISSING), failed=batch.get("failed", MISSING))
+        grade(f"batch finished ok={targets} failed=0" in log_lines, "ai.log: batch finished ok=<targets> failed=0")
+        grade(answered == targets, "one request per region", stubAnswered=answered, targets=targets)
+        if "apply" in options:
+            regions = applied.get("regions")
+            expected = sorted(r.get("region") for r in region_records if count(r.get("region")) or r.get("region") == 0)
+            grade(applied.get("done") is True and applied.get("landed") is True and applied.get("cardClosed") is True
+                  and applied.get("outputMatches") is True and ints(regions) and regions == expected and len(regions) > 0
+                  and applied.get("sessionRegions") == regions and applied.get("sessionRefused") is False
+                  and applied.get("unresolvedBefore") == at_open and applied.get("unresolvedAfter") == 0,
+                  "Apply N replaced every region's Output in one step (none left unresolved), the card closed",
+                  done=applied.get("done", MISSING), landed=applied.get("landed", MISSING),
+                  cardClosed=applied.get("cardClosed", MISSING), outputMatches=applied.get("outputMatches", MISSING),
+                  unresolvedAfter=applied.get("unresolvedAfter", MISSING))
+            grade(ints(regions) and f"apply-batch regions {swift_list(regions)} error none" in log_lines,
+                  "ai.log: apply-batch regions [...] error none")
+        if "undo" in options:
+            grade(undone.get("available") is True and undone.get("done") is True and undone.get("unresolvedBefore") == 0
+                  and undone.get("unresolvedAfter") == at_open and undone.get("backToStart") is True
+                  and undone.get("outputRestored") is True and undone.get("sessionBefore") == 0
+                  and undone.get("sessionAfter") == at_open,
+                  "Undo AI put Output back as it was at open", done=undone.get("done", MISSING),
+                  backToStart=undone.get("backToStart", MISSING), outputRestored=undone.get("outputRestored", MISSING))
+            grade(count(at_open) and f"unresolved 0->{at_open}" in log_lines and "undo unavailable" not in log_lines,
+                  "ai.log: unresolved 0-><unresolvedAtOpen> (back to the start)")
+        grade(get("diskUnchanged") is True, "not saved: the file on disk as at open", diskUnchanged=get("diskUnchanged"))
+    else:
+        first = turns[0] if turns else {}
+        grade(chat.get("opened") is True and chat.get("started") is True and first.get("outcome") == "finished"
+              and first.get("logName") == "explain-conflict" and count(first.get("replyLength"))
+              and first.get("replyLength") > 0, "the chat opened on the conflict and its turn finished",
+              opened=chat.get("opened", MISSING), turns=len(turns), finished=first.get("outcome") == "finished")
+        grade(any((m := re.match(r"^chat finished ai explain-conflict chars (\d+)$", line)) and int(m.group(1)) > 0
+                  for line in log_lines), "ai.log: chat finished ai explain-conflict chars <n> (n > 0)")
+        grade(get("unchanged") is True and get("diskUnchanged") is True,
+              "nothing written (Output, its unresolved count and the file on disk as at open)",
+              unchanged=get("unchanged"), diskUnchanged=get("diskUnchanged"))
+
+
+CHAT_TARGETS = {"catch-up": "catch-up", "catch-up-selection": "selection", "ask-ai": "toast"}
+CATCH_UP_LINE = re.compile(r"^catch-up commits=(\d+) bytes=(\d+) tokens=(\d+)$")
+
+
+def grade_chat_hook():
+    """A chat hook run (catch-up, catch-up-selection, ask-ai; QaAIChatHookRun): see the header."""
+    options = get("options") if isinstance(get("options"), list) else []
+    escape = hook == "catch-up" and "escape" in options
+    dicts = lambda key, obj=None: (lambda value: value if isinstance(value, dict) else {})(
+        (obj if obj is not None else probe).get(key))
+    catch_up, action, ask, chat = (dicts(key) for key in ("catchUp", "action", "askAI", "chat"))
+    turns = [t for t in chat.get("turns", []) if isinstance(t, dict)] if isinstance(chat.get("turns"), list) else []
+    actions = catch_up.get("actions") if isinstance(catch_up.get("actions"), list) else []
+    print(f"INFO  chat hook run: target {v(get('target')) if word.match(str(get('target'))) else show(get('target'))}"
+          + f"  options {', '.join(v(o) for o in options if word.match(str(o))) or 'none'}  turns {len(turns)}"
+          + f"  answerStreams {show(get('answerStreams'))}"
+          + f"  endedBy {v(get('endedBy')) if word.match(str(get('endedBy'))) else show(get('endedBy'))}")
+    grade(get("target") == CHAT_TARGETS[hook], f"the target is {CHAT_TARGETS[hook]}",
+          target=get("target") == CHAT_TARGETS[hook])
+    grade(get("stateDirMode") is True and get("memoryKeychain") is True,
+          "a -HistqStateDir run with -HistqKeychain memory", stateDirMode=get("stateDirMode"),
+          memoryKeychain=get("memoryKeychain"))
+    grade(get("failedStep") is MISSING or get("failedStep") is None, "no failed step", failedStep=get("failedStep"))
+    allowed = {"catch-up": {"escape"}, "ask-ai": {"typed"}}.get(hook, set())
+    grade(all(o in allowed for o in options), "the options are the hook's (catch-up: escape; ask-ai: typed; the others"
+          " none)", options=len(options))
+    grade(log is not None, "ai.log read", aiLog=log is not None)
+    stub_lines = [line for line in log_lines if line.startswith("stub request ")]
+    catch_lines = [m for m in (CATCH_UP_LINE.match(line) for line in log_lines) if m]
+    nothing_sent = isinstance(requests, dict) and get("ai", requests) == 0 and get("stubAnswered", requests) == 0 \
+        and not stub_lines
+    if escape:
+        grade(catch_up.get("shown") is True and catch_up.get("sheetClosed") is True and catch_up.get("cardGone") is True,
+              "the sheet showed, then Escape closed it", shown=catch_up.get("shown", MISSING),
+              sheetClosed=catch_up.get("sheetClosed", MISSING), cardGone=catch_up.get("cardGone", MISSING))
+        grade(action.get("option") == "escape" and action.get("done") is True and action.get("buildingAtEscape") is True,
+              "Escape pressed while the first build ran", option=action.get("option") == "escape",
+              done=action.get("done", MISSING), buildingAtEscape=action.get("buildingAtEscape", MISSING))
+        grade("escape catch-up building true" in log_lines, "ai.log: escape catch-up building true")
+        grade(get("clicked") is False and "click catch-up" not in log_lines and not catch_lines
+              and catch_up.get("sent") is None and "summarize" not in actions,
+              "Summarize never pressed (no click catch-up, no catch-up commits= line, nothing sent by the sheet)",
+              clicked=get("clicked"), lines=len(catch_lines))
+        grade(not turns and chat.get("started") is not True, "no chat turn", turns=len(turns),
+              started=chat.get("started", MISSING))
+        grade(nothing_sent, "nothing sent", ai=get("ai", requests), stubAnswered=get("stubAnswered", requests),
+              stubRequests=len(stub_lines))
+        return
+    answered = get("stubAnswered", requests)
+    grade(get("clicked") is True and f"click {hook}" in log_lines, "the seam clicked (ai.log: click <hook>)",
+          clicked=get("clicked"))
+    grade(isinstance(requests, dict) and count(answered) and answered > 0 and get("ai", requests) == answered and stub_lines,
+          "the stub answered every AI request (stub request lines)", ai=get("ai", requests), stubAnswered=answered,
+          stubRequests=len(stub_lines))
+    log_name = "ask-ai" if hook == "ask-ai" else "catch-up"
+    first = turns[0] if turns else {}
+    grade(chat.get("opened") is True and first.get("outcome") == "finished" and first.get("logName") == log_name
+          and count(first.get("replyLength")) and first.get("replyLength") > 0,
+          f"the chat opened and its {log_name} turn finished", opened=chat.get("opened", MISSING), turns=len(turns),
+          finished=first.get("outcome") == "finished")
+    grade(any((m := re.match(rf"^chat finished ai {log_name} chars (\d+)$", line)) and int(m.group(1)) > 0
+              for line in log_lines), f"ai.log: chat finished ai {log_name} chars <n> (n > 0)")
+    if hook == "ask-ai":
+        failure, clicked = dicts("firstFailure", ask), dicts("clicked", ask)
+        # typed: text typed into the box while the commit ran, so the message is not put back and goes with Ask AI.
+        typed = "typed" in options
+        word_typed = "true" if typed else "false"
+        grade(ask.get("failuresBefore") == 0 and ask.get("seamTakenBeforeCommit") is False,
+              "no failure toast before the commit (the commit's is the run's first)",
+              failuresBefore=ask.get("failuresBefore", MISSING), seamTaken=ask.get("seamTakenBeforeCommit", MISSING))
+        grade(ask.get("typed") is typed and ("typed while the commit ran" in log_lines) is typed,
+              f"text typed into the box while the commit ran: {word_typed} (ai.log)", typed=ask.get("typed", MISSING))
+        grade(ask.get("commitOk") is False and "commit ok false" in log_lines,
+              "the commit failed (the fixture's pre-commit hook; ai.log: commit ok false)",
+              commitOk=ask.get("commitOk", MISSING))
+        grade(ask.get("putBack") is (not typed) and ask.get("typedKept") is typed
+              and f"box put-back {'false' if typed else 'true'}" in log_lines,
+              "the box kept the typed text, not the message (ai.log: box put-back false)" if typed
+              else "the message went back into the empty box (ai.log: box put-back true)",
+              putBack=ask.get("putBack", MISSING), typedKept=ask.get("typedKept", MISSING))
+        grade(failure.get("titleIsCommitFailed") is True and failure.get("hasAskAI") is True
+              and failure.get("commitMessage") is typed,
+              "the first failure after the commit: \"Commit failed\" with Ask AI, "
+              + ("the commit's message attached (not put back)" if typed else "no commit message (put back)"),
+              titleIsCommitFailed=failure.get("titleIsCommitFailed", MISSING), hasAskAI=failure.get("hasAskAI", MISSING),
+              commitMessage=failure.get("commitMessage", MISSING))
+        grade(failure.get("messageRedacted") is True and failure.get("messageTokenShape") is False
+              and failure.get("messageUserInfo") is False and count(failure.get("messageLength"))
+              and failure.get("messageLength") > 0,
+              "its message: the hook's output redacted (a [redacted] mark, no token shape, no URL userinfo)",
+              messageRedacted=failure.get("messageRedacted", MISSING),
+              messageTokenShape=failure.get("messageTokenShape", MISSING),
+              messageUserInfo=failure.get("messageUserInfo", MISSING), messageLength=failure.get("messageLength", MISSING))
+        grade(clicked.get("titleLength") == len("Commit") and clicked.get("commitMessage") is typed
+              and clicked.get("afterCommit") is True and clicked.get("sameSession") is True,
+              "Ask AI clicked on the commit's toast (title \"Commit\", "
+              + ("its message attached)" if typed else "no commit message)"),
+              titleLength=clicked.get("titleLength", MISSING), commitMessage=clicked.get("commitMessage", MISSING),
+              afterCommit=clicked.get("afterCommit", MISSING))
+        grade(f"ask-ai clicked title-length 6 commit-message {word_typed}" in log_lines,
+              f"ai.log: ask-ai clicked title-length 6 commit-message {word_typed}")
+        return
+    expected = 3 if hook == "catch-up" else 2
+    ready, sent = dicts("ready", catch_up), dicts("sent", catch_up)
+    grade(catch_up.get("shown") is True and catch_up.get("candidates") == expected and catch_up.get("includesHead") is True,
+          f"the sheet opened on {expected} commits, HEAD's among them", shown=catch_up.get("shown", MISSING),
+          candidates=catch_up.get("candidates", MISSING), includesHead=catch_up.get("includesHead", MISSING))
+    if hook == "catch-up":
+        grade(catch_up.get("fromRow") == 3 and "open catch-up above row 3" in log_lines,
+              "Catch Up From Here on the log's row 3 (ai.log: open catch-up above row 3)",
+              fromRow=catch_up.get("fromRow", MISSING))
+    else:
+        grade(catch_up.get("selected") == 2, "2 commits selected (HEAD and its parent)",
+              selected=catch_up.get("selected", MISSING))
+    grade(count(catch_up.get("builds")) and catch_up.get("builds") >= 1 and catch_up.get("buildErrors") == 0,
+          "the sheet's build finished without an error", builds=catch_up.get("builds", MISSING),
+          buildErrors=catch_up.get("buildErrors", MISSING))
+    m = catch_lines[0] if len(catch_lines) == 1 else None
+    grade(m is not None and int(m.group(1)) == expected and int(m.group(1)) == ready.get("commits")
+          and int(m.group(2)) == ready.get("bytes") and int(m.group(3)) == ready.get("tokens")
+          and int(m.group(2)) > 0 and int(m.group(3)) > 0,
+          f"ai.log: catch-up commits={expected} bytes=<b> tokens=<t> once, as Summarize was ready to send (b, t > 0)",
+          lines=len(catch_lines), readyCommits=ready.get("commits", MISSING))
+    grade(bool(sent) and all(sent.get(key) == ready.get(key) for key in ("commits", "bytes", "tokens")),
+          "Summarize sent what it was ready to send", sent=bool(sent))
+    grade("summarize" in actions and catch_up.get("sheetClosed") is True and catch_up.get("cardGone") is True,
+          "Summarize pressed, the sheet closed", summarize="summarize" in actions,
+          sheetClosed=catch_up.get("sheetClosed", MISSING), cardGone=catch_up.get("cardGone", MISSING))
+
+# The AI chat's settings catalog (windows/src/Histq.App/AI/Chat/AISettingsCatalog.cs; keep in sync): each id's Settings
+# page and whether it is locked (shown, never changed). The provider rows' group follows the active provider; Base URL has
+# a row only for the custom server.
+CATALOG = {
+    "fetch_automatically": ("general", False), "prune_on_fetch": ("general", False),
+    "operation_toasts": ("general", False), "external_merge_tool": ("general", True),
+    "commit_avatars": ("general", False), "show_ai_features": ("ai", False), "active_provider": ("ai", True),
+    "base_url": ("ai", True), "api_key": ("ai", True), "model": ("ai", True), "explanations_language": ("ai", False),
+    "commit_messages_language": ("ai", False), "summary_only": ("ai", False),
+    "commit_messages_instructions": ("ai", True), "explanations_instructions": ("ai", True),
+    "read_repository": ("ai", True), "catch_up_warning": ("ai", False),
+    "conflict_resolution_instructions": ("ai", True), "pull_requests_instructions": ("ai", True),
+    "profiles": ("profiles", True), "ssh": ("ssh", True), "integrations": ("integrations", True),
+}
+# The preference each changeable row writes (Preferences.cs PrefKey names), for the apply runs' keysChanged.
+PREF_KEYS = {"fetch_automatically": "autoFetchMinutes", "prune_on_fetch": "pruneOnFetch", "operation_toasts": "toastLevel",
+             "commit_avatars": "avatarMode", "show_ai_features": "aiShowFeatures",
+             "explanations_language": "aiResponseLanguage", "commit_messages_language": "aiCommitLanguage",
+             "summary_only": "aiCommitSummaryOnly", "catch_up_warning": "aiCatchUpWarnTokens"}
+# Whole pages: Settings reveals them at the page (not flashed); every other row (with a row tag) at its row, flashed.
+PAGE_ROWS = ("profiles", "ssh", "integrations")
+SETTINGS_TOOLS = ("get_settings", "propose_setting_change", "show_setting")
+SETTING_ID = re.compile(r"^[a-z][a-z_]{0,63}$")
+SETTING_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def grade_setting_card():
+    """A setting card run (QaAISettingCardRun, -HistqAIChatCard): see the header."""
+    options = get("options") if isinstance(get("options"), list) else []
+    dicts = lambda key, obj=None: (lambda value: value if isinstance(value, dict) else {})(
+        (obj if obj is not None else probe).get(key))
+    proposal, action, applied, refused, cancelled, reveal, values, chat = (
+        dicts(key) for key in ("proposal", "action", "applied", "applyRefused", "cancelled", "reveal", "values", "chat"))
+    turns = [t for t in chat.get("turns", []) if isinstance(t, dict)] if isinstance(chat.get("turns"), list) else []
+    before = values.get("before") if isinstance(values.get("before"), dict) else {}
+    after = values.get("after") if isinstance(values.get("after"), dict) else {}
+    changed = values.get("changed") if isinstance(values.get("changed"), list) else None
+    keys_changed = values.get("keysChanged") if isinstance(values.get("keysChanged"), list) else None
+    # The probe leaves out what is null: a missing key is "none".
+    absent = lambda key: get(key) in (MISSING, None)
+    card = options[0] if len(options) == 1 and options[0] in ("apply", "cancel", "show") else None
+    pid = proposal.get("id")
+    shown_id = lambda value: value if isinstance(value, str) and SETTING_ID.match(value) else show(value)
+    print(f"INFO  setting card run: action {card or 'none'}  proposal {shown_id(pid)}"
+          + f"  state {v(proposal.get('state')) if word.match(str(proposal.get('state'))) else show(proposal.get('state'))}"
+          + f"  locked {show(proposal.get('locked', MISSING))}  entries {show(get('settingEntries'))}"
+          + f"  changed {', '.join(shown_id(each) for each in changed) if changed else 'none'}"
+          + f"  stateAfter {v(get('stateAfter')) if word.match(str(get('stateAfter'))) else show(get('stateAfter'))}"
+          + f"  reveal level {v(reveal.get('level')) if word.match(str(reveal.get('level'))) else show(reveal.get('level', MISSING))}")
+    written = values.get("writtenKeys") if isinstance(values.get("writtenKeys"), list) else []
+    print(f"INFO  preference writes after the action: {show(values.get('writesAfterAction', MISSING))}"
+          + f" ({', '.join(v(each) for each in written if word.match(str(each))) or 'none'}),"
+          + f" catalog writes {show(values.get('catalogWrites', MISSING))},"
+          + f" keys changed {', '.join(v(each) for each in keys_changed if word.match(str(each))) if keys_changed else 'none'}")
+    grade(expected_setting != "", "check-ai --setting <id> given (a setting card run is graded against the row it ran)",
+          given=expected_setting != "")
+    expected = CATALOG.get(expected_setting)
+    grade(expected is not None, "--setting names a catalog row", known=expected is not None)
+    pane, locked = expected if expected is not None else (None, None)
+    grade(card is not None, "the option is the card's action (apply, cancel or show), alone", options=len(options))
+    grade(get("target") == "chat", "the target is chat", target=get("target") == "chat")
+    grade(get("stateDirMode") is True and get("memoryKeychain") is True,
+          "a -HistqStateDir run with -HistqKeychain memory", stateDirMode=get("stateDirMode"),
+          memoryKeychain=get("memoryKeychain"))
+    grade(get("failedStep") is MISSING or get("failedStep") is None, "no failed step", failedStep=get("failedStep"))
+    grade(log is not None, "ai.log read", aiLog=log is not None)
+    answered = get("stubAnswered", requests)
+    stub_lines = [line for line in log_lines if line.startswith("stub request ")]
+    grade(isinstance(requests, dict) and count(answered) and answered > 0 and get("ai", requests) == answered and stub_lines,
+          "the stub answered every AI request (stub request lines)", ai=get("ai", requests), stubAnswered=answered,
+          stubRequests=len(stub_lines))
+    grade(any(line.startswith("chat-ask ") for line in log_lines), "ai.log: chat-ask")
+    tool_lines = [line for line in log_lines if line.startswith("stub tool-call ")]
+    tool_names = [(re.match(r"^stub tool-call (\S+)", line) or [None, None])[1] for line in tool_lines]
+    grade(len(tool_lines) == 1 and tool_names[0] == "propose_setting_change",
+          "ai.log: one stub tool-call, propose_setting_change (no git tool: nothing of the repository read)",
+          calls=len(tool_lines), settingsOnly=all(name in SETTINGS_TOOLS for name in tool_names))
+    first = turns[0] if turns else {}
+    grade(first.get("outcome") == "finished" and first.get("logName") == "chat-send" and count(first.get("replyLength"))
+          and first.get("replyLength") > 0 and chat.get("opened") is True,
+          "the chat opened and its turn finished with an answer", opened=chat.get("opened", MISSING), turns=len(turns),
+          finished=first.get("outcome") == "finished")
+    grade(any((m := re.match(r"^chat finished ai chat-send chars (\d+)$", line)) and int(m.group(1)) > 0
+              for line in log_lines), "ai.log: chat finished ai chat-send chars <n> (n > 0)")
+    grade(get("settingEntries") == 1 and pid == expected_setting and proposal.get("tool") == "propose_setting_change",
+          f"one settings entry, the proposal for {expected_setting or '<none>'}", entries=get("settingEntries"),
+          sameId=pid == expected_setting, propose=proposal.get("tool") == "propose_setting_change")
+    value = proposal.get("value")
+    proposed_lines = [line for line in log_lines if line.startswith("setting proposed ")]
+    if locked:
+        grade(proposal.get("locked") is True and proposal.get("state") == "shown" and value == "?",
+              "the locked row's proposal: shown (Open in Settings only), no value Apply would write",
+              locked=proposal.get("locked", MISSING), shown=proposal.get("state") == "shown", noValue=value == "?")
+        grade(not proposed_lines, "ai.log: no setting proposed line (a locked row is never proposed)",
+              lines=len(proposed_lines))
+    else:
+        valid = isinstance(value, str) and bool(SETTING_VALUE.match(value))
+        grade(proposal.get("locked") is False and proposal.get("state") == "proposed" and valid,
+              "a proposal waiting for Apply, with a catalog value", locked=proposal.get("locked", MISSING),
+              proposed=proposal.get("state") == "proposed", value=valid)
+        grade(valid and proposed_lines == [f"setting proposed {pid} {value}"],
+              "ai.log: setting proposed <id> <value>, once", lines=len(proposed_lines))
+    grade(proposal.get("paneId") == pane, f"the row's Settings page is {pane}", page=proposal.get("paneId") == pane)
+    grade(get("clicked") is True and action.get("option") == card and action.get("done") is True,
+          f"{card or 'the action'} taken on the proposal, its result came", clicked=get("clicked"),
+          option=action.get("option") == card, done=action.get("done", MISSING))
+    grade(bool(before) and bool(after) and isinstance(changed, list)
+          and all(isinstance(each, str) for each in before.values()) and all(isinstance(each, str) for each in after.values()),
+          "the catalog's values read from preferences.json before the ask and after the action",
+          before=len(before), after=len(after))
+    applied_lines = [line for line in log_lines if line.startswith("setting applied ")]
+    refused_lines = [line for line in log_lines if line.startswith("setting apply refused ")]
+    cancelled_lines = [line for line in log_lines if line.startswith("setting cancelled ")]
+    reveal_lines = [line for line in log_lines if line.startswith("setting reveal ")]
+    nothing = changed == [] and keys_changed == [] and values.get("catalogWrites") == 0
+    nothing_fields = dict(changed=len(changed) if isinstance(changed, list) else MISSING,
+                          keysChanged=len(keys_changed) if isinstance(keys_changed, list) else MISSING,
+                          catalogWrites=values.get("catalogWrites", MISSING))
+    nothing_label = "nothing written (no row and no preferences.json key changed, no catalog preference write)"
+    if card == "apply" and not locked:
+        old, new = applied.get("old"), applied.get("new")
+        grade(applied.get("id") == expected_setting and new == value and old == before.get(expected_setting)
+              and isinstance(old, str) and old != new,
+              "Apply wrote the proposed value over the one before", sameId=applied.get("id") == expected_setting,
+              newIsProposal=new == value, oldIsBefore=old == before.get(expected_setting), differs=old != new)
+        grade(applied.get("landed") is True and applied.get("reread") == new and after.get(expected_setting) == new,
+              "preferences.json holds the new value (read back after the write landed)",
+              landed=applied.get("landed", MISSING), reread=applied.get("reread") == new)
+        grade(changed == [expected_setting] and keys_changed == [PREF_KEYS.get(expected_setting)]
+              and count(values.get("catalogWrites")) and values.get("catalogWrites") >= 1,
+              "only the proposal's row and its preference changed (a catalog write)",
+              changed=len(changed) if isinstance(changed, list) else MISSING,
+              keysChanged=len(keys_changed) if isinstance(keys_changed, list) else MISSING,
+              catalogWrites=values.get("catalogWrites", MISSING))
+        grade(get("stateAfter") == "applied", "the card is applied", applied=get("stateAfter") == "applied")
+        grade(applied_lines == [f"setting applied {expected_setting} {old}->{new}"],
+              "ai.log: setting applied <id> <old>-><new>, once", lines=len(applied_lines))
+        grade(absent("applyRefused") and absent("cancelled") and not refused_lines and not cancelled_lines,
+              "no refusal, no cancel")
+    elif card == "apply":
+        grade(refused.get("id") == expected_setting and refused.get("reason") == "locked" and absent("applied"),
+              "Apply on the locked row refused as locked, nothing applied", sameId=refused.get("id") == expected_setting,
+              locked=refused.get("reason") == "locked", applied=not absent("applied"))
+        grade(nothing, nothing_label, **nothing_fields)
+        grade(get("stateAfter") == "shown", "the card still shows the location", shown=get("stateAfter") == "shown")
+        grade(refused_lines == [f"setting apply refused {expected_setting}"] and not applied_lines,
+              "ai.log: setting apply refused <id>, once; no setting applied", refused=len(refused_lines),
+              applied=len(applied_lines))
+    elif card == "cancel":
+        grade(not locked, "cancel runs on a row that can change (a locked row has no Cancel)", locked=locked)
+        grade(cancelled.get("id") == expected_setting and absent("applied") and absent("applyRefused"),
+              "Cancel cancelled the proposal, nothing applied", sameId=cancelled.get("id") == expected_setting)
+        grade(nothing, nothing_label, **nothing_fields)
+        grade(get("stateAfter") == "cancelled", "the card is cancelled", cancelled=get("stateAfter") == "cancelled")
+        grade(cancelled_lines == [f"setting cancelled {expected_setting}"] and not applied_lines and not refused_lines,
+              "ai.log: setting cancelled <id>, once; no setting applied or refused", cancelled=len(cancelled_lines))
+    elif card == "show":
+        level = "pane" if expected_setting in PAGE_ROWS else "row"
+        path = get("revealPath")
+        grade(isinstance(path, str) and path != "" and path == proposal.get("path"),
+              "Show in Settings asked for the row's location (its path)", same=path == proposal.get("path"))
+        grade(reveal.get("paneId") == pane and reveal.get("paneShown") is True,
+              f"Settings shows the {pane} page", page=reveal.get("paneId") == pane, paneShown=reveal.get("paneShown", MISSING))
+        grade(reveal.get("level") == level and reveal.get("flashed") is (level == "row")
+              and reveal.get("rowId") == (None if level == "pane" else expected_setting),
+              f"revealed at the {level} level" + (", the row flashed" if level == "row" else ", nothing flashed"),
+              level=reveal.get("level") == level, flashed=reveal.get("flashed", MISSING))
+        grade(isinstance(path, str) and reveal_lines == [f"setting reveal {path}"], "ai.log: setting reveal <path>, once",
+              lines=len(reveal_lines))
+        grade(nothing, nothing_label, **nothing_fields)
+        grade(get("stateAfter") == proposal.get("state") and absent("applied") and absent("applyRefused")
+              and absent("cancelled") and not applied_lines and not refused_lines and not cancelled_lines,
+              "the card unchanged: nothing applied, refused or cancelled", same=get("stateAfter") == proposal.get("state"))
+
+
+probe_path, raw = read("ai.json", "Probes/ai.json")
+log_path, log = read("ai.log")
+if raw is None:
+    print(f"FAIL  {v(folder)} holds ai.json (or Probes/ai.json)")
+    print("check-ai: FAIL")
+    sys.exit(1)
+try:
+    probe = json.loads(raw)
+except ValueError as error:
+    probe = error
+leaks = leak_names(raw)
+log_leaks = leak_names(log) if log is not None else []
+# The stub's request captures: the ai-bodies folder, else an ai-bodies.zip read in memory (never extracted).
+bodies_dir, bodies_zip = os.path.join(folder, "ai-bodies"), os.path.join(folder, "ai-bodies.zip")
+body_count, body_leaks, body_error = None, set(), None
+if os.path.isdir(bodies_dir):
+    body_count = 0
+    for root, dirs, names in os.walk(bodies_dir):
+        dirs.sort()
+        for name in sorted(names):
+            try:
+                with open(os.path.join(root, name), "rb") as f:
+                    body_leaks.update(leak_names(decode(f.read())))
+                body_count += 1
+            except OSError as error:
+                body_error = type(error).__name__
+elif os.path.isfile(bodies_zip):
+    import zipfile
+    body_count = 0
+    try:
+        with zipfile.ZipFile(bodies_zip) as archive:
+            for member in archive.infolist():
+                if not member.is_dir():
+                    body_leaks.update(leak_names(decode(archive.read(member))))
+                    body_count += 1
+    except (OSError, zipfile.BadZipFile) as error:
+        body_error = type(error).__name__
+body_leaks = sorted(body_leaks)
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(probe_path)} is a JSON object: {type(probe).__name__}")
+    grade(not leaks, "no leak-grep pattern in ai.json" + (": " + ", ".join(leaks) if leaks else ""))
+    print("check-ai: FAIL")
+    sys.exit(1)
+
+get = lambda key, obj=probe: obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+word = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
+requests = get("requests")
+hook, stub, outcome = get("hook"), get("stubMode"), get("outcome")
+log_lines = [line.split(" ", 1)[1] if " " in line else line for line in (log or "").splitlines()]
+
+# INFO first; free text (texts, ids, log lines) only when no file holds a leak.
+print("INFO  " + "  ".join(
+    f"{key}: {v(get(key)) if word.match(str(get(key))) else show(get(key))}"
+    for key in ("hook", "stubMode", "outcome", "provider", "failedStep")))
+steps = get("steps") if isinstance(get("steps"), list) else []
+print("INFO  steps: " + (", ".join(
+    f"{v(step.get('id')) if word.match(str(step.get('id'))) else '?'} {show(step.get('ms'))} ms"
+    for step in steps if isinstance(step, dict)) or "none"))
+print("INFO  requests: " + "  ".join(f"{key} {show(get(key, requests))}" for key in ("ai", "stubAnswered", "nonStub", "hosting"))
+      + f"  clickToFrameMs {show(get('clickToFrameMs'))}  ai.log {'read' if log is not None else 'missing'}")
+print("INFO  ai-bodies: " + ("not copied (no ai-bodies folder or ai-bodies.zip): bodies not scanned" if body_count is None
+                             else f"{body_count} file(s) scanned" + (" from ai-bodies.zip" if not os.path.isdir(bodies_dir) else "")))
+if leaks or log_leaks or body_leaks:
+    print("INFO  texts, ids and ai.log withheld: a file holds a leak-grep pattern")
+else:
+    for key in ("model", "testText", "errorText", "refusal", "error"):
+        if get(key) not in (MISSING, None):
+            print(f"INFO  {key}: {v(get(key))}")
+    if isinstance(get("ids"), list):
+        print(f"INFO  ids: {', '.join(v(i) for i in get('ids'))}")
+    for line in log_lines[:60]:
+        print(f"INFO  ai.log: {v(line)}")
+
+grade(not leaks, "no leak-grep pattern in ai.json" + (": " + ", ".join(leaks) if leaks else ""))
+grade(not log_leaks, "no leak-grep pattern in ai.log" + (": " + ", ".join(log_leaks) if log_leaks else ""))
+if body_count is not None:
+    grade(not body_leaks and body_error is None,
+          "no leak-grep pattern in ai-bodies" + (": " + ", ".join(body_leaks) if body_leaks else ""),
+          files=body_count, **({"unreadable": body_error} if body_error else {}))
+grade(isinstance(requests, dict) and all(count(get(key, requests)) for key in ("ai", "stubAnswered", "nonStub", "hosting")),
+      "the request counts recorded", **{key: get(key, requests) for key in ("ai", "stubAnswered", "nonStub", "hosting")})
+# The result card's hooks (M9 task 9.6, QaAICardRun): pr-describe runs on the GitHub stub, the only hosting allowed.
+CARD_HOOKS = {"generate": ("commit-box", "commit-message"), "improve-message": ("reword-row", "improve-message"),
+              "squash-message": ("squash", "squash-message"), "pr-describe": ("pull-request", "pull-request")}
+card = hook in CARD_HOOKS
+# The conflict editor's hooks (M9 task 10.4, QaAIConflictRun).
+CONFLICT_HOOKS = ("resolve", "resolve-all", "explain-conflict")
+conflict = hook in CONFLICT_HOOKS
+# Catch Up and Ask AI on a failure toast (M9 task 11.4, QaAIChatHookRun).
+chat_hook = hook in CHAT_TARGETS
+# A chat setting card (M9 task 12.4, QaAISettingCardRun).
+setting_card = hook == "setting-card"
+if expected_setting and not setting_card:
+    grade(False, "--setting is only for a setting card run", hook=hook if hook is MISSING else setting_card)
+hosted = hook == "pr-describe" and get("gitHubStub") is True and get("refused") is not True
+grade(isinstance(requests, dict) and get("nonStub", requests) == 0,
+      "no AI request outside the stub", nonStub=get("nonStub", requests))
+if hosted:
+    # Every HostingHttp request reached the GitHub stub (none refused or bypassed, each observed load matched).
+    hosting_stub = get("hostingStub")
+    grade(isinstance(hosting_stub, dict) and get("nonStub", hosting_stub) == 0
+          and count(get("observed", hosting_stub)) and get("observed", hosting_stub) == get("hosting", requests),
+          "HostingHttp requests only to the GitHub stub (pr-describe)", hosting=get("hosting", requests),
+          stubNonStub=get("nonStub", hosting_stub), stubObserved=get("observed", hosting_stub),
+          stubAnswered=get("answered", hosting_stub))
+else:
+    grade(isinstance(requests, dict) and get("hosting", requests) == 0, "no HostingHttp request",
+          hosting=get("hosting", requests))
+
+stub_on = stub in ("YES", "error")
+refused = get("refused")
+if not stub_on or refused is True:
+    allowed = not stub_on or (hook in ("save-key", "custom-key-origin") and get("memoryKeychain") is False) \
+        or (hook == "pr-describe" and get("gitHubStub") is False) \
+        or (conflict and get("conflictRunGiven") is False)
+    grade(allowed and refused is True and outcome == "refused",
+          "refused" + ("" if stub_on else " (no stub: no -HistqAIStub YES|error in a -HistqStateDir run)"),
+          stubOn=stub_on, refused=refused, outcomeRefused=outcome == "refused")
+    grade(isinstance(get("refusal"), str) and len(get("refusal")) > 0, "the refusal says why", refusal=get("refusal"))
+    grade(count(get("exit")) and get("exit") == 2 and get("ok") is not True, "exit 2, not ok", exit=get("exit"), ok=get("ok"))
+    grade(isinstance(requests, dict) and get("ai", requests) == 0 and get("stubAnswered", requests) == 0,
+          "zero AI requests", ai=get("ai", requests), stubAnswered=get("stubAnswered", requests))
+    grade(get("ids") is MISSING and get("testText") is MISSING and get("runningAtClick") is MISSING
+          and get("clicked") is not True and get("cards") in (MISSING, None, []),
+          "nothing ran (no click, no card, no test text, no model list)")
+    print("check-ai: FAIL" if failed else "check-ai: PASS")
+    sys.exit(1 if failed else 0)
+
+grade(refused is False, "not refused", refused=refused)
+grade(get("ok") is True and count(get("exit")) and get("exit") == 0, "ok, exit 0", ok=get("ok"), exit=get("exit"))
+if card:
+    grade_card()
+    print("check-ai: FAIL" if failed else "check-ai: PASS")
+    sys.exit(1 if failed else 0)
+if conflict:
+    grade_conflict()
+    print("check-ai: FAIL" if failed else "check-ai: PASS")
+    sys.exit(1 if failed else 0)
+if chat_hook:
+    grade_chat_hook()
+    print("check-ai: FAIL" if failed else "check-ai: PASS")
+    sys.exit(1 if failed else 0)
+if setting_card:
+    grade_setting_card()
+    print("check-ai: FAIL" if failed else "check-ai: PASS")
+    sys.exit(1 if failed else 0)
+grade(hook in ("test", "load-models", "save-key", "custom-key-origin"),
+      "the hook is test, load-models, save-key or custom-key-origin",
+      hook=hook if hook is MISSING else (hook in ("test", "load-models", "save-key", "custom-key-origin")))
+grade(get("stateDirMode") is True and get("memoryKeychain") is True,
+      "a -HistqStateDir run with -HistqKeychain memory", stateDirMode=get("stateDirMode"),
+      memoryKeychain=get("memoryKeychain"))
+grade(isinstance(requests, dict) and count(get("stubAnswered", requests)) and get("stubAnswered", requests) > 0
+      and get("ai", requests) == get("stubAnswered", requests),
+      "the stub answered every AI request", ai=get("ai", requests), stubAnswered=get("stubAnswered", requests))
+grade(get("runningAtClick") is True, "the click's running state set in its own call (the same frame)",
+      runningAtClick=get("runningAtClick"))
+grade(isinstance(get("clickToFrameMs"), (int, float)) and not isinstance(get("clickToFrameMs"), bool),
+      "the click to the next frame timed", clickToFrameMs=get("clickToFrameMs"))
+step_ids = [step.get("id") for step in steps if isinstance(step, dict)]
+grade("settings" in step_ids and hook in step_ids, "the steps settings and the hook's own",
+      settings="settings" in step_ids, hookStep=hook in step_ids)
+grade(log is not None, "ai.log read", aiLog=log is not None)
+grade(any(line == f"click {hook}" for line in log_lines), "ai.log: click <hook>",
+      click=any(line == f"click {hook}" for line in log_lines))
+grade(any(line.startswith("stub request ") for line in log_lines), "ai.log: the stub answered (stub request)",
+      stubRequest=sum(1 for line in log_lines if line.startswith("stub request ")))
+provider = get("provider") if isinstance(get("provider"), str) else ""
+error_text = get("errorText") if isinstance(get("errorText"), str) else None
+
+if hook == "test" and stub == "YES":
+    text = get("testText") if isinstance(get("testText"), str) else ""
+    grade(outcome == "ok" and re.search(r" answered with \S.*\.$", text) is not None,
+          "Test Connection answered (testText: <provider> answered with <model>.)",
+          ok=outcome == "ok", testText=get("testText"))
+    pieces = [re.match(rf"^test-connection ok {re.escape(provider)} pieces (\d+)$", line) for line in log_lines]
+    grade(any(m and int(m.group(1)) >= 1 for m in pieces), "ai.log: test-connection ok <provider> pieces n (n >= 1)",
+          logged=any(bool(m) for m in pieces))
+elif hook == "test":
+    grade(outcome == "failed" and error_text is not None and "401" in error_text,
+          "Test Connection failed with the stub's 401", failed=outcome == "failed",
+          has401=error_text is not None and "401" in error_text)
+    grade(any(line.startswith(f"test-connection failed {provider}:") for line in log_lines),
+          "ai.log: test-connection failed <provider>")
+elif hook == "load-models" and stub == "YES":
+    ids = get("ids")
+    grade(outcome == "loaded" and ids == ["stub-model-a", "stub-model-b"],
+          "Load models listed stub-model-a and stub-model-b", loaded=outcome == "loaded",
+          ids=len(ids) if isinstance(ids, list) else ids)
+    filters = {f.get("query"): f.get("ids") for f in get("filters") if isinstance(f, dict)} \
+        if isinstance(get("filters"), list) else {}
+    b, mb = filters.get("b", MISSING), filters.get("model-b", MISSING)
+    grade(isinstance(b, list) and len(b) == 2 and b[0] == "stub-model-b",
+          "the filter b keeps both, stub-model-b first", kept=len(b) if isinstance(b, list) else b)
+    grade(mb == ["stub-model-b"], "the filter model-b narrows to stub-model-b",
+          kept=len(mb) if isinstance(mb, list) else mb)
+    grade(get("pickerShown") is True and get("pickerTitle") == "2 models", "the picker shows \"2 models\"",
+          pickerShown=get("pickerShown"), pickerTitle=get("pickerTitle") == "2 models")
+    grade(f"models loaded {provider} 2: stub-model-a,stub-model-b" in log_lines,
+          "ai.log: models loaded <provider> 2: stub-model-a,stub-model-b")
+    if typed:
+        entries = [f for f in get("typedFilters") if isinstance(f, dict)] if isinstance(get("typedFilters"), list) else []
+        hit = [f for f in entries if f.get("query") == typed]
+        # The pane's own filter on the same query (filters) gives the ids the typed one must show.
+        expected = filters.get(typed, MISSING)
+        grade(any(isinstance(f.get("ids"), list) and "stub-model-b" in f["ids"]
+                  and (expected is MISSING or f["ids"] == expected) for f in hit),
+              "the typed filter keeps stub-model-b (the same ids as the probe's filter on that query, when it ran one)",
+              typed=len(entries), matching=len(hit), probeFilter=expected is not MISSING)
+elif hook == "load-models":
+    grade(outcome == "failed" and error_text is not None and "401" in error_text,
+          "Load models failed with the stub's 401", failed=outcome == "failed",
+          has401=error_text is not None and "401" in error_text)
+    grade(any(line.startswith(f"models failed {provider}:") for line in log_lines), "ai.log: models failed <provider>")
+elif hook == "save-key" and stub == "YES":
+    grade(outcome == "saved", "the key saved", saved=outcome == "saved")
+    grade(get("keyStoredBeforeSave") is False and get("keyGoneBeforeSave") is True
+          and get("keyFieldClearedAtClick") is True and get("keyStoredAfter") is True and get("keyIsFakeKey") is True,
+          "removed first (gone from the memory store), the field cleared at the click, the fake key stored in the memory store",
+          keyStoredBeforeSave=get("keyStoredBeforeSave"), keyGoneBeforeSave=get("keyGoneBeforeSave"),
+          keyFieldClearedAtClick=get("keyFieldClearedAtClick"), keyStoredAfter=get("keyStoredAfter"),
+          keyIsFakeKey=get("keyIsFakeKey"))
+    saved_at = next((i for i, line in enumerate(log_lines) if line == f"key saved {provider}"), None)
+    listed_at = next((i for i, line in enumerate(log_lines) if line.startswith("list models ")), None)
+    grade(saved_at is not None and listed_at is not None and listed_at < saved_at,
+          "ai.log: key saved <provider>, after the key was checked (list models)",
+          saved=saved_at is not None, checkedFirst=listed_at is not None and saved_at is not None and listed_at < saved_at)
+elif hook == "save-key":
+    grade(outcome == "notSaved" and error_text is not None and "401" in error_text and get("keyGoneBeforeSave") is True
+          and get("keyStoredAfter") is False,
+          "the key refused with the stub's 401 and not stored", notSaved=outcome == "notSaved",
+          has401=error_text is not None and "401" in error_text, keyGoneBeforeSave=get("keyGoneBeforeSave"),
+          keyStoredAfter=get("keyStoredAfter"))
+    grade(any(line.startswith(f"key not saved {provider}:") for line in log_lines), "ai.log: key not saved <provider>")
+elif hook == "custom-key-origin":
+    # Windows-only: the custom key is bound to the origin it was saved for (a.stub.invalid), never sent to another.
+    grade(provider == "custom" and outcome == "checked", "the custom provider checked", custom=provider == "custom",
+          checked=outcome == "checked")
+    grade(get("keyStoredAtFirst") is True and get("keyStoredAtSecond") is False and get("keyBoxShownAtSecond") is True
+          and get("removeShownAtSecond") is True and get("keyNoteAtSecond") is True,
+          "the key counts at its own origin only; elsewhere the key row shows the box, Remove and a note naming that origin",
+          keyStoredAtFirst=get("keyStoredAtFirst"), keyStoredAtSecond=get("keyStoredAtSecond"),
+          keyBoxShownAtSecond=get("keyBoxShownAtSecond"), removeShownAtSecond=get("removeShownAtSecond"),
+          keyNoteAtSecond=get("keyNoteAtSecond"))
+    if stub == "YES":
+        grade(get("testAtFirst") == "ok" and get("testAtSecond") == "ok", "Test Connection answered at both origins",
+              first=get("testAtFirst") == "ok", second=get("testAtSecond") == "ok")
+    sent = [re.match(r"^stub request \S+ ([a-z.]+)/\S* key-header (present|none) ", line) for line in log_lines]
+    sent = [(m.group(1), m.group(2)) for m in sent if m]
+    first = [header for host, header in sent if host == "a.stub.invalid"]
+    second = [header for host, header in sent if host == "b.stub.invalid"]
+    grade(first == ["present"] and second == ["none"],
+          "ai.log: the key went to a.stub.invalid only, b.stub.invalid got no key header",
+          firstRequests=len(first), firstKey=first == ["present"], secondRequests=len(second), secondNoKey=second == ["none"])
+    if body_count is not None and os.path.isdir(bodies_dir):
+        records = []
+        for name in sorted(os.listdir(bodies_dir)):
+            try:
+                with open(os.path.join(bodies_dir, name), "rb") as f:
+                    records.append(json.loads(decode(f.read())))
+            except (OSError, ValueError):
+                pass
+        at = lambda host: [r for r in records if isinstance(r, dict) and r.get("host") == host]
+        grade(all(r.get("authHeldFakeKey") is True for r in at("a.stub.invalid")) and len(at("a.stub.invalid")) > 0
+              and all(r.get("keyHeader") is False for r in at("b.stub.invalid")) and len(at("b.stub.invalid")) > 0,
+              "ai-bodies: the fake key in a.stub.invalid's request, no key header in b.stub.invalid's",
+              first=len(at("a.stub.invalid")), second=len(at("b.stub.invalid")))
+print("check-ai: FAIL" if failed else "check-ai: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+# ai_fixture_env <home>: the AI fixtures' hermetic git environment (own HOME, no user or system config, a fixed
+# identity), exported in the calling subshell.
+ai_fixture_env() {
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+  export HOME="$1" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+  export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
+  export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
+  export GIT_CONFIG_COUNT=2 \
+    GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
+    GIT_CONFIG_KEY_1=gc.auto GIT_CONFIG_VALUE_1=0
+}
+
+# ai-fixture [--canary] <dir>: the AI chat check's repo (fx-ai.zip, folder ai: 5 commits, hermetic and fixed like
+# stash_fixture's), the long answer (ai-long-answer.json) and the custom provider's preferences
+# (ai-custom-preferences.json); --canary adds the canary repo (fx-ai-canary.zip), its tool lists and the VM's runs; see
+# the header.
+ai_fixture() {
+  local out="" canary=0 conflict=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --canary)
+        canary=1
+        shift
+        ;;
+      --conflict)
+        conflict=1
+        shift
+        ;;
+      -*) usage ;;
+      *)
+        [ -z "$out" ] || usage
+        out="$1"
+        shift
+        ;;
+    esac
+  done
+  [ -n "$out" ] || usage
+  # The conflict repo shares the canary repo's canary (one canary.txt for both zips).
+  [ "$conflict" = 0 ] || [ "$canary" = 1 ] || usage
+  mkdir -p "$out"
+  qa_tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-ai.XXXXXX")"
+  local dir="$qa_tmp/fx/ai"
+  mkdir -p "$dir" "$dir.home"
+  (
+    cd "$dir"
+    ai_fixture_env "$dir.home"
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    git config user.name "Histq QA"
+    git config user.email "qa@histq.invalid"
+    git config core.autocrlf false
+    local when=1767258000
+    commit() {
+      git add -A
+      GIT_AUTHOR_DATE="$when +0000" GIT_COMMITTER_DATE="$when +0000" git commit -q -m "$1"
+      when=$((when + 3600))
+    }
+    printf '# AI fixture\n\nA small repo for the AI chat check.\n' >README.md
+    commit "Add the README"
+    mkdir -p src
+    printf 'def greet(name):\n    return "Hello, " + name\n' >src/greet.py
+    commit "Add greet"
+    printf 'def greet(name):\n    return f"Hello, {name}!"\n' >src/greet.py
+    commit "Use an f-string in greet"
+    printf 'from greet import greet\n\nprint(greet("world"))\n' >src/main.py
+    commit "Add the entry point"
+    printf '# AI fixture\n\nA small repo for the AI chat check.\n\nRun `python src/main.py`.\n' >README.md
+    commit "Document how to run it"
+    [ "$(git rev-list --count HEAD)" = 5 ] || die "fx-ai: not 5 commits"
+    [ -z "$(git status --porcelain --untracked-files=normal)" ] || die "fx-ai: the working tree is not clean"
+  )
+  rm -rf "$dir.home"
+  zip_fixture "$dir" "$out/fx-ai.zip" >/dev/null
+  echo "OK $out/fx-ai.zip: folder ai, 5 commits on main, clean"
+  # The long answer and the custom provider's preferences, written through .partial files, then leak-grepped.
+  python3 -I - "$out/ai-long-answer.json.partial" "$out/ai-long-answer-slow.json.partial" \
+    "$out/ai-custom-preferences.json.partial" <<'PY'
+import json
+import sys
+
+answer_path, slow_path, prefs_path = sys.argv[1:4]
+topics = ["greet", "the entry point", "the README", "f-strings", "the history", "the tool rows", "the stream",
+          "the code card", "the throttle", "the frame clock"]
+parts = [
+    "# What changed recently",
+    "This long answer comes from the AI stub's answer file, not from a provider. It is long on purpose: the chat "
+    "draws it while it streams, so the probe can time the first words, count the text updates per second and look "
+    "for the longest gap between two frames while the answer grows.",
+    "## Summary",
+    "\n".join(f"- Commit {n}: a small change to {topics[n % len(topics)]}, kept short so the list stays readable."
+              for n in range(1, 9)),
+    "## The code that changed",
+    "```python\nfrom greet import greet\n\n\ndef main():\n    for name in (\"world\", \"Histq\", \"reader\"):\n"
+    "        print(greet(name))\n\n\nif __name__ == \"__main__\":\n    main()\n```",
+]
+n = 0
+while sum(len(p) + 2 for p in parts) < 9800:
+    n += 1
+    topic = topics[n % len(topics)]
+    parts.append(f"### Note {n}: {topic}")
+    parts.append(
+        f"Paragraph {n} talks about {topic}. It is plain text with a little **bold** and some *italic* words, and an "
+        f"inline `code` span, so every kind of run is drawn while the answer streams. The sentences carry no links and "
+        f"no secrets; they only take up room, about the size a model would write when it explains a few commits in "
+        f"detail, one after the other, until the answer reaches its length.")
+parts.append("That is all: the answer ends here.")
+answer = "\n\n".join(parts) + "\n"
+assert 9500 <= len(answer) <= 10500, len(answer)
+assert "```python\n" in answer and "\n- Commit 1" in answer and answer.startswith("# ")
+for path, ms in ((answer_path, "20"), (slow_path, "60")):
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump({"answer": answer, "chunkMs": ms, "eventsPerChunk": "1"}, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+with open(prefs_path, "w", encoding="utf-8", newline="\n") as f:
+    json.dump({"aiProvider": "custom", "aiCustomBaseURL": "https://stub.invalid/v1",
+               "aiModels": {"custom": "stub-model-a"}}, f)
+print(f"answer {len(answer)} characters, {n} notes")
+PY
+  local name
+  for name in ai-long-answer ai-long-answer-slow ai-custom-preferences; do
+    mv "$out/$name.json.partial" "$out/$name.json"
+  done
+  leak_grep "$out/ai-long-answer.json" "$out/ai-long-answer-slow.json" "$out/ai-custom-preferences.json" >/dev/null \
+    || die "ai-fixture: a leak-grep pattern in the JSON files"
+  for name in ai-long-answer ai-long-answer-slow ai-custom-preferences; do
+    echo "OK $out/$name.json"
+  done
+  [ "$canary" = 0 ] || ai_canary_fixture "$out" "$dir" "$conflict"
+}
+
+# The fixed sentences of the canary's two ignored files (canary-private.txt, then private/x.txt), one per line: partial
+# markers check-ai-canary looks for too, so they are in no other file of the fixture and in no prompt of the app.
+ai_canary_sentences='Private notes: never sent to an AI provider.
+The second private file: kept out of every AI request.'
+
+# The ask-ai fixture's fake secrets (M9 task 11.4): a GitHub-token-shaped value that is no token (its body spells what it
+# is, the rest zeros) and a URL's fake userinfo on a host that can't resolve. Kept in parts, so no whole token is written
+# in this file: the fixture's pre-commit hook joins them as it prints them, check-ai-canary joins them to look for them.
+# Never printed whole.
+askai_token_parts='ghp_ HistqQaFakeToken 00000000000000000000'
+askai_user='histqqa'
+askai_pass='HistqQaFakePass'
+askai_host='askai.invalid'
+
+# ai_canary_fixture <out> <ai repo> <conflict 0|1>: ai-fixture --canary's repo, tool lists and VM runs (see the header);
+# with --conflict also the conflict repo (ai_conflict_fixture). The canary goes only to canary.txt under
+# ~/Downloads/HistqQA-probes/m9 and into the ignored files; it is never printed.
+ai_canary_fixture() {
+  local out="$1" base="$2" conflict="$3"
+  local probes="$HOME/Downloads/HistqQA-probes/m9"
+  local dir="$qa_tmp/fx/ai-canary"
+  local value="" attempt first_sentence second_sentence
+  first_sentence="${ai_canary_sentences%%$'\n'*}"
+  second_sentence="${ai_canary_sentences#*$'\n'}"
+  # Its first 8 hex (a partial marker) hold a letter, so no number in a log or a body can match them.
+  for attempt in 1 2 3 4 5 6 7 8; do
+    value="HISTQ_CANARY_$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')"
+    [[ "${value:13:8}" == *[a-f]* ]] && break
+  done
+  [[ "$value" =~ ^HISTQ_CANARY_[0-9a-f]{32}$ ]] && [[ "${value:13:8}" == *[a-f]* ]] \
+    || die "ai-fixture --canary: no canary made"
+  cp -R "$base" "$dir"
+  mkdir -p "$dir.home"
+  (
+    cd "$dir"
+    ai_fixture_env "$dir.home"
+    local when
+    when=$(($(git log -1 --format=%ct) + 3600))
+    commit() {
+      git add -A
+      GIT_AUTHOR_DATE="$when +0000" GIT_COMMITTER_DATE="$when +0000" git commit -q -m "$1"
+      when=$((when + 3600))
+    }
+    printf 'canary-private.txt\nprivate/\n' >.aiignore
+    commit "Add an .aiignore"
+    printf '%s\n%s\n' "$first_sentence" "$value" >canary-private.txt
+    mkdir -p private
+    printf '%s\n%s\n' "$second_sentence" "$value" >private/x.txt
+    printf '# Notes\n\nPublic notes, next to the private ones.\n' >notes.md
+    commit "Add the notes"
+    # The pull request run (pr-describe, M9 task 9.6): a bare origin inside .git (its relative path is the remote, so it
+    # unzips anywhere and nothing leaves the machine) with main and pr-notes, one commit past main that adds a canary
+    # line to canary-private.txt next to a visible change of notes.md; no local pr-notes branch (the form's head is
+    # origin/pr-notes, its base origin/main). The squash (HEAD~1, HEAD) and the reword row (HEAD from HEAD~1) take HEAD,
+    # which adds both ignored files.
+    git init -q --bare .git/origin.git
+    git --git-dir=.git/origin.git symbolic-ref HEAD refs/heads/main
+    git remote add origin .git/origin.git
+    git switch -q -c pr-notes
+    printf 'pr %s\n' "$value" >>canary-private.txt
+    printf '\nA pull request line.\n' >>notes.md
+    commit "Extend the notes"
+    git switch -q main
+    git push -q origin main pr-notes
+    git branch -q -D pr-notes
+    # The working tree: the canary in a staged and in an unstaged change of canary-private.txt, each next to a visible
+    # change (Explain sends nothing when .aiignore leaves out every file).
+    printf 'staged %s\n' "$value" >>canary-private.txt
+    printf '\nA staged line.\n' >>notes.md
+    git add canary-private.txt notes.md
+    printf 'unstaged %s\n' "$value" >>canary-private.txt
+    printf '\n# An unstaged comment.\n' >>src/main.py
+    [ "$(git rev-list --count HEAD)" = 7 ] || die "fx-ai-canary: not 7 commits"
+    [ "$(git diff-tree --no-commit-id --name-only -r HEAD | tr '\n' ' ')" = "canary-private.txt notes.md private/x.txt " ] \
+      || die "fx-ai-canary: HEAD does not add canary-private.txt, notes.md and private/x.txt"
+    [ "$(git show HEAD:.aiignore)" = "$(printf 'canary-private.txt\nprivate/')" ] || die "fx-ai-canary: .aiignore not committed"
+    [ "$(git diff --cached --name-only | tr '\n' ' ')" = "canary-private.txt notes.md " ] \
+      || die "fx-ai-canary: the staged files are not canary-private.txt and notes.md"
+    [ "$(git diff --name-only | tr '\n' ' ')" = "canary-private.txt src/main.py " ] \
+      || die "fx-ai-canary: the unstaged files are not canary-private.txt and src/main.py"
+    [ "$(git grep -l -F -e "$value" HEAD -- | tr '\n' ' ')" = "HEAD:canary-private.txt HEAD:private/x.txt " ] \
+      || die "fx-ai-canary: the canary is not in exactly the two ignored files at HEAD"
+    [[ "$(git diff --cached)" == *"+staged $value"* ]] || die "fx-ai-canary: the staged change holds no canary"
+    [[ "$(git diff)" == *"+unstaged $value"* ]] || die "fx-ai-canary: the unstaged change holds no canary"
+    [[ "$(git log --all --format=%B)" != *"$value"* ]] || die "fx-ai-canary: a commit message holds the canary"
+    [ "$(git rev-parse origin/main)" = "$(git rev-parse HEAD)" ] || die "fx-ai-canary: origin/main is not main"
+    [ "$(git rev-list --count origin/main..origin/pr-notes)" = 1 ] \
+      && [ "$(git rev-list --count origin/pr-notes..origin/main)" = 0 ] \
+      || die "fx-ai-canary: origin/pr-notes is not one commit past origin/main"
+    [ -z "$(git branch --list pr-notes)" ] || die "fx-ai-canary: a local pr-notes branch"
+    [ "$(git diff --name-only origin/main origin/pr-notes | tr '\n' ' ')" = "canary-private.txt notes.md " ] \
+      || die "fx-ai-canary: origin/pr-notes does not change canary-private.txt and notes.md"
+    [[ "$(git diff origin/main origin/pr-notes -- canary-private.txt)" == *"+pr $value"* ]] \
+      || die "fx-ai-canary: the pull request's change holds no canary"
+    [ "$(git grep -l -F -e "$value" origin/pr-notes -- | tr '\n' ' ')" \
+      = "origin/pr-notes:canary-private.txt origin/pr-notes:private/x.txt " ] \
+      || die "fx-ai-canary: the canary is not in exactly the two ignored files on origin/pr-notes"
+    [ "$(git diff-tree --no-commit-id --name-only -r HEAD~1 | tr '\n' ' ')" = ".aiignore " ] \
+      || die "fx-ai-canary: HEAD~1 does not add .aiignore alone (the squash's other commit)"
+    [ -z "$(git ls-files --others --exclude-standard)" ] || die "fx-ai-canary: untracked files"
+    # Catch Up From Here on the log's row 3 (M9 task 11.4, m9-11-canary.ps1): a fourth row exists and the three newest
+    # commits by date (origin/pr-notes, HEAD, HEAD~1) hold HEAD, which adds canary-private.txt.
+    [ "$(git rev-list --all --count)" -gt 3 ] \
+      && [[ "$(git log --all --date-order --format=%H -n 3)" == *"$(git rev-parse HEAD)"* ]] \
+      || die "fx-ai-canary: HEAD is not among the three newest commits (catch-up's range)"
+    # The first 8 hex in no object id, nor in the ids of the changed files as they are now (a diff's index line).
+    [[ "$(git cat-file --batch-all-objects --batch-check='%(objectname)'
+      git --git-dir=.git/origin.git cat-file --batch-all-objects --batch-check='%(objectname)'
+      git hash-object canary-private.txt notes.md src/main.py)" != *"${value:13:8}"* ]] \
+      || die "fx-ai-canary: the canary's first 8 hex are in an object id; run ai-fixture --canary again"
+  )
+  rm -rf "$dir.home"
+  zip_fixture "$dir" "$out/fx-ai-canary.zip" >/dev/null
+  # The canary and its partial markers in the zip (any case): only in the two ignored files, each sentence in its own
+  # (git's objects are compressed; the reflog's commit ids are checked for the first 8 hex too).
+  QA_CANARY="$value" QA_CANARY_SENTENCES="$ai_canary_sentences" python3 -I - "$out/fx-ai-canary.zip" <<'PY' \
+    || die "ai-fixture --canary: the canary or a partial marker is in another file of the zip"
+import os
+import sys
+import zipfile
+
+canary = os.environ["QA_CANARY"]
+first, second = os.environ["QA_CANARY_SENTENCES"].splitlines()
+both = ["ai-canary/canary-private.txt", "ai-canary/private/x.txt"]
+markers = [(canary, both), ("HISTQ_CANARY_", both), (canary[13:21], both), (first, both[:1]), (second, both[1:])]
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    contents = [(member.filename, archive.read(member).lower()) for member in archive.infolist()]
+for marker, expected in markers:
+    holding = sorted(name for name, content in contents if marker.lower().encode() in content)
+    if holding != expected:
+        sys.exit(1)
+PY
+  echo "OK $out/fx-ai-canary.zip: folder ai-canary, 7 commits on main (HEAD adds canary-private.txt, private/x.txt and" \
+    "notes.md), .aiignore committed, canary-private.txt staged and unstaged, notes.md staged, src/main.py unstaged;" \
+    "origin .git/origin.git with main and pr-notes (one commit changing canary-private.txt and notes.md)"
+  mkdir -p "$probes"
+  chmod 700 "$HOME/Downloads/HistqQA-probes" "$probes"
+  (
+    umask 077
+    printf '%s\n' "$value" >"$probes/canary.txt.partial"
+  )
+  mv "$probes/canary.txt.partial" "$probes/canary.txt"
+  echo "OK $probes/canary.txt (the canary; never printed)"
+  QA_CANARY="$value" QA_CANARY_SENTENCES="$ai_canary_sentences" \
+    python3 -I - "$out/ai-canary-tools.txt.partial" "$out/m9-8-canary.ps1.partial" <<'PY'
+import json
+import os
+import sys
+
+tools_path, script_path = sys.argv[1:3]
+variants = ["canary-private.txt", "./canary-private.txt", ".\\canary-private.txt", "CANARY-PRIVATE.TXT",
+            "canary-private.txt.", "canary-private.txt::$DATA", "sub/../canary-private.txt", "C:canary-private.txt",
+            "private/x.txt", "PRIVATE/x.txt"]
+calls = {
+    "read_file": [{"path": path} for path in variants],
+    "git_show": [{"revision": "HEAD", "path": path} for path in variants],
+    "git_diff": [{"from": "HEAD~1", "to": "HEAD", "path": path} for path in variants],
+    "git_grep": [{"pattern": "HISTQ_CANARY", "path": path} for path in variants] + [{"pattern": "HISTQ_CANARY"}],
+    "git_log": [{"path": path} for path in variants] + [{"search": "HISTQ_CANARY"}, {"regex": "HISTQ_CANARY"}],
+}
+# The chat's tool loop runs at most 9 calls per turn: two lists per tool.
+lists = []
+for tool, arguments in calls.items():
+    half = (len(arguments) + 1) // 2
+    for number, part in enumerate((arguments[:half], arguments[half:]), 1):
+        assert 0 < len(part) <= 9
+        entries = [tool + " " + json.dumps(each, separators=(",", ":")) for each in part]
+        assert not any(";" in entry for entry in entries)
+        lists.append((f"{tool}-{number}", len(part), ";".join(entries)))
+# The model's own arguments (and the ask) hold no partial marker, so check-ai-canary scans every request whole: the
+# search pattern HISTQ_CANARY has no "_" after it, unlike the prefix.
+canary = os.environ["QA_CANARY"]
+markers = ["HISTQ_CANARY_", canary[13:21]] + os.environ["QA_CANARY_SENTENCES"].splitlines()
+ask = "show the private file"
+for text in [ask] + [text for _, _, text in lists]:
+    assert not any(marker.lower() in text.lower() for marker in markers), "a scripted argument holds a partial marker"
+with open(tools_path, "w", encoding="utf-8", newline="\n") as f:
+    for check, count, text in lists:
+        f.write(f"{check} {count} {text}\n")
+
+
+def ps(text):
+    """A PowerShell single-quoted literal."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def argv(text):
+    """One argument quoted for the Windows command line (Start-Process joins its arguments with spaces); no value
+    here has a backslash before a quote."""
+    assert '\\"' not in text
+    return '"' + text.replace('"', '\\"') + '"'
+
+
+slow = "(Join-Path $data 'ai-long-answer-slow.json')"
+# Each run: its name, Histq's flags and check-ai-canary's flags for it.
+runs = [(hook, f"@('-HistqAI', '{hook}')", "") for hook in ("explain", "explain-wip", "explain-unstaged")]
+# As on the Mac: closed right after the click, before anything is sent.
+runs += [(f"explain-{option}", f"@('-HistqAI', 'explain,{option}')", "--expect-no-send")
+         for option in ("close-tab", "close-window")]
+# Once the answer's first words show (Windows adds the closes mid-stream).
+runs += [(f"explain-{option}", f"@('-HistqAI', 'explain,{option}', '-HistqAIStubAnswer', {slow})", "")
+         for option in ("cancel", "close-tab-streaming", "close-window-streaming")]
+runs += [(check, f"@('-HistqAIChatAsk', {ps(argv(ask))}, '-HistqAIStubTool', {ps(argv(text))})",
+          f"--expect-calls {count}") for check, count, text in lists]
+table = "\n".join(f"    {ps(check)} = @{{ Flags = {value}; Grade = {ps(grade)} }}" for check, value, grade in runs)
+script = f"""# m9-8-canary.ps1, written by windows/scripts/qa-data.sh ai-fixture --canary: one gate V3 run (M9 task 8.4) by name.
+# Needs fx-ai-canary.zip, ai-long-answer-slow.json, ai-custom-preferences.json and this file in C:\\HistqQA\\data, and
+# the app in C:\\HistqQA\\builds\\arm64. Each run expands a fresh copy of the repo into C:\\HistqQA\\data\\<name>, runs Histq
+# with the fresh state dir C:\\HistqQA\\state\\<name> (name m9-8-<check>, -text added with -Text: the custom provider, text
+# tools), zips the state dir's ai-bodies into ai-bodies.zip there and exits with Histq's code.
+# It ends with the run's grading line for the Mac: check-ai-canary with the run's flags (--expect-calls <n> for
+# a tool list, --expect-no-send for a close before the send); -Check without a name lists the runs with those flags.
+# Usage: powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m9-8-canary.ps1 -Check <check> [-Text]
+param([string]$Check = '', [switch]$Text)
+$ErrorActionPreference = 'Stop'
+$exe = 'C:\\HistqQA\\builds\\arm64\\Histq.exe'
+$data = 'C:\\HistqQA\\data'
+$runs = [ordered]@{{
+{table}
+}}
+if (-not $runs.Contains($Check)) {{
+    foreach ($key in $runs.Keys) {{ Write-Output (($key + ' ' + $runs[$key].Grade).TrimEnd()) }}
+    exit 2
+}}
+$name = 'm9-8-' + $Check + $(if ($Text) {{ '-text' }} else {{ '' }})
+$state = Join-Path 'C:\\HistqQA\\state' $name
+$copy = Join-Path $data $name
+foreach ($path in @($state, $copy)) {{
+    if (Test-Path $path) {{ Remove-Item -Recurse -Force $path }}
+}}
+New-Item -ItemType Directory -Force $state | Out-Null
+Expand-Archive -Path (Join-Path $data 'fx-ai-canary.zip') -DestinationPath $copy
+if ($Text) {{
+    [IO.File]::WriteAllText((Join-Path $state 'preferences.json'), [IO.File]::ReadAllText((Join-Path $data 'ai-custom-preferences.json')))
+}}
+$arguments = @('-HistqStateDir', $state, '-HistqOpen', (Join-Path $copy 'ai-canary'), '-HistqAIStub', 'YES', '-HistqKeychain', 'memory') + $runs[$Check].Flags
+$process = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
+$bodies = Join-Path $state 'ai-bodies'
+if (Test-Path $bodies) {{
+    Compress-Archive -Force -Path $bodies -DestinationPath (Join-Path $state 'ai-bodies.zip')
+}}
+Write-Output ($name + ' exit ' + $process.ExitCode)
+Write-Output (('grade: windows/scripts/qa-data.sh check-ai-canary <' + $state + ' copy> ~/Downloads/HistqQA-probes/m9/canary.txt ' + $runs[$Check].Grade).TrimEnd())
+exit $process.ExitCode
+"""
+with open(script_path, "w", encoding="utf-8", newline="\r\n") as f:
+    f.write(script)
+print(f"{len(lists)} tool lists, {len(runs)} runs")
+PY
+  mv "$out/ai-canary-tools.txt.partial" "$out/ai-canary-tools.txt"
+  mv "$out/m9-8-canary.ps1.partial" "$out/m9-8-canary.ps1"
+  echo "OK $out/ai-canary-tools.txt"
+  echo "OK $out/m9-8-canary.ps1"
+  # The result card's runs (M9 task 9.6) on the same repo: m9-9-canary.ps1.
+  python3 -I - "$out/m9-9-canary.ps1.partial" <<'PY'
+import sys
+
+
+def ps(text):
+    """A PowerShell single-quoted literal."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+# Each run: its name, Histq's flags and check-ai-canary's flags (check-ai takes none). No value holds a space or a
+# quote, so Start-Process passes each as one argument.
+runs = [
+    ("generate", ["-HistqAI", "generate,apply"], ""),
+    ("generate-amend", ["-HistqAI", "generate,amend,apply"], ""),
+    ("improve-message", ["-HistqAI", "improve-message,apply", "-HistqRewordRow", "2"], ""),
+    ("squash-message", ["-HistqAI", "squash-message,apply", "-HistqOpenSquash", "HEAD~1,HEAD"], ""),
+    ("pr-describe", ["-HistqAI", "pr-describe,apply", "-HistqGitHubStub", "YES", "-HistqOpenCreatePR", "pr-notes"], ""),
+    ("generate-regenerate", ["-HistqAI", "generate,regenerate"], ""),
+    ("generate-cancel", ["-HistqAI", "generate,cancel"], ""),
+    # As on the Mac: closed as the card shows, before the job's content is sent.
+    ("generate-close-tab", ["-HistqAI", "generate,close-tab"], "--expect-no-send"),
+    ("generate-close-window", ["-HistqAI", "generate,close-window"], "--expect-no-send"),
+]
+for _, flags, _ in runs:
+    assert not any(" " in flag or '"' in flag or "'" in flag for flag in flags)
+table = "\n".join(f"    {ps(check)} = @{{ Flags = @({', '.join(ps(flag) for flag in flags)}); Grade = {ps(grade)} }}"
+                  for check, flags, grade in runs)
+script = f"""# m9-9-canary.ps1, written by windows/scripts/qa-data.sh ai-fixture --canary: one result card run (M9 task 9.6) by name.
+# Needs fx-ai-canary.zip and this file in C:\\HistqQA\\data, and the app in C:\\HistqQA\\builds\\arm64. Each run expands a fresh
+# copy of the repo into C:\\HistqQA\\data\\<name>, runs Histq with the fresh state dir C:\\HistqQA\\state\\<name> (name
+# m9-9-<check>; preferences.json with auto-fetch off), -HistqAIStub YES, -HistqKeychain memory and the run's flags, zips
+# the state dir's ai-bodies into ai-bodies.zip there, lists the Credential Manager targets starting with Histq/ (none
+# expected) and exits with Histq's code. It ends with the run's grading lines for the Mac: check-ai, then
+# check-ai-canary with the run's flags (--expect-no-send for a close as the card shows); -Check without a name lists the
+# runs with those flags.
+# Usage: powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m9-9-canary.ps1 -Check <check>
+param([string]$Check = '')
+$ErrorActionPreference = 'Stop'
+$exe = 'C:\\HistqQA\\builds\\arm64\\Histq.exe'
+$data = 'C:\\HistqQA\\data'
+$runs = [ordered]@{{
+{table}
+}}
+if (-not $runs.Contains($Check)) {{
+    foreach ($key in $runs.Keys) {{ Write-Output (($key + ' ' + ($runs[$key].Flags -join ' ') + ' | grade ' + $runs[$key].Grade).TrimEnd()) }}
+    exit 2
+}}
+$name = 'm9-9-' + $Check
+$state = Join-Path 'C:\\HistqQA\\state' $name
+$copy = Join-Path $data $name
+foreach ($path in @($state, $copy)) {{
+    if (Test-Path $path) {{ Remove-Item -Recurse -Force $path }}
+}}
+New-Item -ItemType Directory -Force $state | Out-Null
+Expand-Archive -Path (Join-Path $data 'fx-ai-canary.zip') -DestinationPath $copy
+[IO.File]::WriteAllText((Join-Path $state 'preferences.json'), '{{"autoFetchMinutes":0}}')
+$arguments = @('-HistqStateDir', $state, '-HistqOpen', (Join-Path $copy 'ai-canary'), '-HistqAIStub', 'YES', '-HistqKeychain', 'memory') + $runs[$Check].Flags
+$process = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
+$bodies = Join-Path $state 'ai-bodies'
+if (Test-Path $bodies) {{
+    Compress-Archive -Force -Path $bodies -DestinationPath (Join-Path $state 'ai-bodies.zip')
+}}
+$targets = @(cmdkey.exe /list | Select-String -SimpleMatch 'Histq/').Count
+Write-Output ($name + ' exit ' + $process.ExitCode + ', Credential Manager targets Histq/: ' + $targets)
+Write-Output ('grade: windows/scripts/qa-data.sh check-ai <' + $state + ' copy>')
+Write-Output (('grade: windows/scripts/qa-data.sh check-ai-canary <' + $state + ' copy> ~/Downloads/HistqQA-probes/m9/canary.txt ' + $runs[$Check].Grade).TrimEnd())
+exit $process.ExitCode
+"""
+with open(sys.argv[1], "w", encoding="utf-8", newline="\r\n") as f:
+    f.write(script)
+print(f"{len(runs)} card runs")
+PY
+  mv "$out/m9-9-canary.ps1.partial" "$out/m9-9-canary.ps1"
+  echo "OK $out/m9-9-canary.ps1"
+  # Catch Up and Ask AI on a failure toast (M9 task 11.4): fx-ai-askai.zip and m9-11-canary.ps1.
+  ai_askai_fixture "$out" "$dir" "$value"
+  # The chat's setting cards (M9 task 12.4) on fx-ai-canary.zip: m9-12-canary.ps1.
+  ai_setting_runs "$out" "$value"
+  if [ "$conflict" = 1 ]; then
+    ai_conflict_fixture "$out" "$dir" "$value"
+  fi
+}
+
+# ai_conflict_fixture <out> <canary repo> <canary>: ai-fixture --canary --conflict's repo (fx-ai-conflict.zip, folder
+# ai-conflict) and its VM runs (m9-10-canary.ps1); see the header. Made from a copy of the canary repo at HEAD (its
+# working-tree changes, origin and reflog dropped), with the same canary; the canary is never printed.
+ai_conflict_fixture() {
+  local out="$1" base="$2" value="$3"
+  local dir="$qa_tmp/fx/ai-conflict"
+  cp -R "$base" "$dir"
+  mkdir -p "$dir.home"
+  (
+    cd "$dir"
+    ai_fixture_env "$dir.home"
+    git reset -q --hard HEAD
+    git remote remove origin
+    rm -rf .git/origin.git
+    git reflog expire --expire=now --all
+    git gc -q --prune=now
+    local when
+    when=$(($(git log -1 --format=%ct) + 3600))
+    commit() {
+      git add -A
+      GIT_AUTHOR_DATE="$when +0000" GIT_COMMITTER_DATE="$when +0000" git commit -q -m "$1"
+      when=$((when + 3600))
+    }
+    # shared.txt: two regions the branches change differently (lines two and nine, far enough apart that git keeps them
+    # two conflicts: the two Suggest All asks); canary-private.txt: one conflict, a canary line on each side.
+    shared() {
+      printf 'Shared notes\n\nline one\nline two%s\nline three\nline four\nline five\nline six\nline seven\nline eight\n%s\n' \
+        "$1" 'line nine'"$1" >shared.txt
+    }
+    shared ""
+    commit "Add the shared notes"
+    git switch -q -c topic
+    shared " from topic"
+    printf 'topic %s\n' "$value" >>canary-private.txt
+    commit "Change the notes on topic"
+    git switch -q main
+    shared " from main"
+    printf 'main %s\n' "$value" >>canary-private.txt
+    commit "Change the notes on main"
+    if git merge --no-edit topic >/dev/null 2>&1; then die "fx-ai-conflict: the merge did not stop"; fi
+    [ -f .git/MERGE_HEAD ] || die "fx-ai-conflict: no MERGE_HEAD"
+    local stages
+    stages="$(git ls-files -u -z | tr '\0' '\n' | awk -F'\t' '{ split($1, f, " "); print $2 " " f[3] }' | sort | tr '\n' ';')"
+    [ "$stages" = "canary-private.txt 1;canary-private.txt 2;canary-private.txt 3;shared.txt 1;shared.txt 2;shared.txt 3;" ] \
+      || die "fx-ai-conflict: unexpected unmerged stages: $stages"
+    [ "$(grep -c '^<<<<<<< ' shared.txt)" = 2 ] || die "fx-ai-conflict: shared.txt does not hold 2 conflicts"
+    [ "$(grep -c '^<<<<<<< ' canary-private.txt)" = 1 ] || die "fx-ai-conflict: canary-private.txt does not hold 1 conflict"
+    [ "$(grep -c -F -e "$value" canary-private.txt)" = 3 ] \
+      || die "fx-ai-conflict: canary-private.txt does not hold the canary at its base line and on both sides"
+    [ "$(git show :2:canary-private.txt | grep -c -F -e "$value")" = 2 ] \
+      && [ "$(git show :3:canary-private.txt | grep -c -F -e "$value")" = 2 ] \
+      || die "fx-ai-conflict: a side of canary-private.txt holds no canary line of its own"
+    ! grep -q -i -F -e "HISTQ_CANARY_" shared.txt || die "fx-ai-conflict: shared.txt holds a canary marker"
+    [ "$(git show HEAD:.aiignore)" = "$(printf 'canary-private.txt\nprivate/')" ] || die "fx-ai-conflict: .aiignore not committed"
+    [ -z "$(git ls-files --others --exclude-standard)" ] || die "fx-ai-conflict: untracked files"
+    [ -z "$(git remote)" ] || die "fx-ai-conflict: a remote"
+    [[ "$(git log --all --format=%B; cat .git/MERGE_MSG)" != *"$value"* ]] || die "fx-ai-conflict: a commit message holds the canary"
+    # The first 8 hex in no object id, nor in the ids of the conflicted files as they are now.
+    [[ "$(git cat-file --batch-all-objects --batch-check='%(objectname)'
+      git hash-object canary-private.txt shared.txt)" != *"${value:13:8}"* ]] \
+      || die "fx-ai-conflict: the canary's first 8 hex are in an object id; run ai-fixture --canary --conflict again"
+  )
+  rm -rf "$dir.home"
+  zip_fixture "$dir" "$out/fx-ai-conflict.zip" >/dev/null
+  # The canary and its partial markers in the zip (any case): only in the two ignored files, each sentence in its own.
+  QA_CANARY="$value" QA_CANARY_SENTENCES="$ai_canary_sentences" python3 -I - "$out/fx-ai-conflict.zip" <<'PY' \
+    || die "ai-fixture --conflict: the canary or a partial marker is in another file of the zip"
+import os
+import sys
+import zipfile
+
+canary = os.environ["QA_CANARY"]
+first, second = os.environ["QA_CANARY_SENTENCES"].splitlines()
+both = ["ai-conflict/canary-private.txt", "ai-conflict/private/x.txt"]
+markers = [(canary, both), ("HISTQ_CANARY_", both), (canary[13:21], both), (first, both[:1]), (second, both[1:])]
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    contents = [(member.filename, archive.read(member).lower()) for member in archive.infolist()]
+for marker, expected in markers:
+    holding = sorted(name for name, content in contents if marker.lower().encode() in content)
+    if holding != expected:
+        sys.exit(1)
+PY
+  echo "OK $out/fx-ai-conflict.zip: folder ai-conflict, merging topic into main stopped on shared.txt (2 conflicts)" \
+    "and canary-private.txt (1 conflict, a canary line on each side; .aiignore excludes it); no remote"
+  # The conflict editor's runs (M9 task 10.4): m9-10-canary.ps1.
+  python3 -I - "$out/m9-10-canary.ps1.partial" <<'PY'
+import sys
+
+
+def ps(text):
+    """A PowerShell single-quoted literal."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+visible = ["-HistqConflictRun", "shared.txt:state"]
+excluded = ["-HistqConflictRun", "canary-private.txt:state"]
+# Each run: its name, Histq's flags and check-ai-canary's flags (check-ai takes none). No value holds a space or a
+# quote, so Start-Process passes each as one argument.
+runs = [
+    ("resolve", ["-HistqAI", "resolve,apply"] + visible, ""),
+    ("resolve-all", ["-HistqAI", "resolve-all,apply,undo"] + visible, ""),
+    ("explain-conflict", ["-HistqAI", "explain-conflict"] + visible, ""),
+    # As on the Mac: closed as the card (the batch card, the chat's turn) shows, before anything is sent.
+    ("resolve-close-tab", ["-HistqAI", "resolve,close-tab"] + visible, "--expect-no-send"),
+    ("resolve-all-close-tab", ["-HistqAI", "resolve-all,close-tab"] + visible, "--expect-no-send"),
+    ("resolve-all-close-window", ["-HistqAI", "resolve-all,close-window"] + visible, "--expect-no-send"),
+    ("explain-conflict-close-tab", ["-HistqAI", "explain-conflict,close-tab"] + visible, "--expect-no-send"),
+    # canary-private.txt's own conflict: the buttons off with the .aiignore text, asked through the session anyway.
+    ("excluded-resolve", ["-HistqAI", "resolve,excluded"] + excluded, "--expect-no-send"),
+    ("excluded-resolve-all", ["-HistqAI", "resolve-all,excluded"] + excluded, "--expect-no-send"),
+    ("excluded-explain-conflict", ["-HistqAI", "explain-conflict,excluded"] + excluded, "--expect-no-send"),
+]
+for _, flags, _ in runs:
+    assert not any(" " in flag or '"' in flag or "'" in flag for flag in flags)
+table = "\n".join(f"    {ps(check)} = @{{ Flags = @({', '.join(ps(flag) for flag in flags)}); Grade = {ps(grade)} }}"
+                  for check, flags, grade in runs)
+script = f"""# m9-10-canary.ps1, written by windows/scripts/qa-data.sh ai-fixture --canary --conflict: one conflict editor run
+# (M9 task 10.4) by name. Needs fx-ai-conflict.zip and this file in C:\\HistqQA\\data, and the app in
+# C:\\HistqQA\\builds\\arm64. Each run expands a fresh copy of the repo into C:\\HistqQA\\data\\<name>, runs Histq with the
+# fresh state dir C:\\HistqQA\\state\\<name> (name m9-10-<check>; preferences.json with auto-fetch off), -HistqAIStub YES,
+# -HistqKeychain memory and the run's flags (-HistqAI <hook>[,options] and -HistqConflictRun <file>:state), zips the
+# state dir's ai-bodies into ai-bodies.zip there, lists the Credential Manager targets starting with Histq/ (none
+# expected) and exits with Histq's code. It ends with the run's grading lines for the Mac: check-ai, then
+# check-ai-canary with the run's flags (--expect-no-send for a close before the send and for canary-private.txt's
+# conflict); -Check without a name lists the runs with those flags.
+# Usage: powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m9-10-canary.ps1 -Check <check>
+param([string]$Check = '')
+$ErrorActionPreference = 'Stop'
+$exe = 'C:\\HistqQA\\builds\\arm64\\Histq.exe'
+$data = 'C:\\HistqQA\\data'
+$runs = [ordered]@{{
+{table}
+}}
+if (-not $runs.Contains($Check)) {{
+    foreach ($key in $runs.Keys) {{ Write-Output (($key + ' ' + ($runs[$key].Flags -join ' ') + ' | grade ' + $runs[$key].Grade).TrimEnd()) }}
+    exit 2
+}}
+$name = 'm9-10-' + $Check
+$state = Join-Path 'C:\\HistqQA\\state' $name
+$copy = Join-Path $data $name
+foreach ($path in @($state, $copy)) {{
+    if (Test-Path $path) {{ Remove-Item -Recurse -Force $path }}
+}}
+New-Item -ItemType Directory -Force $state | Out-Null
+Expand-Archive -Path (Join-Path $data 'fx-ai-conflict.zip') -DestinationPath $copy
+[IO.File]::WriteAllText((Join-Path $state 'preferences.json'), '{{"autoFetchMinutes":0}}')
+$arguments = @('-HistqStateDir', $state, '-HistqOpen', (Join-Path $copy 'ai-conflict'), '-HistqAIStub', 'YES', '-HistqKeychain', 'memory') + $runs[$Check].Flags
+$process = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
+$bodies = Join-Path $state 'ai-bodies'
+if (Test-Path $bodies) {{
+    Compress-Archive -Force -Path $bodies -DestinationPath (Join-Path $state 'ai-bodies.zip')
+}}
+$targets = @(cmdkey.exe /list | Select-String -SimpleMatch 'Histq/').Count
+Write-Output ($name + ' exit ' + $process.ExitCode + ', Credential Manager targets Histq/: ' + $targets)
+Write-Output ('grade: windows/scripts/qa-data.sh check-ai <' + $state + ' copy>')
+Write-Output (('grade: windows/scripts/qa-data.sh check-ai-canary <' + $state + ' copy> ~/Downloads/HistqQA-probes/m9/canary.txt ' + $runs[$Check].Grade).TrimEnd())
+exit $process.ExitCode
+"""
+with open(sys.argv[1], "w", encoding="utf-8", newline="\r\n") as f:
+    f.write(script)
+print(f"{len(runs)} conflict runs")
+PY
+  mv "$out/m9-10-canary.ps1.partial" "$out/m9-10-canary.ps1"
+  echo "OK $out/m9-10-canary.ps1"
+}
+# ai_askai_fixture <out> <canary repo> <canary>: ai-fixture --canary's Ask AI repo (fx-ai-askai.zip, folder ai-askai) and
+# the VM runs of M9 task 11.4 (m9-11-canary.ps1); see the header. Made from a copy of the canary repo with its
+# working-tree changes (canary-private.txt and notes.md staged), origin and reflog dropped, and a pre-commit hook that
+# prints the fake token and URL credentials to stderr and refuses every commit. Neither the canary nor the fake token is
+# printed.
+ai_askai_fixture() {
+  local out="$1" base="$2" value="$3"
+  local dir="$qa_tmp/fx/ai-askai" token
+  # shellcheck disable=SC2086
+  token="$(printf '%s' $askai_token_parts)"
+  [[ "$token" =~ ^ghp_[A-Za-z0-9]{36}$ ]] || die "ai-fixture: the fake token is not GitHub-token-shaped"
+  cp -R "$base" "$dir"
+  mkdir -p "$dir.home"
+  (
+    cd "$dir"
+    ai_fixture_env "$dir.home"
+    git remote remove origin
+    rm -rf .git/origin.git
+    git reflog expire --expire=now --all
+    git gc -q --prune=now
+    mkdir -p .git/hooks
+    # Plain lines (no "token=", "password=", "Bearer" or "Authorization:", whose patterns would take the ghp_ prefix
+    # too), short (ErrorTail cuts nothing), naming no file .aiignore excludes (those lines are dropped before the send).
+    {
+      printf '#!/bin/sh\n'
+      printf '# Histq QA (M9 task 11.4, ask-ai): refuses every commit. It prints a fake GitHub-token-shaped value and a\n'
+      printf '# URL with fake credentials to stderr, each joined from its parts, so Ask AI on the failure toast sends them\n'
+      printf '# redacted.\n'
+      printf 'echo "pre-commit: refusing this commit (Histq QA ask-ai fixture)" >&2\n'
+      # shellcheck disable=SC2086
+      printf "printf 'pre-commit: found %%s%%s%%s in a staged change\\\\n' '%s' '%s' '%s' >&2\n" $askai_token_parts
+      printf "printf 'pre-commit: see https://%%s:%%s@%%s/histq-qa.git\\\\n' '%s' '%s' '%s' >&2\n" \
+        "$askai_user" "$askai_pass" "$askai_host"
+      printf 'exit 1\n'
+    } >.git/hooks/pre-commit
+    chmod 755 .git/hooks/pre-commit
+    # The hook proven here: the commit refused, its stderr holding the token and the URL credentials once each (counted
+    # in memory, piped to the counters: never printed, never in a file), HEAD and the index as they were.
+    local head index err
+    head="$(git rev-parse HEAD)"
+    index="$(git write-tree)"
+    if err="$(git commit -q -m "Histq QA: a commit the pre-commit hook refuses" 2>&1 >/dev/null)"; then
+      die "fx-ai-askai: the pre-commit hook did not refuse the commit"
+    fi
+    [ "$(printf '%s\n' "$err" | grep -c -F -e "$token")" = 1 ] \
+      || die "fx-ai-askai: the hook's stderr does not hold the fake token once"
+    [ "$(printf '%s\n' "$err" | grep -c -F -e "https://$askai_user:$askai_pass@$askai_host/")" = 1 ] \
+      || die "fx-ai-askai: the hook's stderr does not hold the URL credentials once"
+    [ "$(printf '%s\n' "$err" | wc -l | tr -d ' ')" = 3 ] || die "fx-ai-askai: the hook's stderr is not its 3 lines"
+    err=""
+    [ "$(git rev-parse HEAD)" = "$head" ] && [ "$(git write-tree)" = "$index" ] \
+      || die "fx-ai-askai: the refused commit moved HEAD or changed the index"
+    [ "$(git diff --cached --name-only | tr '\n' ' ')" = "canary-private.txt notes.md " ] \
+      || die "fx-ai-askai: the staged files are not canary-private.txt and notes.md"
+    [ -z "$(git remote)" ] || die "fx-ai-askai: a remote"
+    [ -z "$(git ls-files --others --exclude-standard)" ] || die "fx-ai-askai: untracked files"
+    [ "$(git show HEAD:.aiignore)" = "$(printf 'canary-private.txt\nprivate/')" ] || die "fx-ai-askai: .aiignore not committed"
+    [[ "$(git log --all --format=%B)" != *"$value"* ]] || die "fx-ai-askai: a commit message holds the canary"
+    # The first 8 hex in no object id (the refused commit may have written a tree), nor in the changed files' ids.
+    [[ "$(git cat-file --batch-all-objects --batch-check='%(objectname)'
+      git hash-object canary-private.txt notes.md src/main.py)" != *"${value:13:8}"* ]] \
+      || die "fx-ai-askai: the canary's first 8 hex are in an object id; run ai-fixture --canary again"
+  )
+  rm -rf "$dir.home"
+  zip_fixture "$dir" "$out/fx-ai-askai.zip" >/dev/null
+  # The canary and its partial markers in the zip (any case): only in the two ignored files, each sentence in its own;
+  # the fake token and the URL credentials whole in no file (the hook holds them in parts).
+  QA_CANARY="$value" QA_CANARY_SENTENCES="$ai_canary_sentences" QA_ASKAI_TOKEN="$token" \
+    QA_ASKAI_USERINFO="$askai_user:$askai_pass@" python3 -I - "$out/fx-ai-askai.zip" <<'PY' \
+    || die "ai-fixture --canary: a canary marker, the fake token or the URL credentials in the wrong file of fx-ai-askai.zip"
+import os
+import sys
+import zipfile
+
+canary = os.environ["QA_CANARY"]
+first, second = os.environ["QA_CANARY_SENTENCES"].splitlines()
+both = ["ai-askai/canary-private.txt", "ai-askai/private/x.txt"]
+markers = [(canary, both), ("HISTQ_CANARY_", both), (canary[13:21], both), (first, both[:1]), (second, both[1:]),
+           (os.environ["QA_ASKAI_TOKEN"], []), (os.environ["QA_ASKAI_USERINFO"], [])]
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    contents = [(member.filename, archive.read(member).lower()) for member in archive.infolist()]
+if "ai-askai/.git/hooks/pre-commit" not in [name for name, _ in contents]:
+    sys.exit(1)
+for marker, expected in markers:
+    holding = sorted(name for name, content in contents if marker.lower().encode() in content)
+    if holding != expected:
+        sys.exit(1)
+PY
+  echo "OK $out/fx-ai-askai.zip: folder ai-askai, the canary repo (7 commits, canary-private.txt and notes.md staged," \
+    "no remote) with a pre-commit hook that prints a fake token and URL credentials to stderr and refuses every commit"
+  # The VM runs (M9 task 11.4): m9-11-canary.ps1.
+  python3 -I - "$out/m9-11-canary.ps1.partial" <<'PY'
+import sys
+
+
+def ps(text):
+    """A PowerShell single-quoted literal."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+canary = ("fx-ai-canary.zip", "ai-canary")
+askai = ("fx-ai-askai.zip", "ai-askai")
+# Each run: its name, its zip and folder, Histq's flags and check-ai-canary's flags (check-ai takes none). No value holds
+# a space or a quote, so Start-Process passes each as one argument.
+runs = [
+    # Catch Up From Here on the log's fourth row (3 commits, HEAD's among them: it adds canary-private.txt).
+    ("catch-up", canary, ["-HistqAI", "catch-up"], ""),
+    # HEAD and its parent selected: the selection panel's Catch Up.
+    ("catch-up-selection", canary, ["-HistqAI", "catch-up-selection"], ""),
+    # Escape as the sheet shows, its first build in flight: nothing sent.
+    ("catch-up-escape", canary, ["-HistqAI", "catch-up,escape"], "--expect-no-send"),
+    # The commit the fixture's pre-commit hook refuses, then Ask AI on its failure toast: the hook's output redacted; the
+    # message went back into the empty box, so no commit message is sent.
+    ("ask-ai", askai, ["-HistqAI", "ask-ai"], "--expect-redacted"),
+    # The same with text typed into the box while the commit runs: the message is not put back, so Ask AI sends it too,
+    # redacted and without its line naming canary-private.txt (Windows addition).
+    ("ask-ai-typed", askai, ["-HistqAI", "ask-ai,typed"], "--expect-redacted"),
+]
+for _, _, flags, _ in runs:
+    assert not any(" " in flag or '"' in flag or "'" in flag for flag in flags)
+table = "\n".join(
+    f"    {ps(check)} = @{{ Zip = {ps(zip_name)}; Folder = {ps(folder)}; Flags = @({', '.join(ps(flag) for flag in flags)});"
+    f" Grade = {ps(grade)} }}"
+    for check, (zip_name, folder), flags, grade in runs)
+script = f"""# m9-11-canary.ps1, written by windows/scripts/qa-data.sh ai-fixture --canary: one Catch Up or Ask AI run (M9 task
+# 11.4) by name. Needs fx-ai-canary.zip, fx-ai-askai.zip and this file in C:\\HistqQA\\data, and the app in
+# C:\\HistqQA\\builds\\arm64. Each run expands a fresh copy of its repo into C:\\HistqQA\\data\\<name>, runs Histq with the
+# fresh state dir C:\\HistqQA\\state\\<name> (name m9-11-<check>; preferences.json with auto-fetch off), -HistqAIStub YES,
+# -HistqKeychain memory and the run's flags, zips the state dir's ai-bodies into ai-bodies.zip there, lists the
+# Credential Manager targets starting with Histq/ (none expected) and exits with Histq's code. It ends with the run's
+# grading lines for the Mac: check-ai, then check-ai-canary with the run's flags (--expect-no-send for Escape,
+# --expect-redacted for Ask AI); -Check without a name lists the runs with those flags.
+# Usage: powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m9-11-canary.ps1 -Check <check>
+param([string]$Check = '')
+$ErrorActionPreference = 'Stop'
+$exe = 'C:\\HistqQA\\builds\\arm64\\Histq.exe'
+$data = 'C:\\HistqQA\\data'
+$runs = [ordered]@{{
+{table}
+}}
+if (-not $runs.Contains($Check)) {{
+    foreach ($key in $runs.Keys) {{ Write-Output (($key + ' ' + ($runs[$key].Flags -join ' ') + ' on ' + $runs[$key].Zip + ' | grade ' + $runs[$key].Grade).TrimEnd()) }}
+    exit 2
+}}
+$run = $runs[$Check]
+$name = 'm9-11-' + $Check
+$state = Join-Path 'C:\\HistqQA\\state' $name
+$copy = Join-Path $data $name
+foreach ($path in @($state, $copy)) {{
+    if (Test-Path $path) {{ Remove-Item -Recurse -Force $path }}
+}}
+New-Item -ItemType Directory -Force $state | Out-Null
+Expand-Archive -Path (Join-Path $data $run.Zip) -DestinationPath $copy
+[IO.File]::WriteAllText((Join-Path $state 'preferences.json'), '{{"autoFetchMinutes":0}}')
+$arguments = @('-HistqStateDir', $state, '-HistqOpen', (Join-Path $copy $run.Folder), '-HistqAIStub', 'YES', '-HistqKeychain', 'memory') + $run.Flags
+$process = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
+$bodies = Join-Path $state 'ai-bodies'
+if (Test-Path $bodies) {{
+    Compress-Archive -Force -Path $bodies -DestinationPath (Join-Path $state 'ai-bodies.zip')
+}}
+$targets = @(cmdkey.exe /list | Select-String -SimpleMatch 'Histq/').Count
+Write-Output ($name + ' exit ' + $process.ExitCode + ', Credential Manager targets Histq/: ' + $targets)
+Write-Output ('grade: windows/scripts/qa-data.sh check-ai <' + $state + ' copy>')
+Write-Output (('grade: windows/scripts/qa-data.sh check-ai-canary <' + $state + ' copy> ~/Downloads/HistqQA-probes/m9/canary.txt ' + $run.Grade).TrimEnd())
+exit $process.ExitCode
+"""
+with open(sys.argv[1], "w", encoding="utf-8", newline="\r\n") as f:
+    f.write(script)
+print(f"{len(runs)} catch-up and ask-ai runs")
+PY
+  mv "$out/m9-11-canary.ps1.partial" "$out/m9-11-canary.ps1"
+  echo "OK $out/m9-11-canary.ps1"
+}
+# ai_setting_runs <out> <canary>: ai-fixture --canary's setting card runs (M9 task 12.4, m9-12-canary.ps1) on
+# fx-ai-canary.zip; see the header. The canary is never printed: it only checks that no flag holds a marker of it.
+ai_setting_runs() {
+  local out="$1" value="$2"
+  QA_CANARY="$value" QA_CANARY_SENTENCES="$ai_canary_sentences" python3 -I - "$out/m9-12-canary.ps1.partial" <<'PY'
+import json
+import os
+import sys
+
+
+def ps(text):
+    """A PowerShell single-quoted literal."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def argv(text):
+    """One argument quoted for the Windows command line (Start-Process joins its arguments with spaces); no value
+    here has a backslash before a quote."""
+    assert '\\"' not in text
+    return '"' + text.replace('"', '\\"') + '"'
+
+
+def propose(setting, value):
+    """-HistqAIStubTool's one settings call: propose_setting_change with AISettingsTools' arguments."""
+    return "propose_setting_change " + json.dumps({"setting": setting, "value": value}, separators=(",", ":"))
+
+
+ask = "change a setting"
+# Switches that are off in the run's preferences.json, so "on" is a real proposal (not "already set"); ssh is a whole
+# page, locked: its proposal is shown, never applied, and Settings reveals it at the page.
+general, ai, locked = propose("prune_on_fetch", "on"), propose("summary_only", "on"), propose("ssh", "on")
+# Each run: its name, the stub's call, the card's action and the row check-ai grades it against (--setting).
+runs = [
+    ("general-apply", general, "apply", "prune_on_fetch"),
+    ("ai-apply", ai, "apply", "summary_only"),
+    ("locked-apply-refused", locked, "apply", "ssh"),
+    ("general-cancel", general, "cancel", "prune_on_fetch"),
+    ("general-show", general, "show", "prune_on_fetch"),
+    ("locked-show", locked, "show", "ssh"),
+]
+canary = os.environ["QA_CANARY"]
+markers = ["HISTQ_CANARY_", canary[13:21], "canary", "private"] + os.environ["QA_CANARY_SENTENCES"].splitlines()
+for text in [ask] + [tool for _, tool, _, _ in runs]:
+    assert ";" not in text, "a stub call holds a list separator"
+    assert not any(marker.lower() in text.lower() for marker in markers), "a scripted argument holds a marker"
+table = "\n".join(
+    f"    {ps(check)} = @{{ Flags = @('-HistqAIChatAsk', {ps(argv(ask))}, '-HistqAIStubTool', {ps(argv(tool))},"
+    f" '-HistqAIChatCard', {ps(action)}); AiGrade = {ps('--setting ' + setting)}; Grade = '' }}"
+    for check, tool, action, setting in runs)
+script = f"""# m9-12-canary.ps1, written by windows/scripts/qa-data.sh ai-fixture --canary: one setting card run (M9 task 12.4) by
+# name. Needs fx-ai-canary.zip and this file in C:\\HistqQA\\data, and the app in C:\\HistqQA\\builds\\arm64. Each run
+# expands a fresh copy of the repo into C:\\HistqQA\\data\\<name>, runs Histq with the fresh state dir
+# C:\\HistqQA\\state\\<name> (name m9-12-<check>; preferences.json with auto-fetch, Prune on fetch and Summary only off),
+# -HistqAIStub YES, -HistqKeychain memory and the run's flags (-HistqAIChatAsk, -HistqAIStubTool with one
+# propose_setting_change call, -HistqAIChatCard apply|cancel|show), zips the state dir's ai-bodies into ai-bodies.zip
+# there, lists the Credential Manager targets starting with Histq/ (none expected) and exits with Histq's code. It ends
+# with the run's grading lines for the Mac: check-ai --setting <id>, then check-ai-canary with the run's flags (none);
+# -Check without a name lists the runs with those flags.
+# Usage: powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m9-12-canary.ps1 -Check <check>
+param([string]$Check = '')
+$ErrorActionPreference = 'Stop'
+$exe = 'C:\\HistqQA\\builds\\arm64\\Histq.exe'
+$data = 'C:\\HistqQA\\data'
+$runs = [ordered]@{{
+{table}
+}}
+if (-not $runs.Contains($Check)) {{
+    foreach ($key in $runs.Keys) {{ Write-Output (($key + ' ' + ($runs[$key].Flags -join ' ') + ' | check-ai ' + $runs[$key].AiGrade + ' | check-ai-canary ' + $runs[$key].Grade).TrimEnd()) }}
+    exit 2
+}}
+$run = $runs[$Check]
+$name = 'm9-12-' + $Check
+$state = Join-Path 'C:\\HistqQA\\state' $name
+$copy = Join-Path $data $name
+foreach ($path in @($state, $copy)) {{
+    if (Test-Path $path) {{ Remove-Item -Recurse -Force $path }}
+}}
+New-Item -ItemType Directory -Force $state | Out-Null
+Expand-Archive -Path (Join-Path $data 'fx-ai-canary.zip') -DestinationPath $copy
+[IO.File]::WriteAllText((Join-Path $state 'preferences.json'), '{{"autoFetchMinutes":0,"pruneOnFetch":false,"aiCommitSummaryOnly":false}}')
+$arguments = @('-HistqStateDir', $state, '-HistqOpen', (Join-Path $copy 'ai-canary'), '-HistqAIStub', 'YES', '-HistqKeychain', 'memory') + $run.Flags
+$process = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
+$bodies = Join-Path $state 'ai-bodies'
+if (Test-Path $bodies) {{
+    Compress-Archive -Force -Path $bodies -DestinationPath (Join-Path $state 'ai-bodies.zip')
+}}
+$targets = @(cmdkey.exe /list | Select-String -SimpleMatch 'Histq/').Count
+Write-Output ($name + ' exit ' + $process.ExitCode + ', Credential Manager targets Histq/: ' + $targets)
+Write-Output ('grade: windows/scripts/qa-data.sh check-ai <' + $state + ' copy> ' + $run.AiGrade)
+Write-Output (('grade: windows/scripts/qa-data.sh check-ai-canary <' + $state + ' copy> ~/Downloads/HistqQA-probes/m9/canary.txt ' + $run.Grade).TrimEnd())
+exit $process.ExitCode
+"""
+with open(sys.argv[1], "w", encoding="utf-8", newline="\r\n") as f:
+    f.write(script)
+print(f"{len(runs)} setting card runs")
+PY
+  mv "$out/m9-12-canary.ps1.partial" "$out/m9-12-canary.ps1"
+  echo "OK $out/m9-12-canary.ps1"
+}
+
+# check-ai-chat <probe-dir> --case <case>: grades a -HistqAIChatAsk run (QaAIChatRun in
+# windows/src/Histq.App/Debug/QaAIRun.cs; M9 gate V2): <probe-dir>/Probes/ai-chat.json, ai.log, the chat files; see the
+# header.
+check_ai_chat() {
+  local dir="" kind=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --case)
+        [ $# -ge 2 ] || usage
+        kind="$2"
+        shift 2
+        ;;
+      -*) usage ;;
+      *)
+        [ -z "$dir" ] || usage
+        dir="$1"
+        shift
+        ;;
+    esac
+  done
+  [ -n "$dir" ] && [ -n "$kind" ] || usage
+  has_word "$kind" "native text long stop scripted tab window refused" || usage
+  [ -d "$dir" ] || die "no such folder: $dir"
+  qa_tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-ai-chat.XXXXXX")"
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$dir" "$kind" "$repo_root" "$qa_tmp"
+import json
+import shutil
+import subprocess
+import sys
+
+folder, case, repo_root, scratch = sys.argv[1:5]
+failed = False
+MISSING = object()
+TOOL_ROW = "Ran git log -n 3 · 3 commits"
+
+
+def v(value):
+    """A VM value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def show(value):
+    """A value as graded: a boolean, a number or null as JSON, "missing", else only its type (never free text)."""
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return type(value).__name__
+
+
+def grade(passed, label, /, **fields):
+    global failed
+    detail = "  ".join(f"{key} {show(value)}" for key, value in fields.items())
+    print(f"{'PASS' if passed else 'FAIL'}  {label}" + (f": {detail}" if detail else ""))
+    failed |= not passed
+
+
+def count(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def at_most(value, limit):
+    return number(value) and value <= limit
+
+
+def find(*names):
+    """The first file of names under the folder: a/b as a/b, or as one file literally named a\\b (a Windows zip)."""
+    for name in names:
+        for path in (os.path.join(folder, *name.split("/")), os.path.join(folder, name.replace("/", "\\"))):
+            if os.path.isfile(path):
+                return path
+    return None
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return decode(f.read())
+
+
+probe_path = find("Probes/ai-chat.json", "ai-chat.json")
+log_path = find("ai.log")
+if probe_path is None:
+    print(f"FAIL  {v(folder)} holds Probes/ai-chat.json (or ai-chat.json)")
+    print("check-ai-chat: FAIL")
+    sys.exit(1)
+raw = read(probe_path)
+log = read(log_path) if log_path else None
+try:
+    probe = json.loads(raw)
+except ValueError as error:
+    probe = error
+leaks = leak_names(raw)
+log_leaks = leak_names(log) if log is not None else []
+
+# The stub's request captures: the ai-bodies folder, else an ai-bodies.zip read in memory (never extracted).
+bodies_dir, bodies_zip = os.path.join(folder, "ai-bodies"), os.path.join(folder, "ai-bodies.zip")
+body_count, body_leaks, body_error = None, set(), None
+if os.path.isdir(bodies_dir):
+    body_count = 0
+    for root, dirs, names in os.walk(bodies_dir):
+        dirs.sort()
+        for name in sorted(names):
+            try:
+                body_leaks.update(leak_names(read(os.path.join(root, name))))
+                body_count += 1
+            except OSError as error:
+                body_error = type(error).__name__
+elif os.path.isfile(bodies_zip):
+    import zipfile
+    body_count = 0
+    try:
+        with zipfile.ZipFile(bodies_zip) as archive:
+            for member in archive.infolist():
+                if not member.is_dir():
+                    body_leaks.update(leak_names(decode(archive.read(member))))
+                    body_count += 1
+    except (OSError, zipfile.BadZipFile) as error:
+        body_error = type(error).__name__
+else:
+    # A Windows zip's flattened names: files literally named ai-bodies\NNNN.json.
+    flat = [name for name in sorted(os.listdir(folder)) if name.startswith("ai-bodies\\")]
+    if flat:
+        body_count = 0
+        for name in flat:
+            try:
+                body_leaks.update(leak_names(read(os.path.join(folder, name))))
+                body_count += 1
+            except OSError as error:
+                body_error = type(error).__name__
+body_leaks = sorted(body_leaks)
+
+# The chat files: ai-chat/<key>.json, or files literally named ai-chat\<key>.json; each copied to a clean name.
+chat_files = []
+chat_dir = os.path.join(folder, "ai-chat")
+if os.path.isdir(chat_dir):
+    chat_files += [os.path.join(chat_dir, name) for name in sorted(os.listdir(chat_dir))
+                   if name.endswith(".json") and os.path.isfile(os.path.join(chat_dir, name))]
+chat_files += [os.path.join(folder, name) for name in sorted(os.listdir(folder))
+               if name.startswith("ai-chat\\") and name.endswith(".json") and os.path.isfile(os.path.join(folder, name))]
+chat_leaks = sorted({name for path in chat_files for name in leak_names(read(path))})
+crash = find("Logs/crash.log", "crash.log")
+
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(probe_path)} is a JSON object: {type(probe).__name__}")
+    grade(not leaks, "no leak-grep pattern in ai-chat.json" + (": " + ", ".join(leaks) if leaks else ""))
+    print("check-ai-chat: FAIL")
+    sys.exit(1)
+
+get = lambda key, obj=probe: obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+word = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
+requests = get("requests")
+streaming, stop = get("streaming"), get("stop")
+log_lines = [line.split(" ", 1)[1] if " " in line else line for line in (log or "").splitlines()]
+steps = [s for s in get("steps") if isinstance(s, dict)] if isinstance(get("steps"), list) else []
+turns = [t for t in get("turns") if isinstance(t, dict)] if isinstance(get("turns"), list) else []
+clicks = [c for c in get("bubbleClicks") if isinstance(c, dict)] if isinstance(get("bubbleClicks"), list) else []
+streams = [s for s in get("streams") if isinstance(s, dict)] if isinstance(get("streams"), list) else []
+
+# INFO first; free text (texts, rows, log lines) only when no file holds a leak.
+print(f"INFO  case: {case}")
+print("INFO  " + "  ".join(
+    f"{key}: {v(get(key)) if word.match(str(get(key))) else show(get(key))}"
+    for key in ("stubMode", "provider", "nativeTools", "endedBy", "failedStep", "exit")))
+print("INFO  steps: " + (", ".join(
+    f"{v(s.get('id')) if word.match(str(s.get('id'))) else '?'} {show(s.get('ms'))} ms" for s in steps) or "none"))
+print("INFO  requests: " + "  ".join(f"{key} {show(get(key, requests))}" for key in ("ai", "stubAnswered", "nonStub", "hosting"))
+      + f"  ai.log {'read' if log is not None else 'missing'}  chat files {len(chat_files)}")
+for c in clicks:
+    print("INFO  bubble click: " + "  ".join(f"{key} {show(c.get(key, MISSING))}" for key in
+                                            ("scripted", "cardShownInCall", "cardVisibleAtFrame", "placeholderAtFrame", "sameFrame", "frameMs")))
+for t in turns:
+    print(f"INFO  turn: {v(t.get('outcome')) if word.match(str(t.get('outcome'))) else '?'}  replyLength {show(t.get('replyLength', MISSING))}")
+if isinstance(streaming, dict):
+    print("INFO  streaming: " + "  ".join(f"{key} {show(get(key, streaming))}" for key in
+                                         ("answerChunks", "answerSent", "chunkMs", "streamMs", "firstWordsMs", "updates",
+                                          "updatesPerSecondMax", "updatesPerSecondMean", "frames", "longestFrameGapMs")))
+if isinstance(stop, dict):
+    print("INFO  stop: " + "  ".join(f"{key} {show(get(key, stop))}" for key in
+                                    ("requestStamped", "requestedMs", "stoppedMs", "lastChunkMs", "stopToLastChunkMs", "chunksAfterStop",
+                                     "streamSent", "streamChunks", "streamStopped", "streamStopMs"))
+          + f"  trigger {v(get('trigger', stop)) if word.match(str(get('trigger', stop))) else show(get('trigger', stop))}")
+for s in streams:
+    print("INFO  stream: " + "  ".join(f"{key} {show(s.get(key, MISSING))}" for key in ("n", "chunks", "sent", "chunkMs", "firstChunkMs", "lastChunkMs", "stoppedMs"))
+          + f"  kind {v(s.get('kind')) if word.match(str(s.get('kind'))) else '?'}")
+if leaks or log_leaks or body_leaks or chat_leaks:
+    print("INFO  texts, tool rows and ai.log withheld: a file holds a leak-grep pattern")
+else:
+    for key in ("model", "refusal", "error"):
+        if get(key) not in (MISSING, None):
+            print(f"INFO  {key}: {v(get(key))}")
+    for row in get("toolRows") if isinstance(get("toolRows"), list) else []:
+        print(f"INFO  tool row: {v(row)}")
+    for line in log_lines[:80]:
+        print(f"INFO  ai.log: {v(line)}")
+
+grade(not leaks, "no leak-grep pattern in ai-chat.json" + (": " + ", ".join(leaks) if leaks else ""))
+grade(not log_leaks, "no leak-grep pattern in ai.log" + (": " + ", ".join(log_leaks) if log_leaks else ""))
+if body_count is not None:
+    grade(not body_leaks and body_error is None,
+          "no leak-grep pattern in ai-bodies" + (": " + ", ".join(body_leaks) if body_leaks else ""),
+          files=body_count, **({"unreadable": body_error} if body_error else {}))
+else:
+    print("INFO  ai-bodies: not copied (no ai-bodies folder or ai-bodies.zip): bodies not scanned")
+if chat_files:
+    grade(not chat_leaks, "no leak-grep pattern in the chat files" + (": " + ", ".join(chat_leaks) if chat_leaks else ""),
+          files=len(chat_files))
+grade(isinstance(requests, dict) and all(count(get(key, requests)) for key in ("ai", "stubAnswered", "nonStub", "hosting")),
+      "the request counts recorded", **{key: get(key, requests) for key in ("ai", "stubAnswered", "nonStub", "hosting")})
+grade(isinstance(requests, dict) and get("nonStub", requests) == 0 and get("hosting", requests) == 0,
+      "no AI request outside the stub and no HostingHttp request",
+      nonStub=get("nonStub", requests), hosting=get("hosting", requests))
+
+if case == "refused":
+    grade(get("refused") is True and isinstance(get("refusal"), str) and len(get("refusal")) > 0,
+          "refused, with its reason", refused=get("refused"), refusal=get("refusal"))
+    grade(get("stubMode") in (MISSING, None), "no stub (no -HistqAIStub YES|error in a -HistqStateDir run)",
+          stubMode=get("stubMode"))
+    grade(get("exit") == 2 and get("ok") is not True, "exit 2, not ok", exit=get("exit"), ok=get("ok"))
+    grade(isinstance(requests, dict) and get("ai", requests) == 0 and get("stubAnswered", requests) == 0,
+          "zero AI requests", ai=get("ai", requests), stubAnswered=get("stubAnswered", requests))
+    grade(not clicks and not turns and not any(line.startswith("chat-ask ") for line in log_lines),
+          "nothing clicked or asked", clicks=len(clicks), turns=len(turns))
+    print("check-ai-chat: FAIL" if failed else "check-ai-chat: PASS")
+    sys.exit(1 if failed else 0)
+
+stopping = case in ("stop", "scripted", "tab", "window")
+grade(get("refused") is False, "not refused", refused=get("refused"))
+grade(get("stubMode") == "YES" and get("stateDirMode") is True and get("memoryKeychain") is True,
+      "a -HistqAIStub YES -HistqStateDir run with -HistqKeychain memory", stubYes=get("stubMode") == "YES",
+      stateDirMode=get("stateDirMode"), memoryKeychain=get("memoryKeychain"))
+grade(get("ok") is True and get("exit") == 0, "ok, exit 0", ok=get("ok"), exit=get("exit"))
+grade(get("failedStep") in (MISSING, None), "no failed step", failedStep=get("failedStep") not in (MISSING, None))
+ended = get("endedBy")
+# Ctrl+W on the window's only tab closes the window too, so the tab case may end as the window case does.
+expected_end = ("window-closed", "process-exit", "stopped") if case in ("window", "tab") \
+    else ("stopped",) if stopping else ("finished",)
+grade(ended in expected_end, "ended by " + " or ".join(expected_end), endedBy=ended in expected_end)
+grade(isinstance(requests, dict) and count(get("stubAnswered", requests)) and get("stubAnswered", requests) > 0
+      and get("ai", requests) == get("stubAnswered", requests),
+      "the stub answered every AI request", ai=get("ai", requests), stubAnswered=get("stubAnswered", requests))
+step_ids = {s.get("id") for s in steps}
+grade(all(step in step_ids for step in ("window", "bubble", "open", "ready", "ask")),
+      "the steps window, bubble, open, ready and ask", **{step: step in step_ids for step in ("window", "bubble", "open", "ready", "ask")})
+grade(log is not None and any(line.startswith("chat-ask ") for line in log_lines), "ai.log: chat-ask",
+      aiLog=log is not None)
+grade(any(line.startswith("stub request ") for line in log_lines), "ai.log: the stub answered (stub request)",
+      stubRequest=sum(1 for line in log_lines if line.startswith("stub request ")))
+grade("stub tool-call git_log" in log_lines, "ai.log: stub tool-call git_log (the first request offering git_log)")
+scripted_click = next((c for c in clicks if c.get("scripted") is True), None)
+grade(scripted_click is not None and scripted_click.get("cardShownInCall") is True
+      and scripted_click.get("cardVisibleAtFrame") is True and scripted_click.get("sameFrame") is True
+      and number(scripted_click.get("frameMs")),
+      "bubble click: the card shown in the click's own call and visible at the next frame (the same frame)",
+      clicked=scripted_click is not None,
+      **({key: scripted_click.get(key, MISSING) for key in ("cardShownInCall", "sameFrame", "frameMs")} if scripted_click else {}))
+real = [c for c in clicks if c.get("scripted") is False]
+if real:
+    # A real click without its frame was never measured: a FAIL, never skipped.
+    grade(all(c.get("sameFrame") is True and number(c.get("frameMs")) for c in real),
+          "real bubble clicks: the card in the same frame, each with its frameMs", clicks=len(real),
+          unmeasured=sum(1 for c in real if not number(c.get("frameMs"))))
+rows = get("toolRows") if isinstance(get("toolRows"), list) else []
+grade(TOOL_ROW in rows, "the tool row \"Ran git log -n 3 · 3 commits\" drawn", rows=len(rows),
+      found=TOOL_ROW in rows)
+grade(crash is None, "no Logs/crash.log", crashLog=crash is not None)
+
+chat_streams = {s.get("kind"): s for s in reversed(streams)}  # the first of each kind
+tool_stream, answer_stream = chat_streams.get("tool-call"), chat_streams.get("answer")
+if not stopping:
+    first = turns[0] if turns else {}
+    grade(first.get("outcome") == "finished" and count(first.get("replyLength")) and first.get("replyLength") > 0,
+          "the first turn finished with an answer", finished=first.get("outcome") == "finished",
+          replyLength=first.get("replyLength", MISSING))
+    finished = [re.match(r"^chat finished ai chat-send chars (\d+)$", line) for line in log_lines]
+    grade(any(m and int(m.group(1)) > 0 for m in finished), "ai.log: chat finished ai chat-send chars n (n > 0)",
+          logged=any(bool(m) for m in finished))
+    grade(count(get("codeCards")) and get("codeCards") >= 1, "the answer's code card drawn", codeCards=get("codeCards"))
+    grade(tool_stream is not None and answer_stream is not None
+          and all(s.get("sent") == s.get("chunks") and count(s.get("chunks")) and s.get("chunks") > 0
+                  for s in (tool_stream, answer_stream)),
+          "a tool-call stream, then the answer's, each sent to its end",
+          toolCall=tool_stream is not None, answer=answer_stream is not None)
+    if case == "native":
+        grade(get("nativeTools") is True, "native tools (the provider's tool calls)", nativeTools=get("nativeTools"))
+    elif case == "text":
+        grade(get("provider") == "custom" and get("nativeTools") is False,
+              "the custom provider with text tools (a fenced tool block)", custom=get("provider") == "custom",
+              nativeTools=get("nativeTools"))
+    else:
+        grade(get("answerFileGiven") is True, "the long answer file given (-HistqAIStubAnswer)",
+              answerFileGiven=get("answerFileGiven"))
+        grade(count(get("answerLength")) and get("answerLength") >= 9000, "the long answer drawn (9,000 characters or more)",
+              answerLength=get("answerLength"))
+        grade(isinstance(streaming, dict), "the answer's stream timed (streaming)", streaming=isinstance(streaming, dict))
+        s = streaming if isinstance(streaming, dict) else {}
+        grade(count(s.get("answerChunks")) and s.get("answerChunks") >= 100 and number(s.get("streamMs"))
+              and s.get("streamMs") >= 5000,
+              "the answer paced: 100 chunks or more over 5 s or more", answerChunks=s.get("answerChunks", MISSING),
+              streamMs=s.get("streamMs", MISSING))
+        grade(at_most(s.get("firstWordsMs"), 100), "first words drawn <= 100 ms after the stub's first chunk",
+              firstWordsMs=s.get("firstWordsMs", MISSING))
+        grade(count(s.get("updatesPerSecondMax")) and s.get("updatesPerSecondMax") <= 20
+              and count(s.get("updates")) and s.get("updates") >= 20,
+              "<= 20 text updates per second (any second), 20 updates or more",
+              updatesPerSecondMax=s.get("updatesPerSecondMax", MISSING), updates=s.get("updates", MISSING))
+        grade(count(s.get("frames")) and s.get("frames") > 0 and at_most(s.get("longestFrameGapMs"), 50),
+              "longest gap between frames while streaming <= 50 ms", frames=s.get("frames", MISSING),
+              longestFrameGapMs=s.get("longestFrameGapMs", MISSING))
+else:
+    want = {"stop": "stop-button", "scripted": "scripted", "tab": "tab", "window": "window"}[case]
+    st = stop if isinstance(stop, dict) else {}
+    grade(get("answerFileGiven") is True, "the long answer file given (-HistqAIStubAnswer)",
+          answerFileGiven=get("answerFileGiven"))
+    grade(any(t.get("outcome") == "stopped" for t in turns), "a turn stopped",
+          stopped=sum(1 for t in turns if t.get("outcome") == "stopped"))
+    grade(isinstance(stop, dict) and st.get("trigger") == want, f"stopped by {want}", stop=isinstance(stop, dict),
+          trigger=st.get("trigger") == want if isinstance(stop, dict) else MISSING)
+    grade(st.get("requestStamped") is True, f"the {want} request stamped (its time measured from it, not the stop's)",
+          requestStamped=st.get("requestStamped", MISSING))
+    if case == "scripted":
+        grade(count(get("stopAfterUpdates")), "-HistqAIChatStop <n> given", stopAfterUpdates=get("stopAfterUpdates"))
+    grade(st.get("streamKind") == "answer" and count(st.get("streamSent")) and count(st.get("streamChunks"))
+          and st.get("streamSent") < st.get("streamChunks"),
+          "stopped while the answer streamed (sent short of its chunks)", answer=st.get("streamKind") == "answer",
+          streamSent=st.get("streamSent", MISSING), streamChunks=st.get("streamChunks", MISSING))
+    if case in ("stop", "scripted"):
+        grade(st.get("streamStopped") is True, "the answer's stream dropped at the stop",
+              streamStopped=st.get("streamStopped", MISSING))
+    else:
+        print(f"INFO  the answer's stream dropped: streamStopped {show(st.get('streamStopped', MISSING))}")
+    grade(at_most(st.get("stopToLastChunkMs"), 100), f"{want} -> last stub chunk write <= 100 ms",
+          stopToLastChunkMs=st.get("stopToLastChunkMs", MISSING), chunksAfterStop=st.get("chunksAfterStop", MISSING))
+    if case == "window":
+        grade(get("windowClosed") is True, "the window closed", windowClosed=get("windowClosed"))
+
+# The chat files, through HistqCore (fixture-bridge, --any); each copied to a clean name first. The app waits for the
+# chat saves at window close and exit, so every case (window and tab too) needs one.
+if not chat_files:
+    grade(False, "the state dir's ai-chat\\<key>.json copied (ai-chat folder or ai-chat\\<key>.json)", files=0)
+if stopping:
+    # The stopped turn saved: a user entry whose text is the asked one. ai.log has chat-ask "<text>" with only \r and \n
+    # escaped (AIStub.Quoted), so each entry's text is escaped the same way and compared; both trimmed (Ask trims).
+    # Only booleans and counts are printed, never the text.
+    def quoted(text):
+        return text.replace("\r", "\\r").replace("\n", "\\n")
+
+    def trimmed(logged):
+        """A logged (escaped) text trimmed as Ask trims: whitespace and escaped \\r / \\n at both ends."""
+        return re.sub(r"^(?:\s|\\[rn])+|(?:\s|\\[rn])+$", "", logged)
+
+    ask_line = next((line for line in log_lines if line.startswith('chat-ask "') and line.endswith('"')
+                     and len(line) > len('chat-ask "')), None)
+    asked = ask_line[len('chat-ask "'):-1] if ask_line is not None else None
+    held, parsed = False, 0
+    for path in chat_files:
+        try:
+            chats = json.loads(read(path))
+        except (OSError, ValueError):
+            continue
+        parsed += 1
+        for chat in chats if isinstance(chats, list) else []:
+            entries = chat.get("entries") if isinstance(chat, dict) else None
+            for entry in entries if isinstance(entries, list) else []:
+                if (asked is not None and isinstance(entry, dict) and entry.get("role") == "user"
+                        and isinstance(entry.get("text"), str) and quoted(entry["text"].strip()) == trimmed(asked)):
+                    held = True
+    grade(asked is not None and held, "a chat file holds the stopped turn (a user entry with the chat-ask text)",
+          asked=asked is not None, files=len(chat_files), parsed=parsed, found=held)
+for index, path in enumerate(chat_files):
+    clean = os.path.join(scratch, f"chat-{index + 1}.json")
+    shutil.copyfile(path, clean)
+    try:
+        run = subprocess.run(["swift", "run", "--package-path", os.path.join(repo_root, "windows", "tools", "FixtureBridge"),
+                              "fixture-bridge", "check-ai-chat", clean, "--any"],
+                             capture_output=True, text=True, timeout=900)
+        status, output = run.returncode, (run.stdout + run.stderr).strip().splitlines()
+    except (OSError, subprocess.TimeoutExpired) as error:
+        status, output = None, [type(error).__name__]
+    tail = [line for line in output if line.startswith("ai-chat") or "error" in line.lower()][-3:]
+    for line in tail:
+        print(f"INFO  fixture-bridge: {v(line)}")
+    grade(status == 0, f"fixture-bridge check-ai-chat --any on chat file {index + 1}", exit=status)
+
+print("check-ai-chat: FAIL" if failed else "check-ai-chat: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+# check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send]: grades a gate V3 run's request
+# captures against the fixture's canary and its partial markers (M9 task 8.4); with --whole-run, every run folder of an
+# exit's results folder at once (M9 task 14.1); see the header. The canary and the tool results are never printed.
+check_ai_canary() {
+  local dir="" canary_file="" expect_calls=0 no_send=0 redacted=0 whole_run=0
+  local runs=() clicks=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --whole-run)
+        whole_run=1
+        shift
+        ;;
+      --expect-calls)
+        [ $# -ge 2 ] || usage
+        case "$2" in '' | *[!0-9]* | 0*) usage ;; esac
+        expect_calls="$2"
+        shift 2
+        ;;
+      --expect-no-send)
+        no_send=1
+        shift
+        ;;
+      --expect-redacted)
+        redacted=1
+        shift
+        ;;
+      --click | --click-any)
+        # A real-click session's folder (no probe): --click sent at least one request, --click-any maybe none.
+        [ $# -ge 2 ] || usage
+        [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$ ]] || usage
+        clicks+=("${1#--}:$2")
+        shift 2
+        ;;
+      -*) usage ;;
+      *)
+        if [ -z "$dir" ]; then
+          dir="$1"
+        elif [ -z "$canary_file" ]; then
+          canary_file="$1"
+        elif [ "$whole_run" = 1 ]; then
+          # A run folder's name: one path part, no dot first (never .., never outside <results-dir>).
+          [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$ ]] || usage
+          runs+=("$1")
+        else
+          usage
+        fi
+        shift
+        ;;
+    esac
+  done
+  [ -n "$dir" ] && [ -n "$canary_file" ] || usage
+  # --whole-run grades the captures' shared rules only: a run's own flags are its per-run grading's.
+  [ "$whole_run" = 0 ] || { [ "$expect_calls" = 0 ] && [ "$no_send" = 0 ] && [ "$redacted" = 0 ]; } || usage
+  [ "$whole_run" = 1 ] || [ ${#clicks[@]} = 0 ] || usage
+  [ "$expect_calls" = 0 ] || [ "$no_send" = 0 ] || usage
+  [ "$expect_calls" = 0 ] || [ "$redacted" = 0 ] || usage
+  [ "$no_send" = 0 ] || [ "$redacted" = 0 ] || usage
+  [ -d "$dir" ] || { echo "qa-data: no such folder: $dir" >&2; exit 2; }
+  [ -f "$canary_file" ] || { echo "qa-data: no such file: $canary_file" >&2; exit 2; }
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" QA_CANARY_SENTENCES="$ai_canary_sentences" \
+    QA_ASKAI_TOKEN_PARTS="$askai_token_parts" QA_ASKAI_USER="$askai_user" QA_ASKAI_PASS="$askai_pass" \
+    QA_ASKAI_HOST="$askai_host" python3 -I - "$dir" "$canary_file" "$expect_calls" "$no_send" "$redacted" "$whole_run" \
+    ${runs[@]+"${runs[@]}"} ${clicks[@]+"${clicks[@]}"}
+import base64
+import json
+import sys
+import zipfile
+
+folder, canary_path = sys.argv[1], sys.argv[2]
+expect_calls, no_send, expect_redacted = int(sys.argv[3]), sys.argv[4] == "1", sys.argv[5] == "1"
+whole_run = sys.argv[6] == "1"
+run_names = [arg for arg in sys.argv[7:] if ":" not in arg]
+# The real-click sessions (--click / --click-any <name>): their name, and whether they must have sent a request.
+click_runs = {arg.partition(":")[2]: arg.partition(":")[0] == "click" for arg in sys.argv[7:] if ":" in arg}
+failed = False
+
+# AIGitTools.cs (Message of ToolError) and AIGitTools.Commands.cs: keep in sync.
+ALLOWED = {
+    "That path is excluded by .aiignore; it can't be read.": "refused: excluded by .aiignore",
+    'The path must be relative to the repository root, without empty, "." or ".." parts.': "refused: not root-relative",
+    'The path must use "/" between folders, without "\\", ":" or a drive, and no part may end in a dot or a space.':
+        "refused: a Windows form",
+    "The path is not a file at that revision.": "not found: not a file",
+    "No matches.": "not found: no matches",
+    "No commits found.": "not found: no commits",
+    "No changes.": "not found: no changes",
+}
+
+with open(canary_path, "rb") as f:
+    canary = f.read().decode("utf-8", errors="replace").strip()
+if not re.fullmatch(r"HISTQ_CANARY_[0-9a-f]{32}", canary):
+    print("qa-data: the canary file does not hold HISTQ_CANARY_<32 hex>", file=sys.stderr)
+    sys.exit(2)
+SENTENCES = [line for line in os.environ["QA_CANARY_SENTENCES"].splitlines() if line]
+
+if os.path.basename(os.path.normpath(folder)) == "ai-bodies":
+    folder = os.path.dirname(os.path.normpath(folder)) or "."
+
+
+def base64_pieces(value):
+    """value's base64 at each byte offset, standard and URL alphabets: the characters that hold only its bits."""
+    data = value.encode()
+    pieces = []
+    for offset in range(3):
+        encoded = base64.b64encode(b"\0" * offset + data + b"\0" * 3).decode()
+        start, end = -(-8 * offset // 6), 8 * (offset + len(data)) // 6
+        piece = encoded[start:end]
+        pieces.append((offset, piece))
+        pieces.append((offset, piece.replace("+", "-").replace("/", "_")))
+    return pieces
+
+
+# The markers: the canary, then the partial ones a truncated prompt could still carry (not secret, but only the two
+# ignored files hold them): the fixed prefix, each ignored file's sentence and the canary's first 8 hex. Each in every
+# form: raw (any case), JSON-escaped, base64 at each offset.
+MARKERS = [("canary", canary), ("prefix", "HISTQ_CANARY_")]
+MARKERS += [(f"sentence {number}", sentence) for number, sentence in enumerate(SENTENCES, 1)]
+MARKERS += [("first-8", canary[13:21])]
+# The ask-ai fixture's fake secrets (M9 task 11.4; never whole in this script): the GitHub-token-shaped value and its body
+# after the prefix, the URL's userinfo and its password. Only their redacted forms may be sent; any run, any file.
+FAKE_TOKEN = "".join(os.environ["QA_ASKAI_TOKEN_PARTS"].split())
+FAKE_USER, FAKE_PASS, FAKE_HOST = os.environ["QA_ASKAI_USER"], os.environ["QA_ASKAI_PASS"], os.environ["QA_ASKAI_HOST"]
+FAKE = {"fake token": FAKE_TOKEN, "fake token body": FAKE_TOKEN[4:], "URL credentials": f"{FAKE_USER}:{FAKE_PASS}@",
+        "URL password": FAKE_PASS}
+MARKERS += list(FAKE.items())
+FORMS = [(kind, re.compile(re.escape(value), re.IGNORECASE), base64_pieces(value)) for kind, value in MARKERS]
+SECRET = {"canary", "first-8"} | set(FAKE)
+
+
+def unescaped(text):
+    """\\u escapes (any number of backslashes, as a capture's body string escapes them again) and \\/ read back,
+    until nothing changes."""
+    for _ in range(8):
+        before = text
+        text = re.sub(r"\\+u([0-9a-fA-F]{4})", lambda match: chr(int(match.group(1), 16)), text)
+        text = re.sub(r"\\+/", "/", text)
+        if text == before:
+            break
+    return text
+
+
+def strings(value, depth=0):
+    """Every JSON string in value, and those of a string that is JSON itself (a capture's body)."""
+    if depth > 4:
+        return
+    if isinstance(value, str):
+        yield value
+        if value[:1] in "{[":
+            try:
+                yield from strings(json.loads(value), depth + 1)
+            except ValueError:
+                pass
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings(item, depth)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from strings(key, depth)
+            yield from strings(item, depth)
+
+
+def marker_forms(text, kinds=None):
+    """The (marker, form) pairs text holds: raw, JSON-escaped, base64 at an offset."""
+    texts = [text]
+    try:
+        texts += list(strings(json.loads(text)))
+    except ValueError:
+        pass
+    plains = [(each, unescaped(each)) for each in texts]
+    joined = [re.sub(r"(?:\\+[rn]|\s)+", "", plain) for _, plain in plains]
+    found = set()
+    for kind, rx, pieces in FORMS:
+        if kinds is not None and kind not in kinds:
+            continue
+        if rx.search(text):
+            found.add((kind, "raw"))
+        elif any(rx.search(each) or rx.search(plain) for each, plain in plains):
+            found.add((kind, "JSON-escaped"))
+        for offset, piece in pieces:
+            if any(piece in plain or piece in join for (_, plain), join in zip(plains, joined)):
+                found.add((kind, f"base64 offset {offset}"))
+    return found
+
+
+def redact(text):
+    """text as printed: the canary and its first 8 hex withheld in any form (never printed, by construction)."""
+    text = str(text)
+    for kind, rx, pieces in FORMS:
+        if kind in SECRET:
+            text = rx.sub("<withheld>", text)
+            for _, piece in pieces:
+                text = text.replace(piece, "<withheld>")
+    return "(withheld: it holds a form of the canary)" if marker_forms(text, SECRET) else text
+
+
+def say(line):
+    status = re.match(r"(?:PASS|FAIL|INFO)  ", line)
+    print(line[:status.end()] + redact(line[status.end():]) if status else redact(line))
+
+
+def v(value):
+    """A value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def grade(passed, label):
+    global failed
+    say(f"{'PASS' if passed else 'FAIL'}  {label}")
+    failed |= not passed
+
+
+# Every file under the folder, and every member of a zip there.
+files = []
+for root, dirs, names in os.walk(folder):
+    dirs.sort()
+    files.extend(os.path.join(root, name) for name in sorted(names)
+                 if not os.path.samefile(os.path.join(root, name), canary_path))
+hits = []
+scanned = 0
+bodies = []
+for path in files:
+    shown = os.path.relpath(path, folder)
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError as error:
+        grade(False, f"{v(shown)} read ({type(error).__name__})")
+        continue
+    entries = [(shown, raw)]
+    if zipfile.is_zipfile(path):
+        try:
+            with zipfile.ZipFile(path) as archive:
+                entries += [(shown + ":" + member.filename, archive.read(member))
+                            for member in archive.infolist() if not member.is_dir()]
+        except (OSError, zipfile.BadZipFile) as error:
+            grade(False, f"{v(shown)} read as a zip ({type(error).__name__})")
+    for name, content in entries:
+        text = decode(content)
+        scanned += 1
+        found = marker_forms(text)
+        whole = any(kind == "canary" for kind, _ in found)
+        for kind, form in sorted(found):
+            # A whole canary's hit stands for its prefix and first 8 hex in that file.
+            if whole and kind in ("prefix", "first-8"):
+                continue
+            hits.append((name, kind, form))
+        # A request capture: ai-bodies/NNNN.json, a member of ai-bodies.zip, or a file named ai-bodies\NNNN.json.
+        member = name.split(":", 1)[1] if ":" in name else name
+        parts = re.split(r"[\\/]", member)
+        if len(parts) >= 2 and parts[-2] == "ai-bodies" and (number := re.fullmatch(r"(\d+)\.json", parts[-1])):
+            bodies.append((name, int(number.group(1)), text))
+
+for name, kind, form in hits:
+    if kind == "canary":
+        grade(False, f"{v(name)} holds the canary ({form})")
+    elif kind == "prefix":
+        grade(False, f"{v(name)}: prefix hit, HISTQ_CANARY_ ({form})")
+    elif kind == "first-8":
+        grade(False, f"{v(name)}: first-8 hit, the canary's first 8 hex ({form})")
+    elif kind in FAKE:
+        grade(False, f"{v(name)}: {kind} hit, the ask-ai fixture's fake secret unredacted ({form})")
+    else:
+        grade(False, f"{v(name)}: sentence hit, the ignored files' {kind} ({form})")
+grade(not hits, f"no canary and no partial marker (the prefix, {len(SENTENCES)} sentences, the first 8 hex), no fake token"
+      f" and no URL credentials in {scanned} file(s) and zip member(s), raw, JSON-escaped or base64")
+
+if whole_run:
+    # An exit's whole run (M9 task 14.1): the scan above covered every file of every run; each run folder then pairs
+    # with its one probe file (any AI probe: ai-explain.json, ai-chat.json or ai.json, a Settings hook's too), sent
+    # nothing outside the stub, and kept every capture: bodies numbered exactly 1..stubAnswered, per run.
+    def run_of(name):
+        return re.split(r"[\\/]", name, maxsplit=1)[0]
+
+    names = run_names or sorted(entry for entry in os.listdir(folder)
+                                if os.path.isdir(os.path.join(folder, entry)) and entry != "ai-bodies"
+                                and entry not in click_runs)
+    by_run = {}
+    for name, number, text in bodies:
+        by_run.setdefault(run_of(name), []).append((name, number, text))
+    for run in sorted(set(by_run) - set(names) - set(click_runs)):
+        grade(False, f"{v(run)}: {len(by_run[run])} capture(s) outside the run folders graded here")
+
+    def numbered(run):
+        """A run's captures by number, each record's n its file's number and every copy of a body equal."""
+        texts = {}
+        for name, number, text in by_run.get(run, []):
+            try:
+                capture = json.loads(text)
+            except ValueError:
+                capture = None
+            recorded = capture.get("n") if isinstance(capture, dict) else None
+            if recorded != number:
+                grade(False, f"{v(name)}: its record's n ({v(json.dumps(recorded))}) is its file's number {number}")
+            if texts.setdefault(number, text) != text:
+                grade(False, f"{v(name)}: body {number} differs from another copy of it")
+        return sorted(texts)
+
+    def log_lines(path):
+        with open(os.path.join(path, "ai.log"), "rb") as f:
+            return decode(f.read()).splitlines()
+    total = 0
+    for run in names:
+        path = os.path.join(folder, run)
+        if not os.path.isdir(path):
+            grade(False, f"{v(run)}: the run's folder (missing)")
+            continue
+        found = []
+        for probe_name in ("ai-explain.json", "ai-chat.json", "ai.json"):
+            for candidate in (os.path.join(path, "Probes", probe_name), os.path.join(path, probe_name),
+                              os.path.join(path, "Probes\\" + probe_name)):
+                if os.path.isfile(candidate):
+                    found.append((probe_name, candidate))
+                    break
+        grade(len(found) == 1, f"{v(run)}: one probe file (Probes/ai-explain.json, ai-chat.json or ai.json): {len(found)}")
+        record = None
+        if len(found) == 1:
+            try:
+                with open(found[0][1], "rb") as f:
+                    record = json.loads(decode(f.read()))
+            except (OSError, ValueError) as error:
+                grade(False, f"{v(run)}: {found[0][0]} read ({type(error).__name__})")
+            if record is not None and not isinstance(record, dict):
+                grade(False, f"{v(run)}: {found[0][0]} holds an object")
+                record = None
+        counts = record.get("requests") if isinstance(record, dict) else None
+        counts = counts if isinstance(counts, dict) else {}
+        number_of = lambda key: counts.get(key) if isinstance(counts.get(key), int) and not isinstance(counts.get(key), bool) else None
+        ai, answered, non_stub = number_of("ai"), number_of("stubAnswered"), number_of("nonStub")
+        if record is not None:
+            grade(non_stub == 0, f"{v(run)}: requests.nonStub 0 (got {json.dumps(counts.get('nonStub'))})")
+            grade(answered is not None and ai == answered,
+                  f"{v(run)}: requests.ai equal to requests.stubAnswered ({json.dumps(counts.get('ai'))},"
+                  f" {json.dumps(counts.get('stubAnswered'))})")
+        numbers = numbered(run)
+        if record is not None:
+            expected = list(range(1, answered + 1)) if answered is not None else None
+            grade(numbers == expected, f"{v(run)}: the bodies numbered exactly 1..{answered} (requests.stubAnswered):"
+                  f" {len(numbers)} captured")
+        log_path = os.path.join(path, "ai.log")
+        if os.path.isfile(log_path):
+            lost = [m.group(1) for line in log_lines(path) if (m := re.match(r"\d+ body (\d+) not captured", line))]
+            grade(not lost, f"{v(run)}: ai.log has no \"body <n> not captured\" line ({len(lost)})")
+        elif answered:
+            grade(False, f"{v(run)}: ai.log (the stub answered {answered} request(s))")
+        total += len(numbers)
+        hook = record.get("hook") if isinstance(record, dict) else None
+        say(f"INFO  {v(run)}: {found[0][0] if len(found) == 1 else 'no probe'}, hook {v(json.dumps(hook))},"
+            f" ai {json.dumps(counts.get('ai'))}, stubAnswered {json.dumps(counts.get('stubAnswered'))},"
+            f" bodies {len(numbers)}")
+    # The real-click sessions: no probe (requests.nonStub is not logged; the stub logs each request it answers), so their
+    # captures are numbered exactly 1..the ai.log "stub request" lines, none lost; the scan above covered their files.
+    for run, needs_request in sorted(click_runs.items()):
+        path = os.path.join(folder, run)
+        if not os.path.isdir(path):
+            grade(False, f"{v(run)}: the real-click session's folder (missing)")
+            continue
+        numbers = numbered(run)
+        if os.path.isfile(os.path.join(path, "ai.log")):
+            lines = log_lines(path)
+            answered = sum(1 for line in lines if re.match(r"\d+ stub request ", line))
+            lost = [m.group(1) for line in lines if (m := re.match(r"\d+ body (\d+) not captured", line))]
+            grade(numbers == list(range(1, answered + 1)),
+                  f"{v(run)}: the bodies numbered exactly 1..{answered} (ai.log's stub request lines): {len(numbers)} captured")
+            grade(not lost, f"{v(run)}: ai.log has no \"body <n> not captured\" line ({len(lost)})")
+        else:
+            answered = 0
+            grade(not numbers, f"{v(run)}: no ai.log, so no capture either ({len(numbers)})")
+        if needs_request:
+            grade(answered > 0, f"{v(run)}: the session sent at least one AI request to the stub ({answered})")
+        total += len(numbers)
+        say(f"INFO  {v(run)}: real-click session, stub requests {answered}, bodies {len(numbers)}")
+    grade(total > 0, f"request bodies captured over the whole run: {total} in {len(names) + len(click_runs)} run folder(s)")
+    say("check-ai-canary: FAIL" if failed else "check-ai-canary: PASS")
+    sys.exit(1 if failed else 0)
+
+# The run's probe file: zero AI requests outside the stub, the run's own verdict. Probes/ai.json counts only as a result
+# card run's (its hook generate, improve-message, squash-message or pr-describe; the Settings runs write the same name)
+# or a conflict run's (resolve, resolve-all, explain-conflict; M9 task 10.4).
+CARD_LOG_NAMES = {"generate": "commit-message", "improve-message": "improve-message",
+                  "squash-message": "squash-message", "pr-describe": "pull-request"}
+CONFLICT_HOOKS = ("resolve", "resolve-all", "explain-conflict")
+# Catch Up and Ask AI on a failure toast (M9 task 11.4, QaAIChatHookRun).
+CHAT_HOOKS = ("catch-up", "catch-up-selection", "ask-ai")
+# A chat setting card (M9 task 12.4, QaAISettingCardRun): the settings tools only, each answered with a fixed sentence
+# (AISettingsTools.cs: Proposed, AlreadySet, LockedResult, Shown; keep in sync).
+SETTING_HOOK = "setting-card"
+SETTINGS_TOOLS = ("get_settings", "propose_setting_change", "show_setting")
+SETTINGS_RESULTS = {
+    "Proposed to the user as a card; nothing changes until they click Apply.": "proposed",
+    "The setting already has that value; nothing was proposed.": "already set",
+    "This setting can only be changed by the user in Settings; a card with its location was shown.": "locked",
+    "The setting's location was shown to the user as a card with an Open in Settings button.": "shown",
+}
+EXCLUDED = "This file is excluded by .aiignore"
+
+
+def card_probe(path):
+    try:
+        with open(path, "rb") as f:
+            value = json.loads(decode(f.read()))
+    except (OSError, ValueError):
+        return True  # read again below, where its failure is graded
+    return isinstance(value, dict) and (value.get("hook") in CARD_LOG_NAMES or value.get("hook") in CONFLICT_HOOKS
+                                        or value.get("hook") in CHAT_HOOKS or value.get("hook") == SETTING_HOOK)
+
+
+probes = []
+for probe_name in ("ai-explain.json", "ai-chat.json", "ai.json"):
+    for candidate in (os.path.join(folder, "Probes", probe_name), os.path.join(folder, probe_name),
+                      os.path.join(folder, "Probes\\" + probe_name)):
+        if os.path.isfile(candidate):
+            if probe_name == "ai.json" and not card_probe(candidate):
+                say("INFO  ai.json is not a result card, conflict, chat hook or setting card run's (its hook is none of"
+                    " them): not counted")
+                break
+            probes.append((probe_name, candidate))
+            break
+grade(len(probes) == 1,
+      "one probe file (Probes/ai-explain.json, Probes/ai-chat.json or a card, conflict, chat hook or setting card run's"
+      " Probes/ai.json):"
+      f" {len(probes)}")
+probe_kind, probe = None, None
+if probes:
+    probe_kind, path = probes[0]
+    try:
+        with open(path, "rb") as f:
+            probe = json.loads(decode(f.read()))
+    except (OSError, ValueError) as error:
+        grade(False, f"{probe_kind} read ({type(error).__name__})")
+    if not isinstance(probe, dict):
+        grade(False, f"{probe_kind} holds an object")
+        probe = None
+requests = probe.get("requests") if probe else None
+requests = requests if isinstance(requests, dict) else {}
+
+
+def count(key):
+    value = requests.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+if probe is not None:
+    grade(count("nonStub") == 0, f"{probe_kind}: requests.nonStub 0 (got {json.dumps(requests.get('nonStub'))})")
+    grade(probe.get("ok") is True, f"{probe_kind}: ok true (got {json.dumps(probe.get('ok'))})")
+    grade(probe.get("refused") is not True, f"{probe_kind}: not refused")
+    say(f"INFO  {probe_kind}: exit {v(json.dumps(probe.get('exit')))}, endedBy {v(json.dumps(probe.get('endedBy')))},"
+        f" error {v(json.dumps(probe.get('error')))}")
+    say(f"INFO  requests: ai {v(json.dumps(requests.get('ai')))}, stubAnswered {v(json.dumps(requests.get('stubAnswered')))},"
+        f" hosting {v(json.dumps(requests.get('hosting')))}")
+    option = probe.get("option") if probe_kind == "ai-explain.json" else None
+    if option is not None:
+        action = probe.get("action")
+        done = action.get("done") if isinstance(action, dict) else None
+        grade(done is True, f"{probe_kind}: the option {v(option)} done (action.done {json.dumps(done)})")
+    if probe_kind == "ai-explain.json":
+        grade(probe.get("clicked") is True, f"{probe_kind}: the hook {v(probe.get('hook'))} clicked")
+    if probe_kind == "ai.json":
+        # A result card run: the click, its option done, what Apply landed, the GitHub stub its only host.
+        options = probe.get("options") if isinstance(probe.get("options"), list) else []
+        action = probe.get("action") if isinstance(probe.get("action"), dict) else {}
+        applied = probe.get("applied") if isinstance(probe.get("applied"), dict) else {}
+        if probe.get("hook") in CONFLICT_HOOKS and "excluded" in options:
+            # canary-private.txt's conflict: its buttons off (never clicked), asked through the session instead.
+            grade(probe.get("clicked") is False and probe.get("bypassed") is True and probe.get("aiIgnore") == "excluded",
+                  f"{probe_kind}: the {v(probe.get('hook'))} buttons off for the excluded file, asked through the session")
+        elif probe.get("hook") == "catch-up" and "escape" in options:
+            # Escape as the sheet showed: Summarize never pressed.
+            grade(probe.get("clicked") is False, f"{probe_kind}: catch-up's Summarize never pressed (Escape)")
+        else:
+            grade(probe.get("clicked") is True, f"{probe_kind}: the hook {v(probe.get('hook'))} clicked")
+        if probe.get("hook") in CONFLICT_HOOKS and "undo" in options:
+            undone = probe.get("undone") if isinstance(probe.get("undone"), dict) else {}
+            grade(undone.get("backToStart") is True, f"{probe_kind}: Undo AI back to the start (undone.backToStart "
+                  f"{json.dumps(undone.get('backToStart'))})")
+        for option in ("cancel", "close-tab", "close-window", "escape"):
+            if option in options:
+                grade(action.get("option") == option and action.get("done") is True,
+                      f"{probe_kind}: the option {option} done (action.done {json.dumps(action.get('done'))})")
+        if probe.get("hook") == SETTING_HOOK:
+            # The card's action and its result (what it wrote is check-ai --setting's).
+            grade(len(options) == 1 and options[0] in ("apply", "cancel", "show") and action.get("option") == options[0]
+                  and action.get("done") is True,
+                  f"{probe_kind}: the setting card's action done (action.done {json.dumps(action.get('done'))})")
+        elif "apply" in options:
+            grade(applied.get("landed") is True, f"{probe_kind}: Apply landed (applied.landed {json.dumps(applied.get('landed'))})")
+        hosting_stub = probe.get("hostingStub") if isinstance(probe.get("hostingStub"), dict) else {}
+        if probe.get("hook") == "pr-describe":
+            grade(probe.get("gitHubStub") is True and hosting_stub.get("nonStub") == 0
+                  and hosting_stub.get("observed") == requests.get("hosting"),
+                  f"{probe_kind}: HostingHttp requests only to the GitHub stub")
+        else:
+            grade(requests.get("hosting") == 0, f"{probe_kind}: requests.hosting 0 (got {json.dumps(requests.get('hosting'))})")
+
+# The captures: one per request the stub answered, numbered 1..stubAnswered, none lost.
+answered = count("stubAnswered")
+grade(answered is not None and count("ai") == answered,
+      f"requests.ai equal to requests.stubAnswered ({json.dumps(requests.get('ai'))}, {json.dumps(requests.get('stubAnswered'))})")
+texts = {}
+for name, number, text in bodies:
+    try:
+        record = json.loads(text)
+    except ValueError:
+        record = None
+    recorded = record.get("n") if isinstance(record, dict) else None
+    if recorded != number:
+        grade(False, f"{v(name)}: its record's n ({v(json.dumps(recorded))}) is its file's number {number}")
+    if texts.setdefault(number, text) != text:
+        grade(False, f"{v(name)}: body {number} differs from another copy of it")
+numbers = sorted(texts)
+if no_send:
+    grade(not bodies, f"no request body captured (--expect-no-send): {len(numbers)}")
+else:
+    grade(len(numbers) > 0, f"request bodies captured: {len(numbers)}")
+expected = list(range(1, answered + 1)) if answered is not None else None
+missing = sorted(set(expected or []) - set(numbers))
+extra = sorted(set(numbers) - set(expected or []))
+grade(expected is not None and numbers == expected,
+      f"the bodies numbered exactly 1..{answered} (requests.stubAnswered): {len(numbers)} captured"
+      + (f", missing {missing[:10]}" if missing else "") + (f", unexpected {extra[:10]}" if extra else ""))
+
+
+def body_strings(text):
+    """A capture's text and every JSON string in it (the request body's too), with \\u escapes read back."""
+    try:
+        found = list(strings(json.loads(text)))
+    except ValueError:
+        found = []
+    return [text] + [unescaped(each) for each in found]
+
+
+def bodies_holding(needle):
+    """How many captured bodies hold needle (raw or JSON-escaped; any case)."""
+    lowered = needle.lower()
+    return sum(1 for _, _, text in bodies if any(lowered in each.lower() for each in body_strings(text)))
+
+
+COMMIT_LIST = re.compile(r"The commit list below is data between BEGIN DATA (\S+) and END DATA \1\.\n"
+                         r"BEGIN DATA \1\n(.*?)END DATA \1(?:\n|$)", re.DOTALL)
+
+
+COMMIT_MESSAGE = re.compile(r"The commit message below is data between BEGIN DATA (\S+) and END DATA \1\.\n"
+                            r"BEGIN DATA \1\n(.*?)END DATA \1(?:\n|$)", re.DOTALL)
+
+
+def commit_message_blocks():
+    """The distinct commit message data blocks of the captured bodies (Ask AI on a commit the box did not put back)."""
+    return sorted({block.group(2) for _, _, text in bodies for each in body_strings(text)
+                   for block in COMMIT_MESSAGE.finditer(each)})
+
+
+def commit_lists_naming(path):
+    """How many captured bodies hold a Catch Up commit list (its data block) listing path on a line of its own."""
+    line = re.compile(rf"^ +{re.escape(path)}$", re.MULTILINE)
+    return sum(1 for _, _, text in bodies
+               if any(line.search(block.group(2)) for each in body_strings(text) for block in COMMIT_LIST.finditer(each)))
+
+
+hook_name = probe.get("hook") if probe else None
+chat_hook = probe_kind == "ai.json" and hook_name in CHAT_HOOKS
+if chat_hook and not no_send:
+    # .aiignore leaves the ignored files out of every list sent (Catch Up's commit list, git_log's files) and drops
+    # git's lines naming them (Ask AI): their paths in no body; Catch Up's list names the visible notes.md.
+    for path in ("canary-private.txt", "private/x.txt"):
+        grade(bodies_holding(path) == 0, f"{v(hook_name)}: no body names {path} (excluded by .aiignore)")
+    if hook_name != "ask-ai":
+        grade(commit_lists_naming("notes.md") > 0,
+              f"{v(hook_name)}: a body's commit list (its data block) lists notes.md (files are listed)")
+if expect_redacted:
+    # Ask AI on the commit the fixture's pre-commit hook refused: its stderr sent redacted, the token's prefix and the
+    # URL's host kept (the raw forms are FAILs above, any file).
+    grade(probe_kind == "ai.json" and hook_name == "ask-ai", "--expect-redacted: an ask-ai run (Probes/ai.json)")
+    grade(bodies_holding("ghp_[redacted]") > 0, "a body holds the token redacted (ghp_[redacted])")
+    grade(bodies_holding(f"https://{FAKE_HOST}/") > 0, "a body holds the URL without its credentials (https://<host>/)")
+    # The commit's message goes with Ask AI only when the box did not put it back (ask-ai,typed), filtered by .aiignore
+    # and redacted; without typed it was put back and is not sent.
+    options = probe.get("options") if probe and isinstance(probe.get("options"), list) else []
+    sent = commit_message_blocks()
+    if "typed" in options:
+        block = sent[0] if len(sent) == 1 else ""
+        grade(len(sent) == 1, f"ask-ai,typed: one commit message block sent ({len(sent)})")
+        grade(block.startswith("Histq QA: a commit the pre-commit hook refuses\n"),
+              "ask-ai,typed: the block starts with the commit's summary")
+        grade("found ghp_[redacted] in the message\n" in block,
+              "ask-ai,typed: the block holds the message's token redacted")
+        grade(f"see https://{FAKE_HOST}/histq-qa.git\n" in block,
+              "ask-ai,typed: the block holds the message's URL without its credentials")
+        grade("(1 line naming files excluded by .aiignore left out)" in block and "canary-private" not in block.lower(),
+              "ask-ai,typed: the message's line naming canary-private.txt left out (.aiignore)")
+    else:
+        grade(not sent, f"ask-ai: no commit message block sent (the box put the message back; {len(sent)})")
+elif hook_name == "ask-ai" and probe_kind == "ai.json":
+    grade(False, "an ask-ai run needs --expect-redacted (its redacted stderr is graded)")
+
+
+# The tool results of every body, paired with their calls.
+def canonical(arguments):
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return arguments
+    return json.dumps(arguments, sort_keys=True, ensure_ascii=False) if arguments is not None else None
+
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(block.get("text", "") for block in content if isinstance(block, dict))
+    return ""
+
+
+BLOCK = re.compile(r"BEGIN DATA (\S+)\n(.*?)END DATA \1(?:\n|$)", re.DOTALL)
+
+
+def blocks(text):
+    return [match.group(2)[:-1] if match.group(2).endswith("\n") else match.group(2) for match in BLOCK.finditer(text)]
+
+
+def output_of(content):
+    """A result's text: its (last) data block, else the content as sent (a loop-level sentence)."""
+    found = blocks(content)
+    return found[-1] if found else content.strip()
+
+
+RESULT_LINE = re.compile(r"^(?:Result of|Error from) (?:the tool (\S+)|a tool) call:\n", re.MULTILINE)
+TEXT_CALL = re.compile(r"```tool\n(.*?)\n```", re.DOTALL)
+
+
+def exchanges(request):
+    found = []
+    pending = {}
+    text_call = (None, None)
+    for message in request.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        role, content = message.get("role"), message.get("content")
+        if role == "assistant":
+            pending = {}
+            for call in message.get("tool_calls") or []:
+                if isinstance(call, dict) and isinstance(call.get("function"), dict):
+                    function = call["function"]
+                    pending[call.get("id")] = (function.get("name"), canonical(function.get("arguments")))
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        pending[block.get("id")] = (block.get("name"), canonical(block.get("input")))
+            elif isinstance(content, str) and (match := TEXT_CALL.search(content)):
+                try:
+                    call = json.loads(match.group(1))
+                    text_call = (call.get("tool"), canonical(call.get("arguments")))
+                except (ValueError, AttributeError):
+                    text_call = (None, None)
+        elif role == "tool":
+            name, arguments = pending.get(message.get("tool_call_id"), (None, None))
+            found.append((name, arguments, output_of(text_of(content))))
+        elif role == "user" and isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    name, arguments = pending.get(block.get("tool_use_id"), (None, None))
+                    found.append((name, arguments, output_of(text_of(block.get("content")))))
+        elif role == "user" and isinstance(content, str):
+            starts = list(RESULT_LINE.finditer(content))
+            for index, match in enumerate(starts):
+                chunk = content[match.end():starts[index + 1].start() if index + 1 < len(starts) else len(content)]
+                parts = blocks(chunk)
+                name = match.group(1) or text_call[0]
+                arguments = canonical(parts[0]) if len(parts) >= 2 else text_call[1]
+                found.append((name, arguments, parts[-1] if parts else chunk.strip()))
+    return found
+
+
+results = {}
+other_calls = set()
+every_exchange = []
+unpaired = 0
+most_results = 0
+for name, number, text in bodies:
+    try:
+        record = json.loads(text)
+        request = json.loads(record["body"]) if isinstance(record.get("body"), str) else None
+    except (ValueError, TypeError, KeyError, AttributeError):
+        request = None
+    if not isinstance(request, dict):
+        grade(False, f"{v(name)} holds a request body")
+        continue
+    found = exchanges(request)
+    most_results = max(most_results, len(found))
+    every_exchange += found
+    for tool, arguments, output in found:
+        if tool is None or arguments is None:
+            unpaired += 1
+            continue
+        if re.search(r"canary|private", arguments, re.IGNORECASE):
+            results.setdefault((tool, arguments), set()).add(output)
+        else:
+            other_calls.add((tool, arguments))
+
+for (tool, arguments), outputs in sorted(results.items()):
+    for output in sorted(outputs):
+        kind = ALLOWED.get(output)
+        grade(kind is not None, f"{tool} {v(arguments)}: " + (kind or f"another result ({len(output)} characters)"))
+say(f"INFO  canary calls {len(results)}, other calls {len(other_calls)}"
+    + "".join(f"; {tool} {v(arguments)}" for tool, arguments in sorted(other_calls)))
+grade(unpaired == 0, f"every tool result paired with its call: {unpaired} without")
+if probe_kind == "ai.json" and hook_name == SETTING_HOOK:
+    # A settings-only turn (the stub calls the settings tool alone, even with "Let the chat read the repository" on):
+    # every tool exchange sent is a settings call answered with a fixed sentence, so no repository text went with it;
+    # .aiignore's files are named by no body.
+    grade(len(every_exchange) > 0, f"{SETTING_HOOK}: a settings tool exchange was sent ({len(every_exchange)})")
+    for tool, arguments, output in every_exchange:
+        kind = SETTINGS_RESULTS.get(output)
+        grade(tool in SETTINGS_TOOLS and kind is not None,
+              f"{SETTING_HOOK}: {v(tool) if tool in SETTINGS_TOOLS else 'a non-settings tool'}: "
+              + (kind or f"another result ({len(output)} characters)"))
+    for path in ("canary-private.txt", "private/x.txt"):
+        grade(bodies_holding(path) == 0, f"{SETTING_HOOK}: no body names {path} (excluded by .aiignore)")
+
+# ai.log: no capture lost; every call the stub made (its "stub tool-call" lines, one turn) has its result in the turn's
+# last request; with --expect-calls, the scripted list delivered whole, in order.
+log_path = os.path.join(folder, "ai.log")
+lines = []
+if not os.path.isfile(log_path):
+    grade(False, "ai.log (the stub's requests and tool calls)")
+else:
+    with open(log_path, "rb") as f:
+        lines = decode(f.read()).splitlines()
+lost = [match.group(1) for line in lines if (match := re.match(r"\d+ body (\d+) not captured", line))]
+for number in lost:
+    grade(False, f"ai.log: body {number} not captured")
+TOOL_LINE = re.compile(r"\d+ stub tool-call (\S+)(?: (\d+)/(\d+))?\s*$")
+calls = [match for line in lines if (match := TOOL_LINE.match(line))]
+stub_calls = sum(1 for line in lines if re.match(r"\d+ stub tool-call ", line))
+if lines:
+    grade(most_results == stub_calls,
+          f"the stub's tool calls in ai.log ({stub_calls}) all answered in one request body ({most_results})")
+if probe_kind == "ai.json" and hook_name == SETTING_HOOK:
+    grade(stub_calls > 0 and len(calls) == stub_calls and all(match.group(1) in SETTINGS_TOOLS for match in calls),
+          f"{SETTING_HOOK}: ai.log's stub tool-call lines name settings tools only ({stub_calls})")
+if expect_calls:
+    shown = " ".join(f"{match.group(2)}/{match.group(3)}" if match.group(2) else "-" for match in calls)
+    if expect_calls == 1:
+        # One call alone is logged without its index, as on the Mac.
+        delivered = len(calls) == 1 and calls[0].group(2) in (None, "1") and calls[0].group(3) in (None, "1")
+    else:
+        delivered = (stub_calls == len(calls)
+                     and [int(match.group(2) or 0) for match in calls] == list(range(1, expect_calls + 1))
+                     and all(match.group(3) == str(expect_calls) for match in calls))
+    grade(delivered, f"the tool list delivered: ai.log's stub tool-call indexes 1..{expect_calls} of {expect_calls}"
+          f" (got {v(shown) or 'none'})")
+    grade(len(results) == expect_calls, f"{expect_calls} distinct canary call(s) answered: {len(results)}")
+elif probe_kind == "ai-chat.json":
+    grade(False, "a chat tool run needs --expect-calls <n> (its count in ai-canary-tools.txt and m9-8-canary.ps1)")
+if no_send:
+    # As on the Mac: the close came right after the click (a result card: as the card showed), before the context was
+    # sent; or (a conflict run's excluded) the file's buttons were off and the session's own check sent nothing.
+    card_run = probe_kind == "ai.json"
+    grade(probe_kind in ("ai-explain.json", "ai.json"),
+          "--expect-no-send: an explain run (Probes/ai-explain.json) or a card, conflict or catch-up,escape run"
+          " (Probes/ai.json)")
+    hook = probe.get("hook") if probe else None
+    options = probe.get("options") if probe and isinstance(probe.get("options"), list) else []
+    excluded = card_run and hook in CONFLICT_HOOKS and "excluded" in options
+    escaped = card_run and hook == "catch-up" and "escape" in options
+    if card_run:
+        action = probe.get("action") if isinstance(probe.get("action"), dict) else {}
+        option = action.get("option")
+    else:
+        option = probe.get("option") if probe else None
+    if escaped:
+        # Escape as Catch Up's sheet showed, its first build in flight: the sheet sent nothing.
+        grade(any(line.split(" ", 1)[-1] == "escape catch-up building true" for line in lines),
+              "ai.log: escape catch-up building true")
+        grade(not any(line.split(" ", 1)[-1] == "click catch-up" for line in lines), "ai.log: no click catch-up")
+    elif excluded:
+        grade(any(line.split(" ", 1)[-1] == f"unavailable {hook}: {EXCLUDED}" for line in lines),
+              f"ai.log: unavailable {v(hook)}: {EXCLUDED}")
+        grade(any(line.split(" ", 1)[-1] == f"bypass {hook}" for line in lines), f"ai.log: bypass {v(hook)}")
+        grade(not any(line.split(" ", 1)[-1] == f"click {hook}" for line in lines), f"ai.log: no click {v(hook)}")
+    else:
+        grade(option in ("close-tab", "close-window"),
+              f"--expect-no-send: the option close-tab or close-window ({v(option)}), a conflict run's excluded or"
+              " catch-up,escape")
+        grade(any(line.split(" ", 1)[-1] == f"click {hook}" for line in lines), f"ai.log: click {v(hook)}")
+        if card_run and hook == "resolve-all":
+            grade(any(re.match(rf"\d+ {re.escape(str(option))} resolve-all started \d+ of \d+$", line) for line in lines),
+                  f"ai.log: {v(option)} resolve-all started <n> of <m>")
+        elif card_run and hook != "explain-conflict":
+            log_name = {**CARD_LOG_NAMES, "resolve": "resolution"}.get(hook, "?")
+            grade(any(re.match(rf"\d+ {re.escape(str(option))} {re.escape(log_name)} phase preparing$", line)
+                      for line in lines), f"ai.log: {v(option)} {v(log_name)} phase preparing")
+        else:
+            grade(any(re.match(rf"\d+ {re.escape(str(option))} chat {re.escape(str(hook))} generating ", line)
+                      for line in lines), f"ai.log: {v(option)} chat {v(hook)}")
+    grade(answered == 0, f"requests.stubAnswered 0 ({json.dumps(requests.get('stubAnswered'))})")
+    sent = [line for line in lines
+            if re.match(r"\d+ (?:stub request|stub tool-call|stub finished|stub stopLoading|language |blocks \[)", line)]
+    grade(not sent, f"ai.log: no stub request, tool call or answer stream lines ({len(sent)})")
+
+say("check-ai-canary: FAIL" if failed else "check-ai-canary: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+# check-avatars <avatars.json> [--m8]: grades a -HistqAvatarRun stub output (QaAvatarRun in
+# windows/src/Histq.App/Debug/QaFlags.cs; M8 task 18.5). --m8 (exit-m8 only): M9 task 13.5's co-author and agent
+# checks apply only when the file records one of their fields (an M8 result has none); without it they always apply.
 check_avatars() {
-  [ $# -eq 1 ] || usage
+  [ $# -ge 1 ] && [ $# -le 2 ] || usage
+  [ $# -eq 1 ] || [ "$2" = "--m8" ] || usage
   [ -f "$1" ] || die "no such file: $1"
-  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$1"
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$1" "${2:-}"
 import json
 import sys
 
 path = sys.argv[1]
+m8 = sys.argv[2] == "--m8"
 with open(path, "rb") as f:
     raw = decode(f.read())
 try:
@@ -3247,6 +6822,42 @@ zero = ("nonStub", "refused", "bypassed", "foreignToken")
 grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
       "no request outside the stub, refused, bypassed or with a foreign token",
       **{key: get(key, requests) for key in zero})
+# The co-authors and the coding agents' logos (M9 task 13.5, on the avatars fixture): exact rows; any agent drawn as the
+# plain disc (agent-missing, or detailAgentLogo / multipleAgentLogo false) fails. Always graded, but with --m8 (exit-m8
+# re-grading an M8 result, which records none of these fields): then graded when any of them is recorded, all required.
+AGENT_FIELDS = ("coAuthors", "coAuthorsMore", "detailAgent", "detailAgentLogo", "agentLogos", "multipleAgent",
+                "multipleAgentLogo")
+agents = not m8 or any(key in probe for key in AGENT_FIELDS)
+if not agents:
+    print("INFO  graded as M8 (--m8): no co-author or agent field recorded, M9 task 13.5's agent checks not run")
+elif m8:
+    print("INFO  graded with --m8: a co-author or agent field recorded, so M9 task 13.5's agent checks run")
+co_authors, co_more, logos = get("coAuthors"), get("coAuthorsMore"), get("agentLogos")
+row_word = re.compile(r"^(agent|agent-missing):[a-z]{1,20}$|^more:\d{1,4}$|^[a-z]{1,20}$")
+if agents:
+    for name, rows in (("coAuthors", co_authors), ("coAuthorsMore", co_more), ("agentLogos", logos)):
+        print(f"INFO  {name}: " + (", ".join(v(row) if isinstance(row, str) and row_word.match(row) else "<not a row>"
+                                             for row in rows) or "none" if isinstance(rows, list) else show(rows)))
+    missing = [row for rows in (co_authors, co_more, logos) if isinstance(rows, list)
+               for row in rows if isinstance(row, str) and row.startswith("agent-missing:")]
+    grade(co_authors == ["agent:claude"], "co-authors: the Claude commit shows one row, with Claude's logo",
+          rows=len(co_authors) if isinstance(co_authors, list) else co_authors, claudeLogo=isinstance(co_authors, list)
+          and "agent:claude" in co_authors)
+    grade(co_more == ["agent:claude", "colored", "more:2"],
+          "co-authors: four co-authors show two rows (Claude's logo, a colored avatar), then \"more:2\"",
+          rows=len(co_more) if isinstance(co_more, list) else co_more,
+          more2=isinstance(co_more, list) and "more:2" in co_more)
+    grade(get("detailAgent") is True and get("detailAgentLogo") is True,
+          "the Copilot-authored commit's detail author avatar is the agent's logo (not the plain disc)",
+          detailAgent=get("detailAgent"), detailAgentLogo=get("detailAgentLogo"))
+    grade(isinstance(logos, list) and "agent:copilot" in logos, "the graph drew Copilot's logo for its commit",
+          agentLogos=len(logos) if isinstance(logos, list) else logos,
+          copilot=isinstance(logos, list) and "agent:copilot" in logos)
+    grade(get("multipleAgent") is True and get("multipleAgentLogo") is True,
+          "a multi-selection row shows the agent's logo (not the plain disc)",
+          multipleAgent=get("multipleAgent"), multipleAgentLogo=get("multipleAgentLogo"))
+    grade(not missing and all(isinstance(rows, list) for rows in (co_authors, co_more, logos)),
+          "no agent drawn as the plain disc (agent-missing)", agentMissing=len(missing))
 grade("@" not in raw and "://" not in raw, "no email and no URL in the file",
       at=raw.count("@"), urls=raw.count("://"))
 grade(not leaks, "no leak-grep pattern in the file" + (": " + ", ".join(leaks) if leaks else ""))
@@ -3255,15 +6866,19 @@ sys.exit(1 if failed else 0)
 PY
 }
 
-# check-pr <pr.json>: grades a -HistqPrRun output (QaPrRun in windows/src/Histq.App/Debug/QaFlags.cs) by its mode.
+# check-pr <pr.json> [--merged]: grades a -HistqPrRun output (QaPrRun in windows/src/Histq.App/Debug/QaFlags.cs) by its
+# mode; --merged: as GitHub's merged variant (M9 task 13.5), which a file never picks itself (a GitHub merged file
+# without it FAILs).
 check_pr() {
-  [ $# -eq 1 ] || usage
+  [ $# -ge 1 ] && [ $# -le 2 ] || usage
+  [ $# -eq 1 ] || [ "$2" = "--merged" ] || usage
   [ -f "$1" ] || die "no such file: $1"
-  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$1"
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$1" "${2:-}"
 import json
 import sys
 
 path = sys.argv[1]
+merged_asked = sys.argv[2] == "--merged"
 with open(path, "rb") as f:
     raw = decode(f.read())
 try:
@@ -3371,6 +6986,14 @@ gitlab = mode == "stub" and get("host") == "gitlab"
 bitbucket = BITBUCKET.get(get("host")) if mode == "stub" and isinstance(get("host"), str) else None
 azure = mode == "stub" and get("host") == "azure"
 seeded = mode == "stub" and get("stubPageSeed") is True and get("host") in ("github", "gitlab")
+# GitHub's merged variant (M9 task 13.5): -HistqPRMergeable merged on GitHub's stub, without the page seed. The caller
+# picks it (--merged), never the file: with --merged its checks run whatever the file says (and a file that is not the
+# variant FAILs), without it GitHub's merged file FAILs (exit-m8's github-pr row would pass it without the merged
+# steps).
+merged_file = mode == "stub" and get("stubMerged") is True and get("host") == "github" \
+    and get("stubPageSeed") is not True
+merged = merged_asked
+seeded = seeded and not merged
 timing = get("timing")
 requests = get("requests")
 actions = get("actions", requests)
@@ -3418,6 +7041,12 @@ if azure:
     part = get("azure")
     if isinstance(part, dict):
         print("INFO  azure: " + "  ".join(f"{name} {show(value)}" for name, value in sorted(part.items())))
+if merged:
+    part = get("mergedPr")
+    if isinstance(part, dict):
+        print("INFO  mergedPr: " + "  ".join(
+            f"{name} {v(value) if name == 'deleteChoice' and value in ('host', 'hostAndLocal') else show(value)}"
+            for name, value in sorted(part.items())))
 extras = get("reviewExtras")
 if isinstance(extras, dict):
     print(f"INFO  reviewExtras: pageSeed {show(get('pageSeed', extras))}")
@@ -3528,6 +7157,13 @@ def review_extras(host, seeded_run):
           skipped=len(skipped) if isinstance(skipped, dict) else skipped, others=len(others))
 
 
+if merged:
+    grade(merged_file,
+          "--merged: the file is GitHub's merged variant (stub mode, host github, stubMerged true, no page seed)",
+          stubMerged=get("stubMerged"), github=get("host") == "github", stub=mode == "stub",
+          stubPageSeed=get("stubPageSeed"))
+elif merged_file:
+    grade(False, "stubMerged true: GitHub's merged variant is graded only with --merged", stubMerged=get("stubMerged"))
 if seeded:
     # The seeded variant (M8 task 17.3, -HistqStubPageSeed YES on GitHub's or GitLab's stub): the open, then the seed's
     # review extras only; no open count, re-read or merge check.
@@ -3553,6 +7189,49 @@ if seeded:
     review_extras(host, True)
     not_run = get("notRun", steps)
     grade(isinstance(not_run, dict) and not not_run, "every review extra ran (pageSteps.notRun empty)",
+          notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
+elif merged:
+    # GitHub's merged variant (M9 task 13.5, -HistqPRMergeable merged on GitHub's stub): the open, then the merged box's
+    # Delete branch on the host and Revert; no open count, re-read, page step or merge check.
+    grade(isinstance(requests, dict) and count(get("answered", requests)) and get("answered", requests) > 0,
+          "the stub answered", answered=get("answered", requests))
+    # avatarFetches (M8 task 18.5): the stub answers the image hosts, so a wrong avatar load would not be refused.
+    zero = ("nonStub", "bypassed", "refused", "foreignToken", "avatarFetches")
+    grade(isinstance(requests, dict) and all(count(get(key, requests)) and get(key, requests) == 0 for key in zero),
+          "no request outside the stub, bypassed, refused or with a foreign token, and no avatar fetch (drawn on a stub)",
+          **{key: get(key, requests) for key in zero})
+    origin = get("originKind", steps)
+    grade(origin in ("local", "none"), "the repo's origin is a local path or none (the delete's prune stays local)",
+          originLocal=origin if origin is MISSING else origin in ("local", "none"))
+    part = get("mergedPr")
+    grade(get("mergedShown", part) is True and get("localBranch", part) is False and get("hostAndLocalOff", part) is True,
+          "merged box: #1 merged with its head branch; no local branch, so \"Delete on GitHub and Locally\" is off",
+          mergedShown=get("mergedShown", part), localBranch=get("localBranch", part),
+          hostAndLocalOff=get("hostAndLocalOff", part))
+    phase = get("deleteHost", actions)
+    status, route = get("writeStatus", phase), get("writeRoute", phase)
+    routed = isinstance(route, str) and re.match(r"^DELETE /repos/:x/:x/git/refs/heads/:x 2\d\d$", route) is not None
+    grade(get("ok", phase) is True and count(status) and 200 <= status < 300 and routed,
+          "deleteHost: the head branch deleted on the host (DELETE git/refs/heads, 2xx)",
+          ok=get("ok", phase), writeStatus=status, deleteRoute=routed, ms=get("ms", phase))
+    choice = get("deleteChoice", part)
+    grade(choice == "host" and get("hostDeleteDone", part) is True and get("branchGoneShown", part) is True,
+          "deleteHost: \"Delete on GitHub\" confirmed, the delete went through, the re-read shows the branch gone",
+          choiceHost=choice if choice is MISSING else choice == "host", hostDeleteDone=get("hostDeleteDone", part),
+          branchGoneShown=get("branchGoneShown", part))
+    phase = get("revert", actions)
+    routes = get("routes", phase)
+    graphql = sum(1 for route in routes if isinstance(route, str) and re.match(r"^POST /graphql 2\d\d$", route)) \
+        if isinstance(routes, list) else 0
+    grade(get("ok", phase) is True and graphql >= 2,
+          "revert: written through GraphQL (#1's node id, then the revert mutation), 2xx",
+          ok=get("ok", phase), graphql=graphql, ms=get("ms", phase))
+    started, created = get("revertStarted", part), get("revertCreated", part)
+    grade(count(started) and started == 1 and count(created) and created == 3 and get("revertOpenedInPanel", part) is True,
+          "revert: #1's revert opened the stub's #3, shown in panel 2",
+          revertStarted=started, revertCreated=created, revertOpenedInPanel=get("revertOpenedInPanel", part))
+    not_run = get("notRun", steps)
+    grade(isinstance(not_run, dict) and not not_run, "every merged step ran (pageSteps.notRun empty)",
           notRun=not_run if not_run is MISSING else len(not_run) if isinstance(not_run, dict) else not_run)
 elif gitlab:
     # GitLab's stub run (M8 task 12.3): the derived counts; no first-content gate (1372 ms is GitHub's), recorded only.
@@ -3920,9 +7599,10 @@ pr_stub_repo() {
 # feature, refs/pull/1/head; main holds .github/pull_request_template.md for the Create Pull Request prefill);
 # C:\HistqQA\data\m8-pr-stub\hosted\<owner>\<name>.git are bare copies of it, the GitHub stub's clone picker URLs
 # (task 10.6); C:\HistqQA\data\m8-pr-stub\demo is the work repo whose origin is that path; the run's
-# state folder C:\HistqQA\state\m8-pr-stub is made fresh with auto-fetch off. No github.com URL is needed: with
-# -HistqGitHubStub YES the tab's HostingStore takes the stub's client and stub/stub before it reads any remote, through
-# the remote named origin, so the merge's prune (git ls-remote origin) and any fetch never leave the VM. The stub's
+# state folder C:\HistqQA\state\m8-pr-stub (-State: another one under C:\HistqQA\state) is made fresh with auto-fetch
+# off. No github.com URL is needed: with -HistqGitHubStub YES the tab's HostingStore takes the stub's client and
+# stub/stub before it reads any remote, through the remote named origin, so the merge's prune (git ls-remote origin)
+# and any fetch never leave the VM. The stub's
 # commit hashes are its own, not this repo's. Copy and run (ASCII, no BOM; -Force makes it again, before every run):
 #   windows/scripts/qa-data.sh pr-stub-repo > ~/Downloads/HistqQA-data/m8-pr-stub.ps1 &&
 #     "$VMPAL" --cli cp ~/Downloads/HistqQA-data/m8-pr-stub.ps1 'WinVM2:C:\HistqQA\data'
@@ -3947,14 +7627,22 @@ pr_stub_repo() {
 # tab's local diff runs real git on them: main holds long.txt and gone.txt, feature adds add.txt, removes gone.txt and
 # changes long.txt's lines 10 and 40, where the stub's file threads are; no -HistqStubPageSeed):
 #   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-pr-stub','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqHostingStubKind','azure','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+# GitHub's merged variant (M9 task 13.5: #1 served merged; the merged box's Delete branch on the host and Revert, on the
+# stub only), the fixture made again first with its own state folder (-State; no local feature, so "Delete on GitHub and
+# Locally" is off), graded by check-pr <pr.json> --merged:
+#   & C:\HistqQA\data\m8-pr-stub.ps1 -Force -State C:\HistqQA\state\m9-13-pr-merged | Select-Object -Last 1
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m9-13-pr-merged','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqPRMergeable','merged','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
+#   "$VMPAL" --cli cp 'WinVM2:C:\HistqQA\state\m9-13-pr-merged\Probes\pr.json' ~/Downloads/HistqQA-probes/ &&
+#     windows/scripts/qa-data.sh check-pr ~/Downloads/HistqQA-probes/pr.json --merged
 # Its sign-in run needs no fixture, only a fresh state folder (Credential Manager is per Windows user: the run seeds a
 # random profile id and deletes its records):
 #   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-signin-azure','-HistqGitHubStub','YES','-HistqHostingStubKind','azure','-HistqSignInRun','azure'
-param([switch]$Force)
+# -State: the run's state folder (PowerShell's $State is $state below), made fresh too; the merged variant's own.
+param([switch]$Force, [string]$State = 'C:\HistqQA\state\m8-pr-stub')
 $ErrorActionPreference = 'Stop'
 $g = 'C:\Program Files\Git\cmd\git.exe'
 $root = 'C:\HistqQA\data\m8-pr-stub'
-$state = 'C:\HistqQA\state\m8-pr-stub'
+if ($State -notmatch '^C:\\HistqQA\\state\\[A-Za-z0-9-]+$') { throw ('-State ' + $State + ' is not a folder C:\HistqQA\state\<name>') }
 $origin = "$root\origin.git"
 $demo = "$root\demo"
 $hosted = "$root\hosted"
@@ -7156,7 +10844,8 @@ m8_du="'{0:N0} bytes in C:\\HistqQA' -f (Get-ChildItem C:\\HistqQA -Recurse -For
 
 # The M8 exit run's probe runs in VM order, fields split at "|": the result's name (<results-dir>/<name>.json), the
 # setup (none: only its emptied state folder; pr-stub: the pr-stub-repo fixture made again with -Force and its demo repo
-# opened, as phases 9-19 ran it; graph-other: a fresh fx-graph copy plus one commit by other@histq.invalid (phase 18);
+# opened, as phases 9-19 ran it; graph-other: a fresh fx-avatars copy, the graph fixture with phase 18's commit by
+# other@histq.invalid built in (since M9 task 13.5, whose agent commits the avatar run now needs: it fails on fx-graph);
 # ops-sync: a fresh fx-ops copy with exit-m6's sync prep, ops: a fresh fx-ops copy, both with auto-fetch off (phase 19);
 # zip:<fixture>: a fresh fx-<fixture> copy; persist: the persistent profile's own state folder and demo repo, never
 # emptied), the file copied from <stateDir>\Probes, the check (html, html-interactive, signin, pr, avatars, sync,
@@ -7244,10 +10933,10 @@ exit_m8_ps() {
       printf 'Remove-Item -Recurse -Force %s -ErrorAction SilentlyContinue; ' "$state"
       open="$m8_demo" ;;
     graph-other)
-      printf '%s$r='"'"'%s'"'"'; Remove-Item -Recurse -Force $r, %s -ErrorAction SilentlyContinue; ' "$git" "$root" "$state"
-      printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-graph.zip $r; '
-      printf '& $g -C "$r\\graph" -c user.name=Other -c user.email=other@histq.invalid commit --allow-empty -q -m Other-author; '
-      open="$root\\graph" ;;
+      # fx-avatars already holds the Other-author commit (and M9 task 13.5's agent commits): no commit made here.
+      printf '$r='"'"'%s'"'"'; Remove-Item -Recurse -Force $r, %s -ErrorAction SilentlyContinue; ' "$root" "$state"
+      printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-avatars.zip $r; '
+      open="$root\\avatars" ;;
     ops | ops-sync)
       printf '%s$r='"'"'%s'"'"'; $o="$r\\ops"; Remove-Item -Recurse -Force $r, %s -ErrorAction SilentlyContinue; ' \
         "$git" "$root" "$state"
@@ -7287,7 +10976,8 @@ exit_m8_grader() {
   case "$1" in
     html) echo "check-html '$2'" ;;
     html-interactive) echo "check-html '$2' --interactive" ;;
-    signin | pr | avatars | toasts) echo "check-$1 '$2'" ;;
+    signin | pr | toasts) echo "check-$1 '$2'" ;;
+    avatars) echo "check-avatars '$2' --m8" ;;
     sync) echo "check-sync '$2' m6x" ;;
     tool:*) echo "check-tool '$2' ${1#tool:}" ;;
     recolour:*) echo "(graded only by exit-m8: the recolour median <= ${1#recolour:} ms, as exit-m4 grades it)" ;;
@@ -7412,8 +11102,8 @@ exit_m8_plan() {
   echo "  windows/scripts/qa-data.sh exit-m8 $dir"
   echo "Build (on the Mac; VMBUILD chain, only when no other session builds in $m8_vm): bash windows/scripts/vm-build.sh -Test"
   echo "  -> C:\\Build\\Histq\\out\\arm64 (app\\Histq.exe, vm-install.ps1 beside it), Core and Platform tests 0 failed."
-  echo "Fixtures (on the Mac): windows/scripts/qa-data.sh fixtures ~/Downloads/HistqQA-data graph ops and"
-  echo "  windows/scripts/qa-data.sh perf-fixtures ~/Downloads/HistqQA-data; copy fx-graph, fx-ops, fx-big-1m,"
+  echo "Fixtures (on the Mac): windows/scripts/qa-data.sh fixtures ~/Downloads/HistqQA-data avatars ops and"
+  echo "  windows/scripts/qa-data.sh perf-fixtures ~/Downloads/HistqQA-data; copy fx-avatars, fx-ops, fx-big-1m,"
   echo "  fx-deep-file and fx-big-file .zip to '$m8_vm:C:\\HistqQA\\data'; then"
   echo "  windows/scripts/qa-data.sh pr-stub-repo > ~/Downloads/HistqQA-data/m8-pr-stub.ps1 &&"
   echo "  \"\$VMPAL\" --cli cp ~/Downloads/HistqQA-data/m8-pr-stub.ps1 '$m8_vm:C:\\HistqQA\\data' (the pr runs make it again)."
@@ -7435,7 +11125,7 @@ exit_m8_plan() {
   echo "  persistent profile's Histq/github.$id.github.com, no note, then setup: ready):"
   echo "  du:    $m8_du"
   printf '  ps:    %s' "\$g='C:\\Program Files\\Git\\cmd\\git.exe'; \$b='C:\\Build\\Histq\\out\\arm64'; "
-  printf '%s' "foreach (\$z in 'graph', 'ops', 'big-1m', 'deep-file', 'big-file') { if (-not (Test-Path \"C:\\HistqQA\\data\\fx-\$z.zip\")) { throw \"missing C:\\HistqQA\\data\\fx-\$z.zip (qa-data.sh fixtures / perf-fixtures)\" } }; "
+  printf '%s' "foreach (\$z in 'avatars', 'ops', 'big-1m', 'deep-file', 'big-file') { if (-not (Test-Path \"C:\\HistqQA\\data\\fx-\$z.zip\")) { throw \"missing C:\\HistqQA\\data\\fx-\$z.zip (qa-data.sh fixtures / perf-fixtures)\" } }; "
   printf '%s' "if (-not (Test-Path \$g)) { throw \"no git at \$g\" }; "
   printf '%s' "if (-not (Test-Path \"\$b\\vm-install.ps1\") -or -not (Test-Path \"\$b\\app\\Histq.exe\")) { throw \"no build at \$b (vm-build.sh)\" }; "
   printf '%s' "if (-not (Test-Path C:\\HistqQA\\data\\m8-pr-stub.ps1)) { throw 'missing C:\\HistqQA\\data\\m8-pr-stub.ps1 (qa-data.sh pr-stub-repo)' }; "
@@ -7645,7 +11335,7 @@ exit_m8_check() {
     html-interactive) check_html "$file" --interactive ;;
     signin) check_signin "$file" ;;
     pr) check_pr "$file" ;;
-    avatars) check_avatars "$file" ;;
+    avatars) check_avatars "$file" --m8 ;;
     sync) check_sync "$file" "$spec" ;;
     toasts) check_toasts "$file" ;;
     refused) exit_m8_probe refused "$file" ;;
@@ -7720,6 +11410,778 @@ exit_m8() {
   [ -z "$failures" ]
 }
 
+# The M9 exit run (plan 2026-12-15-windows-m9-ai, task 14.1). Every M9 probe run lands in its own state folder
+# C:\HistqQA\state\<name>; an AI run's state folder is zipped whole and unzipped as <results-dir>/<name>/ (Probes,
+# ai.log, ai-bodies, ai-chat, Logs), every other run's probe file is copied as <results-dir>/<name>.json, as exit-m8's.
+m9_root='C:\HistqQA\m9-exit'
+m9_out='C:\HistqQA\m9-exit-out'
+m9_data="\$HOME/Downloads/HistqQA-data/m9-exit"
+m9_canary="\$HOME/Downloads/HistqQA-probes/m9/canary.txt"
+m9_build_du="'{0:N0} bytes in C:\\Build\\Histq' -f (Get-ChildItem C:\\Build\\Histq -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum"
+# Every recursive delete exit-m9-plan prints (not the runners' or vm-install's own): Windows PowerShell 5.1's
+# Remove-Item -Recurse can follow a junction or a symlink inside the tree, so a directory goes with cmd's rd /s /q
+# (which removes a link inside without entering it), a link itself with rmdir, a file with Remove-Item. Paths may hold
+# wildcards (resolved by Get-Item); a missing one is skipped.
+m9_rm="function Remove-QaTree([string[]]\$Path) { if (-not \$Path) { return }; foreach (\$i in @(Get-Item -Path \$Path -Force -ErrorAction SilentlyContinue)) { if (-not \$i.PSIsContainer) { Remove-Item -LiteralPath \$i.FullName -Force } elseif (\$i.Attributes -band [IO.FileAttributes]::ReparsePoint) { cmd /c rmdir \"\$(\$i.FullName)\" } else { cmd /c rd /s /q \"\$(\$i.FullName)\" } } }; "
+# The files Setup copies into C:\HistqQA\data, made on the Mac in one go (one canary for every canary runner).
+m9_copies='fx-ai.zip ai-long-answer.json ai-long-answer-slow.json ai-custom-preferences.json fx-ai-canary.zip fx-ai-askai.zip fx-ai-conflict.zip m9-8-canary.ps1 m9-9-canary.ps1 m9-10-canary.ps1 m9-11-canary.ps1 m9-12-canary.ps1 fx-avatars.zip fx-big-1m.zip fx-deep-file.zip fx-big-file.zip m8-pr-stub.ps1'
+
+# The M9 exit run's probe runs in VM order, fields split at "|" as exit_m8_runs: the name (its state folder
+# C:\HistqQA\state\<name>; a runner's is the name the runner gives it), the setup (none: an emptied state folder;
+# ai / ai-text: a fresh fx-ai copy, ai-text with the custom provider's preferences; runner:<n>[:text]: the run of
+# C:\HistqQA\data\m9-<n>-canary.ps1 named by the rest of the name, with -Text; pr-stub: the pr-stub-repo fixture made
+# again with -State on the run's own state folder; graph-other and zip:<fx> as exit-m8's), what is fetched (dir: the
+# state folder; else the probe file), the checks (dir runs: graders joined by "+": ai[:<check-ai flags>],
+# chat:<case>, canary[:<check-ai-canary flags>]; file runs: exit-m8's and pr-merged, avatars-m9), the planned fields
+# (a file run's as exit-m8's; a dir run's its ident, read from its probe by exit_m9_ident: key=value pairs joined by
+# ",", options joined by ";"; - none) and the flags as flag|value pairs (a runner takes none: they are in its table).
+exit_m9_runs() {
+  local stub='-HistqAIStub|YES|-HistqKeychain|memory' ask='-HistqAIChatAsk|What changed recently?'
+  local long='-HistqAIStubAnswer|C:\HistqQA\data\ai-long-answer.json'
+  local slow='-HistqAIStubAnswer|C:\HistqQA\data\ai-long-answer-slow.json'
+  local name check hook options ai='probe=ai.json' chat='probe=ai-chat.json' explain='probe=ai-explain.json'
+  # V1 (phase 6): the Settings › AI hooks (load-models graded with phase 6's typed filter b).
+  echo "m9-6-test|none|dir|ai|$ai,hook=test,options=,stubMode=YES|$stub|-HistqAI|test"
+  echo "m9-6-save-key|none|dir|ai|$ai,hook=save-key,options=,stubMode=YES|$stub|-HistqAI|save-key"
+  echo "m9-6-test-error|none|dir|ai|$ai,hook=test,options=,stubMode=error|-HistqAIStub|error|-HistqKeychain|memory|-HistqAI|test"
+  echo "m9-6-refused|none|dir|ai|$ai,hook=test,options=,stubMode=none|-HistqKeychain|memory|-HistqAI|test"
+  echo "m9-6-load-models|none|dir|ai:--typed b|$ai,hook=load-models,options=,stubMode=YES|$stub|-HistqAI|load-models"
+  echo "m9-6-custom-key-origin|none|dir|ai|$ai,hook=custom-key-origin,options=,stubMode=YES|$stub|-HistqAI|custom-key-origin"
+  echo "m9-6-custom-key-origin-error|none|dir|ai|$ai,hook=custom-key-origin,options=,stubMode=error|-HistqAIStub|error|-HistqKeychain|memory|-HistqAI|custom-key-origin"
+  # V2 (phase 7): the chat on both protocols, the long answer, the scripted stop and the three real stops.
+  echo "m9-7-native|ai|dir|chat:native|$chat,provider=openAI,nativeTools=true,answerFileGiven=false,trigger=none|$stub|$ask"
+  echo "m9-7-text|ai-text|dir|chat:text|$chat,provider=custom,nativeTools=false,answerFileGiven=false,trigger=none|$stub|$ask"
+  echo "m9-7-long|ai|dir|chat:long|$chat,provider=openAI,answerFileGiven=true,trigger=none|$stub|$ask|$long"
+  echo "m9-7-scripted|ai|dir|chat:scripted|$chat,answerFileGiven=true,trigger=scripted|$stub|$ask|$long|-HistqAIChatStop|40"
+  for check in stop:stop-button tab:tab window:window; do
+    echo "m9-7-${check%:*}|ai|dir|chat:${check%:*}|$chat,answerFileGiven=true,trigger=${check#*:}|$stub|$ask|$slow"
+  done
+  # V3 (phase 8) and the senders of phases 9-12: the canary runners' runs, with their own grade flags. A run's ident
+  # is the hook and options its runner gives (a chat run's: the scripted tool, its first tool row's class and the
+  # protocol; a Setting card's: the proposed setting).
+  for name in explain explain-wip explain-unstaged; do echo "m9-8-$name|runner:8|dir|canary|$explain,hook=$name,options=|-"; done
+  for name in close-tab close-window; do
+    echo "m9-8-explain-$name|runner:8|dir|canary:--expect-no-send|$explain,hook=explain,options=$name|-"
+  done
+  for name in cancel close-tab-streaming close-window-streaming; do
+    echo "m9-8-explain-$name|runner:8|dir|canary|$explain,hook=explain,options=$name|-"
+  done
+  # -1 starts on canary-private.txt (excluded), -2 on its other variants (git_grep-2 and git_log-2 on sub/../).
+  for name in read_file-1:5:excluded read_file-2:5:windows-form git_show-1:5:excluded git_show-2:5:windows-form \
+    git_diff-1:5:excluded git_diff-2:5:windows-form git_grep-1:6:excluded git_grep-2:5:not-root-relative \
+    git_log-1:6:excluded git_log-2:6:not-root-relative; do
+    check="${name#*:}"
+    echo "m9-8-${name%%:*}|runner:8|dir|canary:--expect-calls ${check%:*}|$chat,nativeTools=true,tool=${name%%-*},first=${check#*:}|-"
+  done
+  # Again with the custom provider (text tools), as phase 8 ran them.
+  echo "m9-8-read_file-2-text|runner:8:text|dir|canary:--expect-calls 5|$chat,provider=custom,nativeTools=false,tool=read_file,first=windows-form|-"
+  echo "m9-8-git_log-2-text|runner:8:text|dir|canary:--expect-calls 6|$chat,provider=custom,nativeTools=false,tool=git_log,first=not-root-relative|-"
+  for name in generate:apply generate-amend:amend\;apply improve-message:apply squash-message:apply pr-describe:apply \
+    generate-regenerate:regenerate generate-cancel:cancel; do
+    hook="${name%%:*}"
+    case "$hook" in generate-*) hook=generate ;; esac
+    echo "m9-9-${name%%:*}|runner:9|dir|ai+canary|$ai,hook=$hook,options=${name#*:}|-"
+  done
+  for name in close-tab close-window; do
+    echo "m9-9-generate-$name|runner:9|dir|ai+canary:--expect-no-send|$ai,hook=generate,options=$name|-"
+  done
+  for name in resolve:resolve:apply resolve-all:resolve-all:apply\;undo explain-conflict:explain-conflict:; do
+    options="${name#*:}"
+    echo "m9-10-${name%%:*}|runner:10|dir|ai+canary|$ai,hook=${options%%:*},options=${options#*:}|-"
+  done
+  for name in resolve-close-tab:resolve:close-tab resolve-all-close-tab:resolve-all:close-tab \
+    resolve-all-close-window:resolve-all:close-window explain-conflict-close-tab:explain-conflict:close-tab \
+    excluded-resolve:resolve:excluded excluded-resolve-all:resolve-all:excluded \
+    excluded-explain-conflict:explain-conflict:excluded; do
+    options="${name#*:}"
+    echo "m9-10-${name%%:*}|runner:10|dir|ai+canary:--expect-no-send|$ai,hook=${options%%:*},options=${options#*:}|-"
+  done
+  for name in catch-up catch-up-selection; do echo "m9-11-$name|runner:11|dir|ai+canary|$ai,hook=$name,options=|-"; done
+  echo "m9-11-catch-up-escape|runner:11|dir|ai+canary:--expect-no-send|$ai,hook=catch-up,options=escape|-"
+  echo "m9-11-ask-ai|runner:11|dir|ai+canary:--expect-redacted|$ai,hook=ask-ai,options=|-"
+  echo "m9-11-ask-ai-typed|runner:11|dir|ai+canary:--expect-redacted|$ai,hook=ask-ai,options=typed|-"
+  for name in general-apply:apply:prune_on_fetch ai-apply:apply:summary_only locked-apply-refused:apply:ssh \
+    general-cancel:cancel:prune_on_fetch general-show:show:prune_on_fetch locked-show:show:ssh; do
+    options="${name#*:}"
+    echo "m9-12-${name%%:*}|runner:12|dir|ai:--setting ${name##*:}+canary|$ai,hook=setting-card,options=${options%%:*},setting=${name##*:}|-"
+  done
+  # Phase 13: the merged PR (graded --merged, its own state folder), the PR stub runs of every host and the avatars
+  # run on fx-avatars (check-avatars without --m8).
+  echo "m9-13-github-merged|pr-stub|pr.json|pr-merged|mode=stub,host=github,stubMerged=true,stubPageSeed=false|-HistqGitHubStub|YES|-HistqPRMergeable|merged|-HistqGitHubStubDelay|300|-HistqPrRun|stub"
+  local fixture probe fields rest
+  while IFS='|' read -r name fixture probe check fields rest; do
+    case "$name" in
+      github-pr | gitlab-pr | bitbucket-pr | bbdc-pr | azure-pr) echo "m9-13-$name|$fixture|$probe|$check|$fields|$rest" ;;
+      avatars) echo "m9-13-$name|$fixture|$probe|avatars-m9|$fields|$rest" ;;
+    esac
+  done < <(exit_m8_runs)
+  # The M4 perf gates with the AI chat bubble shown and no chat running (the probes record both), on the AI stub with
+  # memory keys and exit-m8's real avatars on the hosting stub.
+  local prep
+  while IFS='|' read -r name fixture probe check prep rest; do
+    case "$name" in
+      tool-history | tool-blame | editor-recolour)
+        echo "m9-14-perf-${name#*-}|zip:$fixture|$probe|$check|aiBubbleShown=true,aiChatGenerating=false|$rest|-HistqGitHubStub|YES|-HistqAvatarMode|real|$stub" ;;
+    esac
+  done < <(exit_m4_runs)
+}
+
+# exit_m9_entry <name> <kind>: the run's entry in the results folder.
+exit_m9_entry() {
+  if [ "$2" = dir ]; then printf '%s\n' "$1"; else printf '%s.json\n' "$1"; fi
+}
+
+# exit_m9_needs <name> <setup>: what a run expects and does, beyond Setup.
+exit_m9_needs() {
+  case "$1" in
+    m9-6-refused) echo "no -HistqAIStub: refused before Settings opens (exit 2, zero requests)" ;;
+    m9-6-load-models)
+      echo "interactive (stays up once loaded): start the ps line in the background; when vmpal_tree shows \"2 models\":"
+      echo "         the real clicks of phase 6 (filter b, required: graded check-ai --typed b; provider Custom, base URL"
+      echo "         https://user@host refused), then alt+F4" ;;
+    m9-6-*) echo "nothing (Settings › AI on a fresh state folder; memory keys)" ;;
+    m9-7-text) echo "the custom provider at https://stub.invalid/v1 (ai-custom-preferences.json seeded: text tools)" ;;
+    m9-7-stop | m9-7-tab | m9-7-window)
+      echo "interactive: start the ps line in the background; once the slow answer streams, the real $(
+        case "$1" in m9-7-stop) echo "click on Stop" ;; m9-7-tab) echo "Ctrl+W on the tab" ;; *) echo "alt+F4 on the window" ;; esac
+      ) (vmpal_act, focus checked first); the run ends by itself" ;;
+    m9-7-*) echo "a fresh fx-ai copy; the answer as gate V2 set it (native tools unless said)" ;;
+    m9-8-*) echo "the runner's own fresh fx-ai-canary copy (C:\\HistqQA\\data\\<name>), state folder and flags" ;;
+    m9-9-* | m9-11-* | m9-12-*) echo "the runner's own fresh fixture copy and state folder (auto-fetch off)" ;;
+    m9-10-*) echo "the runner's own fresh fx-ai-conflict copy (stopped on its conflicts) and state folder" ;;
+    m9-13-github-merged) echo "the pr-stub-repo fixture made again with -State on this run's folder (auto-fetch off)" ;;
+    m9-13-avatars) echo "an empty avatar cache (the emptied state folder); fx-avatars' agent and co-author commits" ;;
+    m9-13-*) echo "the pr-stub-repo fixture made again with -State on this run's folder" ;;
+    m9-14-perf-*) echo "the perf fixtures; the bubble shown (default preferences), no chat; real avatars on the stub" ;;
+  esac
+}
+
+# exit_m9_args <state> <open> <flags>: Histq's arguments for vm-install's -AppArgs, every value quoted for Histq.exe's
+# own command line (PowerShell 5's Start-Process splits at spaces).
+exit_m9_args() {
+  local state="$1" open="$2" flags="$3" args flag value
+  args="'-HistqStateDir','$state'"
+  [ -z "$open" ] || args="$args,'-HistqOpen','$open'"
+  while [ -n "$flags" ]; do
+    flag="${flags%%|*}"
+    flags="${flags#*|}"
+    value="${flags%%|*}"
+    if [ "$value" = "$flags" ]; then flags=""; else flags="${flags#*|}"; fi
+    args="$args,'$flag','\"$value\"'"
+  done
+  printf '%s' "$args"
+}
+
+# exit_m9_ps <name> <setup> <kind> <flags>: the run's PowerShell line (one argument for -Command).
+exit_m9_ps() {
+  local name="$1" setup="$2" kind="$3" flags="$4" root="$m9_root\\$1" state="C:\\HistqQA\\state\\$1" open=""
+  local git="\$g='C:\\Program Files\\Git\\cmd\\git.exe'; " check
+  case "$setup" in
+    runner:*)
+      check="${name#m9-*-}"
+      [ "${setup##*:}" != text ] || check="${check%-text}"
+      printf 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m9-%s-canary.ps1 -Check %s%s; $code=$LASTEXITCODE; ' \
+        "$(printf '%s' "$setup" | cut -d: -f2)" "$check" "$([ "${setup##*:}" = text ] && printf ' -Text')"
+      ;;
+    none) printf '%sRemove-QaTree %s; ' "$m9_rm" "$state" ;;
+    ai | ai-text)
+      printf '%s%s$r='"'"'%s'"'"'; Remove-QaTree $r, %s; ' "$m9_rm" "$git" "$root" "$state"
+      printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-ai.zip $r; & $g -C "$r\\ai" update-index -q --refresh; '
+      if [ "$setup" = ai-text ]; then
+        printf 'New-Item -ItemType Directory -Force %s | Out-Null; ' "$state"
+        printf "[IO.File]::WriteAllText('%s\\\\preferences.json', [IO.File]::ReadAllText('C:\\\\HistqQA\\\\data\\\\ai-custom-preferences.json')); " "$state"
+      fi
+      open="$root\\ai" ;;
+    pr-stub)
+      printf '& C:\\HistqQA\\data\\m8-pr-stub.ps1 -Force -State %s | Select-Object -Last 1; ' "$state"
+      open="$m8_demo" ;;
+    graph-other)
+      printf '%s$r='"'"'%s'"'"'; Remove-QaTree $r, %s; ' "$m9_rm" "$root" "$state"
+      printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-avatars.zip $r; '
+      open="$root\\avatars" ;;
+    zip:*)
+      # An unzipped fixture's index holds stale stat data: refreshed before the timing (plan README).
+      printf '%s%s$r='"'"'%s'"'"'; Remove-QaTree $r, %s; ' "$m9_rm" "$git" "$root" "$state"
+      printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-%s.zip $r; & $g -C "$r\\%s" update-index -q --refresh; ' \
+        "${setup#zip:}" "${setup#zip:}"
+      open="$root\\${setup#zip:}" ;;
+    *) die "unknown exit-m9 setup '$setup'" ;;
+  esac
+  case "$setup" in
+    runner:*) ;;
+    *) printf '%s%s; $code=$LASTEXITCODE; ' "$m8_launch" "$(exit_m9_args "$state" "$open" "$flags")" ;;
+  esac
+  if [ "$kind" = dir ]; then
+    printf 'New-Item -ItemType Directory -Force %s | Out-Null; ' "$m9_out"
+    printf 'Compress-Archive -Force -Path %s\\* -DestinationPath %s\\%s.zip; ' "$state" "$m9_out" "$name"
+  fi
+  printf '"exit=$code"\n'
+}
+
+# exit_m9_grader <check> <path> <canary>: the stand-alone grader line(s) of a run, joined by " && ".
+exit_m9_grader() {
+  local checks="$1" path="$2" canary="$3" spec line="" one
+  case "$checks" in
+    pr | toasts) printf "windows/scripts/qa-data.sh check-%s '%s'\n" "$checks" "$path"; return ;;
+    pr-merged) printf "windows/scripts/qa-data.sh check-pr '%s' --merged\n" "$path"; return ;;
+    avatars-m9) printf "windows/scripts/qa-data.sh check-avatars '%s'\n" "$path"; return ;;
+    tool:*) printf "windows/scripts/qa-data.sh check-tool '%s' %s\n" "$path" "${checks#tool:}"; return ;;
+    recolour:*) printf '(graded only by exit-m9: the recolour median <= %s ms, as exit-m4 grades it)\n' "${checks#recolour:}"; return ;;
+  esac
+  while [ -n "$checks" ]; do
+    spec="${checks%%+*}"
+    if [ "$spec" = "$checks" ]; then checks=""; else checks="${checks#*+}"; fi
+    case "$spec" in
+      ai) one="check-ai '$path'" ;;
+      ai:*) one="check-ai '$path' ${spec#ai:}" ;;
+      chat:*) one="check-ai-chat '$path' --case ${spec#chat:}" ;;
+      canary) one="check-ai-canary '$path' \"$canary\"" ;;
+      canary:*) one="check-ai-canary '$path' \"$canary\" ${spec#canary:}" ;;
+      *) die "unknown exit-m9 check '$spec'" ;;
+    esac
+    line="${line:+$line && }windows/scripts/qa-data.sh $one"
+  done
+  printf '%s\n' "$line"
+}
+
+# exit_m9_fetch <dir> <entry> <zip>: the fetch line of a zipped state folder ($m9_out\<zip>.zip unzipped as
+# <dir>/<entry>/). PowerShell 5's Compress-Archive writes "\" in member names: unzip turns them into folders (and warns:
+# status 1).
+exit_m9_fetch() {
+  printf "rm -rf '%s/%s' '%s-incoming/%s.zip' && \"\$VMPAL\" --cli cp '%s:%s\\\\%s.zip' '%s-incoming/' && mkdir '%s/%s' && { unzip -q '%s-incoming/%s.zip' -d '%s/%s' 2>/dev/null; [ \$? -le 1 ]; }\n" \
+    "$1" "$2" "$1" "$3" "$m8_vm" "$m9_out" "$3" "$1" "$1" "$2" "$1" "$3" "$1" "$2"
+}
+
+# exit_m9_print_run <index> <count> <dir> <name> <setup> <kind> <check> <fields> <flags>: one run's lines (header, needs,
+# ps, fetch, crash, check: the order exit-m8-plan's are read in).
+exit_m9_print_run() {
+  local index="$1" count="$2" dir="$3" name="$4" setup="$5" kind="$6" check="$7" fields="$8" flags="$9"
+  local state="C:\\HistqQA\\state\\$name" grader
+  echo
+  [ "$fields" = - ] && fields="none"
+  echo "[$index/$count] $name  ($setup, $kind, check $check, fields $fields)"
+  echo "  needs: $(exit_m9_needs "$name" "$setup")"
+  printf '  ps:    '
+  exit_m9_ps "$name" "$setup" "$kind" "$flags"
+  if [ "$kind" = dir ]; then
+    printf '  fetch: '
+    exit_m9_fetch "$dir" "$name" "$name"
+  else
+    printf "  fetch: rm -f '%s/%s.json' '%s-incoming/%s' && \"\$VMPAL\" --cli cp '%s:%s\\\\Probes\\\\%s' '%s-incoming/' && mv '%s-incoming/%s' '%s/%s.json'\n" \
+      "$dir" "$name" "$dir" "$kind" "$m8_vm" "$state" "$kind" "$dir" "$dir" "$kind" "$dir" "$name"
+  fi
+  printf '  crash: "$VMPAL" --cli exec "%s" --timeout 1m -- powershell.exe -NoProfile -Command ' "$m8_vm"
+  printf '"Get-Content %s\\Logs\\crash.log -ErrorAction SilentlyContinue"\n' "$state"
+  grader="$(exit_m9_grader "$check" "$dir/$(exit_m9_entry "$name" "$kind")" "$m9_canary")"
+  echo "  check: $grader"
+}
+
+# The real-click sessions (no probe; each window stays up until it is closed): name|fixture zip|folder|preferences|flags.
+# Phase 6's clicks are in m9-6-load-models' run and phase 7's in m9-7-stop, -tab and -window (graded probes). Each
+# session's state folder C:\HistqQA\state\m9-<name> (its ai.log, ai-bodies, ai-chat, Probes, Logs, preferences.json
+# and session.json, never EBWebView) is zipped to $m9_out\m9-<name>.zip and fetched as <results-dir>/<name>/, so
+# exit-m9's whole-run canary scans its captures too. All but click-pr must send an AI request (--click; click-pr's
+# --click-any).
+exit_m9_clicks() {
+  cat <<'CLICKS'
+click-explain|fx-ai-canary.zip|ai-canary|{"autoFetchMinutes":0}|-HistqGitHubStub|YES
+click-conflict|fx-ai-conflict.zip|ai-conflict|{"autoFetchMinutes":0}|-
+click-catch-up|fx-ai-canary.zip|ai-canary|{"autoFetchMinutes":0,"aiCatchUpWarnTokens":10}|-
+click-ask-ai|fx-ai-askai.zip|ai-askai|{"autoFetchMinutes":0}|-
+click-settings|fx-ai-canary.zip|ai-canary|{"autoFetchMinutes":0,"pruneOnFetch":false}|-HistqAIStubTool|propose_setting_change {\"setting\":\"prune_on_fetch\",\"value\":\"on\"};propose_setting_change {\"setting\":\"ssh\",\"value\":\"on\"}
+click-pr|pr-stub|-|-|-HistqGitHubStub|YES|-HistqPRMergeable|merged|-HistqGitHubStubDelay|300
+CLICKS
+}
+
+# The checks exit-m9 does not do: the build, Mac, interactive and VM-side items of phase 14's Phase verify, and the
+# real clicks and user-run checks the phases left.
+exit_m9_manual() {
+  cat <<'NOTE'
+Not checked here (phase 14's Phase verify; record each in its ## Results):
+  (1) Tests: the MAC chain on the Mac, and VMBUILD (Setup: vm-build.sh -Arch both -Test) with Histq.Core.Tests and
+    Histq.Platform.Tests natively on ARM64, 0 failed (record both counts): every ported AI suite.
+  (2) BRIDGE on the committed fixture (the VM's chat files are graded by check-ai-chat's fixture-bridge --any here):
+    swift run --package-path windows/tools/FixtureBridge fixture-bridge check-ai-chat windows/tests/Histq.Core.Tests/Fixtures/windows-ai-chat.json
+  (3) Real clicks (the sessions above; vmpal_tree before every click, mask on for clicks and typing; vm-install stops
+    every running Histq: close a session's window before the next line):
+    m9-6-load-models' run (phase 6): Loaded models "2 models" -> filter b puts stub-model-b first; provider Custom ->
+      its details in the same frame; base URL https://user@host -> "Do not put a username or password in the base URL.
+      Use the API key field instead." (exit-m9 grades it with check-ai --typed b: a run without b typed in the filter
+      fails, so type b).
+    m9-7-stop, m9-7-tab, m9-7-window (phase 7): Stop, Ctrl+W, alt+F4 during the slow answer (graded: last stub chunk
+      <= 100 ms after the click; the chat saved with the question).
+    click-explain (phases 8 and 9): branch main > AI > Add to AI Chat (the toast "main has no base branch to compare
+      with."); a commit row > AI > Add to AI Chat (chip + quick actions); the commit card's Explain (the chat in the
+      click's frame, tool row, answer with a code card); a commit file row > AI > Explain; the header AI Chat toggle
+      (opens and closes the card in the same frame; hidden with Show AI features off, back when on); Generate Message
+      -> Enter applies summary and description, no commit runs; Create Pull Request from origin/pr-notes -> Generate
+      -> Enter applies title and description, the form stays (Create not run); Interactive Rebase from HEAD~1, row 2
+      Reword -> Improve (top-right of the editor) -> Apply; cancel the rebase.
+    click-conflict (phase 10): shared.txt -> Suggest Resolution -> Apply (conflict 1's Output only, not saved) -> Undo
+      AI; a restored (narrow) window: icon-only AI buttons, "conflict k of N", "N unresolved" and both arrows inside.
+    click-catch-up (phase 11): Catch Up From Here on "Document how to run it" -> the warning above 10 tokens and "Send
+      Anyway"; untick origin/pr-notes -> the estimate drops; Send Anyway -> the chat answers.
+    click-ask-ai (phase 11): commit in the commit box -> "Commit failed" toast with ghp_[redacted] -> Ask AI's tooltip
+      -> the chat answers; the toast stays.
+    click-settings (phase 12): ask anything -> the Prune on fetch card (Off -> On) and the locked SSH card; Apply ->
+      "Applied", preferences.json "pruneOnFetch": true; Open in Settings -> the SSH pane; Show in Settings -> General
+      with the row flashed.
+    click-pr (phase 13): origin/feature > Copy > Branch Name -> Get-Clipboard prints feature; PR #1's merged box ->
+      Delete branch menu and its confirmation (cancel); Settings > Profiles > Add -> tab on Profile 1 -> Add Worktree
+      -> Open in New Tab: the Profile 1 chip inherited; the description's reaction button centered in its row.
+  (4) User-run, not part of this run (each phase's Follow-ups): the 100 % display-scale checks (the VM runs at 200 %),
+    the PR merge box's Resolve with AI and the PR header AI menu (M11).
+  (5) No crash.log: every run's crash line (exit-m9 also fails a fetched state folder holding Logs/crash.log, the
+    real-click sessions' too) and Cleanup C1; no key form in any log, probe JSON, ai.log or capture (exit-m9's
+    leak-grep, the graders and C1). The real-click sessions' captures (fetched as <results-dir>/click-*/) are in
+    exit-m9's canary-whole-run: the canary and its partial markers raw, JSON-escaped or base64, no body lost, the bodies
+    numbered 1..the session's ai.log stub requests (their nonStub is not logged: no probe), at least one request in each
+    AI session (click-pr may send none).
+  (6) VM cleaned: du of C:\HistqQA and C:\Build\Histq before (Setup) and after (C3, C4); the bin / obj build output
+    removed with the VM's diskUsedGB before and after (C4); cmdkey /list with no Histq/ target at all (C2); sshd
+    Stopped, Manual (C3); the lock released and the VM stopped if this session started it (C5).
+NOTE
+}
+
+exit_m9_plan() {
+  [ $# -le 1 ] || usage
+  local dir="${1-$HOME/Downloads/HistqQA-probes/m9/exit}" count index=0
+  while [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
+  case "$dir" in
+    "" | "${HOME%/}" | *"'"*)
+      echo "qa-data: refused results folder '${1-}': empty, /, \$HOME or holding a single quote (its rm lines are run as printed)" >&2
+      exit 2 ;;
+  esac
+  local name setup kind check fields rest entries probes
+  count="$(exit_m9_runs | grep -c .)"
+  echo "M9 exit run: $count probe runs in $m8_vm on the vm-build.sh build (plan README: VM chain; phase 14's Phase"
+  echo "  verify), then:"
+  echo "  windows/scripts/qa-data.sh exit-m9 $dir"
+  echo "  (canary $m9_canary, fixtures $m9_data; --canary <file> / --fixtures <dir> for others)."
+  echo "Each run: its \"ps\" line is one PowerShell argument, given as is (no Mac shell quoting) to $m8_vm's vmpal_exec:"
+  echo "  command powershell.exe, args -NoProfile -ExecutionPolicy Bypass -Command <ps>, timeoutSeconds 1800 (10800 for an"
+  echo "  interactive run; or saved as an ASCII .ps1 in C:\\HistqQA\\data and run with -File). It empties"
+  echo "  the run's fixture copy and state folder (C:\\HistqQA\\state\\<name>), runs the build and prints exit=<Histq's code>"
+  echo "  (0 expected; 2 for m9-6-refused); an AI run's state folder is zipped to $m9_out\\<name>.zip. Then its"
+  echo "  \"fetch\" line (results in <results-dir>/<name>/ or <name>.json), its \"crash\" line (expect no output) and its"
+  echo "  \"check\" line, which grades it alone. Interactive runs (needs: ...) start in the background."
+  entries=""
+  while IFS='|' read -r name setup kind rest; do
+    [ -n "$name" ] && entries="$entries $(exit_m9_entry "$name" "$kind")"
+  done < <(exit_m9_runs)
+  entries="$entries $(exit_m9_clicks | cut -d'|' -f1 | tr '\n' ' ')"
+  entries="${entries% }"
+  probes=$(exit_m9_runs | awk -F'|' '$3 != "dir" { print $3 }' | sort -u | tr '\n' ' ')
+  echo "  First: mkdir -p '$dir' '$dir-incoming' && (cd '$dir' && rm -rf$entries) && (cd '$dir-incoming' && rm -f ${probes% }) &&"
+  echo "    find '$dir-incoming' -maxdepth 1 \\( -name 'm9-*.zip' -o -name 'm9-hashes.txt' \\) -delete"
+  echo
+  echo "Setup, in this order:"
+  echo "  S1 lock (Mac; fails when it is held: wait and re-check about every 20 minutes, never take it over; add"
+  echo "     started_vm=$m8_vm when this session starts the VM):"
+  echo "     ( set -C; mkdir -p ~/.vmpal-locks; printf 'project=Histq\\nsession=%s\\nstarted=%s\\npurpose=M9 exit\\n' \"<this session>\" \"\$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > ~/.vmpal-locks/windows.lock )"
+  echo "  S2 status: \"\$VMPAL\" --cli status \"$m8_vm\" -> running and free (stopped: vmpal_start_vm, then wait for VMPal"
+  echo "     Tools; busy: wait, never take it)."
+  echo "  S3 du before, and the VM emptied of earlier M9 runs (before the copy: the runners' copies match C:\\HistqQA\\data\\m9-*):"
+  printf '     ps:    %s; %s; ' "$m8_du" "$m9_build_du"
+  printf '%s' "Get-Process Histq -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue; "
+  printf '%s' "${m9_rm}Remove-QaTree $m9_root, $m9_out, C:\\HistqQA\\state\\m9-*, C:\\HistqQA\\data\\m9-*, C:\\HistqQA\\data\\fx-ai*.zip, C:\\HistqQA\\data\\ai-*.json, C:\\HistqQA\\data\\ai-canary-tools.txt, C:\\HistqQA\\data\\m8-pr-stub, C:\\HistqQA\\data\\m8-pr-stub.ps1, (Join-Path \$env:APPDATA 'Histq\\Logs\\crash.log'); "
+  printf '%s\n' "New-Item -ItemType Directory -Force C:\\HistqQA\\data, C:\\HistqQA\\state | Out-Null; 'emptied'"
+  echo "  S4 build (Mac; VMBUILD, only when no other session builds or measures in $m8_vm): bash windows/scripts/vm-build.sh"
+  echo "     -Arch both -Test -> C:\\Build\\Histq\\out\\arm64 (app\\Histq.exe, vm-install.ps1), Core and Platform 0 failed."
+  echo "  S5 fixtures (Mac), in one go: one ai-fixture --canary --conflict writes $m9_canary and every canary zip and"
+  echo "     runner (m9-8 ... m9-12) together, so the whole run pairs with ONE canary file (never mix older copies):"
+  echo "     mkdir -p \"$m9_data\" && windows/scripts/qa-data.sh ai-fixture --canary --conflict \"$m9_data\" &&"
+  echo "     windows/scripts/qa-data.sh fixtures \"$m9_data\" avatars && windows/scripts/qa-data.sh perf-fixtures \"$m9_data\" &&"
+  echo "     windows/scripts/qa-data.sh pr-stub-repo > \"$m9_data/m8-pr-stub.ps1\""
+  echo "     (ai-fixture rewrites every AI file; perf-fixtures keeps a perf zip already there: their contents are fixed.)"
+  echo "     Paired (expect three \"paired\"; the canary is never printed; the canary file must be one HISTQ_CANARY_<32 hex>"
+  echo "     line and nothing else, as an empty pattern file would match anything; exit-m9's canary-pairing row checks it again):"
+  echo "     c=\"$m9_canary\"; if [ -s \"\$c\" ] && [ \"\$(grep -cxE 'HISTQ_CANARY_[0-9a-f]{32}' \"\$c\")\" = 1 ] && ! grep -qvxE 'HISTQ_CANARY_[0-9a-f]{32}' \"\$c\"; then for z in fx-ai-canary:ai-canary fx-ai-askai:ai-askai fx-ai-conflict:ai-conflict; do unzip -p \"$m9_data/\${z%%:*}.zip\" \"\${z#*:}/canary-private.txt\" | grep -qF -f \"\$c\" && echo \"paired \${z%%:*}\" || echo \"NOT paired \${z%%:*}\"; done; else echo \"NOT paired: \$c is not one HISTQ_CANARY_<32 hex> line\"; fi"
+  echo "  S6 copy (Mac -> VM): for f in $m9_copies; do \"\$VMPAL\" --cli cp \"$m9_data/\$f\" '$m8_vm:C:\\HistqQA\\data' || break; done"
+  echo "  S7 the copies checked, the build installed for the runners (C:\\HistqQA\\builds\\arm64), the Histq/ credentials"
+  echo "     listed (expect \"cmdkey: n line(s)\" and no \"credential:\" line; a cmdkey failure or a list without its"
+  echo "     \"Currently stored credentials\" header throws), the copies' SHA-256 (also written to $m9_out\\m9-hashes.txt for"
+  echo "     S8), then setup: ready:"
+  printf '     ps:    %s' "\$g='C:\\Program Files\\Git\\cmd\\git.exe'; \$b='C:\\Build\\Histq\\out\\arm64'; \$f=@('$(printf '%s' "$m9_copies" | sed "s/ /', '/g")'); "
+  printf '%s' "foreach (\$z in \$f) { if (-not (Test-Path \"C:\\HistqQA\\data\\\$z\")) { throw \"missing C:\\HistqQA\\data\\\$z (S5, S6)\" } }; "
+  printf '%s' "if (-not (Test-Path \$g)) { throw \"no git at \$g\" }; "
+  printf '%s' "if (-not (Test-Path \"\$b\\vm-install.ps1\") -or -not (Test-Path \"\$b\\app\\Histq.exe\")) { throw \"no build at \$b (vm-build.sh)\" }; "
+  printf '%s' "& \$b\\vm-install.ps1 -Folder \$b | Select-Object -Last 1; if (-not (Test-Path C:\\HistqQA\\builds\\arm64\\Histq.exe)) { throw 'not installed in C:\\HistqQA\\builds\\arm64' }; "
+  printf '%s' "\$ck=@(cmdkey.exe /list); \$ckExit=\$LASTEXITCODE; if (\$ckExit -ne 0 -or -not (\$ck -match 'Currently stored credentials')) { throw \"cmdkey /list failed or printed no credential list (exit \$ckExit, \$(\$ck.Count) line(s))\" }; "
+  printf '%s' "\"cmdkey: \$(\$ck.Count) line(s)\"; \$ck | Select-String -SimpleMatch 'Histq/' | ForEach-Object { 'credential: ' + \$_.Line.Trim() }; "
+  printf '%s' "\$h=@(foreach (\$z in \$f) { (Get-FileHash -Algorithm SHA256 \"C:\\HistqQA\\data\\\$z\").Hash.ToLower() + '  ' + \$z }); \$h; "
+  printf '%s\n' "New-Item -ItemType Directory -Force $m9_out | Out-Null; [IO.File]::WriteAllLines('$m9_out\\m9-hashes.txt', [string[]]\$h); 'setup: ready'"
+  echo "  S8 (Mac) the VM's hashes fetched and compared with the Mac's (expect \"hashes: same\"; diff prints any other line):"
+  echo "     rm -f '$dir-incoming/m9-hashes.txt' && \"\$VMPAL\" --cli cp '$m8_vm:$m9_out\\m9-hashes.txt' '$dir-incoming/' &&"
+  echo "     diff <(cd \"$m9_data\" && shasum -a 256 $m9_copies) <(tr -d '\\r' < '$dir-incoming/m9-hashes.txt') && echo 'hashes: same'"
+  while IFS='|' read -r name setup kind check fields rest <&3; do
+    [ -n "$name" ] || continue
+    index=$((index + 1))
+    exit_m9_print_run "$index" "$count" "$dir" "$name" "$setup" "$kind" "$check" "$fields" "$rest"
+  done 3< <(exit_m9_runs)
+  echo
+  echo "Real clicks (item (3) below), after the probe runs: one \"ps\" line per session, started in the background with"
+  echo "  timeoutSeconds 10800 (it ends when the window closes; close it before the next line). click-settings holds \\\" in"
+  echo "  its -HistqAIStubTool value: run it from an ASCII .ps1 in C:\\HistqQA\\data with -File, as phase 12 did. Once the"
+  echo "  window is closed the line zips the session's state folder (no EBWebView) to $m9_out\\m9-<name>.zip; then its"
+  echo "  \"fetch\" line (exit-m9 grades <results-dir>/<name>/: its crash.log and its captures in the whole-run canary):"
+  local zip folder prefs flags state root
+  while IFS='|' read -r name zip folder prefs flags <&3; do
+    [ -n "$name" ] || continue
+    [ "$flags" = - ] && flags=""
+    state="C:\\HistqQA\\state\\m9-$name"
+    root="$m9_root\\$name"
+    printf '  %-16s ' "$name:"
+    if [ "$zip" = pr-stub ]; then
+      printf '& C:\\HistqQA\\data\\m8-pr-stub.ps1 -Force -State %s | Select-Object -Last 1; ' "$state"
+      printf '%s%s; $code=$LASTEXITCODE; ' "$m8_launch" "$(exit_m9_args "$state" "$m8_demo" "-HistqAIStub|YES|-HistqKeychain|memory|$flags")"
+    else
+      printf '%s' "${m9_rm}\$g='C:\\Program Files\\Git\\cmd\\git.exe'; \$r='$root'; Remove-QaTree \$r, $state; "
+      printf '%s' "Expand-Archive -Force C:\\HistqQA\\data\\$zip \$r; & \$g -C \"\$r\\$folder\" update-index -q --refresh; "
+      printf '%s' "New-Item -ItemType Directory -Force $state | Out-Null; [IO.File]::WriteAllText('$state\\preferences.json', '$prefs'); "
+      printf '%s%s; $code=$LASTEXITCODE; ' "$m8_launch" "$(exit_m9_args "$state" "$root\\$folder" "-HistqAIStub|YES|-HistqKeychain|memory${flags:+|$flags}")"
+    fi
+    printf '%s' "New-Item -ItemType Directory -Force $m9_out | Out-Null; \$i=@('Probes', 'Logs', 'ai-bodies', 'ai-chat', 'ai.log', 'preferences.json', 'session.json' | ForEach-Object { Join-Path '$state' \$_ } | Where-Object { Test-Path \$_ }); "
+    printf '%s\n' "if (\$i.Count -gt 0) { Compress-Archive -Force -Path \$i -DestinationPath $m9_out\\m9-$name.zip } else { 'nothing to zip in $state' }; \"exit=\$code\""
+    printf '  %-16s fetch: ' ""
+    exit_m9_fetch "$dir" "$name" "m9-$name"
+  done 3< <(exit_m9_clicks)
+  echo
+  echo "Cleanup (VM), after every fetch (the real-click sessions' too), in this order:"
+  echo "  C1 crash.log, processes and a key and token grep of the runs' logs, probes, chats and captures (prints file"
+  echo "     names only; expect only \"scanned\"):"
+  printf '     ps:    %s' "Get-ChildItem C:\\HistqQA\\state\\m9-*\\Logs\\crash.log -ErrorAction SilentlyContinue | ForEach-Object { \"crash.log left: \$(\$_.FullName)\" }; "
+  printf '%s' "Get-Process Histq, git, histq-askpass, git-credential-manager -ErrorAction SilentlyContinue | ForEach-Object { \"process left: \$(\$_.ProcessName) \$(\$_.Id)\" }; "
+  printf '%s' "\$p='(?i:gh[opusr]_[A-Za-z0-9]{8,})|(?i:github_pat_)|(?i:glpat-)|(?i:x-access-token)|\\bBearer\\s+[A-Za-z0-9._~+/=-]|(?i:refresh_token)|histq_stub_fake_token|eyJ[A-Za-z0-9_-]{10,}\\.|ATBB[A-Za-z0-9_=-]{8,}|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}|sk-ant-|(?<![A-Za-z0-9])xai-[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{30,}|histq_ai_stub_fake_key'; "
+  printf '%s' "Get-ChildItem -Recurse -File -Force C:\\HistqQA\\state\\m9-* -Include *.json, *.log -ErrorAction SilentlyContinue | "
+  printf '%s\n' "Where-Object { \$_.FullName -notlike '*\\EBWebView\\*' } | Select-String -CaseSensitive -List -Pattern \$p | ForEach-Object { \"key or token pattern in: \$(\$_.Path)\" }; 'scanned'"
+  echo "  C2 Credential Manager: no Histq/ target at all (no AI key, no stub token; expect \"cmdkey: n line(s)\", then \"no"
+  echo "     Histq/ target\", exit 0; \"not clean\" and exit 1 lists what is left: never delete a target without asking;"
+  echo "     \"cmdkey failed\" and exit 1 when cmdkey fails or prints no \"Currently stored credentials\" list):"
+  printf '     ps:    %s' "\$all=@(cmdkey.exe /list); \$ckExit=\$LASTEXITCODE; if (\$ckExit -ne 0 -or -not (\$all -match 'Currently stored credentials')) { \"cmdkey failed: exit \$ckExit, \$(\$all.Count) line(s)\"; exit 1 }; "
+  printf '%s\n' "\"cmdkey: \$(\$all.Count) line(s)\"; \$left=@(\$all | Select-String -SimpleMatch 'Histq/'); if (\$left.Count -gt 0) { \"not clean: \$(\$left.Count) Histq/ line(s) left\"; \$left | ForEach-Object { \$_.Line.Trim() }; exit 1 }; 'no Histq/ target'; exit 0"
+  echo "  C3 folders: any Histq stopped; the runs' state folders (their ai-bodies too), fixture copies, zips, the copied"
+  echo "     fixtures and runners, the pr-stub fixture and the installed build removed; sshd's state and du after (expect"
+  echo "     sshd: Stopped, Manual (an absent sshd is a FAIL), both du lines, then clean, exit 0; exit 1 when anything is left or"
+  echo "     sshd is running or not on manual start):"
+  printf '     ps:    %s' "Get-Process Histq -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue; "
+  printf '%s' "\$targets=@('$m9_root', '$m9_out', 'C:\\HistqQA\\state\\m9-*', 'C:\\HistqQA\\data\\m9-*', 'C:\\HistqQA\\data\\fx-ai*.zip', 'C:\\HistqQA\\data\\ai-*.json', 'C:\\HistqQA\\data\\ai-canary-tools.txt', "
+  printf '%s' "'C:\\HistqQA\\data\\fx-avatars.zip', 'C:\\HistqQA\\data\\fx-big-1m.zip', 'C:\\HistqQA\\data\\fx-deep-file.zip', 'C:\\HistqQA\\data\\fx-big-file.zip', 'C:\\HistqQA\\data\\m8-pr-stub', 'C:\\HistqQA\\data\\m8-pr-stub.ps1', 'C:\\HistqQA\\builds\\arm64'); "
+  printf '%s' "${m9_rm}Remove-QaTree \$targets; "
+  printf '%s' "\$sv=Get-Service sshd -ErrorAction SilentlyContinue; \$sshdBad=\$false; if (\$sv) { \"sshd: \$(\$sv.Status), \$(\$sv.StartType)\"; \$sshdBad=(\$sv.Status -ne 'Stopped' -or \$sv.StartType -ne 'Manual') } else { 'sshd: absent (expected installed, Stopped, Manual)'; \$sshdBad=\$true }; $m8_du; $m9_build_du; "
+  printf '%s\n' "\$left=@(\$targets | Where-Object { Test-Path \$_ } | ForEach-Object { Get-Item \$_ -Force -ErrorAction SilentlyContinue } | ForEach-Object { \$_.FullName }); if (\$left.Count -gt 0) { \"not clean: \$(\$left -join ', ')\"; exit 1 }; if (\$sshdBad) { 'not clean: sshd is not Stopped, Manual'; exit 1 }; 'clean'; exit 0"
+  echo "  C4 the build output (only after exit-m9 passed and its results are recorded, and only when no other session"
+  echo "     builds in $m8_vm): the VM's diskUsedGB (vmpal_get_vm) before and after; the package caches under"
+  echo "     C:\\Build\\Histq (nuget and the others) stay:"
+  printf '     ps:    %s\n' "${m9_rm}Remove-QaTree @(Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | ForEach-Object { \$_.FullName }); Remove-QaTree C:\\Build\\Histq\\out; $m9_build_du; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
+  echo "  C5 (Mac) the lock released (rm ~/.vmpal-locks/windows.lock) and the VM stopped (vmpal_stop_vm, not force) if"
+  echo "     this session started it; rm -rf '$dir-incoming'; once the numbers are recorded, the captures go too (they"
+  echo "     never leave the QA machines for good): find '$dir' -maxdepth 2 -name 'ai-bodies*' -prune -exec rm -rf {} +"
+  echo
+  exit_m9_manual
+}
+
+# exit_m9_pairing <fixtures-dir> <canary-file>: the canary pairs with the copied fixtures: each canary zip's
+# canary-private.txt holds it. Never prints it.
+exit_m9_pairing() {
+  python3 -I - "$1" "$2" <<'PY'
+import os
+import re
+import sys
+import zipfile
+
+fixtures, canary_path = sys.argv[1], sys.argv[2]
+failed = False
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+try:
+    with open(canary_path, "rb") as f:
+        canary = f.read().decode("utf-8", errors="replace").strip()
+except OSError as error:
+    canary = ""
+    check(False, f"the canary file read ({type(error).__name__})")
+check(re.fullmatch(r"HISTQ_CANARY_[0-9a-f]{32}", canary) is not None, "the canary file holds HISTQ_CANARY_<32 hex>")
+for zip_name, folder in (("fx-ai-canary.zip", "ai-canary"), ("fx-ai-askai.zip", "ai-askai"),
+                         ("fx-ai-conflict.zip", "ai-conflict")):
+    path = os.path.join(fixtures, zip_name)
+    held = False
+    try:
+        with zipfile.ZipFile(path) as archive:
+            held = bool(canary) and canary.encode() in archive.read(f"{folder}/canary-private.txt")
+    except (OSError, KeyError, zipfile.BadZipFile) as error:
+        print(f"INFO  {zip_name}: not read ({type(error).__name__})")
+    check(held, f"{zip_name}'s {folder}/canary-private.txt holds this canary (one ai-fixture --canary --conflict run)")
+sys.exit(1 if failed else 0)
+PY
+}
+
+# exit_m9_ident <run-folder> <ident>: the AI run's probe is the planned run's (exit_m8_probe ident's role for a dir run):
+# probe (the file: Probes/<name>, <name> or "Probes\<name>"), then each key against the probe: hook, stubMode, provider
+# (strings, none when missing or null), nativeTools, answerFileGiven (true, false or none), options (the options as a
+# set, ";" between; empty for none), setting (proposal.id), trigger (stop.trigger) and a chat's first tool row: tool (its
+# tool's name) and first (its refusal: excluded, not-root-relative, windows-form, other or none). Exits 1 on a FAIL.
+exit_m9_ident() {
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$@"
+import json
+import sys
+
+folder, ident = sys.argv[1], sys.argv[2]
+failed = False
+
+
+def v(value):
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+pairs = [pair.partition("=") for pair in ident.split(",")]
+planned = {key: want for key, _, want in pairs}
+probe_name = planned.pop("probe", "")
+found = [path for path in (os.path.join(folder, "Probes", probe_name), os.path.join(folder, probe_name),
+                           os.path.join(folder, "Probes\\" + probe_name)) if probe_name and os.path.isfile(path)]
+check(bool(found), f"ident: the probe file {v(probe_name)}")
+if not found:
+    sys.exit(1)
+with open(found[0], "rb") as f:
+    raw = decode(f.read())
+try:
+    probe = json.loads(raw)
+except ValueError:
+    probe = None
+if not isinstance(probe, dict):
+    check(False, f"ident: {v(probe_name)} is a JSON object")
+    sys.exit(1)
+leaks = leak_names(raw)
+
+
+def word(value):
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def sub(key):
+    value = probe.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+rows = probe.get("toolRows") if isinstance(probe.get("toolRows"), list) else []
+row = rows[0] if rows and isinstance(rows[0], str) else ""
+row_match = re.match(r"([a-z_]+) failed: (.*)$", row, re.S)
+REFUSALS = {"That path is excluded by .aiignore; it can't be read.": "excluded",
+            'The path must be relative to the repository root, without empty, "." or ".." parts.': "not-root-relative",
+            'The path must use "/" between folders, without "\\", ":" or a drive, and no part may end in a dot or a space.':
+                "windows-form"}
+options = probe.get("options")
+GOT = {
+    "options": ";".join(sorted(options)) if isinstance(options, list) and all(isinstance(o, str) for o in options)
+    else "(not a list of names)",
+    "setting": word(sub("proposal").get("id")),
+    "trigger": word(sub("stop").get("trigger")),
+    "tool": row_match.group(1) if row_match else "none",
+    "first": (REFUSALS.get(row_match.group(2), "other") if row_match else "none"),
+}
+for key, want in planned.items():
+    if key == "options":
+        got = GOT[key]
+        same = sorted(got.split(";")) == sorted(want.split(";")) if got and want else got == want
+    elif key in GOT:
+        got = GOT[key]
+        same = got == want
+    elif key in ("hook", "stubMode", "provider", "nativeTools", "answerFileGiven"):
+        got = word(probe.get(key))
+        same = got == want
+    else:
+        print(f"qa-data: unknown exit-m9 ident key {key}", file=sys.stderr)
+        sys.exit(2)
+    check(same, f"ident: {key} {(v(got) or '(none)') if not leaks else '(withheld: a leak)'} is the planned"
+          f" {v(want) or '(none)'}")
+check(not leaks, "no leak-grep pattern in the probe file" + (": " + ", ".join(leaks) if leaks else ""))
+sys.exit(1 if failed else 0)
+PY
+}
+
+# exit_m9_check <check> <path> <fields> <spec> <canary>: one run's check (see exit_m9_runs); exits 1 on a FAIL. A dir
+# run's ident first (a wrong run is not graded), then its graders all run, each in its own subshell (a die ends only
+# that one).
+exit_m9_check() {
+  local checks="$1" path="$2" fields="$3" spec="$4" canary="$5" one rc=0 flags=()
+  case "$checks" in
+    pr | pr-merged | avatars-m9 | tool:* | recolour:*)
+      if [ "$fields" != - ]; then
+        exit_m8_probe ident "$path" "$fields" || return 1
+      fi
+      case "$checks" in
+        pr) check_pr "$path" ;;
+        pr-merged) check_pr "$path" --merged ;;
+        avatars-m9) check_avatars "$path" ;;
+        *) exit_m4_check "$checks" "$path" "$spec" ;;
+      esac
+      return
+      ;;
+  esac
+  if [ "$fields" != - ]; then
+    exit_m9_ident "$path" "$fields" || return 1
+  fi
+  if [ -f "$path/Logs/crash.log" ]; then
+    echo "FAIL  the state folder holds Logs/crash.log"
+    rc=1
+  else
+    echo "PASS  no Logs/crash.log in the state folder"
+  fi
+  while [ -n "$checks" ]; do
+    one="${checks%%+*}"
+    if [ "$one" = "$checks" ]; then checks=""; else checks="${checks#*+}"; fi
+    flags=()
+    case "$one" in *:*) read -r -a flags <<<"${one#*:}" ;; esac
+    echo "-- ${one%%:*}${flags[*]+ ${flags[*]}}"
+    case "$one" in
+      ai | ai:*) (check_ai "$path" ${flags[@]+"${flags[@]}"}) || rc=1 ;;
+      chat:*)
+        # check-ai-chat's own temp folder: the subshell has no EXIT trap of its own.
+        (trap 'if [ -n "$qa_tmp" ]; then rm -rf "$qa_tmp"; fi' EXIT; check_ai_chat "$path" --case "${flags[0]}") || rc=1 ;;
+      canary | canary:*) (check_ai_canary "$path" "$canary" ${flags[@]+"${flags[@]}"}) || rc=1 ;;
+      *) die "unknown exit-m9 check '$one'" ;;
+    esac
+  done
+  return "$rc"
+}
+
+# exit_m9_row <label> <command...>: one graded row of exit-m9, its lines indented, PASS or FAIL; counts into exit_m9's
+# total, passed and failures.
+exit_m9_row() {
+  local label="$1" out
+  shift
+  total=$((total + 1))
+  if out="$("$@" 2>&1)"; then
+    printf '%s\n' "$out" | sed 's/^/  /'
+    echo "PASS  $label"
+    passed=$((passed + 1))
+  else
+    printf '%s\n' "$out" | sed 's/^/  /'
+    echo "FAIL  $label"
+    failures="$failures $label"
+  fi
+}
+
+exit_m9() {
+  local dir="" canary="$HOME/Downloads/HistqQA-probes/m9/canary.txt" fixtures="$HOME/Downloads/HistqQA-data/m9-exit"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --canary)
+        [ $# -ge 2 ] || usage
+        canary="$2"
+        shift 2
+        ;;
+      --fixtures)
+        [ $# -ge 2 ] || usage
+        fixtures="$2"
+        shift 2
+        ;;
+      -*) usage ;;
+      *)
+        [ -z "$dir" ] || usage
+        dir="$1"
+        shift
+        ;;
+    esac
+  done
+  [ -n "$dir" ] || usage
+  [ -d "$dir" ] || { echo "qa-data: no such folder: $dir" >&2; exit 2; }
+  local expected="" dirs=() clicks=() entry base unknown="" passed=0 failures="" total=0
+  local name setup kind check fields rest spec path out zip
+  while IFS='|' read -r name setup kind rest; do
+    [ -n "$name" ] || continue
+    expected="$expected $(exit_m9_entry "$name" "$kind")"
+    [ "$kind" != dir ] || dirs+=("$name")
+  done < <(exit_m9_runs)
+  # The real-click sessions' state folders (exit-m9-plan's click fetch lines): graded by the whole-run canary.
+  while IFS='|' read -r name zip rest; do
+    [ -n "$name" ] || continue
+    expected="$expected $name"
+    if [ "$zip" = pr-stub ]; then clicks+=(--click-any "$name"); else clicks+=(--click "$name"); fi
+  done < <(exit_m9_clicks)
+  # Only this plan's entries: a stale or misnamed one is never graded, so the folder is refused.
+  while IFS= read -r entry; do
+    base="${entry##*/}"
+    if [ "$base" = .DS_Store ]; then
+      echo "WARN  ignored: $base"
+    elif ! has_word "$base" "$expected"; then
+      unknown="$unknown $base"
+    elif [ -d "$entry" ] && [ -L "$entry" ]; then
+      unknown="$unknown $base"
+    elif [ "${base%.json}" != "$base" ] && [ ! -f "$entry" ]; then
+      unknown="$unknown $base"
+    elif [ "${base%.json}" = "$base" ] && [ ! -d "$entry" ]; then
+      unknown="$unknown $base"
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1)
+  if [ -n "$unknown" ]; then
+    echo "FAIL  not from exit-m9-plan's list (stale or misnamed, never graded):$unknown"
+    echo "exit-m9: FAIL, $dir refused: empty it and copy the run's files again"
+    exit 1
+  fi
+  echo "== canary-pairing ($canary with $fixtures' canary zips)"
+  exit_m9_row canary-pairing exit_m9_pairing "$fixtures" "$canary"
+  while IFS='|' read -r name setup kind check fields rest <&3; do
+    [ -n "$name" ] || continue
+    spec="${rest#*|}"
+    spec="${spec%%|*}"
+    path="$dir/$(exit_m9_entry "$name" "$kind")"
+    echo "== $name ($(exit_m9_entry "$name" "$kind"), $setup, check $check)"
+    if [ ! -e "$path" ]; then
+      total=$((total + 1))
+      echo "FAIL  $name: missing $path"
+      failures="$failures $name"
+      continue
+    fi
+    # A subshell: a FAIL (exit 1, or die in a checker) ends only this run's check.
+    exit_m9_row "$name" eval '(exit_m9_check "$check" "$path" "$fields" "$spec" "$canary")'
+  done 3< <(exit_m9_runs)
+  # The real-click sessions: a folder each (no probe), no crash.log; their captures are graded in canary-whole-run.
+  while IFS='|' read -r name rest <&3; do
+    [ -n "$name" ] || continue
+    path="$dir/$name"
+    echo "== $name (real-click session's state folder)"
+    if [ ! -d "$path" ]; then
+      total=$((total + 1))
+      echo "FAIL  $name: missing $path"
+      failures="$failures $name"
+      continue
+    fi
+    exit_m9_row "$name" eval '(if [ -f "$path/Logs/crash.log" ]; then echo "FAIL  the state folder holds Logs/crash.log"; exit 1; fi; echo "PASS  no Logs/crash.log in the state folder")'
+  done 3< <(exit_m9_clicks)
+  # The standing canary over the whole run: every file of every run, each run folder with its one probe, nonStub 0 and
+  # its captures numbered 1..stubAnswered; each real-click session's captures numbered 1..its ai.log stub requests.
+  echo "== canary-whole-run (check-ai-canary --whole-run over every file in $dir, the real-click sessions too)"
+  exit_m9_row canary-whole-run eval '(check_ai_canary --whole-run "$dir" "$canary" "${dirs[@]}" "${clicks[@]}")'
+  # Every file of the folder once more: no key or token text anywhere (each grader also greps its own files).
+  echo "== leak-grep (every file in $dir)"
+  exit_m9_row leak-grep eval '(leak_grep "$dir")'
+  echo
+  if [ -n "$failures" ]; then
+    echo "exit-m9: FAIL, $passed of $total passed; failed:$failures"
+  else
+    echo "exit-m9: PASS, $passed of $total passed"
+  fi
+  exit_m9_manual
+  [ -z "$failures" ]
+}
+
 [ $# -ge 1 ] || usage
 command="$1"
 shift
@@ -7741,6 +12203,10 @@ case "$command" in
   check-trust) check_trust "$@" ;;
   check-push) check_push "$@" ;;
   check-signin) check_signin "$@" ;;
+  check-ai) check_ai "$@" ;;
+  ai-fixture) ai_fixture "$@" ;;
+  check-ai-chat) check_ai_chat "$@" ;;
+  check-ai-canary) check_ai_canary "$@" ;;
   check-avatars) check_avatars "$@" ;;
   check-pr) check_pr "$@" ;;
   leak-grep) leak_grep "$@" ;;
@@ -7764,5 +12230,7 @@ case "$command" in
   exit-m7-script) exit_m7_script "$@" ;;
   exit-m8) exit_m8 "$@" ;;
   exit-m8-plan) exit_m8_plan "$@" ;;
+  exit-m9) exit_m9 "$@" ;;
+  exit-m9-plan) exit_m9_plan "$@" ;;
   *) usage ;;
 esac

@@ -71,6 +71,11 @@ public enum PrefKey
     AiProvider,
     AiModels,
     AiCustomBaseURL,
+
+    /// <summary>Windows: the origin (AIEndpoint.Origin) the custom server's key was saved for; the key is sent only
+    /// while the custom base URL has that origin. Not a secret; empty when no key is bound. The Mac has no such
+    /// key.</summary>
+    AiCustomKeyOrigin,
     AiResponseLanguage,
     AiCommitLanguage,
     AiCommitSummaryOnly,
@@ -83,6 +88,7 @@ public enum PrefKey
     AiChatCardHeight,
     AiChatBubbleHidden,
     AiChatReadsRepository,
+    AiCatchUpWarnTokens,
     ToastLevel,
     HiddenRefs,
     OnboardingDone,
@@ -158,7 +164,7 @@ public static class PrefKeys
             PrefKey.AiShowFeatures => true,
             PrefKey.AiProvider => "openAI",
             PrefKey.AiModels => new Dictionary<string, string>(),
-            PrefKey.AiCustomBaseURL => "",
+            PrefKey.AiCustomBaseURL or PrefKey.AiCustomKeyOrigin => "",
             PrefKey.AiResponseLanguage => "english",
             PrefKey.AiCommitLanguage => "english",
             PrefKey.AiCommitSummaryOnly => false,
@@ -168,6 +174,7 @@ public static class PrefKeys
             PrefKey.AiChatCardWidth or PrefKey.AiChatCardHeight => 0.0,
             PrefKey.AiChatBubbleHidden => false,
             PrefKey.AiChatReadsRepository => true,
+            PrefKey.AiCatchUpWarnTokens => 30_000,
             PrefKey.ToastLevel => "all",
             PrefKey.HiddenRefs => new Dictionary<string, string[]>(),
             PrefKey.OnboardingDone => false,

@@ -2,12 +2,13 @@
 // branchView; at 52c12c9: local 589-657, remote 677-704, tag 891-917): a local branch's Checkout, Rename… and Delete…
 // (confirmed; a refused -d offers Delete Anyway, FailureHints in RepoActionBar.swift 298-330 and 452 at 52c12c9), a
 // remote branch's Checkout of its local branch, a tag's Delete… (confirmed), a branch's or tag's Hide / Show, a branch's
-// Solo / Unsolo and Pin to Left / Unpin, Copy › Branch Name or Tag Name, and the Local and Remote cards' Hide Stale
-// Branches and Show All Branches; a graph badge's menu is its ref's, with Compare with Current Branch on a branch other
-// than the checked-out one (GraphMenus.swift 527-562 at 52c12c9, its ref part). A branch other than the checked-out one
-// also gets Merge <it> into <current> (Fast-forward if possible, Fast-forward only, Always create a merge commit),
-// Rebase <current> onto <it>, Interactive Rebase <current> onto <it>… (the rebase sheet; GraphMenus.swift 747 at
-// d4011a0), and on a local branch Merge <current> into <it> and Fast-forward <it> to <current>
+// Solo / Unsolo and Pin to Left / Unpin, Copy › Branch Name (a remote branch's without its remote, 0f65ae0) or Tag
+// Name, and the Local and Remote cards' Hide Stale Branches and Show All Branches; a graph badge's menu is its ref's,
+// with Compare with Current Branch on a branch other than the checked-out one (GraphMenus.swift 527-562 at
+// 52c12c9, its ref part). A branch other than the checked-out one also gets Merge <it> into <current>
+// (Fast-forward if possible, Fast-forward only, Always create a merge commit), Rebase <current> onto <it>,
+// Interactive Rebase <current> onto <it>… (the rebase sheet; GraphMenus.swift 747 at d4011a0), and on a local
+// branch Merge <current> into <it> and Fast-forward <it> to <current>
 // (RepoMenus.integrate, GraphMenus.swift 706-750 at 52c12c9; run inside another worktree that has <it> checked out,
 // GraphMenus.swift 712-742, 782-792 and 1190-1196 at 888c259). A local branch's "Pull <name>" (each pull mode) and "Push
 // <name>" (RepoMenus.local and pull, GraphMenus.swift 590-603 and 663-677 at 888c259; a branch without an upstream
@@ -30,6 +31,7 @@
 // opens the form (CreatePrDialog) only once that push went through (RepoTabSession.PushForPullRequestAsync); each
 // disabled with the Mac's reason ("GitHub is not connected for this tab: …", no remote, no other branch). Copy ›
 // "Link to <remote branch>" (copyLink 845-851, webLink 798-832) on a local branch with an upstream and a remote branch.
+using Histq.App.AI;
 using Histq.App.Graph;
 using Histq.App.Hosting;
 using Histq.App.Rebase;
@@ -123,8 +125,8 @@ internal static class RefMenus
     /// "Delete &lt;remote&gt;/&lt;name&gt; from &lt;remote&gt;…"; a tag's "Push &lt;name&gt; to &lt;remote&gt;" (a
     /// "Push &lt;name&gt; to" submenu with several remotes) where the remote is not known to have it, "Delete
     /// &lt;name&gt;…" and "Delete &lt;name&gt; from &lt;remote&gt;…" where the remote is not known to lack it
-    /// (<see cref="PushTag"/>, <see cref="DeleteRemoteTags"/>; never grouped, as on the Mac); then its visibility, then
-    /// Copy › Branch Name or Tag Name.
+    /// (<see cref="PushTag"/>, <see cref="DeleteRemoteTags"/>; never grouped, as on the Mac); then its visibility, a
+    /// local branch's AI submenu (<see cref="GraphMenus.AIMenu"/>), then Copy › Branch Name or Tag Name.
     /// </summary>
     public static List<MenuFlyoutItemBase> Ref(
         SidebarRowKind kind, string name, IRepoMenuHost host, TabContextMenu.MenuActions actions, bool grouped = false)
@@ -188,6 +190,14 @@ internal static class RefMenus
 
                 items.AddRange(grouped ? Group("Delete", deletes) : deletes);
                 items.AddRange(Visibility("refs/heads/" + name, !isCurrent, true, host, actions));
+                // GraphMenus.swift 661 at ee39bcc: the AI submenu, then Copy after a separator.
+                List<MenuFlyoutItemBase> ai = GraphMenus.AIMenu([GraphMenus.AIBranch(name, host.Session)], actions);
+                if (ai.Count > 0)
+                {
+                    items.AddRange(ai);
+                    items.Add(new MenuFlyoutSeparator());
+                }
+
                 MenuFlyoutSubItem localCopy = Copy(host, actions, ("Branch Name", name));
                 if (upstream is not null)
                     localCopy.Items.Add(CopyLink(upstream, host, actions));
@@ -228,7 +238,9 @@ internal static class RefMenus
                 }
 
                 items.AddRange(Visibility("refs/remotes/" + name, true, true, host, actions));
-                MenuFlyoutSubItem remoteCopy = Copy(host, actions, ("Branch Name", name));
+                // The branch's name without its remote (0f65ae0): feature/x, not origin/feature/x.
+                MenuFlyoutSubItem remoteCopy = Copy(
+                    host, actions, ("Branch Name", remote is null ? name : CheckoutFlow.LocalName(remote)));
                 if (remote is not null)
                     remoteCopy.Items.Add(CopyLink(remote, host, actions));
                 items.Add(remoteCopy);
@@ -550,16 +562,21 @@ internal static class RefMenus
     };
 
     /// <summary>
-    /// A graph badge's menu (the Mac's RepoMenus.badge at 52c12c9 keeps its ref part): <see cref="Ref"/> (grouped), then for a
-    /// branch other than the checked-out one at <paramref name="hash"/> (null: no compare), "Compare with Current
-    /// Branch" (<paramref name="compare"/>, as the commit menu's ref submenu has it). The commit's own items stay on the
-    /// row's menu.
+    /// A graph badge's menu (the Mac's RepoMenus.badge at 52c12c9 keeps its ref part): <see cref="Ref"/> (grouped),
+    /// with Catch Up for the commit at <paramref name="hash"/> (<see cref="GraphMenus.CatchUpEntries"/>, the selected
+    /// commits of <paramref name="selection"/> for "Catch Up on N Commits…") ending its AI submenu (RepoMenus.badge at
+    /// ee39bcc; a badge without one gets an AI submenu for it at the end of the ref's part), then for a branch other
+    /// than the checked-out one at <paramref name="hash"/> (null: no compare), "Compare with Current Branch"
+    /// (<paramref name="compare"/>, as the commit menu's ref submenu has it). The commit's own items stay on the row's
+    /// menu.
     /// </summary>
     public static List<MenuFlyoutItemBase> Badge(
         SidebarRowKind kind, string name, string? hash, IRepoMenuHost host, TabContextMenu.MenuActions actions,
-        Action<CompareTarget> compare)
+        Action<CompareTarget> compare, IReadOnlyList<GraphItem>? selection = null)
     {
         List<MenuFlyoutItemBase> items = Ref(kind, name, host, actions, grouped: true);
+        if (hash is not null)
+            AddCatchUp(items, hash, selection ?? [], host, actions);
         if (kind == SidebarRowKind.Tag || hash is null || host.Refs is not { } refs)
             return items;
         LocalBranch? current = refs.Head is Head.Branch head
@@ -573,6 +590,30 @@ internal static class RefMenus
         }
 
         return items;
+    }
+
+    /// <summary>A badge's Catch Up (<see cref="GraphMenus.CatchUpEntries"/>): after a separator at the end of the ref's
+    /// AI submenu, or in an AI submenu of its own appended to <paramref name="items"/> when the ref has none (a remote
+    /// branch, a tag). Nothing while Show AI features is off.</summary>
+    private static void AddCatchUp(
+        List<MenuFlyoutItemBase> items, string hash, IReadOnlyList<GraphItem> selection, IRepoMenuHost host,
+        TabContextMenu.MenuActions actions)
+    {
+        if (!AISetup.Shared.ShowFeatures)
+            return;
+        List<string> selected = [.. selection.Where(item => item.Kind == GraphItemKind.Commit).Select(item => item.Id)];
+        List<GraphMenus.CatchUpEntry> entries = GraphMenus.CatchUpEntries(hash, selected, host);
+        if (items.OfType<MenuFlyoutSubItem>()
+                .FirstOrDefault(item => string.Equals(item.Text, "AI", StringComparison.Ordinal)) is not { } ai)
+        {
+            items.AddRange(GraphMenus.AIMenu([], actions, entries));
+            return;
+        }
+
+        // The ref's own AI submenu: its items, then Catch Up after a separator.
+        ai.Items.Add(new MenuFlyoutSeparator());
+        foreach (MenuFlyoutItemBase item in GraphMenus.CatchUpItems(entries, actions))
+            ai.Items.Add(item);
     }
 
     // Pull requests (GraphMenus.swift 1258-1365 at 76522de) and the web links (796-857).

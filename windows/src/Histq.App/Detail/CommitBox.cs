@@ -1,4 +1,5 @@
 using System.Globalization;
+using Histq.App.AI;
 using Histq.App.Repo;
 using Histq.App.Theme;
 using Histq.Core;
@@ -14,8 +15,8 @@ using VirtualKey = Windows.System.VirtualKey;
 namespace Histq.App.Detail;
 
 /// <summary>
-/// The WIP panel's commit box (ported from CommitBox in App/Detail/WIPPanel.swift at fa39b0c; the AI buttons come with
-/// M9): "Commit", the summary and the description (each one line tall, growing to 3 and 8 lines, then it scrolls), the
+/// The WIP panel's commit box (ported from CommitBox in App/Detail/WIPPanel.swift at fa39b0c; the AI buttons from
+/// ee39bcc): "Commit", the summary and the description (each one line tall, growing to 3 and 8 lines, then it scrolls), the
 /// Amend switch, the characters left of the summary's 72 (below 0 in the warning colour) and the Commit button ("Commit N Files", "Amend Commit"; Ctrl+Enter anywhere in the box). The text is the
 /// session's draft (<see cref="RepoTabSession.Draft"/>), kept while another row is selected; both fields go through
 /// <see cref="RepoTabSession.NormalizeMessage"/> (a multi-line box stores <c>\r</c>) before the message is built and
@@ -25,7 +26,27 @@ namespace Histq.App.Detail;
 /// thread: <c>git log -1 --format=%B</c>, never the sanitized display text) into the fields: its first line, then the
 /// rest; a commit whose fields still read so amends with the message as it is (<c>--no-edit</c>, byte for byte). Amend
 /// off puts the typed text back. Commit clears the box at once (text typed meanwhile is kept); a failure puts the draft
-/// back only into an empty box, else names the lost message in a toast (<see cref="ToastRequested"/>). Code only.
+/// back only into an empty box, else names the lost message in a toast (<see cref="ToastRequested"/>) and its failure
+/// toast's Ask AI sends that message too (WIPPanel.swift 1004-1032 at ee39bcc). Code only.
+/// </para>
+/// <para>
+/// Explain (an <see cref="AIHookButton"/> in the header; WIPPanel.swift 745-800 at ee39bcc, seam <c>explain-wip</c>)
+/// opens the tab's chat in the click's call and explains the staged and unstaged changes; it is off with "No changes to
+/// explain" while there are none. Nothing is sent before the click. Windows: the change count is the panel's own lists
+/// (<see cref="WipPanel.Lists"/>), handed with its staged count.
+/// </para>
+/// <para>
+/// Generate Message (beside Explain; WIPPanel.swift 794-900 at ee39bcc, seam <c>generate</c>) opens the result card in
+/// the click's call (<see cref="RepoTabSession.StartAI"/>): the message is written from the staged diff, or with Amend
+/// on from the whole amended commit (the box's message at the click goes with it); the session takes the branch at the
+/// click and the recent subjects as the job starts. Settings › AI › Summary only is taken at the click too. Apply fills
+/// the summary and the description (<see cref="AIJob.MessageParts"/>), or with summary only the summary alone, the
+/// description the user typed kept. It is off with "Loading the last commit message" while Amend loads HEAD's message
+/// (a click never takes a stale one), and with "Stage changes first" while nothing is staged and Amend is off. In a QA
+/// build <c>-HistqAI generate,amend</c> turns Amend on as the switch does, once, and the hook waits for the branches and
+/// for Amend (the Mac's DEBUG reasons). Windows: the summary-only switch is AISetup's copy
+/// (<see cref="AISetup.CommitSummaryOnly"/>, which follows the preference's writes), so the click never waits on a
+/// preference write.
 /// </para>
 /// </summary>
 internal sealed partial class CommitBox : Grid
@@ -42,6 +63,8 @@ internal sealed partial class CommitBox : Grid
     private const string CommitGlyph = "";
 
     private readonly RepoTabSession _session;
+    private readonly AIHookButton _explain;
+    private readonly AIHookButton _generate;
     private readonly TextBox _summary;
     private readonly TextBlock _counter;
     private readonly TextBox _description;
@@ -65,7 +88,19 @@ internal sealed partial class CommitBox : Grid
         _session = session;
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        Children.Add(FilesCard.Header(CommitGlyph, "Commit", 3));
+        Grid header = FilesCard.Header(CommitGlyph, "Commit", 5);
+        Children.Add(header);
+        // AI: Explain opens the tab's AI chat, Generate Message the result card; nothing is sent before the click.
+        _explain = new AIHookButton(
+            "Explain", "Explain the uncommitted changes with AI", "explain-wip", session.ExplainWorkingChangesInChat,
+            small: true);
+        Grid.SetColumn(_explain, 3);
+        header.Children.Add(_explain);
+        _generate = new AIHookButton(
+            "Generate Message", "Write a commit message for the staged changes with AI", "generate", Generate,
+            AIHookButton.SparklesGlyph, small: true);
+        Grid.SetColumn(_generate, 4);
+        header.Children.Add(_generate);
 
         var body = new StackPanel { Spacing = 8, Padding = new Thickness(12, 0, 12, 12) };
         Grid.SetRow(body, 1);
@@ -160,19 +195,30 @@ internal sealed partial class CommitBox : Grid
     /// <summary>Amend is on (the box stays shown with nothing staged, so an edited message is not lost).</summary>
     internal bool IsAmending => _session.Draft.Amend;
 
-    /// <summary>The draft into the fields and <paramref name="staged"/> files to commit. UI thread.</summary>
-    internal void Show(int staged)
+    /// <summary>The draft into the fields, <paramref name="staged"/> files to commit and <paramref name="changes"/>
+    /// staged and unstaged files in all (Explain's). UI thread.</summary>
+    internal void Show(int staged, int changes)
     {
         _staged = staged;
+        ShowChanges(changes);
         ShowDraft();
+#if HISTQ_QA
+        AmendForSeam();
+#endif
     }
 
-    /// <summary>The staged count changed (a write, a refresh): only the button follows. UI thread.</summary>
-    internal void SetStaged(int staged)
+    /// <summary>The counts changed (a write, a refresh): only the buttons follow. UI thread.</summary>
+    internal void SetStaged(int staged, int changes)
     {
         _staged = staged;
+        ShowChanges(changes);
         ShowState();
     }
+
+    /// <summary>Explain is off while the panel lists no staged or unstaged file (<paramref name="changes"/>, the Mac's
+    /// changeCount).</summary>
+    private void ShowChanges(int changes) =>
+        _explain.Unavailable = changes == 0 ? "No changes to explain" : null;
 
     /// <summary>A write started or ended: the Commit button's ring and state follow. UI thread.</summary>
     internal void ShowState()
@@ -187,7 +233,75 @@ internal sealed partial class CommitBox : Grid
         _amend.IsEnabled = !busy;
         _loading.IsActive = _loadingMessage;
         _loading.Visibility = _loadingMessage ? Visibility.Visible : Visibility.Collapsed;
+        _generate.Unavailable = GenerateUnavailable();
     }
+
+    /// <summary>Why Generate Message cannot run (WIPPanel.generateUnavailable at ee39bcc): the amended message still
+    /// loading, so a click never takes a stale one, or nothing staged (Amend covers the last commit); null when it
+    /// can.</summary>
+    private string? GenerateUnavailable()
+    {
+        if (_loadingMessage)
+            return "Loading the last commit message";
+        if (_staged == 0 && !_session.Draft.Amend)
+            return "Stage changes first";
+#if HISTQ_QA
+        // `-HistqAI generate[,amend]`: the seam clicks once the branch is read and, with `amend`, the message is in.
+        if (string.Equals(AIStub.SeamHook, "generate", StringComparison.Ordinal))
+        {
+            if (_session.ShownRefs is null)
+                return "Reading the branches";
+            if (AIStub.SeamOptions.Contains("amend") && !_session.Draft.Amend)
+                return "Turning Amend on";
+        }
+#endif
+        return null;
+    }
+
+    /// <summary>Generate Message's click: the result card opens in this call with the commit message job (summary only
+    /// and Amend as they are now, the box's message when amending); Apply fills the fields.</summary>
+    private void Generate()
+    {
+        if (XamlRoot is not { } root || GenerateUnavailable() is not null)
+            return;
+        bool summaryOnly = AISetup.Shared.CommitSummaryOnly;
+        var job = new AIJob.CommitMessage(summaryOnly, _session.Draft.Amend, Message());
+        _session.StartAI(job, root, answer => ApplyMessage(answer, summaryOnly));
+    }
+
+    /// <summary>Apply of a generated message (RepoSession.applyAICommitMessage at ee39bcc): its first line into the
+    /// summary and the rest into the description; with <paramref name="summaryOnly"/> the description the user typed
+    /// stays. UI thread.</summary>
+    private void ApplyMessage(string answer, bool summaryOnly)
+    {
+        (string summary, string description) = AIJob.MessageParts(answer);
+        CommitDraft draft = _session.Draft;
+        draft.Summary = summary;
+        if (!summaryOnly)
+            draft.Description = description;
+        ShowDraft();
+    }
+
+#if HISTQ_QA
+    /// <summary><c>-HistqAI generate,amend</c> turned Amend on (once per launch).</summary>
+    private static bool s_seamAmendTaken;
+
+    /// <summary><c>-HistqAI generate,amend</c>: Amend on as the switch does, once, so the last message loads before the
+    /// hook clicks (WIPPanel.swift's DEBUG task at ee39bcc).</summary>
+    private void AmendForSeam()
+    {
+        if (s_seamAmendTaken || !string.Equals(AIStub.SeamHook, "generate", StringComparison.Ordinal)
+            || !AIStub.SeamOptions.Contains("amend") || _session.Draft.Amend)
+        {
+            return;
+        }
+
+        s_seamAmendTaken = true;
+        AIStub.Log("amend on");
+        SetAmend(true);
+        ShowDraft();
+    }
+#endif
 
     /// <summary>The characters left of the summary's <see cref="SummaryLimit"/>, below 0 in <paramref name="over"/>
     /// (also the Edit Message editor's counter).</summary>
@@ -307,12 +421,14 @@ internal sealed partial class CommitBox : Grid
         _ = CommitAsync();
     }
 
-    /// <summary>Commit or Amend: the box cleared at once, then the write; on failure the draft comes back into an
-    /// empty box, else the lost message goes into a toast.</summary>
-    private async Task CommitAsync()
+    /// <summary>Commit or Amend: the box cleared at once, then the write; true when it went through. On failure the draft
+    /// comes back into an empty box, else the lost message goes into a toast and, decided at the failure before its toast
+    /// shows (<see cref="RepoOperation.AskAI"/>), into what the failure toast's Ask AI sends (the Mac's
+    /// <c>askAIAboutFailure(commitMessage:)</c>); an Ask AI on a failure put back sends git's output only.</summary>
+    private async Task<bool> CommitAsync()
     {
         if (!CanCommit)
-            return;
+            return false;
         CommitDraft draft = _session.Draft.Copy();
         string message = Message();
         bool amend = draft.Amend;
@@ -323,11 +439,22 @@ internal sealed partial class CommitBox : Grid
         _load++;
         _session.Draft = new CommitDraft();
         ShowDraft();
-        Task<bool> write = amend ? _session.AmendAsync(unchanged ? null : message) : _session.CommitAsync(message);
+        // Decided at the failure, before its toast: the box changed meanwhile (text typed, or Amend on), so the message
+        // is not put back and goes with Ask AI. Final: a message Ask AI sends is never put back as well.
+        bool attached = false;
+        AIFailure WithLostMessage(AIFailure failure)
+        {
+            attached = !_session.Draft.IsEmpty;
+            return attached ? failure with { CommitMessage = message } : failure;
+        }
+
+        Task<bool> write = amend
+            ? _session.AmendAsync(unchanged ? null : message, WithLostMessage)
+            : _session.CommitAsync(message, WithLostMessage);
         ShowState();
         if (await write)
-            return;
-        if (_session.Draft.IsEmpty)
+            return true;
+        if (!attached && _session.Draft.IsEmpty)
         {
             _session.Draft = draft;
             ShowDraft();
@@ -336,5 +463,7 @@ internal sealed partial class CommitBox : Grid
         {
             ToastRequested?.Invoke(amend ? "Amend" : "Commit", "The box has new text, so the message was not put back: " + message);
         }
+
+        return false;
     }
 }

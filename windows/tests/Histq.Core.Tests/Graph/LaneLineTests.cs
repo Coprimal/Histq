@@ -1,5 +1,5 @@
 // LaneLine: the line through a commit follows first parents within its lane, stops at the fork, and never takes
-// another line's commits. Ported from LaneLineTests.swift at 52c12c9.
+// another line's commits. Ported from LaneLineTests.swift at ee39bcc.
 namespace Histq.Core.Tests;
 
 public sealed class LaneLineTests
@@ -24,6 +24,15 @@ public sealed class LaneLineTests
         Assert.Equal([0, 2, 4, 5, 6], LaneLine.Commits(4, commits, rows, index).Order());
         // Mismatched input gives nothing.
         Assert.Empty(LaneLine.Commits(3, commits, rows[..^1], index));
+
+        // M merges S; S and A fork from F; the tip O, below F, reuses S's lane. Lanes [0, 1, 0, 0, 1, 0].
+        Commit[] reused = [Make("m", "a", "s"), Make("s", "f"), Make("a", "f"), Make("f", "x"), Make("o", "x"), Make("x")];
+        var reusedRows = new GraphLayout().Append(reused, TestContext.Current.CancellationToken);
+        var reusedIndex = reused.Select((commit, position) => (commit.Hash, position))
+            .ToDictionary(pair => pair.Hash, pair => pair.position, StringComparer.Ordinal);
+        Assert.Equal([0, 1, 0, 0, 1, 0], reusedRows.Select(row => row.Lane));
+        // S's line ends above the fork F and does not take O, the next commit in its lane.
+        Assert.Equal([1], LaneLine.Commits(1, reused, reusedRows, reusedIndex).Order());
     }
 
     private static Commit Make(string hash, params string[] parents) =>

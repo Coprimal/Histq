@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using Histq.App.AI;
+using Histq.App.AI.Chat;
 using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Settings;
@@ -125,6 +127,19 @@ internal sealed partial class WindowManager
             ProfileStore.FileFor(((App)Application.Current).StatePaths.Root), DispatcherQueue.GetForCurrentThread(),
             new CredentialStore());
         ProfileLibrary.LoadIfNeeded();
+#if HISTQ_QA
+        // -HistqAIStub YES|error (state-dir runs): every AI request is answered in process, from before any window opens.
+        AIStub.Install(((App)Application.Current).StatePaths);
+#endif
+        // The AI keys (Histq/ai.<provider>) live in the same Credential Manager store; the AI setup reads its
+        // preferences now, as the rest of this constructor does.
+        AIKeys.Configure(ProfileLibrary.Credentials);
+        AISetup.Start(this);
+        // The AI chat's settings catalog: its values are read off the UI thread. A card's Open / Show in Settings
+        // opens the row's page, scrolled to the row and flashed.
+        AISettingsCatalog.Start(this);
+        AISettingsCatalog.RevealRequested += location =>
+            RevealSetting(location.PaneId, location.RowId, location.Group);
         _store.WriteResult = OnWorkspaceWritten;
     }
 
@@ -249,17 +264,29 @@ internal sealed partial class WindowManager
     /// and it closes with the last main window (<see cref="OnClosed"/>), so the process can exit. None while quitting
     /// or with no main window. UI thread.
     /// </summary>
-    public void OpenSettings(string? pane = null)
+    public void OpenSettings(string? pane = null) => ShowSettings(pane)?.Select(pane);
+
+    /// <summary>
+    /// The AI chat's Show / Open in Settings (and M11's settings search): the Settings window opened or brought forward
+    /// as <see cref="OpenSettings"/> does, on <paramref name="pane"/>, in this call; then its row
+    /// <paramref name="row"/> (else the group <paramref name="group"/>, else the page) is scrolled to and flashed once
+    /// the page shows it (<see cref="SettingsWindow.Reveal"/>). UI thread.
+    /// </summary>
+    internal void RevealSetting(string pane, string? row, string? group) =>
+        ShowSettings(pane)?.Reveal(pane, row, group);
+
+    /// <summary>The Settings window, opened on <paramref name="pane"/> or brought forward (restored when minimized);
+    /// the caller selects its pane. Null while quitting or with no main window.</summary>
+    private SettingsWindow? ShowSettings(string? pane)
     {
         if (_quitting || _windows.Count == 0)
-            return;
+            return null;
         if (_settings is { } open)
         {
-            open.Select(pane);
             if (open.AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
                 presenter.Restore();
             open.Activate();
-            return;
+            return open;
         }
 
         var window = new SettingsWindow(this, pane, _windows[0]);
@@ -270,6 +297,7 @@ internal sealed partial class WindowManager
         };
         _settings = window;
         window.Activate();
+        return window;
     }
 
     /// <summary>Closes the Settings window, if open: the last main window closed.</summary>
@@ -949,16 +977,50 @@ internal sealed partial class WindowManager
     /// A worktree's Open in New Tab (another worktree of <paramref name="session"/>'s repo): it opens in that tab's
     /// window beside the tab's group and is selected at once (<see cref="WindowTabs.OpenTab"/> with the tab as the
     /// opener; its tab when one has it, its archive entry popped out, asking first about the popped-out tab's unsaved
-    /// text), then goes first in the recent repos, as <see cref="OpenRepo"/>. UI thread.
+    /// text), then goes first in the recent repos, as <see cref="OpenRepo"/>. A new tab made beside the opener starts
+    /// with the opener's profile once that one is resolved, unless the worktree remembers its own
+    /// (<see cref="RepoTabSession.InheritProfile"/>; WindowModel.openTab(_:opener:) 450-456 at ee39bcc). UI thread.
     /// </summary>
     internal void OpenWorktree(RepoTabSession session, string path)
     {
         if (TabOf(session) is not { } found)
             return;
         (MainWindow window, Guid id) = found;
-        _ = AddRecentOnceOpenedAsync(
-            TryOpenArchivedAsync(window, model => model.OpensArchived(path), model => model.OpenTab(path, opener: id)),
-            path);
+        (Guid Id, Guid? Profile)? inherits = null;
+        Task<bool> opened = TryOpenArchivedAsync(window, model => model.OpensArchived(path), model =>
+        {
+            HashSet<Guid> before = [.. model.Tabs.Select(tab => tab.Id)];
+            bool opener = before.Contains(id);
+            model.OpenTab(path, opener: id);
+            // Only the opener's new tab (the Mac's opener branch): not a tab that had the folder, a filled Welcome tab
+            // or an archived tab popped out (it keeps its own profile).
+            if (opener && session.ProfileResolved.IsCompleted && model.SelectedTabId is { } selected
+                && !before.Contains(selected)
+                && model.Tabs.FirstOrDefault(tab => tab.Id == selected) is { Archived: false })
+            {
+                inherits = (selected, session.ProfileId);
+            }
+        });
+        _ = InheritProfileOnceOpenedAsync(window, opened, () => inherits);
+        _ = AddRecentOnceOpenedAsync(opened, path);
+    }
+
+    /// <summary>Once <paramref name="opened"/> ran, the new tab's session (mounted by the open) takes the opener's
+    /// profile; a choice swapped in at once is saved on the tab. UI thread.</summary>
+    private static async Task InheritProfileOnceOpenedAsync(
+        MainWindow window, Task<bool> opened, Func<(Guid Id, Guid? Profile)?> inherits)
+    {
+        try
+        {
+            if (!await opened || inherits() is not { } tab || window.SessionOf(tab.Id) is not { } session)
+                return;
+            if (session.InheritProfile(tab.Profile) is { } choice)
+                window.Apply(model => model.SetProfile(tab.Id, choice));
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("OpenWorktree profile (not inherited)", error);
+        }
     }
 
     /// <summary>
@@ -1489,10 +1551,35 @@ internal sealed partial class WindowManager
             if (args.WindowActivationState != WindowActivationState.Deactivated && _windows.Remove(window))
                 _windows.Insert(0, window);
         };
-        window.Closed += (_, _) => OnClosed(window);
+        window.Closed += (_, _) =>
+        {
+            // Before the session's own close steps: every tab's AI chat turn stops, so nothing more is sent.
+            StopAIChats(window);
+            OnClosed(window);
+        };
         _windows.Insert(0, window);
         window.Activate();
         return window;
+    }
+
+    /// <summary>A window closed: each of its tabs' AI chat stops its running turn (its partial answer is saved), as the
+    /// Mac's windowWillClose stops its sessions' chats (HistqApp.swift at ee39bcc, 1052-1062). Windows: the window's
+    /// TabContentHost, whose Closed handler is added first, has usually disposed its layouts' sessions by now (which stops
+    /// their chats too); this stops every mounted tab's turn whatever the handlers' order. A chat never made is not made.
+    /// UI thread.</summary>
+    private static void StopAIChats(MainWindow window)
+    {
+        foreach (WindowTabs.Tab tab in window.Tabs.Tabs)
+        {
+            try
+            {
+                window.SessionOf(tab.Id)?.StopAIChat();
+            }
+            catch (Exception error)
+            {
+                CrashLog.Recovered("AI chat stop (window closed)", error);
+            }
+        }
     }
 
     /// <summary>
@@ -1508,10 +1595,16 @@ internal sealed partial class WindowManager
 
         if (_quitting)
         {
-            // File › Exit saved the session with every window already.
+            // File › Exit saved the session with every window already; the chats its closes stopped are saved before
+            // the process ends.
             _windows.Remove(window);
             if (_windows.Count == 0)
+            {
+                if (!AIChatModel.WaitForStores(WriteFlushTimeout))
+                    Trace.WriteLine("Histq: AI chat saves still running at quit");
                 CloseSettings();
+            }
+
             return;
         }
 
@@ -1644,13 +1737,16 @@ internal sealed partial class WindowManager
     }
 
     /// <summary>Quitting: waits (a few seconds at most each) for the queued preference writes, so the last open is kept,
-    /// and for the profile saves still running, so a profile change made just before the quit is kept.</summary>
+    /// for the profile saves still running, so a profile change made just before the quit is kept, and for the AI chats'
+    /// saves, so a turn stopped by the quit keeps its question and partial answer.</summary>
     private void FlushWrites()
     {
         if (!_writes.Wait(WriteFlushTimeout))
             Trace.WriteLine("Histq: preference writes still running at quit");
         if (!ProfileLibrary.WaitForSaves(WriteFlushTimeout))
             Trace.WriteLine("Histq: profile saves still running at quit");
+        if (!AIChatModel.WaitForStores(WriteFlushTimeout))
+            Trace.WriteLine("Histq: AI chat saves still running at quit");
     }
 
     /// <summary>Counts <paramref name="check"/> (a repo key read or a folder check, which never faults) in

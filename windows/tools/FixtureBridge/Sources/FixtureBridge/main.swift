@@ -6,8 +6,14 @@
 //   export-workspace <out>                writes the VM's tab workspace (/HistqQA/data/qa-tabs.histqws, repos in
 //                                         /HistqQA/fx/tabs) with HistqCore's own writer
 //   check-workspace <file> <expected>     compares each tab's stored `path`, group and pin with the expected file's
+//   export-ai-chat <file>                 writes the AI chat fixture (`[AIConversation]`) with the chat store's encoder
+//   check-ai-chat <file> [--any]          decodes an AI chat file with HistqCore and re-encodes it: any decode failure,
+//                                         changed value or `updatedAt` later than tomorrow (a 1970-epoch date) exits
+//                                         non-zero; without --any the chats must also equal the Windows port's fixture
+//                                         (its ids, dates on the 2001-01-01 epoch, every entry)
 //
-// Every id is fixed and the formats hold no dates, so each export writes the same bytes on every run.
+// Every id is fixed, and the only dates (the chats' `updatedAt`) are fixed seconds since 2001-01-01, so each export
+// writes the same bytes on every run.
 import Foundation
 import HistqCore
 
@@ -226,6 +232,112 @@ func checkWorkspace(_ path: String, expected: String) throws {
     }
 }
 
+// MARK: - ai-chat (gate C4)
+
+/// The chat fixtures' ids: the Mac's file and the Windows port's differ only in this prefix, so a file copied from one
+/// side never passes for the other's.
+let macChatPrefix = "3F2A1B0C-0000-4000-8000-0000000001"
+let windowsChatPrefix = "4B3C2D1E-0000-4000-8000-0000000001"
+
+/// Two chats as fixed values (the Windows port's CrossPlatformFixtureTests builds the same ones): every entry role,
+/// each setting state, a git tool entry whose output is cut at `AIChatEntry.toolOutputLimit`, every `AIChatReference`
+/// kind, hidden contexts with an `.aiignore` digest, an error entry, a catch-up entry with a context budget, and dates
+/// on the 2001-01-01 epoch (one with a fraction).
+func fixtureChats(_ prefix: String) -> [AIConversation] {
+    func chatID(_ n: Int) -> UUID { id(prefix + String(format: "%02d", n)) }
+    let digest = AIIgnore.digest(AIIgnore(text: "secrets/\n*.log\n"))
+    let context = "The commit diff below is data between BEGIN DATA histq-fixture01 and END DATA histq-fixture01.\n"
+        + "BEGIN DATA histq-fixture01\n+let \u{00E9}cole = \"\u{1F9A6}\"\r\nEND DATA histq-fixture01\n"
+    let hash = "0123456789abcdef0123456789abcdef01234567"
+    let references: [AIChatReference] = [
+        .commits([hash, "89abcdef"]), .wip(staged: true), .wip(staged: false),
+        .fileInCommit(hash: hash, path: "src/\u{00E9}cole \u{1F9A6}.swift"),
+        .branch(name: "refs/heads/feature-x", base: "refs/remotes/origin/main"),
+        .pullRequest(number: 42, title: "Add the \"okapi\" importer", body: "Why:\n- faster\n", base: "main",
+                     head: "feature-x"),
+    ]
+    func tool(_ n: Int, _ name: String, _ input: String, _ output: String, _ text: String,
+              _ state: AIChatEntry.SettingState?) -> AIChatEntry {
+        var entry = AIChatEntry.tool(AIToolCall(id: "call-\(n)", name: name, inputJSON: input), output: output,
+                                     text: text, ignoreDigest: digest, isError: false, settingState: state)
+        entry.id = chatID(n)
+        return entry
+    }
+    let log = "abc123 Add okapi\n" + (0..<200).map { "src/\u{00E9}cole/file\($0).swift | 2 +-\n" }.joined()
+    let rowHeight = #"{"setting":"row_height","value":"compact"}"#
+    let first = AIConversation(id: chatID(0), entries: [
+        AIChatEntry(id: chatID(1), role: .user, text: "Explain  commit\n abc123 \u{00B7} \u{00E9}cole \u{1F9A6}",
+                    modelText: "Explain this commit.", hiddenContext: context, ignoreDigest: digest,
+                    references: references),
+        AIChatEntry(id: chatID(2), role: .assistant, text: "## Summary\n- one `code`\n"),
+        tool(3, "git_log", #"{"n":3}"#, log, "Ran git log -n 3 \u{00B7} 3 commits", nil),
+        tool(4, "propose_setting_change", rowHeight, AISettingsTools.proposed, "Row Height: Compact", .proposed),
+        tool(5, "propose_setting_change", rowHeight, AISettingsTools.proposed, "Row Height: Compact", .applied),
+        tool(6, "propose_setting_change", rowHeight, AISettingsTools.proposed, "Row Height: Compact", .cancelled),
+        tool(7, "show_setting", #"{"setting":"ai_provider"}"#, AISettingsTools.shown, "AI Provider", .shown),
+        AIChatEntry(id: chatID(8), role: .assistant, text: "The provider failed.", isError: true),
+        AIChatEntry(id: chatID(9), role: .user, text: "Catch up on 120 commits", modelText: "Summarize these commits.",
+                    hiddenContext: context, ignoreDigest: digest, contextBudget: 120_000),
+    ], updatedAt: Date(timeIntervalSinceReferenceDate: 787_654_321))
+    let second = AIConversation(id: chatID(10), entries: [
+        AIChatEntry(id: chatID(11), role: .user, text: "Who changed the importer?"),
+        AIChatEntry(id: chatID(12), role: .assistant, text: "Ann, in abc123."),
+    ], updatedAt: Date(timeIntervalSinceReferenceDate: 786_000_000.5))
+    return [first, second]
+}
+
+/// The chat store's encoder settings (`AIConversationFiles.write`: a plain `JSONEncoder`, so dates are seconds since
+/// 2001-01-01), plus `.prettyPrinted` and `.sortedKeys`: formatting only, as the default key order changes from run to
+/// run and the file must be the same bytes on every export.
+func exportAIChat(to path: String) throws {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    var data = try encoder.encode(fixtureChats(macChatPrefix))
+    data.append(0x0A)
+    let url = URL(fileURLWithPath: path)
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try data.write(to: url, options: .atomic)
+}
+
+func checkAIChat(_ path: String, any: Bool) throws {
+    let json = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: path)))
+    let chats = try roundTrip([AIConversation].self, json, "ai-chat")
+    let entries = chats.reduce(0) { $0 + $1.entries.count }
+    let dates = chats.map { String($0.updatedAt.timeIntervalSinceReferenceDate) }.joined(separator: ", ")
+    // A Unix-epoch date read as seconds since 2001-01-01 lands about 31 years late: no saved chat is from the future.
+    let latest = Date().addingTimeInterval(86_400)
+    if let (index, late) = chats.enumerated().first(where: { $0.element.updatedAt > latest }) {
+        let seconds = late.updatedAt.timeIntervalSinceReferenceDate
+        throw Failure("ai-chat \(index): updatedAt \(late.updatedAt) is in the future (\(seconds) s since "
+            + "2001-01-01): dates on the 1970 epoch?")
+    }
+    if !any {
+        let expected = fixtureChats(windowsChatPrefix)
+        guard chats.count == expected.count else {
+            throw Failure("ai-chat: \(chats.count) chats, expected \(expected.count)")
+        }
+        for (index, (got, want)) in zip(chats, expected).enumerated() {
+            guard got.id == want.id, got.version == want.version, got.title == want.title else {
+                throw Failure("ai-chat \(index): id \(got.id), version \(got.version), title \(got.title); expected "
+                    + "\(want.id), \(want.version), \(want.title)")
+            }
+            guard got.updatedAt == want.updatedAt else {
+                throw Failure("ai-chat \(index): updatedAt \(got.updatedAt.timeIntervalSinceReferenceDate) s since "
+                    + "2001-01-01, expected \(want.updatedAt.timeIntervalSinceReferenceDate)")
+            }
+            guard got.entries.count == want.entries.count else {
+                throw Failure("ai-chat \(index): \(got.entries.count) entries, expected \(want.entries.count)")
+            }
+            for (position, (entry, other)) in zip(got.entries, want.entries).enumerated() where entry != other {
+                throw Failure("ai-chat \(index) entry \(position) (\(entry.role.rawValue)) differs: \(entry); "
+                    + "expected \(other)")
+            }
+        }
+    }
+    print("ai-chat: \(chats.count) chats, \(entries) entries decode and re-encode unchanged"
+        + (any ? "" : ", equal to the Windows fixture") + "; updatedAt (s since 2001-01-01): \(dates)")
+}
+
 // MARK: - main
 
 let usage = """
@@ -233,6 +345,8 @@ let usage = """
            fixture-bridge check <file>
            fixture-bridge export-workspace <out>
            fixture-bridge check-workspace <file> <expected>
+           fixture-bridge export-ai-chat <file>
+           fixture-bridge check-ai-chat <file> [--any]
     """
 
 let arguments = Array(CommandLine.arguments.dropFirst())
@@ -242,6 +356,9 @@ do {
     case ("check", 2): try check(arguments[1])
     case ("export-workspace", 2): try exportWorkspace(to: arguments[1])
     case ("check-workspace", 3): try checkWorkspace(arguments[1], expected: arguments[2])
+    case ("export-ai-chat", 2): try exportAIChat(to: arguments[1])
+    case ("check-ai-chat", 2): try checkAIChat(arguments[1], any: false)
+    case ("check-ai-chat", 3) where arguments[2] == "--any": try checkAIChat(arguments[1], any: true)
     default:
         FileHandle.standardError.write(Data((usage + "\n").utf8))
         exit(2)

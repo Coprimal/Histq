@@ -118,10 +118,20 @@ namespace Histq.App
     /// the real avatars on the stub's image routes in the graph, the detail and the multi-selection, a 404's local
     /// avatar, the colored mode, and zero non-stub requests; see <see cref="QaAvatarRun"/>.</item>
     /// <item><c>-HistqOpenSettings &lt;pane&gt;</c>: once the launch's windows are restored, the Settings window opens at
-    /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>, <c>integrations</c>; unknown: the pane shown last), as Settings… does
+    /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>, <c>integrations</c>, <c>ai</c>; unknown: the pane shown last), as Settings… does
     /// (<see cref="WindowManager.OpenSettings"/>), for the VM checks.</item>
     /// <item><c>-HistqAutoFetchSeconds &lt;n&gt;</c>: the auto-fetch timer's period in seconds while an offered interval
     /// is set, and <c>Probes\autofetch.json</c>, see <see cref="QaAutoFetch"/> (read by the tabs, not here).</item>
+    /// <item>The AI flags <c>-HistqAIStub YES|error</c>, <c>-HistqKeychain memory</c>, <c>-HistqAI
+    /// &lt;hook&gt;[,options]</c>, <c>-HistqAIStubTool</c>, <c>-HistqAIStubAnswer</c>, <c>-HistqAIChatAsk</c>,
+    /// <c>-HistqAIChatSend</c> and <c>-HistqAIChatStop</c> (M9; parsed by <see cref="QaAIFlags"/>): the AI stub
+    /// (<see cref="AIStub"/>), the in-memory AI key store (<see cref="Support.AIKeys"/>), the Settings › AI hooks
+    /// <c>test</c>, <c>load-models</c> and <c>save-key</c> (see <see cref="QaAIRun"/>), the explain run of the hooks
+    /// <c>explain</c>, <c>explain-wip</c> and <c>explain-unstaged</c> with its <c>Probes\ai-explain.json</c> (see
+    /// <see cref="QaAIExplainRun"/>), the result card's run of the hooks <c>generate</c>, <c>improve-message</c>,
+    /// <c>squash-message</c> and <c>pr-describe</c> with its <c>Probes\ai.json</c> and the openers
+    /// <c>-HistqRewordRow</c>, <c>-HistqOpenSquash</c> and <c>-HistqOpenCreatePR</c> (see <see cref="QaAICardRun"/>)
+    /// and the chat run with its <c>Probes\ai-chat.json</c> (see <see cref="QaAIChatRun"/>).</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -225,14 +235,23 @@ namespace Histq.App
         /// <summary>The Settings pane to open at launch; null without the flag.</summary>
         private readonly string? _openSettings;
 
+        /// <summary>The AI hook run (<see cref="QaAIRun"/>); null without <c>-HistqAI</c>.</summary>
+        private readonly QaAIRun? _aiRun;
+
+        /// <summary>The AI chat run (<see cref="QaAIChatRun"/>); null without <c>-HistqAIChatAsk</c>.</summary>
+        private readonly QaAIChatRun? _aiChatRun;
+
         private QaFlags(
             string? openWorkspace, string? saveWorkspace, QaTabProbes? tabProbes, QaRowClickProbe? rowProbe,
             QaRepoProbes? repoProbes, QaSshProbe? sshProbe, QaNetEnvProbe? netEnvProbe,
             QaCredentialProbe? credentialProbe, QaTrustHostProbe? trustHostProbe, QaPushProbe? pushProbe,
             QaToastProbe? toastProbe, QaCloneProbe? cloneProbe, QaSyncProbe? syncProbe, QaWorktreeProbe? worktreeProbe,
             QaSubmoduleProbe? submoduleProbe, QaCloneDialogProbe? cloneDialogProbe, QaPatchProbe? patchProbe,
-            QaHtmlRun? htmlRun, QaSignInRun? signInRun, QaPrRun? prRun, QaAvatarRun? avatarRun, string? openSettings)
+            QaHtmlRun? htmlRun, QaSignInRun? signInRun, QaPrRun? prRun, QaAvatarRun? avatarRun, string? openSettings,
+            QaAIRun? aiRun, QaAIChatRun? aiChatRun)
         {
+            _aiRun = aiRun;
+            _aiChatRun = aiChatRun;
             _htmlRun = htmlRun;
             _avatarRun = avatarRun;
             _signInRun = signInRun;
@@ -292,7 +311,8 @@ namespace Histq.App
                 QaCloneProbe.Read(arguments), QaSyncProbe.Read(arguments), QaWorktreeProbe.Read(arguments),
                 QaSubmoduleProbe.Read(arguments), QaCloneDialogProbe.Read(arguments), QaPatchProbe.Read(arguments),
                 QaHtmlRun.Read(arguments), QaSignInRun.Read(arguments), QaPrRun.Read(arguments),
-                QaAvatarRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)));
+                QaAvatarRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)), QaAIRun.Read(arguments),
+                QaAIChatRun.Read(arguments));
         }
 
         /// <summary>
@@ -317,6 +337,8 @@ namespace Histq.App
             _signInRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _prRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _avatarRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _aiRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _aiChatRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);
@@ -2082,7 +2104,9 @@ namespace Histq.App
     /// (root-relative, at HEAD for a history, the working tree for a blame) or <c>reflog</c>; runs 3 by default, after
     /// the last comma): once the log is complete, 500 ms later, the tool opens as its menu item opens it
     /// (<see cref="RepoTabSession.SelectTool"/>), is timed, closes as its close button closes it, 300 ms apart, each run:
-    /// <c>Probes\tool-walk.json</c>: <c>spec</c>, <c>measure</c> ("view"), <c>runs</c> (<c>firstRowsMs</c>,
+    /// <c>Probes\tool-walk.json</c>: <c>spec</c>, <c>measure</c> ("view"), <c>aiBubbleShown</c> and
+    /// <c>aiChatGenerating</c> (the tab's AI chat bubble shown and its chat running, read once before the first run:
+    /// the M9 exit times the M4 gates with the bubble shown and no chat running), <c>runs</c> (<c>firstRowsMs</c>,
     /// <c>doneMs</c>, a blame's <c>chunksDoneMs</c>, <c>rows</c>) and <c>medianFirstRowsMs</c>, checked by
     /// <c>qa-data.sh check-tool</c>. <c>firstRowsMs</c> is from the select's call to the first frame
     /// (CompositionTarget.Rendering) whose tool view has its first row laid out with an entry (a history, the reflog),
@@ -2111,7 +2135,8 @@ namespace Histq.App
     /// File History, <c>esc</c> closes the diff as Esc does; awaited until its prompt's answer is applied, a save
     /// included; an answer it did not use is dropped). A key step waits for the colours of the edit before it, then
     /// for its own. After a leave step only answer and leave steps may follow unless the editor stayed.
-    /// <c>Probes\editor-run.json</c>: <c>path</c>,
+    /// <c>Probes\editor-run.json</c>: <c>path</c>, <c>aiBubbleShown</c> and <c>aiChatGenerating</c> (as the tool walk's,
+    /// read once before the open),
     /// <c>openToTextMs</c> (from the open's call to the first CompositionTarget.Rendering frame with the editor's text
     /// control holding the loaded text; not its colours), then <c>steps</c>, each with <c>step</c>; a key step with
     /// <c>keyToPaintMs</c> (the key to the next Rendering frame), <c>keyToColoursMs</c> (the key to the colours of its
@@ -2191,7 +2216,9 @@ namespace Histq.App
     /// <c>chooser</c> (a chooser's kind: binary, modify-delete, too-large, too-large-deleted; none for a text conflict),
     /// <c>wipSelected</c> (the WIP panel's Conflicted card's selected row once the editor opened) and each step's
     /// <c>shows</c> (cards, chooser:&lt;kind&gt;, placeholder, notice or closed). Checked by <c>qa-data.sh
-    /// check-conflict-writes</c>.</item>
+    /// check-conflict-writes</c>. With a conflict AI hook (<c>-HistqAI resolve|resolve-all|explain-conflict</c>, M9 task
+    /// 10.4) the flag is the conflict AI run's (<see cref="QaAIConflictRun"/>): it opens the conflict the same way
+    /// (<see cref="QaRepoProbes.OpenConflictForAIAsync"/>), runs no step and writes no conflict-run.json.</item>
     /// <item><c>-HistqLongLineRun &lt;path&gt;</c> (reads only): once the log is complete, HEAD's change to
     /// <c>&lt;path&gt;</c> opens as <c>-HistqOpenFile HEAD:&lt;path&gt;</c> opens it; once its lines show, one cold
     /// draw of its longest line's row is timed in the diff table, in the mode shown (a Split pair's two halves),
@@ -2647,7 +2674,8 @@ namespace Histq.App
                 _toolWalk = QaFlags.NonEmpty(flags.String(ToolWalkFlag)),
                 _editorRun = QaFlags.NonEmpty(flags.String(EditorRunFlag)),
                 _opRun = QaFlags.NonEmpty(flags.String(OpRunFlag)),
-                _conflictRun = QaFlags.NonEmpty(flags.String(ConflictRunFlag)),
+                // A conflict AI hook's run opens that conflict itself and owns the process's end (QaAIConflictRun).
+                _conflictRun = QaAIFlags.ConflictRunTaken ? null : QaFlags.NonEmpty(flags.String(ConflictRunFlag)),
                 _longLineRun = QaFlags.NonEmpty(flags.String(LongLineRunFlag)),
                 _rebaseRun = QaFlags.NonEmpty(flags.String(RebaseRunFlag)),
                 _openActivityLog = Yes(flags.String(ActivityLogFlag)),
@@ -3363,6 +3391,9 @@ namespace Histq.App
                     throw new InvalidOperationException($"{ToolWalkFlag}: the session has no rows");
                 await QaTabProbes.FramesAsync(QuietFrames);
                 await Task.Delay(500);
+                ReadAIChat(layout, out bool bubbleShown, out bool chatGenerating);
+                result.AiBubbleShown = bubbleShown;
+                result.AiChatGenerating = chatGenerating;
                 for (int run = 0; run < runs; run++)
                 {
                     result.Runs.Add(await MeasureToolAsync(layout, tool));
@@ -3387,6 +3418,14 @@ namespace Histq.App
             }
 
             Write("tool-walk.json", result);
+        }
+
+        /// <summary>The tab's AI chat bubble shown (its logo in a loaded layout) and its chat running a turn, for the perf
+        /// probes (the M9 exit's gates with the bubble shown and no chat running). UI thread.</summary>
+        private static void ReadAIChat(RepoLayoutView layout, out bool bubbleShown, out bool chatGenerating)
+        {
+            bubbleShown = layout.ChatBubble.QaLogoShown;
+            chatGenerating = layout.QaSession.AIChat.IsGenerating;
         }
 
         /// <summary><c>-HistqToolWalk</c>'s tool and run count: <c>&lt;kind&gt;[:&lt;path&gt;][,&lt;runs&gt;]</c>, the runs
@@ -3573,6 +3612,9 @@ namespace Histq.App
                 string path = spec[..colon];
                 result.Path = path;
                 await QaTabProbes.FramesAsync(QuietFrames);
+                ReadAIChat(layout, out bool bubbleShown, out bool chatGenerating);
+                result.AiBubbleShown = bubbleShown;
+                result.AiChatGenerating = chatGenerating;
 
                 // The open: the view is taken in the change that made it (after the diff's own handler), so its load's
                 // colours are not missed; plain text has them at once, in the view's SetText.
@@ -4133,6 +4175,30 @@ namespace Histq.App
 
             static bool? LongestCut(ConflictPaneRows? rows) =>
                 rows is { LongestRow: >= 0 and var row } ? rows.Paints[row].IsCut : null;
+        }
+
+        /// <summary>
+        /// <c>-HistqConflictRun</c>'s opening for the conflict AI run (<see cref="QaAIConflictRun"/>, which then owns the
+        /// run): the WIP row selected as a click selects it once it has a row (within <paramref name="limit"/>), then
+        /// <paramref name="path"/>'s conflict editor opened as <see cref="ConflictRunAsync"/> opens it, a text conflict
+        /// only; no step runs and no conflict-run.json is written. Returns the editor, whether its placeholder showed in the
+        /// select's call and the load's ms; throws as the conflict run's opening does.
+        /// </summary>
+        internal static async Task<(ConflictEditorView Editor, bool PlaceholderAtSelect, double? LoadMs)> OpenConflictForAIAsync(
+            RepoLayoutView layout, string path, TimeSpan limit)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!layout.QaGraph.Select(new GraphItem(GraphItemKind.Wip, "wip")))
+            {
+                if (clock.Elapsed >= limit)
+                    throw new InvalidOperationException($"{ConflictRunFlag}: the graph has no WIP row (no conflict in progress)");
+                await Task.Delay(25);
+            }
+
+            await QaTabProbes.FramesAsync(QuietFrames);
+            var result = new ConflictRunResult { Spec = path, Path = path };
+            ConflictEditorView editor = await OpenConflictAsync(layout, path, result, allowChooser: false);
+            return (editor, result.PlaceholderAtSelect, result.LoadMs);
         }
 
         /// <summary>
@@ -7271,6 +7337,8 @@ namespace Histq.App
             public bool Ok { get; set; }
             public string? Spec { get; set; }
             public string? Measure { get; set; }
+            public bool? AiBubbleShown { get; set; }
+            public bool? AiChatGenerating { get; set; }
             public List<ToolRun> Runs { get; set; } = [];
             public double? MedianFirstRowsMs { get; set; }
             public string? Error { get; set; }
@@ -7290,6 +7358,8 @@ namespace Histq.App
             public string? Path { get; set; }
             public string? Refused { get; set; }
             public string? Message { get; set; }
+            public bool? AiBubbleShown { get; set; }
+            public bool? AiChatGenerating { get; set; }
             public double? OpenToTextMs { get; set; }
             public List<EditorStep> Steps { get; set; } = [];
             public string? Error { get; set; }
@@ -15428,7 +15498,8 @@ namespace Histq.App
     /// <summary>
     /// <c>-HistqAvatarRun stub</c> (QA builds only, M8 task 18.5; with a hosting stub flag, a fresh
     /// <c>-HistqStateDir</c> and a repo tab whose log has a commit by <c>fixture@histq.invalid</c> and one by
-    /// <c>other@histq.invalid</c>: the graph fixture with the author-filter prep's commit; alone): the real avatars on
+    /// <c>other@histq.invalid</c>, and the agent commits of M9 task 13.5: the avatars fixture, <c>qa-data.sh fixtures
+    /// &lt;out&gt; avatars</c>; alone): the real avatars on
     /// the stub's image routes, written to <c>&lt;stateDir&gt;\Probes\avatars.json</c>; the process then quits as File ›
     /// Exit saves and exits (0 when every check passes, 1 otherwise or when a step threw, 2 for a bad value or a
     /// refusal, 3 when not done in 3 minutes). <c>qa-data.sh check-avatars</c> on the file is the verdict.
@@ -15449,7 +15520,18 @@ namespace Histq.App
     /// Ctrl, as a Ctrl press does: the multi-selection's image row shows the picture, <c>multiplePicture</c>, and once
     /// the miss's 404 came, the other row still shows its generated avatar, <c>multipleMissLocal</c>), <c>colored</c>
     /// (the mode set to colored: <c>coloredSet</c>, and the graph, the detail and every multi-selection row drawn in
-    /// it: <c>coloredGraph</c>, <c>coloredDetail</c>, <c>coloredMultiple</c>). Then, after a quiet second, the counts:
+    /// it: <c>coloredGraph</c>, <c>coloredDetail</c>, <c>coloredMultiple</c>). Then the co-authors and the coding agents'
+    /// logos (M9 task 13.5, still colored: an agent's logo shows in every mode), each commit found by its subject:
+    /// <c>coAuthorsMore</c> ("Four co-authors" selected: the detail's co-author rows as
+    /// <see cref="Histq.App.Detail.CommitSummaryView.QaCoAuthors"/> lists them, two rows, then <c>more:2</c>),
+    /// <c>coAuthors</c> ("Co-authored by Claude": its one row, <c>agent:claude</c> for the logo,
+    /// <c>agent-missing:claude</c> for the plain disc standing in), <c>agentAuthor</c> ("Authored by Copilot": the
+    /// detail's author avatar an agent's, <c>detailAgent</c>, its logo drawn rather than the plain disc,
+    /// <c>detailAgentLogo</c>, and the graph's drawn agent avatars, <c>agentLogos</c>, as
+    /// <see cref="AvatarRenderer.QaAgentLogos"/> lists them) and <c>multipleAgent</c> (the Claude commit added with
+    /// Ctrl: a multi-selection row shows the agent's avatar; <c>multipleAgentLogo</c>: its logo, not the plain disc).
+    /// Each waits for its commit's state, then records what shows.
+    /// Then, after a quiet second, the counts:
     /// <c>imagesArrived</c> (identities AvatarStore.Changed told), <c>avatarFetches</c> and <c>avatarFetchRoutes</c>
     /// (AvatarSources.FetchObserver, by route template and status), <c>avatarAnswered</c> and
     /// <c>avatarAnsweredRoutes</c> (the stub's image answers), and <c>requests</c> (the stub's ledger: answered,
@@ -15465,6 +15547,15 @@ namespace Histq.App
 
         /// <summary>The author-filter prep's author, whose Gravatar the stub answers 404.</summary>
         private const string MissAuthor = "other@histq.invalid";
+
+        /// <summary>The avatars fixture's commit with one co-author, Claude (task 13.5).</summary>
+        private const string ClaudeSubject = "Co-authored by Claude";
+
+        /// <summary>The avatars fixture's commit with four co-authors, Claude first.</summary>
+        private const string FourSubject = "Four co-authors";
+
+        /// <summary>The avatars fixture's commit authored by Copilot's GitHub no-reply address.</summary>
+        private const string CopilotSubject = "Authored by Copilot";
 
         private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(3);
         private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
@@ -15652,6 +15743,8 @@ namespace Histq.App
 
             Step("colored");
 
+            await AgentsAsync(layout, graph, data);
+
             // The loads still running end before the counts are read.
             _step = "quiet";
             int last = -1;
@@ -15662,12 +15755,94 @@ namespace Histq.App
             }
         }
 
+        /// <summary>
+        /// The co-author rows and the agents' avatars (task 13.5), in the colored mode: each step selects its commit as a
+        /// click selects it, waits for that commit's state (or <see cref="StepLimit"/>), then records what shows, so a
+        /// wrong state is recorded for the grader rather than thrown. UI thread.
+        /// </summary>
+        private async Task AgentsAsync(RepoLayoutView layout, GraphView graph, GraphData data)
+        {
+            // The four co-author commit first: the Claude one is the image author's newest, in the multi-selection
+            // the colored step left, so each step's selection is another commit than the one before.
+            _step = "coAuthorsMore";
+            Commit claude = BySubject(data, ClaudeSubject);
+            Commit four = BySubject(data, FourSubject);
+            Commit copilot = BySubject(data, CopilotSubject);
+            CommitSummaryView summary = layout.QaSummary;
+            SelectOnly(graph, four);
+            await SettleAsync(() => summary.QaShowsSummary
+                && summary.QaCoAuthors.Any(row => row.StartsWith("more:", StringComparison.Ordinal)));
+            lock (_resultGate)
+                _result.CoAuthorsMore = [.. summary.QaCoAuthors];
+            Step("coAuthorsMore");
+
+            _step = "coAuthors";
+            SelectOnly(graph, claude);
+            await SettleAsync(() => summary.QaShowsSummary && summary.QaCoAuthors is [var only]
+                && only.EndsWith(":claude", StringComparison.Ordinal));
+            lock (_resultGate)
+                _result.CoAuthors = [.. summary.QaCoAuthors];
+            Step("coAuthors");
+
+            _step = "agentAuthor";
+            SelectOnly(graph, copilot);
+            await SettleAsync(() => summary.QaShowsSummary && summary.QaAuthorAvatar == AvatarLook.Agent);
+            await SettleAsync(() => graph.Canvas.Avatars?.QaAgentLogos.Any(
+                logo => logo.EndsWith(":copilot", StringComparison.Ordinal)) == true);
+            lock (_resultGate)
+            {
+                _result.DetailAgent = summary.QaShowsSummary && summary.QaAuthorAvatar == AvatarLook.Agent;
+                _result.DetailAgentLogo = summary.QaShowsSummary && summary.QaAuthorAgentLogo;
+                _result.AgentLogos = [.. (graph.Canvas.Avatars?.QaAgentLogos ?? []).Order(StringComparer.Ordinal)];
+            }
+
+            Step("agentAuthor");
+
+            _step = "multipleAgent";
+            long claudeRow = graph.RowOf(new GraphItem(GraphItemKind.Commit, claude.Hash));
+            if (claudeRow < 0)
+                throw new InvalidOperationException("the Claude co-author commit has no row in the graph");
+            graph.Canvas.PressRow(claudeRow, global::Windows.System.VirtualKeyModifiers.Control);
+            await SettleAsync(() => layout.QaMultiple?.QaAvatars is { Count: 2 } shown && shown.Contains(AvatarLook.Agent));
+            lock (_resultGate)
+            {
+                _result.MultipleAgent = layout.QaMultiple?.QaAvatars is { Count: 2 } rows && rows.Contains(AvatarLook.Agent);
+                _result.MultipleAgentLogo =
+                    layout.QaMultiple?.QaAgentLogos is { Count: 2 } logos && logos.Contains(true);
+            }
+
+            Step("multipleAgent");
+        }
+
+        /// <summary>Selects <paramref name="commit"/> alone, as a click selects it.</summary>
+        private static void SelectOnly(GraphView graph, Commit commit)
+        {
+            if (!graph.Select(new GraphItem(GraphItemKind.Commit, commit.Hash)))
+                throw new InvalidOperationException($"the commit \"{commit.Subject}\" has no row in the graph");
+        }
+
+        /// <summary>Waits until <paramref name="done"/> holds or <see cref="StepLimit"/> passed, then a few frames more
+        /// (the views drawn); never throws: the caller records what shows.</summary>
+        private static async Task SettleAsync(Func<bool> done)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!done() && clock.Elapsed < StepLimit)
+                await Task.Delay(50);
+            await QaTabProbes.FramesAsync(5);
+        }
+
+        /// <summary>The newest loaded commit whose subject is <paramref name="subject"/> (the avatars fixture's).</summary>
+        private static Commit BySubject(GraphData data, string subject) =>
+            data.Snapshot.Commits.FirstOrDefault(commit => string.Equals(commit.Subject, subject, StringComparison.Ordinal))
+            ?? throw new InvalidOperationException(
+                $"no loaded commit \"{subject}\" (the avatars fixture is needed: qa-data.sh fixtures <out> avatars)");
+
         /// <summary>The newest loaded commit of <paramref name="email"/> (any case).</summary>
         private static Commit Newest(GraphData data, string email) =>
             data.Snapshot.Commits.FirstOrDefault(
                 commit => string.Equals(commit.AuthorEmail.Trim(), email, StringComparison.OrdinalIgnoreCase))
             ?? throw new InvalidOperationException(
-                $"no loaded commit by the {(email == ImageAuthor ? "image" : "miss")} author (the graph fixture with the author-filter prep's commit is needed)");
+                $"no loaded commit by the {(email == ImageAuthor ? "image" : "miss")} author (the avatars fixture is needed: qa-data.sh fixtures <out> avatars)");
 
         private async Task WaitAsync(Func<bool> done, string failure)
         {
@@ -15712,6 +15887,17 @@ namespace Histq.App
                 Need(_result.Requests.NonStub == 0 && _result.Requests.Refused == 0 && _result.Requests.Bypassed == 0,
                     "nonStubRequests");
                 Need(_result.Requests.ForeignToken == 0, "foreignTokenRequests");
+
+                // The co-authors and the agents' logos (task 13.5): exact rows; a plain disc standing in for a logo
+                // (agent-missing) fails.
+                Need(_result.CoAuthors is ["agent:claude"], "coAuthors");
+                Need(_result.CoAuthorsMore is ["agent:claude", "colored", "more:2"], "coAuthorsMore");
+                Need(_result.DetailAgent == true, "detailAgent");
+                Need(_result.DetailAgentLogo == true, "detailAgentLogo");
+                Need(_result.AgentLogos is { } logos && logos.Contains("agent:copilot")
+                    && !logos.Any(logo => logo.StartsWith("agent-missing:", StringComparison.Ordinal)), "agentLogos");
+                Need(_result.MultipleAgent == true, "multipleAgent");
+                Need(_result.MultipleAgentLogo == true, "multipleAgentLogo");
                 return failed;
             }
         }
@@ -15786,6 +15972,30 @@ namespace Histq.App
             public bool? ColoredGraph { get; set; }
             public bool? ColoredDetail { get; set; }
             public bool? ColoredMultiple { get; set; }
+
+            /// <summary>The Claude co-author commit's co-author rows (task 13.5): <c>agent:claude</c>,
+            /// <c>agent-missing:claude</c> or a look's name, then <c>more:&lt;N&gt;</c>.</summary>
+            public List<string>? CoAuthors { get; set; }
+
+            /// <summary>The four co-author commit's rows (two, then <c>more:2</c>).</summary>
+            public List<string>? CoAuthorsMore { get; set; }
+
+            /// <summary>The Copilot-authored commit's detail author avatar is an agent's.</summary>
+            public bool? DetailAgent { get; set; }
+
+            /// <summary>The graph's drawn agent avatars, sorted: <c>agent:&lt;raw&gt;</c> or
+            /// <c>agent-missing:&lt;raw&gt;</c>.</summary>
+            public List<string>? AgentLogos { get; set; }
+
+            /// <summary>The Copilot-authored commit's detail author avatar is the agent's logo, not the plain disc
+            /// standing in when it could not be drawn.</summary>
+            public bool? DetailAgentLogo { get; set; }
+
+            /// <summary>A multi-selection row shows an agent's avatar.</summary>
+            public bool? MultipleAgent { get; set; }
+
+            /// <summary>A multi-selection row shows an agent's logo, not the plain disc standing in.</summary>
+            public bool? MultipleAgentLogo { get; set; }
             public int ImagesArrived { get; set; }
             public int AvatarFetches { get; set; }
             public SortedDictionary<string, int> AvatarFetchRoutes { get; set; } = new(StringComparer.Ordinal);
@@ -15926,6 +16136,21 @@ namespace Histq.App
     /// <c>-HistqStubPageSeed YES</c> (the seed's rejected blocking policy blocks the completion).
     /// </para>
     /// <para>
+    /// The merged variant (M9 task 13.5): <c>stub</c> on GitHub's stub under <c>-HistqPRMergeable merged</c> (without
+    /// <c>-HistqStubPageSeed</c>; <c>stubMerged</c> true), whose #1 reads merged (the stub keeps no merge, so the normal
+    /// run's #1 reads open again after its merge). The same open of #1, then only the merged box's steps
+    /// (<c>mergedPr</c>, each write in <c>requests.actions</c>, a failed step in <c>pageSteps.notRun</c>), refused like the
+    /// merge (nothing deleted) when the repo's <c>origin</c> is not a local path, since the delete's prune runs
+    /// <c>git ls-remote</c> against it: <c>deleteHost</c> (the merged box shown with the head branch read as there;
+    /// whether a local branch of that name exists, <c>localBranch</c>: the pr-stub-repo fixture has none, so "Delete on
+    /// GitHub and Locally…" is off and its hook starts nothing, <c>hostAndLocalOff</c>; then "Delete on GitHub…" through
+    /// the box's QA hook, its confirmation answered by the hook: the choice, the host's delete gone through, the re-read
+    /// showing the branch gone; then the prune's two asks waited out, <c>pruneWaitMs</c>) and <c>revert</c> (Revert
+    /// through the box's QA hook: the pull request whose revert started, the number of the one the stub opened, #3, and
+    /// that one shown in panel 2, its load ended and the requests quiet). No reply, resolve, react, page step or
+    /// merge; the open is not graded by its count here.
+    /// </para>
+    /// <para>
     /// <c>real:2</c>: the only QA path that writes to a real host. Refused (as above) when any hosting stub flag is on
     /// (the modes stay apart), when the value is not exactly <c>real:2</c>, without <c>-HistqStateDir</c>, when the
     /// tab's <c>origin</c> fetch URL is not exactly (ordinal) <c>https://github.com/Coprimal/histq-deep-demo</c> or the
@@ -15989,6 +16214,14 @@ namespace Histq.App
 
         /// <summary>The body of GitLab's Start thread step (task 12.3).</summary>
         private const string StubThreadBody = "QA thread";
+
+        /// <summary>The pull request the GitHub stub opens for the merged box's Revert of #1 (task 13.5).</summary>
+        private const int StubRevertNumber = 3;
+
+        /// <summary>How long the merged variant waits after the host's delete: the prune it queues asks the local origin
+        /// (which still has the branch), then once more 3 s later (RepoTabSession.PruneMergedBranchAsync), and nothing
+        /// tracks it, so it is waited out before the next step.</summary>
+        private static readonly TimeSpan PruneWait = TimeSpan.FromSeconds(5);
 
         /// <summary>The stub's other user (GitHubStub.Reviewer), whom the sidebar steps assign and ask to review.</summary>
         private static readonly HostedUser StubReviewer = new(1002, "reviewer");
@@ -16370,6 +16603,16 @@ namespace Histq.App
                 // review).
                 await OpenAsync(layout, session, StubNumber);
                 await SeededExtrasAsync(layout, session, page, host);
+                return;
+            }
+
+            if (GitHubStub.IsMerged && GitHubStub.Kind == HostingKind.GitHub)
+            {
+                // GitHub's merged variant (task 13.5): the open of the merged #1, then only the merged box's steps.
+                lock (_resultGate)
+                    _result.StubMerged = true;
+                await OpenAsync(layout, session, StubNumber);
+                await MergedStepsAsync(layout, session, page);
                 return;
             }
 
@@ -17425,6 +17668,134 @@ namespace Histq.App
                 if (IsAzure)
                     merge.StrategySent = AzureDevOpsStub.LastMergeStrategy;
             }
+        }
+
+        // The stub run's merged variant (task 13.5).
+
+        /// <summary>The merged variant's steps after the open (GitHub's stub under <c>-HistqPRMergeable merged</c>):
+        /// Delete branch on the host, then Revert, each a page step. UI thread.</summary>
+        private async Task MergedStepsAsync(RepoLayoutView layout, RepoTabSession session, PullRequestPage page)
+        {
+            var steps = new PrPageSteps { OriginKind = OriginKind(session.RemoteUrlOf(Remote)) };
+            var merged = new PrMergedSteps();
+            lock (_resultGate)
+            {
+                _result.PageSteps = steps;
+                _result.MergedPr = merged;
+            }
+
+            if (layout.QaPullView is not Histq.App.Hosting.PrDetailView view)
+            {
+                lock (_resultGate)
+                    steps.NotRun["all"] = "the pull request view is not shown";
+                return;
+            }
+
+            await PageStepAsync(steps, "deleteHost", () => DeleteHostAsync(view, session, page, steps, merged));
+            await PageStepAsync(steps, "revert", () => RevertAsync(layout, view, session, page, merged));
+        }
+
+        /// <summary>The merged box's Delete branch on the host (its confirmation answered by the box's QA hook), after
+        /// "… and Locally" was found off; then the prune it queues waited out. UI thread.</summary>
+        private async Task DeleteHostAsync(
+            Histq.App.Hosting.PrDetailView view, RepoTabSession session, PullRequestPage page, PrPageSteps steps,
+            PrMergedSteps merged)
+        {
+            if (steps.OriginKind == "network")
+                throw new InvalidOperationException("the repo's origin is not a local path: the delete's prune would run git ls-remote against it; nothing deleted");
+            view.QaSelectTab(PrTab.Conversation);
+            await WaitAsync(() => view.QaShowsTab(PrTab.Conversation)
+                    && page.State.Value is { IsMerged: true, HeadBranchExists: true } shown && shown.Pull.Number == StubNumber
+                    && !page.IsBusy(StubNumber),
+                PageLimit, "#1 does not show merged with its head branch in the Conversation");
+            await QaTabProbes.FramesAsync(2);
+            Histq.App.Hosting.PrMergeBox box = view.QaMerge;
+            bool local = session.ShownRefs?.LocalBranches.Any(
+                each => string.Equals(each.Name, StubHead, StringComparison.Ordinal)) == true;
+            lock (_resultGate)
+            {
+                merged.MergedShown = box.QaMergedBoxShown;
+                merged.LocalBranch = local;
+            }
+
+            if (local)
+                throw new InvalidOperationException($"the repo has a local {StubHead} branch: make the pr-stub-repo fixture again (-Force)");
+
+            // Without a local branch of that name "Delete on GitHub and Locally…" is off: its hook starts nothing.
+            Task? both = box.QaDeleteBranch(locally: true);
+            lock (_resultGate)
+                merged.HostAndLocalOff = both is null;
+            if (both is not null)
+            {
+                await both.WaitAsync(ActionLimit);
+                throw new InvalidOperationException("\"Delete on GitHub and Locally…\" ran without a local branch");
+            }
+
+            await PhaseAsync("deleteHost", page, StubNumber, wrote => box.QaDeleteBranch(locally: false)?.ContinueWith(
+                _ =>
+                {
+                    if (box.QaHostDeleteDone)
+                        wrote();
+                },
+                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default));
+            lock (_resultGate)
+            {
+                merged.DeleteChoice = box.QaDeleteChoice;
+                merged.HostDeleteDone = box.QaHostDeleteDone;
+                merged.BranchGoneShown = page.State.Value is { HeadBranchExists: false } after
+                    && after.Pull.Number == StubNumber;
+            }
+
+            var prune = Stopwatch.StartNew();
+            await Task.Delay(PruneWait);
+            lock (_resultGate)
+                merged.PruneWaitMs = Math.Round(prune.Elapsed.TotalMilliseconds, 1);
+            Step("deleteHost-pruned");
+        }
+
+        /// <summary>The merged box's Revert (its confirmation answered by the box's QA hook): the stub's new pull request
+        /// shown in panel 2 and its load ended. UI thread.</summary>
+        private async Task RevertAsync(
+            RepoLayoutView layout, Histq.App.Hosting.PrDetailView view, RepoTabSession session, PullRequestPage page,
+            PrMergedSteps merged)
+        {
+            view.QaSelectTab(PrTab.Conversation);
+            await WaitAsync(() => view.QaShowsTab(PrTab.Conversation)
+                    && page.State.Value is { IsMerged: true } shown && shown.Pull.Number == StubNumber
+                    && !page.IsBusy(StubNumber),
+                PageLimit, "#1 does not show merged in the Conversation");
+            await QaTabProbes.FramesAsync(2);
+            Histq.App.Hosting.PrMergeBox box = view.QaMerge;
+            PrLoadRun? before = session.QaLastPullRun;
+            await PhaseAsync("revert", page, StubNumber, wrote => box.QaRevert()?.ContinueWith(
+                task =>
+                {
+                    if (task.IsCompletedSuccessfully && task.Result is not null)
+                        wrote();
+                },
+                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default));
+            int? created = box.QaRevertCreated;
+            lock (_resultGate)
+            {
+                merged.RevertStarted = box.QaRevertStarted;
+                merged.RevertCreated = created;
+            }
+
+            if (created is not { } number)
+                throw new InvalidOperationException("Revert opened no pull request");
+            var item = new HostedItem.PullRequest(number);
+            Histq.App.Hosting.PrDetailView? View() => layout.QaPullView as Histq.App.Hosting.PrDetailView;
+            await WaitAsync(() => Equals(session.OpenHosted, item) && View() is { ShowsPlaceholder: false }
+                    && page.State is { State: LoadableState.Loaded, Value: { } detail } && detail.Pull.Number == number,
+                PageLimit, $"#{number} did not open in panel 2");
+            if (!ReferenceEquals(session.QaLastPullRun, before) && session.QaLastPullRun is { } run)
+                await run.Completed.WaitAsync(PageLimit);
+            lock (_resultGate)
+                merged.RevertOpenedInPanel = true;
+            // The lists' refresh the revert started ends before the counts are read (a load cut by the quit would count
+            // as bypassed).
+            await QuietAsync(all: true);
+            Step("revert-opened");
         }
 
         // The stub run's phase-10 steps (task 10.6).
@@ -18647,6 +19018,27 @@ namespace Histq.App
                     NeedExtras();
                     Need(_result.PageSteps is { NotRun.Count: 0 }, "pageSteps.notRun");
                 }
+                else if (_result.StubMerged == true)
+                {
+                    // GitHub's merged variant (task 13.5): the open, then the merged box's Delete branch on the host and
+                    // Revert; the open's count, the re-reads and the other steps are not this variant's.
+                    Need(requests.NonStub == 0 && requests.Bypassed == 0 && requests.Refused == 0
+                        && requests.ForeignToken == 0, "nonStubRequests");
+                    PrPageSteps? steps = _result.PageSteps;
+                    PrMergedSteps? merged = _result.MergedPr;
+                    Need(steps is not null && steps.OriginKind != "network", "pageSteps.originKind");
+                    Need(merged is { MergedShown: true, LocalBranch: false, HostAndLocalOff: true }, "merged box");
+                    Need(requests.Actions.GetValueOrDefault("deleteHost") is
+                        { Ok: true, WriteStatus: >= 200 and < 300, WriteRoute: { } route }
+                        && route.StartsWith("DELETE /repos/:x/:x/git/refs/heads/:x ", StringComparison.Ordinal), "deleteHost");
+                    Need(merged is { DeleteChoice: "host", HostDeleteDone: true, BranchGoneShown: true }, "deleteHost shown");
+                    Need(requests.Actions.GetValueOrDefault("revert") is { Ok: true } revert
+                        && revert.Routes.Count(each => each.StartsWith("POST /graphql 2", StringComparison.Ordinal)) >= 2,
+                        "revert");
+                    Need(merged is { RevertStarted: StubNumber, RevertCreated: StubRevertNumber, RevertOpenedInPanel: true },
+                        "revert opened");
+                    Need(steps is { NotRun.Count: 0 }, "pageSteps.notRun");
+                }
                 else if (IsGitLab)
                 {
                     // No first-content gate: the 1372 ms one is GitHub's (the Mac's pr-open 686 ms x 2); GitLab's is
@@ -18968,6 +19360,10 @@ namespace Histq.App
 
             /// <summary>The run's <c>-HistqStubPageSeed YES</c> (task 17.3: GitHub's and GitLab's seeded variant).</summary>
             public bool? StubPageSeed { get; set; }
+
+            /// <summary>True in GitHub's merged variant (task 13.5, <c>-HistqPRMergeable merged</c>); null (left out)
+            /// otherwise.</summary>
+            public bool? StubMerged { get; set; }
             public PrTiming Timing { get; set; } = new();
             public PrRequests Requests { get; set; } = new();
             public string? ThreadNodeId { get; set; }
@@ -18982,6 +19378,9 @@ namespace Histq.App
             public PrBitbucketSteps? Bitbucket { get; set; }
             public PrAzureSteps? Azure { get; set; }
             public PrReviewExtras? ReviewExtras { get; set; }
+
+            /// <summary>The merged variant's steps (task 13.5); null (left out) in every other run.</summary>
+            public PrMergedSteps? MergedPr { get; set; }
             public List<string> BrowserRecorded { get; set; } = [];
             public int BrowserLaunched { get; set; }
             public List<PrStep> Steps { get; set; } = [];
@@ -19033,6 +19432,40 @@ namespace Histq.App
             public List<string> Routes { get; set; } = [];
             public string? Error { get; set; }
             public double? Ms { get; set; }
+        }
+
+        /// <summary>The merged variant's steps (task 13.5); the writes themselves are in <c>requests.actions</c>
+        /// (<c>deleteHost</c>, <c>revert</c>).</summary>
+        private sealed class PrMergedSteps
+        {
+            /// <summary>The merged box showed (GitHub's) with #1 merged and its head branch read as there.</summary>
+            public bool? MergedShown { get; set; }
+
+            /// <summary>A local branch named as the head branch existed (the pr-stub-repo fixture has none).</summary>
+            public bool? LocalBranch { get; set; }
+
+            /// <summary>"Delete on GitHub and Locally…" was off: its hook started nothing.</summary>
+            public bool? HostAndLocalOff { get; set; }
+
+            /// <summary>The confirmed Delete branch choice ("host").</summary>
+            public string? DeleteChoice { get; set; }
+
+            /// <summary>The host's delete went through (its success callback ran).</summary>
+            public bool? HostDeleteDone { get; set; }
+
+            /// <summary>The re-read after it shows the head branch gone.</summary>
+            public bool? BranchGoneShown { get; set; }
+
+            public double? PruneWaitMs { get; set; }
+
+            /// <summary>The pull request whose Revert started waiting.</summary>
+            public int? RevertStarted { get; set; }
+
+            /// <summary>The number of the pull request the Revert opened (3 on the stub); null when it failed.</summary>
+            public int? RevertCreated { get; set; }
+
+            /// <summary>That pull request showed in panel 2 and its load ended.</summary>
+            public bool? RevertOpenedInPanel { get; set; }
         }
 
         /// <summary>The stub run's page steps (task 9.5); the writes themselves are in <c>requests.actions</c>.</summary>
@@ -19350,6 +19783,166 @@ namespace Histq.App
         /// <summary>The shown tabs view draws the tab <paramref name="id"/> as selected.</summary>
         internal bool QaShowsSelected(Guid id) =>
             TabPosition == TabPosition.Left ? VerticalTabs.QaShowsSelected(id) : AppTitleBar.TabStrip.QaShowsSelected(id);
+    }
+
+    /// <summary>
+    /// The AI QA flags (M9; the Mac's DEBUG flag names, AIStub.swift and KeychainStore.swift at ee39bcc), parsed once
+    /// from the launch arguments. Only parsed here: <see cref="AIStub"/> decides whether the stub is on (a state-dir
+    /// run), <see cref="Support.AIKeys"/> takes the memory store and <see cref="QaAIRun"/> runs the Settings hooks.
+    /// <list type="bullet">
+    /// <item><c>-HistqAIStub YES|error</c>: <see cref="Stub"/>.</item>
+    /// <item><c>-HistqKeychain memory</c>: <see cref="MemoryKeychain"/>.</item>
+    /// <item><c>-HistqAI &lt;hook&gt;[,option...]</c>: <see cref="Hook"/> and <see cref="Options"/>.</item>
+    /// <item><c>-HistqAIStubTool '&lt;name&gt; &lt;json&gt;[;...]'</c>: <see cref="StubTool"/>.</item>
+    /// <item><c>-HistqAIStubAnswer &lt;file.json&gt;</c>: <see cref="StubAnswer"/>.</item>
+    /// <item><c>-HistqAIChatAsk &lt;text&gt;</c>: <see cref="ChatAsk"/>; <c>-HistqAIChatSend &lt;text&gt;</c>:
+    /// <see cref="ChatSend"/>; Windows-only <c>-HistqAIChatStop &lt;n&gt;</c>: <see cref="ChatStop"/>.</item>
+    /// <item><c>-HistqAIChatCard apply|cancel|show</c> (M9 task 12.4): <see cref="ChatCard"/>.</item>
+    /// <item>The result card's openers (M9 task 9.6): <c>-HistqRewordRow &lt;n&gt;</c> (<see cref="RewordRow"/>),
+    /// <c>-HistqOpenSquash ["&lt;rev&gt;,&lt;rev&gt;…"]</c> (<see cref="OpenSquash"/>) and <c>-HistqOpenCreatePR
+    /// &lt;branch&gt;</c> (<see cref="OpenCreatePr"/>), taken by the card run.</item>
+    /// <item>The conflict editor's hooks (M9 task 10.4): <c>-HistqConflictRun &lt;path&gt;:&lt;steps&gt;</c>
+    /// (<see cref="ConflictRun"/>) names the conflict the conflict run (<see cref="QaAIConflictRun"/>) opens; with one of
+    /// <see cref="ConflictHooks"/> the repo probes leave that flag to it (<see cref="ConflictRunTaken"/>).</item>
+    /// </list>
+    /// </summary>
+    internal static class QaAIFlags
+    {
+        internal const string StubFlag = "-HistqAIStub";
+        internal const string KeychainFlag = "-HistqKeychain";
+        internal const string HookFlag = "-HistqAI";
+        internal const string StubToolFlag = "-HistqAIStubTool";
+        internal const string StubAnswerFlag = "-HistqAIStubAnswer";
+
+        private static readonly IReadOnlyList<string> Arguments = [.. Environment.GetCommandLineArgs().Skip(1)];
+        private static readonly LaunchFlags Flags = new(Arguments);
+
+        /// <summary>The <c>-HistqAIStub</c> value as given (the stub takes <c>YES</c> or <c>error</c>, exactly, as on
+        /// the Mac); null without the flag.</summary>
+        internal static string? Stub { get; } = Flags.String(StubFlag);
+
+        /// <summary><c>-HistqAIStub</c> is among the arguments, with or without a value.</summary>
+        internal static bool StubGiven { get; } = Arguments.Contains(StubFlag, StringComparer.Ordinal);
+
+        /// <summary><c>-HistqKeychain memory</c>: the AI keys live in process memory.</summary>
+        internal static bool MemoryKeychain { get; } = string.Equals(Flags.String(KeychainFlag), "memory", StringComparison.Ordinal);
+
+        /// <summary><c>-HistqAI</c> is among the arguments, with or without a value.</summary>
+        internal static bool HookGiven { get; } = Arguments.Contains(HookFlag, StringComparer.Ordinal);
+
+        /// <summary>The hook and its options; none when the flag has no value (another flag after it).</summary>
+        private static readonly string[] HookParts = Flags.String(HookFlag) is { } value && !value.StartsWith('-')
+            ? value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : [];
+
+        /// <summary>The hook <c>-HistqAI</c> names (<c>test</c>, <c>load-models</c>, <c>save-key</c>, later phases'
+        /// <c>generate</c>, <c>explain</c>, ...); null without one.</summary>
+        internal static string? Hook { get; } = HookParts.Length > 0 ? HookParts[0] : null;
+
+        /// <summary>The options after the hook (<c>apply</c>, <c>cancel</c>, <c>regenerate</c>, <c>undo</c>, ...).</summary>
+        internal static IReadOnlySet<string> Options { get; } = new HashSet<string>(HookParts.Skip(1), StringComparer.Ordinal);
+
+        /// <summary>The <c>-HistqAIStubTool</c> value (<c>&lt;name&gt; &lt;json&gt;</c>, or Windows-only a
+        /// <c>;</c>-separated list of them, one per chat request: see <see cref="AIStub"/>); null without one.</summary>
+        internal static string? StubTool { get; } = Flags.String(StubToolFlag);
+
+        /// <summary>The <c>-HistqAIStubAnswer</c> file; null without one.</summary>
+        internal static string? StubAnswer { get; } = QaFlags.NonEmpty(Flags.String(StubAnswerFlag));
+
+        internal const string ChatAskFlag = "-HistqAIChatAsk";
+        internal const string ChatSendFlag = "-HistqAIChatSend";
+        internal const string ChatStopFlag = "-HistqAIChatStop";
+
+        /// <summary><c>-HistqAIChatAsk</c> is among the arguments, with or without a value (the chat run starts).</summary>
+        internal static bool ChatAskGiven { get; } = Arguments.Contains(ChatAskFlag, StringComparer.Ordinal);
+
+        /// <summary>The text the chat run asks (<c>-HistqAIChatAsk &lt;text&gt;</c>, as the Mac's); "" (only expand) when
+        /// the flag has no value or another Histq flag follows it; null without the flag. Taken by
+        /// <see cref="AIStub"/> only while the stub is on.</summary>
+        internal static string? ChatAsk { get; } = !ChatAskGiven
+            ? null
+            : Flags.String(ChatAskFlag) is { } text && !text.StartsWith("-Histq", StringComparison.Ordinal) ? text : "";
+
+        /// <summary>The follow-up <c>-HistqAIChatSend &lt;text&gt;</c> sends once the first chat answer finishes; null
+        /// without one.</summary>
+        internal static string? ChatSend { get; } = Flags.String(ChatSendFlag) is { } send
+            && send.Trim().Length > 0 && !send.StartsWith("-Histq", StringComparison.Ordinal)
+                ? send
+                : null;
+
+        /// <summary>Windows-only <c>-HistqAIChatStop &lt;n&gt;</c>: the chat run clicks Stop after the answer's
+        /// <c>n</c>th text update (1-10000); null without it or for another value.</summary>
+        internal static int? ChatStop { get; } = Flags.Int(ChatStopFlag) is { } n and >= 1 and <= 10_000 ? n : null;
+
+        internal const string ChatCardFlag = "-HistqAIChatCard";
+
+        /// <summary>The Mac's actions of <c>-HistqAIChatCard</c> (AIStub.swift 49-55 and 164-178 at ee39bcc).</summary>
+        internal static readonly string[] ChatCardActions = ["apply", "cancel", "show"];
+
+        /// <summary><c>-HistqAIChatCard</c> is among the arguments, with or without a value: the chat run hands over to
+        /// the setting card run (<see cref="QaAISettingCardRun"/>).</summary>
+        internal static bool ChatCardGiven { get; } = Arguments.Contains(ChatCardFlag, StringComparer.Ordinal);
+
+        /// <summary><c>-HistqAIChatCard apply|cancel|show</c>: what <see cref="AIStub"/> does with the chat's first
+        /// proposed setting (<c>show</c>: the first settings entry); null without it or for another value.</summary>
+        internal static string? ChatCard { get; } = Flags.String(ChatCardFlag) is { } action
+            && ChatCardActions.Contains(action, StringComparer.Ordinal)
+                ? action
+                : null;
+
+        internal const string RewordRowFlag = "-HistqRewordRow";
+        internal const string OpenSquashFlag = "-HistqOpenSquash";
+        internal const string OpenCreatePrFlag = "-HistqOpenCreatePR";
+
+        /// <summary>The squash <c>-HistqOpenSquash</c> opens without revisions (no value, <c>YES</c>, or another Histq
+        /// flag after it): HEAD and its parent.</summary>
+        internal const string DefaultSquash = "HEAD~1,HEAD";
+
+        /// <summary>The Mac's <c>-HistqRewordRow &lt;n&gt;</c> (1-based, 1-100; InteractiveRebaseView.swift 227-232 at
+        /// ee39bcc): the card run (<see cref="QaAICardRun"/>, hook <c>improve-message</c>) opens "Interactive Rebase from
+        /// Here…" on <c>HEAD~&lt;n-1&gt;</c> (Windows has no <c>-HistqOpenRebase</c>: row n is then HEAD) and turns row n
+        /// to Reword as its action menu does; null without it or for another value.</summary>
+        internal static int? RewordRow { get; } = Flags.Int(RewordRowFlag) is { } row and >= 1 and <= 100 ? row : null;
+
+        /// <summary>The Mac's <c>-HistqOpenSquash "&lt;rev&gt;,&lt;rev&gt;…"</c> (RepoSession.swift 1585-1589 and
+        /// 5907-5930 at ee39bcc): the card run (hook <c>squash-message</c>) resolves the revisions and opens the squash
+        /// sheet on them as "Squash N Commits…" does; <see cref="DefaultSquash"/> when the flag has no revisions; null
+        /// without the flag.</summary>
+        internal static string? OpenSquash { get; } = !Arguments.Contains(OpenSquashFlag, StringComparer.Ordinal)
+            ? null
+            : Flags.String(OpenSquashFlag) is { } revisions && revisions.Trim().Length > 0
+                && !revisions.StartsWith("-Histq", StringComparison.Ordinal)
+                && !string.Equals(revisions, "YES", StringComparison.Ordinal)
+                    ? revisions
+                    : DefaultSquash;
+
+        /// <summary>The Mac's <c>-HistqOpenCreatePR &lt;branch&gt;</c> (RepoSession.swift 1532-1545 at ee39bcc): the card
+        /// run (hook <c>pr-describe</c>, with <c>-HistqGitHubStub YES</c>) opens the Create Pull Request form from the
+        /// hosting remote's <c>&lt;remote&gt;/&lt;branch&gt;</c> once the tab is connected; null without it.</summary>
+        internal static string? OpenCreatePr { get; } = Flags.String(OpenCreatePrFlag) is { } branch
+            && branch.Trim().Length > 0 && !branch.StartsWith("-Histq", StringComparison.Ordinal)
+                ? branch.Trim()
+                : null;
+
+        internal const string ConflictRunFlag = "-HistqConflictRun";
+
+        /// <summary>The conflict editor's hooks (the Mac's <c>resolve</c>, <c>resolve-all</c> and
+        /// <c>explain-conflict</c>, AIStub.swift 21-40 at ee39bcc), run by <see cref="QaAIConflictRun"/>.</summary>
+        internal static readonly string[] ConflictHooks = ["resolve", "resolve-all", "explain-conflict"];
+
+        /// <summary><c>-HistqConflictRun &lt;path&gt;:&lt;steps&gt;</c> as given (<see cref="QaRepoProbes"/>' flag); null
+        /// without it or with an empty value.</summary>
+        internal static string? ConflictRun { get; } = QaFlags.NonEmpty(Flags.String(ConflictRunFlag));
+
+        /// <summary><c>-HistqAI</c> names a conflict hook: the conflict run (<see cref="QaAIConflictRun"/>) opens the
+        /// <c>-HistqConflictRun</c> conflict itself and ends the process, so the repo probes neither run that flag's
+        /// steps nor quit on it.</summary>
+        internal static bool ConflictRunTaken { get; } = Hook is { } hook && ConflictHooks.Contains(hook, StringComparer.Ordinal);
+
+        /// <summary>The hooks that send to the tab's chat outside the Explain buttons (M9 task 11.4): Catch Up's
+        /// <c>catch-up</c> and <c>catch-up-selection</c> and a failure toast's <c>ask-ai</c> (the Mac's first two,
+        /// AIStub.swift 38-40 at ee39bcc; <c>ask-ai</c> is Windows-only), run by <see cref="QaAIChatHookRun"/>.</summary>
+        internal static readonly string[] ChatHooks = ["catch-up", "catch-up-selection", "ask-ai"];
     }
 }
 

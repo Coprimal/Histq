@@ -10,6 +10,8 @@
 //   event), and asks for the picture at its own scale once loaded.
 // - The pull request pages' local avatar stays the login's initials on the neutral disc (Windows' look since phase 8,
 //   the Mac draws the mode's), with the account's picture over it as HostAvatars says.
+// - An AI coding agent's avatar is its logo on the dark disc in every mode (agentAvatar in AvatarStore.swift at
+//   ee39bcc), the same bitmap the graph draws (AvatarStore.AgentAvatar), made again at the view's scale once loaded.
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Histq.App.Shell;
@@ -46,6 +48,11 @@ internal static class AvatarImages
         s_pictures.AddOrUpdate(image, bitmap);
         return bitmap;
     }
+
+    /// <summary>The avatar of <paramref name="agent"/> (its logo on the dark disc, <see cref="AvatarStore.AgentAvatar"/>),
+    /// <paramref name="pixels"/> a side; null when it cannot be made.</summary>
+    internal static ImageSource? Agent(CodingAgent agent, int pixels) =>
+        AvatarStore.AgentAvatar(agent, Math.Clamp(pixels, 5, 512)) is { } image ? Source(image) : null;
 
     /// <summary>The generated avatar of <paramref name="identity"/> (<see cref="AvatarRenderer.Pattern"/>) on its dark
     /// disc, <paramref name="pixels"/> a side; null when it cannot be made.</summary>
@@ -113,6 +120,9 @@ internal enum AvatarLook
     Generated,
     Initials,
     Colored,
+
+    /// <summary>An AI coding agent's logo (<see cref="AvatarDisc.Agent"/> names it).</summary>
+    Agent,
 }
 
 /// <summary>
@@ -136,6 +146,12 @@ internal sealed partial class AvatarDisc : Grid
     /// <summary>The identity whose generated pattern shows (made again at the view's scale once loaded).</summary>
     private string? _generated;
 
+    /// <summary>The agent whose logo shows (made again at the view's scale once loaded).</summary>
+    private CodingAgent? _agent;
+
+    /// <summary>Whether the agent's logo was drawn (else the plain disc stands in).</summary>
+    private bool _agentLogo;
+
     /// <param name="size">The disc's diameter in epx.</param>
     internal AvatarDisc(double size)
     {
@@ -155,6 +171,8 @@ internal sealed partial class AvatarDisc : Grid
         {
             if (Look == AvatarLook.Generated && _generated is { } identity)
                 ShowGenerated(identity);
+            else if (Look == AvatarLook.Agent && _agent is { } agent)
+                ShowAgent(agent);
             Ask();
         };
         Unloaded += (_, _) =>
@@ -168,13 +186,26 @@ internal sealed partial class AvatarDisc : Grid
     /// <summary>What it shows now.</summary>
     internal AvatarLook Look { get; private set; }
 
+    /// <summary>The agent whose logo shows (<see cref="AvatarLook.Agent"/>); null otherwise.</summary>
+    internal CodingAgent? Agent => Look == AvatarLook.Agent ? _agent : null;
+
+    /// <summary>Whether <see cref="Agent"/>'s logo shows, not the plain disc standing in when it could not be drawn.</summary>
+    internal bool ShowsAgentLogo => Look == AvatarLook.Agent && _agentLogo;
+
     /// <summary>
-    /// The author's avatar (AvatarImage): their emoji when <paramref name="emojis"/> sets one, else the
-    /// <paramref name="mode"/>'s local avatar (generated in real mode), and in real mode (a GitHub bot's in every mode)
-    /// the picture once loaded (<see cref="AvatarStore.Author"/>).
+    /// The author's avatar (AvatarImage): an AI coding agent's logo in every mode (nothing loaded); else their emoji when
+    /// <paramref name="emojis"/> sets one, else the <paramref name="mode"/>'s local avatar (generated in real mode), and in
+    /// real mode (a GitHub bot's in every mode) the picture once loaded (<see cref="AvatarStore.Author"/>).
     /// </summary>
     internal void ShowAuthor(string email, string name, AvatarMode mode, IReadOnlyDictionary<string, string> emojis)
     {
+        if (AvatarStore.AgentOf(email, name) is { } agent)
+        {
+            ShowAgent(agent);
+            Target(null, null);
+            return;
+        }
+
         string identity = AvatarSources.Identity(email, name);
         string? emoji = AvatarRenderer.EmojiOf(emojis, email, name);
         if (emoji is not null)
@@ -215,6 +246,7 @@ internal sealed partial class AvatarDisc : Grid
     {
         Background = new SolidColorBrush(fill);
         _generated = null;
+        _agent = null;
         _text.Text = text;
         bool emoji = look == AvatarLook.Emoji;
         _text.FontFamily = new FontFamily(emoji ? "Segoe UI Emoji" : "Segoe UI Variable Text");
@@ -228,11 +260,27 @@ internal sealed partial class AvatarDisc : Grid
     {
         _text.Text = "";
         _generated = identity;
+        _agent = null;
         double scale = XamlRoot?.RasterizationScale ?? 1;
         Background = AvatarImages.Generated(identity, (int)Math.Ceiling(_size * scale)) is { } pattern
             ? new ImageBrush { ImageSource = pattern, Stretch = Stretch.Fill }
             : new SolidColorBrush(AvatarRenderer.DiscColor);
         Look = AvatarLook.Generated;
+    }
+
+    /// <summary>The agent's logo on the dark disc, at the view's scale (the plain disc when it cannot be drawn).</summary>
+    private void ShowAgent(CodingAgent agent)
+    {
+        _text.Text = "";
+        _generated = null;
+        _agent = agent;
+        double scale = XamlRoot?.RasterizationScale ?? 1;
+        ImageSource? logo = AvatarImages.Agent(agent, (int)Math.Ceiling(_size * scale));
+        _agentLogo = logo is not null;
+        Background = logo is not null
+            ? new ImageBrush { ImageSource = logo, Stretch = Stretch.Fill }
+            : new SolidColorBrush(AvatarRenderer.DiscColor);
+        Look = AvatarLook.Agent;
     }
 
     /// <summary>Stops following <see cref="AvatarStore.Changed"/> and loads nothing more: for a view being thrown away
@@ -262,6 +310,7 @@ internal sealed partial class AvatarDisc : Grid
         {
             _text.Text = "";
             _generated = null;
+            _agent = null;
             Background = new ImageBrush { ImageSource = source, Stretch = Stretch.UniformToFill };
             Look = AvatarLook.Picture;
             _picture = null;

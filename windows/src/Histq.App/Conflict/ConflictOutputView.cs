@@ -10,7 +10,8 @@
 // laid the whole text out again on any edit that moved the lines below it (about 300 ms on 25,000 lines), so Output is
 // drawn rows and an edit is per region, in a TextBox over that region's rows (the rows below move by a redraw). A line
 // break typed in the box is the file's (ThreeWayMerge.LineBreak; the Mac writes LF); ticks and region edits have an undo
-// history of their own (the Mac Output has none).
+// history of their own (the Mac Output has none). An AI Apply and Undo AI (M9 phase 10) come in as a merge the session
+// made (ApplyMerge): one undo step, shown and handed back as a region edit is.
 using System.Globalization;
 using Histq.App.Diff;
 using Histq.App.Support;
@@ -336,6 +337,31 @@ internal sealed partial class ConflictOutputView : UserControl, IConflictScrollV
             return;
         PushUndo(shown);
         _redo.Clear();
+    }
+
+    /// <summary>
+    /// An AI Apply or Undo AI (M9 phase 10; RepoTabSession.ApplyAIResolutions): <paramref name="merge"/>, the shown merge
+    /// with some regions' manual text set (or the one before the last AI Apply), shown as a region edit is: only the rows
+    /// of the regions that changed are rebuilt (their control and bidi characters drawn as stand-ins, as every row's),
+    /// one undo step, and a copy raised in <see cref="MergeChanged"/> for the owner to take. An open box is closed
+    /// unapplied (the owner applies it first, <see cref="FlushEdits"/>). False (nothing changes) once released, while a
+    /// write runs (<see cref="IsLocked"/>) or before any <see cref="Load"/>.
+    /// </summary>
+    internal bool ApplyMerge(ThreeWayMerge merge)
+    {
+        ArgumentNullException.ThrowIfNull(merge);
+        if (_released || _locked || _shown is not { } shown)
+            return false;
+        CloseEdit(apply: false);
+        ThreeWayMerge next = merge.Clone();
+        // The same text again changes no row, but the region may have turned edited (its band): still one undo step,
+        // redrawn and handed back, so the owner takes it as the AI's step.
+        if (!Display(shown, next))
+            _canvas.Invalidate();
+        PushUndo(shown);
+        _redo.Clear();
+        MergeChanged?.Invoke(next.Clone());
+        return true;
     }
 
     /// <summary>An open edit box is applied now (the owner is about to change the merge, or to save it).</summary>

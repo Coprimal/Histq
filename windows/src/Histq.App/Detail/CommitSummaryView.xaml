@@ -3,8 +3,9 @@
     The detail panel's info card (ported from the commit info card of CommitDetailPanel.swift at fa39b0c, its header
     part): the kind (Commit, Stash, Changes, Worktree) with the Copy Message and Edit Message buttons, the subject and
     body (HEAD's message edited in place by the inline editor in their place), the author with the email and date, the
-    committer when another person, the SHA with its Copy SHA button, and the parents, each a link to its row. The copy
-    and edit buttons are made in code (CommitSummaryView.xaml.cs). Its placeholder
+    committer when another person, the message's Co-authored-by co-authors (coAuthorRows at ee39bcc), the SHA with its
+    Copy SHA button, and the parents, each a link to its row. The copy and edit buttons, the avatars and the co-author
+    rows are made in code (CommitSummaryView.xaml.cs). Its placeholder
     (skeleton lines in the same card, a spinner fading in after SpinnerDelay) shows in the click's frame until the
     summary is made off the UI thread.
 -->
@@ -182,6 +183,11 @@
                         IsTextSelectionEnabled="True"
                         TextTrimming="CharacterEllipsis" />
                 </StackPanel>
+                <!-- The co-authors: up to 3 rows, the last one gathering the rest past that (made in code). -->
+                <StackPanel
+                    x:Name="CoAuthorRows"
+                    Spacing="10"
+                    Visibility="Collapsed" />
                 <StackPanel
                     x:Name="HashRow"
                     Orientation="Horizontal"

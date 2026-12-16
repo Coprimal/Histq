@@ -1,7 +1,8 @@
 // The GitHub client's pull request reads and writes: lists (the repository's and the @me searches), the single pull
 // request with what the merge box and the sidebar read, its commits, files and check runs, opening one, requesting
-// reviewers, the merge pinned to the reviewed head, and the merge box's update branch and head branch actions.
-// Ported from GitHubClient.swift at 76522de.
+// reviewers, the merge pinned to the reviewed head, the merge box's update branch and head branch actions, and a merged
+// pull request's Revert. Ported from GitHubClient.swift at 76522de, plus the Revert and the push-right fallback
+// (0b17218) at ee39bcc.
 using System.Globalization;
 using System.Text.Json.Serialization;
 
@@ -19,8 +20,8 @@ public sealed partial class GitHubClient
     /// <summary>
     /// The single pull request, with what the merge box and the sidebar read beside
     /// <see cref="HostedPullRequest"/>'s JSON keys: who merged it and its merge commit, whether the token's user may
-    /// push to the base repository (<c>permissions</c>, only on a single pull request), and its milestone. One
-    /// request; extras of an unexpected shape are left out.
+    /// push to the base repository (<c>permissions</c>, only on a single pull request, else the repository's own), and
+    /// its milestone. Extras of an unexpected shape are left out.
     /// </summary>
     public async Task<HostedPullRequest> PullRequestAsync(
         int number, HostedRepository repo, CancellationToken cancellationToken = default)
@@ -28,26 +29,54 @@ public sealed partial class GitHubClient
         var url = Url([.. RepoPath(repo), "pulls", Text(number)]);
         var answer = await PerformAsync(HttpMethod.Get, url, null, cancellationToken).ConfigureAwait(false);
         var pull = HostingHttp.Decode<HostedPullRequest>(answer.Body);
-        PullRequestJson.Extra extra;
+        PullRequestJson.Extra? extra;
         try
         {
             extra = HostingHttp.Decode<PullRequestJson.Extra>(answer.Body);
         }
         catch (HostingError)
         {
-            return pull;
+            extra = null;
         }
 
-        var canPush = extra.Base?.Repo?.Permissions?.Push;
-        return pull with
+        if (extra is not null)
         {
-            MergedBy = extra.MergedBy,
-            MergeCommitSHA = extra.MergeCommitSHA,
-            ViewerCanPush = canPush,
-            // A push right edits any description; without it, only the author's own (left to the app).
-            ViewerCanEditDescription = canPush == true ? true : pull.ViewerCanEditDescription,
-            Milestone = extra.Milestone is { } milestone ? new HostedMilestone(milestone.Title, milestone.DueOn) : null,
-        };
+            pull = pull with
+            {
+                MergedBy = extra.MergedBy,
+                MergeCommitSHA = extra.MergeCommitSHA,
+                ViewerCanPush = extra.Base?.Repo?.Permissions?.Push,
+                Milestone = extra.Milestone is { } milestone ? new HostedMilestone(milestone.Title, milestone.DueOn) : null,
+            };
+        }
+
+        // github.com no longer nests `permissions` in the pull request's base repository: read them from the
+        // repository itself (kept like the other repository-wide reads). A failure leaves it unknown.
+        if (pull.ViewerCanPush is null)
+        {
+            try
+            {
+                pull = pull with { ViewerCanPush = await ViewerCanPushAsync(repo, cancellationToken).ConfigureAwait(false) };
+            }
+            catch (HostingError)
+            {
+                // Unknown (the Mac's `try?`).
+            }
+        }
+
+        // A push right edits any description; without it, only the author's own (left to the app).
+        return pull.ViewerCanPush == true ? pull with { ViewerCanEditDescription = true } : pull;
+    }
+
+    /// <summary>Whether the token's user may push to <paramref name="repo"/> (<c>GET repos/&lt;repo&gt;</c>'s
+    /// <c>permissions.push</c>); null when it is not said. Windows: HostingCache keeps the decoded repository rather
+    /// than the <c>bool?</c>, whose boxed null would never be found again (the Mac keeps a nil too).</summary>
+    private async Task<bool?> ViewerCanPushAsync(HostedRepository repo, CancellationToken cancellationToken)
+    {
+        var found = await HostingCache.Shared.ListAsync(
+            _cacheKey, "viewerCanPush", repo,
+            () => GetAsync<ViewerCanPushJson.Repository>(Url(RepoPath(repo)), cancellationToken)).ConfigureAwait(false);
+        return found.Permissions?.Push;
     }
 
     public Task<IReadOnlyList<HostedIssue>> MyOpenPullRequestsAsync(
@@ -190,6 +219,21 @@ public sealed partial class GitHubClient
             .ConfigureAwait(false);
     }
 
+    /// <summary>GraphQL's <c>revertPullRequest</c> (REST has none): GitHub makes a branch with the revert of the merge
+    /// and opens a pull request of it into the same base, as the merged box's Revert does on github.com. Returns the
+    /// new pull request's number; an answer without it is <see cref="HostingErrorKind.InvalidResponse"/>.</summary>
+    public async Task<int> RevertPullRequestAsync(
+        int number, HostedRepository repo, CancellationToken cancellationToken = default)
+    {
+        var id = await PullRequestNodeIDAsync(number, repo, cancellationToken).ConfigureAwait(false);
+        var answer = await GraphQLAsync<RevertJson.Answer>(
+            "mutation RevertPullRequest($input: RevertPullRequestInput!) { "
+                + "revertPullRequest(input: $input) { revertPullRequest { number } } }",
+            new RevertJson.Variables(new RevertJson.Input(id)), cancellationToken).ConfigureAwait(false);
+        return answer.RevertPullRequest?.RevertPullRequest?.Number
+            ?? throw HostingError.InvalidResponse("a revert without its pull request");
+    }
+
     /// <summary><c>heads</c> then the branch's segments (<c>feature/x</c> is two), each percent-encoded by
     /// <see cref="Url"/>; a branch with an empty, <c>.</c> or <c>..</c> segment is refused, so the path never leaves
     /// <c>git/refs</c>.</summary>
@@ -222,6 +266,13 @@ public sealed partial class GitHubClient
         internal sealed record Milestone(
             [property: JsonPropertyName("title")] string Title,
             [property: JsonPropertyName("due_on")] string? DueOn = null);
+    }
+
+    private static class ViewerCanPushJson
+    {
+        internal sealed record Repository([property: JsonPropertyName("permissions")] Permissions? Permissions = null);
+
+        internal sealed record Permissions([property: JsonPropertyName("push")] bool? Push = null);
     }
 
     private static class CheckRunsJson
@@ -266,5 +317,18 @@ public sealed partial class GitHubClient
         internal sealed record Ref([property: JsonPropertyName("ref")] string Value);
 
         internal sealed record Result([property: JsonPropertyName("ref")] string Value);
+    }
+
+    private static class RevertJson
+    {
+        internal sealed record Variables([property: JsonPropertyName("input")] Input Input);
+
+        internal sealed record Input([property: JsonPropertyName("pullRequestId")] string PullRequestId);
+
+        internal sealed record Answer([property: JsonPropertyName("revertPullRequest")] Payload? RevertPullRequest = null);
+
+        internal sealed record Payload([property: JsonPropertyName("revertPullRequest")] Pull? RevertPullRequest = null);
+
+        internal sealed record Pull([property: JsonPropertyName("number")] int Number);
     }
 }

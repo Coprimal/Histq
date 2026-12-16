@@ -1,3 +1,4 @@
+using Histq.App.AI.Chat;
 using Histq.App.Conflict;
 using Histq.App.Detail;
 using Histq.App.Diff;
@@ -108,6 +109,13 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     /// <summary>The graph's card (the graph and its search bar), collapsed while a diff shows in its place.</summary>
     private readonly Border _graphCard;
+
+    /// <summary>The AI chat's bubble and card over panel 2 (row 1 of column 2), above what panel 2 shows.</summary>
+    private readonly AIChatBubble _aiBubble;
+
+    /// <summary>The bubble's z-index: over the graph, a diff, the conflict editor, a tool and a pull request, which are
+    /// added to the grid after it.</summary>
+    private const int AIBubbleZIndex = 100;
 
     /// <summary>The open file's diff; null until the first file is opened.</summary>
     private DiffView? _diff;
@@ -285,6 +293,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             ? ConflictDialogs.AskLeaveAsync(root, name)
             : Task.FromResult(LeaveAnswer.Cancel);
         _session.FlushConflictEdits = () => _conflictEditor?.FlushEdits();
+        _session.ShowConflictMerge = merge => _conflictEditor?.ShowSessionMerge(merge) == true;
         _session.AskConflictSave = () => !_closed && XamlRoot is { } root
             ? ConflictDialogs.AskSaveAsync(root)
             : Task.FromResult(ConflictSaveAnswer.Cancel);
@@ -297,6 +306,13 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _banner = new OperationBanner(_session, FocusPanel2);
         Grid.SetColumn(_banner, 2);
         PanelsGrid.Children.Add(_banner);
+        // The AI chat (M9 task 7.4): a Canvas measures to nothing, so the M4 layout's sizes stay as they are, and its empty
+        // space passes clicks to panel 2 under it. Its chat is the session's, made here on the UI thread.
+        _aiBubble = new AIChatBubble(_window.Manager, _session.AIChat);
+        Grid.SetColumn(_aiBubble, 2);
+        Grid.SetRow(_aiBubble, 1);
+        Canvas.SetZIndex(_aiBubble, AIBubbleZIndex);
+        PanelsGrid.Children.Add(_aiBubble);
         _graph.HeadReach = () => _session.Reach;
         _session.Attach(DispatcherQueue.GetForCurrentThread());
         _session.Start();
@@ -364,14 +380,19 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             _graph.Canvas.Focus(FocusState.Programmatic);
     }
 
-    /// <summary>Unmounted: stops the load, the spinner's timer and the widths' updates, and releases the graph's canvas.
-    /// Idempotent; UI thread, outside a layout pass.</summary>
+    /// <summary>The AI chat's bubble and card of this tab (the chat probe reads them, task 7.5).</summary>
+    internal AIChatBubble ChatBubble => _aiBubble;
+
+    /// <summary>Unmounted: stops the load (and the AI chat's turn), the spinner's timer and the widths' updates, and
+    /// releases the graph's canvas. Idempotent; UI thread, outside a layout pass.</summary>
     internal void Close()
     {
         if (_closed)
             return;
         _closed = true;
         _window.Manager.ProfileLibrary.Changed -= OnProfilesChanged;
+        // The bubble first: the chat's turn, stopped by the session's Dispose, then redraws nothing in a closing layout.
+        _aiBubble.Release();
         _session.Dispose();
         // Its toasts (a Trust Host card's retry included) go with it.
         _window.DismissToasts(this);
@@ -1478,7 +1499,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// <summary>A write failed or warned (<see cref="WriteProblem"/>: its kind, title, hint and git's whole message): one
     /// toast of that kind in this window, this layout's (closed with the tab, <see cref="Close"/>), with its hint's
     /// action (a rejected push's Pull); a fetch's unknown host key (<see cref="OnHostKeyUntrusted"/>, raised just
-    /// before) gets its Trust Host… action, keyed by its host.</summary>
+    /// before) gets its Trust Host… action, keyed by its host. An operation's failure gets Ask AI
+    /// (<see cref="AskAIAction"/>).</summary>
     private void OnWriteFailed(WriteProblem problem)
     {
         (Func<CancellationToken, Task<HostKeyTrust.Host?>> Host, Func<Task> Retry, string Key)? untrusted =
@@ -1486,15 +1508,35 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _untrustedHost = null;
         if (_closed)
             return;
+        ToastAskAI? askAI = AskAIAction(problem);
         if (untrusted is { } offer)
         {
             _window.ShowHostKeyToast(problem.Title, problem.Detail, problem.Message, offer.Host,
-                _session.ScanHostKeyAsync, offer.Retry, this, offer.Key);
+                _session.ScanHostKeyAsync, offer.Retry, this, offer.Key, askAI);
         }
         else
         {
-            _window.ShowToast(problem.Kind, problem.Title, problem.Detail, problem.Message, problem.Action, this);
+            _window.ShowToast(
+                problem.Kind, problem.Title, problem.Detail, problem.Message, problem.Action, this, askAI);
         }
+    }
+
+    /// <summary>A failure toast's Ask AI (<see cref="WriteProblem.AskAI"/>; null without one): this tab is selected
+    /// first when another one shows (WindowModel.showToast, WindowModel.swift 255-275 at ee39bcc), then its chat opens on
+    /// the failure in the same call (<see cref="RepoTabSession.AskAIAboutFailure"/>); its tooltip says when a commit's
+    /// message goes with it. Nothing once the tab closed. UI thread.</summary>
+    private ToastAskAI? AskAIAction(WriteProblem problem)
+    {
+        if (problem.Kind != ToastKind.Failure || problem.AskAI is not { } failure)
+            return null;
+        return new ToastAskAI(() =>
+        {
+            if (_closed)
+                return;
+            if (ProfileTab() is { } tab && _window.Tabs.SelectedTabId != tab.Id)
+                _window.Apply(model => model.SelectTab(tab.Id));
+            _session.AskAIAboutFailure(failure);
+        }, failure.CommitMessage is not null);
     }
 
     /// <summary>The session's <see cref="RepoTabSession.HostKeyUntrusted"/>: kept for the failure it comes with (the
@@ -2058,7 +2100,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             return;
         string? hash = item.Kind == GraphItemKind.Commit ? item.Id : null;
         MenuFlyout? menu = badge is not null && RefMenus.RefOf(badge) is { } target
-            ? RefMenus.Build(actions => RefMenus.Badge(target.Kind, target.Name, hash, this, actions, SelectCompare))
+            ? RefMenus.Build(actions =>
+                RefMenus.Badge(target.Kind, target.Name, hash, this, actions, SelectCompare, _graph.SelectedItems))
             : GraphMenus.For(item, data, this, _graph.SelectedItems, SelectCompare,
                 () => _ = ConfirmDiscardAllChangesAsync());
         if (menu is null)

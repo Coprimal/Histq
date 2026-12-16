@@ -2,15 +2,32 @@
 // count, the encoding, Open in external merge tool, Save, close, and a caption line with the running write or why Save
 // is off), then panes A and B side by side in one card (each side's whole file, conflict lines tinted with tick boxes,
 // a header with the side's tick-all box, badge and title) above Output (the merge: read-only rows, each region
-// editable in a box; its header: Reset, "conflict k of N", "N unresolved" and the arrows). A binary, too large or
-// modify/delete conflict shows its chooser card (ConflictChooserCard) instead of the panes.
+// editable in a box; its header: Reset, Undo AI, the AI buttons Explain Conflict, Suggest Resolution and Suggest All,
+// "conflict k of N", "N unresolved" and the arrows). A binary, too large or modify/delete conflict shows its chooser card
+// (ConflictChooserCard) instead of the panes.
 // The three are linked by ScrollSync. The stages load off the UI thread (RepoTabSession.Conflict.cs); until then the
 // cards are skeletons, the spinner fading in after SpinnerDelay. Ported from ConflictEditorView.swift at d4011a0
 // (73-457: ConflictEditorView, ConflictHeaderCard, ConflictContent, SideBadge, PaneTitle, ConflictOutputCard; the save
-// and leave prompts are ConflictDialogs). The AI buttons (Explain Conflict, Suggest Resolution, Suggest All, Undo AI)
-// come with M9. The writes are the session's.
+// and leave prompts are ConflictDialogs); Output's AI buttons from ConflictEditorView.swift at ee39bcc (340-460:
+// Undo AI, Explain Conflict, Suggest Resolution, Suggest All, the icon-only pair, unavailableReason). The writes are the
+// session's.
+//
+// Windows:
+// - The AI buttons' reasons are the session's (SuggestResolutionUnavailable, SuggestAllUnavailable,
+//   ExplainConflictUnavailable): an `.aiignore` that matches the file or can't be read disables all three (the Mac
+//   shows a match on Explain Conflict as the chat's error).
+// - The `.aiignore` check lands after the load (ConflictAIIgnore.Checking until then): the three stay hidden until it
+//   does, so a QA launch's hook neither clicks nor logs "unavailable" before it knows.
+// - The Mac's two headers (ViewThatFits) are one: each AI button has a labelled and an icon-only instance (AIHookButton
+//   fixes it at construction), one of the two shown. Which one, and whether "N unresolved" shows, is decided from the
+//   Output card's width and the parts' natural widths when the card or the actions change size (never per frame), with
+//   the widths of the parts not shown kept from when they last were. The header itself is no measure: a header too
+//   narrow for its parts is laid out at their width and clipped, so its width never drops below theirs.
+// - Past the Mac's last fallback (icon-only, no "N unresolved") the AI buttons' area gives way, clipped at its end, so
+//   "conflict k of N" and the arrows stay in the card.
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using Histq.App.AI;
 using Histq.App.Detail;
 using Histq.App.Repo;
 using Histq.App.Shell;
@@ -54,6 +71,12 @@ internal sealed partial class ConflictEditorView : Grid
     private const string UpGlyph = "";
     private const string DownGlyph = "";
 
+    /// <summary>Undo AI (arrow.uturn.backward), Explain Conflict's icon-only (questionmark.bubble: a speech bubble) and
+    /// Suggest All's (wand.and.stars: select all).</summary>
+    private const string UndoAIGlyph = "\uE7A7";
+    private const string ExplainGlyph = "\uE8BD";
+    private const string SuggestAllGlyph = "\uE8B3";
+
     /// <summary>A pane's header (ConflictContent.pane: 34 pt).</summary>
     private const double PaneHeaderHeight = 34;
 
@@ -78,6 +101,18 @@ internal sealed partial class ConflictEditorView : Grid
     private readonly TextBlock _headerCaption;
 
     private readonly Button _reset;
+    private readonly Button _undoAI;
+    private readonly Grid _outputCard;
+    private readonly Grid _outputHeader;
+
+    /// <summary>The AI buttons' area in <see cref="OutputActions"/>: shown while one of them is drawn; narrowed (clipped
+    /// at its end) when even the icon-only ones leave no room for the counter and the arrows.</summary>
+    private readonly StackPanel _aiActions;
+
+    /// <summary>Explain Conflict, Suggest Resolution and Suggest All, labelled ([0]) and icon-only ([1]).</summary>
+    private readonly AIHookButton[] _explain;
+    private readonly AIHookButton[] _resolve;
+    private readonly AIHookButton[] _suggestAll;
     private readonly TextBlock _counter;
     private readonly TextBlock _unresolved;
     private readonly Button _previous;
@@ -102,6 +137,18 @@ internal sealed partial class ConflictEditorView : Grid
     private ConflictDocument? _document;
 
     private bool _released;
+
+    /// <summary>The narrow header's fallbacks (ConflictOutputCard's ViewThatFits): the AI buttons icon-only, then "N
+    /// unresolved" gone too.</summary>
+    private bool _iconOnly;
+    private bool _unresolvedFits = true;
+
+    /// <summary>The laid-out widths (with the gap before each) of the labelled AI buttons, the icon-only ones and "N
+    /// unresolved", kept from when they last showed; NaN before they ever did.</summary>
+    private double _labelledWidth = double.NaN;
+    private double _iconWidth = double.NaN;
+    private double _unresolvedWidth = double.NaN;
+    private bool _fitQueued;
 
     internal ConflictEditorView(RepoTabSession session, WindowManager manager)
     {
@@ -212,14 +259,28 @@ internal sealed partial class ConflictEditorView : Grid
         sides.Children.Add(paneB);
 
         var outputCard = new Grid();
+        _outputCard = outputCard;
         outputCard.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         outputCard.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         Grid outputHeader = FilesCard.Header("", "Output", 4);
+        _outputHeader = outputHeader;
         OutputActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
         _reset = FilesCard.HeaderButton(ResetGlyph, "Reset", 0);
         ToolTipService.SetToolTip(_reset, "Drop every tick and edit: Output as loaded (the file is not changed)");
         _reset.Visibility = Visibility.Collapsed;
         _reset.Click += (_, _) => OnResetClicked();
+        // Not an AI button: an applied suggestion can be taken back with AI features hidden.
+        _undoAI = FilesCard.HeaderButton(UndoAIGlyph, "Undo AI", 0);
+        ToolTipService.SetToolTip(_undoAI, "Put back the Output as it was before the last AI Apply");
+        _undoAI.Visibility = Visibility.Collapsed;
+        _undoAI.Click += (_, _) => OnUndoAIClicked();
+        // AI: Explain Conflict opens the tab's chat on this conflict (nothing is written); Suggest Resolution the result
+        // card, whose Apply replaces only this conflict's Output; Suggest All the batch card.
+        _explain = AIButtons("Explain Conflict", "explain-conflict", ExplainGlyph, null, OnExplainConflictClicked);
+        _resolve = AIButtons(
+            "Suggest Resolution", "resolve", AIHookButton.SparklesGlyph, AIHookButton.SparklesGlyph,
+            OnSuggestResolutionClicked);
+        _suggestAll = AIButtons("Suggest All", "resolve-all", SuggestAllGlyph, null, OnSuggestAllClicked);
         _counter = new TextBlock
         {
             FontSize = 13,
@@ -240,13 +301,36 @@ internal sealed partial class ConflictEditorView : Grid
         _next = FilesCard.HeaderButton(DownGlyph, "Next conflict", 0);
         _next.Visibility = Visibility.Collapsed;
         _next.Click += (_, _) => OnStepConflict(1);
+        _aiActions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = OutputActions.Spacing,
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed,
+        };
+        foreach (AIHookButton[] pair in new[] { _explain, _resolve, _suggestAll })
+        {
+            foreach (AIHookButton button in pair)
+            {
+                _aiActions.Children.Add(button);
+                // A button drawn or not (the host, or Settings' Show AI features): the area with it, so an empty one
+                // adds no gap.
+                button.RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => ShowAIArea());
+            }
+        }
+
         OutputActions.Children.Add(_reset);
+        OutputActions.Children.Add(_undoAI);
+        OutputActions.Children.Add(_aiActions);
         OutputActions.Children.Add(_counter);
         OutputActions.Children.Add(_unresolved);
         OutputActions.Children.Add(_previous);
         OutputActions.Children.Add(_next);
         SetColumn(OutputActions, 3);
         outputHeader.Children.Add(OutputActions);
+        // The narrowing rule follows the card's width (the panel's), or the actions' own (a text, a button).
+        outputCard.SizeChanged += (_, _) => QueueFit();
+        OutputActions.SizeChanged += (_, _) => QueueFit();
         outputCard.Children.Add(outputHeader);
         var outputBody = new Grid { Padding = new Thickness(1, 0, 1, 6) };
         SetRow(outputBody, 1);
@@ -314,7 +398,8 @@ internal sealed partial class ConflictEditorView : Grid
     /// <summary>The header's slot after the encoding: Open in external merge tool, Save.</summary>
     internal StackPanel HeaderActions { get; }
 
-    /// <summary>Output's card header's slot: Reset, "conflict k of N", "N unresolved", the arrows.</summary>
+    /// <summary>Output's card header's slot: Reset, Undo AI, Explain Conflict, Suggest Resolution, Suggest All (each
+    /// labelled or icon-only), "conflict k of N", "N unresolved", the arrows.</summary>
     internal StackPanel OutputActions { get; }
 
     /// <summary>The file shown; null before the first.</summary>
@@ -386,6 +471,8 @@ internal sealed partial class ConflictEditorView : Grid
         _a.Release();
         _b.Release();
         _output.Release();
+        foreach (AIHookButton button in _explain.Concat(_resolve).Concat(_suggestAll))
+            button.Release();
         _document = null;
     }
 
@@ -532,6 +619,18 @@ internal sealed partial class ConflictEditorView : Grid
             _output.FlushEdits();
     }
 
+    /// <summary>An AI Apply's or Undo AI's merge, made by the session (<see cref="RepoTabSession.ShowConflictMerge"/>):
+    /// Output shows it as one of its undo steps and hands it back (<see cref="OnOutputMergeChanged"/>: the session
+    /// takes it, the panes show it), then all three panes jump to the session's current conflict. False when this
+    /// editor does not show the session's load or Output refused it (a write runs). UI thread.</summary>
+    internal bool ShowSessionMerge(ThreeWayMerge merge)
+    {
+        if (!IsCurrent(out ConflictDocument? document) || !_output.ApplyMerge(merge))
+            return false;
+        _sync.JumpToConflict(document.Current);
+        return true;
+    }
+
     /// <summary>Open in external merge tool: Output's open edit box applied first, as Save applies it (the write locks
     /// Output), then the session's merge tool.</summary>
     private void OnMergeToolClicked()
@@ -566,9 +665,9 @@ internal sealed partial class ConflictEditorView : Grid
     /// <summary>
     /// The header's and Output's buttons as the session stands: the merge tool once a load shows; Save for a text
     /// conflict, off while a write runs or before any tick or edit when conflicts are left (its reason, or the running
-    /// write's label, as the caption line); close off while a write runs; Reset once there are ticks or edits;
-    /// "conflict k of N", "N unresolved" and the arrows (or "No conflicts"); the tick-all boxes and Output's edits
-    /// off while a write runs.
+    /// write's label, as the caption line); close off while a write runs; Reset once there are ticks or edits; Undo AI
+    /// after an AI Apply; the AI buttons; "conflict k of N", "N unresolved" and the arrows (or "No conflicts"); the
+    /// tick-all boxes and Output's edits off while a write runs.
     /// </summary>
     private void ShowActions()
     {
@@ -608,18 +707,22 @@ internal sealed partial class ConflictEditorView : Grid
             ShowTickAll(merge);
     }
 
-    /// <summary>Output's header: Reset, "conflict k of N" (A's colour), "N unresolved" and the arrows, or "No
-    /// conflicts".</summary>
+    /// <summary>Output's header: Reset, Undo AI, the AI buttons, "conflict k of N" (A's colour), "N unresolved" and the
+    /// arrows, or "No conflicts".</summary>
     private void ShowOutputHeader(ConflictDocument? document, ThreeWayMerge? merge, string? busy)
     {
         if (document is null || merge is null)
         {
             _reset.Visibility = Visibility.Collapsed;
+            _undoAI.Visibility = Visibility.Collapsed;
+            ShowAIButtons(false, 0, 0);
             return;
         }
 
         _reset.Visibility = merge.HasResolutions ? Visibility.Visible : Visibility.Collapsed;
         _reset.IsEnabled = busy is null;
+        _undoAI.Visibility = _session.CanUndoAIResolutions ? Visibility.Visible : Visibility.Collapsed;
+        _undoAI.IsEnabled = busy is null;
         int count = merge.ConflictCount;
         bool any = count > 0;
         int current = Math.Clamp(document.Current, 0, Math.Max(0, count - 1));
@@ -632,11 +735,216 @@ internal sealed partial class ConflictEditorView : Grid
             : PaletteResources.Brush("GraphSecondaryTextBrush");
         int unresolved = merge.UnresolvedCount;
         _unresolved.Text = unresolved.ToString(CultureInfo.CurrentCulture) + " unresolved";
-        _unresolved.Visibility = any && unresolved > 0 ? Visibility.Visible : Visibility.Collapsed;
+        _unresolved.Visibility = any && unresolved > 0 && _unresolvedFits ? Visibility.Visible : Visibility.Collapsed;
         _previous.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
         _next.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
         _previous.IsEnabled = current - 1 >= 0;
         _next.IsEnabled = current + 1 < count;
+        // The AI buttons once there is a conflict and the `.aiignore` check has landed.
+        bool ai = any && _session.ConflictAIIgnoreState != ConflictAIIgnore.Checking;
+        ShowAIButtons(ai, current, unresolved);
+    }
+
+    /// <summary>
+    /// Explain Conflict, Suggest Resolution and Suggest All, <paramref name="shown"/> or hidden, conflict
+    /// <paramref name="current"/> (0-based) current and <paramref name="unresolved"/> conflicts left: the labelled or the
+    /// icon-only one of each shown (<see cref="_iconOnly"/>), with the Mac's tooltips and the session's reasons.
+    /// </summary>
+    private void ShowAIButtons(bool shown, int current, int unresolved)
+    {
+        string k = (current + 1).ToString(CultureInfo.CurrentCulture);
+        string requests = unresolved == 1
+            ? "1 request"
+            : unresolved.ToString(CultureInfo.CurrentCulture) + " requests";
+        ShowAIPair(_explain, shown, "Explain conflict " + k + " with AI",
+            _session.ExplainConflictUnavailable);
+        ShowAIPair(_resolve, shown, "Suggest a resolution of conflict " + k + " with AI",
+            _session.SuggestResolutionUnavailable);
+        ShowAIPair(_suggestAll, shown, "One request per region, " + requests,
+            _session.SuggestAllUnavailable);
+    }
+
+    /// <summary>One AI button's pair: hidden first, then the reason and tooltip, and only then the one shown, so its QA
+    /// hook is never taken on a reason that is not current.</summary>
+    private void ShowAIPair(AIHookButton[] pair, bool shown, string help, string? unavailable)
+    {
+        AIHookButton labelled = pair[0];
+        AIHookButton icon = pair[1];
+        AIHookButton? visible = !shown ? null : _iconOnly ? icon : labelled;
+        foreach (AIHookButton button in pair)
+        {
+            if (!ReferenceEquals(button, visible))
+                button.Shown = false;
+        }
+
+        // The reason before the tooltip: each setter runs the button's QA hook check.
+        foreach (AIHookButton button in pair)
+        {
+            button.Unavailable = unavailable;
+            button.Help = help;
+        }
+
+        if (visible is not null)
+            visible.Shown = true;
+    }
+
+    /// <summary>The AI buttons' area shown while one of its buttons is drawn.</summary>
+    private void ShowAIArea()
+    {
+        bool any = _aiActions.Children.Any(button => button.Visibility == Visibility.Visible);
+        _aiActions.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>
+    /// The narrowing rule (ConflictOutputCard's ViewThatFits), at Low priority after the card or the actions changed
+    /// size: an AI click a QA hook queued runs first, on the button it was taken on. At most once per change.
+    /// </summary>
+    private void QueueFit()
+    {
+        if (_fitQueued || _released)
+            return;
+        _fitQueued = true;
+        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        {
+            _fitQueued = false;
+            Fit();
+        });
+    }
+
+    /// <summary>
+    /// The Output header never wider than its card: the AI buttons labelled while all of it fits ("N unresolved"
+    /// included), else icon-only, and "N unresolved" shown while that fits; past that the AI area narrows so the
+    /// counter and the arrows stay in. The room is the card's width (never the header's: a header too narrow for its
+    /// parts is laid out at their width and clipped); the parts' widths are their natural ones (a horizontal panel
+    /// measures each part unbounded), and a part not shown counts with its width from when it last was (one that never
+    /// was is tried: shown, measured, then kept or dropped by the next pass). Each decision depends only on the room
+    /// and those widths, so a pass that changes the parts leads to the same decision on the next.
+    /// </summary>
+    private void Fit()
+    {
+        if (_released || _content.Visibility != Visibility.Visible || _outputCard.ActualWidth <= 0)
+            return;
+        double gap = OutputActions.Spacing;
+        double labelled = DrawnWidth(_explain[0], _resolve[0], _suggestAll[0]);
+        double icon = DrawnWidth(_explain[1], _resolve[1], _suggestAll[1]);
+        bool aiShown = labelled > 0 || icon > 0;
+        if (labelled > 0)
+            _labelledWidth = labelled;
+        if (icon > 0)
+            _iconWidth = icon;
+        bool unresolvedShown = _unresolved.Visibility == Visibility.Visible;
+        if (unresolvedShown)
+            _unresolvedWidth = _unresolved.DesiredSize.Width + gap;
+
+        // The room for the actions: the card's width less the header's padding, its icon and title columns and the
+        // gaps.
+        Thickness padding = _outputHeader.Padding;
+        ColumnDefinitionCollection columns = _outputHeader.ColumnDefinitions;
+        double room = _outputCard.ActualWidth - padding.Left - padding.Right - columns[0].ActualWidth
+            - columns[1].ActualWidth - (_outputHeader.ColumnSpacing * (columns.Count - 1));
+        double rest = RestWidth();
+        bool wantsUnresolved = _document?.Merge is { ConflictCount: > 0, UnresolvedCount: > 0 };
+        double unresolvedWidth = wantsUnresolved ? Known(_unresolvedWidth) : 0;
+
+        bool iconOnly = _iconOnly;
+        if (aiShown)
+            iconOnly = rest + Known(_labelledWidth) + unresolvedWidth > room;
+        double aiWidth = !aiShown ? 0 : iconOnly ? Known(_iconWidth) : Known(_labelledWidth);
+        bool unresolvedFits = rest + aiWidth + unresolvedWidth <= room;
+        // Past the last fallback the AI area gives way (clipped at its end), never the counter and the arrows.
+        double aiMax = aiShown && rest + aiWidth > room ? Math.Max(0, room - rest - gap) : double.PositiveInfinity;
+        if (!_aiActions.MaxWidth.Equals(aiMax))
+            _aiActions.MaxWidth = aiMax;
+        if (iconOnly == _iconOnly && unresolvedFits == _unresolvedFits)
+            return;
+        _iconOnly = iconOnly;
+        _unresolvedFits = unresolvedFits;
+        ShowActions();
+    }
+
+    /// <summary>The laid-out width of the buttons shown among <paramref name="buttons"/>, each with the gap before
+    /// it.</summary>
+    private double DrawnWidth(params AIHookButton[] buttons)
+    {
+        double width = 0;
+        foreach (AIHookButton button in buttons)
+        {
+            if (button.Visibility == Visibility.Visible)
+                width += button.DesiredSize.Width + OutputActions.Spacing;
+        }
+
+        return width;
+    }
+
+    /// <summary>The natural width of the actions shown other than the AI area and "N unresolved" (Reset, Undo AI,
+    /// "conflict k of N" or "No conflicts", the arrows), with the gaps between them.</summary>
+    private double RestWidth()
+    {
+        double width = 0;
+        int shown = 0;
+        foreach (UIElement part in OutputActions.Children)
+        {
+            if (part.Visibility != Visibility.Visible || ReferenceEquals(part, _aiActions)
+                || ReferenceEquals(part, _unresolved))
+            {
+                continue;
+            }
+
+            width += part.DesiredSize.Width;
+            shown++;
+        }
+
+        return width + (OutputActions.Spacing * Math.Max(0, shown - 1));
+    }
+
+    /// <summary>A kept width; 0 (tried) before the part ever showed.</summary>
+    private static double Known(double width) => double.IsNaN(width) ? 0 : width;
+
+    /// <summary>Undo AI: the Output before the last AI Apply (the session shows it in Output, then the views follow
+    /// its <see cref="RepoTabSession.ConflictChanged"/>).</summary>
+    private void OnUndoAIClicked()
+    {
+        if (IsCurrent(out _))
+            _session.UndoAIResolutions();
+    }
+
+    /// <summary>Explain Conflict: the tab's chat opens on the current conflict in this call; nothing is
+    /// written.</summary>
+    private void OnExplainConflictClicked()
+    {
+        if (IsCurrent(out _))
+            _session.ExplainConflictInChat();
+    }
+
+    /// <summary>Suggest Resolution: the result card opens over this window in this call.</summary>
+    private void OnSuggestResolutionClicked()
+    {
+        if (IsCurrent(out _) && XamlRoot is { } root)
+            _session.SuggestResolution(root);
+    }
+
+    /// <summary>Suggest All: the batch card opens over this window in this call.</summary>
+    private void OnSuggestAllClicked()
+    {
+        if (IsCurrent(out _) && XamlRoot is { } root)
+            _session.SuggestAll(root);
+    }
+
+    /// <summary>An AI button of Output's header, labelled and icon-only (<paramref name="iconGlyph"/>), both hidden
+    /// and off until a loaded conflict shows them (a QA hook is never taken before).</summary>
+    private static AIHookButton[] AIButtons(
+        string title, string seam, string iconGlyph, string? glyph, Action action)
+    {
+        var labelled = new AIHookButton(title, title, seam, action, glyph, unavailable: "No conflict", small: true)
+        {
+            Shown = false,
+        };
+        var icon = new AIHookButton(
+            title, title, seam, action, iconGlyph, unavailable: "No conflict", small: true, iconOnly: true)
+        {
+            Shown = false,
+        };
+        return [labelled, icon];
     }
 
     /// <summary>A loaded conflict without a line merge: its chooser card in the panes' place.</summary>

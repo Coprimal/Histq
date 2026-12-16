@@ -2,7 +2,8 @@
 // issues, and the few actions Histq offers on them. The contract speaks in GitHub's models (HostedModels.cs): GitHub
 // (and GitHub Enterprise) serves them as they are, the other hosts' clients map their JSON into them.
 //
-// Ported from HostingProvider.swift at 76522de. Differences from the Swift protocol:
+// Ported from HostingProvider.swift at 76522de, plus the merged pull request's Revert (0b17218) at ee39bcc.
+// Differences from the Swift protocol:
 // - Every request member is an async method named after the Swift one with `Async`, taking a CancellationToken last.
 //   Swift overloads that differ only by argument labels keep the name when their parameter types differ
 //   (`ReplyAsync` to a review thread or to a general comment); the protocol extension's defaults are default interface
@@ -369,6 +370,10 @@ public enum HostingCapabilities : long
     /// pending comment's id (<see cref="HostedPendingReview.IdBase"/>'s band) never goes to the published comments'
     /// endpoints.</summary>
     EditPendingComments = 1L << 32,
+
+    /// <summary>A merged pull request's Revert: the host opens a new pull request that reverts it
+    /// (<c>RevertPullRequestAsync</c>).</summary>
+    RevertPullRequest = 1L << 33,
 }
 
 /// <summary>A pull request or an issue: one number space on GitHub, two on hosts where merge request !5 and issue #5
@@ -802,6 +807,13 @@ public interface IHostingProvider
     Task RestoreHeadBranchAsync(
         string branch, string sha, HostedRepository repo, CancellationToken cancellationToken = default) =>
         Refused("this host cannot restore the branch");
+
+    /// <summary>Opens a new pull request that reverts merged pull request <paramref name="number"/>, and returns its
+    /// number (only with <see cref="HostingCapabilities.RevertPullRequest"/>). A host without it refuses it
+    /// unsent.</summary>
+    Task<int> RevertPullRequestAsync(
+        int number, HostedRepository repo, CancellationToken cancellationToken = default) =>
+        Refused<int>("this host cannot revert a pull request");
 
     /// <summary>Issue <paramref name="number"/>'s pinned comment, type, fields, projects and relationships (only with
     /// <see cref="HostingCapabilities.IssueExtras"/>).</summary>

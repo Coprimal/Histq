@@ -4,10 +4,11 @@
 // (paging, redirects, typed errors), the repository, search, pull request, merge, history and web URL rows;
 // GitHubClientTests.Reviews.cs has the reviews, GraphQL, pending review and comment rows.
 //
-// Ported from GitHubClientTests.swift at 76522de, plus the rows phase 3 left to the real client (the next-link and
-// last-link refusal on the API origin and under `/api`, the page cap, the one-at-a-time fallback, a write that drops a
-// repository-wide list, the client's description, no Authorization without a token) and Windows rows for the `.` and
-// `..` path segments System.Uri would fold. The device flow rows of that file come with DeviceFlow (phase 5).
+// Ported from GitHubClientTests.swift at 76522de (and its 0b17218 rows at ee39bcc), plus the rows phase 3 left to the
+// real client (the next-link and last-link refusal on the API origin and under `/api`, the page cap, the one-at-a-time
+// fallback, a write that drops a repository-wide list, the client's description, no Authorization without a token)
+// and Windows rows for the `.` and `..` path segments System.Uri would fold. The device flow rows of that file come
+// with DeviceFlow (phase 5).
 using System.Diagnostics;
 using System.Reflection;
 using System.Text.Json.Nodes;
@@ -92,8 +93,8 @@ public sealed partial class GitHubClientTests
     }
 
     // No read comes from a URL cache: a reload right after a merge sees the merged pull request. (The Mac row checks
-    // URLSession's cache settings; HttpClient has no HTTP cache, so here both reads must reach the host, and without
-    // an account key neither carries an ETag.)
+    // URLSession's cache settings; HttpClient has no HTTP cache, so here every read must reach the host, and without
+    // an account key none carries an ETag.)
     [Fact]
     public async Task NoReadComesFromAUrlCache()
     {
@@ -104,7 +105,10 @@ public sealed partial class GitHubClientTests
         _ = await client.PullRequestAsync(1, Repo, Ct);
         _ = await client.PullRequestAsync(1, Repo, Ct);
 
-        Assert.Equal(2, stub.Requests.Count);
+        // Each read: the pull request, then (without nested permissions) its repository's: none from a URL cache.
+        Assert.Equal(
+            ["/repos/octo/hello/pulls/1", "/repos/octo/hello", "/repos/octo/hello/pulls/1", "/repos/octo/hello"],
+            stub.Requests.Select(request => request.Path));
         Assert.All(stub.Requests, request => Assert.Null(request.Header("If-None-Match")));
     }
 
@@ -301,7 +305,8 @@ public sealed partial class GitHubClientTests
             | HostingCapabilities.TimelineEvents | HostingCapabilities.UpdateBranch | HostingCapabilities.DeleteHeadBranch
             | HostingCapabilities.IssueExtras | HostingCapabilities.PullRequestExtras
             | HostingCapabilities.EditDescription | HostingCapabilities.PendingReviews | HostingCapabilities.Suggestions
-            | HostingCapabilities.HideComments | HostingCapabilities.EditPendingComments,
+            | HostingCapabilities.HideComments | HostingCapabilities.EditPendingComments
+            | HostingCapabilities.RevertPullRequest,
             client.Capabilities);
         Assert.Equal(["+1", "-1", "laugh", "hooray", "confused", "heart", "rocket", "eyes"], client.ReactionKinds);
         IHostingProvider provider = client;
@@ -485,7 +490,8 @@ public sealed partial class GitHubClientTests
         _ = await client.PullRequestAsync(7, Repo, Ct);
         _ = await client.PullRequestsAsync(Repo, HostedListState.Open, Ct);
 
-        Assert.Equal(2, stub.Requests.Count);
+        // The pull request, its repository's push right (it nests none), and the list.
+        Assert.Equal(3, stub.Requests.Count);
         Assert.All(stub.Requests, request =>
         {
             Assert.Null(request.Header("Authorization"));
@@ -933,6 +939,46 @@ public sealed partial class GitHubClientTests
         Assert.Equal("m123", pull.MergeCommitSHA);
         Assert.True(pull.ViewerCanPush);
         Assert.Equal(new HostedMilestone("1.0", "2026-12-01T08:00:00Z"), pull.Milestone);
+    }
+
+    // Without permissions nested in the pull request's base repository, the push right comes from the repository.
+    [Fact]
+    public async Task PullRequestPushFromRepository()
+    {
+        using var stub = new StubHandler(request => request.Path == "/repos/octo/push-fallback"
+            ? StubReply.Json("""{"full_name": "octo/push-fallback", "permissions": {"push": true}}""")
+            : StubReply.Json("""
+                {"id": 1, "number": 7, "title": "T", "state": "closed", "html_url": "https://github.com/octo/x/pull/7",
+                 "head": {"ref": "f", "sha": "h", "label": "octo:f"},
+                 "base": {"ref": "main", "sha": "b", "label": "octo:main", "repo": {"full_name": "octo/push-fallback"}}}
+                """));
+
+        var pull = await Client(stub).PullRequestAsync(7, new HostedRepository("github.com", "octo", "push-fallback"), Ct);
+
+        Assert.True(pull.ViewerCanPush == true && pull.ViewerCanEditDescription == true);
+        Assert.Equal(
+            ["/repos/octo/push-fallback/pulls/7", "/repos/octo/push-fallback"], stub.Requests.Select(request => request.Path));
+    }
+
+    // Revert: the pull request's node id, then GraphQL revertPullRequest on it (values in variables), answering the new
+    // number. (Called through IHostingProvider, so the client's method is the one the interface reaches.)
+    [Fact]
+    public async Task RevertPullRequest()
+    {
+        using var stub = new StubHandler(request =>
+            GraphQL(request).Query.Contains("PullRequestNodeID", StringComparison.Ordinal)
+            ? StubReply.Json("""{"data": {"repository": {"pullRequest": {"id": "PR_n7"}}}}""")
+            : StubReply.Json("""{"data": {"revertPullRequest": {"revertPullRequest": {"number": 9}}}}"""));
+        IHostingProvider provider = Client(stub);
+
+        var created = await provider.RevertPullRequestAsync(7, Repo, Ct);
+
+        Assert.Equal(9, created);
+        Assert.All(stub.Requests, request => Assert.Equal("/graphql", request.Path));
+        Assert.Equal(2, stub.Requests.Count);
+        var (query, variables, _) = GraphQL(stub.Requests[^1]);
+        Assert.Contains("revertPullRequest(input: $input)", query, StringComparison.Ordinal);
+        AssertJson("""{"input": {"pullRequestId": "PR_n7"}}""", variables);
     }
 
     // Remote URLs

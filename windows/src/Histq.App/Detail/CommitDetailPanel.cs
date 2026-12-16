@@ -12,7 +12,7 @@ namespace Histq.App.Detail;
 /// <summary>
 /// The detail panel of a commit or a stash (ported from CommitDetailPanel and CommitFilesCard in
 /// App/Detail/CommitDetailPanel.swift at fa39b0c; the AI button comes with M10), in two cards: the info card (<see cref="Summary"/>: the message with HEAD's inline message
-/// editor, the people, the SHA with Copy SHA, the parents, Copy Message), as tall as its content up to 40% of the panel (its message then scrolls inside), and the Files card filling
+/// editor, the people (the author, the committer and the message's co-authors, with their avatars), the SHA with Copy SHA, the parents, Copy Message), as tall as its content up to 40% of the panel (its message then scrolls inside), and the Files card filling
 /// the rest: "Files", the count, the search button (a field over the rows; every word of it in a path) and the paths /
 /// tree switch (the fileListMode preference), over the commit's changed files (<see cref="FilesCard"/>). The WIP row is
 /// <see cref="WipPanel"/>'s; another worktree's row is <see cref="WorktreeChangesPanel"/>'s.
@@ -120,6 +120,7 @@ internal sealed partial class CommitDetailPanel : Grid
         Summary.SaveMessage = SaveMessageAsync;
         Summary.RewordRequested += RewordOlder;
         Summary.CopyRequested += (text, what) => CopyRequested?.Invoke(text, what);
+        Summary.ExplainRequested += session.ExplainCommitInChat;
         Summary.ParentClicked += hash => ParentClicked?.Invoke(hash);
         _files.CopyRequested += (text, what) => CopyRequested?.Invoke(text, what);
         _files.RevealRequested += relative => RevealRequested?.Invoke(relative);

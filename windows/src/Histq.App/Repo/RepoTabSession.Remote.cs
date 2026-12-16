@@ -131,8 +131,12 @@ internal sealed partial class RepoTabSession
             return false;
         if (PushTargetOf(branch) is not { } target)
         {
-            WriteFailed?.Invoke(new WriteProblem(ToastKind.Failure, $"Push {branch} failed", null,
-                "This repository has no remote. Add one first."));
+            const string noRemote = "This repository has no remote. Add one first.";
+            // As the Mac's report: Ask AI too.
+            WriteFailed?.Invoke(new WriteProblem(ToastKind.Failure, $"Push {branch} failed", null, noRemote)
+            {
+                AskAI = new AIFailure($"Push {branch}", noRemote),
+            });
             return false;
         }
 

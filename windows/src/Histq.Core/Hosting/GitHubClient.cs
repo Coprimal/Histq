@@ -3,7 +3,8 @@
 // its hosts and remote URLs, the repository reads, and the request plumbing every request goes through (headers,
 // redirect guard, paging); GitHubClient.Pulls.cs has the pull request reads and writes.
 //
-// Ported from GitHubClient.swift at 76522de. Differences from the Swift struct:
+// Ported from GitHubClient.swift at 76522de, plus the merged pull request's Revert and the push-right fallback
+// (0b17218) at ee39bcc. Differences from the Swift struct:
 // - A sealed class with a constant token, as the Swift one; `maxPages` is init-only, and the clone picker's 30 pages
 //   go to the paging loop as an argument instead of a modified copy.
 // - Windows-only refusals: System.Uri folds `.` and `..` path segments (and their `%2E` forms) where Foundation sends
@@ -131,7 +132,7 @@ public sealed partial class GitHubClient : IHostingProvider
         | HostingCapabilities.TimelineEvents | HostingCapabilities.UpdateBranch | HostingCapabilities.DeleteHeadBranch
         | HostingCapabilities.IssueExtras | HostingCapabilities.PullRequestExtras | HostingCapabilities.EditDescription
         | HostingCapabilities.PendingReviews | HostingCapabilities.Suggestions | HostingCapabilities.HideComments
-        | HostingCapabilities.EditPendingComments;
+        | HostingCapabilities.EditPendingComments | HostingCapabilities.RevertPullRequest;
 
     /// <summary>GitHub's <c>ReportedContentClassifiers</c>: github.com has all seven, Enterprise Server (3.19, 3.22)
     /// only four.</summary>

@@ -1,3 +1,4 @@
+using Histq.App.AI;
 using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Shell;
@@ -24,8 +25,11 @@ namespace Histq.App.Detail;
 /// sanitized there) and the files' skeleton in place in the call's frame; the files are read off the UI thread
 /// (<see cref="RepoTabSession.ReadCompareFilesAsync"/>), cancelled by the next selection. The Patch menu after Compare
 /// copies or saves the selected commits as one patch (patchMenu, CommitDetailPanel.swift 396-417 at 888c259), off with
-/// the reason (<see cref="GraphMenus.PatchSelection"/>: a merge commit, a stash or the WIP row in the selection). Code
-/// only, no XAML.
+/// the reason (<see cref="GraphMenus.PatchSelection"/>: a merge commit, a stash or the WIP row in the selection). Then
+/// Catch Up (catchUpButton, CommitDetailPanel.swift 406-420 at ee39bcc): an <see cref="AIHookButton"/> (seam
+/// <c>catch-up-selection</c>) on the selected commits found in the loaded log, 2 at least, that opens the Catch Up
+/// sheet in the click; hidden with AI features off, disabled with the set-up hint until AI is ready. Code only, no
+/// XAML.
 /// </para>
 /// </summary>
 internal sealed partial class MultipleSelectionPanel : Grid
@@ -46,6 +50,7 @@ internal sealed partial class MultipleSelectionPanel : Grid
     private readonly Button _compare;
     private readonly DropDownButton _patch;
     private readonly Border _patchTip;
+    private readonly AIHookButton _catchUp;
     private readonly ListView _rows;
     private readonly Border _filesCard;
     private readonly FilesCard _files;
@@ -57,6 +62,9 @@ internal sealed partial class MultipleSelectionPanel : Grid
 
     /// <summary>The selected commits the Patch menu exports (graph order).</summary>
     private IReadOnlyList<string> _patchCommits = [];
+
+    /// <summary>The selected commits Catch Up takes: those found in the shown log (graph order).</summary>
+    private IReadOnlyList<string> _catchUpCommits = [];
 
     /// <param name="session">The tab's session: it reads the files and records the open file.</param>
     /// <param name="tree">The rows show as a tree (fileListMode), else as paths.</param>
@@ -73,7 +81,7 @@ internal sealed partial class MultipleSelectionPanel : Grid
         var rows = new Grid();
         rows.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         rows.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        Grid header = FilesCard.Header(RowsGlyph, "Commits", 5);
+        Grid header = FilesCard.Header(RowsGlyph, "Commits", 6);
         _rowsCount = new TextBlock { FontSize = 12, Opacity = 0.6, VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(_rowsCount, 2);
         header.Children.Add(_rowsCount);
@@ -113,6 +121,11 @@ internal sealed partial class MultipleSelectionPanel : Grid
         _patchTip = new Border { Child = _patch, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
         Grid.SetColumn(_patchTip, 4);
         header.Children.Add(_patchTip);
+        _catchUp = new AIHookButton(
+            "Catch Up", "Catch up on the selected commits with AI", "catch-up-selection", OpenCatchUp,
+            glyph: AIHookButton.SparklesGlyph, small: true) { Shown = false };
+        Grid.SetColumn(_catchUp, 5);
+        header.Children.Add(_catchUp);
         rows.Children.Add(header);
         _rows = new ListView
         {
@@ -204,6 +217,12 @@ internal sealed partial class MultipleSelectionPanel : Grid
         _patchCommits = commits;
         _patch.IsEnabled = reason is null && commits.Count > 0;
         Histq.App.Shell.CommandBar.SetTip(_patch, _patchTip, reason ?? "Copy or save the selected commits as one patch");
+        _catchUpCommits = [.. items
+            .Where(item => item.Kind == GraphItemKind.Commit && snapshot.CommitIndex.ContainsKey(item.Id))
+            .Select(item => item.Id)];
+        string found = _catchUpCommits.Count.ToString(System.Globalization.CultureInfo.CurrentCulture);
+        _catchUp.Help = $"Catch up on the {found} selected commits with AI";
+        _catchUp.Shown = _catchUpCommits.Count >= 2;
 
         (CompareTarget Target, bool IsRange)? diff = GraphMenus.CombinedDiff(items, snapshot);
         _diff = diff?.Target;
@@ -234,9 +253,18 @@ internal sealed partial class MultipleSelectionPanel : Grid
     internal void Release()
     {
         _manager.GraphLookChanged -= OnGraphLookChanged;
+        _catchUp.Release();
         _files.Release();
         foreach (SelectedRowView view in ShownRows())
             view.Release();
+    }
+
+    /// <summary>Catch Up's click: the sheet opens over this window in this call, on the selected commits the session
+    /// finds in the log shown now.</summary>
+    private void OpenCatchUp()
+    {
+        if (XamlRoot is { } root && _catchUpCommits.Count >= 2)
+            _session.OpenCatchUp(root, _catchUpCommits);
     }
 
     /// <summary>The avatar mode or an author's emoji changed: the shown rows' avatars are drawn again.</summary>
@@ -254,6 +282,10 @@ internal sealed partial class MultipleSelectionPanel : Grid
 #if HISTQ_QA
     /// <summary>What the shown commit rows' avatars show (the avatar probe).</summary>
     internal IReadOnlyList<AvatarLook> QaAvatars => [.. ShownRows().Select(view => view.QaAvatar)];
+
+    /// <summary>Whether each shown commit row's avatar is an agent's logo, not the plain disc standing in (the avatar
+    /// probe).</summary>
+    internal IReadOnlyList<bool> QaAgentLogos => [.. ShownRows().Select(view => view.QaAgentLogo)];
 #endif
 
     /// <summary>The open file's path when it is one of this diff's files; null otherwise.</summary>
@@ -469,5 +501,8 @@ internal sealed partial class SelectedRowView : Grid
 #if HISTQ_QA
     /// <summary>What the row's avatar shows; none for a row without one (the avatar probe).</summary>
     internal AvatarLook QaAvatar => _author is null ? AvatarLook.None : _avatar.Look;
+
+    /// <summary>The row's avatar is an agent's logo, not the plain disc standing in (the avatar probe).</summary>
+    internal bool QaAgentLogo => _author is not null && _avatar.ShowsAgentLogo;
 #endif
 }

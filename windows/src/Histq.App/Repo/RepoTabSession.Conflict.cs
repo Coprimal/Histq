@@ -1,4 +1,5 @@
 using System.Text.Unicode;
+using Histq.App.AI;
 using Histq.App.Conflict;
 using Histq.App.Detail;
 using Histq.App.Shell;
@@ -18,7 +19,8 @@ namespace Histq.App.Repo;
 /// </summary>
 internal sealed class ConflictDocument(
     int loadId, FileTarget target, ConflictSource source, ThreeWayMerge? merge, ConflictPaneRows? aRows,
-    ConflictPaneRows? bRows, ConflictOutputRows? output, string? aCommit, string? bCommit, string encoding, bool isUtf8)
+    ConflictPaneRows? bRows, ConflictOutputRows? output, string? aCommit, string? bCommit, string encoding, bool isUtf8,
+    RepoState.Operation operation)
 {
     /// <summary>New for each load: a view that showed this load only redraws for a change of it.</summary>
     internal int LoadId { get; } = loadId;
@@ -52,6 +54,10 @@ internal sealed class ConflictDocument(
 
     internal bool IsUtf8 { get; } = isUtf8;
 
+    /// <summary>The operation in progress as read with the stages (with <see cref="ConflictSource.Labels"/>): an AI
+    /// prompt's intent and Explain Conflict's sides.</summary>
+    internal RepoState.Operation Operation { get; } = operation;
+
     /// <summary>The conflict "conflict k of N" names (0-based): the last one a conflict box ticked, or the one the
     /// arrows moved to.</summary>
     internal int Current { get; set; }
@@ -59,6 +65,34 @@ internal sealed class ConflictDocument(
     /// <summary>The ticks and edits were written (Save Output, Create Conflict Chunks) or dropped (the leave prompt's
     /// Don't Save): leaving no longer asks, until the status closes the editor or a load replaces this one.</summary>
     internal bool Settled { get; set; }
+
+    /// <summary>What the worktree's <c>.aiignore</c> says of this file (the Mac's <c>isAIIgnored</c> and
+    /// <c>aiIgnoreUnreadable</c>): read off the UI thread once the load is handed out
+    /// (<see cref="RepoTabSession.ConflictAIIgnoreState"/>), <see cref="ConflictAIIgnore.Checking"/> until then. UI
+    /// thread.</summary>
+    internal ConflictAIIgnore AIIgnore { get; set; }
+}
+
+/// <summary>What the worktree's <c>.aiignore</c> says of the open conflicted file, for the conflict editor's AI
+/// buttons. Anything but <see cref="Allowed"/> keeps Suggest Resolution and Suggest All off (fail closed); their prompts
+/// check <c>.aiignore</c> again before anything is sent.</summary>
+internal enum ConflictAIIgnore
+{
+    /// <summary>Not read yet (Windows: read after the load is handed out, not with the stages).</summary>
+    Checking,
+
+    /// <summary>No <c>.aiignore</c>, or it does not match the file.</summary>
+    Allowed,
+
+    /// <summary><c>.aiignore</c> matches the file.</summary>
+    Excluded,
+
+    /// <summary><c>.aiignore</c> can't be read safely (a link, not a file, over 64 KB, or git failed).</summary>
+    Unreadable,
+
+    /// <summary>Windows: git or the repo's folders are not resolved for the tab (a bare or network repo), so nothing
+    /// could be read.</summary>
+    RepositoryUnreadable,
 }
 
 /// <summary>The open conflict's state (RepoSession.conflict at d4011a0): its stages being read (the placeholder), read,
@@ -138,6 +172,7 @@ internal sealed partial class RepoTabSession
             return false;
         }
 
+        _conflictAIUndo = null;
         if (request.Line < 0)
         {
             merge.SetTicked(request.Ticked, request.Side, request.Conflict);
@@ -159,19 +194,24 @@ internal sealed partial class RepoTabSession
     {
         if (ConflictBusy is not null || Conflict is not ConflictState.Loaded { Document: { Merge: { } merge } document })
             return false;
+        _conflictAIUndo = null;
         merge.SetTickedAll(ticked, side);
         document.PreparedOutput = null;
         document.Settled = false;
         return true;
     }
 
-    /// <summary>Output changed the merge itself (a region edit applied, its Undo or Redo): <paramref name="merge"/>
-    /// (a copy Output does not keep) becomes the open conflict's. False when no merge is loaded or a write of it runs. UI thread.</summary>
+    /// <summary>Output changed the merge itself (a region edit applied, its Undo or Redo, an AI Apply or Undo AI shown
+    /// by <see cref="ShowConflictMerge"/>): <paramref name="merge"/> (a copy Output does not keep) becomes the open
+    /// conflict's, and Undo AI's snapshot goes (an AI Apply takes its own after this). False when no merge is loaded or a
+    /// write of it runs. UI thread.</summary>
     internal bool SetConflictMerge(ThreeWayMerge merge)
     {
         ArgumentNullException.ThrowIfNull(merge);
         if (ConflictBusy is not null || Conflict is not ConflictState.Loaded { Document: { Merge: not null } document })
             return false;
+        _conflictAIUndo = null;
+        _conflictMerges++;
         document.Merge = merge;
         document.PreparedOutput = null;
         document.Settled = false;
@@ -196,6 +236,7 @@ internal sealed partial class RepoTabSession
     {
         StopConflictRead();
         _conflictLoads++;
+        _conflictAIUndo = null;
         Conflict = null;
     }
 
@@ -206,6 +247,7 @@ internal sealed partial class RepoTabSession
     {
         StopConflictRead();
         int loadId = ++_conflictLoads;
+        _conflictAIUndo = null;
         Conflict = new ConflictState.Loading(loadId);
         var cancel = CancellationTokenSource.CreateLinkedTokenSource(_cancel.Token);
         _conflictRead = cancel;
@@ -252,6 +294,8 @@ internal sealed partial class RepoTabSession
                         cancel.Dispose();
                     }
 
+                    if (result is ConflictState.Loaded { Document: { Merge: not null } loaded })
+                        CheckConflictAIIgnore(loaded);
                     ConflictChanged?.Invoke();
                 }
                 catch (Exception error)
@@ -307,7 +351,8 @@ internal sealed partial class RepoTabSession
 
         (string encoding, bool utf8) = EncodingOf(source.Content);
         return new ConflictDocument(
-            loadId, target, source, merge, aRows, bRows, output, aCommit.Result, bCommit.Result, encoding, utf8);
+            loadId, target, source, merge, aRows, bRows, output, aCommit.Result, bCommit.Result, encoding, utf8,
+            state.Operation);
     }
 
     /// <summary>The header's encoding: "UTF-8" when every stage read is valid UTF-8, else "Not UTF-8"; a too large
@@ -423,6 +468,7 @@ internal sealed partial class RepoTabSession
     {
         if (ConflictBusy is not null || Conflict is not ConflictState.Loaded { Document: { Merge: { } merge } document })
             return false;
+        _conflictAIUndo = null;
         merge.Reset();
         document.Current = 0;
         document.PreparedOutput = null;
@@ -512,6 +558,7 @@ internal sealed partial class RepoTabSession
         string path = document.Target.File.Path;
         CancellationToken ct = _cancel.Token;
         _conflictWrite = (title, document);
+        _conflictAIUndo = null;
         ConflictChanged?.Invoke();
         byte[]? content = null;
         try
@@ -557,6 +604,7 @@ internal sealed partial class RepoTabSession
         string path = document.Target.File.Path;
         string? setting = null;
         _conflictWrite = ("Merge tool running…", document);
+        _conflictAIUndo = null;
         ConflictChanged?.Invoke();
         OperationResult<bool> result;
         try
@@ -697,6 +745,7 @@ internal sealed partial class RepoTabSession
             return false;
         string path = document.Target.File.Path;
         _conflictWrite = (title, document);
+        _conflictAIUndo = null;
         ConflictChanged?.Invoke();
         bool done = false;
         try
@@ -763,4 +812,327 @@ internal sealed partial class RepoTabSession
     private static string OperationTitle(string title, string path) => title.TrimEnd('…') + " " + FileName(path);
 
     private static string FileName(string path) => path[(path.LastIndexOf('/') + 1)..];
+
+    // AI resolutions (ported from aiResolutionTarget, aiResolutionTargets, applyAIResolutions, canUndoAIResolutions,
+    // undoAIResolutions and ConflictAIUndo, RepoSession.swift 1196-1205 and 5367-5438 at ee39bcc; the `.aiignore` check
+    // read with the stages, 4913-4919, and the buttons' unavailableReason, ConflictEditorView.swift 448-456).
+    // Windows:
+    // - Output keeps its own copy of the merge and its own undo steps, so an AI Apply and Undo AI go through it
+    //   (ShowConflictMerge, the layout's: the editor's ConflictOutputView.ApplyMerge): one Output undo step, the rows
+    //   rebuilt for the regions that changed (their control and bidi characters drawn as stand-ins, as every row), then
+    //   handed back through SetConflictMerge as an Output edit is. The model's text gets the edit box's cleaning
+    //   (RegionEdit.CleanedResolution, in Core: a control, separator or bidi character becomes U+FFFD, as
+    //   RegionEdit.BoxLine shows it), but in a line the region already has (base, A, B or Output), which keeps its
+    //   bytes; the Mac writes the answer as it came.
+    // - The `.aiignore` check runs after the load is handed out (Checking until then), with the read environment in the
+    //   worktree's resolved root (never the tab's folder); an error of it keeps the buttons off (fail closed), never
+    //   fails the load.
+    // - Apply refuses while a write of the conflict runs (the Mac's disabled editor), with the Mac's button text.
+
+    /// <summary>Apply's refusal when the editor no longer shows that load, that file or those conflicts (the Mac's
+    /// text).</summary>
+    internal const string AIResolutionChanged = "The conflict editor changed since the suggestion was asked for. Ask again.";
+
+    /// <summary>Apply's refusal while a write of the conflict runs (the Mac's button text for it).</summary>
+    internal const string AIResolutionBusy = "Wait for the save to finish";
+
+    /// <summary>The conflict editor before the last AI Apply (Undo AI): valid only while the editor shows the same load
+    /// of the same file. Any other change to the resolution (a tick, an edit, Output's own undo, Reset), a load, a
+    /// write or leaving drops it. UI thread.</summary>
+    private ConflictAIUndo? _conflictAIUndo;
+
+    /// <summary>Counts <see cref="SetConflictMerge"/>'s changes: an AI Apply checks its merge was taken. UI
+    /// thread.</summary>
+    private int _conflictMerges;
+
+    /// <summary>
+    /// The layout's: the conflict editor's Output shows the merge given (an AI Apply's, Undo AI's) as one of its undo
+    /// steps and hands it back through <see cref="SetConflictMerge"/>; false when no editor shows the open conflict's
+    /// load. UI thread.
+    /// </summary>
+    internal Func<ThreeWayMerge, bool>? ShowConflictMerge { get; set; }
+
+    /// <summary>The open conflict's <c>.aiignore</c> state (<see cref="ConflictAIIgnore.Checking"/> while nothing
+    /// is loaded). UI thread.</summary>
+    internal ConflictAIIgnore ConflictAIIgnoreState =>
+        Conflict is ConflictState.Loaded { Document: var document } ? document.AIIgnore : ConflictAIIgnore.Checking;
+
+    /// <summary>
+    /// Why Suggest Resolution is off (the Mac's unavailableReason), null when it is on: an <c>.aiignore</c> that can't
+    /// be read ("The .aiignore file can't be read"), one that matches the file ("This file is excluded by .aiignore"),
+    /// a file that is not UTF-8 ("Output is read-only: the file is not UTF-8"), a write running ("Wait for the save to
+    /// finish"); Windows: "Checking .aiignore…" until it is read, "The repository can't be read" when it can't be, and
+    /// "No conflict to suggest a resolution for" without a loaded text conflict. UI thread.
+    /// </summary>
+    internal string? SuggestResolutionUnavailable
+    {
+        get
+        {
+            if (Conflict is not ConflictState.Loaded { Document: { Merge: { ConflictCount: > 0 } } document })
+                return "No conflict to suggest a resolution for";
+            if (AIIgnoreReason(document.AIIgnore) is { } reason)
+                return reason;
+            if (!document.IsUtf8)
+                return "Output is read-only: the file is not UTF-8";
+            return ConflictBusy is not null ? AIResolutionBusy : null;
+        }
+    }
+
+    /// <summary>Why Suggest All is off: "No conflict is left unresolved" first, then
+    /// <see cref="SuggestResolutionUnavailable"/>'s reasons; null when it is on. UI thread.</summary>
+    internal string? SuggestAllUnavailable =>
+        Conflict is ConflictState.Loaded { Document.Merge: { ConflictCount: > 0, UnresolvedCount: 0 } }
+            ? "No conflict is left unresolved"
+            : SuggestResolutionUnavailable;
+
+    /// <summary>Why Explain Conflict is off, null when it is on: the <c>.aiignore</c> reasons of
+    /// <see cref="SuggestResolutionUnavailable"/> (Windows: the phase's rule for all three AI buttons; the Mac shows an
+    /// <c>.aiignore</c> match as the chat's error), then a file that is not UTF-8 ("The file is not UTF-8"). UI
+    /// thread.</summary>
+    internal string? ExplainConflictUnavailable
+    {
+        get
+        {
+            if (Conflict is not ConflictState.Loaded { Document: { Merge: { ConflictCount: > 0 } } document })
+                return "No conflict to explain";
+            return AIIgnoreReason(document.AIIgnore) ?? (document.IsUtf8 ? null : "The file is not UTF-8");
+        }
+    }
+
+    /// <summary>The buttons' text for an <c>.aiignore</c> state; null for <see cref="ConflictAIIgnore.Allowed"/>.</summary>
+    private static string? AIIgnoreReason(ConflictAIIgnore state) => state switch
+    {
+        ConflictAIIgnore.Unreadable => "The .aiignore file can't be read",
+        ConflictAIIgnore.Excluded => "This file is excluded by .aiignore",
+        ConflictAIIgnore.RepositoryUnreadable => "The repository can't be read",
+        ConflictAIIgnore.Checking => "Checking .aiignore…",
+        _ => null,
+    };
+
+    /// <summary>The open conflict's current region ("conflict k of N") for Suggest Resolution and Explain Conflict
+    /// (aiResolutionTarget); null when there is none (not a text conflict, not UTF-8, so Output is read-only, or not
+    /// loaded). UI thread.</summary>
+    internal AIResolutionTarget? CurrentAIResolutionTarget()
+    {
+        if (Conflict is not ConflictState.Loaded { Document: { Merge: { ConflictCount: > 0 } merge } document })
+            return null;
+        return AIResolutionTargetOf(Math.Min(document.Current, merge.ConflictCount - 1), merge.LineBreak);
+    }
+
+    /// <summary>Suggest All's regions (aiResolutionTargets): every unresolved conflict of the open file, in order (none
+    /// when Output is read-only). UI thread.</summary>
+    internal IReadOnlyList<AIResolutionTarget> AIResolutionTargets()
+    {
+        if (Conflict is not ConflictState.Loaded { Document.Merge: { } merge })
+            return [];
+        string lineBreak = merge.LineBreak;
+        var targets = new List<AIResolutionTarget>();
+        for (int k = 0; k < merge.ConflictCount; k++)
+        {
+            if (merge.Regions[merge.ConflictRegions[k]].IsUnresolved && AIResolutionTargetOf(k, lineBreak) is { } target)
+                targets.Add(target);
+        }
+
+        return targets;
+    }
+
+    /// <summary>Conflict <paramref name="k"/> (0-based) of the open file as an AI target; null when it is not a loaded
+    /// UTF-8 text conflict. <paramref name="lineBreak"/> is the merge's <see cref="ThreeWayMerge.LineBreak"/> (read
+    /// once by the caller: it walks every line). UI thread.</summary>
+    private AIResolutionTarget? AIResolutionTargetOf(int k, string lineBreak)
+    {
+        if (Conflict is not ConflictState.Loaded { Document: { IsUtf8: true, Merge: { } merge } document }
+            || OpenFile is not { IsConflict: true } open || k < 0 || k >= merge.ConflictCount)
+        {
+            return null;
+        }
+
+        int index = merge.ConflictRegions[k];
+        MergeRegion region = merge.Regions[index];
+        bool hasBase = document.Source.Content is ConflictContent.Text { Base: not null };
+        // The operation and labels read with the stages (the session's last snapshot may keep an earlier step's).
+        return new AIResolutionTarget(
+            open.File.Path, document.LoadId, k, index, hasBase ? Joined(merge.BaseLines, region.Base) : null,
+            Joined(merge.ALines, region.A), Joined(merge.BLines, region.B), lineBreak, merge.NeedsFinalBreak(index),
+            document.Operation, document.Source.Labels);
+    }
+
+    /// <summary>Lines <paramref name="range"/> of <paramref name="lines"/> as one text (each keeps its break).</summary>
+    private static string Joined(IReadOnlyList<string> lines, LineRange range)
+    {
+        var text = new System.Text.StringBuilder();
+        for (int line = range.Start; line < range.End; line++)
+            text.Append(lines[line]);
+        return text.ToString();
+    }
+
+    /// <summary>
+    /// Apply of suggested resolutions (applyAIResolutions: one region from the result card, the chosen ones from
+    /// Suggest All): Output's open edit box applied first, then only each target region's Output is replaced, as a
+    /// manual edit, with the file's line breaks (<see cref="AIPrompts.ResolutionText"/>) and the edit box's cleaning
+    /// (<see cref="RegionEdit.CleanedResolution"/>), in one step that Undo AI takes back; the first target's conflict
+    /// becomes the current one. Never saves or stages (Save does). Writes nothing and
+    /// returns why (<see cref="AIResolutionChanged"/>) when the editor no longer shows that load of that file or one of
+    /// those conflicts, or no editor shows it; <see cref="AIResolutionBusy"/> while a write of it runs. UI thread.
+    /// </summary>
+    internal string? ApplyAIResolutions(IReadOnlyList<(AIResolutionTarget Target, string Answer)> items)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        string? refusal = ApplyAIResolutionsCore(items);
+        QaAIResolutionsApplied([.. items.Select(item => item.Target.Region)], refusal);
+        return refusal;
+    }
+
+    private string? ApplyAIResolutionsCore(IReadOnlyList<(AIResolutionTarget Target, string Answer)> items)
+    {
+        if (items.Count == 0)
+            return null;
+        if (_disposed)
+            return AIResolutionChanged;
+        // Typed text counts as an edit made before the Apply.
+        FlushConflictEdits?.Invoke();
+        if (Conflict is not ConflictState.Loaded { Document: { Merge: { } merge } document }
+            || OpenFile is not { IsConflict: true } open
+            || !items.All(item => item.Target.LoadId == document.LoadId
+                && string.Equals(item.Target.Path, open.File.Path, StringComparison.Ordinal)
+                && item.Target.Conflict >= 0 && item.Target.Conflict < merge.ConflictCount
+                && merge.ConflictRegions[item.Target.Conflict] == item.Target.Region))
+        {
+            return AIResolutionChanged;
+        }
+
+        if (ConflictBusy is not null)
+            return AIResolutionBusy;
+
+        // A copy: ticks change the session's merge in place.
+        var undo = new ConflictAIUndo(document.LoadId, open.File.Path, merge.Clone(), document.Current);
+        ThreeWayMerge next = merge.Clone();
+        foreach ((AIResolutionTarget target, string answer) in items)
+        {
+            string text = AIPrompts.ResolutionText(answer, target.LineBreak, target.NeedsFinalBreak);
+            next.SetManualText(RegionEdit.CleanedResolution(text, merge, target.Region), target.Region);
+        }
+        if (!ShowMerge(document, next, items[0].Target.Conflict))
+            return AIResolutionChanged;
+        // Last: showing the merge went through SetConflictMerge, which drops the snapshot.
+        _conflictAIUndo = undo;
+        ConflictChanged?.Invoke();
+        return null;
+    }
+
+    /// <summary>The editor still shows the load and file the last AI Apply changed (Undo AI's button). UI
+    /// thread.</summary>
+    internal bool CanUndoAIResolutions =>
+        _conflictAIUndo is { } undo && Conflict is ConflictState.Loaded { Document: var document }
+        && document.LoadId == undo.LoadId && OpenFile is { IsConflict: true } open
+        && string.Equals(open.File.Path, undo.Path, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Undo AI (undoAIResolutions): Output's open edit box applied first (typed text is a change that drops Undo AI),
+    /// then the resolution as it was before the last AI Apply (ticks, edits, the current conflict) is shown again, as one
+    /// Output undo step. Nothing while a write runs or when it is not available (<see cref="CanUndoAIResolutions"/>);
+    /// returns whether it went through. UI thread.
+    /// </summary>
+    internal bool UndoAIResolutions()
+    {
+        if (_disposed || ConflictBusy is not null)
+            return false;
+        FlushConflictEdits?.Invoke();
+        if (!CanUndoAIResolutions || _conflictAIUndo is not { } undo
+            || Conflict is not ConflictState.Loaded { Document: { Merge: { } merge } document })
+        {
+            return false;
+        }
+
+        int before = merge.UnresolvedCount;
+        if (!ShowMerge(document, undo.Merge.Clone(), undo.Current))
+            return false;
+        _conflictAIUndo = null;
+        ConflictChanged?.Invoke();
+        QaAIResolutionsUndone(before, document.Merge?.UnresolvedCount ?? -1);
+        return true;
+    }
+
+    /// <summary>The editor's Output shows <paramref name="next"/> (<see cref="ShowConflictMerge"/>), which becomes the
+    /// session's merge through <see cref="SetConflictMerge"/>, with <paramref name="current"/> as the current conflict;
+    /// false (the current conflict as it was) when no editor shows <paramref name="document"/> or the merge was not
+    /// taken.</summary>
+    private bool ShowMerge(ConflictDocument document, ThreeWayMerge next, int current)
+    {
+        int previous = document.Current;
+        int merges = _conflictMerges;
+        // Before: the editor jumps to the current conflict once it shows the merge.
+        document.Current = current;
+        bool shown = ShowConflictMerge?.Invoke(next) == true;
+        // Shown but not taken (the counter unchanged: SetConflictMerge refused it) is a fallback only: both callers
+        // check ConflictBusy first, in this same UI-thread call, and Output's ApplyMerge refuses while its write lock
+        // (ConflictBusy) is on. The session's merge is not shown again here: that would be a second Output undo step
+        // and another trip through SetConflictMerge, which would refuse it the same way.
+        if (shown && merges != _conflictMerges && IsShownConflict(document))
+            return true;
+        document.Current = previous;
+        return false;
+    }
+
+    /// <summary>
+    /// The <c>.aiignore</c> check of a load just handed out (the Mac reads it with the stages): read off the UI thread
+    /// with the read environment in the worktree's resolved root (<see cref="WithAIRepoAsync"/>), then the document's
+    /// <see cref="ConflictDocument.AIIgnore"/> set on the UI thread and <see cref="ConflictChanged"/> raised while it is
+    /// still shown. Any failure but the tab's close keeps the buttons off (fail closed); it never fails the load. UI
+    /// thread.
+    /// </summary>
+    private void CheckConflictAIIgnore(ConflictDocument document)
+    {
+        string path = document.Target.File.Path;
+        CancellationToken ct = _cancel.Token;
+        DispatcherQueue? dispatcher;
+        lock (_gate)
+            dispatcher = _dispatcher;
+        _ = Task.Run(async () =>
+        {
+            ConflictAIIgnore state;
+            try
+            {
+                state = await WithAIRepoAsync(
+                    async (runner, root, env, token) =>
+                        (await AIIgnore.LoadAsync(root, runner, env, token).ConfigureAwait(false))?.Matches(path) == true
+                            ? ConflictAIIgnore.Excluded
+                            : ConflictAIIgnore.Allowed,
+                    ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // The tab closed.
+                return;
+            }
+            catch (AIJobError error) when (error.Reason == AIJobError.Kind.RepositoryUnreadable)
+            {
+                state = ConflictAIIgnore.RepositoryUnreadable;
+            }
+            catch (Exception)
+            {
+                // LoadError, git, I/O: fail closed.
+                state = ConflictAIIgnore.Unreadable;
+            }
+
+            dispatcher?.TryEnqueue(() =>
+            {
+                if (_disposed)
+                    return;
+                document.AIIgnore = state;
+                if (IsShownConflict(document))
+                    ConflictChanged?.Invoke();
+            });
+        }, CancellationToken.None);
+    }
+
+    /// <summary>QA: an AI Apply of <paramref name="regions"/> (indices into <see cref="ThreeWayMerge.Regions"/>, in
+    /// the order given) ended; <paramref name="refusal"/> is why it wrote nothing, null when it went through.</summary>
+    partial void QaAIResolutionsApplied(IReadOnlyList<int> regions, string? refusal);
+
+    /// <summary>QA: Undo AI went through; the unresolved count before and after.</summary>
+    partial void QaAIResolutionsUndone(int unresolvedBefore, int unresolvedAfter);
+
+    /// <summary>The conflict editor before an AI Apply: its load, file, merge (a copy) and current conflict.</summary>
+    private sealed record ConflictAIUndo(int LoadId, string Path, ThreeWayMerge Merge, int Current);
 }

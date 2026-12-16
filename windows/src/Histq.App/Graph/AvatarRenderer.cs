@@ -19,8 +19,11 @@ namespace Histq.App.Graph;
 /// initials, light on a neutral disc), "colored" (the initials on one of 12 muted fills, picked by the identity's
 /// SHA-256: the same author, the same color) or "real" (the author's picture from <see cref="AvatarStore"/>, given one,
 /// the generated avatar standing in until it is loaded and when it cannot be; a GitHub bot's picture shows in every
-/// mode). An author's emoji (authorEmojis, by identity) wins over the mode, but never for an author without an email, a
-/// provider's no-reply address or a GitHub bot.
+/// mode). An AI coding agent's address (<see cref="CodingAgent"/>, its GitHub bot account included) shows the agent's
+/// logo in its color on the dark disc in every mode, before anything else (<see cref="AvatarStore.AgentAvatar"/>; agentAvatar
+/// at ee39bcc): never a generated or initials avatar, an emoji or a picture. An author's emoji (authorEmojis, by
+/// identity) wins over the mode, but never for an author without an email, a provider's no-reply address, an agent or a
+/// GitHub bot.
 /// <para>
 /// Each avatar is drawn once into a round render target of the node's inner size on the canvas's device, kept by
 /// author and by drawing (identity, initials or emoji), so a frame only draws images. The caches start again past a few
@@ -91,12 +94,16 @@ internal sealed class AvatarRenderer : IDisposable
             Reset();
 
         string identity = Identity(email, name);
+        CodingAgent? agent = AvatarStore.AgentOf(email, name);
+        // Never set for an agent (AllowsEmoji).
         string? emoji = EmojiOf(email, name);
-        // Real avatars are fetched at the node's size in device pixels.
-        DecodedImage? picture = emoji is null
-            ? _store?.Author(email, name, ds.ConvertDipsToPixels(diameter, CanvasDpiRounding.Ceiling), _mode)
+        // Real avatars are fetched, and agents' logos drawn, at the node's size in device pixels.
+        int pixels = ds.ConvertDipsToPixels(diameter, CanvasDpiRounding.Ceiling);
+        DecodedImage? picture = agent is { } logo ? AvatarStore.AgentAvatar(logo, pixels)
+            : emoji is null ? _store?.Author(email, name, pixels, _mode)
             : null;
-        string key = emoji is not null ? "e|" + emoji
+        string key = agent is { } shown ? "a|" + shown.RawValue
+            : emoji is not null ? "e|" + emoji
             : picture is not null ? "r|" + identity
             : _mode == AvatarMode.Initials ? "i||" + Initials(name)
             : _mode == AvatarMode.Colored ? $"i|{AuthorColor(identity)}|{Initials(name)}"
@@ -118,6 +125,8 @@ internal sealed class AvatarRenderer : IDisposable
                         DrawEmoji(drawing, emoji, diameter);
                     else if (bitmap is not null)
                         DrawPicture(drawing, bitmap, diameter);
+                    else if (agent is not null)
+                        drawing.FillRectangle(0, 0, diameter, diameter, Background); // The logo could not be drawn.
                     else if (_mode == AvatarMode.Initials)
                         DrawInitials(drawing, Initials(name), InitialsFill, diameter);
                     else if (_mode == AvatarMode.Colored)
@@ -129,7 +138,9 @@ internal sealed class AvatarRenderer : IDisposable
 
             _drawn[key] = target;
 #if HISTQ_QA
-            if (bitmap is not null)
+            if (agent is { } drawn)
+                QaAgentLogos.Add((bitmap is not null ? "agent:" : "agent-missing:") + drawn.RawValue);
+            else if (bitmap is not null)
                 QaPictures++;
             else if (emoji is null && _mode == AvatarMode.Colored)
                 QaColored++;
@@ -182,6 +193,10 @@ internal sealed class AvatarRenderer : IDisposable
     /// <summary>Colored initials avatars drawn so far (the avatar probe).</summary>
     internal int QaColored { get; private set; }
 
+    /// <summary>The agents whose avatar was drawn so far: <c>agent:&lt;raw value&gt;</c> with its logo,
+    /// <c>agent-missing:&lt;raw value&gt;</c> when the logo could not be drawn (the plain disc; the avatar probe).</summary>
+    internal HashSet<string> QaAgentLogos { get; } = new(StringComparer.Ordinal);
+
 #endif
     /// <summary>Drops every drawing (a new device or node size); they are drawn again on use.</summary>
     public void Reset()
@@ -209,11 +224,12 @@ internal sealed class AvatarRenderer : IDisposable
         return (words.Length > 1 ? first + FirstElement(words[^1]) : first).ToUpperInvariant();
     }
 
-    /// <summary>Whether the author can have an emoji: not without an email, nor a provider's no-reply address, a GitHub
-    /// bot or an owner identity.</summary>
+    /// <summary>Whether the author can have an emoji: not without an email, nor a provider's no-reply address, an AI
+    /// coding agent, a GitHub bot or an owner identity (allowsEmoji at ee39bcc).</summary>
     internal static bool AllowsEmoji(string identity) =>
         !identity.StartsWith("name:", StringComparison.Ordinal) && !identity.StartsWith("owner:", StringComparison.Ordinal)
-        && !AvatarSources.IsGitHubBot(identity) && !AvatarSources.IsProviderAddress(identity);
+        && !AvatarSources.IsGitHubBot(identity) && !AvatarSources.IsProviderAddress(identity)
+        && CodingAgent.Of(identity) is null;
 
     /// <summary>The first text element of <paramref name="word"/> (never half a surrogate pair), safe to show.</summary>
     private static string FirstElement(string word) =>
