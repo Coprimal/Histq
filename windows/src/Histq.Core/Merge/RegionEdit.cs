@@ -2,7 +2,8 @@
 // and the region's new text from what the box holds when it is applied. The Mac Output is a text view typed into
 // anywhere and has no such mapping; on Windows a region is edited in a TextBox, which cannot hold every character of a
 // line (a control character, a line or paragraph separator, a bidi mark), so those show as U+FFFD and the lines the
-// user did not change are written back from the merge's own text, never from the box's.
+// user did not change are written back from the merge's own text, never from the box's. An AI resolution's text gets
+// the same cleaning before it becomes a region's (CleanedResolution, Windows: the Mac writes the answer as it came).
 using System.Text;
 
 namespace Histq.Core;
@@ -173,6 +174,63 @@ public static class RegionEdit
     {
         ArgumentNullException.ThrowIfNull(line);
         return line.Length == 0 || line[^1] != '\n' ? 0 : line.Length > 1 && line[^2] == '\r' ? 2 : 1;
+    }
+
+    /// <summary>
+    /// <paramref name="text"/> (a resolution for region <paramref name="region"/> of <paramref name="merge"/>, with the
+    /// file's line breaks) with the Output edit box's cleaning (<see cref="BoxLine"/>): in each line, every control
+    /// character but a tab, each line or paragraph separator and each bidi formatting character becomes U+FFFD, unless
+    /// the line (its terminator left out) is one the region already has, in its base, A, B or Output: such a line keeps
+    /// its bytes, as a line the box left unchanged does. The line breaks stay as they are (the AI Apply's,
+    /// RepoTabSession.Conflict.cs).
+    /// </summary>
+    public static string CleanedResolution(string text, ThreeWayMerge merge, int region)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        ArgumentNullException.ThrowIfNull(merge);
+        HashSet<string>? known = null;
+        var cleaned = new StringBuilder(text.Length);
+        int start = 0;
+        while (start < text.Length)
+        {
+            int newline = text.IndexOf('\n', start);
+            int end = newline < 0 ? text.Length : newline + 1;
+            string line = text[start..end];
+            int content = line.Length - TerminatorLength(line);
+            string shown = BoxLine(line.AsSpan(0, content));
+            if (!string.Equals(shown, line[..content], StringComparison.Ordinal)
+                && !(known ??= KnownLines(merge, region)).Contains(line[..content]))
+            {
+                cleaned.Append(shown).Append(line, content, line.Length - content);
+            }
+            else
+            {
+                cleaned.Append(line);
+            }
+
+            start = end;
+        }
+
+        return cleaned.ToString();
+    }
+
+    /// <summary>Region <paramref name="index"/>'s lines in its base, A, B and Output, each without its
+    /// terminator.</summary>
+    private static HashSet<string> KnownLines(ThreeWayMerge merge, int index)
+    {
+        MergeRegion region = merge.Regions[index];
+        var known = new HashSet<string>(StringComparer.Ordinal);
+        foreach ((IReadOnlyList<string> lines, LineRange range) in new[]
+        {
+            (merge.BaseLines, region.Base), (merge.ALines, region.A), (merge.BLines, region.B),
+            (merge.OutputLines, region.Output),
+        })
+        {
+            for (int line = range.Start; line < range.End; line++)
+                known.Add(lines[line][..(lines[line].Length - TerminatorLength(lines[line]))]);
+        }
+
+        return known;
     }
 
     private static bool Replaced(char c) =>

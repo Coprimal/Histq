@@ -293,6 +293,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             ? ConflictDialogs.AskLeaveAsync(root, name)
             : Task.FromResult(LeaveAnswer.Cancel);
         _session.FlushConflictEdits = () => _conflictEditor?.FlushEdits();
+        _session.ShowConflictMerge = merge => _conflictEditor?.ShowSessionMerge(merge) == true;
         _session.AskConflictSave = () => !_closed && XamlRoot is { } root
             ? ConflictDialogs.AskSaveAsync(root)
             : Task.FromResult(ConflictSaveAnswer.Cancel);

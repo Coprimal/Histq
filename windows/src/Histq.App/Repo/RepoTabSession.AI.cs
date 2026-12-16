@@ -45,6 +45,20 @@
 // - The Mac's page change (Settings or onboarding over the window) has no Windows twin: Settings is its own window.
 // - Continue in Chat over a form (the card was opened with the form's ContentDialog) opens the chat once that dialog
 //   closed, as the Mac's openAIChatAfterForm does when the form's request is cleared.
+//
+// The conflict editor's AI (RepoSession.swift 5191-5210 startAIBatch / closeAIBatch and 5299-5347 the resolution's
+// prompt / resolutionIntent, RepoSession+AIChat.swift 88-102 explainConflictInChat, 154-206 continueInChat(batch:) /
+// seedAnswer at ee39bcc): Suggest Resolution opens the result card on the current conflict (its Apply:
+// ApplyAIResolutions, RepoTabSession.Conflict.cs); Suggest All opens its card (AIBatchSheet.cs) in the click's call and
+// asks every unresolved region one after another, each prompt built off the UI thread with `.aiignore` read again (a
+// file it matches fails the region, nothing is sent); Explain Conflict opens a chat on the current conflict. CloseAI
+// closes the Suggest All card too, so Cancel, Close, a tab change, closing the tab or the window stop the region being
+// asked.
+// Windows:
+// - Output's open edit box is applied before Suggest All takes its regions (the Mac's Output has no box): typed text
+//   counts as resolved.
+// - The region's path in the titles and chat labels is made safe to show (DisplayText.Sanitize); the prompts get it
+//   raw, in a data block.
 using Histq.App.AI;
 using Histq.App.AI.Chat;
 using Histq.App.Shell;
@@ -302,7 +316,8 @@ internal sealed partial class RepoTabSession
     }
 
     /// <summary>Cancel, Escape, Close, Apply, the tab hidden, closed or unmounted, the window closed, a new job: stops
-    /// the result card's job (its stream, if any) and closes the card. UI thread.</summary>
+    /// the result card's job (its stream, if any) and closes the card, and the Suggest All card with its batch
+    /// (<see cref="CloseAIBatch"/>). UI thread.</summary>
     internal void CloseAI()
     {
         AIRun? run = _aiRun;
@@ -311,6 +326,7 @@ internal sealed partial class RepoTabSession
         _aiSheet = null;
         run?.Cancel();
         sheet?.Dismiss();
+        CloseAIBatch();
     }
 
     /// <summary>
@@ -328,7 +344,8 @@ internal sealed partial class RepoTabSession
         CloseAI();
         AIChatModel chat = AIChat;
         chat.Seed(
-            run.Job.Title, run.Job.SeedModelText, AIPrompts.ChatSeedContext(prompt.Data), answer, run.IgnoreDigest);
+            run.Job.Title, run.Job.SeedModelText, AIPrompts.ChatSeedContext(prompt.Data), SeedAnswer(answer),
+            run.IgnoreDigest);
         if (form is null)
         {
             chat.IsExpanded = true;
@@ -343,6 +360,173 @@ internal sealed partial class RepoTabSession
         }
 
         form.Closed += OpenAfterForm;
+    }
+
+    /// <summary>The assistant's entry of a seed (seedAnswer): an empty resolution ("delete both sides") as an app note,
+    /// since an empty entry is never kept.</summary>
+    private static string SeedAnswer(string answer) =>
+        string.IsNullOrWhiteSpace(answer) ? "(An empty resolution: delete both sides.)" : answer;
+
+    // MARK: The conflict editor's AI (UI thread, but for the prompt builders)
+
+    /// <summary>Suggest All's batch while its card shows; null while none does.</summary>
+    private AIBatch? _aiBatch;
+
+    /// <summary>Suggest All's card while it shows.</summary>
+    private AIBatchSheet? _aiBatchSheet;
+
+    /// <summary>Suggest All's batch while its card shows (running or ended); null while none does. UI thread.</summary>
+    internal AIBatch? AIResolutionBatch => _aiBatch;
+
+    /// <summary>Suggest All's card while it shows; null while none does. UI thread.</summary>
+    internal AIBatchSheet? AIBatchCard => _aiBatchSheet;
+
+    /// <summary>
+    /// Suggest Resolution's click: the result card opens over <paramref name="root"/>'s window in this call on the open
+    /// conflict's current region (<see cref="CurrentAIResolutionTarget"/>, taken now), and its answer streams in; its
+    /// Apply replaces that region's Output (<see cref="ApplyAIResolutions"/>). The prompt reads <c>.aiignore</c> again
+    /// off the UI thread: a file it matches (or one that can't be read) fails the card and nothing is sent. Nothing
+    /// happens without a target (no loaded UTF-8 text conflict) or once the tab closed. UI thread.
+    /// </summary>
+    internal void SuggestResolution(XamlRoot root)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+        if (_disposed || CurrentAIResolutionTarget() is not { } target)
+            return;
+        StartAI(new AIJob.Resolution(target), root, static _ => { });
+    }
+
+    /// <summary>
+    /// Suggest All's click (startAIBatch): Output's open edit box applied first, then its card opens over
+    /// <paramref name="root"/>'s window in this call (any AI card open closes first) and every unresolved region
+    /// (<see cref="AIResolutionTargets"/>, taken now) is asked one after another, each prompt built off the UI thread
+    /// with <c>.aiignore</c> read again (a file it matches fails every region; nothing is sent). Nothing happens when no
+    /// conflict is left unresolved, or once the tab closed. UI thread.
+    /// </summary>
+    internal void SuggestAll(XamlRoot root)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+        if (_disposed)
+            return;
+        FlushConflictEdits?.Invoke();
+        IReadOnlyList<AIResolutionTarget> targets = AIResolutionTargets();
+        if (targets.Count == 0)
+            return;
+        CloseAI();
+        AISetup setup = AISetup.Shared;
+        var batch = new AIBatch(targets, setup.Provider, setup.Model(setup.Provider));
+        _aiBatch = batch;
+        AIBatchSheet sheet = AIBatchSheet.Show(root, this, batch);
+        _aiBatchSheet = sheet;
+        batch.Start(AIPromptFor);
+        // Last: its QA hook may close the card, the tab or the window here (CloseAI then cancels the batch).
+        sheet.AnnounceShown();
+    }
+
+    /// <summary>Suggest All's Cancel stops only the batch (its card stays); its Close or Apply, and
+    /// <see cref="CloseAI"/>, stop the region being asked and close the card (closeAIBatch). UI thread.</summary>
+    internal void CloseAIBatch()
+    {
+        AIBatch? batch = _aiBatch;
+        AIBatchSheet? sheet = _aiBatchSheet;
+        _aiBatch = null;
+        _aiBatchSheet = null;
+        // The card first: a closing card raises no "batch finished" for the cancel.
+        sheet?.Dismiss();
+        batch?.Cancel();
+    }
+
+    /// <summary>Explain Conflict's click: a new chat on the open conflict's current region
+    /// (<see cref="CurrentAIResolutionTarget"/>, taken now; nothing without one). UI thread.</summary>
+    internal void ExplainConflictInChat()
+    {
+        if (!_disposed && CurrentAIResolutionTarget() is { } target)
+            ExplainConflictInChat(target);
+    }
+
+    /// <summary>
+    /// Explain Conflict (explainConflictInChat): a new chat "Explain conflict k of &lt;path&gt;" for the region
+    /// <paramref name="target"/> (captured at the click) opens in this call and the card expands; the worktree's
+    /// <c>.aiignore</c> is read and the context built off the UI thread (<see cref="AIPrompts.ChatConflictContext"/>),
+    /// then sent. A file <c>.aiignore</c> matches fails the turn with "This file is excluded by .aiignore; nothing was
+    /// sent.", one that can't be read with its own text: nothing is sent. Nothing is written. UI thread.
+    /// </summary>
+    internal void ExplainConflictInChat(AIResolutionTarget target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        AIChatModel chat = AIChat;
+        chat.IsExpanded = true;
+        chat.StartExplain(
+            $"Explain conflict {target.Conflict + 1} of {DisplayText.Sanitize(target.Path)}",
+            "Explain this merge conflict.", "explain-conflict", null,
+            ct => WithAIRepoAsync(
+                async (runner, root, env, token) =>
+                {
+                    AIIgnore? ignore = await AIIgnore.LoadAsync(root, runner, env, token).ConfigureAwait(false);
+                    if (ignore?.Matches(target.Path) == true)
+                        throw new AIJobError(AIJobError.Kind.FileIgnored);
+                    string text = AIPrompts.ChatConflictContext(
+                        target.Path, target.Base, target.A, target.B, target.Labels, target.Operation);
+                    return new AIChatContext(text, AIIgnore.Digest(ignore));
+                },
+                ct));
+    }
+
+    /// <summary>
+    /// Continue in Chat on Suggest All's card (continueInChat(batch:)): the card closes, then a new chat is seeded in this
+    /// call with "Suggest All for &lt;path&gt;" as the user's line, a fixed sentence for the model, the regions that
+    /// finished (each one's data blocks after its "Conflict k:" line) in one hidden context cut to
+    /// <see cref="AIPrompts.DiffBudget"/>, and one assistant entry listing their answers, each fenced. The context is
+    /// stamped with the regions' <c>.aiignore</c> digest only when every region was built with the same one; otherwise
+    /// it has none, so it is left out of every request. Nothing is sent until the user follows up. Nothing happens
+    /// without a finished region or once the tab closed. UI thread.
+    /// </summary>
+    internal void ContinueInChat(AIBatch batch)
+    {
+        ArgumentNullException.ThrowIfNull(batch);
+        if (_disposed)
+            return;
+        var done = new List<(AIResolutionTarget Target, AIPrompt Prompt, string Answer, string? Digest)>();
+        for (int index = 0; index < batch.Targets.Count; index++)
+        {
+            AIRun run = batch.Runs[index];
+            if (run.Prompt is { } prompt && run.Answer is { } answer)
+                done.Add((batch.Targets[index], prompt, answer, run.IgnoreDigest));
+        }
+
+        if (done.Count == 0)
+            return;
+        string path = done[0].Target.Path;
+        string? digest = done.TrueForAll(region => string.Equals(region.Digest, done[0].Digest, StringComparison.Ordinal))
+            ? done[0].Digest
+            : null;
+        CloseAI();
+        string context = AIPrompts.ChatSeedContext(
+            [.. done.Select(region => (region.Target.Conflict + 1, region.Prompt.Data))]);
+        IEnumerable<string> answers = done.Select(region =>
+        {
+            string text = SeedAnswer(region.Answer);
+            string fence = new('`', Math.Max(3, LongestBacktickRun(text) + 1));
+            return $"Conflict {region.Target.Conflict + 1}:\n\n{fence}\n{text}{(text.EndsWith('\n') ? "" : "\n")}{fence}";
+        });
+        AIChatModel chat = AIChat;
+        chat.Seed(
+            $"Suggest All for {DisplayText.Sanitize(path)}",
+            "Earlier you wrote conflict resolutions for the data below; your answers follow.",
+            context, string.Join("\n\n", answers), digest);
+        chat.IsExpanded = true;
+    }
+
+    private static int LongestBacktickRun(string text)
+    {
+        int longest = 0, run = 0;
+        foreach (char character in text)
+        {
+            run = character == '`' ? run + 1 : 0;
+            longest = Math.Max(longest, run);
+        }
+
+        return longest;
     }
 
     /// <summary>What a run of <paramref name="job"/> builds its prompt with: the branch is taken now (at the click),
@@ -387,8 +571,12 @@ internal sealed partial class RepoTabSession
         Dictionary<string, string> env, CancellationToken ct)
     {
         AIResponseLanguage language = AILanguage(preferences, PrefKey.AiCommitLanguage);
-        string instructions = preferences.Get<string>(
-            job is AIJob.PullRequest ? PrefKey.AiPullRequestInstructions : PrefKey.AiCommitInstructions);
+        string instructions = preferences.Get<string>(job switch
+        {
+            AIJob.PullRequest => PrefKey.AiPullRequestInstructions,
+            AIJob.Resolution => PrefKey.AiConflictInstructions,
+            _ => PrefKey.AiCommitInstructions,
+        });
         switch (job)
         {
             case AIJob.CommitMessage commit:
@@ -458,8 +646,54 @@ internal sealed partial class RepoTabSession
                 return (prompt, AIIgnore.Digest(ignore));
             }
 
+            case AIJob.Resolution resolution:
+            {
+                // The region's text was taken at the click; it is never translated. Its intent is read only once
+                // `.aiignore` let the file through.
+                AIResolutionTarget target = resolution.Target;
+                AIIgnore? ignore = await AIIgnore.LoadAsync(root, runner, env, ct).ConfigureAwait(false);
+                if (ignore?.Matches(target.Path) == true)
+                    throw new AIJobError(AIJobError.Kind.FileIgnored);
+                (AIDataLabel Label, string Text)? intent =
+                    await ResolutionIntentAsync(target, runner, root, env, ct).ConfigureAwait(false);
+                AIPrompt prompt = AIPrompts.SuggestResolution(
+                    target.Path, target.Base, target.A, target.B, intent, instructions);
+                return (prompt, AIIgnore.Digest(ignore));
+            }
+
             default:
                 throw new AIJobError(AIJobError.Kind.NoChanges);
+        }
+    }
+
+    /// <summary>What the operation of a resolution is about (resolutionIntent; see
+    /// <see cref="AIPrompts.SuggestResolution"/>): the full message of the commit being replayed or cherry-picked (the
+    /// pseudo-ref the B pane reads), or the branches being merged (the pane labels, raw: they go in a data block). Null
+    /// for a revert, applying patches, no operation, or when git can't read the message. Off the UI thread.</summary>
+    private static async Task<(AIDataLabel Label, string Text)?> ResolutionIntentAsync(
+        AIResolutionTarget target, GitRunner runner, string root, Dictionary<string, string> env, CancellationToken ct)
+    {
+        if (target.Operation == RepoState.Operation.Merge)
+            return (AIDataLabel.MergeIntent, $"merge {target.Labels.B} into {target.Labels.A}");
+        (AIDataLabel Label, string Reference)? replayed = target.Operation switch
+        {
+            RepoState.Operation.Rebase => (AIDataLabel.ReplayIntent, "REBASE_HEAD"),
+            RepoState.Operation.CherryPick => (AIDataLabel.CherryPickIntent, "CHERRY_PICK_HEAD"),
+            _ => null,
+        };
+        if (replayed is not { } pick)
+            return null;
+        try
+        {
+            GitResult output = await runner.RunAsync(
+                ["log", "-1", "--no-show-signature", "--format=%B", "--end-of-options", pick.Reference, "--"], root, env,
+                ct: ct).ConfigureAwait(false);
+            return (pick.Label, output.Text);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            // The Mac's try?: no intent, the region is still asked.
+            return null;
         }
     }
 

@@ -29,8 +29,15 @@
 // (Create Pull Request's Generate, with `-HistqOpenCreatePR <branch>` and `-HistqGitHubStub YES`; a title line, a blank
 // line and a short Markdown body) are clicked by their buttons' seam (AIHookButton) and driven by the card run
 // (QaAICardRun in QaAIRun.cs) with `apply`, `cancel` (once the first words show), `regenerate` (once, on the first
-// finish: `regenerate`), `close-tab` and `close-window` (as the card shows, before the send); the other hooks come with
-// the phases that port their buttons. Evidence goes to `<stateDir>\ai.log` (never a key).
+// finish: `regenerate`), `close-tab` and `close-window` (as the card shows, before the send); the conflict editor's hooks
+// (M9 task 10.4, Mac 21-40) `resolve` (Suggest Resolution: the result card; its answer is side A's text then side B's
+// with LF breaks, after the reason block the prompt asks for), `resolve-all` (Suggest All: `batch finished ok=<n>
+// failed=<m>` once every region ended; with `apply` Apply N and `apply-batch regions [...] error ...`, with `undo` then
+// Undo AI and `unresolved <a>-><b>`) and `explain-conflict` (the tab's chat), each with `close-tab` / `close-window`
+// (as the card shows, before the send) and Windows-only `excluded`, on the conflict `-HistqConflictRun <path>:state`
+// opens, are clicked by their buttons' seam once the file's `.aiignore` check landed and driven by the conflict run
+// (QaAIConflictRun in QaAIRun.cs); the other hooks come with the phases that port their buttons. Evidence goes to
+// `<stateDir>\ai.log` (never a key).
 //
 // Ported from AIStub.swift at ee39bcc (header 1-55, mode 57-90, seams 91-188 without the chat seams, log 189-213,
 // replies 214-337, tool call 338-443, AIStubProtocol 444-547). Windows:

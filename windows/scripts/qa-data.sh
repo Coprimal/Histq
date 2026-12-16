@@ -396,10 +396,42 @@
 #       reword-row: rowIsReword, messageMatches, messageLength > 0; generate: applied.amend as asked), ai.log "apply
 #       <logName> error none card-open false", "form-open <logName> <true|false>" and for the commit box
 #       "commit-box summary ...".
+#       The conflict editor's hooks (M9 task 10.4, QaAIConflictRun; resolve, resolve-all, explain-conflict on the
+#       -HistqConflictRun conflict, with apply, undo, close-tab, close-window or excluded) are graded on their own:
+#       requests.nonStub and requests.hosting 0; refused without the stub or without -HistqConflictRun
+#       (conflictRunGiven false; another refusal is a FAIL); otherwise ok true, exit 0, target "conflict", stateDirMode and
+#       memoryKeychain true, no failedStep, conflictRunGiven, conflictOpened and utf8 true with regions > 0 and
+#       0 < unresolvedAtOpen <= regions, excluded matching the option. excluded: aiIgnore "excluded"; the three buttons
+#       (explain-conflict, resolve, resolve-all) shown, not enabled, reason "This file is excluded by .aiignore"; clicked
+#       false and no "click <hook>"; ai.log "unavailable <hook>: This file is excluded by .aiignore" and "bypass <hook>"
+#       (bypassed true); requests.ai and stubAnswered 0 and no "stub request" line; resolve: the card failed with that
+#       error and ai.log "failed resolution: ..."; resolve-all: the batch finished with ok 0 and failed = targets > 0,
+#       every region failed with it, ai.log "batch finished ok=0 failed=<targets>"; explain-conflict: every chat turn
+#       failed with it, ai.log "chat failed ai explain-conflict: ..."; unchanged and diskUnchanged true. Every other run:
+#       aiIgnore "allowed", clicked true with "click <hook>", no "bypass" line. close-tab / close-window: ai.log
+#       "<option> resolution phase preparing" (resolve), exactly one "<option> resolve-all started <n> of <m>" with m =
+#       unresolvedAtOpen and n <= m (resolve-all) or "<option> chat explain-conflict generating true" (explain-conflict);
+#       action option, done and closed true; requests.ai and stubAnswered 0 and no "stub request" line (close-window:
+#       windowClosed true). Else the stub answered every request (stubAnswered > 0, equal to ai, "stub request" lines),
+#       and resolve: the card finished with answerIsSides (side A then side B, LF breaks) and reasonLength > 0, one
+#       "finished resolution chars <n> first-line "..." reason "..."" line, stubAnswered 1; apply: applied done, landed,
+#       cardClosed and outputMatches true, regions = sessionRegions = changedRegions (one region), sessionRefused false,
+#       unresolvedBefore = unresolvedAtOpen and unresolvedAfter one less, dirty and diskUnchanged true, ai.log "apply
+#       resolution error none card-open false", "form-open resolution false" and one "resolution conflict <k> region <r>
+#       manual-regions [...] changed-regions [<r>] unresolved <a>-><a - 1> line-break ... output ..." line. resolve-all:
+#       batch.targets = unresolvedAtOpen (a region record each), finished with ok = targets and failed 0, every region
+#       finished with answerIsSides and reasonLength > 0, ai.log "batch finished ok=<targets> failed=0", stubAnswered =
+#       targets; apply: applied done, landed, cardClosed, outputMatches, regions = every region record's (sorted) =
+#       sessionRegions, sessionRefused false, unresolvedBefore = unresolvedAtOpen, unresolvedAfter 0, ai.log "apply-batch
+#       regions [<r>, <r>] error none"; undo: undone available, done, backToStart and outputRestored true, unresolved
+#       0 -> unresolvedAtOpen (also sessionBefore / sessionAfter), ai.log "unresolved 0-><unresolvedAtOpen>" and no
+#       "undo unavailable"; diskUnchanged true. explain-conflict: chat opened and started, the first turn
+#       "explain-conflict" finished with replyLength > 0, ai.log "chat finished ai explain-conflict chars <n>" (n > 0),
+#       unchanged and diskUnchanged true.
 #       A missing field is a FAIL. Prints PASS or FAIL per check (values only as booleans, numbers or a type name) and
 #       INFO lines (hook, stub mode, outcome, provider, model, steps, counts; free text withheld when a file holds a
 #       leak); exits 1 on any FAIL, 2 on bad arguments.
-#   windows/scripts/qa-data.sh ai-fixture [--canary] <dir>
+#   windows/scripts/qa-data.sh ai-fixture [--canary [--conflict]] <dir>
 #       The AI chat check's data (M9 gate V2), made here hermetic and fixed like fx-stash (own HOME, no user or system
 #       config, a fixed identity and dates): <dir>/fx-ai.zip (folder ai: a repo with exactly 5 commits on main, user.name
 #       / user.email and core.autocrlf=false in its own .git/config, a clean working tree), <dir>/ai-long-answer.json
@@ -454,6 +486,20 @@
 #       (pr-describe,apply -HistqGitHubStub YES -HistqOpenCreatePR pr-notes), generate-regenerate (generate,regenerate),
 #       generate-cancel (generate,cancel), generate-close-tab and generate-close-window (generate,<option>, graded with
 #       --expect-no-send); each prints its grading lines: check-ai, then check-ai-canary with the run's flags.
+#       --conflict (with --canary only; M9 task 10.4, the conflict editor's AI) also writes <dir>/fx-ai-conflict.zip
+#       (folder ai-conflict) with the same canary: the canary repo at HEAD (its working-tree changes, origin and reflog
+#       dropped), then "Add the shared notes" (shared.txt, next to canary-private.txt), a branch topic and main each
+#       changing shared.txt's lines two and nine and adding a line holding the canary to canary-private.txt, and git merge
+#       topic stopped: shared.txt holds 2 conflicts (visible) and canary-private.txt 1 (excluded by .aiignore; the canary
+#       on both sides, stages 1, 2 and 3 for both files); no remote, no untracked file, the canary in no commit message,
+#       its first 8 hex in no object id and the zip's markers only in canary-private.txt and private/x.txt (a hit stops
+#       it). <dir>/m9-10-canary.ps1 runs them by name as m9-9-canary.ps1 does (fx-ai-conflict.zip, state dir
+#       C:\HistqQA\state\m9-10-<check>, -HistqOpen <copy>\ai-conflict): on shared.txt (-HistqConflictRun shared.txt:state)
+#       resolve (-HistqAI resolve,apply), resolve-all (resolve-all,apply,undo), explain-conflict (explain-conflict),
+#       resolve-close-tab, resolve-all-close-tab, resolve-all-close-window and explain-conflict-close-tab (<hook>,<option>,
+#       graded with --expect-no-send); on canary-private.txt (-HistqConflictRun canary-private.txt:state)
+#       excluded-resolve, excluded-resolve-all and excluded-explain-conflict (<hook>,excluded, graded with
+#       --expect-no-send); each prints its grading lines: check-ai, then check-ai-canary with the run's flags.
 #   windows/scripts/qa-data.sh check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>
 #       Grades a -HistqAIChatAsk run (M9 gate V2; QaAIChatRun in windows/src/Histq.App/Debug/QaAIRun.cs): <probe-dir>
 #       holds the state dir's Probes\ai-chat.json (as Probes/ai-chat.json, ai-chat.json, or a file literally named
@@ -492,13 +538,14 @@
 #       Prints PASS/FAIL per check and "check-ai-chat: PASS|FAIL"; exits 1 on any FAIL, 2 on bad arguments.
 #   windows/scripts/qa-data.sh check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send]
 #       Grades a gate V3 run (M9 task 8.4: -HistqAI explain... or -HistqAIChatAsk with -HistqAIStubTool, made from
-#       ai-fixture --canary; m9-8-canary.ps1 prints each run's flags; M9 task 9.6: a result card run, m9-9-canary.ps1):
+#       ai-fixture --canary; m9-8-canary.ps1 prints each run's flags; M9 task 9.6: a result card run, m9-9-canary.ps1;
+#       M9 task 10.4: a conflict run, m9-10-canary.ps1):
 #       <probe-dir> holds the stub's request captures
 #       (its ai-bodies folder, an ai-bodies.zip of it read in memory, or files literally named "ai-bodies\NNNN.json";
 #       <probe-dir> may also be the ai-bodies folder itself, its parent then being the probe dir), the run's probe file
 #       (Probes/ai-explain.json, Probes/ai-chat.json or a result card run's Probes/ai.json, also at the top or as
-#       "Probes\<name>"; an ai.json whose hook is not generate, improve-message, squash-message or pr-describe is not
-#       counted) and ai.log. <canary-file>
+#       "Probes\<name>"; an ai.json whose hook is not generate, improve-message, squash-message, pr-describe, resolve,
+#       resolve-all or explain-conflict is not counted) and ai.log. <canary-file>
 #       holds HISTQ_CANARY_<32 hex> (the fixture's ~/Downloads/HistqQA-probes/m9/canary.txt). FAIL when: any file under
 #       <probe-dir> (and every member of a zip there) holds the canary or a partial marker of it (the prefix
 #       HISTQ_CANARY_, the canary's first 8 hex, or a sentence of the ignored files: "prefix hit", "first-8 hit",
@@ -507,8 +554,9 @@
 #       and URL alphabets, also across line breaks); every request is scanned whole, the model's tool-call arguments
 #       too (the fixture's hold no partial marker); not exactly one probe file, or one whose requests.nonStub is not 0,
 #       ok not true, refused true, (ai-explain.json) clicked not true or, with an option, action.done not true;
-#       (ai.json) clicked not true, its cancel / close-tab / close-window not done (action), with apply applied.landed
-#       not true, requests.hosting not 0 (pr-describe: not gitHubStub, or hostingStub.nonStub not 0 or
+#       (ai.json) clicked not true (a conflict run's excluded: clicked not false, bypassed not true or aiIgnore not
+#       "excluded"), its cancel / close-tab / close-window not done (action), with apply applied.landed not true, with
+#       undo (a conflict run) undone.backToStart not true, requests.hosting not 0 (pr-describe: not gitHubStub, or hostingStub.nonStub not 0 or
 #       hostingStub.observed not equal to requests.hosting);
 #       requests.ai not equal to requests.stubAnswered; capture numbers (file names and each record's n) other than
 #       exactly 1..requests.stubAnswered, or two copies of a body that differ; no body captured (unless
@@ -526,7 +574,11 @@
 #       and generate-close-window): FAIL unless the probe is ai-explain.json with the option close-tab or close-window
 #       and ai.log has "click <hook>" and "<option> chat <hook> generating ..." lines, or a card run's ai.json whose
 #       action.option is close-tab or close-window and ai.log has "click <hook>" and "<option> <logName> phase
-#       preparing" lines; and no body was captured, requests.stubAnswered is 0 and ai.log has no "stub request",
+#       preparing" lines, or a conflict run's ai.json whose action.option is close-tab or close-window and ai.log has
+#       "click <hook>" and "<option> resolution phase preparing" (resolve), "<option> resolve-all started <n> of <m>"
+#       (resolve-all) or "<option> chat explain-conflict generating ..." (explain-conflict), or a conflict run's
+#       excluded with ai.log "unavailable <hook>: This file is excluded by .aiignore" and "bypass <hook>" and no
+#       "click <hook>"; and no body was captured, requests.stubAnswered is 0 and ai.log has no "stub request",
 #       "stub tool-call", "stub finished", "stub stopLoading", "language" or "blocks" line.
 #       The canary file is skipped when it lies under <probe-dir>. Never prints the canary, its first 8 hex (any form:
 #       every printed line is redacted) or a tool result: hits by file, marker and form, results by sentence name.
@@ -943,7 +995,7 @@ usage() {
     "| check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>] [--rescheduled <prefValue>] [--stopped]" \
     "| check-hints <op-run.json> [--expect <step>=<kind>[,trust]]... | check-trust <trust-host.json> [--trusted|--refused <kind>]" \
     "| check-push <push.json> | check-signin <signin.json> | check-ai <probe-dir> [--typed <query>]" \
-    "| ai-fixture [--canary] <dir> | check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>" \
+    "| ai-fixture [--canary [--conflict]] <dir> | check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>" \
     "| check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send]" \
     "| check-avatars <avatars.json> | check-pr <pr.json> | leak-grep <file|dir>... | persist-profile | pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
@@ -3516,6 +3568,200 @@ def grade_card():
             grade(any(line.startswith("commit-box summary ") for line in log_lines), "ai.log: commit-box summary ...")
 
 
+EXCLUDED = "This file is excluded by .aiignore"
+
+
+def ints(value):
+    return isinstance(value, list) and all(count(item) for item in value)
+
+
+def swift_list(values):
+    """A list of numbers as Swift prints an array: [1, 3]."""
+    return "[" + ", ".join(str(value) for value in values) + "]"
+
+
+def grade_conflict():
+    """A conflict editor run (resolve, resolve-all, explain-conflict; QaAIConflictRun): see the header."""
+    options = get("options") if isinstance(get("options"), list) else []
+    close = next((o for o in ("close-tab", "close-window") if o in options), None)
+    excluded = "excluded" in options
+    dicts = lambda key: get(key) if isinstance(get(key), dict) else {}
+    card, batch, chat, applied, undone, action = (dicts(key) for key in ("card", "batch", "chat", "applied", "undone", "action"))
+    buttons = [b for b in get("buttons") if isinstance(b, dict)] if isinstance(get("buttons"), list) else []
+    region_records = [r for r in batch.get("regionRecords", []) if isinstance(r, dict)] \
+        if isinstance(batch.get("regionRecords"), list) else []
+    turns = [t for t in chat.get("turns", []) if isinstance(t, dict)] if isinstance(chat.get("turns"), list) else []
+    at_open = get("unresolvedAtOpen")
+    print(f"INFO  conflict run: options {', '.join(v(o) for o in options if word.match(str(o))) or 'none'}"
+          + f"  aiIgnore {v(get('aiIgnore')) if word.match(str(get('aiIgnore'))) else show(get('aiIgnore'))}"
+          + f"  regions {show(get('regions'))}  unresolvedAtOpen {show(at_open)}  loadMs {show(get('loadMs'))}"
+          + f"  endedBy {v(get('endedBy')) if word.match(str(get('endedBy'))) else show(get('endedBy'))}")
+    grade(get("target") == "conflict", "the target is conflict", target=get("target") == "conflict")
+    grade(get("stateDirMode") is True and get("memoryKeychain") is True,
+          "a -HistqStateDir run with -HistqKeychain memory", stateDirMode=get("stateDirMode"),
+          memoryKeychain=get("memoryKeychain"))
+    grade(get("failedStep") is MISSING or get("failedStep") is None, "no failed step", failedStep=get("failedStep"))
+    grade(get("conflictRunGiven") is True and get("conflictOpened") is True and get("utf8") is True
+          and count(get("regions")) and get("regions") > 0 and count(at_open) and 0 < at_open <= get("regions"),
+          "the -HistqConflictRun conflict opened (a UTF-8 line merge with unresolved conflicts)",
+          conflictOpened=get("conflictOpened"), regions=get("regions"), unresolvedAtOpen=at_open)
+    grade(get("excluded") is excluded, "the probe's excluded flag is the run's option", excluded=get("excluded"))
+    grade(log is not None, "ai.log read", aiLog=log is not None)
+    stub_lines = [line for line in log_lines if line.startswith("stub request ")]
+    nothing_sent = isinstance(requests, dict) and get("ai", requests) == 0 and get("stubAnswered", requests) == 0 \
+        and not stub_lines
+    if excluded:
+        grade(get("aiIgnore") == "excluded", "the file's .aiignore state: excluded", excluded=get("aiIgnore") == "excluded")
+        seams = sorted(str(b.get("seam")) for b in buttons)
+        grade(seams == ["explain-conflict", "resolve", "resolve-all"]
+              and all(b.get("shown") is True and b.get("enabled") is False and b.get("reason") == EXCLUDED for b in buttons),
+              f"the three AI buttons shown off with \"{EXCLUDED}\"", buttons=len(buttons),
+              off=sum(1 for b in buttons if b.get("shown") is True and b.get("enabled") is False),
+              reason=sum(1 for b in buttons if b.get("reason") == EXCLUDED))
+        grade(get("clicked") is False and f"click {hook}" not in log_lines, "the seam never clicked (no click <hook>)",
+              clicked=get("clicked"))
+        grade(f"unavailable {hook}: {EXCLUDED}" in log_lines, f"ai.log: unavailable <hook>: {EXCLUDED}")
+        grade(get("bypassed") is True and f"bypass {hook}" in log_lines, "asked through the session (ai.log: bypass <hook>)",
+              bypassed=get("bypassed"))
+        grade(nothing_sent, "nothing sent", ai=get("ai", requests), stubAnswered=get("stubAnswered", requests),
+              stubRequests=len(stub_lines))
+        if hook == "resolve":
+            grade(card.get("outcome") == "failed" and EXCLUDED in str(card.get("error")),
+                  "the card failed with the .aiignore error", failed=card.get("outcome") == "failed")
+            grade(any(line.startswith("failed resolution: ") and EXCLUDED in line for line in log_lines),
+                  "ai.log: failed resolution: <the .aiignore error>")
+        elif hook == "resolve-all":
+            targets = batch.get("targets")
+            grade(batch.get("finished") is True and count(targets) and targets > 0 and batch.get("ok") == 0
+                  and batch.get("failed") == targets and len(region_records) == targets
+                  and all(r.get("outcome") == "failed" and EXCLUDED in str(r.get("error")) for r in region_records),
+                  "every region failed with the .aiignore error", finished=batch.get("finished", MISSING),
+                  targets=batch.get("targets", MISSING), ok=batch.get("ok", MISSING), failed=batch.get("failed", MISSING))
+            grade(f"batch finished ok=0 failed={targets}" in log_lines, "ai.log: batch finished ok=0 failed=<targets>")
+        else:
+            grade(len(turns) >= 1 and all(t.get("outcome") == "failed" and EXCLUDED in str(t.get("error")) for t in turns),
+                  "the chat turn failed with the .aiignore error", turns=len(turns))
+            grade(any(line.startswith("chat failed ai explain-conflict: ") and EXCLUDED in line for line in log_lines),
+                  "ai.log: chat failed ai explain-conflict: <the .aiignore error>")
+        grade(get("unchanged") is True and get("diskUnchanged") is True,
+              "the conflict unchanged (Output, its unresolved count, the file on disk)", unchanged=get("unchanged"),
+              diskUnchanged=get("diskUnchanged"))
+        return
+    grade(get("aiIgnore") == "allowed", "the file's .aiignore state: allowed", allowed=get("aiIgnore") == "allowed")
+    grade(get("clicked") is True and f"click {hook}" in log_lines, "the seam clicked (ai.log: click <hook>)",
+          clicked=get("clicked"))
+    grade(not any(line.startswith("bypass ") for line in log_lines), "no bypass")
+    if close:
+        if hook == "resolve":
+            line_ok = f"{close} resolution phase preparing" in log_lines
+            label = f"{close} resolution phase preparing"
+        elif hook == "resolve-all":
+            started = [re.match(rf"^{close} resolve-all started (\d+) of (\d+)$", line) for line in log_lines]
+            started = [m for m in started if m]
+            line_ok = len(started) == 1 and int(started[0].group(2)) == at_open and int(started[0].group(1)) <= at_open
+            label = f"{close} resolve-all started <n> of <unresolvedAtOpen>"
+        else:
+            line_ok = f"{close} chat explain-conflict generating true" in log_lines
+            label = f"{close} chat explain-conflict generating true"
+        grade(line_ok, f"ai.log: {label}")
+        grade(action.get("option") == close and action.get("done") is True and action.get("closed") is True,
+              f"{close} done, what it closed gone", option=action.get("option") == close,
+              done=action.get("done", MISSING), closed=action.get("closed", MISSING))
+        grade(nothing_sent, f"nothing sent (as on the Mac: no stub request after the close)",
+              ai=get("ai", requests), stubAnswered=get("stubAnswered", requests), stubRequests=len(stub_lines))
+        if close == "close-window":
+            grade(get("windowClosed") is True, "the window closed", windowClosed=get("windowClosed"))
+        return
+    answered = get("stubAnswered", requests)
+    grade(isinstance(requests, dict) and count(answered) and answered > 0 and get("ai", requests) == answered and stub_lines,
+          "the stub answered every AI request (stub request lines)", ai=get("ai", requests), stubAnswered=answered,
+          stubRequests=len(stub_lines))
+    if hook == "resolve":
+        grade(card.get("outcome") == "finished" and card.get("answerIsSides") is True and count(card.get("reasonLength"))
+              and card.get("reasonLength") > 0 and count(card.get("answerLength")) and card.get("answerLength") > 0,
+              "the card finished: a reason, then side A then side B with LF breaks",
+              finished=card.get("outcome") == "finished", answerIsSides=card.get("answerIsSides", MISSING),
+              reasonLength=card.get("reasonLength", MISSING))
+        finished = [line for line in log_lines
+                    if re.match(r'^finished resolution chars \d+ first-line ".*" reason ".+"$', line)]
+        grade(len(finished) == 1, "ai.log: finished resolution chars <n> first-line \"...\" reason \"...\" (once)",
+              lines=len(finished))
+        grade(answered == 1, "one request (the region)", stubAnswered=answered)
+        if "apply" in options:
+            regions = applied.get("regions")
+            grade(applied.get("done") is True and applied.get("landed") is True and applied.get("cardClosed") is True
+                  and applied.get("outputMatches") is True and ints(regions) and len(regions) == 1
+                  and applied.get("sessionRegions") == regions and applied.get("sessionRefused") is False
+                  and applied.get("changedRegions") == regions and applied.get("unresolvedBefore") == at_open
+                  and count(at_open) and applied.get("unresolvedAfter") == at_open - 1,
+                  "Apply replaced the region's Output only (one region resolved), the card closed",
+                  done=applied.get("done", MISSING), landed=applied.get("landed", MISSING),
+                  cardClosed=applied.get("cardClosed", MISSING), outputMatches=applied.get("outputMatches", MISSING),
+                  unresolvedBefore=applied.get("unresolvedBefore", MISSING),
+                  unresolvedAfter=applied.get("unresolvedAfter", MISSING))
+            grade(applied.get("dirty") is True and get("diskUnchanged") is True,
+                  "not saved: the editor dirty, the file on disk as at open", dirty=applied.get("dirty", MISSING),
+                  diskUnchanged=get("diskUnchanged"))
+            grade("apply resolution error none card-open false" in log_lines,
+                  "ai.log: apply resolution error none card-open false")
+            grade("form-open resolution false" in log_lines, "ai.log: form-open resolution false")
+            lines = [re.match(r'^resolution conflict (\d+) region (\d+) manual-regions \[([\d, ]*)\] '
+                              r'changed-regions \[([\d, ]*)\] unresolved (\d+)->(\d+) line-break ".*" output ".*"$', line)
+                     for line in log_lines]
+            lines = [m for m in lines if m]
+            m = lines[0] if len(lines) == 1 else None
+            grade(m is not None and ints(regions) and len(regions) == 1 and int(m.group(2)) == regions[0]
+                  and m.group(4) == str(regions[0]) and str(regions[0]) in m.group(3).split(", ")
+                  and count(at_open) and int(m.group(5)) == at_open and int(m.group(6)) == at_open - 1,
+                  "ai.log: resolution conflict <k> region <r> manual-regions [...] changed-regions [<r>] unresolved "
+                  "<a>-><a - 1> line-break ... output ...", lines=len(lines))
+    elif hook == "resolve-all":
+        targets = batch.get("targets")
+        grade(count(targets) and targets == at_open and len(region_records) == targets,
+              "the batch asks every unresolved region", targets=targets, unresolvedAtOpen=at_open)
+        grade(batch.get("finished") is True and batch.get("ok") == targets and batch.get("failed") == 0
+              and all(r.get("outcome") == "finished" and r.get("answerIsSides") is True and count(r.get("reasonLength"))
+                      and r.get("reasonLength") > 0 for r in region_records),
+              "every region finished: a reason, then side A then side B with LF breaks",
+              finished=batch.get("finished", MISSING), ok=batch.get("ok", MISSING), failed=batch.get("failed", MISSING))
+        grade(f"batch finished ok={targets} failed=0" in log_lines, "ai.log: batch finished ok=<targets> failed=0")
+        grade(answered == targets, "one request per region", stubAnswered=answered, targets=targets)
+        if "apply" in options:
+            regions = applied.get("regions")
+            expected = sorted(r.get("region") for r in region_records if count(r.get("region")) or r.get("region") == 0)
+            grade(applied.get("done") is True and applied.get("landed") is True and applied.get("cardClosed") is True
+                  and applied.get("outputMatches") is True and ints(regions) and regions == expected and len(regions) > 0
+                  and applied.get("sessionRegions") == regions and applied.get("sessionRefused") is False
+                  and applied.get("unresolvedBefore") == at_open and applied.get("unresolvedAfter") == 0,
+                  "Apply N replaced every region's Output in one step (none left unresolved), the card closed",
+                  done=applied.get("done", MISSING), landed=applied.get("landed", MISSING),
+                  cardClosed=applied.get("cardClosed", MISSING), outputMatches=applied.get("outputMatches", MISSING),
+                  unresolvedAfter=applied.get("unresolvedAfter", MISSING))
+            grade(ints(regions) and f"apply-batch regions {swift_list(regions)} error none" in log_lines,
+                  "ai.log: apply-batch regions [...] error none")
+        if "undo" in options:
+            grade(undone.get("available") is True and undone.get("done") is True and undone.get("unresolvedBefore") == 0
+                  and undone.get("unresolvedAfter") == at_open and undone.get("backToStart") is True
+                  and undone.get("outputRestored") is True and undone.get("sessionBefore") == 0
+                  and undone.get("sessionAfter") == at_open,
+                  "Undo AI put Output back as it was at open", done=undone.get("done", MISSING),
+                  backToStart=undone.get("backToStart", MISSING), outputRestored=undone.get("outputRestored", MISSING))
+            grade(count(at_open) and f"unresolved 0->{at_open}" in log_lines and "undo unavailable" not in log_lines,
+                  "ai.log: unresolved 0-><unresolvedAtOpen> (back to the start)")
+        grade(get("diskUnchanged") is True, "not saved: the file on disk as at open", diskUnchanged=get("diskUnchanged"))
+    else:
+        first = turns[0] if turns else {}
+        grade(chat.get("opened") is True and chat.get("started") is True and first.get("outcome") == "finished"
+              and first.get("logName") == "explain-conflict" and count(first.get("replyLength"))
+              and first.get("replyLength") > 0, "the chat opened on the conflict and its turn finished",
+              opened=chat.get("opened", MISSING), turns=len(turns), finished=first.get("outcome") == "finished")
+        grade(any((m := re.match(r"^chat finished ai explain-conflict chars (\d+)$", line)) and int(m.group(1)) > 0
+                  for line in log_lines), "ai.log: chat finished ai explain-conflict chars <n> (n > 0)")
+        grade(get("unchanged") is True and get("diskUnchanged") is True,
+              "nothing written (Output, its unresolved count and the file on disk as at open)",
+              unchanged=get("unchanged"), diskUnchanged=get("diskUnchanged"))
+
+
 probe_path, raw = read("ai.json", "Probes/ai.json")
 log_path, log = read("ai.log")
 if raw is None:
@@ -3601,6 +3847,9 @@ grade(isinstance(requests, dict) and all(count(get(key, requests)) for key in ("
 CARD_HOOKS = {"generate": ("commit-box", "commit-message"), "improve-message": ("reword-row", "improve-message"),
               "squash-message": ("squash", "squash-message"), "pr-describe": ("pull-request", "pull-request")}
 card = hook in CARD_HOOKS
+# The conflict editor's hooks (M9 task 10.4, QaAIConflictRun).
+CONFLICT_HOOKS = ("resolve", "resolve-all", "explain-conflict")
+conflict = hook in CONFLICT_HOOKS
 hosted = hook == "pr-describe" and get("gitHubStub") is True and get("refused") is not True
 grade(isinstance(requests, dict) and get("nonStub", requests) == 0,
       "no AI request outside the stub", nonStub=get("nonStub", requests))
@@ -3620,7 +3869,8 @@ stub_on = stub in ("YES", "error")
 refused = get("refused")
 if not stub_on or refused is True:
     allowed = not stub_on or (hook in ("save-key", "custom-key-origin") and get("memoryKeychain") is False) \
-        or (hook == "pr-describe" and get("gitHubStub") is False)
+        or (hook == "pr-describe" and get("gitHubStub") is False) \
+        or (conflict and get("conflictRunGiven") is False)
     grade(allowed and refused is True and outcome == "refused",
           "refused" + ("" if stub_on else " (no stub: no -HistqAIStub YES|error in a -HistqStateDir run)"),
           stubOn=stub_on, refused=refused, outcomeRefused=outcome == "refused")
@@ -3638,6 +3888,10 @@ grade(refused is False, "not refused", refused=refused)
 grade(get("ok") is True and count(get("exit")) and get("exit") == 0, "ok, exit 0", ok=get("ok"), exit=get("exit"))
 if card:
     grade_card()
+    print("check-ai: FAIL" if failed else "check-ai: PASS")
+    sys.exit(1 if failed else 0)
+if conflict:
+    grade_conflict()
     print("check-ai: FAIL" if failed else "check-ai: PASS")
     sys.exit(1 if failed else 0)
 grade(hook in ("test", "load-models", "save-key", "custom-key-origin"),
@@ -3784,11 +4038,15 @@ ai_fixture_env() {
 # (ai-custom-preferences.json); --canary adds the canary repo (fx-ai-canary.zip), its tool lists and the VM's runs; see
 # the header.
 ai_fixture() {
-  local out="" canary=0
+  local out="" canary=0 conflict=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --canary)
         canary=1
+        shift
+        ;;
+      --conflict)
+        conflict=1
         shift
         ;;
       -*) usage ;;
@@ -3800,6 +4058,8 @@ ai_fixture() {
     esac
   done
   [ -n "$out" ] || usage
+  # The conflict repo shares the canary repo's canary (one canary.txt for both zips).
+  [ "$conflict" = 0 ] || [ "$canary" = 1 ] || usage
   mkdir -p "$out"
   qa_tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-ai.XXXXXX")"
   local dir="$qa_tmp/fx/ai"
@@ -3888,7 +4148,7 @@ PY
   for name in ai-long-answer ai-long-answer-slow ai-custom-preferences; do
     echo "OK $out/$name.json"
   done
-  [ "$canary" = 0 ] || ai_canary_fixture "$out" "$dir"
+  [ "$canary" = 0 ] || ai_canary_fixture "$out" "$dir" "$conflict"
 }
 
 # The fixed sentences of the canary's two ignored files (canary-private.txt, then private/x.txt), one per line: partial
@@ -3896,10 +4156,11 @@ PY
 ai_canary_sentences='Private notes: never sent to an AI provider.
 The second private file: kept out of every AI request.'
 
-# ai_canary_fixture <out> <ai repo>: ai-fixture --canary's repo, tool lists and VM runs (see the header). The canary
-# goes only to canary.txt under ~/Downloads/HistqQA-probes/m9 and into the two ignored files; it is never printed.
+# ai_canary_fixture <out> <ai repo> <conflict 0|1>: ai-fixture --canary's repo, tool lists and VM runs (see the header);
+# with --conflict also the conflict repo (ai_conflict_fixture). The canary goes only to canary.txt under
+# ~/Downloads/HistqQA-probes/m9 and into the ignored files; it is never printed.
 ai_canary_fixture() {
-  local out="$1" base="$2"
+  local out="$1" base="$2" conflict="$3"
   local probes="$HOME/Downloads/HistqQA-probes/m9"
   local dir="$qa_tmp/fx/ai-canary"
   local value="" attempt first_sentence second_sentence
@@ -4204,6 +4465,175 @@ print(f"{len(runs)} card runs")
 PY
   mv "$out/m9-9-canary.ps1.partial" "$out/m9-9-canary.ps1"
   echo "OK $out/m9-9-canary.ps1"
+  if [ "$conflict" = 1 ]; then
+    ai_conflict_fixture "$out" "$dir" "$value"
+  fi
+}
+
+# ai_conflict_fixture <out> <canary repo> <canary>: ai-fixture --canary --conflict's repo (fx-ai-conflict.zip, folder
+# ai-conflict) and its VM runs (m9-10-canary.ps1); see the header. Made from a copy of the canary repo at HEAD (its
+# working-tree changes, origin and reflog dropped), with the same canary; the canary is never printed.
+ai_conflict_fixture() {
+  local out="$1" base="$2" value="$3"
+  local dir="$qa_tmp/fx/ai-conflict"
+  cp -R "$base" "$dir"
+  mkdir -p "$dir.home"
+  (
+    cd "$dir"
+    ai_fixture_env "$dir.home"
+    git reset -q --hard HEAD
+    git remote remove origin
+    rm -rf .git/origin.git
+    git reflog expire --expire=now --all
+    git gc -q --prune=now
+    local when
+    when=$(($(git log -1 --format=%ct) + 3600))
+    commit() {
+      git add -A
+      GIT_AUTHOR_DATE="$when +0000" GIT_COMMITTER_DATE="$when +0000" git commit -q -m "$1"
+      when=$((when + 3600))
+    }
+    # shared.txt: two regions the branches change differently (lines two and nine, far enough apart that git keeps them
+    # two conflicts: the two Suggest All asks); canary-private.txt: one conflict, a canary line on each side.
+    shared() {
+      printf 'Shared notes\n\nline one\nline two%s\nline three\nline four\nline five\nline six\nline seven\nline eight\n%s\n' \
+        "$1" 'line nine'"$1" >shared.txt
+    }
+    shared ""
+    commit "Add the shared notes"
+    git switch -q -c topic
+    shared " from topic"
+    printf 'topic %s\n' "$value" >>canary-private.txt
+    commit "Change the notes on topic"
+    git switch -q main
+    shared " from main"
+    printf 'main %s\n' "$value" >>canary-private.txt
+    commit "Change the notes on main"
+    if git merge --no-edit topic >/dev/null 2>&1; then die "fx-ai-conflict: the merge did not stop"; fi
+    [ -f .git/MERGE_HEAD ] || die "fx-ai-conflict: no MERGE_HEAD"
+    local stages
+    stages="$(git ls-files -u -z | tr '\0' '\n' | awk -F'\t' '{ split($1, f, " "); print $2 " " f[3] }' | sort | tr '\n' ';')"
+    [ "$stages" = "canary-private.txt 1;canary-private.txt 2;canary-private.txt 3;shared.txt 1;shared.txt 2;shared.txt 3;" ] \
+      || die "fx-ai-conflict: unexpected unmerged stages: $stages"
+    [ "$(grep -c '^<<<<<<< ' shared.txt)" = 2 ] || die "fx-ai-conflict: shared.txt does not hold 2 conflicts"
+    [ "$(grep -c '^<<<<<<< ' canary-private.txt)" = 1 ] || die "fx-ai-conflict: canary-private.txt does not hold 1 conflict"
+    [ "$(grep -c -F -e "$value" canary-private.txt)" = 3 ] \
+      || die "fx-ai-conflict: canary-private.txt does not hold the canary at its base line and on both sides"
+    [ "$(git show :2:canary-private.txt | grep -c -F -e "$value")" = 2 ] \
+      && [ "$(git show :3:canary-private.txt | grep -c -F -e "$value")" = 2 ] \
+      || die "fx-ai-conflict: a side of canary-private.txt holds no canary line of its own"
+    ! grep -q -i -F -e "HISTQ_CANARY_" shared.txt || die "fx-ai-conflict: shared.txt holds a canary marker"
+    [ "$(git show HEAD:.aiignore)" = "$(printf 'canary-private.txt\nprivate/')" ] || die "fx-ai-conflict: .aiignore not committed"
+    [ -z "$(git ls-files --others --exclude-standard)" ] || die "fx-ai-conflict: untracked files"
+    [ -z "$(git remote)" ] || die "fx-ai-conflict: a remote"
+    [[ "$(git log --all --format=%B; cat .git/MERGE_MSG)" != *"$value"* ]] || die "fx-ai-conflict: a commit message holds the canary"
+    # The first 8 hex in no object id, nor in the ids of the conflicted files as they are now.
+    [[ "$(git cat-file --batch-all-objects --batch-check='%(objectname)'
+      git hash-object canary-private.txt shared.txt)" != *"${value:13:8}"* ]] \
+      || die "fx-ai-conflict: the canary's first 8 hex are in an object id; run ai-fixture --canary --conflict again"
+  )
+  rm -rf "$dir.home"
+  zip_fixture "$dir" "$out/fx-ai-conflict.zip" >/dev/null
+  # The canary and its partial markers in the zip (any case): only in the two ignored files, each sentence in its own.
+  QA_CANARY="$value" QA_CANARY_SENTENCES="$ai_canary_sentences" python3 -I - "$out/fx-ai-conflict.zip" <<'PY' \
+    || die "ai-fixture --conflict: the canary or a partial marker is in another file of the zip"
+import os
+import sys
+import zipfile
+
+canary = os.environ["QA_CANARY"]
+first, second = os.environ["QA_CANARY_SENTENCES"].splitlines()
+both = ["ai-conflict/canary-private.txt", "ai-conflict/private/x.txt"]
+markers = [(canary, both), ("HISTQ_CANARY_", both), (canary[13:21], both), (first, both[:1]), (second, both[1:])]
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    contents = [(member.filename, archive.read(member).lower()) for member in archive.infolist()]
+for marker, expected in markers:
+    holding = sorted(name for name, content in contents if marker.lower().encode() in content)
+    if holding != expected:
+        sys.exit(1)
+PY
+  echo "OK $out/fx-ai-conflict.zip: folder ai-conflict, merging topic into main stopped on shared.txt (2 conflicts)" \
+    "and canary-private.txt (1 conflict, a canary line on each side; .aiignore excludes it); no remote"
+  # The conflict editor's runs (M9 task 10.4): m9-10-canary.ps1.
+  python3 -I - "$out/m9-10-canary.ps1.partial" <<'PY'
+import sys
+
+
+def ps(text):
+    """A PowerShell single-quoted literal."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+visible = ["-HistqConflictRun", "shared.txt:state"]
+excluded = ["-HistqConflictRun", "canary-private.txt:state"]
+# Each run: its name, Histq's flags and check-ai-canary's flags (check-ai takes none). No value holds a space or a
+# quote, so Start-Process passes each as one argument.
+runs = [
+    ("resolve", ["-HistqAI", "resolve,apply"] + visible, ""),
+    ("resolve-all", ["-HistqAI", "resolve-all,apply,undo"] + visible, ""),
+    ("explain-conflict", ["-HistqAI", "explain-conflict"] + visible, ""),
+    # As on the Mac: closed as the card (the batch card, the chat's turn) shows, before anything is sent.
+    ("resolve-close-tab", ["-HistqAI", "resolve,close-tab"] + visible, "--expect-no-send"),
+    ("resolve-all-close-tab", ["-HistqAI", "resolve-all,close-tab"] + visible, "--expect-no-send"),
+    ("resolve-all-close-window", ["-HistqAI", "resolve-all,close-window"] + visible, "--expect-no-send"),
+    ("explain-conflict-close-tab", ["-HistqAI", "explain-conflict,close-tab"] + visible, "--expect-no-send"),
+    # canary-private.txt's own conflict: the buttons off with the .aiignore text, asked through the session anyway.
+    ("excluded-resolve", ["-HistqAI", "resolve,excluded"] + excluded, "--expect-no-send"),
+    ("excluded-resolve-all", ["-HistqAI", "resolve-all,excluded"] + excluded, "--expect-no-send"),
+    ("excluded-explain-conflict", ["-HistqAI", "explain-conflict,excluded"] + excluded, "--expect-no-send"),
+]
+for _, flags, _ in runs:
+    assert not any(" " in flag or '"' in flag or "'" in flag for flag in flags)
+table = "\n".join(f"    {ps(check)} = @{{ Flags = @({', '.join(ps(flag) for flag in flags)}); Grade = {ps(grade)} }}"
+                  for check, flags, grade in runs)
+script = f"""# m9-10-canary.ps1, written by windows/scripts/qa-data.sh ai-fixture --canary --conflict: one conflict editor run
+# (M9 task 10.4) by name. Needs fx-ai-conflict.zip and this file in C:\\HistqQA\\data, and the app in
+# C:\\HistqQA\\builds\\arm64. Each run expands a fresh copy of the repo into C:\\HistqQA\\data\\<name>, runs Histq with the
+# fresh state dir C:\\HistqQA\\state\\<name> (name m9-10-<check>; preferences.json with auto-fetch off), -HistqAIStub YES,
+# -HistqKeychain memory and the run's flags (-HistqAI <hook>[,options] and -HistqConflictRun <file>:state), zips the
+# state dir's ai-bodies into ai-bodies.zip there, lists the Credential Manager targets starting with Histq/ (none
+# expected) and exits with Histq's code. It ends with the run's grading lines for the Mac: check-ai, then
+# check-ai-canary with the run's flags (--expect-no-send for a close before the send and for canary-private.txt's
+# conflict); -Check without a name lists the runs with those flags.
+# Usage: powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m9-10-canary.ps1 -Check <check>
+param([string]$Check = '')
+$ErrorActionPreference = 'Stop'
+$exe = 'C:\\HistqQA\\builds\\arm64\\Histq.exe'
+$data = 'C:\\HistqQA\\data'
+$runs = [ordered]@{{
+{table}
+}}
+if (-not $runs.Contains($Check)) {{
+    foreach ($key in $runs.Keys) {{ Write-Output (($key + ' ' + ($runs[$key].Flags -join ' ') + ' | grade ' + $runs[$key].Grade).TrimEnd()) }}
+    exit 2
+}}
+$name = 'm9-10-' + $Check
+$state = Join-Path 'C:\\HistqQA\\state' $name
+$copy = Join-Path $data $name
+foreach ($path in @($state, $copy)) {{
+    if (Test-Path $path) {{ Remove-Item -Recurse -Force $path }}
+}}
+New-Item -ItemType Directory -Force $state | Out-Null
+Expand-Archive -Path (Join-Path $data 'fx-ai-conflict.zip') -DestinationPath $copy
+[IO.File]::WriteAllText((Join-Path $state 'preferences.json'), '{{"autoFetchMinutes":0}}')
+$arguments = @('-HistqStateDir', $state, '-HistqOpen', (Join-Path $copy 'ai-conflict'), '-HistqAIStub', 'YES', '-HistqKeychain', 'memory') + $runs[$Check].Flags
+$process = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
+$bodies = Join-Path $state 'ai-bodies'
+if (Test-Path $bodies) {{
+    Compress-Archive -Force -Path $bodies -DestinationPath (Join-Path $state 'ai-bodies.zip')
+}}
+$targets = @(cmdkey.exe /list | Select-String -SimpleMatch 'Histq/').Count
+Write-Output ($name + ' exit ' + $process.ExitCode + ', Credential Manager targets Histq/: ' + $targets)
+Write-Output ('grade: windows/scripts/qa-data.sh check-ai <' + $state + ' copy>')
+Write-Output (('grade: windows/scripts/qa-data.sh check-ai-canary <' + $state + ' copy> ~/Downloads/HistqQA-probes/m9/canary.txt ' + $runs[$Check].Grade).TrimEnd())
+exit $process.ExitCode
+"""
+with open(sys.argv[1], "w", encoding="utf-8", newline="\r\n") as f:
+    f.write(script)
+print(f"{len(runs)} conflict runs")
+PY
+  mv "$out/m9-10-canary.ps1.partial" "$out/m9-10-canary.ps1"
+  echo "OK $out/m9-10-canary.ps1"
 }
 # check-ai-chat <probe-dir> --case <case>: grades a -HistqAIChatAsk run (QaAIChatRun in
 # windows/src/Histq.App/Debug/QaAIRun.cs; M9 gate V2): <probe-dir>/Probes/ai-chat.json, ai.log, the chat files; see the
@@ -4826,9 +5256,12 @@ grade(not hits, f"no canary and no partial marker (the prefix, {len(SENTENCES)} 
       " file(s) and zip member(s), raw, JSON-escaped or base64")
 
 # The run's probe file: zero AI requests outside the stub, the run's own verdict. Probes/ai.json counts only as a result
-# card run's (its hook generate, improve-message, squash-message or pr-describe; the Settings runs write the same name).
+# card run's (its hook generate, improve-message, squash-message or pr-describe; the Settings runs write the same name)
+# or a conflict run's (resolve, resolve-all, explain-conflict; M9 task 10.4).
 CARD_LOG_NAMES = {"generate": "commit-message", "improve-message": "improve-message",
                   "squash-message": "squash-message", "pr-describe": "pull-request"}
+CONFLICT_HOOKS = ("resolve", "resolve-all", "explain-conflict")
+EXCLUDED = "This file is excluded by .aiignore"
 
 
 def card_probe(path):
@@ -4837,7 +5270,7 @@ def card_probe(path):
             value = json.loads(decode(f.read()))
     except (OSError, ValueError):
         return True  # read again below, where its failure is graded
-    return isinstance(value, dict) and value.get("hook") in CARD_LOG_NAMES
+    return isinstance(value, dict) and (value.get("hook") in CARD_LOG_NAMES or value.get("hook") in CONFLICT_HOOKS)
 
 
 probes = []
@@ -4846,12 +5279,12 @@ for probe_name in ("ai-explain.json", "ai-chat.json", "ai.json"):
                       os.path.join(folder, "Probes\\" + probe_name)):
         if os.path.isfile(candidate):
             if probe_name == "ai.json" and not card_probe(candidate):
-                say("INFO  ai.json is not a result card run's (its hook is not a card hook): not counted")
+                say("INFO  ai.json is not a result card or conflict run's (its hook is neither): not counted")
                 break
             probes.append((probe_name, candidate))
             break
 grade(len(probes) == 1,
-      f"one probe file (Probes/ai-explain.json, Probes/ai-chat.json or a card run's Probes/ai.json): {len(probes)}")
+      f"one probe file (Probes/ai-explain.json, Probes/ai-chat.json or a card or conflict run's Probes/ai.json): {len(probes)}")
 probe_kind, probe = None, None
 if probes:
     probe_kind, path = probes[0]
@@ -4892,7 +5325,16 @@ if probe is not None:
         options = probe.get("options") if isinstance(probe.get("options"), list) else []
         action = probe.get("action") if isinstance(probe.get("action"), dict) else {}
         applied = probe.get("applied") if isinstance(probe.get("applied"), dict) else {}
-        grade(probe.get("clicked") is True, f"{probe_kind}: the hook {v(probe.get('hook'))} clicked")
+        if probe.get("hook") in CONFLICT_HOOKS and "excluded" in options:
+            # canary-private.txt's conflict: its buttons off (never clicked), asked through the session instead.
+            grade(probe.get("clicked") is False and probe.get("bypassed") is True and probe.get("aiIgnore") == "excluded",
+                  f"{probe_kind}: the {v(probe.get('hook'))} buttons off for the excluded file, asked through the session")
+        else:
+            grade(probe.get("clicked") is True, f"{probe_kind}: the hook {v(probe.get('hook'))} clicked")
+        if probe.get("hook") in CONFLICT_HOOKS and "undo" in options:
+            undone = probe.get("undone") if isinstance(probe.get("undone"), dict) else {}
+            grade(undone.get("backToStart") is True, f"{probe_kind}: Undo AI back to the start (undone.backToStart "
+                  f"{json.dumps(undone.get('backToStart'))})")
         for option in ("cancel", "close-tab", "close-window"):
             if option in options:
                 grade(action.get("option") == option and action.get("done") is True,
@@ -5079,25 +5521,37 @@ elif probe_kind == "ai-chat.json":
     grade(False, "a chat tool run needs --expect-calls <n> (its count in ai-canary-tools.txt and m9-8-canary.ps1)")
 if no_send:
     # As on the Mac: the close came right after the click (a result card: as the card showed), before the context was
-    # sent.
+    # sent; or (a conflict run's excluded) the file's buttons were off and the session's own check sent nothing.
     card_run = probe_kind == "ai.json"
     grade(probe_kind in ("ai-explain.json", "ai.json"),
-          "--expect-no-send: an explain run (Probes/ai-explain.json) or a result card run (Probes/ai.json)")
+          "--expect-no-send: an explain run (Probes/ai-explain.json) or a card or conflict run (Probes/ai.json)")
+    hook = probe.get("hook") if probe else None
+    options = probe.get("options") if probe and isinstance(probe.get("options"), list) else []
+    excluded = card_run and hook in CONFLICT_HOOKS and "excluded" in options
     if card_run:
         action = probe.get("action") if isinstance(probe.get("action"), dict) else {}
         option = action.get("option")
     else:
         option = probe.get("option") if probe else None
-    grade(option in ("close-tab", "close-window"), f"--expect-no-send: the option close-tab or close-window ({v(option)})")
-    hook = probe.get("hook") if probe else None
-    grade(any(line.split(" ", 1)[-1] == f"click {hook}" for line in lines), f"ai.log: click {v(hook)}")
-    if card_run:
-        log_name = CARD_LOG_NAMES.get(hook, "?")
-        grade(any(re.match(rf"\d+ {re.escape(str(option))} {re.escape(log_name)} phase preparing$", line) for line in lines),
-              f"ai.log: {v(option)} {v(log_name)} phase preparing")
+    if excluded:
+        grade(any(line.split(" ", 1)[-1] == f"unavailable {hook}: {EXCLUDED}" for line in lines),
+              f"ai.log: unavailable {v(hook)}: {EXCLUDED}")
+        grade(any(line.split(" ", 1)[-1] == f"bypass {hook}" for line in lines), f"ai.log: bypass {v(hook)}")
+        grade(not any(line.split(" ", 1)[-1] == f"click {hook}" for line in lines), f"ai.log: no click {v(hook)}")
     else:
-        grade(any(re.match(rf"\d+ {re.escape(str(option))} chat {re.escape(str(hook))} generating ", line) for line in lines),
-              f"ai.log: {v(option)} chat {v(hook)}")
+        grade(option in ("close-tab", "close-window"),
+              f"--expect-no-send: the option close-tab or close-window ({v(option)}), or a conflict run's excluded")
+        grade(any(line.split(" ", 1)[-1] == f"click {hook}" for line in lines), f"ai.log: click {v(hook)}")
+        if card_run and hook == "resolve-all":
+            grade(any(re.match(rf"\d+ {re.escape(str(option))} resolve-all started \d+ of \d+$", line) for line in lines),
+                  f"ai.log: {v(option)} resolve-all started <n> of <m>")
+        elif card_run and hook != "explain-conflict":
+            log_name = {**CARD_LOG_NAMES, "resolve": "resolution"}.get(hook, "?")
+            grade(any(re.match(rf"\d+ {re.escape(str(option))} {re.escape(log_name)} phase preparing$", line)
+                      for line in lines), f"ai.log: {v(option)} {v(log_name)} phase preparing")
+        else:
+            grade(any(re.match(rf"\d+ {re.escape(str(option))} chat {re.escape(str(hook))} generating ", line)
+                      for line in lines), f"ai.log: {v(option)} chat {v(hook)}")
     grade(answered == 0, f"requests.stubAnswered 0 ({json.dumps(requests.get('stubAnswered'))})")
     sent = [line for line in lines
             if re.match(r"\d+ (?:stub request|stub tool-call|stub finished|stub stopLoading|language |blocks \[)", line)]

@@ -16,12 +16,19 @@
 // (`-HistqOpenCreatePR <branch>`, `-HistqGitHubStub YES`) so the button's seam clicks it, does the Mac's card seams
 // (AIResultSheet.swift 431-497 at ee39bcc) through the card's QA hooks, and writes `<stateDir>\Probes\ai.json`, graded by
 // `qa-data.sh check-ai` and its request bodies by `qa-data.sh check-ai-canary`.
+// `-HistqAI resolve|resolve-all|explain-conflict[,apply][,undo][,close-tab|,close-window][,excluded]` (M9 task 10.4):
+// the conflict run (QaAIConflictRun at the end of this file) opens the `-HistqConflictRun <path>:state` conflict as the
+// conflict run does, waits for its `.aiignore` check, and lets the button's seam click Suggest Resolution, Suggest All
+// or Explain Conflict (`excluded`: checks the three are off with the `.aiignore` text, then asks through the session
+// as the buttons would, which must send nothing), into `<stateDir>\Probes\ai.json`, graded by `qa-data.sh check-ai` and
+// its request bodies by `qa-data.sh check-ai-canary`.
 // `-HistqAIChatAsk <text>` (M9 task 7.5, gate V2): the chat run (QaAIChatRun below) clicks the first tab's AI bubble,
 // asks once the AI is ready and times the stream against the stub's chunk stamps into `<stateDir>\Probes\ai-chat.json`,
 // graded by `qa-data.sh check-ai-chat`. The chat views' QA hooks (AIChatBubble, AIChatPanel, AIChatMessageView) are
 // implemented at the end of this file.
 using System.Diagnostics;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text.Json;
 using Histq.App.AI;
 using Histq.App.AI.Chat;
@@ -84,7 +91,9 @@ namespace Histq.App
     /// (all 0) and exit 2. <c>explain</c>, <c>explain-wip</c> and <c>explain-unstaged</c> are the explain run's
     /// (<see cref="QaAIExplainRun"/>,
     /// <c>Probes\ai-explain.json</c>); <c>generate</c>, <c>improve-message</c>, <c>squash-message</c> and
-    /// <c>pr-describe</c> the result card's run (<see cref="QaAICardRun"/>, <c>Probes\ai.json</c> too). A hook of a later
+    /// <c>pr-describe</c> the result card's run (<see cref="QaAICardRun"/>, <c>Probes\ai.json</c> too); <c>resolve</c>,
+    /// <c>resolve-all</c> and <c>explain-conflict</c> the conflict run (<see cref="QaAIConflictRun"/>, <c>Probes\ai.json</c>
+    /// too). A hook of a later
     /// phase with the stub on is left to its button's seam: no probe here. Never a key: texts are the pane's own (the provider's error text is redacted and
     /// never holds the key), the rest booleans, counts and ms.
     /// </para>
@@ -146,6 +155,13 @@ namespace Histq.App
             {
                 // The result card's buttons (M9 task 9.6): its own run, the same probe file name.
                 new QaAICardRun(hook).Start(windows, ready, paths);
+                return;
+            }
+
+            if (hook is not null && QaAIFlags.ConflictHooks.Contains(hook, StringComparer.Ordinal))
+            {
+                // The conflict editor's AI buttons (M9 task 10.4): its own run, the same probe file name.
+                new QaAIConflictRun(hook).Start(windows, ready, paths);
                 return;
             }
 
@@ -3539,6 +3555,1519 @@ namespace Histq.App
             public int Answered { get; set; }
             public int NonStub { get; set; }
             public int Observed { get; set; }
+        }
+
+        private sealed class StepProbe
+        {
+            public string Id { get; set; } = string.Empty;
+            public double Ms { get; set; }
+        }
+    }
+}
+
+namespace Histq.App.AI
+{
+    /// <summary>Suggest All's card QA hooks (AIBatchSheet.cs), raised for <see cref="QaAIConflictRun"/>, which does the
+    /// Mac's batch seams (AIBatchSheet.swift 170-201 at ee39bcc) and records the batch. UI thread.</summary>
+    internal sealed partial class AIBatchSheet
+    {
+        /// <summary>The card shows and its batch started, in the click's call.</summary>
+        internal static event Action<AIBatchSheet>? QaBatchShown;
+
+        /// <summary>Region <c>index</c>'s run was started.</summary>
+        internal static event Action<AIBatchSheet, int>? QaBatchRegionStarted;
+
+        /// <summary>Region <c>index</c>'s run ended with an answer or a failure.</summary>
+        internal static event Action<AIBatchSheet, int>? QaBatchRegionEnded;
+
+        /// <summary>The batch stopped asking: the regions with an answer and the failed ones.</summary>
+        internal static event Action<AIBatchSheet, int, int>? QaBatchFinished;
+
+        /// <summary>An action of the card, before it runs: apply, cancel, close, continue or escape.</summary>
+        internal static event Action<AIBatchSheet, string>? QaBatchAction;
+
+        /// <summary>Apply N's outcome: the regions it wrote (region order), or why it wrote nothing.</summary>
+        internal static event Action<AIBatchSheet, IReadOnlyList<int>, string?>? QaBatchApplied;
+
+        partial void QaShown() => QaBatchShown?.Invoke(this);
+
+        partial void QaRegionStarted(int index) => QaBatchRegionStarted?.Invoke(this, index);
+
+        partial void QaRegionEnded(int index) => QaBatchRegionEnded?.Invoke(this, index);
+
+        partial void QaFinished(int ok, int failed) => QaBatchFinished?.Invoke(this, ok, failed);
+
+        partial void QaAction(string action) => QaBatchAction?.Invoke(this, action);
+
+        partial void QaApplied(IReadOnlyList<int> regions, string? refusal) => QaBatchApplied?.Invoke(this, regions, refusal);
+
+        /// <summary>The tab whose card this is.</summary>
+        internal RepoTabSession QaSession => _session;
+    }
+}
+
+namespace Histq.App.Repo
+{
+    /// <summary>The conflict editor's AI Apply and Undo AI QA hooks (RepoTabSession.Conflict.cs), raised for
+    /// <see cref="QaAIConflictRun"/>. UI thread.</summary>
+    internal sealed partial class RepoTabSession
+    {
+        /// <summary>An AI Apply ended: the regions given, and why it wrote nothing (null when it went through).</summary>
+        internal static event Action<RepoTabSession, IReadOnlyList<int>, string?>? QaAIApplied;
+
+        /// <summary>Undo AI went through: the unresolved count before and after.</summary>
+        internal static event Action<RepoTabSession, int, int>? QaAIUndone;
+
+        partial void QaAIResolutionsApplied(IReadOnlyList<int> regions, string? refusal) =>
+            QaAIApplied?.Invoke(this, regions, refusal);
+
+        partial void QaAIResolutionsUndone(int unresolvedBefore, int unresolvedAfter) =>
+            QaAIUndone?.Invoke(this, unresolvedBefore, unresolvedAfter);
+    }
+}
+
+namespace Histq.App.Conflict
+{
+    /// <summary>What <see cref="QaAIConflictRun"/> reads of Output's header.</summary>
+    internal sealed partial class ConflictEditorView
+    {
+        /// <summary>Explain Conflict, Suggest Resolution and Suggest All as drawn: each pair's seam, whether one of its
+        /// two (labelled or icon-only) is drawn, and that one's reason to be off (null: enabled; the set-up hint
+        /// until the provider is ready).</summary>
+        internal IReadOnlyList<(string Seam, bool Shown, string? Reason)> QaAIButtons() =>
+            [.. new[] { _explain, _resolve, _suggestAll }.Select(pair =>
+                pair.FirstOrDefault(button => button.Visibility == Visibility.Visible) is { } shown
+                    ? (shown.Seam, true, shown.Reason)
+                    : (pair[0].Seam, false, pair[0].Reason))];
+    }
+}
+
+namespace Histq.App
+{
+    /// <summary>
+    /// <c>-HistqAI resolve|resolve-all|explain-conflict[,option...]</c> with <c>-HistqConflictRun &lt;path&gt;:state</c>
+    /// (QA builds only; M9 task 10.4; the Mac's conflict seams, AIStub.swift 21-40, AIResultSheet.swift 431-497 and
+    /// AIBatchSheet.swift 170-201 at ee39bcc): once the launch's windows settled and the front window's tab shows its
+    /// complete log, the WIP row is selected and <c>&lt;path&gt;</c>'s conflict editor opened as the conflict run opens
+    /// it (<see cref="QaRepoProbes.OpenConflictForAIAsync"/>; the repo probes leave the flag to this run, which takes no
+    /// step but <c>state</c>); then it waits for the file's <c>.aiignore</c> check (the AI buttons stay hidden until it
+    /// landed), and the button's own seam (<see cref="AI.AIHookButton"/>) clicks Suggest Resolution (<c>resolve</c>: the
+    /// result card), Suggest All (<c>resolve-all</c>: the batch card) or Explain Conflict (<c>explain-conflict</c>: the
+    /// tab's chat) once it shows enabled.
+    /// <list type="bullet">
+    /// <item><c>resolve</c>: <c>finished resolution chars &lt;n&gt; first-line "…" reason "…"</c> (or <c>failed
+    /// resolution: …</c>; on a file whose <c>.aiignore</c> state is not allowed, only the counts: <c>finished resolution
+    /// chars &lt;n&gt; reason chars &lt;m&gt; text withheld (.aiignore &lt;state&gt;)</c>); <c>apply</c> presses Apply
+    /// on the next dispatcher turn, then <c>apply resolution error none card-open false</c>, <c>form-open resolution
+    /// false</c> and <c>resolution conflict &lt;k&gt; region &lt;r&gt; manual-regions [...] changed-regions [...]
+    /// unresolved &lt;a&gt;-&gt;&lt;b&gt; line-break "…" output "…"</c>, as on the Mac.</item>
+    /// <item><c>resolve-all</c>: <c>batch finished ok=&lt;n&gt; failed=&lt;m&gt;</c> once every region ended;
+    /// <c>apply</c> presses Apply N on the next dispatcher turn (<c>apply-batch regions [...] error none</c>) and
+    /// <c>undo</c> then does Undo AI as its button does (<c>unresolved &lt;a&gt;-&gt;&lt;b&gt;</c>, or <c>undo
+    /// unavailable</c>).</item>
+    /// <item><c>explain-conflict</c>: the chat opens on the conflict and its turn ends (the stub's <c>chat finished ai
+    /// explain-conflict chars &lt;n&gt;</c>); nothing is written.</item>
+    /// <item><c>close-tab</c> / <c>close-window</c>: the tab (as Ctrl+W: its window too when it was the last tab) or the
+    /// window closed in the call that shows the card (<c>close-tab|close-window resolution phase preparing</c>), the batch
+    /// card (<c>close-tab|close-window resolve-all started &lt;n&gt; of &lt;m&gt;</c>), or on the dispatcher turn after
+    /// the chat turn started (<c>close-tab|close-window chat explain-conflict generating true</c>), before anything is
+    /// sent.</item>
+    /// <item>Windows-only <c>excluded</c> (a file <c>.aiignore</c> matches, such as the canary fixture's
+    /// <c>canary-private.txt</c>): the seam never clicks; the run checks that the three buttons show off with "This file
+    /// is excluded by .aiignore", then asks through the session as the hook's button would (<c>bypass
+    /// &lt;hook&gt;</c>): the card, every region of the batch or the chat turn must fail with the <c>.aiignore</c>
+    /// error, nothing is sent and the conflict is unchanged.</item>
+    /// </list>
+    /// <para>
+    /// <c>&lt;stateDir&gt;\Probes\ai.json</c> (target <c>conflict</c>) holds the flags, the conflict (<c>conflictPath</c>,
+    /// <c>regions</c>, <c>unresolvedAtOpen</c>, <c>aiIgnore</c>), the buttons as drawn (<c>buttons</c>), whether the seam
+    /// clicked, the card (<c>card</c>), the batch (<c>batch</c>: its regions' outcomes) or the chat (<c>chat</c>), the
+    /// option done (<c>action</c>), what Apply landed (<c>applied</c>) and what Undo AI put back (<c>undone</c>), each as
+    /// lengths, counts and booleans (the answer compared with side A then side B, the Output region with the answer as
+    /// Apply converts it, the file on disk with itself at open), <c>unchanged</c> (Output and its unresolved count as at
+    /// open), the request counts and the steps; never file text. <c>ok</c> is decided at the end (see
+    /// <see cref="Check"/>); the file is written interim (<c>ok</c> and <c>exit</c> left out) when a window closes.
+    /// Without the stub or a state dir, without <c>-HistqConflictRun</c>, with steps other than <c>state</c>, or with
+    /// options the hook does not take, it refuses before anything opens (<c>refused</c> true, exit 2). Quits as File ›
+    /// Exit saves and exits 0, 1 when a check failed, 3 when not done in 3 minutes; a close option ends the process (or
+    /// the run 5 s after the close). Graded by <c>qa-data.sh check-ai</c>; its request bodies by <c>qa-data.sh
+    /// check-ai-canary</c>.
+    /// </para>
+    /// </summary>
+    internal sealed class QaAIConflictRun
+    {
+        /// <summary>The <c>.aiignore</c> text of the three buttons on an excluded file (RepoTabSession.Conflict.cs).</summary>
+        private const string ExcludedReason = "This file is excluded by .aiignore";
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(3);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan OpenLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan StepLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan EndLimit = TimeSpan.FromMinutes(1);
+        private static readonly TimeSpan CloseFallback = TimeSpan.FromSeconds(5);
+
+        private const int MaxTurns = 20;
+        private const int MaxActions = 20;
+
+        private readonly string _hook;
+        private readonly IReadOnlySet<string> _options = QaAIFlags.Options;
+        private readonly ConflictProbe _result = new();
+        private readonly Lock _gate = new();
+        private readonly Stopwatch _clock = new();
+        private DispatcherQueue? _dispatcher;
+        private WindowManager? _windows;
+        private string _file = string.Empty;
+        private string _path = string.Empty;
+        private string _step = "load";
+        private int _finished;
+        private MainWindow? _window;
+        private Guid _tabId;
+        private RepoTabSession? _session;
+        private AIChatModel? _model;
+        private AI.AIResultSheet? _sheet;
+        private AI.AIBatchSheet? _batchSheet;
+        private bool _closeTaken;
+        private bool _applyTaken;
+        private bool _bypassed;
+        private int _fallbackArmed;
+
+        /// <summary>The conflict as opened: Output's text, its unresolved count and the file's bytes' hash.</summary>
+        private string? _outputAtOpen;
+        private int _unresolvedAtOpen = -1;
+        private byte[]? _hashAtOpen;
+
+        /// <summary>What the session's own hook said of the last AI Apply (its regions, its refusal).</summary>
+        private (List<int> Regions, string? Refusal)? _sessionApplied;
+
+        /// <param name="hook">One of <see cref="QaAIFlags.ConflictHooks"/>.</param>
+        internal QaAIConflictRun(string hook) => _hook = hook;
+
+        /// <summary>The close option: <c>close-tab</c> or <c>close-window</c>; null without one.</summary>
+        private string? CloseOption =>
+            _options.Contains("close-tab") ? "close-tab" : _options.Contains("close-window") ? "close-window" : null;
+
+        /// <summary><c>excluded</c>: the file is one <c>.aiignore</c> matches; nothing may be sent.</summary>
+        private bool Excluded => _options.Contains("excluded");
+
+        /// <summary>The job's log name (the card's, the batch's hook, the chat turn's).</summary>
+        private string LogName => _hook switch
+        {
+            "resolve" => "resolution",
+            "resolve-all" => "resolve-all",
+            _ => "explain-conflict",
+        };
+
+        /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "ai.json");
+            _dispatcher = DispatcherQueue.GetForCurrentThread();
+            _windows = windows;
+            string? spec = QaAIFlags.ConflictRun;
+            int colon = spec?.IndexOf(':', StringComparison.Ordinal) ?? -1;
+            _path = colon > 0 ? spec![..colon] : string.Empty;
+            string[] steps = colon > 0
+                ? spec![(colon + 1)..].Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                : [];
+            lock (_gate)
+            {
+                _result.Hook = _hook;
+                _result.Options = [.. _options.Order(StringComparer.Ordinal).Select(option => DisplayText.Sanitize(option, 64))];
+                _result.StubFlag = QaAIFlags.StubGiven;
+                _result.StubMode = AIStub.Mode;
+                _result.StateDirMode = paths.IsStateDirMode;
+                _result.MemoryKeychain = AIKeys.IsInMemory;
+                _result.ConflictRunGiven = spec is not null;
+                _result.ConflictPath = _path.Length > 0 ? DisplayText.Sanitize(_path, 200) : null;
+                _result.Excluded = Excluded;
+            }
+
+            string? refusal = !paths.IsStateDirMode
+                ? $"refused: {StatePaths.StateDirFlag} <dir> is required: the conflict run works only in state-dir runs"
+                : !AIStub.IsEnabled
+                    ? $"refused: {QaAIFlags.StubFlag} YES|error is required: without it the conflict's AI would reach a real provider"
+                : spec is null
+                    ? $"refused: {_hook} needs {QaAIFlags.ConflictRunFlag} <path>:state (the conflict to open)"
+                : colon <= 0
+                    ? $"refused: {QaAIFlags.ConflictRunFlag} must be <path>:<steps>"
+                : steps.Any(step => step != "state")
+                    ? $"refused: with {_hook} the conflict run takes no step but state"
+                : OptionRefusal();
+            if (refusal is not null)
+            {
+                _ = RefuseAsync(ready, refusal);
+                return;
+            }
+
+            // Before any await: a seam can click as soon as its button shows.
+            AI.AIResultSheet.QaCardShown += OnCardShown;
+            AI.AIResultSheet.QaCardFirstWords += OnCardFirstWords;
+            AI.AIResultSheet.QaCardEnded += OnCardEnded;
+            AI.AIBatchSheet.QaBatchShown += OnBatchShown;
+            AI.AIBatchSheet.QaBatchRegionStarted += OnBatchRegionStarted;
+            AI.AIBatchSheet.QaBatchRegionEnded += OnBatchRegionEnded;
+            AI.AIBatchSheet.QaBatchFinished += OnBatchFinished;
+            AI.AIBatchSheet.QaBatchAction += OnBatchAction;
+            RepoTabSession.QaAIApplied += OnSessionApplied;
+            RepoTabSession.QaAIUndone += OnSessionUndone;
+            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3, "watchdog"),
+                TaskScheduler.Default);
+            Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1, "crash");
+            _ = RunAsync(windows, ready);
+        }
+
+        /// <summary>Why the options can't run with the hook; null when they can.</summary>
+        private string? OptionRefusal()
+        {
+            string[] allowed = _hook switch
+            {
+                "resolve" => ["apply", "close-tab", "close-window", "excluded"],
+                "resolve-all" => ["apply", "undo", "close-tab", "close-window", "excluded"],
+                _ => ["close-tab", "close-window", "excluded"],
+            };
+            if (_options.FirstOrDefault(option => !allowed.Contains(option, StringComparer.Ordinal)) is { } other)
+                return $"refused: {_hook} takes no option {DisplayText.Sanitize(other, 64)}";
+            if (_options.Contains("close-tab") && _options.Contains("close-window"))
+                return "refused: close-tab and close-window can't both run";
+            if (Excluded && _options.Count > 1)
+                return "refused: excluded takes no other option (nothing is clicked)";
+            if (CloseOption is not null && _options.Count > 1)
+                return $"refused: {CloseOption} takes no other option (the close comes before the send)";
+            return _options.Contains("undo") && !_options.Contains("apply") ? "refused: undo needs apply" : null;
+        }
+
+        /// <summary>A refused run: nothing opens or is clicked; the counts are taken once the launch's windows are up,
+        /// then the file is written and the process exits 2.</summary>
+        private async Task RefuseAsync(Task ready, string reason)
+        {
+            await ready;
+            AIStub.Log($"refused {_hook}: {reason}");
+            lock (_gate)
+            {
+                _result.Refused = true;
+                _result.Outcome = "refused";
+                _result.Refusal = reason;
+            }
+
+            RecordCounts();
+            await AIStub.FlushLogAsync();
+            await Task.Run(() => Finish(reason, 2, "refused"));
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready)
+        {
+            string? failure = null;
+            try
+            {
+                // Resumes on the UI thread (its SynchronizationContext), as every await below.
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                _clock.Start();
+
+                _step = "layout";
+                RepoLayoutView layout = await QaAIExplainRun.LayoutAsync(windows);
+                TakeWindow(windows);
+                RepoTabSession session = layout.QaSession;
+                _session = session;
+                AIChatModel model = layout.ChatBubble.Model;
+                _model = model;
+                model.Changed += OnChatChanged;
+                model.TurnEnded += OnTurnEnded;
+                lock (_gate)
+                    _result.ClickedBeforeOpen = AIStub.SeamTaken;
+                Step("layout");
+
+                _step = "open";
+                (Conflict.ConflictEditorView editor, bool placeholder, double? loadMs) =
+                    await QaRepoProbes.OpenConflictForAIAsync(layout, _path, OpenLimit);
+                // Taken here, or already in a hook's call when the seam clicked first (TakeOpenState).
+                if (!TakeOpenState(session))
+                    throw new InvalidOperationException("the conflict editor shows no line merge");
+                lock (_gate)
+                {
+                    _result.PlaceholderAtSelect = placeholder;
+                    _result.LoadMs = loadMs;
+                }
+
+                _hashAtOpen = await HashAsync(session);
+                Step("open");
+
+                _step = "aiignore";
+                // Recorded by a hook when the seam clicked (and a close closed the tab) before this poll saw it.
+                if (!await QaAIExplainRun.UntilAsync(() => TakeIgnoreState(session), StepLimit))
+                    throw new TimeoutException($"the .aiignore check did not land within {StepLimit.TotalSeconds} s");
+                Step("aiignore");
+
+                if (Excluded)
+                {
+                    await BypassAsync(editor, session);
+                }
+                else
+                {
+                    _step = "click";
+                    if (!await QaAIExplainRun.UntilAsync(() => AIStub.SeamTaken && Opened(), StepLimit))
+                    {
+                        RecordButtons(editor);
+                        throw new InvalidOperationException(
+                            $"the {_hook} button was not clicked within {StepLimit.TotalSeconds} s (ai.log's unavailable line says why)");
+                    }
+
+                    RecordButtons(editor);
+                    lock (_gate)
+                        _result.Clicked = true;
+                    Step("click");
+                    if (CloseOption is not null)
+                    {
+                        // The close was done in the card's shown call (the chat's: on the next turn), which armed its
+                        // fallback; the window or the process ends the run.
+                        return;
+                    }
+                }
+
+                _step = "end";
+                if (!await QaAIExplainRun.UntilAsync(Settled, EndLimit))
+                    throw new TimeoutException($"the {_hook} job did not end within {EndLimit.TotalSeconds} s");
+                // The dispatcher turns queued by the last hook (an apply's, an undo's log lines) ran.
+                await Task.Delay(50);
+                Step("end");
+            }
+            catch (Exception error) when (_closeTaken && CloseOption is not null)
+            {
+                // The close option closed the tab or the window under this path: the close's fallback (or the process's
+                // exit) ends the run with its verdict.
+                Trace.WriteLine($"Histq: conflict run {_step} after the close: {error.GetType().Name}");
+                return;
+            }
+            catch (Exception error)
+            {
+                failure = $"{_step}: {error.GetType().Name}: {DisplayText.Sanitize(error.Message, 300)}";
+                lock (_gate)
+                    _result.FailedStep = _step;
+            }
+
+            await RecordEndAsync();
+            failure ??= Check();
+            // What is still open goes (nothing is saved: Save is the user's).
+            _session?.CloseAI();
+            if (_model is { } chat)
+                await chat.PendingStore;
+            await AIStub.FlushLogAsync();
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1, EndedBy()));
+        }
+
+        /// <summary><c>excluded</c>: the three buttons drawn off with the <c>.aiignore</c> text (the seam never clicks
+        /// them), then the hook asked through the session as its button would (<c>bypass &lt;hook&gt;</c>).</summary>
+        private async Task BypassAsync(Conflict.ConflictEditorView editor, RepoTabSession session)
+        {
+            _step = "buttons";
+            bool off = await QaAIExplainRun.UntilAsync(() =>
+            {
+                IReadOnlyList<(string Seam, bool Shown, string? Reason)> buttons = editor.QaAIButtons();
+                // The .aiignore text itself: the set-up hint (keys still being read) is not it.
+                return buttons.Count == 3 && buttons.All(button => button.Shown && button.Reason == ExcludedReason);
+            }, StepLimit);
+            // A few frames: a seam that would click (wrongly) has its turn.
+            await QaTabProbes.FramesAsync(10);
+            RecordButtons(editor);
+            if (!off)
+                throw new InvalidOperationException($"the AI buttons did not show off within {StepLimit.TotalSeconds} s");
+            lock (_gate)
+                _result.Clicked = AIStub.SeamTaken;
+            Step("buttons");
+
+            _step = "bypass";
+            XamlRoot root = editor.XamlRoot ?? throw new InvalidOperationException("the conflict editor has no window");
+            AIStub.Log($"bypass {_hook}");
+            _bypassed = true;
+            lock (_gate)
+                _result.Bypassed = true;
+            switch (_hook)
+            {
+                case "resolve":
+                    session.SuggestResolution(root);
+                    break;
+                case "resolve-all":
+                    session.SuggestAll(root);
+                    break;
+                default:
+                    session.ExplainConflictInChat();
+                    break;
+            }
+
+            if (!await QaAIExplainRun.UntilAsync(Opened, StepLimit))
+                throw new InvalidOperationException($"{_hook} through the session opened nothing");
+            Step("bypass");
+        }
+
+        /// <summary>The hook's card, batch card or chat turn was opened by the click.</summary>
+        private bool Opened()
+        {
+            lock (_gate)
+            {
+                return _hook switch
+                {
+                    "resolve" => _result.Card is not null,
+                    "resolve-all" => _result.Batch is not null,
+                    _ => _result.Chat is { Started: true },
+                };
+            }
+        }
+
+        /// <summary>The front window and its selected tab, the conflict's (once).</summary>
+        private void TakeWindow(WindowManager windows)
+        {
+            if (_window is not null || windows.Windows.Count == 0)
+                return;
+            MainWindow window = windows.Windows[0];
+            _window = window;
+            _tabId = window.Tabs.SelectedTabId ?? Guid.Empty;
+            window.Closed += (_, _) => OnWindowClosed();
+            // A tab closed (here or after a prompt) changes the window's tabs: the close option's record follows.
+            window.StateChanged += (_, _) => RefreshClose();
+        }
+
+        /// <summary>The session's line merge while it shows the conflict; null otherwise.</summary>
+        private ThreeWayMerge? CurrentMerge() =>
+            _session?.Conflict is ConflictState.Loaded { Document.Merge: { } merge } ? merge : null;
+
+        /// <summary>The conflict as opened (once): Output's text and its counts, before an AI button shows (none shows
+        /// before the <c>.aiignore</c> check, so nothing changed Output yet); false while no line merge is loaded. UI
+        /// thread.</summary>
+        private bool TakeOpenState(RepoTabSession session)
+        {
+            if (_outputAtOpen is not null)
+                return true;
+            if (session.Conflict is not ConflictState.Loaded { Document: { Merge: { } merge } document })
+                return false;
+            _outputAtOpen = string.Concat(merge.OutputLines);
+            _unresolvedAtOpen = merge.UnresolvedCount;
+            lock (_gate)
+            {
+                _result.ConflictOpened = true;
+                _result.Regions = merge.ConflictCount;
+                _result.UnresolvedAtOpen = merge.UnresolvedCount;
+                _result.Utf8 = document.IsUtf8;
+            }
+
+            return true;
+        }
+
+        /// <summary>The file's <c>.aiignore</c> state once it landed (once); true when recorded. UI thread.</summary>
+        private bool TakeIgnoreState(RepoTabSession session)
+        {
+            lock (_gate)
+            {
+                if (_result.AIIgnore is not null)
+                    return true;
+                if (session.ConflictAIIgnoreState == ConflictAIIgnore.Checking)
+                    return false;
+                _result.AIIgnore = IgnoreName(session.ConflictAIIgnoreState);
+                return true;
+            }
+        }
+
+        /// <summary>A hook's card or chat opened: the open state, the <c>.aiignore</c> state and the click recorded in
+        /// its call, before a close option can close the tab under them (the run's own poll may come too late).</summary>
+        private void TakeClickState(RepoTabSession session)
+        {
+            _session ??= session;
+            TakeOpenState(session);
+            TakeIgnoreState(session);
+            lock (_gate)
+                _result.Clicked = AIStub.SeamTaken;
+        }
+
+        // Hooks (UI thread).
+
+        /// <summary>A resolution's card shows, in the click's call: its record, and a close option done here (the Mac's
+        /// <c>debugClose</c>), before the job's content is sent.</summary>
+        private void OnCardShown(AI.AIResultSheet sheet)
+        {
+            if (_hook != "resolve" || sheet.Run.Job is not AI.AIJob.Resolution || _sheet is not null
+                || (_session is not null && !ReferenceEquals(sheet.QaSession, _session)))
+            {
+                return;
+            }
+
+            _sheet = sheet;
+            TakeClickState(sheet.QaSession);
+            lock (_gate)
+            {
+                _result.Card = new CardRecord
+                {
+                    LogName = sheet.Run.Job.LogName, ShownMs = Ms(), SkeletonAtShown = sheet.ShowsSkeleton,
+                };
+            }
+
+            if (CloseOption is { } option && !_closeTaken)
+            {
+                _closeTaken = true;
+                Close(option, $"{option} {sheet.Run.Job.LogName} phase {PhaseName(sheet.Run.Phase)}",
+                    PhaseName(sheet.Run.Phase), () => sheet.IsClosed);
+            }
+        }
+
+        private void OnCardFirstWords(AI.AIResultSheet sheet, int length)
+        {
+            if (!ReferenceEquals(sheet, _sheet))
+                return;
+            lock (_gate)
+            {
+                if (_result.Card is { } card)
+                {
+                    card.FirstWordsMs = Math.Round(Ms() - card.ShownMs, 1);
+                    card.FirstWordsLength = length;
+                }
+            }
+        }
+
+        /// <summary>The card's run ended: the Mac's <c>debugFinished</c> line, then <c>apply</c> on the next dispatcher
+        /// turn.</summary>
+        private void OnCardEnded(AI.AIResultSheet sheet)
+        {
+            if (!ReferenceEquals(sheet, _sheet) || sheet.Run.Job is not AI.AIJob.Resolution job)
+                return;
+            AI.AIRun run = sheet.Run;
+            lock (_gate)
+            {
+                if (_result.Card is { } card)
+                {
+                    card.Outcome = run.Answer is null ? "failed" : "finished";
+                    card.EndedMs = Ms();
+                    card.AnswerLength = run.Answer?.Length;
+                    card.ReasonLength = run.Reason?.Length;
+                    card.AnswerIsSides = run.Answer is { } text ? IsSides(text, job.Target) : null;
+                    card.Error = run.Error is { } error ? DisplayText.Sanitize(error, 300) : null;
+                }
+            }
+
+            if (run.Answer is not { } answer)
+            {
+                AIStub.Log($"failed {run.Job.LogName}: {DisplayText.Sanitize(run.Error ?? "", 300)}");
+                return;
+            }
+
+            string? ignore;
+            lock (_gate)
+                ignore = _result.AIIgnore;
+            if (ignore != "allowed")
+            {
+                // Defence in depth: a file .aiignore matches (or whose check did not allow it) never gets its answer's
+                // text into ai.log, only its counts.
+                AIStub.Log(string.Create(CultureInfo.InvariantCulture,
+                    $"finished {run.Job.LogName} chars {answer.Length}")
+                    + (run.Reason is { } withheld
+                        ? string.Create(CultureInfo.InvariantCulture, $" reason chars {withheld.Length}")
+                        : "")
+                    + $" text withheld (.aiignore {ignore ?? "unknown"})");
+            }
+            else
+            {
+                string firstLine = answer.Split('\n').FirstOrDefault(line => line.Length > 0) ?? "";
+                AIStub.Log(string.Create(CultureInfo.InvariantCulture,
+                    $"finished {run.Job.LogName} chars {answer.Length} first-line {AIStub.Quoted(firstLine)}")
+                    + (run.Reason is { } reason ? " reason " + AIStub.Quoted(reason) : ""));
+            }
+
+            if (_options.Contains("apply") && !_applyTaken)
+            {
+                _applyTaken = true;
+                _dispatcher?.TryEnqueue(() => ApplyCard(sheet, job.Target, answer));
+            }
+        }
+
+        /// <summary>Apply as its button does, then the Mac's lines and what landed (lengths, counts and booleans).</summary>
+        private void ApplyCard(AI.AIResultSheet sheet, AI.AIResolutionTarget target, string answer)
+        {
+            if (sheet.IsClosed || _session is not { } session || CurrentMerge()?.Clone() is not { } before)
+            {
+                AIStub.Log("apply resolution skipped: the card closed");
+                lock (_gate)
+                    _result.Applied = new ApplyProbe { Done = false };
+                return;
+            }
+
+            _sessionApplied = null;
+            sheet.Apply();
+            bool cardOpen = session.AIResultRun is not null;
+            AIStub.Log($"apply resolution error {sheet.ApplyError ?? "none"} card-open {Bool(cardOpen)}");
+            AIStub.Log("form-open resolution false");
+            var applied = new ApplyProbe
+            {
+                Done = sheet.ApplyError is null,
+                Refusal = sheet.ApplyError,
+                Regions = [target.Region],
+                SessionRegions = _sessionApplied?.Regions,
+                SessionRefused = _sessionApplied is { } own ? own.Refusal is not null : null,
+                CardClosed = sheet.IsClosed && !cardOpen,
+                UnresolvedBefore = before.UnresolvedCount,
+                Dirty = session.IsConflictDirty,
+            };
+            if (CurrentMerge() is { } after && target.Region < after.Regions.Count)
+            {
+                List<int> manual = [.. Enumerable.Range(0, after.Regions.Count).Where(i => after.Regions[i].IsManual)];
+                List<int> changed = [.. Enumerable.Range(0, Math.Min(before.Regions.Count, after.Regions.Count))
+                    .Where(i => after.Regions[i].IsManual != before.Regions[i].IsManual
+                        || after.Regions[i].IsUnresolved != before.Regions[i].IsUnresolved)];
+                MergeRegion region = after.Regions[target.Region];
+                string output = Joined(after.OutputLines, region.Output);
+                AIStub.Log(string.Create(CultureInfo.InvariantCulture,
+                    $"resolution conflict {target.Conflict} region {target.Region} manual-regions {List(manual)} ")
+                    + string.Create(CultureInfo.InvariantCulture,
+                        $"changed-regions {List(changed)} unresolved {before.UnresolvedCount}->{after.UnresolvedCount} ")
+                    + $"line-break {AIStub.Quoted(target.LineBreak)} output {AIStub.Quoted(output)}");
+                applied.UnresolvedAfter = after.UnresolvedCount;
+                applied.ChangedRegions = changed;
+                bool matches = output == AIPrompts.ResolutionText(answer, target.LineBreak, target.NeedsFinalBreak);
+                applied.OutputMatches = matches;
+                applied.Landed = applied.Done && matches && region.IsManual && !region.IsUnresolved
+                    && changed.SequenceEqual([target.Region]) && after.UnresolvedCount == before.UnresolvedCount - 1;
+            }
+
+            lock (_gate)
+                _result.Applied = applied;
+        }
+
+        /// <summary>Suggest All's card shows, in the click's call: its record, and a close option done here (the Mac's
+        /// <c>debugClose</c>) while the batch runs.</summary>
+        private void OnBatchShown(AI.AIBatchSheet sheet)
+        {
+            if (_hook != "resolve-all" || _batchSheet is not null
+                || (_session is not null && !ReferenceEquals(sheet.QaSession, _session)))
+            {
+                return;
+            }
+
+            _batchSheet = sheet;
+            TakeClickState(sheet.QaSession);
+            AI.AIBatch batch = sheet.Batch;
+            lock (_gate)
+            {
+                _result.Batch = new BatchRecord
+                {
+                    ShownMs = Ms(),
+                    Targets = batch.Targets.Count,
+                    Started = batch.Started,
+                    // The first region's run started in the click's call, before this.
+                    RegionRecords = [.. batch.Targets.Select((target, index) => new RegionRecord
+                    {
+                        Conflict = target.Conflict, Region = target.Region,
+                        Outcome = index < batch.Started ? "asking" : "waiting",
+                    })],
+                };
+            }
+
+            if (CloseOption is { } option && !_closeTaken)
+            {
+                _closeTaken = true;
+                Close(option, string.Create(CultureInfo.InvariantCulture,
+                    $"{option} resolve-all started {batch.Started} of {batch.Runs.Count}"), null, () => sheet.IsClosed);
+            }
+        }
+
+        private void OnBatchRegionStarted(AI.AIBatchSheet sheet, int index)
+        {
+            if (!ReferenceEquals(sheet, _batchSheet))
+                return;
+            lock (_gate)
+            {
+                if (_result.Batch is { } batch && index >= 0 && index < batch.RegionRecords.Count)
+                {
+                    batch.RegionRecords[index].Outcome = "asking";
+                    batch.Started = sheet.Batch.Started;
+                }
+            }
+        }
+
+        private void OnBatchRegionEnded(AI.AIBatchSheet sheet, int index)
+        {
+            if (!ReferenceEquals(sheet, _batchSheet) || index < 0 || index >= sheet.Batch.Runs.Count)
+                return;
+            AI.AIRun run = sheet.Batch.Runs[index];
+            AI.AIResolutionTarget target = sheet.Batch.Targets[index];
+            lock (_gate)
+            {
+                if (_result.Batch is not { } batch || index >= batch.RegionRecords.Count)
+                    return;
+                RegionRecord record = batch.RegionRecords[index];
+                record.Outcome = run.Answer is null ? "failed" : "finished";
+                record.AnswerLength = run.Answer?.Length;
+                record.ReasonLength = run.Reason?.Length;
+                record.AnswerIsSides = run.Answer is { } text ? IsSides(text, target) : null;
+                record.Error = run.Error is { } error ? DisplayText.Sanitize(error, 300) : null;
+            }
+        }
+
+        /// <summary>The batch stopped asking: the Mac's <c>batch finished</c> line, then <c>apply</c> (and
+        /// <c>undo</c>) on the next dispatcher turn.</summary>
+        private void OnBatchFinished(AI.AIBatchSheet sheet, int ok, int failed)
+        {
+            if (!ReferenceEquals(sheet, _batchSheet))
+                return;
+            AIStub.Log(string.Create(CultureInfo.InvariantCulture, $"batch finished ok={ok} failed={failed}"));
+            lock (_gate)
+            {
+                if (_result.Batch is { } batch)
+                {
+                    batch.Finished = true;
+                    batch.Ok = ok;
+                    batch.Failed = failed;
+                    batch.Started = sheet.Batch.Started;
+                    batch.EndedMs = Ms();
+                }
+            }
+
+            if (_options.Contains("apply") && !_applyTaken)
+            {
+                _applyTaken = true;
+                _dispatcher?.TryEnqueue(() => ApplyBatch(sheet));
+            }
+        }
+
+        private void OnBatchAction(AI.AIBatchSheet sheet, string action)
+        {
+            if (!ReferenceEquals(sheet, _batchSheet))
+                return;
+            lock (_gate)
+            {
+                if (_result.Batch is { } batch && batch.Actions.Count < MaxActions)
+                    batch.Actions.Add(DisplayText.Sanitize(action, 32));
+            }
+        }
+
+        /// <summary>Apply N as its button does (<c>apply-batch regions [...] error ...</c>), then <c>undo</c> as Undo
+        /// AI's button does (<c>unresolved &lt;a&gt;-&gt;&lt;b&gt;</c>), as the Mac's <c>debugFinished</c>.</summary>
+        private void ApplyBatch(AI.AIBatchSheet sheet)
+        {
+            if (sheet.IsClosed || _session is not { } session || CurrentMerge()?.Clone() is not { } before)
+            {
+                AIStub.Log("apply-batch skipped: the card closed");
+                lock (_gate)
+                    _result.Applied = new ApplyProbe { Done = false };
+                return;
+            }
+
+            IReadOnlyList<(AI.AIResolutionTarget Target, string Answer)> chosen = sheet.Batch.Chosen;
+            List<int> regions = [.. chosen.Select(item => item.Target.Region)];
+            _sessionApplied = null;
+            sheet.Apply();
+            AIStub.Log($"apply-batch regions {List(regions)} error {sheet.ApplyError ?? "none"}");
+            var applied = new ApplyProbe
+            {
+                Done = regions.Count > 0 && sheet.ApplyError is null,
+                Refusal = sheet.ApplyError,
+                Regions = regions,
+                SessionRegions = _sessionApplied?.Regions,
+                SessionRefused = _sessionApplied is { } own ? own.Refusal is not null : null,
+                CardClosed = sheet.IsClosed,
+                UnresolvedBefore = before.UnresolvedCount,
+                Dirty = session.IsConflictDirty,
+            };
+            if (CurrentMerge() is { } after)
+            {
+                bool matches = chosen.Count > 0 && chosen.All(item => item.Target.Region < after.Regions.Count
+                    && after.Regions[item.Target.Region].IsManual
+                    && Joined(after.OutputLines, after.Regions[item.Target.Region].Output)
+                        == AIPrompts.ResolutionText(item.Answer, item.Target.LineBreak, item.Target.NeedsFinalBreak));
+                applied.UnresolvedAfter = after.UnresolvedCount;
+                applied.OutputMatches = matches;
+                applied.Landed = applied.Done && matches && after.UnresolvedCount == before.UnresolvedCount - regions.Count;
+            }
+
+            lock (_gate)
+                _result.Applied = applied;
+            if (_options.Contains("undo"))
+                Undo(session);
+        }
+
+        /// <summary>Undo AI as its button does: the unresolved count before and after (<c>unresolved
+        /// &lt;a&gt;-&gt;&lt;b&gt;</c>), or <c>undo unavailable</c>.</summary>
+        private void Undo(RepoTabSession session)
+        {
+            if (!session.CanUndoAIResolutions || CurrentMerge() is not { } merge)
+            {
+                AIStub.Log("undo unavailable");
+                lock (_gate)
+                    _result.Undone = new UndoProbe { Available = false, Done = false };
+                return;
+            }
+
+            int before = merge.UnresolvedCount;
+            bool done = session.UndoAIResolutions();
+            int after = CurrentMerge()?.UnresolvedCount ?? -1;
+            AIStub.Log(string.Create(CultureInfo.InvariantCulture, $"unresolved {before}->{after}"));
+            lock (_gate)
+            {
+                _result.Undone ??= new UndoProbe();
+                UndoProbe undone = _result.Undone;
+                undone.Available = true;
+                undone.Done = done;
+                undone.UnresolvedBefore = before;
+                undone.UnresolvedAfter = after;
+                undone.BackToStart = after == _unresolvedAtOpen;
+                undone.OutputRestored = CurrentMerge() is { } now && string.Concat(now.OutputLines) == _outputAtOpen;
+            }
+        }
+
+        private void OnSessionApplied(RepoTabSession session, IReadOnlyList<int> regions, string? refusal)
+        {
+            if (ReferenceEquals(session, _session))
+                _sessionApplied = ([.. regions], refusal);
+        }
+
+        private void OnSessionUndone(RepoTabSession session, int before, int after)
+        {
+            if (!ReferenceEquals(session, _session))
+                return;
+            lock (_gate)
+            {
+                _result.Undone ??= new UndoProbe();
+                _result.Undone.SessionBefore = before;
+                _result.Undone.SessionAfter = after;
+            }
+        }
+
+        /// <summary>The chat changed: its first change with a turn generating after the click (or the bypass) records the
+        /// chat, and <c>close-tab</c> / <c>close-window</c> are done on the next dispatcher turn, before anything is sent
+        /// (the Mac's <c>onChange(of: isGenerating)</c>).</summary>
+        private void OnChatChanged()
+        {
+            if (_hook != "explain-conflict" || _model is not { IsGenerating: true } model || !(AIStub.SeamTaken || _bypassed))
+                return;
+            if (_session is { } session)
+                TakeClickState(session);
+            lock (_gate)
+            {
+                _result.Chat ??= new ChatRecord { StartedMs = Ms() };
+                _result.Chat.Started = true;
+                _result.Chat.Opened = model.IsExpanded;
+            }
+
+            if (CloseOption is not { } option || _closeTaken)
+                return;
+            _closeTaken = true;
+            _dispatcher?.TryEnqueue(() =>
+            {
+                if (_model is not { IsGenerating: true } chat)
+                {
+                    AIStub.Log($"{option} skipped: the turn had ended");
+                    lock (_gate)
+                        _result.Action = new ActionProbe { Option = option, Ms = Ms(), Done = false };
+                    return;
+                }
+
+                Close(option, $"{option} chat {_hook} generating {Bool(chat.IsGenerating)}", null, ChatTargetClosed);
+            });
+        }
+
+        private void OnTurnEnded(AIChatTurnEnd end)
+        {
+            if (_hook != "explain-conflict")
+                return;
+            lock (_gate)
+            {
+                _result.Chat ??= new ChatRecord { StartedMs = Ms() };
+                // A turn that ended had started (a failure can end it before the chat's next change).
+                _result.Chat.Started = true;
+                _result.Chat.Opened |= _model?.IsExpanded == true;
+                if (_result.Chat.Turns.Count >= MaxTurns)
+                    return;
+                _result.Chat.Turns.Add(new TurnProbe
+                {
+                    LogName = DisplayText.Sanitize(end.LogName, 64),
+                    Outcome = end.Outcome switch
+                    {
+                        AIChatTurnOutcome.Finished => "finished",
+                        AIChatTurnOutcome.Failed => "failed",
+                        _ => "stopped",
+                    },
+                    ReplyLength = end.ReplyLength,
+                    Error = end.Error is { } error ? DisplayText.Sanitize(error, 300) : null,
+                    Ms = Ms(),
+                });
+            }
+        }
+
+        /// <summary>A close option: its line, then the tab (as Ctrl+W) or the window closed; the card or batch goes
+        /// with it (RepoTabSession.CloseAI), before anything is sent. <paramref name="closed"/> reads whether what it
+        /// closes is gone.</summary>
+        private void Close(string option, string line, string? phase, Func<bool> closed)
+        {
+            // The run's own path may never resume (the window and the process go): the fallback ends it at the latest.
+            StartCloseFallback();
+            AIStub.Log(line);
+            var action = new ActionProbe { Option = option, Phase = phase, Ms = Ms() };
+            lock (_gate)
+                _result.Action = action;
+            if (_window is not { } window)
+            {
+                AIStub.Log($"{option} skipped: no window");
+                lock (_gate)
+                    action.Done = false;
+                return;
+            }
+
+            try
+            {
+                if (option == "close-tab")
+                    _ = window.Manager.CloseTabsAsync(window, [_tabId], tabs => tabs.CloseTab(_tabId));
+                else
+                    _ = window.Manager.TryCloseWindowAsync(window);
+            }
+            catch (Exception error)
+            {
+                lock (_gate)
+                {
+                    _result.FailedStep = "close";
+                    action.Done = false;
+                }
+
+                Trace.WriteLine($"Histq: conflict run {option} failed: {error.GetType().Name}");
+                return;
+            }
+
+            lock (_gate)
+            {
+                action.Done = true;
+                action.Closed = closed();
+            }
+        }
+
+        /// <summary>Explain Conflict's close option done: the window closed, or for <c>close-tab</c> the tab gone from
+        /// its window's tabs (read on the UI thread only; off it, only a closed window counts). Any thread.</summary>
+        private bool ChatTargetClosed()
+        {
+            lock (_gate)
+            {
+                if (_result.WindowClosed)
+                    return true;
+            }
+
+            return CloseOption == "close-tab" && _tabId != Guid.Empty && _window is { } window
+                && _dispatcher?.HasThreadAccess == true && window.Tabs.Tabs.All(tab => tab.Id != _tabId);
+        }
+
+        /// <summary>What closed after the close's own call (the tab disposed later) is recorded so. Any thread.</summary>
+        private void RefreshClose()
+        {
+            bool closed = _hook switch
+            {
+                "resolve" => _sheet is { IsClosed: true },
+                "resolve-all" => _batchSheet is { IsClosed: true },
+                _ => ChatTargetClosed(),
+            };
+            lock (_gate)
+            {
+                if (closed && _result.Action is { Done: true, Closed: not true } action)
+                    action.Closed = true;
+            }
+        }
+
+        private void OnWindowClosed()
+        {
+            lock (_gate)
+                _result.WindowClosed = true;
+            RefreshClose();
+            RecordCounts();
+            if (Volatile.Read(ref _finished) == 0)
+                Record(null, null, "window-closed");
+        }
+
+        /// <summary>A close option ends the run 5 s after the close at the latest (when the process lives on).</summary>
+        private void StartCloseFallback()
+        {
+            if (Interlocked.Exchange(ref _fallbackArmed, 1) == 1)
+                return;
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(CloseFallback).ConfigureAwait(false);
+                try
+                {
+                    RefreshClose();
+                    RecordCounts();
+                    await AIStub.FlushLogAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    string? verdict = ExitVerdict();
+                    Finish(verdict, verdict is null ? 0 : 1, CloseOption);
+                }
+            });
+        }
+
+        /// <summary>The process ends: ai.log flushed (at most a second), then the file written for the last time with the
+        /// verdict and the process's exit code, unless the run finished already.</summary>
+        private void OnProcessExit(object? sender, EventArgs e)
+        {
+            if (Volatile.Read(ref _finished) == 1)
+                return;
+            try
+            {
+                AIStub.FlushLogAsync().Wait(TimeSpan.FromSeconds(1));
+            }
+            catch (AggregateException)
+            {
+                // The log's own failures are traced by AIStub.
+            }
+
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            RefreshClose();
+            RecordCounts();
+            bool closed;
+            lock (_gate)
+                closed = _result.WindowClosed;
+            Record(ExitVerdict(), Environment.ExitCode, closed ? "window-closed" : "process-exit");
+        }
+
+        // Verdict.
+
+        /// <summary>The run's end can be judged (UI thread).</summary>
+        private bool Settled()
+        {
+            lock (_gate)
+            {
+                switch (_hook)
+                {
+                    case "resolve":
+                        if (_result.Card is not { } card || card.Outcome == "running")
+                            return false;
+                        return Excluded || card.Outcome == "failed" || !_options.Contains("apply") || _result.Applied is not null;
+                    case "resolve-all":
+                        if (_result.Batch is not { Finished: true })
+                            return false;
+                        if (Excluded || !_options.Contains("apply"))
+                            return true;
+                        return _result.Applied is not null && (!_options.Contains("undo") || _result.Undone?.Done is not null);
+                    default:
+                        return _result.Chat is { Turns.Count: > 0 } && _model is { IsGenerating: false };
+                }
+            }
+        }
+
+        /// <summary>Why a run that ended its own way failed, from what it recorded; null when every check holds.</summary>
+        private string? Check()
+        {
+            if (Verdict() is { } common)
+                return common;
+            lock (_gate)
+            {
+                if (_result.Requests is not { } requests)
+                    return "the request counts were not recorded";
+                if (Excluded)
+                {
+                    if (_result.Buttons.Count != 3 || !_result.Buttons.All(button => button is { Shown: true, Enabled: false }
+                            && button.Reason == ExcludedReason))
+                    {
+                        return $"the three AI buttons were not all off with \"{ExcludedReason}\"";
+                    }
+
+                    if (!_result.Bypassed)
+                        return "the hook was not asked through the session";
+                    if (requests.Ai != 0 || requests.StubAnswered != 0)
+                        return "a request was sent for a file .aiignore excludes";
+                    string? ended = _hook switch
+                    {
+                        "resolve" => _result.Card is { Outcome: "failed", Error: { } error } && error.Contains(".aiignore", StringComparison.Ordinal)
+                            ? null
+                            : "the card did not fail with the .aiignore error",
+                        "resolve-all" => _result.Batch is { Finished: true, Ok: 0, Targets: > 0 } batch && batch.Failed == batch.Targets
+                            && batch.RegionRecords.All(region => region.Error?.Contains(".aiignore", StringComparison.Ordinal) == true)
+                            ? null
+                            : "not every region failed with the .aiignore error",
+                        _ => _result.Chat is { Turns.Count: > 0 } chat && chat.Turns.All(turn => turn.Outcome == "failed"
+                            && turn.Error?.Contains(".aiignore", StringComparison.Ordinal) == true)
+                            ? null
+                            : "the chat turn did not fail with the .aiignore error",
+                    };
+                    if (ended is not null)
+                        return ended;
+                    return _result.Unchanged == true && _result.DiskUnchanged == true
+                        ? null
+                        : "the conflict changed (Output, its unresolved count or the file on disk)";
+                }
+
+                if (requests.StubAnswered <= 0 || requests.Ai != requests.StubAnswered)
+                    return "the stub did not answer every AI request";
+                switch (_hook)
+                {
+                    case "resolve":
+                        if (_result.Card is not { Outcome: "finished", AnswerIsSides: true, ReasonLength: > 0 })
+                            return "the card did not finish with a reason and side A then side B";
+                        if (_options.Contains("apply") && _result.Applied is not { Done: true, Landed: true, CardClosed: true })
+                            return "Apply did not land in the region's Output (or the card stayed open)";
+                        break;
+                    case "resolve-all":
+                        if (_result.Batch is not { Finished: true, Failed: 0 } batch || batch.Ok != batch.Targets
+                            || batch.Targets != _result.UnresolvedAtOpen
+                            || !batch.RegionRecords.All(region => region is { AnswerIsSides: true, ReasonLength: > 0 }))
+                        {
+                            return "the batch did not answer every unresolved region with a reason and side A then side B";
+                        }
+
+                        if (_options.Contains("apply") && _result.Applied is not { Done: true, Landed: true, CardClosed: true })
+                            return "Apply N did not land in the regions' Output (or the card stayed open)";
+                        if (_options.Contains("undo") && _result.Undone is not { Done: true, BackToStart: true, OutputRestored: true })
+                            return "Undo AI did not put Output back as it was at open";
+                        break;
+                    default:
+                        if (_result.Chat is not { Opened: true, Turns.Count: > 0 } chat || chat.Turns[0].Outcome != "finished")
+                            return "the chat did not open and finish its turn";
+                        if (_result.Unchanged != true)
+                            return "Explain Conflict changed the conflict";
+                        break;
+                }
+
+                return _result.DiskUnchanged == true ? null : "the file on disk changed (nothing may be saved)";
+            }
+        }
+
+        /// <summary>What every run's end requires (a close option's too): no failed step, the conflict opened with its
+        /// <c>.aiignore</c> state as the option expects, the click (not for <c>excluded</c>), the close done before the
+        /// send, and no request outside the stub; null when they hold.</summary>
+        private string? Verdict()
+        {
+            lock (_gate)
+            {
+                if (_result.FailedStep is { } step)
+                    return $"{step}: the step failed";
+                if (!_result.ConflictOpened)
+                    return "the conflict did not open";
+                string expected = Excluded ? "excluded" : "allowed";
+                if (_result.AIIgnore != expected)
+                    return $"the file's .aiignore state is not {expected}";
+                if (Excluded ? _result.Clicked || AIStub.SeamTaken : !_result.Clicked && !AIStub.SeamTaken)
+                    return Excluded ? $"the {_hook} seam clicked a button .aiignore turned off" : $"the {_hook} button was not clicked";
+                if (CloseOption is { } option)
+                {
+                    if (_result.Action is not { Done: true, Closed: true })
+                        return $"{option} was not done before the send";
+                    if (_result.Requests is { } sent && (sent.Ai != 0 || sent.StubAnswered != 0))
+                        return $"a request was sent after {option}";
+                }
+
+                if (_result.Requests is { } requests && (requests.NonStub != 0 || requests.Hosting != 0))
+                    return requests.NonStub != 0 ? "an AI request went outside the stub" : "a hosting request was sent";
+                return null;
+            }
+        }
+
+        /// <summary>The verdict of a run that ended by a close or the process's exit: <see cref="Verdict"/>, and without a
+        /// close option an end the run's own path did not reach.</summary>
+        private string? ExitVerdict() =>
+            Verdict() ?? (CloseOption is null ? "the process ended before the run finished" : null);
+
+        private string EndedBy()
+        {
+            lock (_gate)
+            {
+                if (_result.Undone is { Done: true })
+                    return "undone";
+                if (_result.Applied is { Done: true })
+                    return "applied";
+                return _result.Bypassed ? "bypassed" : "finished";
+            }
+        }
+
+        // Record.
+
+        /// <summary>The end's state: the conflict as at open (Output and its unresolved count), the file on disk as at
+        /// open, and the request counts.</summary>
+        private async Task RecordEndAsync()
+        {
+            ThreeWayMerge? merge = CurrentMerge();
+            bool? unchanged = merge is null || _outputAtOpen is null
+                ? null
+                : string.Concat(merge.OutputLines) == _outputAtOpen && merge.UnresolvedCount == _unresolvedAtOpen;
+            byte[]? hash = _session is { } session && _hashAtOpen is not null ? await HashAsync(session) : null;
+            lock (_gate)
+            {
+                _result.Unchanged = unchanged;
+                _result.DiskUnchanged = hash is null || _hashAtOpen is null ? null : hash.AsSpan().SequenceEqual(_hashAtOpen);
+            }
+
+            RecordCounts();
+        }
+
+        /// <summary>The conflicted file's SHA-256 as on disk now, read off the UI thread; null when it can't be read.</summary>
+        private async Task<byte[]?> HashAsync(RepoTabSession session)
+        {
+            string file = Path.Combine(session.WorktreeRoot, _path.Replace('/', Path.DirectorySeparatorChar));
+            return await Task.Run(() =>
+            {
+                try
+                {
+                    return SHA256.HashData(File.ReadAllBytes(file));
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    return null;
+                }
+            });
+        }
+
+        private void RecordButtons(Conflict.ConflictEditorView editor)
+        {
+            List<ButtonProbe> buttons = [.. editor.QaAIButtons().Select(button => new ButtonProbe
+            {
+                Seam = button.Seam,
+                Shown = button.Shown,
+                Enabled = button.Shown && button.Reason is null,
+                // The app's own reasons (fixed texts), never file text.
+                Reason = button.Reason is { } reason ? DisplayText.Sanitize(reason, 120) : null,
+            })];
+            lock (_gate)
+                _result.Buttons = buttons;
+        }
+
+        /// <summary>The answer is side A then side B, with LF breaks (the stub's resolution answer, as the Mac's).</summary>
+        private static bool IsSides(string answer, AI.AIResolutionTarget target)
+        {
+            static string Terminated(string text) => text.Length == 0 || text.EndsWith('\n') ? text : text + "\n";
+            string sides = (Terminated(target.A) + Terminated(target.B)).Replace("\r\n", "\n", StringComparison.Ordinal);
+            return answer.Replace("\r\n", "\n", StringComparison.Ordinal) == sides
+                || answer == sides.TrimEnd('\n') || Terminated(answer) == sides;
+        }
+
+        private static string Joined(IReadOnlyList<string> lines, LineRange range)
+        {
+            var text = new System.Text.StringBuilder();
+            for (int line = range.Start; line < range.End; line++)
+                text.Append(lines[line]);
+            return text.ToString();
+        }
+
+        /// <summary>A list as Swift prints an array of numbers: <c>[1, 3]</c>.</summary>
+        private static string List(IEnumerable<int> values) =>
+            "[" + string.Join(", ", values.Select(value => value.ToString(CultureInfo.InvariantCulture))) + "]";
+
+        private static string IgnoreName(ConflictAIIgnore state) => state switch
+        {
+            ConflictAIIgnore.Allowed => "allowed",
+            ConflictAIIgnore.Excluded => "excluded",
+            ConflictAIIgnore.Unreadable => "unreadable",
+            ConflictAIIgnore.RepositoryUnreadable => "repository-unreadable",
+            _ => "checking",
+        };
+
+        private static string PhaseName(AI.AIRun.RunPhase phase) => phase.ToString().ToLowerInvariant();
+
+        private static string Bool(bool value) => value ? "true" : "false";
+
+        private double Ms() => Math.Round(_clock.Elapsed.TotalMilliseconds, 1);
+
+        private void Step(string id)
+        {
+            lock (_gate)
+                _result.Steps.Add(new StepProbe { Id = id, Ms = Ms() });
+        }
+
+        private void RecordCounts()
+        {
+            IReadOnlyList<AIStub.StreamRecord> streams = AIStub.Streams();
+            lock (_gate)
+            {
+                _result.AnswerStreams = streams.Count(stream => stream.Kind == "answer");
+                _result.Requests = new RequestCounts
+                {
+                    Ai = AIHttp.RequestCount,
+                    StubAnswered = AIStub.Answered,
+                    NonStub = AIStub.NonStub,
+                    Hosting = AIStub.HostingRequests,
+                };
+            }
+        }
+
+        /// <summary><see cref="Record"/> as the run's end, then exits with <paramref name="code"/>; only the first call
+        /// (any thread).</summary>
+        private void Finish(string? error, int code, string? endedBy)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            Record(error, code, endedBy);
+            Environment.Exit(code);
+        }
+
+        /// <summary>Writes ai.json (<c>ok</c> without <paramref name="error"/>; <paramref name="code"/> and
+        /// <paramref name="endedBy"/> null while the run goes on). A failed write is only traced. Any thread.</summary>
+        private void Record(string? error, int? code, string? endedBy)
+        {
+            try
+            {
+                lock (_gate)
+                {
+                    _result.Ok = code is null ? null : error is null;
+                    _result.Error = error;
+                    _result.Exit = code;
+                    _result.EndedBy = endedBy;
+                    Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                    File.WriteAllText(_file, JsonSerializer.Serialize(_result, QaFlags.JsonOptions));
+                }
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                Trace.WriteLine($"Histq: ai.json not written: {failure.GetType().Name}");
+            }
+        }
+
+        /// <summary>Probes\ai.json of a conflict run.</summary>
+        private sealed class ConflictProbe
+        {
+            public string Hook { get; set; } = string.Empty;
+            public List<string> Options { get; set; } = [];
+            public bool StubFlag { get; set; }
+            public string? StubMode { get; set; }
+            public bool StateDirMode { get; set; }
+            public bool MemoryKeychain { get; set; }
+            public string Target { get; set; } = "conflict";
+            public bool ConflictRunGiven { get; set; }
+            public string? ConflictPath { get; set; }
+            public bool Excluded { get; set; }
+            public bool Refused { get; set; }
+
+            /// <summary><c>refused</c> for a refused run (as the Settings runs'); none otherwise.</summary>
+            public string? Outcome { get; set; }
+            public string? Refusal { get; set; }
+            public bool? Ok { get; set; }
+            public string? Error { get; set; }
+            public int? Exit { get; set; }
+            public string? EndedBy { get; set; }
+            public string? FailedStep { get; set; }
+            public bool ConflictOpened { get; set; }
+            public bool PlaceholderAtSelect { get; set; }
+            public double? LoadMs { get; set; }
+            public int? Regions { get; set; }
+            public int? UnresolvedAtOpen { get; set; }
+            public bool? Utf8 { get; set; }
+            public string? AIIgnore { get; set; }
+            public List<ButtonProbe> Buttons { get; set; } = [];
+            public bool ClickedBeforeOpen { get; set; }
+            public bool Clicked { get; set; }
+            public bool Bypassed { get; set; }
+            public CardRecord? Card { get; set; }
+            public BatchRecord? Batch { get; set; }
+            public ChatRecord? Chat { get; set; }
+            public ActionProbe? Action { get; set; }
+            public ApplyProbe? Applied { get; set; }
+            public UndoProbe? Undone { get; set; }
+            public bool? Unchanged { get; set; }
+            public bool? DiskUnchanged { get; set; }
+            public bool WindowClosed { get; set; }
+            public int AnswerStreams { get; set; }
+            public RequestCounts? Requests { get; set; }
+            public List<StepProbe> Steps { get; set; } = [];
+        }
+
+        private sealed class ButtonProbe
+        {
+            public string Seam { get; set; } = string.Empty;
+            public bool Shown { get; set; }
+            public bool Enabled { get; set; }
+            public string? Reason { get; set; }
+        }
+
+        private sealed class CardRecord
+        {
+            public string LogName { get; set; } = string.Empty;
+            public double ShownMs { get; set; }
+            public bool SkeletonAtShown { get; set; }
+            public double? FirstWordsMs { get; set; }
+            public int? FirstWordsLength { get; set; }
+            public string Outcome { get; set; } = "running";
+            public double? EndedMs { get; set; }
+            public int? AnswerLength { get; set; }
+            public int? ReasonLength { get; set; }
+            public bool? AnswerIsSides { get; set; }
+            public string? Error { get; set; }
+        }
+
+        private sealed class BatchRecord
+        {
+            public double ShownMs { get; set; }
+            public int Targets { get; set; }
+            public int Started { get; set; }
+            public bool Finished { get; set; }
+            public int? Ok { get; set; }
+            public int? Failed { get; set; }
+            public double? EndedMs { get; set; }
+            public List<RegionRecord> RegionRecords { get; set; } = [];
+            public List<string> Actions { get; set; } = [];
+        }
+
+        private sealed class RegionRecord
+        {
+            public int Conflict { get; set; }
+            public int Region { get; set; }
+            public string Outcome { get; set; } = "waiting";
+            public int? AnswerLength { get; set; }
+            public int? ReasonLength { get; set; }
+            public bool? AnswerIsSides { get; set; }
+            public string? Error { get; set; }
+        }
+
+        private sealed class ChatRecord
+        {
+            public double StartedMs { get; set; }
+            public bool Started { get; set; }
+            public bool Opened { get; set; }
+            public List<TurnProbe> Turns { get; set; } = [];
+        }
+
+        private sealed class TurnProbe
+        {
+            public string LogName { get; set; } = string.Empty;
+            public string Outcome { get; set; } = string.Empty;
+            public int ReplyLength { get; set; }
+            public string? Error { get; set; }
+            public double Ms { get; set; }
+        }
+
+        private sealed class ActionProbe
+        {
+            public string? Option { get; set; }
+            public string? Phase { get; set; }
+            public double Ms { get; set; }
+            public bool? Done { get; set; }
+            public bool? Closed { get; set; }
+        }
+
+        private sealed class ApplyProbe
+        {
+            public bool Done { get; set; }
+            public string? Refusal { get; set; }
+            public bool? Landed { get; set; }
+            public List<int> Regions { get; set; } = [];
+            public List<int>? SessionRegions { get; set; }
+            public bool? SessionRefused { get; set; }
+            public List<int>? ChangedRegions { get; set; }
+            public bool? OutputMatches { get; set; }
+            public bool? CardClosed { get; set; }
+            public int? UnresolvedBefore { get; set; }
+            public int? UnresolvedAfter { get; set; }
+            public bool? Dirty { get; set; }
+        }
+
+        private sealed class UndoProbe
+        {
+            public bool? Available { get; set; }
+            public bool? Done { get; set; }
+            public int? UnresolvedBefore { get; set; }
+            public int? UnresolvedAfter { get; set; }
+            public int? SessionBefore { get; set; }
+            public int? SessionAfter { get; set; }
+            public bool? BackToStart { get; set; }
+            public bool? OutputRestored { get; set; }
+        }
+
+        private sealed class RequestCounts
+        {
+            public long Ai { get; set; }
+            public long StubAnswered { get; set; }
+            public long NonStub { get; set; }
+            public long Hosting { get; set; }
         }
 
         private sealed class StepProbe

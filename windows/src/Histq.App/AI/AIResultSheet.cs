@@ -8,6 +8,12 @@
 // close the card. Errors show their redacted text, never a key. Ported from AIResultSheet.swift at ee39bcc (AIJob 13-65,
 // AIJobError 91-110, AIRun 112-228, AIResultSheet 230-498).
 //
+// The conflict editor's Suggest Resolution (phase 10 of M9; AIResultSheet.swift 27, 40, 53, 67-90 (AIResolutionTarget),
+// 135-228 (the reason line), 302, 365-381 and 421-427 (the resolution's Apply) at ee39bcc): its card shows the
+// answer's short reason (plain text, secondary, never applied) over the answer (monospaced), and Apply goes to the
+// session's `ApplyAIResolutions` (RepoTabSession.Conflict.cs): the region's Output replaced as a manual edit, never
+// saved or staged; when the editor no longer shows that load, file or conflict the card stays open with the Mac's reason.
+//
 // Windows:
 // - The card is a Popup over the window (a scrim and the card), never a ContentDialog: the rebase sheet and the Create
 //   Pull Request form are ContentDialogs, and only one of those can be open in a window, so the card shows over them
@@ -15,10 +21,10 @@
 //   (close) and Enter (Apply) itself (the answer moves the focus from Cancel to Apply, the default action), and gives
 //   the focus back to what had it when it closes. Over no form it holds the window's DialogGate while it shows (the
 //   Mac's `hasModal` counts the card), so Undo, Redo and the other dialogs wait for it.
-// - The jobs here are the result card's only: Explain opens in the tab's chat (RepoTabSession.ExplainCommitInChat and
-//   ExplainWorkingChangesInChat), and the conflict resolution job, its reason line, Suggest All and their apply come
-//   with the conflict editor's AI (phase 10 of M9). Apply always goes to the caller's callback (the Mac's `onApply`);
-//   the Mac's own commit box apply is `AIJob.MessageParts` here, which the commit box calls.
+// - The jobs here are the result card's only: Explain opens in the tab's chat (RepoTabSession.ExplainCommitInChat,
+//   ExplainWorkingChangesInChat and ExplainConflictInChat), and Suggest All has its own card (AIBatchSheet.cs). Apply
+//   goes to the caller's callback (the Mac's `onApply`), but a resolution's, which is the session's own; the Mac's own
+//   commit box apply is `AIJob.MessageParts` here, which the commit box calls.
 // - The stream is read on a worker: its pieces are queued on the run and at most one drain is queued on the UI thread
 //   at a time, at once while the preview shows nothing, then at most every 50 ms (the Mac throttles the preview's
 //   update the same way on the main actor). The run's end drains what is left first.
@@ -47,7 +53,7 @@ using VirtualKey = Windows.System.VirtualKey;
 namespace Histq.App.AI;
 
 /// <summary>What an AI button of the result card asks for (the Mac's <c>AIJob</c> without Explain, which opens in the
-/// chat, and the conflict resolution of phase 10).</summary>
+/// chat).</summary>
 internal abstract record AIJob
 {
     private AIJob()
@@ -74,13 +80,20 @@ internal abstract record AIJob
     /// the description.</summary>
     internal sealed record PullRequest(string Base, string Head, string TemplateRef, HostingKind Kind) : AIJob;
 
-    /// <summary>The card's title.</summary>
+    /// <summary>The conflict editor's Suggest Resolution (and each region of Suggest All): <paramref name="Target"/> is
+    /// the region as it was at the click; Apply replaces that region's Output only
+    /// (<see cref="RepoTabSession.ApplyAIResolutions"/>).</summary>
+    internal sealed record Resolution(AIResolutionTarget Target) : AIJob;
+
+    /// <summary>The card's title (safe to show: a resolution's path is sanitized).</summary>
     internal string Title => this switch
     {
         CommitMessage => "Commit message",
         ImproveMessage => "Improve message",
         SquashMessage squash => $"Message of {squash.Messages.Count} squashed commits",
         PullRequest pullRequest => $"{pullRequest.Kind.PullRequestNoun} description",
+        Resolution resolution =>
+            $"Resolve conflict {resolution.Target.Conflict + 1} of {DisplayText.Sanitize(resolution.Target.Path)}",
         _ => "AI",
     };
 
@@ -91,6 +104,7 @@ internal abstract record AIJob
         ImproveMessage => "improve-message",
         SquashMessage => "squash-message",
         PullRequest => "pull-request",
+        Resolution => "resolution",
         _ => "ai",
     };
 
@@ -102,6 +116,7 @@ internal abstract record AIJob
         ImproveMessage => "Replace the row's new message",
         SquashMessage => "Fill the squash's summary and description",
         PullRequest pullRequest => $"Fill the {pullRequest.Kind.PullRequestNoun.ToLowerInvariant()}'s title and description",
+        Resolution => "Replace this conflict's Output (not saved until you click Save)",
         _ => "",
     };
 
@@ -116,6 +131,7 @@ internal abstract record AIJob
                 CommitMessage => "a commit message",
                 PullRequest => "a pull request description",
                 SquashMessage => "a squash message",
+                Resolution => "a conflict resolution",
                 _ => "an improved commit message",
             };
             return $"Earlier you wrote {what} for the data below; your answer follows.";
@@ -137,6 +153,21 @@ internal abstract record AIJob
         return (summary, description);
     }
 }
+
+/// <summary>
+/// One conflict region as it was when Suggest Resolution (or Suggest All) was clicked (the Mac's
+/// <c>AIResolutionTarget</c>): Apply replaces that region only, and only while the editor still shows the same load of
+/// the same file. <paramref name="Path"/> is raw (root-relative, as git writes it); <paramref name="LoadId"/> the
+/// editor's load; <paramref name="Conflict"/> "conflict k of N" (0-based); <paramref name="Region"/> its index in
+/// <see cref="ThreeWayMerge.Regions"/>. <paramref name="Base"/> is null for an add/add conflict, which has none.
+/// <paramref name="LineBreak"/> is the file's (<see cref="ThreeWayMerge.LineBreak"/>): the answer is converted to it;
+/// <paramref name="NeedsFinalBreak"/> (<see cref="ThreeWayMerge.NeedsFinalBreak"/>) says whether the region ends with
+/// one. <paramref name="Operation"/> and <paramref name="Labels"/>: the operation in progress and its pane labels as
+/// read with the stages, what the prompt's intent and Explain Conflict's sides are read from.
+/// </summary>
+internal sealed record AIResolutionTarget(
+    string Path, int LoadId, int Conflict, int Region, string? Base, string A, string B, string LineBreak,
+    bool NeedsFinalBreak, RepoState.Operation Operation, ConflictLabels Labels);
 
 /// <summary>Why a job could not start (the Mac's <c>AIJobError</c>): its message is the Mac's description, shown in the
 /// result card or the chat as the job's error.</summary>
@@ -236,6 +267,10 @@ internal sealed class AIRun
     /// <summary>What the card shows of the reply so far (the answer block only).</summary>
     internal string Preview { get; private set; } = "";
 
+    /// <summary>A resolution's short reason (<see cref="AIPrompt.Reason"/>), updated with the preview: shown as plain
+    /// text, never applied; null for the other jobs, or before the reply has one.</summary>
+    internal string? Reason { get; private set; }
+
     /// <summary>The answer once <see cref="RunPhase.Finished"/>.</summary>
     internal string? Answer { get; private set; }
 
@@ -259,16 +294,18 @@ internal sealed class AIRun
     /// <summary>
     /// Builds the prompt with <paramref name="prompt"/> off the UI thread (git reads, the <c>.aiignore</c> filter, the
     /// diff budget; it throws when nothing may be sent), reads the key, then streams the answer. Runs once; a new job is
-    /// a new run. UI thread.
+    /// a new run. <paramref name="onFinish"/> runs once on the UI thread when the job ends, however it ends (answer,
+    /// failure, <see cref="Cancel"/>): what Suggest All awaits before it asks the next region (the Mac's
+    /// <c>onFinish</c>). UI thread.
     /// </summary>
-    internal void Start(Func<CancellationToken, Task<(AIPrompt Prompt, string? IgnoreDigest)>> prompt)
+    internal void Start(Func<CancellationToken, Task<(AIPrompt Prompt, string? IgnoreDigest)>> prompt, Action? onFinish = null)
     {
         if (_started)
             return;
         _started = true;
         var pass = new Pass();
         _pass = pass;
-        _ = RunAsync(pass, prompt);
+        _ = RunAsync(pass, prompt, onFinish);
     }
 
     /// <summary>Stops the job: its prompt builder, the key read and the stream are cancelled, and nothing it still
@@ -282,8 +319,30 @@ internal sealed class AIRun
         _ = pass.Cancel.CancelAsync();
     }
 
-    /// <summary>The job's body. Starts and resumes on the UI thread; the prompt and the stream run on workers.</summary>
-    private async Task RunAsync(Pass pass, Func<CancellationToken, Task<(AIPrompt Prompt, string? IgnoreDigest)>> build)
+    /// <summary>The job's body. Starts and resumes on the UI thread; the prompt and the stream run on workers.
+    /// <paramref name="onFinish"/> runs last, whatever happened.</summary>
+    private async Task RunAsync(
+        Pass pass, Func<CancellationToken, Task<(AIPrompt Prompt, string? IgnoreDigest)>> build, Action? onFinish)
+    {
+        try
+        {
+            await RunPassAsync(pass, build);
+        }
+        finally
+        {
+            try
+            {
+                onFinish?.Invoke();
+            }
+            catch (Exception error)
+            {
+                // Not awaited: an exception here would go unobserved.
+                CrashLog.Recovered("AIRun onFinish", error);
+            }
+        }
+    }
+
+    private async Task RunPassAsync(Pass pass, Func<CancellationToken, Task<(AIPrompt Prompt, string? IgnoreDigest)>> build)
     {
         CancellationToken ct = pass.Cancel.Token;
         try
@@ -417,7 +476,7 @@ internal sealed class AIRun
         }
 
         _reply.Append(text);
-        Preview = prompt.Preview(_reply.ToString());
+        ShowReply(prompt);
         TimeSpan? delay = null;
         lock (pass.Gate)
         {
@@ -445,7 +504,16 @@ internal sealed class AIRun
         }
 
         _reply.Append(text);
-        Preview = prompt.Preview(_reply.ToString());
+        ShowReply(prompt);
+    }
+
+    /// <summary>The preview and, for a resolution, its reason from the reply so far. UI thread.</summary>
+    private void ShowReply(AIPrompt prompt)
+    {
+        string reply = _reply.ToString();
+        Preview = prompt.Preview(reply);
+        if (Job is AIJob.Resolution)
+            Reason = prompt.Reason(reply);
     }
 
     private void RaiseChanged() => Changed?.Invoke();
@@ -499,6 +567,7 @@ internal sealed partial class AIResultSheet : Grid
     private readonly ProgressRing _spinner;
     private readonly ScrollViewer _scroll;
     private readonly StackPanel _content;
+    private readonly TextBlock _reason;
     private readonly TextBlock _preview;
     private readonly TextBlock _error;
     private readonly Button _close;
@@ -512,6 +581,9 @@ internal sealed partial class AIResultSheet : Grid
 
     private bool _closed;
     private bool _copied;
+
+    /// <summary>Why a resolution's Apply wrote nothing (the session's reason); shown as the card's error.</summary>
+    private string? _applyError;
     private bool _firstWordsShown;
     private bool _endShown;
 
@@ -591,10 +663,17 @@ internal sealed partial class AIResultSheet : Grid
         _skeleton.Children.Add(_spinner);
         box.Children.Add(_skeleton);
 
+        // A resolution's reason: secondary, plain text (steered by repo content, never applied).
+        _reason = PlainText();
+        _reason.Opacity = 0.6;
         _preview = PlainText();
+        // A resolution is code: monospaced, as the file shows it.
+        if (run.Job is AIJob.Resolution)
+            _preview.FontFamily = new FontFamily("Consolas");
         _error = PlainText();
         _error.Foreground = new SolidColorBrush(AIChatMessageView.ErrorTone);
         _content = new StackPanel { Spacing = 8, Padding = new Thickness(11, 8, 11, 8) };
+        _content.Children.Add(_reason);
         _content.Children.Add(_preview);
         _content.Children.Add(_error);
         _scroll = new ScrollViewer
@@ -704,6 +783,9 @@ internal sealed partial class AIResultSheet : Grid
     /// <summary>The card is closed (it is gone from the window).</summary>
     internal bool IsClosed => _closed;
 
+    /// <summary>Why the last Apply of a resolution wrote nothing (the card stays open); null when none was refused.</summary>
+    internal string? ApplyError => _applyError;
+
     // MARK: Actions (the buttons, Escape and Enter; QA seams call them as the buttons do)
 
     /// <summary>Cancel or Close: stops the stream and closes the card.</summary>
@@ -713,13 +795,24 @@ internal sealed partial class AIResultSheet : Grid
         _session.CloseAI();
     }
 
-    /// <summary>Apply: hands the answer to the job's target, then closes the card. Nothing before the answer is
-    /// ready.</summary>
+    /// <summary>Apply: hands the answer to the job's target, then closes the card. A resolution's goes to the session
+    /// (<see cref="RepoTabSession.ApplyAIResolutions"/>): when it writes nothing the card stays open with why. Nothing
+    /// before the answer is ready.</summary>
     internal void Apply()
     {
         if (_closed || _run.Answer is not { } answer)
             return;
         QaAction("apply");
+        if (_run.Job is AIJob.Resolution resolution)
+        {
+            _applyError = _session.ApplyAIResolutions([(resolution.Target, answer)]);
+            if (_applyError is null)
+                _session.CloseAI();
+            else
+                Show();
+            return;
+        }
+
         try
         {
             _run.Apply(answer);
@@ -821,11 +914,12 @@ internal sealed partial class AIResultSheet : Grid
             return;
         AIRun run = _run;
         string text = run.Answer ?? run.Preview;
-        string? error = run.Error;
-        bool skeleton = text.Length == 0 && error is null;
+        string? error = run.Error ?? _applyError;
+        bool skeleton = text.Length == 0 && run.Reason is null && error is null;
         _skeleton.Visibility = skeleton ? Visibility.Visible : Visibility.Collapsed;
         PrUi.SetSpinner(_spinner, skeleton && run.IsRunning);
         _scroll.Visibility = skeleton ? Visibility.Collapsed : Visibility.Visible;
+        SetText(_reason, run.Reason ?? "");
         SetText(_preview, text);
         SetText(_error, error ?? "");
 

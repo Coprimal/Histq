@@ -2213,7 +2213,9 @@ namespace Histq.App
     /// <c>chooser</c> (a chooser's kind: binary, modify-delete, too-large, too-large-deleted; none for a text conflict),
     /// <c>wipSelected</c> (the WIP panel's Conflicted card's selected row once the editor opened) and each step's
     /// <c>shows</c> (cards, chooser:&lt;kind&gt;, placeholder, notice or closed). Checked by <c>qa-data.sh
-    /// check-conflict-writes</c>.</item>
+    /// check-conflict-writes</c>. With a conflict AI hook (<c>-HistqAI resolve|resolve-all|explain-conflict</c>, M9 task
+    /// 10.4) the flag is the conflict AI run's (<see cref="QaAIConflictRun"/>): it opens the conflict the same way
+    /// (<see cref="QaRepoProbes.OpenConflictForAIAsync"/>), runs no step and writes no conflict-run.json.</item>
     /// <item><c>-HistqLongLineRun &lt;path&gt;</c> (reads only): once the log is complete, HEAD's change to
     /// <c>&lt;path&gt;</c> opens as <c>-HistqOpenFile HEAD:&lt;path&gt;</c> opens it; once its lines show, one cold
     /// draw of its longest line's row is timed in the diff table, in the mode shown (a Split pair's two halves),
@@ -2669,7 +2671,8 @@ namespace Histq.App
                 _toolWalk = QaFlags.NonEmpty(flags.String(ToolWalkFlag)),
                 _editorRun = QaFlags.NonEmpty(flags.String(EditorRunFlag)),
                 _opRun = QaFlags.NonEmpty(flags.String(OpRunFlag)),
-                _conflictRun = QaFlags.NonEmpty(flags.String(ConflictRunFlag)),
+                // A conflict AI hook's run opens that conflict itself and owns the process's end (QaAIConflictRun).
+                _conflictRun = QaAIFlags.ConflictRunTaken ? null : QaFlags.NonEmpty(flags.String(ConflictRunFlag)),
                 _longLineRun = QaFlags.NonEmpty(flags.String(LongLineRunFlag)),
                 _rebaseRun = QaFlags.NonEmpty(flags.String(RebaseRunFlag)),
                 _openActivityLog = Yes(flags.String(ActivityLogFlag)),
@@ -4155,6 +4158,30 @@ namespace Histq.App
 
             static bool? LongestCut(ConflictPaneRows? rows) =>
                 rows is { LongestRow: >= 0 and var row } ? rows.Paints[row].IsCut : null;
+        }
+
+        /// <summary>
+        /// <c>-HistqConflictRun</c>'s opening for the conflict AI run (<see cref="QaAIConflictRun"/>, which then owns the
+        /// run): the WIP row selected as a click selects it once it has a row (within <paramref name="limit"/>), then
+        /// <paramref name="path"/>'s conflict editor opened as <see cref="ConflictRunAsync"/> opens it, a text conflict
+        /// only; no step runs and no conflict-run.json is written. Returns the editor, whether its placeholder showed in the
+        /// select's call and the load's ms; throws as the conflict run's opening does.
+        /// </summary>
+        internal static async Task<(ConflictEditorView Editor, bool PlaceholderAtSelect, double? LoadMs)> OpenConflictForAIAsync(
+            RepoLayoutView layout, string path, TimeSpan limit)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!layout.QaGraph.Select(new GraphItem(GraphItemKind.Wip, "wip")))
+            {
+                if (clock.Elapsed >= limit)
+                    throw new InvalidOperationException($"{ConflictRunFlag}: the graph has no WIP row (no conflict in progress)");
+                await Task.Delay(25);
+            }
+
+            await QaTabProbes.FramesAsync(QuietFrames);
+            var result = new ConflictRunResult { Spec = path, Path = path };
+            ConflictEditorView editor = await OpenConflictAsync(layout, path, result, allowChooser: false);
+            return (editor, result.PlaceholderAtSelect, result.LoadMs);
         }
 
         /// <summary>
@@ -19389,6 +19416,9 @@ namespace Histq.App
     /// <item>The result card's openers (M9 task 9.6): <c>-HistqRewordRow &lt;n&gt;</c> (<see cref="RewordRow"/>),
     /// <c>-HistqOpenSquash ["&lt;rev&gt;,&lt;rev&gt;…"]</c> (<see cref="OpenSquash"/>) and <c>-HistqOpenCreatePR
     /// &lt;branch&gt;</c> (<see cref="OpenCreatePr"/>), taken by the card run.</item>
+    /// <item>The conflict editor's hooks (M9 task 10.4): <c>-HistqConflictRun &lt;path&gt;:&lt;steps&gt;</c>
+    /// (<see cref="ConflictRun"/>) names the conflict the conflict run (<see cref="QaAIConflictRun"/>) opens; with one of
+    /// <see cref="ConflictHooks"/> the repo probes leave that flag to it (<see cref="ConflictRunTaken"/>).</item>
     /// </list>
     /// </summary>
     internal static class QaAIFlags
@@ -19492,6 +19522,21 @@ namespace Histq.App
             && branch.Trim().Length > 0 && !branch.StartsWith("-Histq", StringComparison.Ordinal)
                 ? branch.Trim()
                 : null;
+
+        internal const string ConflictRunFlag = "-HistqConflictRun";
+
+        /// <summary>The conflict editor's hooks (the Mac's <c>resolve</c>, <c>resolve-all</c> and
+        /// <c>explain-conflict</c>, AIStub.swift 21-40 at ee39bcc), run by <see cref="QaAIConflictRun"/>.</summary>
+        internal static readonly string[] ConflictHooks = ["resolve", "resolve-all", "explain-conflict"];
+
+        /// <summary><c>-HistqConflictRun &lt;path&gt;:&lt;steps&gt;</c> as given (<see cref="QaRepoProbes"/>' flag); null
+        /// without it or with an empty value.</summary>
+        internal static string? ConflictRun { get; } = QaFlags.NonEmpty(Flags.String(ConflictRunFlag));
+
+        /// <summary><c>-HistqAI</c> names a conflict hook: the conflict run (<see cref="QaAIConflictRun"/>) opens the
+        /// <c>-HistqConflictRun</c> conflict itself and ends the process, so the repo probes neither run that flag's
+        /// steps nor quit on it.</summary>
+        internal static bool ConflictRunTaken { get; } = Hook is { } hook && ConflictHooks.Contains(hook, StringComparer.Ordinal);
     }
 }
 
