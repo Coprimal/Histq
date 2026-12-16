@@ -164,6 +164,7 @@ public sealed class PseudoConsoleProcess : IDisposable
         HANDLE jobHandle = default; // JOB_LIST points here until DeleteProcThreadAttributeList.
         bool consoleRef = false, jobRef = false;
         PROCESS_INFORMATION info;
+        ClearIgnoreCtrlC(); // Before anything starts: children inherit it at creation.
         try
         {
             if (!PInvoke.CreatePipe(out inputRead, out inputWrite, null, 0)
@@ -244,6 +245,16 @@ public sealed class PseudoConsoleProcess : IDisposable
             .Start(new FileStream(inputWrite, FileAccess.Write, bufferSize: 0));
         _exitWait = ThreadPool.RegisterWaitForSingleObject(_process, OnProcessExited, null, Timeout.Infinite, executeOnlyOnce: true);
     }
+
+    /// <summary>
+    /// Clears the process's "ignore Ctrl+C" attribute, which a child inherits at creation: Histq gets it from any
+    /// launcher that ignores Ctrl+C (a command runner, a service), and the shell would pass it on, so Ctrl+C (0x03)
+    /// would reach PSReadLine as a key but never stop a running console program such as <c>ping</c>. Only the attribute
+    /// changes (it lives in the process parameters, so no console is needed); no handler is added or removed. Called
+    /// before every start, so a later change by anything else in the process is undone too. A failure is ignored: the
+    /// shell still starts, only without Ctrl+C as a signal.
+    /// </summary>
+    private static void ClearIgnoreCtrlC() => _ = PInvoke.SetConsoleCtrlHandler(null, false);
 
     private static unsafe SafeFileHandle CreateJob()
     {

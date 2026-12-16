@@ -85,6 +85,43 @@ public sealed class PseudoConsoleTests
     }
 
     [Fact]
+    public void CtrlCStopsARunningProgramEvenWhenTheLauncherIgnoresIt()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        var output = new List<byte>();
+        using var replying = new ManualResetEventSlim();
+        using var exited = new ManualResetEventSlim();
+        // A launcher that ignores Ctrl+C (the VM's command runner did): its children inherit the attribute.
+        Assert.True(SetConsoleCtrlHandler(0, true), "Could not set the ignore-Ctrl+C attribute.");
+        try
+        {
+            using var pty = new PseudoConsoleProcess();
+            pty.Output += chunk =>
+            {
+                lock (output)
+                {
+                    output.AddRange(chunk.Span);
+                    // "TTL=" is in every reply line, in every language, and never in the console title.
+                    if (CollectionsMarshal.AsSpan(output).IndexOf("TTL="u8) >= 0) replying.Set();
+                }
+            };
+            pty.Exited += _ => exited.Set();
+            pty.Start(Cmd, ["/c", "ping.exe", "-n", "30", "127.0.0.1"], Path.GetTempPath(), MinimalEnvironment(), 120, 30);
+            Assert.True(replying.Wait(StartBound, TestContext.Current.CancellationToken), "ping never replied.");
+
+            pty.Write([0x03]);
+
+            // ping -n 30 runs for about 29 s unless Ctrl+C stops it.
+            Assert.True(exited.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken),
+                "Ctrl+C did not stop ping within 5 s.");
+        }
+        finally
+        {
+            SetConsoleCtrlHandler(0, false);
+        }
+    }
+
+    [Fact]
     public void StartRefusesARelativeProgram()
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
@@ -126,4 +163,9 @@ public sealed class PseudoConsoleTests
         ids.ExceptWith(before);
         return ids;
     }
+
+    /// <summary>With a null handler, sets (true) or clears (false) the process's ignore-Ctrl+C attribute.</summary>
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetConsoleCtrlHandler(nint handler, [MarshalAs(UnmanagedType.Bool)] bool add);
 }
