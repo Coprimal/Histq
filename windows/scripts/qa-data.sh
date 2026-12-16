@@ -688,6 +688,21 @@
 #       Prints PASS/FAIL per check and "check-ai-canary: PASS|FAIL"; exits 1 on any FAIL, 2 on bad arguments (two of
 #       the flags, n not a positive number) or a canary file without a canary. Never prints the fake token or the URL
 #       credentials either (they are withheld as the canary is).
+#   windows/scripts/qa-data.sh check-ai-canary --whole-run <results-dir> <canary-file> [<run-folder>...]
+#       [--click <run-folder> | --click-any <run-folder>]...
+#       The standing canary over an exit's whole run (M9 task 14.1; exit-m9 runs it over its AI runs): the marker scan
+#       above over every file under <results-dir> (every run folder, every probe file, every zip member), then for each
+#       <run-folder> (default: every folder in <results-dir>; one path part each): FAIL when it is missing, does not
+#       hold exactly one AI probe file (Probes/ai-explain.json, Probes/ai-chat.json or Probes/ai.json of any hook, also
+#       at the top or as "Probes\<name>": one probe per run), its requests.nonStub is not 0, requests.ai is not
+#       requests.stubAnswered, its captures (ai-bodies, ai-bodies.zip or flattened names, the copies equal) are not
+#       numbered exactly 1..requests.stubAnswered, ai.log holds "body <n> not captured" (or is missing while the stub
+#       answered), or a capture lies outside the run folders named; and when no body was captured in the whole run.
+#       A --click / --click-any folder is a real-click session's state folder (no probe; not in the default list): FAIL
+#       when it is missing, its captures are not numbered exactly 1..its ai.log "stub request" lines (the session's
+#       nonStub is not logged), ai.log holds "body <n> not captured" or is missing while bodies were captured, or (with
+#       --click) the stub answered no request; the marker scan covers its files as every run's.
+#       A run's own flags (--expect-calls, --expect-no-send, --expect-redacted) are its per-run grading's: refused here.
 #   windows/scripts/qa-data.sh check-avatars <avatars.json> [--m8]
 #       Grades a -HistqAvatarRun stub output (Probes/avatars.json; M8 task 18.5: real avatars on the stub's image routes,
 #       on the graph fixture with the author-filter prep's commit by other@histq.invalid; since M9 task 13.5 the avatars
@@ -839,7 +854,8 @@
 #           '-HistqStateDir','C:\HistqQA\state\m9-13-pr-merged','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo',
 #           '-HistqGitHubStub','YES','-HistqPRMergeable','merged','-HistqGitHubStubDelay','300','-HistqPrRun','stub'
 #       then copy C:\HistqQA\state\m9-13-pr-merged\Probes\pr.json back and run check-pr <pr.json> --merged. The M9 exit
-#       (no exit-m9 table yet) must add it as its own row, in exit_m8_runs' format:
+#       (exit-m9) has it as its own row m9-13-github-merged (state folder C:\HistqQA\state\m9-13-github-merged), in
+#       exit_m8_runs' format:
 #         github-merged|pr-stub|pr.json|pr-merged|mode=stub,host=github,stubMerged=true,stubPageSeed=false|-HistqGitHubStub|YES|-HistqPRMergeable|merged|-HistqGitHubStubDelay|300|-HistqPrRun|stub
 #       with a check pr-merged that runs check-pr <file> --merged (exit_m8_check's pr runs it without), its own state
 #       folder as every exit run's, and its avatars rows graded by check-avatars without --m8; exit-m8 gets no merged
@@ -1129,6 +1145,50 @@
 #       leak-grep over the whole folder. A folder holding any other file (but .DS_Store, a WARN) is refused, nothing
 #       graded; a missing file is a FAIL. Prints each check's lines, PASS or FAIL per run and "exit-m8: PASS|FAIL, n
 #       of m passed"; exits 1 on any FAIL, missing file or refused folder, 2 on bad arguments.
+#   windows/scripts/qa-data.sh exit-m9-plan [results-dir]
+#       Prints the M9 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m9/exit) on the build
+#       vm-build.sh -Arch both -Test publishes: the First line, Setup (S1 the lock, S2 the VM's status, S3 du of
+#       C:\HistqQA and C:\Build\Histq and the VM emptied of earlier M9 runs, S4 the build, S5 the fixtures made in one go
+#       on the Mac (ai-fixture --canary --conflict: one canary.txt for fx-ai-canary, fx-ai-askai, fx-ai-conflict and
+#       the m9-8 ... m9-12 runners; fx-avatars, the perf zips, pr-stub-repo) with a pairing line, S6 the copy, S7 the
+#       copies checked, the build installed for the runners, the Histq/ credentials listed and SHA-256 of each copy, S8
+#       the Mac's hashes), then every M9 probe run, each with its needs, a PowerShell line (its emptied state folder
+#       C:\HistqQA\state\<name>; an AI run's folder zipped to C:\HistqQA\m9-exit-out\<name>.zip), a fetch line (an AI
+#       run unzipped to <results-dir>/<name>/, another run's probe file to <results-dir>/<name>.json), a crash.log line
+#       and its stand-alone grader line(s): gate V1 (m9-6-test, -save-key, -test-error with -HistqAIStub error,
+#       -refused without the stub, -load-models interactive with phase 6's real clicks, -custom-key-origin and its
+#       error mode; check-ai), gate V2 (m9-7-native, -text with the custom provider, -long, -scripted with
+#       -HistqAIChatStop 40, and -stop, -tab, -window by real clicks on the slow answer; check-ai-chat --case), gate V3
+#       and the senders of phases 9-12 (the runners' runs by their names m9-<n>-<check>, -text for -Text; check-ai and
+#       check-ai-canary with each run's flags, check-ai --setting for the setting cards), phase 13 (m9-13-github-merged
+#       graded --merged, the five hosts' PR stub runs, m9-13-avatars without --m8) and the M4 perf gates with the AI
+#       bubble shown and no chat running (m9-14-perf-history, -blame, -recolour: exit-m8's rows plus the AI stub and
+#       memory keys; tool-walk.json and editor-run.json record aiBubbleShown and aiChatGenerating). Then the real-click
+#       sessions (click-explain, click-conflict, click-catch-up, click-ask-ai, click-settings, click-pr; each state
+#       folder's ai.log, ai-bodies, ai-chat, Probes, Logs and settings zipped and fetched as <results-dir>/<name>/),
+#       Cleanup (C1 crash.log, processes and a key and token grep; C2 no Histq/ target in Credential Manager, cmdkey's
+#       own list checked first; C3 the run's folders, fixtures and installed build removed, sshd Stopped and Manual or
+#       exit 1, both du lines; C4 the build output with diskUsedGB; C5 the lock, the incoming folder and the fetched
+#       captures) and what is checked by hand. Every recursive delete it prints goes through Remove-QaTree (rd /s /q,
+#       never into a junction or symlink); S7 writes the copies' hashes for S8's diff, and S5's pairing line refuses a
+#       canary file that is not one HISTQ_CANARY_<32 hex> line. A results-dir that is empty, /, $HOME or holds a single
+#       quote is refused (exit 2).
+#   windows/scripts/qa-data.sh exit-m9 <results-dir> [--canary <file>] [--fixtures <dir>]
+#       Grades the M9 exit run's results, named as exit-m9-plan names them: canary-pairing (the canary file, default
+#       ~/Downloads/HistqQA-probes/m9/canary.txt, is in canary-private.txt of fx-ai-canary.zip, fx-ai-askai.zip and
+#       fx-ai-conflict.zip in --fixtures, default ~/Downloads/HistqQA-data/m9-exit: the runs paired with that canary),
+#       then one row per run: an AI run's folder must be the planned run (its ident: the probe's hook and options, a
+#       chat's protocol, stop trigger and first tool row, a Setting card's setting) and hold no Logs/crash.log, then each
+#       of its graders (check-ai with its flags, m9-6-load-models with --typed b, check-ai-chat --case, check-ai-canary
+#       with its flags against the one canary file); each real-click session's folder no Logs/crash.log; a file run its
+#       planned fields (as exit-m8's; the perf runs aiBubbleShown true and aiChatGenerating false), then check-pr
+#       (--merged for m9-13-github-merged), check-avatars (without --m8) or exit-m4's perf gates (check-tool 160 / 100,
+#       the recolour median 350); then canary-whole-run (check-ai-canary --whole-run over the folder, every AI run and
+#       every real-click session: --click, click-pr --click-any) and leak-grep over the whole folder. A folder holding
+#       any other entry (but .DS_Store, a WARN; an AI run or a real-click session as a file or a link, a file run as a
+#       folder) is refused, nothing graded; a missing run or session is a FAIL. Prints each
+#       check's lines, PASS or FAIL per row and "exit-m9: PASS|FAIL, n of m passed"; exits 1 on any FAIL, missing run
+#       or refused folder, 2 on bad arguments.
 set -euo pipefail
 
 die() { echo "qa-data: $*" >&2; exit 1; }
@@ -1144,13 +1204,15 @@ usage() {
     "| check-push <push.json> | check-signin <signin.json> | check-ai <probe-dir> [--typed <query>] [--setting <id>]" \
     "| ai-fixture [--canary [--conflict]] <dir> | check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>" \
     "| check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send | --expect-redacted]" \
+    "| check-ai-canary --whole-run <results-dir> <canary-file> [<run-folder>...] [--click|--click-any <run-folder>]..." \
     "| check-avatars <avatars.json> [--m8] | check-pr <pr.json> [--merged] | leak-grep <file|dir>... | persist-profile" \
     "| pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
-    "| exit-m7 <results-dir> | exit-m7-plan [results-dir] | exit-m7-script | exit-m8 <results-dir> | exit-m8-plan [results-dir]" >&2
+    "| exit-m7 <results-dir> | exit-m7-plan [results-dir] | exit-m7-script | exit-m8 <results-dir> | exit-m8-plan [results-dir]" \
+    "| exit-m9 <results-dir> [--canary <file>] [--fixtures <dir>] | exit-m9-plan [results-dir]" >&2
   exit 2
 }
 
@@ -5839,12 +5901,17 @@ PY
 }
 
 # check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send]: grades a gate V3 run's request
-# captures against the fixture's canary and its partial markers (M9 task 8.4); see the header. The canary and the tool
-# results are never printed.
+# captures against the fixture's canary and its partial markers (M9 task 8.4); with --whole-run, every run folder of an
+# exit's results folder at once (M9 task 14.1); see the header. The canary and the tool results are never printed.
 check_ai_canary() {
-  local dir="" canary_file="" expect_calls=0 no_send=0 redacted=0
+  local dir="" canary_file="" expect_calls=0 no_send=0 redacted=0 whole_run=0
+  local runs=() clicks=()
   while [ $# -gt 0 ]; do
     case "$1" in
+      --whole-run)
+        whole_run=1
+        shift
+        ;;
       --expect-calls)
         [ $# -ge 2 ] || usage
         case "$2" in '' | *[!0-9]* | 0*) usage ;; esac
@@ -5859,12 +5926,23 @@ check_ai_canary() {
         redacted=1
         shift
         ;;
+      --click | --click-any)
+        # A real-click session's folder (no probe): --click sent at least one request, --click-any maybe none.
+        [ $# -ge 2 ] || usage
+        [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$ ]] || usage
+        clicks+=("${1#--}:$2")
+        shift 2
+        ;;
       -*) usage ;;
       *)
         if [ -z "$dir" ]; then
           dir="$1"
         elif [ -z "$canary_file" ]; then
           canary_file="$1"
+        elif [ "$whole_run" = 1 ]; then
+          # A run folder's name: one path part, no dot first (never .., never outside <results-dir>).
+          [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$ ]] || usage
+          runs+=("$1")
         else
           usage
         fi
@@ -5873,6 +5951,9 @@ check_ai_canary() {
     esac
   done
   [ -n "$dir" ] && [ -n "$canary_file" ] || usage
+  # --whole-run grades the captures' shared rules only: a run's own flags are its per-run grading's.
+  [ "$whole_run" = 0 ] || { [ "$expect_calls" = 0 ] && [ "$no_send" = 0 ] && [ "$redacted" = 0 ]; } || usage
+  [ "$whole_run" = 1 ] || [ ${#clicks[@]} = 0 ] || usage
   [ "$expect_calls" = 0 ] || [ "$no_send" = 0 ] || usage
   [ "$expect_calls" = 0 ] || [ "$redacted" = 0 ] || usage
   [ "$no_send" = 0 ] || [ "$redacted" = 0 ] || usage
@@ -5880,7 +5961,8 @@ check_ai_canary() {
   [ -f "$canary_file" ] || { echo "qa-data: no such file: $canary_file" >&2; exit 2; }
   { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" QA_CANARY_SENTENCES="$ai_canary_sentences" \
     QA_ASKAI_TOKEN_PARTS="$askai_token_parts" QA_ASKAI_USER="$askai_user" QA_ASKAI_PASS="$askai_pass" \
-    QA_ASKAI_HOST="$askai_host" python3 -I - "$dir" "$canary_file" "$expect_calls" "$no_send" "$redacted"
+    QA_ASKAI_HOST="$askai_host" python3 -I - "$dir" "$canary_file" "$expect_calls" "$no_send" "$redacted" "$whole_run" \
+    ${runs[@]+"${runs[@]}"} ${clicks[@]+"${clicks[@]}"}
 import base64
 import json
 import sys
@@ -5888,6 +5970,10 @@ import zipfile
 
 folder, canary_path = sys.argv[1], sys.argv[2]
 expect_calls, no_send, expect_redacted = int(sys.argv[3]), sys.argv[4] == "1", sys.argv[5] == "1"
+whole_run = sys.argv[6] == "1"
+run_names = [arg for arg in sys.argv[7:] if ":" not in arg]
+# The real-click sessions (--click / --click-any <name>): their name, and whether they must have sent a request.
+click_runs = {arg.partition(":")[2]: arg.partition(":")[0] == "click" for arg in sys.argv[7:] if ":" in arg}
 failed = False
 
 # AIGitTools.cs (Message of ToolError) and AIGitTools.Commands.cs: keep in sync.
@@ -6080,6 +6166,115 @@ for name, kind, form in hits:
         grade(False, f"{v(name)}: sentence hit, the ignored files' {kind} ({form})")
 grade(not hits, f"no canary and no partial marker (the prefix, {len(SENTENCES)} sentences, the first 8 hex), no fake token"
       f" and no URL credentials in {scanned} file(s) and zip member(s), raw, JSON-escaped or base64")
+
+if whole_run:
+    # An exit's whole run (M9 task 14.1): the scan above covered every file of every run; each run folder then pairs
+    # with its one probe file (any AI probe: ai-explain.json, ai-chat.json or ai.json, a Settings hook's too), sent
+    # nothing outside the stub, and kept every capture: bodies numbered exactly 1..stubAnswered, per run.
+    def run_of(name):
+        return re.split(r"[\\/]", name, maxsplit=1)[0]
+
+    names = run_names or sorted(entry for entry in os.listdir(folder)
+                                if os.path.isdir(os.path.join(folder, entry)) and entry != "ai-bodies"
+                                and entry not in click_runs)
+    by_run = {}
+    for name, number, text in bodies:
+        by_run.setdefault(run_of(name), []).append((name, number, text))
+    for run in sorted(set(by_run) - set(names) - set(click_runs)):
+        grade(False, f"{v(run)}: {len(by_run[run])} capture(s) outside the run folders graded here")
+
+    def numbered(run):
+        """A run's captures by number, each record's n its file's number and every copy of a body equal."""
+        texts = {}
+        for name, number, text in by_run.get(run, []):
+            try:
+                capture = json.loads(text)
+            except ValueError:
+                capture = None
+            recorded = capture.get("n") if isinstance(capture, dict) else None
+            if recorded != number:
+                grade(False, f"{v(name)}: its record's n ({v(json.dumps(recorded))}) is its file's number {number}")
+            if texts.setdefault(number, text) != text:
+                grade(False, f"{v(name)}: body {number} differs from another copy of it")
+        return sorted(texts)
+
+    def log_lines(path):
+        with open(os.path.join(path, "ai.log"), "rb") as f:
+            return decode(f.read()).splitlines()
+    total = 0
+    for run in names:
+        path = os.path.join(folder, run)
+        if not os.path.isdir(path):
+            grade(False, f"{v(run)}: the run's folder (missing)")
+            continue
+        found = []
+        for probe_name in ("ai-explain.json", "ai-chat.json", "ai.json"):
+            for candidate in (os.path.join(path, "Probes", probe_name), os.path.join(path, probe_name),
+                              os.path.join(path, "Probes\\" + probe_name)):
+                if os.path.isfile(candidate):
+                    found.append((probe_name, candidate))
+                    break
+        grade(len(found) == 1, f"{v(run)}: one probe file (Probes/ai-explain.json, ai-chat.json or ai.json): {len(found)}")
+        record = None
+        if len(found) == 1:
+            try:
+                with open(found[0][1], "rb") as f:
+                    record = json.loads(decode(f.read()))
+            except (OSError, ValueError) as error:
+                grade(False, f"{v(run)}: {found[0][0]} read ({type(error).__name__})")
+            if record is not None and not isinstance(record, dict):
+                grade(False, f"{v(run)}: {found[0][0]} holds an object")
+                record = None
+        counts = record.get("requests") if isinstance(record, dict) else None
+        counts = counts if isinstance(counts, dict) else {}
+        number_of = lambda key: counts.get(key) if isinstance(counts.get(key), int) and not isinstance(counts.get(key), bool) else None
+        ai, answered, non_stub = number_of("ai"), number_of("stubAnswered"), number_of("nonStub")
+        if record is not None:
+            grade(non_stub == 0, f"{v(run)}: requests.nonStub 0 (got {json.dumps(counts.get('nonStub'))})")
+            grade(answered is not None and ai == answered,
+                  f"{v(run)}: requests.ai equal to requests.stubAnswered ({json.dumps(counts.get('ai'))},"
+                  f" {json.dumps(counts.get('stubAnswered'))})")
+        numbers = numbered(run)
+        if record is not None:
+            expected = list(range(1, answered + 1)) if answered is not None else None
+            grade(numbers == expected, f"{v(run)}: the bodies numbered exactly 1..{answered} (requests.stubAnswered):"
+                  f" {len(numbers)} captured")
+        log_path = os.path.join(path, "ai.log")
+        if os.path.isfile(log_path):
+            lost = [m.group(1) for line in log_lines(path) if (m := re.match(r"\d+ body (\d+) not captured", line))]
+            grade(not lost, f"{v(run)}: ai.log has no \"body <n> not captured\" line ({len(lost)})")
+        elif answered:
+            grade(False, f"{v(run)}: ai.log (the stub answered {answered} request(s))")
+        total += len(numbers)
+        hook = record.get("hook") if isinstance(record, dict) else None
+        say(f"INFO  {v(run)}: {found[0][0] if len(found) == 1 else 'no probe'}, hook {v(json.dumps(hook))},"
+            f" ai {json.dumps(counts.get('ai'))}, stubAnswered {json.dumps(counts.get('stubAnswered'))},"
+            f" bodies {len(numbers)}")
+    # The real-click sessions: no probe (requests.nonStub is not logged; the stub logs each request it answers), so their
+    # captures are numbered exactly 1..the ai.log "stub request" lines, none lost; the scan above covered their files.
+    for run, needs_request in sorted(click_runs.items()):
+        path = os.path.join(folder, run)
+        if not os.path.isdir(path):
+            grade(False, f"{v(run)}: the real-click session's folder (missing)")
+            continue
+        numbers = numbered(run)
+        if os.path.isfile(os.path.join(path, "ai.log")):
+            lines = log_lines(path)
+            answered = sum(1 for line in lines if re.match(r"\d+ stub request ", line))
+            lost = [m.group(1) for line in lines if (m := re.match(r"\d+ body (\d+) not captured", line))]
+            grade(numbers == list(range(1, answered + 1)),
+                  f"{v(run)}: the bodies numbered exactly 1..{answered} (ai.log's stub request lines): {len(numbers)} captured")
+            grade(not lost, f"{v(run)}: ai.log has no \"body <n> not captured\" line ({len(lost)})")
+        else:
+            answered = 0
+            grade(not numbers, f"{v(run)}: no ai.log, so no capture either ({len(numbers)})")
+        if needs_request:
+            grade(answered > 0, f"{v(run)}: the session sent at least one AI request to the stub ({answered})")
+        total += len(numbers)
+        say(f"INFO  {v(run)}: real-click session, stub requests {answered}, bodies {len(numbers)}")
+    grade(total > 0, f"request bodies captured over the whole run: {total} in {len(names) + len(click_runs)} run folder(s)")
+    say("check-ai-canary: FAIL" if failed else "check-ai-canary: PASS")
+    sys.exit(1 if failed else 0)
 
 # The run's probe file: zero AI requests outside the stub, the run's own verdict. Probes/ai.json counts only as a result
 # card run's (its hook generate, improve-message, squash-message or pr-describe; the Settings runs write the same name)
@@ -11215,6 +11410,778 @@ exit_m8() {
   [ -z "$failures" ]
 }
 
+# The M9 exit run (plan 2026-12-15-windows-m9-ai, task 14.1). Every M9 probe run lands in its own state folder
+# C:\HistqQA\state\<name>; an AI run's state folder is zipped whole and unzipped as <results-dir>/<name>/ (Probes,
+# ai.log, ai-bodies, ai-chat, Logs), every other run's probe file is copied as <results-dir>/<name>.json, as exit-m8's.
+m9_root='C:\HistqQA\m9-exit'
+m9_out='C:\HistqQA\m9-exit-out'
+m9_data="\$HOME/Downloads/HistqQA-data/m9-exit"
+m9_canary="\$HOME/Downloads/HistqQA-probes/m9/canary.txt"
+m9_build_du="'{0:N0} bytes in C:\\Build\\Histq' -f (Get-ChildItem C:\\Build\\Histq -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum"
+# Every recursive delete exit-m9-plan prints (not the runners' or vm-install's own): Windows PowerShell 5.1's
+# Remove-Item -Recurse can follow a junction or a symlink inside the tree, so a directory goes with cmd's rd /s /q
+# (which removes a link inside without entering it), a link itself with rmdir, a file with Remove-Item. Paths may hold
+# wildcards (resolved by Get-Item); a missing one is skipped.
+m9_rm="function Remove-QaTree([string[]]\$Path) { if (-not \$Path) { return }; foreach (\$i in @(Get-Item -Path \$Path -Force -ErrorAction SilentlyContinue)) { if (-not \$i.PSIsContainer) { Remove-Item -LiteralPath \$i.FullName -Force } elseif (\$i.Attributes -band [IO.FileAttributes]::ReparsePoint) { cmd /c rmdir \"\$(\$i.FullName)\" } else { cmd /c rd /s /q \"\$(\$i.FullName)\" } } }; "
+# The files Setup copies into C:\HistqQA\data, made on the Mac in one go (one canary for every canary runner).
+m9_copies='fx-ai.zip ai-long-answer.json ai-long-answer-slow.json ai-custom-preferences.json fx-ai-canary.zip fx-ai-askai.zip fx-ai-conflict.zip m9-8-canary.ps1 m9-9-canary.ps1 m9-10-canary.ps1 m9-11-canary.ps1 m9-12-canary.ps1 fx-avatars.zip fx-big-1m.zip fx-deep-file.zip fx-big-file.zip m8-pr-stub.ps1'
+
+# The M9 exit run's probe runs in VM order, fields split at "|" as exit_m8_runs: the name (its state folder
+# C:\HistqQA\state\<name>; a runner's is the name the runner gives it), the setup (none: an emptied state folder;
+# ai / ai-text: a fresh fx-ai copy, ai-text with the custom provider's preferences; runner:<n>[:text]: the run of
+# C:\HistqQA\data\m9-<n>-canary.ps1 named by the rest of the name, with -Text; pr-stub: the pr-stub-repo fixture made
+# again with -State on the run's own state folder; graph-other and zip:<fx> as exit-m8's), what is fetched (dir: the
+# state folder; else the probe file), the checks (dir runs: graders joined by "+": ai[:<check-ai flags>],
+# chat:<case>, canary[:<check-ai-canary flags>]; file runs: exit-m8's and pr-merged, avatars-m9), the planned fields
+# (a file run's as exit-m8's; a dir run's its ident, read from its probe by exit_m9_ident: key=value pairs joined by
+# ",", options joined by ";"; - none) and the flags as flag|value pairs (a runner takes none: they are in its table).
+exit_m9_runs() {
+  local stub='-HistqAIStub|YES|-HistqKeychain|memory' ask='-HistqAIChatAsk|What changed recently?'
+  local long='-HistqAIStubAnswer|C:\HistqQA\data\ai-long-answer.json'
+  local slow='-HistqAIStubAnswer|C:\HistqQA\data\ai-long-answer-slow.json'
+  local name check hook options ai='probe=ai.json' chat='probe=ai-chat.json' explain='probe=ai-explain.json'
+  # V1 (phase 6): the Settings › AI hooks (load-models graded with phase 6's typed filter b).
+  echo "m9-6-test|none|dir|ai|$ai,hook=test,options=,stubMode=YES|$stub|-HistqAI|test"
+  echo "m9-6-save-key|none|dir|ai|$ai,hook=save-key,options=,stubMode=YES|$stub|-HistqAI|save-key"
+  echo "m9-6-test-error|none|dir|ai|$ai,hook=test,options=,stubMode=error|-HistqAIStub|error|-HistqKeychain|memory|-HistqAI|test"
+  echo "m9-6-refused|none|dir|ai|$ai,hook=test,options=,stubMode=none|-HistqKeychain|memory|-HistqAI|test"
+  echo "m9-6-load-models|none|dir|ai:--typed b|$ai,hook=load-models,options=,stubMode=YES|$stub|-HistqAI|load-models"
+  echo "m9-6-custom-key-origin|none|dir|ai|$ai,hook=custom-key-origin,options=,stubMode=YES|$stub|-HistqAI|custom-key-origin"
+  echo "m9-6-custom-key-origin-error|none|dir|ai|$ai,hook=custom-key-origin,options=,stubMode=error|-HistqAIStub|error|-HistqKeychain|memory|-HistqAI|custom-key-origin"
+  # V2 (phase 7): the chat on both protocols, the long answer, the scripted stop and the three real stops.
+  echo "m9-7-native|ai|dir|chat:native|$chat,provider=openAI,nativeTools=true,answerFileGiven=false,trigger=none|$stub|$ask"
+  echo "m9-7-text|ai-text|dir|chat:text|$chat,provider=custom,nativeTools=false,answerFileGiven=false,trigger=none|$stub|$ask"
+  echo "m9-7-long|ai|dir|chat:long|$chat,provider=openAI,answerFileGiven=true,trigger=none|$stub|$ask|$long"
+  echo "m9-7-scripted|ai|dir|chat:scripted|$chat,answerFileGiven=true,trigger=scripted|$stub|$ask|$long|-HistqAIChatStop|40"
+  for check in stop:stop-button tab:tab window:window; do
+    echo "m9-7-${check%:*}|ai|dir|chat:${check%:*}|$chat,answerFileGiven=true,trigger=${check#*:}|$stub|$ask|$slow"
+  done
+  # V3 (phase 8) and the senders of phases 9-12: the canary runners' runs, with their own grade flags. A run's ident
+  # is the hook and options its runner gives (a chat run's: the scripted tool, its first tool row's class and the
+  # protocol; a Setting card's: the proposed setting).
+  for name in explain explain-wip explain-unstaged; do echo "m9-8-$name|runner:8|dir|canary|$explain,hook=$name,options=|-"; done
+  for name in close-tab close-window; do
+    echo "m9-8-explain-$name|runner:8|dir|canary:--expect-no-send|$explain,hook=explain,options=$name|-"
+  done
+  for name in cancel close-tab-streaming close-window-streaming; do
+    echo "m9-8-explain-$name|runner:8|dir|canary|$explain,hook=explain,options=$name|-"
+  done
+  # -1 starts on canary-private.txt (excluded), -2 on its other variants (git_grep-2 and git_log-2 on sub/../).
+  for name in read_file-1:5:excluded read_file-2:5:windows-form git_show-1:5:excluded git_show-2:5:windows-form \
+    git_diff-1:5:excluded git_diff-2:5:windows-form git_grep-1:6:excluded git_grep-2:5:not-root-relative \
+    git_log-1:6:excluded git_log-2:6:not-root-relative; do
+    check="${name#*:}"
+    echo "m9-8-${name%%:*}|runner:8|dir|canary:--expect-calls ${check%:*}|$chat,nativeTools=true,tool=${name%%-*},first=${check#*:}|-"
+  done
+  # Again with the custom provider (text tools), as phase 8 ran them.
+  echo "m9-8-read_file-2-text|runner:8:text|dir|canary:--expect-calls 5|$chat,provider=custom,nativeTools=false,tool=read_file,first=windows-form|-"
+  echo "m9-8-git_log-2-text|runner:8:text|dir|canary:--expect-calls 6|$chat,provider=custom,nativeTools=false,tool=git_log,first=not-root-relative|-"
+  for name in generate:apply generate-amend:amend\;apply improve-message:apply squash-message:apply pr-describe:apply \
+    generate-regenerate:regenerate generate-cancel:cancel; do
+    hook="${name%%:*}"
+    case "$hook" in generate-*) hook=generate ;; esac
+    echo "m9-9-${name%%:*}|runner:9|dir|ai+canary|$ai,hook=$hook,options=${name#*:}|-"
+  done
+  for name in close-tab close-window; do
+    echo "m9-9-generate-$name|runner:9|dir|ai+canary:--expect-no-send|$ai,hook=generate,options=$name|-"
+  done
+  for name in resolve:resolve:apply resolve-all:resolve-all:apply\;undo explain-conflict:explain-conflict:; do
+    options="${name#*:}"
+    echo "m9-10-${name%%:*}|runner:10|dir|ai+canary|$ai,hook=${options%%:*},options=${options#*:}|-"
+  done
+  for name in resolve-close-tab:resolve:close-tab resolve-all-close-tab:resolve-all:close-tab \
+    resolve-all-close-window:resolve-all:close-window explain-conflict-close-tab:explain-conflict:close-tab \
+    excluded-resolve:resolve:excluded excluded-resolve-all:resolve-all:excluded \
+    excluded-explain-conflict:explain-conflict:excluded; do
+    options="${name#*:}"
+    echo "m9-10-${name%%:*}|runner:10|dir|ai+canary:--expect-no-send|$ai,hook=${options%%:*},options=${options#*:}|-"
+  done
+  for name in catch-up catch-up-selection; do echo "m9-11-$name|runner:11|dir|ai+canary|$ai,hook=$name,options=|-"; done
+  echo "m9-11-catch-up-escape|runner:11|dir|ai+canary:--expect-no-send|$ai,hook=catch-up,options=escape|-"
+  echo "m9-11-ask-ai|runner:11|dir|ai+canary:--expect-redacted|$ai,hook=ask-ai,options=|-"
+  echo "m9-11-ask-ai-typed|runner:11|dir|ai+canary:--expect-redacted|$ai,hook=ask-ai,options=typed|-"
+  for name in general-apply:apply:prune_on_fetch ai-apply:apply:summary_only locked-apply-refused:apply:ssh \
+    general-cancel:cancel:prune_on_fetch general-show:show:prune_on_fetch locked-show:show:ssh; do
+    options="${name#*:}"
+    echo "m9-12-${name%%:*}|runner:12|dir|ai:--setting ${name##*:}+canary|$ai,hook=setting-card,options=${options%%:*},setting=${name##*:}|-"
+  done
+  # Phase 13: the merged PR (graded --merged, its own state folder), the PR stub runs of every host and the avatars
+  # run on fx-avatars (check-avatars without --m8).
+  echo "m9-13-github-merged|pr-stub|pr.json|pr-merged|mode=stub,host=github,stubMerged=true,stubPageSeed=false|-HistqGitHubStub|YES|-HistqPRMergeable|merged|-HistqGitHubStubDelay|300|-HistqPrRun|stub"
+  local fixture probe fields rest
+  while IFS='|' read -r name fixture probe check fields rest; do
+    case "$name" in
+      github-pr | gitlab-pr | bitbucket-pr | bbdc-pr | azure-pr) echo "m9-13-$name|$fixture|$probe|$check|$fields|$rest" ;;
+      avatars) echo "m9-13-$name|$fixture|$probe|avatars-m9|$fields|$rest" ;;
+    esac
+  done < <(exit_m8_runs)
+  # The M4 perf gates with the AI chat bubble shown and no chat running (the probes record both), on the AI stub with
+  # memory keys and exit-m8's real avatars on the hosting stub.
+  local prep
+  while IFS='|' read -r name fixture probe check prep rest; do
+    case "$name" in
+      tool-history | tool-blame | editor-recolour)
+        echo "m9-14-perf-${name#*-}|zip:$fixture|$probe|$check|aiBubbleShown=true,aiChatGenerating=false|$rest|-HistqGitHubStub|YES|-HistqAvatarMode|real|$stub" ;;
+    esac
+  done < <(exit_m4_runs)
+}
+
+# exit_m9_entry <name> <kind>: the run's entry in the results folder.
+exit_m9_entry() {
+  if [ "$2" = dir ]; then printf '%s\n' "$1"; else printf '%s.json\n' "$1"; fi
+}
+
+# exit_m9_needs <name> <setup>: what a run expects and does, beyond Setup.
+exit_m9_needs() {
+  case "$1" in
+    m9-6-refused) echo "no -HistqAIStub: refused before Settings opens (exit 2, zero requests)" ;;
+    m9-6-load-models)
+      echo "interactive (stays up once loaded): start the ps line in the background; when vmpal_tree shows \"2 models\":"
+      echo "         the real clicks of phase 6 (filter b, required: graded check-ai --typed b; provider Custom, base URL"
+      echo "         https://user@host refused), then alt+F4" ;;
+    m9-6-*) echo "nothing (Settings › AI on a fresh state folder; memory keys)" ;;
+    m9-7-text) echo "the custom provider at https://stub.invalid/v1 (ai-custom-preferences.json seeded: text tools)" ;;
+    m9-7-stop | m9-7-tab | m9-7-window)
+      echo "interactive: start the ps line in the background; once the slow answer streams, the real $(
+        case "$1" in m9-7-stop) echo "click on Stop" ;; m9-7-tab) echo "Ctrl+W on the tab" ;; *) echo "alt+F4 on the window" ;; esac
+      ) (vmpal_act, focus checked first); the run ends by itself" ;;
+    m9-7-*) echo "a fresh fx-ai copy; the answer as gate V2 set it (native tools unless said)" ;;
+    m9-8-*) echo "the runner's own fresh fx-ai-canary copy (C:\\HistqQA\\data\\<name>), state folder and flags" ;;
+    m9-9-* | m9-11-* | m9-12-*) echo "the runner's own fresh fixture copy and state folder (auto-fetch off)" ;;
+    m9-10-*) echo "the runner's own fresh fx-ai-conflict copy (stopped on its conflicts) and state folder" ;;
+    m9-13-github-merged) echo "the pr-stub-repo fixture made again with -State on this run's folder (auto-fetch off)" ;;
+    m9-13-avatars) echo "an empty avatar cache (the emptied state folder); fx-avatars' agent and co-author commits" ;;
+    m9-13-*) echo "the pr-stub-repo fixture made again with -State on this run's folder" ;;
+    m9-14-perf-*) echo "the perf fixtures; the bubble shown (default preferences), no chat; real avatars on the stub" ;;
+  esac
+}
+
+# exit_m9_args <state> <open> <flags>: Histq's arguments for vm-install's -AppArgs, every value quoted for Histq.exe's
+# own command line (PowerShell 5's Start-Process splits at spaces).
+exit_m9_args() {
+  local state="$1" open="$2" flags="$3" args flag value
+  args="'-HistqStateDir','$state'"
+  [ -z "$open" ] || args="$args,'-HistqOpen','$open'"
+  while [ -n "$flags" ]; do
+    flag="${flags%%|*}"
+    flags="${flags#*|}"
+    value="${flags%%|*}"
+    if [ "$value" = "$flags" ]; then flags=""; else flags="${flags#*|}"; fi
+    args="$args,'$flag','\"$value\"'"
+  done
+  printf '%s' "$args"
+}
+
+# exit_m9_ps <name> <setup> <kind> <flags>: the run's PowerShell line (one argument for -Command).
+exit_m9_ps() {
+  local name="$1" setup="$2" kind="$3" flags="$4" root="$m9_root\\$1" state="C:\\HistqQA\\state\\$1" open=""
+  local git="\$g='C:\\Program Files\\Git\\cmd\\git.exe'; " check
+  case "$setup" in
+    runner:*)
+      check="${name#m9-*-}"
+      [ "${setup##*:}" != text ] || check="${check%-text}"
+      printf 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m9-%s-canary.ps1 -Check %s%s; $code=$LASTEXITCODE; ' \
+        "$(printf '%s' "$setup" | cut -d: -f2)" "$check" "$([ "${setup##*:}" = text ] && printf ' -Text')"
+      ;;
+    none) printf '%sRemove-QaTree %s; ' "$m9_rm" "$state" ;;
+    ai | ai-text)
+      printf '%s%s$r='"'"'%s'"'"'; Remove-QaTree $r, %s; ' "$m9_rm" "$git" "$root" "$state"
+      printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-ai.zip $r; & $g -C "$r\\ai" update-index -q --refresh; '
+      if [ "$setup" = ai-text ]; then
+        printf 'New-Item -ItemType Directory -Force %s | Out-Null; ' "$state"
+        printf "[IO.File]::WriteAllText('%s\\\\preferences.json', [IO.File]::ReadAllText('C:\\\\HistqQA\\\\data\\\\ai-custom-preferences.json')); " "$state"
+      fi
+      open="$root\\ai" ;;
+    pr-stub)
+      printf '& C:\\HistqQA\\data\\m8-pr-stub.ps1 -Force -State %s | Select-Object -Last 1; ' "$state"
+      open="$m8_demo" ;;
+    graph-other)
+      printf '%s$r='"'"'%s'"'"'; Remove-QaTree $r, %s; ' "$m9_rm" "$root" "$state"
+      printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-avatars.zip $r; '
+      open="$root\\avatars" ;;
+    zip:*)
+      # An unzipped fixture's index holds stale stat data: refreshed before the timing (plan README).
+      printf '%s%s$r='"'"'%s'"'"'; Remove-QaTree $r, %s; ' "$m9_rm" "$git" "$root" "$state"
+      printf 'Expand-Archive -Force C:\\HistqQA\\data\\fx-%s.zip $r; & $g -C "$r\\%s" update-index -q --refresh; ' \
+        "${setup#zip:}" "${setup#zip:}"
+      open="$root\\${setup#zip:}" ;;
+    *) die "unknown exit-m9 setup '$setup'" ;;
+  esac
+  case "$setup" in
+    runner:*) ;;
+    *) printf '%s%s; $code=$LASTEXITCODE; ' "$m8_launch" "$(exit_m9_args "$state" "$open" "$flags")" ;;
+  esac
+  if [ "$kind" = dir ]; then
+    printf 'New-Item -ItemType Directory -Force %s | Out-Null; ' "$m9_out"
+    printf 'Compress-Archive -Force -Path %s\\* -DestinationPath %s\\%s.zip; ' "$state" "$m9_out" "$name"
+  fi
+  printf '"exit=$code"\n'
+}
+
+# exit_m9_grader <check> <path> <canary>: the stand-alone grader line(s) of a run, joined by " && ".
+exit_m9_grader() {
+  local checks="$1" path="$2" canary="$3" spec line="" one
+  case "$checks" in
+    pr | toasts) printf "windows/scripts/qa-data.sh check-%s '%s'\n" "$checks" "$path"; return ;;
+    pr-merged) printf "windows/scripts/qa-data.sh check-pr '%s' --merged\n" "$path"; return ;;
+    avatars-m9) printf "windows/scripts/qa-data.sh check-avatars '%s'\n" "$path"; return ;;
+    tool:*) printf "windows/scripts/qa-data.sh check-tool '%s' %s\n" "$path" "${checks#tool:}"; return ;;
+    recolour:*) printf '(graded only by exit-m9: the recolour median <= %s ms, as exit-m4 grades it)\n' "${checks#recolour:}"; return ;;
+  esac
+  while [ -n "$checks" ]; do
+    spec="${checks%%+*}"
+    if [ "$spec" = "$checks" ]; then checks=""; else checks="${checks#*+}"; fi
+    case "$spec" in
+      ai) one="check-ai '$path'" ;;
+      ai:*) one="check-ai '$path' ${spec#ai:}" ;;
+      chat:*) one="check-ai-chat '$path' --case ${spec#chat:}" ;;
+      canary) one="check-ai-canary '$path' \"$canary\"" ;;
+      canary:*) one="check-ai-canary '$path' \"$canary\" ${spec#canary:}" ;;
+      *) die "unknown exit-m9 check '$spec'" ;;
+    esac
+    line="${line:+$line && }windows/scripts/qa-data.sh $one"
+  done
+  printf '%s\n' "$line"
+}
+
+# exit_m9_fetch <dir> <entry> <zip>: the fetch line of a zipped state folder ($m9_out\<zip>.zip unzipped as
+# <dir>/<entry>/). PowerShell 5's Compress-Archive writes "\" in member names: unzip turns them into folders (and warns:
+# status 1).
+exit_m9_fetch() {
+  printf "rm -rf '%s/%s' '%s-incoming/%s.zip' && \"\$VMPAL\" --cli cp '%s:%s\\\\%s.zip' '%s-incoming/' && mkdir '%s/%s' && { unzip -q '%s-incoming/%s.zip' -d '%s/%s' 2>/dev/null; [ \$? -le 1 ]; }\n" \
+    "$1" "$2" "$1" "$3" "$m8_vm" "$m9_out" "$3" "$1" "$1" "$2" "$1" "$3" "$1" "$2"
+}
+
+# exit_m9_print_run <index> <count> <dir> <name> <setup> <kind> <check> <fields> <flags>: one run's lines (header, needs,
+# ps, fetch, crash, check: the order exit-m8-plan's are read in).
+exit_m9_print_run() {
+  local index="$1" count="$2" dir="$3" name="$4" setup="$5" kind="$6" check="$7" fields="$8" flags="$9"
+  local state="C:\\HistqQA\\state\\$name" grader
+  echo
+  [ "$fields" = - ] && fields="none"
+  echo "[$index/$count] $name  ($setup, $kind, check $check, fields $fields)"
+  echo "  needs: $(exit_m9_needs "$name" "$setup")"
+  printf '  ps:    '
+  exit_m9_ps "$name" "$setup" "$kind" "$flags"
+  if [ "$kind" = dir ]; then
+    printf '  fetch: '
+    exit_m9_fetch "$dir" "$name" "$name"
+  else
+    printf "  fetch: rm -f '%s/%s.json' '%s-incoming/%s' && \"\$VMPAL\" --cli cp '%s:%s\\\\Probes\\\\%s' '%s-incoming/' && mv '%s-incoming/%s' '%s/%s.json'\n" \
+      "$dir" "$name" "$dir" "$kind" "$m8_vm" "$state" "$kind" "$dir" "$dir" "$kind" "$dir" "$name"
+  fi
+  printf '  crash: "$VMPAL" --cli exec "%s" --timeout 1m -- powershell.exe -NoProfile -Command ' "$m8_vm"
+  printf '"Get-Content %s\\Logs\\crash.log -ErrorAction SilentlyContinue"\n' "$state"
+  grader="$(exit_m9_grader "$check" "$dir/$(exit_m9_entry "$name" "$kind")" "$m9_canary")"
+  echo "  check: $grader"
+}
+
+# The real-click sessions (no probe; each window stays up until it is closed): name|fixture zip|folder|preferences|flags.
+# Phase 6's clicks are in m9-6-load-models' run and phase 7's in m9-7-stop, -tab and -window (graded probes). Each
+# session's state folder C:\HistqQA\state\m9-<name> (its ai.log, ai-bodies, ai-chat, Probes, Logs, preferences.json
+# and session.json, never EBWebView) is zipped to $m9_out\m9-<name>.zip and fetched as <results-dir>/<name>/, so
+# exit-m9's whole-run canary scans its captures too. All but click-pr must send an AI request (--click; click-pr's
+# --click-any).
+exit_m9_clicks() {
+  cat <<'CLICKS'
+click-explain|fx-ai-canary.zip|ai-canary|{"autoFetchMinutes":0}|-HistqGitHubStub|YES
+click-conflict|fx-ai-conflict.zip|ai-conflict|{"autoFetchMinutes":0}|-
+click-catch-up|fx-ai-canary.zip|ai-canary|{"autoFetchMinutes":0,"aiCatchUpWarnTokens":10}|-
+click-ask-ai|fx-ai-askai.zip|ai-askai|{"autoFetchMinutes":0}|-
+click-settings|fx-ai-canary.zip|ai-canary|{"autoFetchMinutes":0,"pruneOnFetch":false}|-HistqAIStubTool|propose_setting_change {\"setting\":\"prune_on_fetch\",\"value\":\"on\"};propose_setting_change {\"setting\":\"ssh\",\"value\":\"on\"}
+click-pr|pr-stub|-|-|-HistqGitHubStub|YES|-HistqPRMergeable|merged|-HistqGitHubStubDelay|300
+CLICKS
+}
+
+# The checks exit-m9 does not do: the build, Mac, interactive and VM-side items of phase 14's Phase verify, and the
+# real clicks and user-run checks the phases left.
+exit_m9_manual() {
+  cat <<'NOTE'
+Not checked here (phase 14's Phase verify; record each in its ## Results):
+  (1) Tests: the MAC chain on the Mac, and VMBUILD (Setup: vm-build.sh -Arch both -Test) with Histq.Core.Tests and
+    Histq.Platform.Tests natively on ARM64, 0 failed (record both counts): every ported AI suite.
+  (2) BRIDGE on the committed fixture (the VM's chat files are graded by check-ai-chat's fixture-bridge --any here):
+    swift run --package-path windows/tools/FixtureBridge fixture-bridge check-ai-chat windows/tests/Histq.Core.Tests/Fixtures/windows-ai-chat.json
+  (3) Real clicks (the sessions above; vmpal_tree before every click, mask on for clicks and typing; vm-install stops
+    every running Histq: close a session's window before the next line):
+    m9-6-load-models' run (phase 6): Loaded models "2 models" -> filter b puts stub-model-b first; provider Custom ->
+      its details in the same frame; base URL https://user@host -> "Do not put a username or password in the base URL.
+      Use the API key field instead." (exit-m9 grades it with check-ai --typed b: a run without b typed in the filter
+      fails, so type b).
+    m9-7-stop, m9-7-tab, m9-7-window (phase 7): Stop, Ctrl+W, alt+F4 during the slow answer (graded: last stub chunk
+      <= 100 ms after the click; the chat saved with the question).
+    click-explain (phases 8 and 9): branch main > AI > Add to AI Chat (the toast "main has no base branch to compare
+      with."); a commit row > AI > Add to AI Chat (chip + quick actions); the commit card's Explain (the chat in the
+      click's frame, tool row, answer with a code card); a commit file row > AI > Explain; the header AI Chat toggle
+      (opens and closes the card in the same frame; hidden with Show AI features off, back when on); Generate Message
+      -> Enter applies summary and description, no commit runs; Create Pull Request from origin/pr-notes -> Generate
+      -> Enter applies title and description, the form stays (Create not run); Interactive Rebase from HEAD~1, row 2
+      Reword -> Improve (top-right of the editor) -> Apply; cancel the rebase.
+    click-conflict (phase 10): shared.txt -> Suggest Resolution -> Apply (conflict 1's Output only, not saved) -> Undo
+      AI; a restored (narrow) window: icon-only AI buttons, "conflict k of N", "N unresolved" and both arrows inside.
+    click-catch-up (phase 11): Catch Up From Here on "Document how to run it" -> the warning above 10 tokens and "Send
+      Anyway"; untick origin/pr-notes -> the estimate drops; Send Anyway -> the chat answers.
+    click-ask-ai (phase 11): commit in the commit box -> "Commit failed" toast with ghp_[redacted] -> Ask AI's tooltip
+      -> the chat answers; the toast stays.
+    click-settings (phase 12): ask anything -> the Prune on fetch card (Off -> On) and the locked SSH card; Apply ->
+      "Applied", preferences.json "pruneOnFetch": true; Open in Settings -> the SSH pane; Show in Settings -> General
+      with the row flashed.
+    click-pr (phase 13): origin/feature > Copy > Branch Name -> Get-Clipboard prints feature; PR #1's merged box ->
+      Delete branch menu and its confirmation (cancel); Settings > Profiles > Add -> tab on Profile 1 -> Add Worktree
+      -> Open in New Tab: the Profile 1 chip inherited; the description's reaction button centered in its row.
+  (4) User-run, not part of this run (each phase's Follow-ups): the 100 % display-scale checks (the VM runs at 200 %),
+    the PR merge box's Resolve with AI and the PR header AI menu (M11).
+  (5) No crash.log: every run's crash line (exit-m9 also fails a fetched state folder holding Logs/crash.log, the
+    real-click sessions' too) and Cleanup C1; no key form in any log, probe JSON, ai.log or capture (exit-m9's
+    leak-grep, the graders and C1). The real-click sessions' captures (fetched as <results-dir>/click-*/) are in
+    exit-m9's canary-whole-run: the canary and its partial markers raw, JSON-escaped or base64, no body lost, the bodies
+    numbered 1..the session's ai.log stub requests (their nonStub is not logged: no probe), at least one request in each
+    AI session (click-pr may send none).
+  (6) VM cleaned: du of C:\HistqQA and C:\Build\Histq before (Setup) and after (C3, C4); the bin / obj build output
+    removed with the VM's diskUsedGB before and after (C4); cmdkey /list with no Histq/ target at all (C2); sshd
+    Stopped, Manual (C3); the lock released and the VM stopped if this session started it (C5).
+NOTE
+}
+
+exit_m9_plan() {
+  [ $# -le 1 ] || usage
+  local dir="${1-$HOME/Downloads/HistqQA-probes/m9/exit}" count index=0
+  while [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
+  case "$dir" in
+    "" | "${HOME%/}" | *"'"*)
+      echo "qa-data: refused results folder '${1-}': empty, /, \$HOME or holding a single quote (its rm lines are run as printed)" >&2
+      exit 2 ;;
+  esac
+  local name setup kind check fields rest entries probes
+  count="$(exit_m9_runs | grep -c .)"
+  echo "M9 exit run: $count probe runs in $m8_vm on the vm-build.sh build (plan README: VM chain; phase 14's Phase"
+  echo "  verify), then:"
+  echo "  windows/scripts/qa-data.sh exit-m9 $dir"
+  echo "  (canary $m9_canary, fixtures $m9_data; --canary <file> / --fixtures <dir> for others)."
+  echo "Each run: its \"ps\" line is one PowerShell argument, given as is (no Mac shell quoting) to $m8_vm's vmpal_exec:"
+  echo "  command powershell.exe, args -NoProfile -ExecutionPolicy Bypass -Command <ps>, timeoutSeconds 1800 (10800 for an"
+  echo "  interactive run; or saved as an ASCII .ps1 in C:\\HistqQA\\data and run with -File). It empties"
+  echo "  the run's fixture copy and state folder (C:\\HistqQA\\state\\<name>), runs the build and prints exit=<Histq's code>"
+  echo "  (0 expected; 2 for m9-6-refused); an AI run's state folder is zipped to $m9_out\\<name>.zip. Then its"
+  echo "  \"fetch\" line (results in <results-dir>/<name>/ or <name>.json), its \"crash\" line (expect no output) and its"
+  echo "  \"check\" line, which grades it alone. Interactive runs (needs: ...) start in the background."
+  entries=""
+  while IFS='|' read -r name setup kind rest; do
+    [ -n "$name" ] && entries="$entries $(exit_m9_entry "$name" "$kind")"
+  done < <(exit_m9_runs)
+  entries="$entries $(exit_m9_clicks | cut -d'|' -f1 | tr '\n' ' ')"
+  entries="${entries% }"
+  probes=$(exit_m9_runs | awk -F'|' '$3 != "dir" { print $3 }' | sort -u | tr '\n' ' ')
+  echo "  First: mkdir -p '$dir' '$dir-incoming' && (cd '$dir' && rm -rf$entries) && (cd '$dir-incoming' && rm -f ${probes% }) &&"
+  echo "    find '$dir-incoming' -maxdepth 1 \\( -name 'm9-*.zip' -o -name 'm9-hashes.txt' \\) -delete"
+  echo
+  echo "Setup, in this order:"
+  echo "  S1 lock (Mac; fails when it is held: wait and re-check about every 20 minutes, never take it over; add"
+  echo "     started_vm=$m8_vm when this session starts the VM):"
+  echo "     ( set -C; mkdir -p ~/.vmpal-locks; printf 'project=Histq\\nsession=%s\\nstarted=%s\\npurpose=M9 exit\\n' \"<this session>\" \"\$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > ~/.vmpal-locks/windows.lock )"
+  echo "  S2 status: \"\$VMPAL\" --cli status \"$m8_vm\" -> running and free (stopped: vmpal_start_vm, then wait for VMPal"
+  echo "     Tools; busy: wait, never take it)."
+  echo "  S3 du before, and the VM emptied of earlier M9 runs (before the copy: the runners' copies match C:\\HistqQA\\data\\m9-*):"
+  printf '     ps:    %s; %s; ' "$m8_du" "$m9_build_du"
+  printf '%s' "Get-Process Histq -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue; "
+  printf '%s' "${m9_rm}Remove-QaTree $m9_root, $m9_out, C:\\HistqQA\\state\\m9-*, C:\\HistqQA\\data\\m9-*, C:\\HistqQA\\data\\fx-ai*.zip, C:\\HistqQA\\data\\ai-*.json, C:\\HistqQA\\data\\ai-canary-tools.txt, C:\\HistqQA\\data\\m8-pr-stub, C:\\HistqQA\\data\\m8-pr-stub.ps1, (Join-Path \$env:APPDATA 'Histq\\Logs\\crash.log'); "
+  printf '%s\n' "New-Item -ItemType Directory -Force C:\\HistqQA\\data, C:\\HistqQA\\state | Out-Null; 'emptied'"
+  echo "  S4 build (Mac; VMBUILD, only when no other session builds or measures in $m8_vm): bash windows/scripts/vm-build.sh"
+  echo "     -Arch both -Test -> C:\\Build\\Histq\\out\\arm64 (app\\Histq.exe, vm-install.ps1), Core and Platform 0 failed."
+  echo "  S5 fixtures (Mac), in one go: one ai-fixture --canary --conflict writes $m9_canary and every canary zip and"
+  echo "     runner (m9-8 ... m9-12) together, so the whole run pairs with ONE canary file (never mix older copies):"
+  echo "     mkdir -p \"$m9_data\" && windows/scripts/qa-data.sh ai-fixture --canary --conflict \"$m9_data\" &&"
+  echo "     windows/scripts/qa-data.sh fixtures \"$m9_data\" avatars && windows/scripts/qa-data.sh perf-fixtures \"$m9_data\" &&"
+  echo "     windows/scripts/qa-data.sh pr-stub-repo > \"$m9_data/m8-pr-stub.ps1\""
+  echo "     (ai-fixture rewrites every AI file; perf-fixtures keeps a perf zip already there: their contents are fixed.)"
+  echo "     Paired (expect three \"paired\"; the canary is never printed; the canary file must be one HISTQ_CANARY_<32 hex>"
+  echo "     line and nothing else, as an empty pattern file would match anything; exit-m9's canary-pairing row checks it again):"
+  echo "     c=\"$m9_canary\"; if [ -s \"\$c\" ] && [ \"\$(grep -cxE 'HISTQ_CANARY_[0-9a-f]{32}' \"\$c\")\" = 1 ] && ! grep -qvxE 'HISTQ_CANARY_[0-9a-f]{32}' \"\$c\"; then for z in fx-ai-canary:ai-canary fx-ai-askai:ai-askai fx-ai-conflict:ai-conflict; do unzip -p \"$m9_data/\${z%%:*}.zip\" \"\${z#*:}/canary-private.txt\" | grep -qF -f \"\$c\" && echo \"paired \${z%%:*}\" || echo \"NOT paired \${z%%:*}\"; done; else echo \"NOT paired: \$c is not one HISTQ_CANARY_<32 hex> line\"; fi"
+  echo "  S6 copy (Mac -> VM): for f in $m9_copies; do \"\$VMPAL\" --cli cp \"$m9_data/\$f\" '$m8_vm:C:\\HistqQA\\data' || break; done"
+  echo "  S7 the copies checked, the build installed for the runners (C:\\HistqQA\\builds\\arm64), the Histq/ credentials"
+  echo "     listed (expect \"cmdkey: n line(s)\" and no \"credential:\" line; a cmdkey failure or a list without its"
+  echo "     \"Currently stored credentials\" header throws), the copies' SHA-256 (also written to $m9_out\\m9-hashes.txt for"
+  echo "     S8), then setup: ready:"
+  printf '     ps:    %s' "\$g='C:\\Program Files\\Git\\cmd\\git.exe'; \$b='C:\\Build\\Histq\\out\\arm64'; \$f=@('$(printf '%s' "$m9_copies" | sed "s/ /', '/g")'); "
+  printf '%s' "foreach (\$z in \$f) { if (-not (Test-Path \"C:\\HistqQA\\data\\\$z\")) { throw \"missing C:\\HistqQA\\data\\\$z (S5, S6)\" } }; "
+  printf '%s' "if (-not (Test-Path \$g)) { throw \"no git at \$g\" }; "
+  printf '%s' "if (-not (Test-Path \"\$b\\vm-install.ps1\") -or -not (Test-Path \"\$b\\app\\Histq.exe\")) { throw \"no build at \$b (vm-build.sh)\" }; "
+  printf '%s' "& \$b\\vm-install.ps1 -Folder \$b | Select-Object -Last 1; if (-not (Test-Path C:\\HistqQA\\builds\\arm64\\Histq.exe)) { throw 'not installed in C:\\HistqQA\\builds\\arm64' }; "
+  printf '%s' "\$ck=@(cmdkey.exe /list); \$ckExit=\$LASTEXITCODE; if (\$ckExit -ne 0 -or -not (\$ck -match 'Currently stored credentials')) { throw \"cmdkey /list failed or printed no credential list (exit \$ckExit, \$(\$ck.Count) line(s))\" }; "
+  printf '%s' "\"cmdkey: \$(\$ck.Count) line(s)\"; \$ck | Select-String -SimpleMatch 'Histq/' | ForEach-Object { 'credential: ' + \$_.Line.Trim() }; "
+  printf '%s' "\$h=@(foreach (\$z in \$f) { (Get-FileHash -Algorithm SHA256 \"C:\\HistqQA\\data\\\$z\").Hash.ToLower() + '  ' + \$z }); \$h; "
+  printf '%s\n' "New-Item -ItemType Directory -Force $m9_out | Out-Null; [IO.File]::WriteAllLines('$m9_out\\m9-hashes.txt', [string[]]\$h); 'setup: ready'"
+  echo "  S8 (Mac) the VM's hashes fetched and compared with the Mac's (expect \"hashes: same\"; diff prints any other line):"
+  echo "     rm -f '$dir-incoming/m9-hashes.txt' && \"\$VMPAL\" --cli cp '$m8_vm:$m9_out\\m9-hashes.txt' '$dir-incoming/' &&"
+  echo "     diff <(cd \"$m9_data\" && shasum -a 256 $m9_copies) <(tr -d '\\r' < '$dir-incoming/m9-hashes.txt') && echo 'hashes: same'"
+  while IFS='|' read -r name setup kind check fields rest <&3; do
+    [ -n "$name" ] || continue
+    index=$((index + 1))
+    exit_m9_print_run "$index" "$count" "$dir" "$name" "$setup" "$kind" "$check" "$fields" "$rest"
+  done 3< <(exit_m9_runs)
+  echo
+  echo "Real clicks (item (3) below), after the probe runs: one \"ps\" line per session, started in the background with"
+  echo "  timeoutSeconds 10800 (it ends when the window closes; close it before the next line). click-settings holds \\\" in"
+  echo "  its -HistqAIStubTool value: run it from an ASCII .ps1 in C:\\HistqQA\\data with -File, as phase 12 did. Once the"
+  echo "  window is closed the line zips the session's state folder (no EBWebView) to $m9_out\\m9-<name>.zip; then its"
+  echo "  \"fetch\" line (exit-m9 grades <results-dir>/<name>/: its crash.log and its captures in the whole-run canary):"
+  local zip folder prefs flags state root
+  while IFS='|' read -r name zip folder prefs flags <&3; do
+    [ -n "$name" ] || continue
+    [ "$flags" = - ] && flags=""
+    state="C:\\HistqQA\\state\\m9-$name"
+    root="$m9_root\\$name"
+    printf '  %-16s ' "$name:"
+    if [ "$zip" = pr-stub ]; then
+      printf '& C:\\HistqQA\\data\\m8-pr-stub.ps1 -Force -State %s | Select-Object -Last 1; ' "$state"
+      printf '%s%s; $code=$LASTEXITCODE; ' "$m8_launch" "$(exit_m9_args "$state" "$m8_demo" "-HistqAIStub|YES|-HistqKeychain|memory|$flags")"
+    else
+      printf '%s' "${m9_rm}\$g='C:\\Program Files\\Git\\cmd\\git.exe'; \$r='$root'; Remove-QaTree \$r, $state; "
+      printf '%s' "Expand-Archive -Force C:\\HistqQA\\data\\$zip \$r; & \$g -C \"\$r\\$folder\" update-index -q --refresh; "
+      printf '%s' "New-Item -ItemType Directory -Force $state | Out-Null; [IO.File]::WriteAllText('$state\\preferences.json', '$prefs'); "
+      printf '%s%s; $code=$LASTEXITCODE; ' "$m8_launch" "$(exit_m9_args "$state" "$root\\$folder" "-HistqAIStub|YES|-HistqKeychain|memory${flags:+|$flags}")"
+    fi
+    printf '%s' "New-Item -ItemType Directory -Force $m9_out | Out-Null; \$i=@('Probes', 'Logs', 'ai-bodies', 'ai-chat', 'ai.log', 'preferences.json', 'session.json' | ForEach-Object { Join-Path '$state' \$_ } | Where-Object { Test-Path \$_ }); "
+    printf '%s\n' "if (\$i.Count -gt 0) { Compress-Archive -Force -Path \$i -DestinationPath $m9_out\\m9-$name.zip } else { 'nothing to zip in $state' }; \"exit=\$code\""
+    printf '  %-16s fetch: ' ""
+    exit_m9_fetch "$dir" "$name" "m9-$name"
+  done 3< <(exit_m9_clicks)
+  echo
+  echo "Cleanup (VM), after every fetch (the real-click sessions' too), in this order:"
+  echo "  C1 crash.log, processes and a key and token grep of the runs' logs, probes, chats and captures (prints file"
+  echo "     names only; expect only \"scanned\"):"
+  printf '     ps:    %s' "Get-ChildItem C:\\HistqQA\\state\\m9-*\\Logs\\crash.log -ErrorAction SilentlyContinue | ForEach-Object { \"crash.log left: \$(\$_.FullName)\" }; "
+  printf '%s' "Get-Process Histq, git, histq-askpass, git-credential-manager -ErrorAction SilentlyContinue | ForEach-Object { \"process left: \$(\$_.ProcessName) \$(\$_.Id)\" }; "
+  printf '%s' "\$p='(?i:gh[opusr]_[A-Za-z0-9]{8,})|(?i:github_pat_)|(?i:glpat-)|(?i:x-access-token)|\\bBearer\\s+[A-Za-z0-9._~+/=-]|(?i:refresh_token)|histq_stub_fake_token|eyJ[A-Za-z0-9_-]{10,}\\.|ATBB[A-Za-z0-9_=-]{8,}|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}|sk-ant-|(?<![A-Za-z0-9])xai-[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{30,}|histq_ai_stub_fake_key'; "
+  printf '%s' "Get-ChildItem -Recurse -File -Force C:\\HistqQA\\state\\m9-* -Include *.json, *.log -ErrorAction SilentlyContinue | "
+  printf '%s\n' "Where-Object { \$_.FullName -notlike '*\\EBWebView\\*' } | Select-String -CaseSensitive -List -Pattern \$p | ForEach-Object { \"key or token pattern in: \$(\$_.Path)\" }; 'scanned'"
+  echo "  C2 Credential Manager: no Histq/ target at all (no AI key, no stub token; expect \"cmdkey: n line(s)\", then \"no"
+  echo "     Histq/ target\", exit 0; \"not clean\" and exit 1 lists what is left: never delete a target without asking;"
+  echo "     \"cmdkey failed\" and exit 1 when cmdkey fails or prints no \"Currently stored credentials\" list):"
+  printf '     ps:    %s' "\$all=@(cmdkey.exe /list); \$ckExit=\$LASTEXITCODE; if (\$ckExit -ne 0 -or -not (\$all -match 'Currently stored credentials')) { \"cmdkey failed: exit \$ckExit, \$(\$all.Count) line(s)\"; exit 1 }; "
+  printf '%s\n' "\"cmdkey: \$(\$all.Count) line(s)\"; \$left=@(\$all | Select-String -SimpleMatch 'Histq/'); if (\$left.Count -gt 0) { \"not clean: \$(\$left.Count) Histq/ line(s) left\"; \$left | ForEach-Object { \$_.Line.Trim() }; exit 1 }; 'no Histq/ target'; exit 0"
+  echo "  C3 folders: any Histq stopped; the runs' state folders (their ai-bodies too), fixture copies, zips, the copied"
+  echo "     fixtures and runners, the pr-stub fixture and the installed build removed; sshd's state and du after (expect"
+  echo "     sshd: Stopped, Manual (an absent sshd is a FAIL), both du lines, then clean, exit 0; exit 1 when anything is left or"
+  echo "     sshd is running or not on manual start):"
+  printf '     ps:    %s' "Get-Process Histq -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue; "
+  printf '%s' "\$targets=@('$m9_root', '$m9_out', 'C:\\HistqQA\\state\\m9-*', 'C:\\HistqQA\\data\\m9-*', 'C:\\HistqQA\\data\\fx-ai*.zip', 'C:\\HistqQA\\data\\ai-*.json', 'C:\\HistqQA\\data\\ai-canary-tools.txt', "
+  printf '%s' "'C:\\HistqQA\\data\\fx-avatars.zip', 'C:\\HistqQA\\data\\fx-big-1m.zip', 'C:\\HistqQA\\data\\fx-deep-file.zip', 'C:\\HistqQA\\data\\fx-big-file.zip', 'C:\\HistqQA\\data\\m8-pr-stub', 'C:\\HistqQA\\data\\m8-pr-stub.ps1', 'C:\\HistqQA\\builds\\arm64'); "
+  printf '%s' "${m9_rm}Remove-QaTree \$targets; "
+  printf '%s' "\$sv=Get-Service sshd -ErrorAction SilentlyContinue; \$sshdBad=\$false; if (\$sv) { \"sshd: \$(\$sv.Status), \$(\$sv.StartType)\"; \$sshdBad=(\$sv.Status -ne 'Stopped' -or \$sv.StartType -ne 'Manual') } else { 'sshd: absent (expected installed, Stopped, Manual)'; \$sshdBad=\$true }; $m8_du; $m9_build_du; "
+  printf '%s\n' "\$left=@(\$targets | Where-Object { Test-Path \$_ } | ForEach-Object { Get-Item \$_ -Force -ErrorAction SilentlyContinue } | ForEach-Object { \$_.FullName }); if (\$left.Count -gt 0) { \"not clean: \$(\$left -join ', ')\"; exit 1 }; if (\$sshdBad) { 'not clean: sshd is not Stopped, Manual'; exit 1 }; 'clean'; exit 0"
+  echo "  C4 the build output (only after exit-m9 passed and its results are recorded, and only when no other session"
+  echo "     builds in $m8_vm): the VM's diskUsedGB (vmpal_get_vm) before and after; the package caches under"
+  echo "     C:\\Build\\Histq (nuget and the others) stay:"
+  printf '     ps:    %s\n' "${m9_rm}Remove-QaTree @(Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | ForEach-Object { \$_.FullName }); Remove-QaTree C:\\Build\\Histq\\out; $m9_build_du; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
+  echo "  C5 (Mac) the lock released (rm ~/.vmpal-locks/windows.lock) and the VM stopped (vmpal_stop_vm, not force) if"
+  echo "     this session started it; rm -rf '$dir-incoming'; once the numbers are recorded, the captures go too (they"
+  echo "     never leave the QA machines for good): find '$dir' -maxdepth 2 -name 'ai-bodies*' -prune -exec rm -rf {} +"
+  echo
+  exit_m9_manual
+}
+
+# exit_m9_pairing <fixtures-dir> <canary-file>: the canary pairs with the copied fixtures: each canary zip's
+# canary-private.txt holds it. Never prints it.
+exit_m9_pairing() {
+  python3 -I - "$1" "$2" <<'PY'
+import os
+import re
+import sys
+import zipfile
+
+fixtures, canary_path = sys.argv[1], sys.argv[2]
+failed = False
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+try:
+    with open(canary_path, "rb") as f:
+        canary = f.read().decode("utf-8", errors="replace").strip()
+except OSError as error:
+    canary = ""
+    check(False, f"the canary file read ({type(error).__name__})")
+check(re.fullmatch(r"HISTQ_CANARY_[0-9a-f]{32}", canary) is not None, "the canary file holds HISTQ_CANARY_<32 hex>")
+for zip_name, folder in (("fx-ai-canary.zip", "ai-canary"), ("fx-ai-askai.zip", "ai-askai"),
+                         ("fx-ai-conflict.zip", "ai-conflict")):
+    path = os.path.join(fixtures, zip_name)
+    held = False
+    try:
+        with zipfile.ZipFile(path) as archive:
+            held = bool(canary) and canary.encode() in archive.read(f"{folder}/canary-private.txt")
+    except (OSError, KeyError, zipfile.BadZipFile) as error:
+        print(f"INFO  {zip_name}: not read ({type(error).__name__})")
+    check(held, f"{zip_name}'s {folder}/canary-private.txt holds this canary (one ai-fixture --canary --conflict run)")
+sys.exit(1 if failed else 0)
+PY
+}
+
+# exit_m9_ident <run-folder> <ident>: the AI run's probe is the planned run's (exit_m8_probe ident's role for a dir run):
+# probe (the file: Probes/<name>, <name> or "Probes\<name>"), then each key against the probe: hook, stubMode, provider
+# (strings, none when missing or null), nativeTools, answerFileGiven (true, false or none), options (the options as a
+# set, ";" between; empty for none), setting (proposal.id), trigger (stop.trigger) and a chat's first tool row: tool (its
+# tool's name) and first (its refusal: excluded, not-root-relative, windows-form, other or none). Exits 1 on a FAIL.
+exit_m9_ident() {
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$@"
+import json
+import sys
+
+folder, ident = sys.argv[1], sys.argv[2]
+failed = False
+
+
+def v(value):
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+pairs = [pair.partition("=") for pair in ident.split(",")]
+planned = {key: want for key, _, want in pairs}
+probe_name = planned.pop("probe", "")
+found = [path for path in (os.path.join(folder, "Probes", probe_name), os.path.join(folder, probe_name),
+                           os.path.join(folder, "Probes\\" + probe_name)) if probe_name and os.path.isfile(path)]
+check(bool(found), f"ident: the probe file {v(probe_name)}")
+if not found:
+    sys.exit(1)
+with open(found[0], "rb") as f:
+    raw = decode(f.read())
+try:
+    probe = json.loads(raw)
+except ValueError:
+    probe = None
+if not isinstance(probe, dict):
+    check(False, f"ident: {v(probe_name)} is a JSON object")
+    sys.exit(1)
+leaks = leak_names(raw)
+
+
+def word(value):
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def sub(key):
+    value = probe.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+rows = probe.get("toolRows") if isinstance(probe.get("toolRows"), list) else []
+row = rows[0] if rows and isinstance(rows[0], str) else ""
+row_match = re.match(r"([a-z_]+) failed: (.*)$", row, re.S)
+REFUSALS = {"That path is excluded by .aiignore; it can't be read.": "excluded",
+            'The path must be relative to the repository root, without empty, "." or ".." parts.': "not-root-relative",
+            'The path must use "/" between folders, without "\\", ":" or a drive, and no part may end in a dot or a space.':
+                "windows-form"}
+options = probe.get("options")
+GOT = {
+    "options": ";".join(sorted(options)) if isinstance(options, list) and all(isinstance(o, str) for o in options)
+    else "(not a list of names)",
+    "setting": word(sub("proposal").get("id")),
+    "trigger": word(sub("stop").get("trigger")),
+    "tool": row_match.group(1) if row_match else "none",
+    "first": (REFUSALS.get(row_match.group(2), "other") if row_match else "none"),
+}
+for key, want in planned.items():
+    if key == "options":
+        got = GOT[key]
+        same = sorted(got.split(";")) == sorted(want.split(";")) if got and want else got == want
+    elif key in GOT:
+        got = GOT[key]
+        same = got == want
+    elif key in ("hook", "stubMode", "provider", "nativeTools", "answerFileGiven"):
+        got = word(probe.get(key))
+        same = got == want
+    else:
+        print(f"qa-data: unknown exit-m9 ident key {key}", file=sys.stderr)
+        sys.exit(2)
+    check(same, f"ident: {key} {(v(got) or '(none)') if not leaks else '(withheld: a leak)'} is the planned"
+          f" {v(want) or '(none)'}")
+check(not leaks, "no leak-grep pattern in the probe file" + (": " + ", ".join(leaks) if leaks else ""))
+sys.exit(1 if failed else 0)
+PY
+}
+
+# exit_m9_check <check> <path> <fields> <spec> <canary>: one run's check (see exit_m9_runs); exits 1 on a FAIL. A dir
+# run's ident first (a wrong run is not graded), then its graders all run, each in its own subshell (a die ends only
+# that one).
+exit_m9_check() {
+  local checks="$1" path="$2" fields="$3" spec="$4" canary="$5" one rc=0 flags=()
+  case "$checks" in
+    pr | pr-merged | avatars-m9 | tool:* | recolour:*)
+      if [ "$fields" != - ]; then
+        exit_m8_probe ident "$path" "$fields" || return 1
+      fi
+      case "$checks" in
+        pr) check_pr "$path" ;;
+        pr-merged) check_pr "$path" --merged ;;
+        avatars-m9) check_avatars "$path" ;;
+        *) exit_m4_check "$checks" "$path" "$spec" ;;
+      esac
+      return
+      ;;
+  esac
+  if [ "$fields" != - ]; then
+    exit_m9_ident "$path" "$fields" || return 1
+  fi
+  if [ -f "$path/Logs/crash.log" ]; then
+    echo "FAIL  the state folder holds Logs/crash.log"
+    rc=1
+  else
+    echo "PASS  no Logs/crash.log in the state folder"
+  fi
+  while [ -n "$checks" ]; do
+    one="${checks%%+*}"
+    if [ "$one" = "$checks" ]; then checks=""; else checks="${checks#*+}"; fi
+    flags=()
+    case "$one" in *:*) read -r -a flags <<<"${one#*:}" ;; esac
+    echo "-- ${one%%:*}${flags[*]+ ${flags[*]}}"
+    case "$one" in
+      ai | ai:*) (check_ai "$path" ${flags[@]+"${flags[@]}"}) || rc=1 ;;
+      chat:*)
+        # check-ai-chat's own temp folder: the subshell has no EXIT trap of its own.
+        (trap 'if [ -n "$qa_tmp" ]; then rm -rf "$qa_tmp"; fi' EXIT; check_ai_chat "$path" --case "${flags[0]}") || rc=1 ;;
+      canary | canary:*) (check_ai_canary "$path" "$canary" ${flags[@]+"${flags[@]}"}) || rc=1 ;;
+      *) die "unknown exit-m9 check '$one'" ;;
+    esac
+  done
+  return "$rc"
+}
+
+# exit_m9_row <label> <command...>: one graded row of exit-m9, its lines indented, PASS or FAIL; counts into exit_m9's
+# total, passed and failures.
+exit_m9_row() {
+  local label="$1" out
+  shift
+  total=$((total + 1))
+  if out="$("$@" 2>&1)"; then
+    printf '%s\n' "$out" | sed 's/^/  /'
+    echo "PASS  $label"
+    passed=$((passed + 1))
+  else
+    printf '%s\n' "$out" | sed 's/^/  /'
+    echo "FAIL  $label"
+    failures="$failures $label"
+  fi
+}
+
+exit_m9() {
+  local dir="" canary="$HOME/Downloads/HistqQA-probes/m9/canary.txt" fixtures="$HOME/Downloads/HistqQA-data/m9-exit"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --canary)
+        [ $# -ge 2 ] || usage
+        canary="$2"
+        shift 2
+        ;;
+      --fixtures)
+        [ $# -ge 2 ] || usage
+        fixtures="$2"
+        shift 2
+        ;;
+      -*) usage ;;
+      *)
+        [ -z "$dir" ] || usage
+        dir="$1"
+        shift
+        ;;
+    esac
+  done
+  [ -n "$dir" ] || usage
+  [ -d "$dir" ] || { echo "qa-data: no such folder: $dir" >&2; exit 2; }
+  local expected="" dirs=() clicks=() entry base unknown="" passed=0 failures="" total=0
+  local name setup kind check fields rest spec path out zip
+  while IFS='|' read -r name setup kind rest; do
+    [ -n "$name" ] || continue
+    expected="$expected $(exit_m9_entry "$name" "$kind")"
+    [ "$kind" != dir ] || dirs+=("$name")
+  done < <(exit_m9_runs)
+  # The real-click sessions' state folders (exit-m9-plan's click fetch lines): graded by the whole-run canary.
+  while IFS='|' read -r name zip rest; do
+    [ -n "$name" ] || continue
+    expected="$expected $name"
+    if [ "$zip" = pr-stub ]; then clicks+=(--click-any "$name"); else clicks+=(--click "$name"); fi
+  done < <(exit_m9_clicks)
+  # Only this plan's entries: a stale or misnamed one is never graded, so the folder is refused.
+  while IFS= read -r entry; do
+    base="${entry##*/}"
+    if [ "$base" = .DS_Store ]; then
+      echo "WARN  ignored: $base"
+    elif ! has_word "$base" "$expected"; then
+      unknown="$unknown $base"
+    elif [ -d "$entry" ] && [ -L "$entry" ]; then
+      unknown="$unknown $base"
+    elif [ "${base%.json}" != "$base" ] && [ ! -f "$entry" ]; then
+      unknown="$unknown $base"
+    elif [ "${base%.json}" = "$base" ] && [ ! -d "$entry" ]; then
+      unknown="$unknown $base"
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1)
+  if [ -n "$unknown" ]; then
+    echo "FAIL  not from exit-m9-plan's list (stale or misnamed, never graded):$unknown"
+    echo "exit-m9: FAIL, $dir refused: empty it and copy the run's files again"
+    exit 1
+  fi
+  echo "== canary-pairing ($canary with $fixtures' canary zips)"
+  exit_m9_row canary-pairing exit_m9_pairing "$fixtures" "$canary"
+  while IFS='|' read -r name setup kind check fields rest <&3; do
+    [ -n "$name" ] || continue
+    spec="${rest#*|}"
+    spec="${spec%%|*}"
+    path="$dir/$(exit_m9_entry "$name" "$kind")"
+    echo "== $name ($(exit_m9_entry "$name" "$kind"), $setup, check $check)"
+    if [ ! -e "$path" ]; then
+      total=$((total + 1))
+      echo "FAIL  $name: missing $path"
+      failures="$failures $name"
+      continue
+    fi
+    # A subshell: a FAIL (exit 1, or die in a checker) ends only this run's check.
+    exit_m9_row "$name" eval '(exit_m9_check "$check" "$path" "$fields" "$spec" "$canary")'
+  done 3< <(exit_m9_runs)
+  # The real-click sessions: a folder each (no probe), no crash.log; their captures are graded in canary-whole-run.
+  while IFS='|' read -r name rest <&3; do
+    [ -n "$name" ] || continue
+    path="$dir/$name"
+    echo "== $name (real-click session's state folder)"
+    if [ ! -d "$path" ]; then
+      total=$((total + 1))
+      echo "FAIL  $name: missing $path"
+      failures="$failures $name"
+      continue
+    fi
+    exit_m9_row "$name" eval '(if [ -f "$path/Logs/crash.log" ]; then echo "FAIL  the state folder holds Logs/crash.log"; exit 1; fi; echo "PASS  no Logs/crash.log in the state folder")'
+  done 3< <(exit_m9_clicks)
+  # The standing canary over the whole run: every file of every run, each run folder with its one probe, nonStub 0 and
+  # its captures numbered 1..stubAnswered; each real-click session's captures numbered 1..its ai.log stub requests.
+  echo "== canary-whole-run (check-ai-canary --whole-run over every file in $dir, the real-click sessions too)"
+  exit_m9_row canary-whole-run eval '(check_ai_canary --whole-run "$dir" "$canary" "${dirs[@]}" "${clicks[@]}")'
+  # Every file of the folder once more: no key or token text anywhere (each grader also greps its own files).
+  echo "== leak-grep (every file in $dir)"
+  exit_m9_row leak-grep eval '(leak_grep "$dir")'
+  echo
+  if [ -n "$failures" ]; then
+    echo "exit-m9: FAIL, $passed of $total passed; failed:$failures"
+  else
+    echo "exit-m9: PASS, $passed of $total passed"
+  fi
+  exit_m9_manual
+  [ -z "$failures" ]
+}
+
 [ $# -ge 1 ] || usage
 command="$1"
 shift
@@ -11263,5 +12230,7 @@ case "$command" in
   exit-m7-script) exit_m7_script "$@" ;;
   exit-m8) exit_m8 "$@" ;;
   exit-m8-plan) exit_m8_plan "$@" ;;
+  exit-m9) exit_m9 "$@" ;;
+  exit-m9-plan) exit_m9_plan "$@" ;;
   *) usage ;;
 esac

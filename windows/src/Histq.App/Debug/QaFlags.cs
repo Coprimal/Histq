@@ -2104,7 +2104,9 @@ namespace Histq.App
     /// (root-relative, at HEAD for a history, the working tree for a blame) or <c>reflog</c>; runs 3 by default, after
     /// the last comma): once the log is complete, 500 ms later, the tool opens as its menu item opens it
     /// (<see cref="RepoTabSession.SelectTool"/>), is timed, closes as its close button closes it, 300 ms apart, each run:
-    /// <c>Probes\tool-walk.json</c>: <c>spec</c>, <c>measure</c> ("view"), <c>runs</c> (<c>firstRowsMs</c>,
+    /// <c>Probes\tool-walk.json</c>: <c>spec</c>, <c>measure</c> ("view"), <c>aiBubbleShown</c> and
+    /// <c>aiChatGenerating</c> (the tab's AI chat bubble shown and its chat running, read once before the first run:
+    /// the M9 exit times the M4 gates with the bubble shown and no chat running), <c>runs</c> (<c>firstRowsMs</c>,
     /// <c>doneMs</c>, a blame's <c>chunksDoneMs</c>, <c>rows</c>) and <c>medianFirstRowsMs</c>, checked by
     /// <c>qa-data.sh check-tool</c>. <c>firstRowsMs</c> is from the select's call to the first frame
     /// (CompositionTarget.Rendering) whose tool view has its first row laid out with an entry (a history, the reflog),
@@ -2133,7 +2135,8 @@ namespace Histq.App
     /// File History, <c>esc</c> closes the diff as Esc does; awaited until its prompt's answer is applied, a save
     /// included; an answer it did not use is dropped). A key step waits for the colours of the edit before it, then
     /// for its own. After a leave step only answer and leave steps may follow unless the editor stayed.
-    /// <c>Probes\editor-run.json</c>: <c>path</c>,
+    /// <c>Probes\editor-run.json</c>: <c>path</c>, <c>aiBubbleShown</c> and <c>aiChatGenerating</c> (as the tool walk's,
+    /// read once before the open),
     /// <c>openToTextMs</c> (from the open's call to the first CompositionTarget.Rendering frame with the editor's text
     /// control holding the loaded text; not its colours), then <c>steps</c>, each with <c>step</c>; a key step with
     /// <c>keyToPaintMs</c> (the key to the next Rendering frame), <c>keyToColoursMs</c> (the key to the colours of its
@@ -3388,6 +3391,9 @@ namespace Histq.App
                     throw new InvalidOperationException($"{ToolWalkFlag}: the session has no rows");
                 await QaTabProbes.FramesAsync(QuietFrames);
                 await Task.Delay(500);
+                ReadAIChat(layout, out bool bubbleShown, out bool chatGenerating);
+                result.AiBubbleShown = bubbleShown;
+                result.AiChatGenerating = chatGenerating;
                 for (int run = 0; run < runs; run++)
                 {
                     result.Runs.Add(await MeasureToolAsync(layout, tool));
@@ -3412,6 +3418,14 @@ namespace Histq.App
             }
 
             Write("tool-walk.json", result);
+        }
+
+        /// <summary>The tab's AI chat bubble shown (its logo in a loaded layout) and its chat running a turn, for the perf
+        /// probes (the M9 exit's gates with the bubble shown and no chat running). UI thread.</summary>
+        private static void ReadAIChat(RepoLayoutView layout, out bool bubbleShown, out bool chatGenerating)
+        {
+            bubbleShown = layout.ChatBubble.QaLogoShown;
+            chatGenerating = layout.QaSession.AIChat.IsGenerating;
         }
 
         /// <summary><c>-HistqToolWalk</c>'s tool and run count: <c>&lt;kind&gt;[:&lt;path&gt;][,&lt;runs&gt;]</c>, the runs
@@ -3598,6 +3612,9 @@ namespace Histq.App
                 string path = spec[..colon];
                 result.Path = path;
                 await QaTabProbes.FramesAsync(QuietFrames);
+                ReadAIChat(layout, out bool bubbleShown, out bool chatGenerating);
+                result.AiBubbleShown = bubbleShown;
+                result.AiChatGenerating = chatGenerating;
 
                 // The open: the view is taken in the change that made it (after the diff's own handler), so its load's
                 // colours are not missed; plain text has them at once, in the view's SetText.
@@ -7320,6 +7337,8 @@ namespace Histq.App
             public bool Ok { get; set; }
             public string? Spec { get; set; }
             public string? Measure { get; set; }
+            public bool? AiBubbleShown { get; set; }
+            public bool? AiChatGenerating { get; set; }
             public List<ToolRun> Runs { get; set; } = [];
             public double? MedianFirstRowsMs { get; set; }
             public string? Error { get; set; }
@@ -7339,6 +7358,8 @@ namespace Histq.App
             public string? Path { get; set; }
             public string? Refused { get; set; }
             public string? Message { get; set; }
+            public bool? AiBubbleShown { get; set; }
+            public bool? AiChatGenerating { get; set; }
             public double? OpenToTextMs { get; set; }
             public List<EditorStep> Steps { get; set; } = [];
             public string? Error { get; set; }
