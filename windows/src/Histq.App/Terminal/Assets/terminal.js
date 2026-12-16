@@ -4,11 +4,11 @@
 // 259-283 at ee39bcc.
 //
 // Host -> page (JSON data only, never script): init {options, replay, buildNumber}, output {data, n, g},
-// replay-end (once per load), setOptions {options}, paste {data}, focus. Page -> host: resize {cols, rows}, ready,
-// replay-done, input {data, binary?}, ack {n, g} (after xterm's write callback), open-link {uri}, copy {text},
-// shortcut {name} ("paste": the host reads the clipboard and answers with paste; the app keys below: the host runs
-// their command), focus-state {has} (xterm's textarea has the focus and the page the OS focus: on the window's and the
-// textarea's focus and blur, and a frame after the host's focus).
+// replay-end (once per load), setOptions {options: the changed keys only}, paste {data}, focus. Page -> host:
+// resize {cols, rows}, ready, replay-done, input {data, binary?}, ack {n, g} (after xterm's write callback),
+// open-link {uri}, copy {text}, shortcut {name} ("paste": the host reads the clipboard and answers with paste; the
+// app keys below: the host runs their command), focus-state {has} (xterm's textarea has the focus and the page the OS
+// focus: on the window's and the textarea's focus and blur, and a frame after the host's focus).
 // Output from the shell is untrusted: OSC 52 is swallowed, titles (OSC 0/2) and OSC 7 have no listener, and links
 // (OSC 8 and plain-text URLs) reach the host only on Ctrl+click and only for http/https.
 'use strict';
@@ -78,22 +78,35 @@
   };
 
   // Prefs (TerminalPanel.swift 201-237): cursor without blink; bold off draws bold cells at the normal weight and
-  // normal colour.
+  // normal colour. Only the keys present in o (setOptions sends the changed ones; init sends all).
   const terminalOptions = (o) => {
-    const bold = o.boldText === true;
-    const size = Number(o.fontSize);
-    const scrollback = Number(o.scrollback);
-    return {
-      fontFamily: typeof o.fontFamily === 'string' && o.fontFamily ? o.fontFamily : 'Cascadia Mono, Consolas, monospace',
-      fontSize: size >= 6 && size <= 72 ? size : 12,
-      fontWeight: 'normal',
-      fontWeightBold: bold ? 'bold' : 'normal',
-      drawBoldTextInBrightColors: bold,
-      cursorStyle: o.cursorStyle === 'underline' || o.cursorStyle === 'bar' ? o.cursorStyle : 'block',
-      cursorBlink: false,
-      scrollback: Number.isInteger(scrollback) && scrollback >= 0 ? scrollback : 10000,
-    };
+    const out = {};
+    const has = (key) => Object.hasOwn(o, key);
+    if (has('fontFamily')) {
+      const family = o.fontFamily;
+      out.fontFamily = typeof family === 'string' && family ? family : 'Cascadia Mono, Consolas, monospace';
+    }
+    if (has('fontSize')) {
+      const size = Number(o.fontSize);
+      out.fontSize = size >= 6 && size <= 72 ? size : 12;
+    }
+    if (has('cursorStyle')) {
+      out.cursorStyle = o.cursorStyle === 'underline' || o.cursorStyle === 'bar' ? o.cursorStyle : 'block';
+    }
+    if (has('scrollback')) {
+      const scrollback = Number(o.scrollback);
+      out.scrollback = Number.isInteger(scrollback) && scrollback >= 0 ? scrollback : 10000;
+    }
+    if (has('boldText')) {
+      const bold = o.boldText === true;
+      out.fontWeightBold = bold ? 'bold' : 'normal';
+      out.drawBoldTextInBrightColors = bold;
+    }
+    return out;
   };
+
+  // A page whose init lacks a key draws it as the Settings defaults.
+  const defaultOptions = { fontFamily: '', fontSize: 12, cursorStyle: 'block', scrollback: 10000, boldText: false };
 
   const postInput = (data, binary) => {
     for (let i = 0; i < data.length;) {
@@ -200,7 +213,9 @@
     if (term) return;
     const build = Number(m.buildNumber);
     term = new Terminal({
-      ...terminalOptions(m.options || {}),
+      fontWeight: 'normal',
+      cursorBlink: false,
+      ...terminalOptions({ ...defaultOptions, ...(m.options && typeof m.options === 'object' ? m.options : {}) }),
       theme,
       windowsPty: Number.isInteger(build) && build > 0 ? { backend: 'conpty', buildNumber: build } : { backend: 'conpty' },
       linkHandler: { activate: openLink, allowNonHttpProtocols: false },
@@ -259,9 +274,14 @@
         }
         break;
       case 'setOptions':
+        // Each changed option alone (setting the font clears the selection); a new cell size fits the grid again,
+        // whose resize reaches the pseudo console.
         if (term && m.options && typeof m.options === 'object') {
-          Object.assign(term.options, terminalOptions(m.options));
-          queueFit();
+          const changed = terminalOptions(m.options);
+          for (const [key, value] of Object.entries(changed)) {
+            if (term.options[key] !== value) term.options[key] = value;
+          }
+          if (Object.hasOwn(changed, 'fontFamily') || Object.hasOwn(changed, 'fontSize')) queueFit();
         }
         break;
       default:

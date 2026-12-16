@@ -312,12 +312,15 @@ internal sealed partial class TerminalWebView : UserControl
         return true;
     }
 
-    /// <summary>Applies changed preferences to the loaded page (no reload, the shell keeps running).</summary>
+    /// <summary>Applies changed preferences to the loaded page (no reload, the shell keeps running): only the options
+    /// that differ from the page's are posted, nothing when none does. A page still loading gets them with its
+    /// init.</summary>
     public void SetOptions(TerminalViewOptions options)
     {
+        TerminalViewOptions before = _options;
         _options = options;
-        if (_initPosted)
-            Post(Message("setOptions", w => WriteOptions(w, options)));
+        if (_initPosted && options != before)
+            Post(Message("setOptions", w => WriteOptions(w, options, before)));
     }
 
     /// <summary>
@@ -847,14 +850,21 @@ internal sealed partial class TerminalWebView : UserControl
             ? number
             : null;
 
-    private static void WriteOptions(Utf8JsonWriter w, TerminalViewOptions o)
+    /// <summary>The options object: every option, or with <paramref name="before"/> only those that differ from
+    /// it.</summary>
+    private static void WriteOptions(Utf8JsonWriter w, TerminalViewOptions o, TerminalViewOptions? before = null)
     {
         w.WriteStartObject("options");
-        w.WriteString("fontFamily", o.FontFamily);
-        w.WriteNumber("fontSize", o.FontSize);
-        w.WriteString("cursorStyle", o.CursorStyle);
-        w.WriteNumber("scrollback", o.Scrollback);
-        w.WriteBoolean("boldText", o.BoldText);
+        if (!string.Equals(o.FontFamily, before?.FontFamily, StringComparison.Ordinal))
+            w.WriteString("fontFamily", o.FontFamily);
+        if (o.FontSize != before?.FontSize)
+            w.WriteNumber("fontSize", o.FontSize);
+        if (!string.Equals(o.CursorStyle, before?.CursorStyle, StringComparison.Ordinal))
+            w.WriteString("cursorStyle", o.CursorStyle);
+        if (o.Scrollback != before?.Scrollback)
+            w.WriteNumber("scrollback", o.Scrollback);
+        if (o.BoldText != before?.BoldText)
+            w.WriteBoolean("boldText", o.BoldText);
         w.WriteEndObject();
     }
 

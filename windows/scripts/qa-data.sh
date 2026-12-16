@@ -474,8 +474,8 @@
 #       lines), ai.log "chat-ask" and exactly one "stub tool-call propose_setting_change" (no git tool), the chat opened
 #       and its turn "chat-send" finished with replyLength > 0 (ai.log "chat finished ai chat-send chars <n>", n > 0);
 #       settingEntries 1, proposal.id the --setting id, proposal.tool propose_setting_change and proposal.paneId the
-#       row's page (the catalog copy: general, ai, profiles, ssh, integrations); a changeable row: locked false, state
-#       "proposed", a catalog value and ai.log "setting proposed <id> <value>" once; a locked row: locked true, state
+#       row's page (the catalog copy: general, ai, terminal, profiles, ssh, integrations); a changeable row: locked
+#       false, state "proposed", a catalog value and ai.log "setting proposed <id> <value>" once; a locked row: locked true, state
 #       "shown", value "?" and no "setting proposed" line; clicked true, action.option the action and action.done true;
 #       values.before and values.after (every changeable row's value read from preferences.json) non-empty. apply on a
 #       changeable row: applied.id the row, applied.new the proposal's value, applied.old its value before (and not the
@@ -566,12 +566,15 @@
 #       --expect-redacted; each prints its grading lines: check-ai, then check-ai-canary with the run's flags.
 #       For the chat's setting cards (M9 task 12.4) --canary also writes <dir>/m9-12-canary.ps1, which runs them by name
 #       on fx-ai-canary.zip as m9-11-canary.ps1 does (state dir C:\HistqQA\state\m9-12-<check>, preferences.json with
-#       auto-fetch, Prune on fetch and Summary only off), each with -HistqAIChatAsk "change a setting" and
-#       -HistqAIStubTool holding one propose_setting_change call (quoted for the Windows command line): general-apply
-#       (prune_on_fetch on, -HistqAIChatCard apply), ai-apply (summary_only on, apply), locked-apply-refused (ssh,
-#       apply: refused as locked), general-cancel (prune_on_fetch, cancel), general-show (prune_on_fetch, show: the row
-#       revealed and flashed) and locked-show (ssh, show: the SSH page); each prints its grading lines: check-ai
-#       --setting <id>, then check-ai-canary (no flag). No flag holds a marker of the canary, "canary" or "private".
+#       auto-fetch, Prune on fetch, Summary only and terminal Bold text off, terminal scrollback 10000), each with
+#       -HistqAIChatAsk "change a setting" and -HistqAIStubTool holding one propose_setting_change call (quoted for the
+#       Windows command line): general-apply (prune_on_fetch on, -HistqAIChatCard apply), ai-apply (summary_only on,
+#       apply), locked-apply-refused (ssh, apply: refused as locked), general-cancel (prune_on_fetch, cancel),
+#       general-show (prune_on_fetch, show: the row revealed and flashed) and locked-show (ssh, show: the SSH page); M10
+#       task 5.4: terminal-scrollback-apply (terminal_scrollback 5000, apply), terminal-bold-apply (terminal_bold_text on,
+#       apply), terminal-shell-apply-refused (terminal_shell, apply: refused as locked) and terminal-shell-show
+#       (terminal_shell, show: the Terminal page's Shell row revealed and flashed); each prints its grading lines:
+#       check-ai --setting <id>, then check-ai-canary (no flag). No flag holds a marker of the canary, "canary" or "private".
 #       --conflict (with --canary only; M9 task 10.4, the conflict editor's AI) also writes <dir>/fx-ai-conflict.zip
 #       (folder ai-conflict) with the same canary: the canary repo at HEAD (its working-tree changes, origin and reflog
 #       dropped), then "Add the shared notes" (shared.txt, next to canary-private.txt), a branch topic and main each
@@ -1205,7 +1208,7 @@
 #       too) is a FAIL. INFO: the shell, the renderer, the run's ok, exit and failed step, catHostSentinelMs,
 #       hostShellEchoMedianMs, hostShellEchoP95Ms, replayInputDropped, osc52, exitCode. Prints
 #       "check-terminal-gate: PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2 on bad arguments.
-#   windows/scripts/qa-data.sh check-terminal <dir> --case <env|tab-close|window-close|remount|cat5mb-hidden|osc52|osc8|cat5mb|keys|new-tab|buttons|paste>
+#   windows/scripts/qa-data.sh check-terminal <dir> --case <env|tab-close|window-close|remount|cat5mb-hidden|osc52|osc8|cat5mb|keys|new-tab|buttons|paste|settings>
 #       Grades one -HistqTerminal <case> run (QaTerminalCaseRun in windows/src/Histq.App/Debug/QaTerminalRun.cs, gates
 #       T2 and T3): <dir>/terminal-<case>.json or <dir>/Probes/terminal-<case>.json (or a file literally named
 #       "Probes\terminal-<case>.json"). Every case: case equals --case, controlSeen true (the app saw the runner's seeded
@@ -1230,11 +1233,14 @@
 #       menuShows, checkedAfterMenuShow, buttonHides, buttonDisabledOnWelcome and menuDisabledOnWelcome true,
 #       buttonClicks and menuClicks == 2; paste clipboardCleared, syntheticPastePrevented, syntheticDropPrevented,
 #       clipboardSet, pasteInputFiltered and ringHasFiltered true, pasteInputInjected and ringHasEscForm false,
-#       syntheticInputBytes == 0, syntheticPasteRequests and hostPasteRequests == 1. A missing, null, negative or
-#       wrongly typed value is a FAIL (a boolean row needs JSON true or false). INFO: shell, shellChoice,
-#       controlParts, views, steps, dsrInRing, osc52InRing, renderer, columns, rows, hostFrames, pageFrames,
-#       pasteBracketed. Prints "check-terminal: PASS|FAIL"; exits 1 on any FAIL or a missing or
-#       unreadable file, 2 on bad arguments.
+#       syntheticInputBytes == 0, syntheticPasteRequests and hostPasteRequests == 1; (task 5.4:) settings
+#       paneSameFrame (Terminal selected, its page or the skeleton, at the open call's first frame), rowsAtPaneFrame,
+#       fontReached, sizeReached, gridResizedWithSize, cursorReached, boldReached, optionsKept, samePid and sameView
+#       true, openToPaneFrameMs a number, fontCount >= 1. A missing, null, negative or wrongly typed value is a FAIL (a
+#       boolean row needs JSON true or false). INFO: shell, shellChoice, controlParts, views, steps, dsrInRing,
+#       osc52InRing, renderer, columns, rows, hostFrames, pageFrames, pasteBracketed, selectedInCall,
+#       openToFirstFrameMs, paneAtFirstFrame, fontsAtPaneFrame. Prints "check-terminal: PASS|FAIL"; exits 1 on any FAIL
+#       or a missing or unreadable file, 2 on bad arguments.
 #       The VM run (task 3.5): a QA build (Debug; cat5mb on a -Configuration Release build with -HistqTerminalShell cmd,
 #       as T1); a fresh fixture repo unzipped under C:\HistqQA\m10\<case>\ with the terminal-*.txt files of "fixtures"
 #       copied beside it (its parent); a fresh state folder C:\HistqQA\state\m10-3-<case> holding preferences.json
@@ -1252,6 +1258,8 @@
 #       {"version":1,"windows":[{"x":80,"y":80,"width":1400,"height":900,"group":0,"tabIndex":0,
 #       "isSelectedInGroup":true,"tabs":[{"path":"<restored repo>"}],"selectedTab":0}]} (a window without group,
 #       tabIndex or isSelectedInGroup is dropped whole); -HistqOpen <repo> then opens a new tab beside it.
+#       Task 5.4's settings case runs the same way (state C:\HistqQA\state\m10-5-settings, same env seeding and
+#       profile, -HistqTerminalShell cmd); its Settings window opens over the main window.
 set -euo pipefail
 
 die() { echo "qa-data: $*" >&2; exit 1; }
@@ -4281,13 +4289,20 @@ CATALOG = {
     "commit_messages_instructions": ("ai", True), "explanations_instructions": ("ai", True),
     "read_repository": ("ai", True), "catch_up_warning": ("ai", False),
     "conflict_resolution_instructions": ("ai", True), "pull_requests_instructions": ("ai", True),
+    "terminal_font": ("terminal", False), "terminal_font_size": ("terminal", False),
+    "terminal_cursor": ("terminal", False), "terminal_scrollback": ("terminal", False),
+    "terminal_bold_text": ("terminal", False), "open_terminal_with_each_new_tab": ("terminal", False),
+    "terminal_shell": ("terminal", True),
     "profiles": ("profiles", True), "ssh": ("ssh", True), "integrations": ("integrations", True),
 }
 # The preference each changeable row writes (Preferences.cs PrefKey names), for the apply runs' keysChanged.
 PREF_KEYS = {"fetch_automatically": "autoFetchMinutes", "prune_on_fetch": "pruneOnFetch", "operation_toasts": "toastLevel",
              "commit_avatars": "avatarMode", "show_ai_features": "aiShowFeatures",
              "explanations_language": "aiResponseLanguage", "commit_messages_language": "aiCommitLanguage",
-             "summary_only": "aiCommitSummaryOnly", "catch_up_warning": "aiCatchUpWarnTokens"}
+             "summary_only": "aiCommitSummaryOnly", "catch_up_warning": "aiCatchUpWarnTokens",
+             "terminal_font": "terminalFontName", "terminal_font_size": "terminalFontSize",
+             "terminal_cursor": "terminalCursor", "terminal_scrollback": "terminalScrollback",
+             "terminal_bold_text": "terminalBoldText", "open_terminal_with_each_new_tab": "terminalOpenWithNewTab"}
 # Whole pages: Settings reveals them at the page (not flashed); every other row (with a row tag) at its row, flashed.
 PAGE_ROWS = ("profiles", "ssh", "integrations")
 SETTINGS_TOOLS = ("get_settings", "propose_setting_change", "show_setting")
@@ -5553,6 +5568,9 @@ ask = "change a setting"
 # Switches that are off in the run's preferences.json, so "on" is a real proposal (not "already set"); ssh is a whole
 # page, locked: its proposal is shown, never applied, and Settings reveals it at the page.
 general, ai, locked = propose("prune_on_fetch", "on"), propose("summary_only", "on"), propose("ssh", "on")
+# M10 task 5.4: Terminal rows; 10000 lines and Bold text off in preferences.json, terminal_shell locked (at its row).
+scrollback, bold, shell = (propose("terminal_scrollback", "5000"), propose("terminal_bold_text", "on"),
+                           propose("terminal_shell", "cmd"))
 # Each run: its name, the stub's call, the card's action and the row check-ai grades it against (--setting).
 runs = [
     ("general-apply", general, "apply", "prune_on_fetch"),
@@ -5561,6 +5579,10 @@ runs = [
     ("general-cancel", general, "cancel", "prune_on_fetch"),
     ("general-show", general, "show", "prune_on_fetch"),
     ("locked-show", locked, "show", "ssh"),
+    ("terminal-scrollback-apply", scrollback, "apply", "terminal_scrollback"),
+    ("terminal-bold-apply", bold, "apply", "terminal_bold_text"),
+    ("terminal-shell-apply-refused", shell, "apply", "terminal_shell"),
+    ("terminal-shell-show", shell, "show", "terminal_shell"),
 ]
 canary = os.environ["QA_CANARY"]
 markers = ["HISTQ_CANARY_", canary[13:21], "canary", "private"] + os.environ["QA_CANARY_SENTENCES"].splitlines()
@@ -5574,7 +5596,8 @@ table = "\n".join(
 script = f"""# m9-12-canary.ps1, written by windows/scripts/qa-data.sh ai-fixture --canary: one setting card run (M9 task 12.4) by
 # name. Needs fx-ai-canary.zip and this file in C:\\HistqQA\\data, and the app in C:\\HistqQA\\builds\\arm64. Each run
 # expands a fresh copy of the repo into C:\\HistqQA\\data\\<name>, runs Histq with the fresh state dir
-# C:\\HistqQA\\state\\<name> (name m9-12-<check>; preferences.json with auto-fetch, Prune on fetch and Summary only off),
+# C:\\HistqQA\\state\\<name> (name m9-12-<check>; preferences.json with auto-fetch, Prune on fetch, Summary only and
+# terminal Bold text off, terminal scrollback 10000),
 # -HistqAIStub YES, -HistqKeychain memory and the run's flags (-HistqAIChatAsk, -HistqAIStubTool with one
 # propose_setting_change call, -HistqAIChatCard apply|cancel|show), zips the state dir's ai-bodies into ai-bodies.zip
 # there, lists the Credential Manager targets starting with Histq/ (none expected) and exits with Histq's code. It ends
@@ -5601,7 +5624,7 @@ foreach ($path in @($state, $copy)) {{
 }}
 New-Item -ItemType Directory -Force $state | Out-Null
 Expand-Archive -Path (Join-Path $data 'fx-ai-canary.zip') -DestinationPath $copy
-[IO.File]::WriteAllText((Join-Path $state 'preferences.json'), '{{"autoFetchMinutes":0,"pruneOnFetch":false,"aiCommitSummaryOnly":false}}')
+[IO.File]::WriteAllText((Join-Path $state 'preferences.json'), '{{"autoFetchMinutes":0,"pruneOnFetch":false,"aiCommitSummaryOnly":false,"terminalScrollback":10000,"terminalBoldText":false}}')
 $arguments = @('-HistqStateDir', $state, '-HistqOpen', (Join-Path $copy 'ai-canary'), '-HistqAIStub', 'YES', '-HistqKeychain', 'memory') + $run.Flags
 $process = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
 $bodies = Join-Path $state 'ai-bodies'
@@ -8050,7 +8073,7 @@ check_terminal() {
     esac
   done
   [ -n "$dir" ] && [ -n "$kind" ] || usage
-  has_word "$kind" "env tab-close window-close remount cat5mb-hidden osc52 osc8 cat5mb keys new-tab buttons paste" || usage
+  has_word "$kind" "env tab-close window-close remount cat5mb-hidden osc52 osc8 cat5mb keys new-tab buttons paste settings" || usage
   [ -d "$dir" ] || die "no such folder: $dir"
   python3 -I - "$dir" "$kind" <<'PY'
 import json
@@ -8149,6 +8172,11 @@ CASES = {
               ("syntheticPasteRequests", "==", 1), ("clipboardSet", "true", None), ("hostPasteRequests", "==", 1),
               ("pasteInputFiltered", "true", None), ("pasteInputInjected", "false", None),
               ("ringHasFiltered", "true", None), ("ringHasEscForm", "false", None)],
+    "settings": [("paneSameFrame", "true", None), ("openToPaneFrameMs", ">=", 0), ("rowsAtPaneFrame", "true", None),
+                 ("fontCount", ">=", 1),
+                 ("fontReached", "true", None), ("sizeReached", "true", None), ("gridResizedWithSize", "true", None),
+                 ("cursorReached", "true", None), ("boldReached", "true", None), ("optionsKept", "true", None),
+                 ("samePid", "true", None), ("sameView", "true", None)],
 }
 # keys: the file editor's rows only when the repo had a file to edit (editorChecked a boolean either way).
 if case == "keys":
@@ -8160,7 +8188,8 @@ if case == "keys":
     else:
         print(f"FAIL  editorChecked a boolean: {show(checked)}")
         failed = True
-MS = {"shellGoneMs", "grandchildGoneMs", "ringSentinelMs", "catDoneMs", "maxHostFrameGapMs", "maxPageFrameGapMs"}
+MS = {"shellGoneMs", "grandchildGoneMs", "ringSentinelMs", "catDoneMs", "maxHostFrameGapMs", "maxPageFrameGapMs",
+      "openToPaneFrameMs"}
 
 print(f"INFO  shell: {v(probe.get('shell'))}, shellChoice: {v(probe.get('shellChoice'))}, "
       f"controlParts: {show(probe.get('controlParts', MISSING))}, views: {show(probe.get('views', MISSING))}")
@@ -8190,7 +8219,8 @@ verdict, step = probe.get("ok", MISSING), probe.get("failedStep")
 agrees = verdict is True and step is None
 print(f"{'PASS' if agrees else 'FAIL'}  runner verdict ok true, failedStep null: ok {show(verdict)}, failedStep {v(step)}")
 failed |= not agrees
-for key in ("dsrInRing", "osc52InRing", "renderer", "columns", "rows", "hostFrames", "pageFrames", "pasteBracketed"):
+for key in ("dsrInRing", "osc52InRing", "renderer", "columns", "rows", "hostFrames", "pageFrames", "pasteBracketed",
+            "selectedInCall", "openToFirstFrameMs", "paneAtFirstFrame", "fontsAtPaneFrame"):
     if key in probe:
         value = probe[key]
         print(f"INFO  {key}: {v(value) if isinstance(value, str) else show(value)}")

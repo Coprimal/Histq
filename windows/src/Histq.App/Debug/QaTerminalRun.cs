@@ -1167,6 +1167,19 @@ internal sealed class QaTerminalRun
 /// synthetic <c>paste</c> (text with <c>ESC[201~</c>) and <c>drop</c> at xterm's textarea are stopped (no input, one
 /// paste request); then a clipboard text with <c>ESC[201~</c> pasted by DevTools Ctrl+V (the host's paste) reaches the
 /// shell without its ESC (input and ring).</item>
+/// <item><c>settings</c> (M10 task 5.4's probe): with the drawer's shell running, Settings opens at Terminal
+/// (<see cref="WindowManager.OpenSettings"/>): <c>paneSameFrame</c> the first host frame after the open call shows
+/// Terminal selected with its page or the window's skeleton (the UI rule's placeholder in the same frame; the window
+/// builds a pane on a later turn, so <c>paneAtFirstFrame</c>, the built pane already in that frame, and
+/// <c>openToFirstFrameMs</c> are INFO); <c>openToPaneFrameMs</c> from the open call to the first frame with the built
+/// pane, <c>rowsAtPaneFrame</c> its rows showing their values in that frame (not waiting for the font list;
+/// <c>selectedInCall</c> and <c>fontsAtPaneFrame</c> INFO); <c>fontCount</c> once the installed fonts are listed;
+/// then, Settings closed (so it never covers the page), a font, a size, a cursor and bold text set as the pane saves
+/// them (<see cref="WindowManager.SetPreference"/>) each reach the page's xterm options (<c>fontReached</c>,
+/// <c>sizeReached</c>, <c>cursorReached</c>, <c>boldReached</c>; DevTools Runtime.evaluate), the new size changes the
+/// grid (<c>gridResizedWithSize</c>), all four still hold at the end (<c>optionsKept</c>: a change never resets
+/// another), and the shell and page are the same (<c>samePid</c>, <c>sameView</c>: never restarted or
+/// reloaded).</item>
 /// </list>
 /// Only booleans, counts, timings and the shell's file name are written: never typed text, output, environment values,
 /// clipboard contents or file names. Exit 0 when every check holds, 1 otherwise, 3 on the watchdog.
@@ -1202,7 +1215,7 @@ internal sealed class QaTerminalCaseRun
 
     private static readonly string[] s_cases =
         ["env", "tab-close", "window-close", "remount", "cat5mb-hidden", "osc52", "osc8", "cat5mb", "keys", "new-tab",
-         "buttons", "paste"];
+         "buttons", "paste", "settings"];
 
     /// <summary>terminal-osc8.txt's link labels (no URL text, so only the OSC 8 link can fire): file, javascript,
     /// https.</summary>
@@ -1471,6 +1484,7 @@ internal sealed class QaTerminalCaseRun
                 "new-tab" => NewTabAsync(windows),
                 "buttons" => ButtonsAsync(window, tabId),
                 "paste" => PasteAsync(window, tabId),
+                "settings" => SettingsAsync(windows, window, tabId),
                 _ => PrintAsync(window, tabId),
             });
         }
@@ -2366,6 +2380,164 @@ internal sealed class QaTerminalCaseRun
         await CollectCspAsync(view);
     }
 
+    /// <summary>settings: Settings › Terminal's first frame and font list, then the drawer following a font, size,
+    /// cursor and bold change without a shell restart.</summary>
+    private async Task SettingsAsync(WindowManager windows, MainWindow window, Guid tabId)
+    {
+        Opened opened = await OpenAsync(window, tabId);
+        TerminalWebView view = opened.View;
+        TerminalSession session = opened.Session;
+        int pid = session.ProcessId;
+
+        _step = "pane";
+        Settings.TerminalPane? pane = null;
+        long firstFrameAt = 0;
+        bool sameFrame = false;
+        bool paneAtFirstFrame = false;
+        long frameAt = 0;
+        bool rowsAtFrame = false;
+        bool fontsAtFrame = false;
+        void OnCreated(Settings.TerminalPane made) => pane ??= made;
+        void OnFrame(object? sender, object e)
+        {
+            if (firstFrameAt == 0)
+            {
+                // The open call's frame: Terminal selected, its page or the shell's skeleton showing (the UI rule's
+                // placeholder in the same frame; the shell builds a pane on a later turn).
+                firstFrameAt = Stopwatch.GetTimestamp();
+                sameFrame = windows.QaSettings?.QaShowsPane("terminal") == true;
+                paneAtFirstFrame = pane is not null;
+            }
+
+            if (pane is null || frameAt != 0)
+                return;
+            frameAt = Stopwatch.GetTimestamp();
+            rowsAtFrame = pane.IsContentShown && pane.QaRowsShown;
+            fontsAtFrame = pane.QaFonts is not null;
+        }
+
+        Settings.TerminalPane.QaCreated += OnCreated;
+        CompositionTarget.Rendering += OnFrame;
+        long openAt = Stopwatch.GetTimestamp();
+        bool selectedInCall;
+        try
+        {
+            windows.OpenSettings("terminal");
+            selectedInCall = windows.QaSettings?.SelectedPane == "terminal";
+            if (!await PollAsync(() => frameAt != 0, SettleLimit))
+                throw new TimeoutException("the Terminal pane did not show");
+        }
+        finally
+        {
+            Settings.TerminalPane.QaCreated -= OnCreated;
+            CompositionTarget.Rendering -= OnFrame;
+        }
+
+        lock (_gate)
+        {
+            _result.SelectedInCall = selectedInCall;
+            _result.OpenToFirstFrameMs =
+                Math.Round(Stopwatch.GetElapsedTime(openAt, firstFrameAt).TotalMilliseconds, 1);
+            _result.PaneSameFrame = sameFrame;
+            _result.PaneAtFirstFrame = paneAtFirstFrame;
+            _result.OpenToPaneFrameMs = Math.Round(Stopwatch.GetElapsedTime(openAt, frameAt).TotalMilliseconds, 1);
+            _result.RowsAtPaneFrame = rowsAtFrame;
+            _result.FontsAtPaneFrame = fontsAtFrame;
+        }
+
+        Step("pane");
+
+        _step = "fonts";
+        Settings.TerminalPane shown = pane!;
+        if (!await PollAsync(() => shown.QaFonts is not null, OutputLimit))
+            throw new TimeoutException("the font list was not filled");
+        IReadOnlyList<string> fonts = shown.QaFonts!;
+        lock (_gate)
+            _result.FontCount = fonts.Count;
+        // Closed before the changes, so it never covers the drawer's page (an occluded page skips its frames, and
+        // with them the fit). The changes are saved as the pane saves them.
+        windows.QaSettings?.Close();
+        Step("fonts");
+
+        _step = "font";
+        Preferences preferences = windows.Preferences;
+        string savedFont = preferences.Get<string>(PrefKey.TerminalFontName);
+        string font = fonts.FirstOrDefault(name => !name.Equals("Cascadia Mono", StringComparison.OrdinalIgnoreCase)
+                                                   && !name.Equals(savedFont, StringComparison.Ordinal))
+                      ?? "Consolas";
+        string family = TerminalDrawer.FontFamilyCss(font);
+        await windows.SetPreference(PrefKey.TerminalFontName, font);
+        bool fontReached = await UntilAsync(view, "histqTerminal.term.options.fontFamily === "
+                                                  + JsonSerializer.Serialize(family), OutputLimit);
+        lock (_gate)
+            _result.FontReached = fontReached;
+        // The font's own fit (a frame later) settles before the size's grid is read.
+        await Task.Delay(Settle);
+        Step("font");
+
+        _step = "size";
+        int size = preferences.Get<double>(PrefKey.TerminalFontSize) is 16.0 ? 18 : 16;
+        (short columns, short rows) = (view.Columns, view.Rows);
+        await windows.SetPreference(PrefKey.TerminalFontSize, (double)size);
+        bool sizeReached = await UntilAsync(view, $"histqTerminal.term.options.fontSize === {size}", OutputLimit);
+        bool resized = await PollAsync(() => view.Columns != columns || view.Rows != rows, OutputLimit);
+        lock (_gate)
+        {
+            _result.SizeReached = sizeReached;
+            _result.GridResizedWithSize = resized;
+        }
+
+        Step("size");
+
+        _step = "cursor";
+        string cursor = preferences.Get<string>(PrefKey.TerminalCursor) == "bar" ? "underline" : "bar";
+        await windows.SetPreference(PrefKey.TerminalCursor, cursor);
+        bool cursorReached =
+            await UntilAsync(view, $"histqTerminal.term.options.cursorStyle === '{cursor}'", OutputLimit);
+        lock (_gate)
+            _result.CursorReached = cursorReached;
+        Step("cursor");
+
+        _step = "bold";
+        bool bold = !preferences.Get<bool>(PrefKey.TerminalBoldText);
+        string weight = bold ? "bold" : "normal";
+        await windows.SetPreference(PrefKey.TerminalBoldText, bold);
+        bool boldReached =
+            await UntilAsync(view, $"histqTerminal.term.options.fontWeightBold === '{weight}'", OutputLimit);
+        lock (_gate)
+            _result.BoldReached = boldReached;
+        Step("bold");
+
+        _step = "kept";
+        bool kept = (await QueryAsync(view,
+            "histqTerminal.term.options.fontFamily === " + JsonSerializer.Serialize(family)
+            + $" && histqTerminal.term.options.fontSize === {size}"
+            + $" && histqTerminal.term.options.cursorStyle === '{cursor}'"
+            + $" && histqTerminal.term.options.fontWeightBold === '{weight}'")).ValueKind == JsonValueKind.True;
+        bool alive;
+        try
+        {
+            using Process shell = Process.GetProcessById(pid);
+            alive = !shell.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            alive = false;
+        }
+
+        bool sameSession = window.QaContentHost.MenuHostOf(tabId) is RepoLayoutView { Terminal: { } drawer }
+                           && ReferenceEquals(drawer.Session, session) && ReferenceEquals(drawer.View, view);
+        lock (_gate)
+        {
+            _result.OptionsKept = kept;
+            _result.SamePid = alive && sameSession && session.ProcessId == pid && !session.IsEnded;
+            _result.SameView = sameSession && view.IsReplayDone;
+        }
+
+        Step("kept");
+        await CollectCspAsync(view);
+    }
+
     // Shared steps.
 
     /// <summary>The drawer opened as a click opens it (or by <paramref name="open"/>), once its shell started and its
@@ -2991,6 +3163,21 @@ internal sealed class QaTerminalCaseRun
                     (r.RingHasFiltered == true, "the shell did not echo the filtered text"),
                     (r.RingHasEscForm == false, "the shell's output holds the ESC form"),
                 ],
+                "settings" =>
+                [
+                    (r.PaneSameFrame == true, "Settings did not show Terminal (page or skeleton) in the open's frame"),
+                    (r.OpenToPaneFrameMs is >= 0, "the Terminal pane's first frame was not timed"),
+                    (r.RowsAtPaneFrame == true, "the Terminal pane's rows did not show in its first frame"),
+                    (r.FontCount is >= 1, "no installed monospaced font was listed"),
+                    (r.FontReached == true, "the font did not reach the page"),
+                    (r.SizeReached == true, "the font size did not reach the page"),
+                    (r.GridResizedWithSize == true, "the new font size did not resize the grid"),
+                    (r.CursorReached == true, "the cursor did not reach the page"),
+                    (r.BoldReached == true, "bold text did not reach the page"),
+                    (r.OptionsKept == true, "a later change reset an earlier option"),
+                    (r.SamePid == true, "the shell was restarted"),
+                    (r.SameView == true, "the page was replaced"),
+                ],
                 _ =>
                 [
                     (r.CatDoneMs is <= 5000, "the 5 MB print over 5 s"),
@@ -3205,6 +3392,24 @@ internal sealed class QaTerminalCaseRun
         public bool? PasteBracketed { get; set; }
         public bool? RingHasFiltered { get; set; }
         public bool? RingHasEscForm { get; set; }
+
+        // settings
+        public bool? SelectedInCall { get; set; }
+        public double? OpenToFirstFrameMs { get; set; }
+        public bool? PaneSameFrame { get; set; }
+        public bool? PaneAtFirstFrame { get; set; }
+        public double? OpenToPaneFrameMs { get; set; }
+        public bool? RowsAtPaneFrame { get; set; }
+        public bool? FontsAtPaneFrame { get; set; }
+        public int? FontCount { get; set; }
+        public bool? FontReached { get; set; }
+        public bool? SizeReached { get; set; }
+        public bool? GridResizedWithSize { get; set; }
+        public bool? CursorReached { get; set; }
+        public bool? BoldReached { get; set; }
+        public bool? OptionsKept { get; set; }
+        public bool? SamePid { get; set; }
+        public bool? SameView { get; set; }
 
         public List<string> Steps { get; set; } = [];
     }

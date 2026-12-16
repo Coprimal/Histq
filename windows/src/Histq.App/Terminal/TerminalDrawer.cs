@@ -1,7 +1,8 @@
 // Ported from App/Terminal/TerminalPanel.swift at ee39bcc: the drawer's sizes (TerminalDrawerMetrics 15-41), the
-// preferences (201-237), the drawer's card, header and placeholder (TerminalDrawer 339-391). Windows: the shell's page
-// is a TerminalWebView made for this drawer, which replays the session's ring (the Mac moves one view between hosts);
-// bold off is xterm.js's fontWeightBold (no SGRBoldFilter, 281-314); copy and paste go through the host's clipboard.
+// preferences (201-237) followed live (applyPreferences, 201-217), the drawer's card, header and placeholder
+// (TerminalDrawer 339-391). Windows: the shell's page is a TerminalWebView made for this drawer, which replays the
+// session's ring (the Mac moves one view between hosts); bold off is xterm.js's fontWeightBold (no SGRBoldFilter,
+// 281-314), so text already on screen changes weight too; copy and paste go through the host's clipboard.
 using Histq.App.Detail;
 using Histq.App.Shell;
 using Histq.App.Support;
@@ -71,6 +72,8 @@ internal sealed partial class TerminalDrawer : UserControl
     private readonly ProgressRing _spinner;
     private readonly DispatcherQueueTimer _spinnerTimer;
     private readonly DispatcherQueueTimer _focusTimer;
+    private readonly DispatcherQueue _ui = DispatcherQueue.GetForCurrentThread();
+    private readonly Action<PrefKey> _onPreference;
 
     /// <summary>When the running focus attempt gives up (<see cref="Environment.TickCount64"/>); set at its first
     /// step, once the page can take the focus.</summary>
@@ -224,6 +227,9 @@ internal sealed partial class TerminalDrawer : UserControl
         root.Children.Add(body);
 
         Content = FilesCard.Card(root);
+        // Settings › Terminal (or the AI chat's Apply) changed a display option: the page follows until the release.
+        _onPreference = OnPreferenceChanged;
+        WindowManager.PreferenceChanged += _onPreference;
     }
 
     /// <summary>The shell this drawer shows (null while pending), for probes.</summary>
@@ -281,6 +287,7 @@ internal sealed partial class TerminalDrawer : UserControl
         if (_released)
             return;
         _released = true;
+        WindowManager.PreferenceChanged -= _onPreference;
         _spinnerTimer.Stop();
         EndFocusWatch();
         DropView();
@@ -605,19 +612,52 @@ internal sealed partial class TerminalDrawer : UserControl
             view.Paste(text);
     }
 
+    /// <summary>
+    /// A preference was written (the write worker): a display option (font, size, cursor, scrollback, bold text) is
+    /// read here and given to the page on the UI thread, which posts only what changed; a new cell size fits the grid
+    /// again and resizes the pseudo console (the page's resize). The shell is never restarted; the shell preference
+    /// applies to the next start (TerminalPanel.swift applyPreferences at ee39bcc).
+    /// </summary>
+    private void OnPreferenceChanged(PrefKey key)
+    {
+        if (_released || key is not (PrefKey.TerminalFontName or PrefKey.TerminalFontSize or PrefKey.TerminalCursor
+                or PrefKey.TerminalScrollback or PrefKey.TerminalBoldText))
+            return;
+        TerminalViewOptions options = Options();
+        _ui.TryEnqueue(() =>
+        {
+            if (!_released)
+                _view?.SetOptions(options);
+        });
+    }
+
     /// <summary>The page's preferences: font (empty: Cascadia Mono, then Consolas), size 6-72 (else 12), cursor
-    /// (block, underline or bar; never blinking), scrollback (at least 0) and bold text.</summary>
+    /// (block, underline or bar; never blinking), scrollback (at least 0) and bold text. Any thread.</summary>
     private TerminalViewOptions Options()
     {
-        string font = _preferences.Get<string>(PrefKey.TerminalFontName).Trim();
+        string font = _preferences.Get<string>(PrefKey.TerminalFontName);
         double size = _preferences.Get<double>(PrefKey.TerminalFontSize);
         string cursor = _preferences.Get<string>(PrefKey.TerminalCursor);
         return new TerminalViewOptions(
-            font.Length > 0 ? font : "Cascadia Mono, Consolas",
+            FontFamilyCss(font),
             size is >= 6 and <= 72 ? size : 12,
             cursor is "underline" or "bar" ? cursor : "block",
             Math.Max(0, _preferences.Get<int>(PrefKey.TerminalScrollback)),
             _preferences.Get<bool>(PrefKey.TerminalBoldText));
+    }
+
+    /// <summary>The page's CSS font family for the stored name: the name as a quoted CSS string (any family name, a
+    /// leading digit or a comma included), then Cascadia Mono and Consolas for a name not installed; those two alone
+    /// for an empty name or one with a control character.</summary>
+    internal static string FontFamilyCss(string name)
+    {
+        const string fallback = "Cascadia Mono, Consolas";
+        name = name.Trim();
+        if (name.Length == 0 || name.Any(char.IsControl))
+            return fallback;
+        string quoted = name.Replace(@"\", @"\\", StringComparison.Ordinal)
+            .Replace("\"", "\\\"", StringComparison.Ordinal);
+        return $"\"{quoted}\", {fallback}";
     }
 
     /// <summary>A page still loading starts the spinner's delay; a ready page (or none) hides it.</summary>
