@@ -1,3 +1,4 @@
+using Histq.App.AI.Chat;
 using Histq.App.Conflict;
 using Histq.App.Detail;
 using Histq.App.Diff;
@@ -108,6 +109,13 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     /// <summary>The graph's card (the graph and its search bar), collapsed while a diff shows in its place.</summary>
     private readonly Border _graphCard;
+
+    /// <summary>The AI chat's bubble and card over panel 2 (row 1 of column 2), above what panel 2 shows.</summary>
+    private readonly AIChatBubble _aiBubble;
+
+    /// <summary>The bubble's z-index: over the graph, a diff, the conflict editor, a tool and a pull request, which are
+    /// added to the grid after it.</summary>
+    private const int AIBubbleZIndex = 100;
 
     /// <summary>The open file's diff; null until the first file is opened.</summary>
     private DiffView? _diff;
@@ -297,6 +305,13 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _banner = new OperationBanner(_session, FocusPanel2);
         Grid.SetColumn(_banner, 2);
         PanelsGrid.Children.Add(_banner);
+        // The AI chat (M9 task 7.4): a Canvas measures to nothing, so the M4 layout's sizes stay as they are, and its empty
+        // space passes clicks to panel 2 under it. Its chat is the session's, made here on the UI thread.
+        _aiBubble = new AIChatBubble(_window.Manager, _session.AIChat);
+        Grid.SetColumn(_aiBubble, 2);
+        Grid.SetRow(_aiBubble, 1);
+        Canvas.SetZIndex(_aiBubble, AIBubbleZIndex);
+        PanelsGrid.Children.Add(_aiBubble);
         _graph.HeadReach = () => _session.Reach;
         _session.Attach(DispatcherQueue.GetForCurrentThread());
         _session.Start();
@@ -364,14 +379,19 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             _graph.Canvas.Focus(FocusState.Programmatic);
     }
 
-    /// <summary>Unmounted: stops the load, the spinner's timer and the widths' updates, and releases the graph's canvas.
-    /// Idempotent; UI thread, outside a layout pass.</summary>
+    /// <summary>The AI chat's bubble and card of this tab (the chat probe reads them, task 7.5).</summary>
+    internal AIChatBubble ChatBubble => _aiBubble;
+
+    /// <summary>Unmounted: stops the load (and the AI chat's turn), the spinner's timer and the widths' updates, and
+    /// releases the graph's canvas. Idempotent; UI thread, outside a layout pass.</summary>
     internal void Close()
     {
         if (_closed)
             return;
         _closed = true;
         _window.Manager.ProfileLibrary.Changed -= OnProfilesChanged;
+        // The bubble first: the chat's turn, stopped by the session's Dispose, then redraws nothing in a closing layout.
+        _aiBubble.Release();
         _session.Dispose();
         // Its toasts (a Trust Host card's retry included) go with it.
         _window.DismissToasts(this);

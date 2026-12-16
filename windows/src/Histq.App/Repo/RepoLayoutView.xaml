@@ -7,6 +7,8 @@
     made in code, with its section cards. The detail shows its placeholder until a row is selected (the first data selects
     the WIP row when the worktree has changes, else HEAD), then the row's CommitDetailPanel. The graph shows its
     placeholder (skeleton rows, a spinner fading in after SpinnerDelay) until its first rows are in, or the load's error.
+    The AI chat's bubble and card (AIChatBubble, a Canvas that measures to nothing) are put over panel 2 in
+    RepoLayoutView.xaml.cs, so these sizes stay as they are.
 -->
 <UserControl
     x:Class="Histq.App.Repo.RepoLayoutView"

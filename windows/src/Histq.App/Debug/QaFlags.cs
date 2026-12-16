@@ -123,10 +123,11 @@ namespace Histq.App
     /// <item><c>-HistqAutoFetchSeconds &lt;n&gt;</c>: the auto-fetch timer's period in seconds while an offered interval
     /// is set, and <c>Probes\autofetch.json</c>, see <see cref="QaAutoFetch"/> (read by the tabs, not here).</item>
     /// <item>The AI flags <c>-HistqAIStub YES|error</c>, <c>-HistqKeychain memory</c>, <c>-HistqAI
-    /// &lt;hook&gt;[,options]</c>, <c>-HistqAIStubTool</c> and <c>-HistqAIStubAnswer</c> (M9; parsed by
-    /// <see cref="QaAIFlags"/>): the AI stub (<see cref="AIStub"/>), the in-memory AI key store
-    /// (<see cref="Support.AIKeys"/>) and the Settings › AI hooks <c>test</c>, <c>load-models</c> and <c>save-key</c>,
-    /// see <see cref="QaAIRun"/>.</item>
+    /// &lt;hook&gt;[,options]</c>, <c>-HistqAIStubTool</c>, <c>-HistqAIStubAnswer</c>, <c>-HistqAIChatAsk</c>,
+    /// <c>-HistqAIChatSend</c> and <c>-HistqAIChatStop</c> (M9; parsed by <see cref="QaAIFlags"/>): the AI stub
+    /// (<see cref="AIStub"/>), the in-memory AI key store (<see cref="Support.AIKeys"/>), the Settings › AI hooks
+    /// <c>test</c>, <c>load-models</c> and <c>save-key</c> (see <see cref="QaAIRun"/>) and the chat run with its
+    /// <c>Probes\ai-chat.json</c> (see <see cref="QaAIChatRun"/>).</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -233,6 +234,9 @@ namespace Histq.App
         /// <summary>The AI hook run (<see cref="QaAIRun"/>); null without <c>-HistqAI</c>.</summary>
         private readonly QaAIRun? _aiRun;
 
+        /// <summary>The AI chat run (<see cref="QaAIChatRun"/>); null without <c>-HistqAIChatAsk</c>.</summary>
+        private readonly QaAIChatRun? _aiChatRun;
+
         private QaFlags(
             string? openWorkspace, string? saveWorkspace, QaTabProbes? tabProbes, QaRowClickProbe? rowProbe,
             QaRepoProbes? repoProbes, QaSshProbe? sshProbe, QaNetEnvProbe? netEnvProbe,
@@ -240,9 +244,10 @@ namespace Histq.App
             QaToastProbe? toastProbe, QaCloneProbe? cloneProbe, QaSyncProbe? syncProbe, QaWorktreeProbe? worktreeProbe,
             QaSubmoduleProbe? submoduleProbe, QaCloneDialogProbe? cloneDialogProbe, QaPatchProbe? patchProbe,
             QaHtmlRun? htmlRun, QaSignInRun? signInRun, QaPrRun? prRun, QaAvatarRun? avatarRun, string? openSettings,
-            QaAIRun? aiRun)
+            QaAIRun? aiRun, QaAIChatRun? aiChatRun)
         {
             _aiRun = aiRun;
+            _aiChatRun = aiChatRun;
             _htmlRun = htmlRun;
             _avatarRun = avatarRun;
             _signInRun = signInRun;
@@ -302,7 +307,8 @@ namespace Histq.App
                 QaCloneProbe.Read(arguments), QaSyncProbe.Read(arguments), QaWorktreeProbe.Read(arguments),
                 QaSubmoduleProbe.Read(arguments), QaCloneDialogProbe.Read(arguments), QaPatchProbe.Read(arguments),
                 QaHtmlRun.Read(arguments), QaSignInRun.Read(arguments), QaPrRun.Read(arguments),
-                QaAvatarRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)), QaAIRun.Read(arguments));
+                QaAvatarRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)), QaAIRun.Read(arguments),
+                QaAIChatRun.Read(arguments));
         }
 
         /// <summary>
@@ -328,6 +334,7 @@ namespace Histq.App
             _prRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _avatarRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _aiRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _aiChatRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);
@@ -19373,6 +19380,8 @@ namespace Histq.App
     /// <item><c>-HistqAI &lt;hook&gt;[,option...]</c>: <see cref="Hook"/> and <see cref="Options"/>.</item>
     /// <item><c>-HistqAIStubTool '&lt;name&gt; &lt;json&gt;'</c>: <see cref="StubTool"/>.</item>
     /// <item><c>-HistqAIStubAnswer &lt;file.json&gt;</c>: <see cref="StubAnswer"/>.</item>
+    /// <item><c>-HistqAIChatAsk &lt;text&gt;</c>: <see cref="ChatAsk"/>; <c>-HistqAIChatSend &lt;text&gt;</c>:
+    /// <see cref="ChatSend"/>; Windows-only <c>-HistqAIChatStop &lt;n&gt;</c>: <see cref="ChatStop"/>.</item>
     /// </list>
     /// </summary>
     internal static class QaAIFlags
@@ -19416,6 +19425,31 @@ namespace Histq.App
 
         /// <summary>The <c>-HistqAIStubAnswer</c> file; null without one.</summary>
         internal static string? StubAnswer { get; } = QaFlags.NonEmpty(Flags.String(StubAnswerFlag));
+
+        internal const string ChatAskFlag = "-HistqAIChatAsk";
+        internal const string ChatSendFlag = "-HistqAIChatSend";
+        internal const string ChatStopFlag = "-HistqAIChatStop";
+
+        /// <summary><c>-HistqAIChatAsk</c> is among the arguments, with or without a value (the chat run starts).</summary>
+        internal static bool ChatAskGiven { get; } = Arguments.Contains(ChatAskFlag, StringComparer.Ordinal);
+
+        /// <summary>The text the chat run asks (<c>-HistqAIChatAsk &lt;text&gt;</c>, as the Mac's); "" (only expand) when
+        /// the flag has no value or another Histq flag follows it; null without the flag. Taken by
+        /// <see cref="AIStub"/> only while the stub is on.</summary>
+        internal static string? ChatAsk { get; } = !ChatAskGiven
+            ? null
+            : Flags.String(ChatAskFlag) is { } text && !text.StartsWith("-Histq", StringComparison.Ordinal) ? text : "";
+
+        /// <summary>The follow-up <c>-HistqAIChatSend &lt;text&gt;</c> sends once the first chat answer finishes; null
+        /// without one.</summary>
+        internal static string? ChatSend { get; } = Flags.String(ChatSendFlag) is { } send
+            && send.Trim().Length > 0 && !send.StartsWith("-Histq", StringComparison.Ordinal)
+                ? send
+                : null;
+
+        /// <summary>Windows-only <c>-HistqAIChatStop &lt;n&gt;</c>: the chat run clicks Stop after the answer's
+        /// <c>n</c>th text update (1-10000); null without it or for another value.</summary>
+        internal static int? ChatStop { get; } = Flags.Int(ChatStopFlag) is { } n and >= 1 and <= 10_000 ? n : null;
     }
 }
 

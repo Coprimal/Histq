@@ -378,6 +378,55 @@
 #       A missing field is a FAIL. Prints PASS or FAIL per check (values only as booleans, numbers or a type name) and
 #       INFO lines (hook, stub mode, outcome, provider, model, steps, counts; free text withheld when a file holds a
 #       leak); exits 1 on any FAIL, 2 on bad arguments.
+#   windows/scripts/qa-data.sh ai-fixture <dir>
+#       The AI chat check's data (M9 gate V2), made here hermetic and fixed like fx-stash (own HOME, no user or system
+#       config, a fixed identity and dates): <dir>/fx-ai.zip (folder ai: a repo with exactly 5 commits on main, user.name
+#       / user.email and core.autocrlf=false in its own .git/config, a clean working tree), <dir>/ai-long-answer.json
+#       (the -HistqAIStubAnswer file of the long-answer runs: {"answer", "chunkMs": "20", "eventsPerChunk": "1"}, an
+#       answer of about 10,000 characters of Markdown with a heading, paragraphs, a list and a fenced code block; the
+#       stub streams it one SSE event per chunk every 20 ms, about 20 s, faster than the chat's 50 ms throttle),
+#       <dir>/ai-long-answer-slow.json (the same answer at "chunkMs": "60", about a minute: time for the real Stop,
+#       Ctrl+W and alt+F4 clicks) and <dir>/ai-custom-preferences.json (the state dir's preferences.json, at its root,
+#       for the custom provider, text tools: aiProvider custom, aiCustomBaseURL https://stub.invalid/v1, aiModels
+#       {"custom": "stub-model-a"}; write it with [IO.File]::WriteAllText, no BOM). Checked here: 5 commits, a clean
+#       tree, the answer's length (9,500 to 10,500) and its parts, and no leak-grep pattern in the JSON files. Prints
+#       "OK <file>" per file.
+#   windows/scripts/qa-data.sh check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>
+#       Grades a -HistqAIChatAsk run (M9 gate V2; QaAIChatRun in windows/src/Histq.App/Debug/QaAIRun.cs): <probe-dir>
+#       holds the state dir's Probes\ai-chat.json (as Probes/ai-chat.json, ai-chat.json, or a file literally named
+#       "Probes\ai-chat.json" from a Windows zip) and ai.log, optionally its ai-bodies folder (or ai-bodies.zip), its
+#       ai-chat folder (or files literally named "ai-chat\<key>.json"; ai-bodies\NNNN.json the same) and
+#       Logs\crash.log. Every case: no leak-grep
+#       pattern in ai-chat.json, ai.log, the bodies or the chat files; requests.nonStub and requests.hosting 0 (no AI
+#       request outside the stub, no HostingHttp request). The case says which run it was, and a section the case needs
+#       that is missing is a FAIL, never skipped:
+#       refused (no stub): refused true, a refusal, exit 2, ok not true, requests.ai and stubAnswered 0, no click, no
+#       turn. Every other case: stubMode "YES", stateDirMode and memoryKeychain true, not refused, requests.stubAnswered
+#       > 0 and requests.ai equal to it, no failedStep, the steps window, bubble, open, ready and ask, ai.log's
+#       "chat-ask", "stub request" and "stub tool-call git_log" lines, the bubble click (bubbleClicks: the scripted one
+#       with cardShownInCall true, and its sameFrame and cardVisibleAtFrame true with a frameMs: the card in the click's
+#       own frame; each real click recorded also sameFrame true with a frameMs, one without a frameMs a FAIL), the tool
+#       row "Ran git log -n 3 · 3 commits" drawn (toolRows), no Logs\crash.log, and every chat file
+#       passing `swift run --package-path windows/tools/FixtureBridge fixture-bridge check-ai-chat <file> --any` (each
+#       copied to a clean name first; none is a FAIL). Then per case:
+#       native / text / long: ok true, exit 0, endedBy "finished"; the first turn "finished" with replyLength > 0;
+#       ai.log "chat finished ai chat-send chars <n>" (n > 0); at least one code card drawn (codeCards); a chat
+#       tool-call stream and an answer stream, each sent to its end. native: nativeTools true. text: provider "custom",
+#       nativeTools false. long (gate V2's numbers): answerFileGiven true, answerLength 9,000 or more, the answer streamed
+#       in 100 chunks or more over 5 s or more (streaming.answerChunks, streamMs), and streaming.firstWordsMs <= 100,
+#       updatesPerSecondMax <= 20 (any half-open second), longestFrameGapMs <= 50 (frames > 0), updates 20 or more.
+#       stop / scripted / tab / window (a long answer stopped mid-stream): answerFileGiven true; a turn "stopped";
+#       stop.trigger "stop-button", "scripted" (with stopAfterUpdates), "tab" or "window", with stop.requestStamped true
+#       (the Stop click, Ctrl+W / Ctrl+F4 or the close request set the request's time: a stop with none stamped is
+#       "tab-released" or "other" and never passes); the stopped stream the answer, sent short of its chunks
+#       (streamSent < streamChunks); stop / scripted: stop.streamStopped true (the answer's stream dropped; INFO for tab
+#       and window); stop.stopToLastChunkMs <= 100 (the last stub chunk write after the Stop click, Ctrl+W or the close
+#       request; negative when none came after it); ok true, exit 0; a chat file holds the stopped turn: a user entry
+#       whose text is ai.log's chat-ask "<text>" (trimmed, as the app sends it; no chat-ask line, no chat file or no
+#       such entry is a FAIL; the text is never printed); endedBy "stopped" (window, and tab, whose Ctrl+W on the
+#       window's only tab closes the window too: also "window-closed" or "process-exit"; window: windowClosed true; the
+#       app waits for the chat saves at window close and exit, so a chat file is required here too).
+#       Prints PASS/FAIL per check and "check-ai-chat: PASS|FAIL"; exits 1 on any FAIL, 2 on bad arguments.
 #   windows/scripts/qa-data.sh check-avatars <avatars.json>
 #       Grades a -HistqAvatarRun stub output (Probes/avatars.json; M8 task 18.5: real avatars on the stub's image routes,
 #       on the graph fixture with the author-filter prep's commit by other@histq.invalid). Checks: not refused (a hosting
@@ -789,6 +838,7 @@ usage() {
     "| check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>] [--rescheduled <prefValue>] [--stopped]" \
     "| check-hints <op-run.json> [--expect <step>=<kind>[,trust]]... | check-trust <trust-host.json> [--trusted|--refused <kind>]" \
     "| check-push <push.json> | check-signin <signin.json> | check-ai <probe-dir> [--typed <query>]" \
+    "| ai-fixture <dir> | check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>" \
     "| check-avatars <avatars.json> | check-pr <pr.json> | leak-grep <file|dir>... | persist-profile | pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
@@ -3469,6 +3519,501 @@ elif hook == "custom-key-origin":
               "ai-bodies: the fake key in a.stub.invalid's request, no key header in b.stub.invalid's",
               first=len(at("a.stub.invalid")), second=len(at("b.stub.invalid")))
 print("check-ai: FAIL" if failed else "check-ai: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+# ai-fixture <dir>: the AI chat check's repo (fx-ai.zip, folder ai: 5 commits, hermetic and fixed like stash_fixture's),
+# the long answer (ai-long-answer.json) and the custom provider's preferences (ai-custom-preferences.json); see the
+# header.
+ai_fixture() {
+  [ $# -eq 1 ] || usage
+  local out="$1"
+  mkdir -p "$out"
+  qa_tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-ai.XXXXXX")"
+  local dir="$qa_tmp/fx/ai"
+  mkdir -p "$dir" "$dir.home"
+  (
+    cd "$dir"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+    export HOME="$dir.home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+    export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
+    export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
+    export GIT_CONFIG_COUNT=2 \
+      GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
+      GIT_CONFIG_KEY_1=gc.auto GIT_CONFIG_VALUE_1=0
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    git config user.name "Histq QA"
+    git config user.email "qa@histq.invalid"
+    git config core.autocrlf false
+    local when=1767258000
+    commit() {
+      git add -A
+      GIT_AUTHOR_DATE="$when +0000" GIT_COMMITTER_DATE="$when +0000" git commit -q -m "$1"
+      when=$((when + 3600))
+    }
+    printf '# AI fixture\n\nA small repo for the AI chat check.\n' >README.md
+    commit "Add the README"
+    mkdir -p src
+    printf 'def greet(name):\n    return "Hello, " + name\n' >src/greet.py
+    commit "Add greet"
+    printf 'def greet(name):\n    return f"Hello, {name}!"\n' >src/greet.py
+    commit "Use an f-string in greet"
+    printf 'from greet import greet\n\nprint(greet("world"))\n' >src/main.py
+    commit "Add the entry point"
+    printf '# AI fixture\n\nA small repo for the AI chat check.\n\nRun `python src/main.py`.\n' >README.md
+    commit "Document how to run it"
+    [ "$(git rev-list --count HEAD)" = 5 ] || die "fx-ai: not 5 commits"
+    [ -z "$(git status --porcelain --untracked-files=normal)" ] || die "fx-ai: the working tree is not clean"
+  )
+  rm -rf "$dir.home"
+  zip_fixture "$dir" "$out/fx-ai.zip" >/dev/null
+  echo "OK $out/fx-ai.zip: folder ai, 5 commits on main, clean"
+  # The long answer and the custom provider's preferences, written through .partial files, then leak-grepped.
+  python3 -I - "$out/ai-long-answer.json.partial" "$out/ai-long-answer-slow.json.partial" \
+    "$out/ai-custom-preferences.json.partial" <<'PY'
+import json
+import sys
+
+answer_path, slow_path, prefs_path = sys.argv[1:4]
+topics = ["greet", "the entry point", "the README", "f-strings", "the history", "the tool rows", "the stream",
+          "the code card", "the throttle", "the frame clock"]
+parts = [
+    "# What changed recently",
+    "This long answer comes from the AI stub's answer file, not from a provider. It is long on purpose: the chat "
+    "draws it while it streams, so the probe can time the first words, count the text updates per second and look "
+    "for the longest gap between two frames while the answer grows.",
+    "## Summary",
+    "\n".join(f"- Commit {n}: a small change to {topics[n % len(topics)]}, kept short so the list stays readable."
+              for n in range(1, 9)),
+    "## The code that changed",
+    "```python\nfrom greet import greet\n\n\ndef main():\n    for name in (\"world\", \"Histq\", \"reader\"):\n"
+    "        print(greet(name))\n\n\nif __name__ == \"__main__\":\n    main()\n```",
+]
+n = 0
+while sum(len(p) + 2 for p in parts) < 9800:
+    n += 1
+    topic = topics[n % len(topics)]
+    parts.append(f"### Note {n}: {topic}")
+    parts.append(
+        f"Paragraph {n} talks about {topic}. It is plain text with a little **bold** and some *italic* words, and an "
+        f"inline `code` span, so every kind of run is drawn while the answer streams. The sentences carry no links and "
+        f"no secrets; they only take up room, about the size a model would write when it explains a few commits in "
+        f"detail, one after the other, until the answer reaches its length.")
+parts.append("That is all: the answer ends here.")
+answer = "\n\n".join(parts) + "\n"
+assert 9500 <= len(answer) <= 10500, len(answer)
+assert "```python\n" in answer and "\n- Commit 1" in answer and answer.startswith("# ")
+for path, ms in ((answer_path, "20"), (slow_path, "60")):
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump({"answer": answer, "chunkMs": ms, "eventsPerChunk": "1"}, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+with open(prefs_path, "w", encoding="utf-8", newline="\n") as f:
+    json.dump({"aiProvider": "custom", "aiCustomBaseURL": "https://stub.invalid/v1",
+               "aiModels": {"custom": "stub-model-a"}}, f)
+print(f"answer {len(answer)} characters, {n} notes")
+PY
+  local name
+  for name in ai-long-answer ai-long-answer-slow ai-custom-preferences; do
+    mv "$out/$name.json.partial" "$out/$name.json"
+  done
+  leak_grep "$out/ai-long-answer.json" "$out/ai-long-answer-slow.json" "$out/ai-custom-preferences.json" >/dev/null \
+    || die "ai-fixture: a leak-grep pattern in the JSON files"
+  for name in ai-long-answer ai-long-answer-slow ai-custom-preferences; do
+    echo "OK $out/$name.json"
+  done
+}
+# check-ai-chat <probe-dir> --case <case>: grades a -HistqAIChatAsk run (QaAIChatRun in
+# windows/src/Histq.App/Debug/QaAIRun.cs; M9 gate V2): <probe-dir>/Probes/ai-chat.json, ai.log, the chat files; see the
+# header.
+check_ai_chat() {
+  local dir="" kind=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --case)
+        [ $# -ge 2 ] || usage
+        kind="$2"
+        shift 2
+        ;;
+      -*) usage ;;
+      *)
+        [ -z "$dir" ] || usage
+        dir="$1"
+        shift
+        ;;
+    esac
+  done
+  [ -n "$dir" ] && [ -n "$kind" ] || usage
+  has_word "$kind" "native text long stop scripted tab window refused" || usage
+  [ -d "$dir" ] || die "no such folder: $dir"
+  qa_tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-ai-chat.XXXXXX")"
+  { printf '%s\n' "$leak_py"; cat <<'PY'; } | QA_LEAK_PATTERNS="$leak_patterns" python3 -I - "$dir" "$kind" "$repo_root" "$qa_tmp"
+import json
+import shutil
+import subprocess
+import sys
+
+folder, case, repo_root, scratch = sys.argv[1:5]
+failed = False
+MISSING = object()
+TOOL_ROW = "Ran git log -n 3 · 3 commits"
+
+
+def v(value):
+    """A VM value as printed: control characters blanked, at most 300 characters."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= 300 else text[:300] + "..."
+
+
+def show(value):
+    """A value as graded: a boolean, a number or null as JSON, "missing", else only its type (never free text)."""
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return type(value).__name__
+
+
+def grade(passed, label, /, **fields):
+    global failed
+    detail = "  ".join(f"{key} {show(value)}" for key, value in fields.items())
+    print(f"{'PASS' if passed else 'FAIL'}  {label}" + (f": {detail}" if detail else ""))
+    failed |= not passed
+
+
+def count(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def at_most(value, limit):
+    return number(value) and value <= limit
+
+
+def find(*names):
+    """The first file of names under the folder: a/b as a/b, or as one file literally named a\\b (a Windows zip)."""
+    for name in names:
+        for path in (os.path.join(folder, *name.split("/")), os.path.join(folder, name.replace("/", "\\"))):
+            if os.path.isfile(path):
+                return path
+    return None
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return decode(f.read())
+
+
+probe_path = find("Probes/ai-chat.json", "ai-chat.json")
+log_path = find("ai.log")
+if probe_path is None:
+    print(f"FAIL  {v(folder)} holds Probes/ai-chat.json (or ai-chat.json)")
+    print("check-ai-chat: FAIL")
+    sys.exit(1)
+raw = read(probe_path)
+log = read(log_path) if log_path else None
+try:
+    probe = json.loads(raw)
+except ValueError as error:
+    probe = error
+leaks = leak_names(raw)
+log_leaks = leak_names(log) if log is not None else []
+
+# The stub's request captures: the ai-bodies folder, else an ai-bodies.zip read in memory (never extracted).
+bodies_dir, bodies_zip = os.path.join(folder, "ai-bodies"), os.path.join(folder, "ai-bodies.zip")
+body_count, body_leaks, body_error = None, set(), None
+if os.path.isdir(bodies_dir):
+    body_count = 0
+    for root, dirs, names in os.walk(bodies_dir):
+        dirs.sort()
+        for name in sorted(names):
+            try:
+                body_leaks.update(leak_names(read(os.path.join(root, name))))
+                body_count += 1
+            except OSError as error:
+                body_error = type(error).__name__
+elif os.path.isfile(bodies_zip):
+    import zipfile
+    body_count = 0
+    try:
+        with zipfile.ZipFile(bodies_zip) as archive:
+            for member in archive.infolist():
+                if not member.is_dir():
+                    body_leaks.update(leak_names(decode(archive.read(member))))
+                    body_count += 1
+    except (OSError, zipfile.BadZipFile) as error:
+        body_error = type(error).__name__
+else:
+    # A Windows zip's flattened names: files literally named ai-bodies\NNNN.json.
+    flat = [name for name in sorted(os.listdir(folder)) if name.startswith("ai-bodies\\")]
+    if flat:
+        body_count = 0
+        for name in flat:
+            try:
+                body_leaks.update(leak_names(read(os.path.join(folder, name))))
+                body_count += 1
+            except OSError as error:
+                body_error = type(error).__name__
+body_leaks = sorted(body_leaks)
+
+# The chat files: ai-chat/<key>.json, or files literally named ai-chat\<key>.json; each copied to a clean name.
+chat_files = []
+chat_dir = os.path.join(folder, "ai-chat")
+if os.path.isdir(chat_dir):
+    chat_files += [os.path.join(chat_dir, name) for name in sorted(os.listdir(chat_dir))
+                   if name.endswith(".json") and os.path.isfile(os.path.join(chat_dir, name))]
+chat_files += [os.path.join(folder, name) for name in sorted(os.listdir(folder))
+               if name.startswith("ai-chat\\") and name.endswith(".json") and os.path.isfile(os.path.join(folder, name))]
+chat_leaks = sorted({name for path in chat_files for name in leak_names(read(path))})
+crash = find("Logs/crash.log", "crash.log")
+
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(probe_path)} is a JSON object: {type(probe).__name__}")
+    grade(not leaks, "no leak-grep pattern in ai-chat.json" + (": " + ", ".join(leaks) if leaks else ""))
+    print("check-ai-chat: FAIL")
+    sys.exit(1)
+
+get = lambda key, obj=probe: obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+word = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
+requests = get("requests")
+streaming, stop = get("streaming"), get("stop")
+log_lines = [line.split(" ", 1)[1] if " " in line else line for line in (log or "").splitlines()]
+steps = [s for s in get("steps") if isinstance(s, dict)] if isinstance(get("steps"), list) else []
+turns = [t for t in get("turns") if isinstance(t, dict)] if isinstance(get("turns"), list) else []
+clicks = [c for c in get("bubbleClicks") if isinstance(c, dict)] if isinstance(get("bubbleClicks"), list) else []
+streams = [s for s in get("streams") if isinstance(s, dict)] if isinstance(get("streams"), list) else []
+
+# INFO first; free text (texts, rows, log lines) only when no file holds a leak.
+print(f"INFO  case: {case}")
+print("INFO  " + "  ".join(
+    f"{key}: {v(get(key)) if word.match(str(get(key))) else show(get(key))}"
+    for key in ("stubMode", "provider", "nativeTools", "endedBy", "failedStep", "exit")))
+print("INFO  steps: " + (", ".join(
+    f"{v(s.get('id')) if word.match(str(s.get('id'))) else '?'} {show(s.get('ms'))} ms" for s in steps) or "none"))
+print("INFO  requests: " + "  ".join(f"{key} {show(get(key, requests))}" for key in ("ai", "stubAnswered", "nonStub", "hosting"))
+      + f"  ai.log {'read' if log is not None else 'missing'}  chat files {len(chat_files)}")
+for c in clicks:
+    print("INFO  bubble click: " + "  ".join(f"{key} {show(c.get(key, MISSING))}" for key in
+                                            ("scripted", "cardShownInCall", "cardVisibleAtFrame", "placeholderAtFrame", "sameFrame", "frameMs")))
+for t in turns:
+    print(f"INFO  turn: {v(t.get('outcome')) if word.match(str(t.get('outcome'))) else '?'}  replyLength {show(t.get('replyLength', MISSING))}")
+if isinstance(streaming, dict):
+    print("INFO  streaming: " + "  ".join(f"{key} {show(get(key, streaming))}" for key in
+                                         ("answerChunks", "answerSent", "chunkMs", "streamMs", "firstWordsMs", "updates",
+                                          "updatesPerSecondMax", "updatesPerSecondMean", "frames", "longestFrameGapMs")))
+if isinstance(stop, dict):
+    print("INFO  stop: " + "  ".join(f"{key} {show(get(key, stop))}" for key in
+                                    ("requestStamped", "requestedMs", "stoppedMs", "lastChunkMs", "stopToLastChunkMs", "chunksAfterStop",
+                                     "streamSent", "streamChunks", "streamStopped", "streamStopMs"))
+          + f"  trigger {v(get('trigger', stop)) if word.match(str(get('trigger', stop))) else show(get('trigger', stop))}")
+for s in streams:
+    print("INFO  stream: " + "  ".join(f"{key} {show(s.get(key, MISSING))}" for key in ("n", "chunks", "sent", "chunkMs", "firstChunkMs", "lastChunkMs", "stoppedMs"))
+          + f"  kind {v(s.get('kind')) if word.match(str(s.get('kind'))) else '?'}")
+if leaks or log_leaks or body_leaks or chat_leaks:
+    print("INFO  texts, tool rows and ai.log withheld: a file holds a leak-grep pattern")
+else:
+    for key in ("model", "refusal", "error"):
+        if get(key) not in (MISSING, None):
+            print(f"INFO  {key}: {v(get(key))}")
+    for row in get("toolRows") if isinstance(get("toolRows"), list) else []:
+        print(f"INFO  tool row: {v(row)}")
+    for line in log_lines[:80]:
+        print(f"INFO  ai.log: {v(line)}")
+
+grade(not leaks, "no leak-grep pattern in ai-chat.json" + (": " + ", ".join(leaks) if leaks else ""))
+grade(not log_leaks, "no leak-grep pattern in ai.log" + (": " + ", ".join(log_leaks) if log_leaks else ""))
+if body_count is not None:
+    grade(not body_leaks and body_error is None,
+          "no leak-grep pattern in ai-bodies" + (": " + ", ".join(body_leaks) if body_leaks else ""),
+          files=body_count, **({"unreadable": body_error} if body_error else {}))
+else:
+    print("INFO  ai-bodies: not copied (no ai-bodies folder or ai-bodies.zip): bodies not scanned")
+if chat_files:
+    grade(not chat_leaks, "no leak-grep pattern in the chat files" + (": " + ", ".join(chat_leaks) if chat_leaks else ""),
+          files=len(chat_files))
+grade(isinstance(requests, dict) and all(count(get(key, requests)) for key in ("ai", "stubAnswered", "nonStub", "hosting")),
+      "the request counts recorded", **{key: get(key, requests) for key in ("ai", "stubAnswered", "nonStub", "hosting")})
+grade(isinstance(requests, dict) and get("nonStub", requests) == 0 and get("hosting", requests) == 0,
+      "no AI request outside the stub and no HostingHttp request",
+      nonStub=get("nonStub", requests), hosting=get("hosting", requests))
+
+if case == "refused":
+    grade(get("refused") is True and isinstance(get("refusal"), str) and len(get("refusal")) > 0,
+          "refused, with its reason", refused=get("refused"), refusal=get("refusal"))
+    grade(get("stubMode") in (MISSING, None), "no stub (no -HistqAIStub YES|error in a -HistqStateDir run)",
+          stubMode=get("stubMode"))
+    grade(get("exit") == 2 and get("ok") is not True, "exit 2, not ok", exit=get("exit"), ok=get("ok"))
+    grade(isinstance(requests, dict) and get("ai", requests) == 0 and get("stubAnswered", requests) == 0,
+          "zero AI requests", ai=get("ai", requests), stubAnswered=get("stubAnswered", requests))
+    grade(not clicks and not turns and not any(line.startswith("chat-ask ") for line in log_lines),
+          "nothing clicked or asked", clicks=len(clicks), turns=len(turns))
+    print("check-ai-chat: FAIL" if failed else "check-ai-chat: PASS")
+    sys.exit(1 if failed else 0)
+
+stopping = case in ("stop", "scripted", "tab", "window")
+grade(get("refused") is False, "not refused", refused=get("refused"))
+grade(get("stubMode") == "YES" and get("stateDirMode") is True and get("memoryKeychain") is True,
+      "a -HistqAIStub YES -HistqStateDir run with -HistqKeychain memory", stubYes=get("stubMode") == "YES",
+      stateDirMode=get("stateDirMode"), memoryKeychain=get("memoryKeychain"))
+grade(get("ok") is True and get("exit") == 0, "ok, exit 0", ok=get("ok"), exit=get("exit"))
+grade(get("failedStep") in (MISSING, None), "no failed step", failedStep=get("failedStep") not in (MISSING, None))
+ended = get("endedBy")
+# Ctrl+W on the window's only tab closes the window too, so the tab case may end as the window case does.
+expected_end = ("window-closed", "process-exit", "stopped") if case in ("window", "tab") \
+    else ("stopped",) if stopping else ("finished",)
+grade(ended in expected_end, "ended by " + " or ".join(expected_end), endedBy=ended in expected_end)
+grade(isinstance(requests, dict) and count(get("stubAnswered", requests)) and get("stubAnswered", requests) > 0
+      and get("ai", requests) == get("stubAnswered", requests),
+      "the stub answered every AI request", ai=get("ai", requests), stubAnswered=get("stubAnswered", requests))
+step_ids = {s.get("id") for s in steps}
+grade(all(step in step_ids for step in ("window", "bubble", "open", "ready", "ask")),
+      "the steps window, bubble, open, ready and ask", **{step: step in step_ids for step in ("window", "bubble", "open", "ready", "ask")})
+grade(log is not None and any(line.startswith("chat-ask ") for line in log_lines), "ai.log: chat-ask",
+      aiLog=log is not None)
+grade(any(line.startswith("stub request ") for line in log_lines), "ai.log: the stub answered (stub request)",
+      stubRequest=sum(1 for line in log_lines if line.startswith("stub request ")))
+grade("stub tool-call git_log" in log_lines, "ai.log: stub tool-call git_log (the first request offering git_log)")
+scripted_click = next((c for c in clicks if c.get("scripted") is True), None)
+grade(scripted_click is not None and scripted_click.get("cardShownInCall") is True
+      and scripted_click.get("cardVisibleAtFrame") is True and scripted_click.get("sameFrame") is True
+      and number(scripted_click.get("frameMs")),
+      "bubble click: the card shown in the click's own call and visible at the next frame (the same frame)",
+      clicked=scripted_click is not None,
+      **({key: scripted_click.get(key, MISSING) for key in ("cardShownInCall", "sameFrame", "frameMs")} if scripted_click else {}))
+real = [c for c in clicks if c.get("scripted") is False]
+if real:
+    # A real click without its frame was never measured: a FAIL, never skipped.
+    grade(all(c.get("sameFrame") is True and number(c.get("frameMs")) for c in real),
+          "real bubble clicks: the card in the same frame, each with its frameMs", clicks=len(real),
+          unmeasured=sum(1 for c in real if not number(c.get("frameMs"))))
+rows = get("toolRows") if isinstance(get("toolRows"), list) else []
+grade(TOOL_ROW in rows, "the tool row \"Ran git log -n 3 · 3 commits\" drawn", rows=len(rows),
+      found=TOOL_ROW in rows)
+grade(crash is None, "no Logs/crash.log", crashLog=crash is not None)
+
+chat_streams = {s.get("kind"): s for s in reversed(streams)}  # the first of each kind
+tool_stream, answer_stream = chat_streams.get("tool-call"), chat_streams.get("answer")
+if not stopping:
+    first = turns[0] if turns else {}
+    grade(first.get("outcome") == "finished" and count(first.get("replyLength")) and first.get("replyLength") > 0,
+          "the first turn finished with an answer", finished=first.get("outcome") == "finished",
+          replyLength=first.get("replyLength", MISSING))
+    finished = [re.match(r"^chat finished ai chat-send chars (\d+)$", line) for line in log_lines]
+    grade(any(m and int(m.group(1)) > 0 for m in finished), "ai.log: chat finished ai chat-send chars n (n > 0)",
+          logged=any(bool(m) for m in finished))
+    grade(count(get("codeCards")) and get("codeCards") >= 1, "the answer's code card drawn", codeCards=get("codeCards"))
+    grade(tool_stream is not None and answer_stream is not None
+          and all(s.get("sent") == s.get("chunks") and count(s.get("chunks")) and s.get("chunks") > 0
+                  for s in (tool_stream, answer_stream)),
+          "a tool-call stream, then the answer's, each sent to its end",
+          toolCall=tool_stream is not None, answer=answer_stream is not None)
+    if case == "native":
+        grade(get("nativeTools") is True, "native tools (the provider's tool calls)", nativeTools=get("nativeTools"))
+    elif case == "text":
+        grade(get("provider") == "custom" and get("nativeTools") is False,
+              "the custom provider with text tools (a fenced tool block)", custom=get("provider") == "custom",
+              nativeTools=get("nativeTools"))
+    else:
+        grade(get("answerFileGiven") is True, "the long answer file given (-HistqAIStubAnswer)",
+              answerFileGiven=get("answerFileGiven"))
+        grade(count(get("answerLength")) and get("answerLength") >= 9000, "the long answer drawn (9,000 characters or more)",
+              answerLength=get("answerLength"))
+        grade(isinstance(streaming, dict), "the answer's stream timed (streaming)", streaming=isinstance(streaming, dict))
+        s = streaming if isinstance(streaming, dict) else {}
+        grade(count(s.get("answerChunks")) and s.get("answerChunks") >= 100 and number(s.get("streamMs"))
+              and s.get("streamMs") >= 5000,
+              "the answer paced: 100 chunks or more over 5 s or more", answerChunks=s.get("answerChunks", MISSING),
+              streamMs=s.get("streamMs", MISSING))
+        grade(at_most(s.get("firstWordsMs"), 100), "first words drawn <= 100 ms after the stub's first chunk",
+              firstWordsMs=s.get("firstWordsMs", MISSING))
+        grade(count(s.get("updatesPerSecondMax")) and s.get("updatesPerSecondMax") <= 20
+              and count(s.get("updates")) and s.get("updates") >= 20,
+              "<= 20 text updates per second (any second), 20 updates or more",
+              updatesPerSecondMax=s.get("updatesPerSecondMax", MISSING), updates=s.get("updates", MISSING))
+        grade(count(s.get("frames")) and s.get("frames") > 0 and at_most(s.get("longestFrameGapMs"), 50),
+              "longest gap between frames while streaming <= 50 ms", frames=s.get("frames", MISSING),
+              longestFrameGapMs=s.get("longestFrameGapMs", MISSING))
+else:
+    want = {"stop": "stop-button", "scripted": "scripted", "tab": "tab", "window": "window"}[case]
+    st = stop if isinstance(stop, dict) else {}
+    grade(get("answerFileGiven") is True, "the long answer file given (-HistqAIStubAnswer)",
+          answerFileGiven=get("answerFileGiven"))
+    grade(any(t.get("outcome") == "stopped" for t in turns), "a turn stopped",
+          stopped=sum(1 for t in turns if t.get("outcome") == "stopped"))
+    grade(isinstance(stop, dict) and st.get("trigger") == want, f"stopped by {want}", stop=isinstance(stop, dict),
+          trigger=st.get("trigger") == want if isinstance(stop, dict) else MISSING)
+    grade(st.get("requestStamped") is True, f"the {want} request stamped (its time measured from it, not the stop's)",
+          requestStamped=st.get("requestStamped", MISSING))
+    if case == "scripted":
+        grade(count(get("stopAfterUpdates")), "-HistqAIChatStop <n> given", stopAfterUpdates=get("stopAfterUpdates"))
+    grade(st.get("streamKind") == "answer" and count(st.get("streamSent")) and count(st.get("streamChunks"))
+          and st.get("streamSent") < st.get("streamChunks"),
+          "stopped while the answer streamed (sent short of its chunks)", answer=st.get("streamKind") == "answer",
+          streamSent=st.get("streamSent", MISSING), streamChunks=st.get("streamChunks", MISSING))
+    if case in ("stop", "scripted"):
+        grade(st.get("streamStopped") is True, "the answer's stream dropped at the stop",
+              streamStopped=st.get("streamStopped", MISSING))
+    else:
+        print(f"INFO  the answer's stream dropped: streamStopped {show(st.get('streamStopped', MISSING))}")
+    grade(at_most(st.get("stopToLastChunkMs"), 100), f"{want} -> last stub chunk write <= 100 ms",
+          stopToLastChunkMs=st.get("stopToLastChunkMs", MISSING), chunksAfterStop=st.get("chunksAfterStop", MISSING))
+    if case == "window":
+        grade(get("windowClosed") is True, "the window closed", windowClosed=get("windowClosed"))
+
+# The chat files, through HistqCore (fixture-bridge, --any); each copied to a clean name first. The app waits for the
+# chat saves at window close and exit, so every case (window and tab too) needs one.
+if not chat_files:
+    grade(False, "the state dir's ai-chat\\<key>.json copied (ai-chat folder or ai-chat\\<key>.json)", files=0)
+if stopping:
+    # The stopped turn saved: a user entry whose text is the asked one. ai.log has chat-ask "<text>" with only \r and \n
+    # escaped (AIStub.Quoted), so each entry's text is escaped the same way and compared; both trimmed (Ask trims).
+    # Only booleans and counts are printed, never the text.
+    def quoted(text):
+        return text.replace("\r", "\\r").replace("\n", "\\n")
+
+    def trimmed(logged):
+        """A logged (escaped) text trimmed as Ask trims: whitespace and escaped \\r / \\n at both ends."""
+        return re.sub(r"^(?:\s|\\[rn])+|(?:\s|\\[rn])+$", "", logged)
+
+    ask_line = next((line for line in log_lines if line.startswith('chat-ask "') and line.endswith('"')
+                     and len(line) > len('chat-ask "')), None)
+    asked = ask_line[len('chat-ask "'):-1] if ask_line is not None else None
+    held, parsed = False, 0
+    for path in chat_files:
+        try:
+            chats = json.loads(read(path))
+        except (OSError, ValueError):
+            continue
+        parsed += 1
+        for chat in chats if isinstance(chats, list) else []:
+            entries = chat.get("entries") if isinstance(chat, dict) else None
+            for entry in entries if isinstance(entries, list) else []:
+                if (asked is not None and isinstance(entry, dict) and entry.get("role") == "user"
+                        and isinstance(entry.get("text"), str) and quoted(entry["text"].strip()) == trimmed(asked)):
+                    held = True
+    grade(asked is not None and held, "a chat file holds the stopped turn (a user entry with the chat-ask text)",
+          asked=asked is not None, files=len(chat_files), parsed=parsed, found=held)
+for index, path in enumerate(chat_files):
+    clean = os.path.join(scratch, f"chat-{index + 1}.json")
+    shutil.copyfile(path, clean)
+    try:
+        run = subprocess.run(["swift", "run", "--package-path", os.path.join(repo_root, "windows", "tools", "FixtureBridge"),
+                              "fixture-bridge", "check-ai-chat", clean, "--any"],
+                             capture_output=True, text=True, timeout=900)
+        status, output = run.returncode, (run.stdout + run.stderr).strip().splitlines()
+    except (OSError, subprocess.TimeoutExpired) as error:
+        status, output = None, [type(error).__name__]
+    tail = [line for line in output if line.startswith("ai-chat") or "error" in line.lower()][-3:]
+    for line in tail:
+        print(f"INFO  fixture-bridge: {v(line)}")
+    grade(status == 0, f"fixture-bridge check-ai-chat --any on chat file {index + 1}", exit=status)
+
+print("check-ai-chat: FAIL" if failed else "check-ai-chat: PASS")
 sys.exit(1 if failed else 0)
 PY
 }
@@ -8082,6 +8627,8 @@ case "$command" in
   check-push) check_push "$@" ;;
   check-signin) check_signin "$@" ;;
   check-ai) check_ai "$@" ;;
+  ai-fixture) ai_fixture "$@" ;;
+  check-ai-chat) check_ai_chat "$@" ;;
   check-avatars) check_avatars "$@" ;;
   check-pr) check_pr "$@" ;;
   leak-grep) leak_grep "$@" ;;

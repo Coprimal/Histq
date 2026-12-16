@@ -4,15 +4,27 @@
 // handlers, written to `<stateDir>\Probes\ai.json` and graded by `windows/scripts/qa-data.sh check-ai`. Windows-only:
 // the probe file, the `refused` probe and the request counts (the Mac's evidence is ai.log alone, which the stub and the
 // pane write here too).
+// `-HistqAIChatAsk <text>` (M9 task 7.5, gate V2): the chat run (QaAIChatRun below) clicks the first tab's AI bubble,
+// asks once the AI is ready and times the stream against the stub's chunk stamps into `<stateDir>\Probes\ai-chat.json`,
+// graded by `qa-data.sh check-ai-chat`. The chat views' QA hooks (AIChatBubble, AIChatPanel, AIChatMessageView) are
+// implemented at the end of this file.
 using System.Diagnostics;
 using System.Text.Json;
 using Histq.App.AI;
+using Histq.App.AI.Chat;
+using Histq.App.Repo;
 using Histq.App.Settings;
 using Histq.App.Shell;
 using Histq.App.Support;
 using Histq.Core;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using CoreVirtualKeyStates = Windows.UI.Core.CoreVirtualKeyStates;
+using VirtualKey = Windows.System.VirtualKey;
 
 namespace Histq.App
 {
@@ -823,6 +835,959 @@ namespace Histq.App.Settings
 
         /// <summary>Why the last Save failed (the toast's text); null when it saved.</summary>
         internal string? QaSaveFailure => _qaSaveFailure;
+    }
+}
+
+namespace Histq.App
+{
+    /// <summary>
+    /// <c>-HistqAIChatAsk &lt;text&gt;</c> (QA builds only; M9 task 7.5, gate V2; the Mac's chat seam, AIStub.swift
+    /// 135-163 and AIChatPanel.swift at ee39bcc): the AI chat on the AI stub, measured into
+    /// <c>&lt;stateDir&gt;\Probes\ai-chat.json</c> and graded by <c>windows/scripts/qa-data.sh check-ai-chat</c>. Once
+    /// the launch's windows settled, the front window's selected tab's bubble is clicked through its own click handler
+    /// (the card opens in that call), then, once the AI is ready, <c>chat-ask "&lt;text&gt;"</c> is logged and the text
+    /// asked; the run waits until no turn runs (the stub sends <c>-HistqAIChatSend</c> from the first answer's end), then
+    /// quits as File › Exit saves and exits 0 (1 when a step failed, 3 when not done in 3 minutes). An empty text only
+    /// opens the card: the app then stays up for real clicks (each turn and click writes the file again) until its window
+    /// closes, or 30 minutes.
+    /// <para>
+    /// From one persistent CompositionTarget.Rendering handler and Stopwatch stamps (the stub's clock,
+    /// <see cref="AIStub.StreamRecord"/>) it records: each bubble click that opens the card (<c>bubbleClicks</c>: the card
+    /// shown in the click's own call for the scripted click, the card visible at the next Rendering, <c>sameFrame</c>,
+    /// <c>frameMs</c>); for the first chat answer stream (<c>streaming</c>): its first chunk write to the next Rendering
+    /// after the answer entry's first words drawn (<c>firstWordsMs</c>, <c>AIChatMessageView.QaTextDrawn</c> with text
+    /// for the entry the answer streams into, never another entry drawn again meanwhile), the text updates
+    /// while it streams (<c>updates</c>, <c>updatesPerSecondMax</c> over any 1 s, <c>updatesPerSecondMean</c>), the
+    /// longest gap between Rendering events from its first chunk to its turn's end (<c>longestFrameGapMs</c>); the turns
+    /// (<c>turns</c>), the tool rows as drawn (<c>toolRows</c>), the answer's code cards (<c>codeCards</c>) and length
+    /// (<c>answerLength</c>), each chat stream of the stub (<c>streams</c>) and the request counts (<c>requests</c>).
+    /// </para>
+    /// <para>
+    /// A turn stopped (<c>stop</c>): Stop (a real click, or <c>-HistqAIChatStop &lt;n&gt;</c>: the run clicks Stop after
+    /// the answer's nth text update), the tab closed (Ctrl+W / Ctrl+F4 stamped from the window's PreviewKeyDown) or the window closed (AppWindow.Closing): <c>trigger</c> (<c>stop-button</c>,
+    /// <c>scripted</c>, <c>tab</c>, <c>window</c>; with no request stamped, <c>tab-released</c> when the bubble was
+    /// released, else <c>other</c>), <c>requestStamped</c> (true only when a Stop click, a close request or Ctrl+W /
+    /// Ctrl+F4 set the request's time; else it is the stop's own), the request's and the stop's time, then the last stub
+    /// chunk write of any stream after the request (<c>stopToLastChunkMs</c>, negative when none came after it),
+    /// <c>chunksAfterStop</c> and whether the answer's stream was dropped (<c>streamStopped</c>). The file is written at
+    /// the stop and when the window closes, in that call, and once more as the process exits (ai.log flushed first), so a
+    /// closed window keeps it; a stopped run then quits after a second.
+    /// </para>
+    /// <para>
+    /// Without the stub (no flag, another value, or no state dir) the run refuses before anything is clicked or asked:
+    /// <c>refused</c> true, its reason, the counts and exit 2. Never a key: texts are the chat's own (sanitized), the
+    /// rest booleans, counts and ms.
+    /// </para>
+    /// </summary>
+    internal sealed class QaAIChatRun
+    {
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(3);
+        private static readonly TimeSpan StayUpLimit = TimeSpan.FromMinutes(30);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan StepLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan TurnLimit = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan StopSettle = TimeSpan.FromSeconds(1);
+        private static readonly TimeSpan StopFallback = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(25);
+
+        private const int MaxFrames = 20_000;
+        private const int MaxUpdates = 5_000;
+        private const int MaxDraws = 5_000;
+        private const int MaxClicks = 20;
+        private const int MaxTurns = 20;
+
+        private readonly ChatProbe _result = new();
+        private readonly Lock _gate = new();
+        private readonly long _origin = Stopwatch.GetTimestamp();
+        private readonly List<long> _frames = [];
+        private readonly List<long> _updates = [];
+        private readonly List<long> _turnEnds = [];
+        private readonly List<Draw> _draws = [];
+        private readonly List<Draw> _pendingDraws = [];
+        private readonly List<(BubbleClickProbe Click, AIChatBubble Bubble, long At)> _pendingClicks = [];
+        private DispatcherQueue? _dispatcher;
+        private string _file = string.Empty;
+        private string _step = "load";
+        private int _finished;
+        private volatile bool _stayingUp;
+        private bool _oneMoreFrame;
+        private bool _scriptedClick;
+        private bool _scriptedStop;
+        private bool _stopQueued;
+        private int _answerUpdates;
+        private long _stopClickAt;
+        private bool _stopClickScripted;
+        private long _closingAt;
+        private long _tabCloseKeyAt;
+        private AIChatBubble? _bubble;
+        private AIChatModel? _model;
+        private Guid? _answerEntry;
+        private StopProbe? _stop;
+        private long _stopRequestedAt;
+        private long _stoppedAt;
+        private int _sentAtStop;
+
+        private QaAIChatRun()
+        {
+        }
+
+        /// <summary>The run of <paramref name="arguments"/>; null without <c>-HistqAIChatAsk</c>.</summary>
+        public static QaAIChatRun? Read(IReadOnlyList<string> arguments) =>
+            arguments.Contains(QaAIFlags.ChatAskFlag, StringComparer.Ordinal) ? new QaAIChatRun() : null;
+
+        /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "ai-chat.json");
+            _dispatcher = DispatcherQueue.GetForCurrentThread();
+            lock (_gate)
+            {
+                _result.StubFlag = QaAIFlags.StubGiven;
+                _result.StubMode = AIStub.Mode;
+                _result.StateDirMode = paths.IsStateDirMode;
+                _result.MemoryKeychain = AIKeys.IsInMemory;
+                _result.AskGiven = QaAIFlags.ChatAsk is { } ask && ask.Trim().Length > 0;
+                _result.SendGiven = QaAIFlags.ChatSend is not null;
+                _result.AnswerFileGiven = QaAIFlags.StubAnswer is not null;
+                _result.StopAfterUpdates = QaAIFlags.ChatStop;
+            }
+
+            string? refusal = !paths.IsStateDirMode
+                ? $"refused: {StatePaths.StateDirFlag} <dir> is required: the AI chat run works only in state-dir runs"
+                : !AIStub.IsEnabled
+                    ? $"refused: {QaAIFlags.StubFlag} YES|error is required: without it the chat would reach a real provider"
+                    : null;
+            if (refusal is not null)
+            {
+                _ = RefuseAsync(ready, refusal);
+                return;
+            }
+
+            AIChatBubble.QaToggled += OnToggled;
+            AIChatPanel.QaStopping += OnStopClicked;
+            AIChatMessageView.QaDrawn += OnDrawn;
+            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ =>
+                {
+                    if (!_stayingUp)
+                        Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3, "watchdog");
+                },
+                TaskScheduler.Default);
+            Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1, "crash");
+            _ = RunAsync(windows, ready);
+        }
+
+        /// <summary>A refused run: nothing is clicked or asked; the counts are taken once the launch's windows are up,
+        /// then the file is written and the process exits 2.</summary>
+        private async Task RefuseAsync(Task ready, string reason)
+        {
+            await ready;
+            AIStub.Log($"refused chat-ask: {reason}");
+            lock (_gate)
+            {
+                _result.Refused = true;
+                _result.Refusal = reason;
+            }
+
+            RecordCounts();
+            await AIStub.FlushLogAsync();
+            await Task.Run(() => Finish(reason, 2, "refused"));
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready)
+        {
+            string? failure = null;
+            try
+            {
+                // Resumes on the UI thread (its SynchronizationContext), as every await below.
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                _step = "window";
+                if (windows.Windows.Count == 0)
+                    throw new InvalidOperationException("no window is open");
+                foreach (MainWindow window in windows.Windows)
+                    Watch(window);
+                CompositionTarget.Rendering += OnRendering;
+                Step("window");
+
+                _step = "bubble";
+                if (!await UntilAsync(() => FirstBubble(windows) is { QaLogoShown: true }, StepLimit))
+                {
+                    throw new InvalidOperationException(
+                        "the first tab's AI bubble did not show (no repo tab, AI features off or the bubble hidden)");
+                }
+
+                AIChatBubble bubble = FirstBubble(windows)!;
+                AIChatModel model = bubble.Model;
+                _bubble = bubble;
+                _model = model;
+                model.TextUpdated += OnTextUpdated;
+                model.TurnEnded += OnTurnEnded;
+                Step("bubble");
+
+                _step = "open";
+                if (!model.IsExpanded)
+                {
+                    _scriptedClick = true;
+                    try
+                    {
+                        bubble.QaClickLogo();
+                    }
+                    finally
+                    {
+                        _scriptedClick = false;
+                    }
+
+                    lock (_gate)
+                    {
+                        if (_result.BubbleClicks.LastOrDefault() is { Scripted: true } click)
+                            click.CardShownInCall = bubble.QaCardShown;
+                    }
+
+                    if (!await UntilAsync(() => { lock (_gate) return _pendingClicks.Count == 0; }, StepLimit))
+                        throw new TimeoutException("no frame came after the bubble click");
+                }
+
+                Step("open");
+
+                _step = "ready";
+                AISetup setup = AISetup.Shared;
+                if (!await UntilAsync(() => setup.IsReady, StepLimit))
+                {
+                    string problem = setup.SetupProblem(setup.Provider) ?? "not ready";
+                    AIStub.Log($"unavailable chat-ask: {problem}");
+                    throw new InvalidOperationException($"the AI is not ready: {problem}");
+                }
+
+                lock (_gate)
+                {
+                    _result.Provider = setup.Provider.RawValue;
+                    _result.Model = DisplayText.Sanitize(setup.Model(setup.Provider), 200);
+                    _result.NativeTools = setup.Provider.SupportsNativeTools;
+                }
+
+                Step("ready");
+
+                string text = AIStub.TakeChatAsk() ?? throw new InvalidOperationException("the chat-ask text was taken already");
+                if (text.Trim().Length == 0)
+                {
+                    StayUp();
+                    return;
+                }
+
+                _step = "ask";
+                AIStub.Log($"chat-ask {AIStub.Quoted(text)}");
+                model.Ask(text);
+                if (!model.IsGenerating)
+                    throw new InvalidOperationException("the ask started no turn");
+                Step("ask");
+
+                _step = "turns";
+                // The ask's turn, then the -HistqAIChatSend follow-up the stub sends from its end, until none runs.
+                if (!await UntilAsync(() => _result.Turns.Count > 0 && !model.IsGenerating, TurnLimit))
+                    throw new TimeoutException($"the chat turns did not end within {TurnLimit.TotalSeconds} s");
+                Step("turns");
+                if (_stop is not null)
+                {
+                    // A chunk the stop did not prevent shows up in this second.
+                    await Task.Delay(StopSettle);
+                }
+
+                Snapshot();
+                // On the UI thread, never blocked on: the chat file is written before the quit.
+                await model.PendingStore;
+            }
+            catch (Exception error)
+            {
+                failure = $"{_step}: {error.GetType().Name}: {DisplayText.Sanitize(error.Message, 300)}";
+                lock (_gate)
+                    _result.FailedStep = _step;
+            }
+
+            RecordCounts();
+            await AIStub.FlushLogAsync();
+            windows.QaQuit();
+            string endedBy = _stop is null ? "finished" : "stopped";
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1, endedBy));
+        }
+
+        /// <summary>The front window's selected tab's bubble; null while its repo layout is not mounted.</summary>
+        private static AIChatBubble? FirstBubble(WindowManager windows)
+        {
+            if (windows.Windows.Count == 0 || windows.Windows[0] is not { } window || window.Tabs.SelectedTabId is not { } id)
+                return null;
+            return window.QaContentHost.MenuHostOf(id) is RepoLayoutView layout ? layout.ChatBubble : null;
+        }
+
+        /// <summary>An empty <c>-HistqAIChatAsk</c>: the card only opened; the app stays up for real clicks.</summary>
+        private void StayUp()
+        {
+            _stayingUp = true;
+            lock (_gate)
+                _result.StaysUp = true;
+            Step("stay-up");
+            RecordCounts();
+            _ = Task.Run(() => Record(null, null, null));
+            // An upper limit off the UI thread, so a hung UI still ends the run.
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(StayUpLimit).ConfigureAwait(false);
+                try
+                {
+                    RecordCounts();
+                    await AIStub.FlushLogAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    Finish(null, 0, "stay-up-limit");
+                }
+            });
+        }
+
+        /// <summary>The window's close request (alt+F4, its close button), Ctrl+W / Ctrl+F4 and its close.</summary>
+        private void Watch(MainWindow window)
+        {
+            window.AppWindow.Closing += (_, _) => Interlocked.Exchange(ref _closingAt, Stopwatch.GetTimestamp());
+            window.Content?.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler(OnPreviewKeyDown), handledEventsToo: true);
+            window.Closed += (_, _) => OnWindowClosed();
+        }
+
+        private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+        {
+            if (e.Key is VirtualKey.W or VirtualKey.F4
+                && InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down))
+            {
+                Interlocked.Exchange(ref _tabCloseKeyAt, Stopwatch.GetTimestamp());
+            }
+        }
+
+        /// <summary>A window closed (UI thread): the file is written in this call, as the run's end (<c>window-closed</c>,
+        /// exit 0; a later end writes its own), as the process may end next.</summary>
+        private void OnWindowClosed()
+        {
+            lock (_gate)
+                _result.WindowClosed = true;
+            RecordCounts();
+            if (Volatile.Read(ref _finished) == 0)
+                Record(null, 0, "window-closed");
+        }
+
+        /// <summary>The process ends (the last window closed, or Finish): ai.log flushed (at most a second), then the
+        /// file written for the last time, unless the run finished already.</summary>
+        private void OnProcessExit(object? sender, EventArgs e)
+        {
+            if (Volatile.Read(ref _finished) == 1)
+                return;
+            try
+            {
+                AIStub.FlushLogAsync().Wait(TimeSpan.FromSeconds(1));
+            }
+            catch (AggregateException)
+            {
+                // The log's own failures are traced by AIStub.
+            }
+
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            RecordCounts();
+            bool closed;
+            lock (_gate)
+                closed = _result.WindowClosed;
+            Record(null, 0, closed ? "window-closed" : "process-exit");
+        }
+
+        // Hooks (UI thread).
+
+        private void OnRendering(object? sender, object e)
+        {
+            long now = Stopwatch.GetTimestamp();
+            List<BubbleClickProbe>? measured = null;
+            lock (_gate)
+            {
+                foreach ((BubbleClickProbe click, AIChatBubble bubble, long at) in _pendingClicks)
+                {
+                    click.FrameMs = Ms(now - at);
+                    click.CardVisibleAtFrame = bubble.QaCardShown;
+                    click.PlaceholderAtFrame = bubble.Panel?.ShowsPlaceholder;
+                    click.SameFrame = click.CardVisibleAtFrame;
+                    (measured ??= []).Add(click);
+                }
+
+                _pendingClicks.Clear();
+                foreach (Draw draw in _pendingDraws)
+                    draw.FrameAt = now;
+                _pendingDraws.Clear();
+                bool streaming = _model?.IsGenerating == true;
+                if ((streaming || _oneMoreFrame) && _frames.Count < MaxFrames)
+                    _frames.Add(now);
+                _oneMoreFrame = streaming;
+            }
+
+            if (measured is not null && _stayingUp)
+                _ = Task.Run(() => Record(null, null, null));
+        }
+
+        /// <summary>A bubble's logo was clicked, about to toggle its card (the scripted click or a real one).</summary>
+        private void OnToggled(AIChatBubble bubble, bool expanding)
+        {
+            if (!expanding)
+                return;
+            long now = Stopwatch.GetTimestamp();
+            lock (_gate)
+            {
+                if (_result.BubbleClicks.Count >= MaxClicks)
+                    return;
+                var click = new BubbleClickProbe { Ms = Rel(now), Scripted = _scriptedClick };
+                _result.BubbleClicks.Add(click);
+                _pendingClicks.Add((click, bubble, now));
+            }
+        }
+
+        private void OnDrawn(Guid entryId, int length)
+        {
+            if (length <= 0)
+                return;
+            long now = Stopwatch.GetTimestamp();
+            lock (_gate)
+            {
+                if (_draws.Count >= MaxDraws)
+                    return;
+                var draw = new Draw(now, entryId);
+                _draws.Add(draw);
+                _pendingDraws.Add(draw);
+            }
+        }
+
+        private void OnTextUpdated(Guid entryId)
+        {
+            if (_model is not { IsGenerating: true })
+                return;
+            long now = Stopwatch.GetTimestamp();
+            lock (_gate)
+            {
+                if (_updates.Count < MaxUpdates)
+                    _updates.Add(now);
+                // The entry the first answer streams into: its first update after the answer's first chunk.
+                if (_answerEntry is null && FirstAnswer() is { FirstChunkAt: > 0 } streamed && now >= streamed.FirstChunkAt)
+                    _answerEntry = entryId;
+            }
+
+            // -HistqAIChatStop <n>: Stop after the answer's nth update, on its own dispatcher turn (as a click).
+            if (QaAIFlags.ChatStop is not { } n || _stopQueued || FirstAnswer() is not { FirstChunkAt: > 0 } answer
+                || now < answer.FirstChunkAt || ++_answerUpdates < n)
+            {
+                return;
+            }
+
+            _stopQueued = true;
+            _dispatcher?.TryEnqueue(() =>
+            {
+                if (_bubble?.Panel is not { } panel || _model is not { IsGenerating: true })
+                    return;
+                _scriptedStop = true;
+                try
+                {
+                    panel.QaClickStop();
+                }
+                finally
+                {
+                    _scriptedStop = false;
+                }
+            });
+        }
+
+        private void OnStopClicked(AIChatPanel panel)
+        {
+            Interlocked.Exchange(ref _stopClickAt, Stopwatch.GetTimestamp());
+            _stopClickScripted = _scriptedStop;
+        }
+
+        private void OnTurnEnded(AIChatTurnEnd end)
+        {
+            long now = Stopwatch.GetTimestamp();
+            bool stopped = end.Outcome == AIChatTurnOutcome.Stopped;
+            lock (_gate)
+            {
+                _turnEnds.Add(now);
+                if (_result.Turns.Count < MaxTurns)
+                {
+                    _result.Turns.Add(new TurnProbe
+                    {
+                        LogName = DisplayText.Sanitize(end.LogName, 64),
+                        Outcome = end.Outcome switch
+                        {
+                            AIChatTurnOutcome.Finished => "finished",
+                            AIChatTurnOutcome.Failed => "failed",
+                            _ => "stopped",
+                        },
+                        ReplyLength = end.ReplyLength,
+                        Error = end.Error is { } error ? DisplayText.Sanitize(error, 300) : null,
+                        EndMs = Rel(now),
+                    });
+                }
+
+                if (stopped && _stop is null)
+                    _stop = StopOf(now);
+            }
+
+            Snapshot();
+            RecordCounts();
+            if (!stopped)
+            {
+                _ = Task.Run(() => Record(null, null, null));
+                return;
+            }
+
+            // In this call: a closing window may end the process next.
+            Record(null, null, null);
+            if (_stayingUp)
+                return;
+            // The UI path quits after StopSettle; this ends a run whose UI thread is gone (its window closed).
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(StopFallback).ConfigureAwait(false);
+                try
+                {
+                    RecordCounts();
+                    await AIStub.FlushLogAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    Finish(null, 0, "stopped");
+                }
+            });
+        }
+
+        /// <summary>The first stop's record: its trigger is the latest request at most a few seconds old (a Stop click,
+        /// the window's close, Ctrl+W), with <c>requestStamped</c> true; none: the request time is the stop's own and the
+        /// trigger <c>tab-released</c> when its bubble is released on the next turn, else <c>other</c> (never a stamped
+        /// trigger). Under the gate.</summary>
+        private StopProbe StopOf(long now)
+        {
+            long second = Stopwatch.Frequency;
+            (string Trigger, long At)? request = null;
+            void Consider(string trigger, long at, long limit)
+            {
+                if (at != 0 && at <= now && now - at <= limit && (request is null || at > request.Value.At))
+                    request = (trigger, at);
+            }
+
+            Consider(_stopClickScripted ? "scripted" : "stop-button", Interlocked.Read(ref _stopClickAt), second);
+            Consider("window", Interlocked.Read(ref _closingAt), 5 * second);
+            Consider("tab", Interlocked.Read(ref _tabCloseKeyAt), 5 * second);
+            var stop = new StopProbe { Trigger = request?.Trigger ?? "other", RequestStamped = request is not null };
+            _stopRequestedAt = request?.At ?? now;
+            _stoppedAt = now;
+            _sentAtStop = AIStub.Streams().Sum(stream => stream.Sent);
+            if (request is null)
+            {
+                // A tab closed by its close button: its layout released the bubble by the next turn.
+                _dispatcher?.TryEnqueue(DispatcherQueuePriority.Low, () =>
+                {
+                    lock (_gate)
+                        stop.Trigger = _bubble?.QaReleased == true ? "tab-released" : "other";
+                });
+            }
+
+            return stop;
+        }
+
+        /// <summary>What the card shows now: the tool rows as drawn, the code cards and the answer's length. UI
+        /// thread.</summary>
+        private void Snapshot()
+        {
+            if (_model is not { } model)
+                return;
+            List<string>? rows = null;
+            int? cards = null;
+            if (_bubble?.Panel is { } panel)
+            {
+                rows = [.. panel.QaToolRows().Select(row => DisplayText.Sanitize(row, 200))];
+                cards = panel.QaCodeCards();
+            }
+
+            int? answerLength = model.Entries.LastOrDefault(entry =>
+                entry is { Role: AIChatEntryRole.Assistant, IsError: false })?.Text.Length;
+            lock (_gate)
+            {
+                if (rows is not null)
+                    _result.ToolRows = rows;
+                if (cards is not null)
+                    _result.CodeCards = cards;
+                _result.AnswerLength = answerLength;
+            }
+        }
+
+        private static AIStub.StreamRecord? FirstAnswer() =>
+            AIStub.Streams().FirstOrDefault(stream => stream.Chat && stream.Kind == "answer");
+
+        // Record.
+
+        private void RecordCounts()
+        {
+            lock (_gate)
+            {
+                _result.Requests = new ChatRequestCounts
+                {
+                    Ai = AIHttp.RequestCount,
+                    StubAnswered = AIStub.Answered,
+                    NonStub = AIStub.NonStub,
+                    Hosting = AIStub.HostingRequests,
+                };
+            }
+        }
+
+        private void Step(string id)
+        {
+            lock (_gate)
+                _result.Steps.Add(new ChatStepProbe { Id = id, Ms = Rel(Stopwatch.GetTimestamp()) ?? 0 });
+        }
+
+        private static async Task<bool> UntilAsync(Func<bool> done, TimeSpan limit)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!done())
+            {
+                if (clock.Elapsed >= limit)
+                    return false;
+                await Task.Delay(Poll);
+            }
+
+            return true;
+        }
+
+        /// <summary><see cref="Record"/> as the run's end, then exits with <paramref name="code"/>; only the first call
+        /// (any thread).</summary>
+        private void Finish(string? error, int code, string endedBy)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            Record(error, code, endedBy);
+            Environment.Exit(code);
+        }
+
+        /// <summary>Works out the timings and writes ai-chat.json through a <c>.partial</c> file; with
+        /// <paramref name="code"/>, as the run's end (<c>ok</c> without <paramref name="error"/>, <c>exit</c>,
+        /// <c>endedBy</c>). A failed write is only traced. Any thread.</summary>
+        private void Record(string? error, int? code, string? endedBy)
+        {
+            try
+            {
+                lock (_gate)
+                {
+                    if (code is { } exit)
+                    {
+                        _result.Ok = error is null;
+                        _result.Error = error;
+                        _result.Exit = exit;
+                        _result.EndedBy = endedBy;
+                    }
+
+                    Measure();
+                    Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                    string partial = _file + ".partial";
+                    File.WriteAllText(partial, JsonSerializer.Serialize(_result, QaFlags.JsonOptions));
+                    File.Move(partial, _file, overwrite: true);
+                }
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                Trace.WriteLine($"Histq: ai-chat.json not written: {failure.GetType().Name}");
+            }
+        }
+
+        /// <summary>The streams, the first answer's timings and the stop's, from the stamps so far. Under the
+        /// gate.</summary>
+        private void Measure()
+        {
+            IReadOnlyList<AIStub.StreamRecord> streams = AIStub.Streams();
+            _result.Streams = [.. streams.Where(stream => stream.Chat).Select(stream => new StreamProbe
+            {
+                N = stream.Number,
+                Kind = stream.Kind,
+                Wire = stream.Wire.ToString(),
+                Chunks = stream.Total,
+                Sent = stream.Sent,
+                ChunkMs = stream.ChunkMs,
+                FirstChunkMs = Rel(stream.FirstChunkAt),
+                LastChunkMs = Rel(stream.LastChunkAt),
+                StoppedMs = Rel(stream.StoppedAt),
+            })];
+
+            if (streams.FirstOrDefault(stream => stream.Chat && stream.Kind == "answer" && stream.FirstChunkAt != 0) is { } answer)
+            {
+                long start = answer.FirstChunkAt;
+                long end = _turnEnds.FirstOrDefault(at => at >= start) is var turnEnd and > 0
+                    ? turnEnd
+                    : Math.Max(start, answer.LastChunkAt);
+                // Only the answer entry's draws: another entry drawn again after the first chunk is not its first words.
+                Draw? first = _answerEntry is { } entry
+                    ? _draws.FirstOrDefault(draw => draw.At >= start && draw.Entry == entry)
+                    : null;
+                List<long> updates = [.. _updates.Where(at => at >= start && at <= end)];
+                double windowMs = Ms(end - start);
+                long gap = 0;
+                int frames = 0;
+                for (int index = 0; index < _frames.Count; index++)
+                {
+                    long at = _frames[index];
+                    if (at >= start && at <= end)
+                        frames++;
+                    if (index > 0 && at >= start && _frames[index - 1] <= end)
+                        gap = Math.Max(gap, at - _frames[index - 1]);
+                }
+
+                _result.Streaming = new StreamingProbe
+                {
+                    AnswerChunks = answer.Total,
+                    AnswerSent = answer.Sent,
+                    ChunkMs = answer.ChunkMs,
+                    StreamMs = Ms(answer.LastChunkAt - start),
+                    WindowMs = windowMs,
+                    FirstDrawMs = first is null ? null : Ms(first.At - start),
+                    FirstWordsMs = first is { FrameAt: > 0 } ? Ms(first.FrameAt - start) : null,
+                    Updates = updates.Count,
+                    UpdatesPerSecondMax = MaxPerSecond(updates),
+                    UpdatesPerSecondMean = Math.Round(updates.Count / Math.Max(1.0, windowMs / 1000), 2),
+                    Frames = frames,
+                    LongestFrameGapMs = frames == 0 ? null : Ms(gap),
+                };
+            }
+
+            if (_stop is { } stop)
+            {
+                long last = AIStub.LastChunkAt;
+                AIStub.StreamRecord? stopped = streams.LastOrDefault(stream =>
+                    stream.Chat && stream.FirstChunkAt != 0 && stream.FirstChunkAt <= _stoppedAt);
+                stop.RequestedMs = Rel(_stopRequestedAt);
+                stop.StoppedMs = Rel(_stoppedAt);
+                stop.LastChunkMs = Rel(last);
+                stop.StopToLastChunkMs = last == 0 ? null : Ms(last - _stopRequestedAt);
+                stop.StoppedToLastChunkMs = last == 0 ? null : Ms(last - _stoppedAt);
+                stop.ChunksAfterStop = streams.Sum(stream => stream.Sent) - _sentAtStop;
+                stop.StreamKind = stopped?.Kind;
+                stop.StreamSent = stopped?.Sent;
+                stop.StreamChunks = stopped?.Total;
+                stop.StreamStopped = stopped is { StoppedAt: > 0 };
+                stop.StreamStopMs = stopped is { StoppedAt: > 0 } ? Ms(stopped.StoppedAt - _stopRequestedAt) : null;
+                _result.Stop = stop;
+            }
+        }
+
+        /// <summary>The most stamps in any half-open second (sorted stamps).</summary>
+        private static int MaxPerSecond(List<long> stamps)
+        {
+            int most = 0;
+            for (int from = 0, to = 0; to < stamps.Count; to++)
+            {
+                while (stamps[to] - stamps[from] >= Stopwatch.Frequency)
+                    from++;
+                most = Math.Max(most, to - from + 1);
+            }
+
+            return most;
+        }
+
+        private static double Ms(long ticks) => Math.Round(ticks * 1000.0 / Stopwatch.Frequency, 2);
+
+        /// <summary>A stamp as ms since the run was made; null for 0 (none).</summary>
+        private double? Rel(long stamp) => stamp == 0 ? null : Ms(stamp - _origin);
+
+        /// <summary>An entry's text drawn (with text) and the next Rendering after it.</summary>
+        private sealed class Draw(long at, Guid entry)
+        {
+            public long At { get; } = at;
+
+            public Guid Entry { get; } = entry;
+
+            public long FrameAt { get; set; }
+        }
+
+        /// <summary>Probes\ai-chat.json.</summary>
+        private sealed class ChatProbe
+        {
+            public bool StubFlag { get; set; }
+            public string? StubMode { get; set; }
+            public bool StateDirMode { get; set; }
+            public bool MemoryKeychain { get; set; }
+            public bool AskGiven { get; set; }
+            public bool SendGiven { get; set; }
+            public bool AnswerFileGiven { get; set; }
+            public int? StopAfterUpdates { get; set; }
+            public bool Refused { get; set; }
+            public string? Refusal { get; set; }
+            public bool? Ok { get; set; }
+            public string? Error { get; set; }
+            public int? Exit { get; set; }
+            public string? EndedBy { get; set; }
+            public string? FailedStep { get; set; }
+            public bool StaysUp { get; set; }
+            public bool WindowClosed { get; set; }
+            public string? Provider { get; set; }
+            public string? Model { get; set; }
+            public bool? NativeTools { get; set; }
+            public List<BubbleClickProbe> BubbleClicks { get; set; } = [];
+            public List<TurnProbe> Turns { get; set; } = [];
+            public List<string>? ToolRows { get; set; }
+            public int? CodeCards { get; set; }
+            public int? AnswerLength { get; set; }
+            public StreamingProbe? Streaming { get; set; }
+            public StopProbe? Stop { get; set; }
+            public List<StreamProbe> Streams { get; set; } = [];
+            public ChatRequestCounts? Requests { get; set; }
+            public List<ChatStepProbe> Steps { get; set; } = [];
+        }
+
+        private sealed class BubbleClickProbe
+        {
+            public double? Ms { get; set; }
+            public bool Scripted { get; set; }
+            public bool? CardShownInCall { get; set; }
+            public bool? CardVisibleAtFrame { get; set; }
+            public bool? PlaceholderAtFrame { get; set; }
+            public bool? SameFrame { get; set; }
+            public double? FrameMs { get; set; }
+        }
+
+        private sealed class TurnProbe
+        {
+            public string LogName { get; set; } = string.Empty;
+            public string Outcome { get; set; } = string.Empty;
+            public int ReplyLength { get; set; }
+            public string? Error { get; set; }
+            public double? EndMs { get; set; }
+        }
+
+        private sealed class StreamingProbe
+        {
+            public int AnswerChunks { get; set; }
+            public int AnswerSent { get; set; }
+            public int ChunkMs { get; set; }
+            public double StreamMs { get; set; }
+            public double WindowMs { get; set; }
+            public double? FirstDrawMs { get; set; }
+            public double? FirstWordsMs { get; set; }
+            public int Updates { get; set; }
+            public int UpdatesPerSecondMax { get; set; }
+            public double UpdatesPerSecondMean { get; set; }
+            public int Frames { get; set; }
+            public double? LongestFrameGapMs { get; set; }
+        }
+
+        private sealed class StopProbe
+        {
+            public string Trigger { get; set; } = string.Empty;
+            public bool RequestStamped { get; set; }
+            public double? RequestedMs { get; set; }
+            public double? StoppedMs { get; set; }
+            public double? LastChunkMs { get; set; }
+            public double? StopToLastChunkMs { get; set; }
+            public double? StoppedToLastChunkMs { get; set; }
+            public int ChunksAfterStop { get; set; }
+            public string? StreamKind { get; set; }
+            public int? StreamSent { get; set; }
+            public int? StreamChunks { get; set; }
+            public bool StreamStopped { get; set; }
+            public double? StreamStopMs { get; set; }
+        }
+
+        private sealed class StreamProbe
+        {
+            public int N { get; set; }
+            public string Kind { get; set; } = string.Empty;
+            public string Wire { get; set; } = string.Empty;
+            public int Chunks { get; set; }
+            public int Sent { get; set; }
+            public int ChunkMs { get; set; }
+            public double? FirstChunkMs { get; set; }
+            public double? LastChunkMs { get; set; }
+            public double? StoppedMs { get; set; }
+        }
+
+        private sealed class ChatRequestCounts
+        {
+            public long Ai { get; set; }
+            public long StubAnswered { get; set; }
+            public long NonStub { get; set; }
+            public long Hosting { get; set; }
+        }
+
+        private sealed class ChatStepProbe
+        {
+            public string Id { get; set; } = string.Empty;
+            public double Ms { get; set; }
+        }
+    }
+}
+
+namespace Histq.App.AI.Chat
+{
+    /// <summary>What <see cref="QaAIChatRun"/> reads and drives of the bubble, through its own click handler.</summary>
+    internal sealed partial class AIChatBubble
+    {
+        /// <summary>A logo click is about to toggle the card (UI thread): the bubble and whether it expands.</summary>
+        internal static Action<AIChatBubble, bool>? QaToggled;
+
+        partial void QaToggling(bool expanding) => QaToggled?.Invoke(this, expanding);
+
+        /// <summary>The layout closed (its tab closed or unmounted).</summary>
+        internal bool QaReleased => _released;
+
+        /// <summary>The logo shows, in a loaded layout.</summary>
+        internal bool QaLogoShown =>
+            Visibility == Visibility.Visible && _logo.Visibility == Visibility.Visible && XamlRoot is not null;
+
+        /// <summary>The card is made and visible.</summary>
+        internal bool QaCardShown => _card is { Visibility: Visibility.Visible };
+
+        /// <summary>A click on the logo, as its Click handler runs it.</summary>
+        internal void QaClickLogo()
+        {
+            _suppressClick = false;
+            OnLogoClick(_logo, new RoutedEventArgs());
+        }
+    }
+
+    /// <summary>What <see cref="QaAIChatRun"/> reads and drives of the card.</summary>
+    internal sealed partial class AIChatPanel
+    {
+        /// <summary>Stop was clicked, before the model stops (UI thread).</summary>
+        internal static Action<AIChatPanel>? QaStopping;
+
+        partial void QaStopClicked() => QaStopping?.Invoke(this);
+
+        /// <summary>Stop, as its button's Click runs it.</summary>
+        internal void QaClickStop()
+        {
+            QaStopClicked();
+            _model.Stop();
+        }
+
+        /// <summary>The tool rows' text as drawn, in order.</summary>
+        internal List<string> QaToolRows() =>
+            [.. _list.Children.OfType<AIChatMessageView>().Select(view => view.QaToolRowTitle).OfType<string>()];
+
+        /// <summary>The code cards drawn in the answers.</summary>
+        internal int QaCodeCards() => _list.Children.OfType<AIChatMessageView>().Sum(view => view.QaCodeCards);
+    }
+
+    /// <summary>What <see cref="QaAIChatRun"/> reads of an entry's view.</summary>
+    internal sealed partial class AIChatMessageView
+    {
+        /// <summary>An entry's text was drawn (UI thread): its id and length.</summary>
+        internal static Action<Guid, int>? QaDrawn;
+
+        partial void QaTextDrawn(Guid entryId, int length) => QaDrawn?.Invoke(entryId, length);
+
+        /// <summary>The answer's code cards.</summary>
+        internal int QaCodeCards => _segmentViews.Count(view => view is CodeCard);
+
+        /// <summary>A tool row's title as drawn (its button's name); null for another entry.</summary>
+        internal string? QaToolRowTitle =>
+            _kind == Kind.ToolRow && Children.Count > 0 && Children[0] is ToolRow { Children.Count: > 0 } row
+                ? AutomationProperties.GetName(row.Children[0])
+                : null;
     }
 }
 #endif

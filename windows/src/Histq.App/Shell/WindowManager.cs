@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Histq.App.AI;
+using Histq.App.AI.Chat;
 using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Settings;
@@ -1498,10 +1499,35 @@ internal sealed partial class WindowManager
             if (args.WindowActivationState != WindowActivationState.Deactivated && _windows.Remove(window))
                 _windows.Insert(0, window);
         };
-        window.Closed += (_, _) => OnClosed(window);
+        window.Closed += (_, _) =>
+        {
+            // Before the session's own close steps: every tab's AI chat turn stops, so nothing more is sent.
+            StopAIChats(window);
+            OnClosed(window);
+        };
         _windows.Insert(0, window);
         window.Activate();
         return window;
+    }
+
+    /// <summary>A window closed: each of its tabs' AI chat stops its running turn (its partial answer is saved), as the
+    /// Mac's windowWillClose stops its sessions' chats (HistqApp.swift at ee39bcc, 1052-1062). Windows: the window's
+    /// TabContentHost, whose Closed handler is added first, has usually disposed its layouts' sessions by now (which stops
+    /// their chats too); this stops every mounted tab's turn whatever the handlers' order. A chat never made is not made.
+    /// UI thread.</summary>
+    private static void StopAIChats(MainWindow window)
+    {
+        foreach (WindowTabs.Tab tab in window.Tabs.Tabs)
+        {
+            try
+            {
+                window.SessionOf(tab.Id)?.StopAIChat();
+            }
+            catch (Exception error)
+            {
+                CrashLog.Recovered("AI chat stop (window closed)", error);
+            }
+        }
     }
 
     /// <summary>
@@ -1517,10 +1543,16 @@ internal sealed partial class WindowManager
 
         if (_quitting)
         {
-            // File › Exit saved the session with every window already.
+            // File › Exit saved the session with every window already; the chats its closes stopped are saved before
+            // the process ends.
             _windows.Remove(window);
             if (_windows.Count == 0)
+            {
+                if (!AIChatModel.WaitForStores(WriteFlushTimeout))
+                    Trace.WriteLine("Histq: AI chat saves still running at quit");
                 CloseSettings();
+            }
+
             return;
         }
 
@@ -1653,13 +1685,16 @@ internal sealed partial class WindowManager
     }
 
     /// <summary>Quitting: waits (a few seconds at most each) for the queued preference writes, so the last open is kept,
-    /// and for the profile saves still running, so a profile change made just before the quit is kept.</summary>
+    /// for the profile saves still running, so a profile change made just before the quit is kept, and for the AI chats'
+    /// saves, so a turn stopped by the quit keeps its question and partial answer.</summary>
     private void FlushWrites()
     {
         if (!_writes.Wait(WriteFlushTimeout))
             Trace.WriteLine("Histq: preference writes still running at quit");
         if (!ProfileLibrary.WaitForSaves(WriteFlushTimeout))
             Trace.WriteLine("Histq: profile saves still running at quit");
+        if (!AIChatModel.WaitForStores(WriteFlushTimeout))
+            Trace.WriteLine("Histq: AI chat saves still running at quit");
     }
 
     /// <summary>Counts <paramref name="check"/> (a repo key read or a folder check, which never faults) in

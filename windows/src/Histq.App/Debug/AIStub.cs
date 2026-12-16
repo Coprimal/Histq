@@ -36,8 +36,22 @@
 // - Every request's body is captured to `<stateDir>\ai-bodies\NNNN.json` with its method, host and path and two
 //   booleans (an auth header was sent; it held the fake key). Header values are never stored.
 // - Swift's JSONSerialization reads are System.Text.Json reads; Swift's Character counts are text elements.
-// - The chat seams (`-HistqAIChatSend`, `-HistqAIChatAsk`, `-HistqAIChatCard`, the chat options) come with the chat
-//   phases.
+// - The chat seams (Mac 135-163, AIChatModel.swift 495-530): every chat a stub run makes (`AIChatModel.Created`) logs
+//   each turn's end, `chat finished ai <logName> chars <n>` (UTF-16 units), `chat failed ai <logName>: <error>` or,
+//   Windows-only, `chat stopped ai <logName> chars <n>`; `-HistqAIChatSend <text>` is sent as a follow-up once the first
+//   answer finishes (`chat-send "<text>"`). `-HistqAIChatAsk <text>` is taken by the chat run (QaAIChatRun in
+//   QaAIRun.cs), which clicks the first tab's bubble and asks once the AI is ready (`chat-ask "<text>"`).
+//   `-HistqAIChatCard` and the chat options of the Explain hooks come with their phases.
+// - `-HistqAIStubAnswer <file.json>` is read once, on the first reply that needs it, only while the stub is on (a
+//   state-dir run), and only a file of at most 256 KiB whose answer has at most 100,000 UTF-16 units; anything else is
+//   ignored (`stub answer ignored: <why>`). Windows-only optional pacing, as strings (the Mac's string-to-string
+//   object): `"chunkMs"` (1-1000, default 80) and `"eventsPerChunk"` (1-1000, default 1); either one cuts an answer's
+//   stream on SSE event boundaries, that many events per chunk, one chunk per that many ms (the long answer of
+//   `qa-data.sh ai-fixture` streams for about 20 s, faster than the chat's 50 ms throttle). Tool calls and answers
+//   without pacing keep the Mac's 12 chunks at 80 ms.
+// - Every chunk write is stamped (Stopwatch.GetTimestamp, the probes' clock): each stream's first and last write, its
+//   chunks sent of its total and when it was stopped (StreamRecord, Streams()), and the last write of any stream
+//   (LastChunkAt), for the chat probe's first words and Stop timings.
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
@@ -45,6 +59,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Histq.App.AI.Chat;
 using Histq.App.Support;
 using Histq.Core;
 
@@ -70,6 +85,19 @@ internal static partial class AIStub
     private static bool s_regenerateTaken;
     private static readonly HashSet<string> UnavailableLogged = new(StringComparer.Ordinal);
 
+    /// <summary>The answered streams, in call order (under <see cref="LogGate"/>; at most <see cref="MaxStreams"/>).</summary>
+    private static readonly List<StreamRecord> s_streams = [];
+    private static long s_lastChunkAt;
+    private static string? s_chatAsk;
+    private static string? s_chatSend;
+
+    private const int MaxStreams = 256;
+
+    /// <summary>The <c>-HistqAIStubAnswer</c> file's limits.</summary>
+    private const long MaxAnswerFileBytes = 256 * 1024;
+
+    private const int MaxAnswerChars = 100_000;
+
     /// <summary>"YES" or "error" in a state-dir run with the flag; null when the stub is off. Set by
     /// <see cref="Install"/>.</summary>
     internal static string? Mode { get; private set; }
@@ -90,8 +118,8 @@ internal static partial class AIStub
     /// client).</summary>
     internal static long NonStub => Math.Max(0, AIHttp.RequestCount - Answered);
 
-    /// <summary>The HostingHttp requests since <see cref="Install"/> (counted whenever <c>-HistqAI</c> or the stub is
-    /// given).</summary>
+    /// <summary>The HostingHttp requests since <see cref="Install"/> (counted whenever <c>-HistqAI</c>,
+    /// <c>-HistqAIChatAsk</c> or the stub is given).</summary>
     internal static long HostingRequests => Interlocked.Read(ref s_hosting);
 
     /// <summary>
@@ -106,7 +134,7 @@ internal static partial class AIStub
             return;
         s_paths = paths;
         Mode = paths.IsStateDirMode && QaAIFlags.Stub is "YES" or "error" ? QaAIFlags.Stub : null;
-        if (QaAIFlags.HookGiven || QaAIFlags.StubGiven)
+        if (QaAIFlags.HookGiven || QaAIFlags.StubGiven || QaAIFlags.ChatAskGiven)
         {
             Action<string, Uri, long, long, int>? inner = HostingHttp.RequestObserver;
             HostingHttp.RequestObserver = (method, url, start, end, status) =>
@@ -117,7 +145,13 @@ internal static partial class AIStub
         }
 
         if (IsEnabled)
+        {
             AIHttp.Client = Client;
+            s_chatAsk = QaAIFlags.ChatAsk;
+            s_chatSend = QaAIFlags.ChatSend;
+            // Before any window: every chat of the run logs its turns (the layouts make the chats).
+            AIChatModel.Created += OnChatCreated;
+        }
     }
 
     /// <summary>Saves the fake key for every built-in provider, once, only in the in-memory key store of a state-dir
@@ -184,6 +218,122 @@ internal static partial class AIStub
         s_regenerateTaken = true;
         Log("regenerate");
         return true;
+    }
+
+    // Chat seams.
+
+    /// <summary>The <c>-HistqAIChatAsk</c> text (stub runs only; "" only expands the chat), once per launch. UI
+    /// thread.</summary>
+    internal static string? TakeChatAsk()
+    {
+        string? text = s_chatAsk;
+        s_chatAsk = null;
+        return text;
+    }
+
+    /// <summary>The <c>-HistqAIChatSend</c> text (stub runs only), once per launch. UI thread.</summary>
+    internal static string? TakeChatSend()
+    {
+        string? text = s_chatSend;
+        s_chatSend = null;
+        return text;
+    }
+
+    private static void OnChatCreated(AIChatModel model) => model.TurnEnded += end => OnChatTurnEnded(model, end);
+
+    /// <summary>A chat turn ended (UI thread): its <c>ai.log</c> line, then the <c>-HistqAIChatSend</c> follow-up after
+    /// the first finished answer, sent as the composer sends it.</summary>
+    private static void OnChatTurnEnded(AIChatModel model, AIChatTurnEnd end)
+    {
+        string detail = "ai " + end.LogName;
+        string chars = end.ReplyLength.ToString(CultureInfo.InvariantCulture);
+        switch (end.Outcome)
+        {
+            case AIChatTurnOutcome.Finished:
+                Log($"chat finished {detail} chars {chars}");
+                if (TakeChatSend() is { } text)
+                {
+                    Log($"chat-send {Quoted(text)}");
+                    model.Draft = text;
+                    model.Send();
+                }
+
+                break;
+            case AIChatTurnOutcome.Failed:
+                // The chat's own error text: a Core AI error's message (redacted) or AISetup.Describe, never a key.
+                Log($"chat failed {detail}: {DisplayText.Sanitize(end.Error, 300)}");
+                break;
+            default:
+                Log($"chat stopped {detail} chars {chars}");
+                break;
+        }
+    }
+
+    // Streams (Windows).
+
+    /// <summary>The answered streams so far, oldest first. Any thread.</summary>
+    internal static IReadOnlyList<StreamRecord> Streams()
+    {
+        lock (LogGate)
+            return [.. s_streams];
+    }
+
+    /// <summary>The last chunk write of any stream (<see cref="System.Diagnostics.Stopwatch.GetTimestamp"/>); 0 before
+    /// the first.</summary>
+    internal static long LastChunkAt => Interlocked.Read(ref s_lastChunkAt);
+
+    private static StreamRecord AddStream(string kind, bool chat, AIWire wire, int total, int chunkMs)
+    {
+        lock (LogGate)
+        {
+            var record = new StreamRecord(s_streams.Count + 1, kind, chat, wire, total, chunkMs);
+            if (s_streams.Count < MaxStreams)
+                s_streams.Add(record);
+            return record;
+        }
+    }
+
+    /// <summary>One answered SSE stream: its kind (<c>tool-call</c> or <c>answer</c>), whether it answered a chat
+    /// request, its chunks and the Stopwatch stamps of its first and last chunk write and of its stop (0: none). Written
+    /// by the stream's reader, read by the probes; each field on its own.</summary>
+    internal sealed class StreamRecord(int number, string kind, bool chat, AIWire wire, int total, int chunkMs)
+    {
+        private int _sent;
+        private long _firstChunkAt;
+        private long _lastChunkAt;
+        private long _stoppedAt;
+
+        internal int Number { get; } = number;
+
+        internal string Kind { get; } = kind;
+
+        internal bool Chat { get; } = chat;
+
+        internal AIWire Wire { get; } = wire;
+
+        internal int Total { get; } = total;
+
+        internal int ChunkMs { get; } = chunkMs;
+
+        internal int Sent => Volatile.Read(ref _sent);
+
+        internal long FirstChunkAt => Interlocked.Read(ref _firstChunkAt);
+
+        internal long LastChunkAt => Interlocked.Read(ref _lastChunkAt);
+
+        internal long StoppedAt => Interlocked.Read(ref _stoppedAt);
+
+        /// <summary>A chunk's first bytes went out at <paramref name="stamp"/>.</summary>
+        internal void Wrote(long stamp)
+        {
+            Interlocked.CompareExchange(ref _firstChunkAt, stamp, 0);
+            Interlocked.Exchange(ref _lastChunkAt, stamp);
+            Interlocked.Exchange(ref s_lastChunkAt, stamp);
+            Interlocked.Increment(ref _sent);
+        }
+
+        /// <summary>The reader dropped the stream before its end (a cancel) at <paramref name="stamp"/>.</summary>
+        internal void Stopped(long stamp) => Interlocked.CompareExchange(ref _stoppedAt, stamp, 0);
     }
 
     // Log.
@@ -348,32 +498,67 @@ internal static partial class AIStub
     /// <summary>The chat system prompt's fixed first line: it never depends on the language or the instructions.</summary>
     private static readonly string ChatOpening = AIPrompts.ChatSystem().Split('\n')[0];
 
-    /// <summary><c>-HistqAIStubAnswer &lt;file.json&gt;</c> (<c>{"answer": "…", "reason": "…"}</c>, reason optional):
-    /// the text every chat request gets instead of the canned one, for screenshots without stub wording.</summary>
-    private static readonly (string Answer, string? Reason)? CustomAnswer = ReadCustomAnswer();
+    /// <summary><c>-HistqAIStubAnswer &lt;file.json&gt;</c> (<c>{"answer": "…", "reason": "…"}</c>, reason optional;
+    /// Windows: <c>"chunkMs"</c> and <c>"eventsPerChunk"</c> optional): the text every chat request gets instead of the
+    /// canned one, for screenshots without stub wording and the chat probe's long answer. Read on first use, only while
+    /// the stub is on (a state-dir run).</summary>
+    private static CustomAnswerFile? CustomAnswer => IsEnabled ? CustomAnswerRead.Value : null;
 
-    private static (string Answer, string? Reason)? ReadCustomAnswer()
+    private static readonly Lazy<CustomAnswerFile?> CustomAnswerRead = new(ReadCustomAnswer, LazyThreadSafetyMode.ExecutionAndPublication);
+
+    /// <summary>The <c>-HistqAIStubAnswer</c> file: its answer and reason, and its pacing (null: the Mac's 12 chunks at
+    /// 80 ms).</summary>
+    private sealed record CustomAnswerFile(string Answer, string? Reason, int? ChunkMs, int? EventsPerChunk);
+
+    private static CustomAnswerFile? ReadCustomAnswer()
     {
         if (QaAIFlags.StubAnswer is not { } path)
             return null;
         try
         {
-            // A string-to-string object only, as the Mac's cast; read before any request, so the stub flag is not known
-            // yet: AnswerFor only uses it while the stub is on.
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length > MaxAnswerFileBytes)
+                return Ignored(info.Exists ? $"over {MaxAnswerFileBytes} bytes" : "no such file");
+            // A string-to-string object only, as the Mac's cast.
             if (JsonNode.Parse(File.ReadAllBytes(path)) is not JsonObject json
                 || json.Any(pair => pair.Value is not JsonValue value || !value.TryGetValue(out string? _))
                 || Str(json, "answer") is not { } answer)
             {
-                return null;
+                return Ignored("not a string-to-string object with an answer");
             }
 
-            return (answer, Str(json, "reason"));
+            if (answer.Length > MaxAnswerChars)
+                return Ignored($"the answer is over {MaxAnswerChars} characters");
+            int? chunkMs = Pacing(json, "chunkMs");
+            int? eventsPerChunk = Pacing(json, "eventsPerChunk");
+            if (chunkMs == 0 || eventsPerChunk == 0)
+                return Ignored("chunkMs and eventsPerChunk must be whole numbers from 1 to 1000");
+            Log(string.Create(
+                CultureInfo.InvariantCulture,
+                $"stub answer {answer.Length} chars chunkMs {chunkMs?.ToString(CultureInfo.InvariantCulture) ?? "default"} eventsPerChunk {eventsPerChunk?.ToString(CultureInfo.InvariantCulture) ?? "default"}"));
+            return new CustomAnswerFile(answer, Str(json, "reason"), chunkMs, eventsPerChunk);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException
                                           or ArgumentException or NotSupportedException)
         {
+            return Ignored(error.GetType().Name);
+        }
+
+        static CustomAnswerFile? Ignored(string why)
+        {
+            Log($"stub answer ignored: {why}");
             return null;
         }
+    }
+
+    /// <summary>A pacing key: null when absent, 0 when not a whole number from 1 to 1000.</summary>
+    private static int? Pacing(JsonObject json, string key)
+    {
+        if (Str(json, key) is not { } text)
+            return null;
+        return int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int value) && value is >= 1 and <= 1000
+            ? value
+            : 0;
     }
 
     /// <summary>The prompt's boundary token, from its system prompt's answer rule.</summary>
@@ -644,6 +829,30 @@ internal static partial class AIStub
     private static string? Str(JsonObject? json, string key) =>
         json?[key] is JsonValue value && value.TryGetValue(out string? text) ? text : null;
 
+    /// <summary>The request is a chat's: its system prompt opens as the chat system prompt does.</summary>
+    private static bool IsChat(byte[] body) => Prompt(body)?.System.StartsWith(ChatOpening, StringComparison.Ordinal) == true;
+
+    /// <summary><paramref name="sse"/> as UTF-8 chunks of <paramref name="perChunk"/> whole events each (an event ends
+    /// with a blank line).</summary>
+    private static List<byte[]> EventChunks(string sse, int perChunk)
+    {
+        var chunks = new List<byte[]>();
+        int start = 0, events = 0, at = 0;
+        while ((at = sse.IndexOf("\n\n", at, StringComparison.Ordinal)) >= 0)
+        {
+            at += 2;
+            if (++events < perChunk)
+                continue;
+            chunks.Add(Encoding.UTF8.GetBytes(sse[start..at]));
+            start = at;
+            events = 0;
+        }
+
+        if (start < sse.Length)
+            chunks.Add(Encoding.UTF8.GetBytes(sse[start..]));
+        return chunks;
+    }
+
     // The handler.
 
     /// <summary>
@@ -685,23 +894,39 @@ internal static partial class AIStub
 
             AIWire wire = url.AbsolutePath.EndsWith("/messages", StringComparison.Ordinal) ? AIWire.AnthropicMessages : AIWire.ChatCompletions;
             string sse;
+            string kind;
             if (ToolCall(body) is { } call)
             {
                 Log($"stub tool-call {call.Name}");
                 sse = ToolCallSse(call.Name, call.Arguments, call.Native, wire);
+                kind = "tool-call";
             }
             else
             {
                 sse = Sse(ReplyText(body), wire);
+                kind = "answer";
             }
 
-            byte[] stream = Encoding.UTF8.GetBytes(sse);
-            // Cut anywhere, events included: the client's parser must join them.
-            int size = Math.Max(1, (stream.Length / 12) + 1);
-            var chunks = new List<byte[]>();
-            for (int start = 0; start < stream.Length; start += size)
-                chunks.Add(stream[start..Math.Min(start + size, stream.Length)]);
-            var content = new StreamContent(new StubSseStream(chunks));
+            List<byte[]> chunks;
+            int chunkMs = ChunkMs;
+            if (kind == "answer" && CustomAnswer is { } paced && (paced.ChunkMs is not null || paced.EventsPerChunk is not null))
+            {
+                // Windows: the paced answer, cut on event boundaries so its first chunk already holds words.
+                chunks = EventChunks(sse, paced.EventsPerChunk ?? 1);
+                chunkMs = paced.ChunkMs ?? ChunkMs;
+            }
+            else
+            {
+                byte[] stream = Encoding.UTF8.GetBytes(sse);
+                // Cut anywhere, events included: the client's parser must join them.
+                int size = Math.Max(1, (stream.Length / 12) + 1);
+                chunks = [];
+                for (int start = 0; start < stream.Length; start += size)
+                    chunks.Add(stream[start..Math.Min(start + size, stream.Length)]);
+            }
+
+            StreamRecord record = AddStream(kind, IsChat(body), wire, chunks.Count, chunkMs);
+            var content = new StreamContent(new StubSseStream(chunks, chunkMs, record));
             content.Headers.ContentType = new MediaTypeHeaderValue("text/event-stream");
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = content, RequestMessage = request };
         }
@@ -719,11 +944,13 @@ internal static partial class AIStub
     }
 
     /// <summary>
-    /// A stream body handed out one chunk per read, each after <see cref="ChunkMs"/> on the read's own cancellation
-    /// (the Mac's run loop timer); a read gets at most the rest of its chunk. Logs <c>stub finished n chunks</c> as the
-    /// last chunk goes out, and <c>stub stopLoading after a/n chunks</c> when it is disposed before that (a cancel).
+    /// A stream body handed out one chunk per read, each after <paramref name="chunkMs"/> (the Mac's run loop timer,
+    /// <see cref="ChunkMs"/>, unless the answer is paced) on the read's own cancellation; a read gets at most the rest
+    /// of its chunk. Each chunk's first bytes going out are stamped on <paramref name="record"/>. Logs <c>stub finished
+    /// n chunks</c> as the last chunk goes out, and <c>stub stopLoading after a/n chunks</c> when it is disposed before
+    /// that (a cancel; stamped as the stream's stop).
     /// </summary>
-    private sealed class StubSseStream(List<byte[]> chunks) : Stream
+    private sealed class StubSseStream(List<byte[]> chunks, int chunkMs, StreamRecord record) : Stream
     {
         private int _sent;
         private int _offset;
@@ -748,10 +975,12 @@ internal static partial class AIStub
             {
                 if (_sent >= chunks.Count)
                     return 0;
-                await Task.Delay(ChunkMs, cancellationToken).ConfigureAwait(false);
+                await Task.Delay(chunkMs, cancellationToken).ConfigureAwait(false);
             }
 
             byte[] chunk = chunks[_sent];
+            if (_offset == 0)
+                record.Wrote(System.Diagnostics.Stopwatch.GetTimestamp());
             int count = Math.Min(buffer.Length, chunk.Length - _offset);
             chunk.AsMemory(_offset, count).CopyTo(buffer);
             _offset += count;
@@ -776,6 +1005,7 @@ internal static partial class AIStub
         {
             if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0 && _sent < chunks.Count)
             {
+                record.Stopped(System.Diagnostics.Stopwatch.GetTimestamp());
                 Log(string.Create(CultureInfo.InvariantCulture, $"stub stopLoading after {_sent}/{chunks.Count} chunks"));
             }
 

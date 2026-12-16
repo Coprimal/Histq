@@ -379,14 +379,16 @@ internal sealed partial class RepoTabSession : IDisposable
         HostingShownChanged(shown);
     }
 
-    /// <summary>Stops the reads (their git processes are killed), the auto-fetch timer and the code host's store, and
-    /// raises nothing more. UI thread; the tab closed, or its layout was unmounted (keep-alive) or its window
-    /// closed.</summary>
+    /// <summary>Stops the AI chat's turn, the reads (their git processes are killed), the auto-fetch timer and the code
+    /// host's store, and raises nothing more. UI thread; the tab closed, or its layout was unmounted (keep-alive) or its
+    /// window closed.</summary>
     public void Dispose()
     {
         if (_disposed)
             return;
         _disposed = true;
+        // First: the chat's running turn stops before its stream sends anything more.
+        DisposeAIChat();
         StopReach();
         StopTool();
         RepoWatcher? watcher;
