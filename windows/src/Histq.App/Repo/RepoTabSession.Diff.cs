@@ -402,6 +402,10 @@ internal sealed partial class RepoTabSession
         if (DiffSizeCheck.Input(objects) is not { } input)
             return null;
         string output;
+#if HISTQ_QA
+        // Gate B1: only a blame read's flow is bound (QaToolStages.BindArmed); a diff's size check stamps nothing.
+        QaToolStages.Stamp(QaToolStage.SizeCheckStart);
+#endif
         try
         {
             output = (await runner.RunAsync(
@@ -412,6 +416,12 @@ internal sealed partial class RepoTabSession
         {
             return null;
         }
+#if HISTQ_QA
+        finally
+        {
+            QaToolStages.Stamp(QaToolStage.SizeCheckEnd);
+        }
+#endif
 
         return DiffSizeCheck.Largest(objects, output) is { } largest ? Math.Max(size, largest) : null;
     }

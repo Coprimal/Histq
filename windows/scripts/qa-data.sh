@@ -113,10 +113,12 @@
 #       with its stages, region count, line length and size, file count or ref counts; a failing zip is deleted). An
 #       unzipped copy's index holds stale stat data: in the VM run `git update-index -q --refresh` in the fresh copy
 #       before any timing.
-#   windows/scripts/qa-data.sh check-tool <tool-walk.json> <limitMs>
+#   windows/scripts/qa-data.sh check-tool <tool-walk.json> <limitMs> [--warm]
 #       Checks a -HistqToolWalk output: ok, and medianFirstRowsMs <= limitMs (an integer; 160 for the file history
 #       gate). Prints each run's firstRowsMs, doneMs, chunksDoneMs (a blame) and rows, then PASS or FAIL; exits 1 on
-#       FAIL.
+#       FAIL. With --warm (a -HistqToolWalk <tool>,<runs>,warm output; gate B1): grades ok and warmMedianFirstRowsMs
+#       (runs 2..n) <= limitMs instead (missing: FAIL), and prints coldFirstRowsMs (run 1), the plain
+#       medianFirstRowsMs and each run's stages (ms from the select) as INFO.
 #   windows/scripts/qa-data.sh check-conflict-writes <conflict-run.json> [--chooser <kind>]
 #       Grades a -HistqConflictRun output with write steps (save, chunks, take:a|b, keep, delete, mergetool[:<tool>],
 #       leave[:save|dont|cancel]) on a fresh fx-conflicts copy: ok, every step ok, at least one write step,
@@ -1621,7 +1623,7 @@ set -euo pipefail
 
 die() { echo "qa-data: $*" >&2; exit 1; }
 usage() {
-  echo "usage: qa-data.sh fixtures [out] [name...] | perf-fixtures [out] | check-tool <tool-walk.json> <limitMs>" \
+  echo "usage: qa-data.sh fixtures [out] [name...] | perf-fixtures [out] | check-tool <tool-walk.json> <limitMs> [--warm]" \
     "| check-conflict <conflict-run.json> <limitMs> | check-conflict-writes <conflict-run.json> [--chooser <kind>]" \
     "| check-rebase <rebase-run.json> | check-activity <activity-log.json> [--secret <text>]... <title>..." \
     "| check-longline <long-line.json> <conflict-run.json> <limitMs>" \
@@ -2054,16 +2056,18 @@ PY
 )
 
 check_tool() {
-  [ $# -eq 2 ] || usage
+  [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "${3:-}" = --warm ]; } || usage
   [ -f "$1" ] || die "no such file: $1"
   is_count "$2" || die "<limitMs> must be a positive number"
-  python3 -I - "$1" "$2" <<'PY'
+  python3 -I - "$1" "$2" "${3:-}" <<'PY'
 import json
 import sys
 
-path, limit = sys.argv[1], int(sys.argv[2])
+path, limit, warm = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "--warm"
 with open(path, encoding="utf-8-sig") as f:
     probe = json.load(f)
+STAGES = ("select", "sizeCheckStart", "sizeCheckEnd", "bytesRead", "contentPosted", "contentShown", "firstDraw",
+          "porcelainStart", "porcelainFirstChunk")
 
 
 def number(value):
@@ -2074,13 +2078,21 @@ print(f"INFO  spec: {probe.get('spec')}  measure: {probe.get('measure')}")
 for index, run in enumerate(probe.get("runs") or [], 1):
     chunks = f" chunksDoneMs={run['chunksDoneMs']}" if "chunksDoneMs" in run else ""
     print(f"INFO  run {index}: firstRowsMs={run.get('firstRowsMs')} doneMs={run.get('doneMs')}{chunks} rows={run.get('rows')}")
+if warm:
+    for index, run in enumerate(probe.get("runs") or [], 1):
+        stages = run.get("stages") if isinstance(run.get("stages"), dict) else {}
+        text = " ".join(f"{name}={stages[name]}" for name in STAGES if name in stages)
+        print(f"INFO  run {index}{' (cold)' if run.get('cold') is True else ''} stages: {text or '-'}")
+    print(f"INFO  coldFirstRowsMs: {json.dumps(probe.get('coldFirstRowsMs'))}"
+          f"  medianFirstRowsMs (all runs): {json.dumps(probe.get('medianFirstRowsMs'))}")
 failed = False
 if probe.get("ok") is not True:
     print(f"FAIL  ok: {json.dumps(probe.get('ok'))}  error: {probe.get('error')}")
     failed = True
-median = number(probe.get("medianFirstRowsMs"))
+key = "warmMedianFirstRowsMs" if warm else "medianFirstRowsMs"
+median = number(probe.get(key))
 ok = median is not None and median <= limit
-print(f"{'PASS' if ok else 'FAIL'}  medianFirstRowsMs <= {limit}: {json.dumps(probe.get('medianFirstRowsMs'))}")
+print(f"{'PASS' if ok else 'FAIL'}  {key} <= {limit}: {json.dumps(probe.get(key))}")
 sys.exit(1 if failed or not ok else 0)
 PY
 }

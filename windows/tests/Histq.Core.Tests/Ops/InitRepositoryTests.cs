@@ -1,0 +1,178 @@
+// Key feature and security tests for InitRepositoryAsync: it makes a repository in an empty folder, in a folder that
+// already holds files (left untouched and untracked) and in a missing folder whose parent exists; it refuses a missing
+// parent and a UNC path before git runs, creating nothing. The drive root, device path and user profile refusals are
+// checked on the pure string rule (both flavors, a stand-in profile), so no test ever hands a real root or the real
+// profile to git; the refusal tests use a runner whose git does not exist, so a broken guard fails without running git.
+// Ported from GitOperations.swift at dc864cb (initRepository 1748; the Mac has no test for it).
+namespace Histq.Core.Tests;
+
+public sealed class InitRepositoryTests
+{
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task InitRepositoryCreatesARepositoryInAnEmptyFolder()
+    {
+        var temp = Fixtures.MakeTempDirectory("HistqInit");
+        try
+        {
+            var folder = Path.Combine(temp, "empty");
+            Directory.CreateDirectory(folder);
+            var (runner, env) = await GitIn(temp);
+
+            await GitOperations.InitRepositoryAsync(folder, runner, env, Token);
+
+            Assert.Equal(folder, await TopLevel(runner, folder, env), ignoreCase: OperatingSystem.IsWindows());
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(temp);
+        }
+    }
+
+    [Fact]
+    public async Task InitRepositoryKeepsTheFilesOfAFolderThatHoldsSome()
+    {
+        var temp = Fixtures.MakeTempDirectory("HistqInit");
+        try
+        {
+            var folder = Path.Combine(temp, "project");
+            Directory.CreateDirectory(Path.Combine(folder, "src"));
+            await File.WriteAllTextAsync(Path.Combine(folder, "README.md"), "# Project\n", Token);
+            await File.WriteAllTextAsync(Path.Combine(folder, "src", "main.c"), "int main(void) { return 0; }\n", Token);
+            var before = Fixtures.Snapshot(folder);
+            var (runner, env) = await GitIn(temp);
+
+            await GitOperations.InitRepositoryAsync(folder, runner, env, Token);
+
+            Assert.Equal(folder, await TopLevel(runner, folder, env), ignoreCase: OperatingSystem.IsWindows());
+            var after = Fixtures.Snapshot(folder)
+                .Where(entry => entry != ".git" && !entry.StartsWith(".git" + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                .ToArray();
+            Assert.Equal(before, after);
+            var status = (await runner.RunAsync(["status", "--porcelain"], folder, env, ct: Token)).Text;
+            Assert.Equal(["?? README.md", "?? src/"], status.Split('\n', StringSplitOptions.RemoveEmptyEntries));
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(temp);
+        }
+    }
+
+    [Fact]
+    public async Task InitRepositoryCreatesAMissingFolderWhoseParentExists()
+    {
+        var temp = Fixtures.MakeTempDirectory("HistqInit");
+        try
+        {
+            var folder = Path.Combine(temp, "new-repo");
+            var (runner, env) = await GitIn(temp);
+
+            await GitOperations.InitRepositoryAsync(folder + Path.DirectorySeparatorChar, runner, env, Token);
+
+            Assert.True(Directory.Exists(folder));
+            Assert.Equal(folder, await TopLevel(runner, folder, env), ignoreCase: OperatingSystem.IsWindows());
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(temp);
+        }
+    }
+
+    [Fact]
+    public async Task InitRepositoryRefusesAMissingParentAndCreatesNothing()
+    {
+        var temp = Fixtures.MakeTempDirectory("HistqInit");
+        try
+        {
+            var parent = Path.Combine(temp, "missing");
+            var folder = Path.Combine(parent, "repo");
+
+            var error = await Assert.ThrowsAsync<IOException>(
+                () => GitOperations.InitRepositoryAsync(folder, NoGit(), new Dictionary<string, string>(), Token));
+
+            Assert.Contains("parent folder must exist", error.Message, StringComparison.Ordinal);
+            Assert.False(Directory.Exists(parent));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(temp));
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(temp);
+        }
+    }
+
+    [Theory]
+    [InlineData(@"\\histq-test.invalid\share\repo")]
+    [InlineData("//histq-test.invalid/share/repo")]
+    public async Task InitRepositoryRefusesAUncPathBeforeGitRuns(string path)
+    {
+        if (!OperatingSystem.IsWindows() && path.StartsWith('/'))
+        {
+            // `//x` is a plain absolute path on POSIX; the rule itself is checked in the theory below.
+            return;
+        }
+
+        var error = await Assert.ThrowsAsync<IOException>(
+            () => GitOperations.InitRepositoryAsync(path, NoGit(), new Dictionary<string, string>(), Token));
+
+        Assert.Contains(
+            OperatingSystem.IsWindows() ? "network and device paths" : "not a full path", error.Message,
+            StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(@"\\histq-test.invalid\share\repo", "NetworkOrDevicePath")]
+    [InlineData("//histq-test.invalid/share/repo", "NetworkOrDevicePath")]
+    [InlineData(@"\\?\C:\repo", "NetworkOrDevicePath")]
+    [InlineData(@"\\.\C:\repo", "NetworkOrDevicePath")]
+    [InlineData(@"\??\C:\repo", "NetworkOrDevicePath")]
+    [InlineData(@"C:\", "DriveRoot")]
+    [InlineData("C:/", "DriveRoot")]
+    [InlineData(@"d:\", "DriveRoot")]
+    [InlineData(@"C:\Projects\..", "DriveRoot")]
+    [InlineData(@"C:\Users\me", "UserProfile")]
+    [InlineData(@"c:\users\ME\", "UserProfile")]
+    [InlineData(@"C:\Users\me\Projects\..", "UserProfile")]
+    [InlineData("C:", "NotFullPath")]
+    [InlineData("C:repo", "NotFullPath")]
+    [InlineData(@"\repo", "NotFullPath")]
+    [InlineData("repo", "NotFullPath")]
+    [InlineData("", "NotFullPath")]
+    [InlineData(@"C:\Users\me\Projects\app", "None")]
+    [InlineData(@"C:\Users", "None")]
+    [InlineData(@"D:\repo", "None")]
+    public void InitDestinationRuleOnWindows(string path, string expected)
+    {
+        Assert.Equal(expected, GitOperations.InitDestinationRefusal(path, @"C:\Users\me", PathFlavor.Windows).ToString());
+    }
+
+    [Theory]
+    [InlineData("/", "DriveRoot")]
+    [InlineData("/home/..", "DriveRoot")]
+    [InlineData("/home/me", "UserProfile")]
+    [InlineData("/home/me/", "UserProfile")]
+    [InlineData("repo", "NotFullPath")]
+    [InlineData("/home/me/projects/app", "None")]
+    [InlineData("/home/ME", "None")]
+    public void InitDestinationRuleOnPosix(string path, string expected)
+    {
+        Assert.Equal(expected, GitOperations.InitDestinationRefusal(path, "/home/me", PathFlavor.Posix).ToString());
+    }
+
+    /// <summary>A runner and a hermetic environment (HOME in <paramref name="temp"/>).</summary>
+    private static async Task<(GitRunner Runner, Dictionary<string, string> Env)> GitIn(string temp)
+    {
+        var home = Path.Combine(temp, "home");
+        Directory.CreateDirectory(home);
+        return (new GitRunner(await Fixtures.GitAsync()), Fixtures.HermeticEnvironment(home));
+    }
+
+    /// <summary>A runner whose git does not exist: a refusal that failed to stop the call would not run git.</summary>
+    private static GitRunner NoGit() => new(Path.Combine(Path.GetTempPath(), $"histq-no-git-{Guid.NewGuid():N}"));
+
+    private static async Task<string> TopLevel(GitRunner runner, string folder, IReadOnlyDictionary<string, string> env)
+    {
+        var text = (await runner.RunAsync(["rev-parse", "--show-toplevel"], folder, env, ct: Token)).Text.Trim();
+        return Path.GetFullPath(text);
+    }
+}
