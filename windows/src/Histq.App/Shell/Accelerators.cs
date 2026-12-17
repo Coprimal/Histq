@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Histq.App.Conflict;
 using Histq.App.Editor;
+using Histq.App.Palette;
 using Histq.App.Repo;
 using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
@@ -56,9 +57,10 @@ internal enum KeyFocus
 /// and F10 (the app menu; only without modifiers, so Shift+F10 reaches the focused control). Windows: Ctrl+9 selects the
 /// last tab (Windows' convention; the Mac's Cmd+9 the ninth). The Commit group (Commit, Stage All & Commit, Stage All,
 /// Unstage All, Focus Commit Message) is never run here: the WIP panel runs it while it shows
-/// (<see cref="Detail.WipPanel"/>). The commands whose action comes in a later phase (Command Palette, Keyboard
-/// Shortcuts, File History) and those with no Windows action yet (Create Branch, Open in Terminal) resolve but leave the
-/// key to the focused control.
+/// (<see cref="Detail.WipPanel"/>). The commands whose action comes in a later phase (Keyboard Shortcuts) and those with
+/// no Windows action yet (Create Branch, Open in Terminal) resolve but leave the key to the focused control. Command
+/// Palette toggles the palette (<see cref="CommandPalette"/>), File History opens the file search
+/// (<see cref="FileSearchModal"/>); while one of them shows, its popup takes the keys typed in it.
 /// <para>
 /// Ctrl+Alt chords are left alone while a text control has the focus (AltGr is Ctrl+Alt: typing wins). A dialog up in
 /// the window takes the key and nothing runs (the tabs behind an unsaved-edit prompt never switch). A held key repeats
@@ -273,14 +275,21 @@ internal static class Accelerators
                 && window.Tabs.Tabs[index].Path is { } path:
                 ExplorerReveal.Show(window, "Show in Explorer", path, "The repository's folder is gone.");
                 break;
+            case ShortcutCommand.CommandPalette:
+                // Opens the palette over the window, or closes it (HistqApp.swift togglePalette at d4ecc67).
+                CommandPalette.Toggle(window);
+                break;
+            case ShortcutCommand.FileHistory when session is not null:
+                // Repository › File History…: the file search that opens a file's history (showFileHistory at d4ecc67).
+                FileSearchModal.Show(window, session, FileSearchMode.History);
+                break;
         }
     }
 
     /// <summary>The commands that resolve but have no Windows action in this build: their key goes on to the focused
     /// control and their menu item, if any, is greyed.</summary>
-    internal static bool IsPending(ShortcutCommand command) => command is ShortcutCommand.CommandPalette
-        or ShortcutCommand.KeyboardShortcuts or ShortcutCommand.FileHistory or ShortcutCommand.CreateBranch
-        or ShortcutCommand.OpenInTerminal;
+    internal static bool IsPending(ShortcutCommand command) => command is ShortcutCommand.KeyboardShortcuts
+        or ShortcutCommand.CreateBranch or ShortcutCommand.OpenInTerminal;
 
     /// <summary>Apply Patch…'s check (RepoMenus.repository at 888c259): a repo tab with its rows and no operation
     /// running.</summary>

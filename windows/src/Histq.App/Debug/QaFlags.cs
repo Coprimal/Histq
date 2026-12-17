@@ -163,6 +163,11 @@ namespace Histq.App
     /// then every Settings search row with a reveal id searched, its result clicked and its row checked on its page
     /// (tagged, shown, in view) with the click's timings, into <c>Probes\settings-reveal.json</c>, then exit; see
     /// <see cref="QaSettingsRun"/>.</item>
+    /// <item><c>-HistqPaletteProbe open|type|file-search</c> (with <c>-HistqStateDir</c> and, for type and file-search,
+    /// a repo tab, e.g. <c>-HistqOpen &lt;fx-many-refs&gt;</c> or <c>&lt;fx-many-files&gt;</c>, alone; M11 gate P1): the
+    /// command palette opened through its key's path (its first rows' frame, the UI thread's frame gaps), typed into, or
+    /// the file search's load and typing, into <c>Probes\palette-&lt;case&gt;.json</c>, then exit; see
+    /// <see cref="QaPaletteRun"/>.</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -292,6 +297,9 @@ namespace Histq.App
         /// <c>-HistqSettingsProbe</c>.</summary>
         private readonly QaSettingsRun? _settingsRun;
 
+        /// <summary>The palette probe (<see cref="QaPaletteRun"/>); null without <c>-HistqPaletteProbe</c>.</summary>
+        private readonly QaPaletteRun? _paletteRun;
+
         private QaFlags(
             string? openWorkspace, string? saveWorkspace, QaTabProbes? tabProbes, QaRowClickProbe? rowProbe,
             QaRepoProbes? repoProbes, QaSshProbe? sshProbe, QaNetEnvProbe? netEnvProbe,
@@ -300,8 +308,10 @@ namespace Histq.App
             QaSubmoduleProbe? submoduleProbe, QaCloneDialogProbe? cloneDialogProbe, QaPatchProbe? patchProbe,
             QaHtmlRun? htmlRun, QaSignInRun? signInRun, QaPrRun? prRun, QaAvatarRun? avatarRun, string? openSettings,
             QaAIRun? aiRun, QaAIChatRun? aiChatRun, QaTerminalRun? terminalRun, QaTerminalCaseRun? terminalCaseRun,
-            QaLayoutRun? layoutRun, QaShortcutRun? shortcutRun, QaPrefsRun? prefsRun, QaSettingsRun? settingsRun)
+            QaLayoutRun? layoutRun, QaShortcutRun? shortcutRun, QaPrefsRun? prefsRun, QaSettingsRun? settingsRun,
+            QaPaletteRun? paletteRun)
         {
+            _paletteRun = paletteRun;
             _settingsRun = settingsRun;
             _layoutRun = layoutRun;
             _shortcutRun = shortcutRun;
@@ -372,7 +382,7 @@ namespace Histq.App
                 QaAvatarRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)), QaAIRun.Read(arguments),
                 QaAIChatRun.Read(arguments), QaTerminalRun.Read(arguments), QaTerminalCaseRun.Read(arguments),
                 QaLayoutRun.Read(arguments), QaShortcutRun.Read(arguments), QaPrefsRun.Read(arguments),
-                QaSettingsRun.Read(arguments));
+                QaSettingsRun.Read(arguments), QaPaletteRun.Read(arguments));
         }
 
         /// <summary>
@@ -405,6 +415,7 @@ namespace Histq.App
             _shortcutRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _prefsRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _settingsRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _paletteRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);

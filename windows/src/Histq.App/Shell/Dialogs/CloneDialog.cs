@@ -17,7 +17,7 @@
 // (137-141), startClone's profile and remember (345-385), the repository list (cloneAccounts, cloneAccount,
 // loadRepositoriesIfNeeded, refreshRepositories, selectRepository, loadRepositories, fetchRepositories,
 // isGitHubConnected, repoList, repoListError: 478-628), the CloneCard's Source picker and titles (851-958),
-// RepositoryRow (1003-1060) and RepositoryPicker (1062-1297), with FuzzyRank.swift's ranking for the search.
+// RepositoryRow (1003-1060) and RepositoryPicker (1062-1297), with Core FuzzyRank's ranking for the search (M11 task 6.4).
 // Windows deviations: every kind's accounts are listed, as on the Mac, but a listed repository is cloned only from an
 // https link git would give the account's token to (CloneRefusal; the Mac clones any link); the list sits in the dialog under a search
 // box (no popover: a pick is the list's selection, so Up/Down in the search box pick, where the Mac's only
@@ -688,118 +688,28 @@ internal static class CloneRepos
     }
 
     /// <summary><paramref name="groups"/> with the repositories that every keyword of <paramref name="query"/> hits
-    /// (on the name and <c>owner/name</c>), best first, grouped by owner in the order of each owner's best hit; all of
+    /// (on the name and <c>owner/name</c>; Core <see cref="FuzzyRank"/>, every hit, as WelcomeView.swift 1284-1290 at
+    /// d4ecc67 ranks them), best first, grouped by owner in the order of each owner's best hit; all of
     /// <paramref name="groups"/> for an empty query. Any thread.</summary>
     public static IReadOnlyList<RepoGroup> Filter(IReadOnlyList<RepoGroup> groups, string query)
     {
-        string[] keywords = Keywords(query);
-        if (keywords.Length == 0)
+        if (FuzzyRank.Keywords(query).Count == 0)
             return groups;
-        var scored = new List<(HostedCloneRepository Repo, int Score, int Length, int Index)>();
-        int index = 0;
-        foreach (HostedCloneRepository repo in groups.SelectMany(group => group.Repos))
-        {
-            string[] texts = [repo.Name.ToLowerInvariant(), repo.FullName.ToLowerInvariant()];
-            if (Score(texts, keywords) is { } score)
-                scored.Add((repo, score, texts[0].Length, index));
-            index++;
-        }
-
+        List<HostedCloneRepository> repos = [.. groups.SelectMany(group => group.Repos)];
+        List<IReadOnlyList<string>> texts =
+            [.. repos.Select(repo => (IReadOnlyList<string>)[repo.Name.ToLowerInvariant(), repo.FullName.ToLowerInvariant()])];
         var result = new List<(string Owner, List<HostedCloneRepository> Repos)>();
-        foreach (var hit in scored.OrderByDescending(hit => hit.Score).ThenBy(hit => hit.Length).ThenBy(hit => hit.Index))
+        foreach (int index in FuzzyRank.Rank(texts, query, repos.Count))
         {
-            int group = result.FindIndex(each => string.Equals(each.Owner, hit.Repo.Owner.Login, StringComparison.Ordinal));
+            HostedCloneRepository repo = repos[index];
+            int group = result.FindIndex(each => string.Equals(each.Owner, repo.Owner.Login, StringComparison.Ordinal));
             if (group >= 0)
-                result[group].Repos.Add(hit.Repo);
+                result[group].Repos.Add(repo);
             else
-                result.Add((hit.Repo.Owner.Login, [hit.Repo]));
+                result.Add((repo.Owner.Login, [repo]));
         }
 
         return [.. result.Select(each => new RepoGroup(each.Owner, each.Repos))];
-    }
-
-    // FuzzyRank.swift at 76522de: each keyword must hit one of the texts as the whole text (6), a prefix (5), a word
-    // start (4), anywhere (3) or an in-order abbreviation within a short span (2); a row scores the sum of its
-    // keywords' best hits.
-
-    private static string[] Keywords(string query) =>
-        query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Select(each => each.ToLowerInvariant()).ToArray();
-
-    private static int? Score(string[] texts, string[] keywords)
-    {
-        int total = 0;
-        foreach (string keyword in keywords)
-        {
-            int? best = null;
-            foreach (string text in texts)
-            {
-                if (Score(keyword, text) is { } score && (best is null || score > best))
-                    best = score;
-            }
-
-            if (best is null)
-                return null;
-            total += best.Value;
-        }
-
-        return total;
-    }
-
-    private static int? Score(string needle, string haystack)
-    {
-        if (needle.Length == 0 || haystack == needle)
-            return 6;
-        int? best = null;
-        int start = 0;
-        while (start < haystack.Length)
-        {
-            int found = haystack.IndexOf(needle, start, StringComparison.Ordinal);
-            if (found < 0)
-                break;
-            int rank = found == 0 ? 5 : char.IsLetter(haystack[found - 1]) ? 3 : 4;
-            best = Math.Max(best ?? rank, rank);
-            if (rank >= 4)
-                break;
-            start = found + 1;
-        }
-
-        if (best is not null)
-            return best;
-        // Two-letter terms stay contiguous; longer ones may skip letters within a short span.
-        int maxSpan = needle.Length <= 2 ? needle.Length : needle.Length * 3;
-        return HasSubsequence(haystack, needle, maxSpan) ? 2 : null;
-    }
-
-    private static bool HasSubsequence(string haystack, string needle, int maxSpan)
-    {
-        if (needle.Length < 2 || haystack.Length < needle.Length)
-            return false;
-        int start = 0;
-        while (start <= haystack.Length - needle.Length)
-        {
-            int first = haystack.IndexOf(needle[0], start);
-            if (first < 0)
-                return false;
-            int end = first;
-            bool matched = true;
-            for (int each = 1; each < needle.Length; each++)
-            {
-                int next = end + 1 < haystack.Length ? haystack.IndexOf(needle[each], end + 1) : -1;
-                if (next < 0)
-                {
-                    matched = false;
-                    break;
-                }
-
-                end = next;
-            }
-
-            if (matched && end - first + 1 <= maxSpan)
-                return true;
-            start = first + 1;
-        }
-
-        return false;
     }
 }
 

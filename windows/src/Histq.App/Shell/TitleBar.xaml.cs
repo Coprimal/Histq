@@ -42,6 +42,7 @@ public sealed partial class TitleBar : UserControl
     private MenuFlyoutItem _applyPatchItem = null!;
     private MenuFlyoutItem _applyClipboardItem = null!;
     private MenuFlyoutItem _showInExplorerItem = null!;
+    private MenuFlyoutItem _fileHistoryItem = null!;
 
     /// <summary>The app menu's items for a command, whose shortcut text follows the live keys
     /// (<see cref="ShowShortcuts"/>).</summary>
@@ -50,8 +51,9 @@ public sealed partial class TitleBar : UserControl
     /// <summary>The Repository menu's command bar commands, enabled as their buttons as the menu opens.</summary>
     private readonly List<(MenuFlyoutItem Item, ShortcutCommand Command)> _repoItems = [];
 
-    /// <summary>A clicked Clone…, Apply Patch… or Find…, run one tick after the menu has closed: closing it hands the
-    /// keyboard focus back to the logo, after which a dialog, a picker or the find bar takes it.</summary>
+    /// <summary>A clicked Clone…, Apply Patch…, Command Palette…, File History… or Find…, run one tick after the menu has
+    /// closed: closing it hands the keyboard focus back to the logo, after which a dialog, a picker, the palette's or the
+    /// file search's field or the find bar takes it.</summary>
     private Action? _afterMenu;
 
     /// <summary>Alt went down with no other key or click since: its release opens the app menu.</summary>
@@ -136,7 +138,7 @@ public sealed partial class TitleBar : UserControl
     /// <summary>
     /// The app menu (HistqApp.swift makeMainMenu at d4ecc67; Hide and Hide Others dropped): File has New Window, New Tab,
     /// Open…, Clone…, Apply Patch… and Apply Patch from Clipboard (a repo tab whose rows are in, no operation running),
-    /// Command Palette… (greyed until the palette comes), the workspace items (New Workspace, Open Workspace…, Recent
+    /// Command Palette… (<see cref="Palette.CommandPalette"/>), the workspace items (New Workspace, Open Workspace…, Recent
     /// Workspaces ›, Save Workspace As…, Close Workspace; WorkspaceCommands.cs), Save (the editor's, while its Edit tab
     /// shows), Close Tab, Reopen Closed Tab, Select Next / Previous Tab and Select Tab › 1–9 (the Mac hides those nine
     /// rows; their keys work either way), Close Window and Exit (the app menu's Quit). Edit has Undo and Redo
@@ -144,8 +146,8 @@ public sealed partial class TitleBar : UserControl
     /// Find…. View has Show Terminal (Hide Terminal while the selected tab's started drawer shows; HistqApp.swift
     /// 1911-1915 and 2014 at ee39bcc), the layout items (Hide / Show Sidebar and Detail, Move Tabs to the Left or Top,
     /// Classic, Stacked, Columns, Focus, Reset Layout) and Zoom In, Zoom Out and Actual Size (the code font size).
-    /// Repository has Fetch All, Pull, Push, Stash and Pop Stash (as the command bar's buttons), File History… (greyed
-    /// until the file search comes) and Show in Explorer; Window has Maximize / Restore (Zoom) and the open windows;
+    /// Repository has Fetch All, Pull, Push, Stash and Pop Stash (as the command bar's buttons), File History… (the file
+    /// search, <see cref="Palette.FileSearchModal"/>; with a repo tab), Open in Terminal (greyed) and Show in Explorer; Window has Maximize / Restore (Zoom) and the open windows;
     /// Help has Keyboard Shortcuts and About Histq (greyed until their pages come). Every item of a command shows its
     /// live key (<see cref="ShowShortcuts"/>).
     /// </summary>
@@ -167,7 +169,7 @@ public sealed partial class TitleBar : UserControl
         file.Items.Add(_applyPatchItem);
         _applyClipboardItem = Keyed(ShortcutCommand.ApplyClipboardPatch, afterMenu: true);
         file.Items.Add(_applyClipboardItem);
-        file.Items.Add(Pending(ShortcutCommand.CommandPalette));
+        file.Items.Add(Keyed(ShortcutCommand.CommandPalette, afterMenu: true));
         file.Items.Add(new MenuFlyoutSeparator());
         file.Items.Add(Keyed(ShortcutCommand.NewWorkspace));
         file.Items.Add(Keyed(ShortcutCommand.OpenWorkspace));
@@ -246,7 +248,8 @@ public sealed partial class TitleBar : UserControl
         }
 
         repository.Items.Add(new MenuFlyoutSeparator());
-        repository.Items.Add(Pending(ShortcutCommand.FileHistory));
+        _fileHistoryItem = Keyed(ShortcutCommand.FileHistory, afterMenu: true);
+        repository.Items.Add(_fileHistoryItem);
         repository.Items.Add(Pending(ShortcutCommand.OpenInTerminal));
         repository.Items.Add(new MenuFlyoutSeparator());
         _showInExplorerItem = Keyed(ShortcutCommand.ShowInFinder);
@@ -270,7 +273,7 @@ public sealed partial class TitleBar : UserControl
             _tabPositionItem.Text = TabPositionTitle();
             bool canApply = Accelerators.CanApplyPatch(_window.SelectedSession);
             _applyPatchItem.IsEnabled = _applyClipboardItem.IsEnabled = canApply;
-            _showInExplorerItem.IsEnabled = _window.SelectedSession is not null;
+            _showInExplorerItem.IsEnabled = _fileHistoryItem.IsEnabled = _window.SelectedSession is not null;
             foreach ((MenuFlyoutItem item, ShortcutCommand command) in _repoItems)
                 item.IsEnabled = _window.CommandBar.CanRunRepoCommand(command);
             UpdateTerminalItem();

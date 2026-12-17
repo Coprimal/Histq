@@ -1006,6 +1006,59 @@ internal sealed partial class RepoTabSession : IDisposable
         return (real, status);
     }
 
+    /// <summary>The most bytes of <c>git ls-files -z</c> read for the file search: bounded memory whatever the
+    /// index holds.</summary>
+    private const int MaxTrackedFilesBytes = 64 * 1024 * 1024;
+
+    /// <summary>
+    /// The worktree's tracked files (<c>git ls-files -z</c> in its top folder), relative to it as the tools and the
+    /// editor take them (trackedFiles, App/Repo/RepoSession.swift 4130-4140 at d4ecc67): the palette's File History…,
+    /// Blame… and Edit File… search them. Throws <see cref="InvalidOperationException"/> before git is resolved,
+    /// <see cref="GitError"/> when git fails, <see cref="OperationCanceledException"/> when <paramref name="ct"/> is
+    /// cancelled or the session is disposed. Off the UI thread.
+    /// </summary>
+    internal async Task<IReadOnlyList<string>> ReadTrackedFilesAsync(CancellationToken ct)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _cancel.Token);
+        CancellationToken token = linked.Token;
+        (GitRunner runner, Dictionary<string, string> env, string top) = await PatchContextAsync(token).ConfigureAwait(false);
+        GitResult result = await runner.RunAsync(["ls-files", "-z"], top, env, maxStdoutBytes: MaxTrackedFilesBytes,
+            ct: token).ConfigureAwait(false);
+        return System.Text.Encoding.UTF8.GetString(result.Stdout).Split('\0', StringSplitOptions.RemoveEmptyEntries);
+    }
+
+    /// <summary>
+    /// Edit File…'s files (editablePaths, FileSearchModal.swift 1022-1045 at d4ecc67): <paramref name="tracked"/> and the
+    /// status's untracked files, less those the editor never opens, told from what is at hand as
+    /// <see cref="CanEdit"/> tells them (no read): submodules, conflicted files, files deleted in the working tree or the
+    /// index, untracked folders and images (<see cref="ImageSniff.IsImagePath"/>). A file its read refuses (binary, not
+    /// UTF-8, too large, a link) stays: the editor then says why. Pure: any thread.
+    /// </summary>
+    internal static List<string> EditablePaths(
+        IReadOnlyList<string> tracked, WorkingStatus? status, IReadOnlyList<Submodule>? submodules)
+    {
+        IReadOnlyList<StatusEntry> entries = status?.Entries ?? [];
+        // Each path's entry, looked up once (the first, as EntryOf takes it): no scan of the status per file.
+        var changed = new Dictionary<string, StatusEntry>(StringComparer.Ordinal);
+        foreach (StatusEntry entry in entries)
+            changed.TryAdd(entry.Path, entry);
+        var skipped = new HashSet<string>((submodules ?? []).Select(submodule => submodule.Path), StringComparer.Ordinal);
+        IEnumerable<string> untracked = entries.Where(entry => entry.Kind == StatusEntryKind.Untracked).Select(entry => entry.Path);
+        var paths = new List<string>(tracked.Count);
+        foreach (string path in tracked.Concat(untracked))
+        {
+            if (skipped.Contains(path) || path.EndsWith('/') || ImageSniff.IsImagePath(path))
+                continue;
+            if (changed.TryGetValue(path, out StatusEntry? entry)
+                && (entry.Kind == StatusEntryKind.Unmerged || entry.IsSubmodule
+                    || entry.Worktree == StatusEntryChange.Deleted || entry.Index == StatusEntryChange.Deleted))
+                continue;
+            paths.Add(path);
+        }
+
+        return paths;
+    }
+
     /// <summary>
     /// The repo's folders (<see cref="RepoDirectories"/>), resolved once; null for a bare repo (no top folder) or a
     /// network or device one (refused, never probed), which is remembered for the session's life: it is not tried again.

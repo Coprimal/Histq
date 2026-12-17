@@ -88,9 +88,15 @@
 #       newline, one value changed in HEAD, for the diff table's and the blame's 1 MB row). And, made here (hermetic and
 #       fixed like fx-stash), fx-long-conflict.zip (folder long-conflict: main merging feature, stopped on long.txt, its
 #       one conflict region a 1,000,000-byte line (with its newline) on side A, HEAD's, and a short line on side B;
-#       under 2,000,000 bytes). Each of these three is checked on an unzipped copy (prints "OK <name>: ..." with its
-#       stages, region count or line length and size; a failing zip is deleted). An unzipped copy's index holds stale
-#       stat data: in the VM run `git update-index -q --refresh` in the fresh copy before any timing.
+#       under 2,000,000 bytes). Also (M11 gate P1, the file filter gates of phase 9 and the exit) from --perf-extra
+#       fx-many-files.zip (folder many-files: HEAD adds 50,000 small files under pkgNN/modNN/, 50,001 tracked files with
+#       README.md), and fx-many-refs.zip (folder many-refs: the Mac's many-refs recipe, make-fixtures.sh --big 50000
+#       --many-refs in its own scratch root: 502 local branches (main, topic and 500 feature/bNNNN, 200 of them with an
+#       upstream), 5,001 remote refs and 2,000 tags (500 annotated), packed; its origin ../many-refs-origin.git does not
+#       exist, so run it with auto-fetch off). Each of these five is checked on an unzipped copy (prints "OK <name>: ..."
+#       with its stages, region count, line length and size, file count or ref counts; a failing zip is deleted). An
+#       unzipped copy's index holds stale stat data: in the VM run `git update-index -q --refresh` in the fresh copy
+#       before any timing.
 #   windows/scripts/qa-data.sh check-tool <tool-walk.json> <limitMs>
 #       Checks a -HistqToolWalk output: ok, and medianFirstRowsMs <= limitMs (an integer; 160 for the file history
 #       gate). Prints each run's firstRowsMs, doneMs, chunksDoneMs (a blame) and rows, then PASS or FAIL; exits 1 on
@@ -1304,10 +1310,11 @@
 #       readable JSON object, not refused, the runner's verdict (ok true, failedStep null), overridesAtStart and
 #       overridesAtEnd 0, and every row below as expected (the expectations live here, not in the probe). commands:
 #       every default key of every shown command (the catalog's defaults in KeyBindings.cs, listed here) exactly once
-#       and no other row: Global keys resolved at the root to their own id (100 %; commandPalette, keyboardShortcuts,
-#       fileHistory, createBranch and openInTerminal also carry pending true and are graded INFO-PASS "resolved,
-#       handler pending", re-checked as executed at the M11 exit; pending on any other row fails), the Commit group to
-#       its id with the WIP panel shown (wip) and to null at the root, Table and In Context keys to null at the root.
+#       and no other row: Global keys resolved at the root to their own id (100 %; keyboardShortcuts, createBranch and
+#       openInTerminal also carry pending true and are graded INFO-PASS "resolved, handler pending", re-checked as
+#       executed at the M11 exit; commandPalette and fileHistory run since M11 phase 6; pending on any other row fails),
+#       the Commit group to its id with the WIP panel shown (wip) and to null at the root, Table and In Context keys to
+#       null at the root.
 #       fixedKeys (root): Ctrl+Z undo, Ctrl+Y and Ctrl+Shift+Z redo, Ctrl+Q exit, F10 appMenu, Shift+F10 null.
 #       terminal: M10's app-kept keys (Ctrl+`, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Shift+N/T/W, Ctrl+, and Ctrl+1..9) to
 #       their command, Ctrl+W, Ctrl+C, Ctrl+T, Ctrl+Z and F10 to null. text: Ctrl+Alt+F, Ctrl+Alt+J and Ctrl+Z null,
@@ -1354,6 +1361,25 @@
 #       file, 2 on bad arguments. The VM run (task 5.4): a QA build, a fresh state folder with preferences.json
 #       {"autoFetchMinutes":0}, Histq launched with -HistqStateDir <state> -HistqSettingsProbe reveal-all (no repo
 #       needed). Exit 0 when every step ran, 1 otherwise, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
+#   windows/scripts/qa-data.sh check-palette <dir>
+#       Grades a -HistqPaletteProbe run (QaPaletteRun in windows/src/Histq.App/Debug/QaPaletteRun.cs, M11 gate P1):
+#       the palette-<case>.json in <dir> or <dir>/Probes (or a file literally named "Probes\palette-<case>.json"),
+#       exactly one of open, type and file-search. PASS needs a readable JSON object, not refused, ok true with
+#       failedStep null, and per case: open, at least one opening, each with rows >= 1 and its first row realized in the
+#       opening frame (realizedFrame 0 or 1: the CompositionTarget.Rendering events between the call and the row's
+#       container getting its content); type, its opening as open's, the whole snapshot's rows >= the probe's branch
+#       count and >= 500, and one key per character of "checkout b0123", each with its rank in (fresh true) and the
+#       largest frame gap (the UI thread's hold) under 100 ms (the Mac's main-thread stall threshold,
+#       docs/plans/2026-12-14-main-thread-stalls/results.md), the last key's rank with rows >= 1; file-search, files
+#       >= 1, and one key per character of "mod12 file07" graded as type's. maxKeyGapMs is re-derived here from the
+#       keys. INFO: each opening's callMs, realizedMs and maxGapMs, the snapshot's ms, each key's callMs and rankMs,
+#       the file search's placeholder placed in the opening's call (it shows only once something is typed) and load
+#       ms, steps. Prints each check, then "check-palette:
+#       PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2 on bad arguments. The VM run: a QA build, a
+#       fresh state folder with preferences.json {"autoFetchMinutes":0}, a fresh fixture copy (index refreshed), Histq
+#       launched with -HistqStateDir <state> -HistqPaletteProbe open (-HistqOpen <fx-many-refs copy> or none), type
+#       (-HistqOpen <fx-many-refs copy>) or file-search (-HistqOpen <fx-many-files copy>). Exit 0 when every step ran, 1
+#       otherwise, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
 #   windows/scripts/qa-data.sh exit-m10-plan [results-dir]
 #       Prints the M10 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m10/exit): the First
 #       line, Setup (S1 the lock, S2 the VM's status, S3 du of C:\HistqQA and C:\Build\Histq and the VM emptied of
@@ -1426,7 +1452,7 @@ usage() {
     "| pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-terminal-gate <dir> | check-terminal <dir> --case <case> | check-layout <dir> [--baseline <dir>] [--matrix]" \
-    "| check-shortcuts <dir> | check-prefs-live <dir> | check-settings <dir>" \
+    "| check-shortcuts <dir> | check-prefs-live <dir> | check-settings <dir> | check-palette <dir>" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -1617,14 +1643,14 @@ PY
 perf_fixtures() {
   [ $# -le 1 ] || usage
   local out="${1:-$HOME/Downloads/HistqQA-data}"
-  local big=0 extra=0 long_conflict=0 names="" name
+  local big=0 extra=0 long_conflict=0 many_refs=0 names="" name
   if [ -e "$out/fx-big-1m.zip" ]; then
     echo "$out/fx-big-1m.zip exists: skipped"
   else
     big=1
     names="big-1m"
   fi
-  for name in deep-file big-file big-conflict long-line; do
+  for name in deep-file big-file big-conflict long-line many-files; do
     if [ -e "$out/fx-$name.zip" ]; then
       echo "$out/fx-$name.zip exists: skipped"
     else
@@ -1637,7 +1663,12 @@ perf_fixtures() {
   else
     long_conflict=1
   fi
-  [ -n "$names" ] || [ "$long_conflict" -eq 1 ] || return 0
+  if [ -e "$out/fx-many-refs.zip" ]; then
+    echo "$out/fx-many-refs.zip exists: skipped"
+  else
+    many_refs=1
+  fi
+  [ -n "$names" ] || [ "$long_conflict" -eq 1 ] || [ "$many_refs" -eq 1 ] || return 0
   mkdir -p "$out"
   qa_tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-perf.XXXXXX")"
   if [ -n "$names" ]; then
@@ -1662,10 +1693,18 @@ perf_fixtures() {
     long_conflict_fixture "$qa_tmp/fx/long-conflict"
     names="$names long-conflict"
   fi
+  if [ "$many_refs" -eq 1 ]; then
+    # The Mac's many-refs (CONTRIBUTING.md: --big 50000 --many-refs), in a scratch root of its own: it is an APFS clone
+    # of that root's big, which the 1M build above must not be.
+    "$repo_root/scripts/make-fixtures.sh" "$qa_tmp/mr" --big 50000 --many-refs --portable >/dev/null
+    mkdir -p "$qa_tmp/fx"
+    mv "$qa_tmp/mr/many-refs" "$qa_tmp/fx/many-refs"
+    names="$names many-refs"
+  fi
   for name in $names; do
     zip_fixture "$qa_tmp/fx/$name" "$out/fx-$name.zip"
     case "$name" in
-      big-conflict | long-line | long-conflict) check_perf_zip "$name" "$out/fx-$name.zip" ;;
+      big-conflict | long-line | long-conflict | many-files | many-refs) check_perf_zip "$name" "$out/fx-$name.zip" ;;
     esac
   done
 }
@@ -1741,11 +1780,35 @@ perf_zip_facts() (
   local name="$1" dir="$2"
   local git=(env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$dir")
   fail() { echo "qa-data: fx-$name: $*" >&2; exit 1; }
-  [ -n "$("${git[@]}" config --local user.name)" ] || fail "no user.name in the repo's config"
-  [ -n "$("${git[@]}" config --local user.email)" ] || fail "no user.email in the repo's config"
-  [ "$("${git[@]}" config --local core.autocrlf)" = false ] || fail "core.autocrlf is not false in the repo's config"
+  case "$name" in
+    big-conflict | long-line | long-conflict)
+      [ -n "$("${git[@]}" config --local user.name)" ] || fail "no user.name in the repo's config"
+      [ -n "$("${git[@]}" config --local user.email)" ] || fail "no user.email in the repo's config"
+      [ "$("${git[@]}" config --local core.autocrlf)" = false ] || fail "core.autocrlf is not false in the repo's config"
+      ;;
+  esac
   local path stages paths size regions
   case "$name" in
+    many-files)
+      local files
+      files="$("${git[@]}" ls-files | wc -l | tr -d ' ')"
+      [ "$files" = 50001 ] || fail "$files tracked files, not 50,001 (README.md and 50,000 under pkgNN/modNN/)"
+      [ -f "$dir/pkg49/mod49/file19.txt" ] || fail "pkg49/mod49/file19.txt is not in the working tree"
+      echo "$files tracked files (README.md and 50,000 under pkgNN/modNN/), HEAD $("${git[@]}" rev-parse --short HEAD)"
+      ;;
+    many-refs)
+      local heads upstreams remotes tags
+      heads="$("${git[@]}" for-each-ref --format='%(refname)' refs/heads | wc -l | tr -d ' ')"
+      upstreams="$("${git[@]}" for-each-ref --format='%(upstream)' refs/heads | grep -c . || true)"
+      remotes="$("${git[@]}" for-each-ref --format='%(refname)' refs/remotes | wc -l | tr -d ' ')"
+      tags="$("${git[@]}" for-each-ref --format='%(refname)' refs/tags | wc -l | tr -d ' ')"
+      [ "$heads" = 502 ] || fail "$heads local branches, not 502 (main, topic and 500 feature/bNNNN)"
+      [ "$upstreams" = 200 ] || fail "$upstreams local branches with an upstream, not 200"
+      [ "$remotes" = 5001 ] || fail "$remotes remote refs, not 5,001 (origin/HEAD, origin/main, 4,999 others)"
+      [ "$tags" = 2000 ] || fail "$tags tags, not 2,000"
+      echo "$heads local branches ($upstreams with an upstream), $remotes remote refs, $tags tags," \
+        "$("${git[@]}" rev-list --count HEAD) commits on HEAD"
+      ;;
     big-conflict | long-conflict)
       path=Sources/Conflict.swift
       [ "$name" = big-conflict ] || path=long.txt
@@ -9369,7 +9432,7 @@ import sys
 folder = sys.argv[1]
 MISSING = object()
 failed = False
-PENDING = {"commandPalette", "keyboardShortcuts", "fileHistory", "createBranch", "openInTerminal"}
+PENDING = {"keyboardShortcuts", "createBranch", "openInTerminal"}
 # The default keys (KeyBindings.cs Defaults, Display form): Global commands resolve at the root.
 GLOBAL = {
     "settings": ["Ctrl+,"], "keyboardShortcuts": ["Ctrl+/"], "commandPalette": ["Ctrl+K", "Ctrl+P"],
@@ -9771,6 +9834,135 @@ for r in rows:
 steps = probe.get("steps")
 print("INFO  steps: " + (", ".join(v(s, 30) for s in steps) if isinstance(steps, list) else "missing"))
 print("check-settings: FAIL" if failed else "check-settings: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_palette() {
+  [ $# -eq 1 ] || usage
+  [ -d "$1" ] || die "no such folder: $1"
+  python3 -I - "$1" <<'PY'
+import json
+import os
+import re
+import sys
+
+folder = sys.argv[1]
+MISSING = object()
+LIMIT_MS = 100
+TYPED = {"type": "checkout b0123", "file-search": "mod12 file07"}
+failed = False
+
+
+def v(value, limit=300):
+    """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def show(value):
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return v(value, 80) if isinstance(value, str) else type(value).__name__
+
+
+def row(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed |= not ok
+
+
+number = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+count = lambda x: isinstance(x, int) and not isinstance(x, bool)
+
+found = []
+for case in ("open", "type", "file-search"):
+    name = f"palette-{case}.json"
+    for p in (os.path.join(folder, name), os.path.join(folder, "Probes", name), os.path.join(folder, "Probes\\" + name)):
+        if os.path.isfile(p):
+            found.append((case, p))
+            break
+if len(found) != 1:
+    print(f"FAIL  {v(folder)} holds exactly one palette-<case>.json (or under Probes/): found {len(found)}")
+    print("check-palette: FAIL")
+    sys.exit(1)
+case, path = found[0]
+probe = None
+try:
+    with open(path, encoding="utf-8-sig") as f:
+        probe = json.load(f)
+except (OSError, ValueError):
+    probe = None
+if not isinstance(probe, dict):
+    print(f"FAIL  palette-{case}.json is a readable JSON object")
+    print("check-palette: FAIL")
+    sys.exit(1)
+
+row(probe.get("case") == case, f"case {case}: probe {show(probe.get('case', MISSING))}")
+refused = probe.get("refused", MISSING)
+row(refused is False, f"not refused: {show(refused)} {v(probe.get('refusal')) if refused is True else ''}".rstrip())
+if refused is True:
+    print("check-palette: FAIL")
+    sys.exit(1)
+verdict, step = probe.get("ok", MISSING), probe.get("failedStep")
+row(verdict is True and step is None,
+    f"runner verdict ok true, failedStep null: ok {show(verdict)}, failedStep {v(step)}, error {v(probe.get('error'))}")
+
+opens = probe.get("opens", MISSING)
+opens = [o for o in opens if isinstance(o, dict)] if isinstance(opens, list) else []
+for o in opens:
+    print(f"INFO  opening {show(o.get('round', MISSING))}: callMs {show(o.get('callMs', MISSING))}, "
+          f"realizedFrame {show(o.get('realizedFrame', MISSING))}, realizedMs {show(o.get('realizedMs', MISSING))}, "
+          f"rows {show(o.get('rows', MISSING))}, maxGapMs {show(o.get('maxGapMs', MISSING))}, "
+          f"frames {show(o.get('frames', MISSING))}")
+if case in ("open", "type"):
+    row(len(opens) >= 1, f"at least one opening: {len(opens)}")
+    late = [o for o in opens if not (count(o.get("rows")) and o["rows"] >= 1
+                                     and count(o.get("realizedFrame")) and o["realizedFrame"] <= 1)]
+    row(len(opens) >= 1 and not late,
+        "rows realized in the opening frame (rows >= 1, realizedFrame 0 or 1): "
+        + ("all" if not late else ", ".join(f"opening {show(o.get('round'))} frame {show(o.get('realizedFrame', MISSING))}"
+                                            f" rows {show(o.get('rows', MISSING))}" for o in late)))
+    if case == "type":
+        snapshot, branches = probe.get("snapshotRows", MISSING), probe.get("branches", MISSING)
+        need = max(branches, 500) if count(branches) else 500
+        row(count(snapshot) and snapshot >= need,
+            f"snapshot rows >= max(branches, 500) ({need}): rows {show(snapshot)}, branches {show(branches)}")
+        print(f"INFO  snapshot ms {show(probe.get('snapshotMs', MISSING))}")
+else:
+    print(f"INFO  placeholder placed in the opening's call (shown once something is typed): "
+          f"{show(probe.get('placeholderPlacedInCall', MISSING))}")
+    files = probe.get("files", MISSING)
+    row(count(files) and files >= 1, f"files >= 1: {show(files)}")
+    print(f"INFO  file load ms: {show(probe.get('fileLoadMs', MISSING))}")
+
+if case in TYPED:
+    keys = probe.get("keys", MISSING)
+    keys = [k for k in keys if isinstance(k, dict)] if isinstance(keys, list) else []
+    want = len(TYPED[case])
+    row(len(keys) == want and [k.get("typed") for k in keys] == list(range(1, want + 1)),
+        f"one key per character of the fixed text ({want}): {len(keys)}")
+    stale = [k for k in keys if k.get("fresh") is not True]
+    row(len(keys) > 0 and not stale,
+        "every key's rank in: " + ("all" if not stale else ", ".join(show(k.get("typed")) for k in stale)))
+    last = keys[-1].get("rows", MISSING) if keys else MISSING
+    row(count(last) and last >= 1, f"the last key's rank has rows >= 1: {show(last)}")
+    gaps = [k.get("maxGapMs") for k in keys]
+    derived = max(gaps) if gaps and all(number(g) for g in gaps) else None
+    reported = probe.get("maxKeyGapMs", MISSING)
+    row(derived is not None and number(reported) and abs(reported - derived) < 0.05,
+        f"maxKeyGapMs matches the keys: probe {show(reported)}, keys {show(derived)}")
+    row(derived is not None and derived < LIMIT_MS,
+        f"no driven UI-thread hold >= {LIMIT_MS} ms while typing: max frame gap {show(derived)} ms")
+    for k in keys:
+        print(f"INFO  key {show(k.get('typed', MISSING))}: callMs {show(k.get('callMs', MISSING))}, "
+              f"rankMs {show(k.get('rankMs', MISSING))}, rows {show(k.get('rows', MISSING))}, "
+              f"maxGapMs {show(k.get('maxGapMs', MISSING))}, frames {show(k.get('frames', MISSING))}")
+steps = probe.get("steps")
+print("INFO  steps: " + (", ".join(v(s, 30) for s in steps) if isinstance(steps, list) else "missing"))
+print("check-palette: FAIL" if failed else "check-palette: PASS")
 sys.exit(1 if failed else 0)
 PY
 }
@@ -14227,6 +14419,7 @@ case "$command" in
   check-shortcuts) check_shortcuts "$@" ;;
   check-prefs-live) check_prefs_live "$@" ;;
   check-settings) check_settings "$@" ;;
+  check-palette) check_palette "$@" ;;
   check-rows) check_rows "$@" ;;
   check-scroll) check_scroll "$@" ;;
   dump) dump "$@" ;;
