@@ -218,12 +218,23 @@ namespace Histq.App
                 presenter.Restore();
             app.Move(new PointInt32(work.X, work.Y));
             var target = new SizeInt32((int)Math.Round(width * scale), (int)Math.Round(height * scale));
-            app.ResizeClient(target);
-            var clock = Stopwatch.StartNew();
-            while (app.ClientSize != target && clock.Elapsed < ResizeLimit)
-                await Task.Delay(Poll);
-            await QaTabProbes.FramesAsync(2);
-            SizeInt32 actual = app.ClientSize;
+            // With the content extended into the title bar, ResizeClient leaves the client area off by the caption's
+            // height: ask again with that difference taken off (a few tries), and still fail on any other size.
+            var ask = target;
+            SizeInt32 actual = default;
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                SizeInt32 before = app.ClientSize;
+                app.ResizeClient(ask);
+                var clock = Stopwatch.StartNew();
+                while (app.ClientSize == before && before != target && clock.Elapsed < ResizeLimit)
+                    await Task.Delay(Poll);
+                await QaTabProbes.FramesAsync(2);
+                actual = app.ClientSize;
+                if (actual == target)
+                    break;
+                ask = new SizeInt32(ask.Width + target.Width - actual.Width, ask.Height + target.Height - actual.Height);
+            }
             lock (_gate)
                 _result.ActualClientSize = new Extent(Epx(actual.Width, scale), Epx(actual.Height, scale));
             if (actual != target)
