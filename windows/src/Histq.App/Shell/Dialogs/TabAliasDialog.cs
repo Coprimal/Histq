@@ -32,6 +32,9 @@ internal sealed partial class TabAliasDialog : ContentDialog
         {
             PlaceholderText = name.Length == 0 ? "Alias" : name,
             Text = DisplayText.Sanitize(alias),
+            // Follow-up #54: what Core keeps of an alias (WindowTabs.SetAlias caps it at the same count; the Mac's
+            // TabAliasModal has no limit).
+            MaxLength = DisplayText.MaxLength,
             IsSpellCheckEnabled = false,
             IsTextPredictionEnabled = false,
         };

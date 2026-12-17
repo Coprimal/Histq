@@ -710,7 +710,9 @@ internal sealed partial class FileListView : Grid
 
     /// <summary>
     /// Checkout File from This Commit (ported from GraphMenus.swift checkoutFile at 888c259): asks first only when the
-    /// status handed out lists the file ("Its staged and unstaged changes are lost."), then writes the file as
+    /// file has a local change ("Its staged and unstaged changes are lost."), the status read again off the UI thread
+    /// when the one handed out does not list it (<see cref="RepoTabSession.HasLocalChangeNowAsync"/>: an edit not
+    /// handed out yet is never overwritten without the question; M6 follow-up), then writes the file as
     /// <paramref name="commit"/> has it to the index and the working tree.
     /// </summary>
     private static async Task CheckoutFileAsync(IRepoMenuHost host, FileChange file, string commit)
@@ -718,7 +720,8 @@ internal sealed partial class FileListView : Grid
         try
         {
             RepoTabSession session = host.Session;
-            if (session.HasLocalChange(file.Path)
+            if (await session.HasLocalChangeNowAsync(
+                    file.Path, $"Checkout {file.Name} from {CompareTarget.Short(commit)}")
                 && (host.XamlRoot is not { } root
                     || !await ConfirmDialog.AskAsync(root,
                         new DialogText("Replace ").Code(file.Name).Text(" with its version from ")

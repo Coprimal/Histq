@@ -74,8 +74,8 @@
 // Ask AI on a failure toast (RepoSession+AIChat.swift 103-127 askAIAboutFailure, RepoSession.swift 7034-7050 report at
 // ee39bcc): an operation's failure toast (not a stop on conflicts) carries its title and git's whole message, and a
 // failed commit's message only when the commit box could not put it back because the box changed meanwhile
-// (WriteProblem.AskAI, RepoOperation.AskAI; WIPPanel.swift 1004-1032); nothing about it is sent before the click. The
-// click opens a new chat in its own call; off the UI thread the text is filtered with the worktree's `.aiignore`,
+// (WriteProblem.AskAI, RepoOperation.LostMessage; WIPPanel.swift 1004-1032); nothing about it is sent before the click.
+// The click opens a new chat in its own call; off the UI thread the text is filtered with the worktree's `.aiignore`,
 // redacted and cut (AIPrompts.ChatErrorContext), then sent as data blocks.
 // Windows:
 // - `.aiignore` is read in the worktree's root (as the chat's), the Mac's in the tab's folder.

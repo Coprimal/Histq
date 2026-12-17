@@ -724,10 +724,13 @@ internal sealed partial class RepoTabSession
     /// <summary>
     /// <see cref="GitOperations.BackgroundFetchAllAsync"/> for this tab (the static autoFetch at 24127bc), off the UI
     /// thread: once the profile is resolved (awaited here, before the write lane), with <see cref="BackgroundNetwork"/>
-    /// and <see cref="PrefKey.PruneOnFetch"/>; then (also after a failure) the refresh of the status and the refs, held
-    /// while the tab is hidden. No own-change mark on the watcher (the Mac's autoFetch marks none): outside changes
-    /// made during the fetch still come in. Null when git is not resolved yet (nothing ran).
-    /// The tab closing cancels it while it waits for the lane, never a running git.
+    /// and <see cref="PrefKey.PruneOnFetch"/>; then the refresh of the status and the refs, held while the tab is
+    /// hidden, after it fetched or after some remotes failed (<see cref="RemoteFetchFailure"/>: the others were
+    /// fetched), never after a tick that fetched nothing (a <c>BackgroundFetchError</c>, a failed listing, the tab
+    /// closing), as the Mac's autoFetch returns before its refresh then (RepoSession.swift 1890-1918 at d4ecc67; M5
+    /// follow-up). No own-change mark on the watcher (the Mac's autoFetch marks none): outside changes made during the
+    /// fetch still come in. Null when git is not resolved yet (nothing ran). The tab closing cancels it while it waits
+    /// for the lane, never a running git.
     /// </summary>
     private Task<IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>?> BackgroundFetchAsync() =>
         Task.Run<IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>?>(async () =>
@@ -737,16 +740,21 @@ internal sealed partial class RepoTabSession
             if (await BackgroundNetwork().ConfigureAwait(false) is not { } network)
                 return null;
             bool prune = _preferences.Get<bool>(PrefKey.PruneOnFetch);
+            IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> tags;
             try
             {
-                return await GitOperations.BackgroundFetchAllAsync(
+                tags = await GitOperations.BackgroundFetchAllAsync(
                     prune, network.Profile, network.Base, network.Runner, _path, network.Credentials, ct: ct)
                     .ConfigureAwait(false);
             }
-            finally
+            catch (RemoteFetchFailure)
             {
                 Request(load: true, worktrees: true, status: true, holdWhileHidden: true);
+                throw;
             }
+
+            Request(load: true, worktrees: true, status: true, holdWhileHidden: true);
+            return tags;
         }, CancellationToken.None);
 
     /// <summary>What a background network command of this tab runs with: the session's runner and base environment

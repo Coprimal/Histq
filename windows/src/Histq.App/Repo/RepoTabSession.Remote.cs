@@ -297,10 +297,11 @@ internal sealed partial class RepoTabSession
     /// <see cref="PrefKey.PullMode"/>, read off the UI thread). With local changes (untracked files alone count as clean:
     /// git's <c>--autostash</c> leaves them out and a plain pull works with them), <see cref="PrefKey.AutoStash"/> picks:
     /// "never" pulls as is, "always" pulls with <c>--autostash</c>, else it asks first (Stash &amp; Pull or Cancel, with
-    /// "Always do this"). The footer shows "Pull" from the click while the preference is read. An auto-stash pull that
-    /// stopped (git keeps the changes until continue or abort) is a warning toast; changes that did not all come back
-    /// are a warning naming their stash. True when it pulled and the changes, if stashed, came back. UI thread; returns
-    /// there.
+    /// "Always do this"). The footer shows "Pull" from the click while the preference is read, and the Pull controls
+    /// are busy (<see cref="WriteAction.Pull"/>) from the click through the read and the question to the pull's end, so
+    /// a second click never queues a second pull nor asks twice (M6 follow-up). An auto-stash pull that stopped (git
+    /// keeps the changes until continue or abort) is a warning toast; changes that did not all come back are a warning
+    /// naming their stash. True when it pulled and the changes, if stashed, came back. UI thread; returns there.
     /// </summary>
     internal async Task<bool> PullAsync(GitOperations.PullMode? mode = null)
     {
@@ -310,39 +311,56 @@ internal sealed partial class RepoTabSession
         if (status is null || (status.Staged.Count == 0 && status.Unstaged.Count == 0 && status.Conflicted.Count == 0))
             return await RunPullAsync(mode, autostash: false);
 
-        Task<bool>? pull = null;
-        // In the click's frame; handed over to the pull's own running status before it ends.
-        RunningOperation reading = BeginRunning(PullTitle);
+        var busy = new WriteKey(WriteAction.Pull);
+        _busy[busy] = _busy.GetValueOrDefault(busy) + 1;
+        WritesChanged?.Invoke();
         try
         {
-            // Off the UI thread: a preference write holds the lock while it saves the file.
-            string preference = await Task.Run(() => _preferences.Get<string>(PrefKey.AutoStash));
-            if (_disposed)
+            Task<bool>? pull = null;
+            // In the click's frame; handed over to the pull's own running status before it ends.
+            RunningOperation reading = BeginRunning(PullTitle);
+            try
+            {
+                // Off the UI thread: a preference write holds the lock while it saves the file.
+                string preference = await Task.Run(() => _preferences.Get<string>(PrefKey.AutoStash));
+                if (_disposed)
+                    return false;
+                if (string.Equals(preference, "never", StringComparison.Ordinal))
+                    pull = RunPullAsync(mode, autostash: false);
+                else if (string.Equals(preference, "always", StringComparison.Ordinal))
+                    pull = RunPullAsync(mode, autostash: true);
+            }
+            finally
+            {
+                EndRunning(reading);
+            }
+
+            if (pull is not null)
+                return await pull;
+            var prompt = new SyncPrompt(
+                new DialogText("Pull with uncommitted changes?"),
+                new DialogText("Stash & Pull puts your changes in a stash, pulls, then brings them back. If they "
+                    + "conflict with what was pulled, they are kept safe in the stash."),
+                "Stash & Pull")
+            {
+                IsDestructive = false,
+                AsksAlways = true,
+            };
+            if (await AskAsync(prompt) != ConfirmChoice.Primary || _disposed)
                 return false;
-            if (string.Equals(preference, "never", StringComparison.Ordinal))
-                pull = RunPullAsync(mode, autostash: false);
-            else if (string.Equals(preference, "always", StringComparison.Ordinal))
-                pull = RunPullAsync(mode, autostash: true);
+            return await RunPullAsync(mode, autostash: true);
         }
         finally
         {
-            EndRunning(reading);
+            // Also on Cancel, a refused question or a throw: the Pull controls never stay busy.
+            int count = _busy.GetValueOrDefault(busy) - 1;
+            if (count > 0)
+                _busy[busy] = count;
+            else
+                _busy.Remove(busy);
+            if (!_disposed)
+                WritesChanged?.Invoke();
         }
-
-        if (pull is not null)
-            return await pull;
-        var prompt = new SyncPrompt(
-            new DialogText("Pull with uncommitted changes?"),
-            new DialogText("Stash & Pull puts your changes in a stash, pulls, then brings them back. If they conflict "
-                + "with what was pulled, they are kept safe in the stash."),
-            "Stash & Pull")
-        {
-            IsDestructive = false,
-            AsksAlways = true,
-        };
-        if (await AskAsync(prompt) != ConfirmChoice.Primary || _disposed)
-            return false;
-        return await RunPullAsync(mode, autostash: true);
     }
 
     /// <summary>The pull itself (the Mac's Write.pull through run and perform): the mode resolved in the write, the

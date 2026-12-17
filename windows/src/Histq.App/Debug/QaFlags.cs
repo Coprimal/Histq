@@ -13508,7 +13508,9 @@ namespace Histq.App
             userinfo.RawLinesWithUserinfo = failLines.Count(line => HasUserinfo(line.Raw, secret));
             userinfo.ShownLinesWithUserinfo = failLines.Count(line => HasUserinfo(line.Shown, secret));
             userinfo.SeededShown = failLines.Any(line => string.Equals(line.Raw, seed, StringComparison.Ordinal));
-            userinfo.ErrorTextUserinfoShown = HasUserinfo(failForm.QaErrorText, secret);
+            // Read while the form still showed it (DialogRunAsync), or now.
+            userinfo.ErrorTextUserinfoShown = userinfo.ErrorTextUserinfoShown == true
+                || HasUserinfo(failForm.QaErrorText, secret);
             int found = failToasts.FindIndex(
                 each => each.Kind == ToastKind.Failure && string.Equals(each.Title, "Clone failed", StringComparison.Ordinal));
             (ToastKind Kind, string Title, string? Detail, string? Message)? failed = found < 0 ? null : failToasts[found];
@@ -13662,6 +13664,19 @@ namespace Histq.App
                 form.QaShow(seed);
             if (during is not null)
                 await during(form);
+            // A failed clone keeps the form open (M11 task 12.3): once it shows its error, Cancel closes it (no outcome
+            // and no toast then).
+            var limit = Stopwatch.StartNew();
+            while (!flow.IsCompleted && !form.QaFailedInForm && limit.Elapsed < FlowLimit)
+                await Task.WhenAny(flow, Task.Delay(Poll));
+            if (!flow.IsCompleted && form.QaFailedInForm)
+            {
+                step.FormKeptOpen = true;
+                step.InlineErrorShown = form.QaErrorText.Length > 0;
+                step.ErrorTextUserinfoShown = _secret is { } secret && HasUserinfo(form.QaErrorText, secret);
+                form.QaStop();
+            }
+
             if (await Task.WhenAny(flow, Task.Delay(FlowLimit)) != flow)
             {
                 form.QaStop();
@@ -13724,7 +13739,9 @@ namespace Histq.App
                     Check(userinfo, "dialogAtClick", userinfo.DialogAtClick == true);
                     Check(userinfo, "startingAtSubmit", userinfo.StartingAtSubmit == true);
                     Check(userinfo, "failed", userinfo.Outcome == nameof(CloneOutcome.Failed));
-                    Check(userinfo, "failureToast", userinfo.FailureToast == true && userinfo.ToastShown == true);
+                    // The Mac keeps the form open with the error (M11 task 12.3): no "Clone failed" toast.
+                    Check(userinfo, "failedInForm", userinfo.FormKeptOpen == true && userinfo.InlineErrorShown == true
+                        && userinfo.FailureToast != true);
                     Check(userinfo, "seededShown", userinfo.SeededShown == true);
                     Check(userinfo, "noUserinfo", userinfo.UserinfoShown == false);
                     Check(userinfo, "folderRemoved", userinfo.FolderLeft == false);
@@ -13846,6 +13863,8 @@ namespace Histq.App
             public int? ShownLinesWithUserinfo { get; set; }
             public bool? SeededShown { get; set; }
             public bool? ErrorTextUserinfoShown { get; set; }
+            public bool? FormKeptOpen { get; set; }
+            public bool? InlineErrorShown { get; set; }
             public bool? FailureToast { get; set; }
             public bool? ToastShown { get; set; }
             public bool? ToastUserinfoShown { get; set; }
@@ -21378,9 +21397,19 @@ namespace Histq.App.Shell.Dialogs
 
         internal bool QaCloneEnabled => Dialog.IsPrimaryButtonEnabled;
 
+        /// <summary>The last clone's outcome kind, set as it ended (also for a failure the form kept open, whose run it
+        /// drops).</summary>
+        private string? _qaOutcome;
+
         /// <summary>The outcome's kind once the clone ended (<c>Cloned</c>, <c>Failed</c>, <c>Stopped</c>); null
         /// before or without one.</summary>
-        internal string? QaOutcome => Run is { IsCompletedSuccessfully: true } run ? run.Result.GetType().Name : null;
+        internal string? QaOutcome =>
+            Run is { IsCompletedSuccessfully: true } run ? run.Result.GetType().Name : _qaOutcome;
+
+        /// <summary>A failed clone kept the form open (M11 task 12.3): its error under the fields, nothing running, the
+        /// dialog still up.</summary>
+        internal bool QaFailedInForm =>
+            _runFailure is not null && Run is null && !_closing && _error.Visibility == Visibility.Visible;
 
         /// <summary>Fills the form as typing does: the URL (its repository name proposed at once), the location, the
         /// folder name and "Clone submodules".</summary>

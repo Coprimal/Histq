@@ -12130,14 +12130,17 @@ elif kind == "clonedialog":
           f" {j(clone.get('submodulesCheckedOut'))}, warning {j(clone.get('submoduleWarning'))}")
     check(info.get("outcome") == "Failed" and info.get("userinfoShown") is False and info.get("seededShown") is True
           and number(info.get("rawLinesWithUserinfo")) and info.get("rawLinesWithUserinfo") >= 1
-          and info.get("shownLinesWithUserinfo") == 0 and info.get("toastUserinfoShown") is False
-          and info.get("copyUserinfoShown") is False and info.get("errorTextUserinfoShown") is False,
+          and info.get("shownLinesWithUserinfo") == 0 and info.get("toastUserinfoShown") in (False, None)
+          and info.get("copyUserinfoShown") in (False, None) and info.get("errorTextUserinfoShown") is False,
           f"a failing https://qa:<password>@ clone shows no userinfo: outcome {j(info.get('outcome'))}, raw lines with it"
           f" {j(info.get('rawLinesWithUserinfo'))}, shown {j(info.get('shownLinesWithUserinfo'))}, toast"
           f" {j(info.get('toastUserinfoShown'))}, copy {j(info.get('copyUserinfoShown'))}, error text"
           f" {j(info.get('errorTextUserinfoShown'))}, any {j(info.get('userinfoShown'))}")
-    check(info.get("failureToast") is True and info.get("folderLeft") is False,
-          f"the failure toast raised and the folder removed: {j(info.get('failureToast'))}, {j(info.get('folderLeft'))}")
+    # M11 task 12.3: a failed clone keeps the form open with its error (the Mac's), no "Clone failed" toast.
+    check(info.get("formKeptOpen") is True and info.get("inlineErrorShown") is True
+          and info.get("failureToast") is not True and info.get("folderLeft") is False,
+          f"the form kept open with its error, no failure toast, the folder removed: {j(info.get('formKeptOpen'))},"
+          f" {j(info.get('inlineErrorShown'))}, {j(info.get('failureToast'))}, {j(info.get('folderLeft'))}")
     if cancel and cancel.get("skipped") is None:
         check(cancel.get("outcome") == "Stopped" and cancel.get("folderLeft") is False,
               f"cancel: outcome {j(cancel.get('outcome'))}, folder left {j(cancel.get('folderLeft'))}")

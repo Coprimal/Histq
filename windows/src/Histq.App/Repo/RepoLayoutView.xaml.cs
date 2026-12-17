@@ -364,7 +364,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _session.PatchConflictsLeft += OnPatchConflictsLeft;
         _session.AskSync = AskSyncAsync;
         _session.AskPushNewBranch = request => !_closed && XamlRoot is { } root
-            ? OperationDialogs.PushNewBranchAsync(root, request.Branch, request.Remotes, request.DefaultRemote)
+            ? OperationDialogs.PushNewBranchAsync(
+                root, request.Branch, request.Remotes, request.DefaultRemote, _session.BranchNameProblemAsync)
             : Task.FromResult<PushNewBranchAnswer?>(null);
         // Before Attach: it shows the operation handed out with the first data.
         _banner = new OperationBanner(_session, FocusPanel2);
@@ -466,8 +467,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         // The bubble first: the chat's turn, stopped by the session's Dispose, then redraws nothing in a closing layout.
         _aiBubble.Release();
         _session.Dispose();
-        // Its toasts (a Trust Host card's retry included) go with it.
-        _window.DismissToasts(this);
+        // Its toasts stay (the Mac's are the window's), without the actions and Ask AI that ran in this session.
+        _window.ReleaseToasts(this);
         _spinnerTimer.Stop();
         _window.Manager.PanelWidthsChanged -= OnPanelWidthsChanged;
         _window.Manager.LayoutChanged -= OnLayoutChanged;
@@ -1571,16 +1572,15 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         panel.CopyRequested += (text, what) => ((IRepoMenuHost)this).Copy(text, what);
         panel.RevealRequested += relative => ExplorerReveal.ShowInRepo(_window, _session.WorktreeRoot, relative);
         panel.TreeModeChanged += OnTreeModeChanged;
-        panel.ToastRequested += (title, detail) => _window.ShowToast(title, detail);
         DetailPanel.Children.Add(panel);
         return _wipDetail = panel;
     }
 
-    /// <summary>A write failed or warned (<see cref="WriteProblem"/>: its kind, title, hint and git's whole message): one
-    /// toast of that kind in this window, this layout's (closed with the tab, <see cref="Close"/>), with its hint's
-    /// action (a rejected push's Pull); a fetch's unknown host key (<see cref="OnHostKeyUntrusted"/>, raised just
-    /// before) gets its Trust Host… action, keyed by its host. An operation's failure gets Ask AI
-    /// (<see cref="AskAIAction"/>).</summary>
+    /// <summary>A write failed or warned (<see cref="WriteProblem"/>: its kind, title, hint and git's whole message):
+    /// one toast of that kind in this window, this layout's (it stays once the layout closed, without its action and
+    /// Ask AI, <see cref="Close"/>), with its hint's action (a rejected push's Pull, a failed commit's Put Back
+    /// Message); a fetch's unknown host key (<see cref="OnHostKeyUntrusted"/>, raised just before) gets its Trust Host…
+    /// action, keyed by its host. An operation's failure gets Ask AI (<see cref="AskAIAction"/>).</summary>
     private void OnWriteFailed(WriteProblem problem)
     {
         (Func<CancellationToken, Task<HostKeyTrust.Host?>> Host, Func<Task> Retry, string Key)? untrusted =

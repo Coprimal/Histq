@@ -2132,15 +2132,15 @@ public sealed partial class SidebarView : UserControl
         }
     }
 
-    /// <summary>Push Mirror to &lt;name&gt;…: "Push a mirror to &lt;name&gt;?" (destructive), then the push. The URL
-    /// shown has its userinfo removed.</summary>
+    /// <summary>Push Mirror to &lt;name&gt;…: "Push a mirror to &lt;name&gt;?" (destructive), then the push. Of the URL
+    /// only its scheme and host show (<see cref="ConfirmDialog.RemoteShown"/>), none when it gives no host.</summary>
     private static async Task PushMirrorAsync(IRepoMenuHost host, string name, string? url)
     {
         try
         {
             DialogText message = new DialogText("Every branch and tag of ").Code(name);
-            if (url is not null)
-                message.Text(" (").Code(DisplayText.RedactUrlCredentials(url)).Text(")");
+            if (ConfirmDialog.RemoteShown(url) is { } shown)
+                message.Text(" (").Code(shown).Text(")");
             message.Text(" is replaced by this repository's: refs that do not exist here are deleted on ").Code(name).Text(".");
             if (host.XamlRoot is { } root
                 && await ConfirmDialog.AskAsync(root, new DialogText("Push a mirror to ").Code(name).Text("?"), message,
@@ -2155,15 +2155,16 @@ public sealed partial class SidebarView : UserControl
         }
     }
 
-    /// <summary>Remove &lt;name&gt;…: "Remove the remote &lt;name&gt;?" (destructive), then the removal. The URL shown
-    /// has its userinfo removed.</summary>
+    /// <summary>Remove &lt;name&gt;…: "Remove the remote &lt;name&gt;?" (destructive), then the removal. Of the URL
+    /// only its scheme and host show (<see cref="ConfirmDialog.RemoteShown"/>), "its URL" when it gives no
+    /// host.</summary>
     private static async Task RemoveRemoteAsync(IRepoMenuHost host, string name, string? url)
     {
         try
         {
             DialogText message = new DialogText("Its remote-tracking branches are deleted here; the repository at ");
-            if (url is not null)
-                message.Code(DisplayText.RedactUrlCredentials(url));
+            if (ConfirmDialog.RemoteShown(url) is { } shown)
+                message.Code(shown);
             else
                 message.Text("its URL");
             message.Text(" is not touched.");

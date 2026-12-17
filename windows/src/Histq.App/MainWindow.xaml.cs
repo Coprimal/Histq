@@ -343,15 +343,16 @@ public sealed partial class MainWindow : Window
 
     /// <summary>Shows a toast of <paramref name="kind"/> (<see cref="ToastHost.Show(ToastKind, string, string?, string?,
     /// ToastAction?, object?, string?, ToastAskAI?)"/>): a failure's hint as <paramref name="detail"/> and git's whole redacted
-    /// <paramref name="message"/> behind its Copy button; <paramref name="owner"/>'s cards close with
-    /// <see cref="DismissToasts"/>; a failure's <paramref name="askAI"/> is its Ask AI.</summary>
+    /// <paramref name="message"/> behind its Copy button; <paramref name="owner"/>'s cards lose their action and Ask
+    /// AI with <see cref="ReleaseToasts"/>; a failure's <paramref name="askAI"/> is its Ask AI.</summary>
     internal void ShowToast(
         ToastKind kind, string title, string? detail, string? message, ToastAction? action = null, object? owner = null,
         ToastAskAI? askAI = null) =>
         Toasts.Show(kind, title, detail, message, action, owner, askAI: askAI);
 
-    /// <summary>Closes the toasts of <paramref name="owner"/> (a tab's layout that closed). UI thread.</summary>
-    internal void DismissToasts(object owner) => Toasts.DismissOwned(owner);
+    /// <summary>The toasts of <paramref name="owner"/> (a tab's layout that closed or was unmounted) stay, without
+    /// their action and Ask AI (<see cref="ToastHost.ReleaseOwned"/>). UI thread.</summary>
+    internal void ReleaseToasts(object owner) => Toasts.ReleaseOwned(owner);
 
     /// <summary>
     /// Shows a fetch's failure toast (<paramref name="title"/>, its hint <paramref name="detail"/>, git's

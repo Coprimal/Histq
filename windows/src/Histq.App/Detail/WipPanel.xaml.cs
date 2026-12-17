@@ -168,7 +168,6 @@ public sealed partial class WipPanel : UserControl
         _unstaged.List.RowKey = (row, combo) => RowKey(row, combo, staged: false);
         _staged.List.RowKey = (row, combo) => RowKey(row, combo, staged: true);
 
-        _commitBox.ToastRequested += (title, detail) => ToastRequested?.Invoke(title, detail);
         _session.WritesChanged += OnWritesChanged;
         _shortcuts.Changed += _commitBox.ShowShortcuts;
         WindowManager.PreferenceChanged += OnPreferenceChanged;
@@ -340,9 +339,6 @@ public sealed partial class WipPanel : UserControl
 
     /// <summary>A card's paths / tree switch was clicked: the new mode (true for the tree), for the preference.</summary>
     internal event Action<bool>? TreeModeChanged;
-
-    /// <summary>A toast to show: its title and text (the commit box's).</summary>
-    internal event Action<string, string>? ToastRequested;
 
     /// <summary>
     /// Shows the WIP row of <paramref name="data"/>: its cards filled from the snapshot's status and the commit box

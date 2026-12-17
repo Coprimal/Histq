@@ -465,16 +465,22 @@ internal sealed partial class RepoTabSession
     /// Removes the submodule at <paramref name="path"/> (its folder, its clone in <c>.git/modules</c>; the removal
     /// staged), titled "Remove submodule &lt;path&gt;"; <paramref name="force"/> loses its local changes (pass it only
     /// once the user confirmed). A remove git refuses for "local modifications" is
-    /// <see cref="RemoveSubmoduleOutcome.HasChanges"/>, its toast led by the Mac's hint. UI thread; returns there.
+    /// <see cref="RemoveSubmoduleOutcome.HasChanges"/>, its toast led by the Mac's hint. One refused because
+    /// <c>.gitmodules</c> has unstaged changes (git's "please stage your changes to .gitmodules") gets its own hint
+    /// first and is <see cref="RemoveSubmoduleOutcome.Failed"/>: Remove Anyway would be refused the same way (M6
+    /// follow-up; the Mac matches "local modifications" only). UI thread; returns there.
     /// </summary>
     internal async Task<RemoveSubmoduleOutcome> RemoveSubmoduleAsync(string path, bool force)
     {
         bool hasChanges = false;
+        bool gitmodulesUnstaged = false;
         var operation = new RepoOperation("Remove submodule " + path)
         {
             ShowsSuccess = true,
             // Set by the refusal below before the runner's catch asks.
-            Hint = error => hasChanges
+            Hint = error => gitmodulesUnstaged
+                ? ".gitmodules has unstaged changes. Stage or discard them, then remove the submodule again."
+                : hasChanges
                 ? "The submodule has uncommitted changes, untracked files or commits not recorded here."
                 : SubmoduleHint(error),
         };
@@ -483,6 +489,12 @@ internal sealed partial class RepoTabSession
             try
             {
                 await ops.RemoveSubmoduleAsync(path, force, ct).ConfigureAwait(false);
+            }
+            catch (GitError error) when (error.StderrTail.Contains(
+                "stage your changes to .gitmodules", StringComparison.OrdinalIgnoreCase))
+            {
+                gitmodulesUnstaged = true;
+                throw;
             }
             catch (GitError error) when (!force
                 && error.StderrTail.Contains("local modifications", StringComparison.Ordinal))

@@ -1,6 +1,7 @@
 using System.Globalization;
 using Histq.App.AI;
 using Histq.App.Repo;
+using Histq.App.Settings;
 using Histq.App.Shell;
 using Histq.App.Theme;
 using Histq.Core;
@@ -25,8 +26,10 @@ namespace Histq.App.Detail;
 /// thread: <c>git log -1 --format=%B</c>, never the sanitized display text) into the fields: its first line, then the
 /// rest; a commit whose fields still read so amends with the message as it is (<c>--no-edit</c>, byte for byte). Amend
 /// off puts the typed text back. Commit clears the box at once (text typed meanwhile is kept); a failure puts the draft
-/// back only into an empty box, else names the lost message in a toast (<see cref="ToastRequested"/>) and its failure
-/// toast's Ask AI sends that message too (WIPPanel.swift 1004-1032 at ee39bcc). Code only.
+/// back only into an empty box, else its one failure card carries the message (after git's, behind Copy), its Put Back
+/// Message button and an Ask AI that sends it too (<see cref="RepoOperation.LostMessage"/>; WIPPanel.swift 1004-1032
+/// at d4ecc67). HEAD's message that Amend could not load shows under the box, in red, as the Mac's ErrorText
+/// (WIPPanel.swift 789 and 964 at d4ecc67), until the next load or commit. Code only.
 /// </para>
 /// <para>
 /// Explain (an <see cref="AIHookButton"/> in the header; WIPPanel.swift 745-800 at ee39bcc, seam <c>explain-wip</c>)
@@ -59,6 +62,9 @@ internal sealed partial class CommitBox : Grid
     /// <summary>A description box 8 lines tall: past it the box scrolls.</summary>
     internal const double DescriptionMaxHeight = 172;
 
+    /// <summary>The most text elements of the error under the box.</summary>
+    private const int ErrorLength = 300;
+
     private const string CommitGlyph = "";
 
     private readonly RepoTabSession _session;
@@ -75,6 +81,10 @@ internal sealed partial class CommitBox : Grid
     private readonly ProgressRing _commitRing;
     private readonly Brush _counterBrush;
     private readonly Brush _overBrush;
+
+    /// <summary>Why HEAD's message did not load for Amend (the Mac's commit card ErrorText); collapsed while
+    /// none.</summary>
+    private readonly TextBlock _error;
 
     /// <summary>The staged files the box commits (the Commit button's count).</summary>
     private int _staged;
@@ -169,6 +179,10 @@ internal sealed partial class CommitBox : Grid
         actions.Children.Add(_counter);
         actions.Children.Add(_commit);
         body.Children.Add(actions);
+        _error = SettingsRows.ErrorText();
+        _error.IsTextSelectionEnabled = true;
+        _error.Visibility = Visibility.Collapsed;
+        body.Children.Add(_error);
 
         // TextChanged comes after the text is set (asynchronously): the draft takes the field's text only when it differs,
         // so a field set from the draft never writes it back, whichever draft is current by then.
@@ -199,9 +213,6 @@ internal sealed partial class CommitBox : Grid
     /// <summary>Stage All &amp; Commit may run: a summary, and no commit running or HEAD's message loading.</summary>
     internal bool CanSend =>
         RepoTabSession.NormalizeMessage(_summary.Text).Trim().Length > 0 && !CommitBusy && !_loadingMessage;
-
-    /// <summary>A toast to show (the commit's lost message): its title and text.</summary>
-    internal event Action<string, string>? ToastRequested;
 
     /// <summary>Amend is on (the box stays shown with nothing staged, so an edited message is not lost).</summary>
     internal bool IsAmending => _session.Draft.Amend;
@@ -380,6 +391,7 @@ internal sealed partial class CommitBox : Grid
     private async Task LoadLastMessageAsync()
     {
         int load = ++_load;
+        ShowError(null);
         _loadingMessage = true;
         ShowState();
         RepoTabSession session = _session;
@@ -414,16 +426,18 @@ internal sealed partial class CommitBox : Grid
         }
         else if (failure is not null)
         {
-            ToastRequested?.Invoke("Amend", failure);
+            ShowError(failure);
         }
 
         ShowState();
     }
 
-    /// <summary>Commit or Amend: the box cleared at once, then the write; true when it went through. On failure the draft
-    /// comes back into an empty box, else the lost message goes into a toast and, decided at the failure before its toast
-    /// shows (<see cref="RepoOperation.AskAI"/>), into what the failure toast's Ask AI sends (the Mac's
-    /// <c>askAIAboutFailure(commitMessage:)</c>); an Ask AI on a failure put back sends git's output only.</summary>
+    /// <summary>Commit or Amend: the box cleared at once, then the write; true when it went through. On failure the
+    /// draft comes back into an empty box; else, decided at the failure before its toast shows
+    /// (<see cref="RepoOperation.LostMessage"/>), the failure's one card carries the message, Put Back Message (the
+    /// draft as it was at the click, over what the box holds then, as the Mac's) and an Ask AI that sends it too (the
+    /// Mac's <c>askAIAboutFailure(commitMessage:)</c>); an Ask AI on a failure put back sends git's output
+    /// only.</summary>
     internal async Task<bool> CommitAsync()
     {
         if (!CanCommit)
@@ -436,33 +450,55 @@ internal sealed partial class CommitBox : Grid
             && string.Equals(RepoTabSession.NormalizeMessage(_summary.Text), loadedSummary, StringComparison.Ordinal)
             && string.Equals(RepoTabSession.NormalizeMessage(_description.Text), loadedDescription, StringComparison.Ordinal);
         _load++;
+        ShowError(null);
         _session.Draft = new CommitDraft();
         ShowDraft();
-        // Decided at the failure, before its toast: the box changed meanwhile (text typed, or Amend on), so the message
-        // is not put back and goes with Ask AI. Final: a message Ask AI sends is never put back as well.
-        bool attached = false;
-        AIFailure WithLostMessage(AIFailure failure)
+        // Decided at the failure, before its toast (a stop on conflicts too): the box changed meanwhile (text typed, or
+        // Amend on), so the message is not put back and goes on the failure's card. Final: a message on the card is
+        // never put back as well.
+        bool onCard = false;
+        LostMessage? Lost()
         {
-            attached = !_session.Draft.IsEmpty;
-            return attached ? failure with { CommitMessage = message } : failure;
+            if (_session.Draft.IsEmpty)
+                return null;
+            onCard = true;
+            return new LostMessage(message, () => PutBack(draft));
         }
 
         Task<bool> write = amend
-            ? _session.AmendAsync(unchanged ? null : message, WithLostMessage)
-            : _session.CommitAsync(message, WithLostMessage);
+            ? _session.AmendAsync(unchanged ? null : message, Lost)
+            : _session.CommitAsync(message, Lost);
         ShowState();
         if (await write)
             return true;
-        if (!attached && _session.Draft.IsEmpty)
+        if (!onCard && _session.Draft.IsEmpty)
         {
             _session.Draft = draft;
             ShowDraft();
         }
-        else
-        {
-            ToastRequested?.Invoke(amend ? "Amend" : "Commit", "The box has new text, so the message was not put back: " + message);
-        }
 
         return false;
+    }
+
+    /// <summary>The failure card's Put Back Message: the box takes a copy of <paramref name="draft"/> (the draft at the
+    /// Commit click; typing after this never changes it) over what it holds now, as the Mac's
+    /// <c>session.commitDraft = draft</c>; an Amend load still running is dropped. UI thread.</summary>
+    private void PutBack(CommitDraft draft)
+    {
+        _load++;
+        _loadingMessage = false;
+        ShowError(null);
+        _session.Draft = draft.Copy();
+        ShowDraft();
+    }
+
+    /// <summary>Shows <paramref name="failure"/> (raw: redacted and sanitized here) under the box; null hides
+    /// it.</summary>
+    private void ShowError(string? failure)
+    {
+        _error.Text = failure is null
+            ? string.Empty
+            : DisplayText.Sanitize(DisplayText.RedactUrlCredentials(failure).Trim(), ErrorLength);
+        _error.Visibility = failure is null ? Visibility.Collapsed : Visibility.Visible;
     }
 }

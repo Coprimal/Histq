@@ -180,11 +180,25 @@ public sealed class WindowTabsTests
 
         model = WithArchiveBox();
         Assert.Equal(2, model.NormalEnd);
-        Assert.Equal(model.Tabs.ToList().FindIndex(tab => tab.Archived), model.NormalEnd);
 
         // A new tab goes before the archive's tabs.
         model.OpenTab("/r/c");
         Assert.Equal(["/r/a", "/r/b", "/r/c", "/w/x1", "/w/x2"], model.Tabs.Select(tab => tab.Path));
+    }
+
+    // The one "first archived index, else the count" rule (WindowModel.normalEnd at d4ecc67) the tab layouts share:
+    // the first flagged tab, whatever follows it; the count when none is flagged or there are no tabs.
+    [Fact]
+    public void FirstArchivedIndexIsTheFirstFlaggedTabElseTheCount()
+    {
+        Assert.Equal(0, WindowTabs.FirstArchivedIndex([]));
+        Assert.Equal(2, WindowTabs.FirstArchivedIndex([new WindowTabs.Tab("/a"), new WindowTabs.Tab("/b")]));
+        Assert.Equal(1, WindowTabs.FirstArchivedIndex(
+        [
+            new WindowTabs.Tab("/a"), new WindowTabs.Tab("/b", Archived: true), new WindowTabs.Tab("/c"),
+            new WindowTabs.Tab("/d", Archived: true),
+        ]));
+        Assert.Equal(0, WindowTabs.FirstArchivedIndex([new WindowTabs.Tab("/a", Archived: true)]));
     }
 
     // Ported from WindowModel.swift at 888c259: opening another archive entry stows the popped-out tab (not the last

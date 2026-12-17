@@ -5,7 +5,8 @@
 // characters and the action stays disabled while it is empty (the Mac's canSubmit); the Core checks the name itself
 // (check-ref-format) and its refusal shows in the runner's toast. Enter in a name box presses the action, Esc cancels.
 // The mainline chooser of a merge's cherry-pick or revert is Windows-only (the Mac always takes parent 1). The first-push
-// form (Push <branch> to a remote) is ported from pushNewBranch in App/Repo/OperationDialogs.swift at 888c259. The remote
+// form (Push <branch> to a remote) is ported from pushNewBranch in App/Repo/OperationDialogs.swift at 888c259, its name
+// checked as a branch name in the form (submit's validate(.branch), 354-374 at d4ecc67). The remote
 // forms (Add a remote, Rename remote <name>, Set the URL of <name>) are ported from addRemote, renameRemote and
 // setRemoteURL in App/Repo/OperationDialogs.swift at 888c259 (20-22, 41-43, 213-231, 270-275, and submit's checks): a
 // URL is checked as typed (GitOperations.ValidateRemoteUrl), a remote name as typed and again on submit (the session's
@@ -230,12 +231,16 @@ internal static class OperationDialogs
     /// picked from <paramref name="remotes"/> (<paramref name="defaultRemote"/> preselected), the remote branch's name
     /// (prefilled with <paramref name="branch"/>; empty, with a note, when sanitizing would change it, so Push never
     /// pushes to an altered name the user did not type) and "Set as the upstream of &lt;branch&gt;" (on; the Mac always
-    /// sets it). Push is enabled with a remote and a name. Every name is raw: shown sanitized, answered raw (the remote
-    /// as listed, the name trimmed as typed; the Core checks both before git runs and its refusal shows in the runner's
-    /// toast). Null when cancelled or busy.
+    /// sets it). Push is enabled with a remote and a name and no problem known. The name is checked as a branch name
+    /// with <paramref name="checkName"/> as typed (after a short pause) and again on submit (the Mac's submit,
+    /// validate(.branch), OperationDialogs.swift 354-374 at d4ecc67): a refused name shows under the fields and keeps
+    /// the form open (M6 follow-up); the push's own failure is the runner's toast, once the form closed. Every name is
+    /// raw: shown sanitized, answered raw (the remote as listed, the name trimmed as typed; the Core checks both again
+    /// before git runs). Null when cancelled or busy.
     /// </summary>
     public static async Task<PushNewBranchAnswer?> PushNewBranchAsync(
-        XamlRoot root, string branch, IReadOnlyList<string> remotes, string? defaultRemote)
+        XamlRoot root, string branch, IReadOnlyList<string> remotes, string? defaultRemote,
+        Func<string, Task<string?>>? checkName = null)
     {
         var remote = new ComboBox { Header = "Remote", PlaceholderText = "Remote", MinWidth = 200 };
         foreach (string each in remotes)
@@ -247,6 +252,7 @@ internal static class OperationDialogs
         bool altered = !string.Equals(shown, branch, StringComparison.Ordinal);
         TextBox name = NameBox("Branch", shown, altered ? null : branch);
         var upstream = new CheckBox { Content = $"Set as the upstream of {shown}", IsChecked = true };
+        var checks = new RemoteChecks(name, null, checkName);
         UIElement[] fields = altered
             ? [remote, name, new TextBlock
             {
@@ -255,11 +261,15 @@ internal static class OperationDialogs
                 FontSize = 12,
                 Opacity = 0.7,
                 MaxWidth = 340,
-            }, upstream]
-            : [remote, name, upstream];
+            }, upstream, checks.Error]
+            : [remote, name, upstream, checks.Error];
         var dialog = new OperationFormDialog(root, new DialogText($"Push {branch} to a remote"), "Push",
-            () => name.Text.Trim().Length > 0 && remote.SelectedIndex >= 0 && remote.SelectedIndex < remotes.Count,
-            name, fields);
+            () => checks.CanSubmit() && remote.SelectedIndex >= 0 && remote.SelectedIndex < remotes.Count,
+            name, fields)
+        {
+            Check = checks.SubmitAsync,
+        };
+        checks.Watch(dialog);
         remote.SelectionChanged += (_, _) => dialog.Refresh();
         if (!await dialog.AskAsync() || remote.SelectedIndex < 0 || remote.SelectedIndex >= remotes.Count)
             return null;
@@ -286,14 +296,15 @@ internal static class OperationDialogs
     }
 
     /// <summary>"Rename remote <paramref name="name"/>": the new name (the current one filled in and selected; empty,
-    /// with a note, when sanitizing would change it), checked as Add Remote checks it. The trimmed name; null when
-    /// cancelled or busy.</summary>
+    /// with a note, when sanitizing would change it), checked as Add Remote checks it, but for the current name itself,
+    /// which is never refused ("already exists") and closes the form as Cancel does: a rename to the same name is a
+    /// no-op (M6 follow-up). The trimmed new name; null when unchanged, cancelled or busy.</summary>
     public static async Task<string?> RenameRemoteAsync(XamlRoot root, string name, Func<string, Task<string?>> checkName)
     {
         string shown = DisplayText.Sanitize(name, NameMaxLength);
         bool altered = !string.Equals(shown, name, StringComparison.Ordinal);
         TextBox field = NameBox("New name", "Name", altered ? null : shown);
-        var checks = new RemoteChecks(field, null, checkName);
+        var checks = new RemoteChecks(field, null, checkName, unchanged: name);
         UIElement[] fields = altered
             ? [field, Note("This name has hidden or special characters; type the new name."), checks.Error]
             : [field, checks.Error];
@@ -303,7 +314,10 @@ internal static class OperationDialogs
             Check = checks.SubmitAsync,
         };
         checks.Watch(dialog);
-        return await dialog.AskAsync() ? field.Text.Trim() : null;
+        if (!await dialog.AskAsync())
+            return null;
+        string typed = field.Text.Trim();
+        return string.Equals(typed, name, StringComparison.Ordinal) ? null : typed;
     }
 
     /// <summary>"Set the URL of <paramref name="name"/>": the URL, prefilled with <paramref name="url"/> (its raw
@@ -449,12 +463,14 @@ internal static class OperationDialogs
     };
 
     /// <summary>
-    /// The remote forms' checks (the Mac's submit: "That is not a valid remote URL.", then validate(.remote)): the URL
-    /// box (when given) with <see cref="GitOperations.ValidateRemoteUrl"/> as typed, the name box (when given) with
-    /// the session's check as typed, once typing paused, and again on submit (a newer text drops an older answer).
-    /// <see cref="Error"/> shows the first problem known, sanitized. UI thread.
+    /// The remote forms' checks (the Mac's submit: "That is not a valid remote URL.", then validate(.remote)), and the
+    /// first-push form's (validate(.branch)): the URL box (when given) with
+    /// <see cref="GitOperations.ValidateRemoteUrl"/> as typed, the name box (when given) with the session's check as
+    /// typed, once typing paused, and again on submit (a newer text drops an older answer); Rename's <c>unchanged</c>
+    /// current name is never checked. <see cref="Error"/> shows the first problem known, sanitized. UI thread.
     /// </summary>
-    private sealed class RemoteChecks(TextBox? name, TextBox? url, Func<string, Task<string?>>? checkName)
+    private sealed class RemoteChecks(
+        TextBox? name, TextBox? url, Func<string, Task<string?>>? checkName, string? unchanged = null)
     {
         /// <summary>The pause after the last key before the name is checked as typed.</summary>
         private static readonly TimeSpan TypingPause = TimeSpan.FromMilliseconds(250);
@@ -506,6 +522,14 @@ internal static class OperationDialogs
                 return true;
             int turn = ++_nameTurn;
             string text = name.Text.Trim();
+            // Rename's current name: nothing to check, the form closes and nothing is renamed.
+            if (IsUnchanged(text))
+            {
+                _nameProblem = null;
+                Show();
+                return true;
+            }
+
             string? problem = await checkName(text);
             if (turn != _nameTurn)
                 return false;
@@ -519,7 +543,7 @@ internal static class OperationDialogs
             int turn = ++_nameTurn;
             _nameProblem = null;
             Show();
-            if (name is null || checkName is null || name.Text.Trim().Length == 0)
+            if (name is null || checkName is null || name.Text.Trim().Length == 0 || IsUnchanged(name.Text.Trim()))
                 return;
             await Task.Delay(TypingPause);
             if (turn != _nameTurn)
@@ -530,6 +554,10 @@ internal static class OperationDialogs
             _nameProblem = problem;
             Show();
         }
+
+        /// <summary><paramref name="text"/> is the remote's current name (Rename's form only).</summary>
+        private bool IsUnchanged(string text) =>
+            unchanged is not null && string.Equals(text, unchanged, StringComparison.Ordinal);
 
         /// <summary>Core's refusal of a typed URL, in the Mac's words; null for a valid or empty one.</summary>
         private static string? UrlProblem(string text)

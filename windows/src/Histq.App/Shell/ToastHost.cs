@@ -35,15 +35,17 @@ public enum ToastKind
 /// <see cref="SuccessDuration"/>, a failure or a warning after <see cref="Duration"/> (Mac 127); the pointer over the
 /// cards holds every timer until it leaves. A card may carry one <see cref="ToastAction"/> (a failed fetch's "Trust
 /// Host…"): its button under the text, and the card then has no timer: it stays until dismissed or its action runs.
-/// A card may have an owner (a tab's layout: <see cref="DismissOwned"/> closes its cards when the layout closes) and a
-/// key (the host of a Trust Host card): the same kind, title, detail, message, owner and key again restarts that card
-/// instead of stacking a copy, so two tabs never share one; a new card with an owner's key replaces that owner's card
-/// with the key, so a tab has one Trust Host card per host. A failure card may carry Ask AI (an operation's failure,
-/// ToastHost.swift 6, 33-34, 233-249 at ee39bcc): a sparkles button before Copy, drawn only while Settings › AI's "Show
-/// AI features" is on and disabled with the set-up hint until a provider is ready (<see cref="AIHookButton"/>, QA seam
-/// <c>ask-ai</c>; <see cref="ToastAskAI"/>, its tooltip naming a failed commit's message when that goes too); a click
-/// opens the tab's chat on it and the card stays, its own action still usable. Settings ›
-/// General › Notifications
+/// A card may have an owner (a tab's layout) and a key (the host of a Trust Host card): the same kind, title, detail,
+/// message, owner and key again restarts that card instead of stacking a copy, so two tabs never share one; a new card
+/// with an owner's key replaces that owner's card with the key, so a tab has one Trust Host card per host. A card
+/// outlives its layout (its tab closed, or unmounted from keep-alive; <see cref="ReleaseOwned"/>), as the Mac's toasts
+/// are the window's (WindowModel.showToast, WindowModel.swift 258-287 at d4ecc67): it stays on screen without the
+/// buttons that ran in that layout's session (its action, Ask AI), which is gone, and closes by itself from then on. A
+/// failure card may carry Ask AI (an operation's failure, ToastHost.swift 6, 33-34, 233-249 at ee39bcc): a sparkles
+/// button before Copy, drawn only while Settings › AI's "Show AI features" is on and disabled with the set-up hint
+/// until a provider is ready (<see cref="AIHookButton"/>, QA seam <c>ask-ai</c>; <see cref="ToastAskAI"/>, its tooltip
+/// naming a failed commit's message when that goes too); a click opens the tab's chat on it and the card stays, its own
+/// action still usable. Settings › General › Notifications
 /// (<see cref="PrefKey.ToastLevel"/>, <see cref="FollowLevel"/>): "errors" hides the success cards, in one place
 /// (<see cref="Add"/>), never a failure, a warning or a card with an action. Every text is sanitized
 /// (<see cref="DisplayText"/>): it reaches UI Automation's live region too. Only the cards take clicks. Call on the UI
@@ -161,10 +163,10 @@ public sealed partial class ToastHost : StackPanel
     /// Shows a card of <paramref name="kind"/>: <paramref name="title"/> as given (a failed operation's raiser names it
     /// "&lt;title&gt; failed"), <paramref name="detail"/> (a failure's hint) and, for a failure, git's whole
     /// <paramref name="message"/> (already redacted: its first lines on the card, all of it behind Copy). With
-    /// <paramref name="action"/> it has no timer. <paramref name="owner"/>: whose cards
-    /// <see cref="DismissOwned"/> closes; <paramref name="key"/>: what tells two cards of one owner apart beside their
-    /// texts (a Trust Host card's host). <paramref name="askAI"/>: a failure's Ask AI (its click never closes the card);
-    /// the same card shown again takes the new one.
+    /// <paramref name="action"/> it has no timer. <paramref name="owner"/>: whose cards <see cref="ReleaseOwned"/>
+    /// releases; <paramref name="key"/>: what tells two cards of one owner apart beside their texts (a Trust Host
+    /// card's host). <paramref name="askAI"/>: a failure's Ask AI (its click never closes the card); the same card
+    /// shown again takes the new one.
     /// </summary>
     public void Show(
         ToastKind kind, string title, string? detail, string? message, ToastAction? action = null,
@@ -175,11 +177,23 @@ public sealed partial class ToastHost : StackPanel
     /// The Mac's success card says "Done" under it; this one has no detail.</summary>
     public void ShowSuccess(string title) => Add(ToastKind.Success, title, null, null, null, null, null, null);
 
-    /// <summary>Closes every card of <paramref name="owner"/> (a tab that closed).</summary>
+    /// <summary>Closes every card of <paramref name="owner"/> at once (the QA probes clear their cards so).</summary>
     public void DismissOwned(object owner)
     {
         foreach (Card card in _cards.Where(card => ReferenceEquals(card.Owner, owner)).ToList())
             Dismiss(card);
+    }
+
+    /// <summary>
+    /// <paramref name="owner"/>'s layout went (its tab closed, or unmounted from keep-alive; its session disposed): its
+    /// cards stay on screen, as the Mac's do, each now the window's own, without its action and its Ask AI (they ran in
+    /// that session: a retry, a Pull, Put Back Message), so a card left with no action closes by itself after its full
+    /// time from now (held while the pointer is over the cards).
+    /// </summary>
+    public void ReleaseOwned(object owner)
+    {
+        foreach (Card card in _cards.Where(card => ReferenceEquals(card.Owner, owner)).ToList())
+            card.Release(_held);
     }
 
     private void Add(
@@ -478,8 +492,9 @@ public sealed partial class ToastHost : StackPanel
 
         public Border View { get; }
 
-        /// <summary>Whose card it is (<see cref="DismissOwned"/>); null for a window's own.</summary>
-        public object? Owner { get; }
+        /// <summary>Whose card it is (<see cref="DismissOwned"/>, <see cref="ReleaseOwned"/>); null for a window's own,
+        /// and once its owner's layout went.</summary>
+        public object? Owner { get; private set; }
 
         /// <summary>Its action, if any (one per card).</summary>
         public ToastAction? Action { get; private set; }
@@ -618,6 +633,26 @@ public sealed partial class ToastHost : StackPanel
             _started = DateTime.UtcNow;
             _timer.Interval = _left;
             _timer.Start();
+        }
+
+        /// <summary>Its owner's layout went: the card becomes the window's own, its action and Ask AI gone (nothing
+        /// left to run them on), and its timer runs again from its full time (it waits while <paramref name="held"/>).
+        /// </summary>
+        public void Release(bool held)
+        {
+            Owner = null;
+            Action = null;
+            _actionButton.Visibility = Visibility.Collapsed;
+            _actionButton.Content = null;
+            _askAI = null;
+            if (_askAIButton is not null)
+            {
+                _buttons.Children.Remove(_askAIButton);
+                _askAIButton.Release();
+                _askAIButton = null;
+            }
+
+            Restart(held);
         }
 
         /// <summary>The card is gone: its timer stops and its Ask AI follows the AI setup no more.</summary>

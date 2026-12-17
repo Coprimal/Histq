@@ -313,6 +313,8 @@ internal static class WorktreeDialog
             {
                 Header = header,
                 PlaceholderText = placeholder,
+                // Follow-up #54: a folder name, a branch name or a revision, capped as the other name boxes are.
+                MaxLength = OperationDialogs.NameMaxLength,
                 IsSpellCheckEnabled = false,
                 IsTextPredictionEnabled = false,
             };

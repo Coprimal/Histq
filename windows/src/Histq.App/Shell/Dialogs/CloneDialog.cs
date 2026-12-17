@@ -8,9 +8,11 @@
 // source only (the GitHub list comes with M8); a clone that git failed, or Cancel stopped, after CloneAsync was entered
 // removes the unfinished folder at its destination when nothing was there right before that call and the folder was
 // made since (Core never deletes: a killed git leaves it, and CloneAsync refuses a retry into it); a stop or a refusal
-// before git ran removes nothing (CloneFlow.RunAsync), and the failure shows as a toast
-// once the dialog closed; every progress line is redacted (URL userinfo removed) and sanitized before it shows, since
-// git's live stderr never becomes a GitError.
+// before git ran removes nothing (CloneFlow.RunAsync); a failed clone keeps the form open with its error under the
+// fields and the fields back on, as the Mac's (clone = .failed, WelcomeView.swift 362-365 at d4ecc67; M6 follow-up),
+// once its unfinished folder was removed; a failure while the dialog closes still shows as a toast; every progress
+// line is redacted (URL userinfo removed) and sanitized before it shows, since git's live stderr never becomes a
+// GitError.
 //
 // The GitHub source (M8) is ported from App/Welcome/WelcomeView.swift at 76522de: CloneSource, CloneAccount and
 // RepoList (48-68), the cloneSource switch that loads the list (90-99), the connected account made the default source
@@ -243,6 +245,23 @@ internal static partial class CloneFlow
         {
             return true;
         }
+    }
+
+    /// <summary>The line the form shows under its fields for a failed clone (the Mac's message(for:), WelcomeView.swift
+    /// 632-640 at d4ecc67): git's last "fatal:" or "error:" line, else its last line, then what became of the
+    /// unfinished folder when it could not be removed; every URL's userinfo removed (the form sanitizes and cuts
+    /// it).</summary>
+    public static string InlineFailure(CloneOutcome.Failed failed)
+    {
+        List<string> lines =
+        [
+            .. failed.Message.Split('\n').Select(line => line.Trim())
+                .Where(line => line.Length > 0 && !line.StartsWith("…and ", StringComparison.Ordinal)),
+        ];
+        string line = lines.LastOrDefault(each => each.StartsWith("fatal:", StringComparison.Ordinal)
+                || each.StartsWith("error:", StringComparison.Ordinal))
+            ?? lines.LastOrDefault() ?? "git failed.";
+        return DisplayText.RedactUrlCredentials(failed.Leftover is { } leftover ? line + " " + leftover : line);
     }
 
     /// <summary>A failed clone's message (the Mac's message(for:), whole: the toast shows its first lines and copies
@@ -849,6 +868,10 @@ internal sealed partial class CloneForm
     private string _parent = "";
     private string _repoName = "";
     private string? _folderProblem;
+
+    /// <summary>The last clone failed (<see cref="CloneFlow.InlineFailure"/>, raw): shown under the fields until a
+    /// field changes or Clone is pressed again; it never turns Clone off.</summary>
+    private string? _runFailure;
     private int _folderTurn;
     private bool _picking;
     private CancellationTokenSource? _cancel;
@@ -920,6 +943,8 @@ internal sealed partial class CloneForm
         Dialog = Build(root);
         SetParent(request.Parent);
         _url.TextChanged += (_, _) => OnUrlChanged();
+        // Follow-up #54: a folder name is one path segment, capped as the other name boxes are.
+        _name.MaxLength = OperationDialogs.NameMaxLength;
         _name.TextChanged += (_, _) => _ = CheckFolderAsTypedAsync();
         _choose.Click += (_, _) => _ = ChooseParentAsync();
         _source.SelectionChanged += (_, _) => OnSourcePicked();
@@ -1112,6 +1137,7 @@ internal sealed partial class CloneForm
             _name.Text = name;
         }
 
+        _runFailure = null;
         ShowProblem();
     }
 
@@ -1121,7 +1147,8 @@ internal sealed partial class CloneForm
     {
         string? problem = UrlProblem()
             ?? (FolderName.Length > 0 ? CloneFlow.FolderNameProblem(FolderName) : null)
-            ?? _folderProblem;
+            ?? _folderProblem
+            ?? _runFailure;
         _error.Text = problem is null ? string.Empty : DisplayText.Sanitize(problem, 400);
         _error.Visibility = problem is null ? Visibility.Collapsed : Visibility.Visible;
         Refresh();
@@ -1133,6 +1160,7 @@ internal sealed partial class CloneForm
     {
         int turn = ++_folderTurn;
         _folderProblem = null;
+        _runFailure = null;
         ShowProblem();
         string name = FolderName;
         string parent = _parent;
@@ -1205,6 +1233,8 @@ internal sealed partial class CloneForm
         Guid? profileId = _cloneSource is null ? null : _repoProfileId;
         // A pending typed check must not clear the answer below.
         ++_folderTurn;
+        _runFailure = null;
+        _error.Visibility = Visibility.Collapsed;
         _starting = true;
         SetInputsEnabled(false);
         _bar.IsIndeterminate = true;
@@ -1258,19 +1288,38 @@ internal sealed partial class CloneForm
             return outcome;
         });
         Refresh();
+        CloneOutcome? outcome = null;
         try
         {
-            await Run;
+            outcome = await Run;
         }
         catch (Exception error)
         {
             // RunAsync never throws; AskAsync's await reports it to its caller.
             Debug.WriteLine($"CloneForm: the clone faulted: {error.GetType().Name}");
         }
-        finally
+
+#if HISTQ_QA
+        _qaOutcome = outcome?.GetType().Name;
+#endif
+        // Failed, with the dialog still up and not stopping: the form stays (its unfinished folder already removed by
+        // RunAsync), the error under the fields and every field back on, so the URL or the folder can be fixed and
+        // Clone pressed again; Cancel then closes with no outcome (no toast).
+        if (outcome is CloneOutcome.Failed failed && turn == _runTurn && !_closing && !_stopping
+            && !_request.WindowClosed.IsCancellationRequested)
         {
-            Close();
+            Run = null;
+            _cancel?.Dispose();
+            _cancel = null;
+            _bar.IsIndeterminate = false;
+            _status.Visibility = Visibility.Collapsed;
+            SetInputsEnabled(true);
+            _runFailure = CloneFlow.InlineFailure(failed);
+            ShowProblem();
+            return;
         }
+
+        Close();
     }
 
     /// <summary>Cancel, Esc or the window's close while the clone runs: git stops (once); the dialog closes when the
