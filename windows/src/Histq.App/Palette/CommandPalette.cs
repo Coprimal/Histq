@@ -404,6 +404,40 @@ internal sealed partial class PaletteList
 #if HISTQ_QA
     /// <summary>QA: a row's container got its content (the first realization of a row shows when).</summary>
     internal event Action? QaRowRealized;
+
+    /// <summary>QA: what the realized containers draw, read from their visual trees: the first row's title (empty when
+    /// no row's title element is drawn) and whether any container draws an item's type name (its ToString).</summary>
+    internal (string FirstRowTitle, bool TypeNameShown) QaShown()
+    {
+        string first = string.Empty;
+        bool typeName = false;
+        for (int index = 0; index < _items.Count; index++)
+        {
+            if (View.ContainerFromIndex(index) is not DependencyObject container)
+                continue;
+            foreach (TextBlock text in TextsIn(container))
+            {
+                typeName |= text.Text.Contains("PaletteItem {", StringComparison.Ordinal)
+                    || text.Text.Contains("Histq.App.", StringComparison.Ordinal);
+                if (first.Length == 0 && _items[index] is PaletteItem && text.Name == RowView.TitleName)
+                    first = text.Text;
+            }
+        }
+
+        return (first, typeName);
+    }
+
+    private static IEnumerable<TextBlock> TextsIn(DependencyObject parent)
+    {
+        for (int index = 0; index < VisualTreeHelper.GetChildrenCount(parent); index++)
+        {
+            DependencyObject child = VisualTreeHelper.GetChild(parent, index);
+            if (child is TextBlock text)
+                yield return text;
+            foreach (TextBlock inner in TextsIn(child))
+                yield return inner;
+        }
+    }
 #endif
 
     private static void OnChoosingContainer(ListViewBase sender, ChoosingItemContainerEventArgs args)
@@ -453,6 +487,10 @@ internal sealed partial class PaletteList
 #endif
                 break;
         }
+
+        // The container's own row element shows the item: without this the list's default step then makes the item
+        // itself its content (drawn as its type name).
+        args.Handled = true;
     }
 
     /// <summary>A section heading's place in the list (a class: two headings of one section are two items).</summary>
@@ -464,9 +502,13 @@ internal sealed partial class PaletteList
     /// <summary>One row: its glyph and title, the detail at the trailing edge; or a section heading.</summary>
     private sealed partial class RowView : Grid
     {
+        /// <summary>The title element's name (QA reads it from the drawn tree).</summary>
+        internal const string TitleName = "PaletteRowTitle";
+
         private readonly FontIcon _icon = new() { FontSize = 13, Opacity = 0.8, VerticalAlignment = VerticalAlignment.Center };
         private readonly TextBlock _title = new()
         {
+            Name = TitleName,
             TextTrimming = TextTrimming.CharacterEllipsis,
             TextWrapping = TextWrapping.NoWrap,
             VerticalAlignment = VerticalAlignment.Center,

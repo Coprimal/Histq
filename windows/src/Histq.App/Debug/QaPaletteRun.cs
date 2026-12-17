@@ -24,16 +24,20 @@ namespace Histq.App
     /// MainWindow)"/>) and closed again, four times: each opening's call time, the frame its first row was realized in
     /// (<c>realizedFrame</c>: the CompositionTarget.Rendering events between the call and the row's container getting its
     /// content; 0 or 1 is the opening frame) and its ms, the rows shown, and the largest gap between two frames in the
-    /// next 300 ms (<c>maxGapMs</c>: the UI thread's longest hold).</item>
+    /// next 300 ms (<c>maxGapMs</c>: the UI thread's longest hold), then what its realized rows draw (read from their
+    /// visual trees: <c>firstRowTitle</c>, the first row's title element's text, and <c>typeNameShown</c>, any row drawn
+    /// as an item's type name).</item>
     /// <item><c>type</c>: one opening as above, the whole snapshot waited for (its rows and ms), then the fixed text
     /// <see cref="TypedText"/> typed one character at a time into the field (as typing sets its text): per key the
     /// call's ms, the ms until its rank is in, the rows, and the largest frame gap from the key until 200 ms after it
-    /// or its rank, whichever is later.</item>
+    /// or its rank, whichever is later; then what the rows draw, as for <c>open</c> (top-level <c>firstRowTitle</c>,
+    /// <c>typeNameShown</c>).</item>
     /// <item><c>file-search</c>: Repository › File History…'s path (the file search in History mode): the placeholder
     /// placed in the opening's call (it shows only once something is typed: INFO), the opening's largest frame gap, the
-    /// files' load time and count (INFO), then <see cref="FileQuery"/> typed as above.</item>
+    /// files' load time and count (INFO), then <see cref="FileQuery"/> typed as above and what its rows draw.</item>
     /// </list>
-    /// Records ids, counts, booleans and timings only (no path, no typed text beyond the fixed strings). Exit 0 when every
+    /// Records ids, counts, booleans and timings, and the first drawn row's title (a fixture's row, sanitized, at most 80
+    /// characters); no other path or typed text beyond the fixed strings. Exit 0 when every
     /// step ran, 1 otherwise, 3 on the watchdog.
     /// </summary>
     internal sealed class QaPaletteRun
@@ -215,8 +219,13 @@ namespace Histq.App
                 CommandPalette palette = opened ?? throw new StepFailed("the palette did not open");
                 await monitor.WatchAsync(OpenWatch);
                 palette.QaList.QaRowRealized -= OnRealized;
+                // Read the frame figures before the probe's own walk of the rows, so its cost is never counted.
+                double maxGapMs = monitor.MaxGapMs;
+                int frames = monitor.Frames;
+                monitor.Dispose();
+                (string title, bool typeName) = palette.QaList.QaShown();
                 return (new OpenProbe(round, callMs, realizedFrame, realizedMs, palette.QaModel.Ranked.Count,
-                    monitor.MaxGapMs, monitor.Frames), palette);
+                    maxGapMs, frames, Title(title), typeName), palette);
             }
             finally
             {
@@ -250,6 +259,9 @@ namespace Histq.App
             {
                 _result.Keys = keys;
                 _result.MaxKeyGapMs = keys.Max(key => key.MaxGapMs);
+                (string title, bool typeName) = palette.QaList.QaShown();
+                _result.FirstRowTitle = Title(title);
+                _result.TypeNameShown = typeName;
             }
 
             Step();
@@ -277,7 +289,8 @@ namespace Histq.App
                     lock (_gate)
                     {
                         _result.PlaceholderPlacedInCall = placeholder;
-                        _result.Opens = [new OpenProbe(1, callMs, null, null, 0, monitor.MaxGapMs, monitor.Frames)];
+                        _result.Opens =
+                            [new OpenProbe(1, callMs, null, null, 0, monitor.MaxGapMs, monitor.Frames, null, null)];
                     }
                 }
                 finally
@@ -310,6 +323,9 @@ namespace Histq.App
             {
                 _result.Keys = keys;
                 _result.MaxKeyGapMs = keys.Max(key => key.MaxGapMs);
+                (string title, bool typeName) = search.QaList.QaShown();
+                _result.FirstRowTitle = Title(title);
+                _result.TypeNameShown = typeName;
             }
 
             Step();
@@ -361,6 +377,9 @@ namespace Histq.App
                 await Task.Delay(Poll);
             }
         }
+
+        /// <summary>A drawn row's title as recorded: sanitized, at most 80 characters.</summary>
+        private static string Title(string title) => DisplayText.Sanitize(title, 80);
 
         private static double Ms(long from) => Math.Round(Stopwatch.GetElapsedTime(from).TotalMilliseconds, 1);
 
@@ -452,9 +471,11 @@ namespace Histq.App
         private sealed class StepFailed(string message) : Exception(message);
 
         /// <summary>One opening: the call's ms, the frame and ms its first row was realized at (null: not within the
-        /// watch, or none for the file search), the rows shown, the largest frame gap and the frames seen.</summary>
+        /// watch, or none for the file search), the rows shown, the largest frame gap, the frames seen, and the first
+        /// drawn row's title and whether a row drew a type name (null for the file search, which lists once typed).</summary>
         internal sealed record OpenProbe(
-            int Round, double CallMs, int? RealizedFrame, double? RealizedMs, int Rows, double MaxGapMs, int Frames);
+            int Round, double CallMs, int? RealizedFrame, double? RealizedMs, int Rows, double MaxGapMs, int Frames,
+            string? FirstRowTitle, bool? TypeNameShown);
 
         /// <summary>One key: the characters typed so far, the call's ms, the ms until its rank was in (null: not within
         /// the limit), whether it was in when timed, the rows, the largest frame gap and the frames seen.</summary>
@@ -482,6 +503,8 @@ namespace Histq.App
             public int? Files { get; set; }
             public List<KeyProbe>? Keys { get; set; }
             public double? MaxKeyGapMs { get; set; }
+            public string? FirstRowTitle { get; set; }
+            public bool? TypeNameShown { get; set; }
             public List<string> Steps { get; set; } = [];
         }
     }

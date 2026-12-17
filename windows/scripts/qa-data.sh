@@ -1367,11 +1367,14 @@
 #       exactly one of open, type and file-search. PASS needs a readable JSON object, not refused, ok true with
 #       failedStep null, and per case: open, at least one opening, each with rows >= 1 and its first row realized in the
 #       opening frame (realizedFrame 0 or 1: the CompositionTarget.Rendering events between the call and the row's
-#       container getting its content); type, its opening as open's, the whole snapshot's rows >= the probe's branch
+#       container getting its content) and its rows drawn as rows (firstRowTitle, the first row's title element's text
+#       in the realized containers' visual trees, non-empty and no type name; typeNameShown, any container drawing
+#       "PaletteItem {" or "Histq.App.", false; a missing field FAILs); type, its opening as open's, the whole snapshot's rows >= the probe's branch
 #       count and >= 500, and one key per character of "checkout b0123", each with its rank in (fresh true) and the
 #       largest frame gap (the UI thread's hold) under 100 ms (the Mac's main-thread stall threshold,
-#       docs/plans/2026-12-14-main-thread-stalls/results.md), the last key's rank with rows >= 1; file-search, files
-#       >= 1, and one key per character of "mod12 file07" graded as type's. maxKeyGapMs is re-derived here from the
+#       docs/plans/2026-12-14-main-thread-stalls/results.md), the last key's rank with rows >= 1, and the typed rows
+#       drawn as rows (top-level firstRowTitle and typeNameShown, as an opening's); file-search, files >= 1, and one
+#       key per character of "mod12 file07" graded as type's. maxKeyGapMs is re-derived here from the
 #       keys. INFO: each opening's callMs, realizedMs and maxGapMs, the snapshot's ms, each key's callMs and rankMs,
 #       the file search's placeholder placed in the opening's call (it shows only once something is typed) and load
 #       ms, steps. Prints each check, then "check-palette:
@@ -9854,6 +9857,12 @@ TYPED = {"type": "checkout b0123", "file-search": "mod12 file07"}
 failed = False
 
 
+def drawn(title, type_name):
+    """Rows drawn as rows: a first row title drawn (not a type name), no row drawn as its item's type name."""
+    return (isinstance(title, str) and title.strip() != "" and "PaletteItem {" not in title
+            and "Histq.App." not in title and type_name is False)
+
+
 def v(value, limit=300):
     """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
     text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
@@ -9925,6 +9934,12 @@ if case in ("open", "type"):
         "rows realized in the opening frame (rows >= 1, realizedFrame 0 or 1): "
         + ("all" if not late else ", ".join(f"opening {show(o.get('round'))} frame {show(o.get('realizedFrame', MISSING))}"
                                             f" rows {show(o.get('rows', MISSING))}" for o in late)))
+    undrawn = [o for o in opens if not drawn(o.get("firstRowTitle"), o.get("typeNameShown"))]
+    row(len(opens) >= 1 and not undrawn,
+        "each opening draws its rows (firstRowTitle set, typeNameShown false): "
+        + ("all" if not undrawn else ", ".join(f"opening {show(o.get('round'))} title "
+                                               f"{show(o.get('firstRowTitle', MISSING))} typeNameShown "
+                                               f"{show(o.get('typeNameShown', MISSING))}" for o in undrawn)))
     if case == "type":
         snapshot, branches = probe.get("snapshotRows", MISSING), probe.get("branches", MISSING)
         need = max(branches, 500) if count(branches) else 500
@@ -9956,6 +9971,9 @@ if case in TYPED:
         f"maxKeyGapMs matches the keys: probe {show(reported)}, keys {show(derived)}")
     row(derived is not None and derived < LIMIT_MS,
         f"no driven UI-thread hold >= {LIMIT_MS} ms while typing: max frame gap {show(derived)} ms")
+    title, type_name = probe.get("firstRowTitle", MISSING), probe.get("typeNameShown", MISSING)
+    row(drawn(title, type_name), f"the typed rows are drawn as rows (firstRowTitle set, typeNameShown false): title "
+                                 f"{show(title)}, typeNameShown {show(type_name)}")
     for k in keys:
         print(f"INFO  key {show(k.get('typed', MISSING))}: callMs {show(k.get('callMs', MISSING))}, "
               f"rankMs {show(k.get('rankMs', MISSING))}, rows {show(k.get('rows', MISSING))}, "
