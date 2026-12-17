@@ -9,12 +9,18 @@
 //   the chat is drawn: the messages of a conversation are built on the next dispatcher turn after the card first opens
 //   (and after another saved chat is opened), never in the click, and while Credential Manager's first read runs the
 //   placeholder stays (the Mac's DelayedSpinner there).
-// - The model tells its changes by events (`Changed`, `TextUpdated`): an entry's view is made once and given its new
-//   entry when it changes (`AIChatMessageView.SetEntry`), so a streamed piece redraws only the answer's last part.
+// - The model tells its changes by events (`Changed`, `TextUpdated`): an entry's view is given its new entry when it
+//   changes (`AIChatMessageView.SetEntry`), so a streamed piece redraws only the answer's last part.
+// - The messages are a virtualized list (M11 task 14.1; the Mac's LazyVStack): one item per entry id, kept in the
+//   entries' order by moves, inserts and removes (never a new list mid-chat), and views only for the entries in view or
+//   near it, each container keeping one view that it shows another entry with when it is reused. So a long saved chat
+//   opens with the views of its last screen, not of every entry. The list's own scroll viewer is followed to keep the
+//   end in view while it was there.
 // - "Let the chat read the repository" (the first suggestion's condition) is read off the UI thread at first, then
 //   followed through `WindowManager.PreferenceChanged`.
 // - A chip's label holds repository text (a path, a branch name): it is made safe to show (DisplayText.Sanitize) and
 //   cut to one line with an ellipsis. The chips are made again only when the attachments change.
+using System.Collections.ObjectModel;
 using Histq.App.Graph;
 using Histq.App.Hosting;
 using Histq.App.Shell;
@@ -32,6 +38,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Shapes;
 using CoreVirtualKeyStates = Windows.UI.Core.CoreVirtualKeyStates;
 using VirtualKey = Windows.System.VirtualKey;
@@ -58,8 +65,20 @@ internal sealed partial class AIChatPanel : Grid
     private readonly StackPanel _setupState;
     private readonly StackPanel _emptyState;
     private readonly StackPanel _suggestions;
-    private readonly ScrollViewer _scroll;
-    private readonly StackPanel _list;
+    private readonly ListView _list;
+
+    /// <summary>One item per entry of the shown conversation, in its order (the list's source).</summary>
+    private readonly ObservableCollection<ChatRow> _rows = [];
+
+    /// <summary>The shown conversation's entries by id, as last told (a recycled container shows its new entry from
+    /// here).</summary>
+    private readonly Dictionary<Guid, AIChatEntry> _entries = [];
+
+    /// <summary>The list's own scroll viewer, found once it is loaded; null before.</summary>
+    private ScrollViewer? _scroll;
+
+    /// <summary>The items' panel's size changes keep the end in view (hooked once it exists).</summary>
+    private bool _panelFollowed;
 
     // The header's and the composer's controls.
     private readonly Button _newChat;
@@ -79,7 +98,7 @@ internal sealed partial class AIChatPanel : Grid
     /// <summary>The attachments the chips show (made again only when they change).</summary>
     private List<AIChatReference> _shownAttachments = [];
 
-    /// <summary>Each entry's view by id, the ones in <see cref="_list"/>.</summary>
+    /// <summary>The views made now (the entries in view or near it), by the id of the entry each shows.</summary>
     private readonly Dictionary<Guid, AIChatMessageView> _views = [];
 
     /// <summary>The messages of <see cref="_shownConversation"/> are built (the placeholder shows until then).</summary>
@@ -94,6 +113,16 @@ internal sealed partial class AIChatPanel : Grid
 
     /// <summary>The list is scrolled to its end: new entries and streamed text keep it there.</summary>
     private bool _atBottom = true;
+
+    /// <summary>How long after a build the view is held at its end while the items are made and measured.</summary>
+    private const long PinEndMs = 1000;
+
+    /// <summary>Until when (<see cref="Environment.TickCount64"/>) the just built list (a saved chat opened) goes on to
+    /// its end after any view change it did not ask for (a row taller than the view, the list's estimates replaced),
+    /// not only to the top of the last row; 0 once the user scrolls, clicks or types in it.</summary>
+    private long _pinEndUntil;
+
+    private bool PinEnd => Environment.TickCount64 < _pinEndUntil;
     private bool _composing;
     private bool _settingText;
     private bool _released;
@@ -198,22 +227,33 @@ internal sealed partial class AIChatPanel : Grid
         _emptyState.Children.Add(_suggestions);
         body.Children.Add(_emptyState);
 
-        _list = new StackPanel { Spacing = 10, Padding = new Thickness(12) };
-        _scroll = new ScrollViewer
+        _list = new ListView
         {
-            Content = _list,
-            HorizontalScrollMode = ScrollMode.Disabled,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            ItemsSource = _rows,
+            SelectionMode = ListViewSelectionMode.None,
+            IsItemClickEnabled = false,
+            Padding = new Thickness(12, 12, 12, 2),
+            TabNavigation = KeyboardNavigationMode.Local,
+            ItemContainerTransitions = new TransitionCollection(),
         };
-        _scroll.ViewChanged += (_, _) => _atBottom = _scroll.VerticalOffset >= _scroll.ScrollableHeight - 24;
-        // Kept at the end while new entries come and the answer grows (only when it was there).
-        _list.SizeChanged += (_, _) =>
-        {
-            if (_atBottom)
-                _scroll.ChangeView(null, _scroll.ScrollableHeight, null, disableAnimation: true);
-        };
-        body.Children.Add(_scroll);
+        AutomationProperties.SetName(_list, "Messages");
+        ScrollViewer.SetHorizontalScrollMode(_list, ScrollMode.Disabled);
+        ScrollViewer.SetHorizontalScrollBarVisibility(_list, ScrollBarVisibility.Disabled);
+        // A message is no list row: no hover or press fill.
+        var clear = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        foreach (string key in new[] { "ListViewItemBackgroundPointerOver", "ListViewItemBackgroundPressed" })
+            _list.Resources[key] = clear;
+        _list.ChoosingItemContainer += OnChoosingContainer;
+        _list.ContainerContentChanging += OnContainerChanging;
+        // Its template comes with its first layout (it starts collapsed, behind the placeholder).
+        _list.Loaded += (_, _) => FollowScroll();
+        _list.SizeChanged += (_, _) => FollowScroll();
+        // The user's own scroll (the wheel, the scroll bar, a touch pan, a key) ends a pin to the end, also when the
+        // list's scroll viewer handled it.
+        _list.AddHandler(PointerWheelChangedEvent, new PointerEventHandler((_, _) => _pinEndUntil = 0), true);
+        _list.AddHandler(PointerPressedEvent, new PointerEventHandler((_, _) => _pinEndUntil = 0), true);
+        _list.AddHandler(KeyDownEvent, new KeyEventHandler((_, _) => _pinEndUntil = 0), true);
+        body.Children.Add(_list);
         root.Children.Add(body);
         AddDivider(root, 3);
 
@@ -391,7 +431,7 @@ internal sealed partial class AIChatPanel : Grid
         _placeholder.Visibility = Show(placeholder);
         PrUi.SetSpinner(_placeholderSpinner, placeholder && !_released);
         _emptyState.Visibility = Show(empty);
-        _scroll.Visibility = Show(messages);
+        _list.Visibility = Show(messages);
         _setupState.Visibility = Show(setUp);
     }
 
@@ -413,14 +453,22 @@ internal sealed partial class AIChatPanel : Grid
         _buildQueued = false;
         if (_released)
             return;
-        _views.Clear();
-        _list.Children.Clear();
+        ClearRows();
         _shownConversation = _model.ConversationId;
         SyncEntries();
         _built = true;
         _atBottom = true;
+        _pinEndUntil = _rows.Count > 0 ? Environment.TickCount64 + PinEndMs : 0;
         ShowState();
         ShowComposer();
+        // A long chat opens at its end: only its last entries get views. ScrollIntoView brings only the top of a last
+        // row taller than the view into it: the pin goes on to the end once the layout has settled
+        // (FollowScroll's ViewChanged, the panel's SizeChanged, and this turn's end).
+        if (_rows.Count > 0)
+        {
+            _list.ScrollIntoView(_rows[^1]);
+            _dispatcher.TryEnqueue(DispatcherQueuePriority.Low, StayAtEnd);
+        }
     }
 
     private void OnModelChanged()
@@ -431,8 +479,7 @@ internal sealed partial class AIChatPanel : Grid
         {
             // Another chat (New Chat, a saved one opened, the shown one deleted): a long one is built on the next turn.
             _shownConversation = _model.ConversationId;
-            _views.Clear();
-            _list.Children.Clear();
+            ClearRows();
             if (_model.Entries.Count > 0 && _built)
             {
                 _built = false;
@@ -441,9 +488,9 @@ internal sealed partial class AIChatPanel : Grid
         }
         else if (_built)
         {
-            int before = _list.Children.Count;
+            int before = _rows.Count;
             SyncEntries();
-            if (_list.Children.Count > before)
+            if (_rows.Count > before)
                 _atBottom = true;
         }
 
@@ -455,62 +502,187 @@ internal sealed partial class AIChatPanel : Grid
             ShowHistory();
     }
 
-    /// <summary>The list in the entries' order: a gone entry's view is dropped, a new one made, a changed one given its
-    /// new entry.</summary>
+    /// <summary>The list in the entries' order: a gone entry's item removed, a new one inserted, a moved one moved (the
+    /// list's source is changed in place, so the views in view stay); a changed entry's view, when it has one, given
+    /// its new entry.</summary>
     private void SyncEntries()
     {
         IReadOnlyList<AIChatEntry> entries = _model.Entries;
-        var ids = new HashSet<Guid>(entries.Select(entry => entry.Id));
-        for (int index = _list.Children.Count - 1; index >= 0; index--)
+        _entries.Clear();
+        foreach (AIChatEntry entry in entries)
+            _entries[entry.Id] = entry;
+        for (int index = _rows.Count - 1; index >= 0; index--)
         {
-            if (_list.Children[index] is AIChatMessageView view && !ids.Contains(view.Entry.Id))
-            {
-                _list.Children.RemoveAt(index);
-                _views.Remove(view.Entry.Id);
-            }
+            if (!_entries.ContainsKey(_rows[index].Id))
+                _rows.RemoveAt(index);
         }
 
         for (int index = 0; index < entries.Count; index++)
         {
-            AIChatEntry entry = entries[index];
-            if (_views.TryGetValue(entry.Id, out AIChatMessageView? view))
+            Guid id = entries[index].Id;
+            if (index < _rows.Count && _rows[index].Id == id)
+                continue;
+            int at = -1;
+            for (int later = index + 1; later < _rows.Count; later++)
             {
-                view.SetEntry(entry);
-            }
-            else
-            {
-                view = new AIChatMessageView(entry, _model);
-                _views[entry.Id] = view;
+                if (_rows[later].Id == id)
+                {
+                    at = later;
+                    break;
+                }
             }
 
-            if (index >= _list.Children.Count)
-            {
-                _list.Children.Add(view);
-            }
-            else if (!ReferenceEquals(_list.Children[index], view))
-            {
-                int at = _list.Children.IndexOf(view);
-                if (at >= 0)
-                    _list.Children.RemoveAt(at);
-                _list.Children.Insert(index, view);
-            }
+            if (at >= 0)
+                _rows.Move(at, index);
+            else
+                _rows.Insert(index, new ChatRow(id));
+        }
+
+        foreach ((Guid id, AIChatMessageView view) in _views.ToList())
+        {
+            if (_entries.TryGetValue(id, out AIChatEntry? entry))
+                view.SetEntry(entry);
         }
     }
 
-    /// <summary>The streamed answer of <paramref name="entryId"/> changed: only its view draws again.</summary>
+    /// <summary>The list emptied (another conversation): its views go with their items.</summary>
+    private void ClearRows()
+    {
+        _pinEndUntil = 0;
+        _rows.Clear();
+        _entries.Clear();
+        _views.Clear();
+    }
+
+    /// <summary>The streamed answer of <paramref name="entryId"/> changed: only its view draws again (none while it is
+    /// out of view: it draws the entry as it is then once it comes into view).</summary>
     private void OnTextUpdated(Guid entryId)
     {
-        if (_released || !_built || !_views.TryGetValue(entryId, out AIChatMessageView? view))
+        if (_released || !_built)
             return;
         IReadOnlyList<AIChatEntry> entries = _model.Entries;
         for (int index = entries.Count - 1; index >= 0; index--)
         {
-            if (entries[index].Id == entryId)
-            {
+            if (entries[index].Id != entryId)
+                continue;
+            if (_entries.ContainsKey(entryId))
+                _entries[entryId] = entries[index];
+            if (_views.TryGetValue(entryId, out AIChatMessageView? view))
                 view.SetEntry(entries[index]);
-                return;
-            }
+            return;
         }
+    }
+
+    /// <summary>The views shown now, in the entries' order (QA reads the tool rows and code cards drawn).</summary>
+    private IEnumerable<AIChatMessageView> ShownViews() =>
+        _model.Entries.Select(entry => _views.GetValueOrDefault(entry.Id)).OfType<AIChatMessageView>();
+
+    /// <summary>Each container is made here with its own message view, kept in its Tag (no XAML template), showing the
+    /// item's entry.</summary>
+    private void OnChoosingContainer(ListViewBase sender, ChoosingItemContainerEventArgs args)
+    {
+        // A reused container keeps its view; prepared either way, or the list sets the item as its Content.
+        if (args.ItemContainer is ListViewItem { Tag: AIChatMessageView })
+        {
+            args.IsContainerPrepared = true;
+            return;
+        }
+
+        if (args.Item is not ChatRow row || !_entries.TryGetValue(row.Id, out AIChatEntry? entry))
+            return;
+
+        var view = new AIChatMessageView(entry, _model);
+        args.ItemContainer = new ListViewItem
+        {
+            Content = view,
+            Tag = view,
+            MinHeight = 0,
+            Padding = new Thickness(0),
+            Margin = new Thickness(0, 0, 0, 10),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            IsTabStop = false,
+            UseSystemFocusVisuals = false,
+        };
+        args.IsContainerPrepared = true;
+    }
+
+    /// <summary>A container shows an entry (its view shows it, built again for another entry) or goes to the recycle
+    /// queue (its view is no longer the shown one of its entry).</summary>
+    private void OnContainerChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
+    {
+        if (args.ItemContainer is not ListViewItem { Tag: AIChatMessageView view })
+            return;
+        Guid shown = view.Entry.Id;
+        if (_views.TryGetValue(shown, out AIChatMessageView? mapped) && ReferenceEquals(mapped, view)
+            && (args.InRecycleQueue || args.Item is not ChatRow { } next || next.Id != shown))
+        {
+            _views.Remove(shown);
+        }
+
+        if (args.InRecycleQueue || args.Item is not ChatRow row || !_entries.TryGetValue(row.Id, out AIChatEntry? entry))
+            return;
+        view.Show(entry);
+        _views[entry.Id] = view;
+        args.Handled = true;
+    }
+
+    /// <summary>The list's scroll viewer once loaded: the end stays in view while new entries come and the answer grows
+    /// (only when it was there), as the Mac's scrollTo(bottom).</summary>
+    private void FollowScroll()
+    {
+        if (_scroll is null && FindScrollViewer(_list) is { } scroll)
+        {
+            _scroll = scroll;
+            scroll.ViewChanged += (_, args) =>
+            {
+                if (args.IsIntermediate)
+                    return;
+                bool atEnd = scroll.VerticalOffset >= scroll.ScrollableHeight - 24;
+                // Pinned: a view change the user did not make (ScrollIntoView's, the extent changing) goes on to the end.
+                if (PinEnd && !atEnd)
+                {
+                    _atBottom = true;
+                    StayAtEnd();
+                    return;
+                }
+
+                _atBottom = atEnd;
+            };
+        }
+
+        // The items' panel is as tall as the list's content (its estimate for the items not made): it grows with a new
+        // entry and with the streamed answer.
+        if (!_panelFollowed && _list.ItemsPanelRoot is { } panel)
+        {
+            _panelFollowed = true;
+            panel.SizeChanged += (_, _) => StayAtEnd();
+        }
+    }
+
+    private void StayAtEnd()
+    {
+        if (!_released && (_atBottom || PinEnd) && _scroll is { } scroll)
+            scroll.ChangeView(null, scroll.ScrollableHeight, null, disableAnimation: true);
+    }
+
+    private static ScrollViewer? FindScrollViewer(DependencyObject element)
+    {
+        for (int index = 0; index < VisualTreeHelper.GetChildrenCount(element); index++)
+        {
+            DependencyObject child = VisualTreeHelper.GetChild(element, index);
+            if ((child as ScrollViewer ?? FindScrollViewer(child)) is { } found)
+                return found;
+        }
+
+        return null;
+    }
+
+    /// <summary>One entry's item of the list: its id only (the entry itself is replaced on every streamed piece).</summary>
+    private sealed class ChatRow(Guid id)
+    {
+        internal Guid Id { get; } = id;
+
+        public override string ToString() => string.Empty;
     }
 
     private void OnSetupChanged(object? sender, EventArgs e)

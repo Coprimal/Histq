@@ -33,6 +33,12 @@
 // turn's first settings entry, and records the proposal, the action's result, the values read back from
 // preferences.json and the Settings reveal into `<stateDir>\Probes\ai.json`, graded by `qa-data.sh check-ai --setting`
 // and its request bodies by `qa-data.sh check-ai-canary`.
+// `-HistqAI pr-resolve-ai|pr-explain` (M11 task 13.1): the pull request run (QaAIPrRun at the end of this file) opens
+// the GitHub stub's #1 (`-HistqGitHubStub YES`, the `-HistqPrRun stub` runs' host, with `-HistqPRMergeable false` for
+// pr-resolve-ai) by its PRs tab row's click path; then Resolve with AI's own seam clicks it once it can start (the merge
+// of the base into the head branch stops on conflicts, the conflict editor opens and Suggest All starts by itself on the
+// stub's answers; nothing is applied), or the header's AI menu is built as its click builds it and its Explain run; into
+// `<stateDir>\Probes\ai.json`, graded by `qa-data.sh check-ai` and its request bodies by `qa-data.sh check-ai-canary`.
 // `-HistqAIChatAsk <text>` (M9 task 7.5, gate V2): the chat run (QaAIChatRun below) clicks the first tab's AI bubble,
 // asks once the AI is ready and times the stream against the stub's chunk stamps into `<stateDir>\Probes\ai-chat.json`,
 // graded by `qa-data.sh check-ai-chat`. The chat views' QA hooks (AIChatBubble, AIChatPanel, AIChatMessageView) are
@@ -182,6 +188,13 @@ namespace Histq.App
             {
                 // Catch Up and Ask AI on a failure toast (M9 task 11.4): their own run, the same probe file name.
                 new QaAIChatHookRun(hook).Start(windows, ready, paths);
+                return;
+            }
+
+            if (hook is not null && QaAIFlags.PrHooks.Contains(hook, StringComparer.Ordinal))
+            {
+                // The pull request page's Resolve with AI and AI menu (M11 task 13.1): their own run, the same probe file.
+                new QaAIPrRun(hook).Start(windows, ready, paths);
                 return;
             }
 
@@ -931,7 +944,7 @@ namespace Histq.App
     /// </para>
     /// <para>
     /// A turn stopped (<c>stop</c>): Stop (a real click, or <c>-HistqAIChatStop &lt;n&gt;</c>: the run clicks Stop after
-    /// the answer's nth text update), the tab closed (Ctrl+W / Ctrl+F4 stamped from the window's PreviewKeyDown) or the window closed (AppWindow.Closing): <c>trigger</c> (<c>stop-button</c>,
+    /// the answer's nth text update), the tab closed (Ctrl+W / Ctrl+F4 stamped from the root's shortcut handler, before it runs) or the window closed (AppWindow.Closing): <c>trigger</c> (<c>stop-button</c>,
     /// <c>scripted</c>, <c>tab</c>, <c>window</c>; with no request stamped, <c>tab-released</c> when the bubble was
     /// released, else <c>other</c>), <c>requestStamped</c> (true only when a Stop click, a close request or Ctrl+W /
     /// Ctrl+F4 set the request's time; else it is the stop's own), the request's and the stop's time, then the last stub
@@ -1223,13 +1236,19 @@ namespace Histq.App
         private void Watch(MainWindow window)
         {
             window.AppWindow.Closing += (_, _) => Interlocked.Exchange(ref _closingAt, Stopwatch.GetTimestamp());
-            window.Content?.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler(OnPreviewKeyDown), handledEventsToo: true);
+            // From the shortcut handler itself, before it runs Close Tab: a handler of this run's own on the window's root
+            // comes after it (added later on the same element), so the turn had already stopped by then (M11 phase 3).
+            Accelerators.QaKeyDown += (from, key) =>
+            {
+                if (ReferenceEquals(from, window))
+                    OnKeyDown(key);
+            };
             window.Closed += (_, _) => OnWindowClosed();
         }
 
-        private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+        private void OnKeyDown(VirtualKey key)
         {
-            if (e.Key is VirtualKey.W or VirtualKey.F4
+            if (key is VirtualKey.W or VirtualKey.F4
                 && InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down))
             {
                 Interlocked.Exchange(ref _tabCloseKeyAt, Stopwatch.GetTimestamp());
@@ -1879,12 +1898,13 @@ namespace Histq.App.AI.Chat
             _model.Stop();
         }
 
-        /// <summary>The tool rows' text as drawn, in order.</summary>
+        /// <summary>The tool rows' text as drawn, in order (the entries with a view: the list makes views only for
+        /// the entries in view or near it).</summary>
         internal List<string> QaToolRows() =>
-            [.. _list.Children.OfType<AIChatMessageView>().Select(view => view.QaToolRowTitle).OfType<string>()];
+            [.. ShownViews().Select(view => view.QaToolRowTitle).OfType<string>()];
 
-        /// <summary>The code cards drawn in the answers.</summary>
-        internal int QaCodeCards() => _list.Children.OfType<AIChatMessageView>().Sum(view => view.QaCodeCards);
+        /// <summary>The code cards drawn in the answers (of the entries with a view).</summary>
+        internal int QaCodeCards() => ShownViews().Sum(view => view.QaCodeCards);
     }
 
     /// <summary>What <see cref="QaAIChatRun"/> reads of an entry's view.</summary>
@@ -1896,7 +1916,7 @@ namespace Histq.App.AI.Chat
         partial void QaTextDrawn(Guid entryId, int length) => QaDrawn?.Invoke(entryId, length);
 
         /// <summary>The answer's code cards.</summary>
-        internal int QaCodeCards => _segmentViews.Count(view => view is CodeCard);
+        internal int QaCodeCards => _pieceViews.Count(view => view is CodeCard);
 
         /// <summary>A tool row's title as drawn (its button's name); null for another entry.</summary>
         internal string? QaToolRowTitle =>
@@ -6970,6 +6990,618 @@ namespace Histq.App
             public long StubAnswered { get; set; }
             public long NonStub { get; set; }
             public long Hosting { get; set; }
+        }
+
+        private sealed class StepProbe
+        {
+            public string Id { get; set; } = string.Empty;
+            public double Ms { get; set; }
+        }
+    }
+}
+namespace Histq.App.Repo
+{
+    /// <summary>A pull request's resolve QA hook (RepoTabSession.Hosting.cs), raised for <see cref="QaAIPrRun"/>. UI
+    /// thread.</summary>
+    internal sealed partial class RepoTabSession
+    {
+        /// <summary>A pull request's resolve ended: <c>resolve pr &lt;n&gt; ai|manual refused &lt;reason&gt;|clean|stopped
+        /// &lt;count&gt;|failed</c>.</summary>
+        internal static event Action<RepoTabSession, string>? QaResolveEnded;
+
+        partial void QaPullRequestResolve(string outcome)
+        {
+            AIStub.Log(outcome);
+            QaResolveEnded?.Invoke(this, outcome);
+        }
+
+        /// <summary>Whether the worktree's <c>.aiignore</c> excludes <paramref name="path"/> and that file holds the
+        /// canary's prefix <c>HISTQ_CANARY_</c> (<c>qa-data.sh pr-stub-repo -Conflict -Canary</c>'s fixture): booleans
+        /// only, the file's text never leaves this call. Off the UI thread.</summary>
+        internal Task<(bool Excluded, bool HoldsPrefix)> QaCanaryFixtureAsync(string path) =>
+            WithAIRepoAsync(async (runner, root, env, token) =>
+            {
+                AIIgnore? ignore = await AIIgnore.LoadAsync(root, runner, env, token).ConfigureAwait(false);
+                return (ignore?.Matches(path) == true,
+                    HoldsCanaryPrefix(Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar))));
+            }, CancellationToken.None);
+
+        private static bool HoldsCanaryPrefix(string file)
+        {
+            try
+            {
+                return File.ReadAllBytes(file).AsSpan().IndexOf("HISTQ_CANARY_"u8) >= 0;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                return false;
+            }
+        }
+    }
+}
+
+namespace Histq.App
+{
+    /// <summary>
+    /// <c>-HistqAI pr-resolve-ai|pr-explain</c> (QA builds only; M11 task 13.1; the Mac's <c>pr-resolve-ai</c> seam,
+    /// AIStub.swift 26-27 at d4ecc67, and Windows-only <c>pr-explain</c>), with <c>-HistqAIStub YES</c>,
+    /// <c>-HistqKeychain memory</c> and <c>-HistqGitHubStub YES</c> in a <c>-HistqStateDir</c> run (the
+    /// <c>-HistqPrRun stub</c> runs' host: nothing reaches a real provider or host). Once the launch's windows settled and
+    /// the front window's tab shows its complete log, the PRs tab shows and the stub's #1 opens by its row's click path
+    /// (<see cref="Sidebar.SidebarView.ClickHosted"/>); then
+    /// <list type="bullet">
+    /// <item><c>pr-resolve-ai</c> (with <c>-HistqPRMergeable false</c>, on <c>qa-data.sh pr-stub-repo</c>'s fixture made
+    /// with <c>-Conflict</c>): the merge box's red conflicts box shows Resolve with AI, whose own seam
+    /// (<see cref="AI.AIHookButton"/>) clicks it once it can start; the session fetches, checks out the head branch and
+    /// merges the base into it, which stops on conflicts (<c>resolve</c>: the session's outcome line, the branch checked
+    /// out, the merge in progress, the conflicted count and the path opened, whether both sides still have it); the
+    /// conflict editor opens on it and Suggest All's card shows by itself (no click on Suggest All), every region is asked
+    /// (<c>batch</c>: regions, ok, failed), then the card is closed without Apply (<c>applied</c> false: no AI Apply ran,
+    /// and the file's bytes on disk are the same when the batch showed and at the end).</item>
+    /// <item><c>pr-explain</c>: once the header's AI button is drawn and on, the menu is built as its click builds it
+    /// (<c>menu</c>: each item's title and whether it is on) and its Explain runs as the item runs it (the seam's
+    /// <c>click pr-explain</c>); the chat turn ends (<c>chat</c>: its log name, outcome and reply length).</item>
+    /// </list>
+    /// <para>
+    /// <c>&lt;stateDir&gt;\Probes\ai.json</c> (target <c>pull-request-ai</c>) holds the flags, the steps, the request
+    /// counts (<c>requests</c>: AI requests, the stub's answers, the non-stub ones and the HostingHttp ones;
+    /// <c>hostingStub</c>: the GitHub stub's ledger), <c>canaryFixture</c> (read once #1 opened: whether the worktree's
+    /// <c>.aiignore</c> excludes <c>private/x.txt</c> and that file holds the canary's prefix, the fixture of
+    /// <c>pr-stub-repo -Conflict -Canary</c>; booleans only) and the verdict: ok when the hook's checks above hold, no AI
+    /// request went outside the stub and every hosting request reached the GitHub stub. Never a text of the pull request, a file
+    /// or an answer: lengths, counts, booleans and the fixture's path. Without the stub, the state dir, the GitHub stub or
+    /// the memory key store, or with an option, it refuses before anything opens (<c>refused</c> true, exit 2). Quits as
+    /// File › Exit saves and exits 0, 1 when a check failed, 3 when not done in 4 minutes. Graded by <c>qa-data.sh
+    /// check-ai</c>; its request bodies by <c>qa-data.sh check-ai-canary</c>.
+    /// </para>
+    /// </summary>
+    internal sealed class QaAIPrRun
+    {
+        private const int StubNumber = 1;
+
+        /// <summary>The fixture's file <c>.aiignore</c> excludes, holding the canary on both sides of its conflict
+        /// (<c>qa-data.sh pr-stub-repo -Conflict -Canary</c>).</summary>
+        private const string CanaryPath = "private/x.txt";
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(4);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan StepLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan ResolveLimit = TimeSpan.FromMinutes(1);
+        private static readonly TimeSpan BatchLimit = TimeSpan.FromMinutes(2);
+
+        private readonly string _hook;
+        private readonly PrAIProbe _result = new();
+        private readonly Lock _gate = new();
+        private readonly Stopwatch _clock = new();
+        private string _file = string.Empty;
+        private string _step = "load";
+        private int _finished;
+        private RepoTabSession? _session;
+        private AI.AIBatchSheet? _batchSheet;
+        private bool _batchEnded;
+        private bool _turnEnded;
+
+        internal QaAIPrRun(string hook) => _hook = hook;
+
+        /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "ai.json");
+            lock (_gate)
+            {
+                _result.Hook = _hook;
+                _result.Options = [.. QaAIFlags.Options.Order(StringComparer.Ordinal).Select(option => DisplayText.Sanitize(option, 64))];
+                _result.StubFlag = QaAIFlags.StubGiven;
+                _result.StubMode = AIStub.Mode;
+                _result.StateDirMode = paths.IsStateDirMode;
+                _result.MemoryKeychain = AIKeys.IsInMemory;
+                _result.GitHubStub = GitHubStub.IsEnabled;
+            }
+
+            string? refusal = !paths.IsStateDirMode
+                ? $"refused: {StatePaths.StateDirFlag} <dir> is required: the pull request run works only in state-dir runs"
+                : !AIStub.IsEnabled
+                    ? $"refused: {QaAIFlags.StubFlag} YES|error is required: without it the page's AI would reach a real provider"
+                : !GitHubStub.IsEnabled
+                    ? $"refused: {_hook} needs -HistqGitHubStub YES: without it the page would reach a real host"
+                : !AIKeys.IsInMemory
+                    ? $"refused: {_hook} needs {QaAIFlags.KeychainFlag} memory (the stub's fake keys)"
+                : QaAIFlags.Options.Count > 0
+                    ? $"refused: {_hook} takes no option"
+                : null;
+            if (refusal is not null)
+            {
+                _ = RefuseAsync(ready, refusal);
+                return;
+            }
+
+            // Before any await: the seam can click as soon as its button shows.
+            AI.AIBatchSheet.QaBatchShown += OnBatchShown;
+            AI.AIBatchSheet.QaBatchFinished += OnBatchFinished;
+            RepoTabSession.QaAIApplied += OnApplied;
+            RepoTabSession.QaResolveEnded += OnResolveEnded;
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3, "watchdog"),
+                TaskScheduler.Default);
+            Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1, "crash");
+            _ = RunAsync(windows, ready);
+        }
+
+        private async Task RefuseAsync(Task ready, string reason)
+        {
+            await ready;
+            AIStub.Log($"refused {_hook}: {reason}");
+            lock (_gate)
+            {
+                _result.Refused = true;
+                _result.Outcome = "refused";
+                _result.Refusal = reason;
+            }
+
+            RecordCounts();
+            await AIStub.FlushLogAsync();
+            await Task.Run(() => Finish(reason, 2, "refused"));
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready)
+        {
+            string? failure = null;
+            try
+            {
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                _clock.Start();
+
+                _step = "layout";
+                RepoLayoutView layout = await QaAIExplainRun.LayoutAsync(windows);
+                RepoTabSession session = layout.QaSession;
+                _session = session;
+                Step("layout");
+
+                _step = "open";
+                var item = new HostedItem.PullRequest(StubNumber);
+                layout.QaSidebar.ShowTab(Sidebar.SidebarTab.Prs);
+                if (!await QaAIExplainRun.UntilAsync(() => session.Hosting.Api is not null && session.Hosting.Row(item) is not null, StepLimit))
+                    throw new InvalidOperationException($"#{StubNumber} did not show in the PRs tab's lists (is the tab connected to the stub?)");
+                layout.QaSidebar.ClickHosted(item);
+                Hosting.PrDetailView? View() => layout.QaPullView as Hosting.PrDetailView;
+                if (!await QaAIExplainRun.UntilAsync(
+                        () => View() is not null && session.PullDetail.State is { State: LoadableState.Loaded, Value: { } loaded }
+                            && loaded.Pull.Number == StubNumber,
+                        StepLimit))
+                {
+                    throw new InvalidOperationException($"#{StubNumber} did not load");
+                }
+
+                HostedPullRequest pull = session.PullDetail.State.Value!.Pull;
+                lock (_gate)
+                {
+                    _result.PrOpened = true;
+                    _result.Conflicts = pull.Mergeable == false || pull.MergeableState == "dirty";
+                }
+
+                Step("open");
+                // The fixture's canary file (an .aiignored file holding the marker), read before the hook runs:
+                // check-ai-canary's scan of the bodies only proves something on a fixture that holds one.
+                try
+                {
+                    (bool excluded, bool holds) = await Task.Run(() => session.QaCanaryFixtureAsync(CanaryPath));
+                    lock (_gate)
+                        _result.CanaryFixture = new CanaryFixtureProbe { Excluded = excluded, HoldsPrefix = holds };
+                }
+                catch (Exception error) when (error is AIJobError or AIIgnore.LoadError or GitError or OperationCanceledException)
+                {
+                    lock (_gate)
+                        _result.CanaryFixture = new CanaryFixtureProbe();
+                }
+
+                if (_hook == "pr-resolve-ai")
+                    await ResolveAsync(session, pull);
+                else
+                    await ExplainAsync(session, View()!);
+            }
+            catch (Exception error)
+            {
+                failure = $"{_step}: {error.GetType().Name}: {DisplayText.Sanitize(error.Message, 300)}";
+                lock (_gate)
+                    _result.FailedStep = _step;
+            }
+
+            RecordCounts();
+            failure ??= Check();
+            // Nothing applied: the card closes without Apply.
+            _session?.CloseAI();
+            await AIStub.FlushLogAsync();
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1, "finished"));
+        }
+
+        /// <summary>Resolve with AI: its seam clicks once the button is on, the merge stops on conflicts, the editor
+        /// opens and Suggest All starts by itself, then every region ends.</summary>
+        private async Task ResolveAsync(RepoTabSession session, HostedPullRequest pull)
+        {
+            _step = "click";
+            if (!await QaAIExplainRun.UntilAsync(() => AIStub.SeamTaken, StepLimit))
+            {
+                throw new InvalidOperationException(
+                    $"the Resolve with AI button was not clicked within {StepLimit.TotalSeconds} s (ai.log's unavailable line says why)");
+            }
+
+            lock (_gate)
+                _result.Clicked = true;
+            Step("click");
+
+            _step = "resolve";
+            if (!await QaAIExplainRun.UntilAsync(() => ResolveOutcome() is not null, ResolveLimit))
+                throw new TimeoutException($"the resolve did not end within {ResolveLimit.TotalSeconds} s");
+            Step("resolve");
+            WorkingStatus? status = session.ShownStatus;
+            IReadOnlyList<StatusEntry> conflicted = status?.Conflicted ?? [];
+            lock (_gate)
+            {
+                _result.Resolve!.OnHead = session.ShownRefs?.Head is Head.Branch head
+                    && string.Equals(head.Name, pull.Head.Ref, StringComparison.Ordinal);
+                _result.Resolve.MergeInProgress = session.OperationState?.Operation == RepoState.Operation.Merge;
+                _result.Resolve.Conflicted = conflicted.Count;
+                _result.Resolve.OpenedPath = session.OpenFile is { IsConflict: true } open
+                    ? DisplayText.Sanitize(open.File.Path, 200) : null;
+                _result.Resolve.OpenedBothSides = session.OpenFile is { IsConflict: true } opened
+                    && conflicted.Any(entry => string.Equals(entry.Path, opened.File.Path, StringComparison.Ordinal)
+                        && entry.Index == entry.Worktree && entry.Index != StatusEntryChange.Deleted);
+            }
+
+            if (ResolveOutcome() is not { } outcome || !outcome.Contains(" stopped ", StringComparison.Ordinal))
+                throw new InvalidOperationException("the merge did not stop on conflicts");
+
+            _step = "batch";
+            if (!await QaAIExplainRun.UntilAsync(() => _batchSheet is not null, StepLimit))
+                throw new InvalidOperationException("Suggest All did not start once the conflict loaded");
+            string? path = session.OpenFile?.File.Path;
+            string root = session.WorktreeRoot;
+            byte[]? before = path is null ? null : await Task.Run(() => Hash(root, path));
+            if (!await QaAIExplainRun.UntilAsync(() => _batchEnded, BatchLimit))
+                throw new TimeoutException($"Suggest All did not end within {BatchLimit.TotalSeconds} s");
+            // The dispatcher turns queued by the batch's end ran.
+            await Task.Delay(300);
+            byte[]? after = path is null ? null : await Task.Run(() => Hash(root, path));
+            lock (_gate)
+                _result.FileUnchanged = before is not null && after is not null && before.AsSpan().SequenceEqual(after);
+            Step("batch");
+        }
+
+        /// <summary>The header's AI menu: built as its click builds it once its button is on, then its Explain, and the
+        /// chat turn's end.</summary>
+        private async Task ExplainAsync(RepoTabSession session, Hosting.PrDetailView view)
+        {
+            _step = "menu";
+            AISetup setup = AISetup.Shared;
+            setup.LoadKeysIfNeeded();
+            if (!await QaAIExplainRun.UntilAsync(() => view.QaAIMenuEnabled, StepLimit))
+                throw new InvalidOperationException("the header's AI button was not drawn and on (AI hidden or not set up)");
+            AIChatModel model = session.AIChat;
+            model.TurnEnded += OnTurnEnded;
+            if (!AIStub.TakeSeam(_hook) || view.QaAIMenuExplain() is not { } menu)
+                throw new InvalidOperationException("the header's AI menu could not be built");
+            lock (_gate)
+            {
+                _result.Clicked = true;
+                _result.Menu = [.. menu.Items.Select(item => new MenuItemProbe { Title = DisplayText.Sanitize(item.Title, 64), Enabled = item.Enabled })];
+                _result.Explained = menu.Explained;
+            }
+
+            Step("menu");
+            _step = "turn";
+            if (!await QaAIExplainRun.UntilAsync(() => _turnEnded, BatchLimit))
+                throw new TimeoutException($"the explain turn did not end within {BatchLimit.TotalSeconds} s");
+            await model.PendingStore;
+            Step("turn");
+        }
+
+        /// <summary>The file's bytes' SHA-256 (null when it can't be read). Off the UI thread.</summary>
+        private static byte[]? Hash(string root, string path)
+        {
+            try
+            {
+                return SHA256.HashData(File.ReadAllBytes(Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar))));
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                return null;
+            }
+        }
+
+        // Hooks (UI thread).
+
+        private void OnResolveEnded(RepoTabSession session, string outcome)
+        {
+            if (!ReferenceEquals(session, _session))
+                return;
+            lock (_gate)
+                _result.Resolve ??= new ResolveProbe { Outcome = DisplayText.Sanitize(outcome, 120), Ms = Ms() };
+        }
+
+        private string? ResolveOutcome()
+        {
+            lock (_gate)
+                return _result.Resolve?.Outcome;
+        }
+
+        private void OnBatchShown(AI.AIBatchSheet sheet)
+        {
+            if (_batchSheet is not null)
+                return;
+            _batchSheet = sheet;
+            lock (_gate)
+            {
+                _result.Batch = new BatchProbe
+                {
+                    Shown = true,
+                    // Shown with no click on Suggest All (its own seam is resolve-all's, never this run's), after the
+                    // merge stopped on conflicts: Resolve with AI's pending start.
+                    AutoStarted = AIStub.SeamTaken && _result.Resolve?.Outcome.Contains(" stopped ", StringComparison.Ordinal) == true,
+                    Regions = sheet.Batch.Targets.Count,
+                    ShownMs = Ms(),
+                };
+            }
+        }
+
+        private void OnBatchFinished(AI.AIBatchSheet sheet, int ok, int failed)
+        {
+            if (!ReferenceEquals(sheet, _batchSheet))
+                return;
+            lock (_gate)
+            {
+                if (_result.Batch is { } batch)
+                {
+                    batch.Ok = ok;
+                    batch.Failed = failed;
+                    batch.FinishedMs = Ms();
+                }
+            }
+
+            _batchEnded = true;
+        }
+
+        private void OnApplied(RepoTabSession session, IReadOnlyList<int> regions, string? refusal)
+        {
+            if (ReferenceEquals(session, _session))
+            {
+                lock (_gate)
+                    _result.Applied = true;
+            }
+        }
+
+        private void OnTurnEnded(AIChatTurnEnd end)
+        {
+            lock (_gate)
+            {
+                _result.Chat ??= new ChatProbe
+                {
+                    LogName = DisplayText.Sanitize(end.LogName, 64),
+                    Outcome = end.Outcome.ToString().ToLowerInvariant(),
+                    ReplyLength = end.ReplyLength,
+                    Ms = Ms(),
+                };
+            }
+
+            _turnEnded = true;
+        }
+
+        // Verdict and record.
+
+        /// <summary>Why the run failed; null when every check of the hook held.</summary>
+        private string? Check()
+        {
+            lock (_gate)
+            {
+                if (_result.FailedStep is { } step)
+                    return $"{step}: the step failed";
+                if (!_result.Clicked)
+                    return $"the {_hook} hook was not clicked";
+                if (_hook == "pr-resolve-ai")
+                {
+                    if (_result.Conflicts != true)
+                        return $"#{StubNumber} has no conflicts (launch with -HistqPRMergeable false)";
+                    if (_result.Resolve is not { OnHead: true, MergeInProgress: true, OpenedBothSides: true } resolve
+                        || resolve.Conflicted < 1)
+                    {
+                        return "the merge did not stop with the head branch checked out and a text conflict opened";
+                    }
+
+                    if (_result.Batch is not { Shown: true, AutoStarted: true } batch || batch.Regions < 1
+                        || batch.Ok != batch.Regions || batch.Failed != 0)
+                    {
+                        return "Suggest All did not start by itself and answer every region";
+                    }
+
+                    if (_result.Applied || _result.FileUnchanged != true)
+                        return "something was written without the user's Apply";
+                }
+                else
+                {
+                    if (_result.Explained != true || _result.Chat is not { Outcome: "finished" })
+                        return "Explain did not run to a finished chat turn";
+                }
+
+                if (_result.Requests is { } requests)
+                {
+                    if (requests.NonStub != 0)
+                        return "an AI request went outside the stub";
+                    if (requests.StubAnswered < 1 || requests.Ai != requests.StubAnswered)
+                        return "the stub did not answer every AI request";
+                    if (_result.HostingStub is { } hosting && (hosting.NonStub != 0 || hosting.Observed != requests.Hosting))
+                        return "a hosting request went outside the GitHub stub";
+                }
+
+                return null;
+            }
+        }
+
+        private double Ms() => Math.Round(_clock.Elapsed.TotalMilliseconds, 1);
+
+        private void Step(string id)
+        {
+            lock (_gate)
+                _result.Steps.Add(new StepProbe { Id = id, Ms = Ms() });
+        }
+
+        private void RecordCounts()
+        {
+            lock (_gate)
+            {
+                _result.Requests = new RequestCounts
+                {
+                    Ai = AIHttp.RequestCount,
+                    StubAnswered = AIStub.Answered,
+                    NonStub = AIStub.NonStub,
+                    Hosting = AIStub.HostingRequests,
+                };
+                _result.HostingStub = new HostingStubCounts
+                {
+                    Answered = GitHubStub.Ledger.Answered,
+                    NonStub = GitHubStub.Ledger.NonStub,
+                    Observed = GitHubStub.Ledger.Observed,
+                };
+            }
+        }
+
+        /// <summary>Writes ai.json as the run's end, then exits with <paramref name="code"/>; only the first call (any
+        /// thread).</summary>
+        private void Finish(string? error, int code, string endedBy)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            try
+            {
+                lock (_gate)
+                {
+                    _result.Ok = error is null;
+                    _result.Error = error;
+                    _result.Exit = code;
+                    _result.EndedBy = endedBy;
+                    Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                    File.WriteAllText(_file, JsonSerializer.Serialize(_result, QaFlags.JsonOptions));
+                }
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                Trace.WriteLine($"Histq: ai.json not written: {failure.GetType().Name}");
+            }
+
+            Environment.Exit(code);
+        }
+
+        /// <summary>Probes\ai.json of a pull request run.</summary>
+        private sealed class PrAIProbe
+        {
+            public string Target { get; set; } = "pull-request-ai";
+            public string? Hook { get; set; }
+            public List<string> Options { get; set; } = [];
+            public bool StubFlag { get; set; }
+            public string? StubMode { get; set; }
+            public bool StateDirMode { get; set; }
+            public bool MemoryKeychain { get; set; }
+            public bool GitHubStub { get; set; }
+            public bool Refused { get; set; }
+            public string? Outcome { get; set; }
+            public string? Refusal { get; set; }
+            public bool PrOpened { get; set; }
+            public bool? Conflicts { get; set; }
+            public bool Clicked { get; set; }
+            public ResolveProbe? Resolve { get; set; }
+            public BatchProbe? Batch { get; set; }
+            public bool Applied { get; set; }
+            public bool? FileUnchanged { get; set; }
+            public List<MenuItemProbe>? Menu { get; set; }
+            public bool? Explained { get; set; }
+            public ChatProbe? Chat { get; set; }
+            public CanaryFixtureProbe? CanaryFixture { get; set; }
+            public RequestCounts? Requests { get; set; }
+            public HostingStubCounts? HostingStub { get; set; }
+            public List<StepProbe> Steps { get; set; } = [];
+            public string? FailedStep { get; set; }
+            public bool? Ok { get; set; }
+            public string? Error { get; set; }
+            public int? Exit { get; set; }
+            public string? EndedBy { get; set; }
+        }
+
+        private sealed class ResolveProbe
+        {
+            public string Outcome { get; set; } = string.Empty;
+            public double Ms { get; set; }
+            public bool OnHead { get; set; }
+            public bool MergeInProgress { get; set; }
+            public int Conflicted { get; set; }
+            public string? OpenedPath { get; set; }
+            public bool OpenedBothSides { get; set; }
+        }
+
+        private sealed class BatchProbe
+        {
+            public bool Shown { get; set; }
+            public bool AutoStarted { get; set; }
+            public int Regions { get; set; }
+            public int Ok { get; set; }
+            public int Failed { get; set; }
+            public double ShownMs { get; set; }
+            public double? FinishedMs { get; set; }
+        }
+
+        /// <summary>The fixture's canary file: excluded by <c>.aiignore</c>, holding the marker's prefix (never its
+        /// text).</summary>
+        private sealed class CanaryFixtureProbe
+        {
+            public bool Excluded { get; set; }
+            public bool HoldsPrefix { get; set; }
+        }
+
+        private sealed class MenuItemProbe
+        {
+            public string Title { get; set; } = string.Empty;
+            public bool Enabled { get; set; }
+        }
+
+        private sealed class ChatProbe
+        {
+            public string LogName { get; set; } = string.Empty;
+            public string Outcome { get; set; } = string.Empty;
+            public int ReplyLength { get; set; }
+            public double Ms { get; set; }
+        }
+
+        private sealed class RequestCounts
+        {
+            public long Ai { get; set; }
+            public long StubAnswered { get; set; }
+            public long NonStub { get; set; }
+            public long Hosting { get; set; }
+        }
+
+        private sealed class HostingStubCounts
+        {
+            public long Answered { get; set; }
+            public long NonStub { get; set; }
+            public long Observed { get; set; }
         }
 
         private sealed class StepProbe

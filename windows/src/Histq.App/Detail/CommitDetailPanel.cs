@@ -111,7 +111,11 @@ internal sealed partial class CommitDetailPanel : Grid
         Children.Add(_infoCard);
 
         // The Files card: its header, the search field, the rows (with their skeleton, spinner and failure text).
-        _files = new FilesCard("Files", FilesGlyph, tree, () => session.WorktreeRoot);
+        // The commit's card has the all-files switch (CommitDetailPanel.swift 199 at d4ecc67).
+        _files = new FilesCard("Files", FilesGlyph, tree, () => session.WorktreeRoot, allFiles: manager)
+        {
+            AllFilesRead = session.ReadAllFilesAsync,
+        };
         _filesCard = FilesCard.Card(_files);
         AutomationProperties.SetName(_filesCard, "Files");
         Grid.SetRow(_filesCard, 2);
@@ -268,6 +272,10 @@ internal sealed partial class CommitDetailPanel : Grid
     /// <summary>Draws the session's open file as selected when it is one of the shown files (none otherwise): the
     /// open file changed (opened, or closed with its diff). UI thread.</summary>
     internal void ShowOpenFile() => _files.Select(OpenPath());
+
+    /// <summary>Shift+F10 or the Menu key in the open file's diff with no line selected: its row's menu, when this
+    /// panel shows it (false otherwise). UI thread.</summary>
+    internal bool ShowOpenFileMenu() => _files.ShowSelectedMenu();
 
     /// <summary>The panel is hidden (another detail panel shows): the files read in flight is cancelled (its git
     /// killed); the next <see cref="Show"/> reads again. UI thread.</summary>

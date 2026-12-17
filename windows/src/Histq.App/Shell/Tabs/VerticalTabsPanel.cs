@@ -523,7 +523,7 @@ public sealed partial class VerticalTabsPanel : Grid, ITabDragHost
             string toolTip = TabStrip.TabToolTip(title, tab);
             if (group is not null && TabStrip.GroupName(group) is { Length: > 0 } groupName)
                 toolTip = $"{toolTip}\nGroup {groupName}";
-            row.Update(new TabItemState(title, TabStrip.TabName(title, tab, group, box, index >= normalEnd), toolTip,
+            row.Update(new TabItemState(title, TabStrip.TabName(title, tab, group, box), toolTip,
                 false, isSelected, !isSelected && model.MultiSelection.Contains(tab.Id), Icon(tab, isSelected)));
             MoveTo(row, index >= normalEnd ? _bottomItems : _items);
             if (index >= normalEnd)

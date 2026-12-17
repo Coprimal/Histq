@@ -90,8 +90,10 @@ internal sealed class ArchiveFlyout : TabFlyout
         TextBlock text = Title(title);
         Grid.SetColumn(text, 1);
         content.Children.Add(text);
+        // Named by its title, its tooltip the folder (the Mac's ArchiveRow label and help, TabStrip.swift 1766-1775
+        // at d4ecc67): the list itself is "Archived tabs".
         string path = entry.Path is null ? title : DisplayText.Sanitize(entry.Path);
-        Button open = Row(content, $"{title}, archived", path);
+        Button open = Row(content, title, path);
         open.Click += (_, _) => OpenArchived(index);
 
         string removeName = $"Remove {title} from Archive";

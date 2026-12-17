@@ -549,6 +549,34 @@ public sealed class DiffSection
         return new DiffSection(DiffSide.Untracked, diff, null, language);
     }
 
+    /// <summary>
+    /// A file a commit did not change (<paramref name="data"/>, its blob at that commit) as one hunk of context lines
+    /// numbered from 1 on both sides (DiffSection(unchanged:) in DiffLineTable.swift at d4ecc67), on
+    /// <see cref="DiffSide.File"/>: read-only, no change to act on. Lines split as <see cref="Untracked"/> splits them;
+    /// an empty file has no hunk. The caller tells a binary file first.
+    /// </summary>
+    public static DiffSection Unchanged(string path, byte[] data, Language? language)
+    {
+        var lines = new List<DiffLine>();
+        var start = 0;
+        while (start < data.Length)
+        {
+            var end = Array.IndexOf(data, (byte)'\n', start);
+            var last = end < 0;
+            var stop = last ? data.Length : end;
+            var number = lines.Count + 1;
+            lines.Add(new DiffLine(DiffLineKind.Context, data[start..stop], number, number, NoNewlineAtEnd: last));
+            start = stop + 1;
+        }
+
+        IReadOnlyList<DiffHunk> hunks = lines.Count == 0 ? [] : [new DiffHunk(1, lines.Count, 1, lines.Count, "", lines)];
+        var name = System.Text.Encoding.UTF8.GetBytes(path);
+        var diff = new FileDiff(
+            FileDiffChange.Modified, name, name, null, null, null, isBinary: false, isCombined: false,
+            ignoresWhitespace: false, hunks, []);
+        return new DiffSection(DiffSide.File, diff, null, language);
+    }
+
     /// <summary>The table's rows in <paramref name="mode"/>.</summary>
     public IReadOnlyList<DiffTableRow> TableRows(DiffMode mode) => mode switch
     {

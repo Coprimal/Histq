@@ -1,4 +1,6 @@
+using System.Numerics;
 using System.Reflection;
+using System.Runtime.InteropServices;
 #if HISTQ_QA
 using Histq.App.Graph;
 #endif
@@ -9,14 +11,18 @@ using Histq.App.Shell.Tabs;
 using Histq.App.Terminal;
 using Histq.App.Theme;
 using Histq.Core;
+using Microsoft.Graphics.Canvas;
+using Microsoft.Graphics.Canvas.Brushes;
+using Microsoft.Graphics.Canvas.Effects;
+using Microsoft.Graphics.Canvas.Geometry;
+using Microsoft.Graphics.Canvas.UI.Xaml;
 using Microsoft.UI;
 using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
-#if HISTQ_QA
 using Microsoft.UI.Xaml.Automation;
-#endif
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
@@ -37,7 +43,8 @@ namespace Histq.App;
 /// (<see cref="TabStrip"/>) in line with them. With the tab position Left (design §4, <see cref="TabPositions"/>) the
 /// title bar holds only the logo and the caption buttons, the tabs show in the vertical panel
 /// (<see cref="VerticalTabsPanel"/>) left of the sheet, and its selected row joins the sheet's left edge. View › Move
-/// Tabs to the Left / Top switches every window at once (<see cref="SetTabPosition"/>).
+/// Tabs to the Left / Top switches every window at once (<see cref="SetTabPosition"/>). The selected tab on top has a
+/// soft shadow around it, outside its shape only (<see cref="UpdateTabShadow"/>, 697ef67).
 /// </summary>
 public sealed partial class MainWindow : Window
 {
@@ -58,6 +65,10 @@ public sealed partial class MainWindow : Window
 
     /// <summary>This window's tabs' terminals (their shells and drawers); its close ends them.</summary>
     internal WindowTerminals Terminals { get; }
+
+    /// <summary>The command bar: the Repository commands' keys run through its buttons
+    /// (<see cref="Shell.CommandBar.RunRepoCommand"/>).</summary>
+    internal Shell.CommandBar CommandBar => AppCommandBar;
 
     /// <summary>The window in the Window menu: its selected tab's title.</summary>
     internal string MenuTitle => Tabs.SelectedIndex is { } index ? DisplayText.Sanitize(Tabs.Tabs[index].Title) : "Histq";
@@ -102,6 +113,28 @@ public sealed partial class MainWindow : Window
     private Rect? _sheetTab;
     private bool _sheetBuilt;
 
+    /// <summary>The selected tab's shadow (TabStripMetrics.selectedShadowRadius in App/Window/TabStrip.swift at d4ecc67,
+    /// 697ef67): a Gaussian of this standard deviation (SwiftUI's shadow radius).</summary>
+    private const float TabShadowRadius = 5;
+
+    /// <summary>How far the shadow's canvas reaches past the tab's sides and top (SelectedTabShadow's reach): wider than
+    /// the shadow, so nothing cuts it on a straight line.</summary>
+    private const float TabShadowReach = 3 * TabShadowRadius;
+
+    /// <summary>Palette.selectedTabShadow (GlassStyle.swift at d4ecc67): black at 0.45.</summary>
+    private static readonly Windows.UI.Color TabShadowColor = Windows.UI.Color.FromArgb(115, 0, 0, 0);
+
+    /// <summary>The selected tab's shadow, behind the sheet (RootGrid's first child), moved by
+    /// <see cref="_tabShadowPlace"/>; made on first use. The tab's size it was drawn for (null: hidden).</summary>
+    private CanvasControl? _tabShadow;
+    private readonly TranslateTransform _tabShadowPlace = new();
+    private Size? _tabShadowSize;
+
+    /// <summary>The window's icon (the exe's own, Assets\Histq.ico), read once for every window; null when it could
+    /// not be read.</summary>
+    private static IconId? s_icon;
+    private static bool s_iconRead;
+
     /// <summary>The window's last frame in the normal (not minimized or maximized) state, in physical screen pixels:
     /// what the session saves, read without touching a closing window.</summary>
     private RectInt32 _frame;
@@ -128,8 +161,8 @@ public sealed partial class MainWindow : Window
     internal GraphCanvas GraphCanvas => _qaGraph ??= ContentHost.ShowQaContent(NewQaGraph());
 
     /// <summary>
-    /// QA bisect switch: while true, RootGrid.LayoutUpdated no longer rebuilds the sheet (selection and RootGrid size
-    /// changes still do). The spike harness sets it for the scroll probe only.
+    /// QA bisect switch of the spike harness's scroll probe, kept for its flags: the sheet follows sizes and the
+    /// selected tab's geometry only, never RootGrid.LayoutUpdated (M11 phase 9), so it changes nothing now.
     /// </summary>
     internal bool QaNoSheetLayoutHook { get; set; }
 
@@ -162,6 +195,7 @@ public sealed partial class MainWindow : Window
         ExtendsContentIntoTitleBar = true;
         AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
         StyleCaptionButtons(AppWindow.TitleBar);
+        SetWindowIcon();
 
         // The app menu's shortcuts, Alt and F10 on the root, so they work wherever the focus is.
         AppTitleBar.Attach(this, RootGrid);
@@ -169,8 +203,8 @@ public sealed partial class MainWindow : Window
         ContentHost.Attach(this);
 
         // Apply rebuilds the joined sheet in the same input event, so it moves in the same frame as the tab highlight;
-        // the strip's scroll and selection slide steps (no layout pass) and every layout pass (resize, scale change,
-        // title bar insets) catch position changes.
+        // the strip's scroll, selection slide steps and moves in the window (its GeometryChanged) and the sizes it
+        // stands in (SizeChanged below) catch the rest.
         AppTitleBar.TabStrip.GeometryChanged += (_, _) => UpdateSheet();
         // Attached and hooked once, whatever the position: a switch only shows or hides it.
         VerticalTabs.Attach(this);
@@ -179,21 +213,14 @@ public sealed partial class MainWindow : Window
         _tabPosition = manager.CurrentTabPosition;
         if (_tabPosition == TabPosition.Left)
             ShowTabPosition();
+        // The window's size and the title bar's and footer's heights, each once per change: never on every layout pass
+        // of the window (each graph scroll frame), as RootGrid.LayoutUpdated did (the M0–M2 carry-over).
+        RootGrid.SizeChanged += (_, _) => UpdateSheet();
+        AppTitleBar.SizeChanged += (_, _) => UpdateSheet();
+        Footer.SizeChanged += (_, _) => UpdateSheet();
 #if HISTQ_QA
-        RootGrid.LayoutUpdated += (_, _) =>
-        {
-            QaLayoutUpdatedCount++;
-            if (!QaNoSheetLayoutHook)
-                UpdateSheet();
-        };
-        // Only while the bisect switch is on, so a size change still rebuilds the sheet without the layout hook.
-        RootGrid.SizeChanged += (_, _) =>
-        {
-            if (QaNoSheetLayoutHook)
-                UpdateSheet();
-        };
-#else
-        RootGrid.LayoutUpdated += (_, _) => UpdateSheet();
+        // Counted for the spike harness's scroll probe only.
+        RootGrid.LayoutUpdated += (_, _) => QaLayoutUpdatedCount++;
 #endif
 
         if (MicaController.IsSupported())
@@ -289,7 +316,9 @@ public sealed partial class MainWindow : Window
         }
         else
         {
-            // Shown first (ShowTabPosition), so its layout and Passthrough rects follow this sync.
+            // Shown first (ShowTabPosition), so its layout and Passthrough rects follow this sync; not synced while
+            // hidden, so it puts the selected tab in place without a slide from a stale one.
+            AppTitleBar.TabStrip.RevealOnNextSync();
             AppTitleBar.TabStrip.Sync(Tabs);
         }
 
@@ -314,15 +343,16 @@ public sealed partial class MainWindow : Window
 
     /// <summary>Shows a toast of <paramref name="kind"/> (<see cref="ToastHost.Show(ToastKind, string, string?, string?,
     /// ToastAction?, object?, string?, ToastAskAI?)"/>): a failure's hint as <paramref name="detail"/> and git's whole redacted
-    /// <paramref name="message"/> behind its Copy button; <paramref name="owner"/>'s cards close with
-    /// <see cref="DismissToasts"/>; a failure's <paramref name="askAI"/> is its Ask AI.</summary>
+    /// <paramref name="message"/> behind its Copy button; <paramref name="owner"/>'s cards lose their action and Ask
+    /// AI with <see cref="ReleaseToasts"/>; a failure's <paramref name="askAI"/> is its Ask AI.</summary>
     internal void ShowToast(
         ToastKind kind, string title, string? detail, string? message, ToastAction? action = null, object? owner = null,
         ToastAskAI? askAI = null) =>
         Toasts.Show(kind, title, detail, message, action, owner, askAI: askAI);
 
-    /// <summary>Closes the toasts of <paramref name="owner"/> (a tab's layout that closed). UI thread.</summary>
-    internal void DismissToasts(object owner) => Toasts.DismissOwned(owner);
+    /// <summary>The toasts of <paramref name="owner"/> (a tab's layout that closed or was unmounted) stay, without
+    /// their action and Ask AI (<see cref="ToastHost.ReleaseOwned"/>). UI thread.</summary>
+    internal void ReleaseToasts(object owner) => Toasts.ReleaseOwned(owner);
 
     /// <summary>
     /// Shows a fetch's failure toast (<paramref name="title"/>, its hint <paramref name="detail"/>, git's
@@ -621,7 +651,142 @@ public sealed partial class MainWindow : Window
         _sheetRect = sheet;
         _sheetTab = tab;
         SheetPath.Data = SheetTabShape.Create(sheet, tab, joinedLeft: left);
+        // Only on top: the Mac's vertical tabs have none.
+        UpdateTabShadow(left ? null : SheetTabShape.JoinedTab(sheet, tab));
     }
+
+    /// <summary>
+    /// The selected tab's soft shadow (SelectedTabShadow in App/Window/TabStrip.swift at d4ecc67, 697ef67): behind the
+    /// sheet, around the tab joined to it (<paramref name="tab"/>, its bottom on the sheet's top edge; null hides it),
+    /// drawn outside the tab's shape only, so no edge and no darker core shows under the translucent sheet, fading in
+    /// from the tab's top and stopping at its bottom, so it never darkens the sheet's content. It moves with the tab by
+    /// a render transform (no layout pass) and is drawn again only for another tab size. UI thread.
+    /// </summary>
+    private void UpdateTabShadow(Rect? tab)
+    {
+        if (tab is not { Width: > 0, Height: > 0 } t)
+        {
+            _tabShadowSize = null;
+            if (_tabShadow is { Visibility: Visibility.Visible } hidden)
+                hidden.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        CanvasControl shadow = _tabShadow ??= NewTabShadow();
+        double flare = SheetTabShape.Flare;
+        var size = new Size(t.Width, t.Height);
+        if (_tabShadowSize != size)
+        {
+            _tabShadowSize = size;
+            shadow.Width = t.Width + (2 * (flare + TabShadowReach));
+            shadow.Height = t.Height + TabShadowReach;
+            shadow.Invalidate();
+        }
+
+        _tabShadowPlace.X = t.X - flare - TabShadowReach;
+        _tabShadowPlace.Y = t.Y - TabShadowReach;
+        if (shadow.Visibility != Visibility.Visible)
+            shadow.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>The shadow's canvas: RootGrid's first child (behind the sheet and everything else), over the title bar
+    /// and sheet rows, sized and placed by <see cref="UpdateTabShadow"/>; it takes no input and is not read by UI
+    /// Automation.</summary>
+    private CanvasControl NewTabShadow()
+    {
+        var shadow = new CanvasControl
+        {
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            IsHitTestVisible = false,
+            RenderTransform = _tabShadowPlace,
+        };
+        Grid.SetRowSpan(shadow, 2);
+        AutomationProperties.SetAccessibilityView(shadow, AccessibilityView.Raw);
+        shadow.Draw += DrawTabShadow;
+        RootGrid.Children.Insert(0, shadow);
+        Closed += (_, _) => shadow.RemoveFromVisualTree();
+        return shadow;
+    }
+
+    /// <summary>The shadow of the tab shape (flares included) at the canvas's reach, black blurred by
+    /// <see cref="TabShadowRadius"/> in <see cref="TabShadowColor"/>, clipped to outside the shape and faded by a
+    /// gradient: clear at the tab's top, full from half its height down (SelectedTabShadow's mask).</summary>
+    private void DrawTabShadow(CanvasControl sender, CanvasDrawEventArgs args)
+    {
+        try
+        {
+            if (_tabShadowSize is not { } size)
+                return;
+            float flare = (float)SheetTabShape.Flare;
+            float width = (float)(size.Width + (2 * (flare + TabShadowReach)));
+            float height = (float)(size.Height + TabShadowReach);
+            using CanvasGeometry shape = SheetTabShape.TabShape(
+                sender, new Rect(flare + TabShadowReach, TabShadowReach, size.Width, size.Height));
+            using CanvasGeometry bounds = CanvasGeometry.CreateRectangle(sender, 0, 0, width, height);
+            using CanvasGeometry outside = bounds.CombineWith(shape, Matrix3x2.Identity, CanvasGeometryCombine.Exclude);
+            using var source = new CanvasCommandList(sender);
+            using (CanvasDrawingSession list = source.CreateDrawingSession())
+                list.FillGeometry(shape, Colors.Black);
+            using var blurred = new ShadowEffect
+            {
+                Source = source,
+                BlurAmount = TabShadowRadius,
+                ShadowColor = TabShadowColor,
+            };
+            using var fade = new CanvasLinearGradientBrush(sender, Colors.Transparent, Colors.Black)
+            {
+                StartPoint = new Vector2(0, TabShadowReach),
+                EndPoint = new Vector2(0, TabShadowReach + (0.5f * (height - TabShadowReach))),
+            };
+            using (args.DrawingSession.CreateLayer(fade, outside))
+                args.DrawingSession.DrawImage(blurred);
+        }
+        catch (Exception error)
+        {
+            // A draw that throws would end the app: the tab goes without its shadow.
+            CrashLog.Recovered("MainWindow tab shadow (not drawn)", error);
+        }
+    }
+
+    /// <summary>
+    /// The window's icon on AppWindow (title bar, taskbar, Alt+Tab; the M0–M2 carry-over): the exe's own icon, which
+    /// the build embeds from Assets\Histq.ico (ApplicationIcon), read once. A failure is logged and the window keeps
+    /// the system's icon.
+    /// </summary>
+    private void SetWindowIcon()
+    {
+        try
+        {
+            if (!s_iconRead)
+            {
+                s_iconRead = true;
+                if (Environment.ProcessPath is { } exe && ExtractIconEx(exe, 0, out nint large, out nint small, 1) > 0)
+                {
+                    if (small != 0)
+                        DestroyIcon(small);
+                    // Kept for the process's life: every window shows it.
+                    if (large != 0)
+                        s_icon = Win32Interop.GetIconIdFromIcon(large);
+                }
+            }
+
+            if (s_icon is { } icon)
+                AppWindow.SetIcon(icon);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("MainWindow icon (system icon kept)", error);
+        }
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint ExtractIconEx(
+        string file, int index, out nint large, out nint small, uint count);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DestroyIcon(nint icon);
 
     /// <summary>
     /// The selected tab's bounds in RootGrid (and so SheetPath) coordinates as the strip shows it (mid-slide included),

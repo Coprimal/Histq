@@ -23,8 +23,14 @@ namespace Histq.App.Diff;
 /// (Select, AddToSelection, RemoveFromSelection act as a click, a Ctrl+click), and a hunk header row holds its buttons
 /// ("Stage Hunk", "Discard 2 Lines") as Button children with Invoke, which acts as their click. All read on request.
 /// </para>
+/// <para>
+/// What is selected (lines, or text a drag selected in the lines; M11 task 8.3) is the list's item status ("3 lines
+/// selected", "12 characters selected") and its read-only Value pattern holds what Copy would copy, through
+/// <see cref="DisplayText.ForAutomation"/>; a row holding selected text has the item status "text selected".
+/// </para>
 /// </summary>
-public sealed partial class DiffAutomationPeer : FrameworkElementAutomationPeer, IScrollProvider, ISelectionProvider
+public sealed partial class DiffAutomationPeer
+    : FrameworkElementAutomationPeer, IScrollProvider, ISelectionProvider, IValueProvider
 {
     private readonly DiffTableCanvas _canvas;
 
@@ -43,6 +49,18 @@ public sealed partial class DiffAutomationPeer : FrameworkElementAutomationPeer,
     protected override bool IsControlElementCore() => true;
 
     protected override string GetNameCore() => DisplayText.ForAutomation(base.GetNameCore());
+
+    protected override string GetItemStatusCore() => _canvas.SelectionStatus;
+
+    public bool IsReadOnly => true;
+
+    /// <summary>What Copy would copy (the selected text, else the selected lines), sanitized and capped; empty for
+    /// none.</summary>
+    public string Value => _canvas.CopyText is { } text ? DisplayText.ForAutomation(text) : "";
+
+    /// <summary>The lines are read-only here.</summary>
+    public void SetValue(string value) =>
+        throw new InvalidOperationException("The diff's lines can't be set through UI Automation.");
 
     public bool HorizontallyScrollable => false;
 
@@ -115,7 +133,7 @@ public sealed partial class DiffAutomationPeer : FrameworkElementAutomationPeer,
 
     protected override object GetPatternCore(PatternInterface patternInterface) => patternInterface switch
     {
-        PatternInterface.Scroll or PatternInterface.Selection => this,
+        PatternInterface.Scroll or PatternInterface.Selection or PatternInterface.Value => this,
         _ => base.GetPatternCore(patternInterface),
     };
 
@@ -180,7 +198,8 @@ internal sealed partial class DiffRowAutomationPeer : AutomationPeer, ISelection
 
     protected override string GetNameCore() => DisplayText.ForAutomation(_canvas.NameOf(Row));
 
-    protected override string GetItemStatusCore() => _canvas.IsHunkHeader(Row) ? "hunk" : "";
+    protected override string GetItemStatusCore() =>
+        _canvas.IsHunkHeader(Row) ? "hunk" : _canvas.HasSelectedText(Row) ? "text selected" : "";
 
     protected override string GetAutomationIdCore() => "DiffRow" + Row.ToString(CultureInfo.InvariantCulture);
 

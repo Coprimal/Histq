@@ -51,10 +51,12 @@ namespace Histq.App
     /// ref clicks or the selected commit's file clicks, in the front window's selected repo tab, see
     /// <see cref="QaRowClickProbe"/>.</item>
     /// <item>The repo tab flags <c>-HistqFind</c>, <c>-HistqShowHidden</c>, <c>-HistqScrollProbe</c> (without
-    /// <c>-HistqSpikeLog</c>), <c>-HistqRowsProbe</c>, <c>-HistqLoadProbe</c>, <c>-HistqOpenFile</c>,
-    /// <c>-HistqDiffScrollProbe</c>, <c>-HistqWatchProbe</c>, <c>-HistqStageFileProbe</c>,
-    /// <c>-HistqStageLineProbe</c>, <c>-HistqToolWalk</c>, <c>-HistqEditorRun</c> and <c>-HistqOpRun</c> (with
-    /// <c>-HistqSshKey &lt;path&gt;</c> for its fetch steps): see <see cref="QaRepoProbes"/>.</item>
+    /// <c>-HistqSpikeLog</c>; <c>-HistqScrollPacing</c>), <c>-HistqRowsProbe</c>, <c>-HistqLoadProbe</c>,
+    /// <c>-HistqOpenFile</c>, <c>-HistqDiffScrollProbe</c>, <c>-HistqWatchProbe</c>, <c>-HistqStageFileProbe</c>,
+    /// <c>-HistqStageLineProbe</c>, <c>-HistqAuthorFilter</c>, <c>-HistqFocusLine</c>, <c>-HistqToolWalk</c>,
+    /// <c>-HistqEditorRun</c>, <c>-HistqConflictRun</c>, <c>-HistqLongLineRun</c>, <c>-HistqOpRun</c> (with
+    /// <c>-HistqSshKey &lt;path&gt;</c> for its fetch steps), <c>-HistqRebaseRun</c>, <c>-HistqOpenActivityLog</c> and
+    /// <c>-HistqTerminalOpen</c> (below): see <see cref="QaRepoProbes"/>.</item>
     /// <item><c>-HistqSshProbe &lt;name&gt;</c> and <c>-HistqSshProbeConnect &lt;name&gt;</c> (with
     /// <c>-HistqSshHost &lt;host&gt;</c>): the SSH key, host key and connect checks, see <see cref="QaSshProbe"/>.</item>
     /// <item><c>-HistqNetEnvProbe &lt;name&gt;</c>: the network environments (askpass, token helper, background fetch),
@@ -119,13 +121,14 @@ namespace Histq.App
     /// the real avatars on the stub's image routes in the graph, the detail and the multi-selection, a 404's local
     /// avatar, the colored mode, and zero non-stub requests; see <see cref="QaAvatarRun"/>.</item>
     /// <item><c>-HistqOpenSettings &lt;pane&gt;</c>: once the launch's windows are restored, the Settings window opens at
-    /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>, <c>integrations</c>, <c>ai</c>; unknown: the pane shown last), as Settings… does
+    /// that pane (<c>general</c>, <c>appearance</c>, <c>profiles</c>, <c>ssh</c>, <c>integrations</c>, <c>ai</c>,
+    /// <c>terminal</c>, <c>shortcuts</c>; unknown: the pane shown last), as Settings… does
     /// (<see cref="WindowManager.OpenSettings"/>), for the VM checks.</item>
     /// <item><c>-HistqAutoFetchSeconds &lt;n&gt;</c>: the auto-fetch timer's period in seconds while an offered interval
     /// is set, and <c>Probes\autofetch.json</c>, see <see cref="QaAutoFetch"/> (read by the tabs, not here).</item>
     /// <item>The AI flags <c>-HistqAIStub YES|error</c>, <c>-HistqKeychain memory</c>, <c>-HistqAI
     /// &lt;hook&gt;[,options]</c>, <c>-HistqAIStubTool</c>, <c>-HistqAIStubAnswer</c>, <c>-HistqAIChatAsk</c>,
-    /// <c>-HistqAIChatSend</c> and <c>-HistqAIChatStop</c> (M9; parsed by <see cref="QaAIFlags"/>): the AI stub
+    /// <c>-HistqAIChatSend</c>, <c>-HistqAIChatStop</c> and <c>-HistqAIChatCard</c> (M9; parsed by <see cref="QaAIFlags"/>): the AI stub
     /// (<see cref="AIStub"/>), the in-memory AI key store (<see cref="Support.AIKeys"/>), the Settings › AI hooks
     /// <c>test</c>, <c>load-models</c> and <c>save-key</c> (see <see cref="QaAIRun"/>), the explain run of the hooks
     /// <c>explain</c>, <c>explain-wip</c> and <c>explain-unstaged</c> with its <c>Probes\ai-explain.json</c> (see
@@ -139,8 +142,43 @@ namespace Histq.App
     /// &lt;repo&gt;</c>, alone; M10 gates T2 and T3): the drawer's lifetime and isolation cases into
     /// <c>Probes\terminal-&lt;case&gt;.json</c>, then exit; see <see cref="QaTerminalCaseRun"/>. Both take
     /// <c>-HistqTerminalShell &lt;cmd|powershell|pwsh&gt;</c> (without it: the login shell).</item>
-    /// <item><c>-HistqTerminalOpen YES</c> (with a repo tab; M10 exit): the drawer opened and its shell idle before the
-    /// repo probes, see <see cref="QaRepoProbes"/>.</item>
+    /// <item><c>-HistqTerminalOpen YES</c> (with <c>-HistqStateDir</c> and a repo tab; M10 exit; refused without the
+    /// state folder): the drawer opened and its shell idle before the repo probes, see <see cref="QaRepoProbes"/>.</item>
+    /// <item><c>-HistqLayoutProbe &lt;case&gt;</c> (with <c>-HistqStateDir</c>, <c>-HistqClientSize &lt;w&gt;,&lt;h&gt;</c>
+    /// in effective pixels, <c>-HistqLayoutConflicts &lt;fx-conflicts folder&gt;</c>, <c>-HistqGitHubStub YES</c> and a
+    /// repo tab, e.g. <c>-HistqOpen &lt;fx-ops&gt;</c>, alone; M11 gate L1): the client area resized, the preset of
+    /// <c>-HistqLayoutPreset &lt;classic|stacked|columns|focus&gt;</c> (default classic) and the side panels of
+    /// <c>-HistqLayoutHide &lt;sidebar|detail&gt;</c> (default both shown) applied through the View menu's setters, then
+    /// the layout's area rects in the graph, files, diff, terminal, hosted PR and conflict states, a tab switch and
+    /// back (tabSwitch), Focus memory in a Focus run, and the preset read at launch (presetAtStart) into
+    /// <c>Probes\layout-&lt;case&gt;.json</c>, then exit; see <see cref="QaLayoutRun"/>.</item>
+    /// <item><c>-HistqShortcutProbe YES</c> (with <c>-HistqStateDir</c> on a fresh state folder, alone; M11 gate K1):
+    /// every default key resolved through the dispatcher's QA seam without running (root, WIP, terminal and text
+    /// focus), New Tab rebound and reset, a reserved key and a conflict asked, then Ctrl+Tab, Ctrl+1 and View ›
+    /// Stacked Layout run for real, into <c>Probes\shortcuts.json</c>, then exit; see <see cref="QaShortcutRun"/>.</item>
+    /// <item><c>-HistqPrefsProbe &lt;key&gt;=&lt;value&gt;[;&lt;key&gt;=&lt;value&gt;...]</c> (with
+    /// <c>-HistqStateDir</c> and a repo tab, e.g. <c>-HistqOpen &lt;repo&gt;</c>, alone; M11 task 4.5): each preference
+    /// (only keys the probe can observe) set live through the write worker once the log loaded (and the WIP row
+    /// selected for the WIP panel's keys), then the value the live UI shows for each read back, into
+    /// <c>Probes\prefs-live.json</c>, then exit; see <see cref="QaPrefsRun"/>.</item>
+    /// <item><c>-HistqSettingsProbe reveal-all</c> (with <c>-HistqStateDir</c>, alone; M11 task 5.4): Settings opened,
+    /// then every Settings search row with a reveal id searched, its result clicked and its row checked on its page
+    /// (tagged, shown, in view) with the click's timings, into <c>Probes\settings-reveal.json</c>, then exit; see
+    /// <see cref="QaSettingsRun"/>.</item>
+    /// <item><c>-HistqPaletteProbe open|type|file-search|file-filter</c> (with <c>-HistqStateDir</c> and, for type,
+    /// file-search and file-filter, a repo tab, e.g. <c>-HistqOpen &lt;fx-many-refs&gt;</c> or
+    /// <c>&lt;fx-many-files&gt;</c>, alone; M11 gate P1, file-filter the phase 9 filter-50k gate): the command palette
+    /// opened through its key's path (its first rows' frame, the UI thread's frame gaps), typed into, the file search's
+    /// load and typing, or HEAD's Files card filter typed into, into <c>Probes\palette-&lt;case&gt;.json</c>, then
+    /// exit; see <see cref="QaPaletteRun"/>.</item>
+    /// <item><c>-HistqDiffProbe reload|new-file|comment-box|nonascii-10k</c> (with <c>-HistqStateDir</c> and a repo tab:
+    /// <c>-HistqOpen &lt;fx-diff-nonascii&gt;</c>, or for comment-box <c>-HistqGitHubStub YES</c> and
+    /// <c>-HistqOpen &lt;pr-stub-repo&gt;</c>, alone; M11 gate D1): the diff table's rows across a quiet reload, another
+    /// file, a comment box, and the wrapped non-ASCII measuring's frame gaps, into
+    /// <c>Probes\diff-&lt;case&gt;.json</c>, then exit; see <see cref="QaDiffRun"/>.</item>
+    /// <item><c>-HistqGraphProbe drop</c> (with <c>-HistqStateDir</c> and <c>-HistqOpen &lt;fx-ops&gt;</c>, alone; M11
+    /// task 11.3): the drop menu of a branch badge dropped on another built for a fixed list of source and target refs
+    /// (nothing runs), its entries into <c>Probes\graph-drop.json</c>, then exit; see <see cref="QaGraphRun"/>.</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -256,6 +294,29 @@ namespace Histq.App
         /// <summary>The terminal case run (<see cref="QaTerminalCaseRun"/>); null without <c>-HistqTerminal</c>.</summary>
         private readonly QaTerminalCaseRun? _terminalCaseRun;
 
+        /// <summary>The layout probe (<see cref="QaLayoutRun"/>); null without <c>-HistqLayoutProbe</c>.</summary>
+        private readonly QaLayoutRun? _layoutRun;
+
+        /// <summary>The shortcut probe (<see cref="QaShortcutRun"/>); null without <c>-HistqShortcutProbe</c>.</summary>
+        private readonly QaShortcutRun? _shortcutRun;
+
+        /// <summary>The live preference probe (<see cref="QaPrefsRun"/>); null without
+        /// <c>-HistqPrefsProbe</c>.</summary>
+        private readonly QaPrefsRun? _prefsRun;
+
+        /// <summary>The settings reveal probe (<see cref="QaSettingsRun"/>); null without
+        /// <c>-HistqSettingsProbe</c>.</summary>
+        private readonly QaSettingsRun? _settingsRun;
+
+        /// <summary>The palette probe (<see cref="QaPaletteRun"/>); null without <c>-HistqPaletteProbe</c>.</summary>
+        private readonly QaPaletteRun? _paletteRun;
+
+        /// <summary>The diff probe (<see cref="QaDiffRun"/>); null without <c>-HistqDiffProbe</c>.</summary>
+        private readonly QaDiffRun? _diffRun;
+
+        /// <summary>The graph probe (<see cref="QaGraphRun"/>); null without <c>-HistqGraphProbe</c>.</summary>
+        private readonly QaGraphRun? _graphRun;
+
         private QaFlags(
             string? openWorkspace, string? saveWorkspace, QaTabProbes? tabProbes, QaRowClickProbe? rowProbe,
             QaRepoProbes? repoProbes, QaSshProbe? sshProbe, QaNetEnvProbe? netEnvProbe,
@@ -263,8 +324,17 @@ namespace Histq.App
             QaToastProbe? toastProbe, QaCloneProbe? cloneProbe, QaSyncProbe? syncProbe, QaWorktreeProbe? worktreeProbe,
             QaSubmoduleProbe? submoduleProbe, QaCloneDialogProbe? cloneDialogProbe, QaPatchProbe? patchProbe,
             QaHtmlRun? htmlRun, QaSignInRun? signInRun, QaPrRun? prRun, QaAvatarRun? avatarRun, string? openSettings,
-            QaAIRun? aiRun, QaAIChatRun? aiChatRun, QaTerminalRun? terminalRun, QaTerminalCaseRun? terminalCaseRun)
+            QaAIRun? aiRun, QaAIChatRun? aiChatRun, QaTerminalRun? terminalRun, QaTerminalCaseRun? terminalCaseRun,
+            QaLayoutRun? layoutRun, QaShortcutRun? shortcutRun, QaPrefsRun? prefsRun, QaSettingsRun? settingsRun,
+            QaPaletteRun? paletteRun, QaDiffRun? diffRun, QaGraphRun? graphRun)
         {
+            _graphRun = graphRun;
+            _diffRun = diffRun;
+            _paletteRun = paletteRun;
+            _settingsRun = settingsRun;
+            _layoutRun = layoutRun;
+            _shortcutRun = shortcutRun;
+            _prefsRun = prefsRun;
             _aiRun = aiRun;
             _aiChatRun = aiChatRun;
             _terminalRun = terminalRun;
@@ -329,7 +399,10 @@ namespace Histq.App
                 QaSubmoduleProbe.Read(arguments), QaCloneDialogProbe.Read(arguments), QaPatchProbe.Read(arguments),
                 QaHtmlRun.Read(arguments), QaSignInRun.Read(arguments), QaPrRun.Read(arguments),
                 QaAvatarRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)), QaAIRun.Read(arguments),
-                QaAIChatRun.Read(arguments), QaTerminalRun.Read(arguments), QaTerminalCaseRun.Read(arguments));
+                QaAIChatRun.Read(arguments), QaTerminalRun.Read(arguments), QaTerminalCaseRun.Read(arguments),
+                QaLayoutRun.Read(arguments), QaShortcutRun.Read(arguments), QaPrefsRun.Read(arguments),
+                QaSettingsRun.Read(arguments), QaPaletteRun.Read(arguments), QaDiffRun.Read(arguments),
+                QaGraphRun.Read(arguments));
         }
 
         /// <summary>
@@ -358,6 +431,13 @@ namespace Histq.App
             _aiChatRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _terminalRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _terminalCaseRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _layoutRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _shortcutRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _prefsRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _settingsRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _paletteRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _diffRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _graphRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);
@@ -2537,7 +2617,9 @@ namespace Histq.App
     /// closes it before the quit. E.g. <c>-HistqOpRun "branch-create qa-activity;checkout
     /// https://qa:qa-secret@example.invalid/x" -HistqOpenActivityLog YES</c> on a fresh fx-ops copy, checked by
     /// <c>qa-data.sh check-activity</c>.</item>
-    /// <item><c>-HistqTerminalOpen YES</c> (M10 exit: the M4 perf gates with a drawer open and its shell idle): once
+    /// <item><c>-HistqTerminalOpen YES</c> (M10 exit: the M4 perf gates with a drawer open and its shell idle; with
+    /// <c>-HistqStateDir</c> only, so the drawer's WebView2 profile stays in the state folder: without it the run
+    /// writes the refusal as terminal-open.json's <c>error</c> and opens nothing): once
     /// the log is complete, before the other probes, the shown repo tab's drawer opens as Ctrl+` opens it
     /// (<see cref="WindowTerminals.Open"/>), then waits until its shell started, its page replayed and the
     /// shell's output was quiet for 1 s (at most 60 s); <c>Probes\terminal-open.json</c>: <c>ok</c>, <c>shell</c>
@@ -2967,7 +3049,7 @@ namespace Histq.App
         /// the file opened as a click on its row opens it (the session's open file), then the diff once it shows the
         /// file's lines (drawn) or its notice. Throws when the commit, the file or the diff does not come.
         /// </summary>
-        private static async Task<DiffView> OpenFileAsync(RepoLayoutView layout, string spec)
+        internal static async Task<DiffView> OpenFileAsync(RepoLayoutView layout, string spec)
         {
             int colon = spec.IndexOf(':', StringComparison.Ordinal);
             if (colon <= 0 || colon == spec.Length - 1)
@@ -3484,6 +3566,16 @@ namespace Histq.App
             var result = new TerminalOpenResult();
             try
             {
+                // The drawer's WebView2 profile goes under the state folder only in a state-dir run; without one it
+                // would be the user's %LOCALAPPDATA%\Histq\WebView2-Terminal (as -HistqTerminalSpike and -HistqTerminal
+                // refuse).
+                if (_paths is not { IsStateDirMode: true })
+                {
+                    throw new InvalidOperationException(
+                        $"refused: {StatePaths.StateDirFlag} <dir> is required: {TerminalOpenFlag} opens the drawer "
+                        + "only in state-dir runs");
+                }
+
                 MainWindow window = windows.Windows[0];
                 Guid tabId = window.Tabs.SelectedTabId
                     ?? throw new InvalidOperationException($"{TerminalOpenFlag}: no tab is selected");
@@ -13430,7 +13522,9 @@ namespace Histq.App
             userinfo.RawLinesWithUserinfo = failLines.Count(line => HasUserinfo(line.Raw, secret));
             userinfo.ShownLinesWithUserinfo = failLines.Count(line => HasUserinfo(line.Shown, secret));
             userinfo.SeededShown = failLines.Any(line => string.Equals(line.Raw, seed, StringComparison.Ordinal));
-            userinfo.ErrorTextUserinfoShown = HasUserinfo(failForm.QaErrorText, secret);
+            // Read while the form still showed it (DialogRunAsync), or now.
+            userinfo.ErrorTextUserinfoShown = userinfo.ErrorTextUserinfoShown == true
+                || HasUserinfo(failForm.QaErrorText, secret);
             int found = failToasts.FindIndex(
                 each => each.Kind == ToastKind.Failure && string.Equals(each.Title, "Clone failed", StringComparison.Ordinal));
             (ToastKind Kind, string Title, string? Detail, string? Message)? failed = found < 0 ? null : failToasts[found];
@@ -13584,6 +13678,19 @@ namespace Histq.App
                 form.QaShow(seed);
             if (during is not null)
                 await during(form);
+            // A failed clone keeps the form open (M11 task 12.3): once it shows its error, Cancel closes it (no outcome
+            // and no toast then).
+            var limit = Stopwatch.StartNew();
+            while (!flow.IsCompleted && !form.QaFailedInForm && limit.Elapsed < FlowLimit)
+                await Task.WhenAny(flow, Task.Delay(Poll));
+            if (!flow.IsCompleted && form.QaFailedInForm)
+            {
+                step.FormKeptOpen = true;
+                step.InlineErrorShown = form.QaErrorText.Length > 0;
+                step.ErrorTextUserinfoShown = _secret is { } secret && HasUserinfo(form.QaErrorText, secret);
+                form.QaStop();
+            }
+
             if (await Task.WhenAny(flow, Task.Delay(FlowLimit)) != flow)
             {
                 form.QaStop();
@@ -13646,7 +13753,9 @@ namespace Histq.App
                     Check(userinfo, "dialogAtClick", userinfo.DialogAtClick == true);
                     Check(userinfo, "startingAtSubmit", userinfo.StartingAtSubmit == true);
                     Check(userinfo, "failed", userinfo.Outcome == nameof(CloneOutcome.Failed));
-                    Check(userinfo, "failureToast", userinfo.FailureToast == true && userinfo.ToastShown == true);
+                    // The Mac keeps the form open with the error (M11 task 12.3): no "Clone failed" toast.
+                    Check(userinfo, "failedInForm", userinfo.FormKeptOpen == true && userinfo.InlineErrorShown == true
+                        && userinfo.FailureToast != true);
                     Check(userinfo, "seededShown", userinfo.SeededShown == true);
                     Check(userinfo, "noUserinfo", userinfo.UserinfoShown == false);
                     Check(userinfo, "folderRemoved", userinfo.FolderLeft == false);
@@ -13768,6 +13877,8 @@ namespace Histq.App
             public int? ShownLinesWithUserinfo { get; set; }
             public bool? SeededShown { get; set; }
             public bool? ErrorTextUserinfoShown { get; set; }
+            public bool? FormKeptOpen { get; set; }
+            public bool? InlineErrorShown { get; set; }
             public bool? FailureToast { get; set; }
             public bool? ToastShown { get; set; }
             public bool? ToastUserinfoShown { get; set; }
@@ -19930,6 +20041,7 @@ namespace Histq.App
     /// <item>The conflict editor's hooks (M9 task 10.4): <c>-HistqConflictRun &lt;path&gt;:&lt;steps&gt;</c>
     /// (<see cref="ConflictRun"/>) names the conflict the conflict run (<see cref="QaAIConflictRun"/>) opens; with one of
     /// <see cref="ConflictHooks"/> the repo probes leave that flag to it (<see cref="ConflictRunTaken"/>).</item>
+    /// <item>The pull request page's hooks (M11 task 13.1): <see cref="PrHooks"/>, run by <see cref="QaAIPrRun"/>.</item>
     /// </list>
     /// </summary>
     internal static class QaAIFlags
@@ -20069,6 +20181,12 @@ namespace Histq.App
         /// <c>catch-up</c> and <c>catch-up-selection</c> and a failure toast's <c>ask-ai</c> (the Mac's first two,
         /// AIStub.swift 38-40 at ee39bcc; <c>ask-ai</c> is Windows-only), run by <see cref="QaAIChatHookRun"/>.</summary>
         internal static readonly string[] ChatHooks = ["catch-up", "catch-up-selection", "ask-ai"];
+
+        /// <summary>The pull request page's AI hooks (M11 task 13.1), run by <see cref="QaAIPrRun"/> on the GitHub stub's
+        /// #1 (<c>-HistqGitHubStub YES</c>, the <c>-HistqPrRun stub</c> runs' hosts): <c>pr-resolve-ai</c> (the conflicts
+        /// box's Resolve with AI, the Mac's seam, AIStub.swift 26-27 at d4ecc67; its button's seam clicks it) and
+        /// Windows-only <c>pr-explain</c> (the header's AI menu, Explain).</summary>
+        internal static readonly string[] PrHooks = ["pr-resolve-ai", "pr-explain"];
     }
 }
 
@@ -20496,6 +20614,20 @@ namespace Histq.App.Detail
         /// <summary>The Conflicted card's selected row's path (the open conflicted file's); null for none.</summary>
         internal string? QaConflictedSelectedPath => _conflicted.List.QaSelectedPath;
 
+        /// <summary>The cards list a status (<see cref="Draw"/> ran once; <see cref="QaPrefsRun"/>).</summary>
+        internal bool QaHasStatus => _status is not null;
+
+        /// <summary>The commit box's grid row is above the Unstaged card's (commitBoxPosition "top" as drawn).</summary>
+        internal bool QaCommitOnTop =>
+            Microsoft.UI.Xaml.Controls.Grid.GetRow(CommitCard) < Microsoft.UI.Xaml.Controls.Grid.GetRow(UnstagedCard);
+
+        /// <summary>The Staged card's grid row is above the Unstaged card's (stagedPosition "above" as drawn).</summary>
+        internal bool QaStagedAbove =>
+            Microsoft.UI.Xaml.Controls.Grid.GetRow(StagedCard) < Microsoft.UI.Xaml.Controls.Grid.GetRow(UnstagedCard);
+
+        /// <summary>The Unstaged card's list (<see cref="QaPrefsRun"/>: its sizes and row height as drawn).</summary>
+        internal FileListView QaUnstagedList => _unstaged.List;
+
         /// <summary>The Unstaged card as drawn lists <paramref name="path"/>.</summary>
         internal bool QaUnstagedLists(string path) =>
             _unstagedFiles.Any(file => string.Equals(file.Path, path, StringComparison.Ordinal));
@@ -20549,6 +20681,9 @@ namespace Histq.App.Graph
 
         /// <summary>A line is focused.</summary>
         internal bool QaLineFocused => _lines.Focused is not null;
+
+        /// <summary>The rows' body text size as they draw now (<see cref="QaPrefsRun"/>' textSize).</summary>
+        internal double QaRowFontSize => Rows.Metrics.FontSize;
 
         /// <summary>The focused line's commits; 0 for none.</summary>
         internal int QaFocusedCommits => _lines.Focused?.Count ?? 0;
@@ -20738,6 +20873,17 @@ namespace Histq.App.Detail
     internal sealed partial class FilesCard
     {
         internal FileListView QaList => _list;
+
+        /// <summary>The search field opened and <paramref name="text"/> typed into it, its filter applied in this call
+        /// (the field's own TextChanged comes later and finds the same query): <see cref="QaPaletteRun"/>'s
+        /// file-filter case.</summary>
+        internal void QaFilter(string text)
+        {
+            if (_searchBox.Visibility != Visibility.Visible)
+                SetSearching(true);
+            _searchBox.Text = text;
+            _list.SetQuery(text);
+        }
     }
 
     /// <summary>What the row click probe's files mode reads and drives of a file list.</summary>
@@ -20745,6 +20891,9 @@ namespace Histq.App.Detail
     {
         /// <summary>The file rows shown (never a folder row), in order.</summary>
         internal IEnumerable<FileListRow> QaFileRows() => _rows.Where(row => row.File is not null);
+
+        /// <summary>The files listed (through no filter).</summary>
+        internal int QaFileCount => _files.Count;
 
         /// <summary>A click on <paramref name="row"/> as the list's ItemClick handles it: the row selected, then
         /// <see cref="FileClicked"/>.</summary>
@@ -20760,6 +20909,37 @@ namespace Histq.App.Detail
 
         /// <summary>The selected row's path as the list shows it; null for none.</summary>
         internal string? QaSelectedPath => (_list.SelectedItem as FileListRow)?.Path;
+
+        /// <summary>Whether a realized row of a file that can have a size (not deleted, not a submodule) draws one
+        /// (<see cref="QaPrefsRun"/>' showFileSizes); null when no such row is realized.</summary>
+        internal bool? QaSizesShown
+        {
+            get
+            {
+                bool? shown = null;
+                for (int index = 0; index < _rows.Count; index++)
+                {
+                    if (_rows[index].File is { Kind: not FileChangeKind.Deleted, IsSubmodule: false }
+                        && _list.ContainerFromIndex(index) is Microsoft.UI.Xaml.Controls.ListViewItem { Tag: FileRowView view })
+                    {
+                        shown = (shown ?? false) | view.QaSizeShown;
+                    }
+                }
+
+                return shown;
+            }
+        }
+
+        /// <summary>The first realized row's height (<see cref="QaPrefsRun"/>' textSize); null when none is realized.</summary>
+        internal double? QaRowHeight =>
+            _list.ContainerFromIndex(0) is Microsoft.UI.Xaml.Controls.ListViewItem item ? item.Height : null;
+    }
+
+    /// <summary>What <see cref="QaPrefsRun"/> reads of a file row as drawn.</summary>
+    internal sealed partial class FileRowView
+    {
+        /// <summary>The row draws a size.</summary>
+        internal bool QaSizeShown => _size.Visibility == Visibility.Visible;
     }
 }
 
@@ -20792,6 +20972,13 @@ namespace Histq.App.Diff
         /// <summary>The editor's text view holding a loaded text; null for none (<see cref="QaRepoProbes"/>' editor
         /// run).</summary>
         internal FileEditorView? QaEditor => _editor;
+
+        /// <summary>Wrap Lines set as its button sets it (<see cref="QaDiffRun"/>).</summary>
+        internal void QaSetWraps(bool wraps)
+        {
+            if (wraps != _wraps)
+                SetWraps(wraps);
+        }
     }
 
     /// <summary>What the stage line probe reads of the open file's lines (<see cref="QaRepoProbes"/>).</summary>
@@ -20821,6 +21008,12 @@ namespace Histq.App.Diff
 
             return -1;
         }
+
+        /// <summary>A draw is asked for (<see cref="QaDiffRun"/>' drawn rows).</summary>
+        internal void QaInvalidate() => _canvas.Invalidate();
+
+        /// <summary>Every row's height with its inset, summed (epx).</summary>
+        internal double QaContentHeight => _layout.TotalHeight;
 
         /// <summary>The text of <paramref name="row"/>'s line (a Split pair's new side), raw; null for none.</summary>
         internal string? QaRowText(int row) =>
@@ -21225,9 +21418,19 @@ namespace Histq.App.Shell.Dialogs
 
         internal bool QaCloneEnabled => Dialog.IsPrimaryButtonEnabled;
 
+        /// <summary>The last clone's outcome kind, set as it ended (also for a failure the form kept open, whose run it
+        /// drops).</summary>
+        private string? _qaOutcome;
+
         /// <summary>The outcome's kind once the clone ended (<c>Cloned</c>, <c>Failed</c>, <c>Stopped</c>); null
         /// before or without one.</summary>
-        internal string? QaOutcome => Run is { IsCompletedSuccessfully: true } run ? run.Result.GetType().Name : null;
+        internal string? QaOutcome =>
+            Run is { IsCompletedSuccessfully: true } run ? run.Result.GetType().Name : _qaOutcome;
+
+        /// <summary>A failed clone kept the form open (M11 task 12.3): its error under the fields, nothing running, the
+        /// dialog still up.</summary>
+        internal bool QaFailedInForm =>
+            _runFailure is not null && Run is null && !_closing && _error.Visibility == Visibility.Visible;
 
         /// <summary>Fills the form as typing does: the URL (its repository name proposed at once), the location, the
         /// folder name and "Clone submodules".</summary>
@@ -21317,6 +21520,444 @@ namespace Histq.App.Settings
 
         /// <summary>The dialog's error line (Histq's redacted wording), or null while none shows.</summary>
         internal string? QaErrorText => _error.Visibility == Visibility.Visible ? _error.Text : null;
+    }
+}
+namespace Histq.App
+{
+    /// <summary>
+    /// <c>-HistqPrefsProbe &lt;key&gt;=&lt;value&gt;[;&lt;key&gt;=&lt;value&gt;...]</c> (M11 task 4.5; QA builds,
+    /// alone, with <c>-HistqStateDir</c> and a repo tab, e.g. <c>-HistqOpen &lt;repo&gt;</c>): once the window shows
+    /// and the tab's log loaded, sets each preference through <see cref="WindowManager.SetPreference"/> (the
+    /// write-worker path the Settings pages take, so every <see cref="WindowManager.PreferenceChanged"/> subscriber
+    /// runs as for a real change), waits for the next <c>Rendering</c> and two frames more, then reads back what the
+    /// live UI shows for each key (polled up to <see cref="ObserveLimit"/>: the sizes are read off the UI thread) and
+    /// writes <c>Probes\prefs-live.json</c>: the keys asked, the values asked, observed before the change (once they
+    /// show the stored value) and observed after it (as texts; a value asked that was already shown proves no live
+    /// change, and the grader fails it), the keys applied
+    /// (each read back equal from the store), an unhandled exception's type and whether <c>Logs\crash.log</c> grew
+    /// during the run (a subscriber's failure on the write worker is logged there, not thrown). Only the keys it can
+    /// observe are taken (<see cref="Observable"/>; later phases add theirs), each once: textSize (the graph rows' font,
+    /// 12 / 13 / 15 read as small / regular / large, and the Unstaged list's row height), cardBorders (the
+    /// SheetCardBorderBrush's alpha), commitBoxPosition (the commit box's grid row above or below the Unstaged card's),
+    /// stagedPosition (the Staged card's row above or below Unstaged) and showFileSizes (whether the Unstaged list's
+    /// realized rows draw a size); any other key (gitPath, mergeTool, terminalShell among them) is refused. A value is a
+    /// fixed probe text read as the key's type (<c>true</c>/<c>false</c>, a number, or a word such as <c>large</c>),
+    /// never a path. Records key names, fixed observed texts and exception type names only. Exit 0 when every key
+    /// applied and was observed with its value with no exception, 1 otherwise, 2 refused, 3 on the watchdog. The run
+    /// selects the WIP row itself before setting anything, when the repo has one. The WIP panel's keys
+    /// (commitBoxPosition, stagedPosition, showFileSizes) need a fixture with an unstaged file that is not deleted and a
+    /// staged file (so the commit box and the Staged card show); with no WIP row their observed values are null and
+    /// the run fails.
+    /// </summary>
+    internal sealed class QaPrefsRun
+    {
+        private const string Flag = "-HistqPrefsProbe";
+
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(3);
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan LoadLimit = TimeSpan.FromSeconds(60);
+        private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(50);
+
+        /// <summary>How long the observed values may take to follow the asked ones.</summary>
+        private static readonly TimeSpan ObserveLimit = TimeSpan.FromSeconds(5);
+
+        /// <summary>How long the WIP row may take to show once the log loaded.</summary>
+        private static readonly TimeSpan WipLimit = TimeSpan.FromSeconds(10);
+
+        /// <summary>The only keys a probe may set: those <see cref="Observe"/> reads from the live UI.</summary>
+        private static readonly PrefKey[] Observable =
+        [
+            PrefKey.TextSize, PrefKey.CardBorders, PrefKey.CommitBoxPosition, PrefKey.StagedPosition,
+            PrefKey.ShowFileSizes,
+        ];
+
+        private readonly string _spec;
+        private readonly PrefsProbe _result = new();
+        private readonly Lock _gate = new();
+        private string _file = string.Empty;
+        private string _crashLog = string.Empty;
+        private long _crashLogAtStart;
+        private string _step = "load";
+        private int _finished;
+
+        private QaPrefsRun(string spec) => _spec = spec;
+
+        /// <summary>The run of <paramref name="arguments"/>; null without <c>-HistqPrefsProbe</c> or its value.</summary>
+        public static QaPrefsRun? Read(IReadOnlyList<string> arguments) =>
+            new LaunchFlags(arguments).String(Flag) is { } spec ? new QaPrefsRun(spec) : null;
+
+        /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
+        public void Start(WindowManager windows, Task ready, StatePaths paths)
+        {
+            _file = Path.Combine(paths.Root, "Probes", "prefs-live.json");
+            _crashLog = Path.Combine(paths.Root, "Logs", "crash.log");
+            if (!paths.IsStateDirMode)
+            {
+                _ = RefuseAsync(ready, $"refused: {StatePaths.StateDirFlag} <dir> is required: the prefs probe runs only "
+                    + "in state-dir runs");
+                return;
+            }
+
+            if (Parse(_spec, out List<(PrefKey Key, object Value)> pairs) is { } refusal)
+            {
+                _ = RefuseAsync(ready, "refused: " + refusal);
+                return;
+            }
+
+            _ = Task.Delay(Watchdog).ContinueWith(
+                _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3, "watchdog"),
+                TaskScheduler.Default);
+            Application.Current.UnhandledException += (_, e) =>
+            {
+                lock (_gate)
+                    _result.Exception = e.Exception.GetType().Name;
+                Finish("unhandled " + e.Exception.GetType().Name, 1, "crash");
+            };
+            _ = RunAsync(windows, ready, pairs);
+        }
+
+        /// <summary>The pairs of <paramref name="spec"/> read as their keys' types; the reason when one is refused
+        /// (its key name or position only, never its value).</summary>
+        private static string? Parse(string spec, out List<(PrefKey Key, object Value)> pairs)
+        {
+            pairs = [];
+            string[] parts = spec.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (parts.Length == 0)
+                return "no key=value pair";
+            for (int index = 0; index < parts.Length; index++)
+            {
+                int equals = parts[index].IndexOf('=', StringComparison.Ordinal);
+                string name = equals > 0 ? parts[index][..equals] : "";
+                string text = equals > 0 ? parts[index][(equals + 1)..] : "";
+                PrefKey? found = null;
+                foreach (PrefKey candidate in Enum.GetValues<PrefKey>())
+                {
+                    if (string.Equals(candidate.Name, name, StringComparison.Ordinal))
+                        found = candidate;
+                }
+
+                if (found is not { } key)
+                    return $"pair {index + 1} names no preference key";
+                if (!Observable.Contains(key))
+                    return $"{key.Name} is not a key the probe observes";
+                if (pairs.Any(pair => pair.Key == key))
+                    return $"{key.Name} is asked twice";
+                if (Value(key, text) is not { } value)
+                    return $"{key.Name}: the value is not a fixed probe value of its type";
+                pairs.Add((key, value));
+            }
+
+            return null;
+        }
+
+        /// <summary><paramref name="text"/> as <paramref name="key"/>'s type (its default's): a bool, a finite number, or
+        /// a short word of letters, digits and <c>_ - . , @</c> and spaces; null otherwise.</summary>
+        private static object? Value(PrefKey key, string text) => key.Default switch
+        {
+            bool => text switch
+            {
+                "true" => true,
+                "false" => false,
+                _ => null,
+            },
+            int => int.TryParse(text, System.Globalization.NumberStyles.AllowLeadingSign,
+                System.Globalization.CultureInfo.InvariantCulture, out int number) ? number : null,
+            double => double.TryParse(text, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out double real) && double.IsFinite(real) ? real : null,
+            string => text.Length <= 64
+                && text.All(c => char.IsAsciiLetterOrDigit(c) || " _-.,@".Contains(c, StringComparison.Ordinal))
+                    ? text
+                    : null,
+            _ => null,
+        };
+
+        private async Task RefuseAsync(Task ready, string reason)
+        {
+            await ready;
+            lock (_gate)
+            {
+                _result.Refused = true;
+                _result.Refusal = reason;
+            }
+
+            await Task.Run(() => Finish(reason, 2, "refused"));
+        }
+
+        private async Task RunAsync(WindowManager windows, Task ready, List<(PrefKey Key, object Value)> pairs)
+        {
+            string? failure = null;
+            try
+            {
+                // Resumes on the UI thread, as every await below.
+                await ready;
+                await windows.QaSettleAsync(SettleLimit);
+                lock (_gate)
+                    _result.KeysAsked = [.. pairs.Select(pair => pair.Key.Name)];
+
+                _step = "tab";
+                RepoLayoutView? shown = null;
+                await WaitAsync(() => windows.Windows.FirstOrDefault() is { } window
+                    && window.QaContentHost.QaShownLayout(window.Tabs) is { IsLoaded: true, XamlRoot: not null } layout
+                    && ((layout.QaGraph.Data is not null && !layout.QaShowsPlaceholder) || layout.QaLoadFailed)
+                    && (shown = layout) is not null,
+                    "no repo tab's log loaded (open one with -HistqOpen <repo>)");
+                if (shown!.QaLoadFailed)
+                    throw new StepFailed("the log failed to load");
+                RepoLayoutView layout = shown;
+                await QaTabProbes.FramesAsync(2);
+                Step();
+
+                // Before any change: the panel reads its keys when made, so only a shown panel proves them live.
+                _step = "wip";
+                bool wip = await SelectWipAsync(layout);
+                lock (_gate)
+                    _result.WipShown = wip;
+                Step();
+
+                _step = "before";
+                Dictionary<string, string?> before = await ObserveUntilAsync(
+                    pairs, layout, pairs.ToDictionary(pair => pair.Key.Name, pair => Stored(windows.Preferences, pair.Key)));
+                lock (_gate)
+                    _result.Before = before;
+                Step();
+
+                _crashLogAtStart = CrashLogLength();
+
+                _step = "set";
+                foreach ((PrefKey key, object value) in pairs)
+                {
+                    await (value switch
+                    {
+                        bool flag => windows.SetPreference(key, flag),
+                        int number => windows.SetPreference(key, number),
+                        double real => windows.SetPreference(key, real),
+                        _ => windows.SetPreference(key, (string)value),
+                    });
+                }
+
+                Step();
+
+                _step = "frames";
+                // The next Rendering, then two more: the subscribers' UI-thread work is drawn.
+                await QaTabProbes.FramesAsync(3);
+                Step();
+
+                _step = "readBack";
+                var applied = new List<string>();
+                foreach ((PrefKey key, object value) in pairs)
+                {
+                    object stored = value switch
+                    {
+                        bool => windows.Preferences.Get<bool>(key),
+                        int => windows.Preferences.Get<int>(key),
+                        double => windows.Preferences.Get<double>(key),
+                        _ => windows.Preferences.Get<string>(key),
+                    };
+                    if (Equals(stored, value))
+                        applied.Add(key.Name);
+                }
+
+                bool grew = CrashLogLength() > _crashLogAtStart;
+                lock (_gate)
+                {
+                    _result.KeysApplied = applied;
+                    _result.CrashLogGrew = grew;
+                }
+
+                if (applied.Count != pairs.Count)
+                    throw new StepFailed("a key did not read back its value");
+                Step();
+
+                _step = "observe";
+                Dictionary<string, string> asked = pairs.ToDictionary(pair => pair.Key.Name, pair => Text(pair.Value));
+                Dictionary<string, string?> observed = await ObserveUntilAsync(pairs, layout, asked);
+                bool grewAfter = CrashLogLength() > _crashLogAtStart;
+                lock (_gate)
+                {
+                    _result.Asked = asked;
+                    _result.Observed = observed;
+                    _result.GraphFontSize = layout.QaGraph.QaRowFontSize;
+                    _result.FileRowHeight = layout.QaWip?.QaUnstagedList.QaRowHeight;
+                    _result.CardBorderAlpha = CardBorderBrush.Color.A;
+                    _result.CrashLogGrew = grewAfter;
+                }
+
+                if (observed.Any(entry => entry.Value != asked[entry.Key]))
+                    throw new StepFailed("a key's observed value is not the asked one");
+                if (grewAfter)
+                    throw new StepFailed("crash.log grew while the preferences were applied");
+                Step();
+            }
+            catch (Exception error)
+            {
+                failure = error is StepFailed or TimeoutException
+                    ? $"{_step}: {error.GetType().Name}: {DisplayText.Sanitize(error.Message, 300)}"
+                    : $"{_step}: {error.GetType().Name}";
+                lock (_gate)
+                {
+                    _result.FailedStep = _step;
+                    if (error is not (StepFailed or TimeoutException))
+                        _result.Exception ??= error.GetType().Name;
+                }
+            }
+
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1, "finished"));
+        }
+
+        /// <summary>Selects the WIP row as a click does (polled up to <see cref="WipLimit"/>: the status may come after
+        /// the log) and waits until its panel drew a status; false when the graph has no WIP row.</summary>
+        private static async Task<bool> SelectWipAsync(RepoLayoutView layout)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!layout.QaGraph.Select(new GraphItem(GraphItemKind.Wip, "wip")))
+            {
+                if (clock.Elapsed > WipLimit)
+                    return false;
+                await Task.Delay(Poll);
+            }
+
+            await WaitAsync(() => layout.QaWip is { IsLoaded: true, QaHasStatus: true }, "the WIP panel did not show");
+            await QaTabProbes.FramesAsync(2);
+            return true;
+        }
+
+        /// <summary>Each key's value as the live UI shows it, polled until every one is <paramref name="expected"/>'s
+        /// or <see cref="ObserveLimit"/> passed (what shows then).</summary>
+        private static async Task<Dictionary<string, string?>> ObserveUntilAsync(
+            List<(PrefKey Key, object Value)> pairs, RepoLayoutView layout, Dictionary<string, string> expected)
+        {
+            var clock = Stopwatch.StartNew();
+            while (true)
+            {
+                Dictionary<string, string?> observed = pairs.ToDictionary(pair => pair.Key.Name, pair => Observe(pair.Key, layout));
+                if (observed.All(entry => entry.Value == expected[entry.Key]) || clock.Elapsed > ObserveLimit)
+                    return observed;
+                await Task.Delay(Poll);
+            }
+        }
+
+        /// <summary><paramref name="key"/>'s stored value as a probe text (read as its default's type).</summary>
+        private static string Stored(Preferences preferences, PrefKey key) => key.Default switch
+        {
+            bool => Text(preferences.Get<bool>(key)),
+            int => Text(preferences.Get<int>(key)),
+            double => Text(preferences.Get<double>(key)),
+            _ => preferences.Get<string>(key) ?? "",
+        };
+
+        /// <summary>The cards' outline brush every card shares (CardBorders clears it).</summary>
+        private static Microsoft.UI.Xaml.Media.SolidColorBrush CardBorderBrush =>
+            (Microsoft.UI.Xaml.Media.SolidColorBrush)Theme.PaletteResources.Brush("SheetCardBorderBrush");
+
+        /// <summary><paramref name="key"/>'s value as the live UI shows it, as the text it was asked with; null when
+        /// nothing shows it (the WIP panel absent, no Unstaged file row that can have a size).</summary>
+        private static string? Observe(PrefKey key, RepoLayoutView layout)
+        {
+            WipPanel? wip = layout.QaWip is { IsLoaded: true } shown ? shown : null;
+            return key switch
+            {
+                PrefKey.TextSize => layout.QaGraph.QaRowFontSize switch
+                {
+                    12 => "small",
+                    13 => "regular",
+                    15 => "large",
+                    double other => Text(other),
+                },
+                PrefKey.CardBorders => Text(CardBorderBrush.Color.A > 0),
+                PrefKey.CommitBoxPosition => wip is null ? null : wip.QaCommitOnTop ? "top" : "bottom",
+                PrefKey.StagedPosition => wip is null ? null : wip.QaStagedAbove ? "above" : "below",
+                PrefKey.ShowFileSizes => wip?.QaUnstagedList.QaSizesShown is { } sizes ? Text(sizes) : null,
+                _ => null,
+            };
+        }
+
+        /// <summary>A probe value as text: <c>true</c>/<c>false</c>, an invariant number, or the word itself.</summary>
+        private static string Text(object value) => value switch
+        {
+            bool flag => flag ? "true" : "false",
+            IFormattable number => number.ToString(null, System.Globalization.CultureInfo.InvariantCulture),
+            _ => (string)value,
+        };
+
+        /// <summary>The crash log's length now (0 when there is none).</summary>
+        private long CrashLogLength()
+        {
+            var info = new FileInfo(_crashLog);
+            return info.Exists ? info.Length : 0;
+        }
+
+        /// <summary>Polls <paramref name="done"/> on the UI thread until it holds; a timeout after
+        /// <see cref="LoadLimit"/> says <paramref name="what"/>.</summary>
+        private static async Task WaitAsync(Func<bool> done, string what)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!done())
+            {
+                if (clock.Elapsed > LoadLimit)
+                    throw new TimeoutException(what);
+                await Task.Delay(Poll);
+            }
+        }
+
+        private void Step()
+        {
+            lock (_gate)
+                _result.Steps.Add(_step);
+        }
+
+        /// <summary>Writes prefs-live.json, then exits with <paramref name="code"/>; only the first call (any thread). A
+        /// failed write is only traced: the exit code still tells.</summary>
+        private void Finish(string? error, int code, string endedBy)
+        {
+            if (Interlocked.Exchange(ref _finished, 1) == 1)
+                return;
+            try
+            {
+                lock (_gate)
+                {
+                    _result.Ok = error is null;
+                    _result.Error = error;
+                    _result.Exit = code;
+                    _result.EndedBy = endedBy;
+                    Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
+                    File.WriteAllText(_file, JsonSerializer.Serialize(_result, QaFlags.JsonOptions));
+                }
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.GetType().Name}");
+            }
+
+            Environment.Exit(code);
+        }
+
+        /// <summary>A failure of the run's own (its message is a fixed text, written to the probe).</summary>
+        private sealed class StepFailed(string message) : Exception(message);
+
+        /// <summary>Probes\prefs-live.json.</summary>
+        private sealed class PrefsProbe
+        {
+            public bool Refused { get; set; }
+            public string? Refusal { get; set; }
+            public bool? Ok { get; set; }
+            public string? Error { get; set; }
+            public int? Exit { get; set; }
+            public string? EndedBy { get; set; }
+            public string? FailedStep { get; set; }
+            public List<string>? KeysAsked { get; set; }
+            public List<string>? KeysApplied { get; set; }
+            public bool? WipShown { get; set; }
+            public Dictionary<string, string>? Asked { get; set; }
+            public Dictionary<string, string?>? Before { get; set; }
+            public Dictionary<string, string?>? Observed { get; set; }
+            public double? GraphFontSize { get; set; }
+            public double? FileRowHeight { get; set; }
+            public int? CardBorderAlpha { get; set; }
+            public string? Exception { get; set; }
+            public bool? CrashLogGrew { get; set; }
+            public List<string> Steps { get; set; } = [];
+        }
     }
 }
 #endif

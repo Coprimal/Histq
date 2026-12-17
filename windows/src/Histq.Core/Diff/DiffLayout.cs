@@ -93,6 +93,189 @@ public static class DiffWrap
 
         return lines;
     }
+
+    /// <summary>
+    /// About the lines <paramref name="text"/> takes wrapped at <paramref name="columns"/>, for a row not measured yet
+    /// (DiffWrapMeasure.guessed in DiffLineTable.swift at d4ecc67, 6f6274e): a tab takes a whole stop, printable ASCII
+    /// and Latin up to U+024F one column, any other character 1.7 columns (2.3 past the BMP: CJK, then emoji), each
+    /// line a wide character short. Leans high: a row a little too tall cuts no text.
+    /// </summary>
+    public static int GuessedLines(string text, int columns)
+    {
+        columns = Math.Max(1, columns);
+        var width = 0.0;
+        for (var index = 0; index < text.Length; index++)
+        {
+            var c = text[index];
+            if (c == '\t')
+            {
+                width += DiffRowPaint.TabWidth;
+            }
+            else if (char.IsHighSurrogate(c) && index + 1 < text.Length && char.IsLowSurrogate(text[index + 1]))
+            {
+                width += 2.3;
+                index++;
+            }
+            else
+            {
+                width += c <= 'ɏ' ? 1 : 1.7;
+            }
+        }
+
+        return width <= columns ? 1 : (int)Math.Ceiling(width / Math.Max(1, columns - 1.7));
+    }
+}
+
+/// <summary>
+/// The rows a diff table keeps in place when its rows are read again (DiffTableController.heldRow and showsSame in
+/// DiffLineTable.swift at d4ecc67, 93951ad): a quiet reload after a stage, or another read of the same file.
+/// </summary>
+public static class DiffHold
+{
+    /// <summary>Whether <paramref name="a"/> and <paramref name="b"/> show the same text, whatever their line numbers and
+    /// band (staging a line changes both, and the hunk headers' text: any two headers are the same).</summary>
+    public static bool ShowsSame(DiffTableRow a, DiffTableRow b)
+    {
+        ArgumentNullException.ThrowIfNull(a);
+        ArgumentNullException.ThrowIfNull(b);
+        if (a.Single is { } one)
+        {
+            return b.Single is { } other && one.IsLine == other.IsLine
+                && (!one.IsLine || string.Equals(one.Text, other.Text, StringComparison.Ordinal));
+        }
+
+        return b.IsPair && string.Equals(a.Old?.Text, b.Old?.Text, StringComparison.Ordinal)
+            && string.Equals(a.New?.Text, b.New?.Text, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Where the first of <paramref name="onScreen"/> (rows of <paramref name="oldRows"/> with their top below the
+    /// viewport's top, the ones cut at the top last) still in <paramref name="rows"/> is now, with its y: the rows
+    /// before the first change and after the last one are the same; between them a row is found by its text and the
+    /// next two rows' (nearest its old place when they repeat). When the rows on screen were only taken out (their
+    /// hunk was staged), the row that took their place, at the top; null when they are gone otherwise.
+    /// </summary>
+    public static (int Row, double Y)? HeldRow(
+        IReadOnlyList<(int Row, double Y)> onScreen, IReadOnlyList<DiffTableRow> oldRows, IReadOnlyList<DiffTableRow> rows)
+    {
+        ArgumentNullException.ThrowIfNull(onScreen);
+        ArgumentNullException.ThrowIfNull(oldRows);
+        ArgumentNullException.ThrowIfNull(rows);
+        if (onScreen.Count == 0 || rows.Count == 0)
+        {
+            return null;
+        }
+
+        var shared = Math.Min(oldRows.Count, rows.Count);
+        var before = 0;
+        while (before < shared && ShowsSame(oldRows[before], rows[before]))
+        {
+            before++;
+        }
+
+        var after = 0;
+        while (after < shared - before && ShowsSame(oldRows[oldRows.Count - 1 - after], rows[rows.Count - 1 - after]))
+        {
+            after++;
+        }
+
+        foreach (var (row, y) in onScreen)
+        {
+            if (row < before)
+            {
+                return (row, y);
+            }
+
+            if (row >= oldRows.Count - after && row < oldRows.Count)
+            {
+                return (row + rows.Count - oldRows.Count, y);
+            }
+        }
+
+        var end = rows.Count - after;
+        if (end <= before)
+        {
+            return (Math.Min(before, rows.Count - 1), 0);
+        }
+
+        // A few rows only: each one reads the whole changed part.
+        (int Row, double Y)? nearest = null;
+        foreach (var (row, y) in onScreen.Take(8))
+        {
+            if (row < 0 || row + 2 >= oldRows.Count)
+            {
+                continue;
+            }
+
+            var found = new List<int>();
+            for (var index = before; index < end; index++)
+            {
+                if (index + 2 < rows.Count && ShowsSame(oldRows[row], rows[index])
+                    && ShowsSame(oldRows[row + 1], rows[index + 1]) && ShowsSame(oldRows[row + 2], rows[index + 2]))
+                {
+                    found.Add(index);
+                }
+            }
+
+            // Text that repeats (closing braces) may be another place's.
+            if (found.Count == 1)
+            {
+                return (found[0], y);
+            }
+
+            if (nearest is null && found.Count > 0)
+            {
+                nearest = (found.MinBy(index => Math.Abs(index - row)), y);
+            }
+        }
+
+        return nearest;
+    }
+}
+
+/// <summary>Columns and UTF-16 offsets of a monospaced line (printable ASCII and tabs, a tab to the next stop of
+/// <see cref="DiffRowPaint.TabWidth"/>): a text selection's ends and marks in the diff table.</summary>
+public static class DiffTextColumns
+{
+    /// <summary>The column <paramref name="offset"/> (clamped to the text) starts at.</summary>
+    public static int ColumnOf(string text, int offset)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        offset = Math.Clamp(offset, 0, text.Length);
+        var column = 0;
+        for (var index = 0; index < offset; index++)
+        {
+            column += text[index] == '\t' ? DiffRowPaint.TabWidth - column % DiffRowPaint.TabWidth : 1;
+        }
+
+        return column;
+    }
+
+    /// <summary>The offset nearest <paramref name="column"/> (a fractional column from the text's start): the boundary
+    /// before a character when the column is in its first half, after it otherwise; 0 before the text, its length
+    /// after it.</summary>
+    public static int OffsetAt(string text, double column)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        if (!(column > 0))
+        {
+            return 0;
+        }
+
+        var start = 0;
+        for (var index = 0; index < text.Length; index++)
+        {
+            var end = start + (text[index] == '\t' ? DiffRowPaint.TabWidth - start % DiffRowPaint.TabWidth : 1);
+            if (column < end)
+            {
+                return column < (start + end) / 2.0 ? index : index + 1;
+            }
+
+            start = end;
+        }
+
+        return text.Length;
+    }
 }
 
 /// <summary>

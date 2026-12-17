@@ -367,13 +367,18 @@ internal sealed partial class AIPane : StackPanel, ISettingsRevealPane
     }
 
     /// <summary>"N models": a drop-down with a fuzzy filter over the ids (OpenRouter lists hundreds); picking one fills
-    /// the model field. The model in use is the selected row.</summary>
+    /// the model field. The model in use is the selected row. Windows: the flyout draws inside the Settings window's
+    /// root (ShouldConstrainToRootBounds), not in a popup window of its own, so its filter box and list are in the
+    /// window's UI Automation tree with the rest of the page (M11 task 14.2; the window opens at 980 x 680 epx, and
+    /// one shrunk below the flyout's size shows it cut at its edge).</summary>
     private void BuildModelsPicker()
     {
         AutomationProperties.SetName(_modelsButton, "Loaded models");
         AutomationProperties.SetName(_modelFilter, "Filter models");
         AutomationProperties.SetName(_modelRows, "Models");
+        _modelsFlyout.ShouldConstrainToRootBounds = true;
         var panel = new StackPanel { Spacing = 6, Width = 300 };
+        AutomationProperties.SetName(panel, "Loaded models");
         panel.Children.Add(_modelFilter);
         panel.Children.Add(_modelRows);
         _noMatch.Visibility = Visibility.Collapsed;

@@ -90,7 +90,7 @@ internal sealed class TabTrackLayout
         Overflows = overflows;
         Headed = headed;
         Hidden = hidden;
-        NormalEnd = ArchiveStart(tabs);
+        NormalEnd = WindowTabs.FirstArchivedIndex(tabs);
     }
 
     public IReadOnlyList<WindowTabs.Tab> Tabs { get; }
@@ -157,7 +157,7 @@ internal sealed class TabTrackLayout
                 hidden.Add(index);
         }
 
-        int normalEnd = ArchiveStart(tabs);
+        int normalEnd = WindowTabs.FirstArchivedIndex(tabs);
         var headed = boxes.Where(box => !tabs[box.First].Pinned && !hidden.Contains(box.First))
             .Select(box => box.First).ToHashSet();
         int shown = Enumerable.Range(0, tabs.Count)
@@ -182,16 +182,6 @@ internal sealed class TabTrackLayout
         return new TabTrackLayout(
             metrics, tabs, groups, boxes, spans, positions, pinned, tabWidth, origin, rowWidth, wellWidth,
             items > 0 && rowWidth > available, headed, hidden);
-    }
-
-    /// <summary>The first archived tab's index in <paramref name="tabs"/> (<see cref="WindowTabs.NormalEnd"/> of the
-    /// snapshot), else the tab count.</summary>
-    private static int ArchiveStart(IReadOnlyList<WindowTabs.Tab> tabs)
-    {
-        int index = 0;
-        while (index < tabs.Count && !tabs[index].Archived)
-            index++;
-        return index;
     }
 
     /// <summary>This layout with its tabs and headers at <paramref name="positions"/> (a drag's target,

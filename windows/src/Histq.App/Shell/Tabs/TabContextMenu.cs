@@ -346,13 +346,15 @@ internal static class TabContextMenu
     private static List<Guid> AfterOf(WindowTabs model, Guid id) =>
         [.. model.Tabs.Take(model.NormalEnd).SkipWhile(tab => tab.Id != id).Skip(1).Select(tab => tab.Id)];
 
-    /// <summary>Copy Path: the tab's folder as stored (as the footer shows it); a busy clipboard shows a toast.</summary>
+    /// <summary>Copy Path: the tab's folder with Windows' separators (a stored path, from a workspace or a Mac session
+    /// file, may hold forward slashes: the M2 10.1 carry-over), so it pastes into Explorer or a terminal as it is; a
+    /// busy clipboard shows a toast.</summary>
     private static void CopyPath(MainWindow window, string path)
     {
         try
         {
             var data = new DataPackage();
-            data.SetText(path);
+            data.SetText(path.Replace('/', System.IO.Path.DirectorySeparatorChar));
             Clipboard.SetContent(data);
             Clipboard.Flush();
         }

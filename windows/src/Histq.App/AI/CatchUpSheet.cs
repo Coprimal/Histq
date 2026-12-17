@@ -8,9 +8,12 @@
 //   keyboard focus, keeps Tab inside itself, handles Escape (Cancel) and Enter (Summarize, or Send Anyway) itself,
 //   gives the focus back when it closes, and holds the window's DialogGate while it shows. Cancel has the focus until
 //   Summarize can first be pressed, which then takes it from Cancel (the default action), so Enter sends.
-// - The branch and author rows are made once, when a build lists other ones than shown (the filters never change the
-//   lists), so a check stays where it is; a check box shows its new state in its own click, the summary dims until
-//   that state's build finished.
+// - The branch and author lists are virtualized (M11 task 14.1; the Mac's LazyVStack): a ListView 160 epx tall whose
+//   containers each keep one check box row, filled from the item it shows; only the rows in view or near it are made,
+//   so a repo with thousands of branches opens the sheet at once. A list is given new items only when a build lists
+//   other keys than shown (the filters never change the lists), so a check stays where it is; a check box shows its
+//   new state in its own click, the summary dims until that state's build finished, and a build's checks are set on
+//   the rows made (the others take theirs when they are made).
 // - Branch names, author names and emails are repo content: plain TextBlock text, made safe to show
 //   (DisplayText.Sanitize).
 // - The warning level and "Let the chat read the repository" are the ones the latest build read (off the UI thread);
@@ -32,6 +35,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using VirtualKey = Windows.System.VirtualKey;
 
 namespace Histq.App.AI;
@@ -469,9 +473,9 @@ internal sealed partial class CatchUpSheet : Grid
     protected override AutomationPeer OnCreateAutomationPeer() => new SheetAutomationPeer(this);
 
     /// <summary>
-    /// One list card (the Mac's <c>listCard</c>): its title with the count, All and None, and a scrolling list of check
-    /// boxes, <see cref="ListHeight"/> tall; until the first build finished, the same card with an empty body. The rows
-    /// are made only when the listed keys change; otherwise only their checks are set.
+    /// One list card (the Mac's <c>listCard</c>): its title with the count, All and None, and a virtualized list of check
+    /// boxes, <see cref="ListHeight"/> tall; until the first build finished, the same card with an empty body. The items
+    /// are replaced only when the listed keys change; otherwise only their checks are set.
     /// </summary>
     private sealed class RowList
     {
@@ -486,9 +490,13 @@ internal sealed partial class CatchUpSheet : Grid
         private readonly TextBlock _count;
         private readonly Button _all;
         private readonly Button _none;
-        private readonly StackPanel _rows;
-        private readonly ScrollViewer _scroll;
-        private readonly List<(string Key, CheckBox Box)> _boxes = [];
+        private readonly ListView _list;
+
+        /// <summary>The items shown (the list's source; a check is set in place).</summary>
+        private List<Item> _items = [];
+
+        /// <summary>The rows made now, each with the index of the item it shows.</summary>
+        private readonly HashSet<Row> _made = [];
 
         public RowList(string title, string glyph, CatchUpSheet sheet, bool branches)
         {
@@ -506,16 +514,24 @@ internal sealed partial class CatchUpSheet : Grid
             _none.Click += (_, _) => CheckAll(false);
             accessory.Children.Add(_all);
             accessory.Children.Add(_none);
-            _rows = new StackPanel { Spacing = 4 };
-            AutomationProperties.SetName(_rows, title);
-            _scroll = new ScrollViewer
+            _list = new ListView
             {
-                Content = _rows,
                 Height = ListHeight,
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                SelectionMode = ListViewSelectionMode.None,
+                IsItemClickEnabled = false,
+                // The check boxes are the stops, as the rows of a plain list were.
+                TabNavigation = KeyboardNavigationMode.Local,
+                ItemContainerTransitions = new TransitionCollection(),
             };
-            Card = PrUi.SectionCard(heading, glyph, accessory, _scroll);
+            AutomationProperties.SetName(_list, title);
+            ScrollViewer.SetHorizontalScrollMode(_list, ScrollMode.Disabled);
+            ScrollViewer.SetHorizontalScrollBarVisibility(_list, ScrollBarVisibility.Disabled);
+            var clear = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+            foreach (string key in new[] { "ListViewItemBackgroundPointerOver", "ListViewItemBackgroundPressed" })
+                _list.Resources[key] = clear;
+            _list.ChoosingItemContainer += OnChoosingContainer;
+            _list.ContainerContentChanging += OnContainerChanging;
+            Card = PrUi.SectionCard(heading, glyph, accessory, _list);
             AutomationProperties.SetName(Card, title);
         }
 
@@ -533,70 +549,76 @@ internal sealed partial class CatchUpSheet : Grid
             _none.IsEnabled = enabled;
             if (!loaded)
                 return;
-            bool same = _boxes.Count == items.Count
-                && _boxes.Select(box => box.Key).SequenceEqual(items.Select(item => item.Key), StringComparer.Ordinal);
+            bool same = _items.Count == items.Count
+                && _items.Select(item => item.Key).SequenceEqual(items.Select(item => item.Key), StringComparer.Ordinal);
             if (!same)
-                MakeRows(items);
-            for (int index = 0; index < items.Count; index++)
             {
-                CheckBox box = _boxes[index].Box;
-                if (box.IsChecked != items[index].Checked)
-                    box.IsChecked = items[index].Checked;
+                _made.Clear();
+                _items = [.. items];
+                _list.ItemsSource = _items;
+                AutomationProperties.SetName(_list, $"{_title}, {Number(items.Count)}");
+                return;
+            }
+
+            for (int index = 0; index < items.Count; index++)
+                _items[index] = items[index];
+            foreach (Row row in _made)
+            {
+                if (row.Index < _items.Count && row.Box.IsChecked != _items[row.Index].Checked)
+                    row.Box.IsChecked = _items[row.Index].Checked;
             }
         }
 
-        private void MakeRows(IReadOnlyList<Item> items)
+        /// <summary>Each container is made here with its own row (no XAML template), kept in its Tag.</summary>
+        private void OnChoosingContainer(ListViewBase sender, ChoosingItemContainerEventArgs args)
         {
-            _rows.Children.Clear();
-            _boxes.Clear();
-            foreach (Item item in items)
+            // A reused container keeps its row; prepared either way, or the list sets the item as its Content.
+            if (args.ItemContainer is ListViewItem { Tag: Row })
             {
-                var text = new TextBlock
-                {
-                    Text = item.Text,
-                    TextTrimming = TextTrimming.CharacterEllipsis,
-                    TextWrapping = TextWrapping.NoWrap,
-                    Opacity = item.Secondary ? 0.6 : 1,
-                };
-                UIElement content = text;
-                if (item.Trailing is { } trailing)
-                {
-                    var grid = new Grid { ColumnSpacing = 6 };
-                    grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                    grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                    grid.Children.Add(text);
-                    var number = new TextBlock { Text = trailing, Opacity = 0.6 };
-                    Grid.SetColumn(number, 1);
-                    grid.Children.Add(number);
-                    content = grid;
-                }
-
-                var box = new CheckBox
-                {
-                    Content = content,
-                    IsChecked = item.Checked,
-                    MinWidth = 0,
-                    HorizontalAlignment = HorizontalAlignment.Stretch,
-                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                };
-                ToolTipService.SetToolTip(box, item.Tip);
-                AutomationProperties.SetName(box, DisplayText.ForAutomation(
-                    item.Trailing is null ? item.Text : $"{item.Text}, {item.Trailing}"));
-                string key = item.Key;
-                box.Click += (_, _) =>
-                {
-                    if (_sheet._closed)
-                        return;
-                    if (_isBranches)
-                        _sheet._request.ToggleBranch(key);
-                    else
-                        _sheet._request.ToggleAuthor(key);
-                };
-                _rows.Children.Add(box);
-                _boxes.Add((key, box));
+                args.IsContainerPrepared = true;
+                return;
             }
 
-            AutomationProperties.SetName(_rows, $"{_title}, {Number(items.Count)}");
+            var row = new Row(this);
+            args.ItemContainer = new ListViewItem
+            {
+                Content = row.Box,
+                Tag = row,
+                MinHeight = 0,
+                Padding = new Thickness(0),
+                Margin = new Thickness(0, 0, 0, 4),
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                IsTabStop = false,
+                UseSystemFocusVisuals = false,
+            };
+            args.IsContainerPrepared = true;
+        }
+
+        /// <summary>A container shows an item: its row filled from that item alone (its key, texts, tooltip, dimming and
+        /// check); one going to the recycle queue is no longer made.</summary>
+        private void OnContainerChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
+        {
+            if (args.ItemContainer is not ListViewItem { Tag: Row row })
+                return;
+            if (args.InRecycleQueue || args.Item is not Item item)
+            {
+                _made.Remove(row);
+                return;
+            }
+
+            row.Fill(item, args.ItemIndex);
+            _made.Add(row);
+            args.Handled = true;
+        }
+
+        private void Toggle(string key)
+        {
+            if (_sheet._closed)
+                return;
+            if (_isBranches)
+                _sheet._request.ToggleBranch(key);
+            else
+                _sheet._request.ToggleAuthor(key);
         }
 
         private void CheckAll(bool on)
@@ -624,6 +646,58 @@ internal sealed partial class CatchUpSheet : Grid
             AutomationProperties.SetName(button, title);
             AutomationProperties.SetHelpText(button, tip);
             return button;
+        }
+
+        /// <summary>One check box row of a container: the text (trimmed, dimmed for a remote branch) and a trailing
+        /// count; its click toggles the key it shows at that moment.</summary>
+        private sealed class Row
+        {
+            private readonly TextBlock _text = new()
+            {
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                TextWrapping = TextWrapping.NoWrap,
+            };
+
+            private readonly TextBlock _number = new() { Opacity = 0.6, Visibility = Visibility.Collapsed };
+            private string _key = "";
+
+            internal Row(RowList list)
+            {
+                var grid = new Grid { ColumnSpacing = 6 };
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                grid.Children.Add(_text);
+                Grid.SetColumn(_number, 1);
+                grid.Children.Add(_number);
+                Box = new CheckBox
+                {
+                    Content = grid,
+                    MinWidth = 0,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                };
+                Box.Click += (_, _) => list.Toggle(_key);
+            }
+
+            internal CheckBox Box { get; }
+
+            /// <summary>The index of the item shown.</summary>
+            internal int Index { get; private set; }
+
+            internal void Fill(Item item, int index)
+            {
+                _key = item.Key;
+                Index = index;
+                _text.Text = item.Text;
+                _text.Opacity = item.Secondary ? 0.6 : 1;
+                _number.Text = item.Trailing ?? "";
+                _number.Visibility = item.Trailing is null ? Visibility.Collapsed : Visibility.Visible;
+                if (Box.IsChecked != item.Checked)
+                    Box.IsChecked = item.Checked;
+                ToolTipService.SetToolTip(Box, item.Tip);
+                AutomationProperties.SetName(Box, DisplayText.ForAutomation(
+                    item.Trailing is null ? item.Text : $"{item.Text}, {item.Trailing}"));
+            }
         }
     }
 

@@ -81,7 +81,12 @@ internal sealed partial class RepoTabSession : IDisposable
 
     private readonly string _path;
     private readonly Preferences _preferences;
-    private readonly bool _fadeWorktrees;
+    /// <summary>Other worktrees' commits fade (graphFadeOtherWorktrees): set on the UI thread, read by the pump.</summary>
+    private volatile bool _fadeWorktrees;
+
+    /// <summary>The lane coloring given by <see cref="SetGraphLook"/> (under _gate); null: the laneColors
+    /// preference's.</summary>
+    private GraphLayout.Coloring? _coloring;
     private readonly string? _ownStateDir;
 
     /// <summary>The graph's view (under _gate): the layout's last one; null until given or read.</summary>
@@ -186,6 +191,10 @@ internal sealed partial class RepoTabSession : IDisposable
     private WorktreeFade? _fade;
     private Refs? _refs;
     private IReadOnlyDictionary<string, RefBadge[]>? _badges;
+
+    /// <summary>The index of the last refs handed out with data (<see cref="RefIndexOf"/>): made by the pump, read on
+    /// the UI thread (Volatile).</summary>
+    private RefIndex? _refIndex;
     private int _generation;
     private bool _shownAny;
     private bool _watchTried;
@@ -201,7 +210,8 @@ internal sealed partial class RepoTabSession : IDisposable
     /// <param name="path">The tab's folder: a repo tab that is not missing (and never a received UNC or device path,
     /// which <see cref="TabContentHost"/> shows as "Repo not found").</param>
     /// <param name="preferences">The app's preferences, read off the UI thread only.</param>
-    /// <param name="fadeWorktrees">Other worktrees' commits fade (graphFadeOtherWorktrees): their reach is computed.</param>
+    /// <param name="fadeWorktrees">Other worktrees' commits fade (graphFadeOtherWorktrees): their reach is computed
+    /// (<see cref="SetGraphLook"/> changes it).</param>
     /// <param name="ownStateDir">Histq's own state folder: the watcher ignores its changes (a repo holding it).</param>
     /// <param name="dispatcher">The UI thread's queue, where every event is raised; null for a session started at launch,
     /// before its tab exists (<see cref="GitWarmup.Prestart"/>): nothing is raised until <see cref="Attach"/>.</param>
@@ -229,13 +239,31 @@ internal sealed partial class RepoTabSession : IDisposable
     /// long; the log keeps <see cref="ActivityLimit"/> of them).</summary>
     private const int ActivityMessageLength = 20_000;
 
-    private readonly List<ActivityEntry> _activity = [];
+    private List<ActivityEntry> _activity = [];
 
     /// <summary>The outcomes of this tab's operations, newest first (the footer's Activity log, ported from
     /// RepoSession.activity at d4011a0): every failure, warning and success toast its writes raised
     /// (<see cref="WriteFailed"/>, <see cref="OperationSucceeded"/>), whatever the Notifications level shows. In memory
-    /// for the session's life, at most <see cref="ActivityLimit"/>. UI thread.</summary>
+    /// for the tab's life once <see cref="UseActivityLog"/> gave it the tab's log, at most <see cref="ActivityLimit"/>.
+    /// UI thread.</summary>
     internal IReadOnlyList<ActivityEntry> Activity => _activity;
+
+    /// <summary>
+    /// Takes its tab's log (<see cref="Shell.WindowManager"/> keeps one per tab, as the Mac's lives as long as its tab's
+    /// RepoSession at d4ecc67; M11 task 10.3): this session's outcomes so far go on top of it, and every later one goes
+    /// into it, so a layout unmounted to keep fewer alive (which disposes its session) finds the log again once mounted.
+    /// Nothing when it already logs there. UI thread.
+    /// </summary>
+    internal void UseActivityLog(List<ActivityEntry> log)
+    {
+        ArgumentNullException.ThrowIfNull(log);
+        if (ReferenceEquals(log, _activity))
+            return;
+        log.InsertRange(0, _activity);
+        if (log.Count > ActivityLimit)
+            log.RemoveRange(ActivityLimit, log.Count - ActivityLimit);
+        _activity = log;
+    }
 
     /// <summary>An outcome was put on top of <see cref="Activity"/>. UI thread.</summary>
     internal event Action<ActivityEntry>? ActivityLogged;
@@ -245,6 +273,60 @@ internal sealed partial class RepoTabSession : IDisposable
     /// (sanitize to show). UI thread.</summary>
     internal IReadOnlyList<string> RunningTitles =>
         [.. _running.Select(operation => DisplayText.RedactUrlCredentials(operation.Title))];
+
+    /// <summary>Optimize Repository's title: its running status, its toasts and its Activity log entries.</summary>
+    internal const string OptimizeTitle = "Optimize repository";
+
+    /// <summary>The Optimize Repository running in this tab; null when none. UI thread.</summary>
+    private RunningOperation? _optimizing;
+
+    /// <summary>Optimize Repository runs in this tab: its menu items and palette row are off, as it is outside the write
+    /// lane and a second one would redo the work or fail on git's lock (RepoMenus.repository, GraphMenus.swift 1155-1172
+    /// at d4ecc67). UI thread.</summary>
+    internal bool IsOptimizing => _optimizing is not null;
+
+    /// <summary>
+    /// Optimize Repository, confirmed by the caller (the Mac's Write.optimizeRepository, RepoSession.swift 6436-6438 and
+    /// 6727-6729 at d4ecc67): <see cref="GitOperations.OptimizeRepositoryAsync"/> off the UI thread, outside the write
+    /// lane and not through <see cref="RunAsync{T}"/>, so the tab's other writes run meanwhile, Undo and Redo stay as
+    /// they are and the last not-undoable reason is kept (it changes nothing undo covers). Its title shows in
+    /// <see cref="RunningTitle"/> from the click's frame; then a success toast ("Repository optimized: …") or the
+    /// failure's. Nothing when one already runs or the tab closed. True when it went through. UI thread; returns there.
+    /// </summary>
+    internal async Task<bool> OptimizeRepositoryAsync()
+    {
+        if (_disposed || _optimizing is not null)
+            return false;
+        var operation = new RepoOperation(OptimizeTitle);
+        RunningOperation running = BeginRunning(OptimizeTitle);
+        _optimizing = running;
+        try
+        {
+            CancellationToken ct = _cancel.Token;
+            await Task.Run(async () =>
+            {
+                ct.ThrowIfCancellationRequested();
+                // Before the operations: the tab's write environment follows its profile.
+                await ProfileResolved.WaitAsync(ct).ConfigureAwait(false);
+                GitOperations ops = await WriteOperationsAsync(operation).ConfigureAwait(false);
+                await ops.OptimizeRepositoryAsync().ConfigureAwait(false);
+            }, CancellationToken.None);
+            if (!_disposed)
+                OperationSucceeded?.Invoke(OptimizeTitle, "Repository optimized: history and the graph load faster.");
+            return true;
+        }
+        catch (Exception error)
+        {
+            if (!_disposed && error is not OperationCanceledException)
+                WriteFailed?.Invoke(Failure(operation, error));
+            return false;
+        }
+        finally
+        {
+            _optimizing = null;
+            EndRunning(running);
+        }
+    }
 
     /// <summary>
     /// Adds an outcome on top of <see cref="Activity"/>, dropping the oldest past <see cref="ActivityLimit"/>
@@ -335,6 +417,18 @@ internal sealed partial class RepoTabSession : IDisposable
         lock (_gate)
             _view = view;
         Request(load: true);
+    }
+
+    /// <summary>Settings › Appearance changed the fading (<paramref name="fade"/>, graphFadeOtherWorktrees) or the lane
+    /// coloring (<paramref name="coloring"/>, given here since its preference may not be written yet): the log is read
+    /// again, quietly (a hidden tab's waits until it shows), so the faded commits and the lanes' colors follow. UI
+    /// thread.</summary>
+    public void SetGraphLook(bool fade, GraphLayout.Coloring coloring)
+    {
+        _fadeWorktrees = fade;
+        lock (_gate)
+            _coloring = coloring;
+        Request(load: true, holdWhileHidden: true);
     }
 
     /// <summary>Starts the load on a worker and the auto-fetch timer (RepoTabSession.Network.cs); at most once. Call on
@@ -649,7 +743,10 @@ internal sealed partial class RepoTabSession : IDisposable
     {
         int generation = ++_generation;
         LogReader.Order order = RepoLoader.OrderFrom(_preferences.Get<string>(PrefKey.CommitOrder));
-        GraphLayout.Coloring coloring = RepoLoader.ColoringFrom(_preferences.Get<string>(PrefKey.LaneColors));
+        GraphLayout.Coloring? given;
+        lock (_gate)
+            given = _coloring;
+        GraphLayout.Coloring coloring = given ?? RepoLoader.ColoringFrom(_preferences.Get<string>(PrefKey.LaneColors));
         IReadOnlyList<Worktree> dirty = Dirty(_worktrees);
         RepoSnapshot? previous = _complete;
         RepoSnapshot snapshot;
@@ -985,6 +1082,59 @@ internal sealed partial class RepoTabSession : IDisposable
         return (real, status);
     }
 
+    /// <summary>The most bytes of <c>git ls-files -z</c> read for the file search: bounded memory whatever the
+    /// index holds.</summary>
+    private const int MaxTrackedFilesBytes = 64 * 1024 * 1024;
+
+    /// <summary>
+    /// The worktree's tracked files (<c>git ls-files -z</c> in its top folder), relative to it as the tools and the
+    /// editor take them (trackedFiles, App/Repo/RepoSession.swift 4130-4140 at d4ecc67): the palette's File History…,
+    /// Blame… and Edit File… search them. Throws <see cref="InvalidOperationException"/> before git is resolved,
+    /// <see cref="GitError"/> when git fails, <see cref="OperationCanceledException"/> when <paramref name="ct"/> is
+    /// cancelled or the session is disposed. Off the UI thread.
+    /// </summary>
+    internal async Task<IReadOnlyList<string>> ReadTrackedFilesAsync(CancellationToken ct)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _cancel.Token);
+        CancellationToken token = linked.Token;
+        (GitRunner runner, Dictionary<string, string> env, string top) = await PatchContextAsync(token).ConfigureAwait(false);
+        GitResult result = await runner.RunAsync(["ls-files", "-z"], top, env, maxStdoutBytes: MaxTrackedFilesBytes,
+            ct: token).ConfigureAwait(false);
+        return System.Text.Encoding.UTF8.GetString(result.Stdout).Split('\0', StringSplitOptions.RemoveEmptyEntries);
+    }
+
+    /// <summary>
+    /// Edit File…'s files (editablePaths, FileSearchModal.swift 1022-1045 at d4ecc67): <paramref name="tracked"/> and the
+    /// status's untracked files, less those the editor never opens, told from what is at hand as
+    /// <see cref="CanEdit"/> tells them (no read): submodules, conflicted files, files deleted in the working tree or the
+    /// index, untracked folders and images (<see cref="ImageSniff.IsImagePath"/>). A file its read refuses (binary, not
+    /// UTF-8, too large, a link) stays: the editor then says why. Pure: any thread.
+    /// </summary>
+    internal static List<string> EditablePaths(
+        IReadOnlyList<string> tracked, WorkingStatus? status, IReadOnlyList<Submodule>? submodules)
+    {
+        IReadOnlyList<StatusEntry> entries = status?.Entries ?? [];
+        // Each path's entry, looked up once (the first, as EntryOf takes it): no scan of the status per file.
+        var changed = new Dictionary<string, StatusEntry>(StringComparer.Ordinal);
+        foreach (StatusEntry entry in entries)
+            changed.TryAdd(entry.Path, entry);
+        var skipped = new HashSet<string>((submodules ?? []).Select(submodule => submodule.Path), StringComparer.Ordinal);
+        IEnumerable<string> untracked = entries.Where(entry => entry.Kind == StatusEntryKind.Untracked).Select(entry => entry.Path);
+        var paths = new List<string>(tracked.Count);
+        foreach (string path in tracked.Concat(untracked))
+        {
+            if (skipped.Contains(path) || path.EndsWith('/') || ImageSniff.IsImagePath(path))
+                continue;
+            if (changed.TryGetValue(path, out StatusEntry? entry)
+                && (entry.Kind == StatusEntryKind.Unmerged || entry.IsSubmodule
+                    || entry.Worktree == StatusEntryChange.Deleted || entry.Index == StatusEntryChange.Deleted))
+                continue;
+            paths.Add(path);
+        }
+
+        return paths;
+    }
+
     /// <summary>
     /// The repo's folders (<see cref="RepoDirectories"/>), resolved once; null for a bare repo (no top folder) or a
     /// network or device one (refused, never probed), which is remembered for the session's life: it is not tried again.
@@ -1039,8 +1189,18 @@ internal sealed partial class RepoTabSession : IDisposable
 
     /// <summary>The graph's and the sidebar's data for <paramref name="snapshot"/>: the worktrees, badges and refs as
     /// read last.</summary>
-    private GraphData Data(RepoSnapshot snapshot, WorktreeFade? fade) =>
-        new(snapshot, _worktrees, fade, _badges, _refs, _worktreesRead);
+    private GraphData Data(RepoSnapshot snapshot, WorktreeFade? fade)
+    {
+        // The refs' index goes out beside them, made here off the UI thread when they changed (813dc7c: RefIndex).
+        if (_refs is { } refs && !ReferenceEquals(Volatile.Read(ref _refIndex)?.Refs, refs))
+            Volatile.Write(ref _refIndex, new RefIndex(refs));
+        return new(snapshot, _worktrees, fade, _badges, _refs, _worktreesRead);
+    }
+
+    /// <summary><paramref name="refs"/>' index (<see cref="RefIndex"/>): the one made with the data that brought them,
+    /// else (refs from elsewhere) one made now. UI thread.</summary>
+    internal RefIndex RefIndexOf(Refs refs) =>
+        Volatile.Read(ref _refIndex) is { } index && ReferenceEquals(index.Refs, refs) ? index : new RefIndex(refs);
 
     /// <summary>Hands <paramref name="data"/> to the UI thread, in place of any data still waiting, with a changed
     /// operation read before it (<see cref="StageOperation"/>). The pump's.</summary>
@@ -1603,5 +1763,66 @@ internal sealed partial class RepoTabSession : IDisposable
             CrashLog.Recovered("ChildProcessJob (git runs outside the job)", error);
             return null;
         }
+    }
+}
+
+/// <summary>
+/// <see cref="Core.Refs"/>' branches by name and its refs by the commit they point at (ported from RefIndex in
+/// App/Repo/RepoSession.swift at d4ecc67, 813dc7c; by commit for the commit menu's own refs), so a menu finds them
+/// without scanning thousands of refs. The first branch of a name wins, as a scan did; the refs at a commit keep the
+/// refs' order. Made once per refs read, off the UI thread (<see cref="RepoTabSession.RefIndexOf"/>); never changed after.
+/// </summary>
+internal sealed class RefIndex
+{
+    private static readonly (List<LocalBranch> Local, List<RemoteBranch> Remote, List<TagRef> Tags) None = ([], [], []);
+
+    private readonly Dictionary<string, LocalBranch> _local = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, RemoteBranch> _remote = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (List<LocalBranch> Local, List<RemoteBranch> Remote, List<TagRef> Tags)> _at =
+        new(StringComparer.Ordinal);
+
+    internal RefIndex(Refs refs)
+    {
+        Refs = refs;
+        foreach (LocalBranch branch in refs.LocalBranches)
+        {
+            _local.TryAdd(branch.Name, branch);
+            At(branch.Commit).Local.Add(branch);
+        }
+
+        foreach (RemoteBranch branch in refs.RemoteBranches)
+        {
+            _remote.TryAdd(branch.Name, branch);
+            At(branch.Commit).Remote.Add(branch);
+        }
+
+        foreach (TagRef tag in refs.Tags)
+            At(tag.Commit ?? tag.Target).Tags.Add(tag);
+    }
+
+    /// <summary>The refs indexed.</summary>
+    internal Refs Refs { get; }
+
+    /// <summary>The local branches by short name.</summary>
+    internal IReadOnlyDictionary<string, LocalBranch> Local => _local;
+
+    /// <summary>The remote branches by short name (<c>origin/main</c>).</summary>
+    internal IReadOnlyDictionary<string, RemoteBranch> Remote => _remote;
+
+    /// <summary>The local and remote branches and the tags (peeled to their commit) at <paramref name="commit"/>, in the
+    /// refs' order.</summary>
+    internal (IReadOnlyList<LocalBranch> Local, IReadOnlyList<RemoteBranch> Remote, IReadOnlyList<TagRef> Tags) RefsAt(
+        string commit) =>
+        _at.TryGetValue(commit, out var refs) ? (refs.Local, refs.Remote, refs.Tags) : (None.Local, None.Remote, None.Tags);
+
+    private (List<LocalBranch> Local, List<RemoteBranch> Remote, List<TagRef> Tags) At(string commit)
+    {
+        if (!_at.TryGetValue(commit, out var refs))
+        {
+            refs = ([], [], []);
+            _at[commit] = refs;
+        }
+
+        return refs;
     }
 }

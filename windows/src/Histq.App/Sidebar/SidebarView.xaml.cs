@@ -327,6 +327,10 @@ public sealed partial class SidebarView : UserControl
     /// would be slow) and scrolls the folder into view; a smaller one changes the list in place, its scroll kept.</summary>
     private const int MaxInPlaceChanges = 400;
 
+    /// <summary>Refs (local and remote branches and tags) up to which the Local, Remote and Tags rows are made in the
+    /// call; past it on a background task (<see cref="ShowRefRows"/>).</summary>
+    private const int InlineRefs = 2_000;
+
     private readonly SidebarSections _sections;
     private readonly List<Card> _branchCards = [];
     private readonly Card _local;
@@ -352,6 +356,13 @@ public sealed partial class SidebarView : UserControl
     /// <summary>The view and visibility the ref rows were last made with.</summary>
     private RepoViewState _view = RepoViewState.Empty;
     private LogFilter _visibility = LogFilter.None;
+
+    /// <summary>The number of the newest Local / Remote / Tags rows build (<see cref="ShowRefRows"/>): a background
+    /// build's rows are shown only while it is still the newest.</summary>
+    private int _refRowsBuild;
+
+    /// <summary>The cards a background build still owes (a newer build takes them over with its own).</summary>
+    private RefCards _refRowsPending;
 
     /// <summary>The selected branch or tag row's full ref name; null for none.</summary>
     private string? _selectedRef;
@@ -400,6 +411,23 @@ public sealed partial class SidebarView : UserControl
         _prs.Refresh();
         PrsCards.Content = _prs.Root;
         LayOutTabs();
+        Loaded += (_, _) =>
+        {
+            TextScale.Changed -= OnTextScaleChanged;
+            TextScale.Changed += OnTextScaleChanged;
+            OnTextScaleChanged();
+        };
+        Unloaded += (_, _) => TextScale.Changed -= OnTextScaleChanged;
+    }
+
+    /// <summary>The text size changed (or the sidebar loaded): the cards' shown rows, group rows and empty texts and the
+    /// PRs tab's rows take it (SidebarView.swift at d4ecc67); a row shown later takes it as it is shown. The rows keep
+    /// their 28 epx (SidebarMetrics.rowHeight: 28 at every size). UI thread.</summary>
+    private void OnTextScaleChanged()
+    {
+        foreach (Card card in new[] { _local, _remote, _worktrees, _submodules, _stashes, _tags })
+            TextScale.Apply(card.Body);
+        _prs.ApplyTextScale();
     }
 
     /// <summary>A row was clicked (or invoked with the keyboard): reveal it. UI thread.</summary>
@@ -445,15 +473,19 @@ public sealed partial class SidebarView : UserControl
         bool ownChanged = !Equals(own, _ownChanges);
         _ownChanges = own;
 
-        // Only the lists that changed are made again (a new source scrolls its list to the top).
+        // Only the lists that changed are made again, each at the scroll position it had (813dc7c: off the UI thread
+        // for many refs).
         if (_refs is { } shown)
         {
+            RefCards cards = RefCards.None;
             if (worktreesChanged || (refsChanged && (viewChanged || previous is null || !shown.LocalBranches.SequenceEqual(previous.LocalBranches))))
-                SetRows(_local, LocalRows(shown));
+                cards |= RefCards.Local;
             if (refsChanged && (viewChanged || previous is null || !shown.RemoteBranches.SequenceEqual(previous.RemoteBranches)))
-                SetRows(_remote, RemoteRows(shown), [.. shown.RemoteBranches.Select(branch => branch.Remote).Distinct()]);
+                cards |= RefCards.Remote;
             if (refsChanged && (viewChanged || previous is null || !shown.Tags.SequenceEqual(previous.Tags)))
-                SetRows(_tags, TagRows(shown));
+                cards |= RefCards.Tags;
+            if (cards != RefCards.None)
+                ShowRefRows(cards);
         }
 
         if (_worktreesRead && (worktreesChanged || ownChanged))
@@ -545,11 +577,146 @@ public sealed partial class SidebarView : UserControl
             return;
         _view = host.View;
         _visibility = host.Visibility;
+        if (_refs is not null)
+            ShowRefRows(RefCards.Local | RefCards.Remote | RefCards.Tags);
+    }
+
+    /// <summary>The ref cards a build makes again.</summary>
+    [Flags]
+    private enum RefCards
+    {
+        None = 0,
+        Local = 1,
+        Remote = 2,
+        Tags = 4,
+
+        /// <summary>The Tags rows replace the shown ones only when a row or a mark changed (the remote tags' listings
+        /// came: <see cref="OnRemoteTagsChanged"/>); else only its empty row follows.</summary>
+        TagsIfMarksChanged = 8,
+    }
+
+    /// <summary>
+    /// What the Local, Remote and Tags rows are made from, read on the UI thread (<see cref="RefInput"/>): the refs and
+    /// the worktrees the cards were last given, the graph's view and what it leaves out (with the hidden refs that are
+    /// hidden as stale), and the Tags card's filter and the remotes' tag listings. The rows are then made from it alone,
+    /// on any thread.
+    /// </summary>
+    private sealed record RefRowsInput(
+        Refs Refs,
+        IReadOnlyList<WorktreeInfo> Worktrees,
+        RepoViewState View,
+        LogFilter Visibility,
+        IReadOnlySet<string> HiddenAsStale,
+        TagsFilter Filter,
+        IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> Listed,
+        IReadOnlyList<string> Remotes,
+        IReadOnlyList<string> Listable);
+
+    /// <summary>The rows' inputs as they are now (<see cref="RefRowsInput"/>). UI thread.</summary>
+    private RefRowsInput RefInput(Refs refs)
+    {
+        RepoTabSession? session = _session;
+        IReadOnlyList<string> remotes = session?.RemoteNames ?? [];
+        IReadOnlyCollection<string> unlistable = session?.RemoteTagsUnlistable ?? [];
+        var stale = new HashSet<string>(StringComparer.Ordinal);
+        if (_host is { } host)
+        {
+            foreach (string refName in _visibility.Hidden)
+            {
+                if (RefMenus.IsHiddenAsStale(refName, host))
+                    stale.Add(refName);
+            }
+        }
+
+        // A copy of the listings: the session changes its own map in place on the UI thread.
+        var listed = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal);
+        foreach ((string remote, IReadOnlyDictionary<string, string> tags) in
+                 session?.RemoteTags ?? new Dictionary<string, IReadOnlyDictionary<string, string>>())
+            listed[remote] = tags;
+        return new RefRowsInput(
+            refs, _worktreeList, _view, _visibility, stale, session?.TagsFilter ?? TagsFilter.All, listed, remotes,
+            [.. remotes.Where(remote => !unlistable.Contains(remote, StringComparer.Ordinal))]);
+    }
+
+    /// <summary>
+    /// Makes the rows of <paramref name="cards"/> again from the inputs as they are now (<see cref="RefInput"/>) and
+    /// puts them in place, each card at the scroll position it had (ported from 813dc7c, SidebarView.swift and
+    /// RepoSession.swift at d4ecc67: the sidebar never stalls a reload of thousands of refs). Up to
+    /// <see cref="InlineRefs"/> refs in the call, as before; past it on a background task, numbered so only the newest
+    /// build's rows are shown (it takes over the cards an older one still owed); the cards keep their rows until then.
+    /// UI thread.
+    /// </summary>
+    private void ShowRefRows(RefCards cards)
+    {
         if (_refs is not { } refs)
             return;
-        SetRows(_local, LocalRows(refs));
-        SetRows(_remote, RemoteRows(refs), [.. refs.RemoteBranches.Select(branch => branch.Remote).Distinct()]);
-        SetRows(_tags, TagRows(refs));
+        // With the cards an older build still owes; a full Tags build covers a marks-only one.
+        cards |= _refRowsPending;
+        if ((cards & RefCards.Tags) != 0)
+            cards &= ~RefCards.TagsIfMarksChanged;
+        int build = ++_refRowsBuild;
+        RefRowsInput input = RefInput(refs);
+        if (refs.LocalBranches.Count + refs.RemoteBranches.Count + refs.Tags.Count <= InlineRefs)
+        {
+            _refRowsPending = RefCards.None;
+            TakeRefRows(input, cards, MakeRefRows(input, cards));
+            return;
+        }
+
+        _refRowsPending = cards;
+        DispatcherQueue dispatcher = DispatcherQueue;
+        _ = Task.Run(() =>
+        {
+            (List<SidebarRow>?, List<SidebarRow>?, List<SidebarRow>?) made;
+            try
+            {
+                made = MakeRefRows(input, cards);
+            }
+            catch (Exception error)
+            {
+                CrashLog.Recovered("SidebarView (ref rows not made)", error);
+                return;
+            }
+
+            dispatcher.TryEnqueue(() =>
+            {
+                if (build != _refRowsBuild)
+                    return;
+                _refRowsPending = RefCards.None;
+                TakeRefRows(input, cards, made);
+            });
+        }, CancellationToken.None);
+    }
+
+    /// <summary>The rows of <paramref name="cards"/> made from <paramref name="input"/> alone (null for a card not
+    /// asked). Any thread.</summary>
+    private static (List<SidebarRow>? Local, List<SidebarRow>? Remote, List<SidebarRow>? Tags) MakeRefRows(
+        RefRowsInput input, RefCards cards) =>
+        ((cards & RefCards.Local) != 0 ? LocalRows(input) : null,
+            (cards & RefCards.Remote) != 0 ? RemoteRows(input) : null,
+            (cards & (RefCards.Tags | RefCards.TagsIfMarksChanged)) != 0 ? TagRows(input) : null);
+
+    /// <summary>Puts made rows in place, each card at its scroll position; the Tags card's empty row follows its
+    /// filter. UI thread.</summary>
+    private void TakeRefRows(
+        RefRowsInput input, RefCards cards,
+        (List<SidebarRow>? Local, List<SidebarRow>? Remote, List<SidebarRow>? Tags) made)
+    {
+        if (made.Local is { } local)
+            SetRows(_local, local, keepOffset: true);
+        if (made.Remote is { } remote)
+            SetRows(_remote, remote, [.. input.Refs.RemoteBranches.Select(branch => branch.Remote).Distinct()], keepOffset: true);
+        if (made.Tags is not { } tags)
+            return;
+        ShowTagsEmpty(input, tags.Count);
+        if ((cards & RefCards.TagsIfMarksChanged) != 0 && _tags.Rows is { } old && SameMarks(old, tags))
+        {
+            ShowEmptyText(_tags, _tags.Rows, _tags.Shown.Count == 0);
+            UpdateCard(_tags);
+            return;
+        }
+
+        SetRows(_tags, tags, keepOffset: true);
     }
 
     /// <summary><paramref name="refName"/> was hidden: its row is no longer selected (as on the Mac).</summary>
@@ -569,12 +736,12 @@ public sealed partial class SidebarView : UserControl
         public string Spoken => (Hidden ? ", hidden" : "") + (Pinned ? ", pinned" : "") + (Soloed ? ", soloed" : "");
     }
 
-    private RefLook LookOf(string refName)
+    private static RefLook LookOf(RefRowsInput input, string refName)
     {
-        bool hidden = _visibility.Hidden.Contains(refName);
+        bool hidden = input.Visibility.Hidden.Contains(refName);
         return new RefLook(
-            hidden, _view.Pinned.Contains(refName), _view.Solo.Contains(refName),
-            !(hidden && _host is { } host && RefMenus.IsHiddenAsStale(refName, host)));
+            hidden, input.View.Pinned.Contains(refName), input.View.Solo.Contains(refName),
+            !(hidden && input.HiddenAsStale.Contains(refName)));
     }
 
     private static Visibility Shown(bool on) => on ? Visibility.Visible : Visibility.Collapsed;
@@ -652,11 +819,12 @@ public sealed partial class SidebarView : UserControl
 
     // Rows
 
-    private List<SidebarRow> LocalRows(Refs refs)
+    private static List<SidebarRow> LocalRows(RefRowsInput input)
     {
+        Refs refs = input.Refs;
         // A branch checked out in another worktree with changes: a click shows that worktree's row.
         var dirty = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (WorktreeInfo info in _worktreeList)
+        foreach (WorktreeInfo info in input.Worktrees)
         {
             if (!info.IsCurrent && info.IsDirty && info.Worktree.Branch is { } branch)
                 dirty.TryAdd(branch, info.Path);
@@ -672,7 +840,7 @@ public sealed partial class SidebarView : UserControl
                 : dirty.TryGetValue(branch.RefName, out string? path) ? [new GraphItem(GraphItemKind.Worktree, path), commit]
                 : [commit];
             (string detail, string spoken) = AheadBehind(branch);
-            RefLook look = LookOf(branch.RefName);
+            RefLook look = LookOf(input, branch.RefName);
             string description = string.Join(", ", new[] { name, branch.IsHead ? "checked out" : "", spoken }
                 .Where(part => part.Length > 0)) + look.Spoken;
             rows.Add(new SidebarRow(SidebarRowKind.Local, branch.RefName, leafName, description, targets, branch.Name)
@@ -718,8 +886,9 @@ public sealed partial class SidebarView : UserControl
         return (string.Join(" ", text), string.Join(", ", spoken));
     }
 
-    private List<SidebarRow> RemoteRows(Refs refs)
+    private static List<SidebarRow> RemoteRows(RefRowsInput input)
     {
+        Refs refs = input.Refs;
         var rows = new List<SidebarRow>(refs.RemoteBranches.Count);
         foreach (RemoteBranch branch in refs.RemoteBranches)
         {
@@ -727,7 +896,7 @@ public sealed partial class SidebarView : UserControl
             string shortName = branch.Name.Length > branch.Remote.Length + 1 && branch.Name.StartsWith(branch.Remote + "/", StringComparison.Ordinal)
                 ? branch.Name[(branch.Remote.Length + 1)..]
                 : branch.Name;
-            RefLook look = LookOf(branch.RefName);
+            RefLook look = LookOf(input, branch.RefName);
             (string leafName, Thickness inset) = TreePlace(shortName, NestedIndent);
             rows.Add(new SidebarRow(
                 SidebarRowKind.Remote, branch.RefName, leafName, DisplayText.Sanitize(branch.Name) + look.Spoken,
@@ -755,37 +924,38 @@ public sealed partial class SidebarView : UserControl
     /// The Tags card's rows (TagList at 24127bc): the local tags with their remote status and the tags only a remote has
     /// (<see cref="TagRemoteStatus.Classify"/> over the session's remotes but those that push elsewhere than they fetch),
     /// those <see cref="RepoTabSession.TagsFilter"/> keeps: All lists both, by name; Local Only the local tags no remote
-    /// has; Remote Only the remote-only ones. Also sets the card's empty row for the filter (TagRows.emptyText, and
-    /// while some remote is unknown the filter's "not checked" row with its tooltip) and keeps it open while empty
-    /// under a filter.
+    /// has; Remote Only the remote-only ones. Any thread (<see cref="ShowTagsEmpty"/> sets the card's empty row).
     /// </summary>
-    private List<SidebarRow> TagRows(Refs refs)
+    private static List<SidebarRow> TagRows(RefRowsInput input)
     {
-        RepoTabSession? session = _session;
-        TagsFilter filter = session?.TagsFilter ?? TagsFilter.All;
-        IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> listed =
-            session?.RemoteTags ?? new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal);
-        IReadOnlyList<string> remotes = session?.RemoteNames ?? [];
-        IReadOnlyCollection<string> unlistable = session?.RemoteTagsUnlistable ?? [];
-        List<string> listable = [.. remotes.Where(remote => !unlistable.Contains(remote, StringComparer.Ordinal))];
+        Refs refs = input.Refs;
+        TagsFilter filter = input.Filter;
         (IReadOnlyDictionary<string, TagRemoteStatus> statuses, IReadOnlyList<TagRemoteStatus.RemoteOnlyTag> remoteOnly) =
-            TagRemoteStatus.Classify(refs.Tags, listable, listed);
+            TagRemoteStatus.Classify(refs.Tags, input.Listable, input.Listed);
         TagRemoteStatus StatusOf(TagRef tag) => statuses.GetValueOrDefault(tag.Name) ?? new TagRemoteStatus.Unknown();
 
-        List<SidebarRow> rows = filter switch
+        return filter switch
         {
             TagsFilter.LocalOnly => [.. refs.Tags.Where(tag => StatusOf(tag) is TagRemoteStatus.LocalOnly)
-                .Select(tag => LocalTagRow(tag, StatusOf(tag)))],
+                .Select(tag => LocalTagRow(input, tag, StatusOf(tag)))],
             TagsFilter.RemoteOnly => [.. remoteOnly.Select(RemoteOnlyTagRow)],
-            _ when remoteOnly.Count == 0 => [.. refs.Tags.Select(tag => LocalTagRow(tag, StatusOf(tag)))],
-            _ => [.. refs.Tags.Select(tag => LocalTagRow(tag, StatusOf(tag)))
+            _ when remoteOnly.Count == 0 => [.. refs.Tags.Select(tag => LocalTagRow(input, tag, StatusOf(tag)))],
+            _ => [.. refs.Tags.Select(tag => LocalTagRow(input, tag, StatusOf(tag)))
                 .Concat(remoteOnly.Select(RemoteOnlyTagRow))
                 .OrderBy(row => row.TreeName, StringComparer.Ordinal)],
         };
+    }
 
-        bool isChecked = listable.Count > 0 && listable.All(listed.ContainsKey);
-        (string Text, string? Help) empty = filter != TagsFilter.All && !isChecked && rows.Count == 0
-            ? UncheckedText(session, remotes, listable)
+    /// <summary>The Tags card's empty row for its filter and <paramref name="count"/> rows (TagRows.emptyText, and while
+    /// some remote is unknown the filter's "not checked" row with its tooltip); it stays open while empty under a
+    /// filter. UI thread.</summary>
+    private void ShowTagsEmpty(RefRowsInput input, int count)
+    {
+        TagsFilter filter = input.Filter;
+        IReadOnlyList<string> listable = input.Listable;
+        bool isChecked = listable.Count > 0 && listable.All(input.Listed.ContainsKey);
+        (string Text, string? Help) empty = filter != TagsFilter.All && !isChecked && count == 0
+            ? UncheckedText(_session, input.Remotes, listable)
             : filter switch
             {
                 TagsFilter.LocalOnly => ("No local-only tags", null),
@@ -794,7 +964,6 @@ public sealed partial class SidebarView : UserControl
             };
         (_tags.NoneText, _tags.EmptyTooltip) = empty;
         _tags.KeepsOpenWhenEmpty = filter != TagsFilter.All;
-        return rows;
     }
 
     /// <summary>Local Only's or Remote Only's empty row while some remote is unknown, and its tooltip: it checks now, a
@@ -822,9 +991,9 @@ public sealed partial class SidebarView : UserControl
 
     /// <summary>A local tag's row, with its remote status mark (TagStatusMark at 24127bc) and the same in words for UI
     /// Automation.</summary>
-    private SidebarRow LocalTagRow(TagRef tag, TagRemoteStatus status)
+    private static SidebarRow LocalTagRow(RefRowsInput input, TagRef tag, TagRemoteStatus status)
     {
-        RefLook look = LookOf(tag.RefName);
+        RefLook look = LookOf(input, tag.RefName);
         string name = DisplayText.Sanitize(tag.Name);
         (string leafName, Thickness inset) = TreePlace(tag.Name, 0);
         (string tooltip, string spoken) = status switch
@@ -898,23 +1067,14 @@ public sealed partial class SidebarView : UserControl
     }
 
     /// <summary>The session's remote tags, their listings or the filter changed: the Tags card's rows are made again
-    /// when a mark or a row changed (a new list scrolls to the top, so an auto-fetch that found nothing new leaves it),
-    /// else only its empty row; its spinner follows the listings. UI thread.</summary>
+    /// when a mark or a row changed, at the scroll position the list had (the M5 carry-over: a listing that changes
+    /// every mark at once no longer scrolls it to the top), else only its empty row; its spinner follows the listings.
+    /// UI thread.</summary>
     private void OnRemoteTagsChanged()
     {
         UpdateTagsSpinner();
-        if (_refs is not { } refs)
-            return;
-        List<SidebarRow> rows = TagRows(refs);
-        if (_tags.Rows is { } old && SameMarks(old, rows))
-        {
-            ShowEmptyText(_tags, _tags.Rows, _tags.Shown.Count == 0);
-            UpdateCard(_tags);
-        }
-        else
-        {
-            SetRows(_tags, rows);
-        }
+        if (_refs is not null)
+            ShowRefRows(RefCards.TagsIfMarksChanged);
     }
 
     /// <summary>The same rows with the same marks, in the same order.</summary>
@@ -974,8 +1134,19 @@ public sealed partial class SidebarView : UserControl
         if (_session is not { } session || session.TagsFilter == filter)
             return;
         session.TagsFilter = filter;
-        if (_refs is { } refs)
-            SetRows(_tags, TagRows(refs));
+        if (_refs is not { } refs)
+            return;
+        // At once and from the top (another list), even for many tags. A background build in flight is dropped (its Tags
+        // rows have the old filter); the other cards it owed are made again.
+        RefRowsInput input = RefInput(refs);
+        List<SidebarRow> rows = TagRows(input);
+        RefCards owed = _refRowsPending & ~(RefCards.Tags | RefCards.TagsIfMarksChanged);
+        _refRowsPending = RefCards.None;
+        _refRowsBuild++;
+        ShowTagsEmpty(input, rows.Count);
+        SetRows(_tags, rows);
+        if (owed != RefCards.None)
+            ShowRefRows(owed);
     }
 
     /// <summary>A remote-only tag's Fetch button: fetches it from its one remote, or opens a menu of its remotes.</summary>
@@ -1423,12 +1594,29 @@ public sealed partial class SidebarView : UserControl
         AutomationProperties.SetName(list, title);
         if (kind == SidebarRowKind.Remote)
         {
+            var headerStyle = (Style)Resources["SidebarGroupHeaderStyle"];
             list.GroupStyle.Add(new GroupStyle
             {
                 HeaderTemplate = (DataTemplate)Resources["SidebarGroupTemplate"],
-                HeaderContainerStyle = (Style)Resources["SidebarGroupHeaderStyle"],
+                HeaderContainerStyle = headerStyle,
                 HidesIfEmpty = false,
             });
+            // A remote's row takes the text size as it is shown: a reused one at once, a new one once loaded (the
+            // list's own container at Regular, as before the setting).
+            list.ChoosingGroupHeaderContainer += (_, args) =>
+            {
+                if (args.GroupHeaderContainer is { } reused)
+                {
+                    TextScale.Apply(reused);
+                    return;
+                }
+
+                if (TextScale.Size == TextSize.Regular)
+                    return;
+                var header = new ListViewHeaderItem { Style = headerStyle };
+                header.Loaded += (_, _) => TextScale.Apply(header);
+                args.GroupHeaderContainer = header;
+            };
         }
 
         var empty = new TextBlock
@@ -1617,14 +1805,34 @@ public sealed partial class SidebarView : UserControl
     }
 
     /// <summary>The card's new rows (<paramref name="groups"/>: the Remote card's remotes): shown through its filter,
-    /// its selection kept.</summary>
-    private void SetRows(Card card, IReadOnlyList<SidebarRow> rows, IReadOnlyList<string>? groups = null)
+    /// its selection kept; with <paramref name="keepOffset"/> (new data for the same list) at the scroll position the
+    /// list had, else from the top.</summary>
+    private void SetRows(
+        Card card, IReadOnlyList<SidebarRow> rows, IReadOnlyList<string>? groups = null, bool keepOffset = false)
     {
+        double offset = keepOffset && FindScrollViewer(card.List) is { } before ? before.VerticalOffset : 0;
         card.Rows = rows;
         card.Groups = groups;
         card.HiddenCount = rows.Count(row => row.IsHidden);
         ApplyFilter(card);
         UpdateCard(card);
+        if (offset <= 0 || FindScrollViewer(card.List) is not { } scroll)
+            return;
+        card.List.UpdateLayout();
+        scroll.ChangeView(null, offset, null, disableAnimation: true);
+    }
+
+    /// <summary>A list's own scroll viewer (its template's first one).</summary>
+    private static ScrollViewer? FindScrollViewer(DependencyObject element)
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(element); i++)
+        {
+            DependencyObject child = VisualTreeHelper.GetChild(element, i);
+            if ((child as ScrollViewer ?? FindScrollViewer(child)) is { } found)
+                return found;
+        }
+
+        return null;
     }
 
     /// <summary>The card's rows its filter lets through (all while it is closed; the hidden ones only while it lists
@@ -1924,15 +2132,15 @@ public sealed partial class SidebarView : UserControl
         }
     }
 
-    /// <summary>Push Mirror to &lt;name&gt;…: "Push a mirror to &lt;name&gt;?" (destructive), then the push. The URL
-    /// shown has its userinfo removed.</summary>
+    /// <summary>Push Mirror to &lt;name&gt;…: "Push a mirror to &lt;name&gt;?" (destructive), then the push. Of the URL
+    /// only its scheme and host show (<see cref="ConfirmDialog.RemoteShown"/>), none when it gives no host.</summary>
     private static async Task PushMirrorAsync(IRepoMenuHost host, string name, string? url)
     {
         try
         {
             DialogText message = new DialogText("Every branch and tag of ").Code(name);
-            if (url is not null)
-                message.Text(" (").Code(DisplayText.RedactUrlCredentials(url)).Text(")");
+            if (ConfirmDialog.RemoteShown(url) is { } shown)
+                message.Text(" (").Code(shown).Text(")");
             message.Text(" is replaced by this repository's: refs that do not exist here are deleted on ").Code(name).Text(".");
             if (host.XamlRoot is { } root
                 && await ConfirmDialog.AskAsync(root, new DialogText("Push a mirror to ").Code(name).Text("?"), message,
@@ -1947,15 +2155,16 @@ public sealed partial class SidebarView : UserControl
         }
     }
 
-    /// <summary>Remove &lt;name&gt;…: "Remove the remote &lt;name&gt;?" (destructive), then the removal. The URL shown
-    /// has its userinfo removed.</summary>
+    /// <summary>Remove &lt;name&gt;…: "Remove the remote &lt;name&gt;?" (destructive), then the removal. Of the URL
+    /// only its scheme and host show (<see cref="ConfirmDialog.RemoteShown"/>), "its URL" when it gives no
+    /// host.</summary>
     private static async Task RemoveRemoteAsync(IRepoMenuHost host, string name, string? url)
     {
         try
         {
             DialogText message = new DialogText("Its remote-tracking branches are deleted here; the repository at ");
-            if (url is not null)
-                message.Code(DisplayText.RedactUrlCredentials(url));
+            if (ConfirmDialog.RemoteShown(url) is { } shown)
+                message.Code(shown);
             else
                 message.Text("its URL");
             message.Text(" is not touched.");
@@ -2463,8 +2672,13 @@ public sealed partial class SidebarView : UserControl
 
     private void OnRowPointerExited(object sender, PointerRoutedEventArgs e) => SetHoverEye(sender, false);
 
-    /// <summary>A recycled row's template gets another row: its hover eye goes until the pointer enters again.</summary>
-    private void OnRowDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args) => SetHoverEye(sender, false);
+    /// <summary>A recycled row's template gets another row: its hover eye goes until the pointer enters again; its texts
+    /// take the text size (a row made or reused after a change).</summary>
+    private void OnRowDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
+    {
+        SetHoverEye(sender, false);
+        TextScale.Apply(sender);
+    }
 
     /// <summary>Shows a row template's hover eye (the button tagged <c>HideEye</c>) while the pointer is over a row whose
     /// ref it can hide, the graph's saved view known; hides it otherwise.</summary>

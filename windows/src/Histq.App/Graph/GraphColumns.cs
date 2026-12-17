@@ -155,6 +155,14 @@ internal readonly record struct GraphColumnSpan(double X, double Width)
 /// message column, else the last shown one) taking what the others leave, at least its minimum. The graph column shows
 /// its wanted width within the log's lanes: at least lane 0's node, at most every lane
 /// (<see cref="GraphMetrics.Width"/>), unless it fills (every text column hidden).
+/// <para>
+/// Narrower than the shown columns with the fill column at its minimum (the M2 carry-over "time column at narrow
+/// widths"): the Mac's table then reaches the columns past the edge by scrolling sideways; the graph here has no
+/// sideways scroll, so the Author column, then the Time column itself, then the Branch / Tag column give up their width
+/// down to their minimums (<see cref="NarrowOrder"/>), keeping the Time column on screen: Branch / Tag goes last, since a
+/// narrow one cuts the badges of every row (the Mac's 150 pt default after 116 cut most names). Only the spans shrink:
+/// the widths the user chose stay as saved, and come back as the view widens. A Windows deviation (no sideways scroll).
+/// </para>
 /// </summary>
 internal sealed record GraphColumnLayout(IReadOnlyList<GraphColumnSpan> Spans, GraphColumn Fill)
 {
@@ -169,22 +177,48 @@ internal sealed record GraphColumnLayout(IReadOnlyList<GraphColumnSpan> Spans, G
     {
         GraphColumn[] shown = GraphColumns.All.Where(settings.IsShown).ToArray();
         GraphColumn fill = settings.ShowMessage ? GraphColumn.Message : shown[^1];
-        double Own(GraphColumn column) => column == GraphColumn.Graph
-            ? GraphWidth(widths[GraphColumn.Graph], metrics, logLanes)
-            : widths[column];
+        var own = new double[GraphColumns.All.Count];
+        foreach (GraphColumn column in shown)
+        {
+            own[(int)column] = column == GraphColumn.Graph
+                ? GraphWidth(widths[GraphColumn.Graph], metrics, logLanes)
+                : widths[column];
+        }
 
-        double others = shown.Where(column => column != fill).Sum(Own);
+        double others = shown.Where(column => column != fill).Sum(column => own[(int)column]);
+        // Past the fill column's minimum, the narrowing columns give up their width, in order.
+        double overflow = others + GraphColumns.MinWidth(fill) - width;
+        foreach (GraphColumn column in NarrowOrder)
+        {
+            if (overflow <= 0)
+                break;
+            if (column == fill || !settings.IsShown(column))
+                continue;
+            double give = Math.Min(overflow, own[(int)column] - GraphColumns.MinWidth(column));
+            if (give <= 0)
+                continue;
+            own[(int)column] -= give;
+            others -= give;
+            overflow -= give;
+        }
+
         var spans = new GraphColumnSpan[GraphColumns.All.Count];
         double x = 0;
         foreach (GraphColumn column in shown)
         {
-            double w = column == fill ? Math.Max(GraphColumns.MinWidth(column), width - others) : Own(column);
+            double w = column == fill
+                ? Math.Max(GraphColumns.MinWidth(column), width - others)
+                : own[(int)column];
             spans[(int)column] = new GraphColumnSpan(x, w);
             x += w;
         }
 
         return new GraphColumnLayout(spans, fill);
     }
+
+    /// <summary>The columns that give up width once the fill column is at its minimum, first to last (the graph
+    /// column keeps its lanes; Branch / Tag last).</summary>
+    private static readonly GraphColumn[] NarrowOrder = [GraphColumn.Author, GraphColumn.Date, GraphColumn.Refs];
 
     /// <summary>The graph column's width for <paramref name="wanted"/>: within lane 0's node and every lane of the
     /// log (no maximum while <paramref name="logLanes"/> is 0).</summary>
@@ -226,8 +260,10 @@ internal sealed class GraphDateFormatter(string pattern)
 /// How the graphs look: the row density (rowDensity: "compact", "regular", "comfortable"), the lane colors (laneColors:
 /// "gradient", else Vivid), the date format (dateFormat), whether other worktrees' commits fade
 /// (graphFadeOtherWorktrees), the avatars (avatarMode) and the authors' emojis (authorEmojis, by identity). Read at launch;
-/// the row density (Row Height ▾), the avatar mode (Settings › General) and the emojis (Set Author Emoji…) change live
-/// through <see cref="Shell.WindowManager.GraphLookChanged"/>.
+/// every field changes live through <see cref="Shell.WindowManager.GraphLookChanged"/>: an open graph takes the row
+/// density, the lane palette, the date format, the avatar mode and the emojis at once; an open tab reads its log again
+/// (quietly, a hidden one when it shows) for a new fading or lane coloring, since the faded commits and the lanes'
+/// colors are decided as the log loads; the panels opened from then on show the new date format.
 /// </summary>
 internal sealed record GraphLook(
     string RowDensity, bool Gradient, string DateFormat, bool FadeOtherWorktrees, string AvatarMode,

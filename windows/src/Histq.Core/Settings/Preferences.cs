@@ -92,7 +92,16 @@ public enum PrefKey
     ToastLevel,
     HiddenRefs,
     OnboardingDone,
+
+    /// <summary>The user's keyboard shortcut overrides, command id → stored combos (<see cref="ShortcutBindings"/>'
+    /// shape <c>{id: ["@k", ...]}</c>); a missing id keeps its default keys, an empty list clears them.</summary>
+    KeyboardShortcuts,
     HostedActivityNewestFirst,
+
+    /// <summary>Windows: the command bar's items in the user's order with the hidden ones marked
+    /// (<see cref="CommandBarItems"/>); empty is the default order. The Mac keeps its toolbar in NSToolbar's own
+    /// autosave instead.</summary>
+    CommandBarItems,
 }
 
 public static class PrefKeys
@@ -178,7 +187,9 @@ public static class PrefKeys
             PrefKey.ToastLevel => "all",
             PrefKey.HiddenRefs => new Dictionary<string, string[]>(),
             PrefKey.OnboardingDone => false,
+            PrefKey.KeyboardShortcuts => new Dictionary<string, string[]>(),
             PrefKey.HostedActivityNewestFirst => false,
+            PrefKey.CommandBarItems => "",
             _ => throw new ArgumentOutOfRangeException(nameof(key), key, "Not a preference key."),
         };
     }

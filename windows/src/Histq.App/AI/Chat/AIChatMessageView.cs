@@ -8,12 +8,15 @@
 // bigger, list items rows apart, a softer white with taller lines; AIChatSettingCard 183-333, fcbd257).
 //
 // Windows:
-// - An answer's text part is one RichTextBlock of Runs (never a Hyperlink: no span carries a URL), one Paragraph per
-//   block (a heading, a list item, a paragraph; `AIChatBlock`, ported from the Swift file's `AIChatBlock.split`).
-// - While the answer streams (`SetEntry` on each `AIChatModel.TextUpdated`), the text is split again (`AIChatText.Split`,
-//   linear, as the Mac does on every update), and only what changed is built again: the segments before the first one
-//   that differs keep their views, a code card still open gets its text in place, and in a text part only the blocks
-//   from the first changed one are parsed (`AIChatText.Spans`) and made again. While streaming that is the last block.
+// - Each block of an answer's text part (a heading, a list item, a paragraph; `AIChatBlock`, ported from the Swift
+//   file's `AIChatBlock.split`) is its own TextBlock of Runs (never a Hyperlink: no span carries a URL), as the Mac's
+//   VStack of one Text per block; the parts and blocks are one stack, a part's first piece 8 epx below the one before.
+// - While the answer streams (`SetEntry` on each `AIChatModel.TextUpdated`), only its tail is parsed again
+//   (`AnswerParse`, M11 task 14.1): the text before its last closed fence is never split again, and in the text part
+//   that grew only the lines from its next-to-last block on, with the same result as a whole parse. Then only what
+//   changed is drawn again: the pieces before the first one that differs keep their views, a code card still open gets
+//   its text in place, and only the changed blocks are parsed (`AIChatText.Spans`) and filled again, so a streamed
+//   piece lays out the answer's last block or two, not the whole answer.
 // - A settings card is drawn again when its entry changes and when the chat panel tells it to (`RefreshSettingCard`: a
 //   model change, a new catalog snapshot), only when its status changed. Its texts are the catalog's, made safe to
 //   show (`DisplayText.Sanitize`) all the same; its buttons act through the model (`ApplySetting`, `CancelSetting`,
@@ -54,9 +57,12 @@ internal sealed partial class AIChatMessageView : Grid
 
     private Kind _kind;
 
-    /// <summary>The answer's segments as drawn, and their views (in the answer's stack), index for index.</summary>
-    private readonly List<AIChatSegment> _segments = [];
-    private readonly List<FrameworkElement> _segmentViews = [];
+    /// <summary>The answer's text as drawn, its parse (<see cref="AnswerParse"/>), its pieces as drawn (a text part's
+    /// block, a code part) and their views (in the answer's stack), index for index.</summary>
+    private string _answerText = "";
+    private readonly AnswerParse _parse = new();
+    private readonly List<Piece> _pieces = [];
+    private readonly List<FrameworkElement> _pieceViews = [];
     private StackPanel? _answer;
 
     /// <summary>The chat a setting card's buttons act on; null draws a card without them.</summary>
@@ -94,6 +100,22 @@ internal sealed partial class AIChatMessageView : Grid
         QaTextDrawn(entry.Id, entry.Text.Length);
     }
 
+    /// <summary>Shows <paramref name="entry"/>: the same entry's new state as <see cref="SetEntry"/> draws it, another
+    /// entry built whole (the chat list reuses this view for another entry once its own went out of view).</summary>
+    internal void Show(AIChatEntry entry)
+    {
+        if (entry.Id == Entry.Id)
+        {
+            SetEntry(entry);
+            return;
+        }
+
+        Entry = entry;
+        Build();
+        if (_kind == Kind.Answer)
+            QaTextDrawn(entry.Id, entry.Text.Length);
+    }
+
     /// <summary>QA: the entry's text was drawn (a text update, or an answer's view made with its text),
     /// <paramref name="length"/> UTF-16 units of it; the chat probe stamps the next CompositionTarget.Rendering (task
     /// 7.5).</summary>
@@ -117,8 +139,10 @@ internal sealed partial class AIChatMessageView : Grid
     private void Build()
     {
         Children.Clear();
-        _segments.Clear();
-        _segmentViews.Clear();
+        _answerText = "";
+        _parse.Reset();
+        _pieces.Clear();
+        _pieceViews.Clear();
         _answer = null;
         _card = null;
         _kind = KindOf(Entry);
@@ -147,7 +171,7 @@ internal sealed partial class AIChatMessageView : Grid
                 Children.Add(Bubble(new TextBlock { Text = "Thinking…", Opacity = 0.6 }, user: false, error: false));
                 break;
             default:
-                _answer = new StackPanel { Spacing = 8 };
+                _answer = new StackPanel();
                 Children.Add(Bubble(_answer, user: false, error: false));
                 ShowAnswer(Entry.Text);
                 break;
@@ -209,133 +233,276 @@ internal sealed partial class AIChatMessageView : Grid
 
     // MARK: Answer
 
-    /// <summary>Draws the answer <paramref name="text"/>: the segments before the first changed one keep their views; a
-    /// code card of the same language takes its new text in place; a text part builds only its blocks from the first
-    /// changed one.</summary>
+    /// <summary>
+    /// Draws the answer <paramref name="text"/>: parsed again only from its tail when it grew from the text drawn (the
+    /// streaming case; <see cref="AnswerParse"/>), else whole; then the pieces before the first changed one keep their
+    /// views, a code card of the same language takes its new text in place, and only the changed blocks are filled
+    /// again, each its own text element, so a streamed piece lays out the answer's last block, not the whole answer.
+    /// </summary>
     private void ShowAnswer(string text)
     {
         if (_answer is null)
             return;
-        IReadOnlyList<AIChatSegment> segments = AIChatText.Split(text);
+        if (!text.StartsWith(_answerText, StringComparison.Ordinal))
+            _parse.Reset();
+        _answerText = text;
+        List<Piece> pieces = _parse.Update(text);
         int same = 0;
-        while (same < segments.Count && same < _segments.Count && Equals(segments[same], _segments[same]))
+        while (same < pieces.Count && same < _pieces.Count && pieces[same] == _pieces[same])
             same++;
-        for (int index = same; index < segments.Count; index++)
+        for (int index = same; index < pieces.Count; index++)
         {
-            AIChatSegment segment = segments[index];
-            FrameworkElement? old = index < _segmentViews.Count ? _segmentViews[index] : null;
-            FrameworkElement view = (segment, old) switch
+            Piece piece = pieces[index];
+            FrameworkElement? old = index < _pieceViews.Count ? _pieceViews[index] : null;
+            FrameworkElement view = (piece.Code, old) switch
             {
-                (AIChatSegment.Text part, AnswerText kept) => kept.Show(part.Value),
-                (AIChatSegment.Code code, CodeCard kept) when string.Equals(kept.CodeLanguage, code.Language, StringComparison.Ordinal)
+                ({ } code, CodeCard kept) when string.Equals(kept.CodeLanguage, code.Language, StringComparison.Ordinal)
                     => kept.Show(code.Value),
-                (AIChatSegment.Text part, _) => new AnswerText().Show(part.Value),
-                (AIChatSegment.Code code, _) => new CodeCard(code.Language).Show(code.Value),
+                ({ } code, _) => new CodeCard(code.Language).Show(code.Value),
+                (null, TextBlock kept) when piece.Block is { } block => FillBlock(kept, block),
+                _ when piece.Block is { } block => FillBlock(new TextBlock(), block),
                 _ => new Grid(),
             };
+            view.Margin = PieceMargin(piece, index);
             if (old is null)
             {
-                _segmentViews.Add(view);
+                _pieceViews.Add(view);
                 _answer.Children.Add(view);
             }
             else if (!ReferenceEquals(old, view))
             {
-                _segmentViews[index] = view;
+                _pieceViews[index] = view;
                 _answer.Children[index] = view;
             }
         }
 
-        // A segment gone (the answer replaced at the turn's end, a tool call clearing its step's text).
-        while (_segmentViews.Count > segments.Count)
+        // A piece gone (the answer replaced at the turn's end, a tool call clearing its step's text).
+        while (_pieceViews.Count > pieces.Count)
         {
-            _segmentViews.RemoveAt(_segmentViews.Count - 1);
+            _pieceViews.RemoveAt(_pieceViews.Count - 1);
             _answer.Children.RemoveAt(_answer.Children.Count - 1);
         }
 
-        _segments.Clear();
-        _segments.AddRange(segments);
+        _pieces.Clear();
+        _pieces.AddRange(pieces);
     }
 
-    /// <summary>A text part: one RichTextBlock, a Paragraph per block, in a softer white with taller lines. Its blocks
-    /// as drawn are kept, so a new text builds only the blocks from the first changed one.</summary>
-    private sealed class AnswerText : Grid
+    /// <summary>The space above a piece: none above the answer's first, 8 epx above a part's first (the parts' spacing),
+    /// else its block's own gap (<see cref="AIChatBlock.GapAbove"/>); a block's list indent on the left.</summary>
+    private static Thickness PieceMargin(Piece piece, int index)
     {
-        private static Brush? s_body;
+        double top = index == 0 ? 0 : piece.PartStart ? 8 : piece.Block?.GapAbove ?? 8;
+        return new Thickness((piece.Block?.Indent ?? 0) * 14, top, 0, 0);
+    }
 
-        private readonly List<AIChatBlock> _blocks = [];
+    /// <summary>One piece of the answer: a block of a text part (<paramref name="Block"/>) or a code part
+    /// (<paramref name="Code"/>); <paramref name="PartStart"/>: the first piece of its part.</summary>
+    private readonly record struct Piece(AIChatBlock? Block, AIChatSegment.Code? Code, bool PartStart);
 
-        internal AnswerText()
+    /// <summary>
+    /// The answer's parse, kept between updates so a growing answer is parsed only from its tail, with the same result
+    /// as a whole parse (<see cref="AIChatText.Split"/>, then <see cref="AIChatBlock.Split(string)"/> per text part):
+    /// <list type="bullet">
+    /// <item>Parts: the text up to the end of the last closed fence (its line ended) is split once: what follows a
+    /// closed fence line splits the same alone as after it, so only the text after it is split again.</item>
+    /// <item>Blocks: in a text part that grew (its new value starts with the old one), only the lines from its
+    /// next-to-last block's first line are split again: a line added or completed changes at most the last block and the
+    /// one before it (a line that stops being a heading joins the block above), and that block's first line, complete,
+    /// starts a block whatever came before, so only its blank-line flag is taken from the old parse.</item>
+    /// </list>
+    /// Any other change (the text replaced) is parsed whole after <see cref="Reset"/>. Pure but for its state.
+    /// </summary>
+    private sealed class AnswerParse
+    {
+        /// <summary>The end of the text's last closed fence line (after its line break); 0 for none.</summary>
+        private int _fenceCut;
+
+        /// <summary>The parts of the text before <see cref="_fenceCut"/>, each with its blocks.</summary>
+        private readonly List<Part> _stable = [];
+
+        /// <summary>The parts after <see cref="_fenceCut"/> as last parsed.</summary>
+        private List<Part> _tail = [];
+
+        internal void Reset()
         {
-            Text = new RichTextBlock
-            {
-                IsTextSelectionEnabled = true,
-                TextWrapping = TextWrapping.Wrap,
-                LineHeight = 20,
-                Foreground = s_body ??= new SolidColorBrush(Color.FromArgb(219, 255, 255, 255)),
-            };
-            Children.Add(Text);
+            _fenceCut = 0;
+            _stable.Clear();
+            _tail = [];
         }
 
-        private RichTextBlock Text { get; }
-
-        internal AnswerText Show(string text)
+        /// <summary>The pieces of <paramref name="text"/>, which starts with the text of the last update (else
+        /// <see cref="Reset"/> first).</summary>
+        internal List<Piece> Update(string text)
         {
-            List<AIChatBlock> blocks = AIChatBlock.Split(text);
-            int same = 0;
-            while (same < blocks.Count && same < _blocks.Count && blocks[same] == _blocks[same])
-                same++;
-            while (Text.Blocks.Count > same)
-                Text.Blocks.RemoveAt(Text.Blocks.Count - 1);
-            for (int index = same; index < blocks.Count; index++)
-                Text.Blocks.Add(Paragraph(blocks[index], first: index == 0));
-            _blocks.Clear();
-            _blocks.AddRange(blocks);
-            return this;
-        }
-
-        private static Paragraph Paragraph(AIChatBlock block, bool first)
-        {
-            var paragraph = new Paragraph { Margin = new Thickness(block.Indent * 14, first ? 0 : block.GapAbove, 0, 0) };
-            if (block.Kind == AIChatBlockKind.Heading)
+            string tailText = text[_fenceCut..];
+            IReadOnlyList<AIChatSegment> segments = AIChatText.Split(tailText);
+            var tail = new List<Part>(segments.Count);
+            for (int index = 0; index < segments.Count; index++)
             {
-                paragraph.FontSize = 15;
-                paragraph.FontWeight = FontWeights.SemiBold;
-                paragraph.Foreground = new SolidColorBrush(Microsoft.UI.Colors.White);
-            }
-            else if (block.Kind == AIChatBlockKind.Item)
-            {
-                paragraph.Inlines.Add(new Run { Text = block.Marker + "  ", Foreground = Secondary });
-            }
-
-            foreach (AIChatSpan span in AIChatText.Spans(block.Text))
-                AddSpan(paragraph.Inlines, span);
-            return paragraph;
-        }
-
-        /// <summary>A span as Runs, its line breaks as LineBreaks: bold, italic and code styles only, never a
-        /// link.</summary>
-        private static void AddSpan(InlineCollection inlines, AIChatSpan span)
-        {
-            string[] lines = span.Text.Split('\n');
-            for (int index = 0; index < lines.Length; index++)
-            {
-                if (index > 0)
-                    inlines.Add(new LineBreak());
-                if (lines[index].Length == 0)
-                    continue;
-                var run = new Run { Text = lines[index] };
-                if (span.Style.HasFlag(AIChatSpanStyle.Bold))
-                    run.FontWeight = FontWeights.SemiBold;
-                if (span.Style.HasFlag(AIChatSpanStyle.Italic))
-                    run.FontStyle = Windows.UI.Text.FontStyle.Italic;
-                if (span.Style.HasFlag(AIChatSpanStyle.Code))
+                Part? old = index < _tail.Count ? _tail[index] : null;
+                tail.Add(segments[index] switch
                 {
-                    run.FontFamily = new FontFamily(MonoFont);
-                    run.Foreground = CodeTone;
+                    AIChatSegment.Text part => Part.OfText(part.Value, old),
+                    AIChatSegment.Code code => Part.OfCode(code),
+                    _ => Part.OfCode(new AIChatSegment.Code(null, "", Open: false)),
+                });
+            }
+
+            _tail = tail;
+            var pieces = new List<Piece>();
+            foreach (Part part in _stable.Concat(_tail))
+                part.AddPieces(pieces);
+
+            // The parts up to the last closed fence line of the tail (its line ended) are final from now on.
+            if (LastFenceCut(tailText) is { } cut and > 0)
+            {
+                int count = AIChatText.Split(tailText[..cut]).Count;
+                _stable.AddRange(_tail.Take(count));
+                _tail = [.. _tail.Skip(count)];
+                _fenceCut += cut;
+            }
+
+            return pieces;
+        }
+
+        /// <summary>The offset after the line break of <paramref name="text"/>'s last closing fence line, scanned as
+        /// <see cref="AIChatText.Split"/> scans (a line trimmed to <c>```</c> closes a fence, one starting with it opens
+        /// one); null when no closed fence line has its line break yet.</summary>
+        private static int? LastFenceCut(string text)
+        {
+            int? cut = null;
+            bool inCode = false;
+            int start = 0;
+            while (start < text.Length)
+            {
+                int end = text.IndexOf('\n', start);
+                if (end < 0)
+                    break;
+                ReadOnlySpan<char> line = text.AsSpan(start, end - start).Trim();
+                if (inCode)
+                {
+                    if (line.SequenceEqual("```"))
+                    {
+                        inCode = false;
+                        cut = end + 1;
+                    }
+                }
+                else if (line.StartsWith("```", StringComparison.Ordinal))
+                {
+                    inCode = true;
                 }
 
-                inlines.Add(run);
+                start = end + 1;
             }
+
+            return cut;
+        }
+
+        /// <summary>A part: a text part's value with its blocks and their first lines' offsets, or a code part.</summary>
+        private sealed class Part
+        {
+            private readonly AIChatSegment.Code? _code;
+            private readonly string _value = "";
+            private readonly List<AIChatBlock> _blocks = [];
+            private readonly List<int> _starts = [];
+
+            private Part(AIChatSegment.Code code) => _code = code;
+
+            private Part(string value, List<AIChatBlock> blocks, List<int> starts)
+            {
+                _value = value;
+                _blocks = blocks;
+                _starts = starts;
+            }
+
+            internal static Part OfCode(AIChatSegment.Code code) => new(code);
+
+            /// <summary>A text part of <paramref name="value"/>: when it grew from <paramref name="old"/>'s, its blocks
+            /// before the next-to-last are kept and only the rest is split again.</summary>
+            internal static Part OfText(string value, Part? old)
+            {
+                if (old is { _code: null, _blocks.Count: >= 2 } grown
+                    && value.StartsWith(grown._value, StringComparison.Ordinal))
+                {
+                    int keep = grown._blocks.Count - 2;
+                    int from = grown._starts[keep];
+                    (List<AIChatBlock> rest, List<int> restStarts) = AIChatBlock.SplitWithStarts(value[from..]);
+                    if (rest.Count > 0)
+                    {
+                        List<AIChatBlock> blocks = [.. grown._blocks.Take(keep), rest[0] with { AfterBlank = grown._blocks[keep].AfterBlank }];
+                        blocks.AddRange(rest.Skip(1));
+                        List<int> starts = [.. grown._starts.Take(keep), .. restStarts.Select(start => start + from)];
+                        return new Part(value, blocks, starts);
+                    }
+                }
+
+                (List<AIChatBlock> all, List<int> allStarts) = AIChatBlock.SplitWithStarts(value);
+                return new Part(value, all, allStarts);
+            }
+
+            internal void AddPieces(List<Piece> pieces)
+            {
+                if (_code is { } code)
+                {
+                    pieces.Add(new Piece(null, code, PartStart: true));
+                    return;
+                }
+
+                for (int index = 0; index < _blocks.Count; index++)
+                    pieces.Add(new Piece(_blocks[index], null, PartStart: index == 0));
+            }
+        }
+    }
+
+    private static Brush? s_body;
+
+    private static Brush? s_heading;
+
+    /// <summary>A block of a text part as its own text element (<paramref name="text"/>, new or the block's element
+    /// before it changed), in a softer white with taller lines: a heading a little bigger, a list item's marker in the
+    /// secondary tone.</summary>
+    private static TextBlock FillBlock(TextBlock text, AIChatBlock block)
+    {
+        bool heading = block.Kind == AIChatBlockKind.Heading;
+        text.IsTextSelectionEnabled = true;
+        text.TextWrapping = TextWrapping.Wrap;
+        text.LineHeight = 20;
+        text.FontSize = heading ? 15 : 14;
+        text.FontWeight = heading ? FontWeights.SemiBold : FontWeights.Normal;
+        text.Foreground = heading
+            ? s_heading ??= new SolidColorBrush(Microsoft.UI.Colors.White)
+            : s_body ??= new SolidColorBrush(Color.FromArgb(219, 255, 255, 255));
+        text.Inlines.Clear();
+        if (block.Kind == AIChatBlockKind.Item)
+            text.Inlines.Add(new Run { Text = block.Marker + "  ", Foreground = Secondary });
+
+        foreach (AIChatSpan span in AIChatText.Spans(block.Text))
+            AddSpan(text.Inlines, span);
+        return text;
+    }
+
+    /// <summary>A span as Runs, its line breaks as LineBreaks: bold, italic and code styles only, never a link.</summary>
+    private static void AddSpan(InlineCollection inlines, AIChatSpan span)
+    {
+        string[] lines = span.Text.Split('\n');
+        for (int index = 0; index < lines.Length; index++)
+        {
+            if (index > 0)
+                inlines.Add(new LineBreak());
+            if (lines[index].Length == 0)
+                continue;
+            var run = new Run { Text = lines[index] };
+            if (span.Style.HasFlag(AIChatSpanStyle.Bold))
+                run.FontWeight = FontWeights.SemiBold;
+            if (span.Style.HasFlag(AIChatSpanStyle.Italic))
+                run.FontStyle = Windows.UI.Text.FontStyle.Italic;
+            if (span.Style.HasFlag(AIChatSpanStyle.Code))
+            {
+                run.FontFamily = new FontFamily(MonoFont);
+                run.Foreground = CodeTone;
+            }
+
+            inlines.Add(run);
         }
     }
 
@@ -451,7 +618,8 @@ internal sealed partial class AIChatMessageView : Grid
 
     /// <summary>
     /// A settings tool call that went through (<c>propose_setting_change</c>, <c>show_setting</c>): the setting's title
-    /// and Settings path, and for a proposal waiting for the user the change "3 min → 10 min" with Apply / Cancel. Every
+    /// and Settings path, and for a proposal waiting for the user the change "3 min → 10 min" with Apply / Cancel ("Already
+    /// set" once its value became the current one, Windows only). Every
     /// text comes from <see cref="AISettingsCatalog"/> (the call's arguments only pick the row; a value the catalog no
     /// longer allows makes the card "Can't be applied any more"), so no model text reaches it. A locked row shows a lock
     /// and Open in Settings. A saved chat's row the catalog does not have (a Mac row, an Appearance one) shows
@@ -527,6 +695,10 @@ internal sealed partial class AIChatMessageView : Grid
                         || AIChatModel.Proposal(call) is not { } proposal
                         || AISettingsCatalog.Label(row.Id, proposal.Value) is not { } next)
                         return new Status(row.Id, title, path, Note.Unavailable);
+                    // Windows: a proposal whose value became the current one has nothing to apply (the saved state
+                    // stays proposed, so a later change of the setting offers Apply again).
+                    if (AISettingsCatalog.IsCurrent(row.Id, proposal.Value))
+                        return new Status(row.Id, title, path, Note.AlreadySet);
                     return new Status(row.Id, title, path, Note.Pending, current, DisplayText.Sanitize(next));
                 case AIChatSettingState.Applied:
                     return new Status(row.Id, title, path, Note.Applied);
@@ -805,12 +977,20 @@ internal readonly record struct AIChatBlock(AIChatBlockKind Kind, string Text, s
 
     /// <summary>The blocks of <paramref name="text"/>: "## Title" or an all-bold line is a heading, "- ", "* ", "+ " or
     /// "1. " starts an item, a line right under a paragraph or an item continues it, a blank line separates.</summary>
-    internal static List<AIChatBlock> Split(string text)
+    internal static List<AIChatBlock> Split(string text) => SplitWithStarts(text).Blocks;
+
+    /// <summary><see cref="Split(string)"/>, with the offset in <paramref name="text"/> of each block's first line
+    /// (Windows: what the answer's tail parse starts again from).</summary>
+    internal static (List<AIChatBlock> Blocks, List<int> Starts) SplitWithStarts(string text)
     {
         var blocks = new List<AIChatBlock>();
+        var starts = new List<int>();
         bool blank = false;
+        int offset = 0;
         foreach (string line in text.Split('\n'))
         {
+            int lineStart = offset;
+            offset += line.Length + 1;
             string trimmed = line.Trim(' ', '\t', '\r');
             if (trimmed.Length == 0)
             {
@@ -841,9 +1021,10 @@ internal readonly record struct AIChatBlock(AIChatBlockKind Kind, string Text, s
 
             blank = false;
             blocks.Add(block);
+            starts.Add(lineStart);
         }
 
-        return blocks;
+        return (blocks, starts);
     }
 
     /// <summary>"## Title" → "Title"; a line that is all bold ("**Title**", "**Title:**") → "**Title**".</summary>

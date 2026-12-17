@@ -31,6 +31,8 @@
 // opens the form (CreatePrDialog) only once that push went through (RepoTabSession.PushForPullRequestAsync); each
 // disabled with the Mac's reason ("GitHub is not connected for this tab: …", no remote, no other branch). Copy ›
 // "Link to <remote branch>" (copyLink 845-851, webLink 798-832) on a local branch with an upstream and a remote branch.
+// A graph branch badge dropped on another opens Drop's menu (RepoMenus.drop, GraphMenus.swift 1230-1275 at d4ecc67):
+// Merge, Rebase, Fast-forward and Create Pull Request, each through the same operation and confirm as its menu item.
 using Histq.App.AI;
 using Histq.App.Graph;
 using Histq.App.Hosting;
@@ -322,7 +324,9 @@ internal static class RefMenus
     /// upstream, or one whose remote-tracking ref is gone ("&lt;name&gt; has no upstream."), and (Windows-only, as the
     /// Core refuses it before the fetch) when another worktree has it checked out ("&lt;name&gt; is checked out in
     /// &lt;folder&gt;. Pull it there."). Then "Push &lt;name&gt;" (<see cref="RepoTabSession.PushAsync"/>: to its
-    /// upstream, else through the first-push form), enabled when it has a push target (a remote).
+    /// upstream, else through the first-push form), enabled when it has a push target (a remote). While the tab's pull
+    /// or push runs (the command bar's busy keys), "Pull" or "Push" is off with "Pull: running…" / "Push: running…" (the
+    /// M6 carry-over; a Windows addition, the Mac leaves them on).
     /// </summary>
     private static List<MenuFlyoutItemBase> Sync(
         string name, bool isCurrent, RemoteBranch? upstream, IRepoMenuHost host, TabContextMenu.MenuActions actions)
@@ -334,9 +338,16 @@ internal static class RefMenus
             : host.Worktrees.FirstOrDefault(info =>
                 !info.IsCurrent && string.Equals(info.Worktree.Branch, "refs/heads/" + name, StringComparison.Ordinal));
         MenuFlyoutItemBase pull;
+        // A pull or a push of the tab running: its item is off until it ends (the command bar's Pull and Push are).
+        bool pulling = session.IsBusy(new WriteKey(WriteAction.Pull));
+        bool pushing = session.IsBusy(new WriteKey(WriteAction.Push));
         if (upstream is null)
         {
             pull = actions.Item($"Pull {shown}", () => { }, enabled: false, toolTip: $"{shown} has no upstream.");
+        }
+        else if (pulling)
+        {
+            pull = actions.Item($"Pull {shown}", () => { }, enabled: false, toolTip: "Pull: running…");
         }
         else if (holder is not null)
         {
@@ -359,7 +370,8 @@ internal static class RefMenus
         return
         [
             pull,
-            actions.Item($"Push {shown}", () => _ = session.PushAsync(name), enabled: session.PushTargetOf(name) is not null),
+            actions.Item($"Push {shown}", () => _ = session.PushAsync(name),
+                enabled: !pushing && session.PushTargetOf(name) is not null, toolTip: pushing ? "Push: running…" : null),
         ];
     }
 
@@ -502,6 +514,114 @@ internal static class RefMenus
         return submenu;
     }
 
+    /// <summary>
+    /// A branch badge <paramref name="source"/> dropped on another, <paramref name="target"/> (RepoMenus.drop,
+    /// GraphMenus.swift 1230-1275 at d4ecc67): onto a local branch "Merge &lt;source&gt; into &lt;target&gt;" (each merge
+    /// mode), then from a local branch "Rebase &lt;source&gt; onto &lt;target&gt;", then onto a local branch
+    /// "Fast-forward &lt;target&gt; to &lt;source&gt;", then after a separator the Create Pull Request entry of source
+    /// into target (<see cref="PullRequestEntry"/>). A merge into the checked-out branch merges there
+    /// (<see cref="RepoTabSession.MergeIntoCurrentAsync"/>), into another one checks it out first
+    /// (<see cref="CheckoutFlow.StartMergeInto"/>, the local changes carried, as that menu item does); a rebase of the checked-out
+    /// branch runs as <see cref="RebaseAsync"/> (Stash &amp; Rebase asked), of another one checks it out first
+    /// (<see cref="RepoTabSession.RebaseCheckingOutAsync"/>). The fast-forward of the checked-out branch is a journaled
+    /// fast-forward-only merge (undoable), of another one <see cref="RepoTabSession.FastForwardAsync"/> (no checkout, as
+    /// the Mac's <c>.fastForward</c>). A target another worktree has checked out takes the merge and the fast-forward
+    /// inside that worktree (journaled there; <see cref="WindowManager.MergeInWorktreeAsync"/>, the M6 carry-over),
+    /// with the tooltip "Runs in worktree &lt;folder&gt;", or both disabled with the Mac's reason. Nothing for the same
+    /// ref, a tag, or a ref the refs read now no longer have. Names sanitized.
+    /// </summary>
+    public static List<MenuFlyoutItemBase> Drop(
+        MenuRef source, MenuRef target, IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        if (source == target || source.BranchName is not { } sourceName || target.BranchName is not { } targetName
+            || !IsListed(source, host) || !IsListed(target, host))
+        {
+            return [];
+        }
+
+        string sourceRef = (source.Kind == SidebarRowKind.Local ? "refs/heads/" : "refs/remotes/") + sourceName;
+        string targetRef = (target.Kind == SidebarRowKind.Local ? "refs/heads/" : "refs/remotes/") + targetName;
+        string? current = host.Refs?.Head is Head.Branch head ? head.Name : null;
+        bool targetIsCurrent = string.Equals(targetName, current, StringComparison.Ordinal);
+        WorktreeInfo? other = target.Kind == SidebarRowKind.Local && !targetIsCurrent
+            ? OtherWorktree(targetName, host)
+            : null;
+        string? otherReason = other is null ? null : MergeInWorktreeUnavailableReason(other);
+        string? otherTip = other is null ? null : otherReason ?? $"Runs in worktree {DisplayText.Sanitize(other.Name)}";
+        string from = DisplayText.Sanitize(sourceName);
+        string into = DisplayText.Sanitize(targetName);
+        RepoTabSession session = host.Session;
+        var items = new List<MenuFlyoutItemBase>();
+        if (target.Kind == SidebarRowKind.Local)
+        {
+            items.Add(MergeSubmenu($"Merge {from} into {into}", actions, mode =>
+            {
+                if (other is not null)
+                {
+                    _ = host.Manager.MergeInWorktreeAsync(session, other.Path, targetName, sourceRef, mode,
+                        $"Merge {sourceName} into {targetName} (in worktree {other.Name})");
+                }
+                else if (targetIsCurrent)
+                {
+                    _ = session.MergeIntoCurrentAsync(sourceRef, sourceName, targetName, mode);
+                }
+                else
+                {
+                    CheckoutFlow.StartMergeInto(host, targetName, sourceRef, sourceName, mode);
+                }
+            }, enabled: otherReason is null, toolTip: otherTip));
+        }
+
+        if (source.Kind == SidebarRowKind.Local)
+        {
+            items.Add(actions.Item($"Rebase {from} onto {into}", () =>
+            {
+                string title = $"Rebase {sourceName} onto {targetName}";
+                if (string.Equals(sourceName, current, StringComparison.Ordinal))
+                    _ = RebaseAsync(host, targetRef, title);
+                else
+                    _ = session.RebaseCheckingOutAsync(sourceName, targetRef, title);
+            }));
+        }
+
+        if (target.Kind == SidebarRowKind.Local)
+        {
+            items.Add(actions.Item($"Fast-forward {into} to {from}", () =>
+            {
+                string title = $"Fast-forward {targetName} to {sourceName}";
+                if (other is not null)
+                {
+                    _ = host.Manager.MergeInWorktreeAsync(session, other.Path, targetName, sourceRef,
+                        GitOperations.MergeMode.FastForwardOnly, $"{title} (in worktree {other.Name})");
+                }
+                else if (targetIsCurrent)
+                {
+                    // The checked-out branch moves with a journaled fast-forward-only merge, so it can be undone.
+                    _ = session.MergeIntoCurrentAsync(
+                        sourceRef, sourceName, targetName, GitOperations.MergeMode.FastForwardOnly, title);
+                }
+                else
+                {
+                    _ = session.FastForwardAsync(targetName, sourceRef, sourceName);
+                }
+            }, enabled: otherReason is null, toolTip: otherTip));
+        }
+
+        items.Add(new MenuFlyoutSeparator());
+        items.Add(PullRequestEntry(source, target, host, actions));
+        return items;
+    }
+
+    /// <summary><paramref name="item"/> (a local or a remote branch) is in the refs read now.</summary>
+    private static bool IsListed(MenuRef item, IRepoMenuHost host) => item.Kind switch
+    {
+        SidebarRowKind.Local => host.Refs?.LocalBranches.Any(
+            branch => string.Equals(branch.Name, item.Name, StringComparison.Ordinal)) == true,
+        SidebarRowKind.Remote => host.Refs?.RemoteBranches.Any(
+            branch => string.Equals(branch.Name, item.Name, StringComparison.Ordinal)) == true,
+        _ => false,
+    };
+
     /// <summary>The other worktree that has the local branch <paramref name="name"/> checked out (otherWorktree,
     /// GraphMenus.swift 789-792 at 888c259); null when none, or the list is not read yet.</summary>
     private static WorktreeInfo? OtherWorktree(string name, IRepoMenuHost host) =>
@@ -562,58 +682,48 @@ internal static class RefMenus
     };
 
     /// <summary>
-    /// A graph badge's menu (the Mac's RepoMenus.badge at 52c12c9 keeps its ref part): <see cref="Ref"/> (grouped),
-    /// with Catch Up for the commit at <paramref name="hash"/> (<see cref="GraphMenus.CatchUpEntries"/>, the selected
-    /// commits of <paramref name="selection"/> for "Catch Up on N Commits…") ending its AI submenu (RepoMenus.badge at
-    /// ee39bcc; a badge without one gets an AI submenu for it at the end of the ref's part), then for a branch other
-    /// than the checked-out one at <paramref name="hash"/> (null: no compare), "Compare with Current Branch"
-    /// (<paramref name="compare"/>, as the commit menu's ref submenu has it). The commit's own items stay on the row's
-    /// menu.
+    /// A graph badge's menu (the Mac's RepoMenus.badge at 52c12c9 keeps its ref part): <see cref="Ref"/> (grouped), then
+    /// for a branch other than the checked-out one at <paramref name="hash"/> (null: no compare), "Compare with Current
+    /// Branch" (<paramref name="compare"/>, as the commit menu's ref submenu has it). On a commit's row the ref's own AI
+    /// submenu gives way to the badge's (RepoMenus.badge, GraphMenus.swift 533-566 at d4ecc67; the M9 carry-over): a
+    /// local branch's Explain / Add to AI Chat and the commit's (a remote branch's and a tag's badge: the commit's
+    /// alone), then Catch Up for the commit (<see cref="GraphMenus.CatchUpEntries"/>, the selected commits of
+    /// <paramref name="selection"/> for "Catch Up on N Commits…"), ending the menu as on the Mac. The commit's other items
+    /// stay on the row's menu.
     /// </summary>
     public static List<MenuFlyoutItemBase> Badge(
         SidebarRowKind kind, string name, string? hash, IRepoMenuHost host, TabContextMenu.MenuActions actions,
         Action<CompareTarget> compare, IReadOnlyList<GraphItem>? selection = null)
     {
         List<MenuFlyoutItemBase> items = Ref(kind, name, host, actions, grouped: true);
-        if (hash is not null)
-            AddCatchUp(items, hash, selection ?? [], host, actions);
-        if (kind == SidebarRowKind.Tag || hash is null || host.Refs is not { } refs)
+        if (hash is null)
             return items;
-        LocalBranch? current = refs.Head is Head.Branch head
-            ? refs.LocalBranches.FirstOrDefault(branch => string.Equals(branch.Name, head.Name, StringComparison.Ordinal))
-            : null;
-        bool isCurrent = kind == SidebarRowKind.Local && string.Equals(current?.Name, name, StringComparison.Ordinal);
-        if (!isCurrent && GraphMenus.WithCurrent(current, name, hash) is { } target)
+        items.RemoveAll(item => item is MenuFlyoutSubItem { Text: "AI" });
+        if (kind != SidebarRowKind.Tag && host.Refs is { } refs)
         {
-            items.Add(new MenuFlyoutSeparator());
-            items.Add(actions.Item("Compare with Current Branch", () => compare(target)));
+            LocalBranch? current = refs.Head is Head.Branch head
+                ? refs.LocalBranches.FirstOrDefault(
+                    branch => string.Equals(branch.Name, head.Name, StringComparison.Ordinal))
+                : null;
+            bool isCurrent = kind == SidebarRowKind.Local
+                && string.Equals(current?.Name, name, StringComparison.Ordinal);
+            if (!isCurrent && GraphMenus.WithCurrent(current, name, hash) is { } target)
+            {
+                items.Add(new MenuFlyoutSeparator());
+                items.Add(actions.Item("Compare with Current Branch", () => compare(target)));
+            }
         }
 
-        return items;
-    }
-
-    /// <summary>A badge's Catch Up (<see cref="GraphMenus.CatchUpEntries"/>): after a separator at the end of the ref's
-    /// AI submenu, or in an AI submenu of its own appended to <paramref name="items"/> when the ref has none (a remote
-    /// branch, a tag). Nothing while Show AI features is off.</summary>
-    private static void AddCatchUp(
-        List<MenuFlyoutItemBase> items, string hash, IReadOnlyList<GraphItem> selection, IRepoMenuHost host,
-        TabContextMenu.MenuActions actions)
-    {
         if (!AISetup.Shared.ShowFeatures)
-            return;
-        List<string> selected = [.. selection.Where(item => item.Kind == GraphItemKind.Commit).Select(item => item.Id)];
-        List<GraphMenus.CatchUpEntry> entries = GraphMenus.CatchUpEntries(hash, selected, host);
-        if (items.OfType<MenuFlyoutSubItem>()
-                .FirstOrDefault(item => string.Equals(item.Text, "AI", StringComparison.Ordinal)) is not { } ai)
-        {
-            items.AddRange(GraphMenus.AIMenu([], actions, entries));
-            return;
-        }
-
-        // The ref's own AI submenu: its items, then Catch Up after a separator.
-        ai.Items.Add(new MenuFlyoutSeparator());
-        foreach (MenuFlyoutItemBase item in GraphMenus.CatchUpItems(entries, actions))
-            ai.Items.Add(item);
+            return items;
+        RepoTabSession session = host.Session;
+        List<GraphMenus.AITarget> targets = kind == SidebarRowKind.Local ? [GraphMenus.AIBranch(name, session)] : [];
+        // The commit's target as the row's menu has it: the selected commits when this one is among several.
+        List<string> selected =
+            [.. (selection ?? []).Where(item => item.Kind == GraphItemKind.Commit).Select(item => item.Id)];
+        targets.Add(GraphMenus.AICommit(hash, selected, session));
+        items.AddRange(GraphMenus.AIMenu(targets, actions, GraphMenus.CatchUpEntries(hash, selected, host)));
+        return items;
     }
 
     // Pull requests (GraphMenus.swift 1258-1365 at 76522de) and the web links (796-857).

@@ -3,6 +3,7 @@
 // its drawer is closed or another tab shows). Windows: the shell's output is kept in a raw ring here, since a drawer's
 // page (TerminalWebView) is made again after the layout's keep-alive unmount and replays it.
 using System.Runtime.InteropServices;
+using Histq.Core;
 using Histq.Platform.SystemServices;
 
 namespace Histq.App.Terminal;
@@ -237,11 +238,11 @@ internal sealed class TerminalSession
     }
 
     /// <summary>
-    /// Brings the attached, live view's page up to date: the bytes since what it was posted (from the start of a UTF-8
-    /// sequence, since the view's decoder started again), the replay's end when a hide cut it, then the output as it
-    /// comes. False when the ring no longer
-    /// holds them or the page was never replayed: the caller loads a fresh page and <see cref="Replay"/>s it. True,
-    /// doing nothing, when no view is attached or it is not live. UI thread.
+    /// Brings the attached, live view's page up to date: the bytes since what it was posted (from the lead byte of a
+    /// character the hide left unfinished, since the view's decoder started again), the replay's end when a hide cut it,
+    /// then the output as it comes. False when the ring no longer holds them or the page was never replayed: the caller
+    /// loads a fresh page and <see cref="Replay"/>s it. True, doing nothing, when no view is attached or it is not live.
+    /// UI thread.
     /// </summary>
     public bool CatchUp()
     {
@@ -255,10 +256,13 @@ internal sealed class TerminalSession
             long held = Math.Max(0, _total - RingSize);
             if (from < held || from > _total)
                 return false;
-            // A sequence cut by the hide lost its first bytes with the decoder: from its lead byte again.
-            long start = from;
-            while (start > held && start < _total && from - start < 3 && (ByteAtLocked(start) & 0xC0) == 0x80)
-                start--;
+            // A character cut by the hide lost its first bytes with the page's decoder: from its lead byte again, also
+            // when nothing came after it yet (TerminalUtf8.UnfinishedLength over the last 3 bytes posted).
+            long back = Math.Min(3, from - held);
+            Span<byte> before = stackalloc byte[3];
+            for (int index = 0; index < back; index++)
+                before[index] = ByteAtLocked(from - back + index);
+            long start = from - TerminalUtf8.UnfinishedLength(before[..(int)back]);
             _forwarding = view.AppendOutput(CopyLocked(start));
             if (_forwarding)
             {

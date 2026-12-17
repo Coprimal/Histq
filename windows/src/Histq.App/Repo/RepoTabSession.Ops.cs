@@ -117,11 +117,18 @@ internal sealed record RepoOperation(string Title)
     /// old commit follow, when <see cref="PrefKey.AutoUpdateSubmodules"/> is on.</summary>
     public bool MovesSubmodules { get; init; }
 
-    /// <summary>Asked with a failure's Ask AI (the operation's title and git's message) on the UI thread before its toast:
-    /// what Ask AI sends instead. The commit box adds the message it sent when it can't put it back (the box changed
-    /// meanwhile; WIPPanel.swift 1004-1032 at ee39bcc). Null: the failure's own.</summary>
-    public Func<AIFailure, AIFailure>? AskAI { get; init; }
+    /// <summary>Asked with a failure on the UI thread before its toast (a stop on conflicts too): the commit box's
+    /// message when it could not put it back (the box changed meanwhile), with its Put Back Message; null when it was
+    /// put back. The failure is then one card (WIPPanel.swift 1004-1032 at d4ecc67): git's message, then that message
+    /// after "Commit message:", Put Back Message as its button and, but on conflicts, Ask AI sending both. Null: none.
+    /// </summary>
+    public Func<LostMessage?>? LostMessage { get; init; }
 }
+
+/// <summary>A failed commit's message the commit box could not put back (<see cref="RepoOperation.LostMessage"/>): its
+/// <paramref name="Text"/> as sent (raw) and <paramref name="PutBack"/>, which puts the box's draft back as it was when
+/// Commit was pressed (the Mac's <c>session.commitDraft = draft</c>). UI thread.</summary>
+internal sealed record LostMessage(string Text, Action PutBack);
 
 /// <summary>What <see cref="RepoTabSession.RunAsync{T}"/> did: whether the operation went through, and its value then
 /// (a stash apply's <c>StashApplyOutcome</c>); default after a failure. <paramref name="Refresh"/> is the serial its
@@ -391,10 +398,13 @@ internal sealed partial class RepoTabSession
     /// "&lt;title&gt; failed", or "&lt;title&gt; stopped on conflicts" for a stop on conflicts; its hint, when the
     /// failure is a known case (<see cref="RepoOperation.Hint"/>, else <see cref="FailureHint"/>; at most
     /// <see cref="FailureHintLength"/> text elements, sanitized), as its detail; the whole message (git's stderr as it
-    /// wrote it, redacted, or Histq's words, <see cref="WriteText"/>) for the card's first lines and its Copy
-    /// button; the hint's action (<see cref="RepoOperation.HintAction"/>) as its button; and, but for a stop on conflicts
+    /// wrote it, redacted, or Histq's words, <see cref="WriteText"/>) for the card's first lines and its Copy button;
+    /// the hint's action (<see cref="RepoOperation.HintAction"/>) as its button; and, but for a stop on conflicts
     /// (Explain Conflict covers it), what its Ask AI sends (<see cref="WriteProblem.AskAI"/>: the operation's title and
-    /// that whole message, RepoSession.report at ee39bcc; or what <see cref="RepoOperation.AskAI"/> makes of them).</summary>
+    /// that whole message, RepoSession.report at ee39bcc). A commit whose message the box could not put back
+    /// (<see cref="RepoOperation.LostMessage"/>, asked here) is the one card of WIPPanel.swift 1014-1032 at d4ecc67:
+    /// that message after git's ("Commit message:"), Put Back Message in place of the hint's action, and Ask AI sending
+    /// git's message and the commit's message apart.</summary>
     private static WriteProblem Failure(RepoOperation operation, Exception error)
     {
         bool conflict = error is GitError { Kind: GitErrorKind.Conflict };
@@ -403,10 +413,24 @@ internal sealed partial class RepoTabSession
             ? DisplayText.Sanitize(text, FailureHintLength)
             : null;
         string message = WriteText(error);
-        AIFailure? askAI = conflict ? null : new AIFailure(operation.Title, message);
-        if (askAI is not null && operation.AskAI is { } decide)
-            askAI = decide(askAI);
-        return new WriteProblem(ToastKind.Failure, title, hint, message, operation.HintAction?.Invoke(error))
+        LostMessage? lost = operation.LostMessage?.Invoke();
+        AIFailure? askAI = conflict ? null : new AIFailure(operation.Title, message, lost?.Text);
+        if (lost is null)
+        {
+            return new WriteProblem(ToastKind.Failure, title, hint, message, operation.HintAction?.Invoke(error))
+            {
+                AskAI = askAI,
+            };
+        }
+
+        // Set after the failure's own, as the Mac's (a conflict's card has no action of its own): the card stays until
+        // the message is put back or it is closed.
+        var putBack = new ToastAction("Put Back Message", () =>
+        {
+            lost.PutBack();
+            return true;
+        });
+        return new WriteProblem(ToastKind.Failure, title, hint, message + "\n\nCommit message:\n" + lost.Text, putBack)
         {
             AskAI = askAI,
         };
@@ -1018,16 +1042,18 @@ internal sealed partial class RepoTabSession
     /// <summary>A "Merge &lt;name&gt; into &lt;into&gt;" chosen in a menu or a prompt for the checked-out branch
     /// <paramref name="into"/>: <see cref="MergeAsync"/> into it, unless the refs handed out no longer have it checked
     /// out (HEAD moved while the menu or the prompt was up) or a checkout runs (HEAD is moving): then a failure toast
-    /// with the Core's HeadMoved words, and nothing is changed. UI thread; returns there.</summary>
+    /// with the Core's HeadMoved words, and nothing is changed. <paramref name="title"/> names it otherwise (a drop's
+    /// "Fast-forward &lt;into&gt; to &lt;name&gt;", a journaled fast-forward-only merge). UI thread; returns there.</summary>
     internal Task<bool> MergeIntoCurrentAsync(
-        string revision, string name, string into, GitOperations.MergeMode? mode)
+        string revision, string name, string into, GitOperations.MergeMode? mode, string? title = null)
     {
+        title ??= $"Merge {name} into {into}";
         if (CheckingOut is null && ShownRefs?.Head is Head.Branch head
             && string.Equals(head.Name, into, StringComparison.Ordinal))
         {
             // Checked again in the write lane: a write queued ahead (an undo, a reset) can still move HEAD.
             return RunAsync(
-                new RepoOperation($"Merge {name} into {into}")
+                new RepoOperation(title)
                 {
                     ShowsSuccess = true, NeedsProfile = true, MovesSubmodules = true,
                 },
@@ -1038,9 +1064,9 @@ internal sealed partial class RepoTabSession
         {
             string moved = new GitOperationError(GitOperationErrorKind.HeadMoved).Message;
             // As the Mac's report: Ask AI too.
-            WriteFailed?.Invoke(new WriteProblem(ToastKind.Failure, $"Merge {name} into {into} failed", null, moved)
+            WriteFailed?.Invoke(new WriteProblem(ToastKind.Failure, $"{title} failed", null, moved)
             {
-                AskAI = new AIFailure($"Merge {name} into {into}", moved),
+                AskAI = new AIFailure(title, moved),
             });
         }
 
@@ -1063,6 +1089,21 @@ internal sealed partial class RepoTabSession
                 MovesSubmodules = true,
             },
             (ops, ct) => ops.RebaseAsync(upstream, autostash, ct));
+
+    /// <summary>
+    /// Checks out the local <paramref name="branch"/> (the changes carried, as the Mac's plain checkout), then rebases it
+    /// onto <paramref name="upstream"/> (a full ref), titled <paramref name="title"/> ("Rebase &lt;branch&gt; onto
+    /// &lt;name&gt;"): a branch dropped on another that is not checked out (RepoSession.Write.rebase with checkoutFirst,
+    /// RepoSession.swift 6572-6574 at d4ecc67). Shown as a checkout in the branch capsule; git refuses the rebase over
+    /// local changes (no auto-stash, as on the Mac), leaving <paramref name="branch"/> checked out. UI thread; returns
+    /// there.
+    /// </summary>
+    internal Task<bool> RebaseCheckingOutAsync(string branch, string upstream, string title) =>
+        CheckoutAsync(branch, GitOperations.AutostashMode.Carry, async (ops, ct) =>
+        {
+            await ops.CheckoutAsync(branch, GitOperations.AutostashMode.Carry, ct).ConfigureAwait(false);
+            await ops.RebaseAsync(upstream, false, ct).ConfigureAwait(false);
+        }, title);
 
     /// <summary>Cherry-picks <paramref name="commit"/> onto the checked-out branch; a merge relative to its parent
     /// <paramref name="mainline"/> (1-based; null for a commit with one parent). Titled "Cherry-pick &lt;short
@@ -1547,6 +1588,45 @@ internal sealed partial class RepoTabSession
     /// <summary>The status handed out lists <paramref name="path"/> (a staged, unstaged, untracked or conflicted
     /// change). UI thread.</summary>
     internal bool HasLocalChange(string path) => EntryOf(path) is not null;
+
+    /// <summary>
+    /// <paramref name="path"/> has a local change now: the status handed out lists it, else the worktree's status read
+    /// again (one <c>git status</c> with the read environment, off the UI thread), so an edit the watcher has not
+    /// handed out yet is seen too (Checkout File from This Commit asks before it overwrites one; M6 follow-up). The
+    /// footer shows <paramref name="title"/> as running from the call while the status is read. True when the read
+    /// fails or git is not resolved yet (the caller asks then). Never throws. UI thread; returns there.
+    /// </summary>
+    internal async Task<bool> HasLocalChangeNowAsync(string path, string title)
+    {
+        if (HasLocalChange(path))
+            return true;
+        if (_disposed || _runner is not { } runner)
+            return true;
+        string root = WorktreeRoot;
+        CancellationToken ct = _cancel.Token;
+        // In the click's frame, as a pull's AutoStash read shows (PullAsync).
+        RunningOperation reading = BeginRunning(title);
+        try
+        {
+            return await Task.Run(async () =>
+            {
+                Dictionary<string, string> env = await ReadEnvironmentAsync(root, ct).ConfigureAwait(false);
+                WorkingStatus status = await StatusReader.ReadAsync(runner, root, env, ct).ConfigureAwait(false);
+                return status.Entries.Any(entry => string.Equals(entry.Path, path, StringComparison.Ordinal)
+                    || string.Equals(entry.OriginalPath, path, StringComparison.Ordinal));
+            }, ct);
+        }
+        catch (Exception error)
+        {
+            if (error is not OperationCanceledException)
+                CrashLog.Recovered("RepoTabSession.HasLocalChangeNowAsync (asks)", error);
+            return true;
+        }
+        finally
+        {
+            EndRunning(reading);
+        }
+    }
 
     /// <summary>The status handed out stages <paramref name="path"/>'s deletion (a staged deletion, a staged rename's
     /// old path): git cannot stash it alone (it saves the stash, then fails), so it has no Stash Changes item

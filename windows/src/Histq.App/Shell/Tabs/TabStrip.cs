@@ -411,6 +411,19 @@ public sealed partial class TabStrip : Panel, ITabDragHost
     internal void OnFlyoutClosed() => FlyoutClosed?.Invoke(this, EventArgs.Empty);
 
     /// <summary>
+    /// The strip is shown again (the tab position switched to Top): it was not synced while the tabs were on the left,
+    /// so the selection it last showed may have closed or moved since. The next <see cref="Sync"/> puts the selected
+    /// tab in place without a slide from that stale one and brings it into view, as a window's first update does
+    /// (1b35df3: startsWithSwitch in TabStrip.swift and WindowModel.swift at d4ecc67).
+    /// </summary>
+    internal void RevealOnNextSync()
+    {
+        _selectedId = null;
+        _sliding = false;
+        _revealPending = true;
+    }
+
+    /// <summary>
     /// Brings the row in line with <paramref name="model"/>: one element per tab, group chip and worktree head (kept
     /// across syncs), each element's state and UI Automation name, the stow buttons' counts. Placement waits for the
     /// next layout pass; a new selection slides there and scrolls into view.
@@ -452,7 +465,7 @@ public sealed partial class TabStrip : Panel, ITabDragHost
             string title = DisplayText.Sanitize(tab.Title);
             view.Update(new TabItemState(
                 title,
-                TabName(title, tab, group, box, index >= normalEnd),
+                TabName(title, tab, group, box),
                 TabToolTip(title, tab),
                 tab.Pinned,
                 isSelected,
@@ -1861,16 +1874,16 @@ public sealed partial class TabStrip : Panel, ITabDragHost
 
     // Names (design §3.12) and texts.
 
-    /// <summary>A tab's UI Automation name: its title, then "pinned", "archived" (one of the archive's tabs,
-    /// <paramref name="inArchive"/>), "in group &lt;name&gt;" and "worktree of &lt;repo&gt;" as they apply.
-    /// <paramref name="title"/> is the tab's sanitized title.</summary>
-    internal static string TabName(
-        string title, WindowTabs.Tab tab, TabGroup? group, WorktreeBox? box, bool inArchive = false)
+    /// <summary>A tab's UI Automation name: its title, then "pinned", "archived" (the popped-out archived tab only, as
+    /// the Mac's tab list marks it, TabStrip.swift 1596 and 1619 at d4ecc67: the other tabs of its repo beside it are
+    /// not archived and keep their "Archive This Tab"), "in group &lt;name&gt;" and "worktree of &lt;repo&gt;" as they
+    /// apply. <paramref name="title"/> is the tab's sanitized title.</summary>
+    internal static string TabName(string title, WindowTabs.Tab tab, TabGroup? group, WorktreeBox? box)
     {
         var parts = new List<string> { title };
         if (tab.Pinned)
             parts.Add("pinned");
-        if (inArchive)
+        if (tab.Archived)
             parts.Add("archived");
         if (group is not null)
         {

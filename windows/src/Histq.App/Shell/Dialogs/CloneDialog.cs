@@ -8,16 +8,18 @@
 // source only (the GitHub list comes with M8); a clone that git failed, or Cancel stopped, after CloneAsync was entered
 // removes the unfinished folder at its destination when nothing was there right before that call and the folder was
 // made since (Core never deletes: a killed git leaves it, and CloneAsync refuses a retry into it); a stop or a refusal
-// before git ran removes nothing (CloneFlow.RunAsync), and the failure shows as a toast
-// once the dialog closed; every progress line is redacted (URL userinfo removed) and sanitized before it shows, since
-// git's live stderr never becomes a GitError.
+// before git ran removes nothing (CloneFlow.RunAsync); a failed clone keeps the form open with its error under the
+// fields and the fields back on, as the Mac's (clone = .failed, WelcomeView.swift 362-365 at d4ecc67; M6 follow-up),
+// once its unfinished folder was removed; a failure while the dialog closes still shows as a toast; every progress
+// line is redacted (URL userinfo removed) and sanitized before it shows, since git's live stderr never becomes a
+// GitError.
 //
 // The GitHub source (M8) is ported from App/Welcome/WelcomeView.swift at 76522de: CloneSource, CloneAccount and
 // RepoList (48-68), the cloneSource switch that loads the list (90-99), the connected account made the default source
 // (137-141), startClone's profile and remember (345-385), the repository list (cloneAccounts, cloneAccount,
 // loadRepositoriesIfNeeded, refreshRepositories, selectRepository, loadRepositories, fetchRepositories,
 // isGitHubConnected, repoList, repoListError: 478-628), the CloneCard's Source picker and titles (851-958),
-// RepositoryRow (1003-1060) and RepositoryPicker (1062-1297), with FuzzyRank.swift's ranking for the search.
+// RepositoryRow (1003-1060) and RepositoryPicker (1062-1297), with Core FuzzyRank's ranking for the search (M11 task 6.4).
 // Windows deviations: every kind's accounts are listed, as on the Mac, but a listed repository is cloned only from an
 // https link git would give the account's token to (CloneRefusal; the Mac clones any link); the list sits in the dialog under a search
 // box (no popover: a pick is the list's selection, so Up/Down in the search box pick, where the Mac's only
@@ -243,6 +245,23 @@ internal static partial class CloneFlow
         {
             return true;
         }
+    }
+
+    /// <summary>The line the form shows under its fields for a failed clone (the Mac's message(for:), WelcomeView.swift
+    /// 632-640 at d4ecc67): git's last "fatal:" or "error:" line, else its last line, then what became of the
+    /// unfinished folder when it could not be removed; every URL's userinfo removed (the form sanitizes and cuts
+    /// it).</summary>
+    public static string InlineFailure(CloneOutcome.Failed failed)
+    {
+        List<string> lines =
+        [
+            .. failed.Message.Split('\n').Select(line => line.Trim())
+                .Where(line => line.Length > 0 && !line.StartsWith("…and ", StringComparison.Ordinal)),
+        ];
+        string line = lines.LastOrDefault(each => each.StartsWith("fatal:", StringComparison.Ordinal)
+                || each.StartsWith("error:", StringComparison.Ordinal))
+            ?? lines.LastOrDefault() ?? "git failed.";
+        return DisplayText.RedactUrlCredentials(failed.Leftover is { } leftover ? line + " " + leftover : line);
     }
 
     /// <summary>A failed clone's message (the Mac's message(for:), whole: the toast shows its first lines and copies
@@ -688,118 +707,28 @@ internal static class CloneRepos
     }
 
     /// <summary><paramref name="groups"/> with the repositories that every keyword of <paramref name="query"/> hits
-    /// (on the name and <c>owner/name</c>), best first, grouped by owner in the order of each owner's best hit; all of
+    /// (on the name and <c>owner/name</c>; Core <see cref="FuzzyRank"/>, every hit, as WelcomeView.swift 1284-1290 at
+    /// d4ecc67 ranks them), best first, grouped by owner in the order of each owner's best hit; all of
     /// <paramref name="groups"/> for an empty query. Any thread.</summary>
     public static IReadOnlyList<RepoGroup> Filter(IReadOnlyList<RepoGroup> groups, string query)
     {
-        string[] keywords = Keywords(query);
-        if (keywords.Length == 0)
+        if (FuzzyRank.Keywords(query).Count == 0)
             return groups;
-        var scored = new List<(HostedCloneRepository Repo, int Score, int Length, int Index)>();
-        int index = 0;
-        foreach (HostedCloneRepository repo in groups.SelectMany(group => group.Repos))
-        {
-            string[] texts = [repo.Name.ToLowerInvariant(), repo.FullName.ToLowerInvariant()];
-            if (Score(texts, keywords) is { } score)
-                scored.Add((repo, score, texts[0].Length, index));
-            index++;
-        }
-
+        List<HostedCloneRepository> repos = [.. groups.SelectMany(group => group.Repos)];
+        List<IReadOnlyList<string>> texts =
+            [.. repos.Select(repo => (IReadOnlyList<string>)[repo.Name.ToLowerInvariant(), repo.FullName.ToLowerInvariant()])];
         var result = new List<(string Owner, List<HostedCloneRepository> Repos)>();
-        foreach (var hit in scored.OrderByDescending(hit => hit.Score).ThenBy(hit => hit.Length).ThenBy(hit => hit.Index))
+        foreach (int index in FuzzyRank.Rank(texts, query, repos.Count))
         {
-            int group = result.FindIndex(each => string.Equals(each.Owner, hit.Repo.Owner.Login, StringComparison.Ordinal));
+            HostedCloneRepository repo = repos[index];
+            int group = result.FindIndex(each => string.Equals(each.Owner, repo.Owner.Login, StringComparison.Ordinal));
             if (group >= 0)
-                result[group].Repos.Add(hit.Repo);
+                result[group].Repos.Add(repo);
             else
-                result.Add((hit.Repo.Owner.Login, [hit.Repo]));
+                result.Add((repo.Owner.Login, [repo]));
         }
 
         return [.. result.Select(each => new RepoGroup(each.Owner, each.Repos))];
-    }
-
-    // FuzzyRank.swift at 76522de: each keyword must hit one of the texts as the whole text (6), a prefix (5), a word
-    // start (4), anywhere (3) or an in-order abbreviation within a short span (2); a row scores the sum of its
-    // keywords' best hits.
-
-    private static string[] Keywords(string query) =>
-        query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Select(each => each.ToLowerInvariant()).ToArray();
-
-    private static int? Score(string[] texts, string[] keywords)
-    {
-        int total = 0;
-        foreach (string keyword in keywords)
-        {
-            int? best = null;
-            foreach (string text in texts)
-            {
-                if (Score(keyword, text) is { } score && (best is null || score > best))
-                    best = score;
-            }
-
-            if (best is null)
-                return null;
-            total += best.Value;
-        }
-
-        return total;
-    }
-
-    private static int? Score(string needle, string haystack)
-    {
-        if (needle.Length == 0 || haystack == needle)
-            return 6;
-        int? best = null;
-        int start = 0;
-        while (start < haystack.Length)
-        {
-            int found = haystack.IndexOf(needle, start, StringComparison.Ordinal);
-            if (found < 0)
-                break;
-            int rank = found == 0 ? 5 : char.IsLetter(haystack[found - 1]) ? 3 : 4;
-            best = Math.Max(best ?? rank, rank);
-            if (rank >= 4)
-                break;
-            start = found + 1;
-        }
-
-        if (best is not null)
-            return best;
-        // Two-letter terms stay contiguous; longer ones may skip letters within a short span.
-        int maxSpan = needle.Length <= 2 ? needle.Length : needle.Length * 3;
-        return HasSubsequence(haystack, needle, maxSpan) ? 2 : null;
-    }
-
-    private static bool HasSubsequence(string haystack, string needle, int maxSpan)
-    {
-        if (needle.Length < 2 || haystack.Length < needle.Length)
-            return false;
-        int start = 0;
-        while (start <= haystack.Length - needle.Length)
-        {
-            int first = haystack.IndexOf(needle[0], start);
-            if (first < 0)
-                return false;
-            int end = first;
-            bool matched = true;
-            for (int each = 1; each < needle.Length; each++)
-            {
-                int next = end + 1 < haystack.Length ? haystack.IndexOf(needle[each], end + 1) : -1;
-                if (next < 0)
-                {
-                    matched = false;
-                    break;
-                }
-
-                end = next;
-            }
-
-            if (matched && end - first + 1 <= maxSpan)
-                return true;
-            start = first + 1;
-        }
-
-        return false;
     }
 }
 
@@ -939,6 +868,10 @@ internal sealed partial class CloneForm
     private string _parent = "";
     private string _repoName = "";
     private string? _folderProblem;
+
+    /// <summary>The last clone failed (<see cref="CloneFlow.InlineFailure"/>, raw): shown under the fields until a
+    /// field changes or Clone is pressed again; it never turns Clone off.</summary>
+    private string? _runFailure;
     private int _folderTurn;
     private bool _picking;
     private CancellationTokenSource? _cancel;
@@ -1010,6 +943,8 @@ internal sealed partial class CloneForm
         Dialog = Build(root);
         SetParent(request.Parent);
         _url.TextChanged += (_, _) => OnUrlChanged();
+        // Follow-up #54: a folder name is one path segment, capped as the other name boxes are.
+        _name.MaxLength = OperationDialogs.NameMaxLength;
         _name.TextChanged += (_, _) => _ = CheckFolderAsTypedAsync();
         _choose.Click += (_, _) => _ = ChooseParentAsync();
         _source.SelectionChanged += (_, _) => OnSourcePicked();
@@ -1202,6 +1137,7 @@ internal sealed partial class CloneForm
             _name.Text = name;
         }
 
+        _runFailure = null;
         ShowProblem();
     }
 
@@ -1211,7 +1147,8 @@ internal sealed partial class CloneForm
     {
         string? problem = UrlProblem()
             ?? (FolderName.Length > 0 ? CloneFlow.FolderNameProblem(FolderName) : null)
-            ?? _folderProblem;
+            ?? _folderProblem
+            ?? _runFailure;
         _error.Text = problem is null ? string.Empty : DisplayText.Sanitize(problem, 400);
         _error.Visibility = problem is null ? Visibility.Collapsed : Visibility.Visible;
         Refresh();
@@ -1223,6 +1160,7 @@ internal sealed partial class CloneForm
     {
         int turn = ++_folderTurn;
         _folderProblem = null;
+        _runFailure = null;
         ShowProblem();
         string name = FolderName;
         string parent = _parent;
@@ -1295,6 +1233,8 @@ internal sealed partial class CloneForm
         Guid? profileId = _cloneSource is null ? null : _repoProfileId;
         // A pending typed check must not clear the answer below.
         ++_folderTurn;
+        _runFailure = null;
+        _error.Visibility = Visibility.Collapsed;
         _starting = true;
         SetInputsEnabled(false);
         _bar.IsIndeterminate = true;
@@ -1348,19 +1288,38 @@ internal sealed partial class CloneForm
             return outcome;
         });
         Refresh();
+        CloneOutcome? outcome = null;
         try
         {
-            await Run;
+            outcome = await Run;
         }
         catch (Exception error)
         {
             // RunAsync never throws; AskAsync's await reports it to its caller.
             Debug.WriteLine($"CloneForm: the clone faulted: {error.GetType().Name}");
         }
-        finally
+
+#if HISTQ_QA
+        _qaOutcome = outcome?.GetType().Name;
+#endif
+        // Failed, with the dialog still up and not stopping: the form stays (its unfinished folder already removed by
+        // RunAsync), the error under the fields and every field back on, so the URL or the folder can be fixed and
+        // Clone pressed again; Cancel then closes with no outcome (no toast).
+        if (outcome is CloneOutcome.Failed failed && turn == _runTurn && !_closing && !_stopping
+            && !_request.WindowClosed.IsCancellationRequested)
         {
-            Close();
+            Run = null;
+            _cancel?.Dispose();
+            _cancel = null;
+            _bar.IsIndeterminate = false;
+            _status.Visibility = Visibility.Collapsed;
+            SetInputsEnabled(true);
+            _runFailure = CloneFlow.InlineFailure(failed);
+            ShowProblem();
+            return;
         }
+
+        Close();
     }
 
     /// <summary>Cancel, Esc or the window's close while the clone runs: git stops (once); the dialog closes when the

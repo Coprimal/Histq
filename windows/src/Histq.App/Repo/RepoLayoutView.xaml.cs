@@ -23,7 +23,6 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using VirtualKey = Windows.System.VirtualKey;
-using VirtualKeyModifiers = Windows.System.VirtualKeyModifiers;
 
 namespace Histq.App.Repo;
 
@@ -83,6 +82,18 @@ namespace Histq.App.Repo;
 /// dividers: a drag moves the panel's edge (<see cref="PanelWidths.DraggingSidebar"/>,
 /// <see cref="PanelWidths.DraggingDetail"/>) and its end saves the widths for every layout. Widths are written only when
 /// they change, from SizeChanged and pointer events, never from a layout pass.
+/// </para>
+/// <para>
+/// The layout preset and the side panels' toggles (<see cref="WindowManager.CurrentLayoutPreset"/>,
+/// <see cref="WindowManager.ShowSidebar"/>, <see cref="WindowManager.ShowDetail"/>; RepoLayoutView.swift at d4ecc67)
+/// place the panels in one function, <see cref="ApplyPlacement"/>, run in the click's call for every layout of every
+/// window (the kept ones too) and after each change of what panel 2 shows. Classic: what panel 2 shows covers the
+/// graph, as above. Stacked: the graph stays on top and the open file, tool or pull request shows in a pane under it,
+/// with a split that drags (stackedSplit). Columns: the open file's diff shows in a 4th column after the detail (an
+/// empty card while none is open), its widths apart (columnsWidths); a conflict, a tool or a pull request still cover
+/// the graph. Focus: the sidebar and the detail are hidden and panel 2 takes the row. A hidden side panel gives its
+/// columns to panel 2 (its cards span them), so the column widths stay as they are. The file history stays a panel-2
+/// tool (the Mac shows it in panel 1 with its own width).
 /// </para>
 /// </summary>
 public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
@@ -177,7 +188,10 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// <summary>The files cards show trees (fileListMode), else paths: every detail panel of this layout follows it.</summary>
     private bool _tree;
     private readonly SidebarView _sidebar;
-    private readonly GraphDateFormatter _dates;
+    private GraphDateFormatter _dates;
+
+    /// <summary>The graphs' look this layout last followed (<see cref="OnGraphLookChanged"/>).</summary>
+    private GraphLook _look;
 
     /// <summary>The detail's skeleton card, shown while no row is selected (the detail panel's cards otherwise).</summary>
     private readonly Border _detailCard;
@@ -197,8 +211,33 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// <summary>The widths while a divider is dragged; null otherwise.</summary>
     private PanelWidths? _dragWidths;
 
-    /// <summary>The dragged divider, where the drag began (layout X) and the widths shown then.</summary>
-    private (PanelDivider Divider, double StartX, PanelWidths Start)? _drag;
+    /// <summary>The dragged divider, where the drag began (layout X) and the widths shown then (Columns' own
+    /// too).</summary>
+    private (PanelDivider Divider, double StartX, PanelWidths Start, ColumnsWidths ColumnsStart)? _drag;
+
+    /// <summary>Columns: the widths the four columns have now (fitted); null in the other presets.</summary>
+    private ColumnsWidths? _shownColumns;
+
+    /// <summary>Columns: the widths while a divider is dragged; null otherwise.</summary>
+    private ColumnsWidths? _columnsDrag;
+
+    /// <summary>Columns: column 4's card while no diff shows there; null until it first shows.</summary>
+    private Border? _diffColumnCard;
+
+    /// <summary>Stacked: the gap between the graph and the pane under it, which drags the split; null until a pane
+    /// first opens in Stacked.</summary>
+    private DrawerHandle? _splitHandle;
+
+    /// <summary>Stacked: the split's drag: the pointer's Y in the layout and the graph's height when it
+    /// began.</summary>
+    private (double StartY, double StartHeight)? _splitDrag;
+
+    /// <summary>Stacked: the graph's height while the split is dragged; the split is written when the drag
+    /// ends.</summary>
+    private double? _splitDragHeight;
+
+    /// <summary>Stacked: the graph and a pane share panel 2's row now (their heights and margins are set).</summary>
+    private bool _stackedPaneShown;
 
     private bool _closed;
 
@@ -221,6 +260,9 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     {
         _window = window;
         _path = path;
+        // The text size and the card borders (Appearance), followed from the first repo layout on.
+        TextScale.Start(_window.Manager.Preferences);
+        PaletteResources.FollowCardBorders(_window.Manager.Preferences);
         InitializeComponent();
         Grid graphHost;
         (_graph, graphHost, _graphCard) = SwapInGraphView();
@@ -228,7 +270,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         graphHost.Children.Add(_search);
         // The search bar floats over the graph's rows, right above the graph's footer while it shows.
         _graph.FooterChanged += () => _search.Margin = new Thickness(0, 0, 0, _graph.FooterHeight);
-        _dates = new GraphDateFormatter(_window.Manager.GraphLook.DateFormat);
+        _look = _window.Manager.GraphLook;
+        _dates = new GraphDateFormatter(_look.DateFormat);
         _detailCard = DetailPanel.Children.OfType<Border>().First();
         _graph.SelectionChanged += OnSelectionChanged;
         _graph.ReplaceVanished = ReplaceVanished;
@@ -243,11 +286,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _graph.PullRequestOpened += number => OnHostedInvoked(new HostedItem.PullRequest(number));
         _graph.ShowAllRequested += () => ((IRepoMenuHost)this).ShowAll();
 
-        // Ctrl+F: the graph search of the shown tab (a kept tab's layout is Collapsed and leaves it to the others).
-        var find = new KeyboardAccelerator { Key = VirtualKey.F, Modifiers = VirtualKeyModifiers.Control };
-        find.Invoked += OnFindInvoked;
-        KeyboardAccelerators.Add(find);
-        KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
+        // Find (Ctrl+F by default) comes from the window's shortcuts (Accelerators), to the selected tab's layout.
         KeyDown += OnLayoutKeyDown;
 
         GraphSpinner.OpacityTransition = new ScalarTransition
@@ -266,7 +305,9 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             ApplyTerminalHeight();
         };
         _window.Manager.PanelWidthsChanged += OnPanelWidthsChanged;
-        foreach (PanelDivider divider in new[] { SidebarDivider, DetailDivider })
+        _window.Manager.LayoutChanged += OnLayoutChanged;
+        _window.Manager.GraphLookChanged += OnGraphLookChanged;
+        foreach (PanelDivider divider in new[] { SidebarDivider, DetailDivider, DiffDivider })
         {
             divider.PointerPressed += OnDividerPressed;
             divider.PointerMoved += OnDividerMoved;
@@ -323,7 +364,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _session.PatchConflictsLeft += OnPatchConflictsLeft;
         _session.AskSync = AskSyncAsync;
         _session.AskPushNewBranch = request => !_closed && XamlRoot is { } root
-            ? OperationDialogs.PushNewBranchAsync(root, request.Branch, request.Remotes, request.DefaultRemote)
+            ? OperationDialogs.PushNewBranchAsync(
+                root, request.Branch, request.Remotes, request.DefaultRemote, _session.BranchNameProblemAsync)
             : Task.FromResult<PushNewBranchAnswer?>(null);
         // Before Attach: it shows the operation handed out with the first data.
         _banner = new OperationBanner(_session, FocusPanel2);
@@ -340,6 +382,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _banner.SizeChanged += (_, _) => ApplyTerminalHeight();
         _window.Terminals.StateChanged += OnTerminalStateChanged;
         ShowTerminal();
+        ApplyPlacement();
         _graph.HeadReach = () => _session.Reach;
         _session.Attach(DispatcherQueue.GetForCurrentThread());
         _session.Start();
@@ -424,10 +467,12 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         // The bubble first: the chat's turn, stopped by the session's Dispose, then redraws nothing in a closing layout.
         _aiBubble.Release();
         _session.Dispose();
-        // Its toasts (a Trust Host card's retry included) go with it.
-        _window.DismissToasts(this);
+        // Its toasts stay (the Mac's are the window's), without the actions and Ask AI that ran in this session.
+        _window.ReleaseToasts(this);
         _spinnerTimer.Stop();
         _window.Manager.PanelWidthsChanged -= OnPanelWidthsChanged;
+        _window.Manager.LayoutChanged -= OnLayoutChanged;
+        _window.Manager.GraphLookChanged -= OnGraphLookChanged;
         _search.Release();
         _detail.Release();
         _compareDetail?.Release();
@@ -463,17 +508,17 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     // Search and detail
 
-    /// <summary>Ctrl+F: the open diff's find in file while a diff shows (the graph's search stays closed behind it),
-    /// else the graph's search.</summary>
-    private void OnFindInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    /// <summary>Edit › Find… (<see cref="ShortcutCommand.Find"/>, Ctrl+F by default; the selected tab's layout): the open
+    /// diff's find in file while a diff shows (the graph's search stays closed behind it), else the graph's search.
+    /// UI thread.</summary>
+    internal void Find()
     {
-        // A focused terminal page keeps Ctrl+F (the shell's).
-        if (_closed || !_isShown || TerminalWebView.HasFocus(XamlRoot))
+        // A focused terminal page keeps its keys (the shell's): Accelerators never runs Find from it.
+        if (_closed || !_isShown)
             return;
         if (IsDiffOpen)
         {
             _diff!.OpenFind();
-            args.Handled = true;
             return;
         }
 
@@ -481,7 +526,6 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         if (GraphFailure.Visibility == Visibility.Visible || IsToolOpen || IsConflictOpen || IsHostedOpen)
             return;
         _search.Open();
-        args.Handled = true;
     }
 
     /// <summary>Esc in the layout: closes the open diff's find bar, else the open diff (the tool or the graph shows
@@ -572,12 +616,13 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             if (_toolCard is { } tool && _hostedTool is not null)
             {
                 SetShown(tool, true);
+                ApplyPlacement();
                 if (focusGraph)
                     FocusToolNext();
                 return;
             }
 
-            SetShown(_graphCard, true);
+            ApplyPlacement();
             if (focusGraph)
                 _graph.Canvas.Focus(FocusState.Programmatic);
             return;
@@ -591,10 +636,10 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             if (_diff is { } shownDiff && SetShown(shownDiff, false) is false)
                 shownDiff.Cancel();
             editor.Open(target);
-            SetShown(_graphCard, false);
             if (_toolCard is { } card)
                 SetShown(card, false);
             SetShown(editor, true);
+            ApplyPlacement();
             if (_keepFocusOnOpen)
                 return;
             // Laid out on this turn, focused on the next.
@@ -610,10 +655,11 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         if (_conflictEditor is { } shownEditor && SetShown(shownEditor, false) is false)
             shownEditor.Cancel();
         diff.Open(target);
-        SetShown(_graphCard, false);
-        if (_toolCard is { } toolCard)
+        // Columns: the diff shows in column 4, beside the tool it was opened from.
+        if (_toolCard is { } toolCard && _window.Manager.CurrentLayoutPreset != LayoutPreset.Columns)
             SetShown(toolCard, false);
         SetShown(diff, true);
+        ApplyPlacement();
         if (_keepFocusOnOpen)
             return;
         // The lines are the keyboard's target (DiffLineTable's onTable); laid out on this turn, focused on the next.
@@ -622,6 +668,17 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             if (!_closed && IsDiffOpen)
                 diff.Lines.Focus(FocusState.Programmatic);
         });
+    }
+
+    /// <summary>Shift+F10 or the Menu key in the open diff with no line selected (a click on a file's row gives the
+    /// diff's lines the keyboard, as the Mac's diff table takes the first responder): the open file's row menu in the
+    /// detail panel that shows it. Nothing when no shown Files card lists it (a diff opened from a tool).</summary>
+    private void ShowOpenFileMenu()
+    {
+        if (_closed)
+            return;
+        _ = _detail.ShowOpenFileMenu() || _compareDetail?.ShowOpenFileMenu() is true
+            || _multipleDetail?.ShowOpenFileMenu() is true || _wipDetail?.ShowOpenFileMenu() is true;
     }
 
     /// <summary>The detail panels' files cards draw the open file's row selected, or none.</summary>
@@ -728,7 +785,9 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         };
         Grid.SetColumn(diff, 2);
         Grid.SetRow(diff, 1);
+        diff.SizeChanged += OnPaneSizeChanged;
         diff.CloseRequested += () => CloseDiff(focusGraph: true);
+        diff.Lines.FileMenuRequested += ShowOpenFileMenu;
         PanelsGrid.Children.Add(diff);
         return _diff = diff;
     }
@@ -740,6 +799,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         var editor = new ConflictEditorView(_session, _window.Manager) { Visibility = Visibility.Collapsed };
         Grid.SetColumn(editor, 2);
         Grid.SetRow(editor, 1);
+        editor.SizeChanged += OnPaneSizeChanged;
         editor.CloseRequested += () => CloseDiff(focusGraph: true);
         PanelsGrid.Children.Add(editor);
         return _conflictEditor = editor;
@@ -769,9 +829,10 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             _hostedTool = null;
             ReleaseToolView();
             card.Child = null;
-            if (SetShown(card, false) is not false || IsFileOpen)
+            bool hidden = SetShown(card, false) is false;
+            ApplyPlacement();
+            if (!hidden || IsFileOpen)
                 return;
-            SetShown(_graphCard, true);
             if (focusGraph)
                 _graph.Canvas.Focus(FocusState.Programmatic);
             return;
@@ -796,8 +857,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         host.Child = ToolView(tool);
         if (IsFileOpen)
             return;
-        SetShown(_graphCard, false);
         SetShown(host, true);
+        ApplyPlacement();
         FocusToolNext();
     }
 
@@ -942,6 +1003,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         AutomationProperties.SetName(card, "Tool");
         Grid.SetColumn(card, 2);
         Grid.SetRow(card, 1);
+        card.SizeChanged += OnPaneSizeChanged;
         PanelsGrid.Children.Add(card);
         return _toolCard = card;
     }
@@ -984,11 +1046,11 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     /// <summary>
     /// The session opened a pull request or issue (null: closed it), in the click's call. Opened: in this frame the
-    /// graph's card collapses (never released, as for the diff) and the hosted card shows the item's placeholder, or its
-    /// kept detail; a pull request also hides the detail and its divider, the card and the operation banner spanning
-    /// their columns (RepoLayoutView.hidesDetail). Closed: the detail comes back and the graph shows again (unless a file
-    /// or tool opened in its place), taking the focus when it was inside the card. The PRs tab's selection follows
-    /// either way.
+    /// graph's card collapses (never released, as for the diff) and the hosted card shows the item's placeholder, or
+    /// its kept detail; a pull request also hides the detail and its divider outside Stacked, the card and the
+    /// operation banner spanning their columns (RepoLayoutView.hidesDetail, <see cref="ApplyPlacement"/>). Closed: the
+    /// detail comes back and the graph shows again (unless a file or tool opened in its place), taking the focus when
+    /// it was inside the card. The PRs tab's selection follows either way.
     /// </summary>
     private void OnHostedChanged(HostedItem? item)
     {
@@ -1007,17 +1069,12 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             MakePullView(card);
         else
             MakeIssueView(card);
-        int span = isPull ? 3 : 1;
-        Grid.SetColumnSpan(card.Card, span);
-        Grid.SetColumnSpan(_banner, span);
-        Grid.SetColumnSpan(_terminalArea, span);
-        SetShown(DetailPanel, !isPull);
-        SetShown(DetailDivider, !isPull);
         AutomationProperties.SetName(card.Card, isPull ? _session.Hosting.Kind.PullRequestNoun : "Issue");
-        SetShown(_graphCard, false);
         if (_toolCard is { } tool)
             SetShown(tool, false);
         SetShown(card.Card, true);
+        // A pull request hides the detail and its divider outside Stacked, the card spanning their columns.
+        ApplyPlacement();
         if (isPull)
         {
             _issueView?.Hide();
@@ -1120,8 +1177,9 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         return string.IsNullOrWhiteSpace(title) ? head : $"{head} · {DisplayText.Sanitize(title)}";
     }
 
-    /// <summary>The hosted card goes (the item closed): the detail and its divider come back, the banner spans panel 2
-    /// alone again, and the graph shows unless a file or tool took its place.</summary>
+    /// <summary>The hosted card goes (the item closed): the detail and its divider come back (unless the preset or its
+    /// toggle hides them), the banner spans panel 2 alone again, and the graph shows unless a file or tool took its
+    /// place.</summary>
     private void HideHosted()
     {
         if (_hostedCard is not { } card)
@@ -1130,13 +1188,10 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _pullView?.Hide();
         _issueView?.Hide();
         card.Hide();
-        Grid.SetColumnSpan(_banner, 1);
-        Grid.SetColumnSpan(_terminalArea, 1);
-        SetShown(DetailPanel, true);
-        SetShown(DetailDivider, true);
-        if (SetShown(card.Card, false) is not false || IsFileOpen || IsToolOpen)
+        bool hidden = SetShown(card.Card, false) is false;
+        ApplyPlacement();
+        if (!hidden || IsFileOpen || IsToolOpen)
             return;
-        SetShown(_graphCard, true);
         if (focusGraph)
             _graph.Canvas.Focus(FocusState.Programmatic);
     }
@@ -1178,6 +1233,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             DispatcherQueue.GetForCurrentThread());
         Grid.SetColumn(card.Card, 2);
         Grid.SetRow(card.Card, 1);
+        card.Card.SizeChanged += OnPaneSizeChanged;
         PanelsGrid.Children.Add(card.Card);
         return _hostedCard = card;
     }
@@ -1521,20 +1577,22 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     {
         if (_wipDetail is { } made)
             return made;
-        var panel = new WipPanel(_session, _tree) { Visibility = Visibility.Collapsed };
+        var panel = new WipPanel(_session, _tree, _window.Manager.Shortcuts, _window.Manager.Preferences)
+        {
+            Visibility = Visibility.Collapsed,
+        };
         panel.CopyRequested += (text, what) => ((IRepoMenuHost)this).Copy(text, what);
         panel.RevealRequested += relative => ExplorerReveal.ShowInRepo(_window, _session.WorktreeRoot, relative);
         panel.TreeModeChanged += OnTreeModeChanged;
-        panel.ToastRequested += (title, detail) => _window.ShowToast(title, detail);
         DetailPanel.Children.Add(panel);
         return _wipDetail = panel;
     }
 
-    /// <summary>A write failed or warned (<see cref="WriteProblem"/>: its kind, title, hint and git's whole message): one
-    /// toast of that kind in this window, this layout's (closed with the tab, <see cref="Close"/>), with its hint's
-    /// action (a rejected push's Pull); a fetch's unknown host key (<see cref="OnHostKeyUntrusted"/>, raised just
-    /// before) gets its Trust Host… action, keyed by its host. An operation's failure gets Ask AI
-    /// (<see cref="AskAIAction"/>).</summary>
+    /// <summary>A write failed or warned (<see cref="WriteProblem"/>: its kind, title, hint and git's whole message):
+    /// one toast of that kind in this window, this layout's (it stays once the layout closed, without its action and
+    /// Ask AI, <see cref="Close"/>), with its hint's action (a rejected push's Pull, a failed commit's Put Back
+    /// Message); a fetch's unknown host key (<see cref="OnHostKeyUntrusted"/>, raised just before) gets its Trust Host…
+    /// action, keyed by its host. An operation's failure gets Ask AI (<see cref="AskAIAction"/>).</summary>
     private void OnWriteFailed(WriteProblem problem)
     {
         (Func<CancellationToken, Task<HostKeyTrust.Host?>> Host, Func<Task> Retry, string Key)? untrusted =
@@ -2183,7 +2241,10 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         if (shown)
         {
             _session.RefreshOnShow();
-            // Another tab's drag may have changed the window's drawer height meanwhile.
+            // Another tab's drag may have changed the window's drawer height meanwhile, and a preset or widths chosen
+            // while this layout was kept (Collapsed) were placed but not fitted to its width.
+            ApplyPlacement();
+            ApplyWidths();
             ApplyTerminalHeight();
         }
     }
@@ -2204,24 +2265,325 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         GraphSpinner.Opacity = 1;
     }
 
+    // Layout presets
+
+    /// <summary>The preset, a side panel's toggle, Stacked's split or Columns' widths changed (in the click's call, for
+    /// every layout, a kept one too): the panels are placed and fitted again.</summary>
+    private void OnLayoutChanged(object? sender, EventArgs e)
+    {
+        if (_closed)
+            return;
+        ApplyPlacement();
+        ApplyWidths();
+    }
+
+    /// <summary>
+    /// Places the panels for the preset, the side panels' toggles and what panel 2 shows (RepoLayoutView.swift's panels
+    /// at d4ecc67): the sidebar unless Focus or its toggle hides it; the detail unless Focus, its toggle, or an open
+    /// pull request outside Stacked (hidesDetail) hides it; Columns' column 4 unless a pull request is open. Panel 2
+    /// (the operation banner, the graph, what shows over or under it, the terminal drawer) starts after the sidebar and
+    /// spans up to the detail, or over the columns of a hidden side panel; the AI bubble spans it as when no pull
+    /// request is open. Columns puts the open diff in column 4 (its empty card while none shows), beside the graph and
+    /// an open tool. The graph shows unless something covers it: never in Stacked, in Columns a conflict, a tool or a
+    /// pull request, else anything panel 2 opens. Then Stacked's split (<see cref="ApplyStackedPane"/>). Only real
+    /// changes are made, so Classic stays as it was laid out before the presets. UI thread, never from a layout pass.
+    /// </summary>
+    private void ApplyPlacement()
+    {
+        if (_closed)
+            return;
+        WindowManager manager = _window.Manager;
+        LayoutPreset preset = manager.CurrentLayoutPreset;
+        bool stacked = preset == LayoutPreset.Stacked;
+        bool columns = preset == LayoutPreset.Columns;
+        bool focus = preset == LayoutPreset.Focus;
+        bool pull = IsHostedOpen && _session.OpenHosted is HostedItem.PullRequest;
+        bool sidebar = !focus && manager.ShowSidebar;
+        bool detailShown = !focus && manager.ShowDetail;
+        bool detail = detailShown && !(pull && !stacked);
+        bool column4 = columns && !pull;
+        SetShown(SidebarPanel, sidebar);
+        SetShown(SidebarDivider, sidebar);
+        SetShown(DetailPanel, detail);
+        SetShown(DetailDivider, detail);
+        SetShown(DiffDivider, column4);
+
+        // Columns 0-4: sidebar, gap, panel 2, gap, detail; 5-6 (Columns only): gap, column 4.
+        int first = sidebar ? 2 : 0;
+        int last = columns ? 6 : 4;
+        int span = (detail ? 2 : column4 ? 4 : last) - first + 1;
+        int bubbleSpan = (detailShown ? 2 : column4 ? 4 : last) - first + 1;
+        Place(_banner, 0, 1, first, span);
+        Place(_graphCard, 1, 1, first, span);
+        Place(_aiBubble, 1, 1, first, bubbleSpan);
+        Place(_terminalArea, 2, 1, first, span);
+        foreach (FrameworkElement? pane in new FrameworkElement?[] { _conflictEditor, _toolCard, _hostedCard?.Card })
+        {
+            if (pane is not null)
+                Place(pane, 1, 1, first, span);
+        }
+
+        if (_diff is { } diff)
+        {
+            if (column4)
+                Place(diff, 0, 3, 6, 1);
+            else
+                Place(diff, 1, 1, first, span);
+        }
+
+        // An open tool shows beside the diff in Columns, under it in the other presets.
+        if (_toolCard is { } tool && _hostedTool is not null && !IsConflictOpen && !IsHostedOpen)
+            SetShown(tool, columns || !IsDiffOpen);
+        bool emptyColumn = column4 && !IsDiffOpen;
+        if (emptyColumn || _diffColumnCard is not null)
+            SetShown(DiffColumnCard(), emptyColumn);
+        bool covered = !stacked
+            && (IsConflictOpen || IsToolOpen || IsHostedOpen || (IsDiffOpen && !columns));
+        SetShown(_graphCard, !covered);
+        // Stacked (unless opened from a tool, which it goes back to) and Columns: the diff's close hides its pane.
+        _diff?.SetClosesPane(columns || (stacked && _hostedTool is null));
+        // The drawer's room follows a Stacked pane opening or closing.
+        bool paneWasShown = _stackedPaneShown;
+        ApplyStackedPane();
+        if (paneWasShown != _stackedPaneShown)
+            ApplyTerminalHeight();
+    }
+
+    /// <summary>Puts <paramref name="element"/> in a cell of the panels' grid, changing only what differs.</summary>
+    private static void Place(FrameworkElement element, int row, int rowSpan, int column, int columnSpan)
+    {
+        if (Grid.GetRow(element) != row)
+            Grid.SetRow(element, row);
+        if (Grid.GetRowSpan(element) != rowSpan)
+            Grid.SetRowSpan(element, rowSpan);
+        if (Grid.GetColumn(element) != column)
+            Grid.SetColumn(element, column);
+        if (Grid.GetColumnSpan(element) != columnSpan)
+            Grid.SetColumnSpan(element, columnSpan);
+    }
+
+    /// <summary>Columns' column 4 while no diff shows there (RepoLayoutView.swift diffColumn's DiffNoticeCard): an
+    /// empty card, so opening a file never shifts the layout. Made the first time it shows.</summary>
+    private Border DiffColumnCard()
+    {
+        if (_diffColumnCard is { } made)
+            return made;
+        var text = new TextBlock
+        {
+            Text = "Select a file to see its changes",
+            FontSize = 13,
+            Opacity = 0.6,
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(16),
+        };
+        var card = new Border
+        {
+            Style = (Style)Resources["PanelCardStyle"],
+            Visibility = Visibility.Collapsed,
+            Child = text,
+        };
+        AutomationProperties.SetName(card, "Diff");
+        Place(card, 0, 3, 6, 1);
+        PanelsGrid.Children.Add(card);
+        return _diffColumnCard = card;
+    }
+
+    /// <summary>Stacked: a pane's size changed (the layout's height, the banner, the terminal drawer): the graph's
+    /// height is shared again.</summary>
+    private void OnPaneSizeChanged(object sender, SizeChangedEventArgs e) => ApplyStackedPane();
+
+    /// <summary>
+    /// Stacked with a pane open (RepoLayoutView.swift stackedPanel2 at d4ecc67): the graph keeps the top of panel 2's
+    /// row at <see cref="RepoLayoutMetrics.StackedGraphHeight"/> (the split, or the split's drag), the split's handle
+    /// under it, and the open diff, conflict, tool or pull request fill the rest; else each fills the row again (their
+    /// height and margins cleared). Never from a layout pass.
+    /// </summary>
+    private void ApplyStackedPane()
+    {
+        if (_closed)
+            return;
+        bool open = _window.Manager.CurrentLayoutPreset == LayoutPreset.Stacked
+            && (IsFileOpen || IsToolOpen || IsHostedOpen);
+        FrameworkElement?[] panes = [_diff, _conflictEditor, _toolCard, _hostedCard?.Card];
+        if (!open)
+        {
+            if (!_stackedPaneShown)
+                return;
+            _stackedPaneShown = false;
+            _graphCard.ClearValue(HeightProperty);
+            _graphCard.ClearValue(VerticalAlignmentProperty);
+            foreach (FrameworkElement? pane in panes)
+                pane?.ClearValue(MarginProperty);
+            if (_splitHandle is { } shown)
+                SetShown(shown, false);
+            return;
+        }
+
+        _stackedPaneShown = true;
+        double graph = RepoLayoutMetrics.StackedGraphHeight(
+            PanelsGrid.RowDefinitions[1].ActualHeight, _window.Manager.StackedSplit, _splitDragHeight);
+        _graphCard.VerticalAlignment = VerticalAlignment.Top;
+        if (_graphCard.Height != graph)
+            _graphCard.Height = graph;
+        var margin = new Thickness(0, graph + RepoLayoutMetrics.Gap, 0, 0);
+        foreach (FrameworkElement? pane in panes)
+        {
+            if (pane is not null && pane.Margin != margin)
+                pane.Margin = margin;
+        }
+
+        DrawerHandle handle = SplitHandle();
+        Place(handle, 1, 1, Grid.GetColumn(_graphCard), Grid.GetColumnSpan(_graphCard));
+        var top = new Thickness(0, graph, 0, 0);
+        if (handle.Margin != top)
+            handle.Margin = top;
+        SetShown(handle, true);
+    }
+
+    /// <summary>Stacked's split handle (RepoLayoutView.swift splitDivider): the gap between the graph and the pane,
+    /// dragged down to make the graph taller. Made the first time a pane opens in Stacked.</summary>
+    private DrawerHandle SplitHandle()
+    {
+        if (_splitHandle is { } made)
+            return made;
+        var handle = new DrawerHandle
+        {
+            Height = RepoLayoutMetrics.Gap,
+            VerticalAlignment = VerticalAlignment.Top,
+            Visibility = Visibility.Collapsed,
+        };
+        handle.PointerPressed += OnSplitPressed;
+        handle.PointerMoved += OnSplitMoved;
+        handle.PointerReleased += OnSplitReleased;
+        handle.PointerCaptureLost += (_, _) =>
+        {
+            if (_splitDrag is not null)
+                EndSplitDrag();
+        };
+        PanelsGrid.Children.Add(handle);
+        return _splitHandle = handle;
+    }
+
+    private void OnSplitPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (sender is not DrawerHandle handle || _splitDrag is not null
+            || !e.GetCurrentPoint(handle).Properties.IsLeftButtonPressed || !handle.CapturePointer(e.Pointer))
+            return;
+        _splitDrag = (e.GetCurrentPoint(this).Position.Y, _graphCard.ActualHeight);
+        e.Handled = true;
+    }
+
+    /// <summary>Down makes the graph taller.</summary>
+    private void OnSplitMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (_splitDrag is not { } drag)
+            return;
+        double dy = e.GetCurrentPoint(this).Position.Y - drag.StartY;
+        if (!double.IsFinite(dy))
+            return;
+        _splitDragHeight = drag.StartHeight + dy;
+        ApplyStackedPane();
+        e.Handled = true;
+    }
+
+    private void OnSplitReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (_splitDrag is null)
+            return;
+        EndSplitDrag();
+        ((UIElement)sender).ReleasePointerCapture(e.Pointer);
+        e.Handled = true;
+    }
+
+    /// <summary>The split's drag ended: the graph's share of the room becomes the app's (saved, and every layout takes
+    /// it).</summary>
+    private void EndSplitDrag()
+    {
+        double? dragged = _splitDragHeight;
+        _splitDrag = null;
+        _splitDragHeight = null;
+        double height = PanelsGrid.RowDefinitions[1].ActualHeight;
+        double room = height - RepoLayoutMetrics.Gap;
+        if (dragged is { } ended && room > 0 && !_closed)
+        {
+            _window.Manager.SetStackedSplit(
+                RepoLayoutMetrics.StackedGraphHeight(height, _window.Manager.StackedSplit, ended) / room);
+        }
+
+        ApplyStackedPane();
+    }
+
     // Panel widths
 
     private void OnPanelWidthsChanged(object? sender, EventArgs e) => ApplyWidths();
 
+    /// <summary>The graphs' look changed (<see cref="WindowManager.GraphLookChanged"/>): a new date format is shown by
+    /// the panels opened from then on; a new fading or lane coloring reads the log again
+    /// (<see cref="RepoTabSession.SetGraphLook"/>). UI thread.</summary>
+    private void OnGraphLookChanged(object? sender, EventArgs e)
+    {
+        GraphLook look = _window.Manager.GraphLook;
+        GraphLook old = _look;
+        _look = look;
+        if (!string.Equals(look.DateFormat, old.DateFormat, StringComparison.Ordinal))
+            _dates = new GraphDateFormatter(look.DateFormat);
+        if (look.FadeOtherWorktrees != old.FadeOtherWorktrees || look.Gradient != old.Gradient)
+        {
+            _session.SetGraphLook(
+                look.FadeOtherWorktrees, look.Gradient ? GraphLayout.Coloring.Column : GraphLayout.Coloring.Branch);
+        }
+    }
+
     /// <summary>The width the three panels share: the layout's less its two gaps.</summary>
     private double Available => ActualWidth - 2 * RepoLayoutMetrics.Gap;
 
-    /// <summary>Sets the side columns to the drag's or the app's widths fitted in this layout, when they changed.</summary>
+    /// <summary>Columns: the width the four columns share: the layout's less its three gaps.</summary>
+    private double ColumnsAvailable => ActualWidth - 3 * RepoLayoutMetrics.Gap;
+
+    /// <summary>Sets the side columns (and Columns' column 4 and its gap) to the drag's or the app's widths fitted in
+    /// this layout, when they changed. Columns uses its own widths (columnsWidths), the other presets
+    /// panelWidths.</summary>
     private void ApplyWidths()
     {
         if (_closed || ActualWidth <= 0)
             return;
+        if (_window.Manager.CurrentLayoutPreset == LayoutPreset.Columns)
+        {
+            ColumnsWidths columns = (_columnsDrag ?? _window.Manager.ColumnsWidths).Fitted(ColumnsAvailable);
+            if (columns == _shownColumns)
+                return;
+            _shownColumns = columns;
+            _shown = default;
+            SetColumnWidths(columns.Sidebar, columns.Detail, RepoLayoutMetrics.Gap, columns.Diff);
+            return;
+        }
+
         PanelWidths widths = (_dragWidths ?? _window.Manager.PanelWidths).Fitted(Available);
         if (widths == _shown)
             return;
         _shown = widths;
-        SidebarColumn.Width = new GridLength(widths.Sidebar);
-        DetailColumn.Width = new GridLength(widths.Detail);
+        _shownColumns = null;
+        SetColumnWidths(widths.Sidebar, widths.Detail, 0, 0);
+    }
+
+    /// <summary>Sets the grid's side columns, and column 4's gap and width (0 outside Columns) when they
+    /// differ. A width that is not finite or is negative (never from Fitted) falls back to its minimum, as GridLength
+    /// throws on it.</summary>
+    private void SetColumnWidths(double sidebar, double detail, double diffGap, double diff)
+    {
+        static double Safe(double width, double minimum) => double.IsFinite(width) && width >= 0 ? width : minimum;
+        sidebar = Safe(sidebar, RepoLayoutMetrics.SidebarMin);
+        detail = Safe(detail, RepoLayoutMetrics.DetailMin);
+        diff = Safe(diff, diffGap > 0 ? RepoLayoutMetrics.DiffColumnMin : 0);
+        SidebarColumn.Width = new GridLength(sidebar);
+        DetailColumn.Width = new GridLength(detail);
+        if (DiffGapColumn.Width.Value != diffGap)
+            DiffGapColumn.Width = new GridLength(diffGap);
+        if (DiffColumn.Width.Value != diff)
+            DiffColumn.Width = new GridLength(diff);
     }
 
     private void OnDividerPressed(object sender, PointerRoutedEventArgs e)
@@ -2229,7 +2591,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         if (sender is not PanelDivider divider || _drag is not null
             || !e.GetCurrentPoint(divider).Properties.IsLeftButtonPressed || !divider.CapturePointer(e.Pointer))
             return;
-        _drag = (divider, e.GetCurrentPoint(this).Position.X, _shown);
+        _drag = (divider, e.GetCurrentPoint(this).Position.X, _shown, _shownColumns ?? _window.Manager.ColumnsWidths);
         e.Handled = true;
     }
 
@@ -2241,9 +2603,22 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         double dx = e.GetCurrentPoint(this).Position.X - drag.StartX;
         if (!double.IsFinite(dx))
             return;
-        _dragWidths = ReferenceEquals(drag.Divider, SidebarDivider)
-            ? drag.Start.DraggingSidebar(dx, Available)
-            : drag.Start.DraggingDetail(dx, Available);
+        if (_window.Manager.CurrentLayoutPreset == LayoutPreset.Columns)
+        {
+            double available = ColumnsAvailable;
+            _columnsDrag = ReferenceEquals(drag.Divider, SidebarDivider)
+                ? drag.ColumnsStart.DraggingSidebar(dx, available)
+                : ReferenceEquals(drag.Divider, DetailDivider)
+                    ? drag.ColumnsStart.DraggingDetail(dx, available)
+                    : drag.ColumnsStart.DraggingDiff(dx, available);
+        }
+        else
+        {
+            _dragWidths = ReferenceEquals(drag.Divider, SidebarDivider)
+                ? drag.Start.DraggingSidebar(dx, Available)
+                : drag.Start.DraggingDetail(dx, Available);
+        }
+
         ApplyWidths();
         e.Handled = true;
     }
@@ -2263,14 +2638,19 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             EndDrag();
     }
 
-    /// <summary>The drag ended: its widths become the app's (saved, and every layout takes them).</summary>
+    /// <summary>The drag ended: its widths become the app's (saved, and every layout takes them); Columns' its
+    /// own.</summary>
     private void EndDrag()
     {
         PanelWidths? widths = _dragWidths;
+        ColumnsWidths? columns = _columnsDrag;
         _drag = null;
         _dragWidths = null;
+        _columnsDrag = null;
         if (widths is { } ended && !_closed)
             _window.Manager.SetPanelWidths(ended);
+        if (columns is { } endedColumns && !_closed)
+            _window.Manager.SetColumnsWidths(endedColumns);
         ApplyWidths();
     }
 
@@ -2338,8 +2718,14 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         ApplyTerminalHeight();
     }
 
-    /// <summary>The height panel 2's cards, the handle and the drawer share (the layout's, less the banner).</summary>
-    private double TerminalAvailable => PanelsGrid.ActualHeight - PanelsGrid.RowDefinitions[0].ActualHeight;
+    /// <summary>The height panel 2's cards, the handle and the drawer share (the layout's, less the banner). Stacked
+    /// with a pane open: less what its graph and pane keep beyond the graph's minimum, so the drawer gives way to them
+    /// (TerminalPanel.swift clamped's stackedPaneOpen at d4ecc67).</summary>
+    private double TerminalAvailable => PanelsGrid.ActualHeight - PanelsGrid.RowDefinitions[0].ActualHeight
+        - (_stackedPaneShown
+            ? RepoLayoutMetrics.StackedGraphMin + RepoLayoutMetrics.Gap + RepoLayoutMetrics.BottomPaneMin
+                - TerminalDrawer.GraphMinHeight
+            : 0);
 
     /// <summary>Sets the drawer to the drag's or the window's height, clamped to the panel; never from a layout
     /// pass.</summary>

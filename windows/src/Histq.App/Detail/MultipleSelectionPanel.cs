@@ -246,6 +246,10 @@ internal sealed partial class MultipleSelectionPanel : Grid
     /// open file changed (opened, or closed with its diff). UI thread.</summary>
     internal void ShowOpenFile() => _files.Select(OpenPath());
 
+    /// <summary>Shift+F10 or the Menu key in the open file's diff with no line selected: its row's menu, when this
+    /// panel shows it (false otherwise). UI thread.</summary>
+    internal bool ShowOpenFileMenu() => _files.ShowSelectedMenu();
+
     /// <summary>Nothing is shown any more: the read in flight is cancelled. UI thread.</summary>
     internal void Cancel() => _files.Cancel();
 

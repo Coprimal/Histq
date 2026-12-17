@@ -410,7 +410,8 @@ internal sealed class PrTimelineSlots
             PullRequestPage pull = _session.PullDetail;
             bool batched = suggested.Suggestion is PrCommentSuggestion.Apply apply && pull.SuggestionBatch.ContainsKey(apply.Id);
             int count = pull.SuggestionBatch.Count;
-            return new(("csugg", suggested, busy, batched, count), () => SuggestionButtons(suggested, busy, batched, count));
+            SuggestionBox? box = BoxOf(suggested);
+            return new(("csugg", suggested, busy, batched, count, box), () => SuggestionButtons(suggested, busy, batched, count, box));
         }
 
         if (Key(id, "cshow-") is { } showKey)
@@ -669,9 +670,45 @@ internal sealed class PrTimelineSlots
         return button;
     }
 
+    /// <summary>Which suggestion box of its comment Apply suggestion acts on (1-based <paramref name="Number"/> of
+    /// <paramref name="Count"/> boxes, the host's order, as the page draws them) and its lines in the file, when the host
+    /// gave them.</summary>
+    private sealed record SuggestionBox(int Number, int Count, int? FromLine, int? ToLine);
+
+    /// <summary>The box <paramref name="target"/>'s Apply suggestion acts on (<see cref="PrCommentSuggestion.For"/>: its
+    /// first appliable, unapplied suggestion that shows as the host will commit it), looked up in the loaded threads;
+    /// null for a comment of one box, or when it is not found.</summary>
+    private SuggestionBox? BoxOf(PrCommentTarget target)
+    {
+        if (target.Suggestion is not PrCommentSuggestion.Apply apply
+            || _session.PullDetail.State.Value?.Threads.Value is not { } threads)
+        {
+            return null;
+        }
+
+        foreach (HostedReviewThread thread in threads.All)
+        {
+            foreach (HostedReviewComment comment in thread.Comments)
+            {
+                if (comment.Id != target.Id || comment.Suggestions.Count < 2)
+                    continue;
+                for (int index = 0; index < comment.Suggestions.Count; index++)
+                {
+                    HostedSuggestion suggestion = comment.Suggestions[index];
+                    if (suggestion.Id == apply.Id)
+                        return new SuggestionBox(index + 1, comment.Suggestions.Count, suggestion.FromLine, suggestion.ToLine);
+                }
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>GitLab's suggestion buttons under the body (PRSuggestionButtons): apply one, or batch them and apply
-    /// the batch as one commit.</summary>
-    private FrameworkElement SuggestionButtons(PrCommentTarget target, bool busy, bool batched, int count)
+    /// the batch as one commit. Windows: in a comment of several suggestion boxes, Apply suggestion names the box it
+    /// commits ("Apply suggestion 2 of 3", its lines in the tooltip; M8 follow-up, M11 task 13.2): the Mac's single
+    /// button acts on the first one that can be applied without saying which.</summary>
+    private FrameworkElement SuggestionButtons(PrCommentTarget target, bool busy, bool batched, int count, SuggestionBox? box)
     {
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Left };
         PullRequestPage page = _session.PullDetail;
@@ -691,8 +728,17 @@ internal sealed class PrTimelineSlots
             Button add = PrUi.TextButton("Add suggestion to batch");
             ToolTipService.SetToolTip(add, "Apply it later with the others, as one commit");
             add.Click += (_, _) => page.ToggleBatch(target);
-            Button apply = PrUi.TextButton("Apply suggestion", prominent: count == 0);
-            ToolTipService.SetToolTip(apply, "Commit this suggestion on the source branch");
+            string which = box is null ? ""
+                : $" {box.Number.ToString(CultureInfo.CurrentCulture)} of {box.Count.ToString(CultureInfo.CurrentCulture)}";
+            string lines = box is not { FromLine: { } from } ? ""
+                : box.ToLine is { } to && to != from
+                    ? $" (lines {from.ToString(CultureInfo.CurrentCulture)}–{to.ToString(CultureInfo.CurrentCulture)})"
+                    : $" (line {from.ToString(CultureInfo.CurrentCulture)})";
+            Button apply = PrUi.TextButton("Apply suggestion" + which, prominent: count == 0);
+            ToolTipService.SetToolTip(apply, box is null
+                ? "Commit this suggestion on the source branch"
+                : $"Commit suggestion{which}{lines} of this comment on the source branch");
+            AutomationProperties.SetName(apply, "Apply suggestion" + which);
             apply.Click += (_, _) => _ = page.ApplySuggestion(target, _number, _session.PageHost);
             row.Children.Add(add);
             row.Children.Add(apply);

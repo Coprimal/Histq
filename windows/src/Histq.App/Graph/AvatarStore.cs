@@ -18,6 +18,15 @@
 // - An AI coding agent's address (CodingAgent: Claude, Codex, Cursor, Copilot, ...) shows the agent's bundled logo in
 //   every mode, its GitHub bot account included, and is never loaded (AvatarStore.avatar and agentAvatar at ee39bcc):
 //   AgentAvatar draws it once per agent and size (AgentLogos).
+// - The disk cache has a size cap (M11 task 13.3; the Mac's has none): once its pictures pass DiskCap, the oldest
+//   written go until they are under DiskTarget, and 404 markers older than AvatarSources.NotFoundTtl go too (Core's
+//   AvatarDiskCache.Trim). The trim runs off the UI thread when the store is made and after every TrimEvery pictures
+//   that arrived; it lists only the cache folder's own files (no subfolder, no link) and deletes only names the cache
+//   writes (<hash>-<pixels>.img, <hash>.404). A picture trimmed is loaded again when next asked.
+// - A code host account known only by its login (a reviewer, an assignee the API gave without a picture URL) gets the
+//   picture URL the same host gave for that login elsewhere on the page or in the lists (RememberHosted /
+//   HostedUrl, M11 task 13.3; the Mac draws the login's local avatar). Only URLs AvatarSources.HostedIdentity accepts
+//   for that host are kept, by host and login, so nothing new is ever fetched from another host.
 using Histq.App.Shell;
 using Histq.App.Support;
 using Histq.Core;
@@ -50,6 +59,18 @@ internal sealed class AvatarStore
     /// <summary>The agents' avatars kept at most (20 agents at a few sizes); past it they start over.</summary>
     private const int AgentLimit = 256;
 
+    /// <summary>Windows: the disk cache's pictures past this many bytes are trimmed to <see cref="DiskTarget"/>.</summary>
+    internal const long DiskCap = 64L * 1024 * 1024;
+
+    /// <summary>Windows: what a trim leaves at most.</summary>
+    internal const long DiskTarget = 48L * 1024 * 1024;
+
+    /// <summary>Windows: pictures arrived between two trims.</summary>
+    private const int TrimEvery = 200;
+
+    /// <summary>Windows: logins whose picture URL is kept, per host, at most; past it they start over.</summary>
+    private const int HostedUrlLimit = 2000;
+
     private static AvatarStore? s_shared;
 
     /// <summary>The agents' drawn avatars, by <c>raw value|pixels</c>; null: it could not be drawn (not tried again this
@@ -78,10 +99,19 @@ internal sealed class AvatarStore
 
     private bool _flushQueued;
 
+    /// <summary>Pictures arrived since the last trim; a trim is running.</summary>
+    private int _sinceTrim;
+    private bool _trimming;
+
+    /// <summary>Windows: the picture URLs code hosts gave, by <c>host|login</c> (logins lowercased): an account known
+    /// only by its login gets its picture from them (<see cref="HostedUrl"/>). UI thread.</summary>
+    private readonly Dictionary<string, string> _hostedUrls = new(StringComparer.Ordinal);
+
     internal AvatarStore(DispatcherQueue dispatcher, string directory)
     {
         _dispatcher = dispatcher;
         _disk = new AvatarDiskCache(directory);
+        Trim();
     }
 
     /// <summary>The app's store, made on first use on the UI thread.</summary>
@@ -199,6 +229,29 @@ internal sealed class AvatarStore
     internal DecodedImage? Hosted(string? url, string host, int pixels) =>
         AvatarSources.HostedIdentity(url, host) is { } identity ? Picture(identity, pixels) : null;
 
+    /// <summary>Windows: keeps <paramref name="url"/>, the picture URL <paramref name="host"/>'s API gave for
+    /// <paramref name="login"/>, when <see cref="AvatarSources.HostedIdentity"/> accepts it for that host, so the same
+    /// login shown elsewhere without one gets it (<see cref="HostedUrl"/>). UI thread.</summary>
+    internal void RememberHosted(string host, string login, string? url)
+    {
+        if (url is null || login.Length == 0 || AvatarSources.HostedIdentity(url, host) is null)
+            return;
+        string key = HostedKey(host, login);
+        if (_hostedUrls.TryGetValue(key, out string? known) && string.Equals(known, url, StringComparison.Ordinal))
+            return;
+        if (_hostedUrls.Count >= HostedUrlLimit && !_hostedUrls.ContainsKey(key))
+            _hostedUrls.Clear();
+        _hostedUrls[key] = url;
+    }
+
+    /// <summary>Windows: the picture URL <paramref name="host"/> gave for <paramref name="login"/> elsewhere
+    /// (<see cref="RememberHosted"/>); null when none was seen. UI thread.</summary>
+    internal string? HostedUrl(string host, string login) =>
+        login.Length > 0 && _hostedUrls.TryGetValue(HostedKey(host, login), out string? url) ? url : null;
+
+    private static string HostedKey(string host, string login) =>
+        host.ToLowerInvariant() + "|" + login.ToLowerInvariant();
+
     private DecodedImage? Picture(string identity, int pixels)
     {
         string key = identity + "|" + pixels.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -256,11 +309,37 @@ internal sealed class AvatarStore
             _images.Clear();
         _images[key] = image;
         _arrived.Add(identity);
+        if (++_sinceTrim >= TrimEvery)
+            Trim();
         if (_flushQueued)
             return;
         _flushQueued = true;
         if (!_dispatcher.TryEnqueue(DispatcherQueuePriority.Low, Flush))
             _flushQueued = false;
+    }
+
+    /// <summary>Trims the disk cache off the UI thread (<see cref="AvatarDiskCache.Trim"/>), one trim at a time. UI
+    /// thread.</summary>
+    private void Trim()
+    {
+        if (_trimming)
+            return;
+        _trimming = true;
+        _sinceTrim = 0;
+        AvatarDiskCache disk = _disk;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                disk.Trim(DiskCap, DiskTarget, DateTimeOffset.UtcNow);
+            }
+            catch (Exception error)
+            {
+                CrashLog.Recovered("AvatarStore.Trim", error);
+            }
+
+            _dispatcher.TryEnqueue(() => _trimming = false);
+        });
     }
 
     private void Flush()

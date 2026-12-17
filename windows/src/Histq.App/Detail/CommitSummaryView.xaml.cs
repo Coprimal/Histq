@@ -158,7 +158,7 @@ internal sealed record CoAuthorLine(string Name, string Email, string RawEmail, 
 /// <para>
 /// Co-authors (coAuthorRows and MoreCoAuthorsRow in CommitDetailPanel.swift at ee39bcc): under the author and the
 /// committer, a row per <c>Co-authored-by</c> co-author of a commit (parsed off the UI thread with its summary), its
-/// avatar beside "name · co-author" over the email, up to <see cref="MaxCoAuthorRows"/>; past that, the last row gathers
+/// avatar beside the name and its "co-author" caption over the email, up to <see cref="MaxCoAuthorRows"/>; past that, the last row gathers
 /// the rest: their first <see cref="MoreAvatars"/> avatars overlapping, then "+N more co-authors", their names and
 /// emails in the tooltip. Windows: the rows are a fixed pool made once here, shown or collapsed per commit.
 /// </para>
@@ -529,7 +529,7 @@ public sealed partial class CommitSummaryView : UserControl
             row.Line.Visibility = Shown(index < rows);
             if (index >= rows)
                 continue;
-            row.Name.Text = coAuthors[index].Name + " · co-author";
+            row.Name.Text = coAuthors[index].Name;
             SetText(row.Detail, coAuthors[index].Email);
         }
 
@@ -862,8 +862,8 @@ public sealed partial class CommitSummaryView : UserControl
 
     private static Visibility Shown(bool shown) => shown ? Visibility.Visible : Visibility.Collapsed;
 
-    /// <summary>A co-author's row (PersonRow at ee39bcc, without a date): the avatar, then "name · co-author" over the
-    /// email, as the author's and the committer's lines. Made once; collapsed until shown.</summary>
+    /// <summary>A co-author's row (PersonRow at ee39bcc, without a date): the avatar, then the name and its "co-author"
+    /// caption over the email, as the author's and the committer's lines. Made once; collapsed until shown.</summary>
     private sealed class CoAuthorRow
     {
         internal CoAuthorRow()
@@ -879,7 +879,25 @@ public sealed partial class CommitSummaryView : UserControl
                 FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                 IsTextSelectionEnabled = true,
                 TextTrimming = TextTrimming.CharacterEllipsis,
+                TextWrapping = TextWrapping.NoWrap,
             };
+            // The role in its own caption after the name (PersonRow's tertiary "co-author" at d4ecc67): a long name is
+            // cut first, the role stays. The line is left-aligned, so its star column is as wide as the name needs.
+            var role = new TextBlock
+            {
+                Text = "co-author",
+                FontSize = 11,
+                Foreground = PaletteResources.Brush("GraphSecondaryTextBrush"),
+                Opacity = 0.7,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 0, 1),
+            };
+            var nameLine = new Grid { ColumnSpacing = 6, HorizontalAlignment = HorizontalAlignment.Left };
+            nameLine.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            nameLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            nameLine.Children.Add(Name);
+            Grid.SetColumn(role, 1);
+            nameLine.Children.Add(role);
             Detail = new TextBlock
             {
                 FontSize = 12,
@@ -888,7 +906,7 @@ public sealed partial class CommitSummaryView : UserControl
                 TextTrimming = TextTrimming.CharacterEllipsis,
             };
             var texts = new StackPanel { Spacing = 2 };
-            texts.Children.Add(Name);
+            texts.Children.Add(nameLine);
             texts.Children.Add(Detail);
             Grid.SetColumn(texts, 1);
             Line = new Grid { Visibility = Visibility.Collapsed };

@@ -738,8 +738,9 @@ internal sealed partial class RepoTabSession
         CheckEditorDisk();
     }
 
-    /// <summary><see cref="NoteStatusRead"/> on the UI thread, for a status read that handed out nothing. Any
-    /// thread.</summary>
+    /// <summary><see cref="NoteStatusRead"/> on the UI thread, for a status read that handed out nothing, and the
+    /// submodules read again (<see cref="LoadSubmodules"/>): a submodule's checkout can move with the same status
+    /// entries, and the Mac reads them with every status refresh. Any thread.</summary>
     private void EnqueueStatusRead()
     {
         DispatcherQueue? dispatcher;
@@ -751,6 +752,7 @@ internal sealed partial class RepoTabSession
                 return;
             try
             {
+                LoadSubmodules();
                 NoteStatusRead();
             }
             catch (Exception error)

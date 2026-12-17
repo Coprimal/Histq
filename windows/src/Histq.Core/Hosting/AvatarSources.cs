@@ -26,6 +26,7 @@ using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Histq.Core;
 
@@ -370,9 +371,10 @@ public static class AvatarSources
 /// Real avatars on disk (AvatarLoader's files): <c>&lt;hash&gt;-&lt;pixels&gt;.img</c> holds a loaded avatar as it
 /// came, <c>&lt;hash&gt;.404</c> marks a 404 for <see cref="AvatarSources.NotFoundTtl"/> from its write time
 /// (<see cref="AvatarSources.Hash"/> of the identity: no email in a file name). The folder is created on the first
-/// write. Every failure is ignored (a miss). Ported from AvatarStore.swift at 76522de. Thread-safe.
+/// write. Every failure is ignored (a miss). Ported from AvatarStore.swift at 76522de; <see cref="Trim"/> is Windows
+/// only. Thread-safe.
 /// </summary>
-public sealed class AvatarDiskCache(string directory)
+public sealed partial class AvatarDiskCache(string directory)
 {
     /// <summary>The cache's folder.</summary>
     public string Directory { get; } = directory;
@@ -439,4 +441,72 @@ public sealed class AvatarDiskCache(string directory)
         Path.Combine(Directory, $"{AvatarSources.Hash(identity)}-{pixels.ToString(CultureInfo.InvariantCulture)}.img");
 
     internal string MarkerFile(string identity) => Path.Combine(Directory, AvatarSources.Hash(identity) + ".404");
+
+    /// <summary>
+    /// Windows: the cache's trim (the Mac's has no size cap). 404 markers older than
+    /// <see cref="AvatarSources.NotFoundTtl"/> before <paramref name="now"/> go; when its pictures take more than
+    /// <paramref name="cap"/> bytes, the oldest written go until they take at most <paramref name="target"/>. Only the
+    /// folder's own files whose names the cache writes (<see cref="CacheName"/>), never a subfolder, a link or a
+    /// device, nothing for a folder that is itself a link. A file that can't be read or deleted is left. Returns the
+    /// pictures' bytes left. Any thread.
+    /// </summary>
+    public long Trim(long cap, long target, DateTimeOffset now)
+    {
+        var folder = new DirectoryInfo(Directory);
+        if (!folder.Exists || folder.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            return 0;
+        var options = new EnumerationOptions
+        {
+            RecurseSubdirectories = false,
+            IgnoreInaccessible = true,
+            AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device,
+        };
+        var pictures = new List<FileInfo>();
+        long total = 0;
+        foreach (FileInfo file in folder.EnumerateFiles("*", options))
+        {
+            if (!CacheName().IsMatch(file.Name))
+                continue;
+            if (file.Name.EndsWith(".404", StringComparison.Ordinal))
+            {
+                if (now - new DateTimeOffset(file.LastWriteTimeUtc, TimeSpan.Zero) >= AvatarSources.NotFoundTtl)
+                    TryDelete(file);
+                continue;
+            }
+
+            pictures.Add(file);
+            total += file.Length;
+        }
+
+        if (total <= cap)
+            return total;
+        foreach (FileInfo file in pictures.OrderBy(file => file.LastWriteTimeUtc))
+        {
+            if (total <= target)
+                break;
+            long length = file.Length;
+            if (TryDelete(file))
+                total -= length;
+        }
+
+        return total;
+    }
+
+    private static bool TryDelete(FileInfo file)
+    {
+        try
+        {
+            file.Delete();
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>The cache's own file names: a picture (<c>&lt;hash&gt;-&lt;pixels&gt;.img</c>) and a 404 marker
+    /// (<c>&lt;hash&gt;.404</c>).</summary>
+    [GeneratedRegex(@"^[0-9a-f]{64}(-[0-9]{1,4}\.img|\.404)$", RegexOptions.CultureInvariant)]
+    private static partial Regex CacheName();
 }

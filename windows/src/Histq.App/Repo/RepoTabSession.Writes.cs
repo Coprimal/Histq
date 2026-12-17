@@ -116,12 +116,12 @@ internal sealed record WriteProblem(
 
 /// <summary>
 /// A failed operation as Ask AI on its toast sends it (the Mac's <c>askAIAboutFailure</c> arguments, RepoSession.swift
-/// 7034-7050 and WIPPanel.swift 1020-1032 at ee39bcc): the operation's <paramref name="Title"/> ("Push main", not
-/// "Push main failed"), git's whole <paramref name="Message"/> (hook output included; its URL userinfo already removed,
+/// 7034-7050 and WIPPanel.swift 1020-1032 at ee39bcc): the operation's <paramref name="Title"/> ("Push main", not "Push
+/// main failed"), git's whole <paramref name="Message"/> (hook output included; its URL userinfo already removed,
 /// <see cref="RepoTabSession.WriteMessage"/>'s text before its cap) and a failed commit's
-/// <paramref name="CommitMessage"/> (the message it sent, only when the commit box could not put it back because the box
-/// changed meanwhile, <see cref="RepoOperation.AskAI"/>; null otherwise and for another operation). Raw: nothing about
-/// it leaves the machine before the click, and then only filtered, redacted and cut off the UI thread
+/// <paramref name="CommitMessage"/> (the message it sent, only when the commit box could not put it back because the
+/// box changed meanwhile, <see cref="RepoOperation.LostMessage"/>; null otherwise and for another operation). Raw:
+/// nothing about it leaves the machine before the click, and then only filtered, redacted and cut off the UI thread
 /// (<see cref="AIPrompts.ChatErrorContext"/>).
 /// </summary>
 internal sealed record AIFailure(string Title, string Message, string? CommitMessage = null);
@@ -244,23 +244,23 @@ internal sealed partial class RepoTabSession
                 _cancel.Token));
 
     /// <summary>Commits the index with <paramref name="message"/> (normalised). A stopped pull's changes that git kept
-    /// in a stash meanwhile are a warning: the commit is made. <paramref name="askAI"/>:
-    /// <see cref="RepoOperation.AskAI"/>.</summary>
-    internal Task<bool> CommitAsync(string message, Func<AIFailure, AIFailure>? askAI = null)
+    /// in a stash meanwhile are a warning: the commit is made. <paramref name="lostMessage"/>:
+    /// <see cref="RepoOperation.LostMessage"/>.</summary>
+    internal Task<bool> CommitAsync(string message, Func<LostMessage?>? lostMessage = null)
     {
         string text = NormalizeMessage(message);
         // A success toast, as on the Mac (WIPPanel.swift commit at 52c12c9).
         return WriteAsync("Commit", [new WriteKey(WriteAction.Commit)], ops => ops.CommitAsync(text, ct: _cancel.Token),
-            autostashIsDone: true, showsSuccess: true, needsProfile: true, askAI: askAI);
+            autostashIsDone: true, showsSuccess: true, needsProfile: true, lostMessage: lostMessage);
     }
 
     /// <summary>Amends HEAD with the index and <paramref name="message"/> (normalised); null keeps HEAD's message as it
-    /// is (<c>--no-edit</c>). <paramref name="askAI"/>: <see cref="RepoOperation.AskAI"/>.</summary>
-    internal Task<bool> AmendAsync(string? message, Func<AIFailure, AIFailure>? askAI = null)
+    /// is (<c>--no-edit</c>). <paramref name="lostMessage"/>: <see cref="RepoOperation.LostMessage"/>.</summary>
+    internal Task<bool> AmendAsync(string? message, Func<LostMessage?>? lostMessage = null)
     {
         string? text = message is null ? null : NormalizeMessage(message);
         return WriteAsync("Amend", [new WriteKey(WriteAction.Commit)], ops => ops.AmendAsync(text, ct: _cancel.Token),
-            showsSuccess: true, needsProfile: true, askAI: askAI);
+            showsSuccess: true, needsProfile: true, lostMessage: lostMessage);
     }
 
     /// <summary>Replaces HEAD's message with <paramref name="message"/> (normalised), keeping its tree, parents,
@@ -388,12 +388,12 @@ internal sealed partial class RepoTabSession
     /// with <paramref name="busy"/> busy and <paramref name="moving"/> drawn in Staged (<paramref name="toStaged"/>) or
     /// Unstaged from now; a failure raises <see cref="WriteFailed"/>, a success with <paramref name="showsSuccess"/> a
     /// success toast; <paramref name="needsProfile"/>: <see cref="RepoOperation.NeedsProfile"/>;
-    /// <paramref name="askAI"/>: <see cref="RepoOperation.AskAI"/>. UI thread; returns there.
+    /// <paramref name="lostMessage"/>: <see cref="RepoOperation.LostMessage"/>. UI thread; returns there.
     /// </summary>
     private Task<bool> WriteAsync(
         string title, IReadOnlyList<WriteKey> busy, Func<GitOperations, Task> write,
         IReadOnlyList<FileChange>? moving = null, bool toStaged = false, bool autostashIsDone = false,
-        bool showsSuccess = false, bool needsProfile = false, Func<AIFailure, AIFailure>? askAI = null) =>
+        bool showsSuccess = false, bool needsProfile = false, Func<LostMessage?>? lostMessage = null) =>
         RunAsync(
             new RepoOperation(title)
             {
@@ -403,7 +403,7 @@ internal sealed partial class RepoTabSession
                 AutostashIsDone = autostashIsDone,
                 ShowsSuccess = showsSuccess,
                 NeedsProfile = needsProfile,
-                AskAI = askAI,
+                LostMessage = lostMessage,
             },
             (ops, _) => write(ops));
 

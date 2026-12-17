@@ -161,7 +161,7 @@ internal sealed partial class RepoTabSession
 
     /// <summary>A tick box of pane A or B (setConflictTicked): a line box ticks that line, a conflict box
     /// (<see cref="ConflictTickRequest.Line"/> -1) the side's whole part of the conflict, which becomes the current
-    /// one. The merge changes in place; false when nothing is loaded, a write of it runs (conflictBusy: the choices it
+    /// one, and Space on selected rows (<see cref="ConflictTickRequest.Lines"/>) those lines. The merge changes in place; false when nothing is loaded, a write of it runs (conflictBusy: the choices it
     /// writes stay as written) or the conflict is not one. The caller applies Output's open edit box first
     /// (<see cref="ConflictOutputView.FlushEdits"/>). UI thread.</summary>
     internal bool SetConflictTicked(ConflictTickRequest request)
@@ -173,7 +173,12 @@ internal sealed partial class RepoTabSession
         }
 
         _conflictAIUndo = null;
-        if (request.Line < 0)
+        if (request.Lines is { } lines)
+        {
+            // Space on selected rows: lines outside a conflict are ignored by the merge.
+            merge.SetTicked(request.Ticked, request.Side, lines);
+        }
+        else if (request.Line < 0)
         {
             merge.SetTicked(request.Ticked, request.Side, request.Conflict);
             document.Current = request.Conflict;
@@ -511,7 +516,9 @@ internal sealed partial class RepoTabSession
 
     /// <summary>Create Conflict Chunks: Output with git's conflict markers for every unresolved conflict (A labelled
     /// <c>HEAD</c>, as git labels it, B by its pane's name) written, not staged: the file stays conflicted and the
-    /// editor reads its stages again. UI thread; returns there.</summary>
+    /// editor reads its stages again, so its conflicts show unresolved again (Mac parity, checked for M11 task 10.2:
+    /// saveConflictChunks reloads through writeConflict(reload: true), RepoSession.swift 5014-5020 and 5114-5117 at
+    /// d4ecc67). UI thread; returns there.</summary>
     internal Task<bool> SaveConflictChunksAsync()
     {
         if (Conflict is not ConflictState.Loaded { Document: { Merge: { } merge } document })

@@ -83,11 +83,7 @@ public sealed class VerticalTabLayout
         IReadOnlyList<WindowTabs.Tab> tabs, IReadOnlyList<TabGroup> groups, IReadOnlyList<WorktreeBox> boxes,
         Metrics metrics)
     {
-        var normalEnd = 0;
-        while (normalEnd < tabs.Count && !tabs[normalEnd].Archived)
-        {
-            normalEnd += 1;
-        }
+        var normalEnd = WindowTabs.FirstArchivedIndex(tabs);
 
         var listBoxes = boxes.Where(box => box.First < normalEnd && !tabs[box.First].Pinned).ToList();
         var boxStarts = listBoxes.Select(box => box.First).ToHashSet();

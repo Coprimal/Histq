@@ -1,4 +1,5 @@
 using Histq.App.Shell;
+using Histq.App.Support;
 using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.UI;
@@ -108,7 +109,7 @@ internal sealed record GraphData(
 /// left out, a chip that says how many and shows them all (<see cref="ShowVisibility"/>). Resting the pointer on a
 /// lane line for 150 ms arms it (drawn bold); a click on it focuses it, fading every row, line and badge off it, and a
 /// second click or Esc brings them back (<see cref="ClearLineFocus"/>). The selected commit's branches have their badges
-/// lit. The row density and the authors' emojis follow
+/// lit. The row density, the lane palette, the date format, the avatar mode and the authors' emojis follow
 /// <see cref="WindowManager.GraphLookChanged"/> live; a row's UI Automation name ends with its author's emoji when its
 /// avatar shows one. Several rows can be selected (Ctrl and Shift presses on the canvas):
 /// <see cref="SelectedItems"/> holds them in graph order, another worktree's row left out among several (it is a
@@ -121,7 +122,8 @@ internal sealed record GraphData(
 public sealed partial class GraphView : UserControl
 {
     private readonly WindowManager _manager;
-    private readonly GraphDateFormatter _dates;
+    private GraphDateFormatter _dates;
+    private string _dateFormat;
     private readonly Dictionary<GraphColumn, GraphColumnHeader> _headers = [];
 
     private GraphColumnSettings _settings;
@@ -189,10 +191,11 @@ public sealed partial class GraphView : UserControl
         InitializeComponent();
         AutomationProperties.SetName(Rows, name);
         GraphLook look = manager.GraphLook;
-        Rows.Metrics = look.Metrics;
+        Rows.Metrics = look.Metrics.WithTextSize();
         Rows.Avatars = new AvatarRenderer(look.AvatarMode, look.AuthorEmojis, AvatarStore.Shared);
         AvatarStore.Shared.Changed += OnAvatarsChanged;
-        _dates = new GraphDateFormatter(look.DateFormat);
+        _dateFormat = look.DateFormat;
+        _dates = new GraphDateFormatter(_dateFormat);
         _settings = manager.GraphColumns;
         _widths = GraphColumns.Widths(_settings.EncodedWidths);
 
@@ -207,17 +210,20 @@ public sealed partial class GraphView : UserControl
             header.Grip.PointerCaptureLost += OnGripCaptureLost;
             HeaderGrid.Children.Add(header);
             _headers[column] = header;
+            TextScale.Apply(header);
         }
 
         Rows.RowSelected += OnRowSelected;
         Rows.RowsSelected += OnRowsSelected;
         Rows.RowContextRequested += OnRowContextRequested;
         Rows.BadgeDoubleTapped += OnBadgeDoubleTapped;
+        Rows.BadgeDropped += OnBadgeDropped;
         Rows.PullRequestPressed += pull => PullRequestOpened?.Invoke(pull.Number);
         Rows.ContextRequested += OnRowsContextRequested;
         Rows.LineHovered += HoverLine;
         Rows.LinePressed = ToggleLineFocus;
         Rows.ShiftPressed = HeadRange;
+        Rows.PreviewKeyDown += OnRowsPreviewKeyDown;
         _lineDwell = DispatcherQueue.CreateTimer();
         _lineDwell.Interval = TimeSpan.FromMilliseconds(150);
         _lineDwell.IsRepeating = false;
@@ -229,6 +235,7 @@ public sealed partial class GraphView : UserControl
         };
         _manager.GraphColumnsChanged += OnGraphColumnsChanged;
         _manager.GraphLookChanged += OnGraphLookChanged;
+        TextScale.Changed += OnTextScaleChanged;
         _authors = new GraphAuthorFilter(DispatcherQueue);
         Footer.Attach(_authors);
         _authors.Changed += UpdateFooter;
@@ -362,6 +369,28 @@ public sealed partial class GraphView : UserControl
             BadgeActivated?.Invoke(item, badge);
     }
 
+    /// <summary>
+    /// A branch badge dropped on another (GraphView.swift acceptDrop 2242-2254 at d4ecc67): the drop menu
+    /// (<see cref="Sidebar.RefMenus.Drop"/>: Merge, Rebase, Fast-forward, Create Pull Request, each through its
+    /// existing operation and confirm) opens where it was dropped, never an operation directly; none when it has no
+    /// entry (a ref gone since the drag began). UI thread.
+    /// </summary>
+    private void OnBadgeDropped(
+        long sourceRow, RefBadge source, long targetRow, RefBadge target, Windows.Foundation.Point at)
+    {
+        if (_released || GraphMenus.HostOf(this) is not { } host
+            || Sidebar.RefMenus.RefOf(source) is not { } from || Sidebar.RefMenus.RefOf(target) is not { } to)
+        {
+            return;
+        }
+
+        Sidebar.RefMenus.MenuRef dragged = new(from.Kind, from.Name);
+        Sidebar.RefMenus.MenuRef onto = new(to.Kind, to.Name);
+        Microsoft.UI.Xaml.Controls.MenuFlyout? menu =
+            Sidebar.RefMenus.Build(actions => Sidebar.RefMenus.Drop(dragged, onto, host, actions));
+        menu?.ShowAt(Rows, new Microsoft.UI.Xaml.Controls.Primitives.FlyoutShowOptions { Position = at });
+    }
+
     /// <summary>The menu key or Shift+F10 (no pointer position): the selected row's menu (of several, the last one
     /// pressed), its row scrolled into view first. A pointer's right click and a touch long-press are
     /// <see cref="GraphCanvas.RowContextRequested"/>.</summary>
@@ -376,18 +405,74 @@ public sealed partial class GraphView : UserControl
         RowMenuRequested?.Invoke(item, null, null);
     }
 
-    /// <summary>The row density, the avatar mode or an author's emoji changed (<see cref="WindowManager.GraphLook"/>):
-    /// the rows take the new height (the graph column its width) and the avatars are drawn again. Outside a draw and a
-    /// layout pass.</summary>
+    /// <summary>
+    /// The graph's table keys from the live bindings (ported from GraphView.swift handleShortcut at d4ecc67): Next /
+    /// Previous Commit (j / k by default) move the selection one row, clamped (the top row with none selected), First /
+    /// Last Commit (Ctrl+Up / Ctrl+Down) select the first / last row; each scrolls it into view through the usual
+    /// selection report. Before the rows' own keys (Up and Down there take no modifier), so a bare letter is used here;
+    /// a move key is taken even at the end of the rows. Stage File / Unstage File are the WIP lists' keys on Windows.
+    /// </summary>
+    private void OnRowsPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (Accelerators.ComboOf(e.Key) is not { } combo)
+            return;
+        ShortcutBindings bindings = _manager.Shortcuts.Bindings;
+        long selected = Rows.SelectedRow;
+        long last = Rows.RowCount - 1;
+        long row;
+        if (bindings.Combos(ShortcutCommand.NextCommit).Contains(combo))
+            row = selected < 0 ? 0 : selected + 1;
+        else if (bindings.Combos(ShortcutCommand.PreviousCommit).Contains(combo))
+            row = selected < 0 ? 0 : selected - 1;
+        else if (bindings.Combos(ShortcutCommand.FirstCommit).Contains(combo))
+            row = 0;
+        else if (bindings.Combos(ShortcutCommand.LastCommit).Contains(combo))
+            row = last;
+        else
+            return;
+        e.Handled = true;
+        if (last < 0)
+            return;
+        long target = Math.Clamp(row, 0, last);
+        Rows.SelectByUser(target);
+        Rows.ScrollIntoView(target);
+    }
+
+    /// <summary>The row density, the lane colors, the date format, the avatar mode or an author's emoji changed
+    /// (<see cref="WindowManager.GraphLook"/>): the rows take the new height (the graph column its width) and palette,
+    /// a new date format their dates, and the avatars are drawn again. Outside a draw and a layout pass.</summary>
     private void OnGraphLookChanged(object? sender, EventArgs e)
     {
         if (_released)
             return;
         GraphLook look = _manager.GraphLook;
-        Rows.Metrics = look.Metrics;
+        if (!string.Equals(look.DateFormat, _dateFormat, StringComparison.Ordinal))
+        {
+            _dateFormat = look.DateFormat;
+            _dates = new GraphDateFormatter(_dateFormat);
+            if (_source is { } source)
+                source.Dates = _dates;
+        }
+
+        Rows.Metrics = look.Metrics.WithTextSize();
         AvatarRenderer? old = Rows.Avatars;
         Rows.Avatars = new AvatarRenderer(look.AvatarMode, look.AuthorEmojis, AvatarStore.Shared);
         old?.Dispose();
+        _layoutWidth = -1;
+        ApplyLayout();
+        Rows.Redraw();
+    }
+
+    /// <summary>The text size changed (<see cref="TextScale"/>, ported from GraphView.swift 1015 at d4ecc67): the rows
+    /// take its fonts and, a short row, its height (the graph column its width), the column titles their size. UI
+    /// thread.</summary>
+    private void OnTextScaleChanged()
+    {
+        if (_released)
+            return;
+        Rows.Metrics = _manager.GraphLook.Metrics.WithTextSize();
+        foreach (GraphColumnHeader header in _headers.Values)
+            TextScale.Apply(header);
         _layoutWidth = -1;
         ApplyLayout();
         Rows.Redraw();
@@ -690,6 +775,7 @@ public sealed partial class GraphView : UserControl
         _lineDwell.Tick -= OnLineDwellTick;
         _manager.GraphColumnsChanged -= OnGraphColumnsChanged;
         _manager.GraphLookChanged -= OnGraphLookChanged;
+        TextScale.Changed -= OnTextScaleChanged;
         AvatarStore.Shared.Changed -= OnAvatarsChanged;
         _authors.Release();
         StopClaims();
@@ -1177,7 +1263,7 @@ public sealed partial class GraphView : UserControl
 
         private readonly RepoSnapshot _snapshot;
         private readonly GraphData _data;
-        private readonly GraphDateFormatter _dates;
+        private GraphDateFormatter _dates;
         private readonly WorktreeChanges? _wipChanges;
         private readonly Dictionary<long, GraphRowText> _texts = [];
         private readonly Func<Commit, string?> _emojiOf;
@@ -1214,6 +1300,16 @@ public sealed partial class GraphView : UserControl
             {
                 _dimming = value;
                 Light();
+            }
+        }
+
+        /// <summary>How the rows' dates read: another formatter drops the cached texts.</summary>
+        public GraphDateFormatter Dates
+        {
+            set
+            {
+                _dates = value;
+                _texts.Clear();
             }
         }
 

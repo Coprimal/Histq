@@ -1,23 +1,23 @@
 using System.Globalization;
 using Histq.App.AI;
 using Histq.App.Repo;
+using Histq.App.Settings;
+using Histq.App.Shell;
 using Histq.App.Theme;
 using Histq.Core;
-using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
-using CoreVirtualKeyStates = Windows.UI.Core.CoreVirtualKeyStates;
-using VirtualKey = Windows.System.VirtualKey;
 
 namespace Histq.App.Detail;
 
 /// <summary>
 /// The WIP panel's commit box (ported from CommitBox in App/Detail/WIPPanel.swift at fa39b0c; the AI buttons from
 /// ee39bcc): "Commit", the summary and the description (each one line tall, growing to 3 and 8 lines, then it scrolls), the
-/// Amend switch, the characters left of the summary's 72 (below 0 in the warning colour) and the Commit button ("Commit N Files", "Amend Commit"; Ctrl+Enter anywhere in the box). The text is the
+/// Amend switch, the characters left of the summary's 72 (below 0 in the warning colour) and the Commit button ("Commit
+/// N Files", "Amend Commit"; its key, Ctrl+Enter by default, through the WIP panel). The text is the
 /// session's draft (<see cref="RepoTabSession.Draft"/>), kept while another row is selected; both fields go through
 /// <see cref="RepoTabSession.NormalizeMessage"/> (a multi-line box stores <c>\r</c>) before the message is built and
 /// before it is compared.
@@ -26,8 +26,10 @@ namespace Histq.App.Detail;
 /// thread: <c>git log -1 --format=%B</c>, never the sanitized display text) into the fields: its first line, then the
 /// rest; a commit whose fields still read so amends with the message as it is (<c>--no-edit</c>, byte for byte). Amend
 /// off puts the typed text back. Commit clears the box at once (text typed meanwhile is kept); a failure puts the draft
-/// back only into an empty box, else names the lost message in a toast (<see cref="ToastRequested"/>) and its failure
-/// toast's Ask AI sends that message too (WIPPanel.swift 1004-1032 at ee39bcc). Code only.
+/// back only into an empty box, else its one failure card carries the message (after git's, behind Copy), its Put Back
+/// Message button and an Ask AI that sends it too (<see cref="RepoOperation.LostMessage"/>; WIPPanel.swift 1004-1032
+/// at d4ecc67). HEAD's message that Amend could not load shows under the box, in red, as the Mac's ErrorText
+/// (WIPPanel.swift 789 and 964 at d4ecc67), until the next load or commit. Code only.
 /// </para>
 /// <para>
 /// Explain (an <see cref="AIHookButton"/> in the header; WIPPanel.swift 745-800 at ee39bcc, seam <c>explain-wip</c>)
@@ -48,6 +50,13 @@ namespace Histq.App.Detail;
 /// (<see cref="AISetup.CommitSummaryOnly"/>, which follows the preference's writes), so the click never waits on a
 /// preference write.
 /// </para>
+/// <para>
+/// Windows (M11 task 14.2): the header has no room for "Commit", Explain and Generate Message at the detail's 320 epx
+/// minimum, so each AI button has a labelled and an icon-only instance in its column (AIHookButton fixes it at
+/// construction; ConflictEditorView's pattern), one of the two shown: the icon-only ones (Explain's message glyph,
+/// Generate's sparkles, the title in the tooltip) while the labelled ones' width, kept from when they last showed, is
+/// more than the header leaves them. Decided when the header or a button changes size, never per frame.
+/// </para>
 /// </summary>
 internal sealed partial class CommitBox : Grid
 {
@@ -60,11 +69,21 @@ internal sealed partial class CommitBox : Grid
     /// <summary>A description box 8 lines tall: past it the box scrolls.</summary>
     internal const double DescriptionMaxHeight = 172;
 
+    /// <summary>The most text elements of the error under the box.</summary>
+    private const int ErrorLength = 300;
+
+    /// <summary>Explain's icon-only glyph (Segoe Fluent's Message, as the conflict editor's Explain Conflict).</summary>
+    private const string ExplainGlyph = "\uE8BD";
+
     private const string CommitGlyph = "";
 
     private readonly RepoTabSession _session;
-    private readonly AIHookButton _explain;
-    private readonly AIHookButton _generate;
+    private readonly ShortcutStore _shortcuts;
+    private readonly Grid _header;
+
+    /// <summary>Explain and Generate Message, labelled ([0]) and icon-only ([1]); one of each pair is shown.</summary>
+    private readonly AIHookButton[] _explain;
+    private readonly AIHookButton[] _generate;
     private readonly TextBox _summary;
     private readonly TextBlock _counter;
     private readonly TextBox _description;
@@ -76,6 +95,10 @@ internal sealed partial class CommitBox : Grid
     private readonly Brush _counterBrush;
     private readonly Brush _overBrush;
 
+    /// <summary>Why HEAD's message did not load for Amend (the Mac's commit card ErrorText); collapsed while
+    /// none.</summary>
+    private readonly TextBlock _error;
+
     /// <summary>The staged files the box commits (the Commit button's count).</summary>
     private int _staged;
 
@@ -83,24 +106,52 @@ internal sealed partial class CommitBox : Grid
     private bool _loadingMessage;
     private int _load;
 
-    public CommitBox(RepoTabSession session)
+    /// <summary>The header shows the AI buttons icon-only (too narrow for the labelled ones).</summary>
+    private bool _iconOnly;
+
+    /// <summary>The labelled AI buttons' natural width together, kept from when they last showed; NaN before they ever
+    /// did.</summary>
+    private double _labelledWidth = double.NaN;
+    private bool _fitQueued;
+
+    public CommitBox(RepoTabSession session, ShortcutStore shortcuts)
     {
+        _shortcuts = shortcuts;
         _session = session;
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        Grid header = FilesCard.Header(CommitGlyph, "Commit", 5);
-        Children.Add(header);
-        // AI: Explain opens the tab's AI chat, Generate Message the result card; nothing is sent before the click.
-        _explain = new AIHookButton(
-            "Explain", "Explain the uncommitted changes with AI", "explain-wip", session.ExplainWorkingChangesInChat,
-            small: true);
-        Grid.SetColumn(_explain, 3);
-        header.Children.Add(_explain);
-        _generate = new AIHookButton(
-            "Generate Message", "Write a commit message for the staged changes with AI", "generate", Generate,
-            AIHookButton.SparklesGlyph, small: true);
-        Grid.SetColumn(_generate, 4);
-        header.Children.Add(_generate);
+        _header = FilesCard.Header(CommitGlyph, "Commit", 5);
+        Children.Add(_header);
+        // AI: Explain opens the tab's AI chat, Generate Message the result card; nothing is sent before the click. The
+        // icon-only instances start hidden, so a QA hook is taken only on the one shown.
+        const string explainHelp = "Explain the uncommitted changes with AI";
+        const string generateHelp = "Write a commit message for the staged changes with AI";
+        _explain =
+        [
+            new AIHookButton("Explain", explainHelp, "explain-wip", session.ExplainWorkingChangesInChat, small: true),
+            new AIHookButton(
+                "Explain", explainHelp, "explain-wip", session.ExplainWorkingChangesInChat, ExplainGlyph, small: true,
+                iconOnly: true)
+            {
+                Shown = false,
+            },
+        ];
+        _generate =
+        [
+            new AIHookButton(
+                "Generate Message", generateHelp, "generate", Generate, AIHookButton.SparklesGlyph, small: true),
+            new AIHookButton(
+                "Generate Message", generateHelp, "generate", Generate, AIHookButton.SparklesGlyph, small: true,
+                iconOnly: true)
+            {
+                Shown = false,
+            },
+        ];
+        foreach (AIHookButton button in _explain)
+            AddToHeader(button, 3);
+        foreach (AIHookButton button in _generate)
+            AddToHeader(button, 4);
+        _header.SizeChanged += (_, _) => QueueFit();
 
         var body = new StackPanel { Spacing = 8, Padding = new Thickness(12, 0, 12, 12) };
         Grid.SetRow(body, 1);
@@ -160,7 +211,7 @@ internal sealed partial class CommitBox : Grid
             Background = PaletteResources.Brush("BrandAccentBrush"),
             Foreground = new SolidColorBrush(PaletteResources.Color("OnAccentColor")),
         };
-        ToolTipService.SetToolTip(_commit, "Commit (Ctrl+Enter)");
+        ShowShortcuts();
         Grid.SetColumn(_counter, 3);
         Grid.SetColumn(_commit, 4);
         actions.Children.Add(_amend);
@@ -168,6 +219,10 @@ internal sealed partial class CommitBox : Grid
         actions.Children.Add(_counter);
         actions.Children.Add(_commit);
         body.Children.Add(actions);
+        _error = SettingsRows.ErrorText();
+        _error.IsTextSelectionEnabled = true;
+        _error.Visibility = Visibility.Collapsed;
+        body.Children.Add(_error);
 
         // TextChanged comes after the text is set (asynchronously): the draft takes the field's text only when it differs,
         // so a field set from the draft never writes it back, whichever draft is current by then.
@@ -185,12 +240,19 @@ internal sealed partial class CommitBox : Grid
         // Set from the draft, the switch already reads as the draft: SetAmend does nothing then.
         _amend.Toggled += (_, _) => SetAmend(_amend.IsOn);
         _commit.Click += (_, _) => _ = CommitAsync();
-        // Ctrl+Enter commits from either field (before the description takes Enter as a line break).
-        PreviewKeyDown += OnPreviewKeyDown;
     }
 
-    /// <summary>A toast to show (the commit's lost message): its title and text.</summary>
-    internal event Action<string, string>? ToastRequested;
+    /// <summary>The Commit button's tooltip with its live key ("Commit (Ctrl+Enter)"); the WIP panel runs the key
+    /// (<see cref="WipPanel"/>). UI thread.</summary>
+    internal void ShowShortcuts() =>
+        ToolTipService.SetToolTip(_commit, _shortcuts.Help("Commit", ShortcutCommand.Commit));
+
+    /// <summary>Focus Commit Message: the summary takes the keyboard focus.</summary>
+    internal void FocusSummary() => _summary.Focus(FocusState.Keyboard);
+
+    /// <summary>Stage All &amp; Commit may run: a summary, and no commit running or HEAD's message loading.</summary>
+    internal bool CanSend =>
+        RepoTabSession.NormalizeMessage(_summary.Text).Trim().Length > 0 && !CommitBusy && !_loadingMessage;
 
     /// <summary>Amend is on (the box stays shown with nothing staged, so an edited message is not lost).</summary>
     internal bool IsAmending => _session.Draft.Amend;
@@ -217,8 +279,7 @@ internal sealed partial class CommitBox : Grid
 
     /// <summary>Explain is off while the panel lists no staged or unstaged file (<paramref name="changes"/>, the Mac's
     /// changeCount).</summary>
-    private void ShowChanges(int changes) =>
-        _explain.Unavailable = changes == 0 ? "No changes to explain" : null;
+    private void ShowChanges(int changes) => SetUnavailable(_explain, changes == 0 ? "No changes to explain" : null);
 
     /// <summary>A write started or ended: the Commit button's ring and state follow. UI thread.</summary>
     internal void ShowState()
@@ -233,7 +294,76 @@ internal sealed partial class CommitBox : Grid
         _amend.IsEnabled = !busy;
         _loading.IsActive = _loadingMessage;
         _loading.Visibility = _loadingMessage ? Visibility.Visible : Visibility.Collapsed;
-        _generate.Unavailable = GenerateUnavailable();
+        SetUnavailable(_generate, GenerateUnavailable());
+    }
+
+    // MARK: The header's AI buttons
+
+    private void AddToHeader(AIHookButton button, int column)
+    {
+        Grid.SetColumn(button, column);
+        _header.Children.Add(button);
+        button.SizeChanged += (_, _) => QueueFit();
+    }
+
+    /// <summary>One pair's own reason, on both instances (each setter runs the shown one's QA hook check).</summary>
+    private static void SetUnavailable(AIHookButton[] pair, string? reason)
+    {
+        foreach (AIHookButton button in pair)
+            button.Unavailable = reason;
+    }
+
+    /// <summary>The fit at Low priority after a size change: an AI click a QA hook queued runs first, on the button it
+    /// was taken on. At most once per change.</summary>
+    private void QueueFit()
+    {
+        if (_fitQueued)
+            return;
+        _fitQueued = true;
+        if (!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Fit))
+            _fitQueued = false;
+    }
+
+    /// <summary>The labelled AI buttons while they fit beside the header's icon and title, else the icon-only ones.
+    /// The room is the header's width (it is stretched to the card, never sized by its parts) less its padding, its
+    /// icon and title columns and the gaps; the labelled width is the one they last showed with.</summary>
+    private void Fit()
+    {
+        _fitQueued = false;
+        if (_header.ActualWidth <= 0)
+            return;
+        double labelled = DrawnWidth(_explain[0]) + DrawnWidth(_generate[0]);
+        if (labelled > 0)
+            _labelledWidth = labelled;
+        if (double.IsNaN(_labelledWidth))
+            return;
+        ColumnDefinitionCollection columns = _header.ColumnDefinitions;
+        double room = _header.ActualWidth - _header.Padding.Left - _header.Padding.Right - columns[0].ActualWidth
+            - columns[1].ActualWidth - (_header.ColumnSpacing * (columns.Count - 1));
+        bool iconOnly = _labelledWidth > room;
+        if (iconOnly == _iconOnly)
+            return;
+        _iconOnly = iconOnly;
+        ShowPair(_explain);
+        ShowPair(_generate);
+    }
+
+    /// <summary>The laid-out width of <paramref name="button"/> when it is drawn; 0 when not.</summary>
+    private static double DrawnWidth(AIHookButton button) =>
+        button.Visibility == Visibility.Visible ? button.DesiredSize.Width : 0;
+
+    /// <summary>The pair's labelled or icon-only instance (<see cref="_iconOnly"/>): the other one hidden first, so a QA
+    /// hook is never taken on the one going away.</summary>
+    private void ShowPair(AIHookButton[] pair)
+    {
+        AIHookButton shown = _iconOnly ? pair[1] : pair[0];
+        foreach (AIHookButton button in pair)
+        {
+            if (!ReferenceEquals(button, shown))
+                button.Shown = false;
+        }
+
+        shown.Shown = true;
     }
 
     /// <summary>Why Generate Message cannot run (WIPPanel.generateUnavailable at ee39bcc): the amended message still
@@ -369,6 +499,7 @@ internal sealed partial class CommitBox : Grid
     private async Task LoadLastMessageAsync()
     {
         int load = ++_load;
+        ShowError(null);
         _loadingMessage = true;
         ShowState();
         RepoTabSession session = _session;
@@ -403,29 +534,19 @@ internal sealed partial class CommitBox : Grid
         }
         else if (failure is not null)
         {
-            ToastRequested?.Invoke("Amend", failure);
+            ShowError(failure);
         }
 
         ShowState();
     }
 
-    private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
-    {
-        if (e.Key != VirtualKey.Enter
-            || !InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down))
-        {
-            return;
-        }
-
-        e.Handled = true;
-        _ = CommitAsync();
-    }
-
-    /// <summary>Commit or Amend: the box cleared at once, then the write; true when it went through. On failure the draft
-    /// comes back into an empty box, else the lost message goes into a toast and, decided at the failure before its toast
-    /// shows (<see cref="RepoOperation.AskAI"/>), into what the failure toast's Ask AI sends (the Mac's
-    /// <c>askAIAboutFailure(commitMessage:)</c>); an Ask AI on a failure put back sends git's output only.</summary>
-    private async Task<bool> CommitAsync()
+    /// <summary>Commit or Amend: the box cleared at once, then the write; true when it went through. On failure the
+    /// draft comes back into an empty box; else, decided at the failure before its toast shows
+    /// (<see cref="RepoOperation.LostMessage"/>), the failure's one card carries the message, Put Back Message (the
+    /// draft as it was at the click, over what the box holds then, as the Mac's) and an Ask AI that sends it too (the
+    /// Mac's <c>askAIAboutFailure(commitMessage:)</c>); an Ask AI on a failure put back sends git's output
+    /// only.</summary>
+    internal async Task<bool> CommitAsync()
     {
         if (!CanCommit)
             return false;
@@ -437,33 +558,55 @@ internal sealed partial class CommitBox : Grid
             && string.Equals(RepoTabSession.NormalizeMessage(_summary.Text), loadedSummary, StringComparison.Ordinal)
             && string.Equals(RepoTabSession.NormalizeMessage(_description.Text), loadedDescription, StringComparison.Ordinal);
         _load++;
+        ShowError(null);
         _session.Draft = new CommitDraft();
         ShowDraft();
-        // Decided at the failure, before its toast: the box changed meanwhile (text typed, or Amend on), so the message
-        // is not put back and goes with Ask AI. Final: a message Ask AI sends is never put back as well.
-        bool attached = false;
-        AIFailure WithLostMessage(AIFailure failure)
+        // Decided at the failure, before its toast (a stop on conflicts too): the box changed meanwhile (text typed, or
+        // Amend on), so the message is not put back and goes on the failure's card. Final: a message on the card is
+        // never put back as well.
+        bool onCard = false;
+        LostMessage? Lost()
         {
-            attached = !_session.Draft.IsEmpty;
-            return attached ? failure with { CommitMessage = message } : failure;
+            if (_session.Draft.IsEmpty)
+                return null;
+            onCard = true;
+            return new LostMessage(message, () => PutBack(draft));
         }
 
         Task<bool> write = amend
-            ? _session.AmendAsync(unchanged ? null : message, WithLostMessage)
-            : _session.CommitAsync(message, WithLostMessage);
+            ? _session.AmendAsync(unchanged ? null : message, Lost)
+            : _session.CommitAsync(message, Lost);
         ShowState();
         if (await write)
             return true;
-        if (!attached && _session.Draft.IsEmpty)
+        if (!onCard && _session.Draft.IsEmpty)
         {
             _session.Draft = draft;
             ShowDraft();
         }
-        else
-        {
-            ToastRequested?.Invoke(amend ? "Amend" : "Commit", "The box has new text, so the message was not put back: " + message);
-        }
 
         return false;
+    }
+
+    /// <summary>The failure card's Put Back Message: the box takes a copy of <paramref name="draft"/> (the draft at the
+    /// Commit click; typing after this never changes it) over what it holds now, as the Mac's
+    /// <c>session.commitDraft = draft</c>; an Amend load still running is dropped. UI thread.</summary>
+    private void PutBack(CommitDraft draft)
+    {
+        _load++;
+        _loadingMessage = false;
+        ShowError(null);
+        _session.Draft = draft.Copy();
+        ShowDraft();
+    }
+
+    /// <summary>Shows <paramref name="failure"/> (raw: redacted and sanitized here) under the box; null hides
+    /// it.</summary>
+    private void ShowError(string? failure)
+    {
+        _error.Text = failure is null
+            ? string.Empty
+            : DisplayText.Sanitize(DisplayText.RedactUrlCredentials(failure).Trim(), ErrorLength);
+        _error.Visibility = failure is null ? Visibility.Collapsed : Visibility.Visible;
     }
 }

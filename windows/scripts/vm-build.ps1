@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds the Windows port inside the VMPal VM "WinVM2" (Windows PowerShell 5.1), as the CI package and test jobs do.
+    Builds the Windows port inside the Windows VM (VMPal; Windows PowerShell 5.1), as the CI package and test jobs do.
 
 .DESCRIPTION
     Run by windows/scripts/vm-build.sh on the Mac, which first mirrors the sources to the shared

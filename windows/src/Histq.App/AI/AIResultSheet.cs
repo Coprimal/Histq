@@ -30,6 +30,8 @@
 //   update the same way on the main actor). The run's end drains what is left first.
 // - The answer, the preview and the error are plain TextBlock text (selectable): model output is never parsed as XAML,
 //   HTML or Markdown here, and never becomes a Hyperlink (the four jobs' answers are verbatim text on the Mac too).
+// - In a window too short for the whole card (its MaxHeight) the preview box gives way, its text scrolling, so the
+//   footer's buttons always show (M11 task 14.2); the Mac's preview keeps its fixed height.
 using System.Diagnostics;
 using System.Text;
 using Histq.App.AI.Chat;
@@ -550,8 +552,9 @@ internal sealed partial class AIResultSheet : Grid
 {
     private const double CardWidth = 560;
 
-    /// <summary>Tall enough for a commit message or a short description without scrolling; fits the smallest window
-    /// (the Mac's <c>AIResultMetrics.previewHeight</c>).</summary>
+    /// <summary>Tall enough for a commit message or a short description without scrolling (the Mac's
+    /// <c>AIResultMetrics.previewHeight</c>); in a window too short for the whole card the preview gives way, never the
+    /// footer.</summary>
     private const double PreviewHeight = 240;
 
     /// <summary>The card's distance from the window's edges at least.</summary>
@@ -613,9 +616,11 @@ internal sealed partial class AIResultSheet : Grid
             Background = new SolidColorBrush(PaletteResources.Color("SheetCardOpaqueColor")),
         };
         AutomationProperties.SetName(_card, run.Job.Title);
+        // The preview's row takes what the header and the footer leave, up to PreviewHeight: in a short window (the
+        // card's MaxHeight) the preview scrolls in less room and the footer's buttons stay in the card.
         var layout = new Grid();
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         _card.Child = layout;
         Children.Add(_card);
@@ -640,15 +645,19 @@ internal sealed partial class AIResultSheet : Grid
         header.Children.Add(titles);
         layout.Children.Add(header);
 
-        // The preview box: the skeleton until the first words (or the error), then the text.
+        // The preview box: the skeleton until the first words (or the error), then the text. An empty strut asks for
+        // PreviewHeight, so the box is that tall when the window has the room and shorter (its text scrolling) when not;
+        // a fixed Height would be clipped with its end out of reach.
         var box = new Grid
         {
-            Height = PreviewHeight,
             Margin = new Thickness(16, 0, 16, 0),
             CornerRadius = new CornerRadius(7),
             Background = new SolidColorBrush(PaletteResources.Color("InputSurfaceColor")),
         };
         Grid.SetRow(box, 1);
+        var strut = new Border { Width = 0, Height = PreviewHeight, IsHitTestVisible = false };
+        AutomationProperties.SetAccessibilityView(strut, AccessibilityView.Raw);
+        box.Children.Add(strut);
         _skeleton = new Grid { IsHitTestVisible = false };
         AutomationProperties.SetName(_skeleton, "Waiting for the answer");
         var bars = new StackPanel { Padding = new Thickness(12), Spacing = 10 };
@@ -788,9 +797,12 @@ internal sealed partial class AIResultSheet : Grid
 
     // MARK: Actions (the buttons, Escape and Enter; QA seams call them as the buttons do)
 
-    /// <summary>Cancel or Close: stops the stream and closes the card.</summary>
+    /// <summary>Cancel or Close: stops the stream and closes the card. Nothing once it closed: the session's card may be
+    /// a newer one by then (a Regenerate), which a stale click must not close.</summary>
     internal void Close()
     {
+        if (_closed)
+            return;
         QaAction(_run.IsRunning ? "cancel" : "close");
         _session.CloseAI();
     }

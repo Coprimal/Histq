@@ -78,6 +78,8 @@ internal sealed class GroupFlyout : TabFlyout
         {
             Text = _sentName,
             PlaceholderText = "Name this group",
+            // Follow-up #54: what Core keeps of a group's name (WindowTabs.SetGroupName caps it at the same count).
+            MaxLength = DisplayText.MaxLength,
             IsSpellCheckEnabled = false,
             IsTextPredictionEnabled = false,
             Margin = new Thickness(10, 0, 10, 0),

@@ -74,18 +74,29 @@
 // Ask AI on a failure toast (RepoSession+AIChat.swift 103-127 askAIAboutFailure, RepoSession.swift 7034-7050 report at
 // ee39bcc): an operation's failure toast (not a stop on conflicts) carries its title and git's whole message, and a
 // failed commit's message only when the commit box could not put it back because the box changed meanwhile
-// (WriteProblem.AskAI, RepoOperation.AskAI; WIPPanel.swift 1004-1032); nothing about it is sent before the click. The
-// click opens a new chat in its own call; off the UI thread the text is filtered with the worktree's `.aiignore`,
+// (WriteProblem.AskAI, RepoOperation.LostMessage; WIPPanel.swift 1004-1032); nothing about it is sent before the click.
+// The click opens a new chat in its own call; off the UI thread the text is filtered with the worktree's `.aiignore`,
 // redacted and cut (AIPrompts.ChatErrorContext), then sent as data blocks.
 // Windows:
 // - `.aiignore` is read in the worktree's root (as the chat's), the Mac's in the tab's folder.
 // - The commit message's lines naming an excluded file are left out too (the Mac's filter takes git's message only).
+//
+// A pull request's Resolve with AI and its page's AI menu (M11 task 13.1; RepoSession.swift pendingAIBatchPath 1420-1423,
+// 3765-3766, 3904 and 4865-4882, RepoSession+AIChat.swift pullRequestReference 277-290 at d4ecc67): the conflicted path
+// Resolve with AI opened waits for its load, then Suggest All starts on its own (SetPendingAIBatch); the page's Explain
+// and Add to AI Chat take the pull request's reference built at the click (PullRequestReference), whose title and
+// description reach the model only in data blocks.
+// Windows:
+// - The start also waits for the file's `.aiignore` check (read after the load is handed out here), and a file it
+//   excludes or can't decide on gets a warning toast instead; hiding the tab or another AI card drops the wait too.
+// - The pull request's title and description are redacted (DisplayText.RedactSecrets) before they go in the reference.
 using System.Text;
 using Histq.App.AI;
 using Histq.App.AI.Chat;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
 using Histq.Core;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -343,6 +354,8 @@ internal sealed partial class RepoTabSession
     /// (<see cref="CloseAIBatch"/>). UI thread.</summary>
     internal void CloseAI()
     {
+        // Another card, the tab hidden or closed: Resolve with AI's Suggest All no longer starts on its own.
+        SetPendingAIBatch(null, null);
         AIRun? run = _aiRun;
         AIResultSheet? sheet = _aiSheet;
         _aiRun = null;
@@ -445,6 +458,175 @@ internal sealed partial class RepoTabSession
         batch.Start(AIPromptFor);
         // Last: its QA hook may close the card, the tab or the window here (CloseAI then cancels the batch).
         sheet.AnnounceShown();
+    }
+
+    // MARK: Resolve with AI's Suggest All (pendingAIBatchPath, RepoSession.swift 1420-1423, 3765-3766, 3904 and
+    // 4865-4882 at d4ecc67)
+
+    /// <summary>The conflicted path a pull request's Resolve with AI opened (<see cref="ResolvePullRequestConflicts"/>):
+    /// its Suggest All can only start once the file has loaded, so it waits here; null while none waits. UI
+    /// thread.</summary>
+    private string? _pendingAIBatchPath;
+
+    /// <summary>The window Resolve with AI was clicked in: Suggest All's card opens over it.</summary>
+    private XamlRoot? _pendingAIBatchRoot;
+
+    /// <summary>The session's file and conflict events are followed while a path waits.</summary>
+    private bool _followsPendingAIBatch;
+
+    /// <summary>The conflicted path whose Suggest All waits for its load (Resolve with AI); null while none does. UI
+    /// thread.</summary>
+    internal string? PendingAIBatchPath => _pendingAIBatchPath;
+
+    /// <summary>
+    /// <paramref name="path"/>'s Suggest All starts over <paramref name="root"/>'s window once its conflict has loaded
+    /// (null: nothing waits any more). Selecting another file, closing the editor, a failed load, the tab hidden or
+    /// another AI card (<see cref="CloseAI"/>) drop it. Once the file loaded: without a text conflict AI can suggest
+    /// (only modify/delete or binary ones), a warning toast says so rather than open without AI, as on the Mac.
+    /// Windows: <c>.aiignore</c> is checked after the load is handed out (<see cref="ConflictDocument.AIIgnore"/>), so the
+    /// start waits for that check too, and a file it excludes (or one it can't decide on) gets a warning toast instead:
+    /// Suggest All never starts on a file its own button would keep off. UI thread.
+    /// </summary>
+    private void SetPendingAIBatch(string? path, XamlRoot? root)
+    {
+        _pendingAIBatchPath = path;
+        _pendingAIBatchRoot = path is null ? null : root;
+        if (path is null)
+        {
+            if (_followsPendingAIBatch)
+            {
+                _followsPendingAIBatch = false;
+                FileSelected -= OnPendingAIBatchFileSelected;
+                ConflictChanged -= OnPendingAIBatchConflictChanged;
+            }
+
+            return;
+        }
+
+        if (_followsPendingAIBatch)
+            return;
+        _followsPendingAIBatch = true;
+        FileSelected += OnPendingAIBatchFileSelected;
+        ConflictChanged += OnPendingAIBatchConflictChanged;
+    }
+
+    /// <summary>A pending Suggest All belongs to the conflict Resolve with AI opened, never to another file.</summary>
+    private void OnPendingAIBatchFileSelected(FileTarget? target)
+    {
+        if (_pendingAIBatchPath is { } path && !(target is { IsConflict: true } && string.Equals(target.File.Path, path, StringComparison.Ordinal)))
+            SetPendingAIBatch(null, null);
+    }
+
+    /// <summary>The open conflict's load landed (or its <c>.aiignore</c> check): Suggest All starts on its first load
+    /// only, on the next dispatcher turn, so the editor shows the file first.</summary>
+    private void OnPendingAIBatchConflictChanged()
+    {
+        if (_pendingAIBatchPath is not { } path || _disposed)
+            return;
+        if (OpenFile is not { IsConflict: true } open || !string.Equals(open.File.Path, path, StringComparison.Ordinal))
+        {
+            SetPendingAIBatch(null, null);
+            return;
+        }
+
+        switch (Conflict)
+        {
+            case ConflictState.Loading:
+                return;
+            case ConflictState.Loaded { Document: { } document }:
+                if (document.Merge is null || AIResolutionTargets().Count == 0)
+                {
+                    SetPendingAIBatch(null, null);
+                    WriteFailed?.Invoke(Warning("Resolve with AI",
+                        "No text conflicts for AI to suggest — resolve them in the conflict editor."));
+                    return;
+                }
+
+                if (document.AIIgnore == ConflictAIIgnore.Checking)
+                    return;
+                XamlRoot? root = _pendingAIBatchRoot;
+                SetPendingAIBatch(null, null);
+                if (document.AIIgnore != ConflictAIIgnore.Allowed)
+                {
+                    WriteFailed?.Invoke(Warning("Resolve with AI", document.AIIgnore == ConflictAIIgnore.Excluded
+                        ? "This file is excluded by .aiignore: nothing was sent. Resolve it in the conflict editor."
+                        : "Histq can't tell whether .aiignore allows this file: nothing was sent. Resolve it in the conflict editor."));
+                    return;
+                }
+
+                bool hidden;
+                lock (_gate)
+                    hidden = _hidden;
+                if (root is null || hidden || !AISetup.Shared.ShowFeatures)
+                    return;
+                int loadId = document.LoadId;
+                DispatcherQueue? dispatcher;
+                lock (_gate)
+                    dispatcher = _dispatcher;
+                dispatcher?.TryEnqueue(DispatcherQueuePriority.Low, () =>
+                {
+                    bool stillHidden;
+                    lock (_gate)
+                        stillHidden = _hidden;
+                    // Still the same load of the same file, shown: a click meanwhile wins.
+                    if (_disposed || stillHidden || OpenFile is not { IsConflict: true } still
+                        || !string.Equals(still.File.Path, path, StringComparison.Ordinal)
+                        || Conflict is not ConflictState.Loaded { Document: { } current } || current.LoadId != loadId
+                        || _aiBatch is not null)
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        SuggestAll(root);
+                    }
+                    catch (Exception error)
+                    {
+                        CrashLog.Recovered("RepoTabSession (Resolve with AI's Suggest All)", error);
+                    }
+                });
+                return;
+            default:
+                // A failed load, or no conflict any more.
+                SetPendingAIBatch(null, null);
+                return;
+        }
+    }
+
+    // MARK: The pull request page's AI menu (PRDetailView.swift 2825-2844 aiMenu, GraphMenus.swift 1704-1709
+    // aiPullRequest, RepoSession+AIChat.swift 277-290 pullRequestReference at d4ecc67)
+
+    /// <summary>
+    /// <paramref name="pull"/> as a chat reference (pullRequestReference), built at the click: its number, title and
+    /// description, and its branches as this repository's full ref names (the code host remote's tracking branch, else
+    /// the local branch of that name; "" when neither exists, and the head always "" for a fork's pull request, whose
+    /// branch of that name here would be another one). The title and description are the host's text: untrusted, they
+    /// go to the model only in data blocks (<see cref="AIChatReference"/>'s context). Windows: they are redacted first
+    /// (<see cref="DisplayText.RedactSecrets"/>), as Ask AI's text is. UI thread (reads the refs handed out).
+    /// </summary>
+    internal AIChatReference PullRequestReference(HostedPullRequest pull)
+    {
+        ArgumentNullException.ThrowIfNull(pull);
+        string? remote = Hosting.Api?.Remote;
+        Refs? refs = ShownRefs;
+        string Local(string branch)
+        {
+            if (refs is null)
+                return "";
+            if (remote is not null && refs.RemoteBranches.FirstOrDefault(each =>
+                    string.Equals(each.Name, $"{remote}/{branch}", StringComparison.Ordinal)) is { } tracking)
+            {
+                return tracking.RefName;
+            }
+
+            return refs.LocalBranches.FirstOrDefault(each => string.Equals(each.Name, branch, StringComparison.Ordinal))
+                ?.RefName ?? "";
+        }
+
+        return new AIChatReference.PullRequest(
+            pull.Number, DisplayText.RedactSecrets(pull.Title), DisplayText.RedactSecrets(pull.Body ?? ""),
+            Local(pull.Base.Ref), pull.IsFromSameRepository ? Local(pull.Head.Ref) : "");
     }
 
     /// <summary>Suggest All's Cancel stops only the batch (its card stays); its Close or Apply, and

@@ -8,7 +8,10 @@
     the WIP row when the worktree has changes, else HEAD), then the row's CommitDetailPanel. The graph shows its
     placeholder (skeleton rows, a spinner fading in after SpinnerDelay) until its first rows are in, or the load's error.
     The AI chat's bubble and card (AIChatBubble, a Canvas that measures to nothing) are put over panel 2 in
-    RepoLayoutView.xaml.cs, so these sizes stay as they are.
+    RepoLayoutView.xaml.cs, so these sizes stay as they are. The layout presets (RepoLayoutView.swift at d4ecc67) only
+    move these cells (RepoLayoutView.xaml.cs ApplyPlacement): Columns adds column 4 (the open file's diff) after the
+    detail in the last two columns, which are 0 wide in the other presets; Stacked shares panel 2's row between the
+    graph and a pane under it; a hidden side panel gives its columns to panel 2.
 -->
 <UserControl
     x:Class="Histq.App.Repo.RepoLayoutView"
@@ -41,6 +44,8 @@
             <ColumnDefinition Width="*" />
             <ColumnDefinition Width="8" />
             <ColumnDefinition x:Name="DetailColumn" Width="360" />
+            <ColumnDefinition x:Name="DiffGapColumn" Width="0" />
+            <ColumnDefinition x:Name="DiffColumn" Width="0" />
         </Grid.ColumnDefinitions>
         <!-- Row 0: the operation banner over panel 2 (OperationBanner, put here in RepoLayoutView.xaml.cs; collapsed while
              no operation is in progress); panel 2's cards (the graph, a diff, a tool) are in row 1; row 2: the tab's
@@ -136,5 +141,12 @@
                 </StackPanel>
             </Border>
         </repo:RepoPanel>
+
+        <!-- Columns: the gap before column 4, which drags its width. -->
+        <repo:PanelDivider
+            x:Name="DiffDivider"
+            Grid.RowSpan="3"
+            Grid.Column="5"
+            Visibility="Collapsed" />
     </Grid>
 </UserControl>

@@ -1,7 +1,12 @@
 // The Settings window (task 7.1), ported from the Settings modal of App/SettingsSidebarView.swift at 24127bc: a header
 // with the title, then the panes' list in a card on the left and the selected pane's cards on the right. On the Mac it
 // is a modal over the window; here it is one window for the app (WindowManager.OpenSettings), so it never blocks the
-// main windows. Its close button, search field and command palette tip are not ported.
+// main windows. Its close button and command palette tip are not ported.
+// Search (M11 task 5.1), ported from SettingsSearch.swift at d4ecc67 (SettingsSearchField, SettingsSearchResults) and
+// SettingsSidebarView.swift at d4ecc67 (visibleSections, select): while the field has a query, the rows matching it
+// (Core SettingsSearch) replace the page and the panes' list shows only the panes with a match; a result's click, or a
+// pane's, ends the search and shows the pane, the result's row revealed. Windows: the field stays above the panes'
+// list (the header is the window's drag area) and Ctrl+F focuses it; Escape clears it.
 // Reveal (M9 task 12.3, the AI chat's Show / Open in Settings, then M11's search) is ported from WindowModel.swift at
 // ee39bcc (revealSetting, 2129-2140; settingsReveal, 184-190) and SettingsSearchReveal / SettingsSearchAnchor of
 // SettingsSearch.swift at ee39bcc: the page opens, scrolls to the row (a group to its top) and a soft accent fill shows
@@ -11,6 +16,7 @@
 using Histq.App.Shell;
 using Histq.App.Shell.Tabs;
 using Histq.App.Theme;
+using Histq.Core;
 using Microsoft.UI;
 using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Windowing;
@@ -33,11 +39,11 @@ namespace Histq.App.Settings;
 internal sealed record SettingsPane(string Id, string Title, string Glyph, Func<SettingsWindow, UIElement?> Create);
 
 /// <summary>
-/// The panes, in the Mac's order (general, appearance, profiles, ssh, integrations, ai, terminal); General, Profiles,
-/// SSH and Integrations (M8), AI (M9) and Terminal (M10) for now; M11 adds the others at their places (a row in
-/// <see cref="All"/> and its hook declared here). A declared pane's file builds it by implementing its hook (one
-/// implementation per hook) in this partial class, so filling General, Profiles, SSH or Integrations never touches the
-/// shell:
+/// The panes, in the Mac's order (general, appearance, profiles, ssh, integrations, ai, terminal, shortcuts): General,
+/// Profiles, SSH and Integrations (M8), AI (M9), Terminal (M10), Appearance and Keyboard Shortcuts (M11). A new pane
+/// goes at its place (a row in <see cref="All"/> and its hook declared here). A declared pane's file builds it by
+/// implementing its hook (one implementation per hook) in this partial class, so filling General, Profiles, SSH or
+/// Integrations never touches the shell:
 /// <code>
 /// internal static partial class SettingsPanes
 /// {
@@ -54,6 +60,14 @@ internal static partial class SettingsPanes
         {
             UIElement? pane = null;
             CreateGeneral(window, ref pane);
+            return pane;
+        }),
+        // M11 task 5.2: Settings › Appearance (AppearancePane.cs), after General as on the Mac; its glyph is Brush, the
+        // Mac's paintbrush.
+        new("appearance", "Appearance", "\uE771", window =>
+        {
+            UIElement? pane = null;
+            CreateAppearance(window, ref pane);
             return pane;
         }),
         new("profiles", "Profiles", "", window =>
@@ -90,6 +104,14 @@ internal static partial class SettingsPanes
             CreateTerminal(window, ref pane);
             return pane;
         }),
+        // M11 task 7.1: Settings › Keyboard Shortcuts (ShortcutsPane.cs), after Terminal as on the Mac; its glyph is
+        // KeyboardClassic, the Mac's keyboard.
+        new("shortcuts", "Keyboard Shortcuts", "\uE765", window =>
+        {
+            UIElement? pane = null;
+            CreateShortcuts(window, ref pane);
+            return pane;
+        }),
     ];
 
     /// <summary>The pane with <paramref name="id"/> (ordinal, ignoring case); null when there is none.</summary>
@@ -97,6 +119,8 @@ internal static partial class SettingsPanes
         id is null ? null : All.FirstOrDefault(pane => string.Equals(pane.Id, id, StringComparison.OrdinalIgnoreCase));
 
     static partial void CreateGeneral(SettingsWindow window, ref UIElement? pane);
+
+    static partial void CreateAppearance(SettingsWindow window, ref UIElement? pane);
 
     static partial void CreateProfiles(SettingsWindow window, ref UIElement? pane);
 
@@ -107,6 +131,8 @@ internal static partial class SettingsPanes
     static partial void CreateAI(SettingsWindow window, ref UIElement? pane);
 
     static partial void CreateTerminal(SettingsWindow window, ref UIElement? pane);
+
+    static partial void CreateShortcuts(SettingsWindow window, ref UIElement? pane);
 }
 
 /// <summary>A pane whose rows <see cref="SettingsWindow.Reveal"/> scrolls to and flashes: its rows tagged with ids (the
@@ -160,12 +186,34 @@ internal sealed class SettingsWindow : Window
     private readonly StackPanel _rows = new() { Spacing = RowSpacing };
     private readonly Grid _pages = new();
     private readonly UIElement _skeleton;
-    private readonly Dictionary<string, (Border Capsule, Button Button)> _rowsById = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (Border Capsule, Button Button, Grid Host)> _rowsById = new(StringComparer.Ordinal);
     private readonly Dictionary<string, BuiltPane> _built = new(StringComparer.Ordinal);
     private readonly UISettings _uiSettings = new();
     private readonly Brush _clear = new SolidColorBrush(Colors.Transparent);
     private readonly Brush _selectedFill = new SolidColorBrush(PaletteResources.Color("SelectedFillColor"));
     private readonly Brush _selectedBorder = new SolidColorBrush(PaletteResources.Color("SelectedBorderColor"));
+
+    /// <summary>The search field, and the results that replace the page while it has a query.</summary>
+    private readonly TextBox _search = new()
+    {
+        PlaceholderText = "Search settings",
+        IsSpellCheckEnabled = false,
+        IsTextPredictionEnabled = false,
+        MaxLength = 200,
+    };
+
+    private readonly ScrollViewer _results = new()
+    {
+        VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        Padding = new Thickness(0, 0, 8, 8),
+        Visibility = Visibility.Collapsed,
+    };
+
+    private readonly StackPanel _resultRows = new() { Spacing = RowSpacing };
+
+    /// <summary>The query the results show (trimmed); empty while not searching.</summary>
+    private string _query = string.Empty;
 
     private Guid? _profileId;
     private bool _closed;
@@ -207,6 +255,19 @@ internal sealed class SettingsWindow : Window
         Content = _root;
         // Nothing in the header takes input: all of it drags the window, as the system caption.
         SetTitleBar(header);
+        // Ctrl+F (the Mac's ⌘F in Settings): the search field takes the focus, its text selected.
+        var find = new KeyboardAccelerator { Key = VirtualKey.F, Modifiers = VirtualKeyModifiers.Control };
+        find.Invoked += (_, args) =>
+        {
+            args.Handled = true;
+            // A cap of Keyboard Shortcuts recording takes the key itself.
+            if (IsRecordingShortcut)
+                return;
+            _search.Focus(FocusState.Keyboard);
+            _search.SelectAll();
+        };
+        _root.KeyboardAccelerators.Add(find);
+        _root.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
 
         Place(near);
         Closed += (_, _) =>
@@ -230,6 +291,10 @@ internal sealed class SettingsWindow : Window
 
     /// <summary>The profiles every window shares.</summary>
     internal ProfileLibrary Profiles => Manager.ProfileLibrary;
+
+    /// <summary>A cap of Settings › Keyboard Shortcuts records a key (the Mac's isRecordingShortcut): Ctrl+F leaves the
+    /// search field alone.</summary>
+    internal bool IsRecordingShortcut { get; set; }
 
     /// <summary>The id of the pane shown.</summary>
     internal string SelectedPane { get; private set; } = SettingsPanes.All[0].Id;
@@ -258,20 +323,19 @@ internal sealed class SettingsWindow : Window
 
     /// <summary>Shows pane <paramref name="id"/> (a row's click, Up/Down in the list, a pane's "show Profiles",
     /// <see cref="WindowManager.OpenSettings"/>): its row is highlighted and the pane, or its skeleton, shows in this
-    /// call. Null or an unknown id keeps the pane shown. A reveal still waiting for its row is dropped.</summary>
+    /// call; a known id ends a search. Null or an unknown id keeps the pane shown. A reveal still waiting for its row
+    /// is dropped.</summary>
     internal void Select(string? id)
     {
         DropReveal();
+        // A pane shown from outside (the AI chat's Open in Settings, Settings…) ends a search, or the results would
+        // keep covering it.
         if (SettingsPanes.Find(id) is not { } pane)
             pane = SettingsPanes.Find(SelectedPane) ?? SettingsPanes.All[0];
+        else if (_query.Length > 0)
+            EndSearch();
         SelectedPane = pane.Id;
-        foreach (var (rowId, (capsule, button)) in _rowsById)
-        {
-            bool selected = string.Equals(rowId, pane.Id, StringComparison.Ordinal);
-            capsule.Background = selected ? _selectedFill : _clear;
-            capsule.BorderBrush = selected ? _selectedBorder : _clear;
-            AutomationProperties.SetItemStatus(button, selected ? "Selected" : string.Empty);
-        }
+        ShowRowSelection();
 
         foreach (var (pageId, page) in _built)
             page.Scroll.Visibility = string.Equals(pageId, pane.Id, StringComparison.Ordinal) ? Visibility.Visible : Visibility.Collapsed;
@@ -312,6 +376,142 @@ internal sealed class SettingsWindow : Window
         if (content is ISettingsRevealPane revealable)
             revealable.ContentShown += (_, _) => QueueReveal();
         QueueReveal();
+    }
+
+    /// <summary>The selected pane's row filled, the others clear; while searching none (the results show instead of a
+    /// page).</summary>
+    private void ShowRowSelection()
+    {
+        bool searching = _query.Length > 0;
+        foreach (var (rowId, (capsule, button, _)) in _rowsById)
+        {
+            bool selected = !searching && string.Equals(rowId, SelectedPane, StringComparison.Ordinal);
+            capsule.Background = selected ? _selectedFill : _clear;
+            capsule.BorderBrush = selected ? _selectedBorder : _clear;
+            AutomationProperties.SetItemStatus(button, selected ? "Selected" : string.Empty);
+        }
+    }
+
+    // MARK: Search
+
+    /// <summary>The field's text changed (typed, or cleared by a click): the results follow. It only shows or hides,
+    /// never selects, so a reveal a result's click started is kept (WinUI raises this after the change).</summary>
+    private void OnSearchChanged(object sender, TextChangedEventArgs e) => ShowSearch(_search.Text);
+
+    /// <summary>Escape in the field clears it.</summary>
+    private void OnSearchKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != VirtualKey.Escape || _search.Text.Length == 0)
+            return;
+        e.Handled = true;
+        EndSearch();
+    }
+
+    /// <summary>
+    /// Shows the search for <paramref name="text"/> (trimmed; empty ends it): the matching rows in place of the page,
+    /// "No settings match" when none does, and in the panes' list only the panes with a match (SettingsSidebarView's
+    /// visibleSections). Matching is a filter of ~80 rows in memory, done in this call.
+    /// </summary>
+    private void ShowSearch(string text)
+    {
+        string query = text.Trim();
+        if (string.Equals(query, _query, StringComparison.Ordinal))
+            return;
+        _query = query;
+        bool searching = query.Length > 0;
+        IReadOnlyList<SettingsSearchItem> hits = searching ? SettingsSearch.Matching(query, SettingsSearch.All) : [];
+        HashSet<string>? panes = searching ? [.. hits.Select(hit => hit.Pane)] : null;
+        foreach (var (rowId, (_, _, host)) in _rowsById)
+            host.Visibility = panes is null || panes.Contains(rowId) ? Visibility.Visible : Visibility.Collapsed;
+        ShowRowSelection();
+
+        _resultRows.Children.Clear();
+#if HISTQ_QA
+        _hitItems.Clear();
+#endif
+        if (!searching)
+        {
+            _results.Visibility = Visibility.Collapsed;
+            _pages.Visibility = Visibility.Visible;
+            return;
+        }
+
+        if (hits.Count == 0)
+        {
+            _resultRows.Children.Add(new TextBlock
+            {
+                Text = $"No settings match \"{DisplayText.Sanitize(query)}\"",
+                FontSize = 13,
+                Opacity = 0.6,
+                TextWrapping = TextWrapping.Wrap,
+            });
+        }
+
+        foreach (SettingsSearchItem hit in hits)
+            _resultRows.Children.Add(HitRow(hit));
+        _results.ChangeView(null, 0, null, true);
+        _pages.Visibility = Visibility.Collapsed;
+        _results.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>Clears the query and shows the pages again, in this call.</summary>
+    private void EndSearch()
+    {
+        if (_search.Text.Length > 0)
+            _search.Text = string.Empty;
+        ShowSearch(string.Empty);
+    }
+
+    /// <summary>A result (SettingsSearchResults' row): the pane's glyph, the row's path and a chevron, as a capsule
+    /// button; its click opens the row.</summary>
+    private Button HitRow(SettingsSearchItem hit)
+    {
+        string glyph = SettingsPanes.Find(hit.Pane)?.Glyph ?? string.Empty;
+        var label = new Grid { ColumnSpacing = 8 };
+        label.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(20) });
+        label.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        label.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        label.Children.Add(new FontIcon { Glyph = glyph, FontSize = 14, Opacity = 0.6 });
+        var path = new TextBlock
+        {
+            Text = hit.Path,
+            FontSize = 13,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(path, 1);
+        label.Children.Add(path);
+        var chevron = new FontIcon { Glyph = "\uE76C", FontSize = 10, Opacity = 0.4 };
+        Grid.SetColumn(chevron, 2);
+        label.Children.Add(chevron);
+        var button = new Button
+        {
+            Content = label,
+            Height = RowHeight,
+            Padding = new Thickness(10, 0, 10, 0),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            CornerRadius = new CornerRadius(RowHeight / 2),
+        };
+        TabStrip.StyleButton(
+            button, _clear, PaletteResources.Brush("HoverFillBrush"), PaletteResources.Brush("PressedFillBrush"));
+        AutomationProperties.SetName(button, hit.Path);
+        button.Click += (_, _) => OpenHit(hit);
+#if HISTQ_QA
+        _hitItems.Add(hit);
+#endif
+        return button;
+    }
+
+    /// <summary>A result's click: the search ends and its pane shows in this call (its skeleton until it is built), then
+    /// its row is scrolled to and flashed (else its group, else the page), as the AI chat's Show in Settings does. The
+    /// focus goes back to the panes' list.</summary>
+    private void OpenHit(SettingsSearchItem hit)
+    {
+        EndSearch();
+        Reveal(hit.Pane, hit.RowId, hit.Group);
+        if (_rowsById.TryGetValue(SelectedPane, out var row))
+            row.Button.Focus(FocusState.Programmatic);
     }
 
     // MARK: Reveal
@@ -482,6 +682,55 @@ internal sealed class SettingsWindow : Window
     }
 
 #if HISTQ_QA
+    /// <summary>QA: the results listed now, in their order.</summary>
+    private readonly List<SettingsSearchItem> _hitItems = [];
+
+    /// <summary>QA: <paramref name="query"/> typed in the search field, its results shown in this call.</summary>
+    internal void QaSearch(string query)
+    {
+        _search.Text = query;
+        ShowSearch(query);
+    }
+
+    /// <summary>QA: the results listed now.</summary>
+    internal IReadOnlyList<SettingsSearchItem> QaHits => _hitItems;
+
+    /// <summary>QA: a listed result clicked (its click's path); false when <paramref name="hit"/> is not
+    /// listed.</summary>
+    internal bool QaOpenHit(SettingsSearchItem hit)
+    {
+        if (!_hitItems.Contains(hit))
+            return false;
+        OpenHit(hit);
+        return true;
+    }
+
+    /// <summary>QA: pane <paramref name="id"/>'s page is built, shows and shows its rows (not its skeleton).</summary>
+    internal bool QaPageShown(string id) =>
+        string.Equals(SelectedPane, id, StringComparison.Ordinal) && _pages.Visibility == Visibility.Visible
+        && _built.TryGetValue(id, out BuiltPane? page) && page.Scroll.Visibility == Visibility.Visible
+        && page.Content is not ISettingsRevealPane { IsContentShown: false };
+
+    /// <summary>QA: where row <paramref name="rowId"/> of pane <paramref name="paneId"/> is: whether the pane tags it
+    /// (<paramref name="Tagged"/>), shows it now (<paramref name="Shown"/>) and has all of it inside its scroller's
+    /// viewport (<paramref name="InView"/>, 1 epx of slack), with its top and bottom in the viewport.</summary>
+    internal readonly record struct QaRowPlace(bool Tagged, bool Shown, bool InView, double Top, double Bottom,
+        double Viewport);
+
+    internal QaRowPlace QaRow(string paneId, string rowId)
+    {
+        if (!_built.TryGetValue(paneId, out BuiltPane? page) || page.Content is not ISettingsRevealPane revealable
+            || revealable.RevealRow(rowId) is not { } row)
+            return new QaRowPlace(false, false, false, 0, 0, 0);
+        if (Showing(row, page.Host) is null || page.Scroll.Visibility != Visibility.Visible)
+            return new QaRowPlace(true, false, false, 0, 0, page.Scroll.ViewportHeight);
+        Point at = row.TransformToVisual(page.Scroll).TransformPoint(new Point(0, 0));
+        double top = Math.Round(at.Y, 1);
+        double bottom = Math.Round(at.Y + row.ActualHeight, 1);
+        double viewport = page.Scroll.ViewportHeight;
+        return new QaRowPlace(true, true, top >= -1 && bottom <= viewport + 1, top, bottom, viewport);
+    }
+
     /// <summary>QA: pane <paramref name="id"/> is selected and shows, built (its page visible) or as the
     /// skeleton.</summary>
     internal bool QaShowsPane(string id) =>
@@ -531,6 +780,9 @@ internal sealed class SettingsWindow : Window
         foreach (SettingsPane pane in SettingsPanes.All)
             _rows.Children.Add(Row(pane));
         _rows.KeyDown += OnRowsKeyDown;
+        AutomationProperties.SetName(_search, "Search settings");
+        _search.TextChanged += OnSearchChanged;
+        _search.KeyDown += OnSearchKeyDown;
         var sidebar = new Border
         {
             Background = PaletteResources.Brush("SheetCardBrush"),
@@ -541,11 +793,25 @@ internal sealed class SettingsWindow : Window
             Child = _rows,
         };
         AutomationProperties.SetName(sidebar, "Settings sections");
-        body.Children.Add(sidebar);
+        // The search field above the panes' list (the Mac's grows in the header, which is the drag area here).
+        var column = new Grid { RowSpacing = 8 };
+        column.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        column.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        column.Children.Add(_search);
+        Grid.SetRow(sidebar, 1);
+        column.Children.Add(sidebar);
+        body.Children.Add(column);
 
         _pages.Children.Add(_skeleton);
         Grid.SetColumn(_pages, 1);
         body.Children.Add(_pages);
+        Border results = Card(_resultRows);
+        results.Padding = (Thickness)Application.Current.Resources["CardRowsPadding"];
+        results.Margin = new Thickness(0, 0, 8, 0);
+        AutomationProperties.SetName(results, "Search results");
+        _results.Content = results;
+        Grid.SetColumn(_results, 1);
+        body.Children.Add(_results);
 
         return new Border
         {
@@ -575,7 +841,12 @@ internal sealed class SettingsWindow : Window
         };
         TabStrip.StyleButton(button, _clear, PaletteResources.Brush("HoverFillBrush"), PaletteResources.Brush("PressedFillBrush"));
         AutomationProperties.SetName(button, pane.Title);
-        button.Click += (_, _) => Select(pane.Id);
+        // A pane's click ends the search too (SettingsSidebarView.select).
+        button.Click += (_, _) =>
+        {
+            EndSearch();
+            Select(pane.Id);
+        };
         var capsule = new Border
         {
             Background = _clear,
@@ -584,14 +855,16 @@ internal sealed class SettingsWindow : Window
             CornerRadius = new CornerRadius(RowHeight / 2),
             IsHitTestVisible = false,
         };
-        _rowsById[pane.Id] = (capsule, button);
-        return new Grid { Children = { capsule, button } };
+        var host = new Grid { Children = { capsule, button } };
+        _rowsById[pane.Id] = (capsule, button, host);
+        return host;
     }
 
     /// <summary>Up/Down in the list: the previous or next pane, stopping at the ends; the focus follows.</summary>
     private void OnRowsKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key is not (VirtualKey.Up or VirtualKey.Down))
+        // While searching the list holds only the panes with a match: Up/Down move nothing (SettingsSidebarView).
+        if (e.Key is not (VirtualKey.Up or VirtualKey.Down) || _query.Length > 0)
             return;
         IReadOnlyList<SettingsPane> all = SettingsPanes.All;
         int at = -1;

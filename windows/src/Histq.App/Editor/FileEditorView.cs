@@ -25,9 +25,10 @@ namespace Histq.App.Editor;
 /// The file editor's text (EditorTextHost, EditorTextController, EditorTextView/EditorScrollView and EditorLineRuler in
 /// FileEditorView.swift at 52c12c9): a RichEditBox used as a plain-text editor (paste as plain text, no spelling, no
 /// text prediction, no formatting keys, the code font at codeFontSize, Wrap Lines from diffWrapLines), the line
-/// numbers beside it in step with its scroll viewer, the find bar above it (Ctrl+F; Esc closes the bar first and
-/// otherwise goes on to the parent), syntax colours (<see cref="EditorColours"/>) and its own undo history. Ctrl+S is
-/// taken here (<see cref="SaveRequested"/>), so the control never keeps it from the save.
+/// numbers beside it in step with its scroll viewer, the find bar above it (<see cref="OpenFind"/>: Find's key, from
+/// the window's root; Esc closes the bar first and otherwise goes on to the parent), syntax colours
+/// (<see cref="EditorColours"/>) and its own undo history. Find and Save run from their live keys at the window's root
+/// (<see cref="Accelerators"/>), before the control sees them, so a rebound key never fires from its old one.
 /// <para>
 /// Text in and out: <see cref="SetText"/> takes LF text, <see cref="GetLfText"/> reads the control's text back. The
 /// RichEditBox stores every line break as CR and ends its text with a paragraph mark of its own: LF goes in as CR, and
@@ -65,6 +66,9 @@ internal sealed partial class FileEditorView : Grid
     private readonly EditorFind _find;
     private readonly EditorColours _colours;
 
+    /// <summary>The live keys (<see cref="SaveRequested"/>'s fallback).</summary>
+    private readonly ShortcutStore _shortcuts;
+
     /// <summary>Typing paused: the edits since the last read become an undo step and the colours' rescan.</summary>
     private readonly DispatcherQueueTimer _pause;
 
@@ -72,7 +76,7 @@ internal sealed partial class FileEditorView : Grid
     private readonly List<TextEdit> _redo = [];
     private readonly FontFamily _codeFont = new(CodeFont);
     private readonly Brush _numberBrush = new SolidColorBrush(DiffPalette.Current.LineNumber);
-    private readonly double _fontSize;
+    private double _fontSize;
 
     private ScrollViewer? _scroll;
 
@@ -100,6 +104,7 @@ internal sealed partial class FileEditorView : Grid
     internal FileEditorView(string path, WindowManager manager)
     {
         _fontSize = manager.Preferences.Get<double>(PrefKey.CodeFontSize);
+        _shortcuts = manager.Shortcuts;
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
@@ -183,7 +188,8 @@ internal sealed partial class FileEditorView : Grid
     /// <summary>The colours of the visible lines were applied after a load or an edit (QA: keyToColours).</summary>
     internal event Action? ColoursApplied;
 
-    /// <summary>Ctrl+S in the text: the file is saved.</summary>
+    /// <summary>Save's live key reached the text (a fallback: the window's root takes it first): the file is
+    /// saved.</summary>
     internal event Action? SaveRequested;
 
     /// <summary>When the last key reached the text (<see cref="Stopwatch.GetTimestamp"/>; QA: keyToPaint and
@@ -291,7 +297,8 @@ internal sealed partial class FileEditorView : Grid
         _box.Document.Selection.TypeText(text);
     }
 
-    /// <summary>Ctrl+F: shows the find bar (or, while open, focuses it again).</summary>
+    /// <summary>Find (its live key, from the window's root): shows the find bar (or, while open, focuses it
+    /// again).</summary>
     internal void OpenFind() => _findBar.Open();
 
     internal void CloseFind() => _findBar.Close();
@@ -302,6 +309,28 @@ internal sealed partial class FileEditorView : Grid
         ITextSelection selection = _box.Document.Selection;
         selection.SetRange(start, start + length);
         selection.ScrollIntoView(PointOptions.None);
+    }
+
+    /// <summary>The code font size (codeFontSize): the text, the line numbers and the ruler's width follow at once
+    /// (View › Zoom; M11 task 8.5). UI thread.</summary>
+    internal double CodeFontSize
+    {
+        get => _fontSize;
+        set
+        {
+            if (!double.IsFinite(value) || value == _fontSize || _released)
+                return;
+            _fontSize = value;
+            _box.FontSize = value;
+            foreach (UIElement child in _ruler.Children)
+            {
+                if (child is TextBlock label)
+                    label.FontSize = value;
+            }
+
+            ShowRulerWidth();
+            QueueRuler();
+        }
     }
 
     /// <summary>The view is dropped: no read, colour or search runs any more.</summary>
@@ -444,6 +473,15 @@ internal sealed partial class FileEditorView : Grid
 
         if (control && !other && !_composing)
         {
+            // Save's key as bound now. The window's root (Accelerators) takes it first, as Find (the shown repo
+            // layout's Find opens this find bar): a fallback only, never the old key once Save is rebound.
+            if (Accelerators.ComboOf(e.Key) is { } combo && _shortcuts.Combos(ShortcutCommand.Save).Contains(combo))
+            {
+                SaveRequested?.Invoke();
+                e.Handled = true;
+                return;
+            }
+
             switch (e.Key)
             {
                 // The control's paragraph and script formats (alignment, bullets, subscript, superscript), which
@@ -462,14 +500,6 @@ internal sealed partial class FileEditorView : Grid
                     return;
                 case VirtualKey.Z:
                     UndoText();
-                    e.Handled = true;
-                    return;
-                case VirtualKey.F when !shift:
-                    OpenFind();
-                    e.Handled = true;
-                    return;
-                case VirtualKey.S when !shift:
-                    SaveRequested?.Invoke();
                     e.Handled = true;
                     return;
             }

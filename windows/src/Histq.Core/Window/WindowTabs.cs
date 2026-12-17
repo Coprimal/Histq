@@ -176,7 +176,21 @@ public sealed class WindowTabs
 
     /// <summary>Where the normal tabs end (the archive's tabs, the popped-out archived tab and the other tabs of its
     /// repo, come after them): new tabs go here. Ported from WindowModel.swift at 888c259.</summary>
-    public int NormalEnd => tabs.FindIndex(tab => tab.Archived) is var index and >= 0 ? index : tabs.Count;
+    public int NormalEnd => FirstArchivedIndex(tabs);
+
+    /// <summary>The index of the first archived tab of <paramref name="tabs"/> (the popped-out archived tab, where the
+    /// archive's tabs start), else their count: the one rule <see cref="NormalEnd"/> and the tab layouts read (the
+    /// Mac's <c>tabs.firstIndex(where: \.archived) ?? tabs.count</c>, WindowModel.swift at d4ecc67).</summary>
+    public static int FirstArchivedIndex(IReadOnlyList<Tab> tabs)
+    {
+        var index = 0;
+        while (index < tabs.Count && !tabs[index].Archived)
+        {
+            index += 1;
+        }
+
+        return index;
+    }
 
     /// <summary>The archive's tabs, from <see cref="NormalEnd"/> on: the popped-out archived tab, then the other tabs of
     /// its repo. Ported from WindowModel.swift at 888c259.</summary>

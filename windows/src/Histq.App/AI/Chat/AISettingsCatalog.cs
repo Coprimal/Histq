@@ -1,4 +1,5 @@
-// The AI chat's settings catalog: one row per switch and choice of Settings › General and AI (the AI may propose a value
+// The AI chat's settings catalog: one row per switch and choice of Settings › General, Appearance, AI and Terminal (the
+// AI may propose a value
 // for it), and one locked row per setting only the user may change (a key, a binary Histq runs, a prompt, a privacy
 // switch, the Profiles / SSH / Integrations pages), which the AI can only point to. Each row has a stable id (saved in
 // chats), its Settings location (the page, the row Open in Settings reveals, and the path a card shows), its
@@ -6,20 +7,27 @@
 // uses. Values are the strings the tools pass: "on"/"off", a choice's stored value, numbers as their digits ("3",
 // "30000"). Nothing is written until Apply, which decodes the call again through `AISettingsTools.Decode` against the
 // rows of that moment and refuses a locked row or a value no longer allowed. Ported from AISettingsCatalog.swift at
-// ee39bcc (reading 52-153, rows 154-283, row builders 284-476; 75c71c7, fcbd257, 33aa404).
+// ee39bcc (reading 52-153, rows 154-283, row builders 284-476; 75c71c7, fcbd257, 33aa404); the General and Appearance
+// rows ported from AISettingsCatalog.swift at d4ecc67 (M11 task 5.3).
 //
 // Windows:
-// - Only the rows Windows' Settings has: General's fetch, notification, merge tool and avatar rows (GeneralFetchPane),
-//   the AI page (AIPane), the Terminal page (TerminalPane; its shell locked), and the Profiles, SSH and Integrations
-//   pages. Appearance (M11) rows are absent, not stubbed, as are the General rows Windows has no control for yet
-//   (default profile, pull, uncommitted changes, submodules, git executable).
+// - Only the rows Windows' Settings has: the General page (GeneralFetchPane; its default profile, merge tool and git
+//   executable locked), the Appearance page (AppearancePane, M11 task 5.3; Author emojis and the Sidebar rows are
+//   absent, as the page has no such rows yet), the AI page (AIPane), the Terminal page (TerminalPane; its shell
+//   locked), and the Profiles, SSH and Integrations pages. Windows only (M11 task 7.1; the Mac's catalog has no such
+//   row): the Keyboard Shortcuts page (ShortcutsPane), locked, so the chat can point to it but never changes a key.
 // - The terminal font's choices are "" (the default) and the installed monospaced families, listed once off the UI
 //   thread (MonospaceFonts) at the first settings tool call or the first check of a font proposal, then the rows are
 //   built again; until then only "" is allowed, so a font proposal is refused rather than checked against nothing. As
 //   for the other numbers, a font, size or scrollback set by hand reads as itself but is not offered.
-// - "Commit avatars" keeps the Mac id but sits on the General page (General › Avatars), where Windows shows it until
-//   M11, and is written through WindowManager.SetAvatarMode, so every graph draws it again; "Show AI features" through
-//   AISetup.SetShowFeatures; the others through WindowManager.SetPreference.
+// - The rows whose value an open window holds are written through its WindowManager setter, as the Appearance page
+//   writes them: the layout (SetLayoutPreset, only a change: Focus picked in Focus would leave it), the tab position
+//   (SetTabPosition), the row height (SetRowDensity), the date format (SetDateFormat), the lane colors
+//   (SetLaneColors), the other worktrees' fading (SetFadeOtherWorktrees), the avatars (SetAvatarMode) and the graph
+//   columns (SetGraphColumns); "Show AI features" through AISetup.SetShowFeatures; the others through
+//   WindowManager.SetPreference.
+// - "Default tab icon" takes one emoji (TabEmoji.Normalized of the value, which must be one already) or "" (the book);
+//   an uploaded image reads as "image", which no proposal can write, and a proposal of an image reference is refused.
 // - The rows are fixed but for the provider rows' group (the active provider's); the values they show live in one
 //   snapshot, read off the UI thread at startup and again on the preference write worker after each write of a catalog
 //   key (WindowManager.PreferenceChanged, as AISetup follows its switches), then swapped in one step: the UI thread
@@ -64,7 +72,8 @@ internal static class AISettingsCatalog
     /// give tool values; a locked row has neither.</summary>
     internal sealed class Row(
         AISettingDescriptor descriptor, Location location, Func<Preferences, string>? read,
-        Action<WindowManager, string>? write, Func<string, string>? label = null)
+        Action<WindowManager, string>? write, Func<string, string>? label = null,
+        Func<string, string?>? canonical = null)
     {
         internal AISettingDescriptor Descriptor { get; } = descriptor;
 
@@ -76,6 +85,9 @@ internal static class AISettingsCatalog
 
         /// <summary>The value as Settings names it ("Errors only", "10k tokens", "On").</summary>
         internal Func<string, string> Label { get; } = label ?? (value => value);
+
+        /// <summary>The value a text row writes for an allowed one; null refuses it (a text row's own rule).</summary>
+        internal Func<string, string?>? Canonical { get; } = canonical;
 
         internal string Id => Descriptor.Id;
     }
@@ -92,17 +104,26 @@ internal static class AISettingsCatalog
     private sealed record Pane(string Id, string Title);
 
     private static readonly Pane General = new("general", "General");
+    private static readonly Pane Appearance = new("appearance", "Appearance");
     private static readonly Pane AI = new("ai", "AI");
     private static readonly Pane Terminal = new("terminal", "Terminal");
     private static readonly Pane Profiles = new("profiles", "Profiles");
     private static readonly Pane Ssh = new("ssh", "SSH");
     private static readonly Pane Integrations = new("integrations", "Integrations");
+    private static readonly Pane Shortcuts = new("shortcuts", "Keyboard Shortcuts");
 
     /// <summary>The preferences the rows read (and the active provider, whose group the provider rows point at): a write
-    /// of one reads the values again. Not to be changed (QaAISettingCardRun counts its writes by it).</summary>
+    /// of one reads the values again. Never changed at run time (QaAISettingCardRun counts its writes by it); a new
+    /// row's key joins it here.</summary>
     internal static readonly HashSet<PrefKey> Keys =
     [
-        PrefKey.AutoFetchMinutes, PrefKey.PruneOnFetch, PrefKey.ToastLevel, PrefKey.AvatarMode, PrefKey.AiShowFeatures,
+        PrefKey.PullMode, PrefKey.AutoStash, PrefKey.AutoFetchMinutes, PrefKey.PruneOnFetch,
+        PrefKey.AutoUpdateSubmodules, PrefKey.ToastLevel, PrefKey.TabPosition, PrefKey.DefaultTabEmoji,
+        PrefKey.DefaultTabIconColor, PrefKey.LayoutPreset, PrefKey.CardBorders, PrefKey.AvatarMode, PrefKey.DateFormat,
+        PrefKey.RowDensity, PrefKey.TextSize, PrefKey.CommitOrder, PrefKey.LaneColors, PrefKey.GraphFadeOtherWorktrees,
+        PrefKey.GraphShowMessage, PrefKey.GraphShowAuthor, PrefKey.GraphShowDate, PrefKey.FileListMode,
+        PrefKey.ShowFileSizes, PrefKey.CommitBoxPosition, PrefKey.StagedPosition, PrefKey.DiffDefaultMode,
+        PrefKey.DiffIgnoreWhitespace, PrefKey.CodeFontSize, PrefKey.DiffWrapLines, PrefKey.AiShowFeatures,
         PrefKey.AiProvider, PrefKey.AiResponseLanguage, PrefKey.AiCommitLanguage, PrefKey.AiCommitSummaryOnly,
         PrefKey.AiCatchUpWarnTokens, PrefKey.TerminalFontName, PrefKey.TerminalFontSize, PrefKey.TerminalCursor,
         PrefKey.TerminalScrollback, PrefKey.TerminalBoldText, PrefKey.TerminalOpenWithNewTab,
@@ -233,6 +254,17 @@ internal static class AISettingsCatalog
     internal static string? Check(string id, string value) =>
         Validated(Volatile.Read(ref s_snapshot), id, value).Value;
 
+    /// <summary>Row <paramref name="id"/> already holds the value Apply would write for <paramref name="value"/> (the
+    /// values read, the value allowed): a proposal card says "Already set" rather than "10 min → 10 min" with an Apply
+    /// that writes nothing. Windows (M11 task 14.2): the Mac's card at d4ecc67 still shows the change.</summary>
+    internal static bool IsCurrent(string id, string value)
+    {
+        Snapshot snapshot = Volatile.Read(ref s_snapshot);
+        return snapshot.Loaded && Validated(snapshot, id, value).Value is { } allowed
+            && snapshot.Values.TryGetValue(id, out string? current)
+            && string.Equals(current, allowed, StringComparison.Ordinal);
+    }
+
     // MARK: Tools
 
     /// <summary>One settings tool call of the chat (<see cref="AISettingsTools"/>) against the rows of now, once the
@@ -335,7 +367,9 @@ internal static class AISettingsCatalog
         return request switch
         {
             AISettingsTools.Request.Propose propose when snapshot.RowOf(propose.Row.Id) is { Write: not null } row =>
-                (row, propose.Value, null),
+                row.Canonical is { } canonical
+                    ? canonical(propose.Value) is { } kept ? (row, kept, null) : (null, null, Refusal.NotAllowed)
+                    : (row, propose.Value, null),
             AISettingsTools.Request.Locked => (null, null, Refusal.Locked),
             _ => (null, null, Refusal.NotAllowed),
         };
@@ -343,18 +377,28 @@ internal static class AISettingsCatalog
 
     // MARK: Rows
 
-    /// <summary>Every row, in the pages' order (General, AI, Terminal, then the locked pages); the provider rows point at
-    /// <paramref name="provider"/>'s group, the terminal font offers <paramref name="fonts"/>.</summary>
+    /// <summary>Every row, in the pages' order (General, Appearance, AI, Terminal, then the locked pages); the provider
+    /// rows point at <paramref name="provider"/>'s group, the terminal font offers <paramref name="fonts"/>.</summary>
     private static List<Row> Build(AIProvider provider, IReadOnlyList<string> fonts)
     {
         List<Row> rows =
         [
             // General
+            Locked("default_profile", "Default Profile", General, "New tabs", "Default profile"),
+            Choice("pull", "Pull", General, "Pull and fetch", "Pull", PrefKey.PullMode,
+                [.. GeneralFetchPane.PullModes.Select(mode => mode.Value)], GeneralFetchPane.PullTitle,
+                read: preferences => Known(GeneralFetchPane.PullModes, preferences.Get<string>(PrefKey.PullMode))),
+            Choice("uncommitted_changes", "Uncommitted Changes", General, "Pull and fetch", "Uncommitted changes",
+                PrefKey.AutoStash, [.. GeneralFetchPane.AutoStashModes.Select(mode => mode.Value)],
+                value => Title(GeneralFetchPane.AutoStashModes, value),
+                read: preferences => Known(GeneralFetchPane.AutoStashModes, preferences.Get<string>(PrefKey.AutoStash))),
             IntChoice("fetch_automatically", "Fetch Automatically", General, "Pull and fetch", "Fetch automatically",
                 PrefKey.AutoFetchMinutes, GeneralFetchPane.Intervals,
                 minutes => minutes == 0 ? "Off" : $"{minutes} min"),
             Toggle("prune_on_fetch", "Prune on Fetch", General, "Pull and fetch", "Prune on fetch",
                 PrefKey.PruneOnFetch),
+            Toggle("update_submodules_automatically", "Update Submodules Automatically", General, "Pull and fetch",
+                "Update submodules automatically", PrefKey.AutoUpdateSubmodules),
             // As the page reads it: anything but "errors" is All (ToastLevel.current).
             Choice("operation_toasts", "Operation Toasts", General, "Notifications", "Operation toasts",
                 PrefKey.ToastLevel, [.. GeneralFetchPane.ToastLevels.Select(level => level.Value)],
@@ -366,13 +410,88 @@ internal static class AISettingsCatalog
                     ? "errors"
                     : "all"),
             Locked("external_merge_tool", "External Merge Tool", General, "Merge tool", "External merge tool"),
-            // Windows: on the General page until M11 (the Mac's Appearance › Avatars); an unknown stored mode reads as
-            // Generated, as the page shows it.
-            Choice("commit_avatars", "Commit Avatars", General, "Avatars", "Commit avatars", PrefKey.AvatarMode,
+            Locked("git_executable", "Git Executable", General, "Git", "Git executable"),
+
+            // Appearance (each read as the page shows it: an unknown stored value reads as what the app draws)
+            Choice("tab_position", "Tab Position", Appearance, "Tabs", "Tab position", PrefKey.TabPosition,
+                [.. AppearancePane.TabPositionOptions.Select(position => position.Value)],
+                value => Title(AppearancePane.TabPositionOptions, value),
+                read: preferences => Known(AppearancePane.TabPositionOptions, preferences.Get<string>(PrefKey.TabPosition)),
+                write: (manager, value) => manager.SetTabPosition(
+                    value == "left" ? Shell.Tabs.TabPosition.Left : Shell.Tabs.TabPosition.Top)),
+            DefaultTabIcon(),
+            Choice("default_icon_color", "Default Icon Color", Appearance, "Tabs", "Default icon color",
+                PrefKey.DefaultTabIconColor, [.. AppearancePane.IconColors.Select(color => color.Value)],
+                value => Title(AppearancePane.IconColors, value),
+                read: preferences => AppearancePane.IconColorName(preferences.Get<int>(PrefKey.DefaultTabIconColor)),
+                write: (manager, value) =>
+                    _ = manager.SetPreference(PrefKey.DefaultTabIconColor, AppearancePane.IconColorIndex(value))),
+            Choice("panel_layout", "Layout", Appearance, "Panels", "Layout", PrefKey.LayoutPreset,
+                [.. AppearancePane.Layouts.Select(layout => layout.Value)], value => Title(AppearancePane.Layouts, value),
+                read: preferences => LayoutPreset.Resolve(preferences.Get<string>(PrefKey.LayoutPreset)).RawValue,
+                write: (manager, value) =>
+                {
+                    LayoutPreset preset = LayoutPreset.Resolve(value);
+                    if (preset != manager.CurrentLayoutPreset)
+                        manager.SetLayoutPreset(preset);
+                }),
+            Toggle("card_borders", "Card Borders", Appearance, "Panels", "Card borders", PrefKey.CardBorders),
+            // An unknown stored mode reads as Generated, as the page shows it.
+            Choice("commit_avatars", "Commit Avatars", Appearance, "Avatars", "Commit avatars", PrefKey.AvatarMode,
                 [.. AvatarModes.Offered.Select(AvatarModes.Name)],
-                value => GeneralFetchPane.AvatarTitle(AvatarModes.Parse(value)),
+                value => AppearancePane.AvatarTitle(AvatarModes.Parse(value)),
                 read: preferences => AvatarModes.Name(AvatarModes.Parse(preferences.Get<string>(PrefKey.AvatarMode))),
                 write: (manager, value) => manager.SetAvatarMode(value)),
+            // A format set by hand reads as itself but is not offered.
+            Choice("date_format", "Date Format", Appearance, "Commit list", "Date format", PrefKey.DateFormat,
+                AppearancePane.DateFormats, AppearancePane.DateSample,
+                write: (manager, value) => manager.SetDateFormat(value)),
+            Choice("row_height", "Row Height", Appearance, "Commit list", "Row height", PrefKey.RowDensity,
+                [.. AppearancePane.RowDensities.Select(density => density.Value)],
+                value => Title(AppearancePane.RowDensities, value),
+                read: preferences => Known(AppearancePane.RowDensities, preferences.Get<string>(PrefKey.RowDensity), 1),
+                write: (manager, value) => manager.SetRowDensity(value)),
+            Choice("text_size", "Text Size", Appearance, "Commit list", "Text size", PrefKey.TextSize,
+                [.. AppearancePane.TextSizes.Select(size => size.Value)], value => Title(AppearancePane.TextSizes, value),
+                read: preferences => Known(AppearancePane.TextSizes, preferences.Get<string>(PrefKey.TextSize), 1)),
+            Choice("commit_order", "Commit Order", Appearance, "Commit list", "Commit order", PrefKey.CommitOrder,
+                [.. AppearancePane.CommitOrders.Select(order => order.Value)],
+                value => Title(AppearancePane.CommitOrders, value),
+                read: preferences => Known(AppearancePane.CommitOrders, preferences.Get<string>(PrefKey.CommitOrder))),
+            Choice("lane_colors", "Lane Colors", Appearance, "Commit list", "Lane colors", PrefKey.LaneColors,
+                [.. AppearancePane.LaneColorOptions.Select(colors => colors.Value)],
+                value => Title(AppearancePane.LaneColorOptions, value),
+                read: preferences => Known(AppearancePane.LaneColorOptions, preferences.Get<string>(PrefKey.LaneColors)),
+                write: (manager, value) => manager.SetLaneColors(value)),
+            Toggle("fade_other_worktrees", "Fade Other Worktrees", Appearance, "Commit list", "Fade other worktrees",
+                PrefKey.GraphFadeOtherWorktrees, (manager, on) => manager.SetFadeOtherWorktrees(on)),
+            Column("commit_message_column", "Commit Message Column", "Commit message", PrefKey.GraphShowMessage,
+                Graph.GraphColumn.Message),
+            Column("author_column", "Author Column", "Author", PrefKey.GraphShowAuthor, Graph.GraphColumn.Author),
+            Column("time_column", "Time Column", "Time", PrefKey.GraphShowDate, Graph.GraphColumn.Date),
+            Choice("file_list_layout", "File List Layout", Appearance, "File lists", "Layout", PrefKey.FileListMode,
+                [.. AppearancePane.FileListModes.Select(mode => mode.Value)],
+                value => Title(AppearancePane.FileListModes, value),
+                read: preferences => Known(AppearancePane.FileListModes, preferences.Get<string>(PrefKey.FileListMode))),
+            Toggle("file_sizes", "File Sizes", Appearance, "File lists", "File sizes", PrefKey.ShowFileSizes),
+            Choice("commit_box", "Commit Box", Appearance, "WIP panel", "Commit box", PrefKey.CommitBoxPosition,
+                [.. AppearancePane.CommitBoxPositions.Select(position => position.Value)],
+                value => Title(AppearancePane.CommitBoxPositions, value),
+                read: preferences =>
+                    Known(AppearancePane.CommitBoxPositions, preferences.Get<string>(PrefKey.CommitBoxPosition), 1)),
+            Choice("staged_card", "Staged Card", Appearance, "WIP panel", "Staged", PrefKey.StagedPosition,
+                [.. AppearancePane.StagedPositions.Select(position => position.Value)],
+                value => Title(AppearancePane.StagedPositions, value),
+                read: preferences =>
+                    Known(AppearancePane.StagedPositions, preferences.Get<string>(PrefKey.StagedPosition), 1)),
+            Choice("diff_default_view", "Diff Default View", Appearance, "Diff", "Default view", PrefKey.DiffDefaultMode,
+                [.. AppearancePane.DiffViews.Select(mode => mode.Value)], value => Title(AppearancePane.DiffViews, value),
+                read: preferences => DiffModes.Name(DiffModes.Parse(preferences.Get<string>(PrefKey.DiffDefaultMode)))),
+            Toggle("ignore_whitespace", "Ignore Whitespace", Appearance, "Diff", "Ignore whitespace",
+                PrefKey.DiffIgnoreWhitespace),
+            DoubleChoice("code_font_size", "Code Font Size", Appearance, "Diff", "Code font size", PrefKey.CodeFontSize,
+                AppearancePane.CodeFontSizes),
+            Toggle("wrap_long_lines", "Wrap Long Lines", Appearance, "Diff", "Wrap long lines", PrefKey.DiffWrapLines),
 
             // AI
             Toggle("show_ai_features", "Show AI Features", AI, null, "Show AI features", PrefKey.AiShowFeatures,
@@ -427,6 +546,8 @@ internal static class AISettingsCatalog
             Locked("profiles", "Profiles", Profiles, "Profiles", null),
             Locked("ssh", "SSH", Ssh, "SSH", null),
             Locked("integrations", "Integrations", Integrations, "Accounts", null),
+            // Windows only: the Mac's catalog has no Keyboard Shortcuts row. Open in Settings only, no chat edits.
+            Locked("keyboard_shortcuts", "Keyboard Shortcuts", Shortcuts, null, null),
         ];
         Debug.Assert(rows.Select(row => row.Id).Distinct(StringComparer.Ordinal).Count() == rows.Count,
             "AISettingsCatalog: an id is used twice");
@@ -529,6 +650,47 @@ internal static class AISettingsCatalog
                     ? stored
                     : AIResponseLanguage.English.RawValue;
             });
+    }
+
+    /// <summary><paramref name="stored"/> when <paramref name="options"/> has it, else the option at
+    /// <paramref name="fallback"/> (what the app draws for an unknown value).</summary>
+    private static string Known(IReadOnlyList<(string Value, string Title)> options, string? stored, int fallback = 0) =>
+        options.Any(option => string.Equals(option.Value, stored, StringComparison.Ordinal))
+            ? stored!
+            : options[fallback].Value;
+
+    /// <summary>The title of <paramref name="value"/> in <paramref name="options"/>; the value itself when it has
+    /// none.</summary>
+    private static string Title(IReadOnlyList<(string Value, string Title)> options, string value) =>
+        options.Where(option => string.Equals(option.Value, value, StringComparison.Ordinal))
+            .Select(option => option.Title).FirstOrDefault() ?? value;
+
+    /// <summary>Settings › Appearance › Graph columns: a switch written through WindowManager.SetGraphColumns, so every
+    /// graph shows or hides the column at once.</summary>
+    private static Row Column(string id, string title, string rowTitle, PrefKey key, Graph.GraphColumn column) =>
+        Toggle(id, title, Appearance, "Graph columns", rowTitle, key,
+            (manager, on) => manager.SetGraphColumns(manager.GraphColumns.Showing(column, on)));
+
+    /// <summary>One emoji, or "" for the book (AppearanceSettings' defaultTabIcon). An uploaded image is never
+    /// offered: its read is "image", which no proposal can write; a proposal that is not one emoji already (text, two
+    /// emojis, an image reference) is refused.</summary>
+    private static Row DefaultTabIcon()
+    {
+        const string image = "image";
+        Location location = Place("default_tab_icon", Appearance, "Tabs", "Default tab icon");
+        return new Row(
+            new AISettingDescriptor("default_tab_icon", "Default Tab Icon", location.Path,
+                new AISettingDescriptor.SettingKind.Text(16)), location,
+            preferences =>
+            {
+                string stored = preferences.Get<string>(PrefKey.DefaultTabEmoji);
+                return CustomIcon.IsRef(stored) ? image : stored;
+            },
+            (manager, value) => _ = manager.SetPreference(PrefKey.DefaultTabEmoji, value),
+            value => value.Length == 0 ? "None" : value == image ? "Image" : value,
+            value => value.Length == 0 ? ""
+                : !CustomIcon.IsRef(value) && TabEmoji.Normalized(value) is { } emoji
+                  && string.Equals(emoji, value.Trim(), StringComparison.Ordinal) ? emoji : null);
     }
 
     /// <summary>A row of the active provider's group (named after it), locked: a provider without that row (Base URL

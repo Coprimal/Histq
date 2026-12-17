@@ -308,9 +308,25 @@ public sealed class ThreeWayMerge : IEquatable<ThreeWayMerge>
         return first < 0 ? new LineRange(0, 0) : new LineRange(first, last + 1);
     }
 
+    /// <summary>
+    /// Whether Output before and after regions <paramref name="first"/> to <paramref name="last"/> (both included) is
+    /// byte for byte <paramref name="shown"/>'s: an edit of those regions changed nothing else (a line break added to or
+    /// dropped from the line before them would). False when the two merges do not have the same regions or the range is
+    /// not inside them. Cheap: the two merges share the arrays of the lines neither re-made, so most lines compare by
+    /// reference. Ported from ThreeWayMerge.matchesOutput (1b35df3); the Swift ClosedRange is first and last here.
+    /// </summary>
+    public bool MatchesOutput(ThreeWayMerge shown, int first, int last)
+    {
+        ArgumentNullException.ThrowIfNull(shown);
+        return SameOutsideOf(_regions, _outputBytes, shown._regions, shown._outputBytes, first, last);
+    }
+
     /// <summary>Replaces region <paramref name="index"/>'s Output with <paramref name="text"/> (split like the files; a
     /// missing final newline is added when more lines follow). Null drops the edit. Any region can be edited; an edited
-    /// conflict counts as resolved.</summary>
+    /// conflict counts as resolved. When Output outside the region stays byte for byte as it was
+    /// (<see cref="MatchesOutput"/>), only the region counts as re-rendered for <see cref="ChangedRegions"/>, so the
+    /// Output rows rebuild that region's rows alone (Windows mapping of the Mac's typed-edit check in
+    /// ConflictOutputView, 1b35df3).</summary>
     public void SetManualText(string? text, int index)
     {
         if (text is null)
@@ -322,7 +338,17 @@ public sealed class ThreeWayMerge : IEquatable<ThreeWayMerge>
             _manual[index] = ByteLines(Encoding.UTF8.GetBytes(text));
         }
 
+        // Render makes a new list of lines and new stamps: the old ones stay as they were.
+        var regions = (MergeRegion[])_regions.Clone();
+        var lines = _outputBytes;
+        var stamps = _stamps;
         Render();
+        if (stamps.Length == _regions.Length && SameOutsideOf(_regions, _outputBytes, regions, lines, index, index))
+        {
+            // The other regions' lines are the ones they had: their stamps say so.
+            stamps[index] = _stamps[index];
+            _stamps = stamps;
+        }
     }
 
     /// <summary>Drops every tick and manual edit: Output is as freshly loaded.</summary>
@@ -611,6 +637,46 @@ public sealed class ThreeWayMerge : IEquatable<ThreeWayMerge>
         }
 
         return data;
+    }
+
+    /// <summary><see cref="MatchesOutput"/> on the parts of two merges: the same number of regions, regions
+    /// <paramref name="first"/> to <paramref name="last"/> inside them, and the same Output lines before and after
+    /// those regions (by reference, else byte for byte).</summary>
+    private static bool SameOutsideOf(
+        MergeRegion[] regions, List<byte[]> lines, MergeRegion[] shownRegions, List<byte[]> shownLines, int first,
+        int last)
+    {
+        if (regions.Length != shownRegions.Length || first < 0 || last < first || last >= regions.Length)
+        {
+            return false;
+        }
+
+        var start = regions[first].Output.Start;
+        var end = regions[last].Output.End;
+        if (start != shownRegions[first].Output.Start || lines.Count - end != shownLines.Count - shownRegions[last].Output.End)
+        {
+            return false;
+        }
+
+        return SameRange(lines, 0, shownLines, 0, start)
+            && SameRange(lines, end, shownLines, shownRegions[last].Output.End, lines.Count - end);
+    }
+
+    /// <summary>Lines <paramref name="from"/> to <paramref name="from"/> + <paramref name="count"/> of
+    /// <paramref name="x"/> are those of <paramref name="y"/> from <paramref name="yFrom"/> (by reference, else byte
+    /// for byte).</summary>
+    private static bool SameRange(List<byte[]> x, int from, List<byte[]> y, int yFrom, int count)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            byte[] line = x[from + i], other = y[yFrom + i];
+            if (!ReferenceEquals(line, other) && !line.AsSpan().SequenceEqual(other))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool SameLines(IReadOnlyList<byte[]> x, IReadOnlyList<byte[]> y)

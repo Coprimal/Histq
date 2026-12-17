@@ -3,7 +3,8 @@
 // selected tab's operations (RepoTabSession.Activity), newest first, under the ones still running. Each row: the
 // outcome's mark (green success, orange warning, red failure: the toast's lane colors), its title, its detail and, for a
 // failure, git's message (its first lines), then the time in the dateFormat preference. Read-only; Escape or Close
-// closes it; the log lives in memory for the session's life. Windows deviations: a ContentDialog behind the window's
+// closes it; the log lives in memory for the tab's life (WindowManager keeps it per tab, so a layout unmounted to keep
+// fewer alive keeps it; M11 task 10.3). Windows deviations: a ContentDialog behind the window's
 // DialogGate in place of the Mac's modal card; a failure row has a Copy button (the toast's Copy Error text: title,
 // detail and the whole message) beside its selectable text; the rows past the first screenful are added on the next
 // dispatcher turns, so a full log (500) opens in the click's frame. Every text is shown sanitized

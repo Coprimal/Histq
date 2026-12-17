@@ -237,9 +237,16 @@ internal sealed partial class RepoTabSession
     /// (<see cref="SubmoduleReader.ChangeAsync"/>, only for a real folder: <see cref="SubmoduleFolder"/> and the reader's
     /// own link checks). Null when git records no gitlink change there. Windows deviation: the Mac reads both WIP sides
     /// for one card each; a Windows WIP target is one side. Throws what the reader throws, and
-    /// <see cref="OperationCanceledException"/>. The submodule list is read afresh each time (as the Mac's WIP case
-    /// does, RepoSession.swift 4580 at d4011a0), never the one handed out, which may lag a moved checkout. Any thread to
-    /// call; the read runs off the UI thread.
+    /// <see cref="OperationCanceledException"/>. The submodule list is read only for a WIP side and a compare against
+    /// the working tree, whose pointer or checkout comes from it, afresh each time (as the Mac's WIP case does,
+    /// RepoSession.swift 4678 at d4ecc67), never the one handed out, which may lag a moved checkout. A commit's, a
+    /// stash's or a two-commit compare's card reads its gitlinks alone, its checkout found by the reader's own check
+    /// (<see cref="SubmoduleReader.IsCheckout"/>: a real folder under the worktree, no link on the way, with its own
+    /// <c>.git</c>), so a <c>.gitmodules</c> the list can't read never fails it (the Mac's commit case,
+    /// RepoSession.swift 4666 at d4ecc67, reads no list either). Its <c>diff-tree</c> passes
+    /// <c>--ignore-submodules=dirty</c> (Windows deviation: the Mac's has none), so git takes no submodule's ignore rule
+    /// from <c>.gitmodules</c>: without it git parses that file on meeting a gitlink change and fails on a broken one.
+    /// Any thread to call; the read runs off the UI thread.
     /// </summary>
     internal Task<SubmodulePointer?> ReadSubmodulePointerAsync(FileTarget target, CancellationToken ct)
     {
@@ -252,8 +259,14 @@ internal sealed partial class RepoTabSession
             string root = WorktreeRoot;
             Dictionary<string, string> env = await ReadEnvironmentAsync(root, token).ConfigureAwait(false);
             string path = target.File.Path;
-            IReadOnlyList<Submodule> list = await ListSubmodulesAsync(token).ConfigureAwait(false);
-            Submodule? submodule = list.FirstOrDefault(each => string.Equals(each.Path, path, StringComparison.Ordinal));
+            bool worktreeSide = target.Wip is not null || target.Compare is { Head: null };
+            Submodule? submodule = null;
+            if (worktreeSide)
+            {
+                IReadOnlyList<Submodule> list = await ListSubmodulesAsync(token).ConfigureAwait(false);
+                submodule = list.FirstOrDefault(each => string.Equals(each.Path, path, StringComparison.Ordinal));
+            }
+
             string? head = submodule?.State is SubmoduleState.CheckedOut checkedOut ? checkedOut.Head : null;
 
             // ls-tree takes no "--": after its tree every word is a path, so "--" would list a file named so too.
@@ -285,8 +298,8 @@ internal sealed partial class RepoTabSession
                 if (compare.Head is { } compared)
                 {
                     string raw = await RawAsync(
-                        ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", "--end-of-options", compare.Base,
-                         compared]).ConfigureAwait(false);
+                        ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=dirty",
+                         "--end-of-options", compare.Base, compared]).ConfigureAwait(false);
                     if (Gitlinks(raw) is { } link)
                         side = (DiffSide.Commit, link.From, link.To, 0);
                 }
@@ -305,14 +318,16 @@ internal sealed partial class RepoTabSession
             {
                 string raw = await RawAsync(
                     ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", "--root", "--diff-merges=first-parent",
-                     "--no-commit-id", "--end-of-options", target.Commit]).ConfigureAwait(false);
+                     "--no-commit-id", "--ignore-submodules=dirty", "--end-of-options", target.Commit]).ConfigureAwait(false);
                 if (Gitlinks(raw) is { } link)
                     side = (DiffSide.Commit, link.From, link.To, 0);
             }
 
             if (side is not { } found)
                 return null;
-            string? folder = head is not null ? SubmoduleFolder(path) : null;
+            string? folder = worktreeSide
+                ? head is not null ? SubmoduleFolder(path) : null
+                : SubmoduleFolder(path) is { } candidate && SubmoduleReader.IsCheckout(candidate, root) ? candidate : null;
             SubmoduleChange? change = folder is not null && found.To is { } movedTo
                 && !string.Equals(found.From, movedTo, StringComparison.Ordinal)
                 ? await SubmoduleReader.ChangeAsync(runner, folder, @base, found.From, movedTo, token).ConfigureAwait(false)
@@ -450,16 +465,22 @@ internal sealed partial class RepoTabSession
     /// Removes the submodule at <paramref name="path"/> (its folder, its clone in <c>.git/modules</c>; the removal
     /// staged), titled "Remove submodule &lt;path&gt;"; <paramref name="force"/> loses its local changes (pass it only
     /// once the user confirmed). A remove git refuses for "local modifications" is
-    /// <see cref="RemoveSubmoduleOutcome.HasChanges"/>, its toast led by the Mac's hint. UI thread; returns there.
+    /// <see cref="RemoveSubmoduleOutcome.HasChanges"/>, its toast led by the Mac's hint. One refused because
+    /// <c>.gitmodules</c> has unstaged changes (git's "please stage your changes to .gitmodules") gets its own hint
+    /// first and is <see cref="RemoveSubmoduleOutcome.Failed"/>: Remove Anyway would be refused the same way (M6
+    /// follow-up; the Mac matches "local modifications" only). UI thread; returns there.
     /// </summary>
     internal async Task<RemoveSubmoduleOutcome> RemoveSubmoduleAsync(string path, bool force)
     {
         bool hasChanges = false;
+        bool gitmodulesUnstaged = false;
         var operation = new RepoOperation("Remove submodule " + path)
         {
             ShowsSuccess = true,
             // Set by the refusal below before the runner's catch asks.
-            Hint = error => hasChanges
+            Hint = error => gitmodulesUnstaged
+                ? ".gitmodules has unstaged changes. Stage or discard them, then remove the submodule again."
+                : hasChanges
                 ? "The submodule has uncommitted changes, untracked files or commits not recorded here."
                 : SubmoduleHint(error),
         };
@@ -468,6 +489,12 @@ internal sealed partial class RepoTabSession
             try
             {
                 await ops.RemoveSubmoduleAsync(path, force, ct).ConfigureAwait(false);
+            }
+            catch (GitError error) when (error.StderrTail.Contains(
+                "stage your changes to .gitmodules", StringComparison.OrdinalIgnoreCase))
+            {
+                gitmodulesUnstaged = true;
+                throw;
             }
             catch (GitError error) when (!force
                 && error.StderrTail.Contains("local modifications", StringComparison.Ordinal))

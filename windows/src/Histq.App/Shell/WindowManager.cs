@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Histq.App.AI;
 using Histq.App.AI.Chat;
 using Histq.App.Graph;
@@ -15,6 +16,7 @@ using Histq.Platform.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Windows.Graphics;
 using Windows.Storage;
 using Windows.Storage.Pickers;
 using WinRT.Interop;
@@ -61,6 +63,15 @@ internal sealed partial class WindowManager
     /// <summary>The open windows, the front one first.</summary>
     private readonly List<MainWindow> _windows = [];
 
+    /// <summary>Each tab's Activity log with the folder it was kept for, for the tab's lifetime (M11 task 10.3): its
+    /// mounted session logs into it (<see cref="RepoTabSession.UseActivityLog"/>), so an unmount to keep fewer layouts
+    /// alive does not lose it; dropped once no window has the tab (closed, archived, its window closed). UI
+    /// thread.</summary>
+    private readonly Dictionary<Guid, (string Path, List<ActivityEntry> Log)> _activityLogs = [];
+
+    /// <summary>A drop of the logs of tabs gone is queued (<see cref="DropGoneActivityLogs"/>).</summary>
+    private bool _activityDropQueued;
+
     /// <summary>The last window's <see cref="MainWindow.Sequence"/>.</summary>
     private long _sequence;
 
@@ -94,6 +105,17 @@ internal sealed partial class WindowManager
     /// <summary>The repo layouts' side panel widths (<see cref="PanelWidths"/>), shared by every window.</summary>
     private PanelWidths _panelWidths;
 
+    /// <summary>The repo layouts' preset, the one Focus returns to, the side panels' toggles, Stacked's split and
+    /// Columns' widths (<see cref="CurrentLayoutPreset"/> and the others), shared by every window: read at launch, then
+    /// changed here in the click's call, before their write.</summary>
+    private LayoutPreset _layoutPreset;
+
+    private LayoutPreset _presetBeforeFocus;
+    private bool _showSidebar;
+    private bool _showDetail;
+    private double _stackedSplit;
+    private ColumnsWidths _columnsWidths;
+
     /// <summary>The graphs' column widths and shown columns (<see cref="GraphColumns"/>), shared by every window.</summary>
     private GraphColumnSettings _graphColumns;
 
@@ -112,6 +134,12 @@ internal sealed partial class WindowManager
         RecentWorkspaces = new RecentRepos(preferences, PrefKey.RecentWorkspaces);
         // Read here, before any preference write is queued, so it never waits on one.
         _panelWidths = PanelWidths.Decode(preferences.Get<string>(PrefKey.PanelWidths));
+        _layoutPreset = LayoutPreset.Current(preferences);
+        _presetBeforeFocus = LayoutPreset.Resolve(preferences.Get<string>(PrefKey.PresetBeforeFocus));
+        _showSidebar = preferences.Get<bool>(PrefKey.ShowSidebar);
+        _showDetail = preferences.Get<bool>(PrefKey.ShowDetail);
+        _stackedSplit = preferences.Get<double>(PrefKey.StackedSplit);
+        _columnsWidths = ColumnsWidths.Decode(preferences.Get<string>(PrefKey.ColumnsWidths));
         _graphColumns = GraphColumnSettings.Read(preferences);
         GraphLook look = GraphLook.Read(preferences);
 #if HISTQ_QA
@@ -122,6 +150,8 @@ internal sealed partial class WindowManager
 #endif
         GraphLook = look with { AuthorEmojis = AuthorEmojiDialog.Capped(look.AuthorEmojis) };
         SidebarSections = SidebarSections.Read(preferences);
+        // Its stored keys are read off the UI thread; the defaults until then.
+        Shortcuts = new ShortcutStore(this, DispatcherQueue.GetForCurrentThread());
         // Read now, off the UI thread, so the first tabs find their profile without waiting long.
         ProfileLibrary = new ProfileLibrary(
             ProfileStore.FileFor(((App)Application.Current).StatePaths.Root), DispatcherQueue.GetForCurrentThread(),
@@ -151,17 +181,22 @@ internal sealed partial class WindowManager
     internal GraphColumnSettings GraphColumns => _graphColumns;
 
     /// <summary>The graphs' row density, lane colors, date format, worktree fading, avatars and authors' emojis: read at
-    /// launch; the row density (<see cref="SetRowDensity"/>), the avatar mode (<see cref="SetAvatarMode"/>) and the
-    /// emojis (<see cref="SetAuthorEmoji"/>) change live, every graph told through <see cref="GraphLookChanged"/>.</summary>
+    /// launch, then changed through <see cref="SetRowDensity"/>, <see cref="SetLaneColors"/>,
+    /// <see cref="SetDateFormat"/>, <see cref="SetFadeOtherWorktrees"/>, <see cref="SetAvatarMode"/> and
+    /// <see cref="SetAuthorEmoji"/>, every graph told through <see cref="GraphLookChanged"/>; what an open tab follows is
+    /// in <see cref="Histq.App.Graph.GraphLook"/>.</summary>
     internal GraphLook GraphLook { get; private set; }
 
-    /// <summary>The row density, the avatar mode or an author's emoji changed: every graph takes
-    /// <see cref="GraphLook"/>.</summary>
+    /// <summary><see cref="GraphLook"/> changed (its row density, lane colors, date format, worktree fading, avatar mode
+    /// or an author's emoji): every graph takes it (see <see cref="GraphLook"/> for what an open graph follows).</summary>
     public event EventHandler? GraphLookChanged;
 
     /// <summary>The sidebars' card order and hidden cards (sidebarSectionOrder, hiddenSidebarSections), as read at
     /// launch.</summary>
     internal SidebarSections SidebarSections { get; }
+
+    /// <summary>The app's keyboard shortcuts, one set for every window (the Mac's ShortcutStore.shared).</summary>
+    internal ShortcutStore Shortcuts { get; }
 
     /// <summary>A divider drag ended and changed <see cref="PanelWidths"/>: every repo layout takes the new widths.</summary>
     public event EventHandler? PanelWidthsChanged;
@@ -574,6 +609,176 @@ internal sealed partial class WindowManager
         PanelWidthsChanged?.Invoke(this, EventArgs.Empty);
     }
 
+    /// <summary>The preset, a side panel's toggle, Stacked's split, Columns' widths or every size (Reset Layout)
+    /// changed: every repo layout of every window places its panels again (the kept ones too). UI thread, in the
+    /// click's call.</summary>
+    public event EventHandler? LayoutChanged;
+
+    /// <summary>The repo layouts' preset (layoutPreset): read at launch, then what <see cref="SetLayoutPreset"/>
+    /// chose.</summary>
+    internal LayoutPreset CurrentLayoutPreset => _layoutPreset;
+
+    /// <summary>The sidebar's toggle (showSidebar); Focus hides the sidebar whatever it says.</summary>
+    internal bool ShowSidebar => _showSidebar;
+
+    /// <summary>The detail's toggle (showDetail); Focus, and an open pull request outside Stacked, hide the detail
+    /// whatever it says.</summary>
+    internal bool ShowDetail => _showDetail;
+
+    /// <summary>Stacked: the graph's share of panel 2's height above the bottom pane (stackedSplit).</summary>
+    internal double StackedSplit => _stackedSplit;
+
+    /// <summary>Columns' stored widths (columnsWidths), before they are fitted in a layout's width.</summary>
+    internal ColumnsWidths ColumnsWidths => _columnsWidths;
+
+    /// <summary>
+    /// View › Classic / Stacked / Columns / Focus (HistqApp.swift chooseLayout, LayoutPreset.choose at d4ecc67): every
+    /// window's repo layouts switch in this call (<see cref="LayoutChanged"/>); Focus while in Focus returns to the
+    /// preset Focus left, which turning Focus on remembers. Both values are written on the write worker, and every
+    /// window's minimum size follows (Columns' is wider, and grows a narrower window).
+    /// </summary>
+    internal void SetLayoutPreset(LayoutPreset preset)
+    {
+        (LayoutPreset next, LayoutPreset? remembered) = LayoutPreset.Chosen(_layoutPreset, _presetBeforeFocus, preset);
+        if (remembered is { } before)
+        {
+            _presetBeforeFocus = before;
+            _ = SetPreference(PrefKey.PresetBeforeFocus, before.RawValue);
+        }
+
+        if (next == _layoutPreset)
+            return;
+        _layoutPreset = next;
+        LayoutChanged?.Invoke(this, EventArgs.Empty);
+        foreach (MainWindow window in _windows.ToList())
+            ApplyMinimumSize(window, grow: true);
+        _ = SetPreference(PrefKey.LayoutPreset, next.RawValue);
+    }
+
+    /// <summary>View › Hide / Show Sidebar (HistqApp.swift toggleSidebarPanel): flips the toggle for every repo layout
+    /// at once, then writes it.</summary>
+    internal void ToggleSidebar()
+    {
+        _showSidebar = !_showSidebar;
+        LayoutChanged?.Invoke(this, EventArgs.Empty);
+        _ = SetPreference(PrefKey.ShowSidebar, _showSidebar);
+    }
+
+    /// <summary>View › Hide / Show Detail (HistqApp.swift toggleDetailPanel): flips the toggle for every repo layout at
+    /// once, then writes it.</summary>
+    internal void ToggleDetail()
+    {
+        _showDetail = !_showDetail;
+        LayoutChanged?.Invoke(this, EventArgs.Empty);
+        _ = SetPreference(PrefKey.ShowDetail, _showDetail);
+    }
+
+    /// <summary>
+    /// View › Reset Layout (LayoutPreset.reset): the panel widths (Columns' too), Stacked's split and both side panels'
+    /// toggles go back to their defaults for every repo layout at once; then each key of
+    /// <see cref="LayoutPresets.ResetKeys"/> is written with its default (Preferences has no remove; historyPanelWidth
+    /// has no reader on Windows, whose file history stays in panel 2). The preset stays, and so does the one Focus
+    /// returns to.
+    /// </summary>
+    internal void ResetLayout()
+    {
+        _panelWidths = RepoLayoutMetrics.Defaults;
+        _columnsWidths = ColumnsWidths.Decode(null);
+        _stackedSplit = (double)PrefKey.StackedSplit.Default;
+        _showSidebar = (bool)PrefKey.ShowSidebar.Default;
+        _showDetail = (bool)PrefKey.ShowDetail.Default;
+        PanelWidthsChanged?.Invoke(this, EventArgs.Empty);
+        LayoutChanged?.Invoke(this, EventArgs.Empty);
+        foreach (PrefKey key in LayoutPreset.ResetKeys)
+            _ = SetPreference(key, key.Default);
+    }
+
+    /// <summary>Appearance › Code font size's sizes (AppearanceSettings.codeFontSizes at d4ecc67).</summary>
+    private static readonly double[] CodeFontSizes = [11, 12, 13, 14, 16];
+
+    /// <summary>
+    /// View › Zoom In / Zoom Out / Actual Size (<paramref name="step"/> 1, -1, 0; ported from HistqApp.swift
+    /// zoomCodeFont and zoomedCodeFontSize at d4ecc67): the code font size becomes the next listed size up or down, or
+    /// 12; nothing at either end of the list or at 12 already. Read and written on the write worker, after the writes
+    /// queued before it, so a key never waits on the preferences' lock.
+    /// </summary>
+    internal Task ZoomCodeFont(int step) => Persist(() =>
+    {
+        double current = Preferences.Get<double>(PrefKey.CodeFontSize);
+        double? size = step switch
+        {
+            > 0 => CodeFontSizes.Where(listed => listed > current).Select(listed => (double?)listed).FirstOrDefault(),
+            < 0 => CodeFontSizes.Where(listed => listed < current).Select(listed => (double?)listed).LastOrDefault(),
+            _ => current == 12 ? null : 12,
+        };
+        if (size is not { } next)
+            return;
+        Preferences.Set(PrefKey.CodeFontSize, next);
+        RaisePreferenceChanged(PrefKey.CodeFontSize);
+    }, PrefKey.CodeFontSize.Name);
+
+    /// <summary>Stacked: the split divider's drag ended on <paramref name="split"/> (the graph's share of panel 2):
+    /// kept for every repo layout at once, then written (stackedSplit).</summary>
+    internal void SetStackedSplit(double split)
+    {
+        if (split == _stackedSplit)
+            return;
+        _stackedSplit = split;
+        _ = SetPreference(PrefKey.StackedSplit, split);
+        LayoutChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Columns: a divider's drag ended on <paramref name="widths"/>: kept for every repo layout at once, then
+    /// written (columnsWidths), never into panelWidths.</summary>
+    internal void SetColumnsWidths(ColumnsWidths widths)
+    {
+        if (widths == _columnsWidths)
+            return;
+        _columnsWidths = widths;
+        _ = SetPreference(PrefKey.ColumnsWidths, widths.Encoded);
+        LayoutChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>
+    /// Sets <paramref name="window"/>'s minimum size to <see cref="LayoutPresets.MinimumWindowSize"/> for its tab
+    /// position and the preset (HistqApp.swift WindowSizing.clampMinimum at d4ecc67): the client area's minimum in
+    /// physical pixels (epx times the window's DPI scale) plus the frame around it (the presenter's minimum is the
+    /// outer size), at most the display's work area. <paramref name="grow"/> (a preset or tab position change, a new
+    /// window): a smaller window grows to it, its top-left kept inside the work area. Only for a restored window (a
+    /// maximized or minimized one has another frame); its next size change (a restore, a DPI change) sets it again.
+    /// </summary>
+    private void ApplyMinimumSize(MainWindow window, bool grow)
+    {
+        AppWindow app = window.AppWindow;
+        if (app.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Restored } presenter)
+            return;
+        double scale = GetDpiForWindow(WindowNative.GetWindowHandle(window)) / 96.0;
+        if (!(scale > 0))
+            return;
+        (double width, double height) = LayoutPreset.MinimumWindowSize(
+            window.TabPosition == TabPosition.Left, _layoutPreset);
+        SizeInt32 size = app.Size;
+        SizeInt32 client = app.ClientSize;
+        RectInt32 work = DisplayArea.GetFromWindowId(app.Id, DisplayAreaFallback.Nearest).WorkArea;
+        int minWidth = Math.Min((int)Math.Ceiling(width * scale) + size.Width - client.Width, work.Width);
+        int minHeight = Math.Min((int)Math.Ceiling(height * scale) + size.Height - client.Height, work.Height);
+        if (presenter.PreferredMinimumWidth != minWidth)
+            presenter.PreferredMinimumWidth = minWidth;
+        if (presenter.PreferredMinimumHeight != minHeight)
+            presenter.PreferredMinimumHeight = minHeight;
+        if (!grow || (size.Width >= minWidth && size.Height >= minHeight))
+            return;
+        int grownWidth = Math.Max(size.Width, minWidth);
+        int grownHeight = Math.Max(size.Height, minHeight);
+        PointInt32 at = app.Position;
+        int x = Math.Max(work.X, Math.Min(at.X, work.X + work.Width - grownWidth));
+        int y = Math.Max(work.Y, Math.Min(at.Y, work.Y + work.Height - grownHeight));
+        app.MoveAndResize(new RectInt32(x, y, grownWidth, grownHeight));
+    }
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(nint hwnd);
+
     /// <summary>Row Height ▾: the graphs' row density ("compact", "regular", "comfortable"), for every graph at once,
     /// and saved (rowDensity).</summary>
     internal void SetRowDensity(string density)
@@ -582,6 +787,41 @@ internal sealed partial class WindowManager
             return;
         GraphLook = GraphLook with { RowDensity = density };
         _ = SetPreference(PrefKey.RowDensity, density);
+        GraphLookChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Settings › Appearance's Date format: <paramref name="format"/> (dateFormat), saved. The graphs, panels and
+    /// dialogs made from then on show it, and so does every open graph (<see cref="GraphLookChanged"/>).</summary>
+    internal void SetDateFormat(string format)
+    {
+        if (string.Equals(format, GraphLook.DateFormat, StringComparison.Ordinal))
+            return;
+        GraphLook = GraphLook with { DateFormat = format };
+        _ = SetPreference(PrefKey.DateFormat, format);
+        GraphLookChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Settings › Appearance's Lane colors: <paramref name="colors"/> (laneColors' "vivid" or "gradient") for
+    /// every graph, and saved; the graphs draw with its palette at once, and every open tab reads its log again to color
+    /// its lanes by it (<see cref="GraphLookChanged"/>).</summary>
+    internal void SetLaneColors(string colors)
+    {
+        bool gradient = RepoLoader.ColoringFrom(colors) == GraphLayout.Coloring.Column;
+        if (gradient == GraphLook.Gradient)
+            return;
+        GraphLook = GraphLook with { Gradient = gradient };
+        _ = SetPreference(PrefKey.LaneColors, colors);
+        GraphLookChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Settings › Appearance's Fade other worktrees (graphFadeOtherWorktrees), saved; every open tab reads its
+    /// log again to fade by it (<see cref="GraphLookChanged"/>).</summary>
+    internal void SetFadeOtherWorktrees(bool fade)
+    {
+        if (fade == GraphLook.FadeOtherWorktrees)
+            return;
+        GraphLook = GraphLook with { FadeOtherWorktrees = fade };
+        _ = SetPreference(PrefKey.GraphFadeOtherWorktrees, fade);
         GraphLookChanged?.Invoke(this, EventArgs.Empty);
     }
 
@@ -765,7 +1005,10 @@ internal sealed partial class WindowManager
         _tabPosition = position;
         _ = SetPreference(PrefKey.TabPosition, position == TabPosition.Left ? "left" : "top");
         foreach (MainWindow window in _windows.ToList())
+        {
             window.SetTabPosition(position);
+            ApplyMinimumSize(window, grow: true);
+        }
     }
 
     /// <summary>
@@ -1591,8 +1834,18 @@ internal sealed partial class WindowManager
         // A reopened (Ctrl+Shift+T) or popped-out tab shows at once; its folder is checked off the UI thread (UNC).
         tabs.FolderChecksNeeded = requests => _ = Tracked(CheckFoldersAsync(window, requests));
         window.Apply(model => restore?.Invoke(model));
+        ApplyMinimumSize(window, grow: true);
+        // A restore from maximized, or a move to a display of another scale, sets the minimum again.
+        window.AppWindow.Changed += (_, args) =>
+        {
+            if (args.DidSizeChange || args.DidPresenterChange)
+                ApplyMinimumSize(window, grow: false);
+        };
 
         window.StateChanged += (_, _) => _store.Schedule();
+        // Each change of the tabs: the sessions mounted take their tabs' logs (the restore's, mounted above, once the
+        // window is listed below).
+        window.StateChanged += (_, _) => KeepActivityLogs(window);
         window.Activated += (_, args) =>
         {
             if (args.WindowActivationState != WindowActivationState.Deactivated && _windows.Remove(window))
@@ -1604,10 +1857,52 @@ internal sealed partial class WindowManager
             StopAIChats(window);
             EndTerminals(window);
             OnClosed(window);
+            QueueActivityLogDrop(window);
         };
         _windows.Insert(0, window);
+        KeepActivityLogs(window);
         window.Activate();
         return window;
+    }
+
+    /// <summary>
+    /// After a change of <paramref name="window"/>'s tabs (its content in line with them): each mounted repo session
+    /// logs into its tab's Activity log, made for the tab's folder the first time (a tab that now shows another folder,
+    /// a Located repo, starts a new one), and the logs of tabs no window has any more are dropped once this turn is over,
+    /// so a tab moved to another window (detached, then adopted) keeps its log. UI thread.
+    /// </summary>
+    private void KeepActivityLogs(MainWindow window)
+    {
+        foreach (WindowTabs.Tab tab in window.Tabs.Tabs)
+        {
+            if (tab.Path is not { } path || window.SessionOf(tab.Id) is not { } session)
+                continue;
+            if (!_activityLogs.TryGetValue(tab.Id, out var kept) || !string.Equals(kept.Path, path, StringComparison.Ordinal))
+            {
+                kept = (path, []);
+                _activityLogs[tab.Id] = kept;
+            }
+
+            session.UseActivityLog(kept.Log);
+        }
+
+        QueueActivityLogDrop(window);
+    }
+
+    private void QueueActivityLogDrop(MainWindow window)
+    {
+        if (_activityDropQueued || _activityLogs.Count == 0)
+            return;
+        _activityDropQueued = window.DispatcherQueue.TryEnqueue(DropGoneActivityLogs);
+    }
+
+    /// <summary>The Activity logs of tabs no open window has (closed, archived, or in a window that closed).</summary>
+    private void DropGoneActivityLogs()
+    {
+        _activityDropQueued = false;
+        var open = new HashSet<Guid>(_windows.SelectMany(window => window.Tabs.Tabs.Select(tab => tab.Id)));
+        foreach (Guid id in _activityLogs.Keys.Where(id => !open.Contains(id)).ToList())
+            _activityLogs.Remove(id);
     }
 
     /// <summary>A window closed: each of its tabs' AI chat stops its running turn (its partial answer is saved), as the

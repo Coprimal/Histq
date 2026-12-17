@@ -106,7 +106,8 @@ internal static class TabColors
 /// file is shown only as <see cref="TabEmoji.Normalized"/> keeps it (its last emoji), and not when that is longer than
 /// <see cref="DisplayText.MaxElementLength"/>. The profile's color dot sits on its lower-right corner in a white ring. A
 /// linked worktree's tab (not its repo's main worktree) wears the worktree mark bare on its lower-left corner, in the
-/// title's color (b290725; Windows deviation: the Mac cuts the mark's corner out of the icon, WinUI draws it on top).
+/// title's color (b290725; Windows deviation: the Mac cuts the mark's corner out of the icon, WinUI draws it on top, over
+/// a 1 epx halo in the window's base color, so it reads at 100 % over an emoji or the glyph).
 /// UI Automation reads it as an Image named by its emoji, or "Custom icon"; a glyph is not read (the tab's name says
 /// it all).
 /// </summary>
@@ -127,6 +128,9 @@ internal sealed partial class TabIcon : Grid
     private readonly FontIcon _glyph;
     private readonly Ellipse _dot;
     private readonly FontIcon _worktree;
+
+    /// <summary>The mark's halo: the same glyph four times, 1 epx left, right, up and down, behind it.</summary>
+    private readonly Grid _worktreeHalo;
     private TabIconState? _shown;
 
     public TabIcon()
@@ -197,10 +201,32 @@ internal sealed partial class TabIcon : Grid
             Visibility = Visibility.Collapsed,
         };
         ToolTipService.SetToolTip(_worktree, "Linked worktree");
+        _worktreeHalo = new Grid
+        {
+            Width = WorktreeMarkSize,
+            Height = WorktreeMarkSize,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = _worktree.Margin,
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed,
+        };
+        Brush halo = TabColors.Brush(PaletteResources.Color("WindowBaseColor"));
+        foreach ((double x, double y) in new[] { (-1d, 0d), (1d, 0d), (0d, -1d), (0d, 1d) })
+        {
+            _worktreeHalo.Children.Add(new FontIcon
+            {
+                Glyph = WorktreeGlyph,
+                FontSize = WorktreeMarkSize,
+                Foreground = halo,
+                RenderTransform = new TranslateTransform { X = x, Y = y },
+            });
+        }
 
         Children.Add(_emoji);
         Children.Add(_image);
         Children.Add(_glyph);
+        Children.Add(_worktreeHalo);
         Children.Add(_worktree);
         Children.Add(_dot);
     }
@@ -270,10 +296,12 @@ internal sealed partial class TabIcon : Grid
         {
             _worktree.Foreground = PaletteResources.Brush(state.Selected ? "TabTitleSelectedBrush" : "TabTitleBrush");
             _worktree.Visibility = Visibility.Visible;
+            _worktreeHalo.Visibility = Visibility.Visible;
         }
         else
         {
             _worktree.Visibility = Visibility.Collapsed;
+            _worktreeHalo.Visibility = Visibility.Collapsed;
         }
 
         if (state.ProfileColor is { } profile)

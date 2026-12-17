@@ -9,6 +9,7 @@ using Histq.App.Support;
 using Histq.App.Terminal;
 using Histq.Core;
 using Microsoft.UI;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
@@ -32,13 +33,22 @@ namespace Histq.App.Shell;
 /// profile, its picker <see cref="ProfilePicker"/>). The other action capsules are absent until the milestone that
 /// implements each action. A ToolBar named "Command bar" in UI Automation.
 /// <para>
+/// The items follow View › Customize Command Bar… (<see cref="CommandBarItems"/>, ported from HeaderToolbar.swift's
+/// toolbarDefaultItemIdentifiers and palette labels at d4ecc67; the dialog is <see cref="CustomizeCommandBarDialog"/>):
+/// <see cref="Units"/> in the stored order, each on its own side (the leading dropdowns, then the trailing buttons), the
+/// hidden ones left out of the row; a capsule's member hides alone and the capsule's ends round again. Every window's
+/// bar follows a change at once (<see cref="WindowManager.PreferenceChanged"/>). The logo is the title bar's, fixed.
+/// </para>
+/// <para>
 /// The Tools capsule holds AI Chat (HeaderToolbar.swift 67-68, 170-175, 548-549, 728-735 and 848-850 at ee39bcc): it
 /// shows or hides the selected repo tab's chat card (<see cref="RepoTabSession.ToggleAIChat"/>, the Mac's
 /// WindowModel.toggleAIChat) in the click's call, is greyed on a Welcome or missing repo tab and hidden while Settings ›
 /// AI "Show AI features" is off (<see cref="AISetup.Changed"/>). Terminal after it (HeaderToolbar.swift 173 and 852-854
-/// at ee39bcc) shows or hides the selected repo tab's terminal drawer (<see cref="AppCommand.ToggleTerminal"/>) in the
-/// click's call, checked while the drawer shows, greyed on a Welcome or missing repo tab. Windows: the Mac's Search and
-/// Settings after them are not ported yet.
+/// at ee39bcc) shows or hides the selected repo tab's terminal drawer (<see cref="ShortcutCommand.ToggleTerminal"/>) in the
+/// click's call, checked while the drawer shows, greyed on a Welcome or missing repo tab. Command Palette and Settings
+/// after them (HeaderToolbar.swift's searchItem and settingsItem at d4ecc67) open the palette and the Settings window.
+/// Create Branch, before Stash (HeaderToolbar.swift's createBranchItem; RepoSession.createBranchAtHead at d4ecc67),
+/// opens the Create Branch form at HEAD, enabled while HEAD is at a commit.
 /// </para>
 /// <para>
 /// The action buttons follow the selected tab's session (<see cref="MainWindow.SelectedSessionChanged"/>): its writes
@@ -85,6 +95,37 @@ public sealed partial class CommandBar : UserControl
     /// the button's disabled state).</summary>
     private readonly FrameworkElement _aiChatIcon;
 
+    /// <summary>
+    /// The command bar's units in the default order (HeaderToolbar.swift's toolbarDefaultItemIdentifiers at d4ecc67):
+    /// each moves as one; a capsule's members (Undo / Redo, Sync, Branch) hide one by one. The leading ones stay before
+    /// the free middle, the others after it. Titles are the Mac's palette labels.
+    /// </summary>
+    internal static IReadOnlyList<CommandBarUnit> Units { get; } =
+    [
+        new("Workspace", true, ("workspace", "Workspace")),
+        new("Repository", true, ("repository", "Repository")),
+        new("Branch", true, ("branch", "Branch")),
+        new("Profile", true, ("profile", "Profile")),
+        new("Undo / Redo", false, ("undo", "Undo"), ("redo", "Redo")),
+        new("Sync", false, ("pull", "Pull"), ("push", "Push"), ("fetch", "Fetch")),
+        new("Branch Actions", false, ("createBranch", "Create Branch"), ("stash", "Stash"), ("pop", "Pop")),
+        new("Row Height", false, ("rowHeight", "Row Height")),
+        new("AI Chat", false, ("aiChat", "AI Chat")),
+        new("Terminal", false, ("terminal", "Terminal")),
+        new("Command Palette", false, ("palette", "Command Palette")),
+        new("Settings", false, ("settings", "Settings")),
+    ];
+
+    /// <summary>Each unit's element in the row, by its first item's id.</summary>
+    private readonly Dictionary<string, FrameworkElement> _unitViews;
+
+    /// <summary>A capsule member's elements (its tooltip wrapper, an arrow beside it) and its first and last buttons,
+    /// whose outer corners round when it ends the capsule.</summary>
+    private readonly Dictionary<string, (FrameworkElement[] Parts, ButtonBase First, ButtonBase Last)> _members;
+
+    /// <summary>The stored items value the row shows now (null: not applied yet).</summary>
+    private string? _itemsShown;
+
     public CommandBar()
     {
         InitializeComponent();
@@ -98,16 +139,11 @@ public sealed partial class CommandBar : UserControl
         PushMenu.Opening += (_, _) => FillPushMenu();
         UndoButton.Click += (_, _) => Accelerators.Run(AppCommand.Undo, _window);
         RedoButton.Click += (_, _) => Accelerators.Run(AppCommand.Redo, _window);
-        StashButton.Click += (_, _) => _ = _session?.StashAllAsync();
-        PopButton.Click += (_, _) => _ = _session?.PopNewestStashAsync();
-        // The preferred mode (null: the session reads PrefKey.PullMode), as ToolbarAction.perform at 888c259.
-        PullButton.Click += (_, _) => _ = _session?.PullAsync();
-        PushButton.Click += (_, _) =>
-        {
-            if (_session is { } session && CurrentBranch(session) is { } branch)
-                _ = session.PushAsync(branch);
-        };
-        FetchButton.Click += (_, _) => _ = _session?.FetchAllAsync();
+        StashButton.Click += (_, _) => Stash();
+        PopButton.Click += (_, _) => Pop();
+        PullButton.Click += (_, _) => Pull();
+        PushButton.Click += (_, _) => Push();
+        FetchButton.Click += (_, _) => Fetch();
         _aiChatIcon = AIChatBubble.Sparkles(14, new SolidColorBrush(Colors.White));
         AIChatButton.Content = _aiChatIcon;
         // The card shows or hides in this call (the bubble's Changed handler), so in the click's frame.
@@ -116,8 +152,30 @@ public sealed partial class CommandBar : UserControl
         // nothing toggled.
         TerminalButton.Click += (_, _) =>
         {
-            Accelerators.Run(AppCommand.ToggleTerminal, _window);
+            Accelerators.Run(ShortcutCommand.ToggleTerminal, _window);
             UpdateTerminal(_session);
+        };
+        CreateBranchIcon.Data = WorktreeHeadView.BranchGlyph(CreateBranchIcon.Width);
+        CreateBranchButton.Click += (_, _) => _ = CreateBranchAtHeadAsync();
+        PaletteButton.Click += (_, _) => Accelerators.Run(ShortcutCommand.CommandPalette, _window);
+        SettingsButton.Click += (_, _) => _window.Manager.OpenSettings();
+        _unitViews = new Dictionary<string, FrameworkElement>(StringComparer.Ordinal)
+        {
+            ["workspace"] = WorkspaceLabel, ["repository"] = RepoButton, ["branch"] = BranchTip,
+            ["profile"] = ProfileButton, ["undo"] = HistoryGroup, ["pull"] = SyncGroup, ["createBranch"] = BranchGroup,
+            ["rowHeight"] = RowHeightButton, ["aiChat"] = AIChatTip, ["terminal"] = TerminalTip,
+            ["palette"] = PaletteTip, ["settings"] = SettingsTip,
+        };
+        _members = new Dictionary<string, (FrameworkElement[], ButtonBase, ButtonBase)>(StringComparer.Ordinal)
+        {
+            ["undo"] = ([UndoTip], UndoButton, UndoButton),
+            ["redo"] = ([RedoTip], RedoButton, RedoButton),
+            ["pull"] = ([PullTip, PullOptionsButton], PullButton, PullOptionsButton),
+            ["push"] = ([PushTip, PushOptionsButton], PushButton, PushOptionsButton),
+            ["fetch"] = ([FetchTip], FetchButton, FetchButton),
+            ["createBranch"] = ([CreateBranchTip], CreateBranchButton, CreateBranchButton),
+            ["stash"] = ([StashTip], StashButton, StashButton),
+            ["pop"] = ([PopTip], PopButton, PopButton),
         };
         Loaded += (_, _) =>
         {
@@ -127,6 +185,96 @@ public sealed partial class CommandBar : UserControl
             UpdateActions();
         };
         Unloaded += (_, _) => StopDialogs();
+    }
+
+    /// <summary>The units of <paramref name="items"/> in their order: the leading ones first, each side in the order of
+    /// its units' first stored item.</summary>
+    internal static IEnumerable<CommandBarUnit> Ordered(IReadOnlyList<CommandBarItem> items)
+    {
+        int At(string id)
+        {
+            for (int index = 0; index < items.Count; index++)
+            {
+                if (string.Equals(items[index].Id, id, StringComparison.Ordinal))
+                    return index;
+            }
+
+            return int.MaxValue;
+        }
+
+        return Units.OrderBy(unit => unit.Leading ? 0 : 1).ThenBy(unit => unit.Members.Min(member => At(member.Id)));
+    }
+
+    /// <summary>
+    /// Lays the row out from the stored <paramref name="stored"/> value (<see cref="CommandBarItems.Parse"/>): each side's
+    /// units in order, a unit with no shown item left out, a capsule's hidden members collapsed and its ends rounded on
+    /// the shown ones. Only when the value changed. UI thread.
+    /// </summary>
+    private void ShowItems(string stored)
+    {
+        if (string.Equals(stored, _itemsShown, StringComparison.Ordinal))
+            return;
+        _itemsShown = stored;
+        IReadOnlyList<CommandBarItem> items = CommandBarItems.Parse(stored);
+        var shown = items.Where(item => item.Shown).Select(item => item.Id).ToHashSet(StringComparer.Ordinal);
+        LeadingItems.Children.Clear();
+        TrailingItems.Children.Clear();
+        foreach (CommandBarUnit unit in Ordered(items))
+        {
+            var visible = unit.Members.Where(member => shown.Contains(member.Id)).ToList();
+            if (visible.Count == 0)
+                continue;
+            if (unit.Members.Length > 1)
+            {
+                foreach ((string id, _) in unit.Members)
+                {
+                    foreach (FrameworkElement part in _members[id].Parts)
+                        part.Visibility = shown.Contains(id) ? Visibility.Visible : Visibility.Collapsed;
+                }
+
+                for (int index = 0; index < visible.Count; index++)
+                {
+                    var (_, first, last) = _members[visible[index].Id];
+                    RoundEnds(first, last, index == 0, index == visible.Count - 1);
+                }
+            }
+
+            (unit.Leading ? LeadingItems : TrailingItems).Children.Add(_unitViews[unit.Members[0].Id]);
+        }
+    }
+
+    /// <summary>A capsule member's corners: its outer left one round when it starts the capsule, its right one when it
+    /// ends it, square inside.</summary>
+    private static void RoundEnds(ButtonBase first, ButtonBase last, bool start, bool end)
+    {
+        double left = start ? 14 : 0;
+        double right = end ? 14 : 0;
+        if (ReferenceEquals(first, last))
+        {
+            first.CornerRadius = new CornerRadius(left, right, right, left);
+            return;
+        }
+
+        first.CornerRadius = new CornerRadius(left, 0, 0, left);
+        last.CornerRadius = new CornerRadius(0, right, right, 0);
+    }
+
+    /// <summary>Create Branch (RepoSession.createBranchAtHead at d4ecc67): the Create Branch form at HEAD's commit,
+    /// labelled with the current branch or the short hash, then the branch (checked out when the form says so).</summary>
+    private async Task CreateBranchAtHeadAsync()
+    {
+        if (_session is not { } session || session.ShownRefs?.Head.Commit is not { } head || XamlRoot is not { } root)
+            return;
+        string label = CurrentBranch(session) ?? head[..Math.Min(7, head.Length)];
+        try
+        {
+            if (await OperationDialogs.CreateBranchAsync(root, label) is { } form)
+                await session.CreateBranchAsync(form.Name, head, form.Checkout);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Create Branch (not run)", error);
+        }
     }
 
     /// <summary>Row Height ▾: Compact, Regular, Comfortable, the current one checked; a pick sets rowDensity for every
@@ -150,6 +298,8 @@ public sealed partial class CommandBar : UserControl
     internal void Attach(MainWindow window)
     {
         _window = window;
+        // The tooltips show the live keys; the app's one store outlives the window.
+        window.Manager.Shortcuts.Changed += UpdateActions;
         _branch.BranchPicked += OnBranchPicked;
         window.SelectedSessionChanged += Follow;
         // The library outlives the window: a closed window's bar is let go.
@@ -158,13 +308,26 @@ public sealed partial class CommandBar : UserControl
         AISetup.Shared.Changed += OnAISetupChanged;
         // The window's own terminals (they live as long as this bar).
         window.Terminals.StateChanged += OnTerminalStateChanged;
+        // Customize Command Bar… in any window: read on the write worker, shown here on the UI thread.
+        DispatcherQueue ui = DispatcherQueue;
+        Action<PrefKey> follow = key =>
+        {
+            if (key != PrefKey.CommandBarItems)
+                return;
+            string items = window.Manager.Preferences.Get<string>(PrefKey.CommandBarItems);
+            ui.TryEnqueue(() => ShowItems(items));
+        };
+        WindowManager.PreferenceChanged += follow;
         // The static gate must not keep a closed window's bar (Unloaded may not come then).
         window.Closed += (_, _) =>
         {
             StopDialogs();
+            WindowManager.PreferenceChanged -= follow;
+            window.Manager.Shortcuts.Changed -= UpdateActions;
             window.Manager.ProfileLibrary.Changed -= OnProfilesChanged;
             AISetup.Shared.Changed -= OnAISetupChanged;
         };
+        ShowItems(window.Manager.Preferences.Get<string>(PrefKey.CommandBarItems));
         Follow(window.SelectedSession);
         UpdateProfile();
     }
@@ -204,8 +367,8 @@ public sealed partial class CommandBar : UserControl
             : default;
         TerminalButton.IsEnabled = session is not null;
         TerminalButton.IsChecked = state.Shown;
-        SetTip(TerminalButton, TerminalTip,
-            state.Shown && !state.IsPending ? "Hide Terminal (Ctrl+`)" : "Show Terminal (Ctrl+`)");
+        SetTip(TerminalButton, TerminalTip, _window.Manager.Shortcuts.Help(
+            state.Shown && !state.IsPending ? "Hide Terminal" : "Show Terminal", ShortcutCommand.ToggleTerminal));
     }
 
     /// <summary>
@@ -335,12 +498,21 @@ public sealed partial class CommandBar : UserControl
         UpdateAIChat(session);
         UpdateTerminal(session);
 
+        // Create Branch while HEAD is at a commit (ToolbarAction.isEnabled at d4ecc67); no key in its tooltip, as its
+        // shortcut has no Windows action yet (Accelerators.IsPending).
+        bool canBranch = session?.ShownRefs?.Head.Commit is not null;
+        CreateBranchButton.IsEnabled = canBranch;
+        CreateBranchIcon.Opacity = canBranch ? 1 : 0.4;
+        SetTip(CreateBranchButton, CreateBranchTip, "Create a branch at HEAD");
+
         // Until a stash write's data is handed out, the status and the newest stash may be older than it.
         bool stale = session?.StashesStale == true;
         bool stashing = stale || session?.IsBusy(new WriteKey(WriteAction.Stash)) == true;
         StashButton.IsEnabled = !stashing && session?.ShownStatus is { Entries.Count: > 0 };
+        ShortcutStore shortcuts = _window.Manager.Shortcuts;
         SetTip(StashButton, StashTip,
-            session is null ? "Stash" : stashing ? "Stash: running…" : "Stash every change");
+            session is null ? "Stash" : stashing ? "Stash: running…"
+            : shortcuts.Help("Stash every change", ShortcutCommand.Stash));
 
         bool popping = stale || session?.IsBusy(new WriteKey(WriteAction.Pop)) == true;
         Stash? newest = session?.NewestStash;
@@ -349,7 +521,10 @@ public sealed partial class CommandBar : UserControl
             session is null ? "Pop"
             : popping ? "Pop: running…"
             : newest is null ? "No stash to pop"
-            : $"Pop {newest.Selector}: {DisplayText.Sanitize(newest.Message)}");
+            : shortcuts.Help($"Pop {newest.Selector}: {DisplayText.Sanitize(newest.Message)}", ShortcutCommand.PopStash));
+
+        SetTip(PaletteButton, PaletteTip, shortcuts.Help("Command Palette", ShortcutCommand.CommandPalette));
+        SetTip(SettingsButton, SettingsTip, shortcuts.Help("Settings", ShortcutCommand.Settings));
     }
 
     /// <summary>
@@ -366,18 +541,73 @@ public sealed partial class CommandBar : UserControl
 
         bool pulling = session?.IsBusy(new WriteKey(WriteAction.Pull)) == true;
         PullButton.IsEnabled = PullOptionsButton.IsEnabled = !pulling && branch is not null;
-        SetTip(PullButton, PullTip, pulling ? "Pull: running…" : "Pull the current branch");
+        ShortcutStore shortcuts = _window.Manager.Shortcuts;
+        SetTip(PullButton, PullTip,
+            pulling ? "Pull: running…" : shortcuts.Help("Pull the current branch", ShortcutCommand.Pull));
 
         bool pushing = session?.IsBusy(new WriteKey(WriteAction.Push)) == true;
         bool target = branch is not null && session!.PushTargetOf(branch) is not null;
         PushButton.IsEnabled = PushOptionsButton.IsEnabled = !pushing && target;
         SetTip(PushButton, PushTip,
-            pushing ? "Push: running…" : branch is not null && !target ? "Add a remote to push" : "Push the current branch");
+            pushing ? "Push: running…" : branch is not null && !target ? "Add a remote to push"
+            : shortcuts.Help("Push the current branch", ShortcutCommand.Push));
 
         bool fetching = session?.IsBusy(new WriteKey(WriteAction.Fetch)) == true;
         FetchButton.IsEnabled = !fetching && session?.HasRows == true;
-        SetTip(FetchButton, FetchTip, fetching ? "Fetch: running…" : "Fetch all remotes");
+        SetTip(FetchButton, FetchTip,
+            fetching ? "Fetch: running…" : shortcuts.Help("Fetch all remotes", ShortcutCommand.FetchAll));
     }
+
+    /// <summary>
+    /// A Repository command's key or menu item (Fetch All, Pull, Push, Stash, Pop Stash; HistqApp.swift
+    /// performRepoAction at d4ecc67): runs as a click on its button would, only while that button is enabled (its
+    /// state follows the session's writes, data and dialogs in the same frame). UI thread.
+    /// </summary>
+    internal void RunRepoCommand(ShortcutCommand command)
+    {
+        if (RepoCommandButton(command) is { IsEnabled: true } button)
+        {
+            if (button == FetchButton)
+                Fetch();
+            else if (button == PullButton)
+                Pull();
+            else if (button == PushButton)
+                Push();
+            else if (button == StashButton)
+                Stash();
+            else
+                Pop();
+        }
+    }
+
+    /// <summary>Whether <see cref="RunRepoCommand"/> runs <paramref name="command"/> now (the Repository menu's items
+    /// as it opens).</summary>
+    internal bool CanRunRepoCommand(ShortcutCommand command) => RepoCommandButton(command) is { IsEnabled: true };
+
+    private ButtonBase? RepoCommandButton(ShortcutCommand command) => command switch
+    {
+        ShortcutCommand.FetchAll => FetchButton,
+        ShortcutCommand.Pull => PullButton,
+        ShortcutCommand.Push => PushButton,
+        ShortcutCommand.Stash => StashButton,
+        ShortcutCommand.PopStash => PopButton,
+        _ => null,
+    };
+
+    private void Fetch() => _ = _session?.FetchAllAsync();
+
+    // The preferred mode (null: the session reads PrefKey.PullMode), as ToolbarAction.perform at 888c259.
+    private void Pull() => _ = _session?.PullAsync();
+
+    private void Push()
+    {
+        if (_session is { } session && CurrentBranch(session) is { } branch)
+            _ = session.PushAsync(branch);
+    }
+
+    private void Stash() => _ = _session?.StashAllAsync();
+
+    private void Pop() => _ = _session?.PopNewestStashAsync();
 
     /// <summary>The checked-out branch of <paramref name="session"/>'s refs as handed out (RepoSession.currentBranch at
     /// 888c259: an unborn branch too), raw; null when detached or before the refs are read. UI thread.</summary>
@@ -514,7 +744,8 @@ public sealed partial class CommandBar : UserControl
     /// The repo menu, built as it opens: the window's repo tabs (the selected one checked; a pick selects that tab at
     /// once, as a click on it does), the recent repos not open here (a pick opens it), then Open…, Clone… (the Mac's
     /// File › Clone…, HistqApp.swift 1766 at 888c259: the Clone dialog, <see cref="WindowManager.CloneAsync"/>, on a
-    /// Welcome tab too), Settings… and, on a repo tab, Show Reflog, Apply Patch… and Apply Patch from Clipboard (the
+    /// Welcome tab too), Settings… and, on a repo tab, Show Reflog, Optimize Repository… (<see cref="OptimizeRepository"/>;
+    /// off while one runs), Apply Patch… and Apply Patch from Clipboard (the
     /// Apply Patch dialog, <see cref="ApplyPatchDialog"/>; off with the reason during an operation) and the
     /// Submodules submenu (the Mac's RepoMenus.repository, GraphMenus.swift 1140-1166 at 888c259: Add Submodule…,
     /// Update All, Sync All, as the Submodules card's menu, <see cref="SidebarView.SubmodulesMenu"/>, so a repo with no
@@ -560,16 +791,23 @@ public sealed partial class CommandBar : UserControl
         }
 
         AddSeparator();
-        var openItem = new MenuFlyoutItem { Text = "Open…", KeyboardAcceleratorTextOverride = "Ctrl+O" };
+        ShortcutStore shortcuts = _window.Manager.Shortcuts;
+        var openItem = new MenuFlyoutItem
+        {
+            Text = "Open…",
+            KeyboardAcceleratorTextOverride = shortcuts.Display(ShortcutCommand.Open) ?? "",
+        };
         openItem.Click += (_, _) => _window.Manager.ChooseFolder(_window);
         RepoMenu.Items.Add(openItem);
         MainWindow window = _window;
-        RepoMenu.Items.Add(_repoActions.Item("Clone…", () => _ = window.Manager.CloneAsync(window)));
+        MenuFlyoutItem clone = _repoActions.Item("Clone…", () => _ = window.Manager.CloneAsync(window));
+        clone.KeyboardAcceleratorTextOverride = shortcuts.Display(ShortcutCommand.Clone) ?? "";
+        RepoMenu.Items.Add(clone);
         // On every tab, a Welcome one too (the repository's actions below are for a repo tab only).
         var settings = new MenuFlyoutItem
         {
             Text = "Settings…",
-            KeyboardAcceleratorTextOverride = Accelerators.ShortcutText(AppCommand.Settings),
+            KeyboardAcceleratorTextOverride = shortcuts.Display(ShortcutCommand.Settings) ?? "",
         };
         settings.Click += (_, _) => _window.Manager.OpenSettings();
         RepoMenu.Items.Add(settings);
@@ -581,15 +819,23 @@ public sealed partial class CommandBar : UserControl
         MenuFlyoutItem reflog = Plain("Show Reflog", () => session.SelectTool(new RepoTool.Reflog()));
         reflog.IsEnabled = session.HasRows;
         RepoMenu.Items.Add(reflog);
+        // Optimize Repository… (RepoMenus.repository, GraphMenus.swift 1155-1172 at d4ecc67): confirmed, off while one
+        // runs; run once the menu closed (its confirm opens).
+        RepoMenu.Items.Add(_repoActions.Item("Optimize Repository…", () => OptimizeRepository(session),
+            enabled: session.HasRows && !session.IsOptimizing));
         // Apply Patch… and Apply Patch from Clipboard (RepoMenus.repository at 888c259): the preview dialog, off with the
         // reason during an operation; run once the menu closed (a picker or a dialog opens).
         AddSeparator();
         string? applyReason = session.ApplyPatchMenuReason;
         bool canApply = session.HasRows && applyReason is null;
-        RepoMenu.Items.Add(_repoActions.Item("Apply Patch…", () => _ = ApplyPatchDialog.FromFileAsync(window, session),
-            enabled: canApply, toolTip: applyReason));
-        RepoMenu.Items.Add(_repoActions.Item("Apply Patch from Clipboard",
-            () => _ = ApplyPatchDialog.FromClipboardAsync(window, session), enabled: canApply, toolTip: applyReason));
+        MenuFlyoutItem applyPatch = _repoActions.Item("Apply Patch…",
+            () => _ = ApplyPatchDialog.FromFileAsync(window, session), enabled: canApply, toolTip: applyReason);
+        applyPatch.KeyboardAcceleratorTextOverride = shortcuts.Display(ShortcutCommand.ApplyPatch) ?? "";
+        RepoMenu.Items.Add(applyPatch);
+        MenuFlyoutItem applyClipboard = _repoActions.Item("Apply Patch from Clipboard",
+            () => _ = ApplyPatchDialog.FromClipboardAsync(window, session), enabled: canApply, toolTip: applyReason);
+        applyClipboard.KeyboardAcceleratorTextOverride = shortcuts.Display(ShortcutCommand.ApplyClipboardPatch) ?? "";
+        RepoMenu.Items.Add(applyClipboard);
         if (_window.SelectedMenuHost is not { } host || !ReferenceEquals(host.Session, session))
             return;
         AddSeparator();
@@ -597,6 +843,34 @@ public sealed partial class CommandBar : UserControl
         foreach (MenuFlyoutItemBase item in SidebarView.SubmodulesMenu(host, _repoActions))
             submodules.Items.Add(item);
         RepoMenu.Items.Add(submodules);
+    }
+
+    /// <summary>
+    /// Optimize Repository… of the Repository menu and the palette (RepoMenus.repository, GraphMenus.swift 1155-1172 at
+    /// d4ecc67): asks first, not as a destructive action (it touches no branch, file or change), then runs
+    /// <see cref="RepoTabSession.OptimizeRepositoryAsync"/>, whose running status, toast and refusal of a second run are
+    /// the session's. Nothing while another dialog is up in the window or once the session closed. UI thread.
+    /// </summary>
+    internal void OptimizeRepository(RepoTabSession session) => _ = OptimizeRepositoryAsync(session);
+
+    private async Task OptimizeRepositoryAsync(RepoTabSession session)
+    {
+        try
+        {
+            if (session.IsOptimizing || _window.Content?.XamlRoot is not { } root)
+                return;
+            (ConfirmChoice? choice, _) = await ConfirmDialog.ChooseAsync(root,
+                new DialogText("Optimize the repository?"),
+                new DialogText("Writes a commit-graph file so history and the graph load faster in big repositories. It "
+                    + "is safe: no branch, file or change is touched. It can take a while on a large repository."),
+                "Optimize", null, "Cancel", isDestructive: false, asksAlways: false);
+            if (choice == ConfirmChoice.Primary)
+                await session.OptimizeRepositoryAsync();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Optimize Repository (not run)", error);
+        }
     }
 
     /// <summary>
@@ -679,3 +953,7 @@ internal sealed partial class CommandBarAutomationPeer(CommandBar owner) : Frame
 
     protected override bool IsControlElementCore() => true;
 }
+
+/// <summary>A command bar unit: its title in Customize Command Bar…, whether it sits on the leading side, and its items
+/// (<see cref="CommandBarItems"/> ids and their labels), which move together.</summary>
+internal sealed record CommandBarUnit(string Title, bool Leading, params (string Id, string Label)[] Members);

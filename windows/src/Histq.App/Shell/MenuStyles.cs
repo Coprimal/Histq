@@ -14,9 +14,11 @@ namespace Histq.App.Shell;
 /// Remove…, a worktree's Remove… and Force Remove…, a submodule's Remove…; a WIP file's Discard Changes… or Delete
 /// File… and a folder's Discard Changes in Folder… (WIPPanel.swift 163-173), the diff lines' Discard… (DiffLineTable.swift
 /// 2335) and a pull request comment's Delete… (PRDetailView.swift 6727, PRTimelineView.swift 2550)) draws its text and icon in
-/// <c>DestructiveFillColor</c>. Only its resting look changes: the MenuFlyoutItem template's PointerOver, Pressed and
-/// Disabled states set the theme's own foreground on its text and icon, so a hovered or pressed row reads as every
-/// other one and an item that is off stays grey. Its text, and so its automation name, are unchanged. UI thread.
+/// <c>DestructiveFillColor</c>, resting, hovered, pressed and keyboard-focused alike (the SwiftUI menus' destructive role
+/// keeps its red under the highlight; M11 task 13.2): the item's own resources override the MenuFlyoutItem template's
+/// <c>MenuFlyoutItemForegroundPointerOver</c> and <c>MenuFlyoutItemForegroundPressed</c> (its PointerOver state is also
+/// the keyboard focus's, WinUI's generic.xaml), which it sets on its text and icon. Its Disabled state keeps the theme's
+/// own foreground, so an item that is off stays grey. Its text, and so its automation name, are unchanged. UI thread.
 /// </summary>
 internal static class MenuStyles
 {
@@ -30,6 +32,9 @@ internal static class MenuStyles
     internal static MenuFlyoutItem Destructive(MenuFlyoutItem item)
     {
         item.Foreground = DestructiveBrush;
+        // Lightweight styling: the template's hover and press states read these keys from the item first.
+        item.Resources["MenuFlyoutItemForegroundPointerOver"] = DestructiveBrush;
+        item.Resources["MenuFlyoutItemForegroundPressed"] = DestructiveBrush;
         return item;
     }
 }
