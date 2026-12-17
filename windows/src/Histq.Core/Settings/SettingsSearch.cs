@@ -2,8 +2,9 @@
 // finds, and the query's match against them. Core knows the panes by their ids (the App's SettingsPanes.All ids) and the
 // rows by the ids their pane tags them with for a reveal (ISettingsRevealPane.RevealRow); a row without one reveals its
 // group. Windows: the rows of the panes that exist today, in each Windows page's order, with the Mac's titles and
-// keywords (General's Avatars group stands where the Windows page has it; no GitHub CLI row: its import is not
-// ported); later panes add theirs.
+// keywords (no GitHub CLI row: its import is not ported; no Show onboarding row: M12; no Author emojis and no
+// Sidebar rows: not on the Windows Appearance page yet); later panes add theirs. M11 task 5.2 adds General's new rows
+// and the Appearance pane.
 using System.Globalization;
 
 namespace Histq.Core;
@@ -38,8 +39,8 @@ public static class SettingsSearch
     /// read).</summary>
     public static IReadOnlyList<(string Id, string Title)> Panes { get; } =
     [
-        ("general", "General"), ("profiles", "Profiles"), ("ssh", "SSH"), ("integrations", "Integrations"),
-        ("ai", "AI"), ("terminal", "Terminal"),
+        ("general", "General"), ("appearance", "Appearance"), ("profiles", "Profiles"), ("ssh", "SSH"),
+        ("integrations", "Integrations"), ("ai", "AI"), ("terminal", "Terminal"),
     ];
 
     /// <summary>The title of the pane <paramref name="id"/>; the id itself for a pane not in <see cref="Panes"/>.</summary>
@@ -69,17 +70,65 @@ public static class SettingsSearch
     public static IReadOnlyList<SettingsSearchItem> All { get; } =
     [
         // General
+        new("general", "New tabs", "Default profile", ["profile", "new tab"], "default_profile"),
+        new("general", "Pull and fetch", "Pull", ["fast-forward", "rebase", "merge", "toolbar"], "pull", PrefKey.PullMode),
+        new("general", "Pull and fetch", "Uncommitted changes",
+            ["stash", "autostash", "checkout", "rebase", "ask", "always", "never"], "uncommitted_changes",
+            PrefKey.AutoStash),
         new("general", "Pull and fetch", "Fetch automatically", ["auto fetch", "interval", "minutes", "remotes"],
             "fetch_automatically", PrefKey.AutoFetchMinutes),
         new("general", "Pull and fetch", "Prune on fetch", ["prune", "remote branches", "deleted branches"],
             "prune_on_fetch", PrefKey.PruneOnFetch),
+        new("general", "Pull and fetch", "Update submodules automatically", ["submodule", "checkout", "rebase", "reset"],
+            "update_submodules_automatically", PrefKey.AutoUpdateSubmodules),
         new("general", "Notifications", "Operation toasts", ["toast", "notification", "push", "pull", "fetch", "commit"],
             "operation_toasts", PrefKey.ToastLevel),
         new("general", "Merge tool", "External merge tool", ["mergetool", "merge.tool", "meld", "vscode", "kdiff3", "conflict"],
             "external_merge_tool", PrefKey.MergeTool),
-        new("general", "Avatars", "Commit avatars",
+        new("general", "Git", "Git executable", ["git path", "git.exe", "binary", "version", "Git for Windows"],
+            "git_executable", PrefKey.GitPath),
+
+        // Appearance
+        new("appearance", "Tabs", "Tab position", ["top", "left", "tab strip"], "tab_position", PrefKey.TabPosition),
+        new("appearance", "Tabs", "Default tab icon", ["emoji", "icon", "book"], "default_tab_icon",
+            PrefKey.DefaultTabEmoji),
+        new("appearance", "Tabs", "Default icon color", ["color", "icon", "book"], "default_icon_color",
+            PrefKey.DefaultTabIconColor),
+        new("appearance", "Panels", "Layout", ["classic", "stacked", "columns", "focus", "panels"], "panel_layout",
+            PrefKey.LayoutPreset),
+        new("appearance", "Panels", "Card borders", ["border", "edge", "outline"], "card_borders", PrefKey.CardBorders),
+        new("appearance", "Avatars", "Commit avatars",
             ["avatar", "picture", "photo", "generated", "real", "initials", "colored", "color"],
             "commit_avatars", PrefKey.AvatarMode),
+        new("appearance", "Commit list", "Date format", ["date", "time", "24 h"], "date_format", PrefKey.DateFormat),
+        new("appearance", "Commit list", "Row height", ["compact", "regular", "comfortable", "density"], "row_height",
+            PrefKey.RowDensity),
+        new("appearance", "Commit list", "Text size", ["font size", "bigger", "smaller", "zoom"], "text_size",
+            PrefKey.TextSize),
+        new("appearance", "Commit list", "Commit order", ["by date", "by branch", "sort", "date order"], "commit_order",
+            PrefKey.CommitOrder),
+        new("appearance", "Commit list", "Lane colors", ["vivid", "gradient", "rainbow", "graph colors", "branch colors"],
+            "lane_colors", PrefKey.LaneColors),
+        new("appearance", "Commit list", "Fade other worktrees", ["worktree", "dim", "fade", "branch"],
+            "fade_other_worktrees", PrefKey.GraphFadeOtherWorktrees),
+        new("appearance", "Graph columns", "Commit message", ["column"], "commit_message_column",
+            PrefKey.GraphShowMessage),
+        new("appearance", "Graph columns", "Author", ["column"], "author_column", PrefKey.GraphShowAuthor),
+        new("appearance", "Graph columns", "Time", ["column", "date"], "time_column", PrefKey.GraphShowDate),
+        new("appearance", "File lists", "Layout", ["tree", "flat", "path", "folders"], "file_list_layout",
+            PrefKey.FileListMode),
+        new("appearance", "File lists", "File sizes", ["size", "large files", "MB", "unstaged"], "file_sizes",
+            PrefKey.ShowFileSizes),
+        new("appearance", "WIP panel", "Commit box", ["top", "bottom", "commit message", "position"], "commit_box",
+            PrefKey.CommitBoxPosition),
+        new("appearance", "WIP panel", "Staged", ["unstaged", "above", "below"], "staged_card", PrefKey.StagedPosition),
+        new("appearance", "Diff", "Default view", ["split", "side by side", "unified", "file view"], "diff_default_view",
+            PrefKey.DiffDefaultMode),
+        new("appearance", "Diff", "Ignore whitespace", ["whitespace", "spaces"], "ignore_whitespace",
+            PrefKey.DiffIgnoreWhitespace),
+        new("appearance", "Diff", "Code font size", ["font", "monospaced", "blame", "file editor", "conflict editor"],
+            "code_font_size", PrefKey.CodeFontSize),
+        new("appearance", "Diff", "Wrap long lines", ["wrap", "soft wrap"], "wrap_long_lines", PrefKey.DiffWrapLines),
 
         // Profiles
         new("profiles", "Profiles", null, ["profile", "add profile", "delete profile", "identity", "account"]),

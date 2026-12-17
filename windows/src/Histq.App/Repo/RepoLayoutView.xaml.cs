@@ -188,7 +188,10 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// <summary>The files cards show trees (fileListMode), else paths: every detail panel of this layout follows it.</summary>
     private bool _tree;
     private readonly SidebarView _sidebar;
-    private readonly GraphDateFormatter _dates;
+    private GraphDateFormatter _dates;
+
+    /// <summary>The graphs' look this layout last followed (<see cref="OnGraphLookChanged"/>).</summary>
+    private GraphLook _look;
 
     /// <summary>The detail's skeleton card, shown while no row is selected (the detail panel's cards otherwise).</summary>
     private readonly Border _detailCard;
@@ -267,7 +270,8 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         graphHost.Children.Add(_search);
         // The search bar floats over the graph's rows, right above the graph's footer while it shows.
         _graph.FooterChanged += () => _search.Margin = new Thickness(0, 0, 0, _graph.FooterHeight);
-        _dates = new GraphDateFormatter(_window.Manager.GraphLook.DateFormat);
+        _look = _window.Manager.GraphLook;
+        _dates = new GraphDateFormatter(_look.DateFormat);
         _detailCard = DetailPanel.Children.OfType<Border>().First();
         _graph.SelectionChanged += OnSelectionChanged;
         _graph.ReplaceVanished = ReplaceVanished;
@@ -302,6 +306,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         };
         _window.Manager.PanelWidthsChanged += OnPanelWidthsChanged;
         _window.Manager.LayoutChanged += OnLayoutChanged;
+        _window.Manager.GraphLookChanged += OnGraphLookChanged;
         foreach (PanelDivider divider in new[] { SidebarDivider, DetailDivider, DiffDivider })
         {
             divider.PointerPressed += OnDividerPressed;
@@ -466,6 +471,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _spinnerTimer.Stop();
         _window.Manager.PanelWidthsChanged -= OnPanelWidthsChanged;
         _window.Manager.LayoutChanged -= OnLayoutChanged;
+        _window.Manager.GraphLookChanged -= OnGraphLookChanged;
         _search.Release();
         _detail.Release();
         _compareDetail?.Release();
@@ -2501,6 +2507,23 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     // Panel widths
 
     private void OnPanelWidthsChanged(object? sender, EventArgs e) => ApplyWidths();
+
+    /// <summary>The graphs' look changed (<see cref="WindowManager.GraphLookChanged"/>): a new date format is shown by
+    /// the panels opened from then on; a new fading or lane coloring reads the log again
+    /// (<see cref="RepoTabSession.SetGraphLook"/>). UI thread.</summary>
+    private void OnGraphLookChanged(object? sender, EventArgs e)
+    {
+        GraphLook look = _window.Manager.GraphLook;
+        GraphLook old = _look;
+        _look = look;
+        if (!string.Equals(look.DateFormat, old.DateFormat, StringComparison.Ordinal))
+            _dates = new GraphDateFormatter(look.DateFormat);
+        if (look.FadeOtherWorktrees != old.FadeOtherWorktrees || look.Gradient != old.Gradient)
+        {
+            _session.SetGraphLook(
+                look.FadeOtherWorktrees, look.Gradient ? GraphLayout.Coloring.Column : GraphLayout.Coloring.Branch);
+        }
+    }
 
     /// <summary>The width the three panels share: the layout's less its two gaps.</summary>
     private double Available => ActualWidth - 2 * RepoLayoutMetrics.Gap;

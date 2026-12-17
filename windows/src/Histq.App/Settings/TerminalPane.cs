@@ -2,12 +2,13 @@
 // terminal's font, size, cursor, scrollback and bold text ("Display"), its shell ("Shell") and whether a new repo tab
 // opens it ("New tabs"). Each change is saved at once (WindowManager.SetPreference); open terminals follow the display
 // options at once (TerminalDrawer), the shell applies to terminals started afterwards.
-// Windows: the pane opens with its values in the click's frame (the preferences are in memory); the installed fonts
-// (MonospaceFonts) and the login shell's name fill in when read off the UI thread. "Login shell" is PowerShell 7, else
-// Windows PowerShell (TerminalShell.Resolve); a custom shell is an absolute .exe path, saved only when
-// TerminalShell.Validate passes (the Mac's isUsableShell). Bold off also changes text already on screen (xterm.js's
-// fontWeightBold, no SGRBoldFilter), and the hint says so. Its rows are tagged with the AI chat's catalog ids for
-// SettingsWindow.Reveal, and the rows a chat's Apply can change follow their preference while the window is open.
+// Windows: the preferences are read off the UI thread behind skeleton cards (M11 task 5.2; a read may wait for a
+// preference write); the installed fonts (MonospaceFonts) and the login shell's name fill in when read off the UI
+// thread too. "Login shell" is PowerShell 7, else Windows PowerShell (TerminalShell.Resolve); a custom shell is an
+// absolute .exe path, saved only when TerminalShell.Validate passes (the Mac's isUsableShell). Bold off also changes
+// text already on screen (xterm.js's fontWeightBold, no SGRBoldFilter), and the hint says so. Its rows are tagged with
+// the AI chat's catalog ids for SettingsWindow.Reveal, and the rows a chat's Apply can change follow their preference
+// while the window is open.
 using System.Diagnostics;
 using System.Globalization;
 using Histq.App.AI.Chat;
@@ -32,12 +33,12 @@ internal static partial class SettingsPanes
 }
 
 /// <summary>
-/// Settings › Terminal. Its values show as it is built (no skeleton): the font list holds the default and the saved name
-/// until the installed fonts are listed, then those too (a saved name not installed stays listed under its own name,
-/// and the terminal draws Cascadia Mono for it). A size or scrollback set by hand is listed beside the offered ones; an
-/// unknown cursor shows as Block (what the terminal draws). A value written elsewhere (the AI chat's Apply) shows while
-/// the window is open: read on the preference write worker, then set on the UI thread without being written back. UI
-/// thread.
+/// Settings › Terminal. Skeleton cards show until its values are read, then the groups: the font list holds the default
+/// and the saved name until the installed fonts are listed, then those too (a saved name not installed stays listed
+/// under its own name, and the terminal draws Cascadia Mono for it). A size or scrollback set by hand is listed beside
+/// the offered ones; an unknown cursor shows as Block (what the terminal draws). A value written elsewhere (the AI
+/// chat's Apply) shows while the window is open: read on the preference write worker, then set on the UI thread
+/// without being written back. UI thread.
 /// </summary>
 internal sealed class TerminalPane : StackPanel, ISettingsRevealPane
 {
@@ -62,6 +63,9 @@ internal sealed class TerminalPane : StackPanel, ISettingsRevealPane
     private readonly DispatcherQueue _ui = DispatcherQueue.GetForCurrentThread();
     private readonly Dictionary<string, FrameworkElement> _revealRows = new(StringComparer.Ordinal);
     private readonly Dictionary<string, FrameworkElement> _revealGroups = new(StringComparer.Ordinal);
+    private readonly StackPanel _skeletons = new() { Spacing = SettingsWindow.CardSpacing };
+    private readonly StackPanel _content =
+        new() { Spacing = SettingsWindow.CardSpacing, Visibility = Visibility.Collapsed };
     private readonly StackPanel _display;
     private readonly ComboBox _font = new() { MinWidth = 200, MaxWidth = 260 };
     private readonly List<string> _fontValues = [];
@@ -82,10 +86,10 @@ internal sealed class TerminalPane : StackPanel, ISettingsRevealPane
 
     /// <summary>The installed monospaced families; null until listed.</summary>
     private IReadOnlyList<string>? _installed;
-    private string _fontName;
-    private double _fontSize;
-    private int _scrollbackLines;
-    private string _shell;
+    private string _fontName = (string)PrefKey.TerminalFontName.Default;
+    private double _fontSize = (double)PrefKey.TerminalFontSize.Default;
+    private int _scrollbackLines = (int)PrefKey.TerminalScrollback.Default;
+    private string _shell = (string)PrefKey.TerminalShell.Default;
 
     /// <summary>"Custom" picked while no custom shell is saved yet: the path row shows, the login shell is still
     /// used.</summary>
@@ -100,6 +104,7 @@ internal sealed class TerminalPane : StackPanel, ISettingsRevealPane
 
     /// <summary>A control is being set from its preference: its change handler writes nothing.</summary>
     private bool _showing;
+    private bool _loaded;
     private bool _closed;
 
     internal TerminalPane(SettingsWindow window)
@@ -107,18 +112,6 @@ internal sealed class TerminalPane : StackPanel, ISettingsRevealPane
         _window = window;
         _manager = window.Manager;
         Spacing = SettingsWindow.CardSpacing;
-        Preferences preferences = _manager.Preferences;
-        // Read here, so the values show in the click's frame: Preferences holds them in memory, under a lock a write
-        // also holds while it writes preferences.json (a short wait at most; GeneralFetchPane reads off the UI thread
-        // behind a skeleton instead).
-        _fontName = preferences.Get<string>(PrefKey.TerminalFontName);
-        _fontSize = preferences.Get<double>(PrefKey.TerminalFontSize);
-        _scrollbackLines = preferences.Get<int>(PrefKey.TerminalScrollback);
-        _shell = preferences.Get<string>(PrefKey.TerminalShell);
-        string cursor = preferences.Get<string>(PrefKey.TerminalCursor);
-        bool bold = preferences.Get<bool>(PrefKey.TerminalBoldText);
-        bool openWithNewTab = preferences.Get<bool>(PrefKey.TerminalOpenWithNewTab);
-
         AutomationProperties.SetName(_font, "Font");
         AutomationProperties.SetName(_size, "Font size");
         AutomationProperties.SetName(_cursor, "Cursor");
@@ -166,17 +159,6 @@ internal sealed class TerminalPane : StackPanel, ISettingsRevealPane
         _revealGroups["New tabs"] = newTabs;
         AssertTagged();
 
-        Show(() =>
-        {
-            FillFonts();
-            FillSizes();
-            FillScrollbacks();
-            _cursor.SelectedIndex = CursorIndex(cursor);
-            _bold.IsOn = bold;
-            _openWithNewTab.IsOn = openWithNewTab;
-            _path.Text = _shell;
-            ShowShell();
-        });
         _font.SelectionChanged += OnFontChanged;
         _size.SelectionChanged += OnSizeChanged;
         _cursor.SelectionChanged += OnCursorChanged;
@@ -188,6 +170,7 @@ internal sealed class TerminalPane : StackPanel, ISettingsRevealPane
         _choose.Click += (_, _) => _ = ChooseAsync();
 
         // Values written elsewhere (the AI chat's Apply), followed until the window closes.
+        Preferences preferences = _manager.Preferences;
         Action<PrefKey> follow = key => OnPreferenceChanged(preferences, key);
         WindowManager.PreferenceChanged += follow;
         window.Closed += (_, _) =>
@@ -196,9 +179,14 @@ internal sealed class TerminalPane : StackPanel, ISettingsRevealPane
             WindowManager.PreferenceChanged -= follow;
         };
 
-        Children.Add(_display);
-        Children.Add(shellGroup);
-        Children.Add(newTabs);
+        _skeletons.Children.Add(SettingsRows.SkeletonCard(5));
+        _skeletons.Children.Add(SettingsRows.SkeletonCard(1));
+        _content.Children.Add(_display);
+        _content.Children.Add(shellGroup);
+        _content.Children.Add(newTabs);
+        Children.Add(_skeletons);
+        Children.Add(_content);
+        _ = LoadAsync();
         _ = LoadFontsAsync();
         _ = ShowLoginShellAsync();
 #if HISTQ_QA
@@ -206,17 +194,55 @@ internal sealed class TerminalPane : StackPanel, ISettingsRevealPane
 #endif
     }
 
+    /// <summary>The preferences read off the UI thread.</summary>
+    private sealed record Values(
+        string Font, double Size, int Scrollback, string Shell, string Cursor, bool Bold, bool OpenWithNewTab);
+
+    /// <summary>Reads the preferences off the UI thread, then shows the groups with their values. Never throws.</summary>
+    private async Task LoadAsync()
+    {
+        Preferences preferences = _manager.Preferences;
+        Values values;
+        try
+        {
+            values = await Task.Run(() => new Values(
+                preferences.Get<string>(PrefKey.TerminalFontName), preferences.Get<double>(PrefKey.TerminalFontSize),
+                preferences.Get<int>(PrefKey.TerminalScrollback), preferences.Get<string>(PrefKey.TerminalShell),
+                preferences.Get<string>(PrefKey.TerminalCursor), preferences.Get<bool>(PrefKey.TerminalBoldText),
+                preferences.Get<bool>(PrefKey.TerminalOpenWithNewTab)));
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("TerminalPane (defaults shown)", error);
+            values = new Values(_fontName, _fontSize, _scrollbackLines, _shell, (string)PrefKey.TerminalCursor.Default,
+                (bool)PrefKey.TerminalBoldText.Default, (bool)PrefKey.TerminalOpenWithNewTab.Default);
+        }
+
+        if (_closed)
+            return;
+        (_fontName, _fontSize, _scrollbackLines, _shell) = (values.Font, values.Size, values.Scrollback, values.Shell);
+        Show(() =>
+        {
+            FillFonts();
+            FillSizes();
+            FillScrollbacks();
+            _cursor.SelectedIndex = CursorIndex(values.Cursor);
+            _bold.IsOn = values.Bold;
+            _openWithNewTab.IsOn = values.OpenWithNewTab;
+            _path.Text = _shell;
+            ShowShell();
+        });
+        _skeletons.Visibility = Visibility.Collapsed;
+        _content.Visibility = Visibility.Visible;
+        _loaded = true;
+        ContentShown?.Invoke(this, EventArgs.Empty);
+    }
+
     // MARK: Reveal
 
-    /// <summary>The rows show their values as the pane is built.</summary>
-    public bool IsContentShown => true;
+    public bool IsContentShown => _loaded;
 
-    /// <summary>Never raised: <see cref="IsContentShown"/> is true from the start.</summary>
-    public event EventHandler? ContentShown
-    {
-        add { }
-        remove { }
-    }
+    public event EventHandler? ContentShown;
 
     public FrameworkElement? RevealRow(string rowId) => _revealRows.GetValueOrDefault(rowId);
 
@@ -303,7 +329,9 @@ internal sealed class TerminalPane : StackPanel, ISettingsRevealPane
         if (_closed)
             return;
         _installed = fonts;
-        Show(FillFonts);
+        // Before the values are read, LoadAsync lists them with the saved font.
+        if (_loaded)
+            Show(FillFonts);
     }
 
     // MARK: Changes
@@ -488,42 +516,50 @@ internal sealed class TerminalPane : StackPanel, ISettingsRevealPane
         {
             case PrefKey.TerminalFontName:
                 string font = preferences.Get<string>(key);
-                _ui.TryEnqueue(() => Show(() =>
+                ShowLater(() =>
                 {
                     _fontName = font;
                     FillFonts();
-                }));
+                });
                 break;
             case PrefKey.TerminalFontSize:
                 double size = preferences.Get<double>(key);
-                _ui.TryEnqueue(() => Show(() =>
+                ShowLater(() =>
                 {
                     _fontSize = size;
                     FillSizes();
-                }));
+                });
                 break;
             case PrefKey.TerminalCursor:
                 string cursor = preferences.Get<string>(key);
-                _ui.TryEnqueue(() => Show(() => _cursor.SelectedIndex = CursorIndex(cursor)));
+                ShowLater(() => _cursor.SelectedIndex = CursorIndex(cursor));
                 break;
             case PrefKey.TerminalScrollback:
                 int lines = preferences.Get<int>(key);
-                _ui.TryEnqueue(() => Show(() =>
+                ShowLater(() =>
                 {
                     _scrollbackLines = lines;
                     FillScrollbacks();
-                }));
+                });
                 break;
             case PrefKey.TerminalBoldText:
                 bool bold = preferences.Get<bool>(key);
-                _ui.TryEnqueue(() => Show(() => _bold.IsOn = bold));
+                ShowLater(() => _bold.IsOn = bold);
                 break;
             case PrefKey.TerminalOpenWithNewTab:
                 bool open = preferences.Get<bool>(key);
-                _ui.TryEnqueue(() => Show(() => _openWithNewTab.IsOn = open));
+                ShowLater(() => _openWithNewTab.IsOn = open);
                 break;
         }
     }
+
+    /// <summary>Runs <see cref="Show"/> on the UI thread; ignored until the page is loaded (its load shows the stored
+    /// values), as Appearance does.</summary>
+    private void ShowLater(Action set) => _ui.TryEnqueue(() =>
+    {
+        if (_loaded)
+            Show(set);
+    });
 
     /// <summary>Sets a control from its preference without its handler writing it back. UI thread.</summary>
     private void Show(Action set)
@@ -549,9 +585,9 @@ internal sealed class TerminalPane : StackPanel, ISettingsRevealPane
     /// <summary>QA: the installed fonts listed (null until <see cref="MonospaceFonts.ListAsync"/> answered).</summary>
     internal IReadOnlyList<string>? QaFonts => _installed;
 
-    /// <summary>QA: the rows show with their values (the Display group visible, each choice selected).</summary>
+    /// <summary>QA: the rows show with their values (the groups visible, each choice selected).</summary>
     internal bool QaRowsShown =>
-        _display.Visibility == Visibility.Visible && _font.SelectedIndex >= 0 && _size.SelectedIndex >= 0
+        _loaded && _content.Visibility == Visibility.Visible && _font.SelectedIndex >= 0 && _size.SelectedIndex >= 0
         && _cursor.SelectedIndex >= 0 && _scrollback.SelectedIndex >= 0 && _shellMode.SelectedIndex >= 0;
 #endif
 }

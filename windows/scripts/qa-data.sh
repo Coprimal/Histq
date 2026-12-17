@@ -1234,13 +1234,14 @@
 #       buttonClicks and menuClicks == 2; paste clipboardCleared, syntheticPastePrevented, syntheticDropPrevented,
 #       clipboardSet, pasteInputFiltered and ringHasFiltered true, pasteInputInjected and ringHasEscForm false,
 #       syntheticInputBytes == 0, syntheticPasteRequests and hostPasteRequests == 1; (task 5.4:) settings
-#       paneSameFrame (Terminal selected, its page or the skeleton, at the open call's first frame), rowsAtPaneFrame,
-#       fontReached, sizeReached, gridResizedWithSize, cursorReached, boldReached, optionsKept, samePid and sameView
-#       true, openToPaneFrameMs a number, fontCount >= 1. A missing, null, negative or wrongly typed value is a FAIL (a
+#       paneSameFrame (Terminal selected, its page or the skeleton, at the open call's first frame), fontReached,
+#       sizeReached, gridResizedWithSize, cursorReached, boldReached, optionsKept, samePid and sameView true,
+#       openToPaneFrameMs a number, fontCount >= 1. A missing, null, negative or wrongly typed value is a FAIL (a
 #       boolean row needs JSON true or false). INFO: shell, shellChoice, controlParts, views, steps, dsrInRing,
 #       osc52InRing, renderer, columns, rows, hostFrames, pageFrames, pasteBracketed, selectedInCall,
-#       openToFirstFrameMs, paneAtFirstFrame, fontsAtPaneFrame. Prints "check-terminal: PASS|FAIL"; exits 1 on any FAIL
-#       or a missing or unreadable file, 2 on bad arguments.
+#       openToFirstFrameMs, paneAtFirstFrame, fontsAtPaneFrame, rowsAtPaneFrame (INFO since M11 task 5.2: the pane
+#       reads its preferences off the UI thread behind its skeleton, so its rows may show a frame later). Prints
+#       "check-terminal: PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2 on bad arguments.
 #       The VM run (task 3.5): a QA build (Debug; cat5mb on a -Configuration Release build with -HistqTerminalShell cmd,
 #       as T1); a fresh fixture repo unzipped under C:\HistqQA\m10\<case>\ with the terminal-*.txt files of "fixtures"
 #       copied beside it (its parent); a fresh state folder C:\HistqQA\state\m10-3-<case> holding preferences.json
@@ -1339,6 +1340,20 @@
 #       (commitBoxPosition, stagedPosition, showFileSizes) need a copy with an unstaged file that is not deleted (e.g.
 #       an edited tracked file) and a staged file (so the commit box and the Staged card show); with no WIP row
 #       (wipShown false) their observed values are null and their rows FAIL.
+#   windows/scripts/qa-data.sh check-settings <dir>
+#       Grades a -HistqSettingsProbe reveal-all run (QaSettingsRun in windows/src/Histq.App/Debug/QaSettingsRun.cs, M11
+#       task 5.4): settings-reveal.json in <dir> or <dir>/Probes (or a file literally named
+#       "Probes\settings-reveal.json"). PASS needs a readable JSON object, not refused, ok true with failedStep null, total >= 1 equal to the rows
+#       listed, and missing 0 (every row with a reveal id tagged by its pane), notListed 0 (each row's result listed
+#       for its title), notSwitched 0 (the pane switched in the click's call) and notInView 0 (every shown row inside
+#       its page's viewport once revealed), notRevealed 0 (every listed row that is not hidden had its page and its
+#       reveal answer within the wait, landing on the row); each count an integer, re-derived here from the rows.
+#       INFO: noRowId (rows without a reveal id), hidden (rows the state hides, e.g. another AI provider's, whose reveal
+#       answered at the group or page level, listed), maxPaneMs, maxRevealMs, the slowest
+#       rows, steps. Prints every row, then "check-settings: PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable
+#       file, 2 on bad arguments. The VM run (task 5.4): a QA build, a fresh state folder with preferences.json
+#       {"autoFetchMinutes":0}, Histq launched with -HistqStateDir <state> -HistqSettingsProbe reveal-all (no repo
+#       needed). Exit 0 when every step ran, 1 otherwise, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
 #   windows/scripts/qa-data.sh exit-m10-plan [results-dir]
 #       Prints the M10 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m10/exit): the First
 #       line, Setup (S1 the lock, S2 the VM's status, S3 du of C:\HistqQA and C:\Build\Histq and the VM emptied of
@@ -1411,7 +1426,7 @@ usage() {
     "| pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-terminal-gate <dir> | check-terminal <dir> --case <case> | check-layout <dir> [--baseline <dir>] [--matrix]" \
-    "| check-shortcuts <dir> | check-prefs-live <dir>" \
+    "| check-shortcuts <dir> | check-prefs-live <dir> | check-settings <dir>" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -4414,9 +4429,23 @@ def grade_chat_hook():
 # page and whether it is locked (shown, never changed). The provider rows' group follows the active provider; Base URL has
 # a row only for the custom server.
 CATALOG = {
+    "default_profile": ("general", True), "pull": ("general", False), "uncommitted_changes": ("general", False),
     "fetch_automatically": ("general", False), "prune_on_fetch": ("general", False),
+    "update_submodules_automatically": ("general", False),
     "operation_toasts": ("general", False), "external_merge_tool": ("general", True),
-    "commit_avatars": ("general", False), "show_ai_features": ("ai", False), "active_provider": ("ai", True),
+    "git_executable": ("general", True),
+    "tab_position": ("appearance", False), "default_tab_icon": ("appearance", False),
+    "default_icon_color": ("appearance", False), "panel_layout": ("appearance", False),
+    "card_borders": ("appearance", False), "commit_avatars": ("appearance", False),
+    "date_format": ("appearance", False), "row_height": ("appearance", False), "text_size": ("appearance", False),
+    "commit_order": ("appearance", False), "lane_colors": ("appearance", False),
+    "fade_other_worktrees": ("appearance", False), "commit_message_column": ("appearance", False),
+    "author_column": ("appearance", False), "time_column": ("appearance", False),
+    "file_list_layout": ("appearance", False), "file_sizes": ("appearance", False),
+    "commit_box": ("appearance", False), "staged_card": ("appearance", False),
+    "diff_default_view": ("appearance", False), "ignore_whitespace": ("appearance", False),
+    "code_font_size": ("appearance", False), "wrap_long_lines": ("appearance", False),
+    "show_ai_features": ("ai", False), "active_provider": ("ai", True),
     "base_url": ("ai", True), "api_key": ("ai", True), "model": ("ai", True), "explanations_language": ("ai", False),
     "commit_messages_language": ("ai", False), "summary_only": ("ai", False),
     "commit_messages_instructions": ("ai", True), "explanations_instructions": ("ai", True),
@@ -4430,6 +4459,17 @@ CATALOG = {
 }
 # The preference each changeable row writes (Preferences.cs PrefKey names), for the apply runs' keysChanged.
 PREF_KEYS = {"fetch_automatically": "autoFetchMinutes", "prune_on_fetch": "pruneOnFetch", "operation_toasts": "toastLevel",
+             "pull": "pullMode", "uncommitted_changes": "autoStash",
+             "update_submodules_automatically": "autoUpdateSubmodules", "tab_position": "tabPosition",
+             "default_tab_icon": "defaultTabEmoji", "default_icon_color": "defaultTabIconColor",
+             "panel_layout": "layoutPreset", "card_borders": "cardBorders", "date_format": "dateFormat",
+             "row_height": "rowDensity", "text_size": "textSize", "commit_order": "commitOrder",
+             "lane_colors": "laneColors", "fade_other_worktrees": "graphFadeOtherWorktrees",
+             "commit_message_column": "graphShowMessage", "author_column": "graphShowAuthor",
+             "time_column": "graphShowDate", "file_list_layout": "fileListMode", "file_sizes": "showFileSizes",
+             "commit_box": "commitBoxPosition", "staged_card": "stagedPosition", "diff_default_view": "diffDefaultMode",
+             "ignore_whitespace": "diffIgnoreWhitespace", "code_font_size": "codeFontSize",
+             "wrap_long_lines": "diffWrapLines",
              "commit_avatars": "avatarMode", "show_ai_features": "aiShowFeatures",
              "explanations_language": "aiResponseLanguage", "commit_messages_language": "aiCommitLanguage",
              "summary_only": "aiCommitSummaryOnly", "catch_up_warning": "aiCatchUpWarnTokens",
@@ -8305,8 +8345,7 @@ CASES = {
               ("syntheticPasteRequests", "==", 1), ("clipboardSet", "true", None), ("hostPasteRequests", "==", 1),
               ("pasteInputFiltered", "true", None), ("pasteInputInjected", "false", None),
               ("ringHasFiltered", "true", None), ("ringHasEscForm", "false", None)],
-    "settings": [("paneSameFrame", "true", None), ("openToPaneFrameMs", ">=", 0), ("rowsAtPaneFrame", "true", None),
-                 ("fontCount", ">=", 1),
+    "settings": [("paneSameFrame", "true", None), ("openToPaneFrameMs", ">=", 0), ("fontCount", ">=", 1),
                  ("fontReached", "true", None), ("sizeReached", "true", None), ("gridResizedWithSize", "true", None),
                  ("cursorReached", "true", None), ("boldReached", "true", None), ("optionsKept", "true", None),
                  ("samePid", "true", None), ("sameView", "true", None)],
@@ -8353,7 +8392,7 @@ agrees = verdict is True and step is None
 print(f"{'PASS' if agrees else 'FAIL'}  runner verdict ok true, failedStep null: ok {show(verdict)}, failedStep {v(step)}")
 failed |= not agrees
 for key in ("dsrInRing", "osc52InRing", "renderer", "columns", "rows", "hostFrames", "pageFrames", "pasteBracketed",
-            "selectedInCall", "openToFirstFrameMs", "paneAtFirstFrame", "fontsAtPaneFrame"):
+            "selectedInCall", "openToFirstFrameMs", "paneAtFirstFrame", "fontsAtPaneFrame", "rowsAtPaneFrame"):
     if key in probe:
         value = probe[key]
         print(f"INFO  {key}: {v(value) if isinstance(value, str) else show(value)}")
@@ -9631,6 +9670,107 @@ print(f"INFO  wipShown: {show(probe.get('wipShown', MISSING))}, cardBorderAlpha:
 steps = probe.get("steps")
 print("INFO  steps: " + (", ".join(v(s, 30) for s in steps) if isinstance(steps, list) else "missing"))
 print("check-prefs-live: FAIL" if failed else "check-prefs-live: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
+check_settings() {
+  [ $# -eq 1 ] || usage
+  [ -d "$1" ] || die "no such folder: $1"
+  python3 -I - "$1" <<'PY'
+import json
+import os
+import re
+import sys
+
+folder = sys.argv[1]
+MISSING = object()
+failed = False
+
+
+def v(value, limit=300):
+    """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def show(value):
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return v(value, 80) if isinstance(value, str) else type(value).__name__
+
+
+def row(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed |= not ok
+
+
+name = "settings-reveal.json"
+path = next((p for p in (os.path.join(folder, name), os.path.join(folder, "Probes", name),
+                         os.path.join(folder, "Probes\\" + name)) if os.path.isfile(p)), None)
+probe = None
+if path is not None:
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            probe = json.load(f)
+    except (OSError, ValueError):
+        probe = None
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(folder)} holds a readable {name} object (or Probes/{name})")
+    print("check-settings: FAIL")
+    sys.exit(1)
+
+refused = probe.get("refused", MISSING)
+row(refused is False, f"not refused: {show(refused)} {v(probe.get('refusal')) if refused is True else ''}".rstrip())
+if refused is True:
+    print("check-settings: FAIL")
+    sys.exit(1)
+verdict, step = probe.get("ok", MISSING), probe.get("failedStep")
+row(verdict is True and step is None,
+    f"runner verdict ok true, failedStep null: ok {show(verdict)}, failedStep {v(step)}, error {v(probe.get('error'))}")
+rows = probe.get("rows", MISSING)
+rows = rows if isinstance(rows, list) else []
+rows = [r for r in rows if isinstance(r, dict)]
+total = probe.get("total", MISSING)
+row(isinstance(total, int) and not isinstance(total, bool) and total >= 1 and total == len(rows),
+    f"total >= 1 and equal to the rows listed: total {show(total)}, rows {len(rows)}")
+
+
+def label(r):
+    return f"{v(r.get('pane'), 20)}/{v(r.get('rowId'), 50)}"
+
+
+number = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+hidden = [r for r in rows if r.get("tagged") is True and r.get("shown") is False and number(r.get("paneMs"))
+          and number(r.get("revealMs")) and r.get("level") in ("group", "pane")]
+derived = {
+    "missing": [r for r in rows if r.get("tagged") is not True],
+    "notListed": [r for r in rows if r.get("listed") is not True],
+    "notSwitched": [r for r in rows if r.get("listed") is True and r.get("switchedInCall") is not True],
+    "notInView": [r for r in rows if r.get("shown") is True and r.get("inView") is not True],
+    "notRevealed": [r for r in rows if r.get("listed") is True and not any(r is h for h in hidden)
+                    and not (number(r.get("paneMs")) and number(r.get("revealMs")) and r.get("level") == "row")],
+}
+for key, bad in derived.items():
+    count = probe.get(key, MISSING)
+    row(isinstance(count, int) and not isinstance(count, bool) and count == 0 and len(bad) == 0,
+        f"{key} 0: probe {show(count)}, rows {len(bad)}" + (f" ({', '.join(label(r) for r in bad[:20])})" if bad else ""))
+print(f"INFO  noRowId: {show(probe.get('noRowId', MISSING))}")
+print(f"INFO  hidden: {show(probe.get('hidden', MISSING))}" + (f" ({', '.join(label(r) for r in hidden)})" if hidden else ""))
+print(f"INFO  maxPaneMs: {show(probe.get('maxPaneMs', MISSING))}, maxRevealMs: {show(probe.get('maxRevealMs', MISSING))}")
+slowest = sorted((r for r in rows if number(r.get("revealMs"))), key=lambda r: -r["revealMs"])[:5]
+print("INFO  slowest reveals: " + ", ".join(f"{label(r)} {r['revealMs']} ms ({v(r.get('level'), 10)})" for r in slowest))
+for r in rows:
+    print(f"INFO  {label(r)}: listed {show(r.get('listed', MISSING))}, switched {show(r.get('switchedInCall', MISSING))}, "
+          f"paneMs {show(r.get('paneMs', MISSING))}, revealMs {show(r.get('revealMs', MISSING))}, "
+          f"level {show(r.get('level', MISSING))}, tagged {show(r.get('tagged', MISSING))}, "
+          f"shown {show(r.get('shown', MISSING))}, inView {show(r.get('inView', MISSING))}")
+steps = probe.get("steps")
+print("INFO  steps: " + (", ".join(v(s, 30) for s in steps) if isinstance(steps, list) else "missing"))
+print("check-settings: FAIL" if failed else "check-settings: PASS")
 sys.exit(1 if failed else 0)
 PY
 }
@@ -14086,6 +14226,7 @@ case "$command" in
   check-layout) check_layout "$@" ;;
   check-shortcuts) check_shortcuts "$@" ;;
   check-prefs-live) check_prefs_live "$@" ;;
+  check-settings) check_settings "$@" ;;
   check-rows) check_rows "$@" ;;
   check-scroll) check_scroll "$@" ;;
   dump) dump "$@" ;;

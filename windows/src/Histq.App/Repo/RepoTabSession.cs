@@ -81,7 +81,12 @@ internal sealed partial class RepoTabSession : IDisposable
 
     private readonly string _path;
     private readonly Preferences _preferences;
-    private readonly bool _fadeWorktrees;
+    /// <summary>Other worktrees' commits fade (graphFadeOtherWorktrees): set on the UI thread, read by the pump.</summary>
+    private volatile bool _fadeWorktrees;
+
+    /// <summary>The lane coloring given by <see cref="SetGraphLook"/> (under _gate); null: the laneColors
+    /// preference's.</summary>
+    private GraphLayout.Coloring? _coloring;
     private readonly string? _ownStateDir;
 
     /// <summary>The graph's view (under _gate): the layout's last one; null until given or read.</summary>
@@ -201,7 +206,8 @@ internal sealed partial class RepoTabSession : IDisposable
     /// <param name="path">The tab's folder: a repo tab that is not missing (and never a received UNC or device path,
     /// which <see cref="TabContentHost"/> shows as "Repo not found").</param>
     /// <param name="preferences">The app's preferences, read off the UI thread only.</param>
-    /// <param name="fadeWorktrees">Other worktrees' commits fade (graphFadeOtherWorktrees): their reach is computed.</param>
+    /// <param name="fadeWorktrees">Other worktrees' commits fade (graphFadeOtherWorktrees): their reach is computed
+    /// (<see cref="SetGraphLook"/> changes it).</param>
     /// <param name="ownStateDir">Histq's own state folder: the watcher ignores its changes (a repo holding it).</param>
     /// <param name="dispatcher">The UI thread's queue, where every event is raised; null for a session started at launch,
     /// before its tab exists (<see cref="GitWarmup.Prestart"/>): nothing is raised until <see cref="Attach"/>.</param>
@@ -335,6 +341,18 @@ internal sealed partial class RepoTabSession : IDisposable
         lock (_gate)
             _view = view;
         Request(load: true);
+    }
+
+    /// <summary>Settings › Appearance changed the fading (<paramref name="fade"/>, graphFadeOtherWorktrees) or the lane
+    /// coloring (<paramref name="coloring"/>, given here since its preference may not be written yet): the log is read
+    /// again, quietly (a hidden tab's waits until it shows), so the faded commits and the lanes' colors follow. UI
+    /// thread.</summary>
+    public void SetGraphLook(bool fade, GraphLayout.Coloring coloring)
+    {
+        _fadeWorktrees = fade;
+        lock (_gate)
+            _coloring = coloring;
+        Request(load: true, holdWhileHidden: true);
     }
 
     /// <summary>Starts the load on a worker and the auto-fetch timer (RepoTabSession.Network.cs); at most once. Call on
@@ -649,7 +667,10 @@ internal sealed partial class RepoTabSession : IDisposable
     {
         int generation = ++_generation;
         LogReader.Order order = RepoLoader.OrderFrom(_preferences.Get<string>(PrefKey.CommitOrder));
-        GraphLayout.Coloring coloring = RepoLoader.ColoringFrom(_preferences.Get<string>(PrefKey.LaneColors));
+        GraphLayout.Coloring? given;
+        lock (_gate)
+            given = _coloring;
+        GraphLayout.Coloring coloring = given ?? RepoLoader.ColoringFrom(_preferences.Get<string>(PrefKey.LaneColors));
         IReadOnlyList<Worktree> dirty = Dirty(_worktrees);
         RepoSnapshot? previous = _complete;
         RepoSnapshot snapshot;

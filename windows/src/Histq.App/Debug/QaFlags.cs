@@ -119,7 +119,8 @@ namespace Histq.App
     /// the real avatars on the stub's image routes in the graph, the detail and the multi-selection, a 404's local
     /// avatar, the colored mode, and zero non-stub requests; see <see cref="QaAvatarRun"/>.</item>
     /// <item><c>-HistqOpenSettings &lt;pane&gt;</c>: once the launch's windows are restored, the Settings window opens at
-    /// that pane (<c>general</c>, <c>profiles</c>, <c>ssh</c>, <c>integrations</c>, <c>ai</c>; unknown: the pane shown last), as Settings… does
+    /// that pane (<c>general</c>, <c>appearance</c>, <c>profiles</c>, <c>ssh</c>, <c>integrations</c>, <c>ai</c>,
+    /// <c>terminal</c>; unknown: the pane shown last), as Settings… does
     /// (<see cref="WindowManager.OpenSettings"/>), for the VM checks.</item>
     /// <item><c>-HistqAutoFetchSeconds &lt;n&gt;</c>: the auto-fetch timer's period in seconds while an offered interval
     /// is set, and <c>Probes\autofetch.json</c>, see <see cref="QaAutoFetch"/> (read by the tabs, not here).</item>
@@ -158,6 +159,10 @@ namespace Histq.App
     /// (only keys the probe can observe) set live through the write worker once the log loaded (and the WIP row
     /// selected for the WIP panel's keys), then the value the live UI shows for each read back, into
     /// <c>Probes\prefs-live.json</c>, then exit; see <see cref="QaPrefsRun"/>.</item>
+    /// <item><c>-HistqSettingsProbe reveal-all</c> (with <c>-HistqStateDir</c>, alone; M11 task 5.4): Settings opened,
+    /// then every Settings search row with a reveal id searched, its result clicked and its row checked on its page
+    /// (tagged, shown, in view) with the click's timings, into <c>Probes\settings-reveal.json</c>, then exit; see
+    /// <see cref="QaSettingsRun"/>.</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -283,6 +288,10 @@ namespace Histq.App
         /// <c>-HistqPrefsProbe</c>.</summary>
         private readonly QaPrefsRun? _prefsRun;
 
+        /// <summary>The settings reveal probe (<see cref="QaSettingsRun"/>); null without
+        /// <c>-HistqSettingsProbe</c>.</summary>
+        private readonly QaSettingsRun? _settingsRun;
+
         private QaFlags(
             string? openWorkspace, string? saveWorkspace, QaTabProbes? tabProbes, QaRowClickProbe? rowProbe,
             QaRepoProbes? repoProbes, QaSshProbe? sshProbe, QaNetEnvProbe? netEnvProbe,
@@ -291,8 +300,9 @@ namespace Histq.App
             QaSubmoduleProbe? submoduleProbe, QaCloneDialogProbe? cloneDialogProbe, QaPatchProbe? patchProbe,
             QaHtmlRun? htmlRun, QaSignInRun? signInRun, QaPrRun? prRun, QaAvatarRun? avatarRun, string? openSettings,
             QaAIRun? aiRun, QaAIChatRun? aiChatRun, QaTerminalRun? terminalRun, QaTerminalCaseRun? terminalCaseRun,
-            QaLayoutRun? layoutRun, QaShortcutRun? shortcutRun, QaPrefsRun? prefsRun)
+            QaLayoutRun? layoutRun, QaShortcutRun? shortcutRun, QaPrefsRun? prefsRun, QaSettingsRun? settingsRun)
         {
+            _settingsRun = settingsRun;
             _layoutRun = layoutRun;
             _shortcutRun = shortcutRun;
             _prefsRun = prefsRun;
@@ -361,7 +371,8 @@ namespace Histq.App
                 QaHtmlRun.Read(arguments), QaSignInRun.Read(arguments), QaPrRun.Read(arguments),
                 QaAvatarRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)), QaAIRun.Read(arguments),
                 QaAIChatRun.Read(arguments), QaTerminalRun.Read(arguments), QaTerminalCaseRun.Read(arguments),
-                QaLayoutRun.Read(arguments), QaShortcutRun.Read(arguments), QaPrefsRun.Read(arguments));
+                QaLayoutRun.Read(arguments), QaShortcutRun.Read(arguments), QaPrefsRun.Read(arguments),
+                QaSettingsRun.Read(arguments));
         }
 
         /// <summary>
@@ -393,6 +404,7 @@ namespace Histq.App
             _layoutRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _shortcutRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _prefsRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _settingsRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);

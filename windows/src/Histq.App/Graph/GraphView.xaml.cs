@@ -109,7 +109,7 @@ internal sealed record GraphData(
 /// left out, a chip that says how many and shows them all (<see cref="ShowVisibility"/>). Resting the pointer on a
 /// lane line for 150 ms arms it (drawn bold); a click on it focuses it, fading every row, line and badge off it, and a
 /// second click or Esc brings them back (<see cref="ClearLineFocus"/>). The selected commit's branches have their badges
-/// lit. The row density and the authors' emojis follow
+/// lit. The row density, the lane palette, the date format, the avatar mode and the authors' emojis follow
 /// <see cref="WindowManager.GraphLookChanged"/> live; a row's UI Automation name ends with its author's emoji when its
 /// avatar shows one. Several rows can be selected (Ctrl and Shift presses on the canvas):
 /// <see cref="SelectedItems"/> holds them in graph order, another worktree's row left out among several (it is a
@@ -122,7 +122,8 @@ internal sealed record GraphData(
 public sealed partial class GraphView : UserControl
 {
     private readonly WindowManager _manager;
-    private readonly GraphDateFormatter _dates;
+    private GraphDateFormatter _dates;
+    private string _dateFormat;
     private readonly Dictionary<GraphColumn, GraphColumnHeader> _headers = [];
 
     private GraphColumnSettings _settings;
@@ -193,7 +194,8 @@ public sealed partial class GraphView : UserControl
         Rows.Metrics = look.Metrics.WithTextSize();
         Rows.Avatars = new AvatarRenderer(look.AvatarMode, look.AuthorEmojis, AvatarStore.Shared);
         AvatarStore.Shared.Changed += OnAvatarsChanged;
-        _dates = new GraphDateFormatter(look.DateFormat);
+        _dateFormat = look.DateFormat;
+        _dates = new GraphDateFormatter(_dateFormat);
         _settings = manager.GraphColumns;
         _widths = GraphColumns.Widths(_settings.EncodedWidths);
 
@@ -413,14 +415,22 @@ public sealed partial class GraphView : UserControl
         Rows.ScrollIntoView(target);
     }
 
-    /// <summary>The row density, the avatar mode or an author's emoji changed (<see cref="WindowManager.GraphLook"/>):
-    /// the rows take the new height (the graph column its width) and the avatars are drawn again. Outside a draw and a
-    /// layout pass.</summary>
+    /// <summary>The row density, the lane colors, the date format, the avatar mode or an author's emoji changed
+    /// (<see cref="WindowManager.GraphLook"/>): the rows take the new height (the graph column its width) and palette,
+    /// a new date format their dates, and the avatars are drawn again. Outside a draw and a layout pass.</summary>
     private void OnGraphLookChanged(object? sender, EventArgs e)
     {
         if (_released)
             return;
         GraphLook look = _manager.GraphLook;
+        if (!string.Equals(look.DateFormat, _dateFormat, StringComparison.Ordinal))
+        {
+            _dateFormat = look.DateFormat;
+            _dates = new GraphDateFormatter(_dateFormat);
+            if (_source is { } source)
+                source.Dates = _dates;
+        }
+
         Rows.Metrics = look.Metrics.WithTextSize();
         AvatarRenderer? old = Rows.Avatars;
         Rows.Avatars = new AvatarRenderer(look.AvatarMode, look.AuthorEmojis, AvatarStore.Shared);
@@ -1230,7 +1240,7 @@ public sealed partial class GraphView : UserControl
 
         private readonly RepoSnapshot _snapshot;
         private readonly GraphData _data;
-        private readonly GraphDateFormatter _dates;
+        private GraphDateFormatter _dates;
         private readonly WorktreeChanges? _wipChanges;
         private readonly Dictionary<long, GraphRowText> _texts = [];
         private readonly Func<Commit, string?> _emojiOf;
@@ -1267,6 +1277,16 @@ public sealed partial class GraphView : UserControl
             {
                 _dimming = value;
                 Light();
+            }
+        }
+
+        /// <summary>How the rows' dates read: another formatter drops the cached texts.</summary>
+        public GraphDateFormatter Dates
+        {
+            set
+            {
+                _dates = value;
+                _texts.Clear();
             }
         }
 

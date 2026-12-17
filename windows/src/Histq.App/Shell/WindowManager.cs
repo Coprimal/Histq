@@ -172,12 +172,14 @@ internal sealed partial class WindowManager
     internal GraphColumnSettings GraphColumns => _graphColumns;
 
     /// <summary>The graphs' row density, lane colors, date format, worktree fading, avatars and authors' emojis: read at
-    /// launch; the row density (<see cref="SetRowDensity"/>), the avatar mode (<see cref="SetAvatarMode"/>) and the
-    /// emojis (<see cref="SetAuthorEmoji"/>) change live, every graph told through <see cref="GraphLookChanged"/>.</summary>
+    /// launch, then changed through <see cref="SetRowDensity"/>, <see cref="SetLaneColors"/>,
+    /// <see cref="SetDateFormat"/>, <see cref="SetFadeOtherWorktrees"/>, <see cref="SetAvatarMode"/> and
+    /// <see cref="SetAuthorEmoji"/>, every graph told through <see cref="GraphLookChanged"/>; what an open tab follows is
+    /// in <see cref="Histq.App.Graph.GraphLook"/>.</summary>
     internal GraphLook GraphLook { get; private set; }
 
-    /// <summary>The row density, the avatar mode or an author's emoji changed: every graph takes
-    /// <see cref="GraphLook"/>.</summary>
+    /// <summary><see cref="GraphLook"/> changed (its row density, lane colors, date format, worktree fading, avatar mode
+    /// or an author's emoji): every graph takes it (see <see cref="GraphLook"/> for what an open graph follows).</summary>
     public event EventHandler? GraphLookChanged;
 
     /// <summary>The sidebars' card order and hidden cards (sidebarSectionOrder, hiddenSidebarSections), as read at
@@ -776,6 +778,41 @@ internal sealed partial class WindowManager
             return;
         GraphLook = GraphLook with { RowDensity = density };
         _ = SetPreference(PrefKey.RowDensity, density);
+        GraphLookChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Settings › Appearance's Date format: <paramref name="format"/> (dateFormat), saved. The graphs, panels and
+    /// dialogs made from then on show it, and so does every open graph (<see cref="GraphLookChanged"/>).</summary>
+    internal void SetDateFormat(string format)
+    {
+        if (string.Equals(format, GraphLook.DateFormat, StringComparison.Ordinal))
+            return;
+        GraphLook = GraphLook with { DateFormat = format };
+        _ = SetPreference(PrefKey.DateFormat, format);
+        GraphLookChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Settings › Appearance's Lane colors: <paramref name="colors"/> (laneColors' "vivid" or "gradient") for
+    /// every graph, and saved; the graphs draw with its palette at once, and every open tab reads its log again to color
+    /// its lanes by it (<see cref="GraphLookChanged"/>).</summary>
+    internal void SetLaneColors(string colors)
+    {
+        bool gradient = RepoLoader.ColoringFrom(colors) == GraphLayout.Coloring.Column;
+        if (gradient == GraphLook.Gradient)
+            return;
+        GraphLook = GraphLook with { Gradient = gradient };
+        _ = SetPreference(PrefKey.LaneColors, colors);
+        GraphLookChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Settings › Appearance's Fade other worktrees (graphFadeOtherWorktrees), saved; every open tab reads its
+    /// log again to fade by it (<see cref="GraphLookChanged"/>).</summary>
+    internal void SetFadeOtherWorktrees(bool fade)
+    {
+        if (fade == GraphLook.FadeOtherWorktrees)
+            return;
+        GraphLook = GraphLook with { FadeOtherWorktrees = fade };
+        _ = SetPreference(PrefKey.GraphFadeOtherWorktrees, fade);
         GraphLookChanged?.Invoke(this, EventArgs.Empty);
     }
 

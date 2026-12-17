@@ -226,8 +226,10 @@ internal sealed class GraphDateFormatter(string pattern)
 /// How the graphs look: the row density (rowDensity: "compact", "regular", "comfortable"), the lane colors (laneColors:
 /// "gradient", else Vivid), the date format (dateFormat), whether other worktrees' commits fade
 /// (graphFadeOtherWorktrees), the avatars (avatarMode) and the authors' emojis (authorEmojis, by identity). Read at launch;
-/// the row density (Row Height ▾), the avatar mode (Settings › General) and the emojis (Set Author Emoji…) change live
-/// through <see cref="Shell.WindowManager.GraphLookChanged"/>.
+/// every field changes live through <see cref="Shell.WindowManager.GraphLookChanged"/>: an open graph takes the row
+/// density, the lane palette, the date format, the avatar mode and the emojis at once; an open tab reads its log again
+/// (quietly, a hidden one when it shows) for a new fading or lane coloring, since the faded commits and the lanes'
+/// colors are decided as the log loads; the panels opened from then on show the new date format.
 /// </summary>
 internal sealed record GraphLook(
     string RowDensity, bool Gradient, string DateFormat, bool FadeOtherWorktrees, string AvatarMode,

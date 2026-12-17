@@ -1,15 +1,19 @@
-// Settings › General, its fetch rows (task 8.1), ported from App/Settings/GeneralSettings.swift at 24127bc: "Fetch
-// automatically" (the interval, offeredAutoFetchMinutes) and "Prune on fetch" in the "Pull and fetch" group; and the
-// "Notifications" group's "Operation toasts" (All / Errors only, GeneralSettings.swift 17 and 83 at 888c259); the "Merge
-// tool" group's "External merge tool" (GeneralSettings.swift 93-104 at d4011a0, task 4.4 of M7); and the "Avatars"
-// group's "Commit avatars" (AppearanceSettings.swift at 76522de, task 18.4 of M8; it moves to Appearance in M11). Each
-// change is saved at once (WindowManager.SetPreference), every open tab follows the interval and every window's toasts
-// the level; the conflict editor reads the merge tool when it runs it; every graph draws its avatars again in the mode
-// picked (WindowManager.SetAvatarMode). The other General rows (default profile, pull, auto-stash, submodules, git,
-// onboarding) come with M6 and M11.
+// Settings › General (task 8.1, then M11 task 5.2), ported from App/Settings/GeneralSettings.swift at d4ecc67: the
+// "New tabs" group's "Default profile" (the profile store's default, as the Profiles page's switch sets it); the "Pull
+// and fetch" group's "Pull" (pullModes), "Uncommitted changes" (autoStash: Ask, Always stash, Never stash; also written
+// by the checkout and pull prompts' "Always do this"), "Fetch automatically" (offeredAutoFetchMinutes), "Prune on
+// fetch" and "Update submodules automatically"; the "Notifications" group's "Operation toasts" (All / Errors only); the
+// "Merge tool" group's "External merge tool"; and the "Git" group's "Git executable" (Automatic or a custom git.exe,
+// and the git in use). Each change is saved at once (WindowManager.SetPreference; the default profile through
+// ProfileLibrary.UpdateAsync): every open tab follows the interval and every window's toasts the level; the other
+// values are read where they are used (a pull, a checkout, an operation's submodule update, a new tab's profile, a new
+// tab's git). "Commit avatars" moved to Appearance (AppearancePane). Not ported: Show onboarding (M12).
 // Windows: its rows are tagged with the AI chat's catalog ids for SettingsWindow.Reveal (M9 task 12.3), and the rows a
-// chat's Apply can change (interval, prune, toasts, avatars) follow their preference while the window is open.
+// chat's Apply or a prompt's "Always do this" can change follow their preference while the window is open. A custom git
+// is an absolute path to a git.exe on this computer: one on a network share or a device path is refused before
+// anything touches it (GitWarmup.IsRefusedOverride), and a path is saved only once it runs and is recent enough.
 using System.Diagnostics;
+using System.Globalization;
 using Histq.App.AI.Chat;
 using Histq.App.Repo;
 using Histq.App.Shell;
@@ -18,6 +22,11 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Windows.Storage;
+using Windows.Storage.Pickers;
+using WinRT.Interop;
+using VirtualKey = Windows.System.VirtualKey;
 
 namespace Histq.App.Settings;
 
@@ -27,15 +36,13 @@ internal static partial class SettingsPanes
 }
 
 /// <summary>
-/// Settings › General's fetch, notification, merge tool and avatar rows. The four preferences are read off the UI
-/// thread (a read may wait for a preference write): skeleton cards show until they are, then the groups with their
-/// controls set, and only then are the controls followed, so showing a value never writes it back. A stored interval that is not offered (a
-/// hand-written one, which auto-fetch reads as off) selects nothing, as on the Mac, and is left as it is. The toast
-/// level stores the Mac's "all" / "errors"; any other stored value shows as All (ToastLevel.current). The avatar mode is
-/// the graphs' (WindowManager.GraphLook, read at launch), shown at once; an unknown stored value shows as Generated
-/// (AvatarModes.Parse) and is left as it is until another mode is picked. A value written elsewhere (the AI chat's
-/// Apply) shows while the window is open: read on the preference write worker, then set on the UI thread without being
-/// written back. UI thread.
+/// Settings › General. The preferences and the profile store are read off the UI thread (a read may wait for a
+/// preference write): skeleton cards show until they are, then the groups with their controls set, and only then are
+/// the controls followed, so showing a value never writes it back. A stored value that is not offered (a hand-written
+/// one) selects nothing, or what the app does with it (an unknown pull mode is the default, an unknown toast level is
+/// All, an unknown auto-stash is Ask), and is left as it is. A value written elsewhere (the AI chat's Apply, a prompt's
+/// "Always do this") shows while the window is open: read on the preference write worker, then set on the UI thread
+/// without being written back; the default profile follows the profile store. UI thread.
 /// </summary>
 internal sealed class GeneralFetchPane : StackPanel, ISettingsRevealPane
 {
@@ -46,22 +53,60 @@ internal sealed class GeneralFetchPane : StackPanel, ISettingsRevealPane
     internal static readonly IReadOnlyList<(string Value, string Title)> ToastLevels =
         [("all", "All"), ("errors", "Errors only")];
 
+    /// <summary>The pull modes offered, the default first (GeneralSettings.pullModes, pullTitle).</summary>
+    internal static readonly IReadOnlyList<(string Value, string Title)> PullModes =
+    [
+        ("fastForward", "Fast-forward if possible, else merge"), ("fastForwardOnly", "Fast-forward only"),
+        ("rebase", "Rebase"),
+    ];
+
+    /// <summary>The auto-stash choices, Ask first (GeneralSettings.autoStashTitle).</summary>
+    internal static readonly IReadOnlyList<(string Value, string Title)> AutoStashModes =
+        [("ask", "Ask"), ("always", "Always stash"), ("never", "Never stash")];
+
+    private const string PathHint = "Press Enter to use the path typed here.";
+
+    private readonly SettingsWindow _window;
     private readonly WindowManager _manager;
-    private readonly Border _skeleton = SettingsRows.SkeletonCard(2);
-    private readonly Border _notificationsSkeleton = SettingsRows.SkeletonCard(1);
-    private readonly StackPanel _group;
-    private readonly StackPanel _notifications;
+    private readonly ProfileLibrary _library;
+    private readonly StackPanel _skeletons = new() { Spacing = SettingsWindow.CardSpacing };
+    private readonly StackPanel _content =
+        new() { Spacing = SettingsWindow.CardSpacing, Visibility = Visibility.Collapsed };
+    private readonly ComboBox _defaultProfile = new() { MinWidth = 160 };
+    private readonly List<Guid?> _profileIds = [];
+    private readonly ComboBox _pull = new() { MinWidth = 120 };
+    private readonly ComboBox _autoStash = new() { MinWidth = 120 };
     private readonly ComboBox _interval = new() { MinWidth = 120 };
     private readonly ToggleSwitch _prune = SettingsRows.Switch("Prune on fetch");
+    private readonly ToggleSwitch _submodules = SettingsRows.Switch("Update submodules automatically");
     private readonly ComboBox _toastLevel = new() { MinWidth = 120 };
-    private readonly Border _mergeToolSkeleton = SettingsRows.SkeletonCard(1);
-    private readonly StackPanel _mergeToolGroup;
     private readonly TextBox _mergeTool = new() { PlaceholderText = "git's merge.tool", MinWidth = 180, MaxWidth = 220 };
-    private readonly ComboBox _avatarMode = new() { MinWidth = 120 };
-    private readonly FontIcon _avatarNoteIcon = new() { FontSize = 12, VerticalAlignment = VerticalAlignment.Top };
+    private readonly ComboBox _gitMode = new() { MinWidth = 120 };
+    private readonly Border _pathDivider = SettingsRows.Divider();
+    private readonly Grid _pathRow;
+    private readonly TextBox _gitPath = SettingsRows.Field("Git path", @"C:\Program Files\Git\cmd\git.exe", 260);
+    private readonly Button _choose = SettingsRows.Button("Choose…");
+    private readonly TextBlock _pathCaption;
+    private readonly TextBlock _inUse = new() { FontSize = 13, TextWrapping = TextWrapping.Wrap, MaxWidth = 320 };
+    private readonly TextBlock _inUseCaption;
     private readonly DispatcherQueue _ui = DispatcherQueue.GetForCurrentThread();
     private readonly Dictionary<string, FrameworkElement> _revealRows = new(StringComparer.Ordinal);
     private readonly Dictionary<string, FrameworkElement> _revealGroups = new(StringComparer.Ordinal);
+
+    /// <summary>The saved custom git ("" for automatic).</summary>
+    private string _savedGit = string.Empty;
+
+    /// <summary>"Custom" picked while no custom path is saved yet: the path row shows, git is still found
+    /// automatically.</summary>
+    private bool _customPicked;
+
+    /// <summary>Why the last custom path was refused (not saved).</summary>
+    private string? _gitError;
+
+    /// <summary>Counts path checks and git lookups, so only the latest one's answer shows.</summary>
+    private int _gitCheck;
+    private int _inUseCheck;
+    private bool _picking;
 
     /// <summary>A control is being set from its preference: its change handler writes nothing.</summary>
     private bool _showing;
@@ -70,125 +115,167 @@ internal sealed class GeneralFetchPane : StackPanel, ISettingsRevealPane
 
     internal GeneralFetchPane(SettingsWindow window)
     {
+        _window = window;
         _manager = window.Manager;
+        _library = window.Profiles;
         Spacing = SettingsWindow.CardSpacing;
+
+        AutomationProperties.SetName(_defaultProfile, "Default profile");
+        StackPanel newTabs = SettingsRows.Group("New tabs", null, out StackPanel newTabRows);
+        newTabRows.Children.Add(Tagged("default_profile", SettingsRows.Row("Default profile",
+            "New tabs use their repo's last profile, else this one. None: git uses your own config.", _defaultProfile)));
+
+        StackPanel pullAndFetch = SettingsRows.Group("Pull and fetch", null, out StackPanel rows);
+        rows.Children.Add(Tagged("pull", SettingsRows.Row("Pull", "What the command bar's Pull button does.",
+            Choices(_pull, "Pull", PullModes))));
+        rows.Children.Add(SettingsRows.Divider());
+        rows.Children.Add(Tagged("uncommitted_changes", SettingsRows.Row("Uncommitted changes",
+            "On a checkout, pull or rebase. Always stash puts them in a stash first and brings them back after. Never "
+            + "stash carries them to the other branch, and pulls and rebases as git does.",
+            Choices(_autoStash, "Uncommitted changes", AutoStashModes))));
+        rows.Children.Add(SettingsRows.Divider());
         AutomationProperties.SetName(_interval, "Fetch automatically");
         foreach (int minutes in Intervals)
             _interval.Items.Add(minutes == 0 ? "Off" : $"{minutes} min");
-
-        _group = SettingsRows.Group("Pull and fetch", null, out StackPanel rows);
         rows.Children.Add(Tagged("fetch_automatically", SettingsRows.Row("Fetch automatically",
             "Fetches all remotes of each open tab at this interval, every 3 minutes by default. The repo's own hooks and "
             + "credential helpers never run in an automatic fetch.", _interval)));
         rows.Children.Add(SettingsRows.Divider());
         rows.Children.Add(Tagged("prune_on_fetch", SettingsRows.Row("Prune on fetch",
             "Removes remote branches that no longer exist on their remote.", _prune)));
-        _group.Visibility = Visibility.Collapsed;
+        rows.Children.Add(SettingsRows.Divider());
+        rows.Children.Add(Tagged("update_submodules_automatically", SettingsRows.Row("Update submodules automatically",
+            "Moves clean submodules to the commit this repository records after checkout, pull, merge, rebase, reset, "
+            + "cherry-pick, revert and undo. Submodules with new commits, changes or a checked-out branch are left "
+            + "alone.", _submodules)));
 
-        AutomationProperties.SetName(_toastLevel, "Operation toasts");
-        foreach ((string _, string title) in ToastLevels)
-            _toastLevel.Items.Add(title);
-        _notifications = SettingsRows.Group("Notifications", null, out StackPanel notificationRows);
+        StackPanel notifications = SettingsRows.Group("Notifications", null, out StackPanel notificationRows);
         notificationRows.Children.Add(Tagged("operation_toasts", SettingsRows.Row("Operation toasts",
             "A short card at the bottom right after a push, pull, fetch, commit or other operation, where an error shows "
-            + "with its details. Errors only hides the successes.", _toastLevel)));
-        _notifications.Visibility = Visibility.Collapsed;
+            + "with its details. Errors only hides the successes.",
+            Choices(_toastLevel, "Operation toasts", ToastLevels))));
 
         AutomationProperties.SetName(_mergeTool, "External merge tool");
-        _mergeToolGroup = SettingsRows.Group("Merge tool", null, out StackPanel mergeToolRows);
+        StackPanel mergeTool = SettingsRows.Group("Merge tool", null, out StackPanel mergeToolRows);
         mergeToolRows.Children.Add(Tagged("external_merge_tool", SettingsRows.Row("External merge tool",
             "A git mergetool name (vscode, kdiff3, meld…) for \"Open in external merge tool\". Empty: the tool your git "
             + "config names.", _mergeTool)));
-        _mergeToolGroup.Visibility = Visibility.Collapsed;
 
-        AutomationProperties.SetName(_avatarMode, "Commit avatars");
-        foreach (AvatarMode mode in AvatarModes.Offered)
-            _avatarMode.Items.Add(AvatarTitle(mode));
-        StackPanel avatars = SettingsRows.Group("Avatars", null, out StackPanel avatarRows);
-        avatarRows.Children.Add(Tagged("commit_avatars", SettingsRows.Row("Commit avatars",
-            "Generated: a pattern from each author's email, drawn on this computer. Colored: the initials on a soft color "
-            + "of each author's own.", _avatarMode)));
-        avatarRows.Children.Add(SettingsRows.Divider());
-        avatarRows.Children.Add(AvatarNote());
-        // The graphs' mode, already in memory: shown at once, then followed.
-        string stored = _manager.GraphLook.AvatarMode;
-        _avatarMode.SelectedIndex = IndexOf(AvatarModes.Parse(stored));
-        ShowAvatarNote(AvatarModes.Parse(stored));
-        _avatarMode.SelectionChanged += OnAvatarModeChanged;
+        AutomationProperties.SetName(_gitMode, "Git executable");
+        AutomationProperties.SetName(_choose, "Choose a git executable");
+        _gitMode.Items.Add("Automatic");
+        _gitMode.Items.Add("Custom");
+        StackPanel git = SettingsRows.Group("Git", null, out StackPanel gitRows);
+        gitRows.Children.Add(Tagged("git_executable", SettingsRows.Row("Git executable",
+            "Automatic looks in PATH and in Git for Windows' folders. Histq needs git "
+            + $"{GitExecutable.MinimumVersion.Major}.{GitExecutable.MinimumVersion.Minor} or later.", _gitMode)));
+        var pathControls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        pathControls.Children.Add(_gitPath);
+        pathControls.Children.Add(_choose);
+        _pathRow = SettingsRows.Row(SettingsRows.Label("Path", PathHint, out _pathCaption), pathControls);
+        gitRows.Children.Add(_pathDivider);
+        gitRows.Children.Add(_pathRow);
+        gitRows.Children.Add(SettingsRows.Divider());
+        gitRows.Children.Add(SettingsRows.Row(SettingsRows.Label("In use", " ", out _inUseCaption), _inUse));
 
-        _revealGroups["Pull and fetch"] = _group;
-        _revealGroups["Notifications"] = _notifications;
-        _revealGroups["Merge tool"] = _mergeToolGroup;
-        _revealGroups["Avatars"] = avatars;
+        _revealGroups["New tabs"] = newTabs;
+        _revealGroups["Pull and fetch"] = pullAndFetch;
+        _revealGroups["Notifications"] = notifications;
+        _revealGroups["Merge tool"] = mergeTool;
+        _revealGroups["Git"] = git;
         AssertTagged();
 
-        // Values written elsewhere (the AI chat's Apply), followed until the window closes.
+        // Values written elsewhere (the AI chat's Apply, "Always do this"), followed until the window closes.
         Preferences preferences = _manager.Preferences;
         Action<PrefKey> follow = key => OnPreferenceChanged(preferences, key);
         WindowManager.PreferenceChanged += follow;
-        _manager.GraphLookChanged += OnGraphLookChanged;
+        _library.Changed += OnLibraryChanged;
         window.Closed += (_, _) =>
         {
             _closed = true;
             WindowManager.PreferenceChanged -= follow;
-            _manager.GraphLookChanged -= OnGraphLookChanged;
+            _library.Changed -= OnLibraryChanged;
         };
 
-        Children.Add(_skeleton);
-        Children.Add(_group);
-        Children.Add(_notificationsSkeleton);
-        Children.Add(_notifications);
-        Children.Add(_mergeToolSkeleton);
-        Children.Add(_mergeToolGroup);
-        Children.Add(avatars);
+        _skeletons.Children.Add(SettingsRows.SkeletonCard(1));
+        _skeletons.Children.Add(SettingsRows.SkeletonCard(5));
+        _skeletons.Children.Add(SettingsRows.SkeletonCard(1));
+        foreach (StackPanel group in (StackPanel[])[newTabs, pullAndFetch, notifications, mergeTool, git])
+            _content.Children.Add(group);
+        Children.Add(_skeletons);
+        Children.Add(_content);
         _ = LoadAsync();
     }
 
-    /// <summary>Reads the four preferences off the UI thread, shows them, then follows the controls. Never
-    /// throws.</summary>
+    /// <summary>The preferences read off the UI thread.</summary>
+    private sealed record Values(
+        int Minutes, bool Prune, string? Level, string? Tool, string? Pull, string? AutoStash, bool Submodules,
+        string? Git);
+
+    private static Values Read(Preferences preferences) => new(
+        preferences.Get<int>(PrefKey.AutoFetchMinutes), preferences.Get<bool>(PrefKey.PruneOnFetch),
+        preferences.Get<string>(PrefKey.ToastLevel), preferences.Get<string>(PrefKey.MergeTool),
+        preferences.Get<string>(PrefKey.PullMode), preferences.Get<string>(PrefKey.AutoStash),
+        preferences.Get<bool>(PrefKey.AutoUpdateSubmodules), preferences.Get<string>(PrefKey.GitPath));
+
+    /// <summary>Reads the preferences off the UI thread, shows them, then follows the controls; Default profile is filled
+    /// again when the profile store answers ("None", disabled, until then). Never throws.</summary>
     private async Task LoadAsync()
     {
         Preferences preferences = _manager.Preferences;
-        int minutes;
-        bool prune;
-        string? level;
-        string? tool;
+        Values values;
         try
         {
-            (minutes, prune, level, tool) = await Task.Run(() =>
-                (preferences.Get<int>(PrefKey.AutoFetchMinutes), preferences.Get<bool>(PrefKey.PruneOnFetch),
-                    preferences.Get<string>(PrefKey.ToastLevel), preferences.Get<string>(PrefKey.MergeTool)));
+            values = await Task.Run(() => Read(preferences));
         }
         catch (Exception error)
         {
             CrashLog.Recovered("GeneralFetchPane (defaults shown)", error);
-            (minutes, prune, level, tool) = ((int)PrefKey.AutoFetchMinutes.Default, (bool)PrefKey.PruneOnFetch.Default,
-                (string)PrefKey.ToastLevel.Default, (string)PrefKey.MergeTool.Default);
+            values = new Values((int)PrefKey.AutoFetchMinutes.Default, (bool)PrefKey.PruneOnFetch.Default,
+                (string)PrefKey.ToastLevel.Default, (string)PrefKey.MergeTool.Default, (string)PrefKey.PullMode.Default,
+                (string)PrefKey.AutoStash.Default, (bool)PrefKey.AutoUpdateSubmodules.Default,
+                (string)PrefKey.GitPath.Default);
         }
 
-        _interval.SelectedIndex = IntervalIndex(minutes);
-        _prune.IsOn = prune;
-        _interval.SelectionChanged += OnIntervalChanged;
-        _prune.Toggled += (_, _) =>
+        if (_closed)
+            return;
+
+        Show(() =>
         {
-            if (!_showing)
-                _ = _manager.SetPreference(PrefKey.PruneOnFetch, _prune.IsOn);
-        };
-        _skeleton.Visibility = Visibility.Collapsed;
-        _group.Visibility = Visibility.Visible;
+            FillProfiles();
+            _pull.SelectedIndex = IndexOf(PullModes, values.Pull, 0);
+            _autoStash.SelectedIndex = IndexOf(AutoStashModes, values.AutoStash, 0);
+            _interval.SelectedIndex = IntervalIndex(values.Minutes);
+            _prune.IsOn = values.Prune;
+            _submodules.IsOn = values.Submodules;
+            _toastLevel.SelectedIndex = IndexOf(ToastLevels, values.Level, 0);
+            // Saved as typed (a name the conflict editor finds not to be a tool name is refused when it runs it).
+            _mergeTool.Text = values.Tool ?? "";
+            _savedGit = values.Git?.Trim() ?? string.Empty;
+            _gitPath.Text = _savedGit;
+            ShowGit();
+        });
 
-        _toastLevel.SelectedIndex = string.Equals(level, ToastLevels[1].Value, StringComparison.Ordinal) ? 1 : 0;
-        _toastLevel.SelectionChanged += OnToastLevelChanged;
-        _notificationsSkeleton.Visibility = Visibility.Collapsed;
-        _notifications.Visibility = Visibility.Visible;
-
-        // Saved as typed (a name the conflict editor finds not to be a tool name is refused when it runs it).
-        _mergeTool.Text = tool ?? "";
+        _defaultProfile.SelectionChanged += OnDefaultProfileChanged;
+        _pull.SelectionChanged += (_, _) => SaveChoice(_pull, PullModes, PrefKey.PullMode);
+        _autoStash.SelectionChanged += (_, _) => SaveChoice(_autoStash, AutoStashModes, PrefKey.AutoStash);
+        _interval.SelectionChanged += OnIntervalChanged;
+        _prune.Toggled += (_, _) => Save(PrefKey.PruneOnFetch, _prune.IsOn);
+        _submodules.Toggled += (_, _) => Save(PrefKey.AutoUpdateSubmodules, _submodules.IsOn);
+        _toastLevel.SelectionChanged += (_, _) => SaveChoice(_toastLevel, ToastLevels, PrefKey.ToastLevel);
         _mergeTool.TextChanged += (_, _) => _ = _manager.SetPreference(PrefKey.MergeTool, _mergeTool.Text);
-        _mergeToolSkeleton.Visibility = Visibility.Collapsed;
-        _mergeToolGroup.Visibility = Visibility.Visible;
+        _gitMode.SelectionChanged += OnGitModeChanged;
+        _gitPath.KeyDown += OnGitPathKeyDown;
+        _choose.Click += (_, _) => _ = ChooseGitAsync();
+        _skeletons.Visibility = Visibility.Collapsed;
+        _content.Visibility = Visibility.Visible;
         _loaded = true;
         ContentShown?.Invoke(this, EventArgs.Empty);
+        _ = ShowGitInUseAsync(Task.CompletedTask);
+
+        // Never faults; the store is null when its file could not be read (the row then says so).
+        await _library.LoadedAsync();
+        Show(FillProfiles);
     }
 
     // MARK: Reveal
@@ -219,10 +306,246 @@ internal sealed class GeneralFetchPane : StackPanel, ISettingsRevealPane
         }
     }
 
+    // MARK: Default profile
+
+    /// <summary>"None", then every profile, the store's default selected; "Unavailable" (disabled) when the store could
+    /// not be read. Called inside <see cref="Show"/>.</summary>
+    private void FillProfiles()
+    {
+        _defaultProfile.Items.Clear();
+        _profileIds.Clear();
+        if (_library.Store is not { } store)
+        {
+            _defaultProfile.Items.Add(_library.State == ProfileLibraryState.Failed ? "Unavailable" : "None");
+            _defaultProfile.SelectedIndex = 0;
+            _defaultProfile.IsEnabled = false;
+            return;
+        }
+
+        _defaultProfile.IsEnabled = true;
+        _defaultProfile.Items.Add("None");
+        _profileIds.Add(null);
+        foreach (Profile profile in store.Profiles)
+        {
+            _defaultProfile.Items.Add(SettingsRows.ProfileName(profile));
+            _profileIds.Add(profile.Id);
+        }
+
+        _defaultProfile.SelectedIndex = Math.Max(0, _profileIds.IndexOf(store.DefaultProfile?.Id));
+    }
+
+    /// <summary>The store changed (here, on the Profiles page, a read finished): the list follows. UI thread.</summary>
+    private void OnLibraryChanged(object? sender, EventArgs e)
+    {
+        if (_loaded)
+            Show(FillProfiles);
+    }
+
+    /// <summary>A profile picked (or None): the store's default, saved; a profile deleted meanwhile is not set.</summary>
+    private void OnDefaultProfileChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_showing || _defaultProfile.SelectedIndex is not (int index and >= 0) || index >= _profileIds.Count)
+            return;
+        Guid? id = _profileIds[index];
+        _ = _library.UpdateAsync(latest => id is { } picked && latest.ProfileById(picked) is null
+            ? latest
+            : latest with { DefaultProfileId = id });
+    }
+
+    // MARK: Changes
+
+    /// <summary>Saves a change made here (not one being shown).</summary>
+    private void Save<T>(PrefKey key, T value)
+    {
+        if (!_showing && !_closed)
+            _ = _manager.SetPreference(key, value);
+    }
+
+    /// <summary>Saves the stored value of the choice picked in <paramref name="box"/>.</summary>
+    private void SaveChoice(ComboBox box, IReadOnlyList<(string Value, string Title)> options, PrefKey key)
+    {
+        if (box.SelectedIndex is int index && index >= 0 && index < options.Count)
+            Save(key, options[index].Value);
+    }
+
+    /// <summary>An interval picked: saved, and every open tab's timer follows it.</summary>
+    private void OnIntervalChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_interval.SelectedIndex is int index && index >= 0 && index < Intervals.Count)
+            Save(PrefKey.AutoFetchMinutes, Intervals[index]);
+    }
+
+    // MARK: Git
+
+    private bool IsCustom => _savedGit.Length > 0 || _customPicked;
+
+    /// <summary>The mode, and the path row with its hint or the last refusal, for the custom git.</summary>
+    private void ShowGit()
+    {
+        Show(() => _gitMode.SelectedIndex = IsCustom ? 1 : 0);
+        Visibility pathShown = IsCustom ? Visibility.Visible : Visibility.Collapsed;
+        _pathDivider.Visibility = pathShown;
+        _pathRow.Visibility = pathShown;
+        SettingsRows.SetCaption(_pathCaption, PathHint, _gitError);
+    }
+
+    /// <summary>Automatic forgets the custom path (GeneralSettings.setCustom), then git is looked for again; Custom
+    /// shows the path row.</summary>
+    private void OnGitModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_showing || _gitMode.SelectedIndex is not (int index and >= 0))
+            return;
+        bool custom = index == 1;
+        _gitError = null;
+        _gitCheck++;
+        _customPicked = custom;
+        if (!custom && _savedGit.Length > 0)
+        {
+            _savedGit = string.Empty;
+            _ = ShowGitInUseAsync(_manager.SetPreference(PrefKey.GitPath, string.Empty));
+        }
+
+        ShowGit();
+    }
+
+    private void OnGitPathKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != VirtualKey.Enter)
+            return;
+        e.Handled = true;
+        _ = UseGitAsync(_gitPath.Text);
+    }
+
+    /// <summary>Choose…: a file picker for an <c>.exe</c>, owned by the Settings window; the picked path is used as if
+    /// typed.</summary>
+    private async Task ChooseGitAsync()
+    {
+        if (_picking)
+            return;
+        _picking = true;
+        string? path;
+        try
+        {
+            var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.ComputerFolder };
+            picker.FileTypeFilter.Add(".exe");
+            // An unpackaged app's picker needs its owner window.
+            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(_window));
+            StorageFile? file = await picker.PickSingleFileAsync();
+            path = file?.Path;
+        }
+        catch (Exception error)
+        {
+            Trace.WriteLine($"Histq: git picker failed: {error.Message}");
+            return;
+        }
+        finally
+        {
+            _picking = false;
+        }
+
+        if (_closed || string.IsNullOrEmpty(path))
+            return;
+        _gitPath.Text = path;
+        await UseGitAsync(path);
+    }
+
+    /// <summary>Checks the git at <paramref name="text"/> (trimmed) off the UI thread and saves it only when it runs
+    /// and is new enough, so a typo never leaves every tab without git (GeneralSettings.useGit). A path on a share or a
+    /// device path is refused before anything touches it. Open tabs keep the git they started with; new tabs use the
+    /// new one.</summary>
+    private async Task UseGitAsync(string text)
+    {
+        int check = ++_gitCheck;
+        string path = text.Trim();
+        string? error = null;
+        if (!Path.IsPathFullyQualified(path))
+            error = "Enter an absolute path.";
+        else if (GitWarmup.IsRefusedOverride(path))
+            error = "Histq only runs a git.exe on this computer, not on a network share or a device path.";
+        else
+        {
+            try
+            {
+                await Task.Run(() => GitExecutable.ResolveAsync(path));
+            }
+            catch (Exception failure)
+            {
+                error = Message(failure);
+            }
+        }
+
+        if (_closed || check != _gitCheck)
+            return;
+        _gitError = error;
+        if (error is null)
+        {
+            _savedGit = path;
+            _gitPath.Text = path;
+            _ = ShowGitInUseAsync(_manager.SetPreference(PrefKey.GitPath, path));
+        }
+
+        ShowGit();
+    }
+
+    /// <summary>The git new tabs run (GitWarmup.GitAsync of the saved preference), looked for off the UI thread once
+    /// <paramref name="after"/> (a queued preference write) is done; its version, and its path as the row's
+    /// hint, or why none is usable.</summary>
+    private async Task ShowGitInUseAsync(Task after)
+    {
+        int check = ++_inUseCheck;
+        _inUse.Text = "…";
+        _inUse.Foreground = SettingsRows.Secondary;
+        SettingsRows.SetCaption(_inUseCaption, " ", null);
+        Preferences preferences = _manager.Preferences;
+        (GitExecutable? found, string? error) = await Task.Run(async () =>
+        {
+            try
+            {
+                await after.ConfigureAwait(false);
+                // Read here, never on the UI thread: a write holds the preferences' lock while it saves the file.
+                string path = preferences.Get<string>(PrefKey.GitPath);
+                GitExecutable git = await GitWarmup.GitAsync(path).ConfigureAwait(false);
+                return ((GitExecutable?)git, (string?)null);
+            }
+            catch (Exception failure)
+            {
+                return (null, Message(failure));
+            }
+        });
+        if (_closed || check != _inUseCheck)
+            return;
+        if (found is not null)
+        {
+            _inUse.Text = string.Create(CultureInfo.InvariantCulture, $"git {found.Version}");
+            _inUse.ClearValue(TextBlock.ForegroundProperty);
+            SettingsRows.SetCaption(_inUseCaption, DisplayText.Sanitize(found.ExecutablePath), null);
+        }
+        else
+        {
+            _inUse.Text = error ?? "Git was not found.";
+            _inUse.Foreground = SettingsRows.Error;
+        }
+    }
+
+    /// <summary>Why a git can't be used, as GeneralSettings.message says it (paths sanitized).</summary>
+    private static string Message(Exception error) => error is GitExecutableError git
+        ? git.Kind switch
+        {
+            GitExecutableErrorKind.NotFound => "Git was not found.",
+            GitExecutableErrorKind.NotExecutable => $"Git at {DisplayText.Sanitize(git.ExecutablePath ?? "")} cannot run.",
+            GitExecutableErrorKind.TooOld =>
+                $"Git {git.Version} is too old; Histq needs {GitExecutable.MinimumVersion.Major}."
+                + $"{GitExecutable.MinimumVersion.Minor}.",
+            GitExecutableErrorKind.UnrecognizedVersion => "That file did not report a git version.",
+            _ => DisplayText.Sanitize(git.Message),
+        }
+        : "Git could not be checked.";
+
     // MARK: Values written elsewhere
 
     /// <summary>A preference was written (the write worker): a row's new value is read here, then shown on the UI
-    /// thread. The merge tool's field is not followed (no Apply writes it; typing would race its own writes).</summary>
+    /// thread. The merge tool's field and the git path are not followed (no Apply writes them; typing would race its
+    /// own writes).</summary>
     private void OnPreferenceChanged(Preferences preferences, PrefKey key)
     {
         if (_closed)
@@ -244,35 +567,47 @@ internal sealed class GeneralFetchPane : StackPanel, ISettingsRevealPane
         {
             case PrefKey.AutoFetchMinutes:
                 int minutes = preferences.Get<int>(key);
-                _ui.TryEnqueue(() => Show(() => _interval.SelectedIndex = IntervalIndex(minutes)));
+                ShowLater(() => _interval.SelectedIndex = IntervalIndex(minutes));
                 break;
             case PrefKey.PruneOnFetch:
                 bool prune = preferences.Get<bool>(key);
-                _ui.TryEnqueue(() => Show(() => _prune.IsOn = prune));
+                ShowLater(() => _prune.IsOn = prune);
+                break;
+            case PrefKey.AutoUpdateSubmodules:
+                bool submodules = preferences.Get<bool>(key);
+                ShowLater(() => _submodules.IsOn = submodules);
                 break;
             case PrefKey.ToastLevel:
-                bool errors = string.Equals(preferences.Get<string>(key), ToastLevels[1].Value, StringComparison.Ordinal);
-                _ui.TryEnqueue(() => Show(() => _toastLevel.SelectedIndex = errors ? 1 : 0));
+                ShowChoice(_toastLevel, ToastLevels, preferences.Get<string>(key));
+                break;
+            case PrefKey.PullMode:
+                ShowChoice(_pull, PullModes, preferences.Get<string>(key));
+                break;
+            case PrefKey.AutoStash:
+                ShowChoice(_autoStash, AutoStashModes, preferences.Get<string>(key));
                 break;
         }
     }
 
-    /// <summary>The graphs' avatar mode changed (here, or by the AI chat's Apply): the picker and its note follow.</summary>
-    private void OnGraphLookChanged(object? sender, EventArgs e)
+    /// <summary>Selects <paramref name="value"/> in <paramref name="box"/> on the UI thread (an unknown one: the first
+    /// option, what the app does with it).</summary>
+    private void ShowChoice(ComboBox box, IReadOnlyList<(string Value, string Title)> options, string? value) =>
+        ShowLater(() => box.SelectedIndex = IndexOf(options, value, 0));
+
+    /// <summary>Runs <see cref="Show"/> on the UI thread; ignored until the page is loaded (its load shows the stored
+    /// values), as Appearance does.</summary>
+    private void ShowLater(Action set) => _ui.TryEnqueue(() =>
     {
-        AvatarMode mode = AvatarModes.Parse(_manager.GraphLook.AvatarMode);
-        Show(() =>
-        {
-            _avatarMode.SelectedIndex = IndexOf(mode);
-            ShowAvatarNote(mode);
-        });
-    }
+        if (_loaded)
+            Show(set);
+    });
 
     /// <summary>Sets a control from its preference without its handler writing it back. UI thread.</summary>
     private void Show(Action set)
     {
         if (_closed)
             return;
+        bool was = _showing;
         _showing = true;
         try
         {
@@ -280,8 +615,31 @@ internal sealed class GeneralFetchPane : StackPanel, ISettingsRevealPane
         }
         finally
         {
-            _showing = false;
+            _showing = was;
         }
+    }
+
+    /// <summary><paramref name="box"/> named <paramref name="name"/>, listing the titles of
+    /// <paramref name="options"/>.</summary>
+    private static ComboBox Choices(ComboBox box, string name, IReadOnlyList<(string Value, string Title)> options)
+    {
+        AutomationProperties.SetName(box, name);
+        foreach ((string _, string title) in options)
+            box.Items.Add(title);
+        return box;
+    }
+
+    /// <summary>The index of <paramref name="value"/> in <paramref name="options"/>; <paramref name="fallback"/> for one
+    /// not offered.</summary>
+    internal static int IndexOf(IReadOnlyList<(string Value, string Title)> options, string? value, int fallback)
+    {
+        for (int at = 0; at < options.Count; at++)
+        {
+            if (string.Equals(options[at].Value, value, StringComparison.Ordinal))
+                return at;
+        }
+
+        return fallback;
     }
 
     /// <summary>The offered interval's index; -1 (nothing selected) for one not offered.</summary>
@@ -296,70 +654,6 @@ internal sealed class GeneralFetchPane : StackPanel, ISettingsRevealPane
         return -1;
     }
 
-    /// <summary>The Mac's mode titles (AppearanceSettings.avatarTitle).</summary>
-    internal static string AvatarTitle(AvatarMode mode) => mode switch
-    {
-        AvatarMode.Real => "Real",
-        AvatarMode.Initials => "Initials",
-        AvatarMode.Colored => "Colored",
-        _ => "Generated",
-    };
-
-    private static int IndexOf(AvatarMode mode)
-    {
-        for (int at = 0; at < AvatarModes.Offered.Count; at++)
-        {
-            if (AvatarModes.Offered[at] == mode)
-                return at;
-        }
-
-        return 0;
-    }
-
-    /// <summary>What real avatars send, and where avatars come from (the Mac's note, without its remote owners' logos,
-    /// which Windows does not load): an info icon, a warning one while Real is picked.</summary>
-    private StackPanel AvatarNote()
-    {
-        var note = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        _avatarNoteIcon.Foreground = SettingsRows.Secondary;
-        note.Children.Add(_avatarNoteIcon);
-        TextBlock text = SettingsRows.Caption(
-            "Real avatars send each author's email hash to gravatar.com and GitHub logins to GitHub to download their "
-            + "pictures. GitHub's bots always show theirs. On the PRs tab and the pull request and issue pages, GitHub, "
-            + "GitLab and Bitbucket Cloud accounts always show their avatars. Avatars come over https only, from "
-            + "gravatar.com and these hosts: GitHub (github.com, GitHub Enterprise Server), GitLab (gitlab.com, your "
-            + "GitLab Self-Managed host), Bitbucket (bitbucket.org, your Bitbucket Data Center host) and Azure DevOps "
-            + "(dev.azure.com).");
-        text.MaxWidth = 560;
-        note.Children.Add(text);
-        return note;
-    }
-
-    /// <summary>The note's icon: a warning while Real is picked, else an info mark (Segoe Fluent Icons).</summary>
-    private void ShowAvatarNote(AvatarMode mode) =>
-        _avatarNoteIcon.Glyph = mode == AvatarMode.Real ? "\uE7BA" : "\uE946";
-
-    /// <summary>A mode picked: saved, and every graph draws its avatars again in it.</summary>
-    private void OnAvatarModeChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_showing || _avatarMode.SelectedIndex is not (int index and >= 0) || index >= AvatarModes.Offered.Count)
-            return;
-        AvatarMode mode = AvatarModes.Offered[index];
-        ShowAvatarNote(mode);
-        _manager.SetAvatarMode(AvatarModes.Name(mode));
-    }
-
-    /// <summary>A level picked: saved, and every window's toasts follow it (ToastHost.FollowLevel).</summary>
-    private void OnToastLevelChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (!_showing && _toastLevel.SelectedIndex is int index && index >= 0 && index < ToastLevels.Count)
-            _ = _manager.SetPreference(PrefKey.ToastLevel, ToastLevels[index].Value);
-    }
-
-    /// <summary>An interval picked: saved, and every open tab's timer follows it.</summary>
-    private void OnIntervalChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (!_showing && _interval.SelectedIndex is int index && index >= 0 && index < Intervals.Count)
-            _ = _manager.SetPreference(PrefKey.AutoFetchMinutes, Intervals[index]);
-    }
+    /// <summary>The pull mode's name (GeneralSettings.pullTitle): an unknown one is the default's.</summary>
+    internal static string PullTitle(string mode) => PullModes[IndexOf(PullModes, mode, 0)].Title;
 }
