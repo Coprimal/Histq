@@ -25,9 +25,10 @@
 //   merging") for a branch of this repository, and the other buttons. In a narrow row the checkbox goes under the merge
 //   controls and the other buttons under it.
 // - The merge row's other buttons (Checkout Locally, Close or Reopen) are PrActionsCard's, in PrMergeBox.Trailing (with
-//   its RowNote for an unavailable checkout). The conflicts box has no Resolve buttons (no Windows entry point for
-//   resolving a pull request's conflicts yet; Resolve with AI and Resolve manually are M11). The DEBUG
-//   -HistqMergeColumn launch flag is not ported.
+//   its RowNote for an unavailable checkout). The red conflicts box of every layout (the Actions card's, GitHub's,
+//   GitLab's and Bitbucket's merge area) holds PrActionsCard's Resolve with AI and Resolve manually under its text
+//   (PrMergeBox.ResolveControls; statusBox's `if hasConflicts { resolveControls }`, PRDetailView.swift 5073 at
+//   d4ecc67). The DEBUG -HistqMergeColumn launch flag is not ported.
 // - The check rows of the Checks column's details are a small copy of PrChecksTab's rows.
 // - Every host string shown natively (logins, branches, paths, check names, excerpts) goes through
 //   DisplayText.Sanitize; dialogs take them through DialogText. A click shows at once; writes go through
@@ -260,6 +261,10 @@ internal sealed class PrMergeBox
     /// <summary>A line under the merge row (why Checkout Locally is off: PrActionsCard), collapsed while empty.</summary>
     public TextBlock RowNote { get; }
 
+    /// <summary>Resolve with AI and Resolve manually (PrActionsCard, which keeps their state): shown under the text of
+    /// the red conflicts box (statusBox), moved into each new one; null until set.</summary>
+    public FrameworkElement? ResolveControls { get; set; }
+
     /// <summary>Another pull request opens: the open column closes.</summary>
     public void Reset()
     {
@@ -314,7 +319,8 @@ internal sealed class PrMergeBox
                 : gitLab ? GitLabStatusBox(detail, busy, page.MergeDetailsExpanded)
                 : StatusBox(Status(detail),
                     gitHub && detail.Pull.MergeableState == "behind" && _session.Hosting.Offers(HostingCapabilities.UpdateBranch)
-                        ? UpdateBranchButton(detail, busy) : null);
+                        ? UpdateBranchButton(detail, busy) : null,
+                    resolve: Resolve(detail));
             UpdateAreaChecks(detail, bitbucket);
         }
 
@@ -480,9 +486,22 @@ internal sealed class PrMergeBox
     private static bool MergesCleanly(HostedPullRequest pull) =>
         pull.Mergeable == true && pull.Draft != true && pull.MergeableState is not ("dirty" or "blocked" or "behind");
 
-    /// <summary>The status in a box tinted with its tone (neutral without one), its details under its text;
-    /// <paramref name="trailing"/> (GitLab's chevron) at its end.</summary>
-    private static Border StatusBox(StatusLine status, FrameworkElement? details, FrameworkElement? trailing = null)
+    /// <summary>The Resolve buttons for <paramref name="detail"/>'s conflicts box (only with conflicts), out of the box
+    /// they were in.</summary>
+    private FrameworkElement? Resolve(PullRequestDetail detail)
+    {
+        if (!HasConflicts(detail.Pull) || ResolveControls is not { } controls)
+            return null;
+        if (controls.Parent is Panel parent)
+            parent.Children.Remove(controls);
+        return controls;
+    }
+
+    /// <summary>The status in a box tinted with its tone (neutral without one), the Resolve buttons
+    /// (<paramref name="resolve"/>) then its details under its text; <paramref name="trailing"/> (GitLab's chevron) at
+    /// its end.</summary>
+    private static Border StatusBox(
+        StatusLine status, FrameworkElement? details, FrameworkElement? trailing = null, FrameworkElement? resolve = null)
     {
         var text = new StackPanel { Spacing = 2 };
         text.Children.Add(new TextBlock
@@ -497,6 +516,9 @@ internal sealed class PrMergeBox
         AutomationProperties.SetName(text, status.Note is null ? status.Title : $"{status.Title}. {status.Note}");
         var column = new StackPanel { Spacing = 8 };
         column.Children.Add(text);
+        // The text reads as one element; the buttons under it stay buttons.
+        if (resolve is not null)
+            column.Children.Add(resolve);
         if (details is not null)
             column.Children.Add(details);
         return TintedBox(status.Tone, status.Glyph, column, trailing);
@@ -1395,7 +1417,7 @@ internal sealed class PrMergeBox
             if (_detail is { } shown && !_released)
                 Show(shown, _number);
         };
-        return StatusBox(GitLabStatus(detail, busy), expanded ? GitLabDetails(detail, busy) : null, chevron);
+        return StatusBox(GitLabStatus(detail, busy), expanded ? GitLabDetails(detail, busy) : null, chevron, Resolve(detail));
     }
 
     /// <summary>GitLab's headline for an open merge request, from detailed_merge_status (HostedMergeDetails.Status) in

@@ -63,6 +63,10 @@ internal sealed class AvatarRenderer : IDisposable
     private readonly AvatarStore? _store;
     private readonly Dictionary<(string Email, string Name), CanvasRenderTarget> _byAuthor = [];
     private readonly Dictionary<string, CanvasRenderTarget> _drawn = new(StringComparer.Ordinal);
+
+    /// <summary>The authors in <see cref="_byAuthor"/> by identity (Windows, M11 task 13.3): <see cref="Forget"/> looks up
+    /// only the identities that arrived, not every author drawn.</summary>
+    private readonly Dictionary<string, List<(string Email, string Name)>> _authorsByIdentity = new(StringComparer.Ordinal);
     private float _size;
 
     /// <param name="mode">The avatarMode preference (<see cref="AvatarModes.Parse"/>: anything unknown is
@@ -147,7 +151,17 @@ internal sealed class AvatarRenderer : IDisposable
 #endif
         }
 
-        _byAuthor[(email, name)] = target;
+        if (_byAuthor.TryAdd((email, name), target))
+        {
+            if (!_authorsByIdentity.TryGetValue(identity, out List<(string Email, string Name)>? authors))
+                _authorsByIdentity[identity] = authors = [];
+            authors.Add((email, name));
+        }
+        else
+        {
+            _byAuthor[(email, name)] = target;
+        }
+
         return target;
     }
 
@@ -168,15 +182,18 @@ internal sealed class AvatarRenderer : IDisposable
 
     /// <summary>Forgets what was drawn for the authors whose identity is in <paramref name="identities"/> (their picture
     /// arrived: <see cref="AvatarStore.Changed"/>), so their next draw asks the store again. The drawings stay. True when
-    /// one was drawn here (the caller redraws).</summary>
+    /// one was drawn here (the caller redraws). Windows: through the identities' own authors
+    /// (<see cref="_authorsByIdentity"/>), so its cost follows the pictures that arrived, not the authors drawn.</summary>
     public bool Forget(IReadOnlySet<string> identities)
     {
         if (identities.Count == 0 || _byAuthor.Count == 0)
             return false;
         bool forgot = false;
-        foreach ((string Email, string Name) author in _byAuthor.Keys.ToList())
+        foreach (string identity in identities)
         {
-            if (identities.Contains(Identity(author.Email, author.Name)))
+            if (!_authorsByIdentity.Remove(identity, out List<(string Email, string Name)>? authors))
+                continue;
+            foreach ((string Email, string Name) author in authors)
                 forgot |= _byAuthor.Remove(author);
         }
 
@@ -205,6 +222,7 @@ internal sealed class AvatarRenderer : IDisposable
             target.Dispose();
         _drawn.Clear();
         _byAuthor.Clear();
+        _authorsByIdentity.Clear();
     }
 
     public void Dispose() => Reset();

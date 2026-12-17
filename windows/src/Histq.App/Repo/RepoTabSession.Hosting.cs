@@ -31,6 +31,9 @@
 //   pullRequestFiles(of:remote:) 6790), run off the UI thread with no footer status, as the Mac's. An issue has its own
 //   page model (IssueDetail, the Mac's `issueDetail`), loaded the same way in the click's call, with its own
 //   IssueDetailChanged; opening one closes the other's page.
+// - A pull request's Resolve with AI / Resolve manually (ResolvePullRequestConflicts, M11 task 13.1) is ported from
+//   RepoSession.swift 6927-7030 at d4ecc67: fetch, fast-forward or refuse, checkout, merge, each its own write, with
+//   the click's checks made again on what was read after each.
 // Ported from RepoSession.swift at 76522de.
 using System.Diagnostics;
 using Histq.App.Settings;
@@ -39,6 +42,7 @@ using Histq.App.Sidebar;
 using Histq.App.Support;
 using Histq.Core;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
 
 namespace Histq.App.Repo;
 
@@ -289,6 +293,260 @@ internal sealed partial class RepoTabSession
                     "--end-of-options", $"{@base}..{head}", "--"], _path, env, ct: ct).ConfigureAwait(false);
             return result.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
         });
+
+    // Resolve with AI / Resolve manually (RepoSession.swift 6927-7030 resolvePullRequestConflicts at d4ecc67).
+
+    /// <summary>"Merge &lt;base&gt; into &lt;head&gt;": the running entry of a pull request's resolve
+    /// (<see cref="ResolvePullRequestConflicts"/>), so its merge box shows it busy from the click on (resolveTitle,
+    /// PRDetailView.swift 5864).</summary>
+    internal static string ResolveTitle(string @base, string head) => $"Merge {@base} into {head}";
+
+    /// <summary>Whether an operation titled <paramref name="title"/> is running (the Mac's <c>running.contains { $0.title
+    /// == title }</c>). UI thread.</summary>
+    internal bool IsRunning(string title) => _running.Any(operation => string.Equals(operation.Title, title, StringComparison.Ordinal));
+
+    /// <summary>The oldest operation still running (raw: shown sanitized), whatever started it; null when none (the
+    /// Mac's <c>running.first</c>). UI thread.</summary>
+    internal string? FirstRunningTitle => _running.Count > 0 ? _running[0].Title : null;
+
+    /// <summary>
+    /// A pull request's Resolve with AI / Resolve manually (its merge box; resolvePullRequestConflicts): fetches every
+    /// remote without pruning (only that refreshes <c>&lt;remote&gt;/&lt;base&gt;</c>), checks out <paramref name="head"/>
+    /// (tracking <c>&lt;remote&gt;/&lt;head&gt;</c> when there is no local branch) and merges
+    /// <c>&lt;remote&gt;/&lt;base&gt;</c> into it, so the conflicts the host reports show here. A local
+    /// <paramref name="head"/> that is only behind <c>&lt;remote&gt;/&lt;head&gt;</c> is fast-forwarded first; one with
+    /// commits of its own is refused, never merged into. The click's checks (a clean tree, no operation in progress,
+    /// nothing else running) are made again on the status and refs read after the fetch and after the checkout: a stop is
+    /// a warning toast "&lt;title&gt; not started". Each step is its own write (journaled as the Core journals it; the
+    /// banner can abort the merge). A merge that stops on conflicts is the expected outcome: a warning toast, then the
+    /// conflict editor opens on the first conflicted file (with <paramref name="withAI"/>, the first one both sides still
+    /// have, UU or AA) and, with <paramref name="withAI"/>, Suggest All starts over <paramref name="root"/>'s window once
+    /// that file has loaded and its <c>.aiignore</c> check allows it (<see cref="SetPendingAIBatch"/>). "&lt;title&gt;"
+    /// (<see cref="ResolveTitle"/>) is running from this call until the last step ended. The caller checks that the pull
+    /// request is from this repository. UI thread; never throws.
+    /// <para>
+    /// Windows: the branches are taken from the refs handed out (a full ref name, never the host's string, reaches git);
+    /// a base or head the remote does not list after the fetch is a refusal. The fetch's Trust Host runs a plain Fetch All
+    /// again (resolve again after it). The conflicted paths are the status read after the merge (its refresh, or
+    /// <see cref="CheckoutHold"/> at most).
+    /// </para>
+    /// </summary>
+    internal void ResolvePullRequestConflicts(
+        string head, string @base, string remote, int number, bool withAI, XamlRoot? root)
+    {
+        if (_disposed)
+            return;
+        string title = ResolveTitle(@base, head);
+        RunningOperation operation = BeginRunning(title);
+        _ = ResolvePullRequestConflictsAsync(head, @base, remote, number, withAI, root, title, operation);
+    }
+
+    private async Task ResolvePullRequestConflictsAsync(
+        string head, string @base, string remote, int number, bool withAI, XamlRoot? root, string title,
+        RunningOperation operation)
+    {
+        string timing = $"resolve pr {number.ToString(System.Globalization.CultureInfo.InvariantCulture)} {(withAI ? "ai" : "manual")}";
+        string noun = Hosting.Kind.PullRequestNoun.ToLowerInvariant();
+        try
+        {
+            // Why the next step must not run, read on the status and refs handed out after the last write.
+            (string Reason, string Detail)? Refusal()
+            {
+                if (_running.Any(other => !ReferenceEquals(other, operation)))
+                    return ("busy", "Another operation started meanwhile: resolve again once it has finished.");
+                if (OperationState is { IsOperationInProgress: true })
+                {
+                    return ("in-progress", "A merge, rebase, cherry-pick, revert or patch apply is in progress: "
+                        + "finish or abort it, then resolve again.");
+                }
+
+                if (ShownStatus is not { } status || status.Conflicted.Count > 0 || status.Staged.Count > 0
+                    || status.Unstaged.Count > 0)
+                {
+                    return ("dirty", "The working tree has uncommitted changes: commit or stash them, then resolve again.");
+                }
+
+                return null;
+            }
+
+            void Refuse((string Reason, string Detail) refusal)
+            {
+                QaPullRequestResolve($"{timing} refused {refusal.Reason}");
+                if (!_disposed)
+                    WriteFailed?.Invoke(Warning(title + " not started", refusal.Detail));
+            }
+
+            OperationResult<bool> fetched = await RunAsync(
+                FetchOperation(title, new FetchRetry(null, FetchAllAsync)) with { ShowsSuccess = false },
+                async (ops, ct) =>
+                {
+                    await ops.FetchAllAsync(prune: false, ct).ConfigureAwait(false);
+                    return true;
+                });
+            if (!fetched.Done || _disposed)
+            {
+                QaPullRequestResolve($"{timing} failed");
+                return;
+            }
+
+            _ = RelistRemoteTagsAsync(null, null);
+            await ShownAfterAsync(fetched.Refresh);
+            if (Refusal() is { } afterFetch)
+            {
+                Refuse(afterFetch);
+                return;
+            }
+
+            // Read after the fetch: its refresh read the refs again, so the tip is the pull request's head as pushed.
+            Refs? refs = ShownRefs;
+            LocalBranch? local = refs?.LocalBranches.FirstOrDefault(
+                branch => string.Equals(branch.Name, head, StringComparison.Ordinal));
+            RemoteBranch? tip = refs?.RemoteBranches.FirstOrDefault(
+                branch => string.Equals(branch.Name, $"{remote}/{head}", StringComparison.Ordinal));
+            RemoteBranch? target = refs?.RemoteBranches.FirstOrDefault(
+                branch => string.Equals(branch.Name, $"{remote}/{@base}", StringComparison.Ordinal));
+            if (tip is null || target is null)
+            {
+                Refuse(("missing", $"{remote}/{(tip is null ? head : @base)} is not in this repository after the fetch: "
+                    + "check the remote, then resolve again."));
+                return;
+            }
+
+            if (local is not null && !string.Equals(local.Commit, tip.Commit, StringComparison.Ordinal))
+            {
+                bool diverged = false;
+                OperationResult<bool> forwarded = await RunAsync(
+                    new RepoOperation(title)
+                    {
+                        MovesSubmodules = ShownRefs?.Head is Head.Branch current
+                            && string.Equals(current.Name, head, StringComparison.Ordinal),
+                        // Its own commits: a refusal, not a failure.
+                        OffersInstead = error => diverged = error is GitError { Kind: GitErrorKind.NonFastForward },
+                    },
+                    async (ops, ct) =>
+                    {
+                        // As the Mac's `merge-base --is-ancestor local tip`: the checked-out branch moves with
+                        // `merge --ff-only`, which says "Already up to date" for a branch only ahead of the tip. The
+                        // local branch is read again here, in the write: a commit added outside Histq since the refs
+                        // were read is never merged into.
+                        if (!await ops.IsAncestorAsync("refs/heads/" + head, tip.Commit, ct).ConfigureAwait(false))
+                            throw GitError.NonFastForward(1, $"{head} has commits that are not on {remote}/{head}.");
+                        await ops.FastForwardAsync(head, tip.RefName, ct).ConfigureAwait(false);
+                        return true;
+                    });
+                if (diverged)
+                {
+                    Refuse(("diverged", $"The local branch {head} has commits that are not on {remote}/{head}: pull and "
+                        + "push it (or reset it) first, then resolve again."));
+                    return;
+                }
+
+                if (!forwarded.Done || _disposed)
+                {
+                    QaPullRequestResolve($"{timing} failed");
+                    return;
+                }
+
+                await ShownAfterAsync(forwarded.Refresh);
+                // An edit or another write started during that wait must not be carried onto the head.
+                if (Refusal() is { } afterForward)
+                {
+                    Refuse(afterForward);
+                    return;
+                }
+            }
+
+            // The tree is clean (checked after the fetch, again after a fast-forward): the checkout carries nothing.
+            OperationResult<bool> checkedOut = await RunAsync(
+                new RepoOperation(title) { Busy = [new WriteKey(WriteAction.Checkout)], MovesSubmodules = true },
+                async (ops, ct) =>
+                {
+                    if (local is not null)
+                        await ops.CheckoutAsync(head, GitOperations.AutostashMode.Carry, ct).ConfigureAwait(false);
+                    else
+                        await ops.CheckoutTrackingAsync(tip.RefName, head, GitOperations.AutostashMode.Carry, ct).ConfigureAwait(false);
+                    return true;
+                });
+            if (!checkedOut.Done || _disposed)
+            {
+                QaPullRequestResolve($"{timing} failed");
+                return;
+            }
+
+            await ShownAfterAsync(checkedOut.Refresh);
+            if (Refusal() is { } afterCheckout)
+            {
+                Refuse(afterCheckout);
+                return;
+            }
+
+            bool conflicted = false;
+            OperationResult<bool> merged = await RunAsync(
+                new RepoOperation(title)
+                {
+                    NeedsProfile = true,
+                    MovesSubmodules = true,
+                    // The expected outcome: its own toast and the conflict editor below, not the failure toast.
+                    OffersInstead = error => conflicted = error is GitError { Kind: GitErrorKind.Conflict },
+                },
+                async (ops, ct) =>
+                {
+                    await ops.MergeAsync(target.RefName, null, "refs/heads/" + head, ct).ConfigureAwait(false);
+                    return true;
+                });
+            if (_disposed)
+                return;
+            if (merged.Done)
+            {
+                QaPullRequestResolve($"{timing} clean");
+                OperationSucceeded?.Invoke(title, $"Merged {@base} into {head} with no conflicts. Push to update the {noun}.");
+                return;
+            }
+
+            if (!conflicted)
+            {
+                QaPullRequestResolve($"{timing} failed");
+                return;
+            }
+
+            // The status read after the merge: the conflicted paths are its own.
+            await ShownAfterAsync(merged.Refresh);
+            IReadOnlyList<StatusEntry> paths = ShownStatus?.Conflicted ?? [];
+            if (_disposed || paths.Count == 0)
+            {
+                QaPullRequestResolve($"{timing} stopped 0");
+                return;
+            }
+
+            QaPullRequestResolve($"{timing} stopped {paths.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)}");
+            string count = paths.Count == 1
+                ? "1 conflict"
+                : $"{paths.Count.ToString(System.Globalization.CultureInfo.CurrentCulture)} conflicts";
+            WriteFailed?.Invoke(Warning(title + " stopped on conflicts",
+                $"{count} — resolve them, commit, then push to update the {noun}."));
+            // Suggest All needs both sides as text: with AI, the first path both sides still have (UU or AA, never a
+            // modify/delete; a binary one only shows once loaded), else the first: its load then says AI has nothing
+            // to suggest.
+            StatusEntry opened = withAI
+                ? paths.FirstOrDefault(entry => entry.Index == entry.Worktree && entry.Index != StatusEntryChange.Deleted)
+                    ?? paths[0]
+                : paths[0];
+            SetPendingAIBatch(withAI ? opened.Path : null, root);
+            SelectConflict(opened.Path);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("RepoTabSession.ResolvePullRequestConflicts", error);
+        }
+        finally
+        {
+            EndRunning(operation);
+        }
+    }
+
+    /// <summary>QA: how a pull request's resolve ended (the Mac's <c>UITiming.content</c> lines: <c>resolve pr &lt;n&gt;
+    /// ai|manual refused &lt;reason&gt;|clean|stopped &lt;count&gt;|failed</c>). UI thread.</summary>
+    partial void QaPullRequestResolve(string outcome);
 
     /// <summary>A warning toast of a hosting action (the Mac's <c>postToast(.warning(…))</c>: a created pull request
     /// whose follow-ups failed). UI thread.</summary>

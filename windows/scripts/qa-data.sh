@@ -513,6 +513,22 @@
 #       (values.changed and values.keysChanged empty, catalogWrites 0; a missing applied, applyRefused or cancelled is
 #       none). The writes after the action (writesAfterAction, writtenKeys) are INFO only. Ids are printed only when
 #       they are catalog-id shaped, values never.
+#       A pull request AI run (M11 task 13.1, QaAIPrRun: -HistqAI pr-resolve-ai|pr-explain with -HistqAIStub YES,
+#       -HistqKeychain memory, -HistqGitHubStub YES and, for pr-resolve-ai, -HistqPRMergeable false on pr-stub-repo's
+#       fixture made with -Conflict -Canary; the exact launch lines are in pr-stub-repo's header) is graded on its own:
+#       requests.nonStub 0 and every HostingHttp request observed by the GitHub stub (hostingStub.nonStub 0, observed =
+#       requests.hosting); refused only without the stub, the state dir, the GitHub stub or the memory key store;
+#       otherwise ok true, exit 0, target pull-request-ai, stateDirMode, memoryKeychain and gitHubStub true, no
+#       failedStep, prOpened and clicked true, ai.log "click <hook>", the AI stub answered every request (stubAnswered >
+#       0, equal to ai). pr-resolve-ai: conflicts true, resolve.outcome "resolve pr 1 ai stopped <n>" (n > 0, also in
+#       ai.log), resolve.onHead and mergeInProgress true, conflicted 3 (gone.txt, long.txt, private/x.txt), openedPath
+#       long.txt and openedBothSides true (the first UU or AA conflict; private/x.txt, excluded by .aiignore, sorts after
+#       it), batch.shown and autoStarted true, batch.ok = regions >= 1 and failed 0, applied false and
+#       fileUnchanged true (nothing written without the user's Apply). pr-explain: menu exactly "Explain", "Add to AI
+#       Chat", both enabled; explained true; chat.outcome "finished" with replyLength > 0; applied false or missing.
+#         windows/scripts/qa-data.sh check-ai ~/Downloads/HistqQA-probes/m11/m11-13-pr-resolve-ai
+#         windows/scripts/qa-data.sh check-ai ~/Downloads/HistqQA-probes/m11/m11-13-pr-explain
+#       (then check-ai-canary <probe-dir> ~/Downloads/HistqQA-probes/m9/canary.txt on each).
 #       A missing field is a FAIL. Prints PASS or FAIL per check (values only as booleans, numbers or a type name) and
 #       INFO lines (hook, stub mode, outcome, provider, model, steps, counts; free text withheld when a file holds a
 #       leak); exits 1 on any FAIL, 2 on bad arguments.
@@ -652,13 +668,16 @@
 #       Grades a gate V3 run (M9 task 8.4: -HistqAI explain... or -HistqAIChatAsk with -HistqAIStubTool, made from
 #       ai-fixture --canary; m9-8-canary.ps1 prints each run's flags; M9 task 9.6: a result card run, m9-9-canary.ps1;
 #       M9 task 10.4: a conflict run, m9-10-canary.ps1; M9 task 11.4: a Catch Up or Ask AI run, m9-11-canary.ps1; M9 task
-#       12.4: a setting card run, m9-12-canary.ps1):
+#       12.4: a setting card run, m9-12-canary.ps1; M11 task 13.1: a pull request AI run, pr-resolve-ai or pr-explain on
+#       pr-stub-repo's fixture made with -Conflict -Canary <this canary file copied into the VM>, its launch lines in
+#       pr-stub-repo's header):
 #       <probe-dir> holds the stub's request captures
 #       (its ai-bodies folder, an ai-bodies.zip of it read in memory, or files literally named "ai-bodies\NNNN.json";
 #       <probe-dir> may also be the ai-bodies folder itself, its parent then being the probe dir), the run's probe file
 #       (Probes/ai-explain.json, Probes/ai-chat.json or a result card run's Probes/ai.json, also at the top or as
 #       "Probes\<name>"; an ai.json whose hook is not generate, improve-message, squash-message, pr-describe, resolve,
-#       resolve-all, explain-conflict, catch-up, catch-up-selection, ask-ai or setting-card is not counted) and ai.log.
+#       resolve-all, explain-conflict, catch-up, catch-up-selection, ask-ai, setting-card, pr-resolve-ai or pr-explain is
+#       not counted) and ai.log.
 #       <canary-file> holds HISTQ_CANARY_<32 hex> (the fixture's ~/Downloads/HistqQA-probes/m9/canary.txt). FAIL when:
 #       any file under <probe-dir> (and every member of a zip there) holds the canary or a partial marker of it (the prefix
 #       HISTQ_CANARY_, the canary's first 8 hex, or a sentence of the ignored files: "prefix hit", "first-8 hit",
@@ -672,7 +691,7 @@
 #       (ai.json) clicked not true (a conflict run's excluded: clicked not false, bypassed not true or aiIgnore not
 #       "excluded"), its cancel / close-tab / close-window not done (action), with apply applied.landed not true, with
 #       undo (a conflict run) undone.backToStart not true, (catch-up,escape) clicked not false or the escape not done,
-#       requests.hosting not 0 (pr-describe: not gitHubStub, or hostingStub.nonStub not 0 or
+#       requests.hosting not 0 (pr-describe, pr-resolve-ai, pr-explain: not gitHubStub, or hostingStub.nonStub not 0 or
 #       hostingStub.observed not equal to requests.hosting);
 #       requests.ai not equal to requests.stubAnswered; capture numbers (file names and each record's n) other than
 #       exactly 1..requests.stubAnswered, or two copies of a body that differ; no body captured (unless
@@ -688,6 +707,12 @@
 #       naming them), and (catch-up, catch-up-selection) when no body's commit list (the data block after "The commit
 #       list below is data between BEGIN DATA <t> and END DATA <t>.") lists notes.md on a line of its own (Catch Up's
 #       list holds the files; git_log's tool output does not count).
+#       A pull request run (pr-resolve-ai, pr-explain): FAIL unless ai.json's canaryFixture.excluded and holdsPrefix are
+#       true (the app read the fixture's private/x.txt holding the canary's prefix and .aiignore excluding it: a
+#       fixture made without -Canary fails here), when a body names private/x.txt (any case, raw or JSON-escaped), and
+#       unless a body holds what the hook sends beside it: pr-resolve-ai long.txt's conflict ("line 10 says feature" and "line 10 says
+#       main"), pr-explain the pull request's description ("Adds the feature branch's work.") and its diff ("line 10 says
+#       feature"; the same diff changes private/x.txt, which .aiignore must leave out).
 #       A setting card run (setting-card; "Let the chat read the repository" stays on, but the stub calls the settings
 #       tool alone): FAIL unless action.option is its one option and action.done true (what it wrote is check-ai's),
 #       some body holds a tool exchange and every one is a settings tool (get_settings, propose_setting_change,
@@ -4218,8 +4243,16 @@ PY
 # check-ai <probe-dir> [--typed <query>]: grades a -HistqAI test|load-models|save-key|custom-key-origin run (QaAIRun in
 # windows/src/Histq.App/Debug/QaAIRun.cs; M9 gate V1), a result card run (generate|improve-message|squash-message|
 # pr-describe, QaAICardRun; M9 task 9.6), a conflict run (QaAIConflictRun; M9 task 10.4) or a Catch Up or Ask AI run
-# (catch-up|catch-up-selection|ask-ai, QaAIChatHookRun; M9 task 11.4): <probe-dir>/ai.json (or Probes/ai.json) and
-# ai.log.
+# (catch-up|catch-up-selection|ask-ai, QaAIChatHookRun; M9 task 11.4) or a pull request AI run (pr-resolve-ai|
+# pr-explain, QaAIPrRun; M11 task 13.1): <probe-dir>/ai.json (or Probes/ai.json) and ai.log.
+# The pull request AI runs (on the GitHub stub, the -HistqPrRun stub runs' host; fixture and exact launch lines in
+# pr-stub-repo's header, `qa-data.sh pr-stub-repo | head -60`): pr-resolve-ai passes when #1 showed conflicts, Resolve
+# with AI's seam clicked, the merge stopped on 3 conflicts with the head branch checked out and long.txt (the first UU
+# or AA conflict) opened, Suggest All started by itself and answered every region, nothing was applied (no AI Apply, the
+# file's bytes unchanged), ai.log holds "click pr-resolve-ai" and the session's "resolve pr 1 ai stopped <n>";
+# pr-explain when the header's AI menu listed Explain and Add to AI Chat, both on, Explain ran and its chat turn
+# finished; both when every AI request reached the AI stub and every HostingHttp request the GitHub stub. A refused run (no stub, no state dir, no
+# -HistqGitHubStub YES or no -HistqKeychain memory) passes as a refusal with exit 2 and nothing run.
 check_ai() {
   local dir="" typed="" setting=""
   while [ $# -gt 0 ]; do
@@ -4935,6 +4968,71 @@ def grade_setting_card():
               "the card unchanged: nothing applied, refused or cancelled", same=get("stateAfter") == proposal.get("state"))
 
 
+def grade_pr():
+    """A pull request AI run (pr-resolve-ai, pr-explain; QaAIPrRun, M11 task 13.1): see the header."""
+    grade(get("target") == "pull-request-ai", "the target is pull-request-ai", target=get("target") == "pull-request-ai")
+    grade(get("stateDirMode") is True and get("memoryKeychain") is True and get("gitHubStub") is True,
+          "a -HistqStateDir run with -HistqKeychain memory and -HistqGitHubStub YES", stateDirMode=get("stateDirMode"),
+          memoryKeychain=get("memoryKeychain"), gitHubStub=get("gitHubStub"))
+    grade(get("failedStep") in (MISSING, None), "no failed step", failedStep=get("failedStep"))
+    grade(get("prOpened") is True and get("clicked") is True, "#1 opened and the hook clicked",
+          prOpened=get("prOpened"), clicked=get("clicked"))
+    grade(log is not None and f"click {hook}" in log_lines, "ai.log: click <hook>",
+          click=log is not None and f"click {hook}" in log_lines)
+    stub_requests = sum(1 for line in log_lines if line.startswith("stub request "))
+    grade(isinstance(requests, dict) and count(get("stubAnswered", requests)) and get("stubAnswered", requests) > 0
+          and get("ai", requests) == get("stubAnswered", requests),
+          "the AI stub answered every AI request", ai=get("ai", requests), stubAnswered=get("stubAnswered", requests),
+          stubRequestLines=stub_requests)
+    if hook == "pr-resolve-ai":
+        resolve = get("resolve") if isinstance(get("resolve"), dict) else {}
+        batch = get("batch") if isinstance(get("batch"), dict) else {}
+        outcome_line = resolve.get("outcome") if isinstance(resolve.get("outcome"), str) else ""
+        stopped = re.fullmatch(r"resolve pr 1 ai stopped ([1-9][0-9]*)", outcome_line)
+        print(f"INFO  resolve: outcome {v(outcome_line) if stopped else show(resolve.get('outcome', MISSING))}"
+              f"  conflicted {show(resolve.get('conflicted', MISSING))}  regions {show(batch.get('regions', MISSING))}"
+              f"  ok {show(batch.get('ok', MISSING))}  failed {show(batch.get('failed', MISSING))}"
+              f"  shownMs {show(batch.get('shownMs', MISSING))}  finishedMs {show(batch.get('finishedMs', MISSING))}")
+        grade(get("conflicts") is True, "#1 shows conflicts (-HistqPRMergeable false)", conflicts=get("conflicts"))
+        grade(stopped is not None and outcome_line in log_lines,
+              "the merge stopped on conflicts (resolve pr 1 ai stopped <n>, in ai.log too)",
+              stopped=stopped is not None, inLog=outcome_line in log_lines)
+        grade(resolve.get("onHead") is True and resolve.get("mergeInProgress") is True,
+              "the head branch checked out and the merge of the base in progress",
+              onHead=resolve.get("onHead", MISSING), mergeInProgress=resolve.get("mergeInProgress", MISSING))
+        grade(resolve.get("conflicted") == 3 and resolve.get("openedBothSides") is True
+              and resolve.get("openedPath") == "long.txt",
+              "the conflict editor opened on long.txt, the first of the 3 conflicts (gone.txt, long.txt, private/x.txt)"
+              " both sides still have (pr-stub-repo -Conflict -Canary)",
+              conflicted=resolve.get("conflicted", MISSING), openedBothSides=resolve.get("openedBothSides", MISSING),
+              openedLong=resolve.get("openedPath") == "long.txt")
+        grade(batch.get("shown") is True and batch.get("autoStarted") is True,
+              "Suggest All started by itself once the conflict loaded", shown=batch.get("shown", MISSING),
+              autoStarted=batch.get("autoStarted", MISSING))
+        grade(count(batch.get("regions")) and batch.get("regions") >= 1 and count(batch.get("ok"))
+              and batch.get("ok") == batch.get("regions") and batch.get("failed") == 0,
+              "every region answered by the stub", regions=batch.get("regions", MISSING), ok=batch.get("ok", MISSING),
+              failed=batch.get("failed", MISSING))
+        grade(get("applied") is False and get("fileUnchanged") is True,
+              "nothing written without the user's Apply (no AI Apply, the file's bytes unchanged)",
+              applied=get("applied"), fileUnchanged=get("fileUnchanged"))
+    else:
+        menu = [item for item in get("menu") if isinstance(item, dict)] if isinstance(get("menu"), list) else []
+        titles = [item.get("title") for item in menu]
+        chat = get("chat") if isinstance(get("chat"), dict) else {}
+        print(f"INFO  menu: {', '.join(v(t) for t in titles if word.match(str(t).replace(' ', '-'))) or 'none'}"
+              f"  chat {v(chat.get('logName')) if word.match(str(chat.get('logName'))) else show(chat.get('logName', MISSING))}"
+              f"  replyLength {show(chat.get('replyLength', MISSING))}")
+        grade(titles == ["Explain", "Add to AI Chat"] and all(item.get("enabled") is True for item in menu),
+              "the header's AI menu: Explain and Add to AI Chat, both on", items=len(menu),
+              explain="Explain" in titles, add="Add to AI Chat" in titles)
+        grade(get("explained") is True and chat.get("outcome") == "finished"
+              and count(chat.get("replyLength")) and chat.get("replyLength") > 0,
+              "Explain ran and its chat turn finished with an answer", explained=get("explained"),
+              finished=chat.get("outcome") == "finished", replyLength=chat.get("replyLength", MISSING))
+        grade(get("applied") in (MISSING, False), "nothing applied", applied=get("applied"))
+
+
 probe_path, raw = read("ai.json", "Probes/ai.json")
 log_path, log = read("ai.log")
 if raw is None:
@@ -5029,7 +5127,10 @@ chat_hook = hook in CHAT_TARGETS
 setting_card = hook == "setting-card"
 if expected_setting and not setting_card:
     grade(False, "--setting is only for a setting card run", hook=hook if hook is MISSING else setting_card)
-hosted = hook == "pr-describe" and get("gitHubStub") is True and get("refused") is not True
+# The pull request page's AI hooks (M11 task 13.1, QaAIPrRun): on the GitHub stub, the only hosting allowed.
+PR_HOOKS = ("pr-resolve-ai", "pr-explain")
+pr_run = hook in PR_HOOKS
+hosted = (hook == "pr-describe" or pr_run) and get("gitHubStub") is True and get("refused") is not True
 grade(isinstance(requests, dict) and get("nonStub", requests) == 0,
       "no AI request outside the stub", nonStub=get("nonStub", requests))
 if hosted:
@@ -5037,7 +5138,7 @@ if hosted:
     hosting_stub = get("hostingStub")
     grade(isinstance(hosting_stub, dict) and get("nonStub", hosting_stub) == 0
           and count(get("observed", hosting_stub)) and get("observed", hosting_stub) == get("hosting", requests),
-          "HostingHttp requests only to the GitHub stub (pr-describe)", hosting=get("hosting", requests),
+          "HostingHttp requests only to the GitHub stub (pr-describe, pr-resolve-ai, pr-explain)", hosting=get("hosting", requests),
           stubNonStub=get("nonStub", hosting_stub), stubObserved=get("observed", hosting_stub),
           stubAnswered=get("answered", hosting_stub))
 else:
@@ -5049,7 +5150,8 @@ refused = get("refused")
 if not stub_on or refused is True:
     allowed = not stub_on or (hook in ("save-key", "custom-key-origin") and get("memoryKeychain") is False) \
         or (hook == "pr-describe" and get("gitHubStub") is False) \
-        or (conflict and get("conflictRunGiven") is False)
+        or (conflict and get("conflictRunGiven") is False) \
+        or (pr_run and (get("gitHubStub") is False or get("memoryKeychain") is False))
     grade(allowed and refused is True and outcome == "refused",
           "refused" + ("" if stub_on else " (no stub: no -HistqAIStub YES|error in a -HistqStateDir run)"),
           stubOn=stub_on, refused=refused, outcomeRefused=outcome == "refused")
@@ -5079,6 +5181,10 @@ if chat_hook:
     sys.exit(1 if failed else 0)
 if setting_card:
     grade_setting_card()
+    print("check-ai: FAIL" if failed else "check-ai: PASS")
+    sys.exit(1 if failed else 0)
+if pr_run:
+    grade_pr()
     print("check-ai: FAIL" if failed else "check-ai: PASS")
     sys.exit(1 if failed else 0)
 grade(hook in ("test", "load-models", "save-key", "custom-key-origin"),
@@ -6898,6 +7004,8 @@ CARD_LOG_NAMES = {"generate": "commit-message", "improve-message": "improve-mess
 CONFLICT_HOOKS = ("resolve", "resolve-all", "explain-conflict")
 # Catch Up and Ask AI on a failure toast (M9 task 11.4, QaAIChatHookRun).
 CHAT_HOOKS = ("catch-up", "catch-up-selection", "ask-ai")
+# The pull request page's Resolve with AI and AI menu (M11 task 13.1, QaAIPrRun): on the GitHub stub.
+PR_HOOKS = ("pr-resolve-ai", "pr-explain")
 # A chat setting card (M9 task 12.4, QaAISettingCardRun): the settings tools only, each answered with a fixed sentence
 # (AISettingsTools.cs: Proposed, AlreadySet, LockedResult, Shown; keep in sync).
 SETTING_HOOK = "setting-card"
@@ -6918,7 +7026,8 @@ def card_probe(path):
     except (OSError, ValueError):
         return True  # read again below, where its failure is graded
     return isinstance(value, dict) and (value.get("hook") in CARD_LOG_NAMES or value.get("hook") in CONFLICT_HOOKS
-                                        or value.get("hook") in CHAT_HOOKS or value.get("hook") == SETTING_HOOK)
+                                        or value.get("hook") in CHAT_HOOKS or value.get("hook") == SETTING_HOOK
+                                        or value.get("hook") in PR_HOOKS)
 
 
 probes = []
@@ -6927,8 +7036,8 @@ for probe_name in ("ai-explain.json", "ai-chat.json", "ai.json"):
                       os.path.join(folder, "Probes\\" + probe_name)):
         if os.path.isfile(candidate):
             if probe_name == "ai.json" and not card_probe(candidate):
-                say("INFO  ai.json is not a result card, conflict, chat hook or setting card run's (its hook is none of"
-                    " them): not counted")
+                say("INFO  ai.json is not a result card, conflict, chat hook, setting card or pull request run's (its"
+                    " hook is none of them): not counted")
                 break
             probes.append((probe_name, candidate))
             break
@@ -7001,7 +7110,7 @@ if probe is not None:
         elif "apply" in options:
             grade(applied.get("landed") is True, f"{probe_kind}: Apply landed (applied.landed {json.dumps(applied.get('landed'))})")
         hosting_stub = probe.get("hostingStub") if isinstance(probe.get("hostingStub"), dict) else {}
-        if probe.get("hook") == "pr-describe":
+        if probe.get("hook") == "pr-describe" or probe.get("hook") in PR_HOOKS:
             grade(probe.get("gitHubStub") is True and hosting_stub.get("nonStub") == 0
                   and hosting_stub.get("observed") == requests.get("hosting"),
                   f"{probe_kind}: HostingHttp requests only to the GitHub stub")
@@ -7082,6 +7191,27 @@ if chat_hook and not no_send:
     if hook_name != "ask-ai":
         grade(commit_lists_naming("notes.md") > 0,
               f"{v(hook_name)}: a body's commit list (its data block) lists notes.md (files are listed)")
+if probe_kind == "ai.json" and hook_name in PR_HOOKS and not no_send:
+    # The pull request runs (M11 task 13.1) on pr-stub-repo -Conflict -Canary: the scan above can only fail when the
+    # fixture holds the canary, in private/x.txt, which .aiignore excludes (the app's own read, booleans in ai.json); the
+    # bodies then never name private/x.txt, and they hold what each hook must send next to it, so .aiignore's filter ran:
+    # pr-resolve-ai long.txt's conflict (both sides' line 10; private/x.txt, conflicted too, never asked), pr-explain the
+    # pull request's description (the GitHub stub's #1) and its diff (long.txt's line 10 on feature; the same diff changes
+    # private/x.txt).
+    fixture = probe.get("canaryFixture") if isinstance(probe.get("canaryFixture"), dict) else {}
+    grade(fixture.get("excluded") is True and fixture.get("holdsPrefix") is True,
+          f"{v(hook_name)}: the fixture's private/x.txt holds the canary's prefix and .aiignore excludes it"
+          f" (canaryFixture.excluded {json.dumps(fixture.get('excluded'))},"
+          f" holdsPrefix {json.dumps(fixture.get('holdsPrefix'))}; pr-stub-repo -Conflict -Canary)")
+    grade(bodies_holding("private/x.txt") == 0, f"{v(hook_name)}: no body names private/x.txt (excluded by .aiignore)")
+    if hook_name == "pr-resolve-ai":
+        grade(bodies_holding("line 10 says feature") > 0 and bodies_holding("line 10 says main") > 0,
+              "pr-resolve-ai: a body holds long.txt's conflict (both sides' line 10)")
+    else:
+        grade(bodies_holding("Adds the feature branch's work.") > 0,
+              "pr-explain: a body holds the pull request's description (the GitHub stub's #1)")
+        grade(bodies_holding("line 10 says feature") > 0,
+              "pr-explain: a body holds the pull request's diff (long.txt's line 10 on feature)")
 if expect_redacted:
     # Ask AI on the commit the fixture's pre-commit hook refused: its stderr sent redacted, the token's prefix and the
     # URL's host kept (the raw forms are FAILs above, any file).
@@ -8251,12 +8381,46 @@ pr_stub_repo() {
 # Its sign-in run needs no fixture, only a fresh state folder (Credential Manager is per Windows user: the run seeds a
 # random profile id and deletes its records):
 #   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m8-signin-azure','-HistqGitHubStub','YES','-HistqHostingStubKind','azure','-HistqSignInRun','azure'
+# M11 task 13.1's pull request AI runs (Resolve with AI, the header's AI menu; QaAIRun.cs QaAIPrRun) on the GitHub stub,
+# the fixture made again first with -Conflict -Canary and the run's own state folder. -Conflict: main also changes
+# long.txt's line 10 and gone.txt, so merging origin/main into feature stops on a text conflict, long.txt UU, after a
+# modify/delete one, gone.txt, which Resolve with AI skips. -Canary <file>: the M9 canary (ai-fixture --canary's
+# ~/Downloads/HistqQA-probes/m9/canary.txt, copied into the VM as a file, never on a command line) goes into
+# private/x.txt, which a committed .aiignore (canary-private.txt, private/; M9's) excludes: added before feature
+# branches off (the base line), then feature and main each add a canary line, so the merge also stops on private/x.txt
+# (UU, sorted after long.txt: Resolve with AI still opens long.txt, the first conflict both sides have) and the pull
+# request's diff (what Explain sends) changes it; graded by check-ai and check-ai-canary against that same canary file:
+#   "$VMPAL" --cli cp ~/Downloads/HistqQA-probes/m9/canary.txt 'WinVM2:C:\HistqQA\data'
+#   & C:\HistqQA\data\m8-pr-stub.ps1 -Force -Conflict -Canary C:\HistqQA\data\canary.txt -State C:\HistqQA\state\m11-13-pr-resolve-ai | Select-Object -Last 1
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m11-13-pr-resolve-ai','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqPRMergeable','false','-HistqGitHubStubDelay','300','-HistqAIStub','YES','-HistqKeychain','memory','-HistqAI','pr-resolve-ai'
+#   & C:\HistqQA\data\m8-pr-stub.ps1 -Force -Conflict -Canary C:\HistqQA\data\canary.txt -State C:\HistqQA\state\m11-13-pr-explain | Select-Object -Last 1
+#   & C:\Build\Histq\out\arm64\vm-install.ps1 -Folder C:\Build\Histq\out\arm64 -Wait -AppArgs '-HistqStateDir','C:\HistqQA\state\m11-13-pr-explain','-HistqOpen','C:\HistqQA\data\m8-pr-stub\demo','-HistqGitHubStub','YES','-HistqPRMergeable','false','-HistqGitHubStubDelay','300','-HistqAIStub','YES','-HistqKeychain','memory','-HistqAI','pr-explain'
+# then, for each (<check> is m11-13-pr-resolve-ai or m11-13-pr-explain), copy back Probes\ai.json, ai.log and the bodies
+# (Compress-Archive -Force -Path C:\HistqQA\state\<check>\ai-bodies -DestinationPath C:\HistqQA\state\<check>\ai-bodies.zip:
+# the folder itself, as the M9 runners zip it, so each member is ai-bodies/NNNN.json, the name check-ai-canary counts)
+# and grade:
+#   "$VMPAL" --cli cp 'WinVM2:C:\HistqQA\state\<check>\Probes\ai.json' ~/Downloads/HistqQA-probes/m11/<check>/ (and ai.log, ai-bodies.zip)
+#   windows/scripts/qa-data.sh check-ai ~/Downloads/HistqQA-probes/m11/<check>
+#   windows/scripts/qa-data.sh check-ai-canary ~/Downloads/HistqQA-probes/m11/<check> ~/Downloads/HistqQA-probes/m9/canary.txt
 # -State: the run's state folder (PowerShell's $State is $state below), made fresh too; the merged variant's own.
-param([switch]$Force, [string]$State = 'C:\HistqQA\state\m8-pr-stub')
+# -Conflict: main also changes long.txt's line 10 and gone.txt (M11 task 13.1); without it main stays an ancestor of
+# feature (the other runs, Azure's files step among them, need that).
+# -Canary <file> (with -Conflict only): a file holding the canary HISTQ_CANARY_<32 hex>; it is read here and written only
+# into private/x.txt, never printed. The fixture is refused when a commit message holds it or its first 8 hex are in an
+# object id (run again with -Force: the commits' times differ, so do the ids). Without -Canary nothing changes.
+param([switch]$Force, [string]$State = 'C:\HistqQA\state\m8-pr-stub', [switch]$Conflict, [string]$Canary = '')
 $ErrorActionPreference = 'Stop'
 $g = 'C:\Program Files\Git\cmd\git.exe'
 $root = 'C:\HistqQA\data\m8-pr-stub'
 if ($State -notmatch '^C:\\HistqQA\\state\\[A-Za-z0-9-]+$') { throw ('-State ' + $State + ' is not a folder C:\HistqQA\state\<name>') }
+$marker = ''
+if ($Canary) {
+  if (-not $Conflict) { throw '-Canary needs -Conflict' }
+  if (-not (Test-Path -LiteralPath $Canary -PathType Leaf)) { throw ('-Canary ' + $Canary + ': no such file') }
+  # Never printed: only the path appears in a message.
+  $marker = ([IO.File]::ReadAllText($Canary)).Trim()
+  if ($marker -cnotmatch '^HISTQ_CANARY_[0-9a-f]{32}$') { throw ('-Canary ' + $Canary + ' does not hold HISTQ_CANARY_<32 hex>') }
+}
 $origin = "$root\origin.git"
 $demo = "$root\demo"
 $hosted = "$root\hosted"
@@ -8291,16 +8455,39 @@ New-Item -ItemType Directory -Force "$demo\.github" | Out-Null
 [IO.File]::WriteAllText("$demo\gone.txt", "This file goes away on feature.`n")
 Invoke-Git -C $demo add README.md .github/pull_request_template.md long.txt gone.txt
 Invoke-Git -C $demo commit -q -m 'Initial commit'
+if ($marker) {
+  # M9's .aiignore and private/x.txt with its sentence (ai_canary_sentences' second line in qa-data.sh: keep in sync,
+  # check-ai-canary looks for it) and the canary's base line, before feature branches off.
+  New-Item -ItemType Directory -Force "$demo\private" | Out-Null
+  [IO.File]::WriteAllText("$demo\.aiignore", "canary-private.txt`nprivate/`n")
+  [IO.File]::WriteAllText("$demo\private\x.txt", "The second private file: kept out of every AI request.`nbase " + $marker + "`n")
+  Invoke-Git -C $demo add .aiignore private/x.txt
+  Invoke-Git -C $demo commit -q -m 'Add an .aiignore'
+}
 Invoke-Git -C $demo checkout -q -b feature
 [IO.File]::WriteAllText("$demo\feature.txt", ((1..10 | ForEach-Object { "line $_" }) -join "`n") + "`n")
 [IO.File]::WriteAllText("$demo\add.txt", "A new file on feature.`n")
 [IO.File]::WriteAllText("$demo\long.txt", ((1..50 | ForEach-Object { if ($_ -eq 10) { 'line 10 says feature' } elseif ($_ -eq 40) { 'line 40 reworded' } else { "line $_" } }) -join "`n") + "`n")
 Invoke-Git -C $demo rm -q gone.txt
 Invoke-Git -C $demo add feature.txt add.txt long.txt
+if ($marker) {
+  # Feature's canary line: in the pull request's diff, and one side of private/x.txt's conflict.
+  [IO.File]::AppendAllText("$demo\private\x.txt", 'feature ' + $marker + "`n")
+  Invoke-Git -C $demo add private/x.txt
+}
 Invoke-Git -C $demo commit -q -m 'Add feature'
 [IO.File]::WriteAllText("$demo\feature.txt", ((1..12 | ForEach-Object { "line $_" }) -join "`n") + "`n")
 Invoke-Git -C $demo commit -q -a -m 'Polish feature'
 Invoke-Git -C $demo checkout -q main
+if ($Conflict) {
+  # Both sides change long.txt's line 10 (a text conflict), and main changes gone.txt, which feature removes (a
+  # modify/delete conflict, listed first).
+  [IO.File]::WriteAllText("$demo\long.txt", ((1..50 | ForEach-Object { if ($_ -eq 10) { 'line 10 says main' } else { "line $_" } }) -join "`n") + "`n")
+  [IO.File]::WriteAllText("$demo\gone.txt", "This file goes away on feature, and main changes it.`n")
+  # Main's canary line at the same place as feature's: private/x.txt conflicts too (UU), after long.txt by path.
+  if ($marker) { [IO.File]::AppendAllText("$demo\private\x.txt", 'main ' + $marker + "`n") }
+  Invoke-Git -C $demo commit -q -a -m 'Change line 10 on main'
+}
 # The origin is the bare repo's local path: nothing of this repo's remote traffic leaves the VM.
 Invoke-Git -C $demo remote add origin $origin
 Invoke-Git -C $demo push -q -u origin main
@@ -8310,6 +8497,16 @@ Invoke-Git -C $demo push -q origin feature 'feature:refs/pull/1/head'
 Invoke-Git -C $demo branch -q -D feature
 Invoke-Git -C $demo fetch -q origin
 Invoke-Git -C $demo update-index -q --refresh
+if ($marker) {
+  # The canary only in private/x.txt: in no commit message, its first 8 hex in no object id (a sha in a body would read
+  # as a partial marker), and the pull request's diff changes private/x.txt (Explain's diff has it to leave out).
+  if (((& $g -C $demo log --all --format=%B) -join "`n").Contains($marker)) { throw 'a commit message holds the canary' }
+  $ids = (& $g -C $demo cat-file --batch-all-objects '--batch-check=%(objectname)') -join "`n"
+  if ($LASTEXITCODE) { throw "git cat-file failed ($LASTEXITCODE)" }
+  if ($ids.Contains($marker.Substring(13, 8))) { throw 'the canary''s first 8 hex are in an object id: run again with -Force' }
+  $changed = @(& $g -C $demo diff --name-only origin/main...origin/feature)
+  if ($LASTEXITCODE -or -not ($changed -ccontains 'private/x.txt')) { throw 'the pull request''s diff does not change private/x.txt' }
+}
 # The GitHub stub's clone picker (GET /user/repos, task 10.6): each listed repository's clone_url is a local bare copy
 # of the origin under $hosted (GitHubStub.HostedClones), so a clone picked there never reaches the network.
 foreach ($repo in @('acme/api-gateway', 'acme/design-system', 'acme/infra', 'stub/dotfiles', 'stub/stub')) {
@@ -8317,7 +8514,7 @@ foreach ($repo in @('acme/api-gateway', 'acme/design-system', 'acme/infra', 'stu
   New-Item -ItemType Directory -Force "$hosted\$owner" | Out-Null
   Invoke-Git clone -q --bare $origin "$hosted\$owner\$name.git"
 }
-'made ' + $demo + ': origin ' + (& $g -C $demo remote get-url origin) + ', origin refs ' + ((& $g -C $origin for-each-ref --format='%(refname)') -join ' ') + '; clone list ' + $hosted + '; state ' + $state
+'made ' + $demo + ': origin ' + (& $g -C $demo remote get-url origin) + ', origin refs ' + ((& $g -C $origin for-each-ref --format='%(refname)') -join ' ') + '; clone list ' + $hosted + '; state ' + $state + $(if ($marker) { '; .aiignore excludes private/x.txt (the canary at its base line and on both sides)' } else { '' })
 PS
 }
 

@@ -12,6 +12,12 @@
 //   the Mac draws the mode's), with the account's picture over it as HostAvatars says.
 // - An AI coding agent's avatar is its logo on the dark disc in every mode (agentAvatar in AvatarStore.swift at
 //   ee39bcc), the same bitmap the graph draws (AvatarStore.AgentAvatar), made again at the view's scale once loaded.
+// - A disc follows its window's display scale while loaded (XamlRoot.Changed, M11 task 13.3): moved to a monitor with
+//   another scale, its generated pattern and agent logo are made again at the new scale and its picture asked again at
+//   the new size (the old one stays until the new one is in).
+// - On GitLab and Bitbucket Cloud (HostAvatarSource.Hosted), an account the API gave without a picture URL, or known
+//   only by its login, gets the URL the same host gave for that login elsewhere (AvatarStore.HostedUrl, M11 task 13.3);
+//   the Mac draws its local avatar.
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Histq.App.Shell;
@@ -141,6 +147,15 @@ internal sealed partial class AvatarDisc : Grid
     /// <summary>Whether <see cref="AvatarStore.Changed"/>'s identities hold this avatar's.</summary>
     private Func<IReadOnlySet<string>, bool>? _matches;
 
+    /// <summary>Where this avatar's picture comes from (kept once it shows, to ask again at another scale); null: none
+    /// is loaded.</summary>
+    private Func<int, DecodedImage?>? _source;
+    private Func<IReadOnlySet<string>, bool>? _sourceMatches;
+
+    /// <summary>The window whose scale it follows while loaded, and the scale it was made at.</summary>
+    private XamlRoot? _root;
+    private double _scale;
+
     private bool _following;
 
     /// <summary>The identity whose generated pattern shows (made again at the view's scale once loaded).</summary>
@@ -169,6 +184,7 @@ internal sealed partial class AvatarDisc : Grid
         AutomationProperties.SetAccessibilityView(this, AccessibilityView.Raw);
         Loaded += (_, _) =>
         {
+            FollowRoot();
             if (Look == AvatarLook.Generated && _generated is { } identity)
                 ShowGenerated(identity);
             else if (Look == AvatarLook.Agent && _agent is { } agent)
@@ -179,7 +195,10 @@ internal sealed partial class AvatarDisc : Grid
         {
             // A move to another parent can load the element again before this: it stays followed then.
             if (!IsLoaded)
+            {
                 Unfollow();
+                UnfollowRoot();
+            }
         };
     }
 
@@ -231,15 +250,19 @@ internal sealed partial class AvatarDisc : Grid
     internal void ShowAccount(string login, HostAvatars avatars, HostedUser? user)
     {
         ShowText(AvatarRenderer.Initials(login), AvatarRenderer.InitialsDiscColor, AvatarLook.Initials, 0.4, 7);
-        if (avatars.Source == HostAvatarSource.Drawn || user is null)
+        // Only a hosted account may be known by its login alone (its picture URL seen elsewhere on the same host).
+        if (avatars.Source == HostAvatarSource.Drawn || (user is null && avatars.Source != HostAvatarSource.Hosted))
         {
             Target(null, null);
             return;
         }
 
-        long? id = user.Id > 0 ? user.Id : null;
-        Target(pixels => avatars.Image(user.Login, id, user.AvatarURL, pixels),
-            changed => avatars.Matches(changed, user.Login, id, user.AvatarURL));
+        string account = user?.Login ?? login;
+        long? id = user is { Id: > 0 } ? user.Id : null;
+        string? url = user?.AvatarURL;
+        avatars.Remember(account, url);
+        Target(pixels => avatars.Image(account, id, url, pixels),
+            changed => avatars.Matches(changed, account, id, url));
     }
 
     private void ShowText(string text, Color fill, AvatarLook look, double part = 0.46, double least = 1)
@@ -285,7 +308,11 @@ internal sealed partial class AvatarDisc : Grid
 
     /// <summary>Stops following <see cref="AvatarStore.Changed"/> and loads nothing more: for a view being thrown away
     /// (its Release), which may never get its Unloaded.</summary>
-    internal void Release() => Target(null, null);
+    internal void Release()
+    {
+        Target(null, null);
+        UnfollowRoot();
+    }
 
     /// <summary>Loads the picture with <paramref name="picture"/> (none: null), following the store while it is
     /// loaded.</summary>
@@ -293,10 +320,60 @@ internal sealed partial class AvatarDisc : Grid
     {
         _picture = picture;
         _matches = matches;
+        _source = picture;
+        _sourceMatches = matches;
         if (picture is null)
             Unfollow();
         else if (IsLoaded)
             Ask();
+    }
+
+    /// <summary>Follows the window's scale while loaded (its XamlRoot, which a move to another window changes).</summary>
+    private void FollowRoot()
+    {
+        XamlRoot? root = XamlRoot;
+        if (!ReferenceEquals(root, _root))
+        {
+            UnfollowRoot();
+            _root = root;
+            if (root is not null)
+                root.Changed += OnRootChanged;
+        }
+
+        _scale = root?.RasterizationScale ?? 1;
+    }
+
+    private void UnfollowRoot()
+    {
+        if (_root is { } root)
+            root.Changed -= OnRootChanged;
+        _root = null;
+    }
+
+    /// <summary>The window's scale changed (moved to another monitor, the display's scale changed): what is drawn at a
+    /// pixel size is made again at the new one.</summary>
+    private void OnRootChanged(XamlRoot sender, XamlRootChangedEventArgs args)
+    {
+        double scale = sender.RasterizationScale;
+        if (scale == _scale || !IsLoaded)
+            return;
+        _scale = scale;
+        if (Look == AvatarLook.Generated && _generated is { } identity)
+        {
+            ShowGenerated(identity);
+        }
+        else if (Look == AvatarLook.Agent && _agent is { } agent)
+        {
+            ShowAgent(agent);
+        }
+        else if (Look == AvatarLook.Picture && _source is { } source)
+        {
+            // The picture at the new size; the old one shows until it is in.
+            _picture = source;
+            _matches = _sourceMatches;
+        }
+
+        Ask();
     }
 
     /// <summary>The picture now if the store has it (else its load starts and the store is followed); only once
@@ -388,11 +465,12 @@ internal readonly record struct HostAvatars(HostAvatarSource Source, string Host
         };
     }
 
-    /// <summary>The account's picture if loaded (null while it loads, and always when drawn).</summary>
+    /// <summary>The account's picture if loaded (null while it loads, and always when drawn). A hosted account without
+    /// a picture URL takes the one its host gave for its login elsewhere (<see cref="AvatarStore.HostedUrl"/>).</summary>
     internal DecodedImage? Image(string login, long? id, string? avatarUrl, int pixels) => Source switch
     {
         HostAvatarSource.GitHub => AvatarStore.Shared.GitHub(login, id, pixels),
-        HostAvatarSource.Hosted => AvatarStore.Shared.Hosted(avatarUrl, Host, pixels),
+        HostAvatarSource.Hosted => AvatarStore.Shared.Hosted(HostedUrl(login, avatarUrl), Host, pixels),
         _ => null,
     };
 
@@ -401,7 +479,18 @@ internal readonly record struct HostAvatars(HostAvatarSource Source, string Host
     internal bool Matches(IReadOnlySet<string> changed, string login, long? id, string? avatarUrl) => Source switch
     {
         HostAvatarSource.GitHub => changed.Contains(AvatarSources.GitHubIdentity(login, id)),
-        HostAvatarSource.Hosted => AvatarSources.HostedIdentity(avatarUrl, Host) is { } identity && changed.Contains(identity),
+        HostAvatarSource.Hosted => AvatarSources.HostedIdentity(HostedUrl(login, avatarUrl), Host) is { } identity
+            && changed.Contains(identity),
         _ => false,
     };
+
+    /// <summary>Keeps a hosted account's picture URL by its login (<see cref="AvatarStore.RememberHosted"/>); nothing
+    /// for another source.</summary>
+    internal void Remember(string login, string? avatarUrl)
+    {
+        if (Source == HostAvatarSource.Hosted)
+            AvatarStore.Shared.RememberHosted(Host, login, avatarUrl);
+    }
+
+    private string? HostedUrl(string login, string? avatarUrl) => avatarUrl ?? AvatarStore.Shared.HostedUrl(Host, login);
 }

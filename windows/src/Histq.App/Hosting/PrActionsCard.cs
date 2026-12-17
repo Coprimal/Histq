@@ -14,7 +14,17 @@
 // - Host strings shown (the reason, branch names in dialogs) go through DisplayText.Sanitize / DialogText. A click
 //   shows at once; the host write goes through PullRequestPage.Perform and the git write through the session, both off
 //   the UI thread. UI thread.
+// Resolve with AI and Resolve manually (M11 task 13.1; PRActionsCard's resolveControls 5876-5915, resolveBlocked
+// 5844-5874, resolve(withAI:) 5917-5927 and resolveTitle 5862-5864 in PRDetailView.swift at d4ecc67): the controls are
+// made here and shown by PrMergeBox in the red conflicts box of every layout (PrMergeBox.ResolveControls). Both merge
+// the base into the head branch here (RepoTabSession.ResolvePullRequestConflicts) and open the conflict editor, the AI
+// one with Suggest All once the file loaded; while one cannot start both are off with the reason under them, and the
+// running merge shows there from the click's frame. Windows: they follow the session's running operations, operation
+// state and status as they change (RunningChanged, OperationStateChanged, Loaded), not only the page's refreshes; the
+// Resolve with AI button is an AIHookButton (QA seam `pr-resolve-ai`), off with the set-up hint until a provider is set
+// up, and hidden while Show AI features is off, as on the Mac.
 using System.Globalization;
+using Histq.App.AI;
 using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
@@ -39,6 +49,7 @@ internal sealed class PrActionsCard
     private const string CloseGlyph = "";
     private const string ReopenGlyph = "";
     private const string LinkGlyph = "";
+    private const string MergeGlyph = "";
 
     private readonly RepoTabSession _session;
     private readonly WindowManager _manager;
@@ -48,6 +59,16 @@ internal sealed class PrActionsCard
     private readonly Button _setOpen;
     private readonly FontIcon _setOpenIcon;
     private readonly Button _copy;
+
+    // Resolve with AI / Resolve manually, in the conflicts box (PrMergeBox.ResolveControls).
+    private readonly StackPanel _resolve;
+    private readonly AIHookButton _resolveAI;
+    private readonly Button _resolveManual;
+    private readonly StackPanel _resolveNote;
+    private readonly ProgressRing _resolveSpinner;
+    private readonly TextBlock _resolveText;
+    private readonly Action _onSessionChanged;
+    private readonly Action<Graph.GraphData> _onLoaded;
 
     private PullRequestDetail? _detail;
     private bool _released;
@@ -78,13 +99,43 @@ internal sealed class PrActionsCard
             button.Visibility = Visibility.Collapsed;
             merge.Trailing.Children.Add(button);
         }
+
+        _resolveAI = new AIHookButton(
+            "Resolve with AI", "", "pr-resolve-ai", () => Resolve(withAI: true), AIHookButton.SparklesGlyph);
+        _resolveManual = PrUi.TextButton("Resolve manually");
+        _resolveManual.Content = Label(new FontIcon { Glyph = MergeGlyph, FontSize = 12 }, "Resolve manually");
+        _resolveManual.Click += (_, _) => Resolve(withAI: false);
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        buttons.Children.Add(_resolveAI);
+        buttons.Children.Add(_resolveManual);
+        _resolveSpinner = PrUi.Spinner();
+        _resolveText = new TextBlock { FontSize = 12, Opacity = 0.6, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+        _resolveNote = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Visibility = Visibility.Collapsed };
+        _resolveNote.Children.Add(_resolveSpinner);
+        _resolveNote.Children.Add(_resolveText);
+        _resolve = new StackPanel { Spacing = 6 };
+        _resolve.Children.Add(buttons);
+        _resolve.Children.Add(_resolveNote);
+        merge.ResolveControls = _resolve;
+        _onSessionChanged = UpdateResolve;
+        _onLoaded = _ => UpdateResolve();
+        session.RunningChanged += _onSessionChanged;
+        session.OperationStateChanged += _onSessionChanged;
+        session.Loaded += _onLoaded;
     }
 
     /// <summary>Another pull request opens.</summary>
     public void Reset() => _detail = null;
 
     /// <summary>The view leaves for good.</summary>
-    public void Release() => _released = true;
+    public void Release()
+    {
+        _released = true;
+        _session.RunningChanged -= _onSessionChanged;
+        _session.OperationStateChanged -= _onSessionChanged;
+        _session.Loaded -= _onLoaded;
+        _resolveAI.Release();
+    }
 
     /// <summary>Shows the buttons of <paramref name="detail"/> (pull request <paramref name="number"/>): Checkout Locally
     /// (off, with the reason under the row, when the provider cannot fetch its head), Close or Reopen unless merged
@@ -132,6 +183,68 @@ internal sealed class PrActionsCard
         _copy.Visibility = copies ? Visibility.Visible : Visibility.Collapsed;
         ToolTipService.SetToolTip(_copy, $"Copy the {noun}'s link");
         AutomationProperties.SetName(_copy, $"Copy the {noun}'s link");
+        UpdateResolve();
+    }
+
+    /// <summary>The Resolve buttons' state (resolveControls): off with the reason under them while they cannot start,
+    /// the running merge with its spinner from its click on. UI thread.</summary>
+    private void UpdateResolve()
+    {
+        if (_released || _detail is not { } detail)
+            return;
+        HostedPullRequest pull = detail.Pull;
+        string @base = DisplayText.Sanitize(pull.Base.Ref);
+        string head = DisplayText.Sanitize(pull.Head.Ref);
+        bool resolving = _session.IsRunning(RepoTabSession.ResolveTitle(pull.Base.Ref, pull.Head.Ref));
+        string? blocked = resolving ? $"Merging {@base} into {head}…" : ResolveBlocked(pull);
+        _resolveAI.Help = $"Merge {@base} into {head} here, then suggest resolutions with AI";
+        _resolveAI.Unavailable = blocked;
+        _resolveManual.IsEnabled = blocked is null;
+        ToolTipService.SetToolTip(_resolveManual, blocked ?? $"Merge {@base} into {head} here and open the conflict editor");
+        _resolveText.Text = blocked ?? "";
+        _resolveNote.Visibility = blocked is null ? Visibility.Collapsed : Visibility.Visible;
+        PrUi.SetSpinner(_resolveSpinner, resolving);
+    }
+
+    /// <summary>Why Resolve cannot start now; null when it can (resolveBlocked). The merge needs the head branch from
+    /// the code host's remote (a fork's lives elsewhere, and a branch of the same name here would be the wrong one), a
+    /// clean tree, no operation in progress and nothing else running (another resolve, or a write its checks would
+    /// miss).</summary>
+    private string? ResolveBlocked(HostedPullRequest pull)
+    {
+        if (_session.Hosting.Api?.Remote is null)
+            return $"No remote of this repository is on {HostingStore.KindName(_session.Hosting.Kind)}";
+        string? headOwner = pull.Head.Label?.Split(':')[0];
+        if (headOwner is null || !string.Equals(headOwner, pull.Base.Label?.Split(':')[0], StringComparison.Ordinal))
+            return "The branch is in a fork: resolve its conflicts there";
+        if (_session.FirstRunningTitle is { } other)
+            return $"Waiting for {DisplayText.Sanitize(other)} to finish";
+        if (_session.OperationState is { IsOperationInProgress: true })
+            return "A merge, rebase, cherry-pick or revert is in progress: finish or abort it first";
+        if (_session.ShownStatus is not { } status)
+            return "Reading the working tree…";
+        if (status.Conflicted.Count > 0 || status.Staged.Count > 0 || status.Unstaged.Count > 0)
+            return "Commit or stash the uncommitted changes first";
+        return null;
+    }
+
+    /// <summary>The Resolve buttons' click (and the AI one's QA seam): checks again, since a seam or a second click may
+    /// come after the update that enabled it. It never asks: only the refs read after the session's fetch tell a local
+    /// head branch that is just behind (fast-forwarded) from one with commits of its own (refused), and the session
+    /// checks the tree again then (resolve(withAI:)).</summary>
+    private void Resolve(bool withAI)
+    {
+        if (_released || _detail is not { } detail)
+            return;
+        HostedPullRequest pull = detail.Pull;
+        if (_session.IsRunning(RepoTabSession.ResolveTitle(pull.Base.Ref, pull.Head.Ref)) || ResolveBlocked(pull) is not null
+            || _session.Hosting.Api?.Remote is not { } remote)
+        {
+            return;
+        }
+
+        _session.ResolvePullRequestConflicts(pull.Head.Ref, pull.Base.Ref, remote, pull.Number, withAI, _resolve.XamlRoot);
+        UpdateResolve();
     }
 
     /// <summary>An icon and a title for a capsule button (PrUi.SetTitle changes its title).</summary>

@@ -13,8 +13,13 @@
 //   holds Bitbucket's review buttons (PrHeaderReviewButtons) after the state pill. The side column (PrSideColumn) is to
 //   the right of the Conversation in its own scroll (220 wide, 16 apart) while the Conversation's row is at least 560
 //   wide, at the end of the Conversation's column otherwise (PRConversationTab's wideEnough; only the side cards move,
-//   the pages keep their WebView2s); the loading skeleton's side cards follow the same width. The header's AI menu is
-//   not here (M9).
+//   the pages keep their WebView2s); the loading skeleton's side cards follow the same width.
+// - The header's AI menu (aiMenu 2825-2844 and RepoMenus.aiPullRequest, GraphMenus.swift 1704-1709 at d4ecc67; M11 task
+//   13.1) is an AIHookButton "AI" after the review buttons whose click opens Explain and Add to AI Chat (GraphMenus.AIMenu's
+//   items); the pull request's reference (RepoTabSession.PullRequestReference: number, title, description, branches) is
+//   built at the click, and its text reaches the model only in data blocks. Summarize is the chat's own quick action
+//   on that reference. Windows: the button is off with the set-up hint until a provider is set up (the Mac's menu keeps
+//   Add to AI Chat on), and hidden while Show AI features is off, as on the Mac.
 // - The sentence under the title is GitHub's and the default's ("wants to merge", the state first or not), GitLab's
 //   ("[Open] stub requested to merge [feature] [copy] into [main] 1 week ago", requestedSummary 2901) or Bitbucket's
 //   ("[avatar] stub [feature] -> [main] [Open] · Created 1 week ago · Last updated 2 days ago", bitbucketSummary 2951,
@@ -83,6 +88,7 @@ namespace Histq.App.Hosting
         private readonly FontIcon _reloadIcon;
         private readonly ProgressRing _reloadSpinner;
         private readonly Button _open;
+        private readonly AI.AIHookButton _aiMenu;
         private readonly Grid _sentenceHost;
 
         // The tabs row.
@@ -135,6 +141,9 @@ namespace Histq.App.Hosting
         private bool _released;
         private PullRequestDetail? _sentenceOf;
         private bool _sentenceNarrow;
+
+        /// <summary>The pull request the header's AI menu acts on (the shown detail's); null while none is loaded.</summary>
+        private HostedPullRequest? _aiPull;
 
         /// <param name="selectCommit">Selects a commit's graph row by its SHA as a click does (the Commits tab's row
         /// click); false when the graph has no row for it.</param>
@@ -199,8 +208,10 @@ namespace Histq.App.Hosting
             _open.Click += (_, _) => OpenOnHost();
             _trailing = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
             _reviewButtons = new PrHeaderReviewButtons(session);
+            _aiMenu = new AI.AIHookButton("AI", "", "pr-ai-menu", ShowAIMenu, AI.AIHookButton.SparklesGlyph);
             _trailing.Children.Add(_statePillHost);
             _trailing.Children.Add(_reviewButtons.Element);
+            _trailing.Children.Add(_aiMenu);
             _trailing.Children.Add(_reload);
             _trailing.Children.Add(_open);
             _trailingSkeleton = PrUi.SkeletonBar(56, 20);
@@ -468,6 +479,62 @@ namespace Histq.App.Hosting
             StopSpinner();
         }
 
+        // The header's AI menu
+
+        /// <summary>The AI button's click: Explain and Add to AI Chat on the shown pull request, in a menu under the
+        /// button (aiMenu); nothing while no detail is loaded or AI features are hidden.</summary>
+        private void ShowAIMenu()
+        {
+            if (_released || _aiPull is not { } pull)
+                return;
+            var menu = new MenuFlyout();
+            var actions = new Shell.Tabs.TabContextMenu.MenuActions(menu);
+            foreach (MenuFlyoutItemBase item in AIMenuItems(AIPullRequest(pull), actions))
+                menu.Items.Add(item);
+            if (menu.Items.Count > 0)
+                menu.ShowAt(_aiMenu);
+        }
+
+        /// <summary>The pull request's AI target (RepoMenus.aiPullRequest): its reference is built at the click.</summary>
+        private GraphMenus.AITarget AIPullRequest(HostedPullRequest pull) =>
+            new("Pull Request",
+                () => _session.ExplainInChat([_session.PullRequestReference(pull)]),
+                () => _session.AddToAIChat([_session.PullRequestReference(pull)]));
+
+        /// <summary>The "AI" submenu's items of <paramref name="target"/> (Explain, Add to AI Chat), taken out of the
+        /// submenu GraphMenus.AIMenu makes, as the Mac's header menu shows <c>ai.children</c>.</summary>
+        private static List<MenuFlyoutItemBase> AIMenuItems(
+            GraphMenus.AITarget target, Shell.Tabs.TabContextMenu.MenuActions actions)
+        {
+            if (GraphMenus.AIMenu([target], actions).OfType<MenuFlyoutSubItem>().FirstOrDefault() is not { } submenu)
+                return [];
+            List<MenuFlyoutItemBase> items = [.. submenu.Items];
+            submenu.Items.Clear();
+            return items;
+        }
+
+#if HISTQ_QA
+        /// <summary>QA (<c>-HistqAI pr-explain</c>): the header's AI menu as its click builds it (each item's title and
+        /// whether it is on), then its Explain run as the item runs it when it is on. Null while no detail is loaded or the
+        /// button is not drawn.</summary>
+        internal (IReadOnlyList<(string Title, bool Enabled)> Items, bool Explained)? QaAIMenuExplain()
+        {
+            if (_released || _aiPull is not { } pull || _aiMenu.Visibility != Visibility.Visible)
+                return null;
+            GraphMenus.AITarget target = AIPullRequest(pull);
+            List<MenuFlyoutItemBase> built = AIMenuItems(target, new Shell.Tabs.TabContextMenu.MenuActions(new MenuFlyout()));
+            List<(string Title, bool Enabled)> items =
+                [.. built.OfType<MenuFlyoutItem>().Select(item => (item.Text, item.IsEnabled))];
+            bool explain = items.Any(item => item is { Title: "Explain", Enabled: true });
+            if (explain)
+                target.Explain();
+            return (items, explain);
+        }
+
+        /// <summary>QA: whether the header's AI button is drawn and on (its own reason and the set-up hint).</summary>
+        internal bool QaAIMenuEnabled => _aiMenu.Visibility == Visibility.Visible && _aiMenu.Reason is null;
+#endif
+
         /// <summary>The code font size changed (write worker): Files changed's lines take it on the UI thread.</summary>
         private void OnPreferenceChanged(PrefKey key)
         {
@@ -486,6 +553,7 @@ namespace Histq.App.Hosting
         {
             _released = true;
             WindowManager.PreferenceChanged -= _onPreference;
+            _aiMenu.Release();
             StopSpinner();
             _merge.Release();
             _actions.Release();
@@ -520,6 +588,8 @@ namespace Histq.App.Hosting
             {
                 _statePillHost.Child = layout.MergeSentence == PrMergeSentence.WantsToMerge ? PrUi.StatePill(value) : null;
                 _reviewButtons.Update(value, layout.ReviewButtonsInHeader && value.IsOpen);
+                _aiPull = value.Pull;
+                _aiMenu.Help = $"Explain the {kind.PullRequestNoun.ToLowerInvariant()} or add it to the AI chat";
                 bool reloading = page.Reloading;
                 string noun = kind.PullRequestNoun.ToLowerInvariant();
                 _reloadIcon.Opacity = reloading ? 0 : 0.6;
@@ -548,6 +618,7 @@ namespace Histq.App.Hosting
 
             if (value is null)
             {
+                _aiPull = null;
                 _sentenceOf = null;
                 _sentenceHost.Children.Clear();
                 _sentenceHost.Children.Add(PrUi.SkeletonBar(260, 12));

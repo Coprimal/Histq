@@ -394,6 +394,167 @@ public sealed class AvatarSourcesTests
         Assert.Equal(Path.Combine("/c", AdaHash + ".404"), cache.MarkerFile("ada@example.com"));
         Assert.Equal(AdaHash, Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("ada@example.com"))));
     }
+
+    // Windows-only rows: the disk cache's trim (the Mac's cache has no cap).
+
+    private static readonly DateTimeOffset TrimNow = new(2026, 12, 17, 12, 0, 0, TimeSpan.Zero);
+
+    /// <summary>A file of <paramref name="length"/> bytes written <paramref name="daysAgo"/> days before
+    /// <see cref="TrimNow"/>.</summary>
+    private static string Written(string path, int length, double daysAgo)
+    {
+        File.WriteAllBytes(path, new byte[length]);
+        File.SetLastWriteTimeUtc(path, TrimNow.UtcDateTime.AddDays(-daysAgo));
+        return path;
+    }
+
+    [Fact]
+    public void TrimDeletesTheOldestPicturesOverTheCapDownToTheTarget()
+    {
+        DirectoryInfo folder = Directory.CreateTempSubdirectory("histq-avatars-");
+        try
+        {
+            var cache = new AvatarDiskCache(folder.FullName);
+            // Written out of order: the oldest go first whatever the names.
+            string[] pictures =
+            [
+                Written(cache.ImageFile("c@example.com", 40), 10, 3),
+                Written(cache.ImageFile("a@example.com", 40), 10, 5),
+                Written(cache.ImageFile("e@example.com", 40), 10, 1),
+                Written(cache.ImageFile("b@example.com", 80), 10, 4),
+                Written(cache.ImageFile("d@example.com", 40), 10, 2),
+            ];
+            // At the cap nothing goes.
+            Assert.Equal(50, cache.Trim(cap: 50, target: 25, TrimNow));
+            Assert.All(pictures, picture => Assert.True(File.Exists(picture)));
+
+            // Past it the oldest go until the pictures take at most the target: 50 -> 20.
+            Assert.Equal(20, cache.Trim(cap: 40, target: 25, TrimNow));
+            Assert.False(File.Exists(pictures[1]));
+            Assert.False(File.Exists(pictures[3]));
+            Assert.False(File.Exists(pictures[0]));
+            Assert.True(File.Exists(pictures[4]));
+            Assert.True(File.Exists(pictures[2]));
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void TrimDeletesAnExpired404MarkerAndKeepsAFreshOne()
+    {
+        DirectoryInfo folder = Directory.CreateTempSubdirectory("histq-avatars-");
+        try
+        {
+            var cache = new AvatarDiskCache(folder.FullName);
+            string expired = Written(cache.MarkerFile("old@example.com"), 0, 8);
+            string fresh = Written(cache.MarkerFile("new@example.com"), 0, 6);
+            string picture = Written(cache.ImageFile("ada@example.com", 40), 10, 30);
+            // Markers are not pictures: they count for nothing against the cap.
+            Assert.Equal(10, cache.Trim(cap: 10, target: 0, TrimNow));
+            Assert.False(File.Exists(expired));
+            Assert.True(File.Exists(fresh));
+            Assert.True(File.Exists(picture));
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void TrimLeavesOtherNamesSubfoldersAndLinks()
+    {
+        DirectoryInfo folder = Directory.CreateTempSubdirectory("histq-avatars-");
+        DirectoryInfo outside = Directory.CreateTempSubdirectory("histq-avatars-outside-");
+        try
+        {
+            var cache = new AvatarDiskCache(folder.FullName);
+            string[] others =
+            [
+                Written(Path.Combine(folder.FullName, "notes.txt"), 10, 30),
+                Written(Path.Combine(folder.FullName, AdaHash.ToUpperInvariant() + "-40.img"), 10, 30),
+                Written(Path.Combine(folder.FullName, AdaHash + "-40.png"), 10, 30),
+                Written(Path.Combine(folder.FullName, AdaHash + "-40.img.tmp"), 10, 30),
+                Written(Path.Combine(folder.FullName, AdaHash + ".404.bak"), 0, 30),
+            ];
+            // A subfolder named as a picture, and its own file named as one.
+            string subfolder = Directory.CreateDirectory(cache.ImageFile("sub@example.com", 40)).FullName;
+            string inside = Written(Path.Combine(subfolder, AdaHash + "-40.img"), 10, 30);
+            // Another identity than the upper-case name's: one file on a case-insensitive file system.
+            string picture = Written(cache.ImageFile("grace@example.com", 40), 10, 30);
+
+            // A link named as a picture, to a file outside the cache (where the platform lets the test make one).
+            string target = Written(Path.Combine(outside.FullName, "target.img"), 10, 30);
+            string link = cache.ImageFile("link@example.com", 40);
+            bool linked = TryLink(link, target);
+
+            Assert.Equal(0, cache.Trim(cap: 0, target: 0, TrimNow));
+            Assert.False(File.Exists(picture));
+            Assert.All(others, other => Assert.True(File.Exists(other)));
+            Assert.True(Directory.Exists(subfolder));
+            Assert.True(File.Exists(inside));
+            Assert.True(File.Exists(target));
+            if (linked)
+                Assert.NotNull(new FileInfo(link).LinkTarget);
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+            outside.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void TrimDoesNothingInAFolderThatIsALink()
+    {
+        DirectoryInfo outside = Directory.CreateTempSubdirectory("histq-avatars-outside-");
+        try
+        {
+            string picture = Written(Path.Combine(outside.FullName, AdaHash + "-40.img"), 10, 30);
+            string marker = Written(Path.Combine(outside.FullName, AdaHash + ".404"), 0, 30);
+            string link = outside.FullName + "-link";
+            try
+            {
+                Directory.CreateSymbolicLink(link, outside.FullName);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                Assert.Skip("This platform does not let the test make a folder link: " + error.Message);
+            }
+
+            try
+            {
+                Assert.Equal(0, new AvatarDiskCache(link).Trim(cap: 0, target: 0, TrimNow));
+                Assert.True(File.Exists(picture));
+                Assert.True(File.Exists(marker));
+            }
+            finally
+            {
+                Directory.Delete(link);
+            }
+        }
+        finally
+        {
+            outside.Delete(recursive: true);
+        }
+    }
+
+    /// <summary>Makes a file link, false when the platform refuses (Windows without the symlink privilege).</summary>
+    private static bool TryLink(string link, string target)
+    {
+        try
+        {
+            File.CreateSymbolicLink(link, target);
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
 }
 
 /// <summary>The fetch's hook rows, which set the process-wide <see cref="AvatarSources.FetchObserver"/> (and check

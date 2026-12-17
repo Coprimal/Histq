@@ -20027,6 +20027,7 @@ namespace Histq.App
     /// <item>The conflict editor's hooks (M9 task 10.4): <c>-HistqConflictRun &lt;path&gt;:&lt;steps&gt;</c>
     /// (<see cref="ConflictRun"/>) names the conflict the conflict run (<see cref="QaAIConflictRun"/>) opens; with one of
     /// <see cref="ConflictHooks"/> the repo probes leave that flag to it (<see cref="ConflictRunTaken"/>).</item>
+    /// <item>The pull request page's hooks (M11 task 13.1): <see cref="PrHooks"/>, run by <see cref="QaAIPrRun"/>.</item>
     /// </list>
     /// </summary>
     internal static class QaAIFlags
@@ -20166,6 +20167,12 @@ namespace Histq.App
         /// <c>catch-up</c> and <c>catch-up-selection</c> and a failure toast's <c>ask-ai</c> (the Mac's first two,
         /// AIStub.swift 38-40 at ee39bcc; <c>ask-ai</c> is Windows-only), run by <see cref="QaAIChatHookRun"/>.</summary>
         internal static readonly string[] ChatHooks = ["catch-up", "catch-up-selection", "ask-ai"];
+
+        /// <summary>The pull request page's AI hooks (M11 task 13.1), run by <see cref="QaAIPrRun"/> on the GitHub stub's
+        /// #1 (<c>-HistqGitHubStub YES</c>, the <c>-HistqPrRun stub</c> runs' hosts): <c>pr-resolve-ai</c> (the conflicts
+        /// box's Resolve with AI, the Mac's seam, AIStub.swift 26-27 at d4ecc67; its button's seam clicks it) and
+        /// Windows-only <c>pr-explain</c> (the header's AI menu, Explain).</summary>
+        internal static readonly string[] PrHooks = ["pr-resolve-ai", "pr-explain"];
     }
 }
 
