@@ -1140,14 +1140,20 @@ internal sealed class QaTerminalRun
 /// each handle is signalled (null after 5 s).</item>
 /// <item><c>remount</c>: terminal-dsr.txt (a marker line and <c>ESC[6n</c>), the layout evicted by
 /// <see cref="WindowTabs.KeptLayouts"/> other repo tabs (empty folders under the state dir), the tab shown again: the
-/// replayed page shows the marker, no input reached the shell before the page's replay-done, the page's answer was
-/// dropped (<c>replayInputDropped</c>), and a new command answers.</item>
+/// replayed page shows the marker, no input reached the shell before the page's replay-done, at least one answer the
+/// page made to a query in the replayed output was dropped (<c>replayInputDropped</c>), and a new command answers.
+/// The fixture's own <c>ESC[6n</c> is answered by conhost and never reaches the ring (<c>dsrInRing</c> false), so the
+/// dropped answer is to another query in the replayed output (its source is not pinned down); the gate is
+/// <c>inputBeforeReplayDone</c> 0.</item>
 /// <item><c>cat5mb-hidden</c>: the 5 MB print, another tab shown once it is under way, the sentinel in the session's
 /// ring within 10 s with the reader never paused while hidden, then drawn in the page after the tab shows again.</item>
-/// <item><c>osc52</c>: a known clipboard text, terminal-osc52.txt, the page's OSC 52 count and the clipboard
-/// unchanged.</item>
+/// <item><c>osc52</c>: a known clipboard text, terminal-osc52.txt, the page's OSC 52 count (the sequence reached
+/// xterm's handler, which refuses it) and the clipboard unchanged. The page is not focused first: the case grades the
+/// handler's refusal, not a focused page's write. It ends by clearing the system clipboard (QA machines only).</item>
 /// <item><c>osc8</c>: terminal-osc8.txt's <c>file:</c>, <c>javascript:</c> and <c>https://example.invalid/</c> links
-/// Ctrl+clicked by DevTools mouse events; <see cref="BrowserLaunch.RecordOnly"/> must have taken only the https one.</item>
+/// Ctrl+clicked by DevTools mouse events; <see cref="BrowserLaunch.RecordOnly"/> must have taken only the https one
+/// (<c>linksRecorded</c> 1, <c>webLinkRecorded</c>). Record-only never launches, so <c>browserLaunched</c> 0 only
+/// shows that the record-only mode held through the case.</item>
 /// <item><c>cat5mb</c>: gate T1's 5 MB numbers in the drawer (catDoneMs, host and page frame gaps).</item>
 /// <item><c>keys</c> (M10 task 4.4): a second (Welcome) tab; from the graph focused, Ctrl+`'s root route (the root
 /// <c>PreviewKeyDown</c>'s branch: skipped while a terminal page has the focus, else
@@ -3072,7 +3078,7 @@ internal sealed class QaTerminalCaseRun
                     (r.SubscribedBeforeReady == true, "the new page was ready before the probe watched it"),
                     (r.MarkerReplayed == true, "the replay did not show the marker"),
                     (r.InputBeforeReplayDone == 0, "input reached the shell before replay-done"),
-                    (r.ReplayInputDropped is >= 1, "no replay answer was dropped"),
+                    (r.ReplayInputDropped is >= 1, "no answer of the replayed page was dropped"),
                     (r.AnsweredAfterRemount == true, "the shell did not answer after the remount"),
                 ],
                 "cat5mb-hidden" =>
@@ -3096,7 +3102,7 @@ internal sealed class QaTerminalCaseRun
                     (r.LinksFound == 3, "not every link was on screen"),
                     (r.LinksRecorded == 1, "not exactly one link was taken"),
                     (r.WebLinkRecorded == true, "the taken link is not the https one"),
-                    (r.BrowserLaunched == 0, "a browser was launched"),
+                    (r.BrowserLaunched == 0, "the record-only browser launch was bypassed"),
                 ],
                 "keys" =>
                 [

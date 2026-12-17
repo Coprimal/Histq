@@ -1265,10 +1265,13 @@
 #       window-close secondWindow true, then shellAliveBeforeClose, grandchildAliveBeforeClose and closed true,
 #       shellGoneMs and grandchildGoneMs <= 2000; remount markerShownLive, evicted, shellSurvivedUnmount,
 #       subscribedBeforeReady, markerReplayed and answeredAfterRemount true, inputBeforeReplayDone == 0,
-#       replayInputDropped >= 1; cat5mb-hidden secondTab, switchedBeforeEnd, hiddenUntilSentinel and
-#       sentinelDrawnAfterShow true, pausedAfterHide false, ringSentinelMs <= 10000, pausesWhileHidden == 0; osc52
-#       clipboardSet and clipboardUnchanged true, osc52Hits >= 1; osc8 linksFound == 3, linksRecorded == 1,
-#       webLinkRecorded true, browserLaunched == 0; cat5mb catDoneMs <= 5000, maxHostFrameGapMs <= 100,
+#       replayInputDropped >= 1 (an answer of the replayed page to a query in the replayed output, dropped: not the
+#       fixture's ESC[6n, which conhost answers itself; dsrInRing INFO); cat5mb-hidden secondTab, switchedBeforeEnd,
+#       hiddenUntilSentinel and sentinelDrawnAfterShow true, pausedAfterHide false, ringSentinelMs <= 10000,
+#       pausesWhileHidden == 0; osc52 clipboardSet and clipboardUnchanged true, osc52Hits >= 1 (xterm's handler reached
+#       and refusing, the page not focused; the case clears the system clipboard at its end, QA machines only); osc8
+#       linksFound == 3, linksRecorded == 1, webLinkRecorded true, browserLaunched == 0 (record-only never launches:
+#       this row only shows the mode held, the two before it carry the check); cat5mb catDoneMs <= 5000, maxHostFrameGapMs <= 100,
 #       maxPageFrameGapMs <= 100 (task 4.4:) keys secondTab, graphFocusedBefore, shownByRootKey, terminalFocused,
 #       textareaActive, hiddenByTerminalKey, focusBackToGraph, reopenedByRootKey, terminalFocusedAfterReopen,
 #       ctrlWToShell, ctrlTToShell, ctrlNToShell, tabsUnchanged, windowsUnchanged and tabSwitched true,
@@ -1474,10 +1477,11 @@
 #       <state>\Probes, grade it here.
 #   windows/scripts/qa-data.sh exit-m10-plan [results-dir]
 #       Prints the M10 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m10/exit): the First
-#       line, Setup (S1 the lock, S2 the VM's status, S3 du of C:\HistqQA and C:\Build\Histq and the VM emptied of
-#       earlier M10 runs, a terminal WebView2 profile left under %LOCALAPPDATA%\Histq\WebView2-Terminal printed and
-#       removed, S4 the fixtures made in one go on the Mac (fixtures ops: fx-ops.zip and the terminal-*.txt files;
-#       ai-fixture --canary: fx-ai-canary.zip and m9-12-canary.ps1 with one canary.txt; perf-fixtures; exit-m10-script:
+#       line, Setup (S1 the lock, S2 the VM's status, S3 du of C:\HistqQA and C:\Build\Histq, the Histq processes
+#       started from C:\HistqQA\builds stopped (never another Histq in the VM) and the VM emptied of earlier M10 runs, a
+#       terminal WebView2 profile under %LOCALAPPDATA%\Histq\WebView2-Terminal only printed (outside C:\HistqQA; no run
+#       makes one: -HistqTerminalOpen, as the other terminal flags, needs -HistqStateDir), S4 the fixtures made in one
+#       go on the Mac (fixtures ops: fx-ops.zip and the terminal-*.txt files; ai-fixture --canary: fx-ai-canary.zip and m9-12-canary.ps1 with one canary.txt; perf-fixtures; exit-m10-script:
 #       the runner m10-run.ps1) with a pairing line, S5 the copy, S6 the copies checked, the Histq/ credentials listed
 #       (cmdkey's own list checked first) and SHA-256 of each copy, S7 the Mac's hashes), then the Debug block (D1
 #       vm-build.sh -Arch both -Test, D2 the install, every -HistqTerminal case with the shell phases 3-5 used: env on
@@ -1491,9 +1495,10 @@
 #       drawer open and its shell idle). Each run: its needs, a PowerShell line (the runner, or m9-12-canary.ps1 with
 #       its state folder zipped), a fetch line (C:\HistqQA\m10\out\<name>.zip unzipped as <results-dir>/<name>/), a
 #       crash.log line and its stand-alone grader line. Then Cleanup (C1 crash.log, processes and a key and token grep;
-#       C2 no Histq/ target in Credential Manager, cmdkey's own list checked first; C3 the runs' folders, fixtures and
-#       installed build removed, no %LOCALAPPDATA% terminal profile, sshd Stopped and Manual or exit 1, both du lines;
-#       C4 the build output with diskUsedGB; C5 the lock, the incoming folder, the fetched captures and the Mac's
+#       C2 no Histq/ target in Credential Manager, cmdkey's own list checked first; C3 the Histq processes started from
+#       C:\HistqQA\builds stopped, the runs' folders, fixtures and installed build removed, a %LOCALAPPDATA% terminal
+#       profile printed again (not removed, not graded: compare its time with S3's line), sshd Stopped and Manual or
+#       exit 1, both du lines; C4 the build output with diskUsedGB; C5 the lock, the incoming folder, the fetched captures and the Mac's
 #       ~/Downloads/HistqQA-data/m10-* folders) and what is checked by hand. Every recursive delete goes through
 #       Remove-QaTree (rd /s /q, never into a junction). A results-dir that is empty, /, $HOME or holds a single quote
 #       is refused (exit 2).
@@ -14787,12 +14792,13 @@ exit_m10_plan() {
   echo "     ( set -C; mkdir -p ~/.vmpal-locks; printf 'project=Histq\\nsession=%s\\nstarted=%s\\npurpose=M10 exit\\n' \"<this session>\" \"\$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > ~/.vmpal-locks/windows.lock )"
   echo "  S2 status: \"\$VMPAL\" --cli status \"$m8_vm\" -> running and free (stopped: vmpal_start_vm, then wait for VMPal"
   echo "     Tools; busy: wait, never take it)."
-  echo "  S3 du before, and the VM emptied of earlier M10 runs (a terminal profile left under %LOCALAPPDATA% by a run"
-  echo "     without -HistqStateDir is printed and removed, so C3 can assert none is left):"
+  echo "  S3 du before, the Histq runs of C:\\HistqQA\\builds stopped (no other Histq in the VM), and the VM emptied of"
+  echo "     earlier M10 runs (a terminal profile under %LOCALAPPDATA%, which no run makes since -HistqTerminalOpen needs"
+  echo "     -HistqStateDir, is only printed: it is outside C:\\HistqQA, C3 prints it again):"
   printf '     ps:    %s; %s; ' "$m8_du" "$m9_build_du"
-  printf '%s' "Get-Process Histq -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue; "
-  printf '%s' "\$wv=Join-Path \$env:LOCALAPPDATA 'Histq\\WebView2-Terminal'; if (Test-Path \$wv) { \"stale: \$wv (\$((Get-Item \$wv).LastWriteTime.ToString('s')))\" }; "
-  printf '%s' "${m9_rm}Remove-QaTree $m10_root, C:\\HistqQA\\state\\m10-*, C:\\HistqQA\\state\\m9-12-*, C:\\HistqQA\\data\\m9-12-*, C:\\HistqQA\\data\\m10-run.ps1, C:\\HistqQA\\data\\fx-ops.zip, C:\\HistqQA\\data\\terminal-*.txt, C:\\HistqQA\\data\\fx-ai-canary.zip, \$wv, (Join-Path \$env:APPDATA 'Histq\\Logs\\crash.log'); "
+  printf '%s' "Get-Process Histq -ErrorAction SilentlyContinue | Where-Object { \$_.Path -like 'C:\\HistqQA\\builds\\*' } | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue; "
+  printf '%s' "\$wv=Join-Path \$env:LOCALAPPDATA 'Histq\\WebView2-Terminal'; if (Test-Path \$wv) { \"stale (left as it is): \$wv (\$((Get-Item \$wv).LastWriteTime.ToString('s')))\" }; "
+  printf '%s' "${m9_rm}Remove-QaTree $m10_root, C:\\HistqQA\\state\\m10-*, C:\\HistqQA\\state\\m9-12-*, C:\\HistqQA\\data\\m9-12-*, C:\\HistqQA\\data\\m10-run.ps1, C:\\HistqQA\\data\\fx-ops.zip, C:\\HistqQA\\data\\terminal-*.txt, C:\\HistqQA\\data\\fx-ai-canary.zip, (Join-Path \$env:APPDATA 'Histq\\Logs\\crash.log'); "
   printf '%s\n' "New-Item -ItemType Directory -Force C:\\HistqQA\\data, C:\\HistqQA\\state | Out-Null; 'emptied'"
   echo "  S4 fixtures and the runner (Mac), in one go (ai-fixture --canary writes a new $m9_canary for"
   echo "     fx-ai-canary.zip and m9-12-canary.ps1 together; perf-fixtures keeps a perf zip already there):"
@@ -14855,17 +14861,18 @@ exit_m10_plan() {
   echo "     when cmdkey fails or prints no \"Currently stored credentials\" list):"
   printf '     ps:    %s' "\$all=@(cmdkey.exe /list); \$ckExit=\$LASTEXITCODE; if (\$ckExit -ne 0 -or -not (\$all -match 'Currently stored credentials')) { \"cmdkey failed: exit \$ckExit, \$(\$all.Count) line(s)\"; exit 1 }; "
   printf '%s\n' "\"cmdkey: \$(\$all.Count) line(s)\"; \$left=@(\$all | Select-String -SimpleMatch 'Histq/'); if (\$left.Count -gt 0) { \"not clean: \$(\$left.Count) Histq/ line(s) left\"; \$left | ForEach-Object { \$_.Line.Trim() }; exit 1 }; 'no Histq/ target'; exit 0"
-  echo "  C3 folders: any Histq stopped; the runs' state folders (the cards' ai-bodies and every run's WebView2 profile"
-  echo "     too), fixture copies and zips, the copied fixtures and runners and the installed build removed; no terminal"
-  echo "     profile under %LOCALAPPDATA% (state-dir runs keep theirs in <stateDir>\\WebView2-Terminal); sshd's state and du"
+  echo "  C3 folders: the Histq runs of C:\\HistqQA\\builds stopped; the runs' state folders (the cards' ai-bodies and every"
+  echo "     run's WebView2 profile too), fixture copies and zips, the copied fixtures and runners and the installed build"
+  echo "     removed; a terminal profile under %LOCALAPPDATA% printed, not removed (state-dir runs keep theirs in"
+  echo "     <stateDir>\\WebView2-Terminal; its time must be S3's, or S3 printed none and it must be absent); sshd's state and du"
   echo "     after (expect sshd: Stopped, Manual (an absent sshd is a FAIL), both du lines, then clean, exit 0; exit 1 when"
   echo "     anything is left or sshd is running or not on manual start):"
-  printf '     ps:    %s' "Get-Process Histq -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue; "
+  printf '     ps:    %s' "Get-Process Histq -ErrorAction SilentlyContinue | Where-Object { \$_.Path -like 'C:\\HistqQA\\builds\\*' } | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue; "
   printf '%s' "\$targets=@('$m10_root', 'C:\\HistqQA\\state\\m10-*', 'C:\\HistqQA\\state\\m9-12-*', 'C:\\HistqQA\\data\\m9-12-*', "
   printf '%s' "$(for f in $m10_copies; do printf "'C:\\\\HistqQA\\\\data\\\\%s', " "$f"; done)'C:\\HistqQA\\builds\\arm64'); "
   printf '%s' "${m9_rm}Remove-QaTree \$targets; \$wv=Join-Path \$env:LOCALAPPDATA 'Histq\\WebView2-Terminal'; "
   printf '%s' "\$sv=Get-Service sshd -ErrorAction SilentlyContinue; \$sshdBad=\$false; if (\$sv) { \"sshd: \$(\$sv.Status), \$(\$sv.StartType)\"; \$sshdBad=(\$sv.Status -ne 'Stopped' -or \$sv.StartType -ne 'Manual') } else { 'sshd: absent (expected installed, Stopped, Manual)'; \$sshdBad=\$true }; $m8_du; $m9_build_du; "
-  printf '%s' "\$left=@(\$targets | Where-Object { Test-Path \$_ } | ForEach-Object { Get-Item \$_ -Force -ErrorAction SilentlyContinue } | ForEach-Object { \$_.FullName }); if (Test-Path \$wv) { \$left += \$wv }; "
+  printf '%s' "\$left=@(\$targets | Where-Object { Test-Path \$_ } | ForEach-Object { Get-Item \$_ -Force -ErrorAction SilentlyContinue } | ForEach-Object { \$_.FullName }); if (Test-Path \$wv) { \"stale (outside C:\\HistqQA, not removed; compare with S3): \$wv (\$((Get-Item \$wv).LastWriteTime.ToString('s')))\" }; "
   printf '%s\n' "if (\$left.Count -gt 0) { \"not clean: \$(\$left -join ', ')\"; exit 1 }; if (\$sshdBad) { 'not clean: sshd is not Stopped, Manual'; exit 1 }; 'clean'; exit 0"
   echo "  C4 the build output (only after exit-m10 passed and its results are recorded, and only when no other session"
   echo "     builds in $m8_vm): the VM's diskUsedGB (vmpal_get_vm) before and after; the package caches under"

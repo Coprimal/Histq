@@ -50,6 +50,13 @@ namespace Histq.App.Detail;
 /// (<see cref="AISetup.CommitSummaryOnly"/>, which follows the preference's writes), so the click never waits on a
 /// preference write.
 /// </para>
+/// <para>
+/// Windows (M11 task 14.2): the header has no room for "Commit", Explain and Generate Message at the detail's 320 epx
+/// minimum, so each AI button has a labelled and an icon-only instance in its column (AIHookButton fixes it at
+/// construction; ConflictEditorView's pattern), one of the two shown: the icon-only ones (Explain's message glyph,
+/// Generate's sparkles, the title in the tooltip) while the labelled ones' width, kept from when they last showed, is
+/// more than the header leaves them. Decided when the header or a button changes size, never per frame.
+/// </para>
 /// </summary>
 internal sealed partial class CommitBox : Grid
 {
@@ -65,12 +72,18 @@ internal sealed partial class CommitBox : Grid
     /// <summary>The most text elements of the error under the box.</summary>
     private const int ErrorLength = 300;
 
+    /// <summary>Explain's icon-only glyph (Segoe Fluent's Message, as the conflict editor's Explain Conflict).</summary>
+    private const string ExplainGlyph = "\uE8BD";
+
     private const string CommitGlyph = "";
 
     private readonly RepoTabSession _session;
     private readonly ShortcutStore _shortcuts;
-    private readonly AIHookButton _explain;
-    private readonly AIHookButton _generate;
+    private readonly Grid _header;
+
+    /// <summary>Explain and Generate Message, labelled ([0]) and icon-only ([1]); one of each pair is shown.</summary>
+    private readonly AIHookButton[] _explain;
+    private readonly AIHookButton[] _generate;
     private readonly TextBox _summary;
     private readonly TextBlock _counter;
     private readonly TextBox _description;
@@ -93,25 +106,52 @@ internal sealed partial class CommitBox : Grid
     private bool _loadingMessage;
     private int _load;
 
+    /// <summary>The header shows the AI buttons icon-only (too narrow for the labelled ones).</summary>
+    private bool _iconOnly;
+
+    /// <summary>The labelled AI buttons' natural width together, kept from when they last showed; NaN before they ever
+    /// did.</summary>
+    private double _labelledWidth = double.NaN;
+    private bool _fitQueued;
+
     public CommitBox(RepoTabSession session, ShortcutStore shortcuts)
     {
         _shortcuts = shortcuts;
         _session = session;
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        Grid header = FilesCard.Header(CommitGlyph, "Commit", 5);
-        Children.Add(header);
-        // AI: Explain opens the tab's AI chat, Generate Message the result card; nothing is sent before the click.
-        _explain = new AIHookButton(
-            "Explain", "Explain the uncommitted changes with AI", "explain-wip", session.ExplainWorkingChangesInChat,
-            small: true);
-        Grid.SetColumn(_explain, 3);
-        header.Children.Add(_explain);
-        _generate = new AIHookButton(
-            "Generate Message", "Write a commit message for the staged changes with AI", "generate", Generate,
-            AIHookButton.SparklesGlyph, small: true);
-        Grid.SetColumn(_generate, 4);
-        header.Children.Add(_generate);
+        _header = FilesCard.Header(CommitGlyph, "Commit", 5);
+        Children.Add(_header);
+        // AI: Explain opens the tab's AI chat, Generate Message the result card; nothing is sent before the click. The
+        // icon-only instances start hidden, so a QA hook is taken only on the one shown.
+        const string explainHelp = "Explain the uncommitted changes with AI";
+        const string generateHelp = "Write a commit message for the staged changes with AI";
+        _explain =
+        [
+            new AIHookButton("Explain", explainHelp, "explain-wip", session.ExplainWorkingChangesInChat, small: true),
+            new AIHookButton(
+                "Explain", explainHelp, "explain-wip", session.ExplainWorkingChangesInChat, ExplainGlyph, small: true,
+                iconOnly: true)
+            {
+                Shown = false,
+            },
+        ];
+        _generate =
+        [
+            new AIHookButton(
+                "Generate Message", generateHelp, "generate", Generate, AIHookButton.SparklesGlyph, small: true),
+            new AIHookButton(
+                "Generate Message", generateHelp, "generate", Generate, AIHookButton.SparklesGlyph, small: true,
+                iconOnly: true)
+            {
+                Shown = false,
+            },
+        ];
+        foreach (AIHookButton button in _explain)
+            AddToHeader(button, 3);
+        foreach (AIHookButton button in _generate)
+            AddToHeader(button, 4);
+        _header.SizeChanged += (_, _) => QueueFit();
 
         var body = new StackPanel { Spacing = 8, Padding = new Thickness(12, 0, 12, 12) };
         Grid.SetRow(body, 1);
@@ -239,8 +279,7 @@ internal sealed partial class CommitBox : Grid
 
     /// <summary>Explain is off while the panel lists no staged or unstaged file (<paramref name="changes"/>, the Mac's
     /// changeCount).</summary>
-    private void ShowChanges(int changes) =>
-        _explain.Unavailable = changes == 0 ? "No changes to explain" : null;
+    private void ShowChanges(int changes) => SetUnavailable(_explain, changes == 0 ? "No changes to explain" : null);
 
     /// <summary>A write started or ended: the Commit button's ring and state follow. UI thread.</summary>
     internal void ShowState()
@@ -255,7 +294,76 @@ internal sealed partial class CommitBox : Grid
         _amend.IsEnabled = !busy;
         _loading.IsActive = _loadingMessage;
         _loading.Visibility = _loadingMessage ? Visibility.Visible : Visibility.Collapsed;
-        _generate.Unavailable = GenerateUnavailable();
+        SetUnavailable(_generate, GenerateUnavailable());
+    }
+
+    // MARK: The header's AI buttons
+
+    private void AddToHeader(AIHookButton button, int column)
+    {
+        Grid.SetColumn(button, column);
+        _header.Children.Add(button);
+        button.SizeChanged += (_, _) => QueueFit();
+    }
+
+    /// <summary>One pair's own reason, on both instances (each setter runs the shown one's QA hook check).</summary>
+    private static void SetUnavailable(AIHookButton[] pair, string? reason)
+    {
+        foreach (AIHookButton button in pair)
+            button.Unavailable = reason;
+    }
+
+    /// <summary>The fit at Low priority after a size change: an AI click a QA hook queued runs first, on the button it
+    /// was taken on. At most once per change.</summary>
+    private void QueueFit()
+    {
+        if (_fitQueued)
+            return;
+        _fitQueued = true;
+        if (!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Fit))
+            _fitQueued = false;
+    }
+
+    /// <summary>The labelled AI buttons while they fit beside the header's icon and title, else the icon-only ones.
+    /// The room is the header's width (it is stretched to the card, never sized by its parts) less its padding, its
+    /// icon and title columns and the gaps; the labelled width is the one they last showed with.</summary>
+    private void Fit()
+    {
+        _fitQueued = false;
+        if (_header.ActualWidth <= 0)
+            return;
+        double labelled = DrawnWidth(_explain[0]) + DrawnWidth(_generate[0]);
+        if (labelled > 0)
+            _labelledWidth = labelled;
+        if (double.IsNaN(_labelledWidth))
+            return;
+        ColumnDefinitionCollection columns = _header.ColumnDefinitions;
+        double room = _header.ActualWidth - _header.Padding.Left - _header.Padding.Right - columns[0].ActualWidth
+            - columns[1].ActualWidth - (_header.ColumnSpacing * (columns.Count - 1));
+        bool iconOnly = _labelledWidth > room;
+        if (iconOnly == _iconOnly)
+            return;
+        _iconOnly = iconOnly;
+        ShowPair(_explain);
+        ShowPair(_generate);
+    }
+
+    /// <summary>The laid-out width of <paramref name="button"/> when it is drawn; 0 when not.</summary>
+    private static double DrawnWidth(AIHookButton button) =>
+        button.Visibility == Visibility.Visible ? button.DesiredSize.Width : 0;
+
+    /// <summary>The pair's labelled or icon-only instance (<see cref="_iconOnly"/>): the other one hidden first, so a QA
+    /// hook is never taken on the one going away.</summary>
+    private void ShowPair(AIHookButton[] pair)
+    {
+        AIHookButton shown = _iconOnly ? pair[1] : pair[0];
+        foreach (AIHookButton button in pair)
+        {
+            if (!ReferenceEquals(button, shown))
+                button.Shown = false;
+        }
+
+        shown.Shown = true;
     }
 
     /// <summary>Why Generate Message cannot run (WIPPanel.generateUnavailable at ee39bcc): the amended message still

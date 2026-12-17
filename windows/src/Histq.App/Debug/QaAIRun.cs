@@ -1892,12 +1892,13 @@ namespace Histq.App.AI.Chat
             _model.Stop();
         }
 
-        /// <summary>The tool rows' text as drawn, in order.</summary>
+        /// <summary>The tool rows' text as drawn, in order (the entries with a view: the list makes views only for
+        /// the entries in view or near it).</summary>
         internal List<string> QaToolRows() =>
-            [.. _list.Children.OfType<AIChatMessageView>().Select(view => view.QaToolRowTitle).OfType<string>()];
+            [.. ShownViews().Select(view => view.QaToolRowTitle).OfType<string>()];
 
-        /// <summary>The code cards drawn in the answers.</summary>
-        internal int QaCodeCards() => _list.Children.OfType<AIChatMessageView>().Sum(view => view.QaCodeCards);
+        /// <summary>The code cards drawn in the answers (of the entries with a view).</summary>
+        internal int QaCodeCards() => ShownViews().Sum(view => view.QaCodeCards);
     }
 
     /// <summary>What <see cref="QaAIChatRun"/> reads of an entry's view.</summary>
@@ -1909,7 +1910,7 @@ namespace Histq.App.AI.Chat
         partial void QaTextDrawn(Guid entryId, int length) => QaDrawn?.Invoke(entryId, length);
 
         /// <summary>The answer's code cards.</summary>
-        internal int QaCodeCards => _segmentViews.Count(view => view is CodeCard);
+        internal int QaCodeCards => _pieceViews.Count(view => view is CodeCard);
 
         /// <summary>A tool row's title as drawn (its button's name); null for another entry.</summary>
         internal string? QaToolRowTitle =>

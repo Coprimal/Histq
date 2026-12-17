@@ -36,6 +36,10 @@ internal sealed class WindowTerminals
     /// shell (its back-pressure would wait for acks that do not come).</summary>
     private bool _minimized;
 
+    /// <summary><see cref="EndAll"/> ran (the window closed, File › Exit, neither of which can be cancelled by then):
+    /// no drawer opens again, so an open queued after it starts no shell nobody would end.</summary>
+    private bool _closed;
+
     public WindowTerminals(MainWindow window)
     {
         _window = window;
@@ -158,22 +162,26 @@ internal sealed class WindowTerminals
         }
     }
 
-    /// <summary>Ends every shell (the window closes, File › Exit): the state is dropped here, the shells end off the
-    /// UI thread, and nothing waits for them.</summary>
+    /// <summary>Ends every shell (the window closes, File › Exit): the state is dropped here, each shell ends off the
+    /// UI thread (<see cref="TerminalSession.End"/> never blocks), and nothing waits for them. From then on no drawer
+    /// opens or shows.</summary>
     public void EndAll()
     {
+        _closed = true;
         List<TerminalSession> sessions = [.. _tabs.Values.Select(entry => entry.Session).OfType<TerminalSession>()];
         List<Guid> ids = [.. _tabs.Keys];
         _tabs.Clear();
-        if (sessions.Count > 0)
-            _ = Task.Run(() => sessions.ForEach(session => session.End()));
+        sessions.ForEach(session => session.End());
         ids.ForEach(id => StateChanged?.Invoke(id));
     }
 
     /// <summary>Tab <paramref name="tabId"/>'s entry, made with its folder as the tab model has it (what
-    /// <see cref="Reconcile"/> compares); null for a tab without a folder or not in the window.</summary>
+    /// <see cref="Reconcile"/> compares); null for a tab without a folder or not in the window, and after
+    /// <see cref="EndAll"/>.</summary>
     private Entry? EntryFor(Guid tabId)
     {
+        if (_closed)
+            return null;
         if (_tabs.TryGetValue(tabId, out Entry? entry))
             return entry;
         if (_window.Tabs.Tabs.FirstOrDefault(tab => tab.Id == tabId)?.Path is not { } path)

@@ -254,6 +254,17 @@ internal static class AISettingsCatalog
     internal static string? Check(string id, string value) =>
         Validated(Volatile.Read(ref s_snapshot), id, value).Value;
 
+    /// <summary>Row <paramref name="id"/> already holds the value Apply would write for <paramref name="value"/> (the
+    /// values read, the value allowed): a proposal card says "Already set" rather than "10 min → 10 min" with an Apply
+    /// that writes nothing. Windows (M11 task 14.2): the Mac's card at d4ecc67 still shows the change.</summary>
+    internal static bool IsCurrent(string id, string value)
+    {
+        Snapshot snapshot = Volatile.Read(ref s_snapshot);
+        return snapshot.Loaded && Validated(snapshot, id, value).Value is { } allowed
+            && snapshot.Values.TryGetValue(id, out string? current)
+            && string.Equals(current, allowed, StringComparison.Ordinal);
+    }
+
     // MARK: Tools
 
     /// <summary>One settings tool call of the chat (<see cref="AISettingsTools"/>) against the rows of now, once the

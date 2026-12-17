@@ -51,10 +51,12 @@ namespace Histq.App
     /// ref clicks or the selected commit's file clicks, in the front window's selected repo tab, see
     /// <see cref="QaRowClickProbe"/>.</item>
     /// <item>The repo tab flags <c>-HistqFind</c>, <c>-HistqShowHidden</c>, <c>-HistqScrollProbe</c> (without
-    /// <c>-HistqSpikeLog</c>), <c>-HistqRowsProbe</c>, <c>-HistqLoadProbe</c>, <c>-HistqOpenFile</c>,
-    /// <c>-HistqDiffScrollProbe</c>, <c>-HistqWatchProbe</c>, <c>-HistqStageFileProbe</c>,
-    /// <c>-HistqStageLineProbe</c>, <c>-HistqToolWalk</c>, <c>-HistqEditorRun</c> and <c>-HistqOpRun</c> (with
-    /// <c>-HistqSshKey &lt;path&gt;</c> for its fetch steps): see <see cref="QaRepoProbes"/>.</item>
+    /// <c>-HistqSpikeLog</c>; <c>-HistqScrollPacing</c>), <c>-HistqRowsProbe</c>, <c>-HistqLoadProbe</c>,
+    /// <c>-HistqOpenFile</c>, <c>-HistqDiffScrollProbe</c>, <c>-HistqWatchProbe</c>, <c>-HistqStageFileProbe</c>,
+    /// <c>-HistqStageLineProbe</c>, <c>-HistqAuthorFilter</c>, <c>-HistqFocusLine</c>, <c>-HistqToolWalk</c>,
+    /// <c>-HistqEditorRun</c>, <c>-HistqConflictRun</c>, <c>-HistqLongLineRun</c>, <c>-HistqOpRun</c> (with
+    /// <c>-HistqSshKey &lt;path&gt;</c> for its fetch steps), <c>-HistqRebaseRun</c>, <c>-HistqOpenActivityLog</c> and
+    /// <c>-HistqTerminalOpen</c> (below): see <see cref="QaRepoProbes"/>.</item>
     /// <item><c>-HistqSshProbe &lt;name&gt;</c> and <c>-HistqSshProbeConnect &lt;name&gt;</c> (with
     /// <c>-HistqSshHost &lt;host&gt;</c>): the SSH key, host key and connect checks, see <see cref="QaSshProbe"/>.</item>
     /// <item><c>-HistqNetEnvProbe &lt;name&gt;</c>: the network environments (askpass, token helper, background fetch),
@@ -126,7 +128,7 @@ namespace Histq.App
     /// is set, and <c>Probes\autofetch.json</c>, see <see cref="QaAutoFetch"/> (read by the tabs, not here).</item>
     /// <item>The AI flags <c>-HistqAIStub YES|error</c>, <c>-HistqKeychain memory</c>, <c>-HistqAI
     /// &lt;hook&gt;[,options]</c>, <c>-HistqAIStubTool</c>, <c>-HistqAIStubAnswer</c>, <c>-HistqAIChatAsk</c>,
-    /// <c>-HistqAIChatSend</c> and <c>-HistqAIChatStop</c> (M9; parsed by <see cref="QaAIFlags"/>): the AI stub
+    /// <c>-HistqAIChatSend</c>, <c>-HistqAIChatStop</c> and <c>-HistqAIChatCard</c> (M9; parsed by <see cref="QaAIFlags"/>): the AI stub
     /// (<see cref="AIStub"/>), the in-memory AI key store (<see cref="Support.AIKeys"/>), the Settings › AI hooks
     /// <c>test</c>, <c>load-models</c> and <c>save-key</c> (see <see cref="QaAIRun"/>), the explain run of the hooks
     /// <c>explain</c>, <c>explain-wip</c> and <c>explain-unstaged</c> with its <c>Probes\ai-explain.json</c> (see
@@ -140,8 +142,8 @@ namespace Histq.App
     /// &lt;repo&gt;</c>, alone; M10 gates T2 and T3): the drawer's lifetime and isolation cases into
     /// <c>Probes\terminal-&lt;case&gt;.json</c>, then exit; see <see cref="QaTerminalCaseRun"/>. Both take
     /// <c>-HistqTerminalShell &lt;cmd|powershell|pwsh&gt;</c> (without it: the login shell).</item>
-    /// <item><c>-HistqTerminalOpen YES</c> (with a repo tab; M10 exit): the drawer opened and its shell idle before the
-    /// repo probes, see <see cref="QaRepoProbes"/>.</item>
+    /// <item><c>-HistqTerminalOpen YES</c> (with <c>-HistqStateDir</c> and a repo tab; M10 exit; refused without the
+    /// state folder): the drawer opened and its shell idle before the repo probes, see <see cref="QaRepoProbes"/>.</item>
     /// <item><c>-HistqLayoutProbe &lt;case&gt;</c> (with <c>-HistqStateDir</c>, <c>-HistqClientSize &lt;w&gt;,&lt;h&gt;</c>
     /// in effective pixels, <c>-HistqLayoutConflicts &lt;fx-conflicts folder&gt;</c>, <c>-HistqGitHubStub YES</c> and a
     /// repo tab, e.g. <c>-HistqOpen &lt;fx-ops&gt;</c>, alone; M11 gate L1): the client area resized, the preset of
@@ -2615,7 +2617,9 @@ namespace Histq.App
     /// closes it before the quit. E.g. <c>-HistqOpRun "branch-create qa-activity;checkout
     /// https://qa:qa-secret@example.invalid/x" -HistqOpenActivityLog YES</c> on a fresh fx-ops copy, checked by
     /// <c>qa-data.sh check-activity</c>.</item>
-    /// <item><c>-HistqTerminalOpen YES</c> (M10 exit: the M4 perf gates with a drawer open and its shell idle): once
+    /// <item><c>-HistqTerminalOpen YES</c> (M10 exit: the M4 perf gates with a drawer open and its shell idle; with
+    /// <c>-HistqStateDir</c> only, so the drawer's WebView2 profile stays in the state folder: without it the run
+    /// writes the refusal as terminal-open.json's <c>error</c> and opens nothing): once
     /// the log is complete, before the other probes, the shown repo tab's drawer opens as Ctrl+` opens it
     /// (<see cref="WindowTerminals.Open"/>), then waits until its shell started, its page replayed and the
     /// shell's output was quiet for 1 s (at most 60 s); <c>Probes\terminal-open.json</c>: <c>ok</c>, <c>shell</c>
@@ -3562,6 +3566,16 @@ namespace Histq.App
             var result = new TerminalOpenResult();
             try
             {
+                // The drawer's WebView2 profile goes under the state folder only in a state-dir run; without one it
+                // would be the user's %LOCALAPPDATA%\Histq\WebView2-Terminal (as -HistqTerminalSpike and -HistqTerminal
+                // refuse).
+                if (_paths is not { IsStateDirMode: true })
+                {
+                    throw new InvalidOperationException(
+                        $"refused: {StatePaths.StateDirFlag} <dir> is required: {TerminalOpenFlag} opens the drawer "
+                        + "only in state-dir runs");
+                }
+
                 MainWindow window = windows.Windows[0];
                 Guid tabId = window.Tabs.SelectedTabId
                     ?? throw new InvalidOperationException($"{TerminalOpenFlag}: no tab is selected");

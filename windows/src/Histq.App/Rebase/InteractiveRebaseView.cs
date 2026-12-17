@@ -766,6 +766,9 @@ internal sealed partial class InteractiveRebaseView : ContentDialog
     /// top-right corner (RebaseRow at ee39bcc), the text kept clear of it.</summary>
     private sealed partial class RebaseRowView : Grid
     {
+        /// <summary>About six lines of the editor's text, as the commit box's description grows to eight.</summary>
+        private const double EditorMaxHeight = 136;
+
         private static readonly string[] Titles = ["Pick", "Reword", "Edit", "Squash", "Fixup", "Drop"];
 
         private readonly Action _changed;
@@ -779,11 +782,15 @@ internal sealed partial class InteractiveRebaseView : ContentDialog
             VerticalAlignment = VerticalAlignment.Center,
         };
         private readonly Grid _editor = new() { Visibility = Visibility.Collapsed };
+        /// <summary>The message editor: 64 epx tall as on the Mac, growing with its lines up to
+        /// <see cref="EditorMaxHeight"/>, then it scrolls. Windows (M11 task 14.2): a fixed height cut an improved
+        /// message's second line at its bottom edge.</summary>
         private readonly TextBox _message = new()
         {
             AcceptsReturn = true,
             TextWrapping = TextWrapping.Wrap,
-            Height = 64,
+            MinHeight = 64,
+            MaxHeight = EditorMaxHeight,
         };
 
         /// <summary>The Improve button's slot (the editor's top-right corner, 8945f59): the editor's text keeps clear of
