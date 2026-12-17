@@ -272,6 +272,18 @@ internal sealed class PrFilesTab
 
     public FrameworkElement Element => _root;
 
+    /// <summary>The lines' code font size (codeFontSize; View › Zoom follows it live): the rows are laid out again with
+    /// the top row kept, the cards' room stays under their rows.</summary>
+    internal double CodeFontSize
+    {
+        get => _table.CodeFontSize;
+        set
+        {
+            if (!_released)
+                _table.CodeFontSize = value;
+        }
+    }
+
     private PullRequestPage Page => _session.PullDetail;
 
     private int Number => _detail?.Pull.Number ?? 0;
@@ -880,6 +892,24 @@ internal sealed class PrFilesTab
     /// <summary>QA (<c>-HistqPrRun</c>): the shown file's diff table is built and shown (a "+" press can open the
     /// box).</summary>
     internal bool QaLinesShown => !_released && _shownSection is not null && _table.Visibility == Visibility.Visible;
+
+    /// <summary>QA (<c>-HistqDiffProbe comment-box</c>): the shown file's lines.</summary>
+    internal DiffTableCanvas QaTable => _table;
+
+    /// <summary>QA (<c>-HistqDiffProbe comment-box</c>): the lines held to <paramref name="height"/> epx at the top of
+    /// their card, so a short file scrolls.</summary>
+    internal void QaHoldLinesHeight(double height)
+    {
+        _table.VerticalAlignment = VerticalAlignment.Top;
+        _table.Height = height;
+    }
+
+    /// <summary>QA: the comment box card's bottom from the lines' top (epx); -1 while no box shows.</summary>
+    internal double QaComposerBottom =>
+        _composer is { } composer && _placed.Contains(composer) ? Canvas.GetTop(composer.Host) + composer.Height : -1;
+
+    /// <summary>QA: the row the comment box's card sits under; -1 while no box shows.</summary>
+    internal int QaComposerRow => _composer is { } composer && _placed.Contains(composer) ? composer.Row : -1;
 
     /// <summary>QA: latched once a thread card with an optimistic id (a new inline comment before the host answered)
     /// was placed under its line; the probe resets it before its post.</summary>

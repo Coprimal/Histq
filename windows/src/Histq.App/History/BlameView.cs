@@ -18,7 +18,8 @@ namespace Histq.App.History;
 /// (<see cref="BlameCanvas"/>): skeleton rows until the file's lines are in, then each line's text at once and its
 /// gutter as git's groups arrive. A file over the size limit, a binary file, a path Histq does not read, an empty file
 /// and git's failure show a notice instead. A click on a committed line's gutter raises <see cref="CommitClicked"/> (the
-/// layout selects that commit in the graph and keeps the blame open); Esc goes on to the layout, which closes it.
+/// layout selects that commit in the graph and keeps the blame open); Esc goes on to the layout, which closes it. The
+/// lines follow the code font size live (View › Zoom; M11 task 8.5) until <see cref="Release"/>.
 /// </summary>
 internal sealed partial class BlameView : Grid
 {
@@ -36,9 +37,16 @@ internal sealed partial class BlameView : Grid
     /// <summary>The lines took the keyboard once (so the arrow keys scroll and Esc closes without a click).</summary>
     private bool _focused;
 
+    /// <summary>The code font size followed live (<see cref="WindowManager.PreferenceChanged"/>, on the write
+    /// worker), until <see cref="Release"/>.</summary>
+    private readonly Action<PrefKey> _onPreference;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher;
+    private bool _released;
+
     internal BlameView(RepoTool.Blame tool, WindowManager manager, GraphDateFormatter dates)
     {
         _manager = manager;
+        _dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
@@ -107,6 +115,8 @@ internal sealed partial class BlameView : Grid
         body.Children.Add(_notice);
         Children.Add(body);
         ShowWrap();
+        _onPreference = OnPreferenceChanged;
+        WindowManager.PreferenceChanged += _onPreference;
         Loaded += (_, _) =>
         {
             if (_focused || _canvas.Visibility != Visibility.Visible)
@@ -164,7 +174,25 @@ internal sealed partial class BlameView : Grid
 
     /// <summary>The view is dropped (another tool, the close, the tab): the rows' build stops and the canvas goes. UI
     /// thread.</summary>
-    internal void Release() => _canvas.Release();
+    internal void Release()
+    {
+        _released = true;
+        WindowManager.PreferenceChanged -= _onPreference;
+        _canvas.Release();
+    }
+
+    /// <summary>The code font size changed (write worker): the lines take it on the UI thread.</summary>
+    private void OnPreferenceChanged(PrefKey key)
+    {
+        if (_released || key != PrefKey.CodeFontSize)
+            return;
+        double size = _manager.Preferences.Get<double>(PrefKey.CodeFontSize);
+        _dispatcher.TryEnqueue(() =>
+        {
+            if (!_released)
+                _canvas.CodeFontSize = size;
+        });
+    }
 
     private void ShowLines(BlameMap? map)
     {

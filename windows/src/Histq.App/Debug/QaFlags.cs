@@ -168,6 +168,11 @@ namespace Histq.App
     /// command palette opened through its key's path (its first rows' frame, the UI thread's frame gaps), typed into, or
     /// the file search's load and typing, into <c>Probes\palette-&lt;case&gt;.json</c>, then exit; see
     /// <see cref="QaPaletteRun"/>.</item>
+    /// <item><c>-HistqDiffProbe reload|new-file|comment-box|nonascii-10k</c> (with <c>-HistqStateDir</c> and a repo tab:
+    /// <c>-HistqOpen &lt;fx-diff-nonascii&gt;</c>, or for comment-box <c>-HistqGitHubStub YES</c> and
+    /// <c>-HistqOpen &lt;pr-stub-repo&gt;</c>, alone; M11 gate D1): the diff table's rows across a quiet reload, another
+    /// file, a comment box, and the wrapped non-ASCII measuring's frame gaps, into
+    /// <c>Probes\diff-&lt;case&gt;.json</c>, then exit; see <see cref="QaDiffRun"/>.</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -300,6 +305,9 @@ namespace Histq.App
         /// <summary>The palette probe (<see cref="QaPaletteRun"/>); null without <c>-HistqPaletteProbe</c>.</summary>
         private readonly QaPaletteRun? _paletteRun;
 
+        /// <summary>The diff probe (<see cref="QaDiffRun"/>); null without <c>-HistqDiffProbe</c>.</summary>
+        private readonly QaDiffRun? _diffRun;
+
         private QaFlags(
             string? openWorkspace, string? saveWorkspace, QaTabProbes? tabProbes, QaRowClickProbe? rowProbe,
             QaRepoProbes? repoProbes, QaSshProbe? sshProbe, QaNetEnvProbe? netEnvProbe,
@@ -309,8 +317,9 @@ namespace Histq.App
             QaHtmlRun? htmlRun, QaSignInRun? signInRun, QaPrRun? prRun, QaAvatarRun? avatarRun, string? openSettings,
             QaAIRun? aiRun, QaAIChatRun? aiChatRun, QaTerminalRun? terminalRun, QaTerminalCaseRun? terminalCaseRun,
             QaLayoutRun? layoutRun, QaShortcutRun? shortcutRun, QaPrefsRun? prefsRun, QaSettingsRun? settingsRun,
-            QaPaletteRun? paletteRun)
+            QaPaletteRun? paletteRun, QaDiffRun? diffRun)
         {
+            _diffRun = diffRun;
             _paletteRun = paletteRun;
             _settingsRun = settingsRun;
             _layoutRun = layoutRun;
@@ -382,7 +391,7 @@ namespace Histq.App
                 QaAvatarRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)), QaAIRun.Read(arguments),
                 QaAIChatRun.Read(arguments), QaTerminalRun.Read(arguments), QaTerminalCaseRun.Read(arguments),
                 QaLayoutRun.Read(arguments), QaShortcutRun.Read(arguments), QaPrefsRun.Read(arguments),
-                QaSettingsRun.Read(arguments), QaPaletteRun.Read(arguments));
+                QaSettingsRun.Read(arguments), QaPaletteRun.Read(arguments), QaDiffRun.Read(arguments));
         }
 
         /// <summary>
@@ -416,6 +425,7 @@ namespace Histq.App
             _prefsRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _settingsRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _paletteRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _diffRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);
@@ -3025,7 +3035,7 @@ namespace Histq.App
         /// the file opened as a click on its row opens it (the session's open file), then the diff once it shows the
         /// file's lines (drawn) or its notice. Throws when the commit, the file or the diff does not come.
         /// </summary>
-        private static async Task<DiffView> OpenFileAsync(RepoLayoutView layout, string spec)
+        internal static async Task<DiffView> OpenFileAsync(RepoLayoutView layout, string spec)
         {
             int colon = spec.IndexOf(':', StringComparison.Ordinal);
             if (colon <= 0 || colon == spec.Length - 1)
@@ -20898,6 +20908,13 @@ namespace Histq.App.Diff
         /// <summary>The editor's text view holding a loaded text; null for none (<see cref="QaRepoProbes"/>' editor
         /// run).</summary>
         internal FileEditorView? QaEditor => _editor;
+
+        /// <summary>Wrap Lines set as its button sets it (<see cref="QaDiffRun"/>).</summary>
+        internal void QaSetWraps(bool wraps)
+        {
+            if (wraps != _wraps)
+                SetWraps(wraps);
+        }
     }
 
     /// <summary>What the stage line probe reads of the open file's lines (<see cref="QaRepoProbes"/>).</summary>
@@ -20927,6 +20944,12 @@ namespace Histq.App.Diff
 
             return -1;
         }
+
+        /// <summary>A draw is asked for (<see cref="QaDiffRun"/>' drawn rows).</summary>
+        internal void QaInvalidate() => _canvas.Invalidate();
+
+        /// <summary>Every row's height with its inset, summed (epx).</summary>
+        internal double QaContentHeight => _layout.TotalHeight;
 
         /// <summary>The text of <paramref name="row"/>'s line (a Split pair's new side), raw; null for none.</summary>
         internal string? QaRowText(int row) =>

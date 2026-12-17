@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Histq.App.Shell;
 using Histq.App.Support;
 using Histq.Core;
 using Microsoft.Graphics.Canvas;
@@ -66,6 +67,23 @@ public readonly record struct DiffDrawInfo(double DrawMs, int FirstRow, int Last
 /// comment box, XAML cards its tab places over the canvas (<see cref="InsetTopOfRow"/>, again on each
 /// <see cref="ViewportChanged"/>); a row's line is drawn at its own height, its inset left empty and taking no press.
 /// Without insets (every other diff) the layout, the drawing and the pointer are as before.
+/// </para>
+/// <para>
+/// Wrapped heights (DiffLineTable.swift at d4ecc67: 4def734, 6f6274e) are measured once per rows, columns and font, at
+/// the card's real width (none before it has one: each line one line high until then). Printable ASCII is counted
+/// (<see cref="DiffWrap.AsciiLines"/>); other text is laid out, from the top row on screen for at most
+/// <see cref="MeasureBudget"/> on the UI thread, the rest guessed (<see cref="DiffWrap.GuessedLines"/>) and laid out on
+/// a background task, whose heights then replace the guesses with the top row kept where it is. The laid-out lines are
+/// kept by text for the same columns and font, so a reload measures nothing again. A quiet reload (93951ad) keeps the
+/// row at the top where it was (found again by its text when rows above it changed, <see cref="DiffHold"/>); another
+/// file starts at its top (d9aef1c); insets keep the rows on screen in place.
+/// </para>
+/// <para>
+/// A drag in a line's text selects text (DiffLineTable.swift at d4ecc67: DiffTextSelection), on one side in Split, across
+/// lines; a press in the gutters, or with a modifier, selects lines as before. Copy (the line menu's, Ctrl+C) copies
+/// the selected text, else the selected lines whole, one per line, without the numbers or the <c>+</c>/<c>−</c>. In
+/// Full file a change ruler marks the added and removed runs under the scroll bar; a press on it off the thumb brings
+/// that place to the middle (DiffChangeRuler).
 /// </para>
 /// </summary>
 public sealed partial class DiffTableCanvas : UserControl
@@ -159,6 +177,33 @@ public sealed partial class DiffTableCanvas : UserControl
     /// <summary>The line menu shown now (a second request opens no second one).</summary>
     private MenuFlyout? _menu;
 
+    /// <summary>How long a layout may lay non-ASCII text out on the UI thread (DiffTableController.measureBudget).</summary>
+    private static readonly TimeSpan MeasureBudget = TimeSpan.FromMilliseconds(15);
+
+    /// <summary>The non-ASCII texts' wrapped lines laid out so far, by text, for <see cref="_measuredColumns"/> and
+    /// <see cref="_measuredMetrics"/>; only the shown rows' texts stay.</summary>
+    private Dictionary<string, int> _measured = new(StringComparer.Ordinal);
+    private int _measuredColumns;
+    private DiffMetrics? _measuredMetrics;
+
+    /// <summary>The background measuring of the guessed rows (null: none), and its generation (a newer layout's or
+    /// <see cref="Release"/> drops its result).</summary>
+    private CancellationTokenSource? _measureCancel;
+    private int _measureGeneration;
+
+    /// <summary>Full file's change ruler: each run of added or removed rows (first, last, added); empty otherwise.</summary>
+    private (int First, int Last, bool Added)[] _ruler = [];
+
+    /// <summary>A press (then drag) on the ruler: the place under the pointer comes to the middle.</summary>
+    private bool _rulerDragging;
+
+    /// <summary>Text selected by a drag (null: none); it and the selected lines never go together.</summary>
+    private TextSelection? _textSelection;
+
+    /// <summary>A plain left press in a line's text: where a drag from it starts selecting text.</summary>
+    private TextPoint? _textPress;
+    private bool _textDragging;
+
     public DiffTableCanvas()
     {
         IsTabStop = true;
@@ -224,6 +269,15 @@ public sealed partial class DiffTableCanvas : UserControl
 
     /// <summary>QA counter: row peers <see cref="DiffAutomationPeer"/> created.</summary>
     internal int QaAutomationRowPeersCreated { get; set; }
+
+    /// <summary>QA: the texts the last wrapped layout guessed (sent to the background measuring).</summary>
+    internal int QaGuessedTexts { get; private set; }
+
+    /// <summary>QA: the texts the background measuring laid out, in all.</summary>
+    internal int QaMeasuredTexts { get; private set; }
+
+    /// <summary>QA: the rows the layout shows on more than one line.</summary>
+    internal int QaWrappedRows { get; private set; }
 #endif
 
     /// <summary>The code font size (codeFontSize); a change lays the rows out again.</summary>
@@ -328,10 +382,15 @@ public sealed partial class DiffTableCanvas : UserControl
         }
 
         bool modeChanged = mode != _mode;
+        // Read before the rows change: a wrap toggle keeps its top row; a quiet reload the rows on screen (93951ad).
+        (int Row, double Delta)? anchor = same && !modeChanged ? Anchor() : null;
+        IReadOnlyList<DiffTableRow> oldRows = _rows;
+        List<(int Row, double Y)> onScreen = !same && keepScroll && !modeChanged ? RowsOnScreen() : [];
         _section = section;
         _mode = mode;
         _wraps = wraps;
         _rows = section?.TableRows(mode) ?? NoRows;
+        _ruler = mode == DiffMode.Full ? RulerMarks(_rows) : [];
         // Insets are by row: other rows have none until the owner sets them again.
         if (!same || modeChanged)
             _insets = null;
@@ -343,9 +402,54 @@ public sealed partial class DiffTableCanvas : UserControl
 
         if (!same || modeChanged || !actions.SequenceEqual(_actions.Actions))
             ResetSelection(actions);
-        Relayout(keepAnchor: same && !modeChanged);
-        if ((same && modeChanged) || (!same && !keepScroll && mode == DiffMode.Full))
+        if (!same || modeChanged)
+            _textSelection = null;
+        if (DiffHold.HeldRow(onScreen, oldRows, _rows) is { } held)
+            anchor = (held.Row, -held.Y);
+        bool toFirstChange = (same && modeChanged) || (!same && !keepScroll && mode == DiffMode.Full);
+        // The rows the first change shows are measured now, so they don't move when the others' measure lands
+        // (measureHeights(from:) on a mode change, DiffLineTable.swift at d4ecc67).
+        Relayout(anchor, toFirstChange ? FirstChangeTopRow() : null);
+        if (toFirstChange)
             ScrollToFirstChange();
+    }
+
+    /// <summary>The rows on screen and how far each is below the viewport's top, the ones cut at the top last; none at
+    /// the top of the rows, which stays shown (DiffTableController.rowsOnScreen at d4ecc67).</summary>
+    private List<(int Row, double Y)> RowsOnScreen()
+    {
+        var onScreen = new List<(int Row, double Y)>();
+        int first = FirstVisibleRow;
+        if (_offset <= 0 || first < 0)
+            return onScreen;
+        int last = LastVisibleRow;
+        for (int row = first; row <= last; row++)
+        {
+            if (TopOfRow(row) >= 0)
+                onScreen.Add((row, TopOfRow(row)));
+        }
+
+        if (TopOfRow(first) < 0)
+            onScreen.Add((first, TopOfRow(first)));
+        return onScreen;
+    }
+
+    /// <summary>The runs of added and removed rows (DiffChangeRuler.marks at d4ecc67).</summary>
+    private static (int First, int Last, bool Added)[] RulerMarks(IReadOnlyList<DiffTableRow> rows)
+    {
+        var marks = new List<(int First, int Last, bool Added)>();
+        for (int index = 0; index < rows.Count; index++)
+        {
+            if (rows[index].Single is not { Kind: DiffRowKind.Added or DiffRowKind.Removed } line)
+                continue;
+            bool added = line.Kind == DiffRowKind.Added;
+            if (marks.Count > 0 && marks[^1].Added == added && marks[^1].Last == index - 1)
+                marks[^1] = (marks[^1].First, index, added);
+            else
+                marks.Add((index, index, added));
+        }
+
+        return [.. marks];
     }
 
     /// <summary>Nothing selected (after a revert, whose diff stays as it was). UI thread.</summary>
@@ -424,12 +528,15 @@ public sealed partial class DiffTableCanvas : UserControl
     internal void Release()
     {
         _released = true;
+        CancelMeasure();
         Detach();
         _found = null;
         _section = null;
         _rows = NoRows;
         ResetSelection([]);
         _menu?.Hide();
+        _textSelection = null;
+        _ruler = [];
         _insets = null;
         _layout = DiffLayout.Empty;
         _baseLayout = DiffLayout.Empty;
@@ -474,14 +581,11 @@ public sealed partial class DiffTableCanvas : UserControl
             insets = null;
         if (SameInsets(insets, _insets))
             return;
-        int anchorRow = FirstVisibleRow;
-        double anchorDelta = anchorRow >= 0 ? _offset - _layout.TopOf(anchorRow) : 0;
+        // The rows on screen stay where they are, so do the rows above a box that opens or closes (d9aef1c).
+        (int Row, double Delta)? anchor = Anchor();
         _insets = insets;
         _layout = Inset(_baseLayout);
-        if (anchorRow >= 0 && anchorRow < _rows.Count)
-            SetOffset(_layout.TopOf(anchorRow) + Math.Min(anchorDelta, _layout.HeightOf(anchorRow)), _offsetX, force: true);
-        else
-            SetOffset(_offset, _offsetX, force: true);
+        RestoreAnchor(anchor);
     }
 
     /// <summary>Where <paramref name="row"/>'s inset starts, from the viewport's top: under its own line.</summary>
@@ -648,6 +752,8 @@ public sealed partial class DiffTableCanvas : UserControl
         _pressRow = -1;
         _dragging = false;
         _collapseOnRelease = false;
+        _textPress = null;
+        _textDragging = false;
         _pressedButtonRow = _pressedButton = -1;
         _hoverButtonRow = _hoverButton = -1;
         _rightPressRow = -1;
@@ -708,6 +814,9 @@ public sealed partial class DiffTableCanvas : UserControl
         }
 
         _actions.SetCounts(_hunkCounts);
+        // Selected lines and selected text never go together.
+        if (_selectedCount > 0)
+            _textSelection = null;
         _canvas.Invalidate();
     }
 
@@ -792,16 +901,34 @@ public sealed partial class DiffTableCanvas : UserControl
     /// (<see cref="DiffHunkActions.Menu"/>); nothing when no changed line is selected, the diff is read-only, or a menu is
     /// open already.
     /// </summary>
-    private void OpenLineMenu(Point at)
+    private void OpenLineMenu(Point at, int row)
     {
         if (_menu is { IsOpen: true } || _section is not { } section || XamlRoot is null)
             return;
-        FileDiff file = section.File(_mode);
-        if (_actions.Menu(file, SelectedLines(), _applying, (action, lines, diff) => ApplyRequested?.Invoke(action, lines, diff))
-            is not { } menu)
+        MenuFlyout? menu;
+        if (InTextSelection(row))
         {
-            return;
+            // On selected text: Copy copies it, and the selection stays (DiffTableController.menu at d4ecc67).
+            menu = new MenuFlyout();
+            menu.Items.Add(CopyItem());
         }
+        else
+        {
+            FileDiff file = section.File(_mode);
+            menu = _actions.Menu(
+                file, SelectedLines(), _applying, (action, lines, diff) => ApplyRequested?.Invoke(action, lines, diff));
+            if (_selectedCount > 0)
+            {
+                // Copy first, then the side's actions on the selected lines.
+                menu ??= new MenuFlyout();
+                if (menu.Items.Count > 0)
+                    menu.Items.Insert(0, new MenuFlyoutSeparator());
+                menu.Items.Insert(0, CopyItem());
+            }
+        }
+
+        if (menu is null)
+            return;
 
         _menu = menu;
         menu.Closed += (_, _) =>
@@ -820,13 +947,15 @@ public sealed partial class DiffTableCanvas : UserControl
     private void OnContextRequested(UIElement sender, ContextRequestedEventArgs e)
     {
         e.Handled = true;
-        if (e.TryGetPosition(_canvas, out _) || _selectedCount == 0)
+        if (e.TryGetPosition(_canvas, out _))
             return;
-        int row = IsRowSelected(_focusRow) ? _focusRow : Array.IndexOf(_selected, true);
+        int row = _textSelection is { } text && InTextSelection(text.StartRow)
+            ? text.StartRow
+            : _selectedCount == 0 ? -1 : IsRowSelected(_focusRow) ? _focusRow : Array.IndexOf(_selected, true);
         if (row < 0)
             return;
         RevealRow(row);
-        OpenLineMenu(new Point(24, Math.Clamp(TopOfRow(row) + HeightOfRow(row), 0, ViewportHeight)));
+        OpenLineMenu(new Point(24, Math.Clamp(TopOfRow(row) + HeightOfRow(row), 0, ViewportHeight)), row);
     }
 
     /// <summary>The hunk button under the pointer (its row and index; -1 for none) is drawn hovered.</summary>
@@ -850,9 +979,19 @@ public sealed partial class DiffTableCanvas : UserControl
         OverlayScrollState bar = ScrollState();
         if (OverlayScrollBar.Contains(bar, position.X, position.Y))
         {
-            if (point.Properties.IsLeftButtonPressed)
+            OverlayScrollPress press = point.Properties.IsLeftButtonPressed
+                ? OverlayScrollBar.Press(bar, position.Y)
+                : OverlayScrollPress.None;
+            if ((press is OverlayScrollPress.PageUp or OverlayScrollPress.PageDown) && ShowsRuler
+                && CapturePointer(e.Pointer))
             {
-                switch (OverlayScrollBar.Press(bar, position.Y))
+                // On the change ruler, off the thumb: that place comes to the middle.
+                _rulerDragging = true;
+                CenterAt(position.Y);
+            }
+            else if (point.Properties.IsLeftButtonPressed)
+            {
+                switch (press)
                 {
                     case OverlayScrollPress.PageUp:
                         ScrollByPage(-1);
@@ -871,13 +1010,18 @@ public sealed partial class DiffTableCanvas : UserControl
         }
 
         int row = RowAtY(position.Y);
+        _textPress = null;
         if (point.Properties.IsRightButtonPressed)
         {
             // A right press on an unselected line selects it alone; on a selected one the selection stays (its menu is
-            // for the selected lines).
+            // for the selected lines); on selected text, the text stays (its menu copies it).
             _rightPressRow = IsSelectableRow(row) ? row : -1;
-            if (_rightPressRow >= 0 && !IsRowSelected(row))
-                SelectOnly(row);
+            if (!InTextSelection(row))
+            {
+                ClearTextSelection();
+                if (_rightPressRow >= 0 && !IsRowSelected(row))
+                    SelectOnly(row);
+            }
         }
         else if (point.Properties.IsLeftButtonPressed || point.PointerDeviceType != PointerDeviceType.Mouse)
         {
@@ -889,11 +1033,20 @@ public sealed partial class DiffTableCanvas : UserControl
             }
             else if (IsSelectableRow(row))
             {
+                // In a line's text, a mouse press with no modifier: a drag from here selects text, a click the line
+                // (a touch drag selects lines, as before).
+                TextPoint? text = e.KeyModifiers == VirtualKeyModifiers.None
+                    && point.PointerDeviceType == PointerDeviceType.Mouse
+                        ? TextHit(position)
+                        : null;
+                ClearTextSelection();
                 PressLine(row, e.KeyModifiers, position);
+                _textPress = text;
             }
             else if (row < 0 && e.KeyModifiers == VirtualKeyModifiers.None)
             {
                 // Below the last row: nothing stays selected.
+                ClearTextSelection();
                 ClearSelection();
             }
         }
@@ -933,6 +1086,13 @@ public sealed partial class DiffTableCanvas : UserControl
     protected override void OnPointerMoved(PointerRoutedEventArgs e)
     {
         Point position = e.GetCurrentPoint(_canvas).Position;
+        if (_rulerDragging)
+        {
+            CenterAt(position.Y);
+            e.Handled = true;
+            return;
+        }
+
         if (_scrollBar.IsDragging)
         {
             ScrollToFraction(_scrollBar.DragFraction(ScrollState(), position.Y));
@@ -947,6 +1107,13 @@ public sealed partial class DiffTableCanvas : UserControl
                 _dragging = true;
                 _collapseOnRelease = false;
                 CapturePointer(e.Pointer);
+                if (_textPress is { } start)
+                {
+                    // A drag that began in a line's text selects text, no line (DiffTableView.mouseDown at d4ecc67).
+                    _textDragging = true;
+                    ClearSelection();
+                    _textSelection = new TextSelection(start.Column, start.Row, start.Offset, start.Row, start.Offset);
+                }
             }
 
             if (_dragging)
@@ -956,9 +1123,16 @@ public sealed partial class DiffTableCanvas : UserControl
                     ScrollByPixels(-LineHeight);
                 else if (position.Y > ViewportHeight)
                     ScrollByPixels(LineHeight);
-                int row = RowNearY(position.Y);
-                if (row >= 0 && row != _focusRow)
-                    SelectRange(_pressRow, row);
+                if (_textDragging)
+                {
+                    ExtendTextSelection(position);
+                }
+                else
+                {
+                    int row = RowNearY(position.Y);
+                    if (row >= 0 && row != _focusRow)
+                        SelectRange(_pressRow, row);
+                }
             }
 
             e.Handled = true;
@@ -976,6 +1150,14 @@ public sealed partial class DiffTableCanvas : UserControl
     {
         PointerPoint released = e.GetCurrentPoint(_canvas);
         Point position = released.Position;
+        if (_rulerDragging)
+        {
+            _rulerDragging = false;
+            ReleasePointerCapture(e.Pointer);
+            e.Handled = true;
+            return;
+        }
+
         if (!_scrollBar.IsDragging && released.Properties.PointerUpdateKind == PointerUpdateKind.RightButtonReleased)
         {
             // Only on the line the right press was on: never another line the pointer moved to.
@@ -984,7 +1166,7 @@ public sealed partial class DiffTableCanvas : UserControl
             if (pressed >= 0 && !OverlayScrollBar.Contains(ScrollState(), position.X, position.Y)
                 && RowAtY(position.Y) == pressed)
             {
-                OpenLineMenu(position);
+                OpenLineMenu(position, pressed);
                 e.Handled = true;
                 return;
             }
@@ -1007,6 +1189,8 @@ public sealed partial class DiffTableCanvas : UserControl
                 SelectOnly(_pressRow);
             _collapseOnRelease = false;
             _pressRow = -1;
+            _textPress = null;
+            _textDragging = false;
             if (_dragging)
             {
                 _dragging = false;
@@ -1054,9 +1238,16 @@ public sealed partial class DiffTableCanvas : UserControl
         _pressRow = -1;
         _dragging = false;
         _collapseOnRelease = false;
-        if (!IsRowSelected(row))
-            SelectOnly(row);
-        OpenLineMenu(position);
+        _textPress = null;
+        _textDragging = false;
+        if (!InTextSelection(row))
+        {
+            ClearTextSelection();
+            if (!IsRowSelected(row))
+                SelectOnly(row);
+        }
+
+        OpenLineMenu(position, row);
         e.Handled = true;
     }
 
@@ -1066,6 +1257,9 @@ public sealed partial class DiffTableCanvas : UserControl
         _pressRow = -1;
         _dragging = false;
         _collapseOnRelease = false;
+        _textPress = null;
+        _textDragging = false;
+        _rulerDragging = false;
         _pressedButtonRow = _pressedButton = -1;
         if (_scrollBar.IsDragging)
             _scrollBar.EndDrag();
@@ -1101,8 +1295,20 @@ public sealed partial class DiffTableCanvas : UserControl
         bool shift = e.Key is VirtualKey.Up or VirtualKey.Down
             && InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift)
                 .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        // Ctrl+C is a reserved key: the shortcut table leaves it to the focused control.
+        bool copy = e.Key == VirtualKey.C
+            && InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control)
+                .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         switch (e.Key)
         {
+            case VirtualKey.C when copy:
+                if (!Copy())
+                {
+                    base.OnKeyDown(e);
+                    return;
+                }
+
+                break;
             case VirtualKey.Up when shift:
                 MoveLineSelection(-1);
                 break;
@@ -1202,36 +1408,184 @@ public sealed partial class DiffTableCanvas : UserControl
 
     /// <summary>
     /// Lays the rows out for the mode, wrap, font and width (a wrapped one asks each row's line count, measuring a
-    /// non-ASCII one), keeping the top row and how far it is scrolled (as a fraction of its height) with
-    /// <paramref name="keepAnchor"/>; the layouts' cache is dropped. UI thread, outside a layout pass.
+    /// non-ASCII one, <see cref="BuildLayout"/>), keeping the top row and how far it is scrolled past its top (epx)
+    /// with <paramref name="keepAnchor"/>; the layouts' cache is dropped. UI thread, outside a layout pass.
     /// </summary>
-    private void Relayout(bool keepAnchor)
+    private void Relayout(bool keepAnchor) => Relayout(keepAnchor ? Anchor() : null);
+
+    /// <summary>Lays the rows out as <see cref="Relayout(bool)"/>, then puts <paramref name="anchor"/>'s row (null:
+    /// none, the offset only clamped) that far above the viewport's top; wrapped rows are measured from
+    /// <paramref name="measureFrom"/> (null: the anchor's row, else the first).</summary>
+    private void Relayout((int Row, double Delta)? anchor, int? measureFrom = null)
     {
         _wrapRelayout.Stop();
-        int anchorRow = keepAnchor ? FirstVisibleRow : -1;
-        double anchorFraction = anchorRow >= 0 && _layout.HeightOf(anchorRow) > 0
-            ? (_offset - _layout.TopOf(anchorRow)) / _layout.HeightOf(anchorRow)
-            : 0;
         DiffLineRenderer renderer = Renderer;
         renderer.ResetLayouts();
         double width = ViewportWidth;
         _layoutWidth = width;
-        int columns = _wraps && _section is { } section ? WrapColumns(renderer.Metrics, section, width) : 0;
+        // No width yet (a card not laid out): no wrap, never one column (4def734); the first width lays them out.
+        int columns = _wraps && _section is { } section && width > 0 ? WrapColumns(renderer.Metrics, section, width) : 0;
         if (_layoutColumns != columns || !ReferenceEquals(_layoutRows, _rows) || _layoutMetrics != renderer.Metrics)
         {
             _layoutColumns = columns;
             _layoutRows = _rows;
             _layoutMetrics = renderer.Metrics;
-            _baseLayout = DiffLayout.For(_rows, renderer.Metrics, columns > 0 ? columns : null, renderer.MeasureLines);
+            _baseLayout = BuildLayout(renderer, columns, measureFrom ?? anchor?.Row ?? 0);
         }
 
         _layout = Inset(_baseLayout);
+        RestoreAnchor(anchor);
+    }
 
-        if (anchorRow >= 0 && anchorRow < _rows.Count)
-            SetOffset(_layout.TopOf(anchorRow) + anchorFraction * _layout.HeightOf(anchorRow), _offsetX, force: true);
+    /// <summary>The top row on screen and how far it is scrolled past its top (epx); null without rows.</summary>
+    private (int Row, double Delta)? Anchor()
+    {
+        int row = FirstVisibleRow;
+        return row >= 0 && row < _layout.Count ? (row, _offset - _layout.TopOf(row)) : null;
+    }
+
+    /// <summary>Scrolls so <paramref name="anchor"/>'s row is <c>Delta</c> above the viewport's top again (at most its
+    /// height); without one, the offset only clamped. Redraws either way.</summary>
+    private void RestoreAnchor((int Row, double Delta)? anchor)
+    {
+        if (anchor is { } kept && kept.Row >= 0 && kept.Row < _rows.Count)
+            SetOffset(_layout.TopOf(kept.Row) + Math.Min(kept.Delta, _layout.HeightOf(kept.Row)), _offsetX, force: true);
         else
             SetOffset(_offset, _offsetX, force: true);
     }
+
+    /// <summary>
+    /// The rows' own heights at <paramref name="columns"/> (0: unwrapped). Wrapped, a non-ASCII text is laid out once
+    /// per columns and font (kept by text): from row <paramref name="from"/> on for at most <see cref="MeasureBudget"/>
+    /// here, the others guessed now and laid out off the UI thread (<see cref="TakeMeasured"/>). DiffTableController's
+    /// measureHeights at d4ecc67 (6f6274e).
+    /// </summary>
+    private DiffLayout BuildLayout(DiffLineRenderer renderer, int columns, int from)
+    {
+        CancelMeasure();
+        DiffMetrics m = renderer.Metrics;
+        if (columns <= 0)
+            return DiffLayout.For(_rows, m, null, renderer.MeasureLines);
+        if (_measuredColumns != columns || _measuredMetrics != m)
+        {
+            _measured = new Dictionary<string, int>(StringComparer.Ordinal);
+            _measuredColumns = columns;
+            _measuredMetrics = m;
+        }
+
+        Dictionary<string, int> known = _measured;
+        long deadline = Stopwatch.GetTimestamp() + (long)(MeasureBudget.TotalSeconds * Stopwatch.Frequency);
+        // A viewport's worth of rows at most (each is a line high or more).
+        from = Math.Clamp(from, 0, _rows.Count);
+        int end = (int)Math.Min(_rows.Count, from + Math.Ceiling(ViewportHeight / m.LineHeight) + 2);
+        for (int r = from; r < end && Stopwatch.GetTimestamp() < deadline; r++)
+        {
+            DiffTableRow row = _rows[r];
+            foreach (DiffRow? line in (ReadOnlySpan<DiffRow?>)[row.Single, row.Old, row.New])
+            {
+                if (line is not { IsLine: true })
+                    continue;
+                string text = line.Paint.MeasuredText;
+                if (!known.ContainsKey(text) && DiffWrap.AsciiLines(text, columns) is null)
+                    known[text] = renderer.MeasureLines(text, columns);
+            }
+        }
+
+        // Only the shown texts' lines stay.
+        var used = new Dictionary<string, int>(StringComparer.Ordinal);
+        var pending = new List<string>();
+        var guessed = new HashSet<string>(StringComparer.Ordinal);
+        DiffLayout layout = DiffLayout.For(_rows, m, columns, (text, count) =>
+        {
+            if (known.TryGetValue(text, out int lines))
+            {
+                used[text] = lines;
+                return lines;
+            }
+
+            if (guessed.Add(text))
+                pending.Add(text);
+            return DiffWrap.GuessedLines(text, count);
+        });
+        _measured = used;
+#if HISTQ_QA
+        QaGuessedTexts = pending.Count;
+        QaWrappedRows = 0;
+        for (int r = 0; r < layout.Count; r++)
+        {
+            if (layout.HeightOf(r) > m.LineHeight)
+                QaWrappedRows++;
+        }
+#endif
+        if (pending.Count > 0)
+            StartMeasure(m, columns, pending);
+        return layout;
+    }
+
+    /// <summary>Lays <paramref name="texts"/> out on a background task; their lines come back to the UI thread
+    /// (<see cref="TakeMeasured"/>) unless a newer layout or <see cref="Release"/> came first.</summary>
+    private void StartMeasure(DiffMetrics m, int columns, List<string> texts)
+    {
+        int generation = ++_measureGeneration;
+        var cancel = new CancellationTokenSource();
+        _measureCancel = cancel;
+        CancellationToken ct = cancel.Token;
+        Microsoft.UI.Dispatching.DispatcherQueue dispatcher = DispatcherQueue;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (DiffLineRenderer.MeasureAll(m, columns, texts, ct) is { } lines)
+                    dispatcher.TryEnqueue(() => TakeMeasured(generation, lines));
+            }
+            catch (Exception error)
+            {
+                CrashLog.Recovered("Diff wrapped heights (not measured)", error);
+            }
+        }, CancellationToken.None);
+    }
+
+    /// <summary>The guessed rows' lines, measured: the rows laid out again with them, the top row kept where it is (the
+    /// rows on screen were measured first, so they stay). UI thread.</summary>
+    private void TakeMeasured(int generation, Dictionary<string, int> lines)
+    {
+        if (generation != _measureGeneration || _released || _layoutMetrics is not { } m || _layoutColumns <= 0)
+            return;
+        _measureCancel?.Dispose();
+        _measureCancel = null;
+        foreach ((string text, int count) in lines)
+            _measured[text] = count;
+        (int Row, double Delta)? anchor = Anchor();
+        Dictionary<string, int> known = _measured;
+        _baseLayout = DiffLayout.For(_rows, m, _layoutColumns,
+            (text, count) => known.TryGetValue(text, out int measured) ? measured : DiffWrap.GuessedLines(text, count));
+        _layout = Inset(_baseLayout);
+        _renderer?.ResetLayouts();
+#if HISTQ_QA
+        QaMeasuredTexts += lines.Count;
+        QaWrappedRows = 0;
+        for (int r = 0; r < _baseLayout.Count; r++)
+        {
+            if (_baseLayout.HeightOf(r) > m.LineHeight)
+                QaWrappedRows++;
+        }
+#endif
+        RestoreAnchor(anchor);
+    }
+
+    /// <summary>The background measuring stops; its result is dropped.</summary>
+    private void CancelMeasure()
+    {
+        _measureGeneration++;
+        if (_measureCancel is not { } cancel)
+            return;
+        _measureCancel = null;
+        cancel.Cancel();
+        cancel.Dispose();
+    }
+
+    /// <summary>A background measuring runs (the rows' guessed heights wait for it).</summary>
+    internal bool IsMeasuring => _measureCancel is not null;
 
     /// <summary>The rows and metrics the layout was built for.</summary>
     private IReadOnlyList<DiffTableRow>? _layoutRows;
@@ -1250,6 +1604,17 @@ public sealed partial class DiffTableCanvas : UserControl
     /// <summary>Where a unified row's text starts: after the two number gutters and the sign.</summary>
     private static double TextX(DiffMetrics m, DiffSection section) =>
         2 * m.NumberWidth(section.LargestLine) + m.SignWidth;
+
+    /// <summary>A row at or above the top row <see cref="ScrollToFirstChange"/> lands on: <see cref="DiffJump.LinesAbove"/>
+    /// rows above the first change (rows above it may be taller than a line), and no lower than a viewport of line rows
+    /// from the end (the offset stops at the last row); 0 without a change.</summary>
+    private int FirstChangeTopRow()
+    {
+        if (_section?.ChangeStarts(_mode) is not { Count: > 0 } starts)
+            return 0;
+        int lastTop = _rows.Count - (int)Math.Ceiling(ViewportHeight / LineHeight) - 2;
+        return Math.Max(0, Math.Min(starts[0] - DiffJump.LinesAbove, lastTop));
+    }
 
     private void ScrollToFirstChange()
     {
@@ -1276,6 +1641,249 @@ public sealed partial class DiffTableCanvas : UserControl
             _scrollBar.Show();
         _canvas.Invalidate();
         ViewportChanged?.Invoke();
+    }
+
+    // Text selection and copy (DiffLineTable.swift at d4ecc67: DiffTextSelection, textHit, copySelection).
+
+    /// <summary>The place in a line's text under <paramref name="position"/> (viewport epx) and its side (0 a unified
+    /// row, 1 a Split pair's old line, 2 its new one); null outside the text (the gutters, a hunk header, an inset, an
+    /// empty half).</summary>
+    private TextPoint? TextHit(Point position)
+    {
+        int row = RowAtY(position.Y);
+        if (!IsSelectableRow(row) || _section is null)
+            return null;
+        int column = _rows[row].IsPair ? (position.X < Math.Floor(ViewportWidth / 2) ? 1 : 2) : 0;
+        if (LineAt(row, column) is not { } line)
+            return null;
+        double left = TextLeft(column);
+        if (position.X < left)
+            return null;
+        return new TextPoint(row, column, OffsetIn(row, column, line, position.X - left, position.Y - TopOfRow(row)));
+    }
+
+    /// <summary>A drag's move: the selection's end goes to the place under <paramref name="position"/> on its side (a
+    /// hunk header or an empty half: that row's start; past the rows' ends, the first or last row on screen).</summary>
+    private void ExtendTextSelection(Point position)
+    {
+        if (_textSelection is not { } selection || _rows.Count == 0)
+            return;
+        int row = RowNearY(position.Y);
+        if (row < 0)
+            return;
+        int offset = LineAt(row, selection.Column) is { } line
+            ? OffsetIn(row, selection.Column, line, position.X - TextLeft(selection.Column), position.Y - TopOfRow(row))
+            : 0;
+        TextSelection next = selection with { HeadRow = row, HeadOffset = offset };
+        if (next == selection)
+            return;
+        _textSelection = next;
+        _canvas.Invalidate();
+    }
+
+    /// <summary>The line of <paramref name="row"/> on side <paramref name="column"/>; null for a hunk header or an empty
+    /// half.</summary>
+    private DiffRow? LineAt(int row, int column)
+    {
+        if (row < 0 || row >= _rows.Count)
+            return null;
+        DiffTableRow table = _rows[row];
+        DiffRow? line = column switch
+        {
+            0 => table.Single,
+            1 => table.Old,
+            _ => table.New,
+        };
+        return line is { IsLine: true } ? line : null;
+    }
+
+    /// <summary>Where side <paramref name="column"/>'s text starts in the viewport (as <see cref="OnDraw"/>'s cells).</summary>
+    private double TextLeft(int column)
+    {
+        if (_section is not { } section)
+            return 0;
+        DiffMetrics m = Renderer.Metrics;
+        double numberWidth = m.NumberWidth(section.LargestLine);
+        return column switch
+        {
+            0 => 2 * numberWidth + m.SignWidth - _offsetX,
+            1 => numberWidth + m.SignWidth,
+            _ => Math.Floor(ViewportWidth / 2) + numberWidth + m.SignWidth,
+        };
+    }
+
+    /// <summary>The offset in <paramref name="line"/>'s display text nearest (<paramref name="x"/>, <paramref name="y"/>)
+    /// from its text's left and its row's top: from its drawn layout, else (a monospaced line drawn in pieces) by
+    /// columns.</summary>
+    private int OffsetIn(int row, int column, DiffRow line, double x, double y)
+    {
+        DiffLineRenderer renderer = Renderer;
+        DiffMetrics m = renderer.Metrics;
+        float top = (float)(y - (_layoutColumns > 0 ? m.WrapPadding / 2 : 0));
+        if (renderer.TryOffsetAt(DiffLineRenderer.Key(row, column), (float)x, top, out int offset))
+            return offset;
+        return DiffTextColumns.OffsetAt(line.Paint.DisplayText, x / m.CharWidth);
+    }
+
+    /// <summary>The selected part of <paramref name="row"/>'s line on side <paramref name="column"/>, whose display text
+    /// is <paramref name="length"/> long; empty when none is.</summary>
+    private DiffTextMark TextMark(int row, int column, int length)
+    {
+        if (_textSelection is not { } selection || selection.Column != column || row < selection.StartRow
+            || row > selection.EndRow)
+        {
+            return default;
+        }
+
+        int lower = row == selection.StartRow ? Math.Min(selection.StartOffset, length) : 0;
+        int upper = row == selection.EndRow ? Math.Min(selection.EndOffset, length) : length;
+        return new DiffTextMark(lower, Math.Max(lower, upper), row < selection.EndRow);
+    }
+
+    /// <summary>Text is selected and <paramref name="row"/> is in its rows.</summary>
+    private bool InTextSelection(int row) =>
+        _textSelection is { IsEmpty: false } selection && row >= selection.StartRow && row <= selection.EndRow;
+
+    private void ClearTextSelection()
+    {
+        if (_textSelection is null)
+            return;
+        _textSelection = null;
+        _canvas.Invalidate();
+    }
+
+    /// <summary>The selected text: each line's selected part (its raw text), one per line, no numbers, no
+    /// <c>+</c>/<c>−</c>; null when none.</summary>
+    private string? SelectedText()
+    {
+        if (_textSelection is not { IsEmpty: false } selection)
+            return null;
+        var parts = new List<string>();
+        for (int row = selection.StartRow; row <= selection.EndRow && row < _rows.Count; row++)
+        {
+            if (LineAt(row, selection.Column) is not { } line)
+                continue;
+            string text = line.Text;
+            int lower = row == selection.StartRow ? Math.Min(selection.StartOffset, text.Length) : 0;
+            int upper = row == selection.EndRow ? Math.Min(selection.EndOffset, text.Length) : text.Length;
+            if (upper > lower || row < selection.EndRow)
+                parts.Add(text[lower..Math.Max(lower, upper)]);
+        }
+
+        return parts.Count == 0 ? null : string.Join("\n", parts);
+    }
+
+    /// <summary>The selected lines whole, one per line with a final break (a Split pair's old line, then its new one; no
+    /// <c>+</c>/<c>−</c>, no numbers); null when none.</summary>
+    private string? SelectedLinesText()
+    {
+        if (_selectedCount == 0)
+            return null;
+        var lines = new List<string>();
+        for (int r = 0; r < _selected.Length && r < _rows.Count; r++)
+        {
+            if (!_selected[r])
+                continue;
+            DiffTableRow row = _rows[r];
+            if (row.Single is { } single)
+            {
+                lines.Add(single.Text);
+                continue;
+            }
+
+            if (row.Old is { } old)
+                lines.Add(old.Text);
+            if (row.New is { } added && !ReferenceEquals(added, row.Old))
+                lines.Add(added.Text);
+        }
+
+        return lines.Count == 0 ? null : string.Join("\n", lines) + "\n";
+    }
+
+    /// <summary>What Copy copies: the selected text, else the selected lines; null when nothing is selected.</summary>
+    internal string? CopyText => SelectedText() ?? SelectedLinesText();
+
+    /// <summary>What is selected, for UI Automation: "3 lines selected", "12 characters selected" or "".</summary>
+    internal string SelectionStatus => SelectedText() is { } text
+        ? text.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            + (text.Length == 1 ? " character selected" : " characters selected")
+        : _selectedCount > 0
+            ? _selectedCount.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                + (_selectedCount == 1 ? " line selected" : " lines selected")
+            : "";
+
+    /// <summary>Whether <paramref name="row"/>'s line holds selected text (UI Automation's item status).</summary>
+    internal bool HasSelectedText(int row) => InTextSelection(row) && IsSelectableRow(row);
+
+    /// <summary>Copy, Ctrl+C: the selected text, else the selected lines, onto the clipboard (off the UI thread);
+    /// false when nothing is selected.</summary>
+    internal bool Copy()
+    {
+        if (CopyText is not { } text)
+            return false;
+        _ = ToastHost.CopyAsync(text);
+        return true;
+    }
+
+    private MenuFlyoutItem CopyItem()
+    {
+        var item = new MenuFlyoutItem { Text = "Copy", KeyboardAcceleratorTextOverride = "Ctrl+C" };
+        item.Click += (_, _) => Copy();
+        return item;
+    }
+
+    /// <summary>Full file's ruler shows: it has marks and the rows are taller than the viewport.</summary>
+    private bool ShowsRuler => _ruler.Length > 0 && CanScroll;
+
+    /// <summary>A press or drag on the ruler: the place at <paramref name="y"/> of the whole rows comes to the
+    /// middle (DiffChangeRuler.center at d4ecc67).</summary>
+    private void CenterAt(double y)
+    {
+        double at = Math.Clamp(y, 0, ViewportHeight) / Math.Max(1, ViewportHeight) * _layout.TotalHeight;
+        SetOffset(at - ViewportHeight / 2, _offsetX);
+    }
+
+    /// <summary>The ruler's marks over the scroll bar's zone, each run where its rows sit in the whole rows, at least 3
+    /// epx high.</summary>
+    private void DrawRuler(CanvasDrawingSession ds, float width, double height)
+    {
+        double total = _layout.TotalHeight;
+        if (total <= 0)
+            return;
+        double scale = height / total;
+        DiffPalette palette = DiffPalette.Current;
+        float x = width - (float)OverlayScrollBar.ZoneWidth + 3;
+        float laneWidth = (float)OverlayScrollBar.ZoneWidth - 6;
+        foreach ((int first, int last, bool added) in _ruler)
+        {
+            if (last >= _layout.Count)
+                continue;
+            double top = _layout.TopOf(first) * scale;
+            double bottom = (_layout.TopOf(last) + _layout.HeightOf(last)) * scale;
+            ds.FillRectangle(x, (float)top, laneWidth, (float)Math.Max(3, bottom - top),
+                added ? palette.RulerAdded : palette.RulerRemoved);
+        }
+    }
+
+    /// <summary>A place in a line's text: its row, its side (0 unified, 1 Split old, 2 Split new) and a UTF-16 offset
+    /// in its display text.</summary>
+    private readonly record struct TextPoint(int Row, int Column, int Offset);
+
+    /// <summary>Text selected by a drag, from where it started (anchor) to where the pointer is (head), on one
+    /// side.</summary>
+    private readonly record struct TextSelection(int Column, int AnchorRow, int AnchorOffset, int HeadRow, int HeadOffset)
+    {
+        private bool AnchorFirst => AnchorRow < HeadRow || (AnchorRow == HeadRow && AnchorOffset <= HeadOffset);
+
+        public int StartRow => AnchorFirst ? AnchorRow : HeadRow;
+
+        public int StartOffset => AnchorFirst ? AnchorOffset : HeadOffset;
+
+        public int EndRow => AnchorFirst ? HeadRow : AnchorRow;
+
+        public int EndOffset => AnchorFirst ? HeadOffset : AnchorOffset;
+
+        public bool IsEmpty => AnchorRow == HeadRow && AnchorOffset == HeadOffset;
     }
 
     private OverlayScrollState ScrollState() =>
@@ -1375,7 +1983,8 @@ public sealed partial class DiffTableCanvas : UserControl
                     {
                         renderer.DrawLine(
                             ds, DiffLineRenderer.Key(r, 0), single, single.OldNumber, single.NewNumber, unified, top,
-                            rowHeight, new DiffFoundSlice(matches, rowStart, cursor, current, token), selected);
+                            rowHeight, new DiffFoundSlice(matches, rowStart, cursor, current, token), selected,
+                            TextMark(r, 0, single.Paint.DisplayText.Length));
                         if (selected)
                             renderer.DrawSelectionEdge(ds, top, rowHeight);
                     }
@@ -1387,7 +1996,7 @@ public sealed partial class DiffTableCanvas : UserControl
                 if (row.Old is { } old)
                     renderer.DrawLine(
                         ds, DiffLineRenderer.Key(r, 1), old, old.OldNumber, null, left, top, rowHeight, oldFound,
-                        selected);
+                        selected, TextMark(r, 1, old.Paint.DisplayText.Length));
                 // A context line's matches are on its old half and mark both halves.
                 if (row.New is { } added)
                     renderer.DrawLine(
@@ -1395,7 +2004,7 @@ public sealed partial class DiffTableCanvas : UserControl
                         row.Old?.Kind == DiffRowKind.Context
                             ? oldFound
                             : new DiffFoundSlice(matches, newStart, cursor, current, token),
-                        selected);
+                        selected, TextMark(r, 2, added.Paint.DisplayText.Length));
                 if (split)
                     renderer.DrawSeparator(ds, half, top, rowHeight);
                 if (selected)
@@ -1406,6 +2015,8 @@ public sealed partial class DiffTableCanvas : UserControl
             renderer.EvictOutside(first, last, Math.Max(16, last - first + 1));
         }
 
+        if (ShowsRuler)
+            DrawRuler(ds, width, height);
         double opacity = _scrollBar.Opacity();
         if (opacity > 0)
             _scrollBar.Draw(ds, ScrollState(), opacity);

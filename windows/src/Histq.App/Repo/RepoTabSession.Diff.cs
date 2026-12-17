@@ -167,12 +167,14 @@ internal sealed partial class RepoTabSession
     /// <see cref="ArgumentException"/> for a revision that is not a full SHA, <see cref="GitError"/> or
     /// <see cref="DiffReadError"/> when git fails, and <see cref="OperationCanceledException"/> when
     /// <paramref name="ct"/> is cancelled or the session is disposed (git is then killed). Any thread; only after the
-    /// first rows.
+    /// first rows. <paramref name="ignoresSizeLimit"/> (Load Anyway; RepoSession.loadFileAnyway at d4ecc67) reads a text
+    /// file past the limit; an image's cap and an unknown size still hold.
     /// </summary>
-    internal async Task<FileDiffDetail> ReadFileDiffAsync(FileTarget target, bool ignoresWhitespace, CancellationToken ct)
+    internal async Task<FileDiffDetail> ReadFileDiffAsync(
+        FileTarget target, bool ignoresWhitespace, CancellationToken ct, bool ignoresSizeLimit = false)
     {
         if (target.Wip is { } side)
-            return await ReadWipDiffAsync(target.File, side, ignoresWhitespace, ct).ConfigureAwait(false);
+            return await ReadWipDiffAsync(target.File, side, ignoresWhitespace, ct, ignoresSizeLimit).ConfigureAwait(false);
         CompareTarget? compare = target.Compare;
         if (!GitOperations.IsObjectID(target.Commit)
             || (compare is not null && (!GitOperations.IsObjectID(compare.Base)
@@ -193,7 +195,7 @@ internal sealed partial class RepoTabSession
         long? size = await LargestSizeAsync(runner, root, env, target, token).ConfigureAwait(false);
         if (size is not { } bytes)
             return new FileDiffDetail(FileDiffContent.SizeUnknown, [], 0, ignoresWhitespace);
-        if (bytes > FileSizeLimit)
+        if (bytes > FileSizeLimit && !(ignoresSizeLimit && !ImageSniff.IsImagePath(file.Path)))
         {
             // An image over the cap is never read nor decoded: no preview.
             return new FileDiffDetail(
@@ -246,7 +248,7 @@ internal sealed partial class RepoTabSession
     /// no lines shows its two versions of that side. Throws like <see cref="ReadFileDiffAsync"/>. Any thread.
     /// </summary>
     private async Task<FileDiffDetail> ReadWipDiffAsync(
-        FileChange file, DiffSide side, bool ignoresWhitespace, CancellationToken ct)
+        FileChange file, DiffSide side, bool ignoresWhitespace, CancellationToken ct, bool ignoresSizeLimit)
     {
         GitRunner runner = _runner ?? throw new InvalidOperationException("git is not resolved yet");
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _cancel.Token);
@@ -258,13 +260,14 @@ internal sealed partial class RepoTabSession
         if (await WipSizeAsync(runner, root, env, file, side, token).ConfigureAwait(false) is not { } bytes)
             return new FileDiffDetail(FileDiffContent.SizeUnknown, [], 0, ignoresWhitespace);
         bool image = ImageSniff.IsImagePath(file.Path);
-        if (bytes > FileSizeLimit)
+        bool pastLimit = ignoresSizeLimit && !image;
+        if (bytes > FileSizeLimit && !pastLimit)
             return new FileDiffDetail(image ? FileDiffContent.NoPreview : FileDiffContent.TooLarge, [], bytes, ignoresWhitespace);
 
         Language? language = LanguageTable.LanguageForPath(file.Path);
         if (side == DiffSide.Untracked)
         {
-            byte[]? data = UntrackedBytes(root, file.Path);
+            byte[]? data = UntrackedBytes(root, file.Path, pastLimit ? Array.MaxLength : FileSizeLimit);
             token.ThrowIfCancellationRequested();
             if (data is null)
                 return new FileDiffDetail(FileDiffContent.Unchanged, [], 0, ignoresWhitespace);
@@ -369,8 +372,8 @@ internal sealed partial class RepoTabSession
 
     /// <summary>An untracked file's bytes for its lines: a link leaf's target text (what git would stage, as on the
     /// Mac), else <see cref="WorktreeBytes"/>; null when it is missing, a folder, below a linked folder, not safe to
-    /// read, over the cap or unreadable.</summary>
-    private static byte[]? UntrackedBytes(string root, string relative)
+    /// read, over <paramref name="limit"/> bytes or unreadable.</summary>
+    private static byte[]? UntrackedBytes(string root, string relative, long limit)
     {
         try
         {
@@ -386,7 +389,7 @@ internal sealed partial class RepoTabSession
             return null;
         }
 
-        return WorktreeBytes(root, relative);
+        return WorktreeBytes(root, relative, limit);
     }
 
     /// <summary>
@@ -474,9 +477,10 @@ internal sealed partial class RepoTabSession
     }
 
     /// <summary>The working tree file's bytes, read inside the worktree without following a link (none below a linked
-    /// folder, a link leaf has no image) and never more than <see cref="FileSizeLimit"/>; null for anything else
-    /// (missing, a folder, over the cap, not safe to read, unreadable).</summary>
-    private static byte[]? WorktreeBytes(string root, string relative)
+    /// folder, a link leaf has no image) and never more than <paramref name="limit"/> bytes (default
+    /// <see cref="FileSizeLimit"/>); null for anything else (missing, a folder, over the cap, not safe to read,
+    /// unreadable).</summary>
+    private static byte[]? WorktreeBytes(string root, string relative, long limit = FileSizeLimit)
     {
         try
         {
@@ -490,7 +494,7 @@ internal sealed partial class RepoTabSession
                 return null;
             using var stream = new FileStream(
                 full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
-            if (!stream.CanSeek || stream.Length > FileSizeLimit)
+            if (!stream.CanSeek || stream.Length > Math.Min(limit, Array.MaxLength))
                 return null;
             // At most its length when opened (a file that grows meanwhile is cut there, and does not decode).
             var buffer = new byte[(int)stream.Length];

@@ -108,6 +108,12 @@ namespace Histq.App.Hosting
         private readonly FrameworkElement _skeletonSideWide;
         private readonly ProgressRing _skeletonSpinner;
         private readonly DispatcherQueueTimer _spinnerTimer;
+
+        /// <summary>Files changed's lines follow the code font size live (<see cref="WindowManager.PreferenceChanged"/>,
+        /// on the write worker; View › Zoom, M11 task 8.5), until <see cref="Release"/>.</summary>
+        private readonly Preferences _preferences;
+        private readonly Action<PrefKey> _onPreference;
+        private readonly DispatcherQueue _dispatcher;
         private readonly PrHeaderReviewButtons _reviewButtons;
         private readonly PrMergeBox _merge;
         private readonly PrConversationTab _conversation;
@@ -138,6 +144,8 @@ namespace Histq.App.Hosting
             RepoTabSession session, WindowManager manager, Func<string, bool> selectCommit, double codeFontSize)
         {
             _session = session;
+            _preferences = manager.Preferences;
+            _dispatcher = DispatcherQueue.GetForCurrentThread();
             double spacing = PaletteResources.Double("CardSpacing");
             _root = new Grid { RowSpacing = spacing, Visibility = Visibility.Collapsed };
             // Not while a comment or the description is being edited: Esc is its editor's Cancel then (the Mac's back
@@ -350,6 +358,8 @@ namespace Histq.App.Hosting
             _commits = new PrCommitsTab(session, selectCommit);
             _checks = new PrChecksTab(session);
             _files = new PrFilesTab(session, Refresh, codeFontSize);
+            _onPreference = OnPreferenceChanged;
+            WindowManager.PreferenceChanged += _onPreference;
             _failedTitle = new TextBlock { FontSize = 13, FontWeight = FontWeights.SemiBold };
             _failedText = new TextBlock { FontSize = 13, Opacity = 0.6, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
             _failedCard = PrUi.SectionCard(_failedTitle, WarningGlyph, null, _failedText);
@@ -458,10 +468,24 @@ namespace Histq.App.Hosting
             StopSpinner();
         }
 
+        /// <summary>The code font size changed (write worker): Files changed's lines take it on the UI thread.</summary>
+        private void OnPreferenceChanged(PrefKey key)
+        {
+            if (_released || key != PrefKey.CodeFontSize)
+                return;
+            double size = _preferences.Get<double>(PrefKey.CodeFontSize);
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (!_released)
+                    _files.CodeFontSize = size;
+            });
+        }
+
         /// <inheritdoc/>
         public void Release()
         {
             _released = true;
+            WindowManager.PreferenceChanged -= _onPreference;
             StopSpinner();
             _merge.Release();
             _actions.Release();

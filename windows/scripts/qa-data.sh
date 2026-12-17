@@ -9,7 +9,7 @@
 #       terminal-dsr.txt (the line QA-TERMINAL-REPLAY-MARK-5B21, then ESC[6n), terminal-osc52.txt (an OSC 52 clipboard
 #       write, then QA-TERMINAL-OSC52-DONE) and terminal-osc8.txt (OSC 8 links to file:, javascript: and
 #       https://example.invalid/ labelled histq-link-file, histq-link-js and histq-link-web, then QA-TERMINAL-OSC8-DONE).
-#       With names (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts, avatars; an fx- prefix and a .zip suffix are dropped), builds and zips
+#       With names (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts, avatars, diff-nonascii; an fx- prefix and a .zip suffix are dropped), builds and zips
 #       only those, into [out]. Without, builds scripts/make-fixtures.sh's repos (--big 200000 --portable) in a temp folder and zips the graph fixture
 #       and the 200k-commit one into [out] (default ~/Downloads/HistqQA-data): fx-graph.zip (folder graph) and
 #       fx-big-200k.zip (folder big-200k), each unzipped into C:\HistqQA\fx in the VM. The graph fixture also gets
@@ -74,6 +74,13 @@
 #       <noreply@anthropic.com>, then Ann, Bob and Cy at histq.invalid: two rows and "more:2") and newest "Co-authored
 #       by Claude" (one trailer, Claude <noreply@anthropic.com>), both by fixture@histq.invalid. Checked here: the
 #       four subjects, authors and trailers, and the same index and working tree as the graph fixture.
+#       And fx-diff-nonascii.zip (folder diff-nonascii, for gate D1's -HistqDiffProbe; M11 task 8.4), made as fx-diff
+#       (its own HOME, no user or system config, a fixed identity and fixed dates, so its commits are the same on every
+#       run): src/Wide.txt, 10,000 lines of CJK (10, 30, 50 or 70 characters by line, so about half of them wrap in a
+#       diff card), accented Latin and Vietnamese and an emoji, LF breaks, about 1.5 MB; and src/Other.txt, 3,000
+#       lines of ASCII. HEAD rewrites every fifth line of both (2,000 and 600 lines: one hunk each, about 12,000 and
+#       3,600 rows). Checked here: the line counts, the numstat, both versions of src/Wide.txt under the 2 MiB diff
+#       limit, and the file not ASCII. QaDiffRun's WideFile and OtherFile name these paths (keep in sync).
 #   windows/scripts/qa-data.sh perf-fixtures [out]
 #       The perf gates' fixtures (not part of "fixtures"; long: the 1M build takes minutes), each zip skipped when it is
 #       already in [out] (default ~/Downloads/HistqQA-data): fx-big-1m.zip (folder big-1m: scripts/make-fixtures.sh
@@ -1388,6 +1395,25 @@
 #       launched with -HistqStateDir <state> -HistqPaletteProbe open (-HistqOpen <fx-many-refs copy> or none), type
 #       (-HistqOpen <fx-many-refs copy>) or file-search (-HistqOpen <fx-many-files copy>). Exit 0 when every step ran, 1
 #       otherwise, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
+#   windows/scripts/qa-data.sh check-diff <dir>
+#       Grades a -HistqDiffProbe run (QaDiffRun in windows/src/Histq.App/Debug/QaDiffRun.cs, M11 gate D1): the
+#       diff-<case>.json in <dir> or <dir>/Probes (or a file literally named "Probes\diff-<case>.json"), exactly one of
+#       reload, new-file, comment-box and nonascii-10k. PASS needs a readable JSON object, not refused, ok true with
+#       failedStep null, the rows drawn (firstDrawnText, the first drawn row's text after the case's action, non-empty),
+#       and per case: reload, the lines scrolled first (before.offset > 0), read again (reloaded true), the same top row
+#       and its top within 1 epx (before.top vs after.top); new-file, the first file scrolled (before.offset > 0), the
+#       other file longer than the viewport (rows > viewportRows) and shown at its top (after.row 0, after.offset 0);
+#       comment-box, the lines scrolled (before.offset > 0), the box opened (boxOpened true) at or below the top row
+#       (boxRow >= before.row), each row from the top one to the box's (rowTops, at least one) within 1 epx of where
+#       it was, the same top row and the offset within 1 epx; nonascii-10k, Wrap Lines on (wraps true), rows >= 10,000,
+#       wrappedRows > 0, guessedTexts > 0 and measuredTexts > 0 (rows measured off the UI thread), and no UI frame gap
+#       of 100 ms or more from the click until 300 ms after the measuring ended (maxGapMs < 100). INFO: the mode, the
+#       places, shownMs, measuredMs, frames, steps. Prints each check, then "check-diff: PASS|FAIL"; exits 1 on any FAIL
+#       or a missing or unreadable file, 2 on bad arguments. The VM run: a QA build, a fresh state folder with
+#       preferences.json {"autoFetchMinutes":0}, a fresh fixture copy (index refreshed), Histq launched with
+#       -HistqStateDir <state> -HistqDiffProbe reload|new-file|nonascii-10k -HistqOpen <fx-diff-nonascii copy>, or
+#       -HistqStateDir <state> -HistqGitHubStub YES -HistqOpen <pr-stub-repo copy> -HistqDiffProbe comment-box. Exit 0
+#       when every step ran, 1 otherwise, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
 #   windows/scripts/qa-data.sh exit-m10-plan [results-dir]
 #       Prints the M10 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m10/exit): the First
 #       line, Setup (S1 the lock, S2 the VM's status, S3 du of C:\HistqQA and C:\Build\Histq and the VM emptied of
@@ -1460,7 +1486,7 @@ usage() {
     "| pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-terminal-gate <dir> | check-terminal <dir> --case <case> | check-layout <dir> [--baseline <dir>] [--matrix]" \
-    "| check-shortcuts <dir> | check-prefs-live <dir> | check-settings <dir> | check-palette <dir>" \
+    "| check-shortcuts <dir> | check-prefs-live <dir> | check-settings <dir> | check-palette <dir> | check-diff <dir>" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -1559,11 +1585,11 @@ dump() {
 fixtures() {
   local out="${1:-$HOME/Downloads/HistqQA-data}"
   [ $# -eq 0 ] || shift
-  local all="graph big-200k diff images wip limits endings stash ops conflicts avatars" names="" name
+  local all="graph big-200k diff images wip limits endings stash ops conflicts avatars diff-nonascii" names="" name
   for name in "$@"; do
     name="${name#fx-}"
     name="${name%.zip}"
-    has_word "$name" "$all terminal" || die "unknown fixture '$name' (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts, avatars or terminal)"
+    has_word "$name" "$all terminal" || die "unknown fixture '$name' (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts, avatars, diff-nonascii or terminal)"
     names="$names $name"
   done
   [ -n "$names" ] || names="$all"
@@ -1594,6 +1620,7 @@ fixtures() {
   if has_word ops "$names"; then ops_fixture "$qa_tmp/fx/ops"; fi
   if has_word conflicts "$names"; then conflicts_fixture "$qa_tmp/fx/conflicts"; fi
   if has_word avatars "$names"; then avatars_fixture "$qa_tmp/fx/graph" "$qa_tmp/fx/avatars"; fi
+  if has_word diff-nonascii "$names"; then diff_nonascii_fixture "$qa_tmp/fx/diff-nonascii"; fi
   for name in $all; do
     if has_word "$name" "$names"; then zip_fixture "$qa_tmp/fx/$name" "$out/fx-$name.zip"; fi
   done
@@ -2455,6 +2482,80 @@ diff_fixture() {
       git commit -q -m "Rewrite 2,500 lines of the big file"
     [ "$(git diff-tree --no-commit-id --numstat HEAD -- src/Big.cs | cut -f1,2)" = "$(printf '2500\t2500')" ] \
       || die "fx-diff: HEAD does not rewrite 2,500 lines of src/Big.cs"
+  )
+  rm -rf "$dir.home"
+}
+
+# diff_nonascii_fixture <dir>: gate D1's repo (see "fixtures"; M11 task 8.4), made as diff_fixture: its own HOME, no
+# user or system config, a fixed identity and fixed dates, so it is the same on every run.
+diff_nonascii_fixture() {
+  local dir="$1"
+  mkdir -p "$dir/src" "$dir.home"
+  (
+    cd "$dir"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+    export HOME="$dir.home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+    export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
+    export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
+    export GIT_CONFIG_COUNT=3 \
+      GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
+      GIT_CONFIG_KEY_1=core.autocrlf GIT_CONFIG_VALUE_1=false \
+      GIT_CONFIG_KEY_2=gc.auto GIT_CONFIG_VALUE_2=0
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    # nonascii_files <version>: src/Wide.txt and src/Other.txt; version 2 rewrites every fifth line of both.
+    nonascii_files() {
+      python3 -I - "$1" src/Wide.txt src/Other.txt <<'PY_FILES'
+import sys
+
+version = int(sys.argv[1])
+# Fixed tables (no locale, no randomness): the same bytes on every run.
+cjk = "春夏秋冬日月火水木金土山川田人口目耳手足雨風雪花鳥魚犬猫空海天地東西南北上下左右中大小高低長短新古白黒赤青朝昼夜星森林竹石光音"
+accents = "àéîõüçñåøßÿÉÈÊËệơưăđ"
+emoji = ["\U0001F642", "\U0001F680", "\U0001F30D", "\U0001F389", "✅"]
+wide = []
+for i in range(1, 10001):
+    count = (10, 30, 50, 70)[i % 4]
+    start = (i * 7) % len(cjk)
+    han = "".join(cjk[(start + k) % len(cjk)] for k in range(count))
+    latin = "".join(accents[(i + k) % len(accents)] for k in range(10))
+    mark = emoji[i % len(emoji)]
+    if version == 2 and i % 5 == 0:
+        wide.append(f"{i:05d} 改 {latin} {han} {mark}{mark}")
+    else:
+        wide.append(f"{i:05d} {han} {latin} {mark}")
+other = []
+for i in range(1, 3001):
+    if version == 2 and i % 5 == 0:
+        other.append(f"line {i:04d}: changed in the second version, value {i * 3}")
+    else:
+        other.append(f"line {i:04d}: the first version, value {i}")
+with open(sys.argv[2], "w", encoding="utf-8", newline="\n") as f:
+    f.write("\n".join(wide) + "\n")
+with open(sys.argv[3], "w", encoding="ascii", newline="\n") as f:
+    f.write("\n".join(other) + "\n")
+PY_FILES
+    }
+    printf '# Non-ASCII diff fixture\n\nsrc/Wide.txt has 10,000 lines of wrapped non-ASCII text.\n' >README.md
+    nonascii_files 1
+    git add README.md src/Wide.txt src/Other.txt
+    GIT_AUTHOR_DATE="1767229200 +0000" GIT_COMMITTER_DATE="1767229200 +0000" git commit -q -m "Add the wide file"
+    nonascii_files 2
+    git add src/Wide.txt src/Other.txt
+    GIT_AUTHOR_DATE="1767232800 +0000" GIT_COMMITTER_DATE="1767232800 +0000" \
+      git commit -q -m "Rewrite every fifth line"
+    [ "$(git diff-tree --no-commit-id --numstat HEAD -- src/Wide.txt | cut -f1,2)" = "$(printf '2000\t2000')" ] \
+      || die "fx-diff-nonascii: HEAD does not rewrite 2,000 lines of src/Wide.txt"
+    [ "$(git diff-tree --no-commit-id --numstat HEAD -- src/Other.txt | cut -f1,2)" = "$(printf '600\t600')" ] \
+      || die "fx-diff-nonascii: HEAD does not rewrite 600 lines of src/Other.txt"
+    [ "$(git show HEAD:src/Wide.txt | wc -l | tr -d ' ')" = 10000 ] || die "fx-diff-nonascii: src/Wide.txt is not 10,000 lines"
+    local size
+    for size in "$(git cat-file -s HEAD:src/Wide.txt)" "$(git cat-file -s HEAD~1:src/Wide.txt)"; do
+      [ "$size" -lt 2097152 ] || die "fx-diff-nonascii: src/Wide.txt is over the 2 MiB diff limit ($size bytes)"
+    done
+    [ "$(git show HEAD:src/Wide.txt | LC_ALL=C grep -c -v '[^ -~]' || true)" = 0 ] \
+      || die "fx-diff-nonascii: a line of src/Wide.txt is ASCII only"
   )
   rm -rf "$dir.home"
 }
@@ -10013,6 +10114,138 @@ sys.exit(1 if failed else 0)
 PY
 }
 
+check_diff() {
+  [ $# -eq 1 ] || usage
+  [ -d "$1" ] || die "no such folder: $1"
+  python3 -I - "$1" <<'PY'
+import json
+import os
+import re
+import sys
+
+folder = sys.argv[1]
+MISSING = object()
+GAP_MS = 100
+TOLERANCE = 1.0
+failed = False
+
+
+def v(value, limit=300):
+    """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def show(value):
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{k} {show(x)}" for k, x in value.items()) + "}"
+    return v(value, 80) if isinstance(value, str) else type(value).__name__
+
+
+def row(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed |= not ok
+
+
+number = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+count = lambda x: isinstance(x, int) and not isinstance(x, bool)
+place = lambda x: isinstance(x, dict) and count(x.get("row")) and number(x.get("top")) and number(x.get("offset"))
+field = lambda x, key: x.get(key) if isinstance(x, dict) else MISSING
+
+found = []
+for case in ("reload", "new-file", "comment-box", "nonascii-10k"):
+    name = f"diff-{case}.json"
+    for p in (os.path.join(folder, name), os.path.join(folder, "Probes", name), os.path.join(folder, "Probes\\" + name)):
+        if os.path.isfile(p):
+            found.append((case, p))
+            break
+if len(found) != 1:
+    print(f"FAIL  {v(folder)} holds exactly one diff-<case>.json (or under Probes/): found {len(found)}")
+    print("check-diff: FAIL")
+    sys.exit(1)
+case, path = found[0]
+probe = None
+try:
+    with open(path, encoding="utf-8-sig") as f:
+        probe = json.load(f)
+except (OSError, ValueError):
+    probe = None
+if not isinstance(probe, dict):
+    print(f"FAIL  diff-{case}.json is a readable JSON object")
+    print("check-diff: FAIL")
+    sys.exit(1)
+
+row(probe.get("case") == case, f"case {case}: probe {show(probe.get('case', MISSING))}")
+refused = probe.get("refused", MISSING)
+row(refused is False, f"not refused: {show(refused)} {v(probe.get('refusal')) if refused is True else ''}".rstrip())
+if refused is True:
+    print("check-diff: FAIL")
+    sys.exit(1)
+verdict, step = probe.get("ok", MISSING), probe.get("failedStep")
+row(verdict is True and step is None,
+    f"runner verdict ok true, failedStep null: ok {show(verdict)}, failedStep {v(step)}, error {v(probe.get('error'))}")
+text = probe.get("firstDrawnText", MISSING)
+row(isinstance(text, str) and text.strip() != "", f"rows drawn after the action (firstDrawnText set): {show(text)}")
+
+before, after = probe.get("before", MISSING), probe.get("after", MISSING)
+print(f"INFO  mode {show(probe.get('mode', MISSING))}, wraps {show(probe.get('wraps', MISSING))}, "
+      f"rows {show(probe.get('rows', MISSING))}, before {show(before)}, after {show(after)}")
+if case == "reload":
+    row(place(before) and before["offset"] > 0, f"scrolled before the reload (before.offset > 0): {show(before)}")
+    row(probe.get("reloaded") is True, f"read again quietly (reloaded true): {show(probe.get('reloaded', MISSING))}")
+    row(place(before) and place(after) and before["row"] == after["row"],
+        f"the same top row across the reload: before {show(field(before, 'row'))}, after {show(field(after, 'row'))}")
+    row(place(before) and place(after) and abs(before["top"] - after["top"]) <= TOLERANCE,
+        f"its top within {TOLERANCE:g} epx: before {show(field(before, 'top'))}, after {show(field(after, 'top'))}")
+elif case == "new-file":
+    row(place(before) and before["offset"] > 0, f"the first file scrolled (before.offset > 0): {show(before)}")
+    rows, shown = probe.get("rows", MISSING), probe.get("viewportRows", MISSING)
+    row(count(rows) and count(shown) and rows > shown,
+        f"the other file is longer than the viewport (rows > viewportRows): rows {show(rows)}, viewportRows {show(shown)}")
+    row(place(after) and after["row"] == 0 and abs(after["offset"]) < 0.5,
+        f"the other file opens at its top (row 0, offset 0): {show(after)}")
+elif case == "comment-box":
+    row(place(before) and before["offset"] > 0, f"scrolled before the box opened (before.offset > 0): {show(before)}")
+    box = probe.get("boxRow", MISSING)
+    row(probe.get("boxOpened") is True, f"the box opened under the first line: {show(probe.get('boxOpened', MISSING))}")
+    row(count(box) and place(before) and box >= before["row"],
+        f"the box at or below the top row (boxRow >= before.row): boxRow {show(box)}")
+    tops = probe.get("rowTops", MISSING)
+    tops = [t for t in tops if isinstance(t, dict)] if isinstance(tops, list) else []
+    moved = [t for t in tops if not (number(t.get("before")) and number(t.get("after"))
+                                     and abs(t["before"] - t["after"]) <= TOLERANCE)]
+    detail = "none recorded" if not tops else "all" if not moved else ", ".join(
+        f"row {show(t.get('row'))} {show(t.get('before'))} -> {show(t.get('after'))}" for t in moved)
+    row(len(tops) >= 1 and not moved,
+        f"the rows above the box kept their place (within {TOLERANCE:g} epx, {len(tops)} rows): {detail}")
+    row(place(before) and place(after) and before["row"] == after["row"]
+        and abs(before["offset"] - after["offset"]) <= TOLERANCE,
+        f"the top row and the offset kept: before {show(before)}, after {show(after)}")
+    print(f"INFO  box bottom {show(probe.get('boxBottom', MISSING))} epx in lines held to "
+          f"{show(probe.get('heldHeight', MISSING))} epx (a box past the bottom scrolls into view, which moves the rows)")
+else:
+    wraps, rows = probe.get("wraps", MISSING), probe.get("rows", MISSING)
+    row(wraps is True, f"Wrap Lines on: {show(wraps)}")
+    row(count(rows) and rows >= 10000, f"rows >= 10,000: {show(rows)}")
+    for key in ("wrappedRows", "guessedTexts", "measuredTexts"):
+        value = probe.get(key, MISSING)
+        row(count(value) and value > 0, f"{key} > 0: {show(value)}")
+    gap = probe.get("maxGapMs", MISSING)
+    row(number(gap) and gap < GAP_MS, f"no UI frame gap of {GAP_MS} ms or more while measuring: maxGapMs {show(gap)}")
+    print(f"INFO  shownMs {show(probe.get('shownMs', MISSING))}, measuredMs {show(probe.get('measuredMs', MISSING))}, "
+          f"frames {show(probe.get('frames', MISSING))}")
+steps = probe.get("steps")
+print("INFO  steps: " + (", ".join(v(s, 30) for s in steps) if isinstance(steps, list) else "missing"))
+print("check-diff: FAIL" if failed else "check-diff: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
 check_rows() {
   [ $# -eq 2 ] || usage
   local fixture="$1" rows="$2"
@@ -14466,6 +14699,7 @@ case "$command" in
   check-prefs-live) check_prefs_live "$@" ;;
   check-settings) check_settings "$@" ;;
   check-palette) check_palette "$@" ;;
+  check-diff) check_diff "$@" ;;
   check-rows) check_rows "$@" ;;
   check-scroll) check_scroll "$@" ;;
   dump) dump "$@" ;;

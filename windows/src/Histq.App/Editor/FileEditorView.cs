@@ -76,7 +76,7 @@ internal sealed partial class FileEditorView : Grid
     private readonly List<TextEdit> _redo = [];
     private readonly FontFamily _codeFont = new(CodeFont);
     private readonly Brush _numberBrush = new SolidColorBrush(DiffPalette.Current.LineNumber);
-    private readonly double _fontSize;
+    private double _fontSize;
 
     private ScrollViewer? _scroll;
 
@@ -309,6 +309,28 @@ internal sealed partial class FileEditorView : Grid
         ITextSelection selection = _box.Document.Selection;
         selection.SetRange(start, start + length);
         selection.ScrollIntoView(PointOptions.None);
+    }
+
+    /// <summary>The code font size (codeFontSize): the text, the line numbers and the ruler's width follow at once
+    /// (View › Zoom; M11 task 8.5). UI thread.</summary>
+    internal double CodeFontSize
+    {
+        get => _fontSize;
+        set
+        {
+            if (!double.IsFinite(value) || value == _fontSize || _released)
+                return;
+            _fontSize = value;
+            _box.FontSize = value;
+            foreach (UIElement child in _ruler.Children)
+            {
+                if (child is TextBlock label)
+                    label.FontSize = value;
+            }
+
+            ShowRulerWidth();
+            QueueRuler();
+        }
     }
 
     /// <summary>The view is dropped: no read, colour or search runs any more.</summary>

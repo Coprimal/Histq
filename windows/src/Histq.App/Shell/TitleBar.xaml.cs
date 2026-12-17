@@ -42,6 +42,10 @@ public sealed partial class TitleBar : UserControl
     private MenuFlyoutItem _redoItem = null!;
     private MenuFlyoutItem _applyPatchItem = null!;
     private MenuFlyoutItem _applyClipboardItem = null!;
+
+    /// <summary>View › Zoom In and Zoom Out: greyed at either end of the code font sizes (M11 task 8.5).</summary>
+    private MenuFlyoutItem _zoomInItem = null!;
+    private MenuFlyoutItem _zoomOutItem = null!;
     private MenuFlyoutItem _showInExplorerItem = null!;
     private MenuFlyoutItem _fileHistoryItem = null!;
 
@@ -233,8 +237,10 @@ public sealed partial class TitleBar : UserControl
 
         view.Items.Add(Keyed(ShortcutCommand.ResetLayout));
         view.Items.Add(new MenuFlyoutSeparator());
-        view.Items.Add(Keyed(ShortcutCommand.ZoomIn));
-        view.Items.Add(Keyed(ShortcutCommand.ZoomOut));
+        _zoomInItem = Keyed(ShortcutCommand.ZoomIn);
+        view.Items.Add(_zoomInItem);
+        _zoomOutItem = Keyed(ShortcutCommand.ZoomOut);
+        view.Items.Add(_zoomOutItem);
         view.Items.Add(Keyed(ShortcutCommand.ActualSize));
         view.Items.Add(new MenuFlyoutSeparator());
         view.Items.Add(AfterMenu("Customize Command Bar…",
@@ -281,6 +287,10 @@ public sealed partial class TitleBar : UserControl
             _showInExplorerItem.IsEnabled = _fileHistoryItem.IsEnabled = _window.SelectedSession is not null;
             foreach ((MenuFlyoutItem item, ShortcutCommand command) in _repoItems)
                 item.IsEnabled = _window.CommandBar.CanRunRepoCommand(command);
+            // Nothing to zoom past either end of the sizes (HistqApp.swift zoomedCodeFontSize at d4ecc67).
+            double size = _window.Manager.Preferences.Get<double>(PrefKey.CodeFontSize);
+            _zoomInItem.IsEnabled = Settings.AppearancePane.CodeFontSizes.Any(listed => listed > size);
+            _zoomOutItem.IsEnabled = Settings.AppearancePane.CodeFontSizes.Any(listed => listed < size);
             UpdateTerminalItem();
             UpdateLayoutItems();
             UpdateHistoryItems();

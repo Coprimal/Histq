@@ -84,6 +84,12 @@ internal sealed partial class ConflictEditorView : Grid
     private static readonly ThreeWayMerge Empty = new((byte[]?)null, Array.Empty<byte>(), Array.Empty<byte>());
 
     private readonly RepoTabSession _session;
+
+    /// <summary>The code font size followed live (<see cref="WindowManager.PreferenceChanged"/>, on the write worker;
+    /// View › Zoom, M11 task 8.5): the panes and Output take it, until <see cref="Release"/>.</summary>
+    private readonly Preferences _preferences;
+    private readonly Action<PrefKey> _onPreference;
+    private readonly DispatcherQueue _dispatcher;
     private readonly ScrollSync _sync = new();
     private readonly ConflictLinePane _a;
     private readonly ConflictLinePane _b;
@@ -153,6 +159,8 @@ internal sealed partial class ConflictEditorView : Grid
     internal ConflictEditorView(RepoTabSession session, WindowManager manager)
     {
         _session = session;
+        _preferences = manager.Preferences;
+        _dispatcher = DispatcherQueue.GetForCurrentThread();
         double fontSize = manager.Preferences.Get<double>(PrefKey.CodeFontSize);
         RowSpacing = 8;
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -390,6 +398,8 @@ internal sealed partial class ConflictEditorView : Grid
         _spinnerTimer.Tick += (_, _) => ShowSpinner();
 
         _session.ConflictChanged += OnConflictChanged;
+        _onPreference = OnPreferenceChanged;
+        WindowManager.PreferenceChanged += _onPreference;
     }
 
     /// <summary>The close button: the repo layout closes the editor (the graph shows again).</summary>
@@ -465,6 +475,7 @@ internal sealed partial class ConflictEditorView : Grid
         if (_released)
             return;
         _released = true;
+        WindowManager.PreferenceChanged -= _onPreference;
         _session.ConflictChanged -= OnConflictChanged;
         _spinnerTimer.Stop();
         _sync.Clear();
@@ -474,6 +485,22 @@ internal sealed partial class ConflictEditorView : Grid
         foreach (AIHookButton button in _explain.Concat(_resolve).Concat(_suggestAll))
             button.Release();
         _document = null;
+    }
+
+    /// <summary>The code font size changed (write worker): the panes and Output take it on the UI thread.</summary>
+    private void OnPreferenceChanged(PrefKey key)
+    {
+        if (_released || key != PrefKey.CodeFontSize)
+            return;
+        double size = _preferences.Get<double>(PrefKey.CodeFontSize);
+        _dispatcher.TryEnqueue(() =>
+        {
+            if (_released)
+                return;
+            _a.CodeFontSize = size;
+            _b.CodeFontSize = size;
+            _output.CodeFontSize = size;
+        });
     }
 
     private void OnConflictChanged()

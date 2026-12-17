@@ -66,7 +66,14 @@ namespace Histq.App.Diff;
 /// stage, unstage or discard a working tree file's lines, or revert a commit's lines into the working tree, through the
 /// session (<see cref="RepoTabSession.ApplyLinesAsync"/>). Discard and Revert ask first with the Mac's texts. While the
 /// write runs the buttons are disabled; after it, a working tree file's diff is read again quietly (the rows stay until
-/// the new ones replace them, at the same scroll), since its status entry may not change ("MM" stays "MM").
+/// the new ones replace them, with the rows on screen kept in place), since its status entry may not change ("MM" stays
+/// "MM").
+/// </para>
+/// <para>
+/// A file over the size limit offers Load Anyway, which reads it past the limit until another file opens; a diff read
+/// with whitespace ignored that has no change offers Show Whitespace Changes (DiffView.swift 622-636 at d4ecc67). The
+/// lines and the editor follow the code font size live (View › Zoom In / Zoom Out / Actual Size, Settings), until the
+/// view is released.
 /// </para>
 /// </summary>
 public sealed partial class DiffView : UserControl
@@ -120,6 +127,16 @@ public sealed partial class DiffView : UserControl
     /// <summary>The open file is a commit's the user can revert lines of (not a stash's nor a compare's).</summary>
     private bool _reverts;
 
+    /// <summary>Load Anyway was pressed: the open file is read past the size limit (until another file opens).</summary>
+    private bool _ignoresSizeLimit;
+
+    /// <summary>What the notice's button does now (Back to Diff, Load Anyway, Show Whitespace Changes).</summary>
+    private Action? _noticeAction;
+
+    /// <summary>The code font size followed live (<see cref="WindowManager.PreferenceChanged"/>, on the write worker).</summary>
+    private readonly Action<PrefKey> _onPreference;
+    private readonly DispatcherQueue _dispatcher;
+
     /// <summary>A hunk or line write runs: the lines' buttons stay disabled until it ended and the diff read after it
     /// shows (no load that lands meanwhile enables them).</summary>
     private bool _lineWrite;
@@ -150,6 +167,9 @@ public sealed partial class DiffView : UserControl
         _wraps = manager.Preferences.Get<bool>(PrefKey.DiffWrapLines);
         _ignoresWhitespace = manager.Preferences.Get<bool>(PrefKey.DiffIgnoreWhitespace);
         Table.CodeFontSize = manager.Preferences.Get<double>(PrefKey.CodeFontSize);
+        _dispatcher = DispatcherQueue.GetForCurrentThread();
+        _onPreference = OnPreferenceChanged;
+        WindowManager.PreferenceChanged += _onPreference;
         Table.ApplyRequested += (action, lines, file) => _ = ApplyAsync(action, lines, file);
 
         foreach (DiffMode mode in new[] { DiffMode.Diff, DiffMode.Split, DiffMode.Full })
@@ -198,7 +218,7 @@ public sealed partial class DiffView : UserControl
             PaletteResources.Brush("PressedFillBrush"));
         _edit.Click += (_, _) => _session.OpenEditor();
         ModeButtons.Children.Add(_edit);
-        NoticeBack.Click += (_, _) => _session.ShowDiffUnderEditor();
+        NoticeBack.Click += (_, _) => _noticeAction?.Invoke();
         _session.EditorChanged += OnEditorChanged;
 
         _find = FilesCard.HeaderButton(FindGlyph, "Find in File (Ctrl+F)", 0);
@@ -352,6 +372,7 @@ public sealed partial class DiffView : UserControl
     internal void Open(FileTarget target)
     {
         _target = target;
+        _ignoresSizeLimit = false;
         _reverts = target.Wip is null && target.Compare is null && RevertsCommit?.Invoke(target) == true;
         ShowHeader(target);
         // The edited file with its Edit tab showing (Edit File, a row of the same file again): its editor, no diff read.
@@ -402,6 +423,7 @@ public sealed partial class DiffView : UserControl
     internal void Release()
     {
         _released = true;
+        WindowManager.PreferenceChanged -= _onPreference;
         _session.EditorChanged -= OnEditorChanged;
         Cancel();
         _findBar.Release();
@@ -459,13 +481,15 @@ public sealed partial class DiffView : UserControl
         DispatcherQueue dispatcher = DispatcherQueue;
         RepoTabSession session = _session;
         bool ignoresWhitespace = _ignoresWhitespace;
+        bool ignoresSizeLimit = _ignoresSizeLimit;
         _ = Task.Run(async () =>
         {
             FileDiffDetail? detail = null;
             string? failure = null;
             try
             {
-                detail = await session.ReadFileDiffAsync(target, ignoresWhitespace, ct).ConfigureAwait(false);
+                detail = await session.ReadFileDiffAsync(target, ignoresWhitespace, ct, ignoresSizeLimit)
+                    .ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -537,7 +561,8 @@ public sealed partial class DiffView : UserControl
                 break;
             case FileDiffContent.TooLarge:
                 ShowNotice(NoticeGlyph, "This file is " + FileListView.FormatSize(detail.Size) + ", over the "
-                    + FileListView.FormatLimit(RepoTabSession.FileSizeLimit) + " Histq shows at once.");
+                    + FileListView.FormatLimit(RepoTabSession.FileSizeLimit) + " Histq shows at once.",
+                    "Load Anyway", LoadAnyway);
                 break;
             case FileDiffContent.SizeUnknown:
                 ShowNotice(NoticeGlyph, "Histq couldn't tell this file's size, so it does not show its diff.");
@@ -548,6 +573,10 @@ public sealed partial class DiffView : UserControl
                 Table.Show(null, _mode, _wraps);
                 HideImages();
                 ShowSubmodule(target, quiet: keepScroll);
+                break;
+            case FileDiffContent.Unchanged when detail.IgnoresWhitespace:
+                ShowNotice(NoticeGlyph, "Only whitespace changed in this file.", "Show Whitespace Changes",
+                    () => SetIgnoresWhitespace(false));
                 break;
             default:
                 ShowNotice(NoticeGlyph, detail.IgnoresWhitespace
@@ -561,8 +590,19 @@ public sealed partial class DiffView : UserControl
         _search.ContentChanged();
     }
 
-    /// <summary>A notice instead of lines (the counts hidden).</summary>
-    private void ShowNotice(string glyph, string message)
+    /// <summary>Load Anyway: the open file read again past the size limit (its skeleton first), until another file
+    /// opens (RepoSession.loadFileAnyway at d4ecc67).</summary>
+    private void LoadAnyway()
+    {
+        if (_released || _target is not { } target)
+            return;
+        _ignoresSizeLimit = true;
+        Load(target);
+    }
+
+    /// <summary>A notice instead of lines (the counts hidden), with a button titled <paramref name="action"/> that
+    /// runs <paramref name="run"/> (none without one).</summary>
+    private void ShowNotice(string glyph, string message, string? action = null, Action? run = null)
     {
         EndLineWriteBusy();
         HidePlaceholder();
@@ -572,9 +612,38 @@ public sealed partial class DiffView : UserControl
         CountsPanel.Visibility = Visibility.Collapsed;
         NoticeIcon.Glyph = glyph;
         NoticeText.Text = message;
-        NoticeBack.Visibility = Visibility.Collapsed;
+        ShowNoticeButton(action, run);
         NoticePanel.Visibility = Visibility.Visible;
         ShowControls();
+    }
+
+    /// <summary>The notice's button titled <paramref name="title"/>, running <paramref name="run"/>; hidden for
+    /// none.</summary>
+    private void ShowNoticeButton(string? title, Action? run)
+    {
+        _noticeAction = title is null ? null : run;
+        NoticeBack.Visibility = title is null ? Visibility.Collapsed : Visibility.Visible;
+        if (title is null)
+            return;
+        NoticeBack.Content = title;
+        AutomationProperties.SetName(NoticeBack, title);
+    }
+
+    /// <summary>Settings, the palette, the AI chat or View › Zoom changed the code font size: the lines and the editor
+    /// take it at once. Runs on the write worker; read there, applied on the UI thread.</summary>
+    private void OnPreferenceChanged(PrefKey key)
+    {
+        if (_released || key != PrefKey.CodeFontSize)
+            return;
+        double size = _manager.Preferences.Get<double>(PrefKey.CodeFontSize);
+        _dispatcher.TryEnqueue(() =>
+        {
+            if (_released)
+                return;
+            Table.CodeFontSize = size;
+            if (_editor is { } editor)
+                editor.CodeFontSize = size;
+        });
     }
 
     /// <summary>The header: the status glyph in its colour, "folder / name" (the folder dimmed; sanitized here), the
@@ -906,7 +975,12 @@ public sealed partial class DiffView : UserControl
             else
             {
                 DropEditorView();
-                view = new FileEditorView(editor.Path, _manager) { Wraps = _wraps };
+                // The size of now (the view reads it once; a later change comes through OnPreferenceChanged).
+                view = new FileEditorView(editor.Path, _manager)
+                {
+                    Wraps = _wraps,
+                    CodeFontSize = _manager.Preferences.Get<double>(PrefKey.CodeFontSize),
+                };
                 view.TextEdited += _session.MarkEditorEdited;
                 view.SaveRequested += SaveFromEditor;
                 _editor = view;
@@ -947,7 +1021,7 @@ public sealed partial class DiffView : UserControl
             ? NoticeGlyph
             : WarningGlyph;
         NoticeText.Text = DisplayText.Sanitize(refused.Message);
-        NoticeBack.Visibility = Visibility.Visible;
+        ShowNoticeButton("Back to Diff", _session.ShowDiffUnderEditor);
         NoticePanel.Visibility = Visibility.Visible;
     }
 
@@ -969,7 +1043,7 @@ public sealed partial class DiffView : UserControl
         _editing = false;
         EditorHost.Visibility = Visibility.Collapsed;
         DiskNotice.Visibility = Visibility.Collapsed;
-        NoticeBack.Visibility = Visibility.Collapsed;
+        ShowNoticeButton(null, null);
         NoticePanel.Visibility = Visibility.Collapsed;
         HidePlaceholder();
         Table.Visibility = Visibility.Visible;

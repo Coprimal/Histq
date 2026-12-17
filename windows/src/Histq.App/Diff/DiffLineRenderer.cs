@@ -50,6 +50,14 @@ internal sealed class DiffPalette
     public Color Selection { get; } = PaletteResources.Color("SelectedFillColor");
     public Color SelectionEdge { get; } = PaletteResources.Color("BrandAccentColor");
     public Color Hover { get; } = PaletteResources.Color("HoverFillColor");
+
+    /// <summary>Full file's change ruler: the signs' colours at 85 % (DiffChangeRuler.draw at d4ecc67).</summary>
+    public Color RulerAdded => WithAlpha(AddedSign, 0.85);
+
+    public Color RulerRemoved => WithAlpha(RemovedSign, 0.85);
+
+    /// <summary>Text selected by a drag in a line (Palette.diffTextSelection at d4ecc67): the accent at 35 %.</summary>
+    public Color TextSelection { get; } = WithAlpha(PaletteResources.Color("BrandAccentColor"), 0.35);
     public Color Text { get; }
 
     /// <summary>Stage's button: the added sign at half strength.</summary>
@@ -78,6 +86,14 @@ internal sealed class DiffPalette
 internal readonly record struct DiffFoundSlice(DiffSearchMatch[]? Matches, int From, int To, int Current, int Token)
 {
     public bool IsEmpty => Matches is null || From >= To;
+}
+
+/// <summary>The part of a line's display text a drag selected (DiffLineDrawing.Selection in DiffLineTable.swift at
+/// d4ecc67): UTF-16 offsets <paramref name="Start"/> to <paramref name="End"/>, and whether the selection goes on past
+/// the line's end (one more column is marked). A struct: the draw passes it per line without allocating.</summary>
+internal readonly record struct DiffTextMark(int Start, int End, bool ThroughEnd)
+{
+    public bool IsEmpty => End <= Start && !ThroughEnd;
 }
 
 /// <summary>Where a line's parts go in its cell (epx, viewport x): the cell's left and right edges (the row, or a Split
@@ -141,8 +157,6 @@ internal sealed class DiffLineRenderer : IDisposable
         _text = NewFormat(size, CanvasWordWrapping.NoWrap);
         _clipText = NewFormat(size, CanvasWordWrapping.NoWrap);
         _clipText.Options = CanvasDrawTextOptions.Clip;
-        _wrap = NewFormat(size, CanvasWordWrapping.Character);
-        _wrap.VerticalAlignment = CanvasVerticalAlignment.Top;
         _number = NewFormat(size - 1, CanvasWordWrapping.NoWrap);
         _number.HorizontalAlignment = CanvasHorizontalAlignment.Right;
         _hunk = NewFormat(size - 1, CanvasWordWrapping.NoWrap);
@@ -157,12 +171,24 @@ internal sealed class DiffLineRenderer : IDisposable
         HunkCharWidth = (float)(Metrics.CharWidth * (size - 1) / size);
 
         float tab = (float)(DiffRowPaint.TabWidth * Metrics.CharWidth);
-        foreach (CanvasTextFormat format in new[] { _text, _clipText, _wrap })
+        foreach (CanvasTextFormat format in new[] { _text, _clipText })
             format.IncrementalTabStop = tab;
-        float spacing = (float)Metrics.WrapLineHeight;
-        _wrap.LineSpacingMode = CanvasLineSpacingMode.Uniform;
-        _wrap.LineSpacing = spacing;
-        _wrap.LineSpacingBaseline = spacing * 0.8f;
+        _wrap = WrapFormat(Metrics);
+    }
+
+    /// <summary>The wrapped text's format at <paramref name="m"/>'s size: by character, from the top, tabs to the next
+    /// stop, a fixed line height. Its own for each caller: the draw's on the UI thread, a background measure's
+    /// (<see cref="MeasureAll"/>) on its thread.</summary>
+    private static CanvasTextFormat WrapFormat(DiffMetrics m)
+    {
+        CanvasTextFormat wrap = NewFormat((float)m.FontSize, CanvasWordWrapping.Character);
+        wrap.VerticalAlignment = CanvasVerticalAlignment.Top;
+        wrap.IncrementalTabStop = (float)(DiffRowPaint.TabWidth * m.CharWidth);
+        float spacing = (float)m.WrapLineHeight;
+        wrap.LineSpacingMode = CanvasLineSpacingMode.Uniform;
+        wrap.LineSpacing = spacing;
+        wrap.LineSpacingBaseline = spacing * 0.8f;
+        return wrap;
     }
 
     /// <summary>The sizes at this font size and the measured column width.</summary>
@@ -177,11 +203,48 @@ internal sealed class DiffLineRenderer : IDisposable
     /// <summary>How many lines <paramref name="text"/> (a non-ASCII display text) takes wrapped at
     /// <paramref name="columns"/>, laid out as the wrapped draw lays it out. Not a draw call: the layout build asks it,
     /// outside any frame.</summary>
-    public int MeasureLines(string text, int columns)
+    public int MeasureLines(string text, int columns) => MeasureLines(_wrap, Metrics, text, columns);
+
+    private static int MeasureLines(CanvasTextFormat wrap, DiffMetrics m, string text, int columns)
     {
         using var layout = new CanvasTextLayout(
-            CanvasDevice.GetSharedDevice(), text, _wrap, (float)Metrics.WrapWidth(columns), 1_000_000);
+            CanvasDevice.GetSharedDevice(), text, wrap, (float)m.WrapWidth(columns), 1_000_000);
         return Math.Max(1, layout.LineCount);
+    }
+
+    /// <summary>
+    /// The lines of each of <paramref name="texts"/> (non-ASCII display texts) wrapped at <paramref name="columns"/>
+    /// with <paramref name="m"/>'s font, laid out as the wrapped draw lays them out, by text; null once
+    /// <paramref name="ct"/> is cancelled. Off the UI thread (DiffWrapMeasure.measuredOffMain in DiffLineTable.swift at
+    /// d4ecc67, 6f6274e), with a text format of its own: about 50 µs a line of CJK.
+    /// </summary>
+    public static Dictionary<string, int>? MeasureAll(
+        DiffMetrics m, int columns, IReadOnlyList<string> texts, CancellationToken ct)
+    {
+        using CanvasTextFormat wrap = WrapFormat(m);
+        var lines = new Dictionary<string, int>(texts.Count, StringComparer.Ordinal);
+        foreach (string text in texts)
+        {
+            if (ct.IsCancellationRequested)
+                return null;
+            if (!lines.ContainsKey(text))
+                lines[text] = MeasureLines(wrap, m, text, columns);
+        }
+
+        return lines;
+    }
+
+    /// <summary>The UTF-16 offset in row <paramref name="key"/>'s drawn layout nearest (<paramref name="x"/>,
+    /// <paramref name="y"/>), from the layout's origin (a text selection's end); false when the row has no layout (a
+    /// monospaced line drawn in pieces: its columns tell).</summary>
+    public bool TryOffsetAt(long key, float x, float y, out int offset)
+    {
+        offset = 0;
+        if (!_layouts.TryGetValue(key, out CachedLayout? cached))
+            return false;
+        cached.Layout.HitTest(x, y, out CanvasTextLayoutRegion region, out bool trailing);
+        offset = Math.Clamp(region.CharacterIndex + (trailing ? region.CharacterCount : 0), 0, cached.TextLength);
+        return true;
     }
 
     /// <summary>A hunk header: its blue band across the row with its edges, and its range text from the left, cut
@@ -225,7 +288,7 @@ internal sealed class DiffLineRenderer : IDisposable
     /// </summary>
     public void DrawLine(
         CanvasDrawingSession ds, long key, DiffRow row, string? first, string? second, in DiffCell cell, float top,
-        float height, in DiffFoundSlice found, bool selected = false)
+        float height, in DiffFoundSlice found, bool selected = false, in DiffTextMark mark = default)
     {
         DiffPalette palette = DiffPalette.Current;
         DiffMetrics m = Metrics;
@@ -251,9 +314,9 @@ internal sealed class DiffLineRenderer : IDisposable
 
         DiffRowPaint paint = row.Paint;
         if (cell.WrapWidth <= 0 && paint.IsMonospace)
-            DrawPieces(ds, row.Kind, paint, cell, top, height, palette, found);
+            DrawPieces(ds, row.Kind, paint, cell, top, height, palette, found, mark);
         else
-            DrawLayout(ds, key, row.Kind, paint, row.Tokens, row.Emphasis, cell, top, height, palette, found);
+            DrawLayout(ds, key, row.Kind, paint, row.Tokens, row.Emphasis, cell, top, height, palette, found, mark);
     }
 
     /// <summary>
@@ -269,9 +332,9 @@ internal sealed class DiffLineRenderer : IDisposable
         DiffPalette palette = DiffPalette.Current;
         DrawNumber(ds, number, cell.NumberX, top, cell.SignX - cell.NumberX, (float)Metrics.LineHeight, palette);
         if (cell.WrapWidth <= 0 && paint.IsMonospace)
-            DrawPieces(ds, DiffRowKind.Context, paint, cell, top, height, palette, default);
+            DrawPieces(ds, DiffRowKind.Context, paint, cell, top, height, palette, default, default);
         else
-            DrawLayout(ds, key, DiffRowKind.Context, paint, tokens, null, cell, top, height, palette, default);
+            DrawLayout(ds, key, DiffRowKind.Context, paint, tokens, null, cell, top, height, palette, default, default);
     }
 
     /// <summary>Split's line between its halves.</summary>
@@ -332,11 +395,21 @@ internal sealed class DiffLineRenderer : IDisposable
     /// those outside the cell skipped (Split cuts the last one at the half's edge).</summary>
     private void DrawPieces(
         CanvasDrawingSession ds, DiffRowKind kind, DiffRowPaint paint, in DiffCell cell, float top, float height,
-        DiffPalette palette, in DiffFoundSlice found)
+        DiffPalette palette, in DiffFoundSlice found, in DiffTextMark mark)
     {
         float cw = (float)Metrics.CharWidth;
         float lineHeight = (float)Metrics.LineHeight;
         float right = cell.Right;
+        if (!mark.IsEmpty)
+        {
+            string text = paint.DisplayText;
+            float x = cell.TextX + DiffTextColumns.ColumnOf(text, mark.Start) * cw;
+            float end = Math.Min(right,
+                cell.TextX + (DiffTextColumns.ColumnOf(text, mark.End) + (mark.ThroughEnd ? 1 : 0)) * cw);
+            if (end > x && end > cell.Left)
+                ds.FillRectangle(Math.Max(x, cell.Left), top, end - Math.Max(x, cell.Left), height, palette.TextSelection);
+        }
+
         if (paint.EmphasisColumns is { } marked)
         {
             float x = cell.TextX + marked.Start * cw;
@@ -411,11 +484,49 @@ internal sealed class DiffLineRenderer : IDisposable
     /// colours.</summary>
     private void DrawLayout(
         CanvasDrawingSession ds, long key, DiffRowKind kind, DiffRowPaint paint, IReadOnlyList<SyntaxToken> tokens,
-        DiffTextRange? emphasis, in DiffCell cell, float top, float height, DiffPalette palette, in DiffFoundSlice found)
+        DiffTextRange? emphasis, in DiffCell cell, float top, float height, DiffPalette palette, in DiffFoundSlice found,
+        in DiffTextMark mark)
     {
         CachedLayout cached = LayoutFor(ds, key, paint, tokens, emphasis, cell, height);
         bool wraps = cell.WrapWidth > 0;
         float y = wraps ? top + (float)Metrics.WrapPadding / 2 : top;
+        if (!mark.IsEmpty)
+        {
+            // Only while text is selected: the regions are found per draw.
+            int start = Math.Min(mark.Start, cached.TextLength);
+            int end = Math.Min(mark.End, cached.TextLength);
+            float lastRight = float.NaN;
+            float lastY = y;
+            if (end > start)
+            {
+                foreach (CanvasTextLayoutRegion region in cached.Layout.GetCharacterRegions(start, end - start))
+                {
+                    Rect box = region.LayoutBounds;
+                    float x = cell.TextX + (float)box.X;
+                    float right = Math.Min(cell.Right, x + (float)box.Width);
+                    if (right > x)
+                    {
+                        ds.FillRectangle(x, wraps ? y + (float)box.Y : top, right - x,
+                            wraps ? (float)box.Height : height, palette.TextSelection);
+                    }
+
+                    lastRight = x + (float)box.Width;
+                    lastY = y + (float)box.Y;
+                }
+            }
+
+            if (mark.ThroughEnd)
+            {
+                float x = float.IsNaN(lastRight) ? cell.TextX + (float)cached.Layout.LayoutBounds.Width : lastRight;
+                float right = Math.Min(cell.Right, x + (float)Metrics.CharWidth);
+                if (right > x)
+                {
+                    ds.FillRectangle(x, wraps ? lastY : top, right - x,
+                        wraps ? (float)Metrics.WrapLineHeight : height, palette.TextSelection);
+                }
+            }
+        }
+
         if (cached.Emphasis is { } regions)
         {
             Color fill = kind == DiffRowKind.Added ? palette.AddedEmphasis : palette.RemovedEmphasis;
