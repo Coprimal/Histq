@@ -164,6 +164,31 @@ public sealed class ThreeWayMergeTests
         Assert.Equal(1, merge.UnresolvedCount);
     }
 
+    // MatchesOutput is true only when nothing outside the edited regions changed (ThreeWayMergeTests.swift, 1b35df3).
+    // Windows: the merge edited is a Clone() of the one shown (the Swift struct's copy), and the edit restamps only its
+    // region, so the Output rows rebuild that region alone.
+    [Fact]
+    public async Task MatchesOutputOutsideEditedRegions()
+    {
+        using var fx = await Repo.CreateAsync();
+        var shown = await fx.LongMergeAsync();
+        var first = shown.ConflictRegions[0];
+
+        var edited = shown.Clone();
+        // No final newline: the merge adds it back, so the line after the region keeps its bytes.
+        edited.SetManualText("hand merged 10\nand one more line", first);
+        Assert.True(edited.MatchesOutput(shown, first, first));
+        Assert.Equal(new LineRange(first, first + 1), edited.ChangedRegions(shown));
+
+        // A change in another region breaks the match for the first region alone, not for the span over both.
+        var second = shown.ConflictRegions[1];
+        edited.SetTicked(true, ThreeWayMerge.Side.B, 1);
+        Assert.False(edited.MatchesOutput(shown, first, first));
+        Assert.True(edited.MatchesOutput(shown, first, second));
+
+        Assert.False(edited.MatchesOutput(shown, first, shown.Regions.Count));
+    }
+
     // gone.txt loads as modify/delete and add.txt as add/add without a base (Swift 126).
     [Fact]
     public async Task OtherConflictKinds()

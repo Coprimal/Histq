@@ -202,6 +202,17 @@
          0.30, the current match at 0.70. -->
     <Color x:Key="DiffFindMatchColor">#4DF2B035</Color>
     <Color x:Key="DiffFindCurrentColor">#B3F2B035</Color>
+    <!-- The conflict editor (GlassStyle.swift Palette.conflict* at d4ecc67, 231-242; ConflictPalette reads them): side A (ours,
+         stage 2) blue, side B (theirs, stage 3) gold, a tick box's check mark on them, an unresolved conflict in Output
+         magenta (its fill at 0.22), an edited region white 0.5 with a white 0.07 fill. The sides' fills are made from
+         A and B (A 0.16, ticked 0.34; B 0.14, ticked 0.32). -->
+    <Color x:Key="ConflictAColor">#FF5E9CF0</Color>
+    <Color x:Key="ConflictBColor">#FFF2B630</Color>
+    <Color x:Key="ConflictCheckColor">#FF1C1C1E</Color>
+    <Color x:Key="ConflictUnresolvedColor">#FFE260B0</Color>
+    <Color x:Key="ConflictUnresolvedFillColor">#38E260B0</Color>
+    <Color x:Key="ConflictEditedColor">#80FFFFFF</Color>
+    <Color x:Key="ConflictEditedFillColor">#12FFFFFF</Color>
     <!-- Syntax colors (GlassStyle.swift Palette.syntax*): keywords pink, strings red, numbers yellow, comments grey, types
          cyan, punctuation white 0.8. -->
     <Color x:Key="SyntaxKeywordColor">#FFFC5FA3</Color>

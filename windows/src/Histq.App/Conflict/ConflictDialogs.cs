@@ -65,8 +65,10 @@ internal static class ConflictDialogs
             content.Children.Add(Text(
                 "Create Conflict Chunks writes Git's conflict markers for the unresolved conflicts; the file stays "
                 + "conflicted.", caption: true));
+            // Wider than the default dialog: its three buttons share the width, and "Create Conflict Chunks" was cut at
+            // 96 DPI (the Mac's card is 500 pt).
             ContentDialogResult result = await Show(new DialogText("You have unresolved conflicts"), content, root,
-                "Save Output", "Create Conflict Chunks");
+                "Save Output", "Create Conflict Chunks", maxWidth: 640);
             return result switch
             {
                 ContentDialogResult.Primary => ConflictSaveAnswer.SaveOutput,
@@ -127,7 +129,7 @@ internal static class ConflictDialogs
     }
 
     private static Task<ContentDialogResult> Show(
-        DialogText title, UIElement content, XamlRoot root, string primary, string secondary)
+        DialogText title, UIElement content, XamlRoot root, string primary, string secondary, double? maxWidth = null)
     {
         var dialog = new ContentDialog
         {
@@ -139,6 +141,8 @@ internal static class ConflictDialogs
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
         };
+        if (maxWidth is { } width)
+            dialog.Resources["ContentDialogMaxWidth"] = width;
         // A TextBlock title gives the dialog no name of its own.
         AutomationProperties.SetName(dialog, title.ToString());
         if (Application.Current.Resources.TryGetValue("DefaultContentDialogStyle", out object? style)

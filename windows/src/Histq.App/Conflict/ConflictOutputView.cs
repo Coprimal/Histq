@@ -15,6 +15,7 @@
 using System.Globalization;
 using Histq.App.Diff;
 using Histq.App.Support;
+using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.Graphics.Canvas;
 using Microsoft.Graphics.Canvas.UI;
@@ -91,16 +92,6 @@ internal sealed partial class ConflictOutputView : UserControl, IConflictScrollV
 
     /// <summary>How close (epx) to an empty region's line a double-click opens that region.</summary>
     private const double EmptyRegionReach = 4;
-
-    /// <summary>An unresolved conflict (GlassStyle.swift Palette.conflictUnresolved, #E260B0, fill at 0.22) and an
-    /// edited region (white at 0.07). Not in <see cref="ConflictPalette"/> yet.</summary>
-    private static readonly Color Unresolved = Color.FromArgb(0xFF, 0xE2, 0x60, 0xB0);
-
-    private static readonly Color UnresolvedFill = Color.FromArgb(0x38, 0xE2, 0x60, 0xB0);
-
-    private static readonly Color EditedFill = Color.FromArgb(0x12, 0xFF, 0xFF, 0xFF);
-
-    private static readonly Color Edited = Color.FromArgb(0x80, 0xFF, 0xFF, 0xFF);
 
     private static readonly Lazy<uint> DoubleClickMs = new(() => new Windows.UI.ViewManagement.UISettings().DoubleClickTime);
 
@@ -575,7 +566,10 @@ internal sealed partial class ConflictOutputView : UserControl, IConflictScrollV
     /// The box's Apply (and the probe's <c>edit@</c> step): <paramref name="boxText"/> mapped onto the region
     /// <paramref name="opened"/> was opened on (<see cref="RegionEdit.Applied"/>) becomes its manual text in a
     /// copy of the shown merge, which the rows then show; one undo step, raised in <see cref="MergeChanged"/>. False
-    /// (nothing changes) when the text is the one the box opened with, or nothing is shown.
+    /// (nothing changes) when the text is the one the box opened with, or nothing is shown. Typing in the box touches
+    /// neither the merge nor the rows (only the box's height follows its lines); on Apply, when the edit left Output
+    /// outside its region as it was (<see cref="ThreeWayMerge.MatchesOutput"/>, the Mac's typed-edit check of 1b35df3),
+    /// only that region's rows are rebuilt, else every line is compared.
     /// </summary>
     private bool ApplyBoxText(RegionEditText opened, string boxText)
     {
@@ -1199,8 +1193,8 @@ internal sealed partial class ConflictOutputView : UserControl, IConflictScrollV
                 if (row < 0)
                 {
                     float band = x0 + PencilColumn;
-                    ds.FillRectangle(band, y, Math.Max(0, width - band), (float)pitch, EditedFill);
-                    ds.FillRectangle(band, y, BarWidth, (float)pitch, Edited);
+                    ds.FillRectangle(band, y, Math.Max(0, width - band), (float)pitch, ConflictPalette.EditedFill);
+                    ds.FillRectangle(band, y, BarWidth, (float)pitch, ConflictPalette.Edited);
                     continue;
                 }
 
@@ -1305,7 +1299,8 @@ internal sealed partial class ConflictOutputView : UserControl, IConflictScrollV
             if (!region.Output.IsEmpty || !IsMarked(region) || (_edit is { } edit && edit.Text.Region == r))
                 continue;
             float y = (float)(DisplayOfLine(region.Output.Start) * LineHeight - _offset);
-            ds.FillRectangle(band, y - 1, Math.Max(0, width - band), 2, region.IsManual ? Edited : Unresolved);
+            Color edge = region.IsManual ? ConflictPalette.Edited : ConflictPalette.Unresolved;
+            ds.FillRectangle(band, y - 1, Math.Max(0, width - band), 2, edge);
         }
     }
 
@@ -1314,11 +1309,11 @@ internal sealed partial class ConflictOutputView : UserControl, IConflictScrollV
     private static (Color Fill, Color? Bar)? Tint(MergeRegion region, int offset, int fromA)
     {
         if (region.IsManual)
-            return (EditedFill, null);
+            return (ConflictPalette.EditedFill, null);
         if (region.Kind != MergeRegionKind.Conflict)
             return null;
         if (region.IsUnresolved)
-            return (UnresolvedFill, Unresolved);
+            return (ConflictPalette.UnresolvedFill, ConflictPalette.Unresolved);
         return offset < fromA ? (ConflictPalette.AFill, ConflictPalette.A) : (ConflictPalette.BFill, ConflictPalette.B);
     }
 

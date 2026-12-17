@@ -2,9 +2,10 @@
 // 320-511: its title, state, uncommitted line, buttons and commits; SubmoduleCommitRow 513-547 through
 // SubmodulePanel.CommitRow) and DiffView.swift 183-186 and 648-650 at d4011a0 (the card as the placeholder while it
 // loads and as the content once loaded). Windows deviations: a WIP target is one side here (the Mac stacks one card per
-// side); the unstaged side's Discard… is left out (Stage New Pointer and Open Submodule are the plan's); a checkout on
-// the recorded commit (only uncommitted files) says so instead of showing no card. Every text is sanitized; git's
-// messages have their URL userinfo removed first.
+// side); the unstaged side's Discard… is left out (Stage and Open Submodule are the plan's); a checkout on the recorded
+// commit (only uncommitted files) says so instead of showing no card. Every text is sanitized; git's messages have their
+// URL userinfo removed first. The card shown is read again when the submodules are (M11 task 10.4: a moved checkout or
+// a new .gitmodules shows without another click).
 using Histq.App.Detail;
 using Histq.App.Graph;
 using Histq.App.Repo;
@@ -24,10 +25,11 @@ namespace Histq.App.Diff;
 /// <summary>
 /// The pointer change of a gitlink file (a commit's, a stash's, a compare's or a WIP side's): "Submodule vendor/lib:
 /// abc1234 → def5678", how it moved ("3 commits ahead", "Added at def5678", "Removed"), the checkout's uncommitted
-/// files, Open Submodule (once checked out) and, for an unstaged move, Stage New Pointer; then the commits between with
-/// their refs. <see cref="Show"/> puts its skeleton in place in the call's frame (unless quiet) and reads the pointer off
-/// the UI thread (<see cref="RepoTabSession.ReadSubmodulePointerAsync"/>); the spinner fades in after SpinnerDelay; the
-/// next <see cref="Show"/> or <see cref="Cancel"/> drops the read. Code only. UI thread.
+/// files, Open Submodule (once checked out) and, for an unstaged move, Stage (SubmodulePanel.swift 416 at d4ecc67);
+/// then the commits between with their refs. <see cref="Show"/> puts its skeleton in place in the call's frame (unless
+/// quiet) and reads the pointer off the UI thread (<see cref="RepoTabSession.ReadSubmodulePointerAsync"/>); the spinner
+/// fades in after SpinnerDelay; the next <see cref="Show"/> or <see cref="Cancel"/> drops the read. While loaded, a
+/// <see cref="RepoTabSession.SubmodulesChanged"/> reads the target shown again in place (quiet). Code only. UI thread.
 /// </summary>
 internal sealed partial class SubmoduleChangeCard : Grid
 {
@@ -76,6 +78,9 @@ internal sealed partial class SubmoduleChangeCard : Grid
     private CancellationTokenSource? _read;
     private int _token;
 
+    /// <summary>The target shown or being read; null after <see cref="Cancel"/>.</summary>
+    private FileTarget? _target;
+
     internal SubmoduleChangeCard(RepoTabSession session, WindowManager manager)
     {
         _session = session;
@@ -120,6 +125,19 @@ internal sealed partial class SubmoduleChangeCard : Grid
             _spinner.IsActive = true;
             _spinner.Opacity = 1;
         };
+
+        // Followed while in the tree only: the session never keeps an unloaded card alive.
+        Loaded += (_, _) =>
+        {
+            _session.SubmodulesChanged -= OnSubmodulesChanged;
+            _session.SubmodulesChanged += OnSubmodulesChanged;
+        };
+        Unloaded += (_, _) =>
+        {
+            // A quick remove and add (a layout change) can deliver this Unloaded after the new Loaded: still followed.
+            if (!IsLoaded)
+                _session.SubmodulesChanged -= OnSubmodulesChanged;
+        };
     }
 
     /// <summary>Shows <paramref name="target"/>'s pointer change: its skeleton now (what shows stays with
@@ -127,8 +145,17 @@ internal sealed partial class SubmoduleChangeCard : Grid
     /// there is none. UI thread.</summary>
     internal void Show(FileTarget target, bool quiet = false) => _ = ShowAsync(target, quiet);
 
+    /// <summary>The submodules were read again (a moved checkout, a new <c>.gitmodules</c>): the target shown is read
+    /// again in place, what shows staying until the new read lands.</summary>
+    private void OnSubmodulesChanged()
+    {
+        if (_target is { } target && Visibility == Visibility.Visible)
+            Show(target, quiet: true);
+    }
+
     private async Task ShowAsync(FileTarget target, bool quiet)
     {
+        _target = target;
         int token = ++_token;
         CancelRead();
         if (!quiet || _content.Visibility != Visibility.Visible)
@@ -189,6 +216,7 @@ internal sealed partial class SubmoduleChangeCard : Grid
     /// <summary>Nothing shows any more: the read is dropped and the spinner stops. UI thread.</summary>
     internal void Cancel()
     {
+        _target = null;
         _token++;
         CancelRead();
         StopSpinner();
@@ -249,7 +277,7 @@ internal sealed partial class SubmoduleChangeCard : Grid
 
         if (pointer is { Side: DiffSide.Unstaged, From: { } from, To: { } to } && !string.Equals(from, to, StringComparison.Ordinal))
         {
-            _buttons.Children.Add(Action("Stage New Pointer", "Record the checked-out commit in this repository's index",
+            _buttons.Children.Add(Action("Stage", "Record the checked-out commit in this repository's index",
                 prominent: true, () => _ = _session.StageSubmodulePointerAsync(path)));
         }
 

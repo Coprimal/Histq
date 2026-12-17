@@ -63,6 +63,15 @@ internal sealed partial class WindowManager
     /// <summary>The open windows, the front one first.</summary>
     private readonly List<MainWindow> _windows = [];
 
+    /// <summary>Each tab's Activity log with the folder it was kept for, for the tab's lifetime (M11 task 10.3): its
+    /// mounted session logs into it (<see cref="RepoTabSession.UseActivityLog"/>), so an unmount to keep fewer layouts
+    /// alive does not lose it; dropped once no window has the tab (closed, archived, its window closed). UI
+    /// thread.</summary>
+    private readonly Dictionary<Guid, (string Path, List<ActivityEntry> Log)> _activityLogs = [];
+
+    /// <summary>A drop of the logs of tabs gone is queued (<see cref="DropGoneActivityLogs"/>).</summary>
+    private bool _activityDropQueued;
+
     /// <summary>The last window's <see cref="MainWindow.Sequence"/>.</summary>
     private long _sequence;
 
@@ -1834,6 +1843,9 @@ internal sealed partial class WindowManager
         };
 
         window.StateChanged += (_, _) => _store.Schedule();
+        // Each change of the tabs: the sessions mounted take their tabs' logs (the restore's, mounted above, once the
+        // window is listed below).
+        window.StateChanged += (_, _) => KeepActivityLogs(window);
         window.Activated += (_, args) =>
         {
             if (args.WindowActivationState != WindowActivationState.Deactivated && _windows.Remove(window))
@@ -1845,10 +1857,52 @@ internal sealed partial class WindowManager
             StopAIChats(window);
             EndTerminals(window);
             OnClosed(window);
+            QueueActivityLogDrop(window);
         };
         _windows.Insert(0, window);
+        KeepActivityLogs(window);
         window.Activate();
         return window;
+    }
+
+    /// <summary>
+    /// After a change of <paramref name="window"/>'s tabs (its content in line with them): each mounted repo session
+    /// logs into its tab's Activity log, made for the tab's folder the first time (a tab that now shows another folder,
+    /// a Located repo, starts a new one), and the logs of tabs no window has any more are dropped once this turn is over,
+    /// so a tab moved to another window (detached, then adopted) keeps its log. UI thread.
+    /// </summary>
+    private void KeepActivityLogs(MainWindow window)
+    {
+        foreach (WindowTabs.Tab tab in window.Tabs.Tabs)
+        {
+            if (tab.Path is not { } path || window.SessionOf(tab.Id) is not { } session)
+                continue;
+            if (!_activityLogs.TryGetValue(tab.Id, out var kept) || !string.Equals(kept.Path, path, StringComparison.Ordinal))
+            {
+                kept = (path, []);
+                _activityLogs[tab.Id] = kept;
+            }
+
+            session.UseActivityLog(kept.Log);
+        }
+
+        QueueActivityLogDrop(window);
+    }
+
+    private void QueueActivityLogDrop(MainWindow window)
+    {
+        if (_activityDropQueued || _activityLogs.Count == 0)
+            return;
+        _activityDropQueued = window.DispatcherQueue.TryEnqueue(DropGoneActivityLogs);
+    }
+
+    /// <summary>The Activity logs of tabs no open window has (closed, archived, or in a window that closed).</summary>
+    private void DropGoneActivityLogs()
+    {
+        _activityDropQueued = false;
+        var open = new HashSet<Guid>(_windows.SelectMany(window => window.Tabs.Tabs.Select(tab => tab.Id)));
+        foreach (Guid id in _activityLogs.Keys.Where(id => !open.Contains(id)).ToList())
+            _activityLogs.Remove(id);
     }
 
     /// <summary>A window closed: each of its tabs' AI chat stops its running turn (its partial answer is saved), as the

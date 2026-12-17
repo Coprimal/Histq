@@ -254,7 +254,7 @@ public static class SubmoduleReader
     /// <c>.git</c> (file or folder, not a link; without one, git would read the parent). The Mac resolves symlinks and
     /// accepts a link that stays inside the parent; here any link is refused.
     /// </summary>
-    internal static bool IsCheckout(string folder, string parent)
+    public static bool IsCheckout(string folder, string parent)
     {
         string relative;
         try

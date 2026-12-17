@@ -4,11 +4,16 @@
 // ConflictLinePane.swift at d4011a0 (10-310), where an NSTableView reuses cells; here a viewport-sized Win2D canvas
 // draws only the rows on screen, as BlameCanvas does. Windows adds a conflict tick box (the conflict's first line on this
 // side, left of the line boxes), which ticks the side's whole part of that conflict (ThreeWayMerge's per-conflict
-// SetTicked). Row selection and copy of whole lines (the Mac's Cmd+C) are not ported yet.
+// SetTicked). Rows are selected as in the diff table (a press, Shift and Ctrl, Shift+Up / Shift+Down); Ctrl+C copies
+// them whole (the Mac's Cmd+C, ConflictPaneController.copySelection at d4ecc67) and Space ticks or unticks their conflict
+// lines (Windows: the Mac ticks by its line checkboxes only). While a write of the conflict runs the tick boxes are drawn
+// faded and refuse every tick (the Mac disables the editor's controls).
 using System.Diagnostics;
 using System.Globalization;
 using Histq.App.Diff;
+using Histq.App.Shell;
 using Histq.App.Support;
+using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.Graphics.Canvas;
 using Microsoft.Graphics.Canvas.UI;
@@ -27,42 +32,6 @@ using Windows.System;
 using Windows.UI;
 
 namespace Histq.App.Conflict;
-
-/// <summary>The conflict editor's side colours (GlassStyle.swift Palette.conflict* at d4011a0): A (ours, stage 2) blue,
-/// B (theirs, stage 3) gold; each side's edge bar, a conflict line's band and a ticked line's band. Constants:
-/// Theme/Palette.xaml has no conflict side colours yet.</summary>
-internal static class ConflictPalette
-{
-    /// <summary>#5E9CF0.</summary>
-    public static readonly Color A = Color.FromArgb(0xFF, 0x5E, 0x9C, 0xF0);
-
-    /// <summary>A at 0.16.</summary>
-    public static readonly Color AFill = WithAlpha(A, 0.16);
-
-    /// <summary>A at 0.34.</summary>
-    public static readonly Color ATickedFill = WithAlpha(A, 0.34);
-
-    /// <summary>#F2B630.</summary>
-    public static readonly Color B = Color.FromArgb(0xFF, 0xF2, 0xB6, 0x30);
-
-    /// <summary>B at 0.14.</summary>
-    public static readonly Color BFill = WithAlpha(B, 0.14);
-
-    /// <summary>B at 0.32.</summary>
-    public static readonly Color BTickedFill = WithAlpha(B, 0.32);
-
-    /// <summary>A tick box's check mark, on the side colour.</summary>
-    public static readonly Color Check = Color.FromArgb(0xFF, 0x1C, 0x1C, 0x1E);
-
-    public static Color Edge(ThreeWayMerge.Side side) => side == ThreeWayMerge.Side.A ? A : B;
-
-    public static Color Fill(ThreeWayMerge.Side side, bool ticked) => side == ThreeWayMerge.Side.A
-        ? ticked ? ATickedFill : AFill
-        : ticked ? BTickedFill : BFill;
-
-    private static Color WithAlpha(Color color, double alpha) =>
-        Color.FromArgb((byte)Math.Round(255 * alpha), color.R, color.G, color.B);
-}
 
 /// <summary>
 /// One side's lines ready to draw, made on any thread (the editor's load, off the UI thread) from the side's lines in
@@ -142,8 +111,11 @@ internal sealed class ConflictPaneRows
 /// shows it again (<see cref="ConflictLinePane.Show"/>). <paramref name="Conflict"/> is the conflict's index (into
 /// <see cref="ThreeWayMerge.ConflictRegions"/>); <paramref name="Line"/> is the line (0-based, in the side's lines) for
 /// a line box, -1 for the conflict box, which takes the side's whole part of the conflict:
-/// <c>SetTicked(Ticked, Side, Conflict)</c> for -1, else <c>SetTicked(Ticked, Side, [Line])</c>.</summary>
-internal readonly record struct ConflictTickRequest(ThreeWayMerge.Side Side, bool Ticked, int Conflict, int Line);
+/// <c>SetTicked(Ticked, Side, Conflict)</c> for -1, else <c>SetTicked(Ticked, Side, [Line])</c>. <paramref name="Lines"/>
+/// (Space on selected rows) are several conflict lines of the side, <paramref name="Conflict"/> the first one's:
+/// <c>SetTicked(Ticked, Side, Lines)</c>.</summary>
+internal readonly record struct ConflictTickRequest(
+    ThreeWayMerge.Side Side, bool Ticked, int Conflict, int Line, IReadOnlyList<int>? Lines = null);
 
 /// <summary>
 /// Pane A or B of the conflict editor (ConflictLinePane.swift at d4011a0): the side's whole file in a viewport-sized
@@ -158,6 +130,12 @@ internal readonly record struct ConflictTickRequest(ThreeWayMerge.Side Side, boo
 /// the merge (or a clone) and calls <see cref="Show"/> with the same rows, which only redraws. Draws read only memory.
 /// Wheel, Page Up, Page Down, Home, End, Up and Down scroll; Shift+wheel, a horizontal wheel, Left and Right scroll
 /// sideways. A vertical scroll raises <see cref="TopLineChanged"/> (<see cref="ScrollSync"/>).
+/// </para>
+/// <para>
+/// Selection (as <see cref="DiffTableCanvas"/>'s lines): a press on a row outside its tick boxes selects it alone,
+/// Shift extends from the anchor, Ctrl adds or drops one; Shift+Up and Shift+Down grow or shrink the range. Ctrl+C copies
+/// the selected lines whole (the side's text, line breaks dropped, one per line). Space ticks the selected conflict lines,
+/// or unticks them when all are ticked, as one request. <see cref="IsLocked"/> fades the tick boxes and refuses ticks.
 /// </para>
 /// </summary>
 internal sealed partial class ConflictLinePane : UserControl, IConflictScrollView
@@ -210,6 +188,16 @@ internal sealed partial class ConflictLinePane : UserControl, IConflictScrollVie
     private int _pressRow = -1;
     private bool _pressConflictBox;
 
+    /// <summary>The selected rows (one flag per row) and how many; the row a Shift range starts at and the row it last
+    /// went to (-1: none).</summary>
+    private bool[] _selected = [];
+    private int _selectedCount;
+    private int _anchor = -1;
+    private int _focusRow = -1;
+
+    /// <summary>A write of the conflict runs: no tick is taken.</summary>
+    private bool _locked;
+
     internal ConflictLinePane(ThreeWayMerge.Side side)
     {
         Side = side;
@@ -260,6 +248,20 @@ internal sealed partial class ConflictLinePane : UserControl, IConflictScrollVie
 
     /// <summary>The rows shown (null: none).</summary>
     internal ConflictPaneRows? Rows => _rows;
+
+    /// <summary>A write of the conflict runs (the session's ConflictBusy): the tick boxes are drawn faded, and a click,
+    /// Space or UI Automation's Toggle ticks nothing (the session would refuse it). UI thread.</summary>
+    internal bool IsLocked
+    {
+        get => _locked;
+        set
+        {
+            if (value == _locked)
+                return;
+            _locked = value;
+            _canvas.Invalidate();
+        }
+    }
 
     public int RowCount => _rows?.Count ?? 0;
 
@@ -353,6 +355,7 @@ internal sealed partial class ConflictLinePane : UserControl, IConflictScrollVie
             _offset = 0;
             _offsetX = 0;
             _pressRow = -1;
+            ClearSelection();
             _renderer?.ResetLayouts();
             SetOffset(0, 0, force: true);
             return;
@@ -369,6 +372,7 @@ internal sealed partial class ConflictLinePane : UserControl, IConflictScrollVie
         Detach();
         _rows = null;
         _merge = null;
+        ClearSelection();
         _conflictOfRegion = [];
         _mappedConflicts = null;
         _tickedCount = [];
@@ -444,7 +448,7 @@ internal sealed partial class ConflictLinePane : UserControl, IConflictScrollVie
     internal void ToggleLine(int row)
     {
         int conflict = ConflictOf(row);
-        if (conflict < 0 || _merge is not { } merge)
+        if (_locked || conflict < 0 || _merge is not { } merge)
             return;
         TickRequested?.Invoke(new ConflictTickRequest(Side, !merge.IsTicked(Side, row), conflict, row));
         TicksChanged();
@@ -454,10 +458,144 @@ internal sealed partial class ConflictLinePane : UserControl, IConflictScrollVie
     /// them, else ticks them all.</summary>
     internal void ToggleConflict(int row)
     {
-        if (!HasConflictBox(row))
+        if (_locked || !HasConflictBox(row))
             return;
         TickRequested?.Invoke(new ConflictTickRequest(Side, ConflictBoxState(row) != true, ConflictOf(row), -1));
         TicksChanged();
+    }
+
+    /// <summary>Space: the selected conflict lines all ticked, or all unticked when every one of them already is, as one
+    /// request. False when no selected row is a conflict line, or ticks are refused.</summary>
+    internal bool TickSelection()
+    {
+        if (_locked || _merge is not { } merge || _selectedCount == 0)
+            return false;
+        var lines = new List<int>();
+        bool allTicked = true;
+        for (int row = 0; row < _selected.Length; row++)
+        {
+            if (!_selected[row] || !HasLineBox(row))
+                continue;
+            lines.Add(row);
+            allTicked &= merge.IsTicked(Side, row);
+        }
+
+        if (lines.Count == 0)
+            return false;
+        TickRequested?.Invoke(new ConflictTickRequest(Side, !allTicked, ConflictOf(lines[0]), lines[0], lines));
+        TicksChanged();
+        return true;
+    }
+
+    /// <summary>Ctrl+C: the selected lines whole, one per line (each followed by a line feed, as the Mac's and the diff
+    /// table's copy), onto the clipboard off the UI thread; false when nothing is selected.</summary>
+    internal bool Copy()
+    {
+        if (SelectedText() is not { } text)
+            return false;
+        _ = ToastHost.CopyAsync(text);
+        return true;
+    }
+
+    /// <summary>The selected lines as Ctrl+C copies them: the side's own text (not the drawn stand-ins or cut), without
+    /// line breaks, joined by line feeds with one at the end; null when nothing is selected.</summary>
+    internal string? SelectedText()
+    {
+        if (_merge is not { } merge || _selectedCount == 0)
+            return null;
+        IReadOnlyList<string> lines = Side == ThreeWayMerge.Side.A ? merge.ALines : merge.BLines;
+        var text = new System.Text.StringBuilder();
+        for (int row = 0; row < _selected.Length && row < lines.Count; row++)
+        {
+            if (!_selected[row])
+                continue;
+            string line = lines[row];
+            int end = line.Length;
+            if (end > 0 && line[end - 1] == '\n')
+                end--;
+            if (end > 0 && line[end - 1] == '\r')
+                end--;
+            text.Append(line, 0, end).Append('\n');
+        }
+
+        return text.Length == 0 ? null : text.ToString();
+    }
+
+    /// <summary>Whether <paramref name="row"/> is selected.</summary>
+    internal bool IsRowSelected(int row) => row >= 0 && row < _selected.Length && _selected[row];
+
+    /// <summary>Nothing is selected any more.</summary>
+    private void ClearSelection()
+    {
+        _selected = _rows is { } rows ? new bool[rows.Count] : [];
+        _selectedCount = 0;
+        _anchor = -1;
+        _focusRow = -1;
+    }
+
+    /// <summary>A left press on a row outside its tick boxes: Shift extends from the anchor, Ctrl adds or drops the row,
+    /// else the row alone.</summary>
+    private void PressRow(int row, VirtualKeyModifiers modifiers)
+    {
+        if (row < 0 || row >= _selected.Length)
+            return;
+        if (modifiers.HasFlag(VirtualKeyModifiers.Shift) && _anchor >= 0)
+        {
+            SelectRange(_anchor, row);
+        }
+        else if (modifiers.HasFlag(VirtualKeyModifiers.Control))
+        {
+            _selected[row] = !_selected[row];
+            _selectedCount += _selected[row] ? 1 : -1;
+            _anchor = _focusRow = row;
+        }
+        else
+        {
+            SelectRange(row, row);
+        }
+
+        _canvas.Invalidate();
+    }
+
+    /// <summary>Rows <paramref name="from"/> to <paramref name="to"/> alone are selected; the anchor stays at
+    /// <paramref name="from"/>.</summary>
+    private void SelectRange(int from, int to)
+    {
+        if (_selected.Length == 0)
+            return;
+        from = Math.Clamp(from, 0, _selected.Length - 1);
+        to = Math.Clamp(to, 0, _selected.Length - 1);
+        Array.Clear(_selected);
+        for (int row = Math.Min(from, to); row <= Math.Max(from, to); row++)
+            _selected[row] = true;
+        _selectedCount = Math.Abs(to - from) + 1;
+        _anchor = from;
+        _focusRow = to;
+    }
+
+    /// <summary>Shift+Up / Shift+Down: the range grows or shrinks by a line from its anchor (with none, the top row on
+    /// screen alone), and its end comes into view.</summary>
+    private void MoveSelection(int direction)
+    {
+        if (_selected.Length == 0)
+            return;
+        if (_focusRow < 0 || _selectedCount == 0)
+        {
+            int first = Math.Max(0, FirstVisibleRow);
+            SelectRange(first, first);
+        }
+        else
+        {
+            int next = Math.Clamp(_focusRow + direction, 0, _selected.Length - 1);
+            SelectRange(_anchor < 0 ? _focusRow : _anchor, next);
+        }
+
+        double top = _focusRow * LineHeight;
+        if (top < _offset)
+            SetOffset(top, _offsetX);
+        else if (top + LineHeight > _offset + ViewportHeight)
+            SetOffset(top + LineHeight - ViewportHeight, _offsetX);
+        _canvas.Invalidate();
     }
 
     /// <summary>After a tick request (the owner may have ticked the merge in place without showing it again): the
@@ -569,6 +707,17 @@ internal sealed partial class ConflictLinePane : UserControl, IConflictScrollVie
 
     private double TextX(DiffMetrics m) => NumberX + m.NumberWidth(RowCount) + TextGap;
 
+    /// <summary>The row at <paramref name="y"/> (viewport epx); -1 below the last.</summary>
+    private int RowAt(double y)
+    {
+        if (RowCount == 0 || y < 0 || _offset + y >= ContentHeight)
+            return -1;
+        return (int)((_offset + y) / LineHeight);
+    }
+
+    private static bool IsDown(VirtualKey key) =>
+        InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+
     /// <summary>The tick box under <paramref name="position"/> (viewport epx): its row and whether it is the conflict
     /// box; row -1 for none.</summary>
     private (int Row, bool ConflictBox) BoxAt(Point position)
@@ -614,6 +763,8 @@ internal sealed partial class ConflictLinePane : UserControl, IConflictScrollVie
             (int row, bool conflictBox) = BoxAt(position);
             _pressRow = row;
             _pressConflictBox = conflictBox;
+            if (row < 0 && RowAt(position.Y) is var line and >= 0)
+                PressRow(line, e.KeyModifiers);
         }
 
         e.Handled = true;
@@ -692,12 +843,38 @@ internal sealed partial class ConflictLinePane : UserControl, IConflictScrollVie
         e.Handled = true;
     }
 
-    /// <summary>Up, Down, Page Up, Page Down, Home, End, Left and Right scroll; any other key goes on to the editor.</summary>
+    /// <summary>Up, Down, Page Up, Page Down, Home, End, Left and Right scroll; Shift+Up and Shift+Down move the
+    /// selection's end, Ctrl+C copies the selected lines, Space ticks them; any other key goes on to the editor.</summary>
     protected override void OnKeyDown(KeyRoutedEventArgs e)
     {
         double column = Renderer.Metrics.CharWidth;
+        bool shift = e.Key is VirtualKey.Up or VirtualKey.Down && IsDown(VirtualKey.Shift);
+        // Ctrl+C is a reserved key: the shortcut table leaves it to the focused control (as the diff table's).
+        bool copy = e.Key == VirtualKey.C && IsDown(VirtualKey.Control);
         switch (e.Key)
         {
+            case VirtualKey.C when copy:
+                if (!Copy())
+                {
+                    base.OnKeyDown(e);
+                    return;
+                }
+
+                break;
+            case VirtualKey.Space:
+                if (!TickSelection())
+                {
+                    base.OnKeyDown(e);
+                    return;
+                }
+
+                break;
+            case VirtualKey.Up when shift:
+                MoveSelection(-1);
+                break;
+            case VirtualKey.Down when shift:
+                MoveSelection(1);
+                break;
             case VirtualKey.Up:
                 ScrollByPixels(-LineHeight);
                 break;
@@ -826,6 +1003,13 @@ internal sealed partial class ConflictLinePane : UserControl, IConflictScrollVie
         DiffMetrics m = renderer.Metrics;
         float lineHeight = (float)m.LineHeight;
         int conflict = ConflictOf(row);
+        if (IsRowSelected(row))
+        {
+            // Over the number and the text, as the diff table's selected lines.
+            float selected = x0 + 2 * BoxColumn;
+            ds.FillRectangle(selected, top, Math.Max(0, width - selected), lineHeight, DiffPalette.Current.Selection);
+        }
+
         if (conflict >= 0 && _merge is { } merge)
         {
             bool ticked = merge.IsTicked(Side, row);
@@ -847,7 +1031,8 @@ internal sealed partial class ConflictLinePane : UserControl, IConflictScrollVie
     }
 
     /// <summary>A tick box centred in the column at <paramref name="column"/>: an outline when off, filled with the
-    /// side's colour and a check mark when on, a dash when some lines are (<paramref name="state"/> null).</summary>
+    /// side's colour and a check mark when on, a dash when some lines are (<paramref name="state"/> null); faded while
+    /// <see cref="IsLocked"/>.</summary>
     private void DrawBox(CanvasDrawingSession ds, float column, float top, float lineHeight, bool? state)
     {
         float size = Math.Min(BoxSize, lineHeight - 4);
@@ -855,21 +1040,27 @@ internal sealed partial class ConflictLinePane : UserControl, IConflictScrollVie
         float y = top + (lineHeight - size) / 2;
         if (state == false)
         {
-            ds.DrawRoundedRectangle(x + 0.5f, y + 0.5f, size - 1, size - 1, 3, 3, DiffPalette.Current.LineNumber, 1);
+            ds.DrawRoundedRectangle(x + 0.5f, y + 0.5f, size - 1, size - 1, 3, 3, Faded(DiffPalette.Current.LineNumber), 1);
             return;
         }
 
-        ds.FillRoundedRectangle(x, y, size, size, 3, 3, ConflictPalette.Edge(Side));
+        ds.FillRoundedRectangle(x, y, size, size, 3, 3, Faded(ConflictPalette.Edge(Side)));
+        Color check = ConflictPalette.Check;
         if (state == true)
         {
-            ds.DrawLine(x + size * 0.24f, y + size * 0.52f, x + size * 0.42f, y + size * 0.70f, ConflictPalette.Check, 1.6f);
-            ds.DrawLine(x + size * 0.42f, y + size * 0.70f, x + size * 0.76f, y + size * 0.32f, ConflictPalette.Check, 1.6f);
+            ds.DrawLine(x + size * 0.24f, y + size * 0.52f, x + size * 0.42f, y + size * 0.70f, check, 1.6f);
+            ds.DrawLine(x + size * 0.42f, y + size * 0.70f, x + size * 0.76f, y + size * 0.32f, check, 1.6f);
         }
         else
         {
-            ds.DrawLine(x + size * 0.26f, y + size / 2, x + size * 0.74f, y + size / 2, ConflictPalette.Check, 1.6f);
+            ds.DrawLine(x + size * 0.26f, y + size / 2, x + size * 0.74f, y + size / 2, check, 1.6f);
         }
     }
+
+    /// <summary><paramref name="color"/> at 40 % while <see cref="IsLocked"/> (a disabled control's look), else as
+    /// it is.</summary>
+    private Color Faded(Color color) =>
+        _locked ? Color.FromArgb((byte)Math.Round(color.A * 0.4), color.R, color.G, color.B) : color;
 }
 
 /// <summary>

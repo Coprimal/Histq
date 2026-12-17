@@ -237,9 +237,13 @@ internal sealed partial class RepoTabSession
     /// (<see cref="SubmoduleReader.ChangeAsync"/>, only for a real folder: <see cref="SubmoduleFolder"/> and the reader's
     /// own link checks). Null when git records no gitlink change there. Windows deviation: the Mac reads both WIP sides
     /// for one card each; a Windows WIP target is one side. Throws what the reader throws, and
-    /// <see cref="OperationCanceledException"/>. The submodule list is read afresh each time (as the Mac's WIP case
-    /// does, RepoSession.swift 4580 at d4011a0), never the one handed out, which may lag a moved checkout. Any thread to
-    /// call; the read runs off the UI thread.
+    /// <see cref="OperationCanceledException"/>. The submodule list is read only for a WIP side and a compare against
+    /// the working tree, whose pointer or checkout comes from it, afresh each time (as the Mac's WIP case does,
+    /// RepoSession.swift 4678 at d4ecc67), never the one handed out, which may lag a moved checkout. A commit's, a
+    /// stash's or a two-commit compare's card reads its gitlinks alone, its checkout found by the reader's own check
+    /// (<see cref="SubmoduleReader.IsCheckout"/>: a real folder under the worktree, no link on the way, with its own
+    /// <c>.git</c>), so a <c>.gitmodules</c> the list can't read never fails it (as the Mac's commit case,
+    /// RepoSession.swift 4666 at d4ecc67). Any thread to call; the read runs off the UI thread.
     /// </summary>
     internal Task<SubmodulePointer?> ReadSubmodulePointerAsync(FileTarget target, CancellationToken ct)
     {
@@ -252,8 +256,14 @@ internal sealed partial class RepoTabSession
             string root = WorktreeRoot;
             Dictionary<string, string> env = await ReadEnvironmentAsync(root, token).ConfigureAwait(false);
             string path = target.File.Path;
-            IReadOnlyList<Submodule> list = await ListSubmodulesAsync(token).ConfigureAwait(false);
-            Submodule? submodule = list.FirstOrDefault(each => string.Equals(each.Path, path, StringComparison.Ordinal));
+            bool worktreeSide = target.Wip is not null || target.Compare is { Head: null };
+            Submodule? submodule = null;
+            if (worktreeSide)
+            {
+                IReadOnlyList<Submodule> list = await ListSubmodulesAsync(token).ConfigureAwait(false);
+                submodule = list.FirstOrDefault(each => string.Equals(each.Path, path, StringComparison.Ordinal));
+            }
+
             string? head = submodule?.State is SubmoduleState.CheckedOut checkedOut ? checkedOut.Head : null;
 
             // ls-tree takes no "--": after its tree every word is a path, so "--" would list a file named so too.
@@ -312,7 +322,9 @@ internal sealed partial class RepoTabSession
 
             if (side is not { } found)
                 return null;
-            string? folder = head is not null ? SubmoduleFolder(path) : null;
+            string? folder = worktreeSide
+                ? head is not null ? SubmoduleFolder(path) : null
+                : SubmoduleFolder(path) is { } candidate && SubmoduleReader.IsCheckout(candidate, root) ? candidate : null;
             SubmoduleChange? change = folder is not null && found.To is { } movedTo
                 && !string.Equals(found.From, movedTo, StringComparison.Ordinal)
                 ? await SubmoduleReader.ChangeAsync(runner, folder, @base, found.From, movedTo, token).ConfigureAwait(false)

@@ -9,7 +9,8 @@
 #       terminal-dsr.txt (the line QA-TERMINAL-REPLAY-MARK-5B21, then ESC[6n), terminal-osc52.txt (an OSC 52 clipboard
 #       write, then QA-TERMINAL-OSC52-DONE) and terminal-osc8.txt (OSC 8 links to file:, javascript: and
 #       https://example.invalid/ labelled histq-link-file, histq-link-js and histq-link-web, then QA-TERMINAL-OSC8-DONE).
-#       With names (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts, avatars, diff-nonascii; an fx- prefix and a .zip suffix are dropped), builds and zips
+#       With names (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts, avatars, diff-nonascii,
+#       submodules; an fx- prefix and a .zip suffix are dropped), builds and zips
 #       only those, into [out]. Without, builds scripts/make-fixtures.sh's repos (--big 200000 --portable) in a temp folder and zips the graph fixture
 #       and the 200k-commit one into [out] (default ~/Downloads/HistqQA-data): fx-graph.zip (folder graph) and
 #       fx-big-200k.zip (folder big-200k), each unzipped into C:\HistqQA\fx in the VM. The graph fixture also gets
@@ -81,6 +82,14 @@
 #       lines of ASCII. HEAD rewrites every fifth line of both (2,000 and 600 lines: one hunk each, about 12,000 and
 #       3,600 rows). Checked here: the line counts, the numstat, both versions of src/Wide.txt under the 2 MiB diff
 #       limit, and the file not ASCII. QaDiffRun's WideFile and OtherFile name these paths (keep in sync).
+#       And fx-submodules.zip (folder submodules, for the gitlink change card; M11 task 10.4), hermetic and fixed as
+#       fx-diff-nonascii, with its identity and core.autocrlf=false in its own config: main has 3 commits, "Add the
+#       submodules fixture", "Add the sub submodule" (sub at lib v1) and "Move sub to lib v3" (sub moved 2 commits); the
+#       working tree moves sub 1 more (its checkout on lib v4, unstaged: " M sub"). lib's origin is a bare repo in the
+#       fixture's own .git (.git/lib.git) behind relative URLs (./.git/lib.git in .gitmodules and .git/config,
+#       ../.git/lib.git as sub's origin), so the unzipped folder needs no fix-up; file transport is allowed only on the
+#       build's own add and pulls. Checked here, also on a moved copy: the log, lib's 4 commits, the 2 + 1 moves, the
+#       status and submodule status, no protocol.file.allow and no scratch path in the fixture.
 #   windows/scripts/qa-data.sh perf-fixtures [out]
 #       The perf gates' fixtures (not part of "fixtures"; long: the 1M build takes minutes), each zip skipped when it is
 #       already in [out] (default ~/Downloads/HistqQA-data): fx-big-1m.zip (folder big-1m: scripts/make-fixtures.sh
@@ -1587,11 +1596,11 @@ dump() {
 fixtures() {
   local out="${1:-$HOME/Downloads/HistqQA-data}"
   [ $# -eq 0 ] || shift
-  local all="graph big-200k diff images wip limits endings stash ops conflicts avatars diff-nonascii" names="" name
+  local all="graph big-200k diff images wip limits endings stash ops conflicts avatars diff-nonascii submodules" names="" name
   for name in "$@"; do
     name="${name#fx-}"
     name="${name%.zip}"
-    has_word "$name" "$all terminal" || die "unknown fixture '$name' (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts, avatars, diff-nonascii or terminal)"
+    has_word "$name" "$all terminal" || die "unknown fixture '$name' (graph, big-200k, diff, images, wip, limits, endings, stash, ops, conflicts, avatars, diff-nonascii, submodules or terminal)"
     names="$names $name"
   done
   [ -n "$names" ] || names="$all"
@@ -1623,6 +1632,7 @@ fixtures() {
   if has_word conflicts "$names"; then conflicts_fixture "$qa_tmp/fx/conflicts"; fi
   if has_word avatars "$names"; then avatars_fixture "$qa_tmp/fx/graph" "$qa_tmp/fx/avatars"; fi
   if has_word diff-nonascii "$names"; then diff_nonascii_fixture "$qa_tmp/fx/diff-nonascii"; fi
+  if has_word submodules "$names"; then submodules_fixture "$qa_tmp/fx/submodules"; fi
   for name in $all; do
     if has_word "$name" "$names"; then zip_fixture "$qa_tmp/fx/$name" "$out/fx-$name.zip"; fi
   done
@@ -2930,6 +2940,101 @@ PY
     [ -z "$(git ls-files -u -- lf.txt)" ] || die "fx-conflicts: the qa merge tool left lf.txt unmerged"
     [ "$(git rev-parse :0:lf.txt)" = "$theirs" ] || die "fx-conflicts: the qa merge tool did not stage theirs"
     [ ! -e lf.txt.orig ] || die "fx-conflicts: the qa merge tool kept a backup"
+  )
+  rm -rf "$dir.home"
+}
+
+# submodules_fixture <dir>: the gitlink change card's repo (see "fixtures"; M11 task 10.4), built as M6's inline
+# submodule setup (exit-m7's click-submodule prep: a local lib, sub added, moved 2 commits by a commit, then 1 more in
+# the working tree), but hermetic and fixed like stash_fixture's (own HOME, no user or system config, a fixed identity
+# and dates), so its commits are the same on every run. lib's origin is a bare repo inside the fixture's own .git
+# (.git/lib.git, as fx-ops' origin), reached by relative URLs: ./.git/lib.git in .gitmodules and the parent's config,
+# ../.git/lib.git as the submodule's origin; git's file transport is allowed for the add and the pulls alone (-c,
+# never exported nor written to a config). Checked here, also on a moved copy: the commits, the WIP move and the
+# submodule's log; no scratch path anywhere in the fixture (the submodule's reflog, which names it, is dropped).
+submodules_fixture() {
+  local dir="$1"
+  mkdir -p "$dir" "$dir.home"
+  (
+    cd "$dir"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME \
+      GIT_PROTOCOL_FROM_USER GIT_ALLOW_PROTOCOL
+    export HOME="$dir.home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+    export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
+    export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
+    export GIT_CONFIG_COUNT=2 \
+      GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
+      GIT_CONFIG_KEY_1=gc.auto GIT_CONFIG_VALUE_1=0
+    # Fixed, increasing dates: one hour per commit after the conflicts fixture's.
+    local t=1767315600 lib="$dir.home/lib"
+    commit() {
+      t=$((t + 3600))
+      GIT_AUTHOR_DATE="$t +0000" GIT_COMMITTER_DATE="$t +0000" git commit -q "$@"
+    }
+    # lib version <n>: lib.txt "v<n>", committed in the scratch lib and pushed to the fixture's .git/lib.git.
+    lib_version() {
+      printf 'v%s\n' "$1" >"$lib/lib.txt"
+      git -C "$lib" add lib.txt
+      t=$((t + 3600))
+      GIT_AUTHOR_DATE="$t +0000" GIT_COMMITTER_DATE="$t +0000" git -C "$lib" commit -q -m "lib v$1"
+      git -C "$lib" push -q "$dir/.git/lib.git" main
+    }
+    sub_pull() { git -c protocol.file.allow=always -C sub pull -q --ff-only origin main; }
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    git config user.name "Histq QA"
+    git config user.email "qa@histq.invalid"
+    git config core.autocrlf false
+    printf '# Submodules fixture\n\nsub moves 2 commits in the last commit and 1 more in the working tree.\n' >README.md
+    git add README.md
+    commit -m "Add the submodules fixture"
+    git init -q --bare .git/lib.git
+    git -C .git/lib.git symbolic-ref HEAD refs/heads/main
+    git init -q "$lib"
+    git -C "$lib" symbolic-ref HEAD refs/heads/main
+    lib_version 1
+    git -c protocol.file.allow=always submodule add -q ./.git/lib.git sub
+    # Relative URLs only (git wrote this folder's path into both configs): the zip works wherever it is unpacked.
+    git config submodule.sub.url ./.git/lib.git
+    git -C sub config remote.origin.url ../.git/lib.git
+    git -C sub config core.autocrlf false
+    commit -m "Add the sub submodule"
+    lib_version 2
+    lib_version 3
+    sub_pull
+    git add sub
+    commit -m "Move sub to lib v3"
+    lib_version 4
+    sub_pull
+    # The submodule clone's reflog and fetch notes name this scratch folder: not kept (nothing reads them).
+    rm -rf .git/modules/sub/logs .git/modules/sub/FETCH_HEAD .git/modules/sub/ORIG_HEAD
+    local v1 v3 v4 log status sub_status
+    v1="$(git rev-parse 'HEAD~1:sub')"
+    v3="$(git rev-parse 'HEAD:sub')"
+    v4="$(git -C sub rev-parse HEAD)"
+    log="$(git log --format=%s | tr '\n' ';')"
+    [ "$log" = "Move sub to lib v3;Add the sub submodule;Add the submodules fixture;" ] \
+      || die "fx-submodules: unexpected log: $log"
+    [ "$(git -C .git/lib.git log --format=%s main | tr '\n' ';')" = "lib v4;lib v3;lib v2;lib v1;" ] \
+      || die "fx-submodules: lib.git does not hold lib v1 to v4"
+    [ "$(git -C sub log --format=%s -1)" = "lib v4" ] || die "fx-submodules: sub is not on lib v4"
+    [ "$(git -C sub rev-list --count "$v1..$v3")" = 2 ] || die "fx-submodules: the commit does not move sub 2 commits"
+    [ "$(git -C sub rev-list --count "$v3..$v4")" = 1 ] || die "fx-submodules: the working tree does not move sub 1 commit"
+    status="$(git status --porcelain)"
+    [ "$status" = " M sub" ] || die "fx-submodules: unexpected status: $status"
+    sub_status="$(git submodule status)"
+    [ "$sub_status" = "+$v4 sub (heads/main)" ] || die "fx-submodules: unexpected submodule status: $sub_status"
+    [ -z "$(git config --get protocol.file.allow; git -C sub config --get protocol.file.allow)" ] \
+      || die "fx-submodules: protocol.file.allow was written to a config"
+    # Git writes the folder's physical path (/private/var/... on macOS), mktemp's may differ (a // or a link).
+    ! grep -rqsF -e "$dir" -e "$(pwd -P)" . || die "fx-submodules: a scratch path is in the fixture"
+    # A moved copy (its own folder, as the VM's unzip): the same submodule state and the submodule's own log.
+    cp -R "$dir" "$dir.home/moved"
+    cd "$dir.home/moved"
+    [ "$(git submodule status)" = "$sub_status" ] || die "fx-submodules: the moved copy's submodule status differs"
+    [ "$(git -C sub log --format=%s -1)" = "lib v4" ] || die "fx-submodules: the moved copy's sub log differs"
+    [ "$(git status --porcelain)" = "$status" ] || die "fx-submodules: the moved copy's status differs"
   )
   rm -rf "$dir.home"
 }
@@ -12448,7 +12553,7 @@ Not checked here (phase 8's Phase verify; record each in its ## Results):
       Continue completes, app.txt back; Interactive Rebase main onto conflict -> stops on conflicts -> WIP ->
       conflict.txt -> editor -> tick B -> Save -> Continue completes; toolbar Undo restores main from before it.
     click-submodule (phase 6): WIP -> sub: the card "Submodule sub: <a> -> <b>, 1 commit ahead" with Open Submodule,
-      Stage New Pointer and the commit row; the commit "Move sub to lib v3" -> sub: "2 commits ahead" with its two
+      Stage and the commit row; the commit "Move sub to lib v3" -> sub: "2 commits ahead" with its two
       commits; Stage All and commit from the WIP panel -> the new HEAD row selected and its detail shown (no
       skeleton); "Fast-forward conflict to main" fails -> the footer's Activity Log button -> the modal lists the
       failure with git's text above the commit, newest first; Copy puts the failure text on the clipboard.

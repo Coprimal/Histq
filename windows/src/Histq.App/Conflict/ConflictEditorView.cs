@@ -38,6 +38,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Input;
@@ -79,6 +80,9 @@ internal sealed partial class ConflictEditorView : Grid
 
     /// <summary>A pane's header (ConflictContent.pane: 34 pt).</summary>
     private const double PaneHeaderHeight = 34;
+
+    /// <summary>The header's caption line: one line of the caption font, kept when the caption is empty.</summary>
+    private const double CaptionLineHeight = 16;
 
     /// <summary>The Output a closed editor keeps: none (its text, undo history and copy of the merge go).</summary>
     private static readonly ThreeWayMerge Empty = new((byte[]?)null, Array.Empty<byte>(), Array.Empty<byte>());
@@ -228,14 +232,17 @@ internal sealed partial class ConflictEditorView : Grid
         header.Children.Add(_close);
         var headerColumn = new StackPanel();
         headerColumn.Children.Add(header);
-        // The running write's label, or why Save is off (a disabled button carries its reason as a caption line).
+        // The running write's label, or why Save is off (a disabled button carries its reason as a caption line). Its
+        // line stays when it is empty, so A, B and Output do not move up under the pointer after the first tick.
         _headerCaption = new TextBlock
         {
             FontSize = Settings.SettingsRows.CaptionSize,
             Foreground = Settings.SettingsRows.Secondary,
             TextWrapping = TextWrapping.Wrap,
+            LineHeight = CaptionLineHeight,
+            LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+            MinHeight = CaptionLineHeight,
             Margin = new Thickness(12, -4, 12, 8),
-            Visibility = Visibility.Collapsed,
         };
         headerColumn.Children.Add(_headerCaption);
         Children.Add(Card(headerColumn));
@@ -542,7 +549,10 @@ internal sealed partial class ConflictEditorView : Grid
         _document = document;
         StopSpinner();
         _placeholder.Visibility = Visibility.Collapsed;
-        ShowHeaderLoaded(document.Merge, document.Encoding);
+        // A binary or modify/delete chooser has no text to tell the encoding of (a too large file's slot is its size).
+        ShowHeaderLoaded(document.Merge, document.Merge is null && document.Source.Content is not ConflictContent.TooLarge
+            ? ""
+            : document.Encoding);
         if (document.Merge is not { } merge)
         {
             ClearPanes();
@@ -725,11 +735,15 @@ internal sealed partial class ConflictEditorView : Grid
 
         string? caption = busy ?? reason;
         _headerCaption.Text = caption ?? "";
-        _headerCaption.Visibility = caption is null ? Visibility.Collapsed : Visibility.Visible;
+        // An empty line is room only: UI Automation skips it.
+        AutomationProperties.SetAccessibilityView(
+            _headerCaption, caption is null ? AccessibilityView.Raw : AccessibilityView.Content);
         ShowOutputHeader(document, merge, busy);
-        // While a write runs the choices stay as it writes them: no tick-all, no edit box, no Undo (the session
-        // refuses line ticks too).
+        // While a write runs the choices stay as it writes them: no tick-all, no edit box, no Undo; the panes' tick
+        // boxes fade and take no tick (the session refuses them too), so a refused tick shows as one.
         _output.IsLocked = busy is not null;
+        _a.IsLocked = busy is not null;
+        _b.IsLocked = busy is not null;
         if (merge is not null)
             ShowTickAll(merge);
     }

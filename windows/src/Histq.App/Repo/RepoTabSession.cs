@@ -239,13 +239,31 @@ internal sealed partial class RepoTabSession : IDisposable
     /// long; the log keeps <see cref="ActivityLimit"/> of them).</summary>
     private const int ActivityMessageLength = 20_000;
 
-    private readonly List<ActivityEntry> _activity = [];
+    private List<ActivityEntry> _activity = [];
 
     /// <summary>The outcomes of this tab's operations, newest first (the footer's Activity log, ported from
     /// RepoSession.activity at d4011a0): every failure, warning and success toast its writes raised
     /// (<see cref="WriteFailed"/>, <see cref="OperationSucceeded"/>), whatever the Notifications level shows. In memory
-    /// for the session's life, at most <see cref="ActivityLimit"/>. UI thread.</summary>
+    /// for the tab's life once <see cref="UseActivityLog"/> gave it the tab's log, at most <see cref="ActivityLimit"/>.
+    /// UI thread.</summary>
     internal IReadOnlyList<ActivityEntry> Activity => _activity;
+
+    /// <summary>
+    /// Takes its tab's log (<see cref="Shell.WindowManager"/> keeps one per tab, as the Mac's lives as long as its tab's
+    /// RepoSession at d4ecc67; M11 task 10.3): this session's outcomes so far go on top of it, and every later one goes
+    /// into it, so a layout unmounted to keep fewer alive (which disposes its session) finds the log again once mounted.
+    /// Nothing when it already logs there. UI thread.
+    /// </summary>
+    internal void UseActivityLog(List<ActivityEntry> log)
+    {
+        ArgumentNullException.ThrowIfNull(log);
+        if (ReferenceEquals(log, _activity))
+            return;
+        log.InsertRange(0, _activity);
+        if (log.Count > ActivityLimit)
+            log.RemoveRange(ActivityLimit, log.Count - ActivityLimit);
+        _activity = log;
+    }
 
     /// <summary>An outcome was put on top of <see cref="Activity"/>. UI thread.</summary>
     internal event Action<ActivityEntry>? ActivityLogged;
