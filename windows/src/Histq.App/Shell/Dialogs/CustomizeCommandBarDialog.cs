@@ -22,7 +22,7 @@ internal sealed partial class CustomizeCommandBarDialog : ContentDialog
     private readonly WindowManager _manager;
     private readonly List<CommandBarUnit> _order;
     private readonly HashSet<string> _hidden;
-    private readonly ListView _list = new() { SelectionMode = ListViewSelectionMode.Single, MaxHeight = 420 };
+    private readonly ListView _list = new() { SelectionMode = ListViewSelectionMode.Single };
     private readonly Button _up;
     private readonly Button _down;
 
@@ -42,6 +42,9 @@ internal sealed partial class CustomizeCommandBarDialog : ContentDialog
         _hidden = items.Where(item => !item.Shown).Select(item => item.Id).ToHashSet(StringComparer.Ordinal);
 
         AutomationProperties.SetName(_list, "Command bar items");
+        // The list scrolls on its own, short enough that the actions under it and the dialog's button stay in the window
+        // (the dialog's content does not scroll).
+        _list.MaxHeight = ListHeight(root);
         _list.SelectionChanged += (_, _) => UpdateMoves();
         _up = Action("Move Up", () => Move(-1));
         _down = Action("Move Down", () => Move(1));
@@ -82,6 +85,10 @@ internal sealed partial class CustomizeCommandBarDialog : ContentDialog
         }
     }
 
+    /// <summary>At most a dozen rows, never taller than the window leaves beside the dialog's title, text, actions and
+    /// button (as ActivityLogDialog.ListHeight).</summary>
+    private static double ListHeight(XamlRoot root) => Math.Min(420, Math.Max(120, root.Size.Height - 340));
+
     private static Button Action(string text, Action click)
     {
         var button = new Button { Content = text };
@@ -96,6 +103,9 @@ internal sealed partial class CustomizeCommandBarDialog : ContentDialog
         foreach (CommandBarUnit unit in _order)
             _list.Items.Add(Row(unit));
         _list.SelectedIndex = selected;
+        // The list scrolls: the moved row stays in view.
+        if (selected < _list.Items.Count)
+            _list.ScrollIntoView(_list.Items[selected]);
         UpdateMoves();
     }
 
@@ -111,6 +121,8 @@ internal sealed partial class CustomizeCommandBarDialog : ContentDialog
             var box = new CheckBox { Content = label, IsChecked = !_hidden.Contains(id), MinWidth = 0 };
             box.Click += (_, _) =>
             {
+                // A check box click selects its row too, so Move Up / Move Down act on it.
+                _list.SelectedItem = row;
                 if (box.IsChecked == true)
                     _hidden.Remove(id);
                 else

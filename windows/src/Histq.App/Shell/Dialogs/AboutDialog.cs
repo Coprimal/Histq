@@ -60,14 +60,17 @@ internal sealed partial class AboutDialog : ContentDialog
             Text = "Loading…",
             FontFamily = new FontFamily("Cascadia Mono, Consolas"),
             FontSize = 11,
-            TextWrapping = TextWrapping.Wrap,
+            // The file is hard-wrapped already: its lines as they are, scrolled sideways when wider than the box.
+            TextWrapping = TextWrapping.NoWrap,
             IsTextSelectionEnabled = true,
         };
         var scroller = new ScrollViewer
         {
             Content = notices,
-            MaxHeight = 320,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            // The dialog's content does not scroll: short enough that the expanded notices and Close stay in the window.
+            MaxHeight = Math.Min(320, Math.Max(80, root.Size.Height - 440)),
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollMode = ScrollMode.Enabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
         };
         AutomationProperties.SetName(scroller, "Third-party notices");
