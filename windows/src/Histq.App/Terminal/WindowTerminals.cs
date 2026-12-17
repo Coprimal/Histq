@@ -6,6 +6,7 @@ using Histq.App.Repo;
 using Histq.App.Shell;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
 
 namespace Histq.App.Terminal;
 
@@ -36,6 +37,14 @@ internal sealed class WindowTerminals
     /// shell (its back-pressure would wait for acks that do not come).</summary>
     private bool _minimized;
 
+    /// <summary>The tab whose terminal had the keyboard focus when the window was minimized: once the window is
+    /// restored and active it asks for the focus again (<see cref="WantsFocus"/>), as the Mac's window gives its first
+    /// responder back. Null when the focus was elsewhere, so a restore never pulls it into the terminal.</summary>
+    private Guid? _focusOnRestore;
+
+    /// <summary>The window is the active one (its last Activated was not Deactivated).</summary>
+    private bool _active;
+
     /// <summary><see cref="EndAll"/> ran (the window closed, File › Exit, neither of which can be cancelled by then):
     /// no drawer opens again, so an open queued after it starts no shell nobody would end.</summary>
     private bool _closed;
@@ -46,6 +55,7 @@ internal sealed class WindowTerminals
         _dispatcher = window.DispatcherQueue;
         // Every change: the presenter's state has no event of its own.
         window.AppWindow.Changed += (_, _) => OnWindowChanged();
+        window.Activated += (_, args) => OnActivated(args.WindowActivationState);
     }
 
     /// <summary>The drawers' height in this window (the Mac's WindowModel.terminalHeight: per window, no preference);
@@ -243,7 +253,10 @@ internal sealed class WindowTerminals
             session.IsShown = entry.Shown && tabId == _selected && !_minimized;
     }
 
-    /// <summary>The window was minimized or restored: every drawer's shown state follows.</summary>
+    /// <summary>The window was minimized or restored: every drawer's shown state follows. A terminal that had the
+    /// keyboard focus at the minimize asks for it again once the window is restored and active
+    /// (<see cref="RestoreFocus"/>): left to the window's own restore, its page did not get the keys again (the M11
+    /// exit run: a hollow cursor until a click into the drawer).</summary>
     private void OnWindowChanged()
     {
         bool minimized =
@@ -251,8 +264,43 @@ internal sealed class WindowTerminals
         if (minimized == _minimized)
             return;
         _minimized = minimized;
+        // Asked before the drawers stop showing (a page not shown drops its focus state).
+        if (minimized)
+        {
+            _focusOnRestore = _selected is { } selected && TerminalWebView.HasFocus(_window.Content?.XamlRoot)
+                ? selected
+                : null;
+        }
+
         foreach ((Guid id, Entry entry) in _tabs.ToList())
             ApplyShown(id, entry);
+        RestoreFocus();
+    }
+
+    /// <summary>The window became active or inactive. Restored without being activated (Win+D twice while another app
+    /// was in front), the terminal waits for the window's next activation from the keyboard or the taskbar; a click
+    /// into the window drops the wish (the user chose where the keys go).</summary>
+    private void OnActivated(WindowActivationState state)
+    {
+        _active = state != WindowActivationState.Deactivated;
+        if (state == WindowActivationState.PointerActivated && !_minimized)
+            _focusOnRestore = null;
+        RestoreFocus();
+    }
+
+    /// <summary>Restored and active: the terminal that had the focus at the minimize asks for it again, when its tab is
+    /// still selected and its drawer shown with its shell (the drawer's bounded focus attempt, whose input watch drops
+    /// it on a click or Tab elsewhere).</summary>
+    private void RestoreFocus()
+    {
+        if (_minimized || !_active || _focusOnRestore is not { } tabId)
+            return;
+        _focusOnRestore = null;
+        if (tabId == _selected && _tabs.TryGetValue(tabId, out Entry? entry) && entry is { Shown: true, Session: not null })
+        {
+            entry.WantsFocus = true;
+            Update(tabId, entry);
+        }
     }
 
     private sealed class Entry(string folder)

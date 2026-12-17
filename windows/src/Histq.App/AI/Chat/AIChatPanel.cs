@@ -113,6 +113,16 @@ internal sealed partial class AIChatPanel : Grid
 
     /// <summary>The list is scrolled to its end: new entries and streamed text keep it there.</summary>
     private bool _atBottom = true;
+
+    /// <summary>How long after a build the view is held at its end while the items are made and measured.</summary>
+    private const long PinEndMs = 1000;
+
+    /// <summary>Until when (<see cref="Environment.TickCount64"/>) the just built list (a saved chat opened) goes on to
+    /// its end after any view change it did not ask for (a row taller than the view, the list's estimates replaced),
+    /// not only to the top of the last row; 0 once the user scrolls, clicks or types in it.</summary>
+    private long _pinEndUntil;
+
+    private bool PinEnd => Environment.TickCount64 < _pinEndUntil;
     private bool _composing;
     private bool _settingText;
     private bool _released;
@@ -238,6 +248,11 @@ internal sealed partial class AIChatPanel : Grid
         // Its template comes with its first layout (it starts collapsed, behind the placeholder).
         _list.Loaded += (_, _) => FollowScroll();
         _list.SizeChanged += (_, _) => FollowScroll();
+        // The user's own scroll (the wheel, the scroll bar, a touch pan, a key) ends a pin to the end, also when the
+        // list's scroll viewer handled it.
+        _list.AddHandler(PointerWheelChangedEvent, new PointerEventHandler((_, _) => _pinEndUntil = 0), true);
+        _list.AddHandler(PointerPressedEvent, new PointerEventHandler((_, _) => _pinEndUntil = 0), true);
+        _list.AddHandler(KeyDownEvent, new KeyEventHandler((_, _) => _pinEndUntil = 0), true);
         body.Children.Add(_list);
         root.Children.Add(body);
         AddDivider(root, 3);
@@ -443,11 +458,17 @@ internal sealed partial class AIChatPanel : Grid
         SyncEntries();
         _built = true;
         _atBottom = true;
+        _pinEndUntil = _rows.Count > 0 ? Environment.TickCount64 + PinEndMs : 0;
         ShowState();
         ShowComposer();
-        // A long chat opens at its end: only its last entries get views.
+        // A long chat opens at its end: only its last entries get views. ScrollIntoView brings only the top of a last
+        // row taller than the view into it: the pin goes on to the end once the layout has settled
+        // (FollowScroll's ViewChanged, the panel's SizeChanged, and this turn's end).
         if (_rows.Count > 0)
+        {
             _list.ScrollIntoView(_rows[^1]);
+            _dispatcher.TryEnqueue(DispatcherQueuePriority.Low, StayAtEnd);
+        }
     }
 
     private void OnModelChanged()
@@ -527,6 +548,7 @@ internal sealed partial class AIChatPanel : Grid
     /// <summary>The list emptied (another conversation): its views go with their items.</summary>
     private void ClearRows()
     {
+        _pinEndUntil = 0;
         _rows.Clear();
         _entries.Clear();
         _views.Clear();
@@ -613,8 +635,18 @@ internal sealed partial class AIChatPanel : Grid
             _scroll = scroll;
             scroll.ViewChanged += (_, args) =>
             {
-                if (!args.IsIntermediate)
-                    _atBottom = scroll.VerticalOffset >= scroll.ScrollableHeight - 24;
+                if (args.IsIntermediate)
+                    return;
+                bool atEnd = scroll.VerticalOffset >= scroll.ScrollableHeight - 24;
+                // Pinned: a view change the user did not make (ScrollIntoView's, the extent changing) goes on to the end.
+                if (PinEnd && !atEnd)
+                {
+                    _atBottom = true;
+                    StayAtEnd();
+                    return;
+                }
+
+                _atBottom = atEnd;
             };
         }
 
@@ -629,7 +661,7 @@ internal sealed partial class AIChatPanel : Grid
 
     private void StayAtEnd()
     {
-        if (_atBottom && _scroll is { } scroll)
+        if (!_released && (_atBottom || PinEnd) && _scroll is { } scroll)
             scroll.ChangeView(null, scroll.ScrollableHeight, null, disableAnimation: true);
     }
 

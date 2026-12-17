@@ -628,16 +628,49 @@ internal sealed partial class FileListView : Grid
     internal void ShowMenu(FileListRow row, UIElement target, ContextRequestedEventArgs e)
     {
         e.Handled = true;
+        OpenMenu(row, target, e.TryGetPosition(target, out Windows.Foundation.Point point) ? point : null);
+    }
+
+    /// <summary>The selected (open) file's row menu, under its row, for Shift+F10 or the Menu key pressed in the diff
+    /// that row opened (which took the keyboard). False, showing nothing, without a selected file row or while the list
+    /// does not show (a hidden panel, a collapsed card) or is being rebuilt.</summary>
+    internal bool ShowSelectedMenu()
+    {
+        if (IsBuilding || _list.SelectedItem is not FileListRow { File: not null } row || !_list.IsLoaded
+            || _list.XamlRoot is null || !IsShownInTree(_list))
+            return false;
+        _list.ScrollIntoView(row);
+        // A row out of view has no container until the next layout: the menu shows at the list then.
+        return OpenMenu(row, _list.ContainerFromItem(row) as FrameworkElement ?? _list, null);
+    }
+
+    /// <summary><paramref name="element"/> and every parent up the tree are visible.</summary>
+    private static bool IsShownInTree(UIElement element)
+    {
+        for (DependencyObject? node = element; node is not null; node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is UIElement { Visibility: Visibility.Collapsed })
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>Shows <paramref name="row"/>'s menu at <paramref name="at"/> in <paramref name="target"/>, else under
+    /// it; false when none showed.</summary>
+    private bool OpenMenu(FileListRow row, UIElement target, Windows.Foundation.Point? at)
+    {
         // The previous list's row while the new rows are made: its actions would run on files no longer listed.
         if (IsBuilding)
-            return;
+            return false;
         MenuFlyout? menu = RefMenus.Build(actions => Entries(row, actions));
         if (menu is null)
-            return;
-        if (e.TryGetPosition(target, out Windows.Foundation.Point point))
+            return false;
+        if (at is { } point)
             menu.ShowAt(target, new FlyoutShowOptions { Position = point });
         else
             menu.ShowAt(target as FrameworkElement ?? _list);
+        return true;
     }
 
     private List<MenuFlyoutItemBase> Entries(FileListRow row, TabContextMenu.MenuActions actions)

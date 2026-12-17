@@ -388,6 +388,11 @@ public sealed partial class WipPanel : UserControl
         _staged.List.Select(OpenPath(staged: true));
     }
 
+    /// <summary>Shift+F10 or the Menu key in the open file's diff with no line selected: its row's menu, when this
+    /// panel shows it (false otherwise). UI thread.</summary>
+    internal bool ShowOpenFileMenu() =>
+        _conflicted.List.ShowSelectedMenu() || _unstaged.List.ShowSelectedMenu() || _staged.List.ShowSelectedMenu();
+
     /// <summary>
     /// The open WIP file <paramref name="open"/> after the status changed: the same side when its card still lists the
     /// file, else the other card's side that does (a staged file opens its staged diff), else null (its changes are

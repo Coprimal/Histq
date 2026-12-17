@@ -670,6 +670,17 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         });
     }
 
+    /// <summary>Shift+F10 or the Menu key in the open diff with no line selected (a click on a file's row gives the
+    /// diff's lines the keyboard, as the Mac's diff table takes the first responder): the open file's row menu in the
+    /// detail panel that shows it. Nothing when no shown Files card lists it (a diff opened from a tool).</summary>
+    private void ShowOpenFileMenu()
+    {
+        if (_closed)
+            return;
+        _ = _detail.ShowOpenFileMenu() || _compareDetail?.ShowOpenFileMenu() is true
+            || _multipleDetail?.ShowOpenFileMenu() is true || _wipDetail?.ShowOpenFileMenu() is true;
+    }
+
     /// <summary>The detail panels' files cards draw the open file's row selected, or none.</summary>
     private void ShowOpenFileRows()
     {
@@ -776,6 +787,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         Grid.SetRow(diff, 1);
         diff.SizeChanged += OnPaneSizeChanged;
         diff.CloseRequested += () => CloseDiff(focusGraph: true);
+        diff.Lines.FileMenuRequested += ShowOpenFileMenu;
         PanelsGrid.Children.Add(diff);
         return _diff = diff;
     }

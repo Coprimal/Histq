@@ -540,6 +540,9 @@ internal sealed partial class FilesCard : Grid
     /// <summary>Draws the file at <paramref name="path"/> as selected (null: none). UI thread.</summary>
     internal void Select(string? path) => _list.Select(path);
 
+    /// <summary>The selected (open) file's row menu (<see cref="FileListView.ShowSelectedMenu"/>). UI thread.</summary>
+    internal bool ShowSelectedMenu() => _list.ShowSelectedMenu();
+
     /// <summary>Shows the rows as a tree or as paths (another card's switch). UI thread.</summary>
     internal void SetTree(bool tree)
     {

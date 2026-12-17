@@ -246,6 +246,10 @@ public sealed partial class DiffTableCanvas : UserControl
     /// and the diff they belong to (the one the rows of the mode shown carry). UI thread.</summary>
     internal event Action<PatchBuilder.Action, IReadOnlyCollection<DiffLineID>, FileDiff>? ApplyRequested;
 
+    /// <summary>Shift+F10 or the Menu key with no line selected (the diff just opened from a click on its file's row,
+    /// which gives these lines the keyboard): the owner opens the open file's row menu instead. UI thread.</summary>
+    internal event Action? FileMenuRequested;
+
     /// <summary>A write of the selected lines runs (set by the view): the buttons dim and do nothing, the menu's items are
     /// disabled.</summary>
     internal bool IsApplying
@@ -941,7 +945,8 @@ public sealed partial class DiffTableCanvas : UserControl
 
     /// <summary>
     /// Shift+F10 or the Menu key (no pointer position): the line menu under the focused selected line (else the first
-    /// selected one), scrolled into view first. A right click and a touch long-press open it from their own events
+    /// selected one), scrolled into view first; with no line selected, the open file's row menu
+    /// (<see cref="FileMenuRequested"/>). A right click and a touch long-press open it from their own events
     /// (<see cref="OnPointerReleased"/>, <see cref="OnHolding"/>), so their request is only marked handled.
     /// </summary>
     private void OnContextRequested(UIElement sender, ContextRequestedEventArgs e)
@@ -953,7 +958,11 @@ public sealed partial class DiffTableCanvas : UserControl
             ? text.StartRow
             : _selectedCount == 0 ? -1 : IsRowSelected(_focusRow) ? _focusRow : Array.IndexOf(_selected, true);
         if (row < 0)
+        {
+            FileMenuRequested?.Invoke();
             return;
+        }
+
         RevealRow(row);
         OpenLineMenu(new Point(24, Math.Clamp(TopOfRow(row) + HeightOfRow(row), 0, ViewportHeight)), row);
     }

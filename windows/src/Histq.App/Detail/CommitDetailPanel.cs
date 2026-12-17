@@ -273,6 +273,10 @@ internal sealed partial class CommitDetailPanel : Grid
     /// open file changed (opened, or closed with its diff). UI thread.</summary>
     internal void ShowOpenFile() => _files.Select(OpenPath());
 
+    /// <summary>Shift+F10 or the Menu key in the open file's diff with no line selected: its row's menu, when this
+    /// panel shows it (false otherwise). UI thread.</summary>
+    internal bool ShowOpenFileMenu() => _files.ShowSelectedMenu();
+
     /// <summary>The panel is hidden (another detail panel shows): the files read in flight is cancelled (its git
     /// killed); the next <see cref="Show"/> reads again. UI thread.</summary>
     internal void Cancel() => _files.Cancel();
