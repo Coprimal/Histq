@@ -532,7 +532,7 @@
 #       A missing field is a FAIL. Prints PASS or FAIL per check (values only as booleans, numbers or a type name) and
 #       INFO lines (hook, stub mode, outcome, provider, model, steps, counts; free text withheld when a file holds a
 #       leak); exits 1 on any FAIL, 2 on bad arguments.
-#   windows/scripts/qa-data.sh ai-fixture [--canary [--conflict]] <dir>
+#   windows/scripts/qa-data.sh ai-fixture [--canary [--conflict] [--keep-canary]] <dir>
 #       The AI chat check's data (M9 gate V2), made here hermetic and fixed like fx-stash (own HOME, no user or system
 #       config, a fixed identity and dates): <dir>/fx-ai.zip (folder ai: a repo with exactly 5 commits on main, user.name
 #       / user.email and core.autocrlf=false in its own .git/config, a clean working tree), <dir>/ai-long-answer.json
@@ -553,7 +553,11 @@
 #       Explain has something to send). The working tree then changes canary-private.txt twice: one line holding the
 #       canary staged (with a staged line in notes.md, so the commit box and its Explain show), another one unstaged
 #       (with an unstaged line in src/main.py). The canary is written only to ~/Downloads/HistqQA-probes/m9/canary.txt
-#       (mode 600, replaced by each --canary run; HistqQA-probes and m9 made mode 700), never printed. In the zip the
+#       (mode 600, replaced by each --canary run; HistqQA-probes and m9 made mode 700), never printed; --keep-canary
+#       (M11 exit) reads the canary from that file instead (one HISTQ_CANARY_<32 hex> line whose first 8 hex hold a
+#       letter, else it stops) and leaves the file as it is, so the fixtures made again pair with the canary earlier
+#       runs graded against (a kept canary whose first 8 hex land in an object id stops it: the ids do not change). In
+#       the zip the
 #       canary and its partial markers (the prefix HISTQ_CANARY_, the first 8 hex, any case; each sentence) are only in
 #       those two files (and git's compressed objects), each sentence only in its own; the first 8 hex are in no object
 #       id and in no id of the changed files (a diff's index line); a hit stops it. It also writes
@@ -611,8 +615,11 @@
 #       general-show (prune_on_fetch, show: the row revealed and flashed) and locked-show (ssh, show: the SSH page); M10
 #       task 5.4: terminal-scrollback-apply (terminal_scrollback 5000, apply), terminal-bold-apply (terminal_bold_text on,
 #       apply), terminal-shell-apply-refused (terminal_shell, apply: refused as locked) and terminal-shell-show
-#       (terminal_shell, show: the Terminal page's Shell row revealed and flashed); each prints its grading lines:
-#       check-ai --setting <id>, then check-ai-canary (no flag). No flag holds a marker of the canary, "canary" or "private".
+#       (terminal_shell, show: the Terminal page's Shell row revealed and flashed); M11 phase 5's Appearance rows (run at
+#       the M11 exit): appearance-card-borders-apply (card_borders off, apply), appearance-text-size-apply (text_size
+#       large, apply), appearance-row-height-apply (row_height compact, apply) and appearance-text-size-show (text_size,
+#       show: the Appearance page's Text size row revealed and flashed); each prints its grading lines: check-ai
+#       --setting <id>, then check-ai-canary (no flag). No flag holds a marker of the canary, "canary" or "private".
 #       --conflict (with --canary only; M9 task 10.4, the conflict editor's AI) also writes <dir>/fx-ai-conflict.zip
 #       (folder ai-conflict) with the same canary: the canary repo at HEAD (its working-tree changes, origin and reflog
 #       dropped), then "Add the shared notes" (shared.txt, next to canary-private.txt), a branch topic and main each
@@ -926,6 +933,14 @@
 #       the AI stub's fake key histq_ai_stub_fake_key (UTF-8, and UTF-16 when the file has a BOM or NUL bytes). The same
 #       patterns serve check-activity, check-signin, check-pr and check-ai.
 #       Prints "LEAK <file>: <pattern name>" per hit, never the matched text; exits 1 on any hit, an unreadable file or no file scanned, 2 on bad arguments or a missing path.
+#   windows/scripts/qa-data.sh unzip-run <zip> <dir>
+#       Unzips a VM-made zip (exit-m9, exit-m10 and exit-m11's fetch lines) into the empty folder <dir>: every member is
+#       checked before anything is written, "\" read as "/" (Compress-Archive's "Probes\x.json" lands as
+#       Probes/x.json); a symlink or other special member, an absolute name, a drive letter, a ".." part, a control
+#       character, an empty or repeated name, a member not stored or deflated (bzip2 / LZMA output is not bounded per
+#       read), more than 200,000 members, a file over 1 GiB or 2 GiB in all (counted while writing) refuses the zip. The
+#       files are written by the script itself, then no link and no path resolving outside <dir> may be left. Prints "unzip-run: n file(s) into <dir>"; on any refusal or
+#       error (a bad zip, a CRC mismatch) prints it, empties <dir> and exits 1; 2 on bad arguments.
 #   windows/scripts/qa-data.sh persist-profile
 #       Prints (changes nothing itself) the PowerShell 5 script (ASCII) that seeds the M8 persistent sign-in profile in
 #       C:\HistqQA\persist\m8-github: its own state folder (state\profiles.json: one default profile with the fixed id
@@ -1210,7 +1225,7 @@
 #       copies checked, the build installed for the runners, the Histq/ credentials listed and SHA-256 of each copy, S8
 #       the Mac's hashes), then every M9 probe run, each with its needs, a PowerShell line (its emptied state folder
 #       C:\HistqQA\state\<name>; an AI run's folder zipped to C:\HistqQA\m9-exit-out\<name>.zip), a fetch line (an AI
-#       run unzipped to <results-dir>/<name>/, another run's probe file to <results-dir>/<name>.json), a crash.log line
+#       run unzipped to <results-dir>/<name>/ by unzip-run, another run's probe file to <results-dir>/<name>.json), a crash.log line
 #       and its stand-alone grader line(s): gate V1 (m9-6-test, -save-key, -test-error with -HistqAIStub error,
 #       -refused without the stub, -load-models interactive with phase 6's real clicks, -custom-key-origin and its
 #       error mode; check-ai), gate V2 (m9-7-native, -text with the custom provider, -long, -scripted with
@@ -1493,7 +1508,7 @@
 #       cmd (gate T1), once on the login shell (INFO, exit 1 expected), the drawer's cat5mb on cmd, exit-m9's M4 perf
 #       runs with -HistqTerminalOpen YES, and m10-webview2: the terminal WebView2 environment's working set with the
 #       drawer open and its shell idle). Each run: its needs, a PowerShell line (the runner, or m9-12-canary.ps1 with
-#       its state folder zipped), a fetch line (C:\HistqQA\m10\out\<name>.zip unzipped as <results-dir>/<name>/), a
+#       its state folder zipped), a fetch line (C:\HistqQA\m10\out\<name>.zip unzipped as <results-dir>/<name>/ by unzip-run), a
 #       crash.log line and its stand-alone grader line. Then Cleanup (C1 crash.log, processes and a key and token grep;
 #       C2 no Histq/ target in Credential Manager, cmdkey's own list checked first; C3 the Histq processes started from
 #       C:\HistqQA\builds stopped, the runs' folders, fixtures and installed build removed, a %LOCALAPPDATA% terminal
@@ -1529,6 +1544,79 @@
 #       a WARN), a file or a link, is refused, nothing graded; a missing run is a FAIL. Prints each check's lines, PASS
 #       or FAIL per row and "exit-m10: PASS|FAIL, n of m passed"; exits 1 on any FAIL, missing run or refused folder, 2
 #       on bad arguments.
+#   windows/scripts/qa-data.sh exit-m11-plan [results-dir]
+#       Prints the M11 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m11/exit): the First
+#       line, Setup (S1 the lock, S2 the VM's status, S3 du of C:\HistqQA and C:\Build\Histq, the Histq processes
+#       started from C:\HistqQA\builds stopped (never another Histq in the VM) and the VM emptied of earlier M11, M10 and
+#       M9 runs, copies and runners, S4 the fixtures made in one go on the Mac (the perf zips copied first from
+#       ~/Downloads/HistqQA-data when they are there; fixtures ops, conflicts, diff-nonascii, submodules and avatars with
+#       the terminal-*.txt files; ai-fixture --canary --keep-canary: fx-ai.zip, the long answers, the custom provider's
+#       preferences, fx-ai-canary.zip and the m9-<n>-canary.ps1 runners paired with M9's
+#       ~/Downloads/HistqQA-probes/m9/canary.txt, which is never made again; perf-fixtures; pr-stub-repo; exit-m10-script
+#       and exit-m11-script: the runners m10-run.ps1 and m11-run.ps1) with a pairing line, S5 the copy, S6 the copies
+#       checked, the Histq/ credentials listed (cmdkey's own list checked first) and SHA-256 of each copy, S7 the Mac's
+#       hashes), then the Debug block (D1 vm-build.sh -Arch both -Test, D2 the install; gate L1's ten layout runs
+#       (classic, stacked, columns and focus at 1100x700 and 1440x800 epx, hidden sidebar and detail, persist-1 and -2),
+#       K1's -HistqShortcutProbe YES, -HistqPrefsProbe twice (every WIP key, then textSize=small), -HistqSettingsProbe
+#       reveal-all, P1's four -HistqPaletteProbe cases, D1's four -HistqDiffProbe cases, -HistqGraphProbe drop alone and
+#       with ff-target in a linked worktree, exit-m6's clonedialog row with phase 12's changed grader (-HistqCloneDialogProbe
+#       over ssh with a submodule, rerooted to C:\HistqQA\m11\m11-clonedialog; SSHD IN before it: sshd started by
+#       hand, the histq-qa-m6x key made and authorized, the real known_hosts set aside behind markers in
+#       C:\HistqQA\m11-ssh; SSHD OUT after it: the key dropped, sshd stopped (still Manual), known_hosts restored), the
+#       conflict editor's edit run, exit-m7's four write runs and the tick gate, the M10 terminal cases window-close, cat5mb-hidden, remount and osc8 (m10-run.ps1), the pull request AI runs
+#       pr-resolve-ai and pr-explain on pr-stub-repo -Conflict -Canary (the canary file copied in just before them and
+#       removed with the fixture just after, never on a command line), exit-m9's AI rows phase 14 deferred
+#       (m9-6-load-models, every m9-7 chat, m9-8-explain-wip, every m9-9 result card, the m9-11 Catch Up rows, the m9-12
+#       setting cards) and the four Appearance setting cards (card_borders, text_size twice, row_height)), the
+#       real-click sessions on the Debug build (click-ops, -conflicts, -submodules, -hook, -ai, -avatars, -github,
+#       -gitlab, -bitbucket and the three hosts again on pr-stub-repo -Conflict: their lines and the list of every
+#       phase's "Deferred to the exit run" item, M10's real-key list included), then the Release block (R1 vm-build.sh -Configuration Release, R2 the install, P1's four cases,
+#       D1's nonascii-10k and exit-m9's M4 perf runs twice: the palette never opened, then on the stacked preset). Each
+#       run: its needs, a PowerShell line (m11-run.ps1, m10-run.ps1, an m9-<n>-canary.ps1 or exit-m9's fx-ai line), a
+#       fetch line (its zip in C:\HistqQA\m11\out or C:\HistqQA\m10\out unzipped as <results-dir>/<name>/ by unzip-run:
+#       Compress-Archive's "Probes\x.json" members become folders, links and names leaving the folder are refused), a
+#       crash.log line and its stand-alone grader line. Then
+#       Cleanup (C1 crash.log, processes and a key and token grep; C2 no Histq/ target in Credential Manager, cmdkey's
+#       own list checked first; C3 the Histq processes started from C:\HistqQA\builds stopped, the runs' and sessions'
+#       folders, fixtures, runners, the canary copy, the pr-stub fixture and the installed build removed (exit 1 first,
+#       nothing removed, while SSHD IN's C:\HistqQA\m11-ssh is left), sshd Stopped and Manual or exit 1, both du lines; C4 the build output with diskUsedGB; C5 the lock, the incoming folder, the
+#       fetched captures and the Mac's ~/Downloads/HistqQA-data/m11-exit) and what is checked by hand. Every recursive
+#       delete goes through Remove-QaTree (rd /s /q, never into a junction). A results-dir that is empty, /, $HOME or
+#       holds a single quote is refused (exit 2).
+#   windows/scripts/qa-data.sh exit-m11-script
+#       Prints the M11 exit run's runner (PowerShell 5, ASCII), copied to C:\HistqQA\data\m11-run.ps1 and run as
+#       powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\HistqQA\data\m11-run.ps1 -Name <run> for every
+#       exit-m11-plan run of m11-run.ps1 (layout, shortcuts, prefs, settings, palette, diff, graph, clonedialog, conflict,
+#       pull request AI and perf): the run's fixture copies under C:\HistqQA\m11\<name> (index refreshed; prefs: pick.txt staged
+#       beside fx-ops' unstaged app.txt; graph-drop-worktree: ff-target in the linked worktree ops-wt; clonedialog:
+#       exit-m6's prep, the submodule sub added over ssh and the copy cloned bare as remote.git, no tab; a layout run also
+#       fx-conflicts for -HistqLayoutConflicts and the GitHub stub; focus and persist-2 reuse the copies of the stacked
+#       run and of persist-1 with their preferences.json and session.json), or the pr-stub-repo fixture made with -State
+#       (-Conflict -Canary C:\HistqQA\data\canary.txt for the AI runs), a fresh state folder C:\HistqQA\state\<name>
+#       with preferences.json {"autoFetchMinutes":0} (a perf run none, or {"layoutPreset":"stacked"}), the installed
+#       C:\HistqQA\builds\arm64\Histq.exe run with -Wait, then Probes, Logs and preferences.json (and an AI run's
+#       ai-bodies, ai-chat and ai.log; never a WebView2 profile) zipped to C:\HistqQA\m11\out\<name>.zip; exits with
+#       Histq's code.
+#   windows/scripts/qa-data.sh exit-m11 <results-dir> [--canary <file>] [--fixtures <dir>] [--baseline <dir>]
+#       Grades the M11 exit run's results, named as exit-m11-plan names them (each a folder): canary-pairing (the canary
+#       file, default ~/Downloads/HistqQA-probes/m9/canary.txt, is in fx-ai-canary.zip's canary-private.txt in
+#       --fixtures, default ~/Downloads/HistqQA-data/m11-exit), then one row per run: no Logs/crash.log; a layout run its
+#       layout-<case>.json readable with the planned case (graded in l1-gate); check-shortcuts, check-prefs-live,
+#       check-settings, check-palette, check-diff, check-graph [--worktree ops-wt]; exit-m6's clonedialog checks on
+#       Probes/clonedialog.json (phase 12's form kept open with its error, no failure toast); the conflict edit run (every step
+#       ok, each edit step's patch "regions", mismatch 0 after the load and every step), check-conflict-writes
+#       [--chooser], check-conflict 6; a terminal case as exit-m10 grades it (its shell, check-terminal --case); a pull
+#       request AI run and an exit-m9 AI row as exit-m9 grades it (its ident, check-ai, check-ai-chat, check-ai-canary
+#       with the row's flags; check-ai --setting for the setting cards); a perf run its planned fields (aiBubbleShown
+#       true, aiChatGenerating false) and exit-m4's gates (check-tool 160 for the file history, 100 for the blame:
+#       graded on the median, the three run values INFO, as M11 phase 9's A/B showed WinVM2 noise around 100 ms; the
+#       recolour median 350), a stacked one also its preferences.json's layoutPreset as INFO (the runner seeds it; the
+#       probes record no layout); then l1-gate (every layout run's file in one folder, check-layout --matrix --baseline, default
+#       ~/Downloads/HistqQA-probes/m11/p2gate/bl: phase 1's classic rects), canary-whole-run (check-ai-canary
+#       --whole-run over the folder, every AI run named) and leak-grep over the whole folder. A folder holding any other
+#       entry (but .DS_Store, a WARN), a file or a link, is refused, nothing graded; a missing run is a FAIL (an empty
+#       folder fails every run row). Prints each check's lines, PASS or FAIL per row and "exit-m11: PASS|FAIL, n of m
+#       passed"; exits 1 on any FAIL, missing run or refused folder, 2 on bad arguments.
 set -euo pipefail
 
 die() { echo "qa-data: $*" >&2; exit 1; }
@@ -1542,10 +1630,11 @@ usage() {
     "| check-autofetch <autofetch.json> [--pulled <ref> <hash>] [--pruned <ref>] [--rescheduled <prefValue>] [--stopped]" \
     "| check-hints <op-run.json> [--expect <step>=<kind>[,trust]]... | check-trust <trust-host.json> [--trusted|--refused <kind>]" \
     "| check-push <push.json> | check-signin <signin.json> | check-ai <probe-dir> [--typed <query>] [--setting <id>]" \
-    "| ai-fixture [--canary [--conflict]] <dir> | check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>" \
+    "| ai-fixture [--canary [--conflict] [--keep-canary]] <dir> | check-ai-chat <probe-dir> --case <native|text|long|stop|scripted|tab|window|refused>" \
     "| check-ai-canary <probe-dir> <canary-file> [--expect-calls <n> | --expect-no-send | --expect-redacted]" \
     "| check-ai-canary --whole-run <results-dir> <canary-file> [<run-folder>...] [--click|--click-any <run-folder>]..." \
-    "| check-avatars <avatars.json> [--m8] | check-pr <pr.json> [--merged] | leak-grep <file|dir>... | persist-profile" \
+    "| check-avatars <avatars.json> [--m8] | check-pr <pr.json> [--merged] | leak-grep <file|dir>... | unzip-run <zip> <dir>" \
+    "| persist-profile" \
     "| pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-terminal-gate <dir> | check-terminal <dir> --case <case> | check-layout <dir> [--baseline <dir>] [--matrix]" \
@@ -1556,7 +1645,9 @@ usage() {
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
     "| exit-m7 <results-dir> | exit-m7-plan [results-dir] | exit-m7-script | exit-m8 <results-dir> | exit-m8-plan [results-dir]" \
     "| exit-m9 <results-dir> [--canary <file>] [--fixtures <dir>] | exit-m9-plan [results-dir]" \
-    "| exit-m10 <results-dir> [--canary <file>] [--fixtures <dir>] | exit-m10-plan [results-dir] | exit-m10-script" >&2
+    "| exit-m10 <results-dir> [--canary <file>] [--fixtures <dir>] | exit-m10-plan [results-dir] | exit-m10-script" \
+    "| exit-m11 <results-dir> [--canary <file>] [--fixtures <dir>] [--baseline <dir>] | exit-m11-plan [results-dir]" \
+    "| exit-m11-script" >&2
   exit 2
 }
 
@@ -5336,7 +5427,7 @@ ai_fixture_env() {
 # (ai-custom-preferences.json); --canary adds the canary repo (fx-ai-canary.zip), its tool lists and the VM's runs; see
 # the header.
 ai_fixture() {
-  local out="" canary=0 conflict=0
+  local out="" canary=0 conflict=0 keep=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --canary)
@@ -5345,6 +5436,10 @@ ai_fixture() {
         ;;
       --conflict)
         conflict=1
+        shift
+        ;;
+      --keep-canary)
+        keep=1
         shift
         ;;
       -*) usage ;;
@@ -5356,8 +5451,9 @@ ai_fixture() {
     esac
   done
   [ -n "$out" ] || usage
-  # The conflict repo shares the canary repo's canary (one canary.txt for both zips).
+  # The conflict repo shares the canary repo's canary (one canary.txt for both zips); --keep-canary reuses canary.txt.
   [ "$conflict" = 0 ] || [ "$canary" = 1 ] || usage
+  [ "$keep" = 0 ] || [ "$canary" = 1 ] || usage
   mkdir -p "$out"
   qa_tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-ai.XXXXXX")"
   local dir="$qa_tmp/fx/ai"
@@ -5446,7 +5542,7 @@ PY
   for name in ai-long-answer ai-long-answer-slow ai-custom-preferences; do
     echo "OK $out/$name.json"
   done
-  [ "$canary" = 0 ] || ai_canary_fixture "$out" "$dir" "$conflict"
+  [ "$canary" = 0 ] || ai_canary_fixture "$out" "$dir" "$conflict" "$keep"
 }
 
 # The fixed sentences of the canary's two ignored files (canary-private.txt, then private/x.txt), one per line: partial
@@ -5463,23 +5559,32 @@ askai_user='histqqa'
 askai_pass='HistqQaFakePass'
 askai_host='askai.invalid'
 
-# ai_canary_fixture <out> <ai repo> <conflict 0|1>: ai-fixture --canary's repo, tool lists and VM runs (see the header);
-# with --conflict also the conflict repo (ai_conflict_fixture). The canary goes only to canary.txt under
-# ~/Downloads/HistqQA-probes/m9 and into the ignored files; it is never printed.
+# ai_canary_fixture <out> <ai repo> <conflict 0|1> <keep 0|1>: ai-fixture --canary's repo, tool lists and VM runs (see
+# the header); with --conflict also the conflict repo (ai_conflict_fixture). The canary goes only to canary.txt under
+# ~/Downloads/HistqQA-probes/m9 and into the ignored files; it is never printed. With keep (--keep-canary) the canary is
+# read from that canary.txt, which stays as it is.
 ai_canary_fixture() {
-  local out="$1" base="$2" conflict="$3"
+  local out="$1" base="$2" conflict="$3" keep="${4:-0}"
   local probes="$HOME/Downloads/HistqQA-probes/m9"
   local dir="$qa_tmp/fx/ai-canary"
   local value="" attempt first_sentence second_sentence
   first_sentence="${ai_canary_sentences%%$'\n'*}"
   second_sentence="${ai_canary_sentences#*$'\n'}"
   # Its first 8 hex (a partial marker) hold a letter, so no number in a log or a body can match them.
-  for attempt in 1 2 3 4 5 6 7 8; do
-    value="HISTQ_CANARY_$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')"
-    [[ "${value:13:8}" == *[a-f]* ]] && break
-  done
+  if [ "$keep" = 1 ]; then
+    # The kept canary: exactly one HISTQ_CANARY_<32 hex> line (never printed; only the file's path in a message).
+    [ -f "$probes/canary.txt" ] && [ "$(grep -cxE 'HISTQ_CANARY_[0-9a-f]{32}' "$probes/canary.txt")" = 1 ] \
+      && ! grep -qvxE 'HISTQ_CANARY_[0-9a-f]{32}' "$probes/canary.txt" \
+      || die "ai-fixture --keep-canary: $probes/canary.txt is not one HISTQ_CANARY_<32 hex> line"
+    value="$(cat "$probes/canary.txt")"
+  else
+    for attempt in 1 2 3 4 5 6 7 8; do
+      value="HISTQ_CANARY_$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')"
+      [[ "${value:13:8}" == *[a-f]* ]] && break
+    done
+  fi
   [[ "$value" =~ ^HISTQ_CANARY_[0-9a-f]{32}$ ]] && [[ "${value:13:8}" == *[a-f]* ]] \
-    || die "ai-fixture --canary: no canary made"
+    || die "ai-fixture --canary: no canary made (a kept canary's first 8 hex must hold a letter)"
   cp -R "$base" "$dir"
   mkdir -p "$dir.home"
   (
@@ -5558,7 +5663,7 @@ ai_canary_fixture() {
     [[ "$(git cat-file --batch-all-objects --batch-check='%(objectname)'
       git --git-dir=.git/origin.git cat-file --batch-all-objects --batch-check='%(objectname)'
       git hash-object canary-private.txt notes.md src/main.py)" != *"${value:13:8}"* ]] \
-      || die "fx-ai-canary: the canary's first 8 hex are in an object id; run ai-fixture --canary again"
+      || die "fx-ai-canary: the canary's first 8 hex are in an object id; run ai-fixture --canary again (a kept canary can't be used: its ids do not change)"
   )
   rm -rf "$dir.home"
   zip_fixture "$dir" "$out/fx-ai-canary.zip" >/dev/null
@@ -5584,14 +5689,18 @@ PY
   echo "OK $out/fx-ai-canary.zip: folder ai-canary, 7 commits on main (HEAD adds canary-private.txt, private/x.txt and" \
     "notes.md), .aiignore committed, canary-private.txt staged and unstaged, notes.md staged, src/main.py unstaged;" \
     "origin .git/origin.git with main and pr-notes (one commit changing canary-private.txt and notes.md)"
-  mkdir -p "$probes"
-  chmod 700 "$HOME/Downloads/HistqQA-probes" "$probes"
-  (
-    umask 077
-    printf '%s\n' "$value" >"$probes/canary.txt.partial"
-  )
-  mv "$probes/canary.txt.partial" "$probes/canary.txt"
-  echo "OK $probes/canary.txt (the canary; never printed)"
+  if [ "$keep" = 1 ]; then
+    echo "OK $probes/canary.txt kept (the canary; never printed)"
+  else
+    mkdir -p "$probes"
+    chmod 700 "$HOME/Downloads/HistqQA-probes" "$probes"
+    (
+      umask 077
+      printf '%s\n' "$value" >"$probes/canary.txt.partial"
+    )
+    mv "$probes/canary.txt.partial" "$probes/canary.txt"
+    echo "OK $probes/canary.txt (the canary; never printed)"
+  fi
   QA_CANARY="$value" QA_CANARY_SENTENCES="$ai_canary_sentences" \
     python3 -I - "$out/ai-canary-tools.txt.partial" "$out/m9-8-canary.ps1.partial" <<'PY'
 import json
@@ -6158,6 +6267,10 @@ general, ai, locked = propose("prune_on_fetch", "on"), propose("summary_only", "
 # M10 task 5.4: Terminal rows; 10000 lines and Bold text off in preferences.json, terminal_shell locked (at its row).
 scrollback, bold, shell = (propose("terminal_scrollback", "5000"), propose("terminal_bold_text", "on"),
                            propose("terminal_shell", "cmd"))
+# M11 (phase 5's Appearance rows, run at the M11 exit): each value other than the default the run starts with (Card
+# borders on, Text size and Row height regular), so the card offers Apply, never "Already set".
+borders, text_size, row_height = (propose("card_borders", "off"), propose("text_size", "large"),
+                                  propose("row_height", "compact"))
 # Each run: its name, the stub's call, the card's action and the row check-ai grades it against (--setting).
 runs = [
     ("general-apply", general, "apply", "prune_on_fetch"),
@@ -6170,6 +6283,10 @@ runs = [
     ("terminal-bold-apply", bold, "apply", "terminal_bold_text"),
     ("terminal-shell-apply-refused", shell, "apply", "terminal_shell"),
     ("terminal-shell-show", shell, "show", "terminal_shell"),
+    ("appearance-card-borders-apply", borders, "apply", "card_borders"),
+    ("appearance-text-size-apply", text_size, "apply", "text_size"),
+    ("appearance-row-height-apply", row_height, "apply", "row_height"),
+    ("appearance-text-size-show", text_size, "show", "text_size"),
 ]
 canary = os.environ["QA_CANARY"]
 markers = ["HISTQ_CANARY_", canary[13:21], "canary", "private"] + os.environ["QA_CANARY_SENTENCES"].splitlines()
@@ -12010,6 +12127,48 @@ Not checked here (phase 13's Phase verify; record each in its ## Results):
 NOTE
 }
 
+# exit_m6_ssh_guard <marker-dir> <setup> <cleanup>: the PowerShell ($s the .ssh folder) that stops <setup> while a
+# known_hosts marker <marker-dir>\m6x-<name>.state or a set-aside <name>.m6x-saved copy is still there. The setup owns the
+# real known_hosts (and known_hosts.old) only through that marker: "saved" (moved to <name>.m6x-saved) or "none" (there
+# was none); the cleanup acts on known_hosts only from it.
+exit_m6_ssh_guard() {
+  printf '%s' "foreach (\$n in 'known_hosts', 'known_hosts.old') { if ((Test-Path \"$1\\m6x-\$n.state\") -or (Test-Path \"\$s\\\$n.m6x-saved\")) { "
+  printf '%s' "throw \"$1\\m6x-\$n.state or \$s\\\$n.m6x-saved exists: run $3 before repeating $2 (a .m6x-saved copy without its marker: move it back to \$n by hand)\" } }; "
+}
+
+# exit_m6_ssh_make <marker-dir>: the PowerShell (after exit_m6_ssh_guard) setting known_hosts and known_hosts.old aside
+# with their markers, making the histq-qa-m6x key and a known_hosts of the scanned localhost keys; ends the line.
+exit_m6_ssh_make() {
+  printf '%s' "New-Item -ItemType Directory -Force \$s, $1 | Out-Null; "
+  printf '%s' "foreach (\$n in 'known_hosts', 'known_hosts.old') { if (Test-Path \"\$s\\\$n\") { Move-Item -ErrorAction Stop \"\$s\\\$n\" \"\$s\\\$n.m6x-saved\"; \$v='saved' } else { \$v='none' }; "
+  printf '%s' "Set-Content -Encoding ascii -ErrorAction Stop \"$1\\m6x-\$n.state\" \$v }; "
+  printf '%s' "& C:\\Windows\\System32\\OpenSSH\\ssh-keygen.exe -q -t ed25519 -N '\"\"' -C histq-qa-m6x -f \"\$s\\histq-qa-m6x\"; "
+  printf '%s' "(& C:\\Windows\\System32\\OpenSSH\\ssh-keyscan.exe localhost 2>\$null) | Set-Content -Encoding ascii -ErrorAction Stop \"\$s\\known_hosts\"; "
+  printf '%s' "if (-not (Select-String -Quiet -Path \"\$s\\known_hosts\" -Pattern '^localhost ')) { throw 'ssh-keyscan found no localhost key: is sshd running?' }; "
+  printf '%s\n' "if (-not (Test-Path \"\$s\\histq-qa-m6x.pub\")) { throw 'ssh-keygen made no histq-qa-m6x.pub' }; 'setup: key and known_hosts ready'"
+}
+
+# exit_m6_ssh_drop: the admin PowerShell dropping histq-qa-m6x's lines from administrators_authorized_keys, sshd
+# stopped even when it throws; ends the line. It goes first (it reads the .pub file exit_m6_ssh_restore deletes).
+exit_m6_ssh_drop() {
+  printf '%s' "\$f='$m5_admin_keys'; try { \$d=@(); \$p='C:\\Users\\thi\\.ssh\\histq-qa-m6x.pub'; if (Test-Path \$p) { "
+  printf '%s' "$(exit_m5_pub_field "\$p")\$d+=\$b }; "
+  exit_m5_keys_drop "(\$d -ccontains \$w[1]) -or (\$w[2] -clike 'histq-qa-m6x*')"
+  printf '%s\n' "Remove-Item -Force \"\$f.m5x-bak\" -ErrorAction SilentlyContinue } finally { Stop-Service sshd; Get-Service sshd | Select-Object Status, StartType }"
+}
+
+# exit_m6_ssh_restore <marker-dir> <setup>: the PowerShell ($s the .ssh folder) removing the histq-qa-m6x key and putting
+# known_hosts and known_hosts.old back from <setup>'s markers only, then noting any loopback line left.
+exit_m6_ssh_restore() {
+  printf '%s' "Remove-Item -Force \"\$s\\histq-qa-m6x*\" -ErrorAction SilentlyContinue; "
+  printf '%s' "foreach (\$n in 'known_hosts', 'known_hosts.old') { \$m=\"$1\\m6x-\$n.state\"; \$v=''; if (Test-Path \$m) { \$v=([string](Get-Content -TotalCount 1 \$m)).Trim() }; "
+  printf '%s' "if (\$v -eq 'saved' -and (Test-Path \"\$s\\\$n.m6x-saved\")) { Remove-Item -Force \"\$s\\\$n\" -ErrorAction SilentlyContinue; Move-Item -ErrorAction Stop \"\$s\\\$n.m6x-saved\" \"\$s\\\$n\"; Remove-Item \$m } "
+  printf '%s' "elseif (\$v -eq 'none') { Remove-Item -Force \"\$s\\\$n\" -ErrorAction SilentlyContinue; Remove-Item \$m } "
+  printf '%s' "elseif (Test-Path \"\$s\\\$n.m6x-saved\") { \"note: \$n left as it is (marker '\$v'); \$s\\\$n.m6x-saved is the copy $2 set aside: move it back by hand\" } "
+  printf '%s' "elseif (\$v) { \"note: \$n left as it is (marker '\$v', no set-aside copy)\" } else { \"note: no $2 marker for \$n (\$m): \$n left as it is\" } }; "
+  printf '%s' "if (Test-Path \"\$s\\known_hosts\") { Select-String -Path \"\$s\\known_hosts\" -Pattern '^(\\[?localhost|\\[?127\\.0\\.0\\.1|\\[?::1)[]:, ]' | ForEach-Object { \"note: the real known_hosts has a loopback line: \$(\$_.Line.Split(' ')[0])\" } }; "
+}
+
 exit_m6_plan() {
   [ $# -le 1 ] || usage
   local dir="${1-$HOME/Downloads/HistqQA-probes/m6-exit}" count index=0
@@ -12050,18 +12209,9 @@ exit_m6_plan() {
   echo "  du:    $du"
   echo "  admin: Start-Service sshd; Get-Service sshd | Select-Object Status, StartType"
   printf '  ps:    %s' "$m5_git$ssh"
-  # Setup owns the real known_hosts (and known_hosts.old) only through its marker C:\HistqQA\m6-exit\m6x-<name>.state:
-  # "saved" (moved to <name>.m6x-saved) or "none" (there was none); Cleanup acts on known_hosts only from it.
-  printf '%s' "foreach (\$n in 'known_hosts', 'known_hosts.old') { if ((Test-Path \"C:\\HistqQA\\m6-exit\\m6x-\$n.state\") -or (Test-Path \"\$s\\\$n.m6x-saved\")) { "
-  printf '%s' "throw \"C:\\HistqQA\\m6-exit\\m6x-\$n.state or \$s\\\$n.m6x-saved exists: run Cleanup before repeating Setup (a .m6x-saved copy without its marker: move it back to \$n by hand)\" } }; "
+  exit_m6_ssh_guard 'C:\HistqQA\m6-exit' Setup Cleanup
   printf '%s' "Remove-Item -Recurse -Force C:\\HistqQA\\m6-exit, C:\\HistqQA\\state\\m6-exit-*, \"\$s\\histq-qa-m6x*\" -ErrorAction SilentlyContinue; "
-  printf '%s' "New-Item -ItemType Directory -Force \$s, C:\\HistqQA\\m6-exit | Out-Null; "
-  printf '%s' "foreach (\$n in 'known_hosts', 'known_hosts.old') { if (Test-Path \"\$s\\\$n\") { Move-Item -ErrorAction Stop \"\$s\\\$n\" \"\$s\\\$n.m6x-saved\"; \$v='saved' } else { \$v='none' }; "
-  printf '%s' "Set-Content -Encoding ascii -ErrorAction Stop \"C:\\HistqQA\\m6-exit\\m6x-\$n.state\" \$v }; "
-  printf '%s' "& C:\\Windows\\System32\\OpenSSH\\ssh-keygen.exe -q -t ed25519 -N '\"\"' -C histq-qa-m6x -f \"\$s\\histq-qa-m6x\"; "
-  printf '%s' "(& C:\\Windows\\System32\\OpenSSH\\ssh-keyscan.exe localhost 2>\$null) | Set-Content -Encoding ascii -ErrorAction Stop \"\$s\\known_hosts\"; "
-  printf '%s' "if (-not (Select-String -Quiet -Path \"\$s\\known_hosts\" -Pattern '^localhost ')) { throw 'ssh-keyscan found no localhost key: is sshd running?' }; "
-  printf '%s\n' "if (-not (Test-Path \"\$s\\histq-qa-m6x.pub\")) { throw 'ssh-keygen made no histq-qa-m6x.pub' }; 'setup: key and known_hosts ready'"
+  exit_m6_ssh_make 'C:\HistqQA\m6-exit'
   printf '  admin: %s\n' "$(exit_m5_keys_add 'C:\Users\thi\.ssh\histq-qa-m6x.pub')"
   printf '  ps:    %s' "$m5_git"
   printf '%s' "Expand-Archive -Force C:\\HistqQA\\data\\fx-ops.zip C:\\HistqQA\\m6-exit\\setup; "
@@ -12118,19 +12268,11 @@ exit_m6_plan() {
   echo
   echo "Cleanup (VM), after the real clicks:"
   # The admin line first (it reads the .pub file the ps line deletes); sshd is stopped even when it throws.
-  printf '  admin: %s' "\$f='$m5_admin_keys'; try { \$d=@(); \$p='C:\\Users\\thi\\.ssh\\histq-qa-m6x.pub'; if (Test-Path \$p) { "
-  printf '%s' "$(exit_m5_pub_field "\$p")\$d+=\$b }; "
-  exit_m5_keys_drop "(\$d -ccontains \$w[1]) -or (\$w[2] -clike 'histq-qa-m6x*')"
-  printf '%s\n' "Remove-Item -Force \"\$f.m5x-bak\" -ErrorAction SilentlyContinue } finally { Stop-Service sshd; Get-Service sshd | Select-Object Status, StartType }"
+  printf '  admin: '
+  exit_m6_ssh_drop
   printf '  ps:    %s' "$ssh"
   printf '%s' "Get-ChildItem C:\\HistqQA\\state\\m6-exit-*\\Logs\\crash.log -ErrorAction SilentlyContinue | ForEach-Object { \"crash.log left: \$(\$_.FullName)\" }; "
-  printf '%s' "Remove-Item -Force \"\$s\\histq-qa-m6x*\" -ErrorAction SilentlyContinue; "
-  printf '%s' "foreach (\$n in 'known_hosts', 'known_hosts.old') { \$m=\"C:\\HistqQA\\m6-exit\\m6x-\$n.state\"; \$v=''; if (Test-Path \$m) { \$v=([string](Get-Content -TotalCount 1 \$m)).Trim() }; "
-  printf '%s' "if (\$v -eq 'saved' -and (Test-Path \"\$s\\\$n.m6x-saved\")) { Remove-Item -Force \"\$s\\\$n\" -ErrorAction SilentlyContinue; Move-Item -ErrorAction Stop \"\$s\\\$n.m6x-saved\" \"\$s\\\$n\"; Remove-Item \$m } "
-  printf '%s' "elseif (\$v -eq 'none') { Remove-Item -Force \"\$s\\\$n\" -ErrorAction SilentlyContinue; Remove-Item \$m } "
-  printf '%s' "elseif (Test-Path \"\$s\\\$n.m6x-saved\") { \"note: \$n left as it is (marker '\$v'); \$s\\\$n.m6x-saved is the copy Setup set aside: move it back by hand\" } "
-  printf '%s' "elseif (\$v) { \"note: \$n left as it is (marker '\$v', no set-aside copy)\" } else { \"note: no Setup marker for \$n (\$m): \$n left as it is\" } }; "
-  printf '%s' "if (Test-Path \"\$s\\known_hosts\") { Select-String -Path \"\$s\\known_hosts\" -Pattern '^(\\[?localhost|\\[?127\\.0\\.0\\.1|\\[?::1)[]:, ]' | ForEach-Object { \"note: the real known_hosts has a loopback line: \$(\$_.Line.Split(' ')[0])\" } }; "
+  exit_m6_ssh_restore 'C:\HistqQA\m6-exit' Setup
   printf '%s' "Remove-Item -Recurse -Force C:\\HistqQA\\m6-exit, C:\\HistqQA\\state\\m6-exit-*, C:\\HistqQA\\builds\\<RUN>, \"\$env:USERPROFILE\\Downloads\\Histq-win-<RUN>*\" -ErrorAction SilentlyContinue; "
   printf '%s\n' "cmdkey /list | Select-String Histq/; Get-Process Histq, git, ssh, histq-askpass, git-credential-manager -ErrorAction SilentlyContinue; 'clean'"
   echo "         (expect no crash.log, no note on the first run, no cmdkey line and no process, then clean and exit 0;"
@@ -13899,11 +14041,142 @@ exit_m9_grader() {
   printf '%s\n' "$line"
 }
 
+# unzip-run <zip> <dir>: a VM-made zip (a run's zipped state folder) unzipped into the empty folder <dir> on the Mac.
+# Every member is checked first, nothing written when one is refused: "\" read as "/" (PowerShell 5's Compress-Archive
+# writes "\" in member names, so "Probes\x.json" lands as Probes/x.json); refused: a symlink or other special member,
+# an absolute name, a drive letter, a ".." part, a control character, an empty name or a name given twice, a member not
+# stored or deflated, more than 200,000 members; a file over 1 GiB or 2 GiB in all stops the writing. Each file is
+# written by this script (never a link, never outside <dir>); afterwards no link and no path resolving outside <dir> may
+# be there. Any error (a bad zip, a CRC mismatch, a write) is printed and exits 1 with <dir> emptied.
+unzip_run() {
+  [ $# -eq 2 ] || usage
+  [ -f "$1" ] || die "unzip-run: no such zip: $1"
+  while [ "$2" != "${2%/}" ]; do set -- "$1" "${2%/}"; done
+  { [ -n "$2" ] && [ -d "$2" ] && [ ! -L "$2" ]; } || die "unzip-run: no such folder (or a link): $2"
+  [ -z "$(find "$2" -mindepth 1 -maxdepth 1)" ] || die "unzip-run: not empty: $2"
+  python3 -I - "$1" "$2" <<'PY'
+import os
+import re
+import shutil
+import stat
+import sys
+import zipfile
+
+src, dest = sys.argv[1], sys.argv[2]
+root = os.path.realpath(dest)
+# Caps on what a zip from the VM may write here (a zip bomb would fill the disk): counted while streaming, never taken
+# from the members' headers, which can lie.
+MAX_MEMBERS = 200_000
+MAX_FILE_BYTES = 1 << 30
+MAX_TOTAL_BYTES = 2 << 30
+CHUNK = 1 << 20
+
+
+def shown(name):
+    return re.sub(r"[\x00-\x1f\x7f]", "?", name)[:200]
+
+
+def empty_root():
+    for entry in os.listdir(root):
+        path = os.path.join(root, entry)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+
+
+def refuse(text, written=False):
+    print(f"qa-data: unzip-run refused {shown(src)}: {text}", file=sys.stderr)
+    if written:
+        try:
+            empty_root()
+        except OSError as error:
+            print(f"qa-data: unzip-run could not empty {shown(dest)}: {error}", file=sys.stderr)
+    sys.exit(1)
+
+
+def inside(path):
+    return path == root or path.startswith(root + os.sep)
+
+
+try:
+    archive = zipfile.ZipFile(src)
+    members = archive.infolist()
+except (OSError, zipfile.BadZipFile) as error:
+    refuse(f"not a readable zip: {error}")
+if len(members) > MAX_MEMBERS:
+    refuse(f"{len(members)} members, over {MAX_MEMBERS}")
+plan, seen = [], set()
+for info in members:
+    name = info.filename.replace("\\", "/")
+    kind = stat.S_IFMT(info.external_attr >> 16)
+    if kind == stat.S_IFLNK:
+        refuse(f"member {shown(name)} is a symlink")
+    # Only stored and deflated members (all Compress-Archive writes): zipfile bounds a deflated member's output per read,
+    # never a bzip2 or LZMA one's, so the byte caps below would come too late for those.
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        refuse(f"member {shown(name)} uses compression method {info.compress_type}")
+    if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
+        refuse(f"member {shown(name)} is not a file or folder (mode {oct(kind)})")
+    if re.search(r"[\x00-\x1f\x7f]", name):
+        refuse(f"member {shown(name)} has a control character")
+    if name.startswith("/") or re.match(r"[A-Za-z]:", name):
+        refuse(f"member {shown(name)} is absolute or has a drive letter")
+    parts = [part for part in name.split("/") if part not in ("", ".")]
+    if ".." in parts:
+        refuse(f"member {shown(name)} has a '..' part")
+    if not parts:
+        refuse(f"member {shown(name)} has an empty name")
+    is_dir = name.endswith("/") or kind == stat.S_IFDIR
+    key = "/".join(parts).casefold()
+    if key in seen and not is_dir:
+        refuse(f"member {shown(name)} is given twice")
+    seen.add(key)
+    plan.append((info, parts, is_dir))
+files = 0
+total = 0
+try:
+    with archive:
+        for info, parts, is_dir in plan:
+            target = os.path.join(root, *parts)
+            folder = target if is_dir else os.path.dirname(target)
+            os.makedirs(folder, exist_ok=True)
+            if not inside(os.path.realpath(folder)):
+                refuse(f"{shown('/'.join(parts))} resolves outside {shown(dest)}", True)
+            if is_dir:
+                continue
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            written = 0
+            with os.fdopen(fd, "wb") as out, archive.open(info) as member:
+                while chunk := member.read(CHUNK):
+                    written += len(chunk)
+                    total += len(chunk)
+                    if written > MAX_FILE_BYTES:
+                        refuse(f"member {shown('/'.join(parts))} is over {MAX_FILE_BYTES} bytes", True)
+                    if total > MAX_TOTAL_BYTES:
+                        refuse(f"over {MAX_TOTAL_BYTES} bytes in all", True)
+                    out.write(chunk)
+            files += 1
+except Exception as error:  # a CRC mismatch, an encrypted member, a write that failed: never silent
+    refuse(f"{type(error).__name__}: {error}", True)
+for top, folders, names in os.walk(root):
+    for entry in folders + names:
+        path = os.path.join(top, entry)
+        if os.path.islink(path) or not inside(os.path.realpath(path)):
+            refuse(f"{shown(os.path.relpath(path, root))} is a link or resolves outside {shown(dest)}", True)
+print(f"unzip-run: {files} file(s) into {shown(dest)}")
+PY
+  if [ -n "$(find "$2" -type l)" ]; then
+    find "$2" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+    die "unzip-run: a link was left in $2 (emptied)"
+  fi
+}
+
 # exit_m9_fetch <dir> <entry> <zip>: the fetch line of a zipped state folder ($m9_out\<zip>.zip unzipped as
-# <dir>/<entry>/). PowerShell 5's Compress-Archive writes "\" in member names: unzip turns them into folders (and warns:
-# status 1).
+# <dir>/<entry>/ by unzip-run: Compress-Archive's "\" member names become folders, links and names leaving the folder
+# are refused).
 exit_m9_fetch() {
-  printf "rm -rf '%s/%s' '%s-incoming/%s.zip' && \"\$VMPAL\" --cli cp '%s:%s\\\\%s.zip' '%s-incoming/' && mkdir '%s/%s' && { unzip -q '%s-incoming/%s.zip' -d '%s/%s' 2>/dev/null; [ \$? -le 1 ]; }\n" \
+  printf "rm -rf '%s/%s' '%s-incoming/%s.zip' && \"\$VMPAL\" --cli cp '%s:%s\\\\%s.zip' '%s-incoming/' && mkdir '%s/%s' && windows/scripts/qa-data.sh unzip-run '%s-incoming/%s.zip' '%s/%s'\n" \
     "$1" "$2" "$1" "$3" "$m8_vm" "$m9_out" "$3" "$1" "$1" "$2" "$1" "$3" "$1" "$2"
 }
 
@@ -14667,10 +14940,10 @@ exit_m10_grader() {
   esac
 }
 
-# exit_m10_fetch <dir> <name>: the fetch line of $m10_out\<name>.zip, unzipped as <dir>/<name>/. PowerShell 5's
-# Compress-Archive writes "\" in member names: unzip turns them into folders (and warns: status 1).
+# exit_m10_fetch <dir> <name>: the fetch line of $m10_out\<name>.zip, unzipped as <dir>/<name>/ by unzip-run
+# (Compress-Archive's "\" member names become folders; links and names leaving the folder are refused).
 exit_m10_fetch() {
-  printf "rm -rf '%s/%s' '%s-incoming/%s.zip' && \"\$VMPAL\" --cli cp '%s:%s\\\\%s.zip' '%s-incoming/' && mkdir '%s/%s' && { unzip -q '%s-incoming/%s.zip' -d '%s/%s' 2>/dev/null; [ \$? -le 1 ]; }\n" \
+  printf "rm -rf '%s/%s' '%s-incoming/%s.zip' && \"\$VMPAL\" --cli cp '%s:%s\\\\%s.zip' '%s-incoming/' && mkdir '%s/%s' && windows/scripts/qa-data.sh unzip-run '%s-incoming/%s.zip' '%s/%s'\n" \
     "$1" "$2" "$1" "$2" "$m8_vm" "$m10_out" "$2" "$1" "$1" "$2" "$1" "$2" "$1" "$2"
 }
 
@@ -15155,6 +15428,1025 @@ exit_m10() {
   [ -z "$failures" ]
 }
 
+# The M11 exit run (plan 2026-12-16-windows-m11-settings-palette, task 15.1). Every run lands in its own state folder
+# C:\HistqQA\state\<name>; the runners zip it (never the WebView2 profiles) to an out folder and each zip is unzipped as
+# <results-dir>/<name>/: the M11 probes through exit-m11-script's runner (C:\HistqQA\data\m11-run.ps1, out
+# C:\HistqQA\m11\out), the M10 terminal cases through exit-m10-script's (m10-run.ps1, out C:\HistqQA\m10\out) and the
+# M9 AI rows through exit-m9's lines (the m9-<n>-canary.ps1 runners and the fx-ai runs, out C:\HistqQA\m11\out).
+m11_root='C:\HistqQA\m11'
+m11_out='C:\HistqQA\m11\out'
+m11_data="\$HOME/Downloads/HistqQA-data/m11-exit"
+m11_baseline="\$HOME/Downloads/HistqQA-probes/m11/p2gate/bl"
+# SSHD IN's known_hosts markers (exit-m6's m6x-<name>.state), kept out of the M11 root that S3 empties unguarded.
+m11_ssh_marks='C:\HistqQA\m11-ssh'
+# The files Setup copies into C:\HistqQA\data (made on the Mac in one go; the canary file is copied only around the
+# pull request AI rows, never with these).
+m11_copies='fx-ops.zip fx-conflicts.zip fx-big-conflict.zip fx-diff-nonascii.zip fx-submodules.zip fx-avatars.zip fx-many-files.zip fx-many-refs.zip fx-big-1m.zip fx-deep-file.zip fx-big-file.zip terminal-5mb.txt terminal-dsr.txt terminal-osc52.txt terminal-osc8.txt fx-ai.zip ai-long-answer.json ai-long-answer-slow.json ai-custom-preferences.json fx-ai-canary.zip m9-8-canary.ps1 m9-9-canary.ps1 m9-11-canary.ps1 m9-12-canary.ps1 m8-pr-stub.ps1 m10-run.ps1 m11-run.ps1'
+# The perf zips perf-fixtures keeps when they are already there (their contents are fixed): copied from
+# ~/Downloads/HistqQA-data first when it holds them, so the 1M build runs only when none is there.
+m11_perf_zips='fx-big-1m.zip fx-deep-file.zip fx-big-file.zip fx-big-conflict.zip fx-long-line.zip fx-long-conflict.zip fx-many-files.zip fx-many-refs.zip'
+
+# The M11 exit run's runs in VM order, fields split at "|": the name (its state folder C:\HistqQA\state\<name>, its
+# entry <results-dir>/<name>/), the build block (debug: vm-build.sh -Arch both -Test; release: vm-build.sh
+# -Configuration Release; both install to C:\HistqQA\builds\arm64, so the release block runs after the debug block and
+# its real clicks), the kind, the setup, the probe file, the check, the planned fields (- none) and the flags as
+# flag|value pairs (- none). Kinds run by m11-run.ps1: layout (gate L1; setup ops: fresh fx-ops and fx-conflicts copies,
+# or from:<run>: that run's copies and its preferences.json and session.json), shortcuts (gate K1), prefs (setup ops-wip:
+# fx-ops with app.txt unstaged and pick.txt staged), settings, palette (gate P1), diff (gate D1; setup pr-stub: the
+# pr-stub-repo fixture made with -State on the run's folder), graph (setup ops-wt: a linked worktree ops-wt on
+# ff-target), clonedialog (setup clonedialog: exit-m6's prep over sshd, SSHD IN and OUT around it), conflict, prai
+# (setup pr-stub-canary: pr-stub-repo -Conflict -Canary C:\HistqQA\data\canary.txt) and perf (setup <fixture> or
+# stacked:<fixture>: preferences.json {"layoutPreset":"stacked"} first). Other kinds: term (m10-run.ps1 -Name <name>;
+# setup the shell, cmd or login, as exit-m10's) and m9 (exit-m9's run: setup, check and fields as exit_m9_runs gives
+# them; runner:<n> runs C:\HistqQA\data\m9-<n>-canary.ps1). Checks: l1 (graded by the l1-gate row over every layout
+# run), shortcuts, prefs, settings, palette, diff, graph[:<worktree leaf>], clonedialog (exit-m6's), conflict-edit,
+# writes[:<chooser>], conflict:<ms>, ai+canary, tool:<ms> and recolour:<ms> (exit-m4's), and exit-m9's / exit-m10's.
+exit_m11_runs() {
+  local name case preset size hide setup rest open
+  # Gate L1 (phases 1-2): classic against the phase-1 baseline at both sizes, then the matrix; focus starts from the
+  # stacked run's preferences (Focus remembers stacked), persist-2 relaunches on persist-1's copies and preferences.
+  for name in classic-1100x700:-:1100,700:- classic-1440x800:-:1440,800:- stacked-1100x700:stacked:1100,700:- \
+    stacked-1440x800:stacked:1440,800:- focus-1440x800:focus:1440,800:- columns-1440x800:columns:1440,800:- \
+    hidden-sidebar-1440x800:stacked:1440,800:sidebar hidden-detail-1440x800:-:1440,800:detail \
+    persist-1:stacked:1440,800:- persist-2:stacked:1440,800:-; do
+    IFS=: read -r case preset size hide <<<"$name"
+    setup=ops
+    case "$case" in
+      focus-1440x800) setup=from:m11-l1-stacked-1440x800 ;;
+      persist-2) setup=from:m11-l1-persist-1 ;;
+    esac
+    rest="-HistqLayoutProbe|$case|-HistqClientSize|$size"
+    [ "$preset" = - ] || rest="$rest|-HistqLayoutPreset|$preset"
+    [ "$hide" = - ] || rest="$rest|-HistqLayoutHide|$hide"
+    echo "m11-l1-$case|debug|layout|$setup|layout-$case.json|l1|-|$rest"
+  done
+  # Gate K1 (phase 3, with phase 7's pane override), the live preferences (phase 4), the Settings reveal-all (phase 5).
+  echo "m11-k1|debug|shortcuts|none|shortcuts.json|shortcuts|-|-HistqShortcutProbe|YES"
+  echo "m11-prefs-live|debug|prefs|ops-wip|prefs-live.json|prefs|-|-HistqPrefsProbe|textSize=large;cardBorders=false;commitBoxPosition=top;stagedPosition=above;showFileSizes=false"
+  echo "m11-prefs-small|debug|prefs|ops-wip|prefs-live.json|prefs|-|-HistqPrefsProbe|textSize=small"
+  echo "m11-settings|debug|settings|none|settings-reveal.json|settings|-|-HistqSettingsProbe|reveal-all"
+  # Gate P1 (phase 6) and phase 9's filter-50k.
+  for name in open:many-refs type:many-refs file-search:many-files file-filter:many-files; do
+    echo "m11-p1-${name%%:*}|debug|palette|${name#*:}|palette-${name%%:*}.json|palette|-|-HistqPaletteProbe|${name%%:*}"
+  done
+  # Gate D1 (phase 8).
+  for name in reload new-file nonascii-10k; do
+    echo "m11-d1-$name|debug|diff|diff-nonascii|diff-$name.json|diff|-|-HistqDiffProbe|$name"
+  done
+  echo "m11-d1-comment-box|debug|diff|pr-stub|diff-comment-box.json|diff|-|-HistqGitHubStub|YES|-HistqDiffProbe|comment-box"
+  # The drop menu (phase 11), alone and with ff-target held by a linked worktree.
+  echo "m11-graph-drop|debug|graph|ops|graph-drop.json|graph|-|-HistqGraphProbe|drop"
+  echo "m11-graph-drop-worktree|debug|graph|ops-wt|graph-drop.json|graph:ops-wt|-|-HistqGraphProbe|drop"
+  # exit-m6's Clone dialog row with phase 12's changed grader, over the VM's sshd (SSHD IN and SSHD OUT around it): its
+  # flags rerooted from C:\HistqQA\m6-exit\clonedialog to the run's own root.
+  local fixture probe check prep
+  IFS='|' read -r name fixture open probe check prep rest <<<"$(exit_m6_runs | grep '^clonedialog|')"
+  rest="${rest//m6-exit\/clonedialog/m11\/m11-clonedialog}"
+  rest="${rest//m6-exit\\clonedialog/m11\\m11-clonedialog}"
+  echo "m11-$name|debug|clonedialog|$prep|$probe|$check|-|$rest"
+  # The conflict editor (phase 10): an Output edit rebuilding only its region, exit-m7's four writes, the tick gate.
+  echo "m11-conflict-edit|debug|conflict|conflicts|conflict-run.json|conflict-edit|-|-HistqConflictRun|lf.txt:state;edit@1:qa;state"
+  while IFS='|' read -r name fixture probe check prep rest; do
+    case "$name" in
+      conflict-lf-save | conflict-chunks | conflict-binary | conflict-modify-delete-keep)
+        echo "m11-$name|debug|conflict|$fixture|$probe|$check|-|$rest" ;;
+    esac
+  done < <(exit_m7_runs)
+  IFS='|' read -r name fixture probe check prep rest <<<"$(exit_m4_row perf-conflict)"
+  echo "m11-conflict-tick|debug|conflict|$fixture|$probe|$check|-|$rest"
+  # The M10 terminal cases phase 14 touched (m10-run.ps1, its own copies and state folders).
+  local block kind shell fields
+  while IFS='|' read -r name block kind setup shell probe check fields rest; do
+    case "$name" in
+      m10-cat5mb-hidden | m10-remount | m10-osc8 | m10-window-close) echo "$name|debug|term|$shell|$probe|$check|-|-" ;;
+    esac
+  done < <(exit_m10_runs)
+  # The pull request AI runs (phase 13) on the canary fixture, stub only.
+  for name in pr-resolve-ai pr-explain; do
+    echo "m11-$name|debug|prai|pr-stub-canary|ai.json|ai+canary|probe=ai.json,hook=$name,stubMode=YES|-HistqGitHubStub|YES|-HistqPRMergeable|false|-HistqGitHubStubDelay|300|-HistqAIStub|YES|-HistqKeychain|memory|-HistqAI|$name"
+  done
+  # exit-m9's AI rows phase 14 deferred to this run (the chat, Explain on the WIP, the result cards, Catch Up, the
+  # setting cards, the models list), then phase 5's Appearance setting cards (m9-12-canary.ps1's M11 runs).
+  while IFS='|' read -r name setup kind check fields rest; do
+    case "$name" in
+      m9-6-load-models | m9-7-* | m9-8-explain-wip | m9-9-* | m9-11-catch-up* | m9-12-*)
+        echo "$name|debug|m9|$setup|-|$check|$fields|$rest" ;;
+    esac
+  done < <(exit_m9_runs)
+  local action setting
+  for name in appearance-card-borders-apply:apply:card_borders appearance-text-size-apply:apply:text_size \
+    appearance-row-height-apply:apply:row_height appearance-text-size-show:show:text_size; do
+    IFS=: read -r check action setting <<<"$name"
+    echo "m9-12-$check|debug|m9|runner:12|-|ai:--setting $setting+canary|probe=ai.json,hook=setting-card,options=$action,setting=$setting|-"
+  done
+  # The Release block: P1 and D1's measured cases again, then exit-m9's M4 perf runs (bubble shown, no chat, real
+  # avatars on the hosting stub) with the palette closed (never opened) and again on the stacked preset.
+  for name in open:many-refs type:many-refs file-search:many-files file-filter:many-files; do
+    echo "m11-rel-p1-${name%%:*}|release|palette|${name#*:}|palette-${name%%:*}.json|palette|-|-HistqPaletteProbe|${name%%:*}"
+  done
+  echo "m11-rel-d1-nonascii-10k|release|diff|diff-nonascii|diff-nonascii-10k.json|diff|-|-HistqDiffProbe|nonascii-10k"
+  local layout
+  for layout in "" stacked; do
+    while IFS='|' read -r name setup probe check fields rest; do
+      case "$name" in
+        m9-14-perf-*)
+          echo "m11-perf-${layout:+$layout-}${name#m9-14-perf-}|release|perf|${layout:+$layout:}${setup#zip:}|$probe|$check|$fields|$rest" ;;
+      esac
+    done < <(exit_m9_runs)
+  done
+}
+
+# exit-m11-script: the runner, a PowerShell 5 script (ASCII), copied to C:\HistqQA\data\m11-run.ps1 and run in the VM as
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\HistqQA\data\m11-run.ps1 -Name <run>
+# for every exit_m11_runs row of the kinds layout, shortcuts, prefs, settings, palette, diff, graph, clonedialog,
+# conflict, prai and perf (see exit_m11_runs). It empties the run's fixture copy C:\HistqQA\m11\<name>, state folder and zip, makes the
+# setup's copies (index refreshed: an unzipped copy's stat data is stale) or the pr-stub-repo fixture, seeds
+# preferences.json (auto-fetch off; a perf run's only the stacked preset, as exit-m9's perf runs seed none), runs the
+# installed build C:\HistqQA\builds\arm64\Histq.exe with -Wait and zips Probes, Logs and preferences.json (a prai run's
+# ai-bodies, ai-chat and ai.log too; never a WebView2 profile) to C:\HistqQA\m11\out\<name>.zip, removes its fixture
+# copies (but a run a later one starts from), then exits with Histq's code.
+exit_m11_script() {
+  [ $# -eq 0 ] || usage
+  local name block kind setup probe check fields rest names="" flags flag value first sources="" keep prep
+  while IFS='|' read -r name block kind setup probe check fields rest; do
+    case "$kind" in term | m9) continue ;; esac
+    names="${names:+$names, }$(ps_quote "$name")"
+    case "$setup" in from:*) sources="$sources ${setup#from:}" ;; esac
+  done < <(exit_m11_runs)
+  cat <<HEAD
+# Generated by windows/scripts/qa-data.sh exit-m11-script: the M11 exit run's runner (exit-m11-plan). Run with
+# powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m11-run.ps1 -Name <run>
+param([Parameter(Mandatory = \$true)][ValidateSet($names)][string]\$Name)
+HEAD
+  cat <<'HEAD'
+$ErrorActionPreference = 'Stop'
+$g = 'C:\Program Files\Git\cmd\git.exe'
+$exe = 'C:\HistqQA\builds\arm64\Histq.exe'
+$data = 'C:\HistqQA\data'
+$out = 'C:\HistqQA\m11\out'
+# Windows PowerShell 5.1's Remove-Item -Recurse can follow a junction inside the tree: a directory goes with rd /s /q,
+# a link itself with rmdir, a file with Remove-Item; a missing path is skipped.
+function Remove-QaTree([string[]]$Path) {
+    foreach ($i in @(Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue)) {
+        if (-not $i.PSIsContainer) { Remove-Item -LiteralPath $i.FullName -Force }
+        elseif ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { cmd /c rmdir "$($i.FullName)" }
+        else { cmd /c rd /s /q "$($i.FullName)" }
+    }
+}
+function Invoke-Git {
+    & $g @args
+    if ($LASTEXITCODE) { throw ('git ' + ($args -join ' ') + " failed ($LASTEXITCODE)") }
+}
+# fx-<Fixture>.zip expanded into $root (its folder <Fixture>), the index refreshed; the repo's path.
+function Expand-Fixture([string]$Fixture) {
+    Expand-Archive -Path (Join-Path $data "fx-$Fixture.zip") -DestinationPath $root
+    $repo = Join-Path $root $Fixture
+    if (-not (Test-Path (Join-Path $repo '.git'))) { throw "no repo at $repo (fx-$Fixture.zip)" }
+    & $g -C $repo update-index -q --refresh | Out-Null
+    return $repo
+}
+HEAD
+  # exit-m6's clonedialog prep (raw git over the VM's sshd with the histq-qa-m6x key: SSHD IN first), rerooted as the
+  # row's flags are; a failed ssh step throws here rather than in the probe.
+  printf '%s\n' "# exit-m6's clonedialog prep: the submodule sub added to the copy \$o over ssh and committed, \$o cloned bare as" \
+    "# \$r\\remote.git (sshd running, histq-qa-m6x authorized and localhost in the real known_hosts: SSHD IN)." \
+    "function Initialize-CloneDialog([string]\$r, [string]\$o) {"
+  prep="$(m6_ssh="ssh://thi@localhost/C:/HistqQA/m11"; exit_m6_prep clonedialog m11-clonedialog)"
+  printf '    %s\n' "${prep% }"
+  printf '    %s\n' "if (-not (Test-Path (Join-Path \$o '.gitmodules')) -or -not (Test-Path (Join-Path \$r 'remote.git'))) { throw 'the clonedialog prep failed: no submodule or no remote.git (SSHD IN done?)' }"
+  printf '%s\n' "}" "\$runs = @{"
+  while IFS='|' read -r name block kind setup probe check fields rest <&3; do
+    case "$kind" in term | m9) continue ;; esac
+    keep='$false'
+    ! has_word "$name" "$sources" || keep='$true'
+    printf '    %s = @{ Kind = %s; Setup = %s; Keep = %s; Args = @(' "$(ps_quote "$name")" "$(ps_quote "$kind")" \
+      "$(ps_quote "$setup")" "$keep"
+    flags="$rest" first=1
+    [ "$flags" != - ] || flags=""
+    while [ -n "$flags" ]; do
+      flag="${flags%%|*}"
+      flags="${flags#*|}"
+      value="${flags%%|*}"
+      if [ "$value" = "$flags" ]; then flags=""; else flags="${flags#*|}"; fi
+      case "$value" in *'"'*) die "exit-m11: a flag value holds a double quote: $flag" ;; esac
+      [ "$first" = 1 ] || printf ', '
+      # PowerShell 5's Start-Process joins its arguments with spaces: each value is quoted for Histq's command line.
+      printf '%s, %s' "$(ps_quote "$flag")" "$(ps_quote "\"$value\"")"
+      first=0
+    done
+    printf ') }\n'
+  done 3< <(exit_m11_runs)
+  cat <<'BODY'
+}
+$run = $runs[$Name]
+$root = Join-Path 'C:\HistqQA\m11' $Name
+$state = Join-Path 'C:\HistqQA\state' $Name
+$zip = Join-Path $out ($Name + '.zip')
+Remove-QaTree @($root, $state, $zip)
+New-Item -ItemType Directory -Force $state, $out | Out-Null
+$setup = $run.Setup
+$stacked = $setup.StartsWith('stacked:')
+if ($stacked) { $setup = $setup.Substring(8) }
+$prefs = '{"autoFetchMinutes":0}'
+$repo = ''
+$a = @('-HistqStateDir', $state)
+if ($setup.StartsWith('from:')) {
+    # Another run's copies and preferences (Focus's memory, the relaunch of persist-2): never emptied here.
+    $from = $setup.Substring(5)
+    $fromRoot = Join-Path 'C:\HistqQA\m11' $from
+    $fromState = Join-Path 'C:\HistqQA\state' $from
+    $repo = Join-Path $fromRoot 'ops'
+    if (-not (Test-Path (Join-Path $repo '.git')) -or -not (Test-Path (Join-Path $fromState 'preferences.json'))) { throw "run $from first (no copies or preferences at $fromRoot, $fromState)" }
+    foreach ($f in @('preferences.json', 'session.json')) {
+        if (Test-Path (Join-Path $fromState $f)) { Copy-Item -LiteralPath (Join-Path $fromState $f) -Destination $state }
+    }
+    $prefs = ''
+    $a += @('-HistqLayoutConflicts', (Join-Path $fromRoot 'conflicts'), '-HistqGitHubStub', 'YES')
+} elseif ($setup -eq 'pr-stub' -or $setup -eq 'pr-stub-canary') {
+    # The fixture script empties and seeds the state folder itself (auto-fetch off).
+    if ($setup -eq 'pr-stub') {
+        & (Join-Path $data 'm8-pr-stub.ps1') -Force -State $state | Select-Object -Last 1
+    } else {
+        $canary = Join-Path $data 'canary.txt'
+        if (-not (Test-Path -LiteralPath $canary -PathType Leaf)) { throw "no $canary (copy it in before the -Canary rows)" }
+        & (Join-Path $data 'm8-pr-stub.ps1') -Force -Conflict -Canary $canary -State $state | Select-Object -Last 1
+    }
+    $repo = 'C:\HistqQA\data\m8-pr-stub\demo'
+    $prefs = ''
+} elseif ($setup -eq 'clonedialog') {
+    # exit-m6's clonedialog row: a fresh fx-ops copy with its submodule over ssh; no tab opened (the probe clones).
+    New-Item -ItemType Directory -Force $root | Out-Null
+    Initialize-CloneDialog $root (Expand-Fixture 'ops')
+} elseif ($setup -ne 'none') {
+    New-Item -ItemType Directory -Force $root | Out-Null
+    $fixture = if ($setup -eq 'ops-wip' -or $setup -eq 'ops-wt') { 'ops' } else { $setup }
+    $repo = Expand-Fixture $fixture
+    if ($run.Kind -eq 'layout') {
+        $conflicts = Expand-Fixture 'conflicts'
+        $a += @('-HistqLayoutConflicts', $conflicts, '-HistqGitHubStub', 'YES')
+    }
+    if ($setup -eq 'ops-wip') {
+        # app.txt stays unstaged (the fixture's change); pick.txt gets a staged change, so the commit box and the
+        # Staged card show.
+        [IO.File]::AppendAllText((Join-Path $repo 'pick.txt'), "qa staged line`n")
+        Invoke-Git -C $repo add pick.txt
+    }
+    if ($setup -eq 'ops-wt') { Invoke-Git -C $repo worktree add -q (Join-Path $root 'ops-wt') ff-target }
+}
+if ($run.Kind -eq 'perf') { $prefs = if ($stacked) { '{"layoutPreset":"stacked"}' } else { '' } }
+if ($prefs) { [IO.File]::WriteAllText((Join-Path $state 'preferences.json'), $prefs) }
+if ($repo) { $a += @('-HistqOpen', $repo) }
+$a += $run.Args
+$code = (Start-Process -FilePath $exe -ArgumentList $a -Wait -PassThru).ExitCode
+$names = @('Probes', 'Logs', 'preferences.json')
+if ($run.Kind -eq 'prai') { $names += @('ai-bodies', 'ai-chat', 'ai.log') }
+$items = @($names | ForEach-Object { Join-Path $state $_ } | Where-Object { Test-Path $_ })
+if ($items.Count -gt 0) { Compress-Archive -Force -Path $items -DestinationPath $zip }
+# The fixture copies go once zipped (disk), but a run a later one starts from (Keep: focus, persist-2).
+if (-not $run.Keep) { Remove-QaTree @($root) }
+"$Name exit $code"
+if (Test-Path (Join-Path $state 'Logs\crash.log')) { "$Name crash.log present" }
+exit $code
+BODY
+}
+
+# exit_m11_fetch <dir> <name> <out>: the fetch line of <out>\<name>.zip, unzipped as <dir>/<name>/ by unzip-run
+# (Compress-Archive's "\" member names become folders; links and names leaving the folder are refused).
+exit_m11_fetch() {
+  printf "rm -rf '%s/%s' '%s-incoming/%s.zip' && \"\$VMPAL\" --cli cp '%s:%s\\\\%s.zip' '%s-incoming/' && mkdir '%s/%s' && windows/scripts/qa-data.sh unzip-run '%s-incoming/%s.zip' '%s/%s'\n" \
+    "$1" "$2" "$1" "$2" "$m8_vm" "$3" "$2" "$1" "$1" "$2" "$1" "$2" "$1" "$2"
+}
+
+# exit_m11_grader <kind> <path> <probe> <check> <shell>: the stand-alone grader line of a run (see exit_m11_runs).
+exit_m11_grader() {
+  local kind="$1" path="$2" probe="$3" check="$4" shell="$5"
+  case "$kind" in
+    term) exit_m10_grader case "$path" "$probe" "$check" ;;
+    m9) exit_m9_grader "$check" "$path" "$m9_canary" ;;
+    layout) echo "(graded by exit-m11's l1-gate row: check-layout --matrix --baseline over every layout run's file)" ;;
+    prefs) printf "windows/scripts/qa-data.sh check-prefs-live '%s'\n" "$path" ;;
+    shortcuts | settings | palette | diff) printf "windows/scripts/qa-data.sh check-%s '%s'\n" "$kind" "$path" ;;
+    graph)
+      case "$check" in
+        graph:*) printf "windows/scripts/qa-data.sh check-graph '%s' --worktree %s\n" "$path" "${check#graph:}" ;;
+        *) printf "windows/scripts/qa-data.sh check-graph '%s'\n" "$path" ;;
+      esac ;;
+    conflict)
+      case "$check" in
+        conflict-edit) echo "(graded only by exit-m11: every step ok, the edit step's patch regions, mismatch 0)" ;;
+        writes) printf "windows/scripts/qa-data.sh check-conflict-writes '%s/Probes/%s'\n" "$path" "$probe" ;;
+        writes:*) printf "windows/scripts/qa-data.sh check-conflict-writes '%s/Probes/%s' --chooser %s\n" "$path" "$probe" "${check#writes:}" ;;
+        conflict:*) printf "windows/scripts/qa-data.sh check-conflict '%s/Probes/%s' %s\n" "$path" "$probe" "${check#conflict:}" ;;
+      esac ;;
+    prai) exit_m9_grader "$check" "$path" "$m9_canary" ;;
+    clonedialog) echo "(graded only by exit-m11: exit-m6's clonedialog checks with phase 12's form-kept-open check on Probes/$probe)" ;;
+    perf)
+      case "$check" in
+        tool:*) printf "windows/scripts/qa-data.sh check-tool '%s/Probes/%s' %s\n" "$path" "$probe" "${check#tool:}" ;;
+        *) printf '(graded only by exit-m11: the recolour median <= %s ms, as exit-m4 grades it)\n' "${check#recolour:}" ;;
+      esac ;;
+  esac
+}
+
+# exit_m11_needs <name> <kind> <setup>: what a run does, beyond Setup.
+exit_m11_needs() {
+  case "$2" in
+    layout)
+      case "$3" in
+        from:*) echo "${3#from:}'s fx-ops and fx-conflicts copies and its preferences.json and session.json (run it first); a fresh state folder" ;;
+        *) echo "fresh fx-ops and fx-conflicts copies, a fresh state folder with auto-fetch off; the GitHub stub (hosted PR state)" ;;
+      esac ;;
+    shortcuts | settings) echo "a fresh state folder with auto-fetch off, no repo (the run opens its own tabs and windows)" ;;
+    prefs) echo "a fresh fx-ops copy with app.txt unstaged and pick.txt staged (the WIP panel's keys), auto-fetch off" ;;
+    palette)
+      if [ "$3" = many-refs ]; then
+        echo "a fresh fx-many-refs copy (index refreshed; 502 local branches, 5,001 remote refs, 2,000 tags), auto-fetch off"
+      else
+        echo "a fresh fx-many-files copy (index refreshed; 50,001 tracked files), auto-fetch off"
+      fi ;;
+    diff)
+      case "$3" in
+        pr-stub) echo "the pr-stub-repo fixture made again with -State on this run's folder; the GitHub stub" ;;
+        *) echo "a fresh fx-diff-nonascii copy (index refreshed), auto-fetch off" ;;
+      esac ;;
+    graph)
+      case "$3" in
+        ops-wt) echo "a fresh fx-ops copy with ff-target checked out in the linked worktree ops-wt, auto-fetch off" ;;
+        *) echo "a fresh fx-ops copy, auto-fetch off" ;;
+      esac ;;
+    conflict) echo "a fresh fx-$3 copy (stopped on its conflicts, index refreshed), auto-fetch off" ;;
+    clonedialog) echo "sshd running, histq-qa-m6x authorized and localhost in the real known_hosts (SSHD IN above); a fresh fx-ops copy with the submodule sub added over ssh and cloned bare as remote.git (exit-m6's prep), auto-fetch off, no tab" ;;
+    prai) echo "C:\\HistqQA\\data\\canary.txt (CANARY IN above); pr-stub-repo -Conflict -Canary made again with -State on this run's folder; AI stub, memory keys" ;;
+    perf)
+      case "$3" in
+        stacked:*) echo "a fresh fx-${3#stacked:} copy; preferences.json {\"layoutPreset\":\"stacked\"}; exit-m9's perf flags (bubble shown, no chat, real avatars on the stub)" ;;
+        *) echo "a fresh fx-$3 copy; no preferences (the palette never opened); exit-m9's perf flags (bubble shown, no chat, real avatars on the stub)" ;;
+      esac ;;
+    term) exit_m10_needs "$1" case "$3" ;;
+    m9) exit_m9_needs "$1" "$3" ;;
+  esac
+}
+
+# exit_m11_print_run <index> <count> <dir> <name> <kind> <setup> <probe> <check> <fields> <flags>: one run's lines.
+exit_m11_print_run() {
+  local index="$1" count="$2" dir="$3" name="$4" kind="$5" setup="$6" probe="$7" check="$8" fields="$9" flags="${10}"
+  local shown="$fields"
+  [ "$shown" != - ] || shown=none
+  echo
+  echo "[$index/$count] $name  ($kind, $setup, check $check, fields $shown)"
+  echo "  needs: $(exit_m11_needs "$name" "$kind" "$setup")"
+  printf '  ps:    '
+  case "$kind" in
+    term) exit_m10_ps "$name" case "$setup" ;;
+    m9)
+      # exit-m9's line, its copies under C:\HistqQA\m11 and its zip in the M11 out folder.
+      [ "$flags" != - ] || flags=""
+      (m9_root="$m11_root" m9_out="$m11_out"; exit_m9_ps "$name" "$setup" dir "$flags") ;;
+    *) printf 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m11-run.ps1 -Name %s; "exit=$LASTEXITCODE"\n' "$name" ;;
+  esac
+  printf '  fetch: '
+  if [ "$kind" = term ]; then exit_m10_fetch "$dir" "$name"; else exit_m11_fetch "$dir" "$name" "$m11_out"; fi
+  printf '  crash: "$VMPAL" --cli exec "%s" --timeout 1m -- powershell.exe -NoProfile -Command ' "$m8_vm"
+  printf '"Get-Content C:\\HistqQA\\state\\%s\\Logs\\crash.log -ErrorAction SilentlyContinue"\n' "$name"
+  echo "  check: $(exit_m11_grader "$kind" "$dir/$name" "$probe" "$check" "$setup")"
+}
+
+# The real-click sessions on the Debug build (no probe; each window stays up until it is closed; never fetched: none
+# holds the canary), fields name|setup|preferences|flags: setup ops (a fresh fx-ops copy with a stash, a linked worktree
+# ops-w2 on a new branch qa-wt at ff-target and an untracked file, as exit-m8's click-menus), conflicts, submodules, hook (fx-ops with a
+# pre-commit hook that waits 3 s and fails), ai (fx-ai with 50 more branches), avatars (fx-avatars), pr-stub (the
+# pr-stub-repo fixture, as exit-m8's click sessions) or pr-stub-conflict (made with -Conflict, never -Canary); the flags
+# as flag|value pairs (- none).
+exit_m11_clicks() {
+  cat <<'CLICKS'
+click-ops|ops|{"autoFetchMinutes":0,"terminalOpenWithNewTab":true}|-HistqAIStub|YES|-HistqKeychain|memory
+click-conflicts|conflicts|{"autoFetchMinutes":0}|-
+click-submodules|submodules|{"autoFetchMinutes":0}|-
+click-hook|hook|{"autoFetchMinutes":0}|-
+click-ai|ai|{"autoFetchMinutes":0}|-HistqAIStub|YES|-HistqKeychain|memory|-HistqAIStubAnswer|C:\HistqQA\data\ai-long-answer.json|-HistqAIStubTool|propose_setting_change {\"setting\":\"card_borders\",\"value\":\"on\"}
+click-avatars|avatars|-|-HistqGitHubStub|YES
+click-github|pr-stub|-|-HistqGitHubStub|YES
+click-gitlab|pr-stub|-|-HistqGitHubStub|YES|-HistqHostingStubKind|gitlab|-HistqStubPageSeed|YES
+click-bitbucket|pr-stub|-|-HistqGitHubStub|YES|-HistqHostingStubKind|bitbucket
+click-github-conflict|pr-stub-conflict|-|-HistqGitHubStub|YES|-HistqPRMergeable|false|-HistqAIStub|YES|-HistqKeychain|memory
+click-gitlab-conflict|pr-stub-conflict|-|-HistqGitHubStub|YES|-HistqHostingStubKind|gitlab|-HistqStubPageSeed|YES|-HistqAIStub|YES|-HistqKeychain|memory
+click-bitbucket-conflict|pr-stub-conflict|-|-HistqGitHubStub|YES|-HistqHostingStubKind|bitbucket|-HistqAIStub|YES|-HistqKeychain|memory
+CLICKS
+}
+
+# exit_m11_click_line <name> <setup> <preferences> <flags>: the session's PowerShell line (one argument for -Command).
+exit_m11_click_line() {
+  local name="$1" setup="$2" prefs="$3" flags="$4" state="C:\\HistqQA\\state\\m11-$1" root="$m11_root\\m11-$1"
+  local folder="$setup" zip="$setup"
+  [ "$flags" != - ] || flags=""
+  if [ "$setup" = pr-stub ] || [ "$setup" = pr-stub-conflict ]; then
+    printf '& C:\\HistqQA\\data\\m8-pr-stub.ps1 -Force%s -State %s | Select-Object -Last 1; ' \
+      "$([ "$setup" = pr-stub ] || printf ' -Conflict')" "$state"
+    printf '%s%s; "exit=$LASTEXITCODE"\n' "$m8_launch" "$(exit_m9_args "$state" "$m8_demo" "$flags")"
+    return
+  fi
+  case "$setup" in hook) zip=ops folder=ops ;; esac
+  printf '%s' "${m9_rm}\$g='C:\\Program Files\\Git\\cmd\\git.exe'; \$r='$root'; \$o=\"\$r\\$folder\"; Remove-QaTree \$r, $state; "
+  printf '%s' "Expand-Archive -Force C:\\HistqQA\\data\\fx-$zip.zip \$r; "
+  case "$setup" in
+    ops)
+      printf '%s' "& \$g -C \$o stash -q; & \$g -C \$o worktree add -q \"\$r\\ops-w2\" -b qa-wt ff-target 2>&1 | Out-Null; "
+      printf '%s' "[IO.File]::WriteAllText(\"\$o\\qa-untracked.txt\", \"qa\`n\"); " ;;
+    hook) printf '%s' "[IO.File]::WriteAllText(\"\$o\\.git\\hooks\\pre-commit\", \"#!/bin/sh\`nsleep 3\`necho 'qa hook: refused' >&2\`nexit 1\`n\"); " ;;
+    ai) printf '%s' "1..50 | ForEach-Object { & \$g -C \$o branch -q ('qa-b{0:D2}' -f \$_) HEAD~1 }; " ;;
+  esac
+  printf '%s' "& \$g -C \$o update-index -q --refresh; New-Item -ItemType Directory -Force $state | Out-Null; "
+  [ "$prefs" = - ] || printf '%s' "[IO.File]::WriteAllText('$state\\preferences.json', '$prefs'); "
+  printf '%s%s; "exit=$LASTEXITCODE"\n' "$m8_launch" "$(exit_m9_args "$state" "$root\\$folder" "$flags")"
+}
+
+# The real clicks of the M11 exit by session: every "Deferred to the exit run" item of phases 1-14, task 15.2's list
+# (exit-m8's click sessions, M10's real-key list with phase 6's items, the conflict Output IME / dead-key check, graph
+# drag-and-drop) and K1's real keys.
+exit_m11_click_items() {
+  cat <<'ITEMS'
+    click-ops (fx-ops with a stash, the linked worktree ops-w2 on a new branch qa-wt at ff-target, qa-untracked.txt;
+      AI stub; "Open terminal with each new tab" on, as M10's session):
+    - K1 real keys (phase 3, about 10, record the layout): Ctrl+T, Ctrl+1, Ctrl+Tab, Ctrl+W, Ctrl+F then Esc, Ctrl+J
+      twice, j j k on the graph, Ctrl+K (palette) and Esc, Ctrl+Shift+H (file search) and Esc, Ctrl+/ (Settings >
+      Keyboard Shortcuts), Ctrl+, ; the pending handlers by real keys: Ctrl+B (Create Branch) and Ctrl+Alt+T (Open in
+      Terminal): record what each does
+    - M10's real-key list again on this build (below, from exit-m10), with the drawer on this repo: text drag-drop
+      onto the terminal types nothing; the Terminal toggle greyed on a Welcome tab; minimize the window with the
+      drawer open, restore: the terminal shows its output again and takes keys (phase 14: AppWindow.Changed on
+      minimize)
+    - graph drag-and-drop (phase 11): feature onto main -> the drop menu at the drop point; Rebase feature onto main
+      (checkout first; after git stash pop, with app.txt dirty, the Stash & Rebase prompt; cancel); main onto qa-wt
+      (held by ops-w2) -> "Merge main into qa-wt" with the "Runs in worktree" tooltip; main onto ff-target ->
+      Fast-forward, then Undo; a drop through the hover stack (ff-target and qa-wt share a row); the drag threshold (a
+      few px: no ghost); Esc cancels
+    - badge menus (phase 11): Pull / Push disabled while one runs; the badge AI submenu (AI stub on); the Menu (Apps)
+      key and Shift+F10 on a graph row, a file row, a sidebar row: the menu once; narrow window: Author, then Time,
+      then Branch / Tag shrink; the Files card all-files switch on in one window follows live in a second window (File
+      > New Window on the same repo)
+    - tabs (phases 10, 12): Copy Path from the tab menu (native separators); alias / group name over 512 and folder
+      names over 255 pasted are cut; the archive wording in vmpal_tree; ~25 closed groups (make and close them) -> the
+      closed-groups list scrolls, the keyboard focus on its first open; the worktree mark halo on the ops-w2 tab at
+      100 %; the activity log kept across a keep-alive unmount (5 repo tabs: ops, ops-w2 and three Open of the
+      click-* copies; KeptLayouts 4) and dropped after close + reopen
+    - Optimize Repository (phase 9): the item disabled while a run is in flight (two quick opens of the menu); the
+      selected tab's shadow (judged at 200 % only by the user: the VM runs at 100 %)
+    - Checkout File re-reads the status (phase 12): a file of another commit > Checkout File -> the WIP row at once
+    - click-menus (exit-m8): the red destructive items readable on hover, press and keyboard focus, a disabled red item
+      grey, in the branch, tag, stash (stash@{0}), remote (origin), worktree (ops-w2), commit row, WIP row
+      (qa-untracked.txt) and graph badge Delete menus
+    click-conflicts (fx-conflicts):
+    - the conflict Output IME / dead-key check: type into lf.txt's Output with a dead key (US-International ' then e
+      -> é) and with the Windows IME (Japanese, a composed word): the text lands once, no stray key, mismatch-free
+      after Save; record the layouts
+    - the faded tick boxes during a Save (phase 10: hard to time, try a big.txt take while ticking lf.txt)
+    click-submodules (fx-submodules):
+    - the gitlink card (WIP "Submodule sub: 41b8686 -> 42fa1a2", Open Submodule + Stage) and the .gitmodules unstaged
+      hint (phase 12): edit .gitmodules -> the remove hint
+    click-hook (fx-ops, a pre-commit hook that waits 3 s and fails):
+    - the commit-failure card (phase 12): commit with a message -> one failure card with Put Back Message after ~3 s;
+      Put Back Message -> the message back in the box
+    click-ai (fx-ai with 50 more branches, AI stub with the long answer; its first chat request answers one
+      propose_setting_change call for card_borders on, already the default):
+    - phase 14: first ask "change a setting" -> the Card borders card reads "Already set" without Apply; then a long
+      chat (ask anything: the long answer), close the card, reopen the saved chat: it opens at its end and scrolls
+      both ways; Catch Up From Here with ~50 branches: the branch list scrolls both ways (container reuse); Settings
+      > AI > Load models -> the loaded-models flyout inside the Settings window (vmpal_tree); the commit box's AI
+      icons at 320 epx (labels hidden, icons kept); the reword editor's height after Improve; a result card in a short
+      window (footer kept); the co-author caption
+    click-avatars (fx-avatars, GitHub stub; exit-m8): Settings > Appearance > Commit avatars: Real -> the stub's
+      pictures in the graph's nodes, the detail and a Ctrl multi-selection's rows (other@histq.invalid generated);
+      Colored; back to Generated
+    click-github (pr-stub-repo, GitHub stub, as exit-m8's): exit-m8's click-github list; the PR chip refreshed on
+      window activation (switch to another window and back); destructive red on hover, press and keyboard focus
+    click-gitlab (GitLab stub with the page seed): exit-m8's click-gitlab list; "Apply suggestion k of n" in a comment
+    click-bitbucket (Bitbucket Cloud stub): exit-m8's click-bitbucket list
+    click-github-conflict (pr-stub-repo -Conflict, GitHub stub with -HistqPRMergeable false, AI stub; phase 13): PR
+      #1's conflicts box: Resolve manually -> the conflict editor on the first conflict; Resolve with AI by hand
+      (spinner, then the editor and Suggest All starting by itself; nothing applied); a checked-out head with an
+      unpushed commit (commit on feature first) refused "diverged"; the blocked reasons; the PR header AI menu
+      (Explain, Add to AI Chat)
+    click-gitlab-conflict, click-bitbucket-conflict (the same fixture on the GitLab and Bitbucket Cloud stubs, AI
+      stub): Resolve manually / with AI on each layout. Those stubs read -HistqPRMergeable only as "merged": when no
+      conflicts box shows there, record it as not checkable on the stub
+ITEMS
+}
+
+# The real-click session block (printed between the Debug rows and the Release block).
+exit_m11_real_clicks() {
+  local name setup prefs flags
+  echo
+  echo "Real clicks (after the debug rows, on the Debug build; vmpal_tree before every click, mask on for clicks and"
+  echo "  typing; vm-install stops every running Histq, so close a session's window before the next line and finish here"
+  echo "  before R2). Each session line starts in the background (timeoutSeconds 10800; it ends when the window closes);"
+  echo "  after it, its crash.log (expect no output):"
+  echo "    Get-Content C:\\HistqQA\\state\\m11-<session>\\Logs\\crash.log -ErrorAction SilentlyContinue"
+  echo "  The pr-stub sessions run no -Canary: none of these folders holds the canary, so none is fetched. click-ai holds \\\""
+  echo "  in its -HistqAIStubTool value: run its line from an ASCII .ps1 in C:\\HistqQA\\data with -File, as M9 phase 12 did."
+  while IFS='|' read -r name setup prefs flags <&3; do
+    [ -n "$name" ] || continue
+    printf '  %-17s ' "$name:"
+    exit_m11_click_line "$name" "$setup" "$prefs" "$flags"
+  done 3< <(exit_m11_clicks)
+  echo "  children: (click-ops: Histq's descendants, written to $m11_out\\click-children.txt for the \"left\" line)"
+  printf '            %s\n' "\$all=@(Get-CimInstance Win32_Process); \$ids=@(Get-Process Histq -ErrorAction SilentlyContinue | ForEach-Object { \$_.Id }); \$found=@(); do { \$next=@(\$all | Where-Object { (\$ids -contains \$_.ParentProcessId) -and (\$found -notcontains \$_.ProcessId) }); \$found += @(\$next | ForEach-Object { \$_.ProcessId }); \$ids=@(\$next | ForEach-Object { \$_.ProcessId }) } while (\$next.Count -gt 0); \$all | Where-Object { \$found -contains \$_.ProcessId } | ForEach-Object { \"child \$(\$_.Name) \$(\$_.ProcessId) parent \$(\$_.ParentProcessId)\" }; New-Item -ItemType Directory -Force $m11_out | Out-Null; [IO.File]::WriteAllLines('$m11_out\\click-children.txt', [string[]]@(\$found | ForEach-Object { [string]\$_ }))"
+  echo "  left:     (after File > Exit; expect \"none left of n\", n >= 2: the shell and its ping)"
+  printf '            %s\n' "\$ids=@(Get-Content $m11_out\\click-children.txt -ErrorAction Stop | Where-Object { \$_ }); \$left=@(\$ids | Where-Object { Get-Process -Id \$_ -ErrorAction SilentlyContinue }); if (\$left.Count -gt 0) { \"left: \$(\$left -join ', ')\"; exit 1 }; \"none left of \$(\$ids.Count)\"; exit 0"
+  echo "  The list (record each, with the keyboard layout):"
+  exit_m11_click_items
+  echo "    M10's real-key list and its exit's items (click-ops, the drawer on its repo; the clipboard line prints only"
+  echo "    True or False: \"clipboard holds histq-copy-1: \$((Get-Clipboard -Raw) -match 'histq-copy-1')\"; clear it after"
+  echo "    with cmd /c \"echo off| clip\"):"
+  exit_m10_clicks | sed 's/^/  /'
+}
+
+# The checks exit-m11 does not do: the build, Mac, interactive and VM-side items of phase 15's Phase verify.
+exit_m11_manual() {
+  cat <<'NOTE'
+Not checked here (phase 15's Phase verify; record each in its ## Results):
+  (1) Tests: the MAC and STUB chains on the Mac, and the Debug VMBUILD (vm-build.sh -Arch both -Test) with
+    Histq.Core.Tests and Histq.Platform.Tests natively on ARM64, 0 failed (record both counts).
+  (2) The real clicks (Real clicks above, by session; record the keyboard layouts); no crash.log in their state
+    folders.
+  (3) User-run, not part of this run (each phase's Follow-ups): the 100 % / 200 % display-scale checks (the VM runs at
+    100 %: the tab shadow judged at 200 %, the drag threshold at 200 %, avatar discs across a 100 % / 200 % move, the
+    badge and tab-mark sharpness), Apply Patch from Clipboard, the conflict Output's edit focus, its 200 % pencil and a
+    touch double-click.
+  (4) Blame: graded on its median <= 100 ms; M11 phase 9's A/B (5 runs each, base 89.4-106.7, HEAD 78.8-115.6 ms
+    medians) showed WinVM2 noise around 100 ms with no regression: the gate stays, its three run values are INFO.
+  (5) No crash.log: every run's crash line (exit-m11 also fails a fetched folder holding Logs/crash.log) and Cleanup
+    C1; leak-grep clean (exit-m11's last row).
+  (6) VM cleaned: du of C:\HistqQA and C:\Build\Histq before (S3) and after (C3, C4); the bin / obj build output
+    removed with the VM's diskUsedGB before and after (C4); cmdkey /list with no Histq/ target (C2); sshd Stopped,
+    Manual (C3); the canary copy and the pr-stub fixture gone (CANARY OUT, C3); the lock released and the VM stopped
+    if this session started it (C5).
+NOTE
+}
+
+exit_m11_plan() {
+  [ $# -le 1 ] || usage
+  local dir="${1-$HOME/Downloads/HistqQA-probes/m11/exit}" count index=0 block="" b
+  while [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
+  case "$dir" in
+    "" | "${HOME%/}" | *"'"*)
+      echo "qa-data: refused results folder '${1-}': empty, /, \$HOME or holding a single quote (its rm lines are run as printed)" >&2
+      exit 2 ;;
+  esac
+  local name kind setup probe check fields rest entries="" zips="" prev=""
+  count="$(exit_m11_runs | grep -c .)"
+  while IFS='|' read -r name rest; do
+    entries="$entries $name"
+    zips="$zips $name.zip"
+  done < <(exit_m11_runs)
+  echo "M11 exit run: $count runs in $m8_vm on the vm-build.sh builds (plan README: VM chain; phase 15's Phase verify),"
+  echo "  then:"
+  echo "  windows/scripts/qa-data.sh exit-m11 $dir"
+  echo "  (canary $m9_canary, fixtures $m11_data, L1 baseline $m11_baseline;"
+  echo "  --canary <file> / --fixtures <dir> / --baseline <dir> for others). The canary is M9's and is never made again"
+  echo "  here: S4's ai-fixture --keep-canary pairs the AI fixtures with it."
+  echo "Each run: its \"ps\" line is one PowerShell argument, given as is (no Mac shell quoting) to $m8_vm's vmpal_exec:"
+  echo "  command powershell.exe, args -NoProfile -ExecutionPolicy Bypass -Command <ps>, timeoutSeconds 1800 (10800 for an"
+  echo "  interactive run; or saved as an ASCII .ps1 in C:\\HistqQA\\data and run with -File). It runs the runner"
+  echo "  (m11-run.ps1, m10-run.ps1, an m9-<n>-canary.ps1 or exit-m9's fx-ai line) on a fresh fixture copy and state folder"
+  echo "  C:\\HistqQA\\state\\<name>, prints exit=<Histq's code> (0 expected) and leaves <out>\\<name>.zip. Then its \"fetch\""
+  echo "  line (<results-dir>/<name>/), its \"crash\" line (expect no output) and its \"check\" line, which grades it alone."
+  echo "  Interactive runs (needs: ...) start in the background. \"admin\" lines (SSHD IN and OUT) go to"
+  echo "  vmpal_exec_admin the same way."
+  echo "  First: mkdir -p '$dir' '$dir-incoming' && (cd '$dir' && rm -rf$entries) && (cd '$dir-incoming' && rm -f$zips m11-hashes.txt)"
+  echo
+  echo "Setup, in this order:"
+  echo "  S1 lock (Mac; fails when it is held: wait and re-check about every 20 minutes, never take it over; add"
+  echo "     started_vm=$m8_vm when this session starts the VM):"
+  echo "     ( set -C; mkdir -p ~/.vmpal-locks; printf 'project=Histq\\nsession=%s\\nstarted=%s\\npurpose=M11 exit\\n' \"<this session>\" \"\$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > ~/.vmpal-locks/windows.lock )"
+  echo "  S2 status: \"\$VMPAL\" --cli status \"$m8_vm\" -> running and free (stopped: vmpal_start_vm, then wait for VMPal"
+  echo "     Tools; busy: wait, never take it)."
+  echo "  S3 du before, the Histq runs of C:\\HistqQA\\builds stopped (no other Histq in the VM), and the VM emptied of"
+  echo "     earlier M11, M10 and M9 runs, copies and runners:"
+  printf '     ps:    %s; %s; ' "$m8_du" "$m9_build_du"
+  printf '%s' "Get-Process Histq -ErrorAction SilentlyContinue | Where-Object { \$_.Path -like 'C:\\HistqQA\\builds\\*' } | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue; "
+  printf '%s' "${m9_rm}Remove-QaTree $m11_root, $m10_root, C:\\HistqQA\\state\\m11-*, C:\\HistqQA\\state\\m10-*, C:\\HistqQA\\state\\m9-*, C:\\HistqQA\\data\\m9-*, C:\\HistqQA\\data\\canary.txt, C:\\HistqQA\\data\\m8-pr-stub, "
+  printf '%s' "$(for f in $m11_copies; do printf 'C:\\HistqQA\\data\\%s, ' "$f"; done)(Join-Path \$env:APPDATA 'Histq\\Logs\\crash.log'); "
+  printf '%s\n' "New-Item -ItemType Directory -Force C:\\HistqQA\\data, C:\\HistqQA\\state | Out-Null; 'emptied'"
+  echo "  S4 fixtures and the runners (Mac), in one go. ai-fixture --keep-canary reads $m9_canary"
+  echo "     (never made again) and pairs fx-ai-canary.zip and the m9-<n>-canary.ps1 runners with it; perf-fixtures keeps a"
+  echo "     perf zip already there (copied first from ~/Downloads/HistqQA-data when it holds one: their contents are fixed):"
+  echo "     mkdir -p \"$m11_data\" && (for z in $m11_perf_zips; do [ -e \"$m11_data/\$z\" ] || [ ! -e \"\$HOME/Downloads/HistqQA-data/\$z\" ] || cp \"\$HOME/Downloads/HistqQA-data/\$z\" \"$m11_data/\" || exit 1; done) &&"
+  echo "     windows/scripts/qa-data.sh fixtures \"$m11_data\" ops conflicts diff-nonascii submodules avatars &&"
+  echo "     windows/scripts/qa-data.sh ai-fixture --canary --keep-canary \"$m11_data\" && windows/scripts/qa-data.sh perf-fixtures \"$m11_data\" &&"
+  echo "     windows/scripts/qa-data.sh pr-stub-repo > \"$m11_data/m8-pr-stub.ps1\" &&"
+  echo "     windows/scripts/qa-data.sh exit-m10-script > \"$m11_data/m10-run.ps1\" && windows/scripts/qa-data.sh exit-m11-script > \"$m11_data/m11-run.ps1\""
+  echo "     Paired (expect \"paired fx-ai-canary\"; the canary is never printed; exit-m11's canary-pairing row checks it"
+  echo "     again):"
+  echo "     c=\"$m9_canary\"; if [ -s \"\$c\" ] && [ \"\$(grep -cxE 'HISTQ_CANARY_[0-9a-f]{32}' \"\$c\")\" = 1 ] && ! grep -qvxE 'HISTQ_CANARY_[0-9a-f]{32}' \"\$c\"; then unzip -p \"$m11_data/fx-ai-canary.zip\" ai-canary/canary-private.txt | grep -qF -f \"\$c\" && echo 'paired fx-ai-canary' || echo 'NOT paired fx-ai-canary'; else echo \"NOT paired: \$c is not one HISTQ_CANARY_<32 hex> line\"; fi"
+  echo "  S5 copy (Mac -> VM): for f in $m11_copies; do \"\$VMPAL\" --cli cp \"$m11_data/\$f\" '$m8_vm:C:\\HistqQA\\data' || break; done"
+  echo "  S6 the copies and git checked, the Histq/ credentials listed (expect \"cmdkey: n line(s)\" and no \"credential:\""
+  echo "     line; a cmdkey failure or a list without its \"Currently stored credentials\" header throws), the copies'"
+  echo "     SHA-256 (also written to $m11_out\\m11-hashes.txt for S7), then setup: ready:"
+  printf '     ps:    %s' "\$g='C:\\Program Files\\Git\\cmd\\git.exe'; \$f=@('$(printf '%s' "$m11_copies" | sed "s/ /', '/g")'); "
+  printf '%s' "foreach (\$z in \$f) { if (-not (Test-Path \"C:\\HistqQA\\data\\\$z\")) { throw \"missing C:\\HistqQA\\data\\\$z (S4, S5)\" } }; "
+  printf '%s' "if (-not (Test-Path \$g)) { throw \"no git at \$g\" }; "
+  printf '%s' "\$ck=@(cmdkey.exe /list); \$ckExit=\$LASTEXITCODE; if (\$ckExit -ne 0 -or -not (\$ck -match 'Currently stored credentials')) { throw \"cmdkey /list failed or printed no credential list (exit \$ckExit, \$(\$ck.Count) line(s))\" }; "
+  printf '%s' "\"cmdkey: \$(\$ck.Count) line(s)\"; \$ck | Select-String -SimpleMatch 'Histq/' | ForEach-Object { 'credential: ' + \$_.Line.Trim() }; "
+  printf '%s' "\$h=@(foreach (\$z in \$f) { (Get-FileHash -Algorithm SHA256 \"C:\\HistqQA\\data\\\$z\").Hash.ToLower() + '  ' + \$z }); \$h; "
+  printf '%s\n' "New-Item -ItemType Directory -Force $m11_out | Out-Null; [IO.File]::WriteAllLines('$m11_out\\m11-hashes.txt', [string[]]\$h); 'setup: ready'"
+  echo "  S7 (Mac) the VM's hashes fetched and compared with the Mac's (expect \"hashes: same\"; diff prints any other line):"
+  echo "     rm -f '$dir-incoming/m11-hashes.txt' && \"\$VMPAL\" --cli cp '$m8_vm:$m11_out\\m11-hashes.txt' '$dir-incoming/' &&"
+  echo "     diff <(cd \"$m11_data\" && shasum -a 256 $m11_copies) <(tr -d '\\r' < '$dir-incoming/m11-hashes.txt') && echo 'hashes: same'"
+  local install="\$b='C:\\Build\\Histq\\out\\arm64'; if (-not (Test-Path \"\$b\\vm-install.ps1\") -or -not (Test-Path \"\$b\\app\\Histq.exe\")) { throw \"no build at \$b (vm-build.sh)\" }; & \$b\\vm-install.ps1 -Folder \$b | Select-Object -Last 1; if (-not (Test-Path C:\\HistqQA\\builds\\arm64\\Histq.exe)) { throw 'not installed in C:\\HistqQA\\builds\\arm64' }"
+  while IFS='|' read -r name b kind setup probe check fields rest <&3; do
+    [ -n "$name" ] || continue
+    if [ "$b" != "$block" ]; then
+      block="$b"
+      echo
+      if [ "$block" = debug ]; then
+        echo "Debug block (every debug row, then the real clicks, before the Release build replaces C:\\HistqQA\\builds\\arm64):"
+        echo "  D1 build (Mac; VMBUILD, only when no other session builds or measures in $m8_vm): bash windows/scripts/vm-build.sh"
+        echo "     -Arch both -Test -> C:\\Build\\Histq\\out\\arm64 (Debug), Core and Platform 0 failed on ARM64 (record the counts)."
+        echo "  D2 install (the runners start C:\\HistqQA\\builds\\arm64\\Histq.exe): ps: $install; 'installed: Debug'"
+      else
+        exit_m11_real_clicks
+        echo
+        echo "Release block (every release row together, after the Debug block and its real clicks; P1, D1 and the M4 perf"
+        echo "  gates measured on a Release build):"
+        echo "  R1 build (Mac; VMBUILD, as D1): bash windows/scripts/vm-build.sh -Configuration Release -> C:\\Build\\Histq\\out\\arm64"
+        echo "     (Release with the QA flags)."
+        echo "  R2 install: ps: $install; 'installed: Release'"
+      fi
+    fi
+    if [ "$kind" = clonedialog ] && [ "$prev" != clonedialog ]; then
+      exit_m11_sshd_in
+    elif [ "$kind" != clonedialog ] && [ "$prev" = clonedialog ]; then
+      exit_m11_sshd_out
+    fi
+    if [ "$kind" = prai ] && [ "$prev" != prai ]; then
+      echo
+      echo "  CANARY IN (Mac -> VM; the file only, never on a command line, never printed; only for the two -Canary rows):"
+      echo "     \"\$VMPAL\" --cli cp \"$m9_canary\" '$m8_vm:C:\\HistqQA\\data'"
+    elif [ "$kind" != prai ] && [ "$prev" = prai ]; then
+      exit_m11_canary_out
+    fi
+    prev="$kind"
+    index=$((index + 1))
+    exit_m11_print_run "$index" "$count" "$dir" "$name" "$kind" "$setup" "$probe" "$check" "$fields" "$rest"
+  done 3< <(exit_m11_runs)
+  [ "$prev" != prai ] || exit_m11_canary_out
+  [ "$prev" != clonedialog ] || exit_m11_sshd_out
+  echo
+  echo "Cleanup (VM), after every fetch, in this order:"
+  echo "  C1 crash.log, processes and a key and token grep of the runs' logs and probes (prints file names only; expect"
+  echo "     only \"scanned\"):"
+  printf '     ps:    %s' "Get-ChildItem C:\\HistqQA\\state\\m11-*\\Logs\\crash.log, C:\\HistqQA\\state\\m10-*\\Logs\\crash.log, C:\\HistqQA\\state\\m9-*\\Logs\\crash.log -ErrorAction SilentlyContinue | ForEach-Object { \"crash.log left: \$(\$_.FullName)\" }; "
+  printf '%s' "Get-Process Histq, git, ssh, histq-askpass, git-credential-manager -ErrorAction SilentlyContinue | ForEach-Object { \"process left: \$(\$_.ProcessName) \$(\$_.Id)\" }; "
+  printf '%s' "Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | Where-Object { \$_.CommandLine -like '*C:\\HistqQA\\*' } | ForEach-Object { \"process left: msedgewebview2 \$(\$_.ProcessId)\" }; "
+  printf '%s' "\$p='(?i:gh[opusr]_[A-Za-z0-9]{8,})|(?i:github_pat_)|(?i:glpat-)|(?i:x-access-token)|\\bBearer\\s+[A-Za-z0-9._~+/=-]|(?i:refresh_token)|histq_stub_fake_token|eyJ[A-Za-z0-9_-]{10,}\\.|ATBB[A-Za-z0-9_=-]{8,}|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}|sk-ant-|(?<![A-Za-z0-9])xai-[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{30,}|histq_ai_stub_fake_key'; "
+  printf '%s' "Get-ChildItem -Recurse -File -Force C:\\HistqQA\\state\\m11-*, C:\\HistqQA\\state\\m10-*, C:\\HistqQA\\state\\m9-* -Include *.json, *.log -ErrorAction SilentlyContinue | "
+  printf '%s\n' "Where-Object { \$_.FullName -notlike '*\\EBWebView\\*' -and \$_.FullName -notlike '*\\WebView2-Terminal\\*' } | Select-String -CaseSensitive -List -Pattern \$p | ForEach-Object { \"key or token pattern in: \$(\$_.Path)\" }; 'scanned'"
+  echo "  C2 Credential Manager: no Histq/ target at all (no AI key, no stub token; expect \"cmdkey: n line(s)\", then \"no"
+  echo "     Histq/ target\", exit 0; \"not clean\" and exit 1 lists what is left: never delete a target without asking;"
+  echo "     \"cmdkey failed\" and exit 1 when cmdkey fails or prints no \"Currently stored credentials\" list):"
+  printf '     ps:    %s' "\$all=@(cmdkey.exe /list); \$ckExit=\$LASTEXITCODE; if (\$ckExit -ne 0 -or -not (\$all -match 'Currently stored credentials')) { \"cmdkey failed: exit \$ckExit, \$(\$all.Count) line(s)\"; exit 1 }; "
+  printf '%s\n' "\"cmdkey: \$(\$all.Count) line(s)\"; \$left=@(\$all | Select-String -SimpleMatch 'Histq/'); if (\$left.Count -gt 0) { \"not clean: \$(\$left.Count) Histq/ line(s) left\"; \$left | ForEach-Object { \$_.Line.Trim() }; exit 1 }; 'no Histq/ target'; exit 0"
+  echo "  C3 folders: the Histq runs of C:\\HistqQA\\builds stopped; the runs' and sessions' state folders (their ai-bodies"
+  echo "     and WebView2 profiles too), fixture copies and zips, the copied fixtures and runners, the canary copy, the"
+  echo "     pr-stub fixture and the installed build removed; sshd's state and du after (expect sshd: Stopped, Manual (an"
+  echo "     absent sshd is a FAIL), both du lines, then clean, exit 0; exit 1 when anything is left or sshd is running or not"
+  echo "     on manual start; exit 1 first, nothing removed, while SSHD IN's $m11_ssh_marks is left):"
+  printf '     ps:    %s' "Get-Process Histq -ErrorAction SilentlyContinue | Where-Object { \$_.Path -like 'C:\\HistqQA\\builds\\*' } | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue; "
+  printf '%s' "if (Test-Path $m11_ssh_marks) { 'not clean: $m11_ssh_marks is left (SSHD OUT not run): run SSHD OUT first'; exit 1 }; "
+  printf '%s' "\$targets=@('$m11_root', '$m10_root', 'C:\\HistqQA\\state\\m11-*', 'C:\\HistqQA\\state\\m10-*', 'C:\\HistqQA\\state\\m9-*', 'C:\\HistqQA\\data\\m9-*', 'C:\\HistqQA\\data\\canary.txt', 'C:\\HistqQA\\data\\m8-pr-stub', "
+  printf '%s' "$(for f in $m11_copies; do printf "'C:\\\\HistqQA\\\\data\\\\%s', " "$f"; done)'C:\\HistqQA\\builds\\arm64'); "
+  printf '%s' "${m9_rm}Remove-QaTree \$targets; "
+  printf '%s' "\$sv=Get-Service sshd -ErrorAction SilentlyContinue; \$sshdBad=\$false; if (\$sv) { \"sshd: \$(\$sv.Status), \$(\$sv.StartType)\"; \$sshdBad=(\$sv.Status -ne 'Stopped' -or \$sv.StartType -ne 'Manual') } else { 'sshd: absent (expected installed, Stopped, Manual)'; \$sshdBad=\$true }; $m8_du; $m9_build_du; "
+  printf '%s\n' "\$left=@(\$targets | Where-Object { Test-Path \$_ } | ForEach-Object { Get-Item \$_ -Force -ErrorAction SilentlyContinue } | ForEach-Object { \$_.FullName }); if (\$left.Count -gt 0) { \"not clean: \$(\$left -join ', ')\"; exit 1 }; if (\$sshdBad) { 'not clean: sshd is not Stopped, Manual'; exit 1 }; 'clean'; exit 0"
+  echo "  C4 the build output (only after exit-m11 passed and its results are recorded, and only when no other session"
+  echo "     builds in $m8_vm): the VM's diskUsedGB (vmpal_get_vm) before and after; the package caches under"
+  echo "     C:\\Build\\Histq (nuget and the others) stay:"
+  printf '     ps:    %s\n' "${m9_rm}Remove-QaTree @(Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | ForEach-Object { \$_.FullName }); Remove-QaTree C:\\Build\\Histq\\out; $m9_build_du; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
+  echo "  C5 (Mac) the lock released (rm ~/.vmpal-locks/windows.lock) and the VM stopped (vmpal_stop_vm, not force) if"
+  echo "     this session started it; rm -rf '$dir-incoming'; once the numbers are recorded, the captures and the Mac's"
+  echo "     fixture folder go too (they never leave the QA machines for good; the canary file and the L1 baseline stay):"
+  echo "     find '$dir' -maxdepth 2 -name 'ai-bodies*' -prune -exec rm -rf {} + && rm -rf \"$m11_data\""
+  echo
+  exit_m11_manual
+}
+
+# The canary's copy and the -Canary fixture removed right after the pull request AI rows.
+exit_m11_canary_out() {
+  echo
+  echo "  CANARY OUT (VM, right after the -Canary rows; expect \"canary out\"):"
+  printf '     ps:    %s\n' "${m9_rm}Remove-QaTree C:\\HistqQA\\data\\canary.txt, C:\\HistqQA\\data\\m8-pr-stub; if (Test-Path C:\\HistqQA\\data\\canary.txt) { throw 'canary.txt left' }; 'canary out'"
+}
+
+# SSHD IN and SSHD OUT around the m11-clonedialog row: exit-m6's sshd setup and cleanup (sshd started by hand, the
+# histq-qa-m6x key made and authorized, the real known_hosts set aside behind its markers in $m11_ssh_marks, outside
+# the M11 root S3 empties), then sshd stopped again (still on manual start) before anything else runs.
+exit_m11_sshd_in() {
+  echo
+  echo "  SSHD IN (VM, only for the m11-clonedialog row; facts from M5 and M6 phase 1: sshd on 127.0.0.1 and ::1, Git's bash"
+  echo "     as DefaultShell, thi an administrator; the ps line stops while a marker or a set-aside known_hosts is left: run"
+  echo "     SSHD OUT first). Expect sshd Running, Manual, then \"setup: key and known_hosts ready\", then the key added:"
+  echo "     admin: Start-Service sshd; Get-Service sshd | Select-Object Status, StartType"
+  printf '     ps:    %s' "\$s=\"\$env:USERPROFILE\\.ssh\"; "
+  exit_m6_ssh_guard "$m11_ssh_marks" 'SSHD IN' 'SSHD OUT'
+  printf '%s' "Remove-Item -Force \"\$s\\histq-qa-m6x*\" -ErrorAction SilentlyContinue; "
+  exit_m6_ssh_make "$m11_ssh_marks"
+  printf '     admin: %s\n' "$(exit_m5_keys_add 'C:\Users\thi\.ssh\histq-qa-m6x.pub')"
+}
+
+exit_m11_sshd_out() {
+  echo
+  echo "  SSHD OUT (VM, right after m11-clonedialog's fetch; the admin line first: it reads the .pub file the ps line"
+  echo "     deletes, and stops sshd even when it throws). Expect \"administrators_authorized_keys: 1 of n line(s) dropped\" and"
+  echo "     Stopped, Manual; then no note and \"sshd out\" (exit 1 when sshd is not Stopped, Manual or a marker is left):"
+  printf '     admin: '
+  exit_m6_ssh_drop
+  printf '     ps:    %s' "\$s=\"\$env:USERPROFILE\\.ssh\"; "
+  exit_m6_ssh_restore "$m11_ssh_marks" 'SSHD IN'
+  printf '%s' "if (Get-ChildItem $m11_ssh_marks -Filter 'm6x-*.state' -ErrorAction SilentlyContinue) { 'not clean: a known_hosts marker is left in $m11_ssh_marks'; exit 1 }; "
+  printf '%s' "Remove-Item $m11_ssh_marks -ErrorAction SilentlyContinue; \$sv=Get-Service sshd; \"sshd: \$(\$sv.Status), \$(\$sv.StartType)\"; "
+  printf '%s\n' "if (\$sv.Status -ne 'Stopped' -or \$sv.StartType -ne 'Manual') { 'not clean: sshd is not Stopped, Manual'; exit 1 }; 'sshd out'; exit 0"
+}
+
+# exit_m11_probe <kind> <run-folder> [<arg>]: the M11 rows exit-m11 grades itself. file <name>: the probe file is a
+# readable JSON object whose case is the planned one (a layout run; check-layout grades it in the l1-gate row).
+# conflict-edit: conflict-run.json ok, every step ok, at least one edit step, each edit step's patch "regions" (only
+# its region rebuilt), mismatch 0 after the load and every step. layout <preset>: the state's preferences.json read after
+# the run, printed as INFO beside the planned <preset> (the runner seeded it and the probe files do not record the
+# layout, so it is no gate). Exits 1 on a FAIL.
+exit_m11_probe() {
+  python3 -I - "$@" <<'PY'
+import json
+import os
+import re
+import sys
+
+kind, folder = sys.argv[1], sys.argv[2]
+arg = sys.argv[3] if len(sys.argv) > 3 else ""
+failed = False
+MISSING = object()
+
+
+def v(value, limit=200):
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def show(value):
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return type(value).__name__
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+def load(name, where=("Probes",)):
+    paths = [os.path.join(folder, *where, name)] if where else []
+    paths += [os.path.join(folder, "Probes\\" + name), os.path.join(folder, name)]
+    for path in paths:
+        if os.path.isfile(path):
+            try:
+                with open(path, encoding="utf-8-sig") as f:
+                    probe = json.load(f)
+            except (OSError, ValueError):
+                probe = None
+            check(isinstance(probe, dict), f"{name} is a readable JSON object")
+            return probe if isinstance(probe, dict) else None
+    check(False, f"{name} in the run folder")
+    return None
+
+
+if kind == "file":
+    probe = load(arg)
+    if probe is not None:
+        want = re.sub(r"^layout-|\.json$", "", arg)
+        got = probe.get("case", MISSING)
+        check(got == want, f"case {v(got) if isinstance(got, str) else show(got)} is the planned {want}")
+        print(f"INFO  ok {show(probe.get('ok', MISSING))}, failedStep {v(probe.get('failedStep'))}, preset"
+              f" {v(probe.get('preset'))}, presetAtStart {v(probe.get('presetAtStart'))} (graded in l1-gate)")
+elif kind == "conflict-edit":
+    probe = load("conflict-run.json")
+    if probe is not None:
+        steps = [s for s in probe.get("steps", []) if isinstance(s, dict)] if isinstance(probe.get("steps"), list) else []
+        check(probe.get("ok") is True, f"ok true: {show(probe.get('ok', MISSING))}")
+        check(bool(steps) and all(s.get("ok") is True for s in steps),
+              f"every step ok: {sum(s.get('ok') is True for s in steps)} of {len(steps)}")
+        edits = [s for s in steps if "editMs" in s]
+        check(len(edits) >= 1, f"at least one edit step: {len(edits)}")
+        for s in edits:
+            check(s.get("patch") == "regions", f"{v(s.get('step'))}: patch regions (only its region rebuilt):"
+                  f" {v(s.get('patch'))}")
+            print(f"INFO  {v(s.get('step'))}: editMs {show(s.get('editMs', MISSING))}, region {show(s.get('region', MISSING))}")
+        counts = [probe.get("mismatch", MISSING), probe.get("loadMismatch", MISSING)] + [s.get("mismatch", MISSING) for s in steps]
+        check(bool(steps) and all(isinstance(c, int) and not isinstance(c, bool) and c == 0 for c in counts),
+              f"mismatch 0 after the load and every step: {', '.join(show(c) for c in counts)}")
+        print(f"INFO  placeholderFrame {show(probe.get('placeholderFrame', MISSING))}, loadMs {show(probe.get('loadMs', MISSING))}")
+elif kind == "layout":
+    prefs = load("preferences.json", where=())
+    if prefs is not None:
+        got = prefs.get("layoutPreset", MISSING)
+        # INFO only: the runner seeded this value, so it shows the setup, not the layout the walk ran in.
+        print(f"INFO  preferences.json after the run: layoutPreset {v(got) if isinstance(got, str) else show(got)}"
+              f" (planned {arg}; seeded by the runner, the probe records no layout)")
+else:
+    print(f"qa-data: unknown exit-m11 probe kind {kind}", file=sys.stderr)
+    sys.exit(2)
+sys.exit(1 if failed else 0)
+PY
+}
+
+# exit_m11_l1 <dir> <baseline> <run>...: gate L1 over every layout run: each run's own layout-<case>.json copied into
+# one folder, then check-layout --matrix --baseline (focus compares with the classic runs, persist-2 with persist-1).
+exit_m11_l1() {
+  local dir="$1" baseline="$2" name case file tmp rc
+  shift 2
+  [ -d "$baseline" ] || { echo "FAIL  the L1 baseline folder $baseline (phase 1's classic rects)"; return 1; }
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-l1.XXXXXX")"
+  for name in "$@"; do
+    case="${name#m11-l1-}"
+    file="$(exit_m10_file "$dir/$name" "layout-$case.json")"
+    if [ -f "$file" ]; then
+      cp "$file" "$tmp/layout-$case.json"
+    else
+      echo "FAIL  $name: no layout-$case.json"
+    fi
+  done
+  rc=0
+  (check_layout "$tmp" --matrix --baseline "$baseline") || rc=1
+  [ "$(find "$tmp" -name 'layout-*.json' | grep -c .)" = "$#" ] || { echo "FAIL  not every layout run's file is here"; rc=1; }
+  rm -rf "$tmp"
+  return "$rc"
+}
+
+# exit_m11_check <kind> <path> <setup> <probe> <check> <fields> <spec> <canary>: one run's check (see exit_m11_runs);
+# exits 1 on a FAIL. An m9 run is graded as exit-m9 grades it (its ident first), a term run as exit-m10 grades it; every
+# other run: no crash.log, then its graders, each in its own subshell (a die ends only that one).
+exit_m11_check() {
+  local kind="$1" path="$2" setup="$3" probe="$4" check="$5" fields="$6" spec="$7" canary="$8" rc=0 file
+  case "$kind" in
+    m9 | prai)
+      exit_m9_check "$check" "$path" "$fields" "$spec" "$canary"
+      return ;;
+    term)
+      exit_m10_check case "$path" "$setup" "$probe" "$check" - "" "$canary"
+      return ;;
+  esac
+  if [ -e "$path/Logs/crash.log" ] || [ -e "$path/Logs\\crash.log" ]; then
+    echo "FAIL  the run folder holds Logs/crash.log"
+    rc=1
+  else
+    echo "PASS  no Logs/crash.log in the run folder"
+  fi
+  file="$(exit_m10_file "$path" "$probe")"
+  # The run's own probe file must be there: a grader that takes a folder would grade another case's file.
+  case "$kind" in
+    shortcuts | prefs | settings | palette | diff | graph | clonedialog)
+      if [ ! -f "$file" ]; then
+        echo "FAIL  $probe in the run folder (Probes/$probe)"
+        return 1
+      fi ;;
+  esac
+  case "$kind" in
+    layout) (exit_m11_probe file "$path" "$probe") || rc=1 ;;
+    shortcuts) (check_shortcuts "$path") || rc=1 ;;
+    prefs) (check_prefs_live "$path") || rc=1 ;;
+    settings) (check_settings "$path") || rc=1 ;;
+    palette) (check_palette "$path") || rc=1 ;;
+    diff) (check_diff "$path") || rc=1 ;;
+    graph)
+      case "$check" in
+        graph:*) (check_graph "$path" --worktree "${check#graph:}") || rc=1 ;;
+        *) (check_graph "$path") || rc=1 ;;
+      esac ;;
+    clonedialog) (exit_m6_probe clonedialog "$file" "$spec") || rc=1 ;;
+    conflict)
+      if [ "$check" = conflict-edit ]; then
+        (exit_m11_probe conflict-edit "$path") || rc=1
+      elif [ ! -f "$file" ]; then
+        echo "FAIL  $probe in the run folder (Probes/$probe)"
+        rc=1
+      else
+        case "$check" in
+          writes) (check_conflict_writes "$file") || rc=1 ;;
+          writes:*) (check_conflict_writes "$file" --chooser "${check#writes:}") || rc=1 ;;
+          conflict:*) (exit_m4_check "$check" "$file" "$spec") || rc=1 ;;
+          *) die "unknown exit-m11 conflict check '$check'" ;;
+        esac
+      fi ;;
+    perf)
+      if [ -f "$file" ]; then
+        (exit_m8_probe ident "$file" "$fields" && exit_m4_check "$check" "$file" "$spec") || rc=1
+      else
+        echo "FAIL  $probe in the run folder (Probes/$probe)"
+        rc=1
+      fi
+      case "$setup" in
+        stacked:*) (exit_m11_probe layout "$path" stacked) || true ;;
+        *) echo "INFO  the palette never opened in this run (no probe opens it; the stacked rows run the same walk)" ;;
+      esac
+      if [ "$check" = tool:100 ]; then
+        echo "INFO  blame gate: the median <= 100 ms is graded; M11 phase 9's A/B showed WinVM2 noise around 100 ms (base"
+        echo "INFO  89.4-106.7, HEAD 78.8-115.6 ms medians, no regression): the run values above are INFO"
+      fi ;;
+    *) die "unknown exit-m11 kind '$kind'" ;;
+  esac
+  return "$rc"
+}
+
+exit_m11() {
+  local dir="" canary="$HOME/Downloads/HistqQA-probes/m9/canary.txt" fixtures="$HOME/Downloads/HistqQA-data/m11-exit"
+  local baseline="$HOME/Downloads/HistqQA-probes/m11/p2gate/bl"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --canary | --fixtures | --baseline)
+        [ $# -ge 2 ] || usage
+        case "$1" in
+          --canary) canary="$2" ;;
+          --fixtures) fixtures="$2" ;;
+          *) baseline="$2" ;;
+        esac
+        shift 2
+        ;;
+      -*) usage ;;
+      *)
+        [ -z "$dir" ] || usage
+        dir="$1"
+        shift
+        ;;
+    esac
+  done
+  [ -n "$dir" ] || usage
+  [ -d "$dir" ] || { echo "qa-data: no such folder: $dir" >&2; exit 2; }
+  local expected="" ai=() layouts=() entry base unknown="" passed=0 failures="" total=0
+  local name block kind setup probe check fields rest spec path
+  while IFS='|' read -r name block kind setup rest; do
+    [ -n "$name" ] || continue
+    expected="$expected $name"
+    case "$kind" in
+      m9 | prai) ai+=("$name") ;;
+      layout) layouts+=("$name") ;;
+    esac
+  done < <(exit_m11_runs)
+  # Only this plan's entries, each a folder (not a link): a stale or misnamed one is never graded, so the folder is
+  # refused.
+  while IFS= read -r entry; do
+    base="${entry##*/}"
+    if [ "$base" = .DS_Store ]; then
+      echo "WARN  ignored: $base"
+    elif ! has_word "$base" "$expected" || [ -L "$entry" ] || [ ! -d "$entry" ]; then
+      unknown="$unknown $base"
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1)
+  if [ -n "$unknown" ]; then
+    echo "FAIL  not from exit-m11-plan's list (stale or misnamed, never graded):$unknown"
+    echo "exit-m11: FAIL, $dir refused: empty it and copy the run's files again"
+    exit 1
+  fi
+  echo "== canary-pairing ($canary with $fixtures/fx-ai-canary.zip)"
+  exit_m9_row canary-pairing exit_m9_pairing "$fixtures" "$canary" fx-ai-canary.zip:ai-canary
+  while IFS='|' read -r name block kind setup probe check fields rest <&3; do
+    [ -n "$name" ] || continue
+    spec=""
+    if [ "$rest" != - ]; then
+      spec="${rest#*|}"
+      spec="${spec%%|*}"
+    fi
+    path="$dir/$name"
+    echo "== $name ($block, $kind, $setup, check $check)"
+    if [ ! -d "$path" ]; then
+      total=$((total + 1))
+      echo "FAIL  $name: missing $path"
+      failures="$failures $name"
+      continue
+    fi
+    # A subshell: a FAIL (exit 1, or die in a checker) ends only this run's check.
+    exit_m9_row "$name" eval '(exit_m11_check "$kind" "$path" "$setup" "$probe" "$check" "$fields" "$spec" "$canary")'
+  done 3< <(exit_m11_runs)
+  # Gate L1: every layout run's file together, against phase 1's classic baseline.
+  echo "== l1-gate (check-layout --matrix --baseline $baseline over the ${#layouts[@]} layout runs)"
+  exit_m9_row l1-gate eval '(exit_m11_l1 "$dir" "$baseline" "${layouts[@]}")'
+  # The standing canary over the whole run: every file of every run, each AI run's folder with its one probe, nonStub 0
+  # and its captures numbered 1..stubAnswered (the other runs' folders hold no AI probe: not named).
+  echo "== canary-whole-run (check-ai-canary --whole-run over every file in $dir, the ${#ai[@]} AI runs' folders named)"
+  exit_m9_row canary-whole-run eval '(check_ai_canary --whole-run "$dir" "$canary" "${ai[@]}")'
+  # Every file of the folder once more: no key or token text anywhere.
+  echo "== leak-grep (every file in $dir)"
+  exit_m9_row leak-grep eval '(leak_grep "$dir")'
+  echo
+  if [ -n "$failures" ]; then
+    echo "exit-m11: FAIL, $passed of $total passed; failed:$failures"
+  else
+    echo "exit-m11: PASS, $passed of $total passed"
+  fi
+  exit_m11_manual
+  [ -z "$failures" ]
+}
+
 [ $# -ge 1 ] || usage
 command="$1"
 shift
@@ -15183,6 +16475,7 @@ case "$command" in
   check-avatars) check_avatars "$@" ;;
   check-pr) check_pr "$@" ;;
   leak-grep) leak_grep "$@" ;;
+  unzip-run) unzip_run "$@" ;;
   persist-profile) persist_profile "$@" ;;
   pr-stub-repo) pr_stub_repo "$@" ;;
   check-sync) check_sync "$@" ;;
@@ -15217,5 +16510,8 @@ case "$command" in
   exit-m10) exit_m10 "$@" ;;
   exit-m10-plan) exit_m10_plan "$@" ;;
   exit-m10-script) exit_m10_script "$@" ;;
+  exit-m11) exit_m11 "$@" ;;
+  exit-m11-plan) exit_m11_plan "$@" ;;
+  exit-m11-script) exit_m11_script "$@" ;;
   *) usage ;;
 esac
