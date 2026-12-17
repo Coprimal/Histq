@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Histq.App.AI;
 using Histq.App.AI.Chat;
 using Histq.App.Graph;
@@ -15,6 +16,7 @@ using Histq.Platform.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Windows.Graphics;
 using Windows.Storage;
 using Windows.Storage.Pickers;
 using WinRT.Interop;
@@ -94,6 +96,17 @@ internal sealed partial class WindowManager
     /// <summary>The repo layouts' side panel widths (<see cref="PanelWidths"/>), shared by every window.</summary>
     private PanelWidths _panelWidths;
 
+    /// <summary>The repo layouts' preset, the one Focus returns to, the side panels' toggles, Stacked's split and
+    /// Columns' widths (<see cref="CurrentLayoutPreset"/> and the others), shared by every window: read at launch, then
+    /// changed here in the click's call, before their write.</summary>
+    private LayoutPreset _layoutPreset;
+
+    private LayoutPreset _presetBeforeFocus;
+    private bool _showSidebar;
+    private bool _showDetail;
+    private double _stackedSplit;
+    private ColumnsWidths _columnsWidths;
+
     /// <summary>The graphs' column widths and shown columns (<see cref="GraphColumns"/>), shared by every window.</summary>
     private GraphColumnSettings _graphColumns;
 
@@ -112,6 +125,12 @@ internal sealed partial class WindowManager
         RecentWorkspaces = new RecentRepos(preferences, PrefKey.RecentWorkspaces);
         // Read here, before any preference write is queued, so it never waits on one.
         _panelWidths = PanelWidths.Decode(preferences.Get<string>(PrefKey.PanelWidths));
+        _layoutPreset = LayoutPreset.Current(preferences);
+        _presetBeforeFocus = LayoutPreset.Resolve(preferences.Get<string>(PrefKey.PresetBeforeFocus));
+        _showSidebar = preferences.Get<bool>(PrefKey.ShowSidebar);
+        _showDetail = preferences.Get<bool>(PrefKey.ShowDetail);
+        _stackedSplit = preferences.Get<double>(PrefKey.StackedSplit);
+        _columnsWidths = ColumnsWidths.Decode(preferences.Get<string>(PrefKey.ColumnsWidths));
         _graphColumns = GraphColumnSettings.Read(preferences);
         GraphLook look = GraphLook.Read(preferences);
 #if HISTQ_QA
@@ -574,6 +593,152 @@ internal sealed partial class WindowManager
         PanelWidthsChanged?.Invoke(this, EventArgs.Empty);
     }
 
+    /// <summary>The preset, a side panel's toggle, Stacked's split, Columns' widths or every size (Reset Layout)
+    /// changed: every repo layout of every window places its panels again (the kept ones too). UI thread, in the
+    /// click's call.</summary>
+    public event EventHandler? LayoutChanged;
+
+    /// <summary>The repo layouts' preset (layoutPreset): read at launch, then what <see cref="SetLayoutPreset"/>
+    /// chose.</summary>
+    internal LayoutPreset CurrentLayoutPreset => _layoutPreset;
+
+    /// <summary>The sidebar's toggle (showSidebar); Focus hides the sidebar whatever it says.</summary>
+    internal bool ShowSidebar => _showSidebar;
+
+    /// <summary>The detail's toggle (showDetail); Focus, and an open pull request outside Stacked, hide the detail
+    /// whatever it says.</summary>
+    internal bool ShowDetail => _showDetail;
+
+    /// <summary>Stacked: the graph's share of panel 2's height above the bottom pane (stackedSplit).</summary>
+    internal double StackedSplit => _stackedSplit;
+
+    /// <summary>Columns' stored widths (columnsWidths), before they are fitted in a layout's width.</summary>
+    internal ColumnsWidths ColumnsWidths => _columnsWidths;
+
+    /// <summary>
+    /// View › Classic / Stacked / Columns / Focus (HistqApp.swift chooseLayout, LayoutPreset.choose at d4ecc67): every
+    /// window's repo layouts switch in this call (<see cref="LayoutChanged"/>); Focus while in Focus returns to the
+    /// preset Focus left, which turning Focus on remembers. Both values are written on the write worker, and every
+    /// window's minimum size follows (Columns' is wider, and grows a narrower window).
+    /// </summary>
+    internal void SetLayoutPreset(LayoutPreset preset)
+    {
+        (LayoutPreset next, LayoutPreset? remembered) = LayoutPreset.Chosen(_layoutPreset, _presetBeforeFocus, preset);
+        if (remembered is { } before)
+        {
+            _presetBeforeFocus = before;
+            _ = SetPreference(PrefKey.PresetBeforeFocus, before.RawValue);
+        }
+
+        if (next == _layoutPreset)
+            return;
+        _layoutPreset = next;
+        LayoutChanged?.Invoke(this, EventArgs.Empty);
+        foreach (MainWindow window in _windows.ToList())
+            ApplyMinimumSize(window, grow: true);
+        _ = SetPreference(PrefKey.LayoutPreset, next.RawValue);
+    }
+
+    /// <summary>View › Hide / Show Sidebar (HistqApp.swift toggleSidebarPanel): flips the toggle for every repo layout
+    /// at once, then writes it.</summary>
+    internal void ToggleSidebar()
+    {
+        _showSidebar = !_showSidebar;
+        LayoutChanged?.Invoke(this, EventArgs.Empty);
+        _ = SetPreference(PrefKey.ShowSidebar, _showSidebar);
+    }
+
+    /// <summary>View › Hide / Show Detail (HistqApp.swift toggleDetailPanel): flips the toggle for every repo layout at
+    /// once, then writes it.</summary>
+    internal void ToggleDetail()
+    {
+        _showDetail = !_showDetail;
+        LayoutChanged?.Invoke(this, EventArgs.Empty);
+        _ = SetPreference(PrefKey.ShowDetail, _showDetail);
+    }
+
+    /// <summary>
+    /// View › Reset Layout (LayoutPreset.reset): the panel widths (Columns' too), Stacked's split and both side panels'
+    /// toggles go back to their defaults for every repo layout at once; then each key of
+    /// <see cref="LayoutPresets.ResetKeys"/> is written with its default (Preferences has no remove; historyPanelWidth
+    /// has no reader on Windows, whose file history stays in panel 2). The preset stays, and so does the one Focus
+    /// returns to.
+    /// </summary>
+    internal void ResetLayout()
+    {
+        _panelWidths = RepoLayoutMetrics.Defaults;
+        _columnsWidths = ColumnsWidths.Decode(null);
+        _stackedSplit = (double)PrefKey.StackedSplit.Default;
+        _showSidebar = (bool)PrefKey.ShowSidebar.Default;
+        _showDetail = (bool)PrefKey.ShowDetail.Default;
+        PanelWidthsChanged?.Invoke(this, EventArgs.Empty);
+        LayoutChanged?.Invoke(this, EventArgs.Empty);
+        foreach (PrefKey key in LayoutPreset.ResetKeys)
+            _ = SetPreference(key, key.Default);
+    }
+
+    /// <summary>Stacked: the split divider's drag ended on <paramref name="split"/> (the graph's share of panel 2):
+    /// kept for every repo layout at once, then written (stackedSplit).</summary>
+    internal void SetStackedSplit(double split)
+    {
+        if (split == _stackedSplit)
+            return;
+        _stackedSplit = split;
+        _ = SetPreference(PrefKey.StackedSplit, split);
+        LayoutChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Columns: a divider's drag ended on <paramref name="widths"/>: kept for every repo layout at once, then
+    /// written (columnsWidths), never into panelWidths.</summary>
+    internal void SetColumnsWidths(ColumnsWidths widths)
+    {
+        if (widths == _columnsWidths)
+            return;
+        _columnsWidths = widths;
+        _ = SetPreference(PrefKey.ColumnsWidths, widths.Encoded);
+        LayoutChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>
+    /// Sets <paramref name="window"/>'s minimum size to <see cref="LayoutPresets.MinimumWindowSize"/> for its tab
+    /// position and the preset (HistqApp.swift WindowSizing.clampMinimum at d4ecc67): the client area's minimum in
+    /// physical pixels (epx times the window's DPI scale) plus the frame around it (the presenter's minimum is the
+    /// outer size), at most the display's work area. <paramref name="grow"/> (a preset or tab position change, a new
+    /// window): a smaller window grows to it, its top-left kept inside the work area. Only for a restored window (a
+    /// maximized or minimized one has another frame); its next size change (a restore, a DPI change) sets it again.
+    /// </summary>
+    private void ApplyMinimumSize(MainWindow window, bool grow)
+    {
+        AppWindow app = window.AppWindow;
+        if (app.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Restored } presenter)
+            return;
+        double scale = GetDpiForWindow(WindowNative.GetWindowHandle(window)) / 96.0;
+        if (!(scale > 0))
+            return;
+        (double width, double height) = LayoutPreset.MinimumWindowSize(
+            window.TabPosition == TabPosition.Left, _layoutPreset);
+        SizeInt32 size = app.Size;
+        SizeInt32 client = app.ClientSize;
+        RectInt32 work = DisplayArea.GetFromWindowId(app.Id, DisplayAreaFallback.Nearest).WorkArea;
+        int minWidth = Math.Min((int)Math.Ceiling(width * scale) + size.Width - client.Width, work.Width);
+        int minHeight = Math.Min((int)Math.Ceiling(height * scale) + size.Height - client.Height, work.Height);
+        if (presenter.PreferredMinimumWidth != minWidth)
+            presenter.PreferredMinimumWidth = minWidth;
+        if (presenter.PreferredMinimumHeight != minHeight)
+            presenter.PreferredMinimumHeight = minHeight;
+        if (!grow || (size.Width >= minWidth && size.Height >= minHeight))
+            return;
+        int grownWidth = Math.Max(size.Width, minWidth);
+        int grownHeight = Math.Max(size.Height, minHeight);
+        PointInt32 at = app.Position;
+        int x = Math.Max(work.X, Math.Min(at.X, work.X + work.Width - grownWidth));
+        int y = Math.Max(work.Y, Math.Min(at.Y, work.Y + work.Height - grownHeight));
+        app.MoveAndResize(new RectInt32(x, y, grownWidth, grownHeight));
+    }
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(nint hwnd);
+
     /// <summary>Row Height ▾: the graphs' row density ("compact", "regular", "comfortable"), for every graph at once,
     /// and saved (rowDensity).</summary>
     internal void SetRowDensity(string density)
@@ -765,7 +930,10 @@ internal sealed partial class WindowManager
         _tabPosition = position;
         _ = SetPreference(PrefKey.TabPosition, position == TabPosition.Left ? "left" : "top");
         foreach (MainWindow window in _windows.ToList())
+        {
             window.SetTabPosition(position);
+            ApplyMinimumSize(window, grow: true);
+        }
     }
 
     /// <summary>
@@ -1591,6 +1759,13 @@ internal sealed partial class WindowManager
         // A reopened (Ctrl+Shift+T) or popped-out tab shows at once; its folder is checked off the UI thread (UNC).
         tabs.FolderChecksNeeded = requests => _ = Tracked(CheckFoldersAsync(window, requests));
         window.Apply(model => restore?.Invoke(model));
+        ApplyMinimumSize(window, grow: true);
+        // A restore from maximized, or a move to a display of another scale, sets the minimum again.
+        window.AppWindow.Changed += (_, args) =>
+        {
+            if (args.DidSizeChange || args.DidPresenterChange)
+                ApplyMinimumSize(window, grow: false);
+        };
 
         window.StateChanged += (_, _) => _store.Schedule();
         window.Activated += (_, args) =>

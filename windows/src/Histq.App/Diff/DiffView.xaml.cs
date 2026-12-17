@@ -92,6 +92,9 @@ public sealed partial class DiffView : UserControl
     private readonly Button _edit;
     private readonly Ellipse _editDot;
     private readonly Button _save;
+
+    /// <summary>Back (the round close button): back to the graph, or the pane's close in Stacked and Columns.</summary>
+    private readonly Button _close;
     private readonly DispatcherQueueTimer _spinnerTimer;
     private readonly Brush _selectedFill;
     private readonly Brush _none = new SolidColorBrush(Colors.Transparent);
@@ -257,14 +260,14 @@ public sealed partial class DiffView : UserControl
         ActionButtons.Children.Add(_wrap);
         ActionButtons.Children.Add(_save);
 
-        Button close = FilesCard.HeaderButton(CloseGlyph, "Back to the graph", 0);
-        close.Width = 28;
-        close.Height = 28;
-        close.CornerRadius = new CornerRadius(14);
-        close.HorizontalAlignment = HorizontalAlignment.Center;
-        ToolTipService.SetToolTip(close, "Back to the Graph (Esc)");
-        close.Click += (_, _) => CloseRequested?.Invoke();
-        CloseCard.Child = close;
+        _close = FilesCard.HeaderButton(CloseGlyph, "Back to the graph", 0);
+        _close.Width = 28;
+        _close.Height = 28;
+        _close.CornerRadius = new CornerRadius(14);
+        _close.HorizontalAlignment = HorizontalAlignment.Center;
+        ToolTipService.SetToolTip(_close, "Back to the Graph (Esc)");
+        _close.Click += (_, _) => CloseRequested?.Invoke();
+        CloseCard.Child = _close;
 
         Spinner.OpacityTransition = new ScalarTransition
         {
@@ -279,6 +282,20 @@ public sealed partial class DiffView : UserControl
 
     /// <summary>Back was clicked: the repo layout closes the diff.</summary>
     internal event Action? CloseRequested;
+
+    /// <summary>
+    /// The close button's name as the layout preset has it (DiffView.swift closesPane at d4ecc67): Stacked (not opened
+    /// from a tool) and Columns show the graph beside the diff, so the button closes the diff's pane ("Close the
+    /// diff"); else it goes back to the graph. The repo layout sets it with each placement. Its action stays the same.
+    /// </summary>
+    internal void SetClosesPane(bool closesPane)
+    {
+        string name = closesPane ? "Close the diff" : "Back to the graph";
+        if (string.Equals(AutomationProperties.GetName(_close), name, StringComparison.Ordinal))
+            return;
+        AutomationProperties.SetName(_close, name);
+        ToolTipService.SetToolTip(_close, closesPane ? "Close the diff (Esc)" : "Back to the Graph (Esc)");
+    }
 
     /// <summary>Whether a file target is a commit's diff whose lines can be reverted into the working tree (the repo
     /// layout's answer: the graph's selected commit, as RepoSession.revertsCommitHunks); none: never.</summary>

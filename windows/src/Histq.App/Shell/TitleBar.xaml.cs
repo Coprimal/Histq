@@ -32,6 +32,9 @@ public sealed partial class TitleBar : UserControl
     private MenuFlyoutItem _closeWorkspaceItem = null!;
     private MenuFlyoutItem _tabPositionItem = null!;
     private MenuFlyoutItem _terminalItem = null!;
+    private MenuFlyoutItem _sidebarItem = null!;
+    private MenuFlyoutItem _detailItem = null!;
+    private readonly List<(RadioMenuFlyoutItem Item, LayoutPreset Preset)> _presetItems = [];
     private bool _terminalAfterMenu;
     private MenuFlyoutItem _undoItem = null!;
     private MenuFlyoutItem _redoItem = null!;
@@ -117,7 +120,9 @@ public sealed partial class TitleBar : UserControl
     /// Workspace, Open Workspace…, Recent Workspaces ›, Save Workspace As…, Close Workspace; WorkspaceCommands.cs), Close
     /// Tab, Reopen Closed Tab, Close Window and Exit (the app menu's Quit); View has Show Terminal (Hide Terminal while
     /// the selected tab's started drawer shows; HistqApp.swift 1911-1915 and 2014 at ee39bcc) and Move Tabs to the Left
-    /// (Move Tabs to the Top while they are there; HistqApp.swift:1674-1700); Window has Maximize / Restore (Zoom) and
+    /// (Move Tabs to the Top while they are there; HistqApp.swift:1674-1700), and the layout items (HistqApp.swift
+    /// 2013-2033 at d4ecc67: Hide / Show Sidebar and Detail, Classic, Stacked, Columns, Focus, Reset Layout; no
+    /// shortcut text until their commands have shortcuts); Window has Maximize / Restore (Zoom) and
     /// the open windows. Edit has Undo and Redo (HistqApp.swift 1799-1800 at 52c12c9): the selected tab's operation
     /// journal, named after its next entry. Help keeps its place but stays disabled until the phase that brings its
     /// items (the onboarding).
@@ -153,8 +158,23 @@ public sealed partial class TitleBar : UserControl
         var view = new MenuFlyoutSubItem { Text = "View" };
         _terminalItem = Item("Show Terminal", AppCommand.ToggleTerminal, ToggleTerminalAfterMenu);
         view.Items.Add(_terminalItem);
+        _sidebarItem = Plain("Hide Sidebar", () => _window.Manager.ToggleSidebar());
+        view.Items.Add(_sidebarItem);
+        _detailItem = Plain("Hide Detail", () => _window.Manager.ToggleDetail());
+        view.Items.Add(_detailItem);
         _tabPositionItem = Plain(TabPositionTitle(), ToggleTabPosition);
         view.Items.Add(_tabPositionItem);
+        view.Items.Add(new MenuFlyoutSeparator());
+        foreach (LayoutPreset preset in new[]
+                 { LayoutPreset.Classic, LayoutPreset.Stacked, LayoutPreset.Columns, LayoutPreset.Focus })
+        {
+            var item = new RadioMenuFlyoutItem { Text = preset.ToString(), GroupName = "LayoutPreset" };
+            item.Click += (_, _) => _window.Manager.SetLayoutPreset(preset);
+            _presetItems.Add((item, preset));
+            view.Items.Add(item);
+        }
+
+        view.Items.Add(Plain("Reset Layout", () => _window.Manager.ResetLayout()));
 
         _windowMenu = new MenuFlyoutSubItem { Text = "Window" };
         AppMenu.Items.Add(file);
@@ -168,6 +188,7 @@ public sealed partial class TitleBar : UserControl
             _closeWorkspaceItem.IsEnabled = _window.Workspace is { IsClosing: false };
             _tabPositionItem.Text = TabPositionTitle();
             UpdateTerminalItem();
+            UpdateLayoutItems();
             UpdateHistoryItems();
             FillRecentWorkspaces();
             FillWindowMenu();
@@ -202,6 +223,26 @@ public sealed partial class TitleBar : UserControl
         TerminalDrawerState state = _window.Tabs.SelectedTabId is { } tab ? _window.Terminals.StateOf(tab) : default;
         _terminalItem.Text = state.Shown && !state.IsPending ? "Hide Terminal" : "Show Terminal";
         _terminalItem.IsEnabled = _window.SelectedSession is not null;
+    }
+
+    /// <summary>
+    /// View's layout items as the menu opens (HistqApp.swift validateMenuItem at d4ecc67): the current preset checked;
+    /// Hide / Show Sidebar and Detail named after their toggle, and enabled as the Mac's canTogglePanel: a repo tab
+    /// (not a Welcome tab), the sidebar not hidden by Focus, the detail not hidden by Focus or by an open pull request
+    /// outside Stacked. The presets and Reset Layout stay enabled, as on the Mac.
+    /// </summary>
+    private void UpdateLayoutItems()
+    {
+        WindowManager manager = _window.Manager;
+        LayoutPreset current = manager.CurrentLayoutPreset;
+        foreach ((RadioMenuFlyoutItem item, LayoutPreset preset) in _presetItems)
+            item.IsChecked = preset == current;
+        RepoTabSession? session = _window.SelectedSession;
+        _sidebarItem.Text = manager.ShowSidebar ? "Hide Sidebar" : "Show Sidebar";
+        _sidebarItem.IsEnabled = session is not null && current != LayoutPreset.Focus;
+        _detailItem.Text = manager.ShowDetail ? "Hide Detail" : "Show Detail";
+        _detailItem.IsEnabled = session is not null && current != LayoutPreset.Focus
+            && !(session.OpenHosted is HostedItem.PullRequest && current != LayoutPreset.Stacked);
     }
 
     /// <summary>The View menu's tab position item: where the tabs would go.</summary>

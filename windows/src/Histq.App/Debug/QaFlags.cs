@@ -143,8 +143,11 @@ namespace Histq.App
     /// repo probes, see <see cref="QaRepoProbes"/>.</item>
     /// <item><c>-HistqLayoutProbe &lt;case&gt;</c> (with <c>-HistqStateDir</c>, <c>-HistqClientSize &lt;w&gt;,&lt;h&gt;</c>
     /// in effective pixels, <c>-HistqLayoutConflicts &lt;fx-conflicts folder&gt;</c>, <c>-HistqGitHubStub YES</c> and a
-    /// repo tab, e.g. <c>-HistqOpen &lt;fx-ops&gt;</c>, alone; M11 gate L1): the client area resized, then the classic
-    /// layout's area rects in the graph, files, diff, terminal, hosted PR and conflict states into
+    /// repo tab, e.g. <c>-HistqOpen &lt;fx-ops&gt;</c>, alone; M11 gate L1): the client area resized, the preset of
+    /// <c>-HistqLayoutPreset &lt;classic|stacked|columns|focus&gt;</c> (default classic) and the side panels of
+    /// <c>-HistqLayoutHide &lt;sidebar|detail&gt;</c> (default both shown) applied through the View menu's setters, then
+    /// the layout's area rects in the graph, files, diff, terminal, hosted PR and conflict states, a tab switch and
+    /// back (tabSwitch), Focus memory in a Focus run, and the preset read at launch (presetAtStart) into
     /// <c>Probes\layout-&lt;case&gt;.json</c>, then exit; see <see cref="QaLayoutRun"/>.</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored

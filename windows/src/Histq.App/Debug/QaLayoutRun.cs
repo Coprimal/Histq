@@ -1,5 +1,5 @@
 #if HISTQ_QA
-// QA builds `-HistqLayoutProbe <case>` (M11 task 1.6): the classic repo layout's area rects at a fixed client size,
+// QA builds `-HistqLayoutProbe <case>` (M11 tasks 1.6 and 2.4): a layout preset's area rects at a fixed client size,
 // written to `<stateDir>\Probes\layout-<case>.json` and graded by `windows/scripts/qa-data.sh check-layout`.
 using System.Diagnostics;
 using System.Text.Json;
@@ -36,14 +36,36 @@ namespace Histq.App
     /// pixels relative to the window's client area (2 decimals), null when not shown (the element or an ancestor not
     /// Visible, or no size). No screenshot (no shared QA capture helper). Never a path or an environment value: an
     /// unexpected failure records its type only. Exit 0 when every state was measured, 1 otherwise, 3 on the watchdog.
+    /// <para>
+    /// Task 2.4 (gate L1's matrix): <c>-HistqLayoutPreset &lt;classic|stacked|columns|focus&gt;</c> (default classic)
+    /// and <c>-HistqLayoutHide &lt;sidebar|detail&gt;</c> (default both shown). Before anything is applied the run
+    /// records what the app read at launch (<c>presetAtStart</c>, <c>stackedSplit</c>, <c>columnsWidths</c>), so a
+    /// second launch on the same state folder proves the preset persisted. After the resize, the preset and the side
+    /// panels are applied only through the View menu's setters (<see cref="WindowManager.SetLayoutPreset"/>,
+    /// <see cref="WindowManager.ToggleSidebar"/>, <see cref="WindowManager.ToggleDetail"/>), each only when it differs
+    /// (they toggle), then two frames; the client size is read again (Columns grows a narrower window) and
+    /// <c>preset</c>, <c>showSidebar</c>, <c>showDetail</c> recorded. Then the same states; then <c>tabSwitch</c>: the
+    /// first tab selected again, HEAD's first file opened, the areas measured, the conflicts tab selected, the detail
+    /// toggled off and back on there (<c>changedWhileHidden</c>), the first one again, and the areas and the preset
+    /// measured once the diff shows again. In a Focus run, last: the stored
+    /// <c>presetBeforeFocus</c> read back once the Focus choice is written, Focus chosen again and the preset it
+    /// returned to recorded (<c>focusReturnedTo</c>). <c>presetAtEnd</c>: the preset when the run ends (what the next
+    /// launch reads).
+    /// </para>
     /// </summary>
     internal sealed class QaLayoutRun
     {
         private const string Flag = "-HistqLayoutProbe";
         private const string ClientSizeFlag = "-HistqClientSize";
         private const string ConflictsFlag = "-HistqLayoutConflicts";
+        private const string PresetFlag = "-HistqLayoutPreset";
+        private const string HideFlag = "-HistqLayoutHide";
         private const string ConflictFile = "lf.txt";
         private const int StubPullRequest = 1;
+
+        /// <summary>What <see cref="TabSwitchAsync"/> changes while the first tab is hidden: the detail toggled off and
+        /// back on through the View menu's setter.</summary>
+        private const string ChangedWhileHidden = "toggleDetailOffOn";
 
         private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(5);
         private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
@@ -54,18 +76,26 @@ namespace Histq.App
         private readonly string? _case;
         private readonly (int Width, int Height)? _size;
         private readonly string? _conflicts;
+        private readonly string _preset;
+        private readonly string? _hide;
         private readonly LayoutProbe _result = new();
         private readonly Lock _gate = new();
         private string _file = string.Empty;
         private string _step = "load";
         private int _finished;
 
-        private QaLayoutRun(string? testCase, (int Width, int Height)? size, string? conflicts)
+        private QaLayoutRun(string? testCase, (int Width, int Height)? size, string? conflicts, string? preset,
+            string? hide)
         {
             _case = testCase;
             _size = size;
             _conflicts = conflicts;
+            _preset = preset ?? LayoutPreset.Classic.RawValue;
+            _hide = hide;
         }
+
+        /// <summary>The preset asked (a known value, see <see cref="Start"/>).</summary>
+        private LayoutPreset Preset => LayoutPreset.Resolve(_preset);
 
         /// <summary>The run of <paramref name="arguments"/>; null without <c>-HistqLayoutProbe</c>.</summary>
         public static QaLayoutRun? Read(IReadOnlyList<string> arguments)
@@ -75,7 +105,8 @@ namespace Histq.App
             var flags = new LaunchFlags(arguments);
             return new QaLayoutRun(
                 QaFlags.NonEmpty(flags.String(Flag)), flags.Size(ClientSizeFlag),
-                QaFlags.NonEmpty(flags.String(ConflictsFlag)));
+                QaFlags.NonEmpty(flags.String(ConflictsFlag)), QaFlags.NonEmpty(flags.String(PresetFlag)),
+                QaFlags.NonEmpty(flags.String(HideFlag)));
         }
 
         /// <summary>Runs once <paramref name="ready"/> (never faulting) ends. UI thread.</summary>
@@ -95,13 +126,17 @@ namespace Histq.App
                 ? $"refused: {StatePaths.StateDirFlag} <dir> is required: the layout probe runs only in state-dir runs"
                 : !known
                     ? $"refused: {Flag} takes a case label of letters, digits, - and _"
-                    : _size is null
-                        ? $"refused: {ClientSizeFlag} <w>,<h> (effective pixels) is required"
-                        : _conflicts is null
-                            ? $"refused: {ConflictsFlag} <fx-conflicts folder> is required"
-                            : !GitHubStub.IsEnabled
-                                ? "refused: a hosting stub flag (-HistqGitHubStub YES) is required"
-                                : null;
+                    : _preset is not ("classic" or "stacked" or "columns" or "focus")
+                        ? $"refused: {PresetFlag} takes classic, stacked, columns or focus"
+                        : _hide is not (null or "sidebar" or "detail")
+                            ? $"refused: {HideFlag} takes sidebar or detail"
+                            : _size is null
+                                ? $"refused: {ClientSizeFlag} <w>,<h> (effective pixels) is required"
+                                : _conflicts is null
+                                    ? $"refused: {ConflictsFlag} <fx-conflicts folder> is required"
+                                    : !GitHubStub.IsEnabled
+                                        ? "refused: a hosting stub flag (-HistqGitHubStub YES) is required"
+                                        : null;
             if (refusal is not null)
             {
                 _ = RefuseAsync(ready, refusal);
@@ -134,6 +169,14 @@ namespace Histq.App
             {
                 // Resumes on the UI thread, as every await below.
                 await ready;
+                // What the app read at launch, before the run applies anything.
+                lock (_gate)
+                {
+                    _result.PresetAtStart = windows.CurrentLayoutPreset.RawValue;
+                    _result.StackedSplit = windows.StackedSplit;
+                    _result.ColumnsWidths = windows.ColumnsWidths.Encoded;
+                }
+
                 await windows.QaSettleAsync(SettleLimit);
 
                 _step = "tab";
@@ -145,26 +188,20 @@ namespace Histq.App
                 await ResizeAsync(window);
                 Step();
 
+                _step = "preset";
+                await PresetAsync(windows, window);
+                Step();
+
                 _step = "graph";
                 await WaitAsync(() => layout.QaGraph.SelectedItem is not null, "no row was selected by default");
                 await MeasureAsync("graph", window, layout);
 
                 _step = "files";
-                GraphData data = layout.QaGraph.Data ?? throw new StepFailed("the graph has no data");
-                string head = data.Refs?.Head?.Commit ?? data.Snapshot.Status?.Branch.Commit
-                    ?? throw new StepFailed("HEAD has no commit");
-                if (!layout.QaGraph.Select(new GraphItem(GraphItemKind.Commit, head)))
-                    throw new StepFailed("HEAD has no row in the graph");
-                CommitDetailPanel detail = layout.QaDetail;
-                await WaitAsync(() => detail.QaFilesExpected && detail.QaShowsFiles, "HEAD's files did not show");
+                await HeadFilesAsync(layout);
                 await MeasureAsync("files", window, layout);
 
                 _step = "diff";
-                FileListView list = detail.QaFilesCard.QaList;
-                FileListRow row = list.QaFileRows().FirstOrDefault() ?? throw new StepFailed("HEAD changed no file");
-                list.QaClick(row);
-                await WaitAsync(() => layout.QaDiff is { QaShowsContent: true } && layout.QaDiffOpen,
-                    "the diff did not show");
+                await FirstFileAsync(layout);
                 await MeasureAsync("diff", window, layout);
                 layout.QaCloseDiff();
                 await WaitAsync(() => !layout.QaDiffOpen && layout.QaGraphCard.Visibility == Visibility.Visible,
@@ -182,7 +219,21 @@ namespace Histq.App
                 await HostedAsync(window, layout);
 
                 _step = "conflict";
-                await ConflictAsync(window, layout);
+                (Guid conflictTab, RepoLayoutView conflictLayout) = await ConflictAsync(window, layout);
+
+                _step = "tabSwitch";
+                await TabSwitchAsync(windows, window, (tabId, layout), (conflictTab, conflictLayout));
+                Step();
+
+                if (Preset == LayoutPreset.Focus)
+                {
+                    _step = "focusMemory";
+                    await FocusMemoryAsync(windows);
+                    Step();
+                }
+
+                lock (_gate)
+                    _result.PresetAtEnd = windows.CurrentLayoutPreset.RawValue;
             }
             catch (Exception error)
             {
@@ -241,6 +292,113 @@ namespace Histq.App
                 throw new StepFailed("the client area did not take the size asked (clamped by the screen?)");
         }
 
+        /// <summary>The preset and the side panels asked, applied through the View menu's setters only where they differ
+        /// (each toggles), then two frames; the client size read again (Columns grows a narrower window) and what
+        /// shows recorded. A preset other than the one asked fails.</summary>
+        private async Task PresetAsync(WindowManager windows, MainWindow window)
+        {
+            if (windows.CurrentLayoutPreset != Preset)
+                windows.SetLayoutPreset(Preset);
+            if (windows.ShowSidebar != (_hide != "sidebar"))
+                windows.ToggleSidebar();
+            if (windows.ShowDetail != (_hide != "detail"))
+                windows.ToggleDetail();
+            await QaTabProbes.FramesAsync(2);
+            double scale = window.Content.XamlRoot?.RasterizationScale is double found && found > 0 ? found : 1;
+            SizeInt32 actual = window.AppWindow.ClientSize;
+            lock (_gate)
+            {
+                _result.Preset = windows.CurrentLayoutPreset.RawValue;
+                _result.ShowSidebar = windows.ShowSidebar;
+                _result.ShowDetail = windows.ShowDetail;
+                _result.ActualClientSize = new Extent(Epx(actual.Width, scale), Epx(actual.Height, scale));
+            }
+
+            if (windows.CurrentLayoutPreset != Preset)
+                throw new StepFailed("the preset asked did not apply");
+        }
+
+        /// <summary>HEAD's row selected and its Files card filled.</summary>
+        private static async Task HeadFilesAsync(RepoLayoutView layout)
+        {
+            GraphData data = layout.QaGraph.Data ?? throw new StepFailed("the graph has no data");
+            string head = data.Refs?.Head?.Commit ?? data.Snapshot.Status?.Branch.Commit
+                ?? throw new StepFailed("HEAD has no commit");
+            if (!layout.QaGraph.Select(new GraphItem(GraphItemKind.Commit, head)))
+                throw new StepFailed("HEAD has no row in the graph");
+            CommitDetailPanel detail = layout.QaDetail;
+            await WaitAsync(() => detail.QaFilesExpected && detail.QaShowsFiles, "HEAD's files did not show");
+        }
+
+        /// <summary>The Files card's first row clicked and the diff's content shown.</summary>
+        private static async Task FirstFileAsync(RepoLayoutView layout)
+        {
+            FileListView list = layout.QaDetail.QaFilesCard.QaList;
+            FileListRow row = list.QaFileRows().FirstOrDefault() ?? throw new StepFailed("HEAD changed no file");
+            list.QaClick(row);
+            await WaitAsync(() => layout.QaDiff is { QaShowsContent: true } && layout.QaDiffOpen, "the diff did not show");
+        }
+
+        /// <summary>The first tab selected again with HEAD's first file open, measured; the conflicts tab selected, the
+        /// detail toggled off and back on there (the kept first layout gets the change while collapsed), then the first
+        /// tab again, and measured with the preset once its diff shows again (the kept layout's placement).</summary>
+        private async Task TabSwitchAsync(WindowManager windows, MainWindow window, (Guid Id, RepoLayoutView Layout) first,
+            (Guid Id, RepoLayoutView Layout) conflicts)
+        {
+            RepoLayoutView layout = first.Layout;
+            await SelectTabAsync(window, first);
+            await HeadFilesAsync(layout);
+            await FirstFileAsync(layout);
+            await DiffInWindowAsync(window, layout, "the diff did not show before the tab switch");
+            SortedDictionary<string, Box?> before = await AreasAsync(window, layout);
+            await SelectTabAsync(window, conflicts);
+            await QaTabProbes.FramesAsync(2);
+            // A layout change while the first tab's layout is kept collapsed: it must re-apply when shown again.
+            windows.ToggleDetail();
+            await QaTabProbes.FramesAsync(2);
+            windows.ToggleDetail();
+            await QaTabProbes.FramesAsync(2);
+            await SelectTabAsync(window, first);
+            await DiffInWindowAsync(window, layout, "the diff did not show again after the tab switch");
+            SortedDictionary<string, Box?> after = await AreasAsync(window, layout);
+            lock (_gate)
+                _result.TabSwitch = new TabSwitchProbe(
+                    windows.CurrentLayoutPreset.RawValue, ChangedWhileHidden, before, after);
+        }
+
+        /// <summary>Selects <paramref name="tab"/>; done once its kept layout (that instance) is the one shown, loaded
+        /// and Visible in the window.</summary>
+        private static async Task SelectTabAsync(MainWindow window, (Guid Id, RepoLayoutView Layout) tab)
+        {
+            window.Apply(model => model.SelectTab(tab.Id));
+            await WaitAsync(() => window.Tabs.SelectedTabId == tab.Id
+                && ReferenceEquals(window.QaContentHost.QaShownLayout(window.Tabs), tab.Layout)
+                && tab.Layout is { IsLoaded: true, XamlRoot: not null, Visibility: Visibility.Visible },
+                "the tab's kept layout was not shown again");
+        }
+
+        /// <summary>The diff's content shown and its rect in the window (it and its ancestors Visible).</summary>
+        private static Task DiffInWindowAsync(MainWindow window, RepoLayoutView layout, string what) =>
+            WaitAsync(() => layout.QaDiff is { QaShowsContent: true } diff && layout.QaDiffOpen
+                && RectOf(diff, window.Content) is not null, what);
+
+        /// <summary>Focus memory: the stored presetBeforeFocus read back once the Focus choice is written (it is
+        /// written first), then Focus chosen again and the preset it returned to recorded.</summary>
+        private async Task FocusMemoryAsync(WindowManager windows)
+        {
+            Preferences preferences = windows.Preferences;
+            await WaitAsync(() => preferences.Get<string>(PrefKey.LayoutPreset) == LayoutPreset.Focus.RawValue,
+                "the Focus choice was not written");
+            string before = LayoutPreset.Resolve(preferences.Get<string>(PrefKey.PresetBeforeFocus)).RawValue;
+            windows.SetLayoutPreset(LayoutPreset.Focus);
+            await QaTabProbes.FramesAsync(2);
+            lock (_gate)
+            {
+                _result.PresetBeforeFocus = before;
+                _result.FocusReturnedTo = windows.CurrentLayoutPreset.RawValue;
+            }
+        }
+
         /// <summary>The PRs tab's #1 clicked once the stub lists it, measured once its page loaded, then closed and the
         /// Branches tab shown again.</summary>
         private async Task HostedAsync(MainWindow window, RepoLayoutView layout)
@@ -264,8 +422,8 @@ namespace Histq.App
         }
 
         /// <summary>The conflicts folder opened in a new tab of the window, its WIP row selected and the conflict
-        /// editor of <see cref="ConflictFile"/> shown.</summary>
-        private async Task ConflictAsync(MainWindow window, RepoLayoutView first)
+        /// editor of <see cref="ConflictFile"/> shown; the new tab's id and layout.</summary>
+        private async Task<(Guid Id, RepoLayoutView Layout)> ConflictAsync(MainWindow window, RepoLayoutView first)
         {
             window.Apply(model => model.OpenTab(_conflicts));
             RepoLayoutView? layout = null;
@@ -281,6 +439,7 @@ namespace Histq.App
             shown.QaSession.SelectConflict(ConflictFile);
             await WaitAsync(() => shown.QaConflictEditor is { QaShowsContent: true }, "the conflict editor did not show");
             await MeasureAsync("conflict", window, shown);
+            return (window.Tabs.SelectedTabId ?? throw new StepFailed("the conflicts tab is not selected"), shown);
         }
 
         /// <summary>The layout's first data in: the graph's placeholder gone without a load error.</summary>
@@ -292,8 +451,17 @@ namespace Histq.App
                 throw new StepFailed("the log failed to load");
         }
 
-        /// <summary>Two drawn frames and a layout pass, then every area's rect as shown now.</summary>
+        /// <summary>Every area's rect as <see cref="AreasAsync"/> measures it, kept as <paramref name="state"/>.</summary>
         private async Task MeasureAsync(string state, MainWindow window, RepoLayoutView layout)
+        {
+            SortedDictionary<string, Box?> areas = await AreasAsync(window, layout);
+            lock (_gate)
+                _result.States[state] = areas;
+            Step();
+        }
+
+        /// <summary>Two drawn frames and a layout pass, then every area's rect as shown now.</summary>
+        private static async Task<SortedDictionary<string, Box?>> AreasAsync(MainWindow window, RepoLayoutView layout)
         {
             await QaTabProbes.FramesAsync(2);
             UIElement root = window.Content;
@@ -301,9 +469,7 @@ namespace Histq.App
             var areas = new SortedDictionary<string, Box?>(StringComparer.Ordinal);
             foreach ((string name, FrameworkElement? element) in layout.QaAreas())
                 areas[name] = element is null ? null : RectOf(element, root);
-            lock (_gate)
-                _result.States[state] = areas;
-            Step();
+            return areas;
         }
 
         /// <summary><paramref name="element"/>'s rect relative to <paramref name="root"/> (the window's client area) in
@@ -402,6 +568,12 @@ namespace Histq.App
         /// <summary>A size in effective pixels.</summary>
         internal sealed record Extent(double W, double H);
 
+        /// <summary>The tab switch: the preset once back, the layout change made while the first tab was hidden, and
+        /// the areas before and after it.</summary>
+        internal sealed record TabSwitchProbe(
+            string Preset, string ChangedWhileHidden, SortedDictionary<string, Box?> Before,
+            SortedDictionary<string, Box?> After);
+
         /// <summary>Probes\layout-&lt;case&gt;.json.</summary>
         private sealed class LayoutProbe
         {
@@ -417,6 +589,16 @@ namespace Histq.App
             public Extent? ActualClientSize { get; set; }
             public Box? WorkArea { get; set; }
             public double? DpiScale { get; set; }
+            public string? Preset { get; set; }
+            public string? PresetAtStart { get; set; }
+            public double? StackedSplit { get; set; }
+            public string? ColumnsWidths { get; set; }
+            public bool? ShowSidebar { get; set; }
+            public bool? ShowDetail { get; set; }
+            public TabSwitchProbe? TabSwitch { get; set; }
+            public string? PresetBeforeFocus { get; set; }
+            public string? FocusReturnedTo { get; set; }
+            public string? PresetAtEnd { get; set; }
             public List<string> Steps { get; set; } = [];
             public SortedDictionary<string, SortedDictionary<string, Box?>> States { get; set; } =
                 new(StringComparer.Ordinal);

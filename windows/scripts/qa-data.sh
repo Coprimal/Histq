@@ -1277,6 +1277,26 @@
 #       -HistqLayoutConflicts <fx-conflicts> -HistqGitHubStub YES -HistqLayoutProbe classic-1100x700
 #       -HistqClientSize 1100,700 (again with classic-1440x900 and 1440,900, or the largest size the work area holds,
 #       at least 1336 wide). Exit 0 PASS, 1 FAIL, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
+#   windows/scripts/qa-data.sh check-layout <dir> --matrix [--baseline <dir>]
+#       Gate L1's matrix (task 2.4): runs with -HistqLayoutPreset <classic|stacked|columns|focus> (JSON preset; none
+#       reads as classic) and -HistqLayoutHide <sidebar|detail> (showSidebar / showDetail false). A classic run with
+#       both side panels shown is graded exactly as above (and against --baseline when given). Every other run, after
+#       the same file rows (readable, case, verdict, client size): every state measured with its own area present
+#       (graph and files: graph; diff: diff; terminal: terminal; hostedPr: hostedPr; conflict: conflictEditor); a
+#       hidden side panel (Focus hides both) null in every state; stacked: graph present in every state, and in diff,
+#       conflict and hostedPr the pane's rect is below the graph's (y >= graph bottom) inside the graph's x-range;
+#       columns: in diff the graph present and the diff right of the detail (x >= detail right); focus: graph wider in
+#       graph and diff wider in diff than a classic run of the same requested size in <dir> or the baseline (FAIL
+#       when none). Every run (classic too): tabSwitch present, its preset equal to the run's and its eight areas
+#       equal before and after (+-0 epx). persist-1 (the first launch): INFO, and persist-2 must be in <dir>; a
+#       persist-<n> case (n >= 2): presetAtStart equals persist-<n-1>'s presetAtEnd (else its preset), which is in <dir>
+#       and is not classic (a fresh state reads classic). A focus run: focusReturnedTo equals presetBeforeFocus (INFO when that is classic, which Focus also
+#       falls back to). INFO: presetAtStart, stackedSplit, columnsWidths, presetAtEnd.
+#       The VM runs: as above, adding -HistqLayoutPreset <preset> (cases like stacked-1440x800; columns only at a size
+#       of at least 1336 wide, or Columns grows the window and the size row fails); focus in a state folder a stacked
+#       run left (else memory and Focus's classic fallback look the same); persist-1 -HistqLayoutPreset stacked on a
+#       fresh state folder, then persist-2 -HistqLayoutPreset stacked relaunched on that same folder and the same
+#       fixture copies (its session restores them). One --baseline folder holds both classic sizes' files.
 #   windows/scripts/qa-data.sh exit-m10-plan [results-dir]
 #       Prints the M10 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m10/exit): the First
 #       line, Setup (S1 the lock, S2 the VM's status, S3 du of C:\HistqQA and C:\Build\Histq and the VM emptied of
@@ -1348,7 +1368,7 @@ usage() {
     "| check-avatars <avatars.json> [--m8] | check-pr <pr.json> [--merged] | leak-grep <file|dir>... | persist-profile" \
     "| pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
-    "| check-terminal-gate <dir> | check-terminal <dir> --case <case> | check-layout <dir> [--baseline <dir>]" \
+    "| check-terminal-gate <dir> | check-terminal <dir> --case <case> | check-layout <dir> [--baseline <dir>] [--matrix]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -8390,13 +8410,17 @@ PY
 
 # check_layout <dir> [--baseline <dir>]: grades -HistqLayoutProbe runs (see usage notes above).
 check_layout() {
-  local dir="" base=""
+  local dir="" base="" matrix=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --baseline)
         [ $# -ge 2 ] || usage
         base="$2"
         shift 2
+        ;;
+      --matrix)
+        matrix=1
+        shift
         ;;
       -*) usage ;;
       *)
@@ -8407,14 +8431,14 @@ check_layout() {
     esac
   done
   [ -n "$dir" ] || usage
-  python3 -I - "$dir" "$base" <<'PY'
+  python3 -I - "$dir" "$base" "$matrix" <<'PY'
 import json
 import math
 import os
 import re
 import sys
 
-folder, baseline = sys.argv[1:3]
+folder, baseline, matrix = sys.argv[1:4]
 failed = False
 AREAS = ["sidebar", "graph", "detail", "diff", "conflictEditor", "hostedPr", "terminal", "fileList"]
 EXPECTED = {
@@ -8493,6 +8517,111 @@ bases = probes(baseline) if baseline else {}
 if baseline and not bases:
     row(False, f"baseline {v(baseline)} holds a layout-<case>.json (or Probes/layout-<case>.json)")
 
+MAIN = {"graph": "graph", "files": "graph", "diff": "diff", "terminal": "terminal", "hostedPr": "hostedPr",
+        "conflict": "conflictEditor"}
+PANES = {"diff": "diff", "conflict": "conflictEditor", "hostedPr": "hostedPr"}
+EPS = 0.05
+
+
+def preset(probe):
+    return probe.get("preset") if probe.get("preset") is not None else "classic"
+
+
+def plain(probe):
+    """A classic run with both side panels shown: graded as the classic baseline is."""
+    return preset(probe) == "classic" and probe.get("showSidebar") is not False and probe.get("showDetail") is not False
+
+
+def classic_ref(asked):
+    """The states of a plain classic run of the same requested size in <dir> or the baseline, else None."""
+    for path in list(runs.values()) + list(bases.values()):
+        ref = load(path)
+        if ref and plain(ref) and ref.get("ok") is True and size(ref.get("requestedClientSize")) == asked \
+                and isinstance(ref.get("states"), dict):
+            return ref["states"]
+    return None
+
+
+def shown_rect(states, state, name):
+    return rect(states.get(state, {}).get(name)) if isinstance(states.get(state), dict) else None
+
+
+def placement(case, probe, states, asked):
+    """Per-preset rows of a run that is not plain classic."""
+    kind = preset(probe)
+    hidden = [a for a in ("sidebar", "detail")
+              if kind == "focus" or probe.get("show" + a[0].upper() + a[1:]) is False]
+    print(f"INFO  {case}: preset {v(kind)}, hidden {','.join(hidden) or 'none'}")
+    for state, main in MAIN.items():
+        if not isinstance(states.get(state), dict):
+            row(False, f"{case} {state}: state measured")
+            continue
+        row(shown_rect(states, state, main) is not None, f"{case} {state}: {main} present")
+        shown = [a for a in hidden if shown_rect(states, state, a) is not None]
+        if hidden:
+            row(not shown, f"{case} {state}: hidden {','.join(hidden)} null" + (f" (shown: {','.join(shown)})" if shown else ""))
+    if kind == "stacked":
+        for state in MAIN:
+            graph = shown_rect(states, state, "graph")
+            row(graph is not None, f"{case} {state}: stacked keeps the graph visible: {text(graph)}")
+            pane = shown_rect(states, state, PANES[state]) if state in PANES else None
+            if state in PANES:
+                ok = graph is not None and pane is not None and pane["y"] >= graph["y"] + graph["h"] - EPS \
+                    and pane["x"] >= graph["x"] - EPS and pane["x"] + pane["w"] <= graph["x"] + graph["w"] + EPS
+                row(ok, f"{case} {state}: {PANES[state]} below the graph in its x-range: {text(pane)} vs graph {text(graph)}")
+    elif kind == "columns":
+        graph, detail, diff = (shown_rect(states, "diff", a) for a in ("graph", "detail", "diff"))
+        row(graph is not None, f"{case} diff: columns keeps the graph visible: {text(graph)}")
+        row(detail is not None and diff is not None and diff["x"] >= detail["x"] + detail["w"] - EPS,
+            f"{case} diff: diff right of the detail: {text(diff)} vs detail {text(detail)}")
+    elif kind == "focus":
+        ref = classic_ref(asked)
+        if ref is None:
+            row(False, f"{case}: a classic run of size {v(asked)} in the folder or the baseline (focus widths)")
+        else:
+            for state, name in (("graph", "graph"), ("diff", "diff")):
+                mine, theirs = shown_rect(states, state, name), shown_rect(ref, state, name)
+                row(mine is not None and theirs is not None and mine["w"] > theirs["w"],
+                    f"{case} {state}: {name} wider than classic's: {text(mine)} vs {text(theirs)}")
+
+
+def extras(case, probe):
+    """Rows of every run in --matrix: the tab switch, persistence and Focus memory."""
+    kind = preset(probe)
+    print(f"INFO  {case}: presetAtStart {v(probe.get('presetAtStart'))}, stackedSplit {v(probe.get('stackedSplit'))}, "
+          f"columnsWidths {v(probe.get('columnsWidths'))}, presetAtEnd {v(probe.get('presetAtEnd'))}")
+    switch = probe.get("tabSwitch") if isinstance(probe.get("tabSwitch"), dict) else {}
+    row(switch.get("preset") == kind, f"{case} tabSwitch: preset kept: {v(switch.get('preset'))} (run {v(kind)})")
+    before = switch.get("before") if isinstance(switch.get("before"), dict) else None
+    after = switch.get("after") if isinstance(switch.get("after"), dict) else None
+    if before is None or after is None:
+        row(False, f"{case} tabSwitch: areas measured before and after")
+    else:
+        diffs = []
+        for name in AREAS:
+            a, b = rect(before.get(name)), rect(after.get(name))
+            if (a is None) != (b is None) or (a and any(a[k] != b[k] for k in "xywh")):
+                diffs.append(f"{name} {text(a)} vs {text(b)}")
+        row(rect(before.get("diff")) is not None and not diffs,
+            f"{case} tabSwitch: diff open and areas equal before and after (+-0 epx)" + (": " + "; ".join(diffs) if diffs else ""))
+    match = re.match(r"^persist-(\d+)$", case)
+    if match and int(match.group(1)) <= 1:
+        print(f"INFO  {case}: the first launch (presetAtStart {v(probe.get('presetAtStart'))}); persist-2 proves it")
+        row("persist-2" in runs, f"{case}: persist-2 (relaunched on its state folder) in the folder")
+    elif match:
+        prev_case = f"persist-{int(match.group(1)) - 1}"
+        prev = load(runs[prev_case]) if prev_case in runs else None
+        want = None if prev is None else prev.get("presetAtEnd") if prev.get("presetAtEnd") is not None \
+            else prev.get("preset")
+        row(probe.get("presetAtStart") == want and want not in (None, "classic"),
+            f"{case}: presetAtStart {v(probe.get('presetAtStart'))} equals {prev_case}'s preset {v(want)}, not classic")
+    if kind == "focus":
+        before_focus, back = probe.get("presetBeforeFocus"), probe.get("focusReturnedTo")
+        row(before_focus is not None and back == before_focus and back != "focus",
+            f"{case}: Focus again returned to presetBeforeFocus: {v(back)} vs {v(before_focus)}")
+        if before_focus == "classic":
+            print(f"INFO  {case}: presetBeforeFocus is classic (Focus's fallback too); run focus after a stacked run")
+
 for case, path in runs.items():
     probe = load(path)
     row(probe is not None, f"{case}: readable JSON object")
@@ -8511,6 +8640,11 @@ for case, path in runs.items():
     row(asked is not None and asked == actual,
         f"{case}: actual client size equals the requested one: requested {v(asked)}, actual {v(actual)}")
     states = probe.get("states") if isinstance(probe.get("states"), dict) else {}
+    if matrix:
+        extras(case, probe)
+        if not plain(probe):
+            placement(case, probe, states, asked)
+            continue
     for state, needed in EXPECTED.items():
         areas = states.get(state)
         if not isinstance(areas, dict):
