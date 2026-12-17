@@ -1260,6 +1260,23 @@
 #       tabIndex or isSelectedInGroup is dropped whole); -HistqOpen <repo> then opens a new tab beside it.
 #       Task 5.4's settings case runs the same way (state C:\HistqQA\state\m10-5-settings, same env seeding and
 #       profile, -HistqTerminalShell cmd); its Settings window opens over the main window.
+#   windows/scripts/qa-data.sh check-layout <dir> [--baseline <dir>]
+#       Grades -HistqLayoutProbe <case> runs (QaLayoutRun in windows/src/Histq.App/Debug/QaLayoutRun.cs, M11 gate L1):
+#       every layout-<case>.json in <dir> or <dir>/Probes (or a file literally named "Probes\layout-<case>.json").
+#       Per file: a readable JSON object, case equals the file's label, the runner's verdict (ok true, failedStep
+#       null), actualClientSize equals requestedClientSize (both {w, h} in effective pixels), and each state's areas
+#       present as {x, y, w, h} with a positive size: graph sidebar, graph, detail; files sidebar, graph, detail,
+#       fileList; diff sidebar, detail, diff, fileList; terminal sidebar, graph, detail, terminal; hostedPr sidebar,
+#       hostedPr; conflict sidebar, detail, conflictEditor. With --baseline, the baseline folder's file of the same case
+#       must exist with the same requested size, and in every state each of the eight areas (sidebar, graph, detail,
+#       diff, conflictEditor, hostedPr, terminal, fileList) is absent in both or has the same rect (+-0 epx). INFO: exit,
+#       failedStep, error, refusal, steps, workArea, dpiScale. Prints "check-layout: PASS|FAIL"; exits 1 on any FAIL or
+#       when no file is found, 2 on bad arguments.
+#       The VM run (task 1.6): a QA build; fresh fx-ops and fx-conflicts copies; a fresh state folder with
+#       preferences.json {"autoFetchMinutes":0}; Histq launched with -HistqStateDir <state> -HistqOpen <fx-ops>
+#       -HistqLayoutConflicts <fx-conflicts> -HistqGitHubStub YES -HistqLayoutProbe classic-1100x700
+#       -HistqClientSize 1100,700 (again with classic-1440x900 and 1440,900, or the largest size the work area holds,
+#       at least 1336 wide). Exit 0 PASS, 1 FAIL, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
 #   windows/scripts/qa-data.sh exit-m10-plan [results-dir]
 #       Prints the M10 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m10/exit): the First
 #       line, Setup (S1 the lock, S2 the VM's status, S3 du of C:\HistqQA and C:\Build\Histq and the VM emptied of
@@ -1331,7 +1348,7 @@ usage() {
     "| check-avatars <avatars.json> [--m8] | check-pr <pr.json> [--merged] | leak-grep <file|dir>... | persist-profile" \
     "| pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
-    "| check-terminal-gate <dir> | check-terminal <dir> --case <case>" \
+    "| check-terminal-gate <dir> | check-terminal <dir> --case <case> | check-layout <dir> [--baseline <dir>]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -8371,6 +8388,169 @@ sys.exit(1 if failed else 0)
 PY
 }
 
+# check_layout <dir> [--baseline <dir>]: grades -HistqLayoutProbe runs (see usage notes above).
+check_layout() {
+  local dir="" base=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --baseline)
+        [ $# -ge 2 ] || usage
+        base="$2"
+        shift 2
+        ;;
+      -*) usage ;;
+      *)
+        [ -z "$dir" ] || usage
+        dir="$1"
+        shift
+        ;;
+    esac
+  done
+  [ -n "$dir" ] || usage
+  python3 -I - "$dir" "$base" <<'PY'
+import json
+import math
+import os
+import re
+import sys
+
+folder, baseline = sys.argv[1:3]
+failed = False
+AREAS = ["sidebar", "graph", "detail", "diff", "conflictEditor", "hostedPr", "terminal", "fileList"]
+EXPECTED = {
+    "graph": ["sidebar", "graph", "detail"],
+    "files": ["sidebar", "graph", "detail", "fileList"],
+    "diff": ["sidebar", "detail", "diff", "fileList"],
+    "terminal": ["sidebar", "graph", "detail", "terminal"],
+    "hostedPr": ["sidebar", "hostedPr"],
+    "conflict": ["sidebar", "detail", "conflictEditor"],
+}
+NAME = re.compile(r"^(?:Probes\\)?layout-([A-Za-z0-9_-]{1,64})\.json$")
+
+
+def v(value, limit=300):
+    """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def rect(value):
+    """A {x, y, w, h} with finite numbers and a positive size, else None."""
+    if not isinstance(value, dict) or not all(number(value.get(k)) for k in "xywh"):
+        return None
+    return value if value["w"] > 0 and value["h"] > 0 else None
+
+
+def size(value):
+    """A {w, h} with positive finite numbers, else None."""
+    ok = isinstance(value, dict) and all(number(value.get(k)) and value[k] > 0 for k in "wh")
+    return (value["w"], value["h"]) if ok else None
+
+
+def text(r):
+    return "null" if r is None else f"{r['x']},{r['y']} {r['w']}x{r['h']}"
+
+
+def probes(where):
+    """{case: path} of the layout-<case>.json files in <where> or <where>/Probes (or named "Probes\\layout-...")."""
+    found = {}
+    for sub in (where, os.path.join(where, "Probes")):
+        if not os.path.isdir(sub):
+            continue
+        for name in sorted(os.listdir(sub)):
+            match = NAME.match(name)
+            path = os.path.join(sub, name)
+            if match and os.path.isfile(path):
+                found.setdefault(match.group(1), path)
+    return found
+
+
+def load(path):
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def row(ok, label):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {label}")
+    failed |= not ok
+
+
+runs = probes(folder)
+if not runs:
+    print(f"FAIL  {v(folder)} holds a readable layout-<case>.json (or Probes/layout-<case>.json)")
+    print("check-layout: FAIL")
+    sys.exit(1)
+bases = probes(baseline) if baseline else {}
+if baseline and not bases:
+    row(False, f"baseline {v(baseline)} holds a layout-<case>.json (or Probes/layout-<case>.json)")
+
+for case, path in runs.items():
+    probe = load(path)
+    row(probe is not None, f"{case}: readable JSON object")
+    if probe is None:
+        continue
+    row(probe.get("case") == case, f"{case}: case {v(probe.get('case'))}")
+    print(f"INFO  {case}: exit {v(probe.get('exit'))}, failedStep {v(probe.get('failedStep'))}, "
+          f"error {v(probe.get('error'))}, refusal {v(probe.get('refusal'))}")
+    steps = probe.get("steps")
+    print(f"INFO  {case}: steps {v(','.join(s for s in steps if isinstance(s, str)) if isinstance(steps, list) else None)}")
+    work = probe.get("workArea")
+    print(f"INFO  {case}: workArea {text(rect(work)) if rect(work) else v(work)}, dpiScale {v(probe.get('dpiScale'))}")
+    ok = probe.get("ok") is True and probe.get("failedStep") is None
+    row(ok, f"{case}: runner verdict ok true, failedStep null: ok {json.dumps(probe.get('ok'))}")
+    asked, actual = size(probe.get("requestedClientSize")), size(probe.get("actualClientSize"))
+    row(asked is not None and asked == actual,
+        f"{case}: actual client size equals the requested one: requested {v(asked)}, actual {v(actual)}")
+    states = probe.get("states") if isinstance(probe.get("states"), dict) else {}
+    for state, needed in EXPECTED.items():
+        areas = states.get(state)
+        if not isinstance(areas, dict):
+            row(False, f"{case} {state}: state measured")
+            continue
+        missing = [a for a in needed if rect(areas.get(a)) is None]
+        row(not missing, f"{case} {state}: areas {','.join(needed)} present"
+            + (f" (missing or empty: {','.join(missing)})" if missing else ""))
+
+    if not baseline:
+        continue
+    if case not in bases:
+        row(False, f"{case}: baseline has layout-{case}.json")
+        continue
+    ref = load(bases[case])
+    if ref is None:
+        row(False, f"{case}: baseline layout-{case}.json readable")
+        continue
+    ref_asked = size(ref.get("requestedClientSize"))
+    row(ref_asked == asked, f"{case}: requested client size equals the baseline's: {v(asked)} vs {v(ref_asked)}")
+    ref_states = ref.get("states") if isinstance(ref.get("states"), dict) else {}
+    for state in EXPECTED:
+        mine = states.get(state) if isinstance(states.get(state), dict) else {}
+        theirs = ref_states.get(state) if isinstance(ref_states.get(state), dict) else {}
+        if not mine or not theirs:
+            row(False, f"{case} {state}: measured in both runs")
+            continue
+        diffs = []
+        for area in AREAS:
+            a, b = rect(mine.get(area)), rect(theirs.get(area))
+            if (a is None) != (b is None) or (a and any(a[k] != b[k] for k in "xywh")):
+                diffs.append(f"{area} {text(a)} vs {text(b)}")
+        row(not diffs, f"{case} {state}: rects equal the baseline (+-0 epx)"
+            + (": " + "; ".join(diffs) if diffs else ""))
+
+print("check-layout: FAIL" if failed else "check-layout: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
 check_html() {
   [ $# -ge 1 ] && [ $# -le 2 ] || usage
   [ $# -eq 1 ] || [ "$2" = "--interactive" ] || usage
@@ -13409,6 +13589,7 @@ case "$command" in
   check-html) check_html "$@" ;;
   check-terminal-gate) check_terminal_gate "$@" ;;
   check-terminal) check_terminal "$@" ;;
+  check-layout) check_layout "$@" ;;
   check-rows) check_rows "$@" ;;
   check-scroll) check_scroll "$@" ;;
   dump) dump "$@" ;;

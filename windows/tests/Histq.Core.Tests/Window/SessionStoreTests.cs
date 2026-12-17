@@ -5,7 +5,7 @@
 // the writer, so a stale file fails. Its tab paths are C:/HistqQA/fx/tabs/<name> and every id is fixed (the format has
 // no date). Also: the 1 s debounce on a manual clock, the save on quit, the workspace writes, null elements refused,
 // a UNC or device tab never probed at launch, the repository checks for received and own paths, workspace layout keys,
-// the .histqws size cap, preferences and recent lists.
+// the .histqws size cap, preferences, the command bar items and recent lists.
 using System.Text;
 using System.Text.Json;
 
@@ -595,6 +595,18 @@ public sealed class SessionStoreTests
             Path.GetFileName(path) is var name && name != "preferences.json.bak"
             && name.StartsWith("preferences.json.", StringComparison.Ordinal) && name.EndsWith(".bak", StringComparison.Ordinal));
         Assert.Equal(second, File.ReadAllBytes(other));
+    }
+
+    [Fact]
+    public void CommandBarItemsDropUnknownIdsAndAppendNewOnes()
+    {
+        Assert.Equal(CommandBarItems.Defaults, CommandBarItems.Parse(""));
+        var items = CommandBarItems.Parse("logo,push,-terminal,later,push,-push");
+        Assert.Equal(CommandBarItems.All.Count, items.Count);
+        Assert.Equal([new("push", true), new("terminal", false), new("workspace", true)], items.Take(3));
+        Assert.DoesNotContain(items, item => item.Id is "logo" or "later");
+        Assert.Equal(items, CommandBarItems.Parse(CommandBarItems.Encode(items)));
+        Assert.Equal("commandBarItems", PrefKey.CommandBarItems.Name);
     }
 
     [Fact]

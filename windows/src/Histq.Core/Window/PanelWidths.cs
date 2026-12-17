@@ -1,7 +1,7 @@
 // The repo layout's sizes and its side panels' widths (ported from RepoLayoutMetrics and PanelWidths, App/Repo/
-// RepoLayoutView.swift at 6fa6d40, the Classic layout's part): the sidebar and the detail have a width range, the
-// commit graph between them takes what they leave and keeps a minimum; the two widths are stored as "sidebar,detail" in
-// PrefKey.PanelWidths.
+// RepoLayoutView.swift at 6fa6d40, the Classic layout's part; the file history's, Stacked's and Columns' sizes and the
+// Stacked split from the same file at d4ecc67): the sidebar and the detail have a width range, the commit graph between
+// them takes what they leave and keeps a minimum; the two widths are stored as "sidebar,detail" in PrefKey.PanelWidths.
 using System.Globalization;
 
 namespace Histq.Core;
@@ -18,8 +18,45 @@ public static class RepoLayoutMetrics
     public const double DetailMax = 640;
     public const double GraphMin = 360;
 
+    /// <summary>From the page sheet's edges to the cards, and from the window's edges to the sheet.</summary>
+    public const double Inset = 8;
+
+    /// <summary>Panel 1 while a file history shows: its commit list, wider than the sidebar by default.</summary>
+    public const double HistoryMin = 200;
+
+    public const double HistoryMax = 720;
+    public const double HistoryDefault = 400;
+
+    /// <summary>Stacked: the graph above the bottom pane keeps its column titles and about three rows.</summary>
+    public const double StackedGraphMin = 120;
+
+    /// <summary>Stacked: the bottom pane keeps its header card and the first lines of a diff.</summary>
+    public const double BottomPaneMin = 120;
+
+    /// <summary>Columns: column 4, the open file's diff, keeps its controls row and some code. No maximum: it takes what
+    /// the graph's minimum leaves.</summary>
+    public const double DiffColumnMin = 400;
+
+    /// <summary>The panels' row in the sheet: both insets and both gaps (Columns adds a third gap before column
+    /// 4).</summary>
+    public const double Chrome = 2 * Inset + 2 * Gap;
+
+    /// <summary>The vertical tabs' panel (the App's <c>VerticalTabsWidth</c> resource, Theme/Palette.xaml, which Core
+    /// cannot read; the Mac's VerticalTabsMetrics.width), counted in the window's minimum width.</summary>
+    public const double VerticalTabsWidth = 150;
+
     /// <summary>The sidebar's default keeps its tab picker's titles beside the icons.</summary>
     public static PanelWidths Defaults { get; } = new(252, 360);
+
+    /// <summary>Stacked: the graph's height in panel 2's <paramref name="height"/>, from <paramref name="split"/> (the
+    /// graph's share of the room, <see cref="PrefKey.StackedSplit"/>, clamped to 0...1) or a drag's
+    /// <paramref name="dragged"/> height, keeping the bottom pane's minimum, then the graph's.</summary>
+    public static double StackedGraphHeight(double height, double split, double? dragged = null)
+    {
+        var room = height - Gap;
+        var wanted = dragged ?? room * Math.Clamp(split, 0, 1);
+        return Math.Max(StackedGraphMin, Math.Min(wanted, room - BottomPaneMin));
+    }
 }
 
 /// <summary>The side panels' widths, stored as "sidebar,detail" in <see cref="PrefKey.PanelWidths"/>.</summary>
